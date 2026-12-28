@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/warble-core", "crates/warble-crypto", "crates/warble-net", "crates/warble-sync", "crates/warble-ui", "apps/desktop"]
+members = ["crates/warble-core", "crates/warble-crypto", "crates/warble-net", "crates/warble-sync", "crates/warble-ui", "crates/warble-voice", "apps/desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,10 @@ publish = false
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 unused_must_use = "deny"
+
+[workspace.lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+type_complexity = "allow"
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The sound card: which microphones and speakers there are, and the two threads that keep them fed.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, FromSample, Sample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfigRange};
+
+use crate::codec::{RATE, UNIT};
+use crate::dsp::Resampler;
+
+/// Sound is mixed in bits of this many samples, a quarter of a unit.
+const BIT: usize = 120;
+/// How many samples a device is asked to take at once.
+const BUFFER: u32 = 128;
+
+/// Ends a thread and waits for it.
+pub struct Run {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Run {
+    fn start(name: &str, mut f: impl FnMut(&AtomicBool) + Send + 'static) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
+            hurry();
+            f(&s);
+        })?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+
+    fn thread(&self) -> std::thread::Thread {
+        self.thread.as_ref().expect("it runs until this is dropped").thread().clone()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
+}
+
+/// Asks the system to run this thread before others, because sound can't wait.
+fn hurry() {
+    #[cfg(windows)]
+    // SAFETY: the handle is the one of this thread and needs no closing.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: it only changes this thread.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: it only changes this thread. Without the right to it, nothing happens.
+    unsafe {
+        let id = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, id, -11);
+    }
+}
+
+/// The part of the system that has the sound cards.
+pub fn host() -> cpal::Host {
+    // PipeWire speaks PulseAudio's language too, and that way it also lists microphones that other apps make.
+    #[cfg(target_os = "linux")]
+    for id in [cpal::HostId::PulseAudio, cpal::HostId::PipeWire] {
+        if let Ok(h) = cpal::host_from_id(id)
+            && h.default_output_device().or_else(|| h.default_input_device()).is_some()
+        {
+            return h;
+        }
+    }
+    cpal::default_host()
+}
+
+pub fn name(d: &cpal::Device) -> String {
+    d.description().map(|d| d.name().to_owned()).unwrap_or_default()
+}
+
+/// The names of all microphones, and of all speakers.
+pub fn all(h: &cpal::Host) -> (Vec<String>, Vec<String>) {
+    let inputs = h.input_devices().map(Iterator::collect::<Vec<_>>);
+    let outputs = h.output_devices().map(Iterator::collect::<Vec<_>>);
+    let names = |l: Result<Vec<cpal::Device>, cpal::Error>, input: bool| {
+        let mut names: Vec<String> = vec![];
+        for d in l.unwrap_or_default() {
+            let n = name(&d);
+            // What an app would get by listening to the speakers is no microphone.
+            let echo = input && (n.starts_with("Monitor of ") || n.ends_with(".monitor"));
+            if !n.is_empty() && !echo && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        names
+    };
+    (names(inputs, true), names(outputs, false))
+}
+
+/// The microphone or the speakers with this name, or the ones the system would pick.
+pub fn find(h: &cpal::Host, want: &str, input: bool) -> Option<cpal::Device> {
+    let all: Option<Vec<cpal::Device>> = match (want.is_empty(), input) {
+        (true, _) => None,
+        (false, true) => h.input_devices().ok().map(Iterator::collect),
+        (false, false) => h.output_devices().ok().map(Iterator::collect),
+    };
+    let named = all.into_iter().flatten().find(|d| name(d) == want);
+    named.or_else(|| if input { h.default_input_device() } else { h.default_output_device() })
+}
+
+/// The way of running a device that needs the least work.
+fn pick(all: impl Iterator<Item = SupportedStreamConfigRange>) -> Option<(StreamConfig, SampleFormat)> {
+    let rank = |c: &SupportedStreamConfigRange| {
+        let format = match c.sample_format() {
+            SampleFormat::F32 => 0,
+            SampleFormat::I32 | SampleFormat::I24 => 1,
+            SampleFormat::I16 => 2,
+            _ => 9,
+        };
+        let rate = u32::from(!(c.min_sample_rate()..=c.max_sample_rate()).contains(&RATE));
+        (rate, u32::from(c.channels() != 2), format, c.channels())
+    };
+    let best = all.filter(|c| rank(c).2 < 9).min_by_key(rank)?;
+    let rate = RATE.clamp(best.min_sample_rate(), best.max_sample_rate());
+    let size = match best.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => BufferSize::Fixed(BUFFER.clamp(*min, *max)),
+        cpal::SupportedBufferSize::Unknown => BufferSize::Default,
+    };
+    Some((StreamConfig { channels: best.channels(), sample_rate: rate, buffer_size: size }, best.sample_format()))
+}
+
+pub type Trouble = Box<dyn FnMut(cpal::Error) + Send>;
+
+/// Speakers that play. It stops once this is gone.
+pub struct Speakers {
+    _stream: cpal::Stream,
+    _run: Run,
+    pub name: String,
+}
+
+/// Calls `mix` for each bit of stereo sound, as late as it can.
+pub fn play(
+    d: &cpal::Device,
+    mut mix: impl FnMut(&mut [f32]) + Send + 'static,
+    trouble: Trouble,
+) -> Result<Speakers, cpal::Error> {
+    let none = || cpal::Error::with_message(cpal::ErrorKind::UnsupportedConfig, "no format fits");
+    let (c, format) = pick(d.supported_output_configs()?).ok_or_else(none)?;
+    let ch = usize::from(c.channels);
+    let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(c.sample_rate as usize / 4 * ch);
+    // The most that the device has taken at once.
+    let most = Arc::new(AtomicUsize::new(BUFFER as usize));
+    let asked = most.clone();
+    let all = tx.slots();
+    let run = Run::start("warble-mix", move |stop| {
+        let mut to = [Resampler::new(RATE, c.sample_rate), Resampler::new(RATE, c.sample_rate)];
+        let mut bit = [0.0; BIT * 2];
+        let mut sides = [vec![], vec![]];
+        while !stop.load(Ordering::Relaxed) {
+            let filled = (all - tx.slots()) / ch;
+            let one = BIT * c.sample_rate as usize / RATE as usize;
+            if filled >= asked.load(Ordering::Relaxed) + one / 2 {
+                std::thread::park_timeout(Duration::from_millis(3));
+                continue;
+            }
+            mix(&mut bit);
+            for (s, (r, out)) in to.iter_mut().zip(&mut sides).enumerate() {
+                let side: Vec<f32> = bit.iter().skip(s).step_by(2).copied().collect();
+                out.clear();
+                r.run(&side, out);
+            }
+            for (l, r) in sides[0].iter().zip(&sides[1]) {
+                for i in 0..ch {
+                    let s = match i {
+                        _ if ch == 1 => (l + r) * 0.5,
+                        0 => *l,
+                        1 => *r,
+                        _ => 0.0,
+                    };
+                    let _ = tx.push(s);
+                }
+            }
+        }
+    })
+    .map_err(|e| cpal::Error::with_message(cpal::ErrorKind::Other, e.to_string()))?;
+    let thread = run.thread();
+    let feed = Feeder { rx, most, thread, ch };
+    let stream = match format {
+        SampleFormat::F32 => output::<f32>(d, c, feed, trouble),
+        SampleFormat::I32 => output::<i32>(d, c, feed, trouble),
+        SampleFormat::I24 => output::<cpal::I24>(d, c, feed, trouble),
+        _ => output::<i16>(d, c, feed, trouble),
+    }?;
+    stream.play()?;
+    Ok(Speakers { _stream: stream, _run: run, name: name(d) })
+}
+
+struct Feeder {
+    rx: rtrb::Consumer<f32>,
+    most: Arc<AtomicUsize>,
+    thread: std::thread::Thread,
+    ch: usize,
+}
+
+fn output<T: SizedSample + FromSample<f32>>(
+    d: &cpal::Device,
+    c: StreamConfig,
+    mut f: Feeder,
+    trouble: Trouble,
+) -> Result<cpal::Stream, cpal::Error> {
+    let fill = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+        f.most.fetch_max(out.len() / f.ch, Ordering::Relaxed);
+        for o in out {
+            *o = T::from_sample(f.rx.pop().unwrap_or(0.0));
+        }
+        f.thread.unpark();
+    };
+    d.build_output_stream(c, fill, trouble, Some(Duration::from_secs(3)))
+}
+
+/// A microphone that listens. It stops once this is gone.
+pub struct Listening {
+    _stream: cpal::Stream,
+    _run: Run,
+    pub name: String,
+}
+
+/// Calls `hear` with each unit of stereo sound, as soon as it is there.
+pub fn listen(
+    d: &cpal::Device,
+    mut hear: impl FnMut(&mut [f32]) + Send + 'static,
+    trouble: Trouble,
+) -> Result<Listening, cpal::Error> {
+    let none = || cpal::Error::with_message(cpal::ErrorKind::UnsupportedConfig, "no format fits");
+    let (c, format) = pick(d.supported_input_configs()?).ok_or_else(none)?;
+    let ch = usize::from(c.channels);
+    let (tx, mut rx) = rtrb::RingBuffer::<f32>::new(c.sample_rate as usize / 2 * ch);
+    let run = Run::start("warble-mic", move |stop| {
+        let mut to = [Resampler::new(c.sample_rate, RATE), Resampler::new(c.sample_rate, RATE)];
+        let mut held = [vec![], vec![]];
+        while !stop.load(Ordering::Relaxed) {
+            let n = rx.slots() / ch;
+            if n == 0 {
+                std::thread::park_timeout(Duration::from_millis(20));
+                continue;
+            }
+            let mut raw = Vec::with_capacity(n * ch);
+            raw.extend(std::iter::from_fn(|| rx.pop().ok()).take(n * ch));
+            for (s, (r, out)) in to.iter_mut().zip(&mut held).enumerate() {
+                let side: Vec<f32> = raw.iter().skip(s.min(ch - 1)).step_by(ch).copied().collect();
+                r.run(&side, out);
+            }
+            while held[0].len().min(held[1].len()) >= UNIT {
+                let mut unit = [0.0; UNIT * 2];
+                for (i, u) in unit.chunks_exact_mut(2).enumerate() {
+                    (u[0], u[1]) = (held[0][i], held[1][i]);
+                }
+                held.iter_mut().for_each(|h| drop(h.drain(..UNIT)));
+                hear(&mut unit);
+            }
+        }
+    })
+    .map_err(|e| cpal::Error::with_message(cpal::ErrorKind::Other, e.to_string()))?;
+    let thread = run.thread();
+    let stream = match format {
+        SampleFormat::F32 => input::<f32>(d, c, tx, thread, trouble),
+        SampleFormat::I32 => input::<i32>(d, c, tx, thread, trouble),
+        SampleFormat::I24 => input::<cpal::I24>(d, c, tx, thread, trouble),
+        _ => input::<i16>(d, c, tx, thread, trouble),
+    }?;
+    stream.play()?;
+    Ok(Listening { _stream: stream, _run: run, name: name(d) })
+}
+
+fn input<T: SizedSample>(
+    d: &cpal::Device,
+    c: StreamConfig,
+    mut tx: rtrb::Producer<f32>,
+    thread: std::thread::Thread,
+    trouble: Trouble,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    f32: FromSample<T>,
+{
+    let take = move |pcm: &[T], _: &cpal::InputCallbackInfo| {
+        for s in pcm {
+            let _ = tx.push(f32::from_sample(*s));
+        }
+        thread.unpark();
+    };
+    d.build_input_stream(c, take, trouble, Some(Duration::from_secs(3)))
+}
