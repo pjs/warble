@@ -223,6 +223,18 @@ pub struct Fit {
     pub break_any: bool,
     pub ellipsis: bool,
     pub lines: Option<u32>,
+    pub even: Even,
+}
+
+/// How the ends of the lines are kept from looking ragged.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
+pub enum Even {
+    #[default]
+    No,
+    /// All lines about as long as each other.
+    Balance,
+    /// No short last line.
+    Pretty,
 }
 
 /// A glyph drawn at a certain size.
@@ -368,13 +380,13 @@ impl Text {
         if !fit.wrap && !fit.ellipsis {
             return base;
         }
-        (width.to_bits(), fit.ellipsis, fit.lines).hash(&mut h);
+        (width.to_bits(), fit.ellipsis, fit.lines, fit.even).hash(&mut h);
         let key = h.finish();
         if let Some((l, used)) = self.cache.get_mut(&key) {
             *used = pass;
             return l.clone();
         }
-        let mut l = if fit.wrap { self.shape(runs, Some(width), fit) } else { (*base).clone() };
+        let mut l = if fit.wrap { self.even(runs, width, fit) } else { (*base).clone() };
         let keep = if fit.wrap { fit.lines.map(|n| n as usize) } else { Some(1).filter(|_| fit.ellipsis) };
         if let Some(n) = keep {
             let more = l.lines.len() > n;
@@ -388,6 +400,43 @@ impl Text {
         let l = Rc::new(l);
         self.cache.insert(key, (l.clone(), pass));
         l
+    }
+
+    /// Wraps text, then makes the lines narrower for as long as they stay as many.
+    fn even(&mut self, runs: &[Run], width: f32, fit: Fit) -> Layout {
+        let l = self.shape(runs, Some(width), fit);
+        let (count, last) = (l.lines.len(), l.lines.last().map_or(0.0, |x| x.width));
+        let short = |l: &Layout| l.lines.last().is_some_and(|x| x.width < width / 3.0);
+        match fit.even {
+            Even::Balance if (2..=6).contains(&count) => {
+                let (mut low, mut high, mut best) = (last, width, l);
+                while high - low > 4.0 {
+                    let mid = f32::midpoint(low, high);
+                    let l = self.shape(runs, Some(mid), fit);
+                    if l.lines.len() == count && l.width <= mid + 0.02 {
+                        (high, best) = (mid, l);
+                    } else {
+                        low = mid;
+                    }
+                }
+                best
+            }
+            Even::Pretty if (2..=6).contains(&count) && short(&l) => {
+                let mut w = width;
+                while w > width * 0.7 {
+                    w -= 8.0;
+                    let l = self.shape(runs, Some(w), fit);
+                    if l.lines.len() != count {
+                        break;
+                    }
+                    if !short(&l) {
+                        return l;
+                    }
+                }
+                l
+            }
+            _ => l,
+        }
     }
 
     /// Ends the last line with three dots.

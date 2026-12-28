@@ -162,7 +162,8 @@ pub fn size(bytes: u64) -> String {
         let m = b / 1e6;
         if m >= 100.0 || (m - m.round()).abs() < 0.05 { format!("{} MB", m.round()) } else { format!("{m:.1} MB") }
     } else {
-        format!("{:.1} GB", b / 1e9)
+        let g = b / 1e9;
+        if g >= 100.0 { format!("{} GB", g.round()) } else { format!("{g:.1} GB") }
     }
 }
 

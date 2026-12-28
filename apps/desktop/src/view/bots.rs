@@ -420,7 +420,7 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
                 div("box row")
                     .css("gap:8px;padding:14px 12px 14px 20px;margin-top:6px")
                     .kid(span("f1 bcode").kid(b.code.clone()))
-                    .kid(copy(b.code.clone(), t!("Copy"), "s")),
+                    .kid(copy(b.code.clone(), t!("Copy"), "p")),
             )
             .kid(div("row t3 sm").css("gap:8px").kid(ic("clock", 14.0)).kid(t!("Works once, for the next hour")))
             .foot(span("spin"))

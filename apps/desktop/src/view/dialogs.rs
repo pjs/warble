@@ -151,7 +151,7 @@ fn link_box(url: &str, label: String) -> El<App> {
     div("row box")
         .css("gap:8px;padding:6px 6px 6px 14px")
         .kid(span("mono el f1").attr("data-pick", "").kid(url))
-        .kid(copy(url, label, "s"))
+        .kid(copy(url, label, "p"))
 }
 
 /// A field that is part of a box with other things in it.
@@ -655,7 +655,7 @@ fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>) -> El<
     if let (Some(w), Some(u)) = (words, to) {
         let d = dialog(t!("Enter your recovery code"), 560.0)
             .sub(t!("This proves it’s you. {name} then accepts, and you become an admin.", name = a.name(u)));
-        let d = d.kid(word_entry(w, |a, f| {
+        let d = d.kid(word_entry(w, 3, |a, f| {
             if let Some(Dlg::Hand { words: Some(w), .. }) = &mut a.dlg {
                 f(w);
             }
@@ -1178,7 +1178,11 @@ pub fn full(words: &[String]) -> bool {
 type Words = Rc<dyn Fn(&mut App, &dyn Fn(&mut Vec<String>))>;
 
 /// A box for each word. Pasting all of them into one fills the rest.
-pub fn word_entry(words: &[String], edit: impl Fn(&mut App, &dyn Fn(&mut Vec<String>)) + 'static) -> El<App> {
+pub fn word_entry(
+    words: &[String],
+    across: u8,
+    edit: impl Fn(&mut App, &dyn Fn(&mut Vec<String>)) + 'static,
+) -> El<App> {
     let edit: Words = Rc::new(edit);
     let boxes = words.iter().enumerate().map(|(i, w)| {
         let edit = edit.clone();
@@ -1214,7 +1218,9 @@ pub fn word_entry(words: &[String], edit: impl Fn(&mut App, &dyn Fn(&mut Vec<Str
     div("")
         .kid(
             div("")
-                .css("display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:6px")
+                .css(format!(
+                    "display:grid;grid-template-columns:repeat({across},minmax(0,1fr));gap:8px;margin-top:6px"
+                ))
                 .kids(boxes),
         )
         .kid(div("row").css("gap:6px;margin-top:12px").kid(btn_i("s", "copy", t!("Paste")).click(|_, c| {
@@ -1453,7 +1459,7 @@ fn reset(words: &[String]) -> El<App> {
     let d = dialog(t!("Reset your identity"), 560.0)
         .sub(t!("Use this if a device was stolen. Your other devices are signed out, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
         .kid(span("lab").css("margin:6px 0 -8px").kid(t!("Enter your recovery code")))
-        .kid(word_entry(words, |a, f| dlg!(a, Dlg::Reset { words } => f(words))));
+        .kid(word_entry(words, 3, |a, f| dlg!(a, Dlg::Reset { words } => f(words))));
     Foot::new().danger().off(!full(words)).ok(d, t!("Reset identity"), |a, c| a.reset_identity(c))
 }
 

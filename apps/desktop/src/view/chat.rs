@@ -680,8 +680,11 @@ pub fn bold(text: &str, names: &[(&str, String)]) -> Vec<Kid<App>> {
             out.push(Kid::Text(rest[..i].into()));
         }
         let key = &rest[i + 1..i + j];
-        let name = names.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap_or_default();
-        out.push(Kid::El(Element::new("b", "").kid(name)));
+        match names.iter().find(|(k, _)| k.trim_start_matches('=') == key) {
+            Some((k, v)) if k.starts_with('=') => out.push(Kid::Text(v.as_str().into())),
+            Some((_, v)) => out.push(Kid::El(Element::new("b", "").kid(v.clone()))),
+            None => {}
+        }
         rest = &rest[i + j + 1..];
     }
     if !rest.is_empty() {
@@ -692,13 +695,13 @@ pub fn bold(text: &str, names: &[(&str, String)]) -> Vec<Kid<App>> {
 
 fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
     let lk = |l: String| button("lk").kid(l);
-    let name = |u: &Id| if &**u == ME { t!("You") } else { a.name(u) };
+    let name = |u: &Id| a.name(u);
     let (icon, words, more): (&'static str, Vec<Kid<App>>, Option<El<App>>) = match n {
         Notice::Joined { who, by, like, open } => {
             let mut words = if &**by == ME {
                 bold(&t!("{who} joined with your invite."), &[("who", name(who))])
             } else {
-                bold(&t!("{who} joined with {by}’s invite."), &[("who", name(who)), ("by", name(by))])
+                bold(&t!("{who} joined with {by}’s invite."), &[("who", name(who)), ("=by", name(by))])
             };
             if let Some(l) = like {
                 words.push(Kid::Text(format!(" {}", t!("That name looks like {name}’s.", name = l)).into()));

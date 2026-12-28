@@ -500,10 +500,13 @@ impl App {
         self.send(Cmd::Read(chat.clone()));
     }
 
-    /// Whether you know someone: you share a room, or you have written to each other.
+    /// Whether you share a room with someone or have them in your direct messages.
+    pub fn knows(&self, who: &Id) -> bool {
+        self.dms.contains(who) || self.rooms.iter().any(|(_, r)| r.out.is_none() && r.role(who).is_some())
+    }
+
+    /// The same, or you have written to each other.
     pub fn met(&self, who: &Id) -> bool {
-        self.dms.contains(who)
-            || self.rooms.iter().any(|(_, r)| r.out.is_none() && r.role(who).is_some())
-            || self.chat(&dm(who)).is_some_and(Chat::has_words)
+        self.knows(who) || self.chat(&dm(who)).is_some_and(Chat::has_words)
     }
 }

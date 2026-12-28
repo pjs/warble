@@ -169,6 +169,7 @@ pub const ALL: &[&str] = &[
     "back",
     "backfile",
     "words",
+    "linkwords",
     "backhome",
     "quit",
     "botask",
@@ -833,7 +834,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "mic" => setup(a, Step::Mic),
         "stay" => setup(a, Step::Reach),
         "back" => setup(a, Step::Back),
-        "words" => setup(a, Step::Words),
+        "words" => setup(a, Step::Code),
+        "linkwords" => setup(a, Step::Words),
         "backfile" => {
             setup(a, Step::Backup);
             a.filled.backup = Some(backup());

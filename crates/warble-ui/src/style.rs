@@ -373,6 +373,7 @@ pub struct Style {
     pub text_align: TextAlign,
     pub white: WhiteSpace,
     pub break_any: bool,
+    pub even: crate::text::Even,
     pub tabular: bool,
     pub visible: bool,
     pub cursor: Cursor,
@@ -451,6 +452,7 @@ impl Default for Style {
             text_align: TextAlign::Left,
             white: WhiteSpace::Normal,
             break_any: false,
+            even: crate::text::Even::No,
             tabular: false,
             visible: true,
             cursor: Cursor::Default,
@@ -525,6 +527,7 @@ impl Style {
             text_align: self.text_align,
             white: self.white,
             break_any: self.break_any,
+            even: self.even,
             tabular: self.tabular,
             visible: self.visible,
             cursor: self.cursor,
@@ -607,6 +610,13 @@ impl Style {
                     Some("center") => TextAlign::Center,
                     Some("right") => TextAlign::Right,
                     _ => TextAlign::Left,
+                }
+            }
+            "text-wrap" => {
+                self.even = match word {
+                    Some("balance") => crate::text::Even::Balance,
+                    Some("pretty") => crate::text::Even::Pretty,
+                    _ => crate::text::Even::No,
                 }
             }
             "white-space" => {

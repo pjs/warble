@@ -248,7 +248,7 @@ pub fn setup(a: &App) -> El<App> {
                     title(t!("Open your backup")),
                     under(t!("Enter the recovery code you had when you made it."), 22.0),
                     file,
-                    word_entry(&f.words, |a, f| f(&mut a.filled.words)),
+                    word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)),
                     wrong(a),
                     div("row").css("margin-top:28px").kid(back(Step::Back)).kid(span("f1")).kid(
                         btn("p", t!("Open backup")).disabled(off).click(|a, _| {
@@ -280,7 +280,9 @@ pub fn setup(a: &App) -> El<App> {
                         },
                         22.0,
                     ),
-                    div("").kid(word_entry(&f.words, |a, f| f(&mut a.filled.words))).kid(camera),
+                    div("")
+                        .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)))
+                        .kid(camera),
                     wrong(a),
                     div("row").css("margin-top:28px").kid(back(Step::Back)).kid(span("f1")).kid(
                         btn("p", t!("Continue")).disabled(!full(&f.words)).click(move |a, _| {

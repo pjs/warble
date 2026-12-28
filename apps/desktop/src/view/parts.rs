@@ -193,7 +193,7 @@ impl Dialog {
             .kid(
                 div("f1")
                     .kid(h2("").kid(self.title.clone()))
-                    .kid(self.sub.map(|s| super::tags::p("t2").css("margin-top:3px").kid(s))),
+                    .kid(self.sub.map(|s| super::tags::p("t2").css("margin-top:3px;text-wrap:pretty").kid(s))),
             )
             .kid(ib("x", t!("Close")).css("margin:-2px -8px 0 0").click(move |a, c| shut(a, c)));
         let last = if self.foot.is_empty() { div("").css("height:20px") } else { div("ft").kids(self.foot) };

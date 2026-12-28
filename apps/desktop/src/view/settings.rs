@@ -1047,7 +1047,7 @@ fn connection(a: &App) -> El<App> {
     let mut us: Vec<&Id> = a
         .people
         .iter()
-        .filter(|(u, x)| &***u != ME && x.on && !x.how.is_empty() && !a.is_bot(u) && a.met(u))
+        .filter(|(u, x)| &***u != ME && x.on && !x.how.is_empty() && !a.is_bot(u) && a.knows(u))
         .map(|(u, _)| u)
         .collect();
     us.sort_by_key(|u| a.person(u).ms);
@@ -1403,13 +1403,14 @@ fn members(a: &App, id: &Id) -> El<App> {
     let mut e = div("").css("display:contents");
     e = e.kid(alone.then(|| {
         div("bar")
-            .css("margin-bottom:14px;padding:10px 14px")
+            .css("margin:24px 0 14px;padding:10px 14px")
             .kid(ic("crown", 16.0))
             .kid(span("f1").kid(t!("Make someone an admin, so the room isn’t stuck if you’re away.")))
     }));
     e = e.kid(
         div("row")
             .css("gap:8px;margin-bottom:14px")
+            .css_if(!alone, "margin-top:24px")
             .kid(
                 input("in", a.find_member.clone(), t!("Find a member"))
                     .attr("id", "find-member")

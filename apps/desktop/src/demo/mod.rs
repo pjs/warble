@@ -508,7 +508,7 @@ fn you(a: &mut App) {
         old: id == "d3",
     };
     a.devices = vec![
-        device("d1", "Desk PC", "Windows 11", "monitor", "This device"),
+        device("d1", "Desk PC", "Windows 11", "monitor", "this device"),
         device("d2", "Travel laptop", "macOS 15", "laptop", "Online now"),
         device("d3", "Old laptop", "Linux", "laptop", "Last seen 94 days ago"),
     ];
@@ -578,6 +578,7 @@ pub fn app() -> App {
     a.voice = Some(Place { room: "owls".into(), side: "".into() });
     a.cur = "owls".into();
     a.room_set = "owls".into();
+    a.link_minutes = 4;
     a.folds.insert("owls".into(), true);
     a
 }

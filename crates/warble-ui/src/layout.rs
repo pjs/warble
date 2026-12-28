@@ -243,6 +243,19 @@ impl<'a, S> Boxes<'a, S> {
         n.text.is_some() || n.style.display.is_inline()
     }
 
+    /// A box with a width of its own and no text beside it takes a line to itself, such as a field below its label.
+    fn stands_alone(&self, node: u32, kids: &[u32]) -> bool {
+        let n = &self.nodes[node as usize];
+        let boxed = matches!(
+            n.style.display,
+            style::Display::InlineBlock | style::Display::InlineFlex | style::Display::InlineGrid
+        );
+        n.text.is_none()
+            && boxed
+            && matches!(n.style.width, Len::Pct(_) | Len::Calc(_))
+            && kids.iter().all(|k| *k == node || !self.is_inline(*k))
+    }
+
     fn element(&mut self, node: u32) -> NodeId {
         let style = self.style(node);
         let i = self.add(style, node);
@@ -265,7 +278,7 @@ impl<'a, S> Boxes<'a, S> {
                     let id = self.element(*k);
                     made.push(id);
                 }
-            } else if self.is_inline(*k) && !out {
+            } else if self.is_inline(*k) && !out && !self.stands_alone(*k, &kids) {
                 line.push(*k);
             } else {
                 if !out && !line.is_empty() {
@@ -304,6 +317,7 @@ impl<'a, S> Boxes<'a, S> {
             break_any: s.break_any,
             ellipsis: s.ellipsis && s.white == WhiteSpace::NoWrap,
             lines: s.clamp.filter(|_| s.display == style::Display::Clamp),
+            even: s.even,
         };
         if fit.ellipsis {
             self.items[i].style.min_size.width = LengthPercentageAuto::length(0.0);

@@ -460,7 +460,7 @@ impl<S> Tree<S> {
         };
         let mut s = up.1.inherit();
         s.display = match tag {
-            "span" | "b" | "i" | "strong" | "em" | "s" | "code" | "a" | "time" | "" => Display::Inline,
+            "span" | "b" | "i" | "strong" | "em" | "s" | "code" | "mark" | "a" | "time" | "" => Display::Inline,
             "button" | "input" | "textarea" => Display::InlineBlock,
             _ => Display::Block,
         };
