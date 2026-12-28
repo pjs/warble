@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) The Warble Contributors
+
+# A new version of a library is only taken after it has been public for a week, which is when most poisoned ones have been
+# found. Fixes for known holes don't wait.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: [/, /fuzz]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    target-branch: dev
+    groups:
+      libraries:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    target-branch: dev
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    target-branch: dev

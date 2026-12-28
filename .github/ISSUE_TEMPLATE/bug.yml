@@ -1,0 +1,48 @@
+name: Bug
+description: Something doesn't work the way it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Everyone can read this. Please leave out invites, recovery codes, internet addresses, and names or messages of
+        other people, also in pictures.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How can someone else make it happen?
+      placeholder: |
+        1. Join a room
+        2. Share a window
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: Your system
+      options: [Windows, macOS, Linux, Docker]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Details
+      description: >-
+        In Warble, open Settings and About, then choose Copy details and paste them here. If it doesn't start, write which
+        version you downloaded and which version your system is. On Linux, name your desktop too.
+      placeholder: Warble 0.1.0 beta, GitHub, Windows 11 25H2
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Pictures, your graphics card or your headset if they could matter, or how your friends are connected.

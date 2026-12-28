@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) The Warble Contributors
+
+# Gets a machine of GitHub's ready to build Warble: `setup.sh [part of the Rust toolchain]...`. The version of Rust is in
+# RUSTUP_TOOLCHAIN.
+set -euo pipefail
+
+parts=()
+for p in "$@"; do parts+=(--component "$p"); done
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal "${parts[@]}"
+
+case "$RUNNER_OS" in
+Linux)
+    sudo apt-get update -q
+    sudo apt-get install -y -q --no-install-recommends clang cmake nasm pkg-config dpkg-dev squashfs-tools zstd \
+        libasound2-dev libdbus-1-dev libpipewire-0.3-dev libudev-dev libwayland-dev
+    ;;
+macOS)
+    HOMEBREW_NO_AUTO_UPDATE=1 brew install nasm zstd
+    ;;
+Windows)
+    choco install nasm --yes --no-progress
+    echo 'C:\Program Files\NASM' >>"$GITHUB_PATH"
+    ;;
+esac

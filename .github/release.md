@@ -1,0 +1,40 @@
+This is the first public beta of Warble. Make a room, send your friends the invite and talk, with nothing to host and no account to make.
+
+Expect a few rough edges. If something breaks, please [report it](https://github.com/pjs/warble/issues/new/choose).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/pjs/warble/v{version}/.github/pictures/room-dark.webp">
+  <img alt="A Warble room with friends in voice, the chat open and a game being streamed" src="https://raw.githubusercontent.com/pjs/warble/v{version}/.github/pictures/room.webp">
+</picture>
+
+### What you can do in this beta
+
+- Talk in a room, or split off into a side room when a few of you need your own voice channel.
+- Share a game, a window or your whole screen, with its sound.
+- Pop a stream out and keep it over your game.
+- Send text, pictures and files, and search everything you have.
+- Message or call one friend directly.
+- Link a second PC, and save a recovery code in case you lose one.
+
+### Which file to download
+
+| Your system | File |
+| --- | --- |
+| Windows 11 | [Warble-{version}-windows-x64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-x64-setup.exe) |
+| macOS 15 or later | [Warble-{version}-macos-universal.dmg](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-macos-universal.dmg) |
+| Most Linux systems | [Warble-{version}-linux-x86_64.AppImage](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-linux-x86_64.AppImage) |
+| Ubuntu and Debian | [warble_{version}_amd64.deb](https://github.com/pjs/warble/releases/download/v{version}/warble_{version}_amd64.deb) |
+
+Your system will warn you the first time, because these files aren’t signed by Microsoft or Apple. [Here is what to do.](https://github.com/pjs/warble#faq)
+
+The other files are for Warble itself, which updates with them, and for [bots](https://pjs.github.io/warble/bots/) on a computer without a screen.
+
+### Check your download
+
+Every file was built on GitHub from this tag. You can confirm that yourself:
+
+```
+gh attestation verify Warble-{version}-windows-x64-setup.exe --repo pjs/warble
+```
+
+Everything that changed: [commits/v{version}](https://github.com/pjs/warble/commits/v{version})
