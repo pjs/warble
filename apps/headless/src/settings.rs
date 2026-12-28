@@ -16,6 +16,7 @@ struct File {
     name: Option<String>,
     bots: Option<PathBuf>,
     bot: Option<String>,
+    port: Option<u16>,
 }
 
 pub struct Settings {
@@ -24,6 +25,8 @@ pub struct Settings {
     pub bots: PathBuf,
     pub bot: Option<String>,
     pub data: PathBuf,
+    /// The UDP port, for a router or a container that has to know it, or 0 for any.
+    pub port: u16,
     /// What is wrong with the file.
     pub wrong: Vec<String>,
 }
@@ -50,10 +53,18 @@ impl Settings {
         let env = |n: &str| std::env::var(n).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         let data = env("WARBLE_DATA").map_or_else(usual_data, PathBuf::from);
         let data = std::path::absolute(&data).unwrap_or(data);
-        let (file, wrong) = read(&data.join("warble.toml"));
+        let (file, mut wrong) = read(&data.join("warble.toml"));
         let host = || {
             let n = gethostname::gethostname().to_string_lossy().into_owned();
             n.split('.').next().filter(|n| !n.is_empty() && *n != "localhost").unwrap_or("Server").to_owned()
+        };
+        let port = match env("WARBLE_PORT").map(|p| p.parse()) {
+            Some(Err(_)) => {
+                wrong.push("WARBLE_PORT has to be a number between 1 and 65535".into());
+                0
+            }
+            Some(Ok(p)) => p,
+            None => file.port.unwrap_or(0),
         };
         Self {
             code: env("WARBLE_CODE").or(file.code),
@@ -64,6 +75,7 @@ impl Settings {
                 .unwrap_or_else(|| warble_core::bots::usual_folder(&home())),
             bot: env("WARBLE_BOT").or(file.bot),
             data,
+            port,
             wrong,
         }
     }

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) The Warble Contributors
+#
+# Runs one bot. In Warble on your PC, go to Settings, Bots, New bot, Another computer, and put the code below.
+# Then run `docker compose up -d` next to this file, and allow it on your PC.
+
+services:
+  warble:
+    image: ghcr.io/pjs/warble
+    container_name: warble
+    restart: unless-stopped
+    # Finds the fastest way to your friends more often than Docker's own network does. To use that anyway, take this
+    # line out, and add `WARBLE_PORT: 47100` and `ports: ["47100:47100/udp"]`.
+    network_mode: host
+    environment:
+      # Works once. It does nothing after that, so it can stay here.
+      WARBLE_CODE: ""
+      # What your PC calls this computer. Its own name if this is empty.
+      WARBLE_NAME: ""
+      # The user that the files belong to. `id` shows yours.
+      PUID: 1000
+      PGID: 1000
+    volumes:
+      # Everything the bot needs to stay itself. Keep it private, and keep a copy.
+      - ./data:/data
+      # Your bot's folder goes in here. Without one, Warble only keeps your rooms going.
+      - ./bots:/bots

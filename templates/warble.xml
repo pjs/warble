@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) The Warble Contributors -->
+<Container version="2">
+  <Name>Warble</Name>
+  <Repository>ghcr.io/pjs/warble:latest</Repository>
+  <Registry>https://github.com/pjs/warble/pkgs/container/warble</Registry>
+  <Network>host</Network>
+  <Privileged>false</Privileged>
+  <Shell>bash</Shell>
+  <Support>https://github.com/pjs/warble/discussions</Support>
+  <Project>https://github.com/pjs/warble</Project>
+  <Overview>No web page needed. You manage this from Warble on your PC.&#xD;
+&#xD;
+Warble is free, end-to-end encrypted voice and text chat for groups, with no central server and no account. This container runs a bot for your rooms: on its own it keeps a room and its messages reachable while everyone is offline, and with a program in the bots folder it can answer commands, play sound and more. It includes Python and Node.js.&#xD;
+&#xD;
+To start, open Warble on your PC, go to Settings, Bots, New bot, Another computer, and put the code it gives you below.</Overview>
+  <Category>Network:Messenger Network:Voip</Category>
+  <WebUI>https://pjs.github.io/warble/bots/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/pjs/warble/main/templates/warble.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/pjs/warble/main/templates/warble.png</Icon>
+  <Config Name="Code" Target="WARBLE_CODE" Default="" Mode="" Description="In Warble on your PC, go to Settings, Bots, New bot, Another computer. It gives you a code like K7QM-4TXR-9WBN, which works once. Your PC then asks whether to allow this server. The code does nothing after that, so it can stay here." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/warble" Mode="rw" Description="Everything the bot needs to stay itself, including its keys. Keep it private." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Bots" Target="/bots" Default="/mnt/user/appdata/warble-bots" Mode="rw" Description="Put your bot's folder in here. Without one, Warble only keeps your rooms going." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Name" Target="WARBLE_NAME" Default="" Mode="" Description="What Warble on your PC calls this server. Leave it empty to use the server's own name." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Port" Target="WARBLE_PORT" Default="" Mode="" Description="A fixed UDP port, if you want to forward one in your router. Leave it empty to let Warble pick one." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="The user that the files belong to" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="The group that the files belong to" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

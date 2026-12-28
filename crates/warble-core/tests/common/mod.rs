@@ -40,6 +40,7 @@ pub fn config(dir: PathBuf, name: &str) -> Config {
         key: [7; 32],
         machine: Machine { name: format!("{name}'s PC"), system: "Linux".into() },
         outside: false,
+        port: 0,
         beside: false,
         program: None,
     }

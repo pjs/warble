@@ -267,7 +267,7 @@ impl Node {
             address: account.address,
             device: me.device,
             key: Key::from_seed(&account.device),
-            port: store.get("port")?.unwrap_or(0),
+            port: if c.port == 0 { store.get("port")?.unwrap_or(0) } else { c.port },
             outside: c.outside,
         };
         let (net, incoming) = Net::start(options).await?;

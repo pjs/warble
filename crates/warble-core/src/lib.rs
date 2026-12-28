@@ -99,6 +99,8 @@ pub struct Config {
     pub bots: PathBuf,
     /// Whether to use the local network, the DHT, name servers, the router and public relays. Tests turn it off.
     pub outside: bool,
+    /// The port to use, or 0 for the same as the last time.
+    pub port: u16,
     /// A bot that runs beside its owner, in the same app.
     pub beside: bool,
     /// The folder of the program behind a bot.

@@ -225,6 +225,7 @@ pub fn run(args: &[String]) -> i32 {
         machine: os::machine(),
         bots: os::bots_folder(&kept),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
+        port: 0,
         beside: false,
         program: None,
     };
