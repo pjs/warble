@@ -5,13 +5,15 @@
 """Builds what people download, for the system that it runs on: `pack.py <folder> app|headless`.
 
 `app` makes the installer and what updates need. It takes `vpk`, which is `dotnet tool install -g vpk --version 1.2.161`,
-and on Linux also `mksquashfs` and `dpkg-deb`. `headless` makes Warble without a window for a Linux server.
+and on Linux also `mksquashfs` and `dpkg-dev`. `headless` makes Warble without a window for a Linux server.
 
-The full package of the version before can be in the folder already. Then an update only has to load what changed.
+The full package of the version before can be in the folder already. Then `zstd` finds what changed since, and an update
+only has to load that.
 WARBLE_CHANNEL=dev and WARBLE_VERSION=0.2.0-dev.7 make a nightly build. Without WARBLE_FROM=github, the app doesn't
 update itself.
 """
 
+import json
 import os
 import platform
 import plistlib
@@ -65,8 +67,15 @@ def vpk(system, folder, out, channel, *more):
         folder, "--packTitle", TITLE, "--packAuthors", "The Warble Contributors", "--channel", channel,
         "--outputDir", out, *more)
     # They are for other ways of updating.
-    for old in [f"assets.{channel}.json", f"RELEASES-{channel}"]:
-        (out / old).unlink(missing_ok=True)
+    for name in [f"assets.{channel}.json", f"RELEASES-{channel}"]:
+        (out / name).unlink(missing_ok=True)
+    # The version before was only there to compare with. It has a release of its own.
+    feed = out / f"releases.{channel}.json"
+    assets = json.loads(feed.read_text())["Assets"]
+    for a in assets:
+        if a["Version"] != VERSION:
+            (out / a["FileName"]).unlink()
+    feed.write_text(json.dumps({"Assets": [a for a in assets if a["Version"] == VERSION]}, indent=1) + "\n")
 
 
 def windows(work, out):

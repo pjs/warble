@@ -3,12 +3,18 @@
 
 //! The standard emoji, by name and by kind.
 
-use emojis::{Emoji, Group};
+use emojis::{Emoji, Group, UnicodeVersion};
 
 use crate::t;
 
 /// What the picker starts with until you have used others.
 pub const OFTEN: [&str; 8] = ["👍", "😂", "🔥", "❤️", "🎉", "👀", "😭", "🫡"];
+
+/// Newer ones would be an empty box for friends whose system is a few years old. Those that someone sends still show if
+/// the system has them.
+fn is_known(e: &&'static Emoji) -> bool {
+    e.unicode_version() <= UnicodeVersion::new(15, 1)
+}
 
 pub fn name(e: &str) -> String {
     emojis::get(e).map_or_else(|| e.to_owned(), |e| short(e).to_owned())
@@ -22,6 +28,7 @@ fn short(e: &'static Emoji) -> &'static str {
 pub fn find(text: &str, most: usize) -> Vec<&'static Emoji> {
     let text = text.to_lowercase();
     let mut all: Vec<(usize, &Emoji)> = emojis::iter()
+        .filter(is_known)
         .filter_map(|e| {
             let in_code = e.shortcodes().filter_map(|c| c.find(&text)).min();
             let in_name = e.name().find(&text).map(|n| n + 1);
@@ -33,7 +40,7 @@ pub fn find(text: &str, most: usize) -> Vec<&'static Emoji> {
 }
 
 pub fn groups() -> Vec<(String, Vec<&'static str>)> {
-    let of = |g: Group| g.emojis().map(Emoji::as_str).collect::<Vec<_>>();
+    let of = |g: Group| g.emojis().filter(is_known).map(Emoji::as_str).collect::<Vec<_>>();
     vec![
         (t!("Faces"), of(Group::SmileysAndEmotion)),
         (t!("People"), of(Group::PeopleAndBody)),
@@ -55,5 +62,6 @@ mod tests {
         assert_eq!(find("tada", 1)[0].as_str(), "🎉");
         assert!(find("fire", 5).iter().any(|e| e.as_str() == "🔥"));
         assert!(find("zzzz", 5).is_empty());
+        assert!(!groups()[0].1.contains(&"\u{1faeb}"));
     }
 }

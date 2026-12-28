@@ -366,15 +366,22 @@ fn fetch(f: &Found, web: Net) -> Res<bool> {
             return Ok(false);
         }
     };
-    let UpdateCheck::UpdateAvailable(u) = m.check_for_updates()? else {
+    let UpdateCheck::UpdateAvailable(mut u) = m.check_for_updates()? else {
         return Err("the release has nothing for this computer".into());
     };
-    m.download_updates(&u, None)?;
     let name = &u.TargetFullRelease.FileName;
-    let path = packages()?.join(name);
-    if let Err(e) = f.list.file(name).and_then(|x| x.is(&path)) {
-        let _ = std::fs::remove_file(&path);
-        return Err(e);
+    let (file, path) = (f.list.file(name)?, packages()?.join(name));
+    let get = |u: &_| -> Res {
+        m.download_updates(u, None)?;
+        file.is(&path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })
+    };
+    // What changed since the version before doesn't fit this copy if it is even older.
+    if let Err(e) = get(&u) {
+        log::info!("the pieces of version {} don't fit: {e}", f.list.version);
+        u.DeltasToTarget.clear();
+        get(&u)?;
     }
     Ok(true)
 }
