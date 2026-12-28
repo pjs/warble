@@ -56,6 +56,9 @@ jobs:
           - { name: Linux, os: ubuntu-24.04, channel: linux-x64, python: python3 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_ROLL_FORWARD: Major
     defaults:
       run:
         shell: bash
@@ -67,9 +70,16 @@ jobs:
       - run: .github/setup.sh
       - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
         if: runner.os == 'macOS'
-      - run: dotnet tool install --global vpk --version 1.2.161
-        env:
-          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      - name: Get vpk, and see that it runs
+        run: |
+          dotnet tool install --global vpk --version 1.2.161
+          # On a Mac it doesn't find .NET by itself.
+          if [ "$RUNNER_OS" = macOS ]; then
+            DOTNET_ROOT=$(dotnet --list-runtimes | sed -nE 's|^Microsoft\.NETCore\.App .*\[(.*)/shared/.*|\1|p' | tail -1)
+            export DOTNET_ROOT
+            echo "DOTNET_ROOT=$DOTNET_ROOT" >>"$GITHUB_ENV"
+          fi
+          vpk -h
       - name: Get the version before this one, so that updates only load what changed
         run: |
           mkdir dist
