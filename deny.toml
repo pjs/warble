@@ -1,14 +1,39 @@
+# What `cargo deny check` looks at, for the systems that Warble is built for.
+[graph]
+targets = [
+  "x86_64-pc-windows-msvc",
+  "aarch64-apple-darwin", "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+]
+
 # Every dependency has to be free software that can be combined with GPL-3.0-or-later.
 [licenses]
 allow = [
   "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",
-  "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib",
+  "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "BSL-1.0",
   "MPL-2.0", "Unicode-3.0", "CDLA-Permissive-2.0",
   "GPL-3.0-or-later",
+  # These give up every right, as SQLite does with its blessing.
+  "0BSD", "CC0-1.0", "Unlicense", "blessing",
 ]
 
 [advisories]
 yanked = "deny"
+ignore = [
+  # Someone would have to write to Warble's own folder, and then they could do worse. OpenMLS keeps rusqlite back, because
+  # it could store its keys with it, which Warble doesn't use.
+  { id = "RUSTSEC-2026-0502", reason = "Warble only opens the database in its own folder" },
+  # Velopack reads its packages with an older zip. It only gets to see packages whose hash is on the signed list of a
+  # release, so nobody else can put anything in them. These can go once Velopack has moved on.
+  { id = "RUSTSEC-2026-0367", reason = "Velopack only opens packages that are signed" },
+  { id = "RUSTSEC-2026-0368", reason = "Velopack only opens packages that are signed" },
+  { id = "RUSTSEC-2026-0369", reason = "Velopack only opens packages that are signed" },
+  { id = "RUSTSEC-2026-0429", reason = "Velopack only opens packages that are signed" },
+  { id = "RUSTSEC-2026-0545", reason = "Velopack only opens packages that are signed" },
+  { id = "RUSTSEC-2026-0546", reason = "Velopack only opens packages that are signed" },
+  { id = "RUSTSEC-2026-0547", reason = "Velopack only opens packages that are signed" },
+  { id = "RUSTSEC-2026-0548", reason = "Velopack only opens packages that are signed" },
+]
 
 [bans]
 multiple-versions = "allow"
