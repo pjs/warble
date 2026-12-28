@@ -54,6 +54,11 @@ def cargo(target, *what, static=False):
     return Path(env.get("CARGO_TARGET_DIR", ROOT / "target"), target or "", "release")
 
 
+def starts(program):
+    """Stops here if a system library that it needs isn't found. What is only packed would hide that."""
+    run(program, "--version")
+
+
 def papers(folder, package, *targets):
     folder.mkdir(parents=True, exist_ok=True)
     for name in PAPERS:
@@ -88,6 +93,7 @@ def windows(work, out):
     shutil.copy(built / "warble.exe", folder / "Warble.exe")
     # Consoles look for this one first. It waits for the app and shows what it says.
     shutil.copy(built / "warble-console.exe", folder / "warble.com")
+    starts(folder / "warble.com")
     built = cargo(target, "-p", "warble-keys", "--no-default-features", static=True)
     shutil.copy(built / "warble-keys.exe", folder)
     icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
@@ -103,7 +109,6 @@ def macos(work, out):
     programs, resources = app / "Contents/MacOS", app / "Contents/Resources"
     programs.mkdir(parents=True)
     papers(resources, "warble", *targets)
-    os.environ["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
     built = [cargo(t, "-p", "warble", "--bin", "warble") / "warble" for t in targets]
     # One download for both kinds of Mac.
     run("lipo", "-create", *built, "-output", programs / "Warble")
@@ -141,6 +146,7 @@ def macos(work, out):
     run("ditto", "-x", "-k", whole, disk)
     whole.unlink()
     run("codesign", "--verify", "--deep", "--strict", disk / f"{TITLE}.app")
+    starts(disk / f"{TITLE}.app/Contents/MacOS/Warble")
     (disk / "Applications").symlink_to("/Applications")
     run("hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-format", "ULMO", "-ov",
         out / f"{FILE}-macos-universal.dmg")
@@ -172,6 +178,7 @@ def linux(work, out):
     (folder / "usr/bin").mkdir(parents=True)
     papers(folder / f"usr/share/doc/{SHORT}", "warble", target)
     shutil.copy(program, folder / "usr/bin/warble")
+    starts(folder / "usr/bin/warble")
     icons(folder / "usr/share/icons/hicolor")
     largest = folder / f"usr/share/icons/hicolor/256x256/apps/{SHORT}.png"
     shutil.copy(largest, folder / f"{SHORT}.png")
@@ -230,6 +237,7 @@ def headless(work, out):
     name = f"warble-headless-{VERSION}-linux-{arch}"
     papers(work / name, "warble-headless", target)
     shutil.copy(program, work / name)
+    starts(work / name / "warble-headless")
     out.mkdir(parents=True, exist_ok=True)
     run("tar", "--owner=0", "--group=0", "--sort=name", "-czf", out / f"{name}.tar.gz", "-C", work, name)
 
