@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as Code, NamedKey};
@@ -601,14 +601,14 @@ impl<P: Program> Runner<P> {
         }
     }
 
-    fn draw(&mut self, name: &str) {
-        let now = self.now();
+    /// Brings a window up to date without drawing it. Gives how many pixels it has and how large one point is.
+    fn look(&mut self, name: &str, now: f64) -> Option<(PhysicalSize<u32>, f32)> {
         let zoom = self.program.zoom();
-        let Some(p) = self.panes.get_mut(name) else { return };
+        let p = self.panes.get_mut(name)?;
         let scale = p.window.scale_factor() as f32 * zoom;
         let px = p.window.inner_size();
         if px.width == 0 || px.height == 0 || !p.spec.visible {
-            return;
+            return None;
         }
         let size = (px.width as f32 / scale, px.height as f32 / scale);
         if p.ui.size != size {
@@ -630,6 +630,14 @@ impl<P: Program> Runner<P> {
             p.ui.show(root, now);
             p.untold = true;
         }
+        Some((px, scale))
+    }
+
+    fn draw(&mut self, name: &str) {
+        let now = self.now();
+        let zoom = self.program.zoom();
+        let Some((px, scale)) = self.look(name, now) else { return };
+        let Some(p) = self.panes.get_mut(name) else { return };
         p.ui.frame(now);
         let Some(gpu) = &mut self.gpu else { return };
         if (p.config.width, p.config.height) != (px.width, px.height) {
@@ -782,6 +790,10 @@ impl<P: Program> Runner<P> {
 
     fn input(&mut self, name: &str, e: Event) {
         let now = self.now();
+        // What is typed right after a key that moved the focus belongs to the new place, even before it is drawn.
+        if matches!(e, Event::Press(_) | Event::Text(_)) {
+            self.look(name, now);
+        }
         let Some(p) = self.panes.get_mut(name) else { return };
         p.ui.event(e, &mut self.program, now);
         self.asks(name);

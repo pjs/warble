@@ -176,7 +176,7 @@ impl App {
                 x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
             c.focus(typed.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
             // Typing replaces what the bot suggests.
-            if let Some(i) = typed.filter(|i| !values[*i].is_empty()) {
+            if let Some(i) = typed.filter(|i| values[*i] == x.params[*i].start && !values[*i].is_empty()) {
                 c.ask(Ask::Select(format!("form {i}"), 0..values[i].len()));
             }
             self.form = Some(form);
