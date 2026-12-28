@@ -513,7 +513,8 @@ mod tests {
             ((e as i32 + 15) as u16) << 10 | ((v / 2f32.powf(e) - 1.0) * 1024.0) as u16
         };
         assert!(t[usize::from(half(2.5))] >= 249);
-        assert_eq!(t[usize::from(half(0.5351))], 128);
+        // The middle grey of ordinary pictures has 21.6 percent of the light of white.
+        assert_eq!(t[usize::from(half(0.216 * 2.5))], 128);
         assert!(t[usize::from(half(12.0))] == 255 && t[0] == 0 && t[0x8400] == 0);
     }
 }
