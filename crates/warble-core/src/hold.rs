@@ -460,6 +460,15 @@ impl Node {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn junk(b: &[u8]) {
+    let _ = unpack::<Copy>(b);
+    let _ = unpack::<Record>(b);
+    let _ = unpack::<HeldBag>(b);
+    let _ = unpack::<Lock>(b);
+    let _ = unpack::<Backup>(b);
+}
+
 const FILE: &[u8] = b"warble backup";
 const MAGIC: &[u8] = b"WARBLE1\n";
 

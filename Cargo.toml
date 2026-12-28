@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["fuzz"]
 members = ["crates/warble-core", "crates/warble-crypto", "crates/warble-keys", "crates/warble-media", "crates/warble-net", "crates/warble-screen", "crates/warble-sync", "crates/warble-ui", "crates/warble-update", "crates/warble-voice", "apps/desktop", "apps/headless", "bots/rust"]
 # What `cargo run` starts.
 default-members = ["apps/desktop"]
@@ -16,6 +17,7 @@ publish = false
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 chunks_exact_to_as_chunks = "allow"

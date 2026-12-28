@@ -14,6 +14,14 @@ mod host;
 pub mod lock;
 mod wire;
 
+/// Where `fuzz/` puts its junk in.
+#[cfg(fuzzing)]
+pub mod junk {
+    pub fn file(b: &[u8]) {
+        crate::helper::junk(b);
+    }
+}
+
 use std::io;
 
 pub use clip::{Clip, Speaker};

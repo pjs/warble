@@ -80,7 +80,11 @@ impl Toml {
 
 pub fn read_toml(dir: &Path) -> Result<Toml, String> {
     let s = std::fs::read_to_string(dir.join(FILE)).map_err(|e| format!("bot.toml can't be read: {e}"))?;
-    let t: Toml = toml::from_str(&s).map_err(|e| {
+    parse_toml(&s)
+}
+
+fn parse_toml(s: &str) -> Result<Toml, String> {
+    let t: Toml = toml::from_str(s).map_err(|e| {
         let line = e.span().map(|r| s[..r.start.min(s.len())].matches('\n').count() + 1);
         let line = line.map(|n| format!(" in line {n}")).unwrap_or_default();
         format!("There is a mistake{line} of bot.toml: {}", e.message().trim())
@@ -92,6 +96,14 @@ pub fn read_toml(dir: &Path) -> Result<Toml, String> {
         return Err("bot.toml doesn't say how to start the bot. Add a line such as run = \"python bot.py\".".into());
     }
     Ok(t)
+}
+
+#[cfg(fuzzing)]
+pub(crate) fn junk(s: &str) {
+    let _ = parse_toml(s);
+    if let Ok(Asked { action: messages::Action::Ready(r), .. }) = serde_json::from_str(s) {
+        commands(r.commands);
+    }
 }
 
 /// The command as separate words. Quotes keep words together.

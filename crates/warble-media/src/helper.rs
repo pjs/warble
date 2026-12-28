@@ -4,7 +4,7 @@
 //! The part that runs in the locked-down process. Everything here may fall to a bad file, and nothing here matters.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Stdin, Stdout, Write};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use image::codecs::{gif::GifDecoder, jpeg::JpegEncoder, png::PngDecoder, webp::WebPDecoder};
@@ -34,8 +34,8 @@ const MOVING: u64 = 120_000_000;
 
 /// The way to the app.
 struct Pipe {
-    from: BufReader<Stdin>,
-    to: Stdout,
+    from: Box<dyn Read + Send>,
+    to: Box<dyn Write + Send>,
 }
 
 #[derive(Clone)]
@@ -122,21 +122,65 @@ pub fn run() -> i32 {
         eprintln!("the helper couldn't be locked down, so it opens nothing: {e}");
         return 2;
     }
-    let host = Host(Arc::new(Mutex::new(Pipe { from: BufReader::new(io::stdin()), to: io::stdout() })));
+    let host =
+        Host(Arc::new(Mutex::new(Pipe { from: Box::new(BufReader::new(io::stdin())), to: Box::new(io::stdout()) })));
+    work(&host);
+    let _ = io::stdout().flush();
+    0
+}
+
+fn work(host: &Host) {
     while let Ok(job) = host.next() {
         let r = match job {
-            Job::Look { size, fit, most } => look(&host, size, fit, most),
-            Job::Shrink { size, side } => shrink(&host, size, side),
-            Job::Ask { size } => ask(&host, size),
-            Job::Play { size, from } => play(&host, size, from),
+            Job::Look { size, fit, most } => look(host, size, fit, most),
+            Job::Shrink { size, side } => shrink(host, size, side),
+            Job::Ask { size } => ask(host, size),
+            Job::Play { size, from } => play(host, size, from),
             Job::Bytes(_) => Err(BROKEN),
         };
         if host.say(&r.map_or_else(Say::Fail, |()| Say::Done)).is_err() {
             break;
         }
     }
-    let _ = io::stdout().flush();
-    0
+}
+
+/// Opens one file in every way there is, with an app that gives it whatever it asks for.
+#[cfg(fuzzing)]
+pub(crate) fn junk(file: &[u8]) {
+    #[derive(Clone)]
+    struct App(Arc<Mutex<(Vec<u8>, std::collections::VecDeque<u8>)>>);
+    impl Read for App {
+        fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().1.read(to)
+        }
+    }
+    impl Write for App {
+        fn write(&mut self, said: &[u8]) -> io::Result<usize> {
+            let (file, jobs) = &mut *self.0.lock().unwrap();
+            // Only what it asks for is short enough to come in one piece, and only that needs an answer.
+            if let Ok(Say::Want { at, len }) = Say::read(&mut &*said) {
+                let from = file.get(usize::try_from(at).unwrap_or(usize::MAX)..).unwrap_or_default();
+                Job::Bytes(from[..from.len().min(len as usize)].to_vec()).send(jobs)?;
+            }
+            Ok(said.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let size = file.len() as u64;
+    for job in [
+        Job::Look { size, fit: (400, 300), most: 1 << 22 },
+        Job::Shrink { size, side: 64 },
+        Job::Ask { size },
+        Job::Play { size, from: 0 },
+        Job::Play { size, from: 1500 },
+    ] {
+        let mut jobs = std::collections::VecDeque::new();
+        job.send(&mut jobs).unwrap();
+        let app = App(Arc::new(Mutex::new((file.to_vec(), jobs))));
+        work(&Host(Arc::new(Mutex::new(Pipe { from: Box::new(app.clone()), to: Box::new(app) }))));
+    }
 }
 
 // ---- pictures ----

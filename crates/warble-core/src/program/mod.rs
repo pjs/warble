@@ -41,6 +41,8 @@ use run::{Asked, News};
 use sound::Sound;
 
 pub use make::new_bot;
+#[cfg(fuzzing)]
+pub(crate) use run::junk;
 pub use run::{FILE, Program, Toml, read_toml};
 
 /// Something a person does that waited for the bot this long has passed.

@@ -25,6 +25,31 @@ pub mod program;
 mod rooms;
 mod wire;
 
+/// Where `fuzz/` puts its junk in.
+#[cfg(fuzzing)]
+pub mod junk {
+    use warble_crypto::unpack;
+
+    /// The first byte picks who reads it.
+    pub fn message(b: &[u8]) {
+        match b.split_first() {
+            Some((0, b)) => drop(unpack::<crate::wire::Wire>(b)),
+            Some((1, b)) => drop(unpack::<crate::wire::Signal>(b)),
+            Some((2, b)) => crate::doors::junk(b),
+            Some((3, b)) => crate::hold::junk(b),
+            _ => {}
+        }
+    }
+
+    pub fn text(s: &str) {
+        for text in [s, &format!("warble://room/{s}"), &format!("warble://dm/{s}")] {
+            let _ = crate::links::RoomLink::read(text);
+            let _ = crate::links::DmLink::read(text);
+        }
+        crate::program::junk(s);
+    }
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 

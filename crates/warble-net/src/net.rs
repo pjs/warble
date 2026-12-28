@@ -231,6 +231,14 @@ struct Hello {
     sig: Signature,
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn junk(b: &[u8]) {
+    let _ = unpack::<Hello>(b);
+    if let Ok(h) = unpack::<Here>(b) {
+        h.transports(true);
+    }
+}
+
 #[derive(Default)]
 struct State {
     peers: HashMap<[u8; 32], Peer>,

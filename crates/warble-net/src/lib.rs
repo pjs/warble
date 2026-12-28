@@ -97,3 +97,11 @@ async fn read_frame(r: &mut RecvStream, most: usize) -> Result<Vec<u8>> {
 pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
     *iroh::SecretKey::from_bytes(secret).public().as_bytes()
 }
+
+/// Where `fuzz/` puts its junk in.
+#[cfg(fuzzing)]
+pub mod junk {
+    pub fn hello(b: &[u8]) {
+        crate::net::junk(b);
+    }
+}
