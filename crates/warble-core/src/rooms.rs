@@ -100,7 +100,7 @@ impl Node {
                 if let Icon::File(f) = &face {
                     self.own_file(f)?;
                 }
-                self.say(&room, &What::Profile(Profile { name: clean(&name, 32), face, nick: true }))?;
+                self.go_by(&room, Profile { name: clean(&name, 32), face, nick: true })?;
                 self.dirty.rooms.insert(room);
             }
             Cmd::Notify { room, what } => {

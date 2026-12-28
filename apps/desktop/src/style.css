@@ -1006,25 +1006,6 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .shr { flex: 0 0 calc(100% + 4px); color: var(--okt) }
 .vcard .sub.badt, .vcard .sub.badt:hover { color: var(--badt) }
 .tx { position: relative; overflow: hidden }
-.cmp .tx textarea { color: transparent; caret-color: var(--t1); position: relative }
-.ink {
-    position: absolute;
-    inset: 0;
-    white-space: pre-wrap;
-    overflow-wrap: break-word;
-    pointer-events: none;
-    color: var(--t1);
-    overflow: hidden;
-    padding: 6px 4px 6px 2px;
-    font-size: 14px;
-    line-height: 22px;
-}
-.ik { color: var(--t3); opacity: .7 }
-.ib2 { -webkit-text-stroke: .55px currentColor }
-.ii { font-style: italic }
-.is { text-decoration: line-through }
-.ic2 { background: var(--fill); border-radius: 4px; box-shadow: 0 0 0 1px var(--fill) }
-.ia { color: var(--ment) }
 .fmtb {
     position: absolute;
     left: 8px;

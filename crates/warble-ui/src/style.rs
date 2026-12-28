@@ -836,7 +836,7 @@ impl Style {
                     .map_or(self.color, |p| p.get(self.color));
             }
             "outline-offset" => set!(self.outline.1, px(first)),
-            _ => log::debug!("style property not used: {name}"),
+            _ => log::trace!("style property not used: {name}"),
         }
     }
 

@@ -10,7 +10,7 @@ use taffy::prelude::*;
 use taffy::{
     BlockContext, CacheTree, CalcHandle, DetailedGridInfo, DetailedLayoutInfo, LayoutBlockContainer,
     LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
-    RunMode, compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
+    RequestedAxis, RunMode, compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
     compute_hidden_layout, compute_leaf_layout, compute_oof_layout, compute_root_layout,
 };
 
@@ -253,7 +253,12 @@ impl<'a, S> Boxes<'a, S> {
         n.text.is_none()
             && boxed
             && matches!(n.style.width, Len::Pct(_) | Len::Calc(_))
-            && kids.iter().all(|k| *k == node || !self.is_inline(*k))
+            && kids.iter().all(|k| {
+                let kid = &self.nodes[*k as usize];
+                *k == node
+                    || !self.is_inline(*k)
+                    || (kid.text.is_none() && kid.style.position == style::Position::Absolute)
+            })
     }
 
     fn element(&mut self, node: u32) -> NodeId {
@@ -571,6 +576,7 @@ impl<S> Boxes<'_, S> {
         }
         compute_cached_layout(self, id, input, |tree, id, input| {
             let i = ix(id);
+            let input = tree.fitted(id, input);
             let mut out = match (tree.items[i].style.display, tree.items[i].kids.is_empty()) {
                 (Display::None, _) => compute_hidden_layout(tree, id),
                 (_, true) => {
@@ -595,6 +601,31 @@ impl<S> Boxes<'_, S> {
             }
             out
         })
+    }
+}
+
+impl<S> Boxes<'_, S> {
+    /// A row takes as much of the free width as its contents would like to. Taffy only counts the flex basis of each
+    /// child there, which is nothing for one with `flex: 1`.
+    fn fitted(&mut self, id: NodeId, mut input: LayoutInput) -> LayoutInput {
+        let s = &self.items[ix(id)].style;
+        let row = s.display == Display::Flex && s.flex_direction == FlexDirection::Row;
+        let AvailableSpace::Definite(room) = input.available_space.width else { return input };
+        if !row || input.known_dimensions.width.is_some() || !s.size.width.is_auto() {
+            return input;
+        }
+        let mut width = |space| {
+            let mut ask = LayoutInput { run_mode: RunMode::ComputeSize, axis: RequestedAxis::Horizontal, ..input };
+            ask.available_space.width = space;
+            self.child(id, ask, None).size.width
+        };
+        let mut w = width(AvailableSpace::MaxContent);
+        if w > room {
+            w = w.min(width(AvailableSpace::MinContent).max(room));
+        }
+        input.known_dimensions.width = Some(w);
+        input.known_dimensions_are_definite.width = true;
+        input
     }
 }
 
@@ -716,5 +747,48 @@ impl<S> LayoutGridContainer for Boxes<'_, S> {
 
     fn set_detailed_grid_info(&mut self, id: NodeId, info: DetailedGridInfo) {
         self.items[ix(id)].grid = DetailedLayoutInfo::Grid(Box::new(info));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use crate::css::Sheet;
+    use crate::el::{El, button, div, input};
+    use crate::stage::Stage;
+
+    fn width(what: &str, view: fn() -> El<()>) -> f32 {
+        let mut stage = Stage::new(Rc::new(Sheet::default()), (400.0, 300.0));
+        stage.show(&mut (), |()| view());
+        stage.ui.tree.nodes[stage.find(what).unwrap()].rect.w
+    }
+
+    #[test]
+    fn a_row_fits_its_words() {
+        fn toast(text: &'static str) -> El<()> {
+            let words = div("words").css("flex:1;min-width:0").kid(text);
+            let toast = div("toast").css("display:flex;padding:0 10px;max-width:180px").kid(words);
+            div("").css("position:relative;width:400px;height:300px").kid(
+                div("")
+                    .css("position:absolute;left:50%;display:flex;flex-direction:column;align-items:center")
+                    .kid(toast),
+            )
+        }
+        let short = width(".toast", || toast("Copied"));
+        assert!((50.0..100.0).contains(&short), "{short}");
+        let long = width(".toast", || toast("This is far too long to fit into only one of these lines"));
+        assert_eq!(long, 180.0);
+    }
+
+    #[test]
+    fn a_field_takes_the_whole_line() {
+        let w = width(".in", || {
+            div("")
+                .css("position:relative;width:300px")
+                .kid(input("in", "", "").css("width:100%"))
+                .kid(button("").css("position:absolute;right:6px;top:7px").kid("Paste"))
+        });
+        assert_eq!(w, 300.0);
     }
 }

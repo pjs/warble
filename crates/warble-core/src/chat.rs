@@ -239,7 +239,7 @@ impl Node {
             }
             What::EditAsk { .. } => self.note_files(room, &op.hash, who, what)?,
             What::Profile(p) => {
-                self.want_icon(&p.face, who, room)?;
+                self.want_icon(&p.what.profile.face, who, room)?;
                 self.dirty.people.insert(*who);
                 self.dirty.rooms.insert(*room);
             }

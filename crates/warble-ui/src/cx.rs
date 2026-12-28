@@ -53,6 +53,8 @@ pub struct Press {
     pub plain: Option<char>,
     pub mods: Mods,
     pub repeat: bool,
+    /// What it types, which takes the dead keys before it into account.
+    pub text: Option<String>,
 }
 
 impl Press {
@@ -159,6 +161,8 @@ pub struct Cx {
     pub now: f64,
     /// Whether the event came from the keyboard.
     pub keyboard: bool,
+    /// A text field has the focus, so letters go there.
+    pub typing: bool,
     /// The right button asked for a menu where the pointer is.
     pub context: bool,
     pub asks: Vec<Ask>,

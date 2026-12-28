@@ -13,6 +13,7 @@ use super::Live;
 use super::ids::hex;
 use super::pictures::Size;
 use crate::app::{App, Call, Place};
+use crate::dialog::Dlg;
 use crate::model::{
     Art, Att, Bot, Choice, Command, Device, Emoji, File, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice, Notify,
     Param, Person, Question, Role, Room, Stream, Wait,
@@ -288,6 +289,13 @@ impl Live {
             self.goto = None;
             a.shut();
             a.go(&id);
+        }
+        if new && self.making && v.members.len() == 1 {
+            self.making = false;
+            a.go(&id);
+            let invite = Dlg::Invite { room: id.clone(), history: false, all: false, fresh: true };
+            a.wants(&invite);
+            a.dlg = Some(invite);
         }
         self.streams(a);
     }

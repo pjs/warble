@@ -122,14 +122,13 @@ impl Book {
             }
         }
         // What was ready is installed by now, or something newer is. Its list goes to friends from now on.
-        for t in [me.state.ready.clone(), me.state.own.clone()].into_iter().flatten() {
-            if let Ok(l) = me.list(&t) {
-                if l.version == me.version {
-                    me.state.own = Some(t);
-                }
-                if me.state.ready.is_some() && l.version <= me.version {
-                    me.state.ready = None;
-                }
+        if let Some(t) = me.state.ready.clone()
+            && let Ok(l) = me.list(&t)
+            && l.version <= me.version
+        {
+            me.state.ready = None;
+            if l.version == me.version {
+                me.state.own = Some(t);
             }
         }
         if me.own().is_none() {

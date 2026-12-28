@@ -1038,20 +1038,20 @@ fn ink(text: &str, names: &[String]) -> Vec<Ink> {
     let mut out = Vec::new();
     for (r, p) in format::pieces(text, names) {
         let class = match p {
-            Piece::Bold => "ib2",
-            Piece::Strike => "is",
-            Piece::Italic => "ii",
-            Piece::Code => "ic2",
+            Piece::Bold => "bold",
+            Piece::Strike => "strike",
+            Piece::Italic => "italic",
+            Piece::Code => "code",
             Piece::Name => {
-                out.push(Ink { range: r, class: "ia" });
+                out.push(Ink { range: r, class: "at" });
                 continue;
             }
             _ => continue,
         };
         let m = p.marks();
-        out.push(Ink { range: r.start..r.start + m, class: "ik" });
+        out.push(Ink { range: r.start..r.start + m, class: "mark" });
         out.push(Ink { range: r.start + m..r.end - m, class });
-        out.push(Ink { range: r.end - m..r.end, class: "ik" });
+        out.push(Ink { range: r.end - m..r.end, class: "mark" });
     }
     out
 }

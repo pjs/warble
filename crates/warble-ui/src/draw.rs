@@ -242,7 +242,7 @@ impl<S> Ui<S> {
         let (lines, o) = {
             let shown = n.edit_text.clone().unwrap_or_default();
             let shown = if f.secret { "•".repeat(shown.chars().count()) } else { shown };
-            let runs = crate::ui::field_runs(&shown, &f.ink, &Face::of(s), &self.tree.sheet);
+            let runs = crate::ui::field_runs(&shown, &f.ink, &Face::of(s));
             let w = r.w - pad(1) - pad(3);
             let fit =
                 Fit { width: f.multiline.then_some(w + 0.01), wrap: f.multiline, break_any: true, ..Fit::default() };
@@ -271,13 +271,10 @@ impl<S> Ui<S> {
         }
         for line in &lines.lines {
             for g in &line.glyphs {
-                let ink = (g.run > 0)
-                    .then(|| {
-                        f.ink.iter().find(|k| {
-                            (g.range.start as usize) >= k.range.start && (g.range.end as usize) <= k.range.end
-                        })
-                    })
-                    .flatten();
+                let ink = f
+                    .ink
+                    .iter()
+                    .find(|k| (g.range.start as usize) >= k.range.start && (g.range.end as usize) <= k.range.end);
                 let color = match ink.map(|k| k.class) {
                     Some("mark") => named(s, "--t3").unwrap_or(s.color).fade(0.7),
                     Some("at") => named(s, "--ment").unwrap_or(s.color),

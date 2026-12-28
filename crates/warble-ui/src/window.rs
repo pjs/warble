@@ -959,13 +959,11 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     _ => None,
                 };
                 let mods = p.ui.mods;
-                let press = Press { key: key(&event.logical_key), plain, mods, repeat: event.repeat };
-                self.input(&name, Event::Press(press));
                 // AltGr counts as Ctrl and Alt together, and types letters.
                 let typed = !mods.meta && (mods.ctrl == mods.alt);
-                if let Some(t) = event.text.filter(|t| typed && !t.chars().any(char::is_control)) {
-                    self.input(&name, Event::Text(t.to_string()));
-                }
+                let text = event.text.filter(|t| typed && !t.chars().any(char::is_control)).map(|t| t.to_string());
+                let press = Press { key: key(&event.logical_key), plain, mods, repeat: event.repeat, text };
+                self.input(&name, Event::Press(press));
             }
             WindowEvent::Ime(Ime::Commit(t)) => self.input(&name, Event::Text(t)),
             WindowEvent::Ime(Ime::Preedit(t, _)) => self.input(&name, Event::Pending(t)),

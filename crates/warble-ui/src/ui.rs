@@ -87,6 +87,8 @@ pub struct Ui<S> {
     want_focus: Option<(String, bool)>,
     want_scroll: Option<String>,
     want_select: Option<(String, std::ops::Range<usize>)>,
+    /// What waits for the focus to be where it was asked to be.
+    want_then: Vec<Ask>,
 }
 
 impl<S> Ui<S> {
@@ -114,6 +116,7 @@ impl<S> Ui<S> {
             want_focus: None,
             want_scroll: None,
             want_select: None,
+            want_then: Vec::new(),
         }
     }
 
@@ -450,6 +453,7 @@ impl<S> Ui<S> {
         if let Some((id, all)) = self.want_focus.take() {
             self.focus_on(&id, all, now);
             self.want_focus = None;
+            self.asks.append(&mut self.want_then);
         }
         if let Some(id) = self.want_scroll.take() {
             self.scroll_to(&id);
@@ -784,6 +788,7 @@ impl<S> Ui<S> {
             // The screen is about to change, and what this is about may only be there afterwards.
             Ask::Focus(id, all) if self.stale => self.want_focus = Some((id, all)),
             Ask::ScrollTo(id) if self.stale => self.want_scroll = Some(id),
+            Ask::Paste | Ask::Type(_) if self.stale && self.want_focus.is_some() => self.want_then.push(a),
             Ask::Focus(id, all) => {
                 self.focus_on(&id, all, now);
             }
@@ -1130,7 +1135,7 @@ impl<S> Ui<S> {
         let inner = Rect::new(n.rect.x + px(3), n.rect.y + px(0), n.rect.w - px(1) - px(3), n.rect.h - px(0) - px(2));
         let shown = n.edit_text.clone().unwrap_or_default();
         let shown = if f.secret { "•".repeat(shown.chars().count()) } else { shown };
-        let runs = field_runs(&shown, &f.ink, &Face::of(&n.style), self.tree.sheet.as_ref());
+        let runs = field_runs(&shown, &f.ink, &Face::of(&n.style));
         let fit =
             Fit { width: f.multiline.then_some(inner.w + 0.01), wrap: f.multiline, break_any: true, ..Fit::default() };
         let lines = self.text.borrow_mut().layout(&runs, fit);
@@ -1254,6 +1259,7 @@ impl<S> Ui<S> {
         let cx = Cx {
             press: Some(p.clone()),
             keyboard: true,
+            typing: self.field().is_some(),
             text: self.typed().map(|t| t.0.to_owned()).unwrap_or_default(),
             ..self.cx(now)
         };
@@ -1368,12 +1374,11 @@ impl<S> Ui<S> {
                 Some('y') => self.with_edit(now, |e, _| e.redo()),
                 _ => return false,
             },
-            Key::Char(c) if !(p.mods.meta || (p.mods.ctrl && !p.mods.alt)) => {
-                let c = c.clone();
-                self.type_text(&c, state, now);
+            _ => {
+                let Some(t) = &p.text else { return false };
+                self.type_text(t, state, now);
                 return true;
             }
-            _ => return false,
         };
         if changed == Some(true) {
             self.changed(state, now);
@@ -1567,8 +1572,7 @@ impl<S> Ui<S> {
 }
 
 /// Splits a field's text into runs wherever it changes its looks.
-pub fn field_runs(text: &str, ink: &[crate::el::Ink], face: &Face, sheet: &Sheet) -> Vec<Run> {
-    let _ = sheet;
+pub fn field_runs(text: &str, ink: &[crate::el::Ink], face: &Face) -> Vec<Run> {
     let run = |t: &str, face: Face, n: u32| Run { text: t.into(), face, node: n, space: None };
     if ink.is_empty() || text.is_empty() {
         return vec![run(text, face.clone(), 0)];
@@ -1588,11 +1592,7 @@ pub fn field_runs(text: &str, ink: &[crate::el::Ink], face: &Face, sheet: &Sheet
             "bold" => f.weight = 600,
             "italic" => f.italic = true,
             "strike" => f.strike = true,
-            "code" => f.family = crate::style::Family::Mono,
             _ => {}
-        }
-        if i.class == "code" {
-            f.size -= 1.0;
         }
         out.push(run(&text[s..e], f, n as u32 + 1));
         at = e;

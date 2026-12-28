@@ -42,10 +42,10 @@ mod tests {
     fn writes_shortcuts() {
         let mac = cfg!(target_os = "macos");
         let mods = Mods { ctrl: !mac, meta: mac, shift: true, alt: false };
-        let p = Press { key: Key::Char("m".into()), plain: Some('m'), mods, repeat: false };
+        let p = Press { key: Key::Char("m".into()), plain: Some('m'), mods, repeat: false, text: None };
         assert_eq!(write(&p).as_deref(), Some("Ctrl+Shift+M"));
         assert!(p.is("Ctrl+Shift+M"));
-        let p = Press { key: Key::Other, plain: None, mods, repeat: false };
+        let p = Press { key: Key::Other, plain: None, mods, repeat: false, text: None };
         assert_eq!(write(&p), None);
     }
 }

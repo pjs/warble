@@ -24,7 +24,7 @@ use warble_crypto::mls::{self, Group, MemberKey, Ticket};
 use warble_crypto::{Hash, media, pack, seal, unpack};
 
 use crate::cards::{DeviceCard, Signed};
-use crate::log::{Item, Link, Moment, Pace, Profile, What, body_hash, read_body, sign, write_body};
+use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, body_hash, read_body, sign, write_body};
 use crate::members::{Act, Kind, List, Members, Role, SignedChange};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 
@@ -242,6 +242,8 @@ const RACE: i64 = 10_000;
 const TURN: i64 = 10_000;
 /// How long to gather changes before making a commit.
 const GATHER: i64 = 200;
+/// Where the names are kept that came along when this device came in.
+const NAMES: &str = "names";
 /// The size of a piece of history, about.
 const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
@@ -281,7 +283,7 @@ pub struct Room {
     seen: HashSet<Hash>,
     seen_order: VecDeque<Hash>,
     newest: Moment,
-    profiles: HashMap<(Hash, bool), (Moment, Profile)>,
+    profiles: HashMap<(Hash, bool), Signed<Named>>,
     /// Devices beside this one that go offline with it, so what they have doesn't count as passed on.
     pub near: HashSet<Hash>,
     was_in: bool,
@@ -353,7 +355,12 @@ impl Room {
             r.notes.insert(s.what.device, s);
         }
         for op in cx.store.of_kind(n, OpKind::Profile)? {
-            r.note_profile(&op.link, op.what.as_ref());
+            if let Some(What::Profile(p)) = op.what {
+                r.note_profile(*p);
+            }
+        }
+        for p in cx.store.room_get::<Vec<Signed<Named>>>(n, NAMES)?.unwrap_or_default() {
+            r.note_profile(p);
         }
         r.was_in = r.is_member(cx.me);
         Ok(r)
@@ -481,12 +488,43 @@ impl Room {
 
     /// The name and picture someone goes by in this room: the ones for this room, else their own.
     pub fn profile(&self, who: &Hash) -> Option<&Profile> {
-        let nick = self.profiles.get(&(*who, true)).map(|(_, p)| p).filter(|p| !p.name.is_empty());
+        let nick = self.profiles.get(&(*who, true)).map(|p| &p.what.profile).filter(|p| !p.name.is_empty());
         nick.or_else(|| self.own_profile(who))
     }
 
     pub fn own_profile(&self, who: &Hash) -> Option<&Profile> {
-        self.profiles.get(&(*who, false)).map(|(_, p)| p)
+        self.profiles.get(&(*who, false)).map(|p| &p.what.profile)
+    }
+
+    /// What everyone here is called, for someone who comes in and can't read what was said before.
+    pub fn names(&self) -> Vec<Signed<Named>> {
+        let here =
+            |p: &&Signed<Named>| self.person_of(&p.what.by).is_some_and(|w| self.list().members.contains_key(&w));
+        self.profiles.values().filter(here).cloned().collect()
+    }
+
+    /// Takes in what [`Self::names`] gave, and returns those that are right.
+    pub fn take_names(&mut self, cx: Cx, list: Vec<Signed<Named>>) -> Result<Vec<(Hash, Profile)>> {
+        let good: Vec<_> = list.into_iter().filter(|p| self.is_signed(p)).collect();
+        cx.store.room_set(self.n, NAMES, &good)?;
+        let mut out = vec![];
+        for p in good {
+            out.extend(self.person_of(&p.what.by).map(|w| (w, p.what.profile.clone())));
+            self.note_profile(p);
+        }
+        Ok(out)
+    }
+
+    fn is_signed(&self, p: &Signed<Named>) -> bool {
+        let key = self.members.device(&p.what.by).map(|d| &d.key);
+        p.what.room == self.id && key.is_some_and(|k| p.check(k, Use::Name).is_ok())
+    }
+
+    /// Tells the room what this person is called.
+    pub fn introduce(&mut self, cx: Cx, profile: Profile) -> Result<Hash> {
+        let at = Moment::next(cx.now, self.newest.min(Moment { ms: cx.now + AHEAD, tick: 0 }));
+        let p = Named { room: self.id, by: cx.me.device, at, profile };
+        self.say(cx, &What::Profile(Box::new(Signed::new(&cx.me.key, Use::Name, p))))
     }
 
     /// Who is behind a device, also when it has been removed.
@@ -1867,7 +1905,7 @@ impl Room {
     fn carry_out(&mut self, cx: Cx, l: &Link, what: &What) -> Result<()> {
         let Some(who) = self.person_of(&l.by) else { return Ok(()) };
         match what {
-            What::Profile(_) => self.note_profile(l, Some(what)),
+            What::Profile(p) if p.what.by == l.by && self.is_signed(p) => self.note_profile((**p).clone()),
             What::Delete { of } => {
                 let runs = self.list().role(&who).is_some_and(|r| r >= Role::Admin) && !self.list().is_direct();
                 let mut gone = vec![];
@@ -1898,11 +1936,11 @@ impl Room {
         Ok(())
     }
 
-    fn note_profile(&mut self, l: &Link, what: Option<&What>) {
-        let (Some(who), Some(What::Profile(p))) = (self.person_of(&l.by), what) else { return };
-        let old = self.profiles.get(&(who, p.nick));
-        if old.is_none_or(|(at, _)| *at < l.at) {
-            self.profiles.insert((who, p.nick), (l.at, p.clone()));
+    fn note_profile(&mut self, p: Signed<Named>) {
+        let Some(who) = self.person_of(&p.what.by) else { return };
+        let old = self.profiles.get(&(who, p.what.profile.nick));
+        if old.is_none_or(|o| o.what.at < p.what.at) {
+            self.profiles.insert((who, p.what.profile.nick), p);
             self.event(Event::List);
         }
     }

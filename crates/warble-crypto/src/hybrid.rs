@@ -56,6 +56,8 @@ pub enum Use {
     Machine,
     /// A device asks for a fresh welcome into a group.
     Package,
+    /// A device signs the name and picture its person goes by.
+    Name,
 }
 
 impl Use {
@@ -75,6 +77,7 @@ impl Use {
             Self::Request => b"warble 1 request",
             Self::Machine => b"warble 1 machine",
             Self::Package => b"warble 1 package",
+            Self::Name => b"warble 1 name",
         }
     }
 }

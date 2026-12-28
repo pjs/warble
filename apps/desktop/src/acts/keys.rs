@@ -35,7 +35,7 @@ impl App {
     }
 
     /// Any key that nothing else has used.
-    pub fn pressed(&mut self, c: &mut Cx, typing: bool) {
+    pub fn pressed(&mut self, c: &mut Cx) {
         if c.key() == Some(&Key::Escape) {
             self.escape(c);
             return;
@@ -68,18 +68,12 @@ impl App {
             let at = all.iter().position(|x| *x == self.cur);
             let by = if c.is("Alt+Down") { 1 } else { all.len() - 1 };
             self.go(&all[at.map_or(0, |i| (i + by) % all.len())]);
-        } else if chat && !typing && self.dlg.is_none() && self.menu.is_none() && self.full.is_none() {
+        } else if chat && !c.typing && self.dlg.is_none() && self.menu.is_none() && self.full.is_none() {
             // Typing anywhere writes a message.
-            let plain = !c.mods.ctrl && !c.mods.alt && !c.mods.meta;
-            if let Some(Key::Char(k)) = c.key().filter(|_| plain) {
-                if k != " " {
-                    let k = k.clone();
-                    c.focus("composer");
-                    c.ask(warble_ui::Ask::Type(k));
-                }
-            } else {
-                return;
-            }
+            let text = c.press.as_ref().and_then(|p| p.text.clone()).filter(|t| t != " ");
+            let Some(text) = text else { return };
+            c.focus("composer");
+            c.ask(warble_ui::Ask::Type(text));
         } else {
             return;
         }

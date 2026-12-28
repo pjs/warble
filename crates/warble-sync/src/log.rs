@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Signature, Use};
 use warble_crypto::{Hash, bytes, pack, random, unpack};
 
+use crate::cards::Signed;
+
 /// The longest text in one message, in characters. Anything longer goes as a text file.
 pub const TEXT: usize = 4000;
 /// The largest body every app accepts.
@@ -124,6 +126,16 @@ pub struct Profile {
     pub nick: bool,
 }
 
+/// A profile with a signature of its own, so that whoever comes in later can be handed it without anything else that was
+/// said before.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Named {
+    pub room: Hash,
+    pub by: Hash,
+    pub at: Moment,
+    pub profile: Profile,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum What {
     Say {
@@ -155,7 +167,7 @@ pub enum What {
         emoji: String,
         on: bool,
     },
-    Profile(Profile),
+    Profile(Box<Signed<Named>>),
     /// A call that ended after this many milliseconds, or that nobody picked up.
     Call {
         ms: Option<u32>,

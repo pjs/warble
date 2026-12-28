@@ -39,7 +39,7 @@ pub fn frame(a: &App) -> El<App> {
 /// The main window.
 pub fn main(a: &App) -> El<App> {
     frame(a)
-        .on(On::Key, |a, c| a.pressed(c, false))
+        .on(On::Key, |a, c| a.pressed(c))
         .kid(shell::shell(a))
         .kid(streams::full(a).map(|e| e.key("full")))
         .kid(dialogs::show(a).map(|e| e.key("dialog")))

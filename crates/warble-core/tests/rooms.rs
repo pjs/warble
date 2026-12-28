@@ -4,7 +4,7 @@
 mod common;
 
 use common::Pc;
-use warble_core::api::{Attach, Have, Notice, Opens, RoomSet, Safe};
+use warble_core::api::{Attach, Have, Notice, Opens, Pick, RoomSet, Safe};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_sync::log::FileKind;
@@ -49,6 +49,24 @@ fn what_people_do_with_messages() {
         _ => None,
     });
     assert_eq!(n, 1);
+}
+
+#[test]
+fn newcomers_learn_the_names() {
+    let (mut alice, bob, room) = two(false);
+    let link = alice.invite(room, false);
+    let who = bob.id();
+    drop(bob);
+    alice.until("he is gone", |p| !p.people[&who].online);
+    let mut carol = Pc::person("Carol");
+    carol.join(&link);
+    let named = |p: &Pc, who: &Hash, name: &str| p.people.get(who).is_some_and(|x| x.name == name);
+    carol.until("she knows them both", |p| named(p, &alice.id(), "Alice") && named(p, &who, "Bob"));
+    alice.send(Cmd::Nick { room, name: "Captain".into(), face: Pick::Same });
+    let nick = |p: &Pc, who: &Hash, name: &str| p.rooms[&room].nicks.iter().any(|(w, n, _)| w == who && n == name);
+    carol.until("she has another name here", |p| nick(p, &alice.id(), "Captain"));
+    let mut carol = carol.again();
+    carol.until("she still knows", |p| named(p, &who, "Bob") && nick(p, &alice.id(), "Captain"));
 }
 
 #[test]

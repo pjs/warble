@@ -536,7 +536,8 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
 }
 
 fn reminder(a: &App) -> Option<El<App>> {
-    (!a.code_saved && !a.code_later && a.voice.is_none() && a.call.is_none()).then(|| {
+    let used = !a.rooms.is_empty() || !a.dms.is_empty();
+    (used && !a.code_saved && !a.code_later && a.voice.is_none() && a.call.is_none()).then(|| {
         div("note")
             .kid(div("b6").kid(t!("Save your recovery code")))
             .kid(

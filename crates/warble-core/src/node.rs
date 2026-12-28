@@ -14,7 +14,7 @@ use warble_crypto::hybrid::Key;
 use warble_crypto::{Hash, pack, unpack};
 use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::DeviceCard;
-use warble_sync::log::What;
+use warble_sync::log::{Profile, What};
 use warble_sync::members::{Act, Kind, List, SignedChange};
 use warble_sync::room::{self, Me, Out, Room, To};
 use warble_sync::store::Store;
@@ -464,6 +464,14 @@ impl Node {
             self.sweep_files(room)?;
         }
         Ok(h)
+    }
+
+    /// Tells a room what this person is called there.
+    pub fn go_by(&mut self, room: &Hash, p: Profile) -> Res {
+        let cx = cx!(self);
+        self.places.get_mut(room).ok_or("there is no such chat")?.room.introduce(cx, p)?;
+        self.dirty.chats.insert(*room);
+        Ok(())
     }
 
     pub fn signal(&mut self, room: &Hash, s: &Signal, signed: bool) {

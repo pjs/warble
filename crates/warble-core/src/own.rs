@@ -189,7 +189,7 @@ impl Node {
             let p = &self.places[&id];
             let known = p.room.own_profile(&self.me.id) == Some(&new);
             if !known && only.is_none_or(|o| *o == id) && p.kind != Kind::Own && p.room.is_member(&self.me) {
-                self.say(&id, &What::Profile(new.clone()))?;
+                self.go_by(&id, new.clone())?;
             }
         }
         Ok(())

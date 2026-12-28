@@ -21,7 +21,7 @@ use warble_crypto::pair::{self, Linking as Pairing, Side};
 use warble_crypto::{Hash, pack, random, seal, unpack};
 use warble_net::{Door, Here, Net, Talk};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
-use warble_sync::log::{Contact, Profile, What};
+use warble_sync::log::{Contact, Named, Profile, What};
 use warble_sync::members::{Act, Icon, InviteCard, Joining as Newcomer, Kind, SignedChange, joining};
 use warble_sync::room::Room;
 use warble_sync::store::{OpKind, Store};
@@ -109,6 +109,8 @@ struct Welcome {
     changes: Vec<SignedChange>,
     /// Where the others are.
     near: Vec<(Hash, Here)>,
+    /// What they are called.
+    names: Vec<Signed<Named>>,
 }
 
 /// Whoever answers at a direct message link proves that they are the person it names.
@@ -651,6 +653,12 @@ impl Node {
             }
             self.add_place(r);
         }
+        let cx = cx!(self);
+        let names = self.places.get_mut(room).ok_or("there is no such chat")?.room.take_names(cx, w.names)?;
+        for (who, p) in names {
+            self.want_icon(&p.face, &who, room)?;
+            self.dirty.people.insert(who);
+        }
         self.keep::<bool>(&format!("left/{}", room.hex()), None)?;
         self.keep(&format!("room/{}", room.hex()), Some(&true))?;
         for c in self.own_cards() {
@@ -677,7 +685,8 @@ impl Node {
     }
 
     fn welcome(&self, room: &Hash) -> Welcome {
-        Welcome { changes: self.places[room].room.members().missing(&[]), near: self.near(room) }
+        let r = &self.places[room].room;
+        Welcome { changes: r.members().missing(&[]), near: self.near(room), names: r.names() }
     }
 
     /// What to say to someone with this invite.
