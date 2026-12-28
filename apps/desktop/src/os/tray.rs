@@ -177,6 +177,8 @@ mod sys {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod sys {
+    use std::sync::Arc;
+
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -210,11 +212,11 @@ mod sys {
             let i = pixels(png)?;
             let (w, h) = i.dimensions();
             let to = wake.clone();
-            MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
                 if let Some(n) = news(&e.id.0) {
                     tell(&to, n);
                 }
-            }));
+            })));
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e
                     && !cfg!(target_os = "macos")
@@ -223,9 +225,13 @@ mod sys {
                 }
             }));
             let now = Now::default();
-            let icon = TrayIconBuilder::new()
-                .with_icon(Icon::from_rgba(i.into_raw(), w, h).ok()?)
-                .with_icon_as_template(mac)
+            let picture = Icon::from_rgba(i.into_raw(), w, h).ok()?;
+            let icon = TrayIconBuilder::new();
+            #[cfg(target_os = "macos")]
+            let icon = icon.with_icon_templated(picture);
+            #[cfg(target_os = "windows")]
+            let icon = icon.with_icon(picture);
+            let icon = icon
                 .with_tooltip(now.tip())
                 .with_menu(Box::new(menu(&now)))
                 .with_menu_on_left_click(mac)

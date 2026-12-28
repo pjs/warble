@@ -64,6 +64,7 @@ impl About {
 
 /// One notification, ready for the system.
 struct Ready {
+    #[cfg_attr(target_os = "windows", expect(dead_code, reason = "Windows takes all of them away at once"))]
     id: String,
     title: String,
     text: String,

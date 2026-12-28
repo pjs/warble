@@ -256,8 +256,9 @@ struct Runner<P: Program> {
     start: Instant,
     due: Option<f64>,
     icon: Option<winit::window::Icon>,
-    id: &'static str,
-    name: &'static str,
+    /// What the desktop knows the windows by.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    names: (&'static str, &'static str),
     failed: Option<String>,
 }
 
@@ -288,8 +289,8 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         start: Instant::now(),
         due: None,
         icon,
-        id: about.id,
-        name: about.name,
+        #[cfg(all(unix, not(target_os = "macos")))]
+        names: (about.id, about.name),
         failed: None,
     };
     events.run_app(&mut runner).map_err(|e| e.to_string())?;
@@ -443,8 +444,9 @@ impl<P: Program> Runner<P> {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             a = a.with_decorations(false).with_transparent(true);
-            a = WindowAttributesExtWayland::with_name(a, self.id, self.name);
-            a = WindowAttributesExtX11::with_name(a, self.name, self.name);
+            let (id, name) = self.names;
+            a = WindowAttributesExtWayland::with_name(a, id, name);
+            a = WindowAttributesExtX11::with_name(a, name, name);
             if !spec.active {
                 a = a.with_x11_window_type(vec![WindowType::Notification]);
             }
