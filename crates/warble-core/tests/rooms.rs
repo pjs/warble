@@ -76,7 +76,10 @@ fn newcomers_learn_the_names() {
     let named = |p: &Pc, who: &Hash, name: &str| p.people.get(who).is_some_and(|x| x.name == name);
     carol.until("she knows them both", |p| named(p, &alice.id(), "Alice") && named(p, &who, "Bob"));
     alice.send(Cmd::Nick { room, name: "Captain".into(), face: Pick::Same });
-    let nick = |p: &Pc, who: &Hash, name: &str| p.rooms[&room].nicks.iter().any(|(w, n, _)| w == who && n == name);
+    // Right after a start, the people can be there a moment before the room is.
+    let nick = |p: &Pc, who: &Hash, name: &str| {
+        p.rooms.get(&room).is_some_and(|r| r.nicks.iter().any(|(w, n, _)| w == who && n == name))
+    };
     carol.until("she has another name here", |p| nick(p, &alice.id(), "Captain"));
     let mut carol = carol.again();
     carol.until("she still knows", |p| named(p, &who, "Bob") && nick(p, &alice.id(), "Captain"));
