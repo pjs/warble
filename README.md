@@ -239,7 +239,8 @@ and Debian is:
 sudo apt install clang cmake nasm pkg-config libasound2-dev libdbus-1-dev libpipewire-0.3-dev libudev-dev libwayland-dev
 ```
 
-On Windows and macOS, install [CMake](https://cmake.org/download/) and [NASM](https://www.nasm.us) too. Then:
+On Windows and macOS, install [CMake](https://cmake.org/download/) and [NASM](https://www.nasm.us) too, or on a Windows PC
+with an ARM chip, CMake and [LLVM](https://releases.llvm.org). Then:
 
 ```sh
 git clone https://github.com/pjs/warble

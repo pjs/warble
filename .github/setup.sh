@@ -20,8 +20,11 @@ macOS)
     for tool in nasm zstd; do command -v "$tool" || HOMEBREW_NO_AUTO_UPDATE=1 brew install "$tool"; done
     ;;
 Windows)
-    choco install nasm --yes --no-progress
-    echo 'C:\Program Files\NASM' >>"$GITHUB_PATH"
+    # It is only for x86 code.
+    if [ "$RUNNER_ARCH" = X64 ]; then
+        choco install nasm --yes --no-progress
+        echo 'C:\Program Files\NASM' >>"$GITHUB_PATH"
+    fi
     # The Perl that comes with Git lacks what OpenSSL needs to be built.
     echo 'OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe' >>"$GITHUB_ENV"
     ;;

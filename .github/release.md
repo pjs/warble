@@ -21,6 +21,7 @@ Expect a few rough edges. If something breaks, please [report it](https://github
 | Your system | File |
 | --- | --- |
 | Windows 11 | [Warble-{version}-windows-x64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-x64-setup.exe) |
+| Windows 11 on ARM, such as a PC with a Snapdragon chip | [Warble-{version}-windows-arm64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-arm64-setup.exe) |
 | macOS 15 or later | [Warble-{version}-macos-universal.dmg](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-macos-universal.dmg) |
 | Most Linux systems | [Warble-{version}-linux-x86_64.AppImage](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-linux-x86_64.AppImage) |
 | Ubuntu and Debian | [warble_{version}_amd64.deb](https://github.com/pjs/warble/releases/download/v{version}/warble_{version}_amd64.deb) |

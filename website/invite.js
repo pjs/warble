@@ -47,6 +47,13 @@ function sort() {
   }
 }
 
+/** On a Windows PC with an ARM chip, the button is for that version. Not every browser says which chip it has. */
+async function arm() {
+  const about = await navigator.userAgentData?.getHighEntropyValues(["architecture"]);
+  if (about?.platform !== "Windows" || about.architecture !== "arm") return;
+  for (const b of document.querySelectorAll('[data-for="windows"]')) b.href = $("arm").href;
+}
+
 function show() {
   const m = /^#(room|dm)\/([\w-]{8,8000})\/?$/.exec(location.hash);
   if (!m) return;
@@ -84,6 +91,7 @@ function show() {
 }
 
 sort();
+arm();
 show();
 // Another link was opened in the same tab.
 addEventListener("hashchange", show);

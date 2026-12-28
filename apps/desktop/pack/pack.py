@@ -86,7 +86,11 @@ def vpk(system, folder, out, channel, *more):
 
 
 def windows(work, out):
-    target = "x86_64-pc-windows-msvc"
+    # Either kind of PC builds the app for its own kind.
+    arch, target = {
+        "AMD64": ("x64", "x86_64-pc-windows-msvc"),
+        "ARM64": ("arm64", "aarch64-pc-windows-msvc"),
+    }[platform.machine()]
     folder = work / "app"
     papers(folder, "warble", target)
     built = cargo(target, "-p", "warble", "--bin", "warble", "--bin", "warble-console", static=True)
@@ -98,9 +102,9 @@ def windows(work, out):
     shutil.copy(built / "warble-keys.exe", folder)
     icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
     # 22000 is the first Windows 11. The installer says so on an older one.
-    vpk("win", folder, out, "windows-x64", "--runtime", "win10.0.22000-x64", "--mainExe", "Warble.exe", "--icon", icon,
-        "--aumid", ID, "--shortcuts", "StartMenuRoot", "--noPortable")
-    (out / f"{ID}-windows-x64-Setup.exe").replace(out / f"{FILE}-windows-x64-setup.exe")
+    vpk("win", folder, out, f"windows-{arch}", "--runtime", f"win10.0.22000-{arch}", "--mainExe", "Warble.exe",
+        "--icon", icon, "--aumid", ID, "--shortcuts", "StartMenuRoot", "--noPortable")
+    (out / f"{ID}-windows-{arch}-Setup.exe").replace(out / f"{FILE}-windows-{arch}-setup.exe")
 
 
 def macos(work, out):
