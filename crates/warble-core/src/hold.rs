@@ -467,8 +467,10 @@ impl Node {
             let old = Opened::new(&dir, &path, &secret);
             jobs.run(move |n| {
                 let r = old.map_err(|e| (e, "secret")).and_then(|old| {
-                    let b: Option<Backup> = old.store().get("backup").ok().flatten();
-                    if b.is_some_and(|b| b.person.id() != n.me.id) {
+                    let Ok(Some(b)) = old.store().get::<Backup>("backup") else {
+                        return Err(("that is not a backup of Warble".into(), "damaged"));
+                    };
+                    if b.person.id() != n.me.id {
                         return Err(("it belongs to someone else".into(), "person"));
                     }
                     n.take_in(old.store()).map_err(|e| (e, "damaged"))
