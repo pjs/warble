@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Where people come in who aren't linked yet: with an invite, through a direct message link, or with a new device.
+//!
+//! A door has a key of its own that is in the link, never the key of a device, and a whole endpoint of its own. As long
+//! as a relay can be reached it has no direct paths, so it shows nobody's IP address.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
+use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey};
+use iroh_mainline_address_lookup::DhtAddressLookup;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use warble_crypto::pair::Side;
+
+use crate::relay::Pins;
+use crate::{DOOR, Error, Result, exporter, failed, is_quantum_safe, read_frame, write_frame};
+
+/// A conversation with someone at a door. Whatever is said is up to the caller, who has to have it proven over
+/// [`Talk::exporter`].
+pub struct Talk {
+    /// The key of the door they came to.
+    pub door: [u8; 32],
+    pub side: Side,
+    pub exporter: [u8; 32],
+    conn: Connection,
+    send: SendStream,
+    recv: RecvStream,
+    /// Closes with the conversation.
+    _own: Option<Endpoint>,
+}
+
+impl Talk {
+    pub async fn say(&mut self, b: &[u8]) -> Result<()> {
+        write_frame(&mut self.send, b).await
+    }
+
+    /// The next thing they say. People may have to think, so the caller sets how long to wait.
+    pub async fn hear(&mut self, most: usize, wait: Duration) -> Result<Vec<u8>> {
+        timeout(wait, read_frame(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)?
+    }
+
+    /// Ends it once the other side has everything.
+    pub async fn end(mut self) {
+        let _ = self.send.finish();
+        let _ = timeout(Duration::from_secs(5), self.send.stopped()).await;
+        self.conn.close(0u32.into(), b"done");
+        if let Some(ep) = self._own {
+            ep.close().await;
+        }
+    }
+
+    /// Completes once the other side is gone.
+    pub async fn gone(&self) {
+        self.conn.closed().await;
+    }
+}
+
+/// What a door needs to know about the way out.
+#[derive(Clone)]
+pub(crate) struct Ways {
+    pub relays: Vec<Arc<RelayConfig>>,
+    pub pins: Pins,
+    pub dht: bool,
+    pub dns: bool,
+}
+
+async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<Endpoint> {
+    let map = RelayMap::empty();
+    for r in &w.relays {
+        map.insert(r.url.clone(), r.clone());
+    }
+    let mut b = Endpoint::builder(presets::Empty)
+        .crypto_provider(crate::provider())
+        .secret_key(SecretKey::from_bytes(&key))
+        .alpns(vec![DOOR.to_vec()])
+        .ca_tls_config(w.pins.trust())
+        .relay_mode(RelayMode::Custom(map));
+    let filter = if direct { AddrFilter::unfiltered() } else { AddrFilter::relay_only() };
+    if w.dht {
+        b = b.address_lookup(DhtAddressLookup::builder().addr_filter(filter.clone()));
+    }
+    if w.dns {
+        b = b.address_lookup(PkarrPublisher::n0_dns()).address_lookup(DnsAddressLookup::n0_dns()).addr_filter(filter);
+    }
+    b = if direct {
+        b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port))).map_err(failed)?
+    } else {
+        b.clear_ip_transports()
+    };
+    b.bind().await.map_err(failed)
+}
+
+/// A door that is open for as long as this exists.
+pub struct Door {
+    pub key: [u8; 32],
+    endpoint: Endpoint,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Door {
+    pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
+        let endpoint = endpoint(secret, w, direct, 0).await?;
+        let key = *endpoint.id().as_bytes();
+        let ep = endpoint.clone();
+        let task = tokio::spawn(async move {
+            while let Some(i) = ep.accept().await {
+                let to = to.clone();
+                tokio::spawn(async move {
+                    let talk = timeout(Duration::from_secs(15), async {
+                        let conn = i.accept().map_err(failed)?.await.map_err(failed)?;
+                        if !is_quantum_safe(&conn) {
+                            return Err(Error::Stranger);
+                        }
+                        let (send, recv) = conn.accept_bi().await.map_err(failed)?;
+                        Ok(Talk {
+                            door: key,
+                            side: Side::Answerer,
+                            exporter: exporter(&conn)?,
+                            conn,
+                            send,
+                            recv,
+                            _own: None,
+                        })
+                    });
+                    if let Ok(Ok(t)) = talk.await {
+                        let _ = to.send(crate::Event::Knock(t)).await;
+                    }
+                });
+            }
+        });
+        Ok(Self { key, endpoint, task })
+    }
+
+    /// Where it can be found right now.
+    pub fn at(&self) -> crate::Here {
+        crate::Here::of(&self.endpoint.addr())
+    }
+
+    pub async fn close(self) {
+        self.task.abort();
+        self.endpoint.close().await;
+    }
+}
+
+/// Knocks at a door, with a key that is used only this once.
+pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bool, wait: Duration) -> Result<Talk> {
+    let ep = endpoint(warble_crypto::random(), w, direct, 0).await?;
+    let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
+    let addr = EndpointAddr::from_parts(id, at.transports(direct));
+    let r = timeout(wait, async {
+        let conn = ep.connect(addr, DOOR).await.map_err(failed)?;
+        if !is_quantum_safe(&conn) {
+            return Err(Error::Stranger);
+        }
+        let (send, recv) = conn.open_bi().await.map_err(failed)?;
+        let exporter = exporter(&conn)?;
+        Ok(Talk { door, side: Side::Caller, exporter, conn, send, recv, _own: Some(ep.clone()) })
+    });
+    match r.await {
+        Ok(Ok(t)) => Ok(t),
+        other => {
+            ep.close().await;
+            other.map_err(|_| Error::TooSlow)?
+        }
+    }
+}

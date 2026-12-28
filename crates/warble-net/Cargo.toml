@@ -1,0 +1,35 @@
+[package]
+name = "warble-net"
+description = "Links between PCs: finding them, proving who is who, and carrying messages, voice and files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3 = "1.8"
+bytes = "1"
+iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem", "fast-apple-datapath"] }
+iroh-mainline-address-lookup = "0.6"
+iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-ring-ml-kem"] }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
+# Only for the type that says which key exchange a connection used.
+noq = { version = "1.7", default-features = false, features = ["rustls-ring"] }
+portmapper = "0.20"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs"] }
+tracing = "0.1"
+warble-crypto = { path = "../warble-crypto" }
+webpki-roots = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+iroh = { version = "1.7", default-features = false }
