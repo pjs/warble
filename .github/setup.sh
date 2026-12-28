@@ -16,7 +16,8 @@ Linux)
         libasound2-dev libdbus-1-dev libpipewire-0.3-dev libudev-dev libwayland-dev
     ;;
 macOS)
-    HOMEBREW_NO_AUTO_UPDATE=1 brew install nasm zstd
+    # Homebrew builds everything from its source on a Mac with an Intel chip, so it only gets what isn't there.
+    for tool in nasm zstd; do command -v "$tool" || HOMEBREW_NO_AUTO_UPDATE=1 brew install "$tool"; done
     ;;
 Windows)
     choco install nasm --yes --no-progress
