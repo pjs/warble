@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The numbers people read to each other: the room code, safety numbers, and the six digits that link a device.
+
+use aws_lc_rs::digest;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::{Error, Hash, Result, derive, random};
+
+/// Groups of five digits from a hash. Hashing many times makes it dear to search for a near match, as Signal does.
+fn digits(label: &str, data: &[u8], groups: usize) -> String {
+    let mut h = Hash::of(label, &[data]).0.to_vec();
+    for _ in 0..5200 {
+        let mut c = digest::Context::new(&digest::SHA512);
+        c.update(&h);
+        c.update(data);
+        h = c.finish().as_ref().to_vec();
+    }
+    let groups: Vec<String> = h
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .take(groups)
+        .map(|c| format!("{:05}", c.iter().fold(0u64, |n, b| n << 8 | u64::from(*b)) % 100_000))
+        .collect();
+    groups.join(" ")
+}
+
+/// The 30 digits everyone in a room sees alike, from the group's epoch authenticator.
+pub fn room_code(authenticator: &[u8]) -> String {
+    digits("warble room code", authenticator, 6)
+}
+
+/// The 60 digits two people compare. Each person has a half of their own, and the lower one goes first, so both see the
+/// same number.
+pub fn safety_number(a: &Hash, b: &Hash) -> String {
+    let (a, b) = (digits("warble safety number", &a.0, 6), digits("warble safety number", &b.0, 6));
+    if a <= b { format!("{a} {b}") } else { format!("{b} {a}") }
+}
+
+/// What a link code holds: 132 bits as 12 words, or 256 bits in a QR code.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct LinkSecret(Vec<u8>);
+
+impl LinkSecret {
+    /// For a QR code.
+    pub fn long() -> Self {
+        Self(random::<32>().to_vec())
+    }
+
+    /// For typing. Each of the 12 words adds 11 bits.
+    pub fn short() -> Self {
+        let mut b: [u8; 17] = random();
+        // The last word fills only half of the last byte.
+        b[16] &= 0xf0;
+        Self(b.to_vec())
+    }
+
+    pub fn words(&self) -> Vec<&'static str> {
+        let list = crate::identity::word_list();
+        let bit = |n: usize| self.0.get(n / 8).is_some_and(|b| b >> (7 - n % 8) & 1 == 1);
+        let word = |w: usize| (0..11).fold(0, |n, i| n << 1 | usize::from(bit(w * 11 + i)));
+        (0..self.0.len() * 8 / 11).map(|w| list[word(w)]).collect()
+    }
+
+    pub fn from_words(text: &str) -> Result<Self> {
+        let list = crate::identity::word_list();
+        let mut out = [0u8; 17];
+        let mut n = 0;
+        for w in text.split_whitespace() {
+            let i = list.binary_search(&w.to_lowercase().as_str()).map_err(|_| Error::Words)?;
+            for b in (0..11).rev() {
+                if n >= 132 {
+                    return Err(Error::Words);
+                }
+                out[n / 8] |= ((i >> b & 1) as u8) << (7 - n % 8);
+                n += 1;
+            }
+        }
+        if n == 132 { Ok(Self(out.to_vec())) } else { Err(Error::Words) }
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Self {
+        Self(b.to_vec())
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The seed of the one-off address both devices meet at.
+    pub fn address(&self) -> [u8; 32] {
+        derive(&self.0, b"", "warble link address")
+    }
+
+    pub fn key(&self) -> [u8; 32] {
+        derive(&self.0, b"", "warble link key")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_look_right() {
+        let code = room_code(b"epoch");
+        assert_eq!(code.len(), 35);
+        assert!(code.split(' ').all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_digit())));
+        assert_ne!(code, room_code(b"other epoch"));
+        let (a, b) = (Hash([1; 48]), Hash([2; 48]));
+        assert_eq!(safety_number(&a, &b), safety_number(&b, &a));
+        assert_eq!(safety_number(&a, &b).split(' ').count(), 12);
+    }
+
+    #[test]
+    fn link_words_go_both_ways() {
+        for _ in 0..50 {
+            let s = LinkSecret::short();
+            let words = s.words();
+            assert_eq!(words.len(), 12);
+            assert_eq!(LinkSecret::from_words(&words.join(" ")).unwrap().0, s.0);
+        }
+        assert!(LinkSecret::from_words("abandon ability").is_err());
+        assert!(LinkSecret::from_words(&["abandon"; 13].join(" ")).is_err());
+        assert!(LinkSecret::from_words(&["warble"; 12].join(" ")).is_err());
+    }
+}
