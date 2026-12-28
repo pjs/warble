@@ -25,6 +25,10 @@ tracing = "0.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", optional = true, features = ["pipewire", "pulseaudio", "realtime-dbus"] }
 
+# How Opus finds out what an ARM chip can do on Windows is made for 32 bits. All of those with 64 have what it looks for.
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+opusic-sys = { version = "0.7", features = ["no-runtime-feature-detection"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
