@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+// Shows an invite or a direct message link and hands it to Warble. All of it happens on this computer: the part of the
+// address after the # never reaches a server, this page loads nothing from anywhere else, and it stores nothing.
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+
+/** Reads what the link says about itself: a room's name and who made the link, or a person's name. */
+function read(kind, code) {
+  const text = atob(code.replace(/-/g, "+").replace(/_/g, "/"));
+  const bytes = Uint8Array.from(text, (c) => c.charCodeAt(0));
+  let at = 1;
+  const part = () => {
+    let size = 0;
+    for (let shift = 0; ; shift += 7) {
+      const b = bytes[at++];
+      size |= (b & 127) << shift;
+      if (!(b & 128)) break;
+      if (shift > 14) throw new Error("not a link");
+    }
+    const found = bytes.subarray(at, at + size);
+    at += size;
+    if (at > bytes.length) throw new Error("not a link");
+    return found;
+  };
+  // Names come from whoever made the link, so anything that could disguise them goes.
+  const name = () =>
+    new TextDecoder("utf-8", { fatal: true })
+      .decode(part())
+      .replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "")
+      .trim()
+      .slice(0, 60);
+  if (bytes[0] !== 1) throw new Error("from another version");
+  part();
+  return kind === "room" ? { room: name(), by: name() } : { by: name() };
+}
+
+/** The download that fits this computer comes first. */
+function sort() {
+  const says = navigator.userAgentData?.platform || navigator.platform || "";
+  const mine = /win/i.test(says) ? "windows" : /mac/i.test(says) ? "macos" : /linux/i.test(says) ? "linux" : "";
+  for (const list of document.querySelectorAll(".downloads")) {
+    const b = list.querySelector(`[data-for="${mine}"]`);
+    if (b && !/android/i.test(navigator.userAgent)) list.prepend(b);
+  }
+}
+
+function show() {
+  const m = /^#(room|dm)\/([\w-]{8,8000})\/?$/.exec(location.hash);
+  if (!m) return;
+  const [, kind, code] = m;
+  const link = location.href;
+  // Whoever looks at the screen or the history later doesn't get in with it.
+  history.replaceState(null, "", location.pathname);
+  let says = {};
+  try {
+    says = read(kind, code);
+  } catch {
+    // Warble says more about a link that can't be read.
+  }
+  const { room, by } = says;
+  if (kind === "room") {
+    $("what").textContent = room ? `Join ${room}` : "You’re invited to a room";
+    $("who").textContent = by ? `${by} invited you to talk on Warble.` : "A friend invited you to talk on Warble.";
+  } else {
+    $("what").textContent = by ? `Message ${by}` : "Message a friend";
+    $("who").textContent = by ? `${by} uses Warble for messages and calls.` : "They use Warble for messages and calls.";
+  }
+  document.title = `${$("what").textContent} · Warble`;
+  const open = `warble://${kind}/${code}`;
+  $("open").href = open;
+  $("copy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(link);
+      $("copy").textContent = "Copied";
+    } catch {
+      $("copy").textContent = "Copying didn’t work";
+    }
+  });
+  $("invite").hidden = false;
+  $("home").hidden = true;
+}
+
+sort();
+show();
+// Another link was opened in the same tab.
+addEventListener("hashchange", show);

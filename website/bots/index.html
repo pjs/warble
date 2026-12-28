@@ -1,0 +1,83 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) The Warble Contributors -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <!-- Nothing here comes from another site, and links don't say which page they were on. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+    <meta name="referrer" content="no-referrer">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>A bot that stays on · Warble</title>
+    <meta name="description" content="How to run a Warble bot in Docker, on Unraid or on any computer that stays on.">
+    <meta property="og:title" content="A bot that stays on · Warble">
+    <meta property="og:description" content="How to run a Warble bot in Docker, on Unraid or on any computer that stays on.">
+    <meta property="og:image" content="https://pjs.github.io/warble/pictures/preview.png">
+    <meta name="twitter:card" content="summary_large_image">
+    <link rel="icon" href="../pictures/icon.png">
+    <link rel="stylesheet" href="../style.css">
+  </head>
+  <body>
+    <header>
+      <a class="home" href="../"><svg viewBox="2 8 60 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M5 10V31M9.5 22.79V35.54M14 32.33V43.33M18.5 39.5V53.5M23 34.67V45.67M27.5 27.71V39.96M32 18V37M36.5 27.71V39.96M41 34.67V45.67M45.5 39.5V53.5M50 32.33V43.33M54.5 22.79V35.54M59 10V31"/></svg>Warble</a>
+      <a href="../bots/">Bots</a>
+      <a href="https://github.com/pjs/warble">GitHub</a>
+    </header>
+    <main class="text">
+      <h1>A bot that stays on</h1>
+      <p>A bot on a spare PC, a NAS or a Raspberry Pi keeps your room going while everyone is offline. It holds messages until people come back, and it can run a program of yours, such as one that rolls dice or asks who’s in for tonight.</p>
+      <p>There is no web page to manage it. You do that from Warble on your PC, under <b>Settings</b>, <b>Bots</b>.</p>
+
+      <h2>Get a code</h2>
+      <ol>
+        <li>In Warble on your PC, go to <b>Settings</b>, <b>Bots</b> and choose <b>New bot</b>.</li>
+        <li>Give it a name, choose <b>Another computer</b> and pick its rooms.</li>
+        <li>Warble shows a code such as <code>K7QM-4TXR-9WBN</code>. It works once, for the next hour.</li>
+      </ol>
+      <p>Then start the bot on the other computer in one of the ways below, and allow it on your PC when Warble asks.</p>
+
+      <h2>On Windows, a Mac or a Linux PC with a screen</h2>
+      <p>Install Warble there. Choose <b>I already use Warble</b>, then <b>Run my bot</b>, and type the code.</p>
+
+      <h2>With Docker</h2>
+      <p>Save <a href="https://github.com/pjs/warble/blob/main/docker/compose.yaml">compose.yaml</a> in a folder of its own, put the code into it and run <code>docker compose up -d</code>. Or do it in one line:</p>
+      <pre><code>docker run -d --name warble --network host --restart unless-stopped \
+  -e WARBLE_CODE=K7QM-4TXR-9WBN \
+  -v ./data:/data -v ./bots:/bots ghcr.io/pjs/warble</code></pre>
+      <p>The image is for x86-64 and ARM64. <code>PUID</code> and <code>PGID</code> pick the user that the files belong to, which are 1000 unless you set them.</p>
+
+      <h2>On Unraid</h2>
+      <p>Look for Warble in <b>Apps</b>, put the code into <b>Code</b> and press <b>Apply</b>. Your bot’s folder goes into <code>/mnt/user/appdata/warble-bots</code>.</p>
+
+      <h2>Without Docker</h2>
+      <p>For a Linux server, download <a href="https://github.com/pjs/warble/releases/download/v0.1.0/warble-headless-0.1.0-linux-x86_64.tar.gz">warble-headless for x86-64</a> or <a href="https://github.com/pjs/warble/releases/download/v0.1.0/warble-headless-0.1.0-linux-aarch64.tar.gz">for ARM64</a>, unpack it and run <code>./warble-headless</code>. It asks for the code.</p>
+
+      <h2>Your own program</h2>
+      <p>A bot’s program lives in a folder of its own inside the bots folder. If you made one with <b>New bot</b> on your PC, copy its folder over. Without a program, Warble only keeps your rooms going. The image includes Python and Node.js.</p>
+      <p>When you save a file of the program, Warble starts it again. To make one there, or to try it in a pretend room first:</p>
+      <pre><code>docker exec warble warble bot new Dice
+docker exec -it warble warble bot test --in dice</code></pre>
+      <p>The <a href="https://github.com/pjs/warble/blob/main/bots/AGENTS.md">guide to writing a bot</a> covers everything that one can do.</p>
+
+      <h2>If something doesn’t work</h2>
+      <h3>What it’s doing</h3>
+      <p>The container’s log says it in plain words. <code>docker logs warble</code> shows it, and so does <b>Log</b> next to the bot in Warble on your PC.</p>
+      <h3>“This code has expired”</h3>
+      <p>Make a new one in Warble, put it in place of the old one and start the container again.</p>
+      <h3>It doesn’t find your PC</h3>
+      <p>Keep Warble open on your PC, with the code on the screen. Both computers need the internet, or to be on the same network.</p>
+      <h3>Friends reach it only through a relay</h3>
+      <p>Use the host’s network, as above. Behind Docker’s own network, set <code>WARBLE_PORT</code> to a port such as 47100 and pass it on with <code>-p 47100:47100/udp</code>.</p>
+      <h3>Moving it to another computer</h3>
+      <p>Stop it, copy its data folder and start it there. Never run two copies of the same data. The folder holds the bot’s keys, so keep it private.</p>
+      <h3>Updates</h3>
+      <p>A bot in Docker is updated like any other container, by pulling the image again.</p>
+    </main>
+    <footer>
+      <span>Free software under the GNU GPL, version 3 or later</span>
+      <a href="../privacy/">Privacy</a>
+      <a href="https://github.com/pjs/warble/discussions">Questions</a>
+      <a href="https://github.com/pjs/warble">Source code</a>
+    </footer>
+  </body>
+</html>
