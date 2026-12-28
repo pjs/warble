@@ -18,12 +18,13 @@ use warble_crypto::{Hash, pack, random, seal, unpack};
 use warble_net::Here;
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, What};
+use warble_sync::room::{Cx, Me, Room};
 use warble_sync::store::{OpKind, Store};
 use zeroize::Zeroizing;
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::Event;
-use crate::node::{Node, clock, cx};
+use crate::node::{End, Node, clock, cx};
 use crate::wire::Wire;
 use crate::{Config, Fail, Res};
 
@@ -458,6 +459,63 @@ impl Node {
         });
         Ok(())
     }
+
+    /// Takes in the rooms and the history of a backup file while someone is signed in.
+    pub fn bring_back(&self, path: PathBuf, secret: Zeroizing<String>) {
+        let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
+        tokio::task::spawn_blocking(move || {
+            let old = Opened::new(&dir, &path, &secret);
+            jobs.run(move |n| {
+                let r = old.map_err(|e| (e, "secret")).and_then(|old| {
+                    let b: Option<Backup> = old.store().get("backup").ok().flatten();
+                    if b.is_some_and(|b| b.person.id() != n.me.id) {
+                        return Err(("it belongs to someone else".into(), "person"));
+                    }
+                    n.take_in(old.store()).map_err(|e| (e, "damaged"))
+                });
+                if let Err((e, _)) = &r {
+                    tracing::warn!("the backup can't be taken in: {e}");
+                }
+                n.tell(Event::Restored(r.map_err(|(_, why)| why)));
+            });
+        });
+    }
+
+    fn take_in(&mut self, old: &Store) -> Res {
+        let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
+        let left = |r: &Hash| self.keeps.get::<bool>(&format!("left/{}", r.hex())) == Some(true);
+        let mut keeps: Vec<(String, Moment, Option<Vec<u8>>)> = vec![];
+        for (name, (at, value)) in old.all::<(Moment, Option<Vec<u8>>)>("copied ")? {
+            keeps.push((name.trim_start_matches("copied ").to_owned(), at, value));
+        }
+        let (mut rooms, mut cards) = (vec![], vec![]);
+        self.store.together(|| -> Res {
+            for (n, id) in old.rooms()? {
+                if id == was.own && id != self.account.own {
+                    for op in old.of_kind(n, OpKind::Keep)? {
+                        if let Some(What::Keep { name, value }) = op.what {
+                            keeps.push((name, op.link.at, value));
+                        }
+                    }
+                } else if !left(&id) && self.store.take_room(old, n, &id)? {
+                    rooms.push(id);
+                    cards.extend(others(old, &was.me()?, n, id)?);
+                }
+            }
+            Ok(())
+        })?;
+        self.take_copied(keeps)?;
+        let mut there = vec![];
+        for c in cards {
+            let at = old.get(&format!("at {}", c.id().hex()))?.unwrap_or_default();
+            there.push((c, at));
+        }
+        self.lost(&rooms, there)?;
+        self.store.set("begin again in", &rooms)?;
+        // The rooms are read from the database anew before anything else is written to it.
+        self.end = Some(End::Again);
+        Ok(())
+    }
 }
 
 #[cfg(fuzzing)]
@@ -517,34 +575,62 @@ fn write_backup(path: &Path, db: &Path, key: &[u8; 32], lock: &Lock) -> Res {
     Ok(std::fs::rename(&half, path)?)
 }
 
-/// Comes back from a backup file, with the recovery code or the passphrase.
-pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
-    let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut magic = [0; 8];
-    f.read_exact(&mut magic)?;
-    let mut n = [0; 4];
-    f.read_exact(&mut n)?;
-    let n = u32::from_be_bytes(n) as usize;
-    if magic != MAGIC || n > 65_536 {
-        return Err("that is not a backup of Warble".into());
-    }
-    let mut head = vec![0; n];
-    f.read_exact(&mut head)?;
-    let key = match unpack::<Lock>(&head)? {
-        Lock::Passphrase(l) => vault::unlock(secret, FILE, &l)?.to_vec(),
-        Lock::Words(b) => seal::open(&Master::from_words(secret)?.backup(), FILE, &b)?,
-    };
-    let key: [u8; 32] = key.try_into().map_err(|_| Fail::from("that is not a backup of Warble"))?;
-    let temp = c.dir.join(format!("restore-{}.tmp", data_encoding::HEXLOWER.encode(&random::<8>())));
-    let r = (|| {
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&temp)?);
+/// The database out of a backup file. The copy it is read from goes away with it.
+struct Opened {
+    store: Option<Store>,
+    temp: PathBuf,
+}
+
+impl Opened {
+    /// Opens a backup with the recovery code or the passphrase.
+    fn new(dir: &Path, path: &Path, secret: &str) -> Res<Self> {
+        let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut magic = [0; 8];
+        f.read_exact(&mut magic)?;
+        let mut n = [0; 4];
+        f.read_exact(&mut n)?;
+        let n = u32::from_be_bytes(n) as usize;
+        if magic != MAGIC || n > 65_536 {
+            return Err("that is not a backup of Warble".into());
+        }
+        let mut head = vec![0; n];
+        f.read_exact(&mut head)?;
+        let key = match unpack::<Lock>(&head)? {
+            Lock::Passphrase(l) => vault::unlock(secret, FILE, &l)?.to_vec(),
+            Lock::Words(b) => seal::open(&Master::from_words(secret)?.backup(), FILE, &b)?,
+        };
+        let key: [u8; 32] = key.try_into().map_err(|_| Fail::from("that is not a backup of Warble"))?;
+        let temp = dir.join(format!("restore-{}.tmp", data_encoding::HEXLOWER.encode(&random::<8>())));
+        let mut o = Self { store: None, temp };
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&o.temp)?);
         warble_crypto::file::open(&key, f, &mut out)?;
         out.flush()?;
         drop(out);
-        take_over(c, store, &Store::open(&temp, &key)?)
-    })();
-    let _ = std::fs::remove_file(&temp);
-    r
+        o.store = Some(Store::open(&o.temp, &key)?);
+        Ok(o)
+    }
+
+    fn store(&self) -> &Store {
+        self.store.as_ref().expect("it is there until the end")
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.store = None;
+        let _ = std::fs::remove_file(&self.temp);
+    }
+}
+
+/// Comes back from a backup file, with the recovery code or the passphrase.
+pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
+    take_over(c, store, Opened::new(&c.dir, path, secret)?.store())
+}
+
+/// The devices of others in the rooms of a database, which know the way back into them.
+fn others(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
+    let r = Room::open(Cx { store, me, now: clock() }, n, id)?;
+    Ok(r.list().devices().filter(|(_, c)| c.person != me.id).map(|(_, c)| c.clone()).collect())
 }
 
 /// Goes on with someone's old database as a new device.
@@ -553,6 +639,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
     old.copy_to(store)?;
     store.unset("backup")?;
+    store.set_files_away()?;
     // What the person's devices kept in common is taken along. Their old group may have nobody left in it.
     let rooms = store.rooms()?;
     let mut cards: Vec<DeviceCard> = vec![];
@@ -569,9 +656,8 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
             store.drop_room(n)?;
             continue;
         }
-        let cx = warble_sync::room::Cx { store, me: &me, now: clock() };
-        if let Ok(r) = warble_sync::room::Room::open(cx, n, id) {
-            cards.extend(r.list().devices().filter(|(_, c)| c.person != me.id).map(|(_, c)| c.clone()));
+        if let Ok(l) = others(store, &me, n, id) {
+            cards.extend(l);
             lost.push(id);
         }
     }

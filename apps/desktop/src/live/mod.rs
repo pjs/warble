@@ -91,6 +91,8 @@ struct Said {
     line: Option<(Option<u32>, bool)>,
     sound: Option<warble_voice::Settings>,
     under: Option<(HashSet<Hash>, u32)>,
+    /// Someone comes back with a backup file, not with the recovery code alone.
+    file: bool,
 }
 
 /// An invite that is being used.

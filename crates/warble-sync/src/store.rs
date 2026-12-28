@@ -265,6 +265,67 @@ impl Store {
         Ok(())
     }
 
+    /// Takes in what another database has of a room and this one doesn't. Gives back whether the whole room is new here.
+    pub fn take_room(&self, other: &Self, from: i64, id: &Hash) -> Result<bool> {
+        let here = self.rooms()?.into_iter().find(|(_, r)| r == id).map(|(n, _)| n);
+        let n = match here {
+            Some(n) => n,
+            None => self.add_room(id)?,
+        };
+        // Who is in a room that is here is known better here. The keys belong to the device that made the other database.
+        let tables: &[&str] = match here {
+            Some(_) => &["op", "dead", "file"],
+            None => &["room_kv", "change", "epoch", "note", "chain", "op", "dead", "file"],
+        };
+        for t in tables {
+            let mut q = other.db.prepare(&format!("SELECT * FROM {t} WHERE room = ?"))?;
+            let all: Vec<String> = q.column_names().map(str::to_owned).collect();
+            // Both count their rows for themselves.
+            let columns: Vec<(usize, &String)> = all.iter().enumerate().filter(|(_, c)| *c != "n").collect();
+            let names = columns.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>().join(", ");
+            let marks = vec!["?"; columns.len()].join(", ");
+            let mut add = self.db.prepare(&format!("INSERT OR IGNORE INTO {t} ({names}) VALUES ({marks})"))?;
+            let mut rows = q.query([from])?;
+            while let Some(r) = rows.next()? {
+                let row = columns.iter().map(|(i, c)| match c.as_str() {
+                    "room" => Ok(n.into()),
+                    // The files themselves are elsewhere, and what is old isn't news.
+                    "here" => Ok(0.into()),
+                    "seen" if here.is_some() => Ok(1.into()),
+                    _ => r.get(*i),
+                });
+                add.execute(rusqlite::params_from_iter(
+                    row.collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()?,
+                ))?;
+            }
+        }
+        if here.is_some() {
+            let mut mine = self.chains(n)?;
+            for (device, old) in other.chains(from)? {
+                let c = mine.entry(device).or_insert_with(|| Chain { floor: old.floor, ..Chain::default() });
+                if old.end() > c.end() {
+                    (c.top, c.sig, c.at) = (old.top, old.sig, old.at);
+                }
+                old.parts.iter().for_each(|(a, b)| c.add(*a, *b));
+                c.clash = c.clash.into_iter().chain(old.clash).min();
+                self.save_chain(n, &device, c)?;
+            }
+        }
+        // What was deleted on either side stays deleted.
+        self.db.execute(
+            "UPDATE op SET body = NULL, words = NULL, target = NULL, kind = 0, seen = 1
+             WHERE room = ?1 AND body IS NOT NULL AND hash IN (SELECT hash FROM dead WHERE room = ?1)",
+            [n],
+        )?;
+        Ok(here.is_none())
+    }
+
+    /// Notes that no file is here, for a database that came without them.
+    pub fn set_files_away(&self) -> Result<()> {
+        self.db.execute("UPDATE file SET here = 0", [])?;
+        Ok(())
+    }
+
     /// Runs several writes as one, so that a crash leaves all of them or none.
     pub fn together<T, E: From<StoreError>>(
         &self,

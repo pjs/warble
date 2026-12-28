@@ -699,6 +699,8 @@ pub enum Event {
     ClockOff(i64),
     Weighed(u64),
     Exported(bool),
+    /// Whether the recovery code or a backup file worked, and otherwise what is wrong: the "words", the "secret" of the
+    /// file, the "person" it belongs to, or that it is "damaged".
     Restored(Result<(), &'static str>),
     RelayWorks(bool),
     /// Someone's Warble is newer. This is the signed list of what it is made of.

@@ -148,7 +148,7 @@ impl Live {
                 }
             }
             Cmd::Recover(w) => {
-                a.back = true;
+                self.said.file = false;
                 self.send(Do::Recover(hide(w)));
             }
             Cmd::LinkHere(w) => self.send(Do::LinkHere(w)),
@@ -165,7 +165,10 @@ impl Live {
             Cmd::Export { path, history, pass } => {
                 self.send(Do::Export { path, history, pass: pass.map(hide) });
             }
-            Cmd::Restore { path, secret } => self.send(Do::Restore { path, secret: hide(secret) }),
+            Cmd::Restore { path, secret } => {
+                self.said.file = true;
+                self.send(Do::Restore { path, secret: hide(secret) });
+            }
             Cmd::Weigh => self.send(Do::Weigh),
 
             // ---- rooms ----

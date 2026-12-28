@@ -241,6 +241,60 @@ fn a_backup_file() {
 }
 
 #[test]
+fn a_backup_file_while_signed_in() {
+    let restored = |e: &Event| match e {
+        Event::Restored(r) => Some(*r),
+        _ => None,
+    };
+    let (mut alice, mut bob, room) = two(true);
+    alice.say(room, "keep this");
+    alice.say(room, "not this");
+    let gone = alice.reads(room, "not this").id;
+    bob.reads(room, "not this");
+    alice.send(Cmd::Words);
+    let words = alice.hear("24 words", |e| match e {
+        Event::Words(w) => Some(w.join(" ")),
+        _ => None,
+    });
+    let file = std::env::temp_dir().join(format!("warble-backup-{:x}", common::rand()));
+    alice.send(Cmd::Export { path: file.clone(), history: true, pass: Some(common::secret("a long enough one")) });
+    alice.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
+    let open = |s: &str| Cmd::Restore { path: file.clone(), secret: common::secret(s) };
+
+    // Where nothing is missing, nothing changes.
+    alice.send(Cmd::Delete { chat: room, msg: gone });
+    bob.until("it is gone", |p| p.msg(room, "not this").is_none());
+    alice.send(open("something else"));
+    assert_eq!(alice.hear("it says no", restored), Err("secret"));
+    bob.send(open("a long enough one"));
+    assert_eq!(bob.hear("it is not his", restored), Err("person"));
+    alice.send(open("a long enough one"));
+    assert_eq!(alice.hear("it is open", restored), Ok(()));
+    alice.until("he is online again", |p| p.people.get(&bob.id()).is_some_and(|b| b.online));
+    alice.say(room, "after the backup");
+    bob.reads(room, "after the backup");
+    alice.reads(room, "keep this");
+    assert!(alice.msg(room, "not this").is_none());
+    let id = alice.id();
+    drop(alice);
+
+    // The recovery code alone brings no rooms back. The file does that later.
+    let mut back = Pc::new("Alice");
+    back.until("nobody is here", |p| p.fresh);
+    back.send(Cmd::Recover(common::secret(&words)));
+    back.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == id));
+    assert!(back.rooms.is_empty());
+    back.send(open("a long enough one"));
+    back.until("she is back in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    back.reads(room, "keep this");
+    back.reads(room, "after the backup");
+    back.say(room, "from the new PC");
+    assert_eq!(bob.reads(room, "from the new PC").who, id);
+    back.until("what was deleted stays gone", |p| p.msg(room, "not this").is_none());
+    let _ = std::fs::remove_file(file);
+}
+
+#[test]
 fn what_the_chat_says_about_the_room() {
     let (mut alice, mut bob, room) = two(true);
     let (a, b) = (alice.id(), bob.id());

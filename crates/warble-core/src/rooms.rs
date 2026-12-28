@@ -26,9 +26,10 @@ impl Node {
     pub fn command(&mut self, c: Cmd) -> Res {
         match c {
             // These only make sense while nobody is signed in.
-            Cmd::Finish { .. } | Cmd::Recover(_) | Cmd::LinkHere(_) | Cmd::Restore { .. } => {
+            Cmd::Finish { .. } | Cmd::Recover(_) | Cmd::LinkHere(_) => {
                 return Err("someone is signed in already".into());
             }
+            Cmd::Restore { path, secret } => self.bring_back(path, secret),
             Cmd::RunBot(code) => return self.become_bot(&code),
             Cmd::Name(n) => self.set_mine(Some(clean(&n, 32)), Pick::Same)?,
             Cmd::Face(f) => self.set_mine(None, f)?,
@@ -518,13 +519,15 @@ impl Node {
 
     /// Things that can only be done once everything is running.
     pub fn bring_to_life(&mut self) {
-        if self.store.get::<bool>("begin again").ok().flatten() == Some(true) {
-            for id in self.places.keys().copied().collect::<Vec<_>>() {
-                if let Err(e) = self.begin_again(&id) {
-                    tracing::warn!("a room can't start over: {e}");
-                }
+        let all = self.store.get::<bool>("begin again").ok().flatten() == Some(true);
+        let some: Vec<Hash> = self.store.get("begin again in").ok().flatten().unwrap_or_default();
+        for id in self.places.keys().copied().filter(|id| all || some.contains(id)).collect::<Vec<_>>() {
+            if let Err(e) = self.begin_again(&id) {
+                tracing::warn!("a room can't start over: {e}");
             }
-            let _ = self.store.unset("begin again");
+        }
+        for name in ["begin again", "begin again in"] {
+            let _ = self.store.unset(name);
         }
         // A device that is new here says so in each room its person is in.
         for id in self.places.keys().copied().collect::<Vec<_>>() {

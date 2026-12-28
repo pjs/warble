@@ -192,6 +192,9 @@ impl Live {
             a.filled.running = Some((me, self.ids.rooms.len()));
             a.filled.asking = false;
         } else if first && a.view == crate::app::View::Setup {
+            if a.step == crate::view::setup::Step::Digits {
+                a.toast(t!("Welcome back, {name}", name = v.name)).icon = Some("circle-check");
+            }
             a.view = crate::app::View::App;
             a.cur = "home".into();
         }

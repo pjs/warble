@@ -156,7 +156,7 @@ impl Live {
             Event::Weighed(n) => a.history_size = n,
             Event::Exported(true) => a.toast(t!("Backup saved")).icon = Some("circle-check"),
             Event::Exported(false) => a.toast(t!("The backup couldn’t be saved")).icon = Some("circle-alert"),
-            Event::Restored(r) => self.on_restored(a, r.is_ok()),
+            Event::Restored(r) => self.on_restored(a, r),
             Event::RelayWorks(yes) => {
                 if yes {
                     a.toast(t!("Your relay works")).icon = Some("circle-check");
@@ -308,16 +308,40 @@ impl Live {
         }
     }
 
-    fn on_restored(&mut self, a: &mut App, yes: bool) {
-        if yes {
-            a.back = true;
-            return;
-        }
-        if let Some(Dlg::Import { bad, .. }) = &mut a.dlg {
-            *bad = true;
-            a.asks.push(Ask::Focus("first".into(), true));
-        } else {
-            a.filled.wrong = Some(t!("Those words don’t open this file."));
+    fn on_restored(&mut self, a: &mut App, r: Result<(), &'static str>) {
+        let dialog = matches!(a.dlg, Some(Dlg::Import { .. }));
+        match r {
+            // The recovery code brings back who someone is, but not their rooms.
+            Ok(()) if !self.said.file => a.back = true,
+            Ok(()) => {
+                a.back = false;
+                if dialog {
+                    a.shut();
+                    a.toast(t!("Your rooms and messages are back")).icon = Some("circle-check");
+                } else {
+                    let until = a.now + 9.0;
+                    let t = a.toast(t!("Your rooms are back"));
+                    (t.icon, t.until) = (Some("circle-check"), Some(until));
+                    t.button = Some((t!("See your devices"), act(|a, _| a.settings("devices"))));
+                }
+            }
+            Err("person" | "damaged") if dialog => {
+                a.shut();
+                let text = if r == Err("person") {
+                    t!("That backup belongs to someone else")
+                } else {
+                    t!("That backup is damaged")
+                };
+                a.toast(text).icon = Some("circle-alert");
+            }
+            Err(_) => {
+                if let Some(Dlg::Import { bad, .. }) = &mut a.dlg {
+                    *bad = true;
+                    a.asks.push(Ask::Focus("first".into(), true));
+                } else {
+                    a.filled.wrong = Some(t!("Those words don’t open this file."));
+                }
+            }
         }
     }
 

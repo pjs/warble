@@ -469,8 +469,9 @@ impl<S> Ui<S> {
         }
     }
 
+    /// What has this name. If a dialog and the page under it use the same one, the dialog's counts.
     fn by_name(&self, id: &str) -> Option<usize> {
-        self.tree.nodes.iter().position(|n| n.attr("id") == Some(id))
+        self.tree.nodes.iter().rposition(|n| n.attr("id") == Some(id))
     }
 
     pub fn focus_on(&mut self, id: &str, all: bool, now: f64) -> bool {
