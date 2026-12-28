@@ -192,6 +192,8 @@ struct Pane<P> {
     spec: Spec,
     scene: Scene,
     clicks: (Instant, Point, u8, Button),
+    /// Where the mouse went down on something that moves the window, or pulls at this edge of it.
+    pull: Option<(Point, Option<ResizeDirection>)>,
     files: Vec<PathBuf>,
     cursor: Cursor,
     focused: bool,
@@ -509,6 +511,7 @@ impl<P: Program> Runner<P> {
             spec,
             scene: Scene::new(1.0),
             clicks: (Instant::now(), Point::default(), 0, Button::Middle),
+            pull: None,
             files: Vec::new(),
             cursor: Cursor::Default,
             focused: false,
@@ -719,6 +722,28 @@ impl<P: Program> Runner<P> {
         self.clipboard.as_mut()
     }
 
+    /// Hands the window to the system, which moves it with the mouse. On Linux that has to wait until the mouse moves:
+    /// after a quick click the button is up again before the desktop hears of it, and the window would stay on the mouse.
+    fn pull(&mut self, name: &str, to: Option<Point>) {
+        let now = self.now();
+        let Some(p) = self.panes.get_mut(name) else { return };
+        let Some((from, edge)) = p.pull else { return };
+        let far = to.is_some_and(|to| (to.x - from.x).hypot(to.y - from.y) >= 3.0);
+        if cfg!(all(unix, not(target_os = "macos"))) && !far {
+            return;
+        }
+        p.pull = None;
+        match edge {
+            Some(e) => {
+                let _ = p.window.drag_resize_window(e);
+            }
+            None => {
+                let _ = p.window.drag_window();
+                p.ui.event(Event::Up(Button::Middle), &mut self.program, now);
+            }
+        }
+    }
+
     /// Does what handlers asked the window for.
     fn asks(&mut self, name: &str) {
         let now = self.now();
@@ -739,13 +764,8 @@ impl<P: Program> Runner<P> {
                     }
                     Ask::Maximize => p.window.set_maximized(!p.window.is_maximized()),
                     Ask::Close => self.program.close(name),
-                    Ask::MoveWindow => {
-                        let _ = p.window.drag_window();
-                        p.ui.event(Event::Up(Button::Middle), &mut self.program, now);
-                    }
-                    Ask::ResizeWindow(e) => {
-                        let _ = p.window.drag_resize_window(edge(e));
-                    }
+                    Ask::MoveWindow => p.pull = Some((p.ui.pointer.unwrap_or_default(), None)),
+                    Ask::ResizeWindow(e) => p.pull = Some((p.ui.pointer.unwrap_or_default(), Some(edge(e)))),
                     Ask::Cursor(c) => p.window.set_cursor(cursor(c)),
                     Ask::Open(url) => open_link(&url),
                     Ask::Copy(t) => {
@@ -937,7 +957,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let at = position.to_logical::<f32>(scale);
-                self.input(&name, Event::Move(Point::new(at.x, at.y)));
+                let at = Point::new(at.x, at.y);
+                self.pull(&name, Some(at));
+                self.input(&name, Event::Move(at));
             }
             WindowEvent::CursorLeft { .. } => self.input(&name, Event::Leave),
             WindowEvent::MouseInput { state, button, .. } => {
@@ -948,6 +970,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     _ => return,
                 };
                 if state == ElementState::Released {
+                    p.pull = None;
                     return self.input(&name, Event::Up(b));
                 }
                 let at = p.ui.pointer.unwrap_or_default();
@@ -957,6 +980,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 let n = if again { n % 3 + 1 } else { 1 };
                 p.clicks = (Instant::now(), at, n, b);
                 self.input(&name, Event::Down(b, n));
+                self.pull(&name, None);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (by, glide) = match delta {

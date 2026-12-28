@@ -166,4 +166,10 @@ fn a_call() {
     bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
     bob.send(Cmd::PickUp { who: a, yes: false });
     alice.hear("he doesn't want to", |e| matches!(e, Event::Missed { out: true, .. }).then_some(()));
+
+    // And this time she is blocked while it rings.
+    alice.send(Cmd::Call(b));
+    bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+    bob.send(Cmd::Block { who: a, yes: true });
+    bob.hear("it is quiet", |e| matches!(e, Event::Ringing { on: false, .. }).then_some(()));
 }

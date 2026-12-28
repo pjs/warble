@@ -163,6 +163,9 @@ impl Node {
             Cmd::Block { who, yes } => {
                 self.keep(&format!("block/{}", who.hex()), yes.then_some(&true))?;
                 self.hub.hush(&who, yes || self.is_hushed(&who));
+                if yes {
+                    self.cut_off(&who);
+                }
             }
             Cmd::Verified { who, yes } => {
                 self.keep(&format!("verified/{}", who.hex()), yes.then_some(&true))?;

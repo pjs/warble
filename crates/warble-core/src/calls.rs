@@ -295,6 +295,17 @@ impl Node {
         Ok(())
     }
 
+    /// Ends a call with someone who was just blocked, or stops it ringing.
+    pub fn cut_off(&mut self, who: &Hash) {
+        if self.calls.rings.remove(who).is_some() {
+            self.tell(Event::Ringing { who: *who, on: false });
+        }
+        let room = self.calls.mine.as_ref().and_then(|m| self.places.get(&m.room));
+        if room.and_then(|p| p.with(&self.me.id)) == Some(*who) {
+            self.leave_voice();
+        }
+    }
+
     fn stop_ringing(&mut self, room: &Hash) {
         if let Some(who) = self.places.get(room).and_then(|p| p.with(&self.me.id))
             && self.calls.rings.remove(&who).is_some()

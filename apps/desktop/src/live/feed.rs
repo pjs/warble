@@ -10,7 +10,7 @@ use warble_sync::log::{Field, FieldKind, FileKind, FileRef, Given};
 use warble_sync::members::{Icon, Role as CoreRole};
 
 use super::Live;
-use super::ids::hex;
+use super::ids::{Ids, hex};
 use super::pictures::Size;
 use crate::app::{App, Call, Net, Place};
 use crate::dialog::Dlg;
@@ -519,31 +519,7 @@ impl Live {
             reactions: m.reactions.iter().map(|(e, l)| (e.clone(), self.ids.people(l))).collect(),
             wait,
             held: m.held,
-            notice: m.notice.as_ref().map(|n| self.notice(n)),
-        }
-    }
-
-    fn notice(&self, n: &api::Notice) -> Notice {
-        let p = |h: &Hash| self.ids.person(h);
-        match n {
-            api::Notice::Made { by } => Notice::Made { by: p(by) },
-            api::Notice::Joined { who, by, like, open } => {
-                Notice::Joined { who: p(who), by: p(by), like: like.clone(), open: *open }
-            }
-            api::Notice::Bot { who, by } => Notice::BotAdded { who: p(who), by: p(by) },
-            api::Notice::DeviceAdded { who } => Notice::DeviceAdded { who: p(who) },
-            api::Notice::DeviceGone { who } => Notice::DeviceGone { who: p(who) },
-            api::Notice::Removed { who, by, cleared, links } => {
-                Notice::Removed { who: self.ids.people(who), by: p(by), cleared: *cleared, link: *links }
-            }
-            // Nobody does that to someone who leaves.
-            api::Notice::Left { who } => Notice::Left { who: p(who) },
-            api::Notice::Reset { who } => Notice::Reset { who: p(who) },
-            api::Notice::Owner { who } => Notice::Owner { who: p(who) },
-            api::Notice::Call { who, ms: Some(ms) } => Notice::Call { who: p(who), length: f64::from(*ms) / 1000.0 },
-            api::Notice::Call { who, ms: None } => {
-                Notice::Missed { who: p(who), out: Some(who) == self.ids.me.as_ref() }
-            }
+            notice: m.notice.as_ref().map(|n| notice(&self.ids, n, a.with(chat))),
         }
     }
 
@@ -682,6 +658,30 @@ fn device(d: &api::DeviceView, now: i64) -> Device {
     }
 }
 
+fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
+    let p = |h: &Hash| ids.person(h);
+    // Whoever called, it was a call with the other person.
+    let other = |h: &Hash| with.clone().unwrap_or_else(|| p(h));
+    match n {
+        api::Notice::Made { by } => Notice::Made { by: p(by) },
+        api::Notice::Joined { who, by, like, open } => {
+            Notice::Joined { who: p(who), by: p(by), like: like.clone(), open: *open }
+        }
+        api::Notice::Bot { who, by } => Notice::BotAdded { who: p(who), by: p(by) },
+        api::Notice::DeviceAdded { who } => Notice::DeviceAdded { who: p(who) },
+        api::Notice::DeviceGone { who } => Notice::DeviceGone { who: p(who) },
+        api::Notice::Removed { who, by, cleared, links } => {
+            Notice::Removed { who: ids.people(who), by: p(by), cleared: *cleared, link: *links }
+        }
+        // Nobody does that to someone who leaves.
+        api::Notice::Left { who } => Notice::Left { who: p(who) },
+        api::Notice::Reset { who } => Notice::Reset { who: p(who) },
+        api::Notice::Owner { who } => Notice::Owner { who: p(who) },
+        api::Notice::Call { who, ms: Some(ms) } => Notice::Call { who: other(who), length: f64::from(*ms) / 1000.0 },
+        api::Notice::Call { who, ms: None } => Notice::Missed { who: other(who), out: Some(who) == ids.me.as_ref() },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,5 +692,17 @@ mod tests {
         assert_eq!(quality("Source"), "Source");
         assert_eq!(left(5 * 86_400_000 + 1, 0), "5 days left");
         assert_eq!(left(1000, 5000), "Less than an hour left");
+    }
+
+    #[test]
+    fn a_call_is_with_the_other_person() {
+        let (me, bob) = (Hash([1; 48]), Hash([2; 48]));
+        let ids = Ids { me: Some(me), ..Ids::default() };
+        for who in [me, bob] {
+            let n = |ms| notice(&ids, &api::Notice::Call { who, ms }, Some(ids.person(&bob)));
+            assert!(matches!(n(Some(1000)), Notice::Call { who, .. } if who == ids.person(&bob)));
+            let Notice::Missed { who: named, out } = n(None) else { panic!("nobody answered") };
+            assert_eq!((named, out), (ids.person(&bob), who == me));
+        }
     }
 }
