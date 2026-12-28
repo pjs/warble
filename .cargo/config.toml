@@ -6,5 +6,7 @@ global-min-publish-age = "7 days"
 # Otherwise the app looks for Swift's libraries where they were on much older Macs, and doesn't start.
 [env]
 MACOSX_DEPLOYMENT_TARGET = "15.0"
-# Opus doesn't build for Windows on ARM with Microsoft's compiler.
+# Opus doesn't build for Windows on ARM with Microsoft's compiler. Its build also has to be told that code for NEON may be
+# used, and not only that every chip has it.
 CC_aarch64_pc_windows_msvc = "clang-cl"
+CFLAGS_aarch64_pc_windows_msvc = "-DOPUS_ARM_MAY_HAVE_NEON_INTR"
