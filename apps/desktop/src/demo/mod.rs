@@ -6,6 +6,7 @@
 pub mod boards;
 #[cfg(test)]
 mod tests;
+pub mod tiles;
 
 use std::path::PathBuf;
 
@@ -701,8 +702,16 @@ pub fn pictures(folder: &std::path::Path, names: &[String]) -> Result<(), String
     let dark = std::env::var("DARK").is_ok();
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let mut gpu = warble_ui::stage::gpu()?;
+    let save = |p: image::RgbaImage, name: &str| p.save(folder.join(name)).map_err(|e| e.to_string());
     let all: Vec<String> = boards::ALL.iter().map(|n| (*n).to_owned()).collect();
     for n in if names.is_empty() { &all } else { names } {
+        if let Some(t) = tiles::ALL.iter().find(|t| t.name == *n) {
+            save(t.still(&mut gpu, dark), &format!("{n}-still.png"))?;
+            for (i, p) in t.moving(&mut gpu, dark).into_iter().enumerate() {
+                save(p, &format!("{n}-{i:03}.png"))?;
+            }
+            continue;
+        }
         let usual = match n.as_str() {
             "popped" => (440.0, 248.0),
             "grid" | "focus" => (1040.0, 640.0),
@@ -713,8 +722,7 @@ pub fn pictures(folder: &std::path::Path, names: &[String]) -> Result<(), String
             continue;
         };
         let back = warble_ui::Color::from_hex(if dark { "1f1e1d" } else { "faf9f5" }).unwrap_or_default();
-        let p = s.stage.picture(&mut gpu, scale, back);
-        p.save(folder.join(format!("{n}.png"))).map_err(|e| e.to_string())?;
+        save(s.stage.picture(&mut gpu, scale, back), &format!("{n}.png"))?;
     }
     Ok(())
 }

@@ -1,2 +1,259 @@
-# warble
-Peer-to-peer voice and text chat for groups, written in Rust.
+<h1 align="center">
+  <picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/title-dark.svg">
+  <img src=".github/pictures/title.svg" alt="Warble" width="176">
+  </picture>
+</h1>
+
+<h3 align="center">Peer-to-peer voice and text chat for groups, written in Rust.</h3>
+
+<p align="center">Free and end-to-end encrypted, with no central server, account or ads.</p>
+
+<p align="center">
+  <a href="https://github.com/pjs/warble/actions/workflows/checks.yml"><img src="https://github.com/pjs/warble/actions/workflows/checks.yml/badge.svg?branch=main" alt="Build"></a>
+  <a href="https://github.com/pjs/warble/releases/latest"><img src=".github/pictures/release.svg" alt="Latest release"></a>
+  <a href="LICENSE"><img src=".github/pictures/license.svg" alt="License: GPL-3.0-or-later"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/pjs/warble/releases/latest">
+    <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/windows-dark.svg">
+    <img src=".github/pictures/windows.svg" alt="Download for Windows, 11 or later" width="204">
+    </picture>
+  </a>
+  <a href="https://github.com/pjs/warble/releases/latest">
+    <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/macos-dark.svg">
+    <img src=".github/pictures/macos.svg" alt="Download for macOS, 15 or later" width="204">
+    </picture>
+  </a>
+  <a href="https://github.com/pjs/warble/releases/latest">
+    <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/linux-dark.svg">
+    <img src=".github/pictures/linux.svg" alt="Download for Linux, AppImage or .deb" width="204">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="#faq">Why your PC may warn you the first time</a></p>
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset=".github/pictures/room-dark.webp">
+<img src=".github/pictures/room.webp" alt="A Warble room with friends in voice, the chat open and a friend’s game being streamed">
+</picture>
+
+## Getting started
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>1</h3>
+      <b>Make a room</b><br>
+      Install Warble, pick a name for yourself and create a room.
+    </td>
+    <td width="33%" valign="top">
+      <h3>2</h3>
+      <b>Send the link</b><br>
+      Drop the invite in any chat. It opens Warble, or shows where to get it.
+    </td>
+    <td width="33%" valign="top">
+      <h3>3</h3>
+      <b>Press Join</b><br>
+      You’re in the room’s voice, with echo and background noise cleaned up.
+    </td>
+  </tr>
+</table>
+
+## Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+      <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset=".github/pictures/voice-still-dark.webp">
+      <source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/voice-still.webp">
+      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/voice-dark.webp">
+      <img src=".github/pictures/voice.webp" alt="Friends in a room’s voice, with a ring around whoever is talking">
+      </picture>
+      <h3>Voice chat</h3>
+      Low-latency voice you can hop in and out of. Split off into a side room when a few of you queue up.
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/streams-dark.webp">
+      <img src=".github/pictures/streams.webp" alt="Two friends sharing a game and a plan at the same time">
+      </picture>
+      <h3>Screen sharing</h3>
+      Share a game or your whole screen, with sound, at 1080p and 60 fps or higher. Pop a friend’s out over your game.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/chat-dark.webp">
+      <img src=".github/pictures/chat.webp" alt="A chat message with a map marked up for the group">
+      </picture>
+      <h3>Text chat</h3>
+      Pictures, files of any size, replies, reactions and search. It’s all still there next week.
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+      <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset=".github/pictures/bots-still-dark.webp">
+      <source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/bots-still.webp">
+      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/bots-dark.webp">
+      <img src=".github/pictures/bots.webp" alt="A bot asking who is in for tonight, and a vote being added">
+      </picture>
+      <h3>Bots</h3>
+      Polls, dice rolls, music, or something only your group would want. They run on your own PC.
+    </td>
+  </tr>
+</table>
+
+- **Direct messages and calls.** One-to-one, with the same encryption and screen sharing as a room.
+- **Always on, if you want it.** [Run a bot in Docker](https://pjs.github.io/warble/bots/) on a NAS, Raspberry Pi or
+  spare PC, and your room keeps going when everyone else is offline.
+- **Post-quantum encryption.** Messages, calls and files are designed to stay private even against future quantum
+  computers.
+- **Native, not Electron.** Your graphics card draws the interface, with no web page underneath.
+- **No telemetry.** It doesn’t track you or collect usage data, and there’s no setting that turns it on.
+
+## Build a bot
+
+Press **New bot** in Warble and you get a small working bot to change, in Python, JavaScript or Rust. Any other language
+works too. Each new bot comes with [a guide](bots/AGENTS.md) that AI coding tools can read, so you can just ask for what
+you want:
+
+> Make a bot that asks who’s in for game night every Friday, and tells the room when four people say yes.
+
+Try it in a pretend room with `warble bot test`, then turn it on and pick its rooms. To see how one is built, start from
+an example: [polls](bots/examples/polls), [greeter](bots/examples/greeter) or [dice](bots/examples/dice-python).
+
+A bot is a program with full access to the PC it runs on, so only run ones you trust.
+
+## How it works
+
+Most chat apps send everything through a company’s servers. Warble connects your PCs to each other instead, in one of
+three ways:
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/direct-dark.svg">
+      <img src=".github/pictures/direct.svg" alt="Alice and Bob, with a line between them">
+      </picture>
+      <br><b>1. Straight to each other</b><br>
+      What Warble tries first, at home or across the internet.
+    </td>
+    <td width="33%" valign="top">
+      <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/friend-dark.svg">
+      <img src=".github/pictures/friend.svg" alt="Alice and Bob, with Carol between them">
+      </picture>
+      <br><b>2. Through a friend</b><br>
+      If two routers won’t connect, someone else in the room passes it along.
+    </td>
+    <td width="33%" valign="top">
+      <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/relay-dark.svg">
+      <img src=".github/pictures/relay.svg" alt="Alice and Bob, with a locked relay between them">
+      </picture>
+      <br><b>3. Through a relay</b><br>
+      The last resort. A public relay carries it and can’t read any of it.
+    </td>
+  </tr>
+</table>
+
+Friends find each other through people already in the room, then through a public address network called the Mainline DHT.
+A room can turn public relays off.
+
+## Privacy and security
+
+> [!IMPORTANT]
+> Warble is a hobby project and has had no independent security audit. Every release is reviewed for security with AI. If
+> you find a problem, please [report it privately](https://github.com/pjs/warble/security/advisories/new).
+
+Voice, chat, files and streams are end-to-end encrypted, so only the people in a room can read or hear what happens in
+it. The [FAQ](#faq) explains how. Some things still show:
+
+- People in a room with you, and anyone holding your invite link, can see your IP address.
+- Address lookup, public relays and the update check see it too, but never what you say or send.
+- A bot can read any room it’s added to, and so can whoever runs it.
+- Friends keep what you sent them. Removing someone stops new messages, not old ones.
+
+The [privacy page](https://pjs.github.io/warble/privacy/) lists everything that leaves your PC.
+
+## FAQ
+
+<details>
+<summary><b>Why does my PC warn me when I install it?</b></summary>
+
+Warble isn’t signed by Microsoft or Apple, so your system checks with you the first time you open it.
+
+- **Windows:** on the blue SmartScreen window, choose **More info**, then **Run anyway**. Smart App Control blocks it
+  completely on some PCs.
+- **macOS:** open Warble once, then go to **System Settings**, **Privacy & Security** and choose **Open Anyway**.
+- **Linux:** allow the AppImage to run, or install the `.deb` on Ubuntu and Debian.
+
+Each [release](https://github.com/pjs/warble/releases/latest) shows how to check that your download was built from this code.
+
+</details>
+
+<details>
+<summary><b>What happens when nobody else is online?</b></summary>
+
+Your message waits on your PC and says so. It arrives when a friend comes online, or sooner through anyone in the room
+who already has it. A bot on a spare PC can keep a room going around the clock.
+
+</details>
+
+<details>
+<summary><b>How many people fit in a room?</b></summary>
+
+100 members to start with, and the room’s owner can raise that. Voice has no fixed limit. In bigger calls, one friend’s
+PC passes the sound along to everyone.
+
+</details>
+
+<details>
+<summary><b>How does the encryption work?</b></summary>
+
+Each room is an encrypted group, using a published standard called [MLS](https://www.rfc-editor.org/rfc/rfc9420.html). The
+keys stay on the devices of the people in it.
+
+- When someone joins or is removed, the room switches to new keys. A removed person can’t read anything sent after that.
+- Every call has its own keys, so a friend or relay that only passes a call along can’t hear it.
+- The keys use ML-KEM-1024 and ML-DSA-87, which are designed to hold up against future quantum computers.
+- Everyone in a room sees the same 30-digit code. If yours matches your friends’, nobody is listening in the middle.
+
+</details>
+
+## Build from source
+
+You need [Rust](https://rustup.rs). On Linux, also install the PipeWire and Wayland development packages, which on Ubuntu
+and Debian is:
+
+```sh
+sudo apt install clang cmake nasm pkg-config libasound2-dev libdbus-1-dev libpipewire-0.3-dev libudev-dev libwayland-dev
+```
+
+On Windows and macOS, install [CMake](https://cmake.org/download/) and [NASM](https://www.nasm.us) too. Then:
+
+```sh
+git clone https://github.com/pjs/warble
+cd warble
+cargo run --release
+```
+
+## Contributing
+
+[Bug reports](https://github.com/pjs/warble/issues/new?template=bug.yml) and [ideas](https://github.com/pjs/warble/issues/new?template=idea.yml) are welcome from everyone,
+and questions go in [Discussions](https://github.com/pjs/warble/discussions). Code changes are by invitation only, so start by sharing an idea.
+Commits need a [sign-off](DCO.txt), which `git commit -s` adds.
+
+## License
+
+Warble is free software, licensed under the [GNU General Public License version 3 or later](LICENSE), with an [additional
+permission](APP-STORE-EXCEPTION.md) that allows distribution through app stores. Contributions are accepted under the
+same terms with a [DCO](DCO.txt) sign-off. Copyright © The Warble Contributors.

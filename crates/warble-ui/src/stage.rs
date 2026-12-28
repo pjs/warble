@@ -43,6 +43,14 @@ impl<S> Stage<S> {
         }
     }
 
+    /// Shows the screen as it is a moment later, with everything that moves on its way.
+    pub fn step(&mut self, state: &mut S, view: impl Fn(&mut S) -> El<S>, by: f64) {
+        self.now += by;
+        self.ui.show(view(state), self.now);
+        self.asks(state);
+        self.ui.frame(self.now);
+    }
+
     fn asks(&mut self, state: &mut S) {
         for a in std::mem::take(&mut self.ui.asks) {
             if let Some(a) = self.ui.grant(a, state, self.now) {

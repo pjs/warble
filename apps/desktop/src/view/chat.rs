@@ -166,9 +166,11 @@ fn play_button(label: String, on: impl Fn(&mut App, &mut Cx) + 'static) -> El<Ap
 }
 
 fn attachment(a: &App, m: &Msg, chat: &Id, n: usize) -> El<App> {
+    // What keeps its shape needs a box around it, or it stays as tall as it would be with enough room.
+    let whole = |e: El<App>| div("").css("width:100%").kid(e);
     match &m.files[n] {
-        Att::Picture(f) => picture(m, chat, n, f),
-        Att::Clip(f) => clip(a, m, chat, n, f),
+        Att::Picture(f) => whole(picture(m, chat, n, f)),
+        Att::Clip(f) => whole(clip(a, m, chat, n, f)),
         Att::Link(l) => link(a, m, chat, n, l),
         Att::Ask(q) => bots::question(a, m, chat, n, q),
         Att::File(f) => file(a, m, chat, n, f),
@@ -382,7 +384,7 @@ fn pick_emoji(a: &mut App, c: &Cx, to: EmojiFor, o: Open) {
     a.open_named(c, what, Open { width: Some(324.0), ..o }, t!("Emoji"));
 }
 
-fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<El<App>> {
+pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<El<App>> {
     if a.person(&m.who).blocked {
         return None;
     }

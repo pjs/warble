@@ -70,7 +70,7 @@ fn quality(a: &App, u: &Id) -> El<App> {
 }
 
 /// The picture of a stream: what is live, or the last still of it.
-fn picture(s: &Stream, whole: bool, label: String) -> El<App> {
+pub fn picture(s: &Stream, whole: bool, label: String) -> El<App> {
     match (&s.video, &s.still) {
         (Some(v), _) => div("scene").body(Body::Video { of: v.clone(), cover: !whole }),
         (None, Some(p)) => div("scene").body(Body::Picture { of: p.clone(), cover: !whole }),
@@ -89,7 +89,7 @@ enum At {
     Full,
 }
 
-fn label(a: &App, u: &Id, s: &Stream) -> El<App> {
+pub fn label(a: &App, u: &Id, s: &Stream) -> El<App> {
     span("vlab hide")
         .kid(face_with(a, u, Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() }))
         .kid(span("el").kid(name(a, u)))

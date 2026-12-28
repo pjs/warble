@@ -140,7 +140,7 @@ fn drop_zone(e: El<App>, room: &Id, side: &Id) -> El<App> {
     })
 }
 
-fn room(a: &App, id: &Id) -> El<App> {
+pub fn room(a: &App, id: &Id) -> El<App> {
     let Some(r) = a.room(id) else { return div("") };
     let sel = a.cur == *id && a.view == View::App;
     let talkers: Vec<Id> = r.talkers().cloned().collect();
@@ -298,7 +298,7 @@ fn dm_row(a: &App, u: &Id) -> El<App> {
         .kid(calls.then(|| span("acts").kid(ib("phone", t!("Call")).click(move |a, c| a.ask_call(c, &u3)))))
 }
 
-fn voice_card(a: &App) -> Option<El<App>> {
+pub fn voice_card(a: &App) -> Option<El<App>> {
     if let Some(c) = &a.call {
         let answered = c.since.is_some();
         let p = a.person(&c.with);
