@@ -1,0 +1,21 @@
+[package]
+name = "warble-sync"
+description = "Rooms without a server: who is in one, what was said, and how two PCs agree on both"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The same version that OpenMLS names, because a program can hold only one SQLite.
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl", "fallible_uint"] }
+serde = { version = "1", features = ["derive", "rc"] }
+thiserror = "2"
+warble-crypto = { path = "../warble-crypto" }
+zeroize = "1.8"
+
+[lints]
+workspace = true
