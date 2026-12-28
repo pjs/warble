@@ -196,6 +196,38 @@ fn a_bot_on_another_machine() {
     tower.until("nobody is here any more", |p| p.fresh);
 }
 
+/// Two versions have to understand each other, because friends don't update on the same day. `WARBLE_OTHER` is the
+/// `warble-headless` of another one.
+#[test]
+#[ignore = "needs another version of Warble"]
+fn a_bot_of_another_version() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
+    let code = alice.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    let there = common::folder("Tower");
+    helper(&there);
+    let mut other = std::process::Command::new(std::env::var_os("WARBLE_OTHER").expect("WARBLE_OTHER isn't set"))
+        .env("WARBLE_DATA", there.join("data"))
+        .env("WARBLE_BOTS", there.join("bots-here"))
+        .env("WARBLE_CODE", code)
+        .spawn()
+        .unwrap();
+    alice.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    alice.send(Cmd::Bots(Do::Allow(true)));
+    let ready = |p: &&PersonView| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 6);
+    alice.within(60, "it is online with its commands", |p| p.people.values().any(|x| ready(&x)));
+    let bot = alice.people.values().find(ready).unwrap().id;
+    use_it(&alice, room, bot, "echo", vec![("Text", text("ho")), ("Times", text("1"))]);
+    assert_eq!(alice.reads(room, "ho").who, bot);
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 /// Plays a tone for a second when a person comes into voice.
 const SINGER: &str = r#"
 import math, struct

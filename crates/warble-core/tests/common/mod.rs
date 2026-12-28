@@ -33,6 +33,10 @@ pub struct Pc {
     pub rest: Vec<Event>,
 }
 
+pub fn folder(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("warble-{}-{name}-{:x}", std::process::id(), rand()))
+}
+
 pub fn config(dir: PathBuf, name: &str) -> Config {
     Config {
         bots: dir.join("bots-here"),
@@ -48,8 +52,7 @@ pub fn config(dir: PathBuf, name: &str) -> Config {
 
 impl Pc {
     pub fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("warble-{}-{name}-{:x}", std::process::id(), rand()));
-        Self::at(name, dir)
+        Self::at(name, folder(name))
     }
 
     pub fn at(name: &str, dir: PathBuf) -> Self {

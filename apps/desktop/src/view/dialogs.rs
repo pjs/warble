@@ -766,15 +766,6 @@ fn block(a: &App, u: &Id) -> El<App> {
 
 fn delete_message(a: &App, chat: &Id, msg: &Id) -> El<App> {
     let Some(m) = a.chat(chat).and_then(|c| c.msg(msg)) else { return div("") };
-    let text = if m.text.is_empty() {
-        m.files.first().map(|f| match f {
-            Att::File(f) | Att::Picture(f) | Att::Clip(f) => f.name.clone(),
-            Att::Link(l) => l.title.clone(),
-            Att::Ask(q) => q.title.clone(),
-        })
-    } else {
-        Some(m.text.clone())
-    };
     let (c, id) = (chat.clone(), msg.clone());
     let room = a.room(chat).is_some();
     let d = dialog(t!("Delete this message?"), 440.0)
@@ -783,7 +774,7 @@ fn delete_message(a: &App, chat: &Id, msg: &Id) -> El<App> {
             div("box row")
                 .css("gap:12px;padding:10px 12px;align-items:flex-start;margin-top:6px")
                 .kid(face(a, &m.who, 24.0))
-                .kid(span("f1").css("max-height:63px;overflow:hidden").kid(text)),
+                .kid(span("f1").css("max-height:63px;overflow:hidden").kid(crate::format::line(m))),
         );
     Foot::new().danger().ok(d, t!("Delete"), move |a, _| {
         a.shut();
