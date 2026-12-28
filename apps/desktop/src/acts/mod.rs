@@ -13,7 +13,8 @@ use warble_ui::Cx;
 
 use crate::app::{Act, App, Os, act};
 use crate::cmd::Cmd;
-use crate::dialog::Dlg;
+use crate::dialog::{Dlg, Scan};
+use crate::links;
 use crate::t;
 
 impl App {
@@ -145,6 +146,38 @@ impl App {
         match crate::links::kind(url) {
             Some(_) => self.open_link(c, url),
             None => self.browse(c, url),
+        }
+    }
+
+    /// The camera saw a code. One that means nothing here is passed over, so that a wrong one doesn't end the search.
+    pub fn scanned(&mut self, c: &mut Cx, text: &str) {
+        let Some(Dlg::Scan(what)) = self.dlg.clone() else { return };
+        match what {
+            Scan::Link => {
+                if links::kind(text).is_some() {
+                    self.shut();
+                    self.open_link(c, text);
+                }
+            }
+            Scan::Safety(who) => {
+                if text.len() != 60 || !text.bytes().all(|b| b.is_ascii_digit()) {
+                    return;
+                }
+                if self.safety.get(&who).is_some_and(|n| n.replace(' ', "") == text) {
+                    self.set_verified(&who, true);
+                } else {
+                    self.shut();
+                    let t = t!("That isn’t {name}’s code", name = self.name(&who));
+                    let t = self.toast(t);
+                    (t.icon, t.bad) = (Some("shield-alert"), true);
+                }
+            }
+            Scan::Device => {
+                if text.split_whitespace().count() == 12 {
+                    self.shut();
+                    self.send(Cmd::LinkHere(text.to_owned()));
+                }
+            }
         }
     }
 

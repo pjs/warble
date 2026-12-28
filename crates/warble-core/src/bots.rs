@@ -86,7 +86,8 @@ pub enum Tell {
     },
     Code {
         name: String,
-        words: Vec<&'static str>,
+        /// Such as `K7QM-4TXR-9WBN`.
+        code: String,
         until: i64,
     },
     /// A machine used the code.
@@ -756,7 +757,9 @@ impl Node {
 
     /// Turns this PC into a bot. The person signs out here first, so nobody seems to be around who isn't.
     pub fn become_bot(&mut self, code: &str) -> Res {
-        warble_crypto::codes::LinkSecret::from_words(code)?;
+        if !warble_crypto::codes::LinkSecret::is_code(code) {
+            return Err("this isn't a code for a bot".into());
+        }
         if self.own_devices() < 2 && self.kept.safe() == crate::api::Safe::Unsaved {
             return Err("save the recovery code first, because this is the only device you have".into());
         }

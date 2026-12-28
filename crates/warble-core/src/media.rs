@@ -493,6 +493,21 @@ impl Hub {
         out
     }
 
+    /// The stream of a device doesn't decode any more, so it has to start over with a picture that stands by itself.
+    pub fn broken(&self, from: &Hash) {
+        let mut s = self.state();
+        let (Some(me), Some(net)) = (s.me, s.net.clone()) else { return };
+        let Some(c) = &mut s.call else { return };
+        let o = c.orders.entry(*from).or_default();
+        if !o.may_ask(Instant::now()) {
+            return;
+        }
+        let level = o.level;
+        let route = c.routes.iter().find(|r| r.to == *from).map(|r| r.path.clone());
+        drop(s);
+        self.answer(&net, from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
+    }
+
     pub fn send_video(&self, f: &Frame) {
         let mut s = self.state();
         let Some(c) = &mut s.call else { return };

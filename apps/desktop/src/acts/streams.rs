@@ -38,6 +38,7 @@ impl App {
             title: s.title,
             game: kind == Source::Game,
             quality: name,
+            steps: Vec::new(),
             sound,
             watched_by: Vec::new(),
             video: None,
@@ -118,13 +119,12 @@ impl App {
         self.tune(who);
     }
 
-    /// Makes one stream large, or all the same size again. The second click of a double click is not another one.
-    pub fn pick_stream(&mut self, who: &Id, now: f64) {
-        if now - self.picked < 0.25 {
-            return;
+    /// Starts a stream. The second click of a double click doesn't do anything else to what is under the pointer by then.
+    pub fn start_stream(&mut self, who: &Id, now: f64) {
+        if now - self.picked >= 0.25 {
+            self.picked = now;
+            self.watch(who);
         }
-        self.picked = now;
-        self.large = if self.large.as_ref() == Some(who) { None } else { Some(who.clone()) };
     }
 
     // ---- windows of their own ----

@@ -42,6 +42,11 @@ pub fn ic_w(name: &'static str, size: f32, width: f32) -> El<App> {
     Element::new("svg", "ic").body(Body::Icon(src)).size(size, size).attr("aria-hidden", "true")
 }
 
+/// The name of a line icon, if there is one like that.
+pub fn icon_named(name: &str) -> Option<&'static str> {
+    LINES.with(|l| l.get_key_value(name).map(|(k, _)| *k))
+}
+
 /// The letter a name starts with.
 fn initial(name: &str) -> String {
     name.trim().chars().next().map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
@@ -72,8 +77,10 @@ pub fn room_art(name: &str, art: &Art, size: f32) -> El<App> {
 
 /// How a face looks.
 #[derive(Clone, Copy, Default)]
-pub struct Look {
+pub struct Look<'a> {
     pub size: f32,
+    /// The room it stands in, where people may have another picture. Empty anywhere else.
+    pub room: &'a str,
     /// Shows whether they are online.
     pub presence: bool,
     pub talk: bool,
@@ -87,7 +94,11 @@ pub fn face(a: &App, who: &str, size: f32) -> El<App> {
     face_with(a, who, Look { size, ..Look::default() })
 }
 
-pub fn face_with(a: &App, who: &str, l: Look) -> El<App> {
+pub fn face_in(a: &App, who: &str, room: &str, size: f32) -> El<App> {
+    face_with(a, who, Look { size, room, ..Look::default() })
+}
+
+pub fn face_with(a: &App, who: &str, l: Look<'_>) -> El<App> {
     let p = a.person(who);
     let s = l.size;
     let mut e = span("av")
@@ -99,13 +110,13 @@ pub fn face_with(a: &App, who: &str, l: Look) -> El<App> {
         e = e.css(format!("--avbg:{b}"));
     }
     let font = (s * 0.44).round();
-    e = match &p.art {
+    e = match a.art_in(who, l.room) {
         Art::Picture(of) => {
             e.kid(Element::new("svg", "").body(Body::Picture { of: of.clone(), cover: true }).css("border-radius:50%"))
         }
         art => e.kid(bold("").css(format!("--c:{};font-size:{font}px", p.color)).kid(match art {
             Art::Icon(n) => warble_ui::Kid::El(ic(n, 2.0 * (s * 0.29).round())),
-            _ => warble_ui::Kid::Text(initial(&p.name).into()),
+            _ => warble_ui::Kid::Text(initial(&a.name_in(who, l.room)).into()),
         })),
     };
     if l.presence {

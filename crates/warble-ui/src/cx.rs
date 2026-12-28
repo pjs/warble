@@ -109,6 +109,8 @@ pub enum Ask {
     /// Moves the focus this many buttons on in the menu that is open.
     Step(i32),
     Copy(String),
+    /// Puts a picture on the clipboard.
+    CopyPicture(crate::Picture),
     /// Pastes from the clipboard into the focused field.
     Paste,
     /// Types text into the focused field.

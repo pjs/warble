@@ -16,6 +16,7 @@ use warble_sync::room::Room;
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
 use crate::node::{Node, clock, cx};
+use crate::papers::{VERSION, Version};
 use crate::wire::{Beat, Signal};
 
 /// Someone counts as online for this long after the last sign of them.
@@ -38,10 +39,8 @@ pub struct Heard {
     pub again: bool,
     pub status: String,
     pub score: u32,
-    pub version: (u16, u16, u16),
+    pub version: Version,
 }
-
-pub const VERSION: (u16, u16, u16) = (0, 1, 0);
 
 impl Node {
     pub fn on_heard(&mut self, d: &Hash) {
@@ -67,6 +66,7 @@ impl Node {
                 host: self.hosting(&id),
                 score: self.host_score(),
                 version: VERSION,
+                notice: self.papers.notice(),
             };
             // Who is in voice is told at once and signed. The rest only shares the room's key.
             self.signal(&id, &Signal::Beat(beat), news == Some(id));
@@ -93,6 +93,7 @@ impl Node {
             self.net.hint(&from, Here { direct: vec![], relays: b.relays.clone() });
         }
         let changed = was != (h.bye, h.status.clone());
+        self.look_at_papers(&from, b.version, b.notice);
         if let Some(p) = self.places.get_mut(room) {
             let old = p.beats.insert(from, (b.clone(), Instant::now()));
             if old.is_none_or(|(o, _)| o.voice != b.voice || o.host != b.host) || b.bye {
@@ -243,7 +244,7 @@ impl Node {
             if let Some(l) = self.net.link(d) {
                 v.reach = Reach::Linked(l.way(), l.rtt().as_millis() as u32);
             } else if v.reach == Reach::Not && v.online {
-                v.reach = self.via(d).map_or(Reach::Not, Reach::Via);
+                v.reach = self.via(d).map_or(Reach::Not, |(who, ms)| Reach::Via(who, ms));
             }
             if self.is_near(d)
                 && let Some(h) = self.heard.get(d)
@@ -445,6 +446,9 @@ impl Node {
         }
         self.keep_dm(who)?;
         self.spread_profile(Some(&id))?;
+        if self.keeps.get::<Hash>("holds").is_some() {
+            self.tell_holder()?;
+        }
         Ok(id)
     }
 

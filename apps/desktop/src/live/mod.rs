@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The part between the screens and the rest: the core with its rooms and messages, the sound card, and the system.
+//!
+//! The screens change what they show at once and say what they want in a [`Cmd`]. What comes back always says how things
+//! stand, so it simply replaces what was there. Some things have no command at all: where you are in voice, whether you
+//! are muted, what you watch and what you write. Those are compared after everything that happens, and the core is told
+//! what is different.
+
+mod events;
+mod feed;
+mod ids;
+mod out;
+pub mod pictures;
+pub mod prefs;
+mod preview;
+mod sound;
+mod talk;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use warble_core::api::{self, ChatView, PersonView, RoomView, Talker};
+use warble_core::{Core, Event};
+use warble_crypto::Hash;
+use warble_media::{Clip, Fail, Image};
+use warble_sync::log::{FileKind, FileRef};
+use warble_ui::window::{Due, Edges, Pasted, Place as At, Program, Spec, State, Waker};
+use warble_ui::{Color, Cx, El};
+use warble_voice::Voice;
+
+use self::ids::Ids;
+use self::pictures::{Key, Pictures};
+use self::prefs::{Kept, Spot};
+use self::sound::Phone;
+use crate::app::{App, Net, Place, Update, View, act};
+use crate::cmd::Cmd;
+use crate::dialog::{Dlg, Door};
+use crate::model::{Id, Portrait};
+use crate::os::{self, System};
+use crate::start::Tries;
+use crate::{t, view, when};
+
+/// Something that another thread wants done here.
+pub type Job = Box<dyn FnOnce(&mut Live, &mut App) + Send>;
+
+/// What to do with the files that someone chose.
+type Picking = Box<dyn FnOnce(&mut Live, &mut App, os::Chosen)>;
+
+/// What wakes the windows.
+pub enum Wake {
+    Core(Event),
+    /// The helper has opened a picture, or couldn't.
+    Picture(Key, Result<Vec<Image>, Fail>),
+    Sound(warble_voice::News),
+    /// The stream from this computer.
+    Share(warble_screen::News),
+    System(os::News),
+    Do(Job),
+}
+
+/// How long after an update Warble goes back to the voice it was in, in milliseconds.
+const REJOIN: i64 = 3 * 60_000;
+
+/// What the core said last, as it said it.
+#[derive(Default)]
+struct Views {
+    rooms: HashMap<Hash, RoomView>,
+    chats: HashMap<Id, ChatView>,
+    /// Who is in the call of each conversation.
+    direct: HashMap<Hash, Vec<Talker>>,
+}
+
+/// What the core and the sound card were told last.
+#[derive(Default)]
+struct Said {
+    look: Option<Hash>,
+    drafts: HashMap<Id, (String, Option<Id>)>,
+    voice: Option<Place>,
+    call: Option<Id>,
+    /// The call that was asked for is there.
+    in_call: Option<Hash>,
+    asked_at: f64,
+    mute: (bool, bool),
+    watch: HashMap<Hash, u8>,
+    note: (String, String),
+    line: Option<(Option<u32>, bool)>,
+    sound: Option<warble_voice::Settings>,
+    under: Option<(HashSet<Hash>, u32)>,
+    typing: Option<(String, String)>,
+}
+
+/// An invite that is being used.
+struct Join {
+    link: String,
+    /// The name and picture to have there, if they are different ones.
+    nick: Option<(String, crate::cmd::Picked)>,
+    info: Option<api::InviteInfo>,
+}
+
+pub struct Live {
+    wake: Waker<Wake>,
+    core: Core,
+    voice: Option<Arc<Voice>>,
+    phone: Option<Arc<Phone>>,
+    system: System,
+    dir: PathBuf,
+    pictures: Pictures,
+    ids: Ids,
+    views: Views,
+    said: Said,
+    kept: Kept,
+    keep_at: f64,
+    todo: Rc<RefCell<Vec<Cmd>>>,
+    now: f64,
+    /// When you last typed something in the field for your name.
+    named: f64,
+    safe: api::Safe,
+    /// The bots that run in this app.
+    beside: HashSet<Hash>,
+    /// Which folder or person each bot in the list stands for.
+    bots: HashMap<Id, String>,
+    people: HashMap<Hash, PersonView>,
+    saved: HashMap<[u8; 32], PathBuf>,
+    /// The picture that is open over everything.
+    full: Option<[u8; 32]>,
+    /// The links of people who have no way to you yet.
+    strangers: HashMap<Id, String>,
+    /// The rooms and kinds that invites were asked for, in turn.
+    invites: Vec<(Id, bool)>,
+    join: Option<Join>,
+    /// The link that is being read.
+    reading: String,
+    /// The room to open as soon as it is there.
+    goto: Option<Hash>,
+    /// What to do again once the lock is open.
+    refused: Option<Cmd>,
+    last: Option<Cmd>,
+    used: Vec<api::FileUse>,
+    share: Option<warble_screen::Share>,
+    showing: Option<api::Showing>,
+    clips: HashMap<(Id, usize), Arc<Clip>>,
+    /// What the files in the message boxes are.
+    probed: HashMap<PathBuf, FileKind>,
+    /// Files to open or show once they are here.
+    opening: HashMap<[u8; 32], (Id, FileRef, out::Then)>,
+    beat: f64,
+    health: talk::Health,
+    camera: Option<os::Camera>,
+    /// What happens with the file that is being chosen, and how many times that was asked.
+    picking: Option<Picking>,
+    asked: u32,
+    /// Who gets the picture that is being opened.
+    framing: Option<Rc<dyn Fn(&mut App, Portrait)>>,
+    /// The next room that appears was made here, so it opens.
+    making: bool,
+    /// A command holds the talk key down.
+    commanded: bool,
+    /// The voice to go back to after an update.
+    rejoin: Option<(Id, Id)>,
+    /// Until the start has gone well.
+    tries: Option<Tries>,
+    minute: i64,
+    focused: HashSet<String>,
+}
+
+impl App {
+    /// The app with everything behind it.
+    pub fn start(up: Start, wake: Waker<Wake>) -> Self {
+        let Start { dir, core, mut events, mut kept, system, exe, tries, no_pictures, quiet } = up;
+        let to = wake.clone();
+        let _ = std::thread::Builder::new().name("events".into()).spawn(move || {
+            while let Some(e) = events.blocking_recv() {
+                to.wake(Wake::Core(e));
+            }
+        });
+        let opener = warble_media::Opener::new(exe, vec![warble_media::HELPER.into()]);
+        let mut pictures = Pictures::new(core.dir().to_owned(), opener, wake.clone());
+        pictures.off = no_pictures;
+        let todo = Rc::new(RefCell::new(vec![]));
+        let list = todo.clone();
+        let mut a = Self {
+            prefs: kept.prefs.clone(),
+            view: View::Setup,
+            core: Some(Rc::new(move |c| list.borrow_mut().push(c))),
+            rail: kept.rail,
+            mirror: kept.mirror,
+            system: os::name(),
+            bots_folder: os::nice(&os::bots_folder(&kept)),
+            talk_commands: kept.talk_commands,
+            no_stream_sound: !os::shares_sound(),
+            update: Update { own: !os::update::can(), ..Update::default() },
+            clock: when::now(),
+            hidden: quiet && system.can_hide(),
+            ..Self::default()
+        };
+        if kept.panel > 0.0 {
+            a.panel_width = kept.panel;
+        }
+        if !kept.often.is_empty() {
+            a.often.clone_from(&kept.often);
+        }
+        let rejoin =
+            kept.rejoin.take().filter(|r| (0..REJOIN).contains(&(a.clock - r.2))).map(|r| (r.0.into(), r.1.into()));
+        let saved = kept.saved.iter().filter_map(|(k, p)| Some((ids::unhex(k)?, p.clone()))).collect();
+        let mut l = Live {
+            wake: wake.clone(),
+            voice: None,
+            phone: None,
+            system,
+            dir,
+            pictures,
+            ids: Ids::default(),
+            views: Views::default(),
+            said: Said::default(),
+            kept,
+            keep_at: 0.0,
+            todo,
+            now: 0.0,
+            named: -10.0,
+            safe: api::Safe::default(),
+            beside: HashSet::new(),
+            bots: HashMap::new(),
+            people: HashMap::new(),
+            saved,
+            full: None,
+            strangers: HashMap::new(),
+            invites: vec![],
+            join: None,
+            reading: String::new(),
+            goto: None,
+            refused: None,
+            last: None,
+            used: vec![],
+            share: None,
+            showing: None,
+            clips: HashMap::new(),
+            probed: HashMap::new(),
+            opening: HashMap::new(),
+            beat: 0.0,
+            health: talk::Health::default(),
+            camera: None,
+            picking: None,
+            asked: 0,
+            framing: None,
+            making: false,
+            commanded: false,
+            rejoin,
+            tries: Some(tries),
+            minute: 0,
+            focused: HashSet::new(),
+            core,
+        };
+        l.start_sound();
+        l.settle(&mut a);
+        if no_pictures {
+            let t = a.toast(t!("Warble crashed twice while starting, so pictures are off until you open it again"));
+            (t.icon, t.until) = (Some("circle-alert"), None);
+        }
+        a.live = Some(Box::new(l));
+        a
+    }
+}
+
+/// What has to be there before the first window opens.
+pub struct Start {
+    pub dir: PathBuf,
+    pub core: Core,
+    pub events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    pub kept: Kept,
+    pub system: System,
+    /// This program, which also is the helper that opens files.
+    pub exe: PathBuf,
+    /// Counts starts that crash.
+    pub tries: Tries,
+    pub no_pictures: bool,
+    /// No window opens.
+    pub quiet: bool,
+}
+
+impl Live {
+    /// What friends with an older Warble get from here.
+    pub fn has_papers(&self, of: warble_core::papers::Shelf) {
+        self.core.has_papers(of);
+    }
+
+    fn send(&self, c: warble_core::Cmd) {
+        self.core.send(c);
+    }
+
+    /// Does something slow on a thread of its own, and what it leads to back here.
+    fn away<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, &mut App, T) + Send + 'static,
+    ) {
+        let wake = self.wake.clone();
+        let _ = std::thread::Builder::new().name("errand".into()).spawn(move || {
+            let r = work();
+            wake.wake(Wake::Do(Box::new(move |l, a| then(l, a, r))));
+        });
+    }
+
+    /// Everything that depends on the preferences.
+    fn settle(&mut self, a: &mut App) {
+        self.kept.prefs = a.prefs.clone();
+        self.kept.dirty = true;
+        self.system.settle(&a.prefs);
+        self.set_sound(a);
+        let bytes = |s: &str| {
+            let n = s.split(' ').next().and_then(|n| n.parse::<f64>().ok())?;
+            Some((n * if s.contains("GB") { 1e9 } else { 1e6 }) as u64)
+        };
+        let p = &a.prefs;
+        let each = if p.auto_download == "Never" { 0 } else { bytes(&p.auto_download).unwrap_or(25_000_000) };
+        self.send(warble_core::Cmd::Space { most: bytes(&p.disk), daily: bytes(&p.daily).unwrap_or(u64::MAX), each });
+        let most = p.upload.split(' ').next().and_then(|n| n.parse::<u32>().ok()).map_or(0, |n| n * 1000);
+        self.send(warble_core::Cmd::Helps(warble_core::Helping { forward: p.forward, most }));
+        self.send(warble_core::Cmd::HearRoom(p.under));
+        self.send(warble_core::Cmd::OpenPort(p.open_port));
+    }
+
+    fn keep(&mut self, a: &App) {
+        let k = &mut self.kept;
+        k.rail = a.rail && !a.narrow;
+        k.panel = a.panel_width;
+        k.mirror = a.mirror;
+        k.often.clone_from(&a.often);
+        k.save(&self.dir);
+    }
+
+    // ---- after everything that happens ----
+
+    fn tick(&mut self, a: &mut App, c: &mut Cx) -> Due {
+        self.now = a.now;
+        let mut changed = false;
+        loop {
+            let todo = std::mem::take(&mut *self.todo.borrow_mut());
+            if todo.is_empty() && a.choose.is_empty() && a.wishes.is_empty() {
+                break;
+            }
+            changed = true;
+            for x in todo {
+                self.last = Some(x.clone());
+                self.act(a, c, x);
+            }
+            for x in std::mem::take(&mut a.choose) {
+                self.choose(a, x);
+            }
+            a.grant_wishes(c);
+        }
+        if let Some((room, _)) = &self.rejoin
+            && a.net == Net::Ok
+            && a.room(room).is_some()
+            && let Some((room, side)) = self.rejoin.take()
+        {
+            a.join(&room, &side);
+            changed = true;
+        }
+        c.asks.append(&mut a.asks);
+        changed |= self.compare(a);
+        changed |= self.listen(a);
+        if a.toasts.iter().any(|t| t.until.is_some_and(|t| t <= a.now)) {
+            a.toasts.retain(|t| t.until.is_none_or(|t| t > a.now));
+            changed = true;
+        }
+        if a.hit.as_ref().is_some_and(|h| h.1 <= a.now) {
+            a.hit = None;
+            changed = true;
+        }
+        if a.now > 20.0
+            && let Some(t) = self.tries.take()
+        {
+            t.done();
+        }
+        let minute = a.clock / 60_000;
+        if minute != self.minute {
+            // A long gap means that the computer slept.
+            if self.minute > 0 && minute > self.minute + 2 {
+                self.send(warble_core::Cmd::Woke);
+            }
+            self.minute = minute;
+            self.pictures.sweep();
+            self.each_minute(a);
+            changed = true;
+        }
+        let seen = (a.rail && !a.narrow, a.panel_width, a.mirror);
+        if seen != (self.kept.rail, self.kept.panel, self.kept.mirror) || a.often != self.kept.often {
+            self.kept.dirty = true;
+        }
+        if self.kept.dirty && a.now >= self.keep_at {
+            self.keep(a);
+            self.keep_at = a.now + 2.0;
+        }
+        self.system.show(a);
+        let soon = [
+            a.toasts.iter().filter_map(|t| t.until).fold(f64::INFINITY, f64::min),
+            a.hit.as_ref().map_or(f64::INFINITY, |h| h.1),
+            a.now + (60_000 - a.clock.rem_euclid(60_000)) as f64 / 1000.0 + 0.05,
+            if self.kept.dirty { self.keep_at } else { f64::INFINITY },
+            self.next_beat(a),
+        ];
+        Due { next: soon.into_iter().reduce(f64::min), changed }
+    }
+
+    fn woken(&mut self, a: &mut App, w: Wake) {
+        match w {
+            Wake::Core(e) => self.heard(a, e),
+            Wake::Picture(k, r) => {
+                self.pictures.done(k.clone(), r);
+                self.fresh_picture(a, &k);
+            }
+            Wake::Sound(n) => self.on_sound(a, n),
+            Wake::Share(n) => self.on_share(a, n),
+            Wake::System(n) => self.on_system(a, n),
+            Wake::Do(f) => f(self, a),
+        }
+    }
+
+    /// Puts a picture that has just been opened wherever it belongs.
+    fn fresh_picture(&mut self, a: &mut App, k: &Key) {
+        if k.1 == pictures::Size::Small {
+            let has = |i: &warble_sync::members::Icon| matches!(i, warble_sync::members::Icon::File(f) if *ids::hex(&f.id) == *k.0);
+            let who: Vec<PersonView> = self.people.values().filter(|p| has(&p.face)).cloned().collect();
+            for p in who {
+                self.on_person(a, &p);
+                if self.ids.me == Some(p.id) {
+                    a.my_face = crate::model::Portrait::Kept(a.person(crate::model::ME).art.clone());
+                }
+            }
+            let rooms: Vec<RoomView> = self
+                .views
+                .rooms
+                .values()
+                .filter(|r| {
+                    has(&r.settings.icon)
+                        || r.nicks.iter().any(|n| has(&n.2))
+                        || r.emoji.iter().any(|e| *ids::hex(&e.1.id) == *k.0)
+                })
+                .cloned()
+                .collect();
+            for r in rooms {
+                self.on_room(a, &r);
+            }
+        } else {
+            let id = a.cur.clone();
+            self.show_chat(a, &id);
+        }
+    }
+
+    // ---- the windows ----
+
+    fn windows(&self, a: &App) -> Vec<(String, Spec)> {
+        let spot = |n: &str| self.kept.spots.get(n).copied().filter(|_| a.prefs.remember_windows || n == "main");
+        let place = |s: Option<Spot>| s.map_or(At::Any, |s| At::At(s.x, s.y));
+        let size = |s: Option<Spot>, usual: (f32, f32)| s.map_or(usual, |s| (s.w, s.h));
+        let main = spot("main");
+        let mut out = vec![(
+            "main".to_owned(),
+            Spec {
+                size: size(main, (1200.0, 800.0)),
+                place: place(main),
+                maximized: main.is_some_and(|s| s.maximized),
+                visible: !a.hidden,
+                full: a.full.is_some(),
+                ..Spec::default()
+            },
+        )];
+        if let Some(g) = a.grid.as_ref().filter(|g| !g.hidden) {
+            let s = spot("streams");
+            let title = a.room(&g.room).map_or_else(|| "Warble".to_owned(), |r| r.name.clone());
+            let spec = Spec {
+                title,
+                size: size(s, (960.0, 600.0)),
+                min: (360.0, 260.0),
+                place: place(s),
+                maximized: s.is_some_and(|s| s.maximized),
+                top: g.top,
+                ..Spec::default()
+            };
+            out.push(("streams".to_owned(), spec));
+        }
+        for (i, (u, p)) in a.pops.iter().enumerate() {
+            let name = format!("pop {u}");
+            let s = spot(&name);
+            // The first time, they line up below each other in the corner.
+            let corner = At::Corner(16.0, 92.0 + i as f32 * 262.0);
+            let spec = Spec {
+                title: format!("{} · Warble", a.name(u)),
+                size: size(s, (440.0, 248.0)),
+                min: (300.0, 169.0),
+                place: s.map_or(corner, |s| At::At(s.x, s.y)),
+                edges: Edges::Bare,
+                top: true,
+                through: p.through,
+                active: false,
+                clear: true,
+                hidden_from_capture: true,
+                floats: true,
+                ..Spec::default()
+            };
+            if p.through {
+                let at = s.map_or(At::Corner(196.0, 100.0 + i as f32 * 262.0), |s| At::At(s.x + 8.0, s.y + 8.0));
+                let back = Spec {
+                    title: "Warble".into(),
+                    size: (252.0, 40.0),
+                    min: (80.0, 30.0),
+                    place: at,
+                    edges: Edges::Bare,
+                    top: true,
+                    active: false,
+                    clear: true,
+                    hidden_from_capture: true,
+                    ..Spec::default()
+                };
+                out.push((format!("back {u}"), back));
+            }
+            out.push((name, spec));
+        }
+        out
+    }
+}
+
+/// Runs something with the live part taken out, so that both can change.
+macro_rules! live {
+    ($a:expr, $l:ident => $e:expr) => {
+        if let Some(mut $l) = $a.live.take() {
+            let r = $e;
+            $a.live = Some($l);
+            Some(r)
+        } else {
+            None
+        }
+    };
+}
+
+impl Program for App {
+    type Wake = Wake;
+
+    fn windows(&self) -> Vec<(String, Spec)> {
+        self.live.as_ref().map_or_else(|| vec![("main".into(), Spec::default())], |l| l.windows(self))
+    }
+
+    fn view(&mut self, window: &str, s: State) -> El<Self> {
+        self.dark_system = s.dark;
+        match window.split_once(' ') {
+            None if window == "main" => {
+                self.maximized = s.maximized;
+                self.fit(s.size);
+                view::main(self)
+            }
+            None => view::frame(self).kid(view::streams::window(self, s.maximized)),
+            Some(("pop", u)) => view::frame(self).kid(view::streams::pop(self, &u.into())),
+            Some((_, u)) => view::frame(self).kid(view::streams::pass_through(&u.into())),
+        }
+    }
+
+    fn woken(&mut self, w: Wake) {
+        live!(self, l => l.woken(self, w));
+    }
+
+    fn tick(&mut self, c: &mut Cx) -> Due {
+        self.now = c.now;
+        self.clock = when::now();
+        live!(self, l => l.tick(self, c)).unwrap_or_default()
+    }
+
+    fn close(&mut self, window: &str) {
+        match window.split_once(' ') {
+            None if window == "main" => {
+                if !self.prefs.background || self.view == View::Setup {
+                    self.leave();
+                    self.quit = true;
+                    return;
+                }
+                if self.live.as_ref().is_some_and(|l| l.system.can_hide()) {
+                    self.hide();
+                } else {
+                    self.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
+                }
+            }
+            None => self.streams_back(),
+            Some((_, u)) => self.unwatch(&u.into()),
+        }
+    }
+
+    fn files_over(&mut self, window: &str, files: &[PathBuf]) {
+        self.files_over = window == "main" && !files.is_empty() && self.view == View::App;
+    }
+
+    fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>) {
+        self.files_over = false;
+        if window == "main" && self.view == View::App {
+            live!(self, l => l.add_files(files));
+        }
+    }
+
+    fn pasted(&mut self, _: &str, what: Pasted) {
+        live!(self, l => match what {
+            Pasted::Files(f) => l.add_files(f),
+            Pasted::Image { width, height, rgba } => l.add_image(width, height, rgba),
+        });
+    }
+
+    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32)) {
+        let maximized = window == "main" && self.maximized;
+        live!(self, l => {
+            let s = l.kept.spots.entry(window.to_owned()).or_default();
+            if maximized {
+                s.maximized = true;
+            } else {
+                *s = Spot { x: at.0, y: at.1, w: size.0, h: size.1, maximized: false };
+            }
+            l.kept.dirty = true;
+        });
+    }
+
+    fn focused(&mut self, window: &str, on: bool) {
+        live!(self, l => {
+            if on { l.focused.insert(window.to_owned()) } else { l.focused.remove(window) }
+        });
+    }
+
+    fn back(&self, window: &str) -> Color {
+        if window != "main" {
+            return Color::from_hex("#111110").unwrap_or(Color::BLACK);
+        }
+        Color::from_hex(if self.dark() { "#1A1918" } else { "#FAF9F5" }).unwrap_or(Color::BLACK)
+    }
+
+    fn zoom(&self) -> f32 {
+        if self.prefs.large { 1.15 } else { 1.0 }
+    }
+
+    fn done(&self) -> bool {
+        self.quit
+    }
+}
+
+impl App {
+    /// Ends everything in order. The others see that you are gone.
+    pub fn stop(mut self) {
+        if let Some(mut l) = self.live.take() {
+            l.share = None;
+            l.clips.clear();
+            l.core.media().listen(None);
+            if let Some(v) = &l.voice {
+                v.call(None, false);
+            }
+            l.keep(&self);
+            if let Some(t) = l.tries.take() {
+                t.done();
+            }
+            l.core.close();
+            drop(l.system);
+        }
+    }
+}
+
+/// The door that an invite's info leads to.
+fn door(link: &str, i: &api::InviteInfo) -> Door {
+    Door { link: link.to_owned(), id: i.room.hex(), room: i.name.clone(), by: i.by.clone() }
+}
+
+/// Files that were pasted wait here until they are sent.
+fn pasted_dir(dir: &Path) -> PathBuf {
+    dir.join("pasted")
+}

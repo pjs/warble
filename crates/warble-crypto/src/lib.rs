@@ -14,6 +14,7 @@ pub mod identity;
 pub mod media;
 pub mod mls;
 pub mod pair;
+pub mod release;
 pub mod seal;
 pub mod vault;
 

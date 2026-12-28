@@ -5,7 +5,7 @@
 
 use warble_ui::{Ask, Cx, El, Kid, On};
 
-use super::art::{Look, app_icon, face, face_with, ic, still};
+use super::art::{Look, app_icon, face_in, face_with, ic, still};
 use super::parts::{btn, ib, slide, window_buttons, with_key};
 use super::shell::watchers;
 use super::tags::{Body, Element, aside, button, div, section, span};
@@ -23,7 +23,7 @@ fn info<'a>(a: &'a App, u: &str) -> Option<&'a Stream> {
 }
 
 fn name(a: &App, u: &str) -> String {
-    if u == ME { t!("You") } else { a.name(u) }
+    if u == ME { t!("You") } else { a.name_here(u) }
 }
 
 /// The side room someone is in.
@@ -56,9 +56,8 @@ fn quality(a: &App, u: &Id) -> El<App> {
     let l = now.split(',').next().filter(|l| !l.is_empty()).map_or_else(|| t!("Auto"), str::to_owned);
     let u = u.clone();
     button("vb").label(t!("Quality")).kid(l).click(move |a, c| {
-        let full = a.stream(&u).map(|s| s.quality.clone()).unwrap_or_default();
         let mut l = vec![(String::new(), t!("Auto"))];
-        l.extend(crate::app::steps(&full).into_iter().map(|q| (q.clone(), q)));
+        l.extend(a.stream(&u).iter().flat_map(|s| &s.steps).map(|q| (q.clone(), q.clone())));
         let items = l
             .into_iter()
             .map(|(v, l)| {
@@ -92,7 +91,7 @@ enum At {
 
 fn label(a: &App, u: &Id, s: &Stream) -> El<App> {
     span("vlab hide")
-        .kid(face_with(a, u, Look { size: 18.0, talk: a.talking(u), ..Look::default() }))
+        .kid(face_with(a, u, Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() }))
         .kid(span("el").kid(name(a, u)))
         .kid(span("el").css("opacity:.75").kid(s.title.clone()))
 }
@@ -130,7 +129,7 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
             vb("maximize", t!("Full screen")).click(move |a, _| a.full = Some(u.clone()))
         });
     }
-    let text = t!("{name} is sharing {title}", name = a.name(u), title = s.title);
+    let text = t!("{name} is sharing {title}", name = a.name_here(u), title = s.title);
     Some(
         div("vid")
             .cls_if(show, "show")
@@ -161,7 +160,7 @@ fn card(a: &App, u: &Id, go: String, icon: &'static str, on: impl Fn(&mut App, &
     let l = if me {
         t!("Show your stream")
     } else {
-        let l = format!("{go} {}, {}", a.name(u), s.title);
+        let l = format!("{go} {}, {}", a.name_here(u), s.title);
         side(a, u).map_or(l.clone(), |r| format!("{l}, {}", t!("in {name}", name = r)))
     };
     Some(
@@ -172,7 +171,11 @@ fn card(a: &App, u: &Id, go: String, icon: &'static str, on: impl Fn(&mut App, &
             .kid(span(if icon == "play" { "go solid" } else { "go" }).kid(ic(icon, 14.0)).kid(go))
             .kid(
                 span("vlab")
-                    .kid(face_with(a, u, Look { size: 18.0, talk: a.talking(u), ..Look::default() }))
+                    .kid(face_with(
+                        a,
+                        u,
+                        Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() },
+                    ))
                     .kid(span("nmx").kid(name(a, u)))
                     .kid(span("el").css("opacity:.75").kid(s.title.clone())),
             )
@@ -182,13 +185,13 @@ fn card(a: &App, u: &Id, go: String, icon: &'static str, on: impl Fn(&mut App, &
 
 fn watch_card(a: &App, u: &Id) -> Option<El<App>> {
     let who = u.clone();
-    card(a, u, t!("Watch"), "play", move |a, c| a.pick_stream(&who, c.now))
+    card(a, u, t!("Watch"), "play", move |a, c| a.start_stream(&who, c.now))
 }
 
 /// The small picture of a stream while another one is large.
 fn small(a: &App, u: &Id, on: impl Fn(&mut App) + 'static) -> Option<El<App>> {
     let s = info(a, u)?;
-    let l = if &**u == ME { t!("Focus your stream") } else { t!("Focus {name}", name = a.name(u)) };
+    let l = if &**u == ME { t!("Focus your stream") } else { t!("Focus {name}", name = a.name_here(u)) };
     Some(
         button("")
             .key(format!("small {u}"))
@@ -196,7 +199,11 @@ fn small(a: &App, u: &Id, on: impl Fn(&mut App) + 'static) -> Option<El<App>> {
             .kid(picture(s, false, String::new()))
             .kid(
                 span("vlab")
-                    .kid(face_with(a, u, Look { size: 16.0, talk: a.talking(u), ..Look::default() }))
+                    .kid(face_with(
+                        a,
+                        u,
+                        Look { size: 16.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() },
+                    ))
                     .kid(span("el xs").kid(name(a, u))),
             )
             .click(move |a, _| on(a)),
@@ -319,10 +326,11 @@ pub fn panel(a: &App) -> El<App> {
             btn("s g soft", t!("Hide")).label(t!("Hide your stream")).click(|a, _| a.hide_self())
         } else {
             btn("s g soft", t!("Stop watching"))
-                .label(t!("Stop watching {name}", name = a.name(u)))
+                .label(t!("Stop watching {name}", name = a.name_here(u)))
                 .click(move |a, _| a.unwatch(&u2))
         };
-        let look = Look { size: 24.0, behind: Some("var(--bg)"), talk: a.talking(u), ..Look::default() };
+        let look =
+            Look { size: 24.0, behind: Some("var(--bg)"), room: a.voice_room(), talk: a.talking(u), ..Look::default() };
         Some(
             div("").key(format!("one {u}")).css("min-width:0").kid(picture).kid(
                 div("row")
@@ -468,10 +476,10 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
             .css("width:56px"),
     );
     let top = div("ov tp")
-        .kid(face_with(a, u, Look { size: 18.0, talk: a.talking(u), ..Look::default() }))
+        .kid(face_with(a, u, Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() }))
         .kid(
             span("el sm b5 f1")
-                .kid(a.name(u))
+                .kid(a.name_here(u))
                 .kid(" ")
                 .kid(span("").css("opacity:.75;font-weight:400").kid(s.title.clone())),
         )
@@ -487,7 +495,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
         }
     }))
     .role("dialog")
-    .label(format!("{}, {}", a.name(u), s.title))
+    .label(format!("{}, {}", a.name_here(u), s.title))
     .kid(div("rz").on(On::Down, |_, c| c.ask(Ask::ResizeWindow(warble_ui::cx::Edge::SouthEast))))
 }
 
@@ -602,11 +610,11 @@ fn talkers(a: &App, not: &Id) -> El<App> {
     div("tks").attr("aria-hidden", "true").kids(a.mates().into_iter().filter(|u| u != not && !a.person(u).blocked).map(
         |u| {
             let on = a.talking(&u);
-            let look = Look { size: 24.0, talk: on, ..Look::default() };
+            let look = Look { size: 24.0, room: a.voice_room(), talk: on, ..Look::default() };
             span("tk1")
                 .key(u.clone())
                 .cls_if(on, "on")
-                .kid(span("").kid(face_with(a, &u, look)).kid(Element::new("b", "").kid(a.name(&u))))
+                .kid(span("").kid(face_with(a, &u, look)).kid(Element::new("b", "").kid(a.name_here(&u))))
         },
     ))
 }
@@ -616,7 +624,7 @@ pub fn full(a: &App) -> Option<El<App>> {
     let s = info(a, u)?;
     let top = div("ov tp")
         .css("padding:14px 16px 40px")
-        .kid(face(a, u, 24.0))
+        .kid(face_in(a, u, a.voice_room(), 24.0))
         .kid(span("b6").kid(name(a, u)))
         .kid(span("").css("opacity:.75").kid(s.title.clone()))
         .kid(span("f1"))
@@ -627,11 +635,6 @@ pub fn full(a: &App) -> Option<El<App>> {
         }
     });
     Some(div("fullv").kid(e).kid(Kid::El(talkers(a, u))))
-}
-
-/// The picture of a stream by itself, for a list of what is on.
-pub fn preview(s: &Stream) -> Option<El<App>> {
-    s.still.as_ref().map(|p| still(p, "scene"))
 }
 
 #[cfg(test)]

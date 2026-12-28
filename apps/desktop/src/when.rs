@@ -68,6 +68,18 @@ pub fn clock(ms: i64) -> String {
     }
 }
 
+/// A day the way files are named, such as `2026-12-28`.
+pub fn file_day(ms: i64) -> String {
+    let z = at(ms);
+    format!("{:04}-{:02}-{:02}", z.year(), z.month(), z.day())
+}
+
+/// A moment the way files are named, such as `2026-12-28 20.12.05`.
+pub fn file_name(ms: i64) -> String {
+    let z = at(ms);
+    format!("{} {:02}.{:02}.{:02}", file_day(ms), z.hour(), z.minute(), z.second())
+}
+
 /// The time of day without its half, for tight places.
 pub fn short(ms: i64) -> String {
     let t = clock(ms);

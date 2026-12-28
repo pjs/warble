@@ -1,0 +1,729 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! What the core says, one thing at a time.
+
+use std::collections::BTreeMap;
+
+use warble_core::api::{self, Event, Joining, Linking};
+use warble_core::bots::Tell;
+use warble_core::{Cmd as Do, Core};
+use warble_crypto::Hash;
+use warble_sync::log::FileKind;
+use warble_ui::Ask;
+use warble_voice::Sound;
+
+use super::{Join, Live, Wake, door};
+use crate::app::{App, Net, View, Waiting, act, dm};
+use crate::dialog::Dlg;
+use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};
+use crate::os::{self, Note};
+use crate::view::setup::Step;
+use crate::{dlg, t, when};
+
+/// What a refused thing is called on the screen.
+fn plain(why: &str) -> String {
+    let mut c = why.trim().trim_end_matches('.').chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+impl Live {
+    pub fn heard(&mut self, a: &mut App, e: Event) {
+        match e {
+            Event::Fresh => self.fresh(a),
+            Event::Me(v) => {
+                self.on_me(a, &v);
+                self.said.note = (a.me.note.clone(), a.me.clear.clone());
+                if v.bot.is_none() {
+                    self.system.stay(a, true);
+                }
+            }
+            Event::Person(v) => self.on_person(a, &v),
+            Event::Room(v) => self.on_room(a, &v),
+            Event::RoomGone(h) => self.on_room_gone(a, &h),
+            Event::Direct { who, voice } => self.on_direct(a, &who, voice),
+            Event::Online(yes) => {
+                a.net = if yes { Net::Ok } else { Net::Off };
+            }
+            Event::Chat(v) => self.on_chat(a, *v),
+            Event::Requests(l) => self.on_requests(a, l),
+            Event::Words(w) => a.seed = w.into_iter().map(str::to_owned).collect(),
+            Event::Unlocked(yes) => a.wishes.push(act(move |a, c| a.unlocked(c, yes))),
+            Event::NeedsLock => {
+                // The lock closed again in the meantime, so it asks once more and then does the same.
+                self.refused = self.last.take();
+                if let Some(again) = self.refused.take() {
+                    a.wishes.push(act(move |a, c| {
+                        let again = again.clone();
+                        a.lock(c, t!("Warble needs to know that it’s you."), move |a, _| {
+                            a.send(again.clone());
+                        });
+                    }));
+                }
+            }
+            Event::Linking(l) => self.on_linking(a, l),
+            Event::InviteInfo(r) => {
+                let link = self.reading.clone();
+                match r {
+                    Ok(i) => {
+                        let d = door(&link, &i);
+                        self.join = Some(Join { link, nick: None, info: Some(i) });
+                        a.wishes.push(act(move |a, c| a.at_door(c, d.clone())));
+                    }
+                    Err(why) => {
+                        let expired = why.contains("expired");
+                        a.bad_invite(if expired {
+                            t!("This invite has expired. Ask for a new one.")
+                        } else {
+                            t!("That isn’t a Warble invite.")
+                        });
+                    }
+                }
+            }
+            Event::DmInfo(r) => self.on_dm_info(a, r),
+            Event::Joining(j) => self.on_joining(a, j),
+            Event::InviteLink { room, link, .. } => {
+                let id = self.ids.chat(&room);
+                let at = self.invites.iter().position(|(r, _)| *r == id);
+                let history = at.is_some_and(|i| self.invites.remove(i).1);
+                a.invite_links.insert((id, history), link);
+            }
+            Event::DmLink(l) => a.my_link = l,
+            Event::Sent { chat, msg, text } => self.on_sent(a, chat, msg, &text),
+            Event::Told(t) => self.on_told(a, &t),
+            Event::Found { text, chat, hits } => {
+                let asked = match &a.dlg {
+                    Some(Dlg::Search(s)) => s.text == text && s.one.as_ref().and_then(|c| self.ids.hash(c)) == chat,
+                    _ => false,
+                };
+                if asked {
+                    let mut out = vec![];
+                    for (h, m) in &hits {
+                        let c = self.ids.chat(h);
+                        let id: Id = m.id.hex().into();
+                        out.push((c.clone(), self.message(a, &c, m, id, None, true)));
+                    }
+                    a.found = out;
+                }
+            }
+            Event::File { id, saved } => self.on_file(a, id, saved),
+            Event::Files(l) => {
+                self.used = l;
+                self.count_space(a);
+            }
+            Event::Ringing { who, on } => {
+                self.on_ring(a, &who, on);
+                let u = self.ids.person(&who);
+                if on && a.ringing.as_ref() == Some(&u) {
+                    let away = a.hidden || !self.focused.contains("main");
+                    self.system.call(a, &u, away);
+                } else if !on {
+                    self.system.call(a, &u, false);
+                }
+            }
+            Event::Moved { by, side } => {
+                self.play(Sound::Moved);
+                self.on_moved(a, &by, &side);
+            }
+            Event::InCall(Some(h)) => {
+                let want = a.voice.as_ref().and_then(|v| self.ids.hash(&v.room));
+                let want = want.or_else(|| a.call.as_ref().and_then(|c| self.ids.hash(&c.with)));
+                if want.is_none() || want == Some(h) {
+                    self.said.in_call = Some(h);
+                }
+            }
+            Event::InCall(None) => {
+                // While a new call is on its way, this is still about the one before.
+                if self.said.in_call.take().is_some() {
+                    if a.voice.is_some() || a.call.is_some() {
+                        self.play(Sound::Leave);
+                    }
+                    self.gone_from_call(a);
+                }
+            }
+            Event::Missed { who, out } => self.on_missed(a, &who, out),
+            Event::ClockOff(ms) => {
+                a.clock_off = (ms.abs() >= 60_000).then(|| {
+                    let by = when::lasted(ms.unsigned_abs() as f64 / 1000.0);
+                    if ms > 0 { t!("{time} ahead of", time = by) } else { t!("{time} behind", time = by) }
+                });
+            }
+            Event::NewerSeen { from, list } => {
+                let who = a.name(&self.ids.person(&from));
+                self.system.newer_seen(who, list);
+            }
+            Event::Notice(text) => self.system.notice(text, false),
+            Event::Weighed(n) => a.history_size = n,
+            Event::Exported(true) => a.toast(t!("Backup saved")).icon = Some("circle-check"),
+            Event::Exported(false) => a.toast(t!("The backup couldn’t be saved")).icon = Some("circle-alert"),
+            Event::Restored(r) => self.on_restored(a, r.is_ok()),
+            Event::RelayWorks(yes) => {
+                if yes {
+                    a.toast(t!("Your relay works")).icon = Some("circle-check");
+                } else {
+                    a.toast(t!("That relay didn’t answer")).icon = Some("circle-alert");
+                }
+            }
+            Event::SafetyNumber { who, number } => {
+                a.safety.insert(self.ids.person(&who), number);
+            }
+            Event::Bots(t) => self.on_bots(a, t),
+            Event::Refused(why) => {
+                log::warn!("refused: {why}");
+                a.toast(plain(&why)).icon = Some("circle-alert");
+            }
+            Event::Stopped => {}
+        }
+    }
+
+    /// Nobody is signed in here, or nobody any more.
+    fn fresh(&mut self, a: &mut App) {
+        let left = a.view == View::App;
+        self.ids = super::Ids::default();
+        self.views = super::Views::default();
+        self.said.voice = None;
+        self.said.call = None;
+        self.people.clear();
+        self.strangers.clear();
+        self.kept.order.clear();
+        let step = a.step;
+        *a = App {
+            os: a.os,
+            size: a.size,
+            now: a.now,
+            clock: a.clock,
+            dark_system: a.dark_system,
+            prefs: a.prefs.clone(),
+            core: a.core.clone(),
+            system: a.system.clone(),
+            bots_folder: a.bots_folder.clone(),
+            mics: std::mem::take(&mut a.mics),
+            speakers: std::mem::take(&mut a.speakers),
+            talk_commands: a.talk_commands,
+            no_stream_sound: a.no_stream_sound,
+            helper: a.helper,
+            update: a.update.clone(),
+            view: View::Setup,
+            filled: a.filled.clone(),
+            step: if matches!(step, Step::Running) { Step::Back } else { step },
+            hidden: a.hidden,
+            ..App::default()
+        };
+        if left {
+            a.step = Step::Start;
+        }
+    }
+
+    fn on_room_gone(&mut self, a: &mut App, h: &Hash) {
+        let id = self.ids.chat(h);
+        self.ids.rooms.remove(h);
+        self.views.rooms.remove(h);
+        self.views.chats.remove(&id);
+        self.said.drafts.remove(&id);
+        a.rooms.retain(|(r, _)| *r != id);
+        a.chats.remove(&id);
+        if let Some(u) = a.with(&id) {
+            a.dms.retain(|x| *x != u);
+        }
+        if a.voice.as_ref().is_some_and(|v| v.room == id) {
+            self.gone_from_call(a);
+        }
+        if a.cur == id || a.room_set == id && a.view == View::Room {
+            a.go(&a.home());
+        }
+    }
+
+    fn on_requests(&mut self, a: &mut App, l: Vec<api::RequestView>) {
+        a.requests = l.iter().map(|r| self.ids.person(&r.who)).collect();
+        a.dms.retain(|u| !a.requests.contains(u));
+        for r in l {
+            let u = self.ids.person(&r.who);
+            let color = super::feed::color(&r.who);
+            let p = a.edit(&u);
+            if p.name.is_empty() {
+                p.name = r.name;
+                color.clone_into(&mut p.color);
+            }
+            p.on = true;
+            p.detail = t!("Until you accept");
+            let id: Id = format!("request {u}").into();
+            let m = Msg { id, who: u.clone(), at: r.at, text: r.text, ..Msg::default() };
+            a.chat_mut(&dm(&u)).msgs = vec![m];
+        }
+        if &*a.cur == "req" && a.requests.is_empty() {
+            a.go(&a.home());
+        }
+    }
+
+    fn on_linking(&mut self, a: &mut App, l: Linking) {
+        let setup = a.view == View::Setup;
+        match l {
+            Linking::Code { words, until } => {
+                a.link_words = words.into_iter().map(str::to_owned).collect();
+                a.link_minutes = ((until - a.clock).max(0) as f64 / 60_000.0).round() as u32;
+            }
+            Linking::Digits => {
+                if matches!(a.dlg, Some(Dlg::LinkDevice { step: 0, .. })) {
+                    dlg!(a, Dlg::LinkDevice { step, digits, .. } => { *step = 1; digits.clear(); });
+                    a.asks.push(Ask::Focus("first".into(), false));
+                }
+            }
+            Linking::Show(d) => {
+                a.filled.digits = d;
+                a.filled.wrong = None;
+                a.step = Step::Digits;
+            }
+            Linking::Done(name) => {
+                if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
+                    a.shut();
+                    let t = if name.is_empty() { t!("Device linked") } else { t!("{name} linked", name = name) };
+                    a.toast(t).icon = Some("circle-check");
+                }
+            }
+            Linking::Wrong if setup => {
+                a.filled.asking = false;
+                a.filled.wrong = Some(if a.step == Step::Bot {
+                    t!("That code doesn’t work. Check it, or make a new one.")
+                } else {
+                    t!("Those words don’t work. Check them, or ask for a new code.")
+                });
+                if a.step == Step::Digits {
+                    a.step = Step::Words;
+                }
+            }
+            Linking::Failed if setup => {
+                a.filled.asking = false;
+                a.filled.wrong = Some(t!("Your other device can’t be reached. Get a new code and try again."));
+                if a.step == Step::Digits {
+                    a.step = Step::Words;
+                }
+            }
+            Linking::Wrong => dlg!(a, Dlg::LinkDevice { step, .. } => *step = 2),
+            Linking::Failed => {
+                if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
+                    a.shut();
+                    a.toast(t!("The other device went away")).icon = Some("circle-alert");
+                }
+            }
+        }
+    }
+
+    fn on_restored(&mut self, a: &mut App, yes: bool) {
+        if yes {
+            a.back = true;
+            return;
+        }
+        if let Some(Dlg::Import { bad, .. }) = &mut a.dlg {
+            *bad = true;
+            a.asks.push(Ask::Focus("first".into(), true));
+        } else {
+            a.filled.wrong = Some(t!("Those words don’t open this file."));
+        }
+    }
+
+    // ---- links that lead somewhere ----
+
+    fn on_dm_info(&mut self, a: &mut App, r: Result<api::DmInfo, &'static str>) {
+        let i = match r {
+            Ok(i) => i,
+            Err(_) => return a.bad_invite(t!("That link doesn’t work any more.")),
+        };
+        let u = self.ids.person(&i.who);
+        if &*u == ME {
+            a.toast(t!("That’s your own link"));
+            return;
+        }
+        if i.known {
+            self.send(Do::Direct(i.who));
+        } else {
+            self.strangers.insert(u.clone(), self.reading.clone());
+            let color = super::feed::color(&i.who);
+            let p = a.edit(&u);
+            if p.name.is_empty() {
+                p.name = i.name;
+                color.clone_into(&mut p.color);
+            }
+            p.asked = true;
+            p.on = true;
+        }
+        a.shut();
+        a.dm(&u);
+        a.asks.push(Ask::Focus("composer".into(), false));
+    }
+
+    fn on_joining(&mut self, a: &mut App, j: Joining) {
+        let info = self.join.as_ref().and_then(|j| j.info.clone());
+        let name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        let by = info.as_ref().map(|i| i.by.clone()).filter(|b| !b.is_empty());
+        let here = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. } | Dlg::Waiting { .. }));
+        let failed = |a: &mut App, why: String| {
+            a.waiting = None;
+            if here {
+                a.shut();
+            }
+            let t = a.toast(why);
+            (t.icon, t.until) = (Some("link"), None);
+        };
+        match j {
+            Joining::Looking => {
+                a.waiting = Some(Waiting { room: name, art: Art::Letter, names: vec![], admin: false, long: false });
+            }
+            Joining::Waiting => {
+                let names: Vec<String> = by.into_iter().collect();
+                a.waiting = Some(Waiting { room: name.clone(), art: Art::Letter, names, admin: true, long: false });
+                if here {
+                    a.wishes.push(act(App::ask_waiting));
+                }
+            }
+            Joining::In(room) => {
+                a.waiting = None;
+                self.goto = Some(room);
+                if let Some((name, face)) = self.join.take().and_then(|j| j.nick) {
+                    self.away(
+                        {
+                            let opener = self.pictures.opener.clone();
+                            move || super::out::pick(&opener, &face)
+                        },
+                        move |l, _, face| l.send(Do::Nick { room, name, face }),
+                    );
+                }
+                let what = match a.prefs.notify {
+                    Notify::All => Some(api::Tell::All),
+                    Notify::Nothing => Some(api::Tell::Nothing),
+                    Notify::Mentions => None,
+                };
+                if let Some(what) = what {
+                    self.send(Do::Notify { room, what });
+                }
+                if here {
+                    a.shut();
+                }
+                if self.ids.rooms.contains(&room) {
+                    self.goto = None;
+                    a.go(&self.ids.chat(&room));
+                }
+            }
+            Joining::Off => {
+                a.waiting = None;
+                if let Some(Dlg::JoinAs { step, .. }) = &mut a.dlg {
+                    *step = 2;
+                } else {
+                    failed(a, t!("The invite to {room} was turned off", room = name));
+                }
+            }
+            Joining::Expired => failed(a, t!("The invite to {room} has expired. Ask for a new one.", room = name)),
+            Joining::Full => failed(a, t!("{room} is full", room = name)),
+            Joining::Fake => failed(a, t!("That invite doesn’t lead to the room it names, so Warble didn’t join.")),
+        }
+    }
+
+    // ---- messages that came in ----
+
+    fn on_told(&mut self, a: &mut App, t: &api::Told) {
+        let chat = self.ids.chat(&t.chat);
+        let u = self.ids.person(&t.who);
+        let front = self.focused.contains("main") && !a.hidden;
+        if front && a.cur == chat && a.view == View::App {
+            return;
+        }
+        if a.prefs.quiet_in_games && !front && os::is_game_in_front() {
+            return;
+        }
+        if a.prefs.notify_sound {
+            self.play(Sound::Message);
+        }
+        if front {
+            return;
+        }
+        let who = a.name_in(&u, &chat);
+        let title = match a.room(&chat) {
+            Some(r) => t!("{name} in {room}", name = who, room = r.name),
+            None => who,
+        };
+        let text = if a.prefs.show_text { crate::format::plain(&t.text) } else { t!("New message") };
+        let face = a.person(&u).art.clone();
+        self.system.note(Note { id: chat.to_string(), title, text, chat: Some(chat), msg: Some(t.msg.hex()), face });
+    }
+
+    pub fn tell_missed(&mut self, a: &App, u: &Id) {
+        self.system.note(Note {
+            id: format!("missed {u}"),
+            title: a.name(u),
+            text: t!("Missed call"),
+            chat: Some(dm(u)),
+            msg: None,
+            face: a.person(u).art.clone(),
+        });
+    }
+
+    fn on_sent(&mut self, a: &App, chat: Hash, msg: Hash, text: &str) {
+        if !a.prefs.previews {
+            return;
+        }
+        let Some(url) = crate::format::first_link(text).filter(|u| u.starts_with("http")).map(str::to_owned) else {
+            return;
+        };
+        if crate::links::kind(&url).is_some() {
+            // Warble's own links are no pages.
+            return;
+        }
+        let (core, opener): (Core, _) = (self.core.clone(), self.pictures.opener.clone());
+        self.away(
+            move || super::preview::fetch(&url, &opener),
+            move |_, _, p| {
+                if let Some(p) = p {
+                    core.send(Do::Preview { chat, msg, preview: Some(Box::new(p)) });
+                }
+            },
+        );
+    }
+
+    // ---- files ----
+
+    pub fn count_space(&mut self, a: &mut App) {
+        let mut parts: [BTreeMap<Id, u64>; 3] = Default::default();
+        let mut total = 0;
+        for f in &self.used {
+            total += f.file.size;
+            for (by, p) in parts.iter_mut().enumerate() {
+                *p.entry(self.part(by, f)).or_default() += f.file.size;
+            }
+        }
+        let sorted = |p: BTreeMap<Id, u64>| {
+            let mut l: Vec<_> = p.into_iter().collect();
+            l.sort_by_key(|x| std::cmp::Reverse(x.1));
+            l
+        };
+        a.usage.total = total;
+        a.usage.free = os::free_space(self.core.dir());
+        a.usage.parts = parts.map(sorted);
+    }
+
+    /// Which line of the list a file belongs to: the chat, the person or the kind.
+    pub fn part(&self, by: usize, f: &api::FileUse) -> Id {
+        match by {
+            0 if self.ids.rooms.contains(&f.room) => self.ids.chat(&f.room),
+            0 => "direct".into(),
+            1 => self.ids.person(&f.by),
+            _ => match f.file.kind {
+                FileKind::Picture { .. } => "picture",
+                FileKind::Clip { .. } => "video",
+                FileKind::Sound { .. } => "audio",
+                FileKind::Other => "other",
+            }
+            .into(),
+        }
+    }
+
+    // ---- bots ----
+
+    fn on_bots(&mut self, a: &mut App, t: Tell) {
+        match t {
+            Tell::List(l) => {
+                self.bots.clear();
+                self.beside.clear();
+                a.bots.clear();
+                for b in l {
+                    let id: Id = match &b.person {
+                        Some(h) => self.ids.person(h),
+                        None => format!("folder {}", b.id).into(),
+                    };
+                    if let Some(h) = b.person.filter(|_| b.host.is_empty() && b.on) {
+                        self.beside.insert(h);
+                    }
+                    self.bots.insert(id.clone(), b.id);
+                    let known = b.person.is_some_and(|h| self.people.contains_key(&h));
+                    let p = a.edit(&id);
+                    if !known {
+                        p.name.clone_from(&b.name);
+                        p.art = Art::Icon("bot");
+                        let bot = Bot { owner: ME.into(), keeps: b.keeps, about: b.about, ..Bot::default() };
+                        p.bot = Some(bot);
+                    }
+                    if b.host.is_empty() {
+                        p.on = b.on && b.broken.is_none();
+                    }
+                    a.bots.push(MyBot {
+                        on: b.on,
+                        host: b.host,
+                        rooms: b.rooms.iter().map(|r| self.ids.chat(r)).collect(),
+                        fresh: b.fresh,
+                        broken: b.broken,
+                        log: b.log.into_iter().map(|(at, text)| (when::clock(at), text)).collect(),
+                        id,
+                    });
+                }
+            }
+            Tell::Made { .. } => {}
+            Tell::Code { code, .. } => dlg!(a, Dlg::NewBot(b) => b.code = code),
+            Tell::Asks { machine } => {
+                let (host, about) = machine.split_once('\n').unwrap_or((&machine, ""));
+                if let Some(Dlg::NewBot(b)) = &mut a.dlg {
+                    (b.host, b.host_about, b.step) = (host.to_owned(), about.to_owned(), 3);
+                } else {
+                    // Nobody is waiting for it here any more.
+                    self.send(Do::Bots(warble_core::bots::Do::Allow(false)));
+                }
+            }
+            Tell::Waiting => a.filled.asking = true,
+            Tell::Suggest { bot, command, param, text, options } => {
+                let bot = self.ids.person(&bot);
+                let Some(f) = a.form.as_mut().filter(|f| f.bot == bot && f.command.name == command) else { return };
+                let at = f.command.params.iter().position(|p| p.name == param);
+                if let Some(i) = at.filter(|i| f.values.get(*i) == Some(&text)) {
+                    f.command.params[i].options = options;
+                    f.hi = 0;
+                }
+            }
+            Tell::Log(line) => {
+                if let Some(b) = a.bots.iter_mut().find(|b| &*b.id == ME) {
+                    b.log.push((when::clock(a.clock), line));
+                } else {
+                    let log = vec![(when::clock(a.clock), line)];
+                    a.bots.push(MyBot { id: ME.into(), on: true, log, ..MyBot::default() });
+                }
+            }
+        }
+    }
+
+    // ---- the system ----
+
+    pub fn on_system(&mut self, a: &mut App, n: os::News) {
+        match n {
+            os::News::Key(name, down) => self.on_key(a, name, down),
+            os::News::Open => self.show_main(a),
+            os::News::Mute => a.toggle_mute(),
+            os::News::Deafen => a.toggle_deaf(),
+            os::News::StopSharing => a.stop_share(),
+            os::News::Settings => {
+                self.show_main(a);
+                if a.view != View::Setup {
+                    a.shut();
+                    a.settings("general");
+                }
+            }
+            os::News::Quit => {
+                if a.view == View::Setup {
+                    a.quit = true;
+                    return;
+                }
+                self.show_main(a);
+                a.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
+            }
+            os::News::Leave => a.leave(),
+            os::News::Chat(id, msg) => {
+                self.show_main(a);
+                a.shut();
+                if a.with(&id).is_some() || a.room(&id).is_some() {
+                    match msg {
+                        Some(m) => a.wishes.push(act(move |a, c| a.jump(c, &id, &m.as_str().into()))),
+                        None => a.go(&id),
+                    }
+                }
+            }
+            os::News::Reply(id, msg) => {
+                self.show_main(a);
+                a.shut();
+                if a.with(&id).is_some() || a.room(&id).is_some() {
+                    a.wishes.push(act(move |a, c| {
+                        a.go(&id);
+                        a.reply(c, &id, &msg.as_str().into());
+                    }));
+                }
+            }
+            os::News::MuteRoom(id) => {
+                if a.room(&id).is_some() {
+                    a.set_notify(&id, crate::model::Notify::Nothing);
+                }
+            }
+            os::News::Pressed(k) => {
+                if a.capture.is_some() {
+                    a.captured(&k);
+                }
+            }
+            os::News::NoKeys => a.talk_commands = true,
+            os::News::Talk(on) => {
+                let on = on.unwrap_or(!self.commanded);
+                self.commanded = on;
+                self.on_key(a, "Push to talk", on);
+            }
+            os::News::NoCamera => a.camera_blocked = true,
+            os::News::Scanned(text) => a.wishes.push(act(move |a, c| a.scanned(c, &text))),
+            os::News::Link(l) => {
+                self.show_main(a);
+                if a.view != View::Setup && !l.is_empty() {
+                    a.wishes.push(act(move |a, c| a.open_link(c, &l)));
+                }
+            }
+            os::News::Answer(u, yes) => {
+                if a.ringing.as_ref() == Some(&u) {
+                    if yes {
+                        self.show_main(a);
+                        a.answer(&u);
+                    } else {
+                        a.decline(&u);
+                    }
+                }
+            }
+            os::News::Unlocked(key) => match key {
+                Some(k) => self.send(Do::Unlock(api::Opens::System(k))),
+                None => {
+                    a.wishes.push(act(|a, c| a.unlocked(c, false)));
+                    a.pending = None;
+                }
+            },
+            os::News::Hidden(game) => a.wishes.push(act(move |a, c| {
+                if a.dlg.is_none() {
+                    a.ask(c, Dlg::TalkHelper { game: game.clone() });
+                }
+            })),
+            os::News::Helper(yes) => a.helper = yes,
+            os::News::Update(u) => {
+                let was = a.update.checking;
+                a.update = u;
+                if was && !a.update.checking && a.update.ready.is_none() && !a.update.stale {
+                    a.toast(t!("You have the latest version")).icon = Some("circle-check");
+                }
+            }
+        }
+    }
+
+    pub fn show_main(&mut self, a: &mut App) {
+        a.hidden = false;
+        a.asks.push(Ask::Front);
+    }
+
+    /// One of the shortcuts that work everywhere.
+    fn on_key(&mut self, a: &mut App, name: &str, down: bool) {
+        let inside = a.voice.is_some() || a.call.is_some();
+        match name {
+            "Push to talk" => {
+                if let Some(v) = &self.voice {
+                    v.talk(down);
+                }
+            }
+            "Talk to the room" => {
+                if let Some(v) = &self.voice {
+                    v.talk_to_room(down);
+                }
+            }
+            "Mute" if down && inside => a.toggle_mute(),
+            "Deafen" if down && inside => a.toggle_deaf(),
+            _ => {}
+        }
+    }
+
+    /// Things that are worth a look now and then.
+    pub fn each_minute(&mut self, a: &mut App) {
+        for (h, p) in &self.people {
+            let u = self.ids.person(h);
+            if let Some(x) = a.people.get_mut(&u).filter(|_| p.seen > 0) {
+                x.seen = when::ago(p.seen, a.clock);
+            }
+        }
+        if let Some(w) = &mut a.waiting {
+            // The clock of the wait isn't kept, so a day is counted from the start of the app.
+            w.long |= a.now > 86_400.0;
+        }
+    }
+}

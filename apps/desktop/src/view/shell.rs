@@ -89,7 +89,7 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
         .cls_if(!side.is_empty(), "in2")
         .click(move |a, c| open_person(a, c, &u1, Some(&r1), Open { side: true, ..Open::default() }))
         .menu(move |a, c| open_person(a, c, &u2, Some(&r2), Open::default()))
-        .kid(face_with(a, u, Look { size: 20.0, talk, ..Look::default() }))
+        .kid(face_with(a, u, Look { size: 20.0, room, talk, ..Look::default() }))
         .kid(span("el").css("flex:0 1 auto").kid(name.clone()))
         .kid(off.map(|i| ic(i, 14.0)))
         .kid(bot_tag(a, u, true))
@@ -1001,7 +1001,9 @@ pub fn shell(a: &App) -> El<App> {
                 .click(|a, c| app_menu(a, c)),
         )
     };
-    let lead = grip(div("lead")).cls_if(setup, "bare").kid(toggle).kid(word);
+    // macOS draws its three buttons there.
+    let lights = mac.then(|| div("lights").css("width:81px"));
+    let lead = grip(div("lead")).cls_if(setup, "bare").kid(lights).kid(toggle).kid(word);
     let bare = setup || (a.view == View::App && &*a.cur == "home");
     let fill = setup || a.view != View::App || matches!(&*a.cur, "home" | "req");
     let top = grip(div("head"))
@@ -1051,6 +1053,14 @@ fn update_row(a: &App, rail: bool) -> Option<El<App>> {
             button("nr").kid(ic("circle-alert", 18.0)).kid(span("nm").kid(l)).click(|a, _| a.settings("general"))
         });
     }
+    if a.update.ready.is_none() && a.update.newer.is_some() {
+        let l = t!("Update available");
+        return Some(if rail {
+            button("ri").label(l.clone()).tip(l).kid(ic("download", 18.0)).click(|a, _| a.settings("general"))
+        } else {
+            button("nr").kid(ic("download", 18.0)).kid(span("nm").kid(l)).click(|a, _| a.settings("general"))
+        });
+    }
     let next = a.update.ready.as_ref()?;
     let open = |a: &mut App, c: &mut warble_ui::Cx| {
         a.open_named(c, Popup::Update, Open { up: true, width: Some(292.0), ..Open::default() }, t!("Update"));
@@ -1088,14 +1098,4 @@ pub fn update_card(a: &App) -> El<App> {
                 }))
                 .kid(btn("s g", t!("Later")).click(|a, _| a.menu = None)),
         )
-}
-
-/// A bot's name next to a command. Kept here so every list writes it the same way.
-pub fn bot_line(a: &App, u: &Id) -> String {
-    bots::owner(a, u)
-}
-
-/// Someone's face next to their name, for lists that only show who.
-pub fn named(a: &App, u: &Id, size: f32) -> El<App> {
-    span("row").css("gap:8px").kid(face(a, u, size)).kid(span("el").kid(a.name(u)))
 }

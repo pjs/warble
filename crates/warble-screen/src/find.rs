@@ -50,6 +50,11 @@ pub fn list() -> Res<Vec<Found>> {
     Ok(all)
 }
 
+/// Whether the sound of what is shared can go along without the voices of the call.
+pub fn shares_sound() -> bool {
+    sys::shares_sound()
+}
+
 pub struct What<'a> {
     pub id: &'a str,
     pub kind: Kind,

@@ -80,6 +80,8 @@ pub struct Ui<S> {
     over: Option<u64>,
     rest: Option<(u64, f64)>,
     pub tip: Option<u64>,
+    /// When a moving picture shows its next frame.
+    pub(crate) next: std::cell::Cell<f64>,
     /// Text dragged along with the pointer.
     pub carried: Option<String>,
     want_focus: Option<(String, bool)>,
@@ -107,6 +109,7 @@ impl<S> Ui<S> {
             over: None,
             rest: None,
             tip: None,
+            next: std::cell::Cell::new(f64::INFINITY),
             carried: None,
             want_focus: None,
             want_scroll: None,
@@ -213,10 +216,8 @@ impl<S> Ui<S> {
             let t = now - e.touched;
             now + 0.53 - t.rem_euclid(0.53)
         });
-        match (tip, caret) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let next = tip.into_iter().chain(caret).fold(self.next.get(), f64::min);
+        next.is_finite().then_some(next)
     }
 
     fn flags(&mut self) {

@@ -94,6 +94,8 @@ pub enum Way {
     Lan,
     #[default]
     Direct,
+    /// The same, over IPv6.
+    DirectV6,
     Relay,
 }
 
@@ -253,6 +255,8 @@ struct Shared {
     streams: mpsc::Sender<(Hash, Vec<u8>, RecvStream)>,
     known: watch::Sender<Vec<[u8; 32]>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Keeps the router's port open.
+    router: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// What comes in, sorted by how much it hurries.
@@ -328,6 +332,7 @@ impl Net {
         let known = watch::Sender::new(vec![]);
         let shared = Shared {
             endpoint,
+            router: Mutex::default(),
             address: *secret.public().as_bytes(),
             key: o.key,
             device: o.device,
@@ -344,7 +349,6 @@ impl Net {
         let net = Self(Arc::new(shared));
         let mut tasks = vec![tokio::spawn(net.clone().accept()), tokio::spawn(net.clone().watch_here())];
         if o.outside {
-            tasks.push(tokio::spawn(net.clone().ask_router()));
             tasks.push(tokio::spawn(net.clone().look_around()));
         }
         *net.0.tasks.lock().expect("nobody panics here") = tasks;
@@ -470,6 +474,7 @@ impl Net {
     }
 
     pub async fn stop(&self) {
+        self.open_port(false);
         for t in self.0.tasks.lock().expect("nobody panics here").drain(..) {
             t.abort();
         }
@@ -686,7 +691,17 @@ impl Net {
         }
     }
 
-    /// Asks the router to let others in. Without a relay, iroh doesn't.
+    /// Whether the router is asked to let others in. The port closes by itself some time after nobody asks any more.
+    pub fn open_port(&self, yes: bool) {
+        let mut r = self.0.router.lock().expect("nobody panics here");
+        if yes && r.is_none() && self.0.outside {
+            *r = Some(tokio::spawn(self.clone().ask_router()));
+        } else if !yes && let Some(t) = r.take() {
+            t.abort();
+        }
+    }
+
+    /// Without a relay, iroh doesn't do this.
     async fn ask_router(self) {
         let client = portmapper::Client::default();
         let Some(port) = NonZeroU16::new(self.port()) else { return };
@@ -728,6 +743,7 @@ fn way(c: &Connection) -> Option<Way> {
     Some(match p.remote_addr() {
         TransportAddr::Ip(a) if is_private(a.ip()) => Way::Lan,
         TransportAddr::Relay(_) => Way::Relay,
+        TransportAddr::Ip(a) if a.is_ipv6() => Way::DirectV6,
         _ => Way::Direct,
     })
 }

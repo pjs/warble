@@ -14,6 +14,7 @@ use warble_sync::room::Msg;
 
 use crate::api::{Command, Showing};
 use crate::hold::{Copy, HeldBag};
+use crate::papers::Version;
 
 /// Between two linked devices.
 #[derive(Serialize, Deserialize)]
@@ -118,7 +119,9 @@ pub struct Beat {
     pub host: Option<Hash>,
     /// How good a host it would be.
     pub score: u32,
-    pub version: (u16, u16, u16),
+    pub version: Version,
+    /// The number of the newest notice about updates that it has.
+    pub notice: u64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

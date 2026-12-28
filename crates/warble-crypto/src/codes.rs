@@ -39,6 +39,9 @@ pub fn safety_number(a: &Hash, b: &Hash) -> String {
     if a <= b { format!("{a} {b}") } else { format!("{b} {a}") }
 }
 
+/// The letters and digits of a bot's code. None of them is easily taken for another.
+const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
 /// What a link code holds: 132 bits as 12 words, or 256 bits in a QR code.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct LinkSecret(Vec<u8>);
@@ -79,6 +82,40 @@ impl LinkSecret {
             }
         }
         if n == 132 { Ok(Self(out.to_vec())) } else { Err(Error::Words) }
+    }
+
+    /// For a bot on another computer, which may have nothing but a line to type in: a code such as `K7QM-4TXR-9WBN`. It
+    /// has only 60 bits, so trying one takes as much work as trying a passphrase.
+    pub fn typed() -> Result<(Self, String)> {
+        let r: [u8; 12] = random();
+        let c: Vec<u8> = r.iter().map(|b| LETTERS[usize::from(b % 32)]).collect();
+        let code = c.chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("-");
+        Ok((Self::from_code(&code)?, code))
+    }
+
+    /// The letters of such a code, if it is one. Spaces and small letters are fine, and look-alikes are put right.
+    fn letters(text: &str) -> Option<String> {
+        let c: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .map(|c| match c.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                c => c,
+            })
+            .collect();
+        (c.len() == 12 && c.bytes().all(|b| LETTERS.contains(&b))).then_some(c)
+    }
+
+    pub fn is_code(text: &str) -> bool {
+        Self::letters(text).is_some()
+    }
+
+    pub fn from_code(text: &str) -> Result<Self> {
+        let c = Self::letters(text).ok_or(Error::Words)?;
+        // Everyone who has the code has to get the same secret, and there is nothing else to tell apart.
+        let k = crate::vault::stretch(&c, b"warble bot code warble bot code ", crate::vault::Cost::STANDARD)?;
+        Ok(Self(k.to_vec()))
     }
 
     pub fn from_bytes(b: &[u8]) -> Self {
@@ -125,5 +162,15 @@ mod tests {
         assert!(LinkSecret::from_words("abandon ability").is_err());
         assert!(LinkSecret::from_words(&["abandon"; 13].join(" ")).is_err());
         assert!(LinkSecret::from_words(&["warble"; 12].join(" ")).is_err());
+    }
+
+    #[test]
+    fn a_code_to_type() {
+        let (s, code) = LinkSecret::typed().unwrap();
+        assert_eq!(code.len(), 14);
+        assert!(LinkSecret::is_code(&code));
+        assert_eq!(LinkSecret::from_code(&code.to_lowercase().replace('-', " ")).unwrap().0, s.0);
+        assert!(LinkSecret::is_code("K7QM-4TXR-9WBN") && LinkSecret::is_code("O7qm4txr9wbL"));
+        assert!(!LinkSecret::is_code("K7QM-4TXR-9WB") && !LinkSecret::is_code("K7QM-4TXR-9WBU"));
     }
 }

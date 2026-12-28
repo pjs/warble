@@ -7,12 +7,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use warble_crypto::file::{SEALED_PIECE, new_key, open, seal, sealed_size};
+use warble_crypto::file::{PIECE, Pieces, SEALED_PIECE, new_key, open, seal, sealed_size};
 use warble_crypto::{Hash, pack, unpack};
 use warble_net::Request;
 use warble_sync::log::{FileKind, FileRef, What};
@@ -41,6 +42,7 @@ pub type FileId = [u8; 32];
 #[derive(Serialize, Deserialize)]
 pub enum Wanted {
     File { id: FileId, from: u64 },
+    Paper(crate::papers::Paper),
 }
 
 /// A file this device is trying to get.
@@ -72,6 +74,9 @@ pub struct Files {
     today: (i64, HashMap<Hash, u64>),
     most: Option<u64>,
     daily: u64,
+    each: u64,
+    /// Pictures of people and rooms that were looked for already.
+    icons: HashSet<FileId>,
     checked: Option<Instant>,
 }
 
@@ -156,6 +161,47 @@ pub fn open_file(dir: &Path, f: &FileRef) -> Res<Vec<u8>> {
     Ok(out)
 }
 
+/// Reads any part of a file that is here, without opening the rest.
+pub struct Reader {
+    file: Mutex<(std::fs::File, u64, Vec<u8>)>,
+    pieces: Pieces,
+    size: u64,
+}
+
+impl Reader {
+    pub fn open(dir: &Path, f: &FileRef) -> Res<Self> {
+        let file = std::fs::File::open(place(dir, &f.id))?;
+        Ok(Self { file: Mutex::new((file, u64::MAX, vec![])), pieces: Pieces::new(&f.key), size: f.size })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Fills as much of `to` as the piece at this place holds.
+    pub fn read_at(&self, at: u64, to: &mut [u8]) -> std::io::Result<usize> {
+        if at >= self.size || to.is_empty() {
+            return Ok(0);
+        }
+        let mut s = self.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (file, open, piece) = &mut *s;
+        let n = at / PIECE as u64;
+        if *open != n {
+            *open = u64::MAX;
+            piece.clear();
+            file.seek(SeekFrom::Start(n * SEALED_PIECE as u64))?;
+            file.take(SEALED_PIECE as u64).read_to_end(piece)?;
+            let last = n == (self.size - 1) / PIECE as u64;
+            self.pieces.open(n, last, piece).map_err(std::io::Error::other)?;
+            *open = n;
+        }
+        let from = piece.get((at % PIECE as u64) as usize..).unwrap_or_default();
+        let len = from.len().min(to.len());
+        to[..len].copy_from_slice(&from[..len]);
+        Ok(len)
+    }
+}
+
 /// Decrypts a file that is here to somewhere else. It never replaces anything: if the name is taken, the new file gets
 /// a number. Gives back where it went.
 pub fn open_file_to(dir: &Path, f: &FileRef, to: &Path) -> Res<PathBuf> {
@@ -218,6 +264,8 @@ impl Files {
             today: store.get("today")?.unwrap_or_default(),
             most: store.get("space")?.unwrap_or_default(),
             daily: store.get("daily")?.unwrap_or(DAILY),
+            each: store.get("each")?.unwrap_or(SMALL),
+            icons: HashSet::new(),
             checked: None,
         })
     }
@@ -256,7 +304,7 @@ impl Node {
             }
             let bot = self.account.bot.is_some();
             let used = self.used_today(who);
-            if f.size <= SMALL && (bot || used + f.size <= self.files.daily) && !self.is_blocked(who) {
+            if f.size <= self.files.each && (bot || used + f.size <= self.files.daily) && !self.is_blocked(who) {
                 *self.files.today.1.entry(*who).or_default() += f.size;
                 self.store.set("today", &self.files.today)?;
                 self.want(f, who, room, false)?;
@@ -321,6 +369,15 @@ impl Node {
         Ok(())
     }
 
+    /// The icon of a room and its emoji.
+    pub fn want_room(&mut self, room: &Hash) -> Res {
+        let Some(l) = self.list(room) else { return Ok(()) };
+        let (icon, by) = (l.settings.icon.clone(), self.me.id);
+        let emoji: Vec<(FileRef, Hash)> = l.emoji.values().cloned().collect();
+        self.want_icon(&icon, &by, room)?;
+        emoji.iter().try_for_each(|(f, by)| self.want_small(f, by, room))
+    }
+
     /// Someone's picture, a room's, or an emoji. Those always load.
     pub fn want_icon(&mut self, i: &Icon, who: &Hash, room: &Hash) -> Res {
         let Icon::File(f) = i else { return Ok(()) };
@@ -328,7 +385,11 @@ impl Node {
     }
 
     pub fn want_small(&mut self, f: &FileRef, who: &Hash, room: &Hash) -> Res {
-        if f.size > ICON || self.store.file(&f.id)?.is_some_and(|s| s.here) || self.files.wants.contains_key(&f.id) {
+        if f.size > ICON
+            || !self.files.icons.insert(f.id)
+            || self.store.file(&f.id)?.is_some_and(|s| s.here)
+            || self.files.wants.contains_key(&f.id)
+        {
             return Ok(());
         }
         let own = self.places.get(&self.account.own).map_or(0, |p| p.room.n);
@@ -531,7 +592,11 @@ impl Node {
     // ---- giving them ----
 
     pub fn on_asked(&mut self, d: &Hash, what: &[u8], r: Request) {
-        let Ok(Wanted::File { id, from }) = unpack::<Wanted>(what) else { return };
+        let (id, from) = match unpack::<Wanted>(what) {
+            Ok(Wanted::File { id, from }) => (id, from),
+            Ok(Wanted::Paper(p)) => return self.give_paper(p, r),
+            Err(_) => return,
+        };
         let here = self.store.file(&id).ok().flatten().is_some_and(|s| s.here);
         let path = here.then(|| place(&self.dir, &id));
         let own = self.known.get(d).is_none_or(|k| k.person == self.me.id) || self.is_beside(d);
@@ -657,14 +722,17 @@ impl Node {
     fn make_space(&mut self) -> Res {
         let free = fs4::available_space(&self.dir).unwrap_or(u64::MAX);
         let all = fs4::total_space(&self.dir).unwrap_or(0);
-        let mut over = (all / 10).saturating_sub(free);
+        let tight = (all / 10).saturating_sub(free);
         let mut files: Vec<_> = self.store.files()?.into_iter().filter(|f| f.here).collect();
-        if let Some(m) = self.files.most {
-            let used: u64 = files.iter().map(|f| sealed_size(f.file.size)).sum();
-            over = over.max(used.saturating_sub(m));
-        }
+        let used: u64 = files.iter().map(|f| sealed_size(f.file.size)).sum();
+        let much = self.files.most.map_or(0, |m| used.saturating_sub(m));
+        let mut over = tight.max(much);
         if over == 0 {
             return Ok(());
+        }
+        if much == 0 {
+            // A file that was just opened doesn't vanish because something else fills the disk.
+            files.retain(|f| self.now - f.used > 60 * 60_000);
         }
         files.retain(|f| f.by != self.me.id && f.file.size > 0 && f.room != self.places[&self.account.own].room.n);
         files.sort_by_key(|f| std::cmp::Reverse(f.used));
@@ -698,8 +766,9 @@ impl Node {
         Ok(())
     }
 
-    pub fn set_space(&mut self, most: Option<u64>, daily: u64) -> Res {
-        (self.files.most, self.files.daily, self.files.checked) = (most, daily, None);
+    pub fn set_space(&mut self, most: Option<u64>, daily: u64, each: u64) -> Res {
+        (self.files.most, self.files.daily, self.files.each, self.files.checked) = (most, daily, each, None);
+        self.store.set("each", &each)?;
         self.store.set("space", &most)?;
         Ok(self.store.set("daily", &daily)?)
     }

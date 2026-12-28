@@ -20,12 +20,13 @@ use warble_sync::room::{self, Me, Out, Room, To};
 use warble_sync::store::Store;
 
 use crate::account::{Account, Kept, Secrets, kept};
-use crate::api::{Cmd, Event, PersonView, RoomView};
+use crate::api::{Cmd, Event, PersonView, RoomView, Talker};
 use crate::calls::Calls;
 use crate::doors::Doors;
 use crate::files::Files;
 use crate::ladder::Ladder;
 use crate::own::Keeps;
+use crate::papers::Papers;
 use crate::people::Heard;
 use crate::wire::{Beat, Signal, Wire};
 use crate::{Config, Fail, Helping, Machine, Res, media};
@@ -164,6 +165,7 @@ pub struct Node {
     pub jobs: Jobs,
     pub out: mpsc::UnboundedSender<Event>,
     pub hub: Arc<media::Hub>,
+    pub papers: Papers,
     /// The time for dating things: the clock, set right by the friends' clocks if it is off.
     pub now: i64,
     pub shift: i64,
@@ -177,6 +179,8 @@ pub struct Node {
     pub dirty: Dirty,
     pub sent_people: HashMap<Hash, PersonView>,
     pub sent_rooms: HashMap<Hash, RoomView>,
+    pub sent_direct: HashMap<Hash, Vec<Talker>>,
+    pub sent_online: Option<bool>,
     pub files: Files,
     pub calls: Calls,
     pub doors: Doors,
@@ -201,6 +205,7 @@ pub async fn run(
     mut todo: mpsc::UnboundedReceiver<Cmd>,
     out: mpsc::UnboundedSender<Event>,
     hub: Arc<media::Hub>,
+    shelf: crate::papers::Shared,
 ) {
     loop {
         match Account::load(&store) {
@@ -217,7 +222,7 @@ pub async fn run(
                 break;
             }
         }
-        match Node::start(&c, store, out.clone(), hub.clone()).await {
+        match Node::start(&c, store, out.clone(), hub.clone(), shelf.clone()).await {
             Ok((mut n, incoming, work)) => {
                 n.serve(incoming, work, &mut todo).await;
                 let end = n.end.take();
@@ -237,6 +242,12 @@ pub async fn run(
     let _ = out.send(Event::Stopped);
 }
 
+/// Whether the system knows a way to the internet. Nothing is sent to find out.
+fn has_route() -> bool {
+    let to = |here: &str, there: &str| std::net::UdpSocket::bind(here).and_then(|s| s.connect(there)).is_ok();
+    to("0.0.0.0:0", "192.0.2.1:9") || to("[::]:0", "[2001:db8::1]:9")
+}
+
 pub fn clock() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -247,6 +258,7 @@ impl Node {
         store: Store,
         out: mpsc::UnboundedSender<Event>,
         hub: Arc<media::Hub>,
+        shelf: crate::papers::Shared,
     ) -> Res<(Self, warble_net::Incoming, mpsc::UnboundedReceiver<Job>)> {
         let account = Account::load(&store)?.ok_or("nobody is signed in")?;
         let me = account.me();
@@ -274,6 +286,13 @@ impl Node {
         let kept = kept(&store)?;
         let helps = store.get("helps")?.unwrap_or_default();
         hub.start(me.device, net.clone());
+        let who = |n: String| crate::own::hash(n.split_once(' ')?.1);
+        for (n, v) in store.all::<u32>("volume ")? {
+            who(n).into_iter().for_each(|w| hub.volume(&w, v));
+        }
+        for (n, yes) in store.all::<bool>("hush ")? {
+            who(n).into_iter().for_each(|w| hub.hush(&w, yes));
+        }
         let mut n = Self {
             dir: c.dir.clone(),
             bots_dir: c.bots.clone(),
@@ -287,6 +306,7 @@ impl Node {
             jobs: Jobs(jobs),
             out,
             hub,
+            papers: Papers::new(shelf),
             now,
             shift: 0,
             places,
@@ -307,6 +327,8 @@ impl Node {
             },
             sent_people: HashMap::new(),
             sent_rooms: HashMap::new(),
+            sent_direct: HashMap::new(),
+            sent_online: None,
             calls: Calls::default(),
             doors: Doors::default(),
             ladder: Ladder::default(),
@@ -781,6 +803,7 @@ impl Node {
         self.ladder_tick();
         if self.ticks.is_multiple_of(20) {
             self.check_shows()?;
+            self.check_network();
             self.waiting_soon()?;
             self.files_tick()?;
             self.people_tick()?;
@@ -789,6 +812,19 @@ impl Node {
             self.doors_tick();
         }
         Ok(())
+    }
+
+    /// Tells when this PC loses its network or gets one again.
+    fn check_network(&mut self) {
+        let on = !self.outside || !self.net.links().is_empty() || has_route();
+        if self.sent_online != Some(on) {
+            if self.sent_online == Some(false) {
+                let net = self.net.clone();
+                tokio::spawn(async move { net.wake().await });
+            }
+            self.sent_online = Some(on);
+            self.tell(Event::Online(on));
+        }
     }
 
     /// Messages from the future show up once their time comes.
@@ -833,9 +869,15 @@ impl Node {
             if self.places.get(&id).is_none_or(|p| !p.is_room()) {
                 if let Some(who) = self.places.get(&id).and_then(|p| p.with(&self.me.id)) {
                     self.dirty.people.insert(who);
+                    let voice: Vec<Talker> = self.voice_view(&id).into_iter().flat_map(|(_, l)| l).collect();
+                    if self.sent_direct.get(&id).map_or(!voice.is_empty(), |v| *v != voice) {
+                        self.sent_direct.insert(id, voice.clone());
+                        self.tell(Event::Direct { who, voice });
+                    }
                 }
                 continue;
             }
+            let _ = self.want_room(&id);
             if let Some(v) = self.room_view(&id)
                 && self.sent_rooms.get(&id) != Some(&v)
             {

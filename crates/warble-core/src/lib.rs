@@ -19,6 +19,7 @@ pub mod links;
 pub mod media;
 mod node;
 mod own;
+pub mod papers;
 mod people;
 pub mod program;
 mod rooms;
@@ -29,7 +30,8 @@ use std::sync::{Arc, Mutex};
 
 pub use account::Machine;
 pub use api::{Cmd, Event};
-pub use files::{open_file, open_file_to};
+pub use files::{Reader, open_file, open_file_to};
+pub use hold::asks_for_passphrase;
 use tokio::sync::mpsc;
 use warble_sync::room::RoomError;
 use warble_sync::store::{Store, StoreError};
@@ -108,6 +110,7 @@ pub struct Config {
 pub struct Core {
     cmds: mpsc::UnboundedSender<Cmd>,
     media: Arc<media::Hub>,
+    papers: papers::Shared,
     dir: Arc<PathBuf>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
@@ -122,19 +125,26 @@ impl Core {
         let media = Arc::new(media::Hub::default());
         let dir = Arc::new(c.dir.clone());
         let hub = media.clone();
+        let papers = papers::Shared::default();
+        let shelf = papers.clone();
         let thread = std::thread::Builder::new().name("warble-core".into()).spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
             match rt {
-                Ok(rt) => rt.block_on(node::run(c, store, todo, out, hub)),
+                Ok(rt) => rt.block_on(node::run(c, store, todo, out, hub, shelf)),
                 Err(e) => tracing::error!("the core couldn't start: {e}"),
             }
         })?;
         let thread = Arc::new(Mutex::new(Some(thread)));
-        Ok((Self { cmds, media, dir, thread }, events))
+        Ok((Self { cmds, media, papers, dir, thread }, events))
     }
 
     pub fn send(&self, c: Cmd) {
         let _ = self.cmds.send(c);
+    }
+
+    /// What friends get from here when their Warble is older. See [`papers`].
+    pub fn has_papers(&self, of: papers::Shelf) {
+        *self.papers.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = of;
     }
 
     /// Stops, and waits until everything is saved and the others know that this device is gone. The program has to do

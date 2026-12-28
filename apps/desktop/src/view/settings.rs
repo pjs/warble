@@ -186,10 +186,6 @@ fn dial(
         .kid(span("num t2").css(format!("width:{wide}px;text-align:right")).kid(shown))
 }
 
-fn names(l: &[&str]) -> Vec<String> {
-    l.iter().map(|x| (*x).to_owned()).collect()
-}
-
 fn web(label: String, url: &'static str) -> El<App> {
     btn_i("", "external-link", label).click(move |a, c| a.browse(c, url))
 }
@@ -494,10 +490,18 @@ fn general(a: &App) -> El<App> {
                 }
                 None => t!("Warble hasn’t been able to check for updates for a while."),
             }),
-            web(t!("Download it"), "https://github.com/pjs/warble/releases/latest"),
+            web(t!("Download it"), LATEST),
         )
     });
+    const LATEST: &str = "https://github.com/pjs/warble/releases/latest";
+    let here = t!("Warble {version} beta", version = VERSION);
     let (title, about, end) = match &a.update.ready {
+        _ if a.update.own => (here, t!("This copy doesn’t update by itself."), span("")),
+        None if a.update.newer.is_some() => (
+            t!("Warble {version} is available", version = a.update.newer.clone().unwrap_or_default()),
+            t!("Install it over this one. Everything stays as it is."),
+            web(t!("Download it"), LATEST),
+        ),
         Some(v) => (
             t!("Warble {version} is ready", version = v),
             t!("Installs when you restart Warble."),
@@ -506,7 +510,7 @@ fn general(a: &App) -> El<App> {
             }),
         ),
         None => (
-            t!("Warble {version} beta", version = VERSION),
+            here,
             if a.update.stale { t!("Last checked today.") } else { t!("You have the latest version.") },
             btn("", t!("Check now")).disabled(a.update.checking).click(|a, _| a.check_updates()),
         ),
@@ -534,16 +538,20 @@ fn general(a: &App) -> El<App> {
         .group(vec![
             stale.flatten(),
             line(title, Some(about), end),
-            switch(
-                p.updates,
-                t!("Update automatically"),
-                Some(if p.updates {
-                    t!("Checking for updates shows your IP address to GitHub.")
-                } else {
-                    t!("You may miss security fixes.")
-                }),
-                |p, v| p.updates = v,
-            ),
+            (!a.update.own)
+                .then(|| {
+                    switch(
+                        p.updates,
+                        t!("Update automatically"),
+                        Some(if p.updates {
+                            t!("Checking for updates shows your IP address to GitHub.")
+                        } else {
+                            t!("You may miss security fixes.")
+                        }),
+                        |p, v| p.updates = v,
+                    )
+                })
+                .flatten(),
         ])
         .show()
 }
@@ -1395,7 +1403,8 @@ fn members(a: &App, id: &Id) -> El<App> {
     let Some(r) = a.room(id) else { return div("") };
     let want = a.find_member.trim().to_lowercase();
     let own = r.role(ME) == Some(Role::Owner);
-    let mut us: Vec<&(Id, Role)> = r.members.iter().filter(|(u, _)| a.name(u).to_lowercase().contains(&want)).collect();
+    let mut us: Vec<&(Id, Role)> =
+        r.members.iter().filter(|(u, _)| a.name_in(u, id).to_lowercase().contains(&want)).collect();
     us.sort_by_key(|(u, _)| a.is_bot(u));
     let alone = own && us.len() > 1 && !r.members.iter().any(|(_, x)| *x == Role::Admin);
     let knocks = if a.admin(id) { r.knocks.as_slice() } else { &[] };
@@ -1448,7 +1457,7 @@ fn members(a: &App, id: &Id) -> El<App> {
             None => (!note.is_empty()).then_some(note),
         };
         let (u1, r1) = (u.clone(), id.clone());
-        let look = Look { size: 30.0, presence: true, behind: Some("var(--bg)"), ..Look::default() };
+        let look = Look { size: 30.0, room: id, presence: true, behind: Some("var(--bg)"), ..Look::default() };
         div("li")
             .key(u.clone())
             .css("min-height:54px;padding:8px 0")

@@ -43,6 +43,7 @@ impl<S> Ui<S> {
         if self.tree.nodes.is_empty() {
             return;
         }
+        self.next.set(f64::INFINITY);
         let whole = Rect::new(0.0, 0.0, self.size.0, self.size.1);
         let clip = Clip { rect: whole, radii: [0.0; 4], fade: Fade::default(), edge: (0.0, 0.0) };
         let mut text = self.text.borrow_mut();
@@ -176,7 +177,13 @@ impl<S> Ui<S> {
                     p.icon(r, src, s.color);
                 }
             }
-            Body::Picture { of, cover } => p.picture(r, round, of, *cover),
+            Body::Picture { of, cover } => {
+                let (of, stays) = of.at(p.now);
+                if let Some(s) = stays.filter(|_| !r.cross(&p.frame.clip.rect).is_empty()) {
+                    self.next.set(self.next.get().min(p.now + s));
+                }
+                p.picture(r, round, of, *cover);
+            }
             Body::Video { of, cover } => p.video(r, round, of, *cover),
             Body::Draw(f, _) => {
                 p.rect = r;

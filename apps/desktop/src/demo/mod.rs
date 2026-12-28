@@ -485,11 +485,20 @@ fn chats(a: &mut App) {
     a.requests = ids(&["eve"]);
 }
 
+/// The qualities to pick from below the one that is sent, such as `1080p, 60 fps`.
+fn steps(sent: &str) -> Vec<String> {
+    let lines: u32 = sent.split('p').next().and_then(|n| n.trim().parse().ok()).unwrap_or(1080);
+    let fast = sent.contains("60");
+    let all = [2160, 1440, 1080, 720, 480].into_iter().filter(|l| *l <= lines);
+    all.map(|l| format!("{l}p, {} fps", if fast && l > 480 { 60 } else { 30 })).collect()
+}
+
 pub fn stream(title: &str, of: &str, quality: &str, sound: bool, watched_by: &[&str]) -> Stream {
     Stream {
         title: title.into(),
         game: of == "crown" || of == "sea",
         quality: quality.into(),
+        steps: crate::demo::steps(quality),
         sound,
         watched_by: ids(watched_by),
         video: None,

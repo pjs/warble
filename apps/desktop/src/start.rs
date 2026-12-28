@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! How the app starts and ends.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use warble_core::{Config, Core};
+
+use crate::app::App;
+use crate::live::Start;
+use crate::live::prefs::Kept;
+use crate::os::secret::Fail;
+use crate::os::{self, System};
+use crate::t;
+
+/// What someone wants from the command line.
+#[derive(Debug, PartialEq)]
+enum Want {
+    Open {
+        /// It starts together with the computer, so no window opens.
+        quiet: bool,
+        link: String,
+    },
+    /// The talk command, for desktops that give apps no shortcuts.
+    Talk(&'static str),
+    Version,
+    Help,
+}
+
+const HELP: &str = "\
+Warble, peer-to-peer voice and text chat for groups
+
+  warble [link]              Opens Warble, or an invite in it
+  warble talk on|off|toggle  Holds the talk key, lets go of it, or switches between both
+  warble --quiet             Starts without a window
+  warble --version           Says which version this is";
+
+fn read(args: &[String]) -> Want {
+    let mut quiet = false;
+    let mut link = String::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        match a {
+            "talk" => {
+                return match args.next() {
+                    Some("on") => Want::Talk("on"),
+                    Some("off") => Want::Talk("off"),
+                    Some("toggle") => Want::Talk("toggle"),
+                    _ => Want::Help,
+                };
+            }
+            "--quiet" => quiet = true,
+            "--version" | "-V" => return Want::Version,
+            "--help" | "-h" => return Want::Help,
+            l if crate::links::kind(l).is_some() => l.clone_into(&mut link),
+            // The updater and some desktops add arguments of their own.
+            _ => {}
+        }
+    }
+    Want::Open { quiet, link }
+}
+
+/// Writes what goes wrong to a file next to the database. It names no people, rooms or addresses.
+struct Notebook {
+    file: Mutex<Option<std::fs::File>>,
+    loud: bool,
+}
+
+/// How large the file gets before it starts anew.
+const MOST: u64 = 1 << 20;
+
+impl Notebook {
+    fn open(dir: &Path) {
+        let p = dir.join("warble.log");
+        if p.metadata().is_ok_and(|m| m.len() > MOST) {
+            let _ = std::fs::rename(&p, dir.join("warble.old.log"));
+        }
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(p).ok();
+        let loud = std::env::var_os("WARBLE_LOG").is_some();
+        if log::set_boxed_logger(Box::new(Self { file: Mutex::new(file), loud })).is_ok() {
+            log::set_max_level(if loud { log::LevelFilter::Debug } else { log::LevelFilter::Info });
+        }
+    }
+}
+
+impl log::Log for Notebook {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        // Other libraries may write down addresses, so only their errors count.
+        let most = if m.target().starts_with("warble") {
+            if self.loud { log::Level::Debug } else { log::Level::Info }
+        } else {
+            log::Level::Error
+        };
+        m.level() <= most
+    }
+
+    fn log(&self, r: &log::Record<'_>) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let line =
+            format!("{} {:5} {}: {}\n", jiff::Timestamp::now().strftime("%F %T"), r.level(), r.target(), r.args());
+        if let Ok(mut f) = self.file.lock()
+            && let Some(f) = f.as_mut()
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+        if self.loud {
+            eprint!("{line}");
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Counts starts that didn't get far. A picture that crashes the app must not keep it from ever starting again.
+pub struct Tries(PathBuf);
+
+impl Tries {
+    /// Returns whether the last two starts crashed.
+    fn begin(dir: &Path) -> (Self, bool) {
+        let me = Self(dir.join("starting"));
+        let n = std::fs::read_to_string(&me.0).ok().and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(0);
+        let _ = std::fs::write(&me.0, (n + 1).to_string());
+        (me, n >= 2)
+    }
+
+    /// This one went well.
+    pub fn done(&self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn say(text: &str) {
+    rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_level(rfd::MessageLevel::Error).show();
+}
+
+/// Gets the key of the database. When it is gone for good, nothing can open the old database, so it is put aside.
+fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    match os::secret::key(dir) {
+        Ok(k) => Some(k),
+        Err(Fail::Shut(e)) => {
+            log::error!("the password store doesn't open: {e}");
+            say(&t!(
+                "Warble can’t get its key from your system’s password store. Unlock the store, then open Warble again."
+            ));
+            None
+        }
+        Err(Fail::Lost) => {
+            log::error!("the key of the database is gone");
+            let yes = rfd::MessageDialog::new()
+                .set_title(os::NAME)
+                .set_description(t!(
+                    "The key to Warble’s data on this computer is gone, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
+                ))
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if yes != rfd::MessageDialogResult::Yes {
+                return None;
+            }
+            for f in ["warble.db", "warble.db-wal", "warble.db-shm"] {
+                let _ = std::fs::rename(dir.join(f), dir.join(format!("{f}.lost")));
+            }
+            os::secret::key(dir).ok()
+        }
+    }
+}
+
+/// Runs the app until it is quit.
+pub fn run(args: &[String]) -> i32 {
+    let dir = os::data_dir();
+    let (quiet, link) = match read(args) {
+        Want::Version => {
+            println!("{} {}", os::NAME, crate::app::VERSION);
+            return 0;
+        }
+        Want::Help => {
+            println!("{HELP}");
+            return 0;
+        }
+        Want::Talk(what) => return i32::from(!os::one::hand_over(&dir, &format!("talk {what}"))),
+        Want::Open { quiet, link } => (quiet, link),
+    };
+    os::update::hooks();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        say(&t!("Warble can’t use its folder {folder}: {error}", folder = dir.display(), error = e));
+        return 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let Some(one) = os::one::start(&dir, &link) else { return 0 };
+    Notebook::open(&dir);
+    log::info!("{} {} on {}", os::NAME, crate::app::VERSION, os::name());
+    if os::update::at_start(&dir, args) {
+        log::info!("an update is being installed");
+        return 0;
+    }
+    let (tries, crashed) = Tries::begin(&dir);
+    os::forget_opened();
+    let kept = Kept::load(&dir);
+    let Some(key) = key(&dir) else {
+        tries.done();
+        return 1;
+    };
+    let config = Config {
+        dir: dir.clone(),
+        key: *key,
+        machine: os::machine(),
+        bots: os::bots_folder(&kept),
+        outside: std::env::var_os("WARBLE_INSIDE").is_none(),
+        beside: false,
+        program: None,
+    };
+    let (core, events) = match Core::start(config) {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("the core doesn't start: {e}");
+            say(&t!("Warble can’t open its data: {error}", error = e));
+            return 1;
+        }
+    };
+    let Ok(exe) = std::env::current_exe() else { return 1 };
+    os::links();
+    let icon = image::load_from_memory(include_bytes!("../assets/app/warble-256.png")).ok().map(|i| i.to_rgba8());
+    let to_end = core.clone();
+    let done = warble_ui::window::run(crate::sheet(), icon, move |wake| {
+        if let Some(o) = one {
+            o.listen(wake.clone());
+        }
+        if !link.is_empty() {
+            os::tell(&wake, os::News::Link(link));
+        }
+        let system = System::start(wake.clone(), &dir);
+        App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake)
+    });
+    match done {
+        Ok(app) => {
+            app.stop();
+            0
+        }
+        Err(e) => {
+            // The database wants to be closed before the program ends, whatever happened to the windows.
+            to_end.close();
+            log::error!("{e}");
+            say(&t!("Warble can’t draw its window: {error}", error = e));
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn want(s: &str) -> Want {
+        read(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn arguments() {
+        assert_eq!(want(""), Want::Open { quiet: false, link: String::new() });
+        assert_eq!(want("--quiet"), Want::Open { quiet: true, link: String::new() });
+        assert_eq!(want("talk toggle"), Want::Talk("toggle"));
+        assert_eq!(want("talk"), Want::Help);
+        let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
+        assert_eq!(want(&format!("--unknown {link}")), Want::Open { quiet: false, link: link.into() });
+        assert_eq!(want("--version"), Want::Version);
+    }
+
+    #[test]
+    fn two_crashes_in_a_row() {
+        let dir = std::env::temp_dir().join(format!("warble-tries-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!Tries::begin(&dir).1);
+        assert!(!Tries::begin(&dir).1);
+        let (t, crashed) = Tries::begin(&dir);
+        assert!(crashed);
+        t.done();
+        assert!(!Tries::begin(&dir).1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

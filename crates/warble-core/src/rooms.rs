@@ -227,7 +227,7 @@ impl Node {
             Cmd::GetFile { chat, file } => self.get_file(&chat, &file)?,
             Cmd::SaveFile { chat, file, to } => self.save_file(&chat, &file, to)?,
             Cmd::ClearFile(id) => self.clear_file(&id)?,
-            Cmd::Space { most, daily } => self.set_space(most, daily)?,
+            Cmd::Space { most, daily, each } => self.set_space(most, daily, each)?,
             Cmd::Answer { chat, msg, choice, values } => {
                 let room = self.room_of(&chat, &msg)?;
                 self.answer(&room, &msg, choice, values)?;
@@ -241,6 +241,15 @@ impl Node {
             Cmd::LeaveVoice => self.leave_voice(),
             Cmd::Mute { mic, sound } => self.mute(mic, sound),
             Cmd::HearRoom(yes) => self.hear_room(yes),
+            Cmd::OpenPort(yes) => self.net.open_port(yes),
+            Cmd::MoveOn { room, without } => {
+                if let Some(who) = without {
+                    let mut l: Vec<Hash> = self.store.get(&crate::chat::behind(&room))?.unwrap_or_default();
+                    l.push(who);
+                    self.store.set(&crate::chat::behind(&room), &l)?;
+                }
+                self.dirty.chats.insert(room);
+            }
             Cmd::Move { room, who, side } => self.move_someone(&room, who, side),
             Cmd::RenameSide { room, side, name } => self.rename_side(&room, side, clean(&name, 32)),
             Cmd::Call(who) => self.call(&who)?,

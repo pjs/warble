@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Notifications.
+
+use warble_ui::Picture;
+use warble_ui::window::Waker;
+
+use super::{News, tell};
+use crate::live::Wake;
+use crate::model::{Art, Id};
+use crate::t;
+
+/// What a notification says.
+#[derive(Clone, Default)]
+pub struct Note {
+    /// A new one with the same id takes the place of the old one.
+    pub id: String,
+    pub title: String,
+    pub text: String,
+    /// The chat that opens on a click.
+    pub chat: Option<Id>,
+    /// The message to answer or jump to.
+    pub msg: Option<String>,
+    pub face: Art,
+}
+
+/// The buttons, as the system hands them back.
+const REPLY: &str = "reply";
+const MUTE: &str = "mute";
+const ANSWER: &str = "answer";
+const DECLINE: &str = "decline";
+
+/// What a notification is about.
+#[derive(Clone, Debug)]
+enum About {
+    Nothing,
+    Message(Id, Option<String>),
+    Call(Id),
+}
+
+impl About {
+    /// What a click means, on one of the buttons or on the notification itself.
+    fn clicked(&self, button: &str) -> News {
+        match (self, button) {
+            (Self::Message(c, Some(m)), REPLY) => News::Reply(c.clone(), m.clone()),
+            (Self::Message(c, _), MUTE) => News::MuteRoom(c.clone()),
+            (Self::Message(c, m), _) => News::Chat(c.clone(), m.clone()),
+            (Self::Call(u), ANSWER) => News::Answer(u.clone(), true),
+            (Self::Call(u), DECLINE) => News::Answer(u.clone(), false),
+            (Self::Call(_) | Self::Nothing, _) => News::Open,
+        }
+    }
+
+    fn buttons(&self) -> Vec<(&'static str, String)> {
+        match self {
+            Self::Message(c, Some(_)) if c.starts_with('@') => vec![(REPLY, t!("Reply"))],
+            Self::Message(_, Some(_)) => vec![(REPLY, t!("Reply")), (MUTE, t!("Mute room"))],
+            Self::Call(_) => vec![(ANSWER, t!("Answer")), (DECLINE, t!("Decline"))],
+            Self::Message(..) | Self::Nothing => vec![],
+        }
+    }
+}
+
+/// One notification, ready for the system.
+struct Ready {
+    id: String,
+    title: String,
+    text: String,
+    /// A small PNG.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "macOS shows the app's own icon"))]
+    face: Option<Vec<u8>>,
+    about: About,
+}
+
+enum Do {
+    Show(Box<Ready>),
+    Close(String),
+}
+
+/// Shows notifications from a thread of its own, because some desktops take their time.
+pub struct Notes(std::sync::mpsc::Sender<Do>);
+
+impl Notes {
+    pub fn start(wake: Waker<Wake>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Do>();
+        let _ = std::thread::Builder::new().name("notes".into()).spawn(move || {
+            let mut sys = sys::Sys::new(wake);
+            while let Ok(d) = rx.recv() {
+                match d {
+                    Do::Show(r) => sys.show(*r),
+                    Do::Close(id) => sys.close(&id),
+                }
+            }
+        });
+        Self(tx)
+    }
+
+    pub fn show(&self, n: Note) {
+        let about = n.chat.map_or(About::Nothing, |c| About::Message(c, n.msg));
+        let r = Ready { id: n.id, title: n.title, text: n.text, face: png(&n.face), about };
+        let _ = self.0.send(Do::Show(Box::new(r)));
+    }
+
+    pub fn call(&self, who: &Id, name: String, face: &Art) {
+        let about = About::Call(who.clone());
+        let r =
+            Ready { id: format!("call {who}"), title: name, text: t!("Calls you on Warble"), face: png(face), about };
+        let _ = self.0.send(Do::Show(Box::new(r)));
+    }
+
+    pub fn end_call(&self, who: &Id) {
+        let _ = self.0.send(Do::Close(format!("call {who}")));
+    }
+}
+
+/// A person's picture as a small file, if they have one.
+fn png(face: &Art) -> Option<Vec<u8>> {
+    let Art::Picture(p) = face else { return None };
+    let Picture::Pixels { width, height, data, .. } = p.at(0.0).0 else { return None };
+    let i = image::RgbaImage::from_raw(*width, *height, data.to_vec())?;
+    let i = image::imageops::thumbnail(&i, 96, 96);
+    let mut out = std::io::Cursor::new(vec![]);
+    i.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// Writes a picture where the system can read it.
+#[cfg(not(target_os = "macos"))]
+fn face_file(png: &[u8]) -> Option<std::path::PathBuf> {
+    let dir = super::data_dir().join("faces");
+    let to = dir.join(format!("{}.png", warble_crypto::Hash::of("warble face", &[png]).short()));
+    if !to.exists() {
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&to, png)).ok()?;
+    }
+    Some(to)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod sys {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use zbus::zvariant::Value;
+
+    use super::{About, Ready, Wake, Waker, face_file, tell};
+
+    const TO: &str = "org.freedesktop.Notifications";
+    const AT: &str = "/org/freedesktop/Notifications";
+
+    #[derive(Default)]
+    struct Shown {
+        /// What each notification on the screen is about, by the number the desktop gave it.
+        about: HashMap<u32, About>,
+        ids: HashMap<String, u32>,
+    }
+
+    pub struct Sys {
+        wake: Waker<Wake>,
+        bus: Option<zbus::blocking::Connection>,
+        shown: Arc<Mutex<Shown>>,
+        /// Some desktops read the text as markup.
+        markup: bool,
+    }
+
+    impl Sys {
+        pub fn new(wake: Waker<Wake>) -> Self {
+            Self { wake, bus: None, shown: Arc::default(), markup: false }
+        }
+
+        fn connect(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+            let bus = zbus::blocking::Connection::session()?;
+            let can: Vec<String> =
+                bus.call_method(Some(TO), AT, Some(TO), "GetCapabilities", &())?.body().deserialize()?;
+            self.markup = can.iter().any(|c| c == "body-markup");
+            let rule =
+                zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(TO)?.path(AT)?.build();
+            let heard = zbus::blocking::MessageIterator::for_match_rule(rule, &bus, Some(32))?;
+            let (wake, shown) = (self.wake.clone(), self.shown.clone());
+            std::thread::Builder::new().name("notes heard".into()).spawn(move || {
+                for m in heard.flatten() {
+                    let member = m.header().member().map(|m| m.as_str().to_owned()).unwrap_or_default();
+                    if member == "ActionInvoked" {
+                        let Ok((n, what)) = m.body().deserialize::<(u32, String)>() else { continue };
+                        let about = shown.lock().ok().and_then(|s| s.about.get(&n).cloned());
+                        if let Some(a) = about {
+                            tell(&wake, a.clicked(&what));
+                        }
+                    } else if member == "NotificationClosed" {
+                        let Ok((n, _)) = m.body().deserialize::<(u32, u32)>() else { continue };
+                        if let Ok(mut s) = shown.lock() {
+                            s.about.remove(&n);
+                            s.ids.retain(|_, x| *x != n);
+                        }
+                    }
+                }
+            })?;
+            self.bus = Some(bus);
+            Ok(())
+        }
+
+        pub fn show(&mut self, r: Ready) {
+            if self.bus.is_none()
+                && let Err(e) = self.connect()
+            {
+                log::info!("this desktop shows no notifications: {e}");
+            }
+            let Some(bus) = &self.bus else { return };
+            let old = self.shown.lock().ok().and_then(|s| s.ids.get(&r.id).copied()).filter(|_| !r.id.is_empty());
+            let mut actions = vec!["default".to_owned(), String::new()];
+            for (id, label) in r.about.buttons() {
+                actions.extend([id.to_owned(), label]);
+            }
+            let call = matches!(r.about, About::Call(_));
+            let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+            hints.insert("desktop-entry", crate::os::APP_ID.into());
+            hints.insert("category", if call { "call.incoming" } else { "im.received" }.into());
+            // Warble plays its own sounds.
+            hints.insert("suppress-sound", true.into());
+            if call {
+                hints.insert("urgency", 2u8.into());
+            }
+            if let Some(f) = r.face.as_deref().and_then(face_file) {
+                hints.insert("image-path", f.display().to_string().into());
+            }
+            let text = if self.markup {
+                r.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            } else {
+                r.text
+            };
+            let wait = if call { 0i32 } else { -1 };
+            let body = (crate::os::NAME, old.unwrap_or(0), "warble", r.title, text, actions, hints, wait);
+            let sent = bus.call_method(Some(TO), AT, Some(TO), "Notify", &body);
+            match sent.and_then(|m| Ok(m.body().deserialize::<u32>()?)) {
+                Ok(n) => {
+                    if let Ok(mut s) = self.shown.lock() {
+                        s.about.insert(n, r.about);
+                        if !r.id.is_empty() {
+                            s.ids.insert(r.id, n);
+                        }
+                    }
+                }
+                Err(e) => log::warn!("a notification can't be shown: {e}"),
+            }
+        }
+
+        pub fn close(&mut self, id: &str) {
+            let n = self.shown.lock().ok().and_then(|mut s| s.ids.remove(id));
+            if let (Some(n), Some(bus)) = (n, &self.bus) {
+                let _ = bus.call_method(Some(TO), AT, Some(TO), "CloseNotification", &(n,));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod sys {
+    use tauri_winrt_notification::{IconCrop, Scenario, Toast};
+    use windows::UI::Notifications::ToastNotificationManager;
+    use windows::core::HSTRING;
+
+    use super::{About, Ready, Wake, Waker, face_file, tell};
+
+    pub struct Sys {
+        wake: Waker<Wake>,
+    }
+
+    impl Sys {
+        pub fn new(wake: Waker<Wake>) -> Self {
+            Self { wake }
+        }
+
+        pub fn show(&mut self, r: Ready) {
+            let mut t = Toast::new(crate::os::APP_ID).title(&r.title).text1(&r.text).sound(None);
+            if let Some(f) = r.face.as_deref().and_then(face_file) {
+                t = t.icon(&f, IconCrop::Circular, &r.title);
+            }
+            for (id, label) in r.about.buttons() {
+                t = t.add_button(&label, id);
+            }
+            if matches!(r.about, About::Call(_)) {
+                t = t.scenario(Scenario::IncomingCall);
+            }
+            let (wake, about) = (self.wake.clone(), r.about);
+            t = t.on_activated(move |b| {
+                tell(&wake, about.clicked(b.as_deref().unwrap_or_default()));
+                Ok(())
+            });
+            if let Err(e) = t.show() {
+                log::warn!("a notification can't be shown: {e}");
+            }
+        }
+
+        /// Only calls are taken away again, and they are the only ones that stay by themselves.
+        pub fn close(&mut self, _: &str) {
+            let clear = || ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(crate::os::APP_ID));
+            if let Err(e) = clear() {
+                log::debug!("no notification to take away: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod sys {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use block2::{DynBlock, RcBlock};
+    use objc2::rc::Retained;
+    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+    use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+        UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+        UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter,
+        UNUserNotificationCenterDelegate,
+    };
+
+    use super::{About, Ready, Wake, Waker, tell};
+
+    type Shown = Arc<Mutex<HashMap<String, About>>>;
+
+    struct Heard {
+        wake: Waker<Wake>,
+        shown: Shown,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no rules for its subclasses, and the class has no Drop.
+        #[unsafe(super(NSObject))]
+        #[name = "WarbleNotes"]
+        #[ivars = Heard]
+        struct Delegate;
+
+        unsafe impl NSObjectProtocol for Delegate {}
+
+        unsafe impl UNUserNotificationCenterDelegate for Delegate {
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn clicked(&self, _: &UNUserNotificationCenter, r: &UNNotificationResponse, done: &DynBlock<dyn Fn()>) {
+                let id = r.notification().request().identifier().to_string();
+                let button = r.actionIdentifier().to_string();
+                let about = self.ivars().shown.lock().ok().and_then(|mut s| s.remove(&id));
+                if let Some(a) = about {
+                    tell(&self.ivars().wake, a.clicked(&button));
+                }
+                done.call(());
+            }
+
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn shown(
+                &self,
+                _: &UNUserNotificationCenter,
+                _: &UNNotification,
+                how: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+            ) {
+                how.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+            }
+        }
+    );
+
+    impl Delegate {
+        fn new(wake: Waker<Wake>, shown: Shown) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(Heard { wake, shown });
+            // SAFETY: a plain init.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    pub struct Sys {
+        center: Option<(Retained<UNUserNotificationCenter>, Retained<Delegate>)>,
+        shown: Shown,
+        next: u64,
+        asked: Cell<bool>,
+    }
+
+    impl Sys {
+        pub fn new(wake: Waker<Wake>) -> Self {
+            let shown = Shown::default();
+            // Outside of an app bundle there is no notification centre, and asking for it would end the program.
+            let center = NSBundle::mainBundle().bundleIdentifier().map(|_| {
+                let c = UNUserNotificationCenter::currentNotificationCenter();
+                let d = Delegate::new(wake, shown.clone());
+                c.setDelegate(Some(ProtocolObject::from_ref(&*d)));
+                (c, d)
+            });
+            Self { center, shown, next: 0, asked: Cell::new(false) }
+        }
+
+        /// The system asks for leave with the first notification, not at the first start.
+        fn ask(&self, c: &UNUserNotificationCenter) {
+            if self.asked.replace(true) {
+                return;
+            }
+            let set = |id: &str, about: &About| {
+                let actions: Vec<_> = about
+                    .buttons()
+                    .into_iter()
+                    .map(|(id, label)| {
+                        let how = match id {
+                            super::MUTE | super::DECLINE => UNNotificationActionOptions::empty(),
+                            _ => UNNotificationActionOptions::Foreground,
+                        };
+                        UNNotificationAction::actionWithIdentifier_title_options(
+                            &NSString::from_str(id),
+                            &NSString::from_str(&label),
+                            how,
+                        )
+                    })
+                    .collect();
+                UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+                    &NSString::from_str(id),
+                    &NSArray::from_retained_slice(&actions),
+                    &NSArray::new(),
+                    UNNotificationCategoryOptions::empty(),
+                )
+            };
+            let some = || Some(String::new());
+            c.setNotificationCategories(&NSSet::from_retained_slice(&[
+                set("room", &About::Message("r".into(), some())),
+                set("direct", &About::Message("@".into(), some())),
+                set("call", &About::Call("@".into())),
+            ]));
+            let done = RcBlock::new(|yes: Bool, _: *mut NSError| {
+                if !yes.as_bool() {
+                    log::info!("the system shows no notifications of Warble");
+                }
+            });
+            c.requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Badge,
+                &done,
+            );
+        }
+
+        pub fn show(&mut self, r: Ready) {
+            let Some((c, _)) = &self.center else { return };
+            self.ask(c);
+            let n = UNMutableNotificationContent::new();
+            n.setTitle(&NSString::from_str(&r.title));
+            n.setBody(&NSString::from_str(&r.text));
+            let kind = match &r.about {
+                About::Nothing | About::Message(_, None) => "",
+                About::Message(c, _) if c.starts_with('@') => "direct",
+                About::Message(..) => "room",
+                About::Call(_) => "call",
+            };
+            n.setCategoryIdentifier(&NSString::from_str(kind));
+            self.next += 1;
+            let id = if r.id.is_empty() { format!("note {}", self.next) } else { r.id };
+            if let Ok(mut s) = self.shown.lock() {
+                s.insert(id.clone(), r.about);
+            }
+            let q = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&id), &n, None);
+            c.addNotificationRequest_withCompletionHandler(&q, None);
+        }
+
+        pub fn close(&mut self, id: &str) {
+            let Some((c, _)) = &self.center else { return };
+            c.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&[NSString::from_str(id)]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buttons() {
+        let room = About::Message("r1".into(), Some("m".into()));
+        assert_eq!(room.buttons().iter().map(|b| b.0).collect::<Vec<_>>(), [REPLY, MUTE]);
+        assert!(matches!(room.clicked("default"), News::Chat(c, Some(m)) if &*c == "r1" && m == "m"));
+        assert!(matches!(room.clicked(REPLY), News::Reply(..)));
+        assert!(matches!(room.clicked(MUTE), News::MuteRoom(_)));
+        assert_eq!(About::Message("@x".into(), Some("m".into())).buttons().len(), 1);
+        assert!(matches!(About::Call("x".into()).clicked(DECLINE), News::Answer(_, false)));
+        assert!(matches!(About::Nothing.clicked("default"), News::Open));
+    }
+}

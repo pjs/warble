@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Finds newer versions, downloads them quietly and puts them in place at the next restart. Velopack does the part that
+//! differs from system to system. Whether something is genuine is never up to it: every file it gets is checked against
+//! the signed list of the release first, and so is the package that it builds from the pieces.
+//!
+//! All of this happens on a thread of its own, because it waits for the web.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::time::Duration;
+
+use velopack::locator::{LocationContext, auto_locate_app_manifest};
+use velopack::sources::UpdateSource;
+use velopack::{UpdateCheck, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset, VelopackAssetFeed};
+use warble_core::papers::Shelf;
+use warble_ui::window::Waker;
+use warble_update::{Book, Channel, Found, List, Res, Web};
+
+use super::{DEV, News, tell};
+use crate::app::{Update, VERSION};
+use crate::live::Wake;
+use crate::when;
+
+/// Where this copy is offered. Copies from a store, and those that someone built, are not updated from here.
+const FROM: Option<&str> = option_env!("WARBLE_FROM");
+
+/// How often to look, and how soon after the start.
+const EVERY: Duration = Duration::from_secs(3 * 60 * 60);
+const FIRST: Duration = Duration::from_secs(15);
+
+/// Whether this copy can come from GitHub's releases, which is where updates are.
+pub fn can() -> bool {
+    FROM == Some("github")
+}
+
+enum Do {
+    /// Automatic updates are on or off.
+    On(bool),
+    Check,
+    /// The signed list of the release that a friend runs.
+    Heard(String, String),
+    Notice(String, bool),
+    Install(Vec<String>, SyncSender<bool>),
+}
+
+pub struct Updater {
+    to: Option<Sender<Do>>,
+}
+
+impl Updater {
+    pub fn start(wake: Waker<Wake>, dir: &Path) -> Self {
+        if !can() {
+            return Self { to: None };
+        }
+        let (to, from) = channel();
+        let dir = dir.to_owned();
+        let r = std::thread::Builder::new().name("updates".into()).spawn(move || match open(&dir) {
+            Ok(book) => {
+                Work { wake, book, on: false, asked: false, friends: vec![], shown: Update::default() }.run(&from)
+            }
+            Err(e) => log::error!("updates don't work: {e}"),
+        });
+        Self { to: r.is_ok().then_some(to) }
+    }
+
+    fn say(&self, what: Do) {
+        if let Some(t) = &self.to {
+            let _ = t.send(what);
+        }
+    }
+
+    pub fn set(&mut self, on: bool) {
+        self.say(Do::On(on));
+    }
+
+    pub fn check(&mut self) {
+        self.say(Do::Check);
+    }
+
+    /// A friend has a newer version.
+    pub fn seen(&mut self, who: String, list: String) {
+        self.say(Do::Heard(who, list));
+    }
+
+    /// A notice about updates, from a friend, or one that was opened here.
+    pub fn notice(&mut self, text: String, opened: bool) {
+        self.say(Do::Notice(text, opened));
+    }
+
+    /// Hands over to the installer, which waits for this program to end and starts the new one with these arguments.
+    pub fn install(&mut self, args: Vec<String>) -> bool {
+        let (to, from) = sync_channel(1);
+        self.say(Do::Install(args, to));
+        from.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+    }
+}
+
+/// Runs what the installer asks for, before anything else. It may end the program.
+pub fn hooks() {
+    if can() {
+        // A package that is there may not have been checked, so nothing is installed without asking the book.
+        let app = VelopackApp::build().set_auto_apply_on_startup(false);
+        #[cfg(windows)]
+        let app = app.set_app_user_model_id(super::APP_ID);
+        let mut app = app;
+        app.run();
+    }
+}
+
+/// Installs what was downloaded the last time, if this copy hasn't tried that before. Then this program has to end.
+pub fn at_start(dir: &Path, args: &[String]) -> bool {
+    if !can() {
+        return false;
+    }
+    let r = open(dir).and_then(|mut b| match b.try_ready() {
+        Some(l) => install(&l, args).map(|()| true),
+        None => Ok(false),
+    });
+    r.unwrap_or_else(|e| {
+        log::warn!("the update can't be installed: {e}");
+        false
+    })
+}
+
+fn open(dir: &Path) -> Res<Book> {
+    Book::open(dir, if DEV { Channel::Dev } else { Channel::Stable }, VERSION, when::now())
+}
+
+/// How the files for this kind of computer are named.
+fn kind() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "mac",
+        o => o,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        a => a,
+    };
+    format!("{os}-{arch}")
+}
+
+struct Work {
+    wake: Waker<Wake>,
+    book: Book,
+    on: bool,
+    /// Someone pressed the button.
+    asked: bool,
+    /// Friends whose version is newer, and which that is.
+    friends: Vec<(String, String)>,
+    shown: Update,
+}
+
+impl Work {
+    fn run(mut self, from: &Receiver<Do>) {
+        self.tell_friends();
+        self.show(false);
+        let mut wait = FIRST;
+        loop {
+            match from.recv_timeout(wait) {
+                Ok(Do::On(on)) => {
+                    let new = on && !self.on;
+                    self.on = on;
+                    wait = if new { FIRST } else { EVERY };
+                    self.show(false);
+                    continue;
+                }
+                Ok(Do::Check) => self.asked = true,
+                Ok(Do::Heard(who, list)) => match self.book.heard(&list, when::now()) {
+                    Ok(true) => {
+                        let version = list.lines().find_map(|l| l.strip_prefix("version ")).unwrap_or_default();
+                        self.friends.push((who, version.to_owned()));
+                    }
+                    Ok(false) => continue,
+                    Err(e) => {
+                        log::info!("a friend's list of a release isn't right: {e}");
+                        continue;
+                    }
+                },
+                Ok(Do::Notice(text, opened)) => match self.book.notice(&text) {
+                    Ok(true) => self.tell_friends(),
+                    Ok(false) if opened => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        log::info!("a notice isn't right: {e}");
+                        continue;
+                    }
+                },
+                Ok(Do::Install(args, to)) => {
+                    let ok = self.book.ready().is_some_and(|l| match install(&l, &args) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            log::warn!("the update can't be installed: {e}");
+                            false
+                        }
+                    });
+                    let _ = to.send(ok);
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            wait = EVERY;
+            if self.on || self.asked {
+                self.look();
+            }
+        }
+    }
+
+    fn look(&mut self) {
+        self.show(true);
+        let web = match Net::new() {
+            Ok(w) => w,
+            Err(e) => return log::warn!("updates can't be looked for: {e}"),
+        };
+        match self.book.check(&web, when::now()) {
+            Ok(Some(f)) if self.book.ready().is_none_or(|r| r.version < f.list.version) => {
+                self.shown.newer = Some(f.list.version.to_string());
+                match fetch(&f, web) {
+                    Ok(true) => self.book.set_ready(&f.list),
+                    // It was installed some other way, which is how it has to be updated too.
+                    Ok(false) => {}
+                    Err(e) => log::warn!("version {} couldn't be downloaded: {e}", f.list.version),
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => self.shown.newer = None,
+            Err(e) => log::info!("no update was found: {e}"),
+        }
+        self.tell_friends();
+        self.asked = false;
+        self.show(false);
+    }
+
+    fn show(&mut self, checking: bool) {
+        let u = Update {
+            ready: self.book.ready().map(|l| l.version.to_string()),
+            newer: self.shown.newer.clone(),
+            stale: self.on && self.book.behind(when::now()),
+            checking: checking && self.asked,
+            seen: self.friends.last().cloned(),
+            own: false,
+        };
+        if u != self.shown {
+            self.shown = u.clone();
+            tell(&self.wake, News::Update(u));
+        }
+    }
+
+    /// Puts what friends may need where the core finds it.
+    fn tell_friends(&self) {
+        let number = |t: &str| t.lines().find_map(|l| l.strip_prefix("number ")).and_then(|n| n.parse().ok());
+        let notice = self.book.newest_notice().and_then(|t| Some((number(t)?, t.to_owned())));
+        let shelf = Shelf { release: self.book.own().map(str::to_owned), notice };
+        self.wake.wake(Wake::Do(Box::new(move |l, _| l.has_papers(shelf))));
+    }
+}
+
+// ---- the web ----
+
+#[derive(Clone)]
+struct Net(reqwest::blocking::Client);
+
+impl Net {
+    fn new() -> Res<Self> {
+        let c = reqwest::blocking::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(None)
+            .user_agent("Warble")
+            .build()?;
+        Ok(Self(c))
+    }
+
+    fn get(&self, address: &str) -> Res<reqwest::blocking::Response> {
+        Ok(self.0.get(address).send()?.error_for_status()?)
+    }
+
+    /// Gets a file of exactly this size.
+    fn save(&self, address: &str, size: u64, to: &Path) -> Res {
+        let mut from = self.get(address)?.take(size + 1);
+        let mut out = std::fs::File::create(to)?;
+        let mut b = vec![0; 1 << 16];
+        loop {
+            match from.read(&mut b)? {
+                0 => break,
+                n => out.write_all(&b[..n])?,
+            }
+        }
+        Ok(out.sync_all()?)
+    }
+}
+
+impl Web for Net {
+    fn text(&self, address: &str, most: u64) -> Res<String> {
+        let r = self.0.get(address).timeout(Duration::from_secs(60)).send()?.error_for_status()?;
+        let mut s = String::new();
+        r.take(most).read_to_string(&mut s)?;
+        Ok(s)
+    }
+}
+
+// ---- Velopack ----
+
+/// Gives Velopack the files of one release, and nothing that isn't on its signed list.
+#[derive(Clone)]
+struct Source {
+    of: Found,
+    web: Net,
+}
+
+fn failed(e: impl std::fmt::Display) -> velopack::Error {
+    velopack::Error::Other(e.to_string())
+}
+
+impl UpdateSource for Source {
+    fn get_release_feed(
+        &self,
+        channel: &str,
+        _: &velopack::bundle::Manifest,
+        _: &str,
+    ) -> Result<VelopackAssetFeed, velopack::Error> {
+        let name = format!("releases.{channel}.json");
+        let file = self.of.list.file(&name).map_err(failed)?;
+        let text = self.web.text(&format!("{}/{name}", self.of.folder), file.size + 1).map_err(failed)?;
+        if !file.is_bytes(text.as_bytes()) {
+            return Err(failed("the feed isn't what was signed"));
+        }
+        serde_json::from_str(&text).map_err(failed)
+    }
+
+    fn download_release_entry(
+        &self,
+        asset: &VelopackAsset,
+        to: &Path,
+        _: Option<Sender<i16>>,
+    ) -> Result<(), velopack::Error> {
+        let file = self.of.list.file(&asset.FileName).map_err(failed)?;
+        self.web.save(&format!("{}/{}", self.of.folder, asset.FileName), file.size, to).map_err(failed)?;
+        file.is(to).map_err(|e| {
+            let _ = std::fs::remove_file(to);
+            failed(e)
+        })
+    }
+}
+
+fn manager(of: Option<Source>) -> Result<UpdateManager, velopack::Error> {
+    let options = UpdateOptions { ExplicitChannel: Some(kind()), ..UpdateOptions::default() };
+    match of {
+        Some(s) => UpdateManager::new(s, Some(options), None),
+        None => UpdateManager::new(velopack::sources::NoneSource {}, Some(options), None),
+    }
+}
+
+fn packages() -> Res<PathBuf> {
+    Ok(auto_locate_app_manifest(LocationContext::FromCurrentExe)?.get_packages_dir())
+}
+
+/// Downloads a release and checks what comes out of it. Returns false if this copy can't replace itself, as when it was
+/// installed as a `.deb`.
+fn fetch(f: &Found, web: Net) -> Res<bool> {
+    let m = match manager(Some(Source { of: f.clone(), web })) {
+        Ok(m) => m,
+        Err(e) => {
+            log::info!("this copy isn't updated by itself: {e}");
+            return Ok(false);
+        }
+    };
+    let UpdateCheck::UpdateAvailable(u) = m.check_for_updates()? else {
+        return Err("the release has nothing for this computer".into());
+    };
+    m.download_updates(&u, None)?;
+    let name = &u.TargetFullRelease.FileName;
+    let path = packages()?.join(name);
+    if let Err(e) = f.list.file(name).and_then(|x| x.is(&path)) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Checks the package of this release once more and starts the installer, which waits until this program ends.
+fn install(l: &List, args: &[String]) -> Res {
+    let end = format!("-{}-full.nupkg", kind());
+    let start = format!("{}-{}-", super::APP_ID, l.version);
+    let (name, file) = l
+        .files
+        .iter()
+        .find(|(n, _)| n.starts_with(&start) && n.ends_with(&end))
+        .ok_or("the release has nothing for this computer")?;
+    file.is(&packages()?.join(name))?;
+    let asset = VelopackAsset {
+        PackageId: super::APP_ID.into(),
+        Version: l.version.to_string(),
+        Type: "Full".into(),
+        FileName: name.clone(),
+        ..VelopackAsset::default()
+    };
+    manager(None)?.wait_exit_then_apply_updates(&asset, true, true, args)?;
+    Ok(())
+}

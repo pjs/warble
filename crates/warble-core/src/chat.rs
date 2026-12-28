@@ -14,6 +14,7 @@ use warble_sync::store::Op;
 use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::files::SMALL;
 use crate::node::{Node, Place};
+use crate::papers::Version;
 use crate::people::clean;
 use crate::{Res, account, files};
 
@@ -38,6 +39,11 @@ pub fn names(text: &str, name: &str) -> bool {
         let after = text[i + name.len()..].chars().next();
         !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
     })
+}
+
+/// Under which name the people are kept whom a room has gone on without.
+pub fn behind(room: &Hash) -> String {
+    format!("behind {}", room.hex())
 }
 
 impl Node {
@@ -406,15 +412,18 @@ impl Node {
         if let Some((_, text, re)) = self.store.drafts()?.into_iter().find(|(c, ..)| *c == id) {
             (v.draft, v.reply) = (text, re);
         }
-        v.old = self.too_old(room);
+        v.old = self.too_old(room)?;
         Ok(Some(v))
     }
 
     /// Someone here runs a version that this one can't work with any more.
-    fn too_old(&self, room: &Hash) -> Option<Hash> {
-        let l = self.list(room)?;
-        let old = |d: &Hash| self.heard.get(d).is_some_and(|h| h.version != (0, 0, 0) && h.version < (0, 1, 0));
-        l.members.iter().find(|(_, m)| m.devices.keys().any(old)).map(|(w, _)| *w)
+    fn too_old(&self, room: &Hash) -> Res<Option<Hash>> {
+        let Some(l) = self.list(room) else { return Ok(None) };
+        // The room has gone on without these.
+        let gone: Vec<Hash> = self.store.get(&behind(room))?.unwrap_or_default();
+        let old =
+            |d: &Hash| self.heard.get(d).is_some_and(|h| h.version != Version::default() && h.version < (0, 1, 0, 0));
+        Ok(l.members.iter().find(|(w, m)| !gone.contains(w) && m.devices.keys().any(old)).map(|(w, _)| *w))
     }
 
     fn collect(&self, room: &Hash, around: Option<(Moment, Hash)>, most: usize, v: &mut ChatView) -> Res {

@@ -279,10 +279,12 @@ pub enum Cmd {
         to: PathBuf,
     },
     ClearFile([u8; 32]),
-    /// How much the files here may take, in bytes, and how much from one person a day loads by itself.
+    /// How much the files here may take, in bytes, how much from one person a day loads by itself, and how large each
+    /// of those may be.
     Space {
         most: Option<u64>,
         daily: u64,
+        each: u64,
     },
     Answer {
         chat: Hash,
@@ -309,6 +311,13 @@ pub enum Cmd {
     },
     /// Plays the room's voice quietly while in a side room.
     HearRoom(bool),
+    /// Asks the router to let friends in, or stops asking.
+    OpenPort(bool),
+    /// The room goes on, even if someone's Warble is too old for it.
+    MoveOn {
+        room: Hash,
+        without: Option<Hash>,
+    },
     /// Someone else goes to another side room, moved by the owner or an admin.
     Move {
         room: Hash,
@@ -369,8 +378,8 @@ pub enum Reach {
     #[default]
     Not,
     Linked(Way, u32),
-    /// Through another member.
-    Via(Hash),
+    /// Through another member, who is this far away.
+    Via(Hash, u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -618,6 +627,13 @@ pub enum Event {
     Person(Box<PersonView>),
     Room(Box<RoomView>),
     RoomGone(Hash),
+    /// Who is in the call of a direct message.
+    Direct {
+        who: Hash,
+        voice: Vec<Talker>,
+    },
+    /// Whether this PC has a network at all.
+    Online(bool),
     Chat(Box<ChatView>),
     Requests(Vec<RequestView>),
     Words(Vec<&'static str>),
@@ -675,6 +691,13 @@ pub enum Event {
     Exported(bool),
     Restored(Result<(), &'static str>),
     RelayWorks(bool),
+    /// Someone's Warble is newer. This is the signed list of what it is made of.
+    NewerSeen {
+        from: Hash,
+        list: String,
+    },
+    /// A notice about updates that is newer than the one here.
+    Notice(String),
     SafetyNumber {
         who: Hash,
         number: String,

@@ -278,6 +278,8 @@ impl Painter<'_> {
         s.uv = match of {
             Picture::Pixels { width, height, .. } => fit(rect, *width as f32, *height as f32, cover),
             Picture::Svg(_) => [0.0, 0.0, 1.0, 1.0],
+            // Whoever draws picks the frame first.
+            Picture::Moving(_) => return,
         };
         self.scene.push(s, Source::Picture(of.clone(), [rect[2] as u32, rect[3] as u32]));
     }

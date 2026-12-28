@@ -221,6 +221,8 @@ enum For {
 
 struct Code {
     secret: LinkSecret,
+    /// What to type, for a bot's code.
+    typed: String,
     until: i64,
     bot: Option<(String, Vec<Hash>)>,
     digits: Option<oneshot::Sender<String>>,
@@ -558,12 +560,13 @@ impl Node {
             }
             For::Code => {
                 if let Some(c) = &self.doors.code {
-                    let words = c.secret.words();
                     self.tell(match &c.bot {
-                        None => Event::Linking(Linking::Code { words, until: c.until }),
-                        Some((name, _)) => {
-                            Event::Bots(crate::bots::Tell::Code { name: name.clone(), words, until: c.until })
-                        }
+                        None => Event::Linking(Linking::Code { words: c.secret.words(), until: c.until }),
+                        Some((name, _)) => Event::Bots(crate::bots::Tell::Code {
+                            name: name.clone(),
+                            code: c.typed.clone(),
+                            until: c.until,
+                        }),
                     });
                 }
             }
@@ -985,21 +988,21 @@ impl Node {
 
     pub fn link_other(&mut self) -> Res {
         self.secrets()?;
-        self.new_code(None);
-        Ok(())
+        self.new_code(None)
     }
 
     /// A code that lets a machine run a bot of this person.
     pub fn bot_code(&mut self, name: String, rooms: Vec<Hash>) -> Res {
         self.secrets()?;
-        self.new_code(Some((name, rooms)));
-        Ok(())
+        self.new_code(Some((name, rooms)))
     }
 
-    fn new_code(&mut self, bot: Option<(String, Vec<Hash>)>) {
+    fn new_code(&mut self, bot: Option<(String, Vec<Hash>)>) -> Res {
         let until = clock() + if bot.is_some() { 6 * CODE } else { CODE };
-        self.doors.code = Some(Code { secret: LinkSecret::short(), until, bot, digits: None, used: false });
+        let (secret, typed) = if bot.is_some() { LinkSecret::typed()? } else { (LinkSecret::short(), String::new()) };
+        self.doors.code = Some(Code { secret, typed, until, bot, digits: None, used: false });
         self.refresh_doors();
+        Ok(())
     }
 
     pub fn link_digits(&mut self, digits: String) {
@@ -1381,9 +1384,9 @@ pub async fn hall(
 ) -> bool {
     let _ = out.send(Event::Fresh);
     let mut linking: Option<tokio::task::JoinHandle<Res<Found>>> = None;
-    if let Ok(Some(words)) = store.get::<String>("become") {
+    if let Ok(Some(code)) = store.get::<String>("become") {
         let _ = store.unset("become");
-        linking = Some(tokio::spawn(run_bot(c.machine.clone(), c.outside, words, out.clone())));
+        linking = Some(tokio::spawn(run_bot(c.machine.clone(), c.outside, code, out.clone())));
     }
     loop {
         let cmd = tokio::select! {
@@ -1412,7 +1415,11 @@ pub async fn hall(
                 let _ = out.send(Event::Restored(r.as_ref().map(|()| ()).map_err(|_| "secret")));
                 r.map(|()| true)
             }
-            Some(Cmd::LinkHere(words) | Cmd::RunBot(words)) if LinkSecret::from_words(&words).is_err() => {
+            Some(Cmd::LinkHere(words)) if LinkSecret::from_words(&words).is_err() => {
+                let _ = out.send(Event::Linking(Linking::Wrong));
+                Ok(false)
+            }
+            Some(Cmd::RunBot(code)) if !LinkSecret::is_code(&code) => {
                 let _ = out.send(Event::Linking(Linking::Wrong));
                 Ok(false)
             }
@@ -1420,8 +1427,8 @@ pub async fn hall(
                 linking = Some(tokio::spawn(link_here(c.machine.clone(), c.outside, words, out.clone())));
                 Ok(false)
             }
-            Some(Cmd::RunBot(words)) => {
-                linking = Some(tokio::spawn(run_bot(c.machine.clone(), c.outside, words, out.clone())));
+            Some(Cmd::RunBot(code)) => {
+                linking = Some(tokio::spawn(run_bot(c.machine.clone(), c.outside, code, out.clone())));
                 Ok(false)
             }
             Some(Cmd::StopLinking) => {
@@ -1545,8 +1552,8 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
     Ok(Found::Device(Box::new(a), Box::new(b.secrets), b.own))
 }
 
-async fn run_bot(m: crate::Machine, outside: bool, words: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
-    let secret = LinkSecret::from_words(&words)?;
+async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
+    let secret = LinkSecret::from_code(&code)?;
     let mut t = meet_at(&secret, outside).await?;
     let (_, key) = pair_up(&mut t, secret.key()).await?;
     let _ = out.send(Event::Bots(crate::bots::Tell::Waiting));

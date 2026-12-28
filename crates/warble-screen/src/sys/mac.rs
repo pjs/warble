@@ -43,6 +43,10 @@ pub fn system_picks() -> bool {
     false
 }
 
+pub fn shares_sound() -> bool {
+    true
+}
+
 pub fn allowed() -> bool {
     CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
 }

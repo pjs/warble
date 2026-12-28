@@ -20,12 +20,22 @@ pub fn system_picks() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
+/// Only PipeWire can take the sound of one program.
+pub fn shares_sound() -> bool {
+    let dirs = ["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR"].into_iter().filter_map(std::env::var_os);
+    dirs.map(std::path::PathBuf::from).any(|d| d.join("pipewire-0").exists())
+}
+
 pub fn allowed() -> bool {
     true
 }
 
 pub fn list() -> Res<Vec<Found>> {
-    if system_picks() { Ok(vec![]) } else { x11::list() }
+    if !system_picks() {
+        return x11::list();
+    }
+    let (title, app) = (String::new(), String::new());
+    Ok(vec![Found { id: PICK.into(), kind: Kind::Screen, title, app, size: (0, 0), still: None }])
 }
 
 pub fn start(id: &str, kind: Kind, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {

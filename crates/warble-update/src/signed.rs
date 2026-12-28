@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The texts that are signed. They are plain lines, so that anyone can read them and check a file by hand.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::Read;
+use std::path::Path;
+
+use data_encoding::{BASE64, HEXLOWER};
+use semver::Version;
+use sha2::{Digest, Sha256};
+use warble_crypto::release::{ReleaseKey, SIGNATURE};
+
+use crate::Res;
+
+/// Stands between a text and its signatures.
+const MARK: &str = "\nsignature\n";
+
+/// No signed text is anywhere near this long.
+pub const LONGEST: u64 = 512 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Channel {
+    Stable,
+    Dev,
+}
+
+impl Channel {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Dev => "dev",
+        }
+    }
+}
+
+impl fmt::Display for Channel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A text whose signatures were right.
+#[derive(Clone, Debug)]
+pub struct Signed {
+    pub text: String,
+    /// The text as it came, with its signatures, for passing it on.
+    pub whole: String,
+}
+
+impl Signed {
+    /// Checks a text that says it is `what`, such as `warble release 1`. Nothing of it is looked at before that.
+    pub fn open(whole: &str, what: &str, key: &ReleaseKey) -> Res<Self> {
+        if whole.len() as u64 > LONGEST {
+            return Err("it is too long".into());
+        }
+        let at = whole.rfind(MARK).ok_or("it isn't signed")?;
+        let (text, sig) = (&whole[..=at], &whole[at + MARK.len()..]);
+        let sig: String = sig.split_ascii_whitespace().collect();
+        let sig = BASE64.decode(sig.as_bytes()).map_err(|_| "its signature is damaged")?;
+        if sig.len() != SIGNATURE {
+            return Err("its signature is damaged".into());
+        }
+        key.check(what, text.as_bytes(), &sig)?;
+        if text.lines().next() != Some(what) {
+            return Err("it is something else".into());
+        }
+        Ok(Self { text: text.to_owned(), whole: whole.to_owned() })
+    }
+
+    /// Its lines after the first: a word, and what comes after it.
+    fn lines(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.text.lines().skip(1).filter(|l| !l.is_empty()).map(|l| l.split_once(' ').unwrap_or((l, "")))
+    }
+
+    fn channel(&self, channel: Channel) -> Res {
+        match self.lines().find(|(k, _)| *k == "channel") {
+            Some((_, c)) if c == channel.name() => Ok(()),
+            _ => Err("it is for another channel".into()),
+        }
+    }
+
+    fn number(&self) -> Res<u64> {
+        let n = self.lines().find(|(k, _)| *k == "number").ok_or("it has no number")?;
+        Ok(n.1.parse()?)
+    }
+}
+
+/// One file of a release.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct File {
+    pub size: u64,
+    pub sha256: String,
+}
+
+impl File {
+    /// Whether what is on the disk is exactly this.
+    pub fn is(&self, path: &Path) -> Res {
+        let mut f = std::fs::File::open(path)?;
+        if f.metadata()?.len() != self.size {
+            return Err("it has another size than the signed list says".into());
+        }
+        let (mut hash, mut b) = (Sha256::new(), vec![0; 1 << 16]);
+        loop {
+            match f.read(&mut b)? {
+                0 => break,
+                n => hash.update(&b[..n]),
+            }
+        }
+        if HEXLOWER.encode(&hash.finalize()) == self.sha256 { Ok(()) } else { Err("it isn't what was signed".into()) }
+    }
+
+    pub fn is_bytes(&self, b: &[u8]) -> bool {
+        b.len() as u64 == self.size && HEXLOWER.encode(&Sha256::digest(b)) == self.sha256
+    }
+}
+
+/// What a release is made of.
+#[derive(Clone, Debug)]
+pub struct List {
+    pub signed: Signed,
+    pub version: Version,
+    pub files: BTreeMap<String, File>,
+}
+
+impl List {
+    pub const WHAT: &str = "warble release 1";
+
+    pub fn open(whole: &str, channel: Channel, key: &ReleaseKey) -> Res<Self> {
+        let signed = Signed::open(whole, Self::WHAT, key)?;
+        signed.channel(channel)?;
+        let (mut version, mut files) = (None, BTreeMap::new());
+        for (k, v) in signed.lines() {
+            match k {
+                "version" => version = Some(Version::parse(v)?),
+                "file" => {
+                    let mut p = v.splitn(3, ' ');
+                    let (Some(sha256), Some(size), Some(name)) = (p.next(), p.next(), p.next()) else {
+                        return Err("a line of the list is damaged".into());
+                    };
+                    files.insert(name.to_owned(), File { size: size.parse()?, sha256: sha256.to_owned() });
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { version: version.ok_or("the list has no version")?, files, signed })
+    }
+
+    pub fn file(&self, name: &str) -> Res<&File> {
+        self.files.get(name).ok_or_else(|| format!("the signed list doesn't name {name}").into())
+    }
+}
+
+/// What the website offers.
+#[derive(Clone, Debug)]
+pub struct News {
+    pub signed: Signed,
+    /// Each one has a higher number than the one before, so an old one can't come back.
+    pub number: u64,
+    /// The versions there are, and how many people out of 100 get each. None do while it is paused.
+    pub offers: BTreeMap<Version, u8>,
+}
+
+impl News {
+    pub const WHAT: &str = "warble news 1";
+
+    pub fn open(whole: &str, channel: Channel, key: &ReleaseKey) -> Res<Self> {
+        let signed = Signed::open(whole, Self::WHAT, key)?;
+        signed.channel(channel)?;
+        let mut offers = BTreeMap::new();
+        for (_, v) in signed.lines().filter(|(k, _)| *k == "offer") {
+            let (version, share) = v.split_once(' ').ok_or("an offer is damaged")?;
+            offers.insert(Version::parse(version)?, share.parse::<u8>()?.min(100));
+        }
+        Ok(Self { number: signed.number()?, offers, signed })
+    }
+
+    /// The newest version that someone with this number, from 0 to 99, gets.
+    pub fn best(&self, number: u8) -> Option<&Version> {
+        self.offers.iter().rev().find(|(_, share)| number < **share).map(|(v, _)| v)
+    }
+}
+
+/// Another update key, signed by the root key.
+#[derive(Clone, Debug)]
+pub struct Notice {
+    pub signed: Signed,
+    pub number: u64,
+    /// The key that counts from now on. The one before it doesn't any more.
+    pub key: Option<ReleaseKey>,
+    /// Where the news is, and where the files of a release are.
+    pub news: Option<String>,
+    pub files: Option<String>,
+}
+
+impl Notice {
+    pub const WHAT: &str = "warble notice 1";
+
+    pub fn open(whole: &str, root: &ReleaseKey) -> Res<Self> {
+        let signed = Signed::open(whole, Self::WHAT, root)?;
+        let find = |k: &str| signed.lines().find(|(x, _)| *x == k).map(|(_, v)| v.to_owned());
+        // The key takes the rest of the text, as the file that `openssl` writes.
+        let key = signed.text.find("-----BEGIN").map(|i| ReleaseKey::from_pem(&signed.text[i..])).transpose()?;
+        let (news, files) = (find("news"), find("files"));
+        if [&news, &files].into_iter().flatten().any(|a| !a.starts_with("https://")) {
+            return Err("an address in it isn't safe".into());
+        }
+        Ok(Self { number: signed.number()?, key, news, files, signed })
+    }
+}

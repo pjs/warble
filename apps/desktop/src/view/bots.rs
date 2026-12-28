@@ -196,7 +196,14 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
             btn_i("s", "volume-2", t!("Join voice")).click(move |a, c| a.ask_join(c, &r, &"".into()))
         }
     });
-    b = b.kid(div("row t3 bqf").css("gap:7px").kid(ic(icon, 14.0)).kid(span("f1").kid(about)).kid(voice));
+    let stream = q.stream.clone().filter(|u| !shut && a.stream(u).is_some()).map(|u| {
+        if a.watch.contains(&u) {
+            span("t3").kid(t!("You’re watching"))
+        } else {
+            btn_i("s", "play", t!("Watch")).click(move |a, c| a.start_stream(&u, c.now))
+        }
+    });
+    b = b.kid(div("row t3 bqf").css("gap:7px").kid(ic(icon, 14.0)).kid(span("f1").kid(about)).kid(voice).kid(stream));
     div("bq")
         .kid(q.picture.as_ref().map(|p| div("").css("position:relative;height:132px").kid(still(p, "scene"))))
         .kid(b)
@@ -210,6 +217,10 @@ pub fn suggestions(f: &Form) -> Vec<String> {
     let (Some(p), Some(v)) = (f.command.params.get(i), f.values.get(i)) else { return Vec::new() };
     if p.kind == Kind::Pick {
         return Vec::new();
+    }
+    if p.suggests {
+        // The bot has looked at what is typed already.
+        return p.options.iter().filter(|x| *x != v).cloned().collect();
     }
     let want = v.trim().to_lowercase();
     p.options.iter().filter(|x| *x != v && x.to_lowercase().contains(&want)).cloned().collect()
@@ -265,9 +276,19 @@ pub fn form(a: &App) -> El<App> {
     };
     let fields = f.command.params.iter().enumerate().map(|(i, p)| {
         let e = field(p, &f.values[i], format!("form {i}"), move |a, v| {
-            if let Some(f) = &mut a.form {
-                f.values[i] = v;
-                f.hi = 0;
+            let Some(f) = &mut a.form else { return };
+            f.values[i].clone_from(&v);
+            f.hi = 0;
+            let p = &f.command.params[i];
+            let what = p.suggests.then(|| Cmd::Typing {
+                chat: f.chat.clone(),
+                bot: f.bot.clone(),
+                command: f.command.name.clone(),
+                param: p.name.clone(),
+                text: v,
+            });
+            if let Some(w) = what {
+                a.send(w);
             }
         });
         div("").css("display:contents").key(p.name.clone()).kid(e).on(On::Focus, move |a, c| {

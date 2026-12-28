@@ -14,7 +14,10 @@ mod emoji;
 mod format;
 mod keys;
 mod links;
+mod live;
 mod model;
+mod os;
+mod start;
 mod text;
 mod view;
 mod when;
@@ -29,4 +32,12 @@ pub(crate) fn sheet() -> Rc<Sheet> {
     SHEET.with(Rc::clone)
 }
 
-pub fn run() {}
+/// Runs what was asked for, and returns the code to end with.
+pub fn run() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The same program also is the helper that opens pictures, locked away from everything else.
+    if args.iter().any(|a| a == warble_media::HELPER) {
+        return warble_media::helper();
+    }
+    start::run(&args)
+}

@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Builds the one part that has to be written in Swift, and gives the Windows program its icon.
+
+fn main() {
+    println!("cargo::rerun-if-changed=mac/lock.swift");
+    println!("cargo::rerun-if-env-changed=WARBLE_CHANNEL");
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // Only a Mac has the compiler for this. Elsewhere, the code can still be checked, but not linked.
+    if target == "macos" && cfg!(target_os = "macos") {
+        swift();
+    }
+    if target == "windows" {
+        icon();
+    }
+}
+
+fn swift() {
+    let out = std::env::var("OUT_DIR").expect("cargo sets it");
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        _ => "x86_64",
+    };
+    let done = std::process::Command::new("xcrun")
+        .args(["swiftc", "-O", "-parse-as-library", "-emit-library", "-static", "-module-name", "WarbleLock"])
+        .args([
+            "-target",
+            &format!("{arch}-apple-macos13.0"),
+            "-o",
+            &format!("{out}/libwarble_lock.a"),
+            "mac/lock.swift",
+        ])
+        .status()
+        .expect("Xcode's command line tools are needed");
+    assert!(done.success(), "mac/lock.swift doesn't build");
+    println!("cargo::rustc-link-search=native={out}");
+    println!("cargo::rustc-link-lib=static=warble_lock");
+    println!("cargo::rustc-link-search=native=/usr/lib/swift");
+    for f in ["CryptoKit", "Foundation", "LocalAuthentication", "Security"] {
+        println!("cargo::rustc-link-lib=framework={f}");
+    }
+}
+
+fn icon() {
+    println!("cargo::rerun-if-changed=assets/app/warble.ico");
+    let mut r = winresource::WindowsResource::new();
+    r.set_icon("assets/app/warble.ico").set("ProductName", "Warble").set("FileDescription", "Warble");
+    r.set("LegalCopyright", "Copyright (C) The Warble Contributors");
+    if let Err(e) = r.compile() {
+        println!("cargo::warning=the program has no icon: {e}");
+    }
+}

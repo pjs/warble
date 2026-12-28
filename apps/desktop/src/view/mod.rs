@@ -41,6 +41,7 @@ pub fn main(a: &App) -> El<App> {
     frame(a)
         .on(On::Key, |a, c| a.pressed(c, false))
         .kid(shell::shell(a))
+        .kid(streams::full(a).map(|e| e.key("full")))
         .kid(dialogs::show(a).map(|e| e.key("dialog")))
         .kid(dialogs::ring(a).map(|e| e.key("ring")))
         .kid(toasts(a))

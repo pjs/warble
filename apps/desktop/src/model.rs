@@ -118,6 +118,9 @@ pub enum Kind {
     /// Yes or no.
     Switch,
     Person,
+    File,
+    /// A day and a time.
+    When,
 }
 
 /// One thing a bot command asks for.
@@ -130,6 +133,8 @@ pub struct Param {
     pub optional: bool,
     /// What to pick from, or what to suggest while someone types.
     pub options: Vec<String>,
+    /// The bot is asked for suggestions while someone types.
+    pub suggests: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -156,6 +161,8 @@ pub struct Stream {
     pub title: String,
     pub game: bool,
     pub quality: String,
+    /// The qualities it comes in, the best first.
+    pub steps: Vec<String>,
     pub sound: bool,
     pub watched_by: Vec<Id>,
     pub video: Option<Arc<dyn Video>>,
@@ -229,7 +236,7 @@ pub enum Role {
     Owner,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Notify {
     All,
     #[default]
@@ -262,6 +269,8 @@ pub struct Room {
     pub members: Vec<(Id, Role)>,
     /// Your name in this room, if it is a different one.
     pub nick: String,
+    /// The names and pictures others go by only here.
+    pub nicks: Vec<(Id, String, Option<Art>)>,
     pub notify: Notify,
     /// Who is in voice: the room itself first, with no name, then its side rooms.
     pub voice: Vec<(Id, Vec<Id>)>,
@@ -292,6 +301,7 @@ impl Default for Room {
             art: Art::Letter,
             members: Vec::new(),
             nick: String::new(),
+            nicks: Vec::new(),
             notify: Notify::Mentions,
             voice: vec![("".into(), Vec::new())],
             knocks: Vec::new(),
@@ -411,6 +421,8 @@ pub struct Question {
     pub won: Option<usize>,
     /// Offers to join the voice of this room.
     pub voice: Option<Id>,
+    /// Offers to watch the stream of this person.
+    pub stream: Option<Id>,
 }
 
 #[derive(Clone)]
@@ -443,6 +455,9 @@ pub enum Notice {
         who: Id,
     },
     Reset {
+        who: Id,
+    },
+    Left {
         who: Id,
     },
     Removed {

@@ -953,6 +953,18 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
                 }
             })
     });
+    if list.first().is_some_and(|s| s.id == warble_screen::find::PICK) {
+        // Here an app can't see what is open, so there is nothing to choose from until the desktop asks.
+        let text = t!("Next, your desktop asks which window or screen to share.");
+        return dialog(t!("Share your screen"), 560.0)
+            .sub(text)
+            .foot(left)
+            .foot(span("f1"))
+            .foot(how)
+            .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
+            .foot(btn("p", t!("Share")).click(|a, _| a.start_share()))
+            .show();
+    }
     let none = list.is_empty().then(|| {
         div("t3 sm").css("grid-column:1/-1;padding:12px 6px").kid(match kind {
             Source::Game => t!("No games are running"),
@@ -1662,28 +1674,4 @@ pub fn thumb(f: &crate::model::File) -> El<App> {
         Some(p) => Kid::El(still(p, "scene")),
         None => Kid::El(ic(file_icon(&f.name), 16.0)),
     })
-}
-
-/// The face of a chat: the person, or the room.
-pub fn chat_face(a: &App, id: &str, size: f32, presence: bool) -> El<App> {
-    match a.with(id) {
-        Some(u) => face_with(a, &u, Look { size, presence, behind: Some("var(--pop)"), ..Look::default() }),
-        None => room_face(a, id, size),
-    }
-}
-
-/// The name of a chat.
-pub fn chat_name(a: &App, id: &str) -> String {
-    match a.with(id) {
-        Some(u) => a.name(&u),
-        None => a.room(id).map(|r| r.name.clone()).unwrap_or_default(),
-    }
-}
-
-/// Opens a chat, whichever kind it is.
-pub fn open_chat(a: &mut App, id: &Id) {
-    match a.with(id) {
-        Some(u) => a.dm(&u),
-        None => a.go(id),
-    }
 }

@@ -138,7 +138,13 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
         Some(Role::Admin) => format!("{} · {status}", t!("Admin")),
         _ => status,
     };
-    let look = Look { size: 40.0, presence: !p.asked, behind: Some("var(--pop)"), ..Look::default() };
+    let look = Look {
+        size: 40.0,
+        room: room.map_or("", |r| r),
+        presence: !p.asked,
+        behind: Some("var(--pop)"),
+        ..Look::default()
+    };
     let top = div("row").css("gap:12px;padding:9px 8px 10px").kid(face_with(a, u, look)).kid(
         div("f1")
             .kid(
@@ -365,7 +371,9 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     let mut all: Vec<&(Id, Role)> = r
         .members
         .iter()
-        .filter(|(u, _)| want.is_empty() || format!(" {}", a.name(u).to_lowercase()).contains(&format!(" {want}")))
+        .filter(|(u, _)| {
+            want.is_empty() || format!(" {}", a.name_in(u, room).to_lowercase()).contains(&format!(" {want}"))
+        })
         .collect();
     all.sort_by_key(|(u, _)| (a.is_bot(u), !a.up(u)));
     let bots_from = all.iter().position(|(u, _)| a.is_bot(u)).unwrap_or(all.len());
@@ -390,7 +398,11 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
         button("mi")
             .key(u.clone())
             .cls_if(!up, "away")
-            .kid(face_with(a, u, Look { size: 24.0, presence: true, behind: Some("var(--pop)"), ..Look::default() }))
+            .kid(face_with(
+                a,
+                u,
+                Look { size: 24.0, room, presence: true, behind: Some("var(--pop)"), ..Look::default() },
+            ))
             .kid(span("el mn").kid(a.name_in(u, room)).kid(me.then(|| span("t3").kid(format!(" {}", t!("(you)"))))))
             .kid(span("el nt").kid(doing))
             .kid(role.map(|l| span("me").kid(l)))

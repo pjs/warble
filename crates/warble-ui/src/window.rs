@@ -21,7 +21,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Theme, Window, Wind
 
 use crate::color::Color;
 use crate::css::Sheet;
-use crate::cx::{Ask, Edge, Key, Mods, Press};
+use crate::cx::{Ask, Cx, Edge, Key, Mods, Press};
 use crate::el::El;
 use crate::geom::Point;
 use crate::gpu::Gpu;
@@ -70,6 +70,9 @@ pub struct Spec {
     pub clear: bool,
     /// Keeps the window out of screenshots and recordings.
     pub hidden_from_capture: bool,
+    /// Floats over everything as a picture does: 16 to 9, and drawn to the edges of the screen when it is let go near
+    /// one.
+    pub floats: bool,
 }
 
 impl Default for Spec {
@@ -88,6 +91,7 @@ impl Default for Spec {
             active: true,
             clear: false,
             hidden_from_capture: false,
+            floats: false,
         }
     }
 }
@@ -109,6 +113,15 @@ pub enum Pasted {
     Files(Vec<PathBuf>),
 }
 
+/// What a program wants next.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Due {
+    /// When to be called again, even if nothing happens until then.
+    pub next: Option<f64>,
+    /// The windows have to look at everything again.
+    pub changed: bool,
+}
+
 /// A program with windows.
 pub trait Program: Sized + 'static {
     /// What other threads can send to wake it.
@@ -118,8 +131,9 @@ pub trait Program: Sized + 'static {
     fn windows(&self) -> Vec<(String, Spec)>;
     fn view(&mut self, window: &str, state: State) -> El<Self>;
     fn woken(&mut self, wake: Self::Wake);
-    /// Does what is due, and tells when to be called again.
-    fn tick(&mut self, now: f64) -> Option<f64>;
+    /// Runs after everything that happened. Does what is due, and tells when to be called again. What it asks for goes
+    /// to the first window.
+    fn tick(&mut self, c: &mut Cx) -> Due;
     /// The system asks a window to close.
     fn close(&mut self, window: &str);
     /// Files are held over a window. An empty list means they left again.
@@ -150,10 +164,16 @@ impl<W: Send + 'static> Waker<W> {
     pub fn wake(&self, what: W) {
         let _ = self.0.send_event(Signal::Wake(what));
     }
+
+    /// A video has a new picture. Nothing else changed, so the windows are only drawn again.
+    pub fn paint(&self) {
+        let _ = self.0.send_event(Signal::Paint);
+    }
 }
 
 enum Signal<W> {
     Wake(W),
+    Paint,
     Reader(accesskit_winit::Event),
 }
 
@@ -180,6 +200,39 @@ struct Pane<P> {
     typing: bool,
     /// The window's list of what is on it is behind.
     untold: bool,
+    /// When a window that floats has come to rest.
+    rests: Option<f64>,
+}
+
+/// Makes the system's bar at the top as tall as Warble's own, so that its three buttons stand in the middle.
+#[cfg(target_os = "macos")]
+fn tall_bar(w: &Window) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSToolbar, NSView, NSWindowToolbarStyle};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let (Some(main), Ok(h)) = (MainThreadMarker::new(), w.window_handle()) else { return };
+    let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
+    // SAFETY: the view lives as long as its window, which is borrowed here.
+    let view = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+    if let Some(n) = view.window() {
+        n.setToolbar(Some(&NSToolbar::new(main)));
+        n.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    }
+}
+
+/// How near to an edge of the screen a floating window has to be, and how far from it that it ends up.
+const NEAR: f32 = 56.0;
+const GAP: f32 = 16.0;
+
+/// Where a window of this width goes that was let go at `x`, between `from` and `to`.
+fn snap(x: f32, w: f32, from: f32, to: f32) -> f32 {
+    if x < from + NEAR {
+        from + GAP
+    } else if x + w > to - NEAR {
+        to - w - GAP
+    } else {
+        x
+    }
 }
 
 struct Runner<P: Program> {
@@ -197,12 +250,13 @@ struct Runner<P: Program> {
     failed: Option<String>,
 }
 
-/// Opens the windows and runs until the program is done. `make` gets the way to wake it from other threads.
+/// Opens the windows and runs until the program is done, then gives it back. `make` gets the way to wake it from other
+/// threads.
 pub fn run<P: Program>(
     sheet: Rc<Sheet>,
     icon: Option<image::RgbaImage>,
     make: impl FnOnce(Waker<P::Wake>) -> P,
-) -> Result<(), String> {
+) -> Result<P, String> {
     let mut builder = EventLoop::<Signal<P::Wake>>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -230,7 +284,10 @@ pub fn run<P: Program>(
         failed: None,
     };
     events.run_app(&mut runner).map_err(|e| e.to_string())?;
-    runner.failed.map_or(Ok(()), Err)
+    match runner.failed {
+        None => Ok(runner.program),
+        Some(e) => Err(e),
+    }
 }
 
 fn cursor(c: Cursor) -> CursorIcon {
@@ -388,6 +445,10 @@ impl<P: Program> Runner<P> {
 
     fn open(&mut self, name: &str, spec: Spec, events: &ActiveEventLoop) -> Result<(), String> {
         let window = events.create_window(self.attributes(&spec, events)).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        if spec.edges == Edges::Own {
+            tall_bar(&window);
+        }
         let window = Arc::new(window);
         let instance = self.instance.get_or_insert_with(|| {
             let mut d = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
@@ -444,6 +505,7 @@ impl<P: Program> Runner<P> {
             shown: false,
             typing: false,
             untold: true,
+            rests: None,
             window,
         };
         self.panes.insert(name.to_owned(), pane);
@@ -489,9 +551,6 @@ impl<P: Program> Runner<P> {
             if was.hidden_from_capture != now.hidden_from_capture {
                 w.set_content_protected(now.hidden_from_capture);
             }
-            if was.size != now.size {
-                let _ = w.request_inner_size(LogicalSize::new(now.size.0, now.size.1));
-            }
             if was.visible != now.visible {
                 w.set_visible(now.visible);
                 if now.visible {
@@ -501,6 +560,35 @@ impl<P: Program> Runner<P> {
                 }
             }
         }
+    }
+
+    /// Tidies up floating windows that were just moved or resized. Returns when to look again.
+    fn settle(&mut self, now: f64) -> f64 {
+        let mut next = f64::INFINITY;
+        for p in self.panes.values_mut() {
+            let Some(at) = p.rests else { continue };
+            if at > now {
+                next = next.min(at);
+                continue;
+            }
+            p.rests = None;
+            let k = p.window.scale_factor();
+            let size: LogicalSize<f32> = p.window.inner_size().to_logical(k);
+            let h = (size.width * 9.0 / 16.0).round();
+            if (size.height - h).abs() > 1.0 {
+                let _ = p.window.request_inner_size(LogicalSize::new(size.width, h));
+            }
+            // Where an app can't choose where its windows go, there is nothing to snap.
+            let (Ok(at), Some(m)) = (p.window.outer_position(), p.window.current_monitor()) else { continue };
+            let at: LogicalPosition<f32> = at.to_logical(k);
+            let (o, s): (LogicalPosition<f32>, LogicalSize<f32>) = (m.position().to_logical(k), m.size().to_logical(k));
+            let x = snap(at.x, size.width, o.x, o.x + s.width);
+            let y = snap(at.y, h, o.y, o.y + s.height);
+            if (x - at.x).abs() > 1.0 || (y - at.y).abs() > 1.0 {
+                p.window.set_outer_position(LogicalPosition::new(x, y));
+            }
+        }
+        next
     }
 
     /// Something changed, so every window looks again at what it should show.
@@ -626,6 +714,10 @@ impl<P: Program> Runner<P> {
                 let Some(a) = p.ui.grant(a, &mut self.program, now) else { continue };
                 match a {
                     Ask::Minimize => p.window.set_minimized(true),
+                    Ask::Front => {
+                        p.window.set_minimized(false);
+                        p.window.focus_window();
+                    }
                     Ask::Maximize => p.window.set_maximized(!p.window.is_maximized()),
                     Ask::Close => self.program.close(name),
                     Ask::MoveWindow => {
@@ -640,6 +732,18 @@ impl<P: Program> Runner<P> {
                     Ask::Copy(t) => {
                         if let Some(c) = self.clipboard()
                             && let Err(e) = c.set_text(t)
+                        {
+                            log::warn!("copying failed: {e}");
+                        }
+                    }
+                    Ask::CopyPicture(p) => {
+                        if let crate::Picture::Pixels { width, height, data, .. } = p.at(0.0).0
+                            && let Some(c) = self.clipboard()
+                            && let Err(e) = c.set_image(arboard::ImageData {
+                                width: *width as usize,
+                                height: *height as usize,
+                                bytes: data.as_slice().into(),
+                            })
                         {
                             log::warn!("copying failed: {e}");
                         }
@@ -739,6 +843,13 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 self.program.woken(w);
                 self.refresh();
             }
+            Signal::Paint => {
+                for p in self.panes.values() {
+                    if p.spec.visible && !p.covered {
+                        p.window.request_redraw();
+                    }
+                }
+            }
             Signal::Reader(e) => {
                 let Some(name) = self.named(e.window_id) else { return };
                 let now = self.now();
@@ -776,6 +887,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.ui.dirty = true;
                 p.ui.stale = true;
                 let k = p.window.scale_factor();
+                p.rests = (p.spec.floats && p.shown).then_some(self.start.elapsed().as_secs_f64() + 0.25);
                 let (w, h) = p.window.inner_size().to_logical::<f32>(k).into();
                 let at = p.window.outer_position().map(|a| a.to_logical::<f32>(k));
                 if !p.window.is_maximized() && !p.spec.full && p.shown {
@@ -880,20 +992,27 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let now = self.now();
-        if self.due.is_none_or(|d| d <= now) {
-            let first = self.due.is_none();
-            self.due = self.program.tick(now);
-            if !first {
-                self.refresh();
-            }
+        let mut c = Cx { now, ..Cx::default() };
+        let due = self.program.tick(&mut c);
+        self.due = due.next;
+        if due.changed {
+            self.refresh();
         }
         self.sync(events);
+        let first = self.program.windows().first().map(|(n, _)| n.clone());
+        if let Some(name) = first.filter(|_| !c.asks.is_empty())
+            && let Some(p) = self.panes.get_mut(&name)
+        {
+            p.ui.asks.append(&mut c.asks);
+            self.asks(&name);
+        }
+        let rests = self.settle(now);
         let frames = self
             .panes
             .values()
             .filter(|p| p.spec.visible && !p.covered)
             .filter_map(|p| p.ui.due(now).map(|d| if d <= now { now + 0.004 } else { d }));
-        let next = frames.chain(self.due).fold(f64::INFINITY, f64::min);
+        let next = frames.chain(self.due).fold(f64::INFINITY, f64::min).min(rests);
         events.set_control_flow(if next.is_finite() {
             ControlFlow::WaitUntil(self.start + Duration::from_secs_f64(next.max(now)))
         } else {

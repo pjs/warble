@@ -90,8 +90,8 @@ impl Look {
 /// What becomes of a share.
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
-    /// How many lines the largest size has, and how many pictures it shows in a second.
-    Size(u32, u32),
+    /// The sizes there are, the largest first: width, height, pictures in a second, and kilobits in a second.
+    Sizes(Vec<(u32, u32, u32, u32)>),
     /// The window was closed, or it can't be captured any more.
     Ended(String),
 }
@@ -164,7 +164,7 @@ impl Share {
             changed: Instant::now(),
             levels: vec![],
             made_for: None,
-            told: None,
+            told: vec![],
             by: Resizer::new(),
             slow: 0,
             busy: 0.0,
@@ -242,7 +242,7 @@ struct Work {
     changed: Instant,
     levels: Vec<Size>,
     made_for: Option<(Quality, (u32, u32))>,
-    told: Option<(u32, u32)>,
+    told: Vec<(u32, u32, u32, u32)>,
     by: Resizer,
     /// How many times the pictures became fewer, because this computer can't keep up.
     slow: u32,
@@ -311,10 +311,11 @@ impl Work {
     }
 
     fn tell(&mut self) {
-        let p = self.levels[0].plan;
-        let now = (lines(p.size), slower(p.fps, self.slow));
-        if self.told.replace(now) != Some(now) {
-            let _ = self.news.send(News::Size(now.0, now.1));
+        let one = |p: &Plan| (p.size.0, p.size.1, slower(p.fps, self.slow), p.kbps);
+        let now: Vec<_> = self.levels.iter().map(|l| one(&l.plan)).collect();
+        if self.told != now {
+            self.told.clone_from(&now);
+            let _ = self.news.send(News::Sizes(now));
         }
     }
 
@@ -547,7 +548,8 @@ mod tests {
         };
         feed(8);
         assert!(line.sent.lock().unwrap().is_empty());
-        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), News::Size(720, 60));
+        let News::Sizes(sizes) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("no sizes") };
+        assert_eq!((sizes[0].1, sizes[0].2), (720, 60));
         *line.watched.lock().unwrap() = [(true, true), (false, false), (true, true)];
         feed(30);
         std::thread::sleep(Duration::from_millis(100));
@@ -559,11 +561,15 @@ mod tests {
         assert!(of(0)[0].key && !of(0)[1].key);
 
         let player = Player::new().unwrap();
-        for p in of(0) {
-            assert!(player.push(p.clone()));
-        }
         let look = player.look();
         let until = Instant::now() + Duration::from_secs(5);
+        for (i, p) in of(0).into_iter().enumerate() {
+            // They come one after another, not all at once.
+            while look.serial() + 8 < i as u64 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(player.push(p.clone()), "number {i} of {}", of(0).len());
+        }
         while look.serial() < of(0).len() as u64 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }

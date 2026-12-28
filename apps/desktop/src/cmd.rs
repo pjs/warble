@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use crate::app::Prefs;
 use crate::model::{Id, Notify, Role};
 
+/// What the rest of the app does for a click. Where you are in voice, who you call, whether you are muted and what your
+/// status says are not here, because those are compared with what was said last.
 #[derive(Clone, Debug)]
 pub enum Cmd {
     // ---- the app itself ----
@@ -23,7 +25,6 @@ pub enum Cmd {
     RemoveTalkHelper,
     /// Hides the window and keeps running.
     Hide,
-    Quit,
 
     // ---- who you are ----
     Finish {
@@ -32,11 +33,6 @@ pub enum Cmd {
     },
     Name(String),
     Face(Picked),
-    Status {
-        text: String,
-        /// How long it stays, in hours, or until midnight for 0.
-        hours: Option<u32>,
-    },
     /// Asks for the 24 words.
     Seed,
     /// The words were written down. The passphrase locks them on this computer, where the system has no lock of its own.
@@ -261,15 +257,6 @@ pub enum Cmd {
     },
 
     // ---- voice and streams ----
-    Voice {
-        room: Id,
-        side: Id,
-    },
-    LeaveVoice,
-    Mute {
-        mic: bool,
-        sound: bool,
-    },
     Move {
         room: Id,
         who: Id,
@@ -280,12 +267,10 @@ pub enum Cmd {
         side: Id,
         name: String,
     },
-    Call(Id),
     PickUp {
         who: Id,
         yes: bool,
     },
-    HangUp,
     MicTest(bool),
     Sources,
     Share {
@@ -318,6 +303,14 @@ pub enum Cmd {
         msg: Id,
         at: usize,
         values: Vec<String>,
+    },
+    /// Someone types a value that the bot has suggestions for.
+    Typing {
+        chat: Id,
+        bot: Id,
+        command: String,
+        param: String,
+        text: String,
     },
     Command {
         chat: Id,

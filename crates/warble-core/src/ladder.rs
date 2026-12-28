@@ -66,7 +66,7 @@ impl Node {
     pub fn introduce(&mut self, d: &Hash) {
         if let Some(l) = self.net.link(d)
             && l.came_in()
-            && l.way() == Way::Direct
+            && matches!(l.way(), Way::Direct | Way::DirectV6)
             && !self.ladder.open
         {
             self.ladder.open = true;
@@ -129,11 +129,14 @@ impl Node {
     }
 
     /// Who passes things on between this device and another one, if there is no link.
-    pub fn via(&self, d: &Hash) -> Option<Hash> {
+    /// Who passes things on to a device, and how long it takes to reach them.
+    pub fn via(&self, d: &Hash) -> Option<(Hash, u32)> {
         let mut all: Vec<Hash> = self.places.values().flat_map(|p| p.room.between(d).copied()).collect();
         all.retain(|f| self.net.link(f).is_some());
         all.sort_by_key(|f| (self.net.link(f).map(|l| (l.is_relayed(), l.rtt())), *f));
-        all.first().and_then(|f| self.known.get(f)).map(|k| k.person)
+        let f = all.first()?;
+        let ms = self.net.link(f).map_or(0, |l| l.rtt().as_millis() as u32);
+        Some((self.known.get(f)?.person, ms))
     }
 
     /// The relays that a room has of its own: the one in its settings, and the ones that members run.

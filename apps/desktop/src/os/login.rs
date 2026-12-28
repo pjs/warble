@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Starting together with the computer, and opening Warble's own links.
+
+/// Tells a start with the computer from one by hand. The window stays closed then.
+pub const QUIET: &str = "--quiet";
+
+/// The program to start. An `AppImage` runs from a temporary place, so its own file is what counts.
+fn exe() -> Option<std::path::PathBuf> {
+    let image = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(Into::into);
+    image.or_else(|| std::env::current_exe().ok())
+}
+
+/// Whether the app runs from where it was built, or from a folder that a test made. Then it leaves the system alone.
+fn is_trial() -> bool {
+    std::env::var_os("WARBLE_DIR").is_some()
+}
+
+#[cfg(target_os = "windows")]
+mod sys {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+
+    use super::{QUIET, exe};
+    use crate::os::NAME;
+
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    pub fn write(key: &str, name: Option<&str>, value: &str) {
+        let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        let (key, name) = (HSTRING::from(key), name.map(HSTRING::from));
+        let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+        // SAFETY: the buffers live until the call returns, and the size counts their bytes.
+        let r = unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, &key, name, REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32)
+        };
+        if r != ERROR_SUCCESS {
+            log::warn!("the registry can't be written: {r:?}");
+        }
+    }
+
+    pub fn is_on() -> bool {
+        let (key, name) = (HSTRING::from(RUN), HSTRING::from(NAME));
+        // SAFETY: it only asks whether the value is there.
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
+    }
+
+    pub fn set(on: bool) {
+        if on {
+            if let Some(e) = exe() {
+                write(RUN, Some(NAME), &format!("\"{}\" {QUIET}", e.display()));
+            }
+        } else {
+            let (key, name) = (HSTRING::from(RUN), HSTRING::from(NAME));
+            // SAFETY: both strings live until the call returns.
+            let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) };
+        }
+    }
+
+    pub fn links() {
+        let Some(e) = exe() else { return };
+        let k = r"Software\Classes\warble";
+        write(k, None, "URL:Warble");
+        write(k, Some("URL Protocol"), "");
+        write(&format!(r"{k}\DefaultIcon"), None, &format!("\"{}\",0", e.display()));
+        write(&format!(r"{k}\shell\open\command"), None, &format!("\"{}\" \"%1\"", e.display()));
+        // Notifications go by this name, and show it.
+        let id = format!(r"Software\Classes\AppUserModelId\{}", crate::os::APP_ID);
+        write(&id, Some("DisplayName"), NAME);
+        let icon = crate::os::data_dir().join("warble.png");
+        if !icon.exists() {
+            let _ = std::fs::write(&icon, include_bytes!("../../assets/app/warble-256.png"));
+        }
+        write(&id, Some("IconUri"), &icon.display().to_string());
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod sys {
+    use std::path::PathBuf;
+
+    use super::{QUIET, exe};
+    use crate::os::{APP_ID, home};
+
+    fn file() -> PathBuf {
+        home().join("Library/LaunchAgents").join(format!("{APP_ID}.plist"))
+    }
+
+    pub fn is_on() -> bool {
+        file().exists()
+    }
+
+    pub fn set(on: bool) {
+        let r = if on {
+            let Some(e) = exe() else { return };
+            let e = e.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
+            let text = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{APP_ID}</string>
+<key>ProgramArguments</key><array><string>{e}</string><string>{QUIET}</string></array>
+<key>RunAtLoad</key><true/>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>
+"#
+            );
+            std::fs::create_dir_all(home().join("Library/LaunchAgents")).and_then(|()| std::fs::write(file(), text))
+        } else {
+            std::fs::remove_file(file())
+        };
+        if let Err(e) = r {
+            log::warn!("starting with the computer can't be changed: {e}");
+        }
+    }
+
+    /// The app's own `Info.plist` names the links it opens.
+    pub fn links() {}
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod sys {
+    use std::path::PathBuf;
+
+    use super::{QUIET, exe};
+    use crate::os::{APP_ID, NAME, home};
+
+    fn config() -> PathBuf {
+        let d = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|d| d.is_absolute());
+        d.unwrap_or_else(|| home().join(".config"))
+    }
+
+    fn file() -> PathBuf {
+        config().join("autostart").join(format!("{APP_ID}.desktop"))
+    }
+
+    /// Writes a path the way desktop files want it.
+    fn quoted(p: &std::path::Path) -> String {
+        let s = p.display().to_string();
+        format!("\"{}\"", s.replace('\\', r"\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+    }
+
+    fn entry(exec: &str, more: &str) -> String {
+        format!("[Desktop Entry]\nType=Application\nName={NAME}\nExec={exec}\nIcon=warble\nTerminal=false\n{more}")
+    }
+
+    pub fn is_on() -> bool {
+        file().exists()
+    }
+
+    pub fn set(on: bool) {
+        let r = if on {
+            let Some(e) = exe() else { return };
+            std::fs::create_dir_all(config().join("autostart"))
+                .and_then(|()| std::fs::write(file(), entry(&format!("{} {QUIET}", quoted(&e)), "")))
+        } else {
+            std::fs::remove_file(file())
+        };
+        if let Err(e) = r {
+            log::warn!("starting with the computer can't be changed: {e}");
+        }
+    }
+
+    /// A package brings its own desktop file. An `AppImage` has none, so it makes one that opens Warble's links.
+    pub fn links() {
+        if std::env::var_os("APPIMAGE").is_none() {
+            return;
+        }
+        let Some(e) = exe() else { return };
+        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute());
+        let data = data.unwrap_or_else(|| home().join(".local/share"));
+        let more = "Comment=Voice and text chat for groups\nCategories=Network;InstantMessaging;AudioVideo;\n\
+                    MimeType=x-scheme-handler/warble;\nStartupWMClass=warble\n";
+        let text = entry(&format!("{} %u", quoted(&e)), more);
+        let (apps, icons) = (data.join("applications"), data.join("icons/hicolor/256x256/apps"));
+        let to = apps.join(format!("{APP_ID}.desktop"));
+        if std::fs::read_to_string(&to).is_ok_and(|t| t == text) {
+            return;
+        }
+        let r = std::fs::create_dir_all(&apps)
+            .and_then(|()| std::fs::create_dir_all(&icons))
+            .and_then(|()| std::fs::write(icons.join("warble.png"), include_bytes!("../../assets/app/warble-256.png")))
+            .and_then(|()| std::fs::write(&to, text));
+        match r {
+            Ok(()) => {
+                let _ = std::process::Command::new("update-desktop-database").arg(&apps).status();
+            }
+            Err(e) => log::warn!("Warble's links can't be opened from other programs: {e}"),
+        }
+    }
+}
+
+pub fn is_on() -> bool {
+    is_trial() || sys::is_on()
+}
+
+pub fn set(on: bool) {
+    if !is_trial() {
+        sys::set(on);
+    }
+}
+
+/// Lets other programs open Warble's links with Warble.
+pub fn links() {
+    if !is_trial() {
+        sys::links();
+    }
+}

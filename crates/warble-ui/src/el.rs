@@ -60,11 +60,49 @@ pub enum Picture {
         data: Arc<Vec<u8>>,
     },
     Svg(Arc<str>),
+    /// Pictures that follow each other, each with how long it stays, in milliseconds.
+    Moving(Arc<Vec<(Picture, u32)>>),
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pixels { id, width, height, .. } => write!(f, "Pixels({id}, {width}x{height})"),
+            Self::Svg(s) => write!(f, "Svg({} bytes)", s.len()),
+            Self::Moving(all) => write!(f, "Moving({})", all.len()),
+        }
+    }
+}
+
+/// Two pictures are the same when they come from the same place. Nothing compares pixels.
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pixels { id: a, .. }, Self::Pixels { id: b, .. }) => a == b,
+            (Self::Svg(a), Self::Svg(b)) => a == b,
+            (Self::Moving(a), Self::Moving(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl Picture {
     pub fn svg(source: impl Into<Arc<str>>) -> Self {
         Self::Svg(source.into())
+    }
+
+    /// The one that shows at a time in seconds, and how long it still does.
+    pub fn at(&self, now: f64) -> (&Self, Option<f64>) {
+        let Self::Moving(all) = self else { return (self, None) };
+        let whole: u64 = all.iter().map(|(_, ms)| u64::from(*ms)).sum();
+        let mut left = ((now * 1000.0) as u64).checked_rem(whole).unwrap_or(0);
+        for (p, ms) in all.iter() {
+            if left < u64::from(*ms) {
+                return (p, Some((u64::from(*ms) - left) as f64 / 1000.0));
+            }
+            left -= u64::from(*ms);
+        }
+        (all.first().map_or(self, |(p, _)| p), None)
     }
 
     /// A picture of pixels: red, green, blue and alpha, not multiplied.

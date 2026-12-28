@@ -8,7 +8,7 @@ use std::rc::Rc;
 use warble_ui::el::Ink;
 use warble_ui::{Ask, Cx, El, Key, Kid, On, Picture};
 
-use super::art::{Look, face, face_with, ic, ic_w, room_face, still};
+use super::art::{Look, face, face_in, face_with, ic, ic_w, room_face, still};
 use super::bots;
 use super::parts::{btn, btn_i, ib, ib_s, who, with_key};
 use super::people::{bot_tag, note, open_person};
@@ -37,7 +37,7 @@ fn emo(a: &App, e: &str, room: &str) -> Option<El<App>> {
 /// Everyone who can be mentioned in a chat.
 fn names(a: &App, chat: &str) -> Vec<(String, Id)> {
     if let Some(r) = a.room(chat) {
-        let mut l: Vec<_> = r.members.iter().map(|(u, _)| (a.name(u), u.clone())).collect();
+        let mut l: Vec<_> = r.members.iter().map(|(u, _)| (a.name_in(u, chat), u.clone())).collect();
         if !r.nick.is_empty() {
             l.push((r.nick.clone(), ME.into()));
         }
@@ -403,7 +403,7 @@ fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<El<Ap
         button("")
             .label(name(&m.who))
             .css("border-radius:50%;display:block")
-            .kid(face(a, &m.who, 28.0))
+            .kid(face_in(a, &m.who, chat, 28.0))
             .click(person(&m.who))
     } else {
         let soon = a.clock - m.at < 60_000;
@@ -417,7 +417,7 @@ fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<El<Ap
             button("rp")
                 .key("re")
                 .label(t!("Jump to the message"))
-                .kid(face(a, &r.who, 16.0))
+                .kid(face_in(a, &r.who, chat, 16.0))
                 .kid(span("b5").css("flex:none").kid(name(&r.who)))
                 .kid(span("el").kid(format::plain(&r.text)))
                 .click(move |a, cx| a.jump(cx, &c, &id)),
@@ -466,7 +466,7 @@ fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<El<Ap
                 .key("rx")
                 .kids(m.reactions.iter().map(|(e, us)| {
                     let mine = us.iter().any(|u| &**u == ME);
-                    let l: Vec<String> = us.iter().map(|u| if &**u == ME { t!("You") } else { a.name(u) }).collect();
+                    let l: Vec<String> = us.iter().map(|u| if &**u == ME { t!("You") } else { name(u) }).collect();
                     let (c, id, e2) = (chat.clone(), m.id.clone(), e.clone());
                     button(if mine { "me" } else { "" })
                         .key(e.clone())
@@ -695,7 +695,7 @@ pub fn bold(text: &str, names: &[(&str, String)]) -> Vec<Kid<App>> {
 
 fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
     let lk = |l: String| button("lk").kid(l);
-    let name = |u: &Id| a.name(u);
+    let name = |u: &Id| a.name_in(u, chat);
     let (icon, words, more): (&'static str, Vec<Kid<App>>, Option<El<App>>) = match n {
         Notice::Joined { who, by, like, open } => {
             let mut words = if &**by == ME {
@@ -758,6 +758,7 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             let more = link.then(|| lk(t!("Make a new one")).click(move |a, cx| a.new_link(cx, &c)));
             ("user-minus", words, more)
         }
+        Notice::Left { who } => ("log-out", bold(&t!("{who} left."), &[("who", name(who))]), None),
         Notice::Owner { who } => ("crown", bold(&t!("{who} is now the owner."), &[("who", name(who))]), None),
         Notice::Call { who, length } => (
             "phone",
@@ -879,7 +880,7 @@ pub fn chat(a: &App) -> El<App> {
     let with = a.with(&id);
     let empty = a.chat(&id).is_none_or(|c| c.msgs.is_empty());
     let late = a.chat(&id).and_then(|c| c.late.clone()).map(|(n, from, first)| {
-        let names: Vec<String> = from.iter().map(|u| a.name(u)).collect();
+        let names: Vec<String> = from.iter().map(|u| a.name_in(u, &id)).collect();
         let c = id.clone();
         button("late")
             .key("late")
@@ -987,7 +988,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(u) = conv.and_then(|c| c.flood.clone()).filter(|_| admin) {
         let (c, r, u2) = (id.clone(), id.clone(), u.clone());
-        let words = bold(&t!("{who} has been flooding this room for 10 minutes."), &[("who", a.name(&u))]);
+        let words = bold(&t!("{who} has been flooding this room for 10 minutes."), &[("who", a.name_in(&u, &id))]);
         e = e.kid(
             bar(true, "triangle-alert", words)
                 .key("flood")
@@ -997,7 +998,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(u) = room.and_then(|r| r.offer.as_ref()) {
         let (r1, r2) = (id.clone(), id.clone());
-        let words = bold(&t!("{who} wants to hand you this room. You’d be the owner."), &[("who", a.name(u))]);
+        let words = bold(&t!("{who} wants to hand you this room. You’d be the owner."), &[("who", a.name_in(u, &id))]);
         e = e.kid(
             bar(false, "crown", words)
                 .key("offer")
@@ -1007,7 +1008,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(u) = conv.and_then(|c| c.old.as_ref()) {
         let r = id.clone();
-        let text = t!("{name} needs to update Warble to stay in this room.", name = a.name(u));
+        let text = t!("{name} needs to update Warble to stay in this room.", name = a.name_in(u, &id));
         e = e.kid(
             bar(true, "refresh-cw", one(text))
                 .key("old")
@@ -1016,7 +1017,10 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(by) = room.and_then(|r| r.out.as_ref()) {
         let r = id.clone();
-        let text = t!("{name} removed you from this room. You can still read what was sent before.", name = a.name(by));
+        let text = t!(
+            "{name} removed you from this room. You can still read what was sent before.",
+            name = a.name_in(by, &id)
+        );
         return e.kid(
             div("cmp row gone")
                 .key("gone")
@@ -1084,7 +1088,7 @@ pub fn offer(a: &App, id: &Id) -> Offer {
             .members
             .iter()
             .map(|(u, _)| u.clone())
-            .filter(|u| &**u != ME && a.name(u).to_lowercase().starts_with(&w))
+            .filter(|u| &**u != ME && a.name_in(u, id).to_lowercase().starts_with(&w))
             .collect();
         if !l.is_empty() {
             return Offer::People(at, l);
@@ -1141,11 +1145,11 @@ fn offers(a: &App, id: &Id, o: &Offer) -> Option<El<App>> {
         Offer::None(why) => div("sugg t3 nocmd").role("status").kid(why.clone()),
         Offer::People(_, l) => {
             div("sugg sc").role("listbox").label(t!("Mention someone")).kids(l.iter().enumerate().map(|(i, u)| {
-                let look = Look { size: 22.0, presence: true, behind: Some("var(--pop)"), ..Look::default() };
+                let look = Look { size: 22.0, room: id, presence: true, behind: Some("var(--pop)"), ..Look::default() };
                 row(i, l.len())
                     .key(u.clone())
                     .kid(face_with(a, u, look))
-                    .kid(span("").kid(a.name(u)))
+                    .kid(span("").kid(a.name_in(u, id)))
                     .kid(if a.is_bot(u) { span("nt").kid(bots::owner(a, u)) } else { note(a, u, false) })
             }))
         }
@@ -1162,12 +1166,12 @@ fn offers(a: &App, id: &Id, o: &Offer) -> Option<El<App>> {
             let mut e = div("sugg slash sc").role("listbox").label(t!("Bot commands"));
             for (i, (u, c)) in l.iter().enumerate() {
                 if i == 0 || l[i - 1].0 != *u {
-                    let look = Look { size: 18.0, behind: Some("var(--pop)"), ..Look::default() };
+                    let look = Look { size: 18.0, room: id, behind: Some("var(--pop)"), ..Look::default() };
                     e = e.kid(
                         div("mh row")
                             .css("gap:7px")
                             .kid(face_with(a, u, look))
-                            .kid(span("").kid(a.name(u)))
+                            .kid(span("").kid(a.name_in(u, id)))
                             .kid(span("b4").kid(bots::owner(a, u))),
                     );
                 }
@@ -1218,7 +1222,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
             .kid(
                 span("f1 el")
                     .kid(t!("Replying to "))
-                    .kid(Element::new("b", "").css("color:var(--t1);font-weight:600").kid(a.name(&r.who)))
+                    .kid(Element::new("b", "").css("color:var(--t1);font-weight:600").kid(a.name_in(&r.who, id)))
                     .kid(" ")
                     .kid(span("t3").kid(format::plain(&r.text))),
             )
@@ -1266,6 +1270,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
         .on(On::Input, |a, c| a.typed(c))
         .on(On::Select, |a, c| {
             a.sel = !c.sel.is_empty();
+            a.selected.clone_from(&c.sel);
             a.caret = c.sel.end;
         })
         .on(On::Focus, |a, _| a.shut = None)

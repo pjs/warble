@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Everything that is different on every system: the tray, notifications, shortcuts that work in games, the lock in
+//! front of the identity, and files.
+
+mod camera;
+mod files;
+mod game;
+mod keys;
+mod lock;
+mod login;
+mod notes;
+pub mod one;
+pub mod secret;
+mod tray;
+pub mod update;
+
+use std::path::{Path, PathBuf};
+
+pub use camera::Camera;
+pub use files::{
+    Chosen, Want, choose, downloads, forget_opened, free_name, nice, open_dir, open_file, open_folder, open_settings,
+    show_file,
+};
+pub use game::is_game_in_front;
+pub use login::links;
+pub use notes::Note;
+use warble_ui::window::Waker;
+use zeroize::Zeroizing;
+
+use crate::app::{App, Prefs, Update};
+use crate::live::prefs::Kept;
+use crate::live::{Live, Wake};
+use crate::model::Id;
+use crate::t;
+
+/// Whether this is the nightly build, which lives beside the other one.
+pub const DEV: bool = matches!(option_env!("WARBLE_CHANNEL"), Some(c) if c.eq_ignore_ascii_case("dev"));
+
+pub const APP_ID: &str = if DEV { "io.github.pjs.warble.dev" } else { "io.github.pjs.warble" };
+pub const NAME: &str = if DEV { "Warble Dev" } else { "Warble" };
+
+/// What the system has to say.
+pub enum News {
+    /// One of the shortcuts that work everywhere went down or up.
+    Key(&'static str, bool),
+    Open,
+    Mute,
+    Deafen,
+    StopSharing,
+    Leave,
+    Settings,
+    Quit,
+    /// A notification was clicked, about this message.
+    Chat(Id, Option<String>),
+    /// The button of one, to answer that message.
+    Reply(Id, String),
+    MuteRoom(Id),
+    /// Warble was opened again, maybe with a link.
+    Link(String),
+    /// A call was taken or turned down from outside the window.
+    Answer(Id, bool),
+    /// The system has asked who is there.
+    Unlocked(Option<Zeroizing<[u8; 32]>>),
+    /// A game hides the talk key.
+    Hidden(Option<String>),
+    /// The helper that sees the talk key in such games is there, or gone.
+    Helper(bool),
+    /// This desktop gives apps no shortcuts.
+    NoKeys,
+    /// What was pressed for a shortcut that is being recorded.
+    Pressed(String),
+    /// Warble's talk command was run: on, off, or the other way around.
+    Talk(Option<bool>),
+    /// There is no camera, or it isn't allowed.
+    NoCamera,
+    /// What a code in front of the camera says.
+    Scanned(String),
+    Update(Update),
+}
+
+/// The parts of the system that keep running next to the windows.
+pub struct System {
+    wake: Waker<Wake>,
+    tray: Option<tray::Tray>,
+    keys: keys::Keys,
+    update: update::Updater,
+    notes: notes::Notes,
+    login: Option<bool>,
+}
+
+/// Hands something to the windows from any thread.
+pub fn tell(wake: &Waker<Wake>, n: News) {
+    wake.wake(Wake::System(n));
+}
+
+impl System {
+    pub fn start(wake: Waker<Wake>, dir: &Path) -> Self {
+        Self {
+            tray: tray::Tray::start(wake.clone()),
+            keys: keys::Keys::start(wake.clone()),
+            update: update::Updater::start(wake.clone(), dir),
+            notes: notes::Notes::start(wake.clone()),
+            login: None,
+            wake,
+        }
+    }
+
+    /// Follows the preferences.
+    pub fn settle(&mut self, p: &Prefs) {
+        self.keys.set(p);
+        self.update.set(p.updates);
+        if self.login != Some(p.login) && self.login.is_some() {
+            login::set(p.login);
+        }
+        self.login = Some(p.login);
+    }
+
+    /// Someone is signed in, so Warble may start with the computer.
+    pub fn stay(&mut self, a: &App, yes: bool) {
+        if login::is_on() != (yes && a.prefs.login) {
+            login::set(yes && a.prefs.login);
+        }
+    }
+
+    /// Shows in the tray how things stand.
+    pub fn show(&mut self, a: &App) {
+        if let Some(t) = &mut self.tray {
+            t.show(a);
+        }
+        self.keys.busy(a.voice.is_some() || a.call.is_some());
+        self.keys.record(a.capture.is_some());
+    }
+
+    /// Whether there is a way back to a closed window.
+    pub fn can_hide(&self) -> bool {
+        self.tray.as_ref().is_some_and(tray::Tray::is_there)
+    }
+
+    pub fn note(&mut self, n: Note) {
+        self.notes.show(n);
+    }
+
+    /// Shows a call outside the window, or takes it away again.
+    pub fn call(&mut self, a: &App, who: &Id, on: bool) {
+        if on {
+            self.notes.call(who, a.name(who), &a.person(who).art);
+        } else {
+            self.notes.end_call(who);
+        }
+    }
+
+    /// The first time the window closes, Warble says that it is still there.
+    pub fn say_hidden(&mut self, in_voice: bool) {
+        let from = match crate::app::Os::here() {
+            crate::app::Os::Mac => t!("from the menu bar"),
+            _ => t!("from the tray menu"),
+        };
+        let still = t!("Closing the window keeps your rooms reachable. Quit {from}.", from = from);
+        let text = if in_voice { format!("{} {still}", t!("You’re still in voice.")) } else { still };
+        self.notes.show(Note { title: t!("Warble is still running"), text, ..Note::default() });
+    }
+
+    // ---- the lock ----
+
+    /// Makes a key that the system only gives out to the person at this computer.
+    pub fn make_lock(&self, then: impl FnOnce(&mut Live, Option<Zeroizing<[u8; 32]>>) + Send + 'static) {
+        let wake = self.wake.clone();
+        let _ = std::thread::Builder::new().name("lock".into()).spawn(move || {
+            let key = lock::make().map_err(|e| log::warn!("the system has no lock for the identity: {e}")).ok();
+            wake.wake(Wake::Do(Box::new(move |l, _| then(l, key))));
+        });
+    }
+
+    /// Asks who is there. The answer comes as news.
+    pub fn ask_who(&self, why: &str) {
+        let (wake, why) = (self.wake.clone(), why.to_owned());
+        let _ = std::thread::Builder::new().name("lock".into()).spawn(move || {
+            let key = lock::open(&why).map_err(|e| log::info!("the lock stays closed: {e}")).ok();
+            tell(&wake, News::Unlocked(key));
+        });
+    }
+
+    // ---- the talk key helper ----
+
+    pub fn install_helper(&mut self) {
+        self.keys.install_helper();
+    }
+
+    pub fn remove_helper(&mut self) {
+        self.keys.remove_helper();
+    }
+
+    // ---- updates ----
+
+    pub fn check_updates(&mut self) {
+        self.update.check();
+    }
+
+    /// A friend has a newer one, and this is the signed list of it.
+    pub fn newer_seen(&mut self, who: String, list: String) {
+        self.update.seen(who, list);
+    }
+
+    /// A notice about updates. Someone may have opened it here.
+    pub fn notice(&mut self, text: String, opened: bool) {
+        self.update.notice(text, opened);
+    }
+
+    /// Installs the update that is ready, to start again with it. Says whether there is one.
+    pub fn install(&mut self, args: Vec<String>) -> bool {
+        self.update.install(args)
+    }
+}
+
+/// Where Warble keeps everything of its own.
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("WARBLE_DIR").filter(|d| !d.is_empty()) {
+        return d.into();
+    }
+    let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(target_os = "windows") {
+        var("LOCALAPPDATA").unwrap_or_else(|| home().join("AppData").join("Local")).join(NAME)
+    } else if cfg!(target_os = "macos") {
+        home().join("Library").join("Application Support").join(NAME)
+    } else {
+        let name = if DEV { "warble-dev" } else { "warble" };
+        var("XDG_DATA_HOME").filter(|d| d.is_absolute()).unwrap_or_else(|| home().join(".local/share")).join(name)
+    }
+}
+
+pub fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn bots_folder(k: &Kept) -> PathBuf {
+    k.bots.clone().unwrap_or_else(|| warble_core::bots::usual_folder(&home()))
+}
+
+/// What this system is called, such as `Windows 11`.
+pub fn name() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 11 still calls itself 10 in most places. The build tells them apart.
+        let v = windows_version::OsVersion::current();
+        if v.build >= 22000 { "Windows 11".into() } else { "Windows 10".into() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+        format!("macOS {}.{}", v.majorVersion, v.minorVersion)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let all = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        let get = |k: &str| {
+            let v = all.lines().find_map(|l| l.strip_prefix(k))?.trim_matches('"').to_owned();
+            (!v.is_empty()).then_some(v)
+        };
+        match (get("NAME="), get("VERSION_ID=")) {
+            (Some(n), Some(v)) => format!("{n} {v}"),
+            (Some(n), None) => n,
+            _ => "Linux".into(),
+        }
+    }
+}
+
+/// What this computer is called on a list of devices.
+pub fn machine() -> warble_core::Machine {
+    let mut name = gethostname::gethostname().to_string_lossy().into_owned();
+    for end in [".local", ".lan", ".home"] {
+        if let Some(n) = name.strip_suffix(end) {
+            name = n.to_owned();
+        }
+    }
+    if name.is_empty() || name == "localhost" {
+        name = if cfg!(target_os = "macos") { "Mac".into() } else { "PC".into() };
+    }
+    warble_core::Machine { name, system: self::name() }
+}
+
+/// Whether the sound of what is shared can go along without the voices of the call.
+pub fn shares_sound() -> bool {
+    warble_screen::find::shares_sound()
+}
+
+pub fn free_space(dir: &Path) -> u64 {
+    fs4::available_space(dir).unwrap_or(0)
+}

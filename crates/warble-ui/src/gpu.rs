@@ -89,7 +89,8 @@ struct Slot {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum Key {
-    Pixels(u64),
+    /// The picture, and how often it was made half as large.
+    Pixels(u64, u32),
     Svg(std::sync::Arc<str>, u32, u32),
     Video(usize),
 }
@@ -133,6 +134,28 @@ fn plane(binding: u32) -> wgpu::BindGroupLayoutEntry {
         },
         count: None,
     }
+}
+
+/// How often a picture is made half as large before the graphics card makes it fit. A card only looks at four pixels at a
+/// time, so a large picture drawn small would lose most of what is in it.
+fn halves(from: (u32, u32), to: (u32, u32)) -> u32 {
+    let by = (from.0 / to.0.max(1)).min(from.1 / to.1.max(1));
+    by.max(1).ilog2()
+}
+
+fn halve(d: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let (tw, th) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = Vec::with_capacity((tw * th * 4) as usize);
+    let at = |x: u32, y: u32, c: usize| u32::from(d[((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize + c]);
+    for y in 0..th {
+        for x in 0..tw {
+            for c in 0..4 {
+                let (x, y) = (x * 2, y * 2);
+                out.push(((at(x, y, c) + at(x + 1, y, c) + at(x, y + 1, c) + at(x + 1, y + 1, c) + 2) / 4) as u8);
+            }
+        }
+    }
+    (out, tw, th)
 }
 
 impl Gpu {
@@ -328,8 +351,11 @@ impl Gpu {
     fn picture(&mut self, source: &Source) -> Option<Key> {
         let key = match source {
             Source::Atlas => return None,
-            Source::Picture(Picture::Pixels { id, .. }, _) => Key::Pixels(*id),
+            Source::Picture(Picture::Pixels { id, width, height, .. }, [w, h]) => {
+                Key::Pixels(*id, halves((*width, *height), (*w, *h)))
+            }
             Source::Picture(Picture::Svg(s), [w, h]) => Key::Svg(s.clone(), *w, *h),
+            Source::Picture(Picture::Moving(_), _) => return None,
             Source::Video(v) => Key::Video(Arc::as_ptr(v).cast::<()>() as usize),
         };
         let frame = self.frame;
@@ -348,8 +374,17 @@ impl Gpu {
                                 p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
                             }
                         }
-                        (*width, *height, d)
+                        let (mut w, mut h) = (*width, *height);
+                        if d.len() < (w as usize) * (h as usize) * 4 {
+                            return None;
+                        }
+                        let Key::Pixels(_, times) = key else { return None };
+                        for _ in 0..times {
+                            (d, w, h) = halve(&d, w, h);
+                        }
+                        (w, h, d)
                     }
+                    Picture::Moving(_) => return None,
                     Picture::Svg(s) => {
                         let r = self.svgs.draw(s, *w, *h)?;
                         (r.width, r.height, r.data)

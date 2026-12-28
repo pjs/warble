@@ -67,7 +67,8 @@ pub enum News {
 
 enum Msg {
     Set(Settings),
-    Call(Option<(Arc<dyn Line>, u32)>),
+    /// Whether there is a call, and whether the microphone is part of it.
+    Call(bool, bool),
     Test,
     Play(Sound),
     Stop(Sound),
@@ -145,14 +146,15 @@ impl Voice {
     }
 
     /// Joins a call whose room allows this many kbps, or leaves.
-    pub fn call(&self, line: Option<(Arc<dyn Line>, u32)>) {
+    /// Without `mic` it only plays, for someone who watches a stream and isn't in voice.
+    pub fn call(&self, line: Option<(Arc<dyn Line>, u32)>, mic: bool) {
         *self.s.line.write().expect("nobody panics here") = line.as_ref().map(|l| l.0.clone());
         if let Some((_, rate)) = &line {
             self.s.rate.store(*rate, Ordering::Relaxed);
         } else {
             self.s.mixer.keep(&[]);
         }
-        self.send(Msg::Call(line));
+        self.send(Msg::Call(line.is_some(), mic));
     }
 
     pub fn mute(&self, mic: bool, sound: bool) {
@@ -218,6 +220,8 @@ struct Keeper {
     back: mpsc::Sender<Msg>,
     host: cpal::Host,
     in_call: bool,
+    /// The microphone is part of the call.
+    hears: bool,
     mic: Option<Listening>,
     speakers: Option<Speakers>,
     /// What the speakers play, for taking it out of what the microphone hears.
@@ -242,6 +246,7 @@ impl Keeper {
             back,
             host: card::host(),
             in_call: false,
+            hears: false,
             mic: None,
             speakers: None,
             heard: Arc::default(),
@@ -286,8 +291,8 @@ impl Keeper {
                 self.set = set;
                 self.retry = None;
             }
-            Msg::Call(c) => {
-                self.in_call = c.is_some();
+            Msg::Call(yes, mic) => {
+                (self.in_call, self.hears) = (yes, yes && mic);
                 self.retry = None;
             }
             Msg::Test => self.retry = None,
@@ -330,8 +335,8 @@ impl Keeper {
                 self.s.mixer.play(s.pcm(), 1.0);
             }
         }
-        let active = self.in_call || self.s.test.load(Ordering::Relaxed);
-        if active || self.s.mixer.has_clips() || !self.rings.is_empty() {
+        let active = self.hears || self.s.test.load(Ordering::Relaxed);
+        if active || self.in_call || self.s.mixer.has_clips() || !self.rings.is_empty() {
             self.needed = Instant::now();
         }
         if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(if active { 3 } else { 30 })) {
