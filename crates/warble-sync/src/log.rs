@@ -95,6 +95,22 @@ pub struct Field {
     pub suggests: bool,
 }
 
+/// What someone filled in.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Given {
+    Text(String),
+    Person(Hash),
+    File(FileRef),
+    /// In milliseconds since 1970.
+    Time(i64),
+}
+
+impl Default for Given {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
 /// A card a bot posts in the chat.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,12 +192,13 @@ pub enum What {
     Answer {
         of: Hash,
         choice: Option<u32>,
-        values: Vec<String>,
+        values: Vec<Given>,
     },
+    /// Someone uses a command of a bot. What they left as it was isn't in it.
     Command {
         bot: Hash,
         name: String,
-        values: Vec<(String, String)>,
+        values: Vec<(String, Given)>,
     },
     /// Something only some devices can open.
     Sealed {

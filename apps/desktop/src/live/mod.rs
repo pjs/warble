@@ -91,7 +91,6 @@ struct Said {
     line: Option<(Option<u32>, bool)>,
     sound: Option<warble_voice::Settings>,
     under: Option<(HashSet<Hash>, u32)>,
-    typing: Option<(String, String)>,
 }
 
 /// An invite that is being used.
@@ -117,8 +116,6 @@ pub struct Live {
     keep_at: f64,
     todo: Rc<RefCell<Vec<Cmd>>>,
     now: f64,
-    /// When you last typed something in the field for your name.
-    named: f64,
     safe: api::Safe,
     /// The bots that run in this app.
     beside: HashSet<Hash>,
@@ -221,7 +218,6 @@ impl App {
             keep_at: 0.0,
             todo,
             now: 0.0,
-            named: -10.0,
             safe: api::Safe::default(),
             beside: HashSet::new(),
             bots: HashMap::new(),
@@ -309,6 +305,7 @@ impl Live {
     fn settle(&mut self, a: &mut App) {
         self.kept.prefs = a.prefs.clone();
         self.kept.dirty = true;
+        crate::text::speak(&a.prefs.language);
         self.system.settle(&a.prefs);
         self.set_sound(a);
         let bytes = |s: &str| {
@@ -338,6 +335,10 @@ impl Live {
     fn tick(&mut self, a: &mut App, c: &mut Cx) -> Due {
         self.now = a.now;
         let mut changed = false;
+        if a.typed.as_ref().and_then(|t| t.save).is_some_and(|t| t <= a.now) {
+            a.save_typed();
+            changed = true;
+        }
         loop {
             let todo = std::mem::take(&mut *self.todo.borrow_mut());
             if todo.is_empty() && a.choose.is_empty() && a.wishes.is_empty() {
@@ -400,6 +401,7 @@ impl Live {
         let soon = [
             a.toasts.iter().filter_map(|t| t.until).fold(f64::INFINITY, f64::min),
             a.hit.as_ref().map_or(f64::INFINITY, |h| h.1),
+            a.typed.as_ref().and_then(|t| t.save).unwrap_or(f64::INFINITY),
             a.now + (60_000 - a.clock.rem_euclid(60_000)) as f64 / 1000.0 + 0.05,
             if self.kept.dirty { self.keep_at } else { f64::INFINITY },
             self.next_beat(a),

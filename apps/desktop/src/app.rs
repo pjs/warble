@@ -4,7 +4,6 @@
 //! The state behind the screens.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -178,6 +177,8 @@ pub enum Choose {
     /// Things to send. True for pictures and clips only.
     Send(bool),
     Portrait(Rc<dyn Fn(&mut App, Portrait)>),
+    /// One file for a bot.
+    File(Rc<dyn Fn(&mut App, std::path::PathBuf)>),
     Backup,
     Save {
         chat: Id,
@@ -224,7 +225,6 @@ pub struct Item {
     pub key: &'static str,
     pub check: Option<bool>,
     pub danger: bool,
-    pub off: bool,
     /// The menu stays open.
     pub stay: bool,
     pub sub: Vec<Item>,
@@ -286,11 +286,6 @@ impl Item {
         self
     }
 
-    pub fn off(mut self, off: bool) -> Self {
-        self.off = off;
-        self
-    }
-
     pub fn stay(mut self) -> Self {
         self.stay = true;
         self
@@ -324,8 +319,6 @@ pub struct Menu {
     pub width: Option<f32>,
     pub label: String,
     pub what: Popup,
-    /// The element that opened it.
-    pub by: u64,
     /// The submenus that are open: which line, and where that line is.
     pub sub: Vec<(usize, Rect)>,
     pub serial: u32,
@@ -342,6 +335,22 @@ pub struct Open {
     /// The box around it that the menu goes with.
     pub from: Option<&'static str>,
     pub gap: f32,
+}
+
+/// A field that has no button to save it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Field {
+    Me,
+    Room(Id),
+    Relay(Id),
+}
+
+#[derive(Clone)]
+pub struct Typed {
+    pub field: Field,
+    pub text: String,
+    /// When to save it, unless you type on.
+    pub save: Option<f64>,
 }
 
 /// A short message in the corner.
@@ -653,6 +662,8 @@ pub struct App {
     pub helper: bool,
     /// The picture you picked for yourself.
     pub my_face: Portrait,
+    /// What you are typing in a field that has no button to save it.
+    pub typed: Option<Typed>,
     /// The field for a relay of your own is open.
     pub own_relay: bool,
     /// What this computer runs, such as `Windows 11`.
@@ -800,6 +811,7 @@ impl Default for App {
             step: Step::Start,
             helper: false,
             my_face: Portrait::Letter,
+            typed: None,
             own_relay: false,
             system: String::new(),
             usage: Usage::default(),
@@ -994,7 +1006,7 @@ impl App {
             Anchor::Below { of, gap: 6.0, end: o.right }
         };
         self.menus += 1;
-        self.menu = Some(Menu { at, width: o.width, label, what, by: cx.id, sub: Vec::new(), serial: self.menus });
+        self.menu = Some(Menu { at, width: o.width, label, what, sub: Vec::new(), serial: self.menus });
         self.note.clone_from(&self.me.note);
     }
 

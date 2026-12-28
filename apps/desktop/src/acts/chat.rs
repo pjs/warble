@@ -8,8 +8,8 @@ use warble_ui::{Ask, Cx, Key};
 use crate::app::{App, Choose, EmojiFor, Form, Net, dm};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Search};
-use crate::model::{Att, Chat, Command, File, Have, Id, ME, Msg, Param, Pending, Wait};
-use crate::view::bots;
+use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Wait};
+use crate::view::bots::{self, fill, said};
 use crate::view::chat::{Offer, offer, opens};
 use crate::{emoji, t, when};
 
@@ -26,8 +26,7 @@ impl App {
 
     fn draft(&mut self, text: String) {
         let id = self.cur.clone();
-        self.chat_mut(&id).draft.clone_from(&text);
-        self.send(Cmd::Draft { chat: id, text });
+        self.chat_mut(&id).draft = text;
     }
 
     /// Something was typed in the message box.
@@ -174,24 +173,25 @@ impl App {
             self.toast(t!("You’re offline, so bots can’t answer"));
             return;
         }
-        // What was left as it was isn't worth repeating.
+        // What was left as it was isn't worth repeating. The bot knows its own defaults.
         let same = |p: &Param, v: &str| v.trim().is_empty() || (p.optional && p.start == v);
-        let named: Vec<(String, String)> =
-            f.command.params.iter().zip(&f.values).map(|(p, v)| (p.name.clone(), v.trim().to_owned())).collect();
-        let said: Vec<String> = f
-            .command
-            .params
-            .iter()
-            .zip(&f.values)
-            .filter(|(p, v)| !same(p, v))
-            .map(|(p, v)| if v.parse::<i64>().is_ok() { format!("{} {v}", p.name.to_lowercase()) } else { v.clone() })
-            .collect();
-        let cmd =
-            Cmd::Command { chat: f.chat.clone(), bot: f.bot.clone(), name: f.command.name.clone(), values: named };
+        let all = f.command.params.iter().zip(&f.values).filter(|(p, v)| !same(p, v));
+        let values: Vec<(String, Filled)> = all.map(|(p, v)| (p.name.clone(), fill(p, v))).collect();
+        let text = self.command_text(&f.command.name, &values);
+        let cmd = Cmd::Command { chat: f.chat.clone(), bot: f.bot.clone(), name: f.command.name.clone(), values };
         if !self.send(cmd) {
-            let words = if said.is_empty() { String::new() } else { format!(" {}", said.join(", ")) };
-            self.pretend(&f.chat, Msg { text: format!("`/{}`{words}", f.command.name), ..self.mine() });
+            self.pretend(&f.chat, Msg { text, ..self.mine() });
         }
+    }
+
+    /// How a command reads in the chat.
+    pub fn command_text(&self, name: &str, values: &[(String, Filled)]) -> String {
+        let one = |(name, v): &(String, Filled)| {
+            let s = said(self, v);
+            if s.parse::<i64>().is_ok() { format!("{} {s}", name.to_lowercase()) } else { s }
+        };
+        let words = values.iter().map(one).collect::<Vec<_>>().join(", ");
+        format!("`/{name}`{}{words}", if words.is_empty() { "" } else { " " })
     }
 
     // ---- sending ----
@@ -489,15 +489,6 @@ impl App {
         self.requests.retain(|u| u != who);
         self.send(Cmd::Request { who: who.clone(), yes: true });
         self.dm(who);
-    }
-
-    /// Marks a chat as read.
-    pub fn read(&mut self, chat: &Id) {
-        let c: &mut Chat = self.chat_mut(chat);
-        if c.unread > 0 || c.at > 0 {
-            (c.unread, c.at) = (0, 0);
-        }
-        self.send(Cmd::Read(chat.clone()));
     }
 
     /// Whether you share a room with someone or have them in your direct messages.

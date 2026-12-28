@@ -1,0 +1,188 @@
+[
+  {
+    "name": "says which commands it has",
+    "steps": [
+      {
+        "expect": {
+          "type": "ready",
+          "commands": [
+            {
+              "name": "echo",
+              "about": "Says it again",
+              "params": [
+                { "name": "Text", "hint": "Something", "suggests": true },
+                { "name": "Times", "kind": "number", "min": 1, "max": 3, "default": 2 },
+                { "name": "Loud", "kind": "yes_no", "optional": true }
+              ]
+            },
+            { "name": "test who", "about": "Names someone", "params": [{ "name": "Who", "kind": "person" }] },
+            { "name": "test save", "about": "Saves a file", "params": [{ "name": "What", "kind": "file" }] },
+            { "name": "test count", "about": "Counts by room" },
+            { "name": "test chat", "about": "Opens a chat" },
+            { "name": "test fail", "about": "Goes wrong" }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "answers a command",
+    "steps": [
+      { "command": "echo", "values": { "Text": "ho", "Times": 3, "Loud": true } },
+      { "expect": { "type": "say", "room": "r1", "text": "HO HO HO", "reply_to": "c1" } }
+    ]
+  },
+  {
+    "name": "reads what is not plain text",
+    "steps": [
+      { "command": "echo", "values": { "Text": "Grüße “🎲”\n\\", "Times": 1, "Loud": null } },
+      { "expect": { "type": "say", "room": "r1", "text": "Grüße “🎲”\n\\", "reply_to": "c1" } }
+    ]
+  },
+  {
+    "name": "suggests something",
+    "steps": [
+      { "send": { "type": "typing", "id": 7, "room": "r1", "by": "alice", "command": "echo", "param": "Text", "text": "x" } },
+      { "expect": { "type": "suggest", "id": 7, "options": ["xa", "xb"] } },
+      { "send": { "type": "typing", "id": 8, "room": "r1", "by": "alice", "command": "test who", "param": "Who", "text": "" } },
+      { "expect": { "type": "suggest", "id": 8, "options": [] } }
+    ]
+  },
+  {
+    "name": "takes a person",
+    "steps": [
+      { "command": "test who", "values": { "Who": { "id": "bob", "name": "Bob", "bot": false } } },
+      { "expect": { "type": "say", "room": "r1", "text": "Bob bob", "reply_to": "c1" } }
+    ]
+  },
+  {
+    "name": "saves a file and sends it back",
+    "steps": [
+      { "command": "test save", "values": { "What": { "id": "f1", "name": "a.txt", "size": 3, "kind": "other" } } },
+      { "expect": { "type": "save_file", "room": "r1", "file": "f1", "to": "here.txt" }, "done": { "path": "/x/here.txt" } },
+      { "expect": { "type": "say", "room": "r1", "text": "Saved a.txt", "reply_to": "c1", "files": ["/x/here.txt"] } }
+    ]
+  },
+  {
+    "name": "keeps the data of rooms apart",
+    "steps": [
+      { "command": "test count", "values": {} },
+      { "expect": { "type": "say", "room": "r1", "text": "1", "reply_to": "c1" } },
+      { "command": "test count", "values": {} },
+      { "expect": { "type": "say", "room": "r1", "text": "2", "reply_to": "c1" } },
+      { "command": "test count", "values": {}, "room": "r2" },
+      { "expect": { "type": "say", "room": "r2", "text": "1", "reply_to": "c1" } }
+    ]
+  },
+  {
+    "name": "remembers it after a restart",
+    "steps": [
+      { "restart": true },
+      { "command": "test count", "values": {} },
+      { "expect": { "type": "say", "room": "r1", "text": "3", "reply_to": "c1" } }
+    ]
+  },
+  {
+    "name": "opens a chat",
+    "steps": [
+      { "command": "test chat", "values": {} },
+      {
+        "expect": { "type": "chat_with", "person": "alice" },
+        "first": {
+          "type": "room",
+          "room": { "id": "alice", "name": "Alice", "direct": true, "people": ["alice", "me"], "voice": [] }
+        },
+        "done": { "id": "alice" }
+      },
+      { "expect": { "type": "say", "room": "alice", "text": "Only you and me: True" } }
+    ]
+  },
+  {
+    "name": "goes on after a mistake",
+    "steps": [
+      { "command": "test fail", "values": {} },
+      {
+        "expect": {
+          "type": "say",
+          "room": "r1",
+          "text": "That didn't work. The bot's owner can see why in its log.",
+          "reply_to": "c1"
+        }
+      },
+      { "log": "on purpose" }
+    ]
+  },
+  {
+    "name": "reacts to a mention",
+    "steps": [
+      { "message": "@Bot hi", "mentioned": true },
+      { "expect": { "type": "react", "room": "r1", "message": "m1", "emoji": "👀" } }
+    ]
+  },
+  {
+    "name": "asks, and hears the answers",
+    "steps": [
+      { "message": "ask" },
+      {
+        "expect": {
+          "type": "ask",
+          "room": "r1",
+          "title": "Which?",
+          "text": "Pick one",
+          "buttons": ["A", "B"],
+          "fields": [{ "name": "Why", "optional": true }],
+          "to": ["alice"]
+        },
+        "done": { "id": "q1" }
+      },
+      {
+        "expect": {
+          "type": "change",
+          "room": "r1",
+          "question": "q1",
+          "title": "Which one?",
+          "buttons": ["A", "B"],
+          "fields": [{ "name": "Why", "optional": true }],
+          "open": true
+        }
+      },
+      { "send": { "type": "answer", "room": "r1", "question": "q1", "by": "alice", "values": { "Why": "Because" } } },
+      { "expect": { "type": "say", "room": "r1", "text": "Alice wrote Because" } },
+      { "send": { "type": "answer", "room": "r1", "question": "q1", "by": "alice", "button": 0, "values": {} } },
+      { "expect": { "type": "close", "room": "r1", "question": "q1", "why": "Done", "winner": 0 } }
+    ]
+  },
+  {
+    "name": "hears why something didn't work",
+    "steps": [
+      { "message": "wrong" },
+      {
+        "expect": { "type": "edit", "room": "r1", "message": "nothing", "text": "x" },
+        "done": { "error": "there is no such message" }
+      },
+      { "expect": { "type": "say", "room": "r1", "text": "It said: there is no such message", "reply_to": "m1" } }
+    ]
+  },
+  {
+    "name": "plays and listens in voice",
+    "steps": [
+      { "send": { "type": "voice_joined", "room": "r1", "side": "Quiet", "person": "alice" } },
+      { "expect": { "type": "join_voice", "room": "r1", "side": "Quiet" } },
+      { "expect": { "type": "listen" } },
+      { "expect": { "type": "play", "pcm": "1920 bytes" } },
+      { "send": { "type": "sound", "person": "bob", "stream": false, "at": 5, "pcm": "BwAIAA==" } },
+      { "expect": { "type": "log", "text": "Bob 4 7" } },
+      { "send": { "type": "voice_left", "room": "r1", "side": "Quiet", "person": "alice" } },
+      { "expect": { "type": "leave_voice" } }
+    ]
+  },
+  {
+    "name": "takes events it doesn't know",
+    "steps": [
+      { "message": "nothing of interest" },
+      { "send": { "type": "voice_ended" } },
+      { "command": "test count", "values": {} },
+      { "expect": { "type": "say", "room": "r1", "text": "4", "reply_to": "c1" } }
+    ]
+  }
+]

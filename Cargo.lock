@@ -9456,6 +9456,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "warble-bot"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "warble-core"
 version = "0.1.0"
 dependencies = [
@@ -9464,15 +9473,18 @@ dependencies = [
  "data-encoding",
  "fs4",
  "iroh",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "warble-crypto",
  "warble-net",
  "warble-sync",
+ "warble-voice",
  "xattr",
  "zeroize",
 ]
@@ -9497,6 +9509,22 @@ dependencies = [
  "sframe",
  "slh-dsa",
  "thiserror 2.0.27",
+ "zeroize",
+]
+
+[[package]]
+name = "warble-headless"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "fs4",
+ "gethostname",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing-subscriber",
+ "warble-core",
+ "warble-crypto",
  "zeroize",
 ]
 

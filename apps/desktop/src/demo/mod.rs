@@ -307,19 +307,11 @@ fn liked(mut m: Msg, emoji: &str, who: &[&str]) -> Msg {
 
 fn picture(name: &str, size: u64, of: &str, shape: (u32, u32)) -> Att {
     let picture = Some(scene(of));
-    Att::Picture(File {
-        id: name.into(),
-        name: name.into(),
-        size,
-        have: Have::Here,
-        picture,
-        shape: Some(shape),
-        length: None,
-    })
+    Att::Picture(File { name: name.into(), size, have: Have::Here, picture, shape: Some(shape), length: None })
 }
 
 fn file(name: &str, size: u64, have: Have) -> Att {
-    Att::File(File { id: name.into(), name: name.into(), size, have, ..File::default() })
+    Att::File(File { name: name.into(), size, have, ..File::default() })
 }
 
 fn chats(a: &mut App) {
@@ -371,7 +363,6 @@ fn chats(a: &mut App) {
 
     let list = "Block list for tonight:\n```\nstone brick   2,400\ndark oak        640\nlantern          96\n```";
     let gate = File {
-        id: "gate".into(),
         name: "gate-at-night.mp4".into(),
         size: 18_000_000,
         have: Have::Here,
@@ -496,7 +487,6 @@ fn steps(sent: &str) -> Vec<String> {
 pub fn stream(title: &str, of: &str, quality: &str, sound: bool, watched_by: &[&str]) -> Stream {
     Stream {
         title: title.into(),
-        game: of == "crown" || of == "sea",
         quality: quality.into(),
         steps: crate::demo::steps(quality),
         sound,
@@ -594,7 +584,7 @@ pub fn app() -> App {
 
 /// Someone who wants to come in.
 pub fn knock(who: &str, by: &str, back: Option<(&str, &str)>) -> Knock {
-    Knock { who: who.into(), by: by.into(), when: String::new(), back: back.map(|(u, w)| (u.into(), w.to_owned())) }
+    Knock { who: who.into(), by: by.into(), back: back.map(|(u, w)| (u.into(), w.to_owned())) }
 }
 
 /// A question about tonight.

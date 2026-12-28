@@ -3,8 +3,6 @@
 
 //! Everything about one person, and the lists of people.
 
-use std::rc::Rc;
-
 use warble_ui::{Cx, El, Key, On};
 
 use super::art::{Look, face_with, ic};

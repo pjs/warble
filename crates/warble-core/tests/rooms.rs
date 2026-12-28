@@ -84,7 +84,7 @@ fn newcomers_learn_the_names() {
 
 #[test]
 fn files_go_around() {
-    let (mut alice, mut bob, room) = two(true);
+    let (alice, mut bob, room) = two(true);
     let dir = std::env::temp_dir().join(format!("warble-files-{:x}", common::rand()));
     std::fs::create_dir_all(&dir).unwrap();
     let data: Vec<u8> = (0..3_000_000u32).flat_map(|i| (i.wrapping_mul(2_654_435_761)).to_le_bytes()).collect();

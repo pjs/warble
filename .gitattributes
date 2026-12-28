@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+bots/examples/**/warble* linguist-generated
+bots/examples/**/warble-bot/** linguist-generated
+bots/rust/src/messages.rs linguist-generated
+crates/warble-core/src/program/messages.rs linguist-generated

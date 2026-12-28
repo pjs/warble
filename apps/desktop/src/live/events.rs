@@ -13,7 +13,7 @@ use warble_sync::log::FileKind;
 use warble_ui::Ask;
 use warble_voice::Sound;
 
-use super::{Join, Live, Wake, door};
+use super::{Join, Live, door};
 use crate::app::{App, Net, View, Waiting, act, dm};
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};

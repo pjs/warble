@@ -3,8 +3,6 @@
 
 //! The windows that open over the app, and what is filled in on each.
 
-use std::rc::Rc;
-
 use crate::app::{Act, App, Place};
 use crate::model::{Id, Portrait, Source};
 use crate::t;

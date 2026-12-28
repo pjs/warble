@@ -51,7 +51,7 @@ enum Slot {
         used: u64,
     },
     /// It can't be opened, and is not tried again by itself.
-    Bad(Fail),
+    Bad,
 }
 
 type Job = Box<dyn FnOnce(&Opener) + Send>;
@@ -152,7 +152,7 @@ impl Pictures {
                 *used = self.turn;
                 Some(Some(if still { first.clone() } else { of.clone() }))
             }
-            Slot::Asked | Slot::Bad(_) => Some(None),
+            Slot::Asked | Slot::Bad => Some(None),
         }
     }
 
@@ -189,11 +189,6 @@ impl Pictures {
         self.ask(k, true, move || Some(Box::new(Sealed(Reader::open(&dir, &f).ok()?)) as Box<dyn Source>));
     }
 
-    /// Whether a picture waits for someone to ask for it.
-    pub fn is_huge(&self, f: &FileRef, size: Size) -> bool {
-        matches!(self.all.get(&Key(hex(&f.id).to_string(), size)), Some(Slot::Bad(Fail::Huge)))
-    }
-
     /// A small picture that came inside a message.
     pub fn bytes(&mut self, b: &[u8]) -> Option<Picture> {
         if b.is_empty() {
@@ -219,10 +214,10 @@ impl Pictures {
                 };
                 Slot::There { bytes: weight(&of), of, first, used: self.turn }
             }
-            Ok(None) => Slot::Bad(Fail::Broken),
+            Ok(None) => Slot::Bad,
             Err(e) => {
                 log::debug!("a picture doesn't open: {e:?}");
-                Slot::Bad(e)
+                Slot::Bad
             }
         };
         self.all.insert(k, slot);

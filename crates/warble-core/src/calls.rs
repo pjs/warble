@@ -66,6 +66,10 @@ impl Calls {
         self.mine.as_ref().map(|m| m.room)
     }
 
+    pub fn rings_in(&self, chat: &Hash) -> bool {
+        self.rings.contains_key(chat)
+    }
+
     /// Whoever was removed from the room is out of its call, too. The call's own keys change with the member list.
     pub fn drop_people(&mut self, _: &Hash, who: &[Hash]) {
         self.watches.retain(|w, _| !who.contains(w));
@@ -147,6 +151,7 @@ impl Node {
         }
         self.tell(Event::InCall(None));
         self.voice_news(&m.room);
+        self.program_left();
     }
 
     /// Something about this person's voice changed, so the room hears of it at once.
@@ -342,6 +347,7 @@ impl Node {
                 {
                     self.calls.rings.insert(w, (v.call, Instant::now()));
                     self.tell(Event::Ringing { who: w, on: true });
+                    self.program_rings(room, &w);
                 }
             }
             (None, Some(m)) if direct && m.met => {

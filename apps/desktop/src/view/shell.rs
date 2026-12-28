@@ -3,15 +3,13 @@
 
 //! The window: its top bar, the sidebar, and the voice card at the bottom of it.
 
-use std::rc::Rc;
-
 use warble_ui::{Ask, El, On};
 
-use super::art::{Look, face, face_with, faces, ic, ic_w, room_face, wave};
+use super::art::{Look, face_with, faces, ic, ic_w, room_face, wave};
 use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, pressed, who, window_buttons, with_key};
 use super::people::{bot_tag, note, open_person, room_items};
 use super::tags::{Element, button, div, header, i as italic, main, nav, span};
-use super::{bots, chat, settings, setup, streams};
+use super::{chat, settings, setup, streams};
 use crate::app::{App, Item, Net, Open, Os, Popup, Theme, VERSION, View, dm};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;

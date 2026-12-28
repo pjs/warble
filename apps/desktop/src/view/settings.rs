@@ -8,11 +8,11 @@ use warble_ui::{Cx, El, IntoKid, Key, On};
 use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
 use super::bots;
 use super::chat::{asks, own_emoji};
-use super::dialogs::{copy, invites, portraits};
+use super::dialogs::{copy, enter, invites, portraits};
 use super::parts::{btn, btn_i, caps, ib, ib_s, pick, seg, slide, sw, with_key};
 use super::people::open_person;
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
-use crate::app::{App, Open, Os, Prefs, Theme, VERSION, View};
+use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::model::{Id, ME, Notify, Role};
@@ -243,18 +243,24 @@ pub fn settings(a: &App) -> El<App> {
     }
 }
 
+/// A field that is saved when you press Enter, leave it, or pause.
+fn typed_in(a: &App, field: Field, now: &str, hint: &str, label: String) -> El<App> {
+    let text = a.being_typed(&field).unwrap_or(now).to_owned();
+    enter(input("in", text, hint.to_owned()).label(label), |a, _| a.done_typing())
+        .on(On::Input, move |a, c| a.type_in(field.clone(), &c.text))
+        .on(On::Blur, |a, _| a.done_typing())
+}
+
 fn profile(a: &App) -> El<App> {
     let name = a.name(ME);
     let head = div("row").css("gap:22px;margin-bottom:22px;align-items:flex-start").kid(face(a, ME, 84.0)).kid(
         div("f1")
             .kid(label("lab").kid(t!("Name")))
             .kid(
-                input("in", name.clone(), "")
+                typed_in(a, Field::Me, &name, "", t!("Name"))
                     .attr("id", "name")
-                    .label(t!("Name"))
                     .css("margin-bottom:16px")
-                    .field(|f| f.max = Some(32))
-                    .on(On::Input, |a, c| a.rename_me(&c.text)),
+                    .field(|f| f.max = Some(32)),
             )
             .kid(span("lab").kid(t!("Picture")))
             .kid(portraits(&a.my_face, false, &name, |a, p| a.set_face(p))),
@@ -511,7 +517,7 @@ fn general(a: &App) -> El<App> {
         ),
         None => (
             here,
-            if a.update.stale { t!("Last checked today.") } else { t!("You have the latest version.") },
+            if a.update.stale { t!("Last checked today.") } else { format!("{}.", t!("You have the latest version")) },
             btn("", t!("Check now")).disabled(a.update.checking).click(|a, _| a.check_updates()),
         ),
     };
@@ -1122,7 +1128,11 @@ fn connection(a: &App) -> El<App> {
 }
 
 fn about(a: &App) -> El<App> {
-    let from = t!("Version {version} beta, from GitHub", version = VERSION);
+    let from = if a.update.own {
+        t!("Version {version} beta", version = VERSION)
+    } else {
+        t!("Version {version} beta, from GitHub", version = VERSION)
+    };
     page(t!("About"))
         .kid(
             div("row")
@@ -1276,19 +1286,15 @@ pub fn room_settings(a: &App) -> El<App> {
         "connection" => {
             let (i1, i2) = (id.clone(), id.clone());
             let own = a.own_relay || !r.relay.is_empty();
+            let empty = a.being_typed(&Field::Relay(id.clone())).unwrap_or(&r.relay).is_empty();
             let field = own.then(|| {
                 div("li")
                     .kid(
-                        input("in", r.relay.clone(), "relay.example.org")
+                        typed_in(a, Field::Relay(i1), &r.relay, "relay.example.org", t!("Relay address"))
                             .attr("id", "relay")
-                            .label(t!("Relay address"))
-                            .disabled(!ok)
-                            .on(On::Input, move |a, c| {
-                                let v = c.text.trim().to_owned();
-                                a.set_room(&i1, |r| r.relay = v);
-                            }),
+                            .disabled(!ok),
                     )
-                    .kid(btn("", t!("Test")).disabled(r.relay.is_empty()).click(|a, _| a.test_relay()))
+                    .kid(btn("", t!("Test")).disabled(empty).click(|a, _| a.test_relay()))
             });
             let title = t!("Use your own relay");
             page(t!("Connection"))
@@ -1339,16 +1345,11 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
         div("f1")
             .kid(label("lab").kid(t!("Name")))
             .kid(
-                input("in", r.name.clone(), "")
+                typed_in(a, Field::Room(i2), &r.name, "", t!("Name"))
                     .attr("id", "room-name")
-                    .label(t!("Name"))
                     .css("margin-bottom:16px")
                     .disabled(!ok)
-                    .field(|f| f.max = Some(40))
-                    .on(On::Input, move |a, c| {
-                        let n = c.text.clone();
-                        a.set_room(&i2, |r| r.name = n);
-                    }),
+                    .field(|f| f.max = Some(40)),
             )
             .kid(icon),
     );

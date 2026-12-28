@@ -36,7 +36,6 @@ impl App {
         self.send(Cmd::Share { source: s.id.clone(), sound, quality: name.clone() });
         let stream = Stream {
             title: s.title,
-            game: kind == Source::Game,
             quality: name,
             steps: Vec::new(),
             sound,
@@ -100,9 +99,7 @@ impl App {
 
     /// Tells the other side how much of a stream you need.
     pub(crate) fn tune(&self, who: &Id) {
-        let quality = self.watch_quality.get(who).cloned().unwrap_or_default();
-        let on = self.watch.contains(who);
-        self.send(Cmd::Watch { who: who.clone(), on, quality, volume: self.stream_volume(who) });
+        self.send(Cmd::Loud { who: who.clone(), volume: self.stream_volume(who) });
     }
 
     pub fn stream_volume(&self, who: &Id) -> u32 {

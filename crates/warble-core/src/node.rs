@@ -156,6 +156,7 @@ pub struct Node {
     pub bots_dir: PathBuf,
     /// The program behind this bot, if this is one that has one.
     pub program_dir: Option<PathBuf>,
+    pub talks: crate::program::Talks,
     pub machine: Machine,
     pub outside: bool,
     pub store: Store,
@@ -334,6 +335,7 @@ impl Node {
             ladder: Ladder::default(),
             bots: crate::bots::Bots::new(c.beside),
             program_dir: c.program.clone(),
+            talks: crate::program::Talks::default(),
             hold: crate::hold::Hold::default(),
             helps,
             beat_due: Some(Instant::now()),
@@ -866,6 +868,7 @@ impl Node {
         if d.everyone {
             d.people = self.everyone();
         }
+        self.show_program(&d);
         for who in d.people {
             let v = self.person_view(&who);
             if self.sent_people.get(&who) != Some(&v) {

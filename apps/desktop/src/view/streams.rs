@@ -5,7 +5,7 @@
 
 use warble_ui::{Ask, Cx, El, Kid, On};
 
-use super::art::{Look, app_icon, face_in, face_with, ic, still};
+use super::art::{Look, app_icon, face_in, face_with, ic};
 use super::parts::{btn, ib, slide, window_buttons, with_key};
 use super::shell::watchers;
 use super::tags::{Body, Element, aside, button, div, section, span};

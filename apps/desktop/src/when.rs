@@ -30,6 +30,7 @@ fn twelve(locale: &str) -> bool {
 }
 
 /// Uses this time zone and this way to write the time instead of the system's.
+#[cfg(any(test, feature = "demo"))]
 pub fn set(zone: TimeZone, twelve: bool) {
     HERE.set(Some(Here { zone, twelve }));
 }
@@ -102,6 +103,81 @@ pub fn day(ms: i64, now: i64) -> String {
         _ if z.year() == at(now).year() => t!("{month} {day}", month = month(&z), day = z.day()),
         _ => t!("{month} {day}, {year}", month = month(&z), day = z.day(), year = z.year()),
     }
+}
+
+/// A moment that may still come, such as `Tomorrow, 8:00 PM`. [`read`] understands it.
+pub fn moment(ms: i64, now: i64) -> String {
+    let z = at(ms);
+    let day = match -days(ms, now) {
+        1 => t!("Tomorrow"),
+        2..=6 => weekday(&z),
+        7.. if z.year() == at(now).year() => t!("{month} {day}", month = month(&z), day = z.day()),
+        7.. => t!("{month} {day}, {year}", month = month(&z), day = z.day(), year = z.year()),
+        _ => day(ms, now),
+    };
+    format!("{day}, {}", clock(ms))
+}
+
+/// Reads what someone typed for a time: `8 pm`, `tomorrow 20:00`, `Friday, 9:30`, `December 31, 23:00` or
+/// `2027-01-31 20:00`. Without a day, it is the next time that the clock says this.
+pub fn read(text: &str, now: i64) -> Option<i64> {
+    let text = text.trim().to_lowercase();
+    let words: Vec<&str> = text.split([' ', ',']).filter(|w| !w.is_empty()).collect();
+    let halves = [(t!("AM").to_lowercase(), 0), (t!("PM").to_lowercase(), 12)];
+    // The half of the day is a word of its own, or sticks to the hour.
+    let (mut days, last) = (words.as_slice(), words.last()?);
+    let (mut half, mut time) = (None, *last);
+    for (h, add) in &halves {
+        if let Some(rest) = last.strip_suffix(h.as_str()) {
+            (half, time) = (Some(*add), rest);
+        }
+    }
+    days = &days[..days.len() - 1];
+    if time.is_empty() {
+        time = days.last()?;
+        days = &days[..days.len() - 1];
+    }
+    let (h, m) = time.split_once(':').unwrap_or((time, "0"));
+    let (h, m): (i8, i8) = (h.parse().ok()?, m.parse().ok()?);
+    let h = match half {
+        Some(add) if (1..=12).contains(&h) => h % 12 + add,
+        Some(_) => return None,
+        // A lone number is more likely a day than an hour.
+        None if !time.contains(':') => return None,
+        None => h,
+    };
+    let time = jiff::civil::Time::new(h, m, 0, 0).ok()?;
+    let today = at(now).date();
+    let on = |d: jiff::civil::Date| {
+        let z = here(|h| d.to_datetime(time).to_zoned_datetime(h.zone.clone())).ok()?;
+        Some(z.timestamp().as_millisecond())
+    };
+    if days.is_empty() {
+        return on(today).filter(|t| *t > now).or_else(|| on(today.tomorrow().ok()?));
+    }
+    let day = days.join(" ");
+    if let Ok(d) = day.parse() {
+        return on(d);
+    }
+    let mut d = today;
+    for n in 0..366 {
+        let z = d.to_zoned_datetime(TimeZone::UTC).ok()?;
+        let month = month(&z).to_lowercase();
+        let short: String = month.chars().take(3).collect();
+        let date = |m: &str| t!("{month} {day}", month = m, day = z.day()).to_lowercase();
+        let all = [date(&month), date(&short), format!("{} {}", date(&month), z.year())];
+        let near = match n {
+            0 => vec![t!("Today")],
+            1 => vec![t!("Tomorrow"), weekday(&z)],
+            2..=7 => vec![weekday(&z)],
+            _ => vec![],
+        };
+        if all.contains(&day) || near.iter().any(|n| n.to_lowercase() == day) {
+            return on(d);
+        }
+        d = d.tomorrow().ok()?;
+    }
+    None
 }
 
 /// When someone was last around, in the middle of a sentence.
@@ -185,6 +261,35 @@ mod tests {
 
     fn ms(s: &str) -> i64 {
         s.parse::<Timestamp>().unwrap().as_millisecond()
+    }
+
+    #[test]
+    fn reads_times_the_way_people_write_them() {
+        set(TimeZone::UTC, true);
+        // A Monday.
+        let now = ms("2026-12-28T18:00:00Z");
+        for (s, t) in [
+            ("8 pm", "2026-12-28T20:00:00Z"),
+            ("8:30PM", "2026-12-28T20:30:00Z"),
+            ("5:00 pm", "2026-12-29T17:00:00Z"),
+            ("today 9:15", "2026-12-28T09:15:00Z"),
+            ("Tomorrow, 20:00", "2026-12-29T20:00:00Z"),
+            ("friday 12 am", "2027-01-01T00:00:00Z"),
+            ("Monday, 9:00 AM", "2027-01-04T09:00:00Z"),
+            ("December 31, 23:00", "2026-12-31T23:00:00Z"),
+            ("jan 31 8pm", "2027-01-31T20:00:00Z"),
+            ("January 5, 2027, 8:00 PM", "2027-01-05T20:00:00Z"),
+            ("2028-02-29 20:00", "2028-02-29T20:00:00Z"),
+        ] {
+            assert_eq!(read(s, now), Some(ms(t)), "{s}");
+        }
+        for s in ["", "tomorrow", "25:00", "13 pm", "8", "someday 8 pm", "2027-02-30 20:00", "pm"] {
+            assert_eq!(read(s, now), None, "{s}");
+        }
+        for hours in [1, 5, 30, 100, 170, 2000, 8000] {
+            let t = now + hours * 3_600_000;
+            assert_eq!(read(&moment(t, now), now), Some(t), "{}", moment(t, now));
+        }
     }
 
     #[test]

@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Bots with a real program behind them. It is the one from bots/tests, so Python has to be there.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::Pc;
+use warble_core::api::{Attach, Linking, MsgView, PersonView, Put};
+use warble_core::bots::{Do, MyBot, Tell};
+use warble_core::{Cmd, Event};
+use warble_crypto::Hash;
+use warble_sync::log::{FileKind, Given};
+
+/// Writes a bot into someone's folder for bots.
+fn write(at: &Path, name: &str, code: &str) {
+    let dir = at.join("bots-here").join(name.to_lowercase());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("bot.toml"), format!("name = \"{name}\"\nrun = \"python bot.py\"\n")).unwrap();
+    std::fs::write(dir.join("bot.py"), code).unwrap();
+    std::fs::write(dir.join("warble.py"), include_str!("../../../bots/python/warble.py")).unwrap();
+}
+
+/// Puts the program from bots/tests into someone's folder for bots.
+fn helper(at: &Path) -> PathBuf {
+    let dir = at.join("bots-here").join("helper");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bots/tests/bot.py").canonicalize().unwrap();
+    let toml = format!("name = \"Helper\"\ndescription = \"Tests\"\nicon = \"dices\"\nrun = [\"python\", {bot:?}]\n");
+    std::fs::write(dir.join("bot.toml"), toml).unwrap();
+    dir
+}
+
+fn list(e: &Event, ok: impl Fn(&MyBot) -> bool) -> Option<MyBot> {
+    match e {
+        Event::Bots(Tell::List(l)) => l.iter().find(|b| ok(b)).cloned(),
+        _ => None,
+    }
+}
+
+fn says(p: &Pc, who: Hash, text: &str) -> bool {
+    p.chats.values().flat_map(|c| &c.msgs).any(|m| m.who == who && m.text == text)
+}
+
+fn use_it(p: &Pc, chat: Hash, bot: Hash, name: &str, values: Vec<(&str, Put)>) {
+    let values = values.into_iter().map(|(n, v)| (n.to_owned(), v)).collect();
+    p.send(Cmd::Command { chat, bot, name: name.into(), values });
+}
+
+fn text(s: &str) -> Put {
+    Put::Is(Given::Text(s.into()))
+}
+
+#[test]
+fn a_bot_beside_its_owner() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lab");
+    let link = alice.invite(room, true);
+    bob.join(&link);
+    alice.say(room, "Before the bot");
+    bob.reads(room, "Before the bot");
+
+    // It is there, turned off, until its owner turns it on.
+    let dir = helper(alice.core.dir());
+    alice.send(Cmd::Bots(Do::List));
+    let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Helper"));
+    assert!(!b.on && b.rooms.is_empty() && b.fresh);
+    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
+    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![room] }));
+    let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
+    bob.until("he sees its commands", |p| {
+        let ready =
+            |p: &PersonView| p.online && p.name == "Helper" && p.bot.as_ref().is_some_and(|b| b.commands.len() == 6);
+        p.people.get(&bot).is_some_and(ready)
+    });
+    let v = &bob.people[&bot];
+    assert_eq!((v.name.as_str(), v.bot.as_ref().unwrap().about.as_str()), ("Helper", "Tests"));
+    assert_eq!(v.bot.as_ref().unwrap().owner, alice.id());
+
+    // Commands.
+    use_it(&bob, room, bot, "echo", vec![("Text", text("ho")), ("Loud", text("yes"))]);
+    let m = bob.reads(room, "HO HO");
+    let asked = bob.chats[&room].msgs.iter().find(|m| m.command.is_some()).unwrap().clone();
+    assert_eq!((m.who, m.re, asked.who), (bot, Some(asked.id), bob.id()));
+    assert_eq!(asked.command.unwrap().0, "echo");
+    use_it(&bob, room, bot, "test who", vec![("Who", Put::Is(Given::Person(alice.id())))]);
+    bob.reads(room, &format!("Alice {}", alice.id().hex()));
+    bob.send(Cmd::Bots(Do::Typing { chat: room, bot, command: "echo".into(), param: "Text".into(), text: "x".into() }));
+    let options = bob.hear("suggestions", |e| match e {
+        Event::Bots(Tell::Suggest { options, .. }) => Some(options.clone()),
+        _ => None,
+    });
+    assert_eq!(options, ["xa", "xb"]);
+
+    // A file goes to the bot and comes back.
+    let path = bob.core.dir().join("a.txt");
+    std::fs::write(&path, "abc").unwrap();
+    let file = Put::File(Attach { path, name: "a.txt".into(), kind: FileKind::Other });
+    use_it(&bob, room, bot, "test save", vec![("What", file)]);
+    let m = bob.reads(room, "Saved a.txt");
+    assert_eq!((m.files[0].0.name.as_str(), m.files[0].0.size), ("here.txt", 3));
+    assert_eq!(std::fs::read_to_string(dir.join("here.txt")).unwrap(), "abc");
+
+    // Messages, and a question that only one person sees.
+    bob.say(room, "@Helper hello");
+    let seen = |m: &MsgView| m.text == "@Helper hello" && m.reactions.iter().any(|(e, w)| e == "👀" && *w == [bot]);
+    bob.until("a reaction", |p| p.chats[&room].msgs.iter().any(seen));
+    bob.say(room, "ask");
+    let open = |m: &&MsgView| m.ask.as_ref().is_some_and(|a| a.ask.title == "Which one?");
+    bob.until("the question", |p| p.chats[&room].msgs.iter().any(|m| open(&m)));
+    let q = bob.chats[&room].msgs.iter().find(open).unwrap().id;
+    bob.send(Cmd::Answer { chat: room, msg: q, choice: None, values: vec![text("Because")] });
+    bob.reads(room, "Bob wrote Because");
+    bob.send(Cmd::Answer { chat: room, msg: q, choice: Some(1), values: vec![] });
+    bob.until("it closes", |p| {
+        let m = p.chats[&room].msgs.iter().find(|m| m.id == q).unwrap();
+        let a = m.ask.as_ref().unwrap();
+        a.ask.closed.as_deref() == Some("Done") && a.ask.won == Some(1)
+    });
+    alice.see();
+    assert!(!alice.chats[&room].msgs.iter().any(|m| m.id == q), "the question was only for Bob");
+
+    // A chat with only the bot.
+    use_it(&bob, room, bot, "test chat", vec![]);
+    bob.until("a direct message", |p| says(p, bot, "Only you and me: True"));
+
+    // It starts again when its files are saved, and remembers what it kept.
+    use_it(&bob, room, bot, "test count", vec![]);
+    bob.until("one", |p| says(p, bot, "1"));
+    let toml = std::fs::read_to_string(dir.join("bot.toml")).unwrap();
+    std::fs::write(dir.join("bot.toml"), format!("# Changed\n{toml}")).unwrap();
+    alice.hear("it starts again", |e| list(e, |b| b.log.iter().any(|(_, l)| l.contains("files changed"))));
+    use_it(&bob, room, bot, "test count", vec![]);
+    bob.until("two", |p| says(p, bot, "2"));
+
+    // And it goes.
+    alice.send(Cmd::Bots(Do::Remove(b.id)));
+    bob.until("it is out of the room", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
+    assert!(dir.join("data").is_dir());
+}
+
+#[test]
+fn a_bot_on_another_machine() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
+    let code = alice.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    let mut tower = Pc::new("Tower");
+    helper(tower.core.dir());
+    tower.until("nobody is here", |p| p.fresh);
+    tower.send(Cmd::RunBot("nonsense".into()));
+    tower.hear("it isn't a code", |e| matches!(e, Event::Linking(Linking::Wrong)).then_some(()));
+    tower.send(Cmd::RunBot(code));
+    let machine = alice.hear("someone uses it", |e| match e {
+        Event::Bots(Tell::Asks { machine }) => Some(machine.clone()),
+        _ => None,
+    });
+    assert_eq!(machine, "Tower's PC");
+    tower.hear("it waits", |e| matches!(e, Event::Bots(Tell::Waiting)).then_some(()));
+    alice.send(Cmd::Bots(Do::Allow(true)));
+    tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Helper"));
+    let bot = tower.id();
+    alice.until("it is online with its commands", |p| {
+        p.people.get(&bot).is_some_and(|p| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 6))
+    });
+    use_it(&alice, room, bot, "echo", vec![("Text", text("ho")), ("Times", text("1"))]);
+    let m = alice.reads(room, "ho");
+    assert_eq!(m.who, bot);
+    let b = alice.hear("its log comes along", |e| list(e, |b| !b.log.is_empty()));
+    assert_eq!((b.host.as_str(), b.rooms.as_slice()), ("Tower's PC", &[room][..]));
+
+    // Its owner turns it off and on from afar.
+    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: false }));
+    alice.hear("it is off", |e| list(e, |b| !b.on));
+    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
+    alice.hear("it is on", |e| list(e, |b| b.on));
+    use_it(&alice, room, bot, "test count", vec![]);
+    alice.reads(room, "1");
+
+    // It is still the same bot after a restart.
+    let mut tower = tower.again();
+    tower.until("it is back", |p| p.me.as_ref().is_some_and(|m| m.id == bot));
+    alice.within(60, "it is online again", |p| p.people[&bot].online);
+    use_it(&alice, room, bot, "test count", vec![]);
+    alice.reads(room, "2");
+
+    alice.send(Cmd::Bots(Do::Remove(b.id)));
+    tower.until("nobody is here any more", |p| p.fresh);
+}
+
+/// Plays a tone for a second when a person comes into voice.
+const SINGER: &str = r#"
+import math, struct
+from warble import Bot
+bot = Bot()
+
+@bot.command("ready")
+def ready(c):
+    pass
+
+@bot.on("voice_joined")
+def come(v):
+    if v.person.bot:
+        return
+    v.room.join_voice(v.side)
+    tone = [int(8000 * math.sin(i * 440 * 2 * math.pi / 48000)) for i in range(4800)]
+    for _ in range(40):
+        bot.play(b"".join(struct.pack("<hh", s, s) for s in tone))
+    bot.leave_voice()
+
+bot.run()
+"#;
+
+/// Says who made a sound, once it is sure.
+const LISTENER: &str = r#"
+import struct
+from warble import Bot
+bot = Bot()
+loud = {}
+
+@bot.command("ready")
+def ready(c):
+    pass
+
+@bot.on("voice_joined")
+def come(v):
+    if not v.person.bot:
+        v.room.join_voice(v.side)
+        bot.listen()
+
+@bot.on("sound")
+def sound(s):
+    if max(struct.unpack(f"<{len(s.pcm) // 2}h", s.pcm)) > 4000:
+        loud[s.person.name] = loud.get(s.person.name, 0) + 1
+        if loud[s.person.name] == 50:
+            next(iter(bot.rooms.values())).say(f"I hear {s.person.name}")
+
+bot.run()
+"#;
+
+#[test]
+fn bots_in_voice() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    write(alice.core.dir(), "Singer", SINGER);
+    write(alice.core.dir(), "Listener", LISTENER);
+    alice.send(Cmd::Bots(Do::List));
+    for id in ["singer", "listener"] {
+        alice.send(Cmd::Bots(Do::On { id: id.into(), on: true }));
+        alice.send(Cmd::Bots(Do::Rooms { id: id.into(), rooms: vec![room] }));
+    }
+    let listener = alice.hear("both are there", |e| {
+        list(e, |b| b.id == "singer" && b.rooms == [room]).and(list(e, |b| b.id == "listener" && b.rooms == [room]))
+    });
+    let ready = |p: &PersonView| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 1);
+    alice.until("both are ready", |p| p.people.values().filter(|p| ready(p)).count() == 2);
+    alice.send(Cmd::Voice { room, side: String::new() });
+    alice.until("both come along", |p| p.rooms[&room].voice.iter().map(|(_, l)| l.len()).sum::<usize>() == 3);
+    let m = alice.reads(room, "I hear Singer");
+    assert_eq!(Some(m.who), listener.person);
+    alice.until("the singer goes", |p| p.rooms[&room].voice.iter().map(|(_, l)| l.len()).sum::<usize>() == 2);
+}

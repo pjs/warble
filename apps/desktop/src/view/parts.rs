@@ -102,22 +102,35 @@ pub fn slide(
 
 /// A button that opens a list to pick from. `-` stands for a line between the choices.
 pub fn pick(now: &str, choices: &[String], label: &str, set: impl Fn(&mut App, &str) + 'static) -> El<App> {
+    let choices = choices.iter().map(|c| (c.clone(), c.clone())).collect();
+    pick_named(now, choices, now, label, set)
+}
+
+/// A field to pick from a list, where every choice has a name. `hint` shows while nothing is picked.
+pub fn pick_named(
+    now: &str,
+    choices: Vec<(String, String)>,
+    hint: &str,
+    label: &str,
+    set: impl Fn(&mut App, &str) + 'static,
+) -> El<App> {
     let set = Rc::new(set);
-    let (choices, now) = (choices.to_vec(), now.to_owned());
+    let shown = choices.iter().find(|c| c.0 == now).map_or_else(|| hint.to_owned(), |c| c.1.clone());
+    let now = now.to_owned();
     button("pick")
-        .label(format!("{label}, {now}"))
+        .label(format!("{label}, {shown}"))
         .attr("aria-haspopup", "menu")
-        .kid(span("el").kid(now.clone()))
+        .kid(span("el").kid(shown))
         .kid(ic("chevron-down", 14.0))
         .click(move |a, c| {
             let items = choices
                 .iter()
-                .map(|x| {
+                .map(|(x, name)| {
                     if x == "-" {
                         return Item::sep();
                     }
                     let (set, v) = (set.clone(), x.clone());
-                    Item::new(x.clone()).check(*x == now).on(move |a, _| set(a, &v))
+                    Item::new(name.clone()).check(*x == now).on(move |a, _| set(a, &v))
                 })
                 .collect();
             a.items(c, items, Open { right: true, ..Open::default() });
@@ -289,7 +302,6 @@ fn items(a: &App, list: &[Item], open: &[(usize, warble_ui::Rect)], depth: usize
                     .cls_if(x.danger, "dg")
                     .cls_if(there.is_some(), "hov")
                     .role(role)
-                    .disabled(x.off)
                     .kid(icon)
                     .kid(span("f1 el").kid(x.label.clone()))
                     .kid((!x.value.is_empty()).then(|| span("t3 sm").kid(x.value.clone())))

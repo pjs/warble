@@ -8,6 +8,7 @@
 //! kinds from the same list.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -183,6 +184,11 @@ impl Bots {
     pub fn new(hosted: bool) -> Self {
         Self { hosted, ..Self::default() }
     }
+
+    /// This is a bot in the app of its owner, and not all that runs on a machine.
+    pub fn is_hosted(&self) -> bool {
+        self.hosted
+    }
 }
 
 fn record_name(p: &Hash) -> String {
@@ -194,6 +200,21 @@ pub fn slug(name: &str) -> String {
     let s: String = name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
     if s.is_empty() { "bot".into() } else { s.chars().take(40).collect() }
+}
+
+/// A time as `2027-01-31 20:00:05`.
+fn utc(ms: i64) -> String {
+    let (day, s) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
+    // The year begins in March here, so that a leap day comes last.
+    let n = day + 719_468;
+    let era = n.div_euclid(146_097);
+    let of = n.rem_euclid(146_097);
+    let year = (of - of / 1460 + of / 36_524 - of / 146_096) / 365;
+    let day = of - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let (d, m) = (day - (153 * month + 2) / 5 + 1, if month < 10 { month + 3 } else { month - 9 });
+    let y = year + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
 impl Node {
@@ -557,6 +578,7 @@ impl Node {
     /// A line for the bot's log. Its owner can read it on the bots page.
     pub fn log_bot(&mut self, line: &str) {
         let line: String = line.trim_end().chars().take(2000).collect();
+        self.write_log(&line);
         if let Some(p) = &mut self.bots.program {
             p.log.push((clock(), line.clone()));
             let over = p.log.len().saturating_sub(LOG);
@@ -564,6 +586,20 @@ impl Node {
         }
         self.to_owner(&Far::Log(vec![(clock(), line.clone())]));
         self.tell(Event::Bots(Tell::Log(line)));
+    }
+
+    /// The log is also a file, for `warble bot logs`. It never grows beyond two files of this size.
+    fn write_log(&self, line: &str) {
+        const SIZE: u64 = 1 << 20;
+        let to = self.dir.join(crate::program::cli::LOG);
+        if to.metadata().is_ok_and(|m| m.len() > SIZE) {
+            let _ = std::fs::rename(&to, to.with_extension("old.log"));
+        }
+        let line = format!("{} {line}\n", utc(clock()));
+        let file = std::fs::File::options().create(true).append(true).open(&to);
+        if let Err(e) = file.and_then(|mut f| f.write_all(line.as_bytes())) {
+            tracing::warn!("the bot's log can't be written: {e}");
+        }
     }
 
     pub fn on_far_bot(&mut self, d: &Hash, f: Far) -> Res {
@@ -797,6 +833,13 @@ pub fn usual_folder(home: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times() {
+        assert_eq!(utc(0), "1970-01-01 00:00:00");
+        assert_eq!(utc(1_709_209_805_123), "2024-02-29 12:30:05");
+        assert_eq!(utc(1_798_761_599_000), "2026-12-31 23:59:59");
+    }
 
     #[test]
     fn folder_names() {

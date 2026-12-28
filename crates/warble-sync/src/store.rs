@@ -80,7 +80,7 @@ pub enum OpKind {
 impl OpKind {
     fn of(w: &What) -> Self {
         match w {
-            What::Say { .. } => Self::Message,
+            What::Say { .. } | What::Command { .. } => Self::Message,
             What::Edit { .. }
             | What::EditAsk { .. }
             | What::Preview { .. }
@@ -296,6 +296,12 @@ impl Store {
     pub fn unset(&self, name: &str) -> Result<()> {
         self.db.prepare_cached("DELETE FROM kv WHERE name = ?")?.execute([name])?;
         Ok(())
+    }
+
+    /// The names of everything there is.
+    pub fn names(&self) -> Result<Vec<String>> {
+        let mut q = self.db.prepare_cached("SELECT name FROM kv ORDER BY name")?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Everything whose name starts like this.

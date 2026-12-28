@@ -330,7 +330,7 @@ impl App {
 
     pub fn share_history(&mut self, room: &Id, who: &Id, msg: &Id) {
         self.shut();
-        self.send(Cmd::ShareHistory { room: room.clone(), who: who.clone(), from: msg.clone() });
+        self.send(Cmd::ShareHistory { room: room.clone(), who: who.clone() });
         if let Some(Notice::Joined { open, .. }) = self.chat_mut(room).msg_mut(msg).and_then(|m| m.notice.as_mut()) {
             *open = true;
         }

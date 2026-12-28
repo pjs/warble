@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use warble_ui::{Cx, El, Key, Kid, On};
 
-use super::art::{Look, face, face_with, ic, ic_w, qr, room_art, room_face, still};
+use super::art::{Look, face, face_with, ic, ic_w, qr, room_art, still};
 use super::bots;
 use super::chat::{file_icon, own_emoji};
 use super::parts::{Dialog, btn, btn_i, ck, ib, pick, seg, sw, who as list_names};

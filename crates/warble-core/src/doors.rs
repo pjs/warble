@@ -1074,9 +1074,6 @@ impl Node {
             return Err("it doesn't check out".into());
         }
         let card = self.new_bot(&name, &a.machine, a.person.clone(), a.card.clone(), &rooms)?;
-        self.doors.code = None;
-        self.dirty.doors = true;
-        self.refresh_now();
         let rooms = rooms.iter().filter(|r| self.places.contains_key(r)).map(|r| self.welcome(r)).collect();
         Ok(BotGets { name, owner: self.me.person.clone(), card, rooms, devices: vec![self.myself()] })
     }
@@ -1198,9 +1195,14 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
             return Err("the owner said no".into());
         }
         let g = jobs.ask(move |n| n.bot_gets(&a)).await??;
-        t.say(&seal::seal(&key, b"warble bot", &pack(&g))).await?;
+        let said = t.say(&seal::seal(&key, b"warble bot", &pack(&g))).await;
         t.end().await;
-        return Ok(());
+        // The door goes only now, because this talk is behind it.
+        jobs.run(|n| {
+            n.stop_linking();
+            n.dirty.doors = true;
+        });
+        return Ok(said?);
     }
     let from = jobs.ask(Node::wait_digits).await??;
     let typed = tokio::select! {

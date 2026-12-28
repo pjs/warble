@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use warble_crypto::file::new_key;
 use warble_crypto::{Hash, pack, seal, unpack};
-use warble_sync::log::{FileRef, Moment, TEXT, What};
+use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
 use warble_sync::members::{Bot, Did, Kind};
 use warble_sync::store::Op;
 
@@ -22,7 +22,7 @@ use crate::{Res, account, files};
 const SOON: i64 = 2000;
 
 /// The text of a message without what could confuse the eye.
-fn tidy(text: &str) -> String {
+pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
     let hidden = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     text.chars().filter(|c| ok(c) && !hidden(*c)).collect()
@@ -68,22 +68,22 @@ impl Node {
         }
         self.store.set_draft(chat, "", None)?;
         if files.is_empty() {
-            return self.send_message(&room, text, re, long.into_iter().collect());
+            return self.send_message(&room, text, re, long.into_iter().collect()).map(|_| ());
         }
         self.attach_files(files, move |n, mut list| {
             list.extend(long);
-            n.send_message(&room, text, re, list)
+            n.send_message(&room, text, re, list).map(|_| ())
         });
         Ok(())
     }
 
-    fn send_message(&mut self, room: &Hash, text: String, re: Option<Hash>, files: Vec<FileRef>) -> Res {
+    pub fn send_message(&mut self, room: &Hash, text: String, re: Option<Hash>, files: Vec<FileRef>) -> Res<Hash> {
         let what = What::Say { text: text.clone(), re, files: files.clone(), preview: None, ask: None };
         let h = self.say(room, &what)?;
         self.sent_with(room, &h, &files)?;
         self.come_back(room);
         self.tell(Event::Sent { chat: self.chat_of(room), msg: h, text });
-        Ok(())
+        Ok(h)
     }
 
     /// Whoever writes sees the end of the chat.
@@ -120,18 +120,19 @@ impl Node {
     }
 
     /// Answers a bot's question. Unless everyone may see the answers, only the bot can open it.
-    pub fn answer(&mut self, room: &Hash, msg: &Hash, choice: Option<u32>, values: Vec<String>) -> Res {
+    pub fn answer(&mut self, room: &Hash, msg: &Hash, choice: Option<u32>, values: Vec<Given>) -> Res {
         let op = self.store.op(self.places[room].room.n, msg)?.ok_or("there is no such message")?;
         let what = self.opened(room, &op);
         let Some(What::Say { ask: Some(ask), .. }) = what else { return Err("nothing was asked there".into()) };
         let answer = What::Answer { of: *msg, choice, values };
-        if ask.open && ask.only.is_empty() {
-            self.say(room, &answer)?;
-            return Ok(());
-        }
-        let bot = self.places[room].room.person_of(&op.link.by).ok_or("the bot is gone")?;
-        self.whisper(room, &answer, &[bot])?;
-        Ok(())
+        let h = if ask.open && ask.only.is_empty() {
+            self.say(room, &answer)?
+        } else {
+            let bot = self.places[room].room.person_of(&op.link.by).ok_or("the bot is gone")?;
+            self.whisper(room, &answer, &[bot])?
+        };
+        let files: Vec<FileRef> = files::files_in(&answer).into_iter().cloned().collect();
+        self.sent_with(room, &h, &files)
     }
 
     // ---- things only some may read ----
@@ -167,7 +168,7 @@ impl Node {
             What::EditAsk { of, .. } => self.store.set(&format!("changed {n} {}", of.hex()), &(who, &w))?,
             What::Answer { of, choice, values } => {
                 let name = format!("answer {n} {} {}", of.hex(), who.hex());
-                let old: Option<(Moment, Option<u32>, Vec<String>)> = self.store.get(&name)?;
+                let old: Option<(Moment, Option<u32>, Vec<Given>)> = self.store.get(&name)?;
                 if old.is_none_or(|(t, ..)| t < o.link.at) {
                     self.store.set(&name, &(o.link.at, choice, values))?;
                 }
@@ -237,7 +238,14 @@ impl Node {
                     }
                 }
             }
-            What::EditAsk { .. } => self.note_files(room, &op.hash, who, what)?,
+            What::EditAsk { .. } | What::Answer { .. } => self.note_files(room, &op.hash, who, what)?,
+            What::Command { bot, .. } => {
+                self.note_files(room, &op.hash, who, what)?;
+                // It is there to be seen, but only the bot has to do something about it.
+                if !own && !op.seen && *bot != self.me.id {
+                    self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                }
+            }
             What::Profile(p) => {
                 self.want_icon(&p.what.profile.face, who, room)?;
                 self.dirty.people.insert(*who);
@@ -260,7 +268,7 @@ impl Node {
         self.store.get(&format!("quiet {}", bot.hex())).ok().flatten().unwrap_or(false)
     }
 
-    fn is_at_me(&self, room: &Hash, text: &str, re: Option<&Hash>, asked: bool) -> Res<bool> {
+    pub fn is_at_me(&self, room: &Hash, text: &str, re: Option<&Hash>, asked: bool) -> Res<bool> {
         let p = &self.places[room];
         if p.is_direct() || asked {
             return Ok(true);
@@ -500,17 +508,18 @@ impl Node {
                 m.preview = preview;
                 asked = ask;
             }
+            Some(What::Command { name, values, .. }) => m.command = Some((clean(&name, 100), values)),
             Some(What::Call { ms }) => m.notice = Some(Notice::Call { who, ms }),
             _ => return Ok(None),
         }
-        let mut answers: Vec<(Hash, Option<u32>, Vec<String>)> = vec![];
-        let mut put = |w: Hash, choice: Option<u32>, values: Vec<String>| {
+        let mut answers: Vec<(Hash, Option<u32>, Vec<Given>)> = vec![];
+        let mut put = |w: Hash, choice: Option<u32>, values: Vec<Given>| {
             answers.retain(|(x, ..)| *x != w);
             answers.push((w, choice, values));
         };
         if asked.is_some() {
             for (name, (_, c, vals)) in
-                self.store.all::<(Moment, Option<u32>, Vec<String>)>(&format!("answer {n} {} ", op.hash.hex()))?
+                self.store.all::<(Moment, Option<u32>, Vec<Given>)>(&format!("answer {n} {} ", op.hash.hex()))?
             {
                 if let Some(w) = name.rsplit_once(' ').and_then(|(_, h)| crate::own::hash(h)) {
                     put(w, c, vals);
@@ -562,7 +571,8 @@ impl Node {
         Ok(Some(m))
     }
 
-    pub fn file_view(&self, f: FileRef, room: &Hash) -> (FileRef, Have) {
+    pub fn file_view(&self, mut f: FileRef, room: &Hash) -> (FileRef, Have) {
+        f.name = files::plain_name(&f.name);
         let have = self.have(&f, room);
         (f, have)
     }
@@ -640,6 +650,7 @@ pub fn blank(id: Hash, who: Hash, at: i64) -> MsgView {
         files: vec![],
         preview: None,
         ask: None,
+        command: None,
         reactions: vec![],
         wait: None,
         held: None,

@@ -1,0 +1,358 @@
+{
+  "about": "Everything a bot and Warble say to each other. Each message is one line of JSON. Warble writes events to the program's standard input, and reads actions from its standard output. Lines that aren't JSON go to the bot's log, and so does everything on standard error. `python3 bots/generate.py` writes the code that depends on this file.",
+  "version": 1,
+  "types": {
+    "Person": {
+      "about": "A person or a bot.",
+      "fields": {
+        "id": ["text", "Stays the same, also when they change their name."],
+        "name": ["text", "What they are called in this room."],
+        "bot": ["yes", "They are a bot."]
+      }
+    },
+    "File": {
+      "about": "A file that came with a message.",
+      "fields": {
+        "id": ["text", "For `save_file`."],
+        "name": ["text", "Its name, with the ending."],
+        "size": ["number", "How many bytes it has."],
+        "kind": ["text", "`picture`, `video`, `sound` or `other`."]
+      }
+    },
+    "Stream": {
+      "about": "Something that someone shows.",
+      "fields": {
+        "person": ["Person", "Who shows it."],
+        "title": ["text", "What it is, such as the name of a game."]
+      }
+    },
+    "Voice": {
+      "about": "The voice of a room, or one of its side rooms.",
+      "fields": {
+        "side": ["text", "The name of the side room, or nothing for the room itself."],
+        "people": ["[Person]", "Who is in it."],
+        "streams": ["[Stream]", "What they show."]
+      }
+    },
+    "Room": {
+      "about": "A room the bot is in, or its chat with one person.",
+      "fields": {
+        "id": ["text", "Stays the same, also when the room gets a new name."],
+        "name": ["text", "The room's name, or the person's."],
+        "direct": ["yes", "It is a chat with one person."],
+        "people": ["[Person]", "Everyone in it, the bot too."],
+        "voice": ["[Voice]", "Who is in voice, with the room itself first."]
+      }
+    },
+    "Param": {
+      "about": "Something a command or a question asks for.",
+      "fields": {
+        "name": ["text", "What people see above the field, and the name of its value."],
+        "kind": ["text=text", "`text`, `number`, `yes_no`, `choice`, `person`, `file` or `time`."],
+        "hint": ["text?", "Shown in the field while it is empty."],
+        "options": ["[text]", "What to choose from, or what to suggest for a text."],
+        "min": ["number?", "The smallest number it takes."],
+        "max": ["number?", "The largest number it takes."],
+        "default": ["any?", "What it is if nobody changes it."],
+        "optional": ["yes", "It can stay empty."],
+        "suggests": ["yes", "Warble asks the bot for suggestions while someone types."]
+      }
+    },
+    "Command": {
+      "about": "A command people can use.",
+      "fields": {
+        "name": ["text", "Without the slash. Related ones share their first word, as in `music play`."],
+        "about": ["text=", "What it does, in a few words."],
+        "params": ["[Param]", "What it asks for."]
+      }
+    }
+  },
+  "events": {
+    "hello": {
+      "about": "The first thing a program hears.",
+      "fields": {
+        "version": ["number", "The version of this list of messages."],
+        "me": ["Person", "The bot itself."],
+        "owner": ["Person", "Whose bot it is."],
+        "data": ["text", "The folder for whatever the bot wants to keep."],
+        "test": ["yes", "It runs in a pretend room, for a test."]
+      }
+    },
+    "room": {
+      "about": "How a room is now. It comes for every room at the start, and again whenever something about it changes.",
+      "fields": { "room": ["Room", "The room."] }
+    },
+    "room_gone": {
+      "about": "The bot isn't in this room any more.",
+      "fields": { "room": ["room", "The room."] }
+    },
+    "message": {
+      "about": "Someone wrote something.",
+      "fields": {
+        "room": ["room", "Where."],
+        "id": ["text", "For replies, reactions and the like."],
+        "by": ["Person", "Who wrote it."],
+        "text": ["text", "What they wrote."],
+        "reply_to": ["text?", "The message it answers."],
+        "files": ["[File]", "What came with it."],
+        "mentioned": ["yes", "It mentions the bot, answers it, or is in a chat with only the bot."],
+        "late": ["yes", "It was written a while ago, while the bot was away."],
+        "at": ["time", "When it was written."]
+      }
+    },
+    "edited": {
+      "about": "Someone changed a message of theirs.",
+      "fields": {
+        "room": ["room", "Where."],
+        "id": ["text", "The message."],
+        "by": ["Person", "Who wrote it."],
+        "text": ["text", "What it says now."]
+      }
+    },
+    "deleted": {
+      "about": "Messages were deleted.",
+      "fields": {
+        "room": ["room", "Where."],
+        "ids": ["[text]", "The messages."]
+      }
+    },
+    "reaction": {
+      "about": "Someone reacted to a message, or took it back.",
+      "fields": {
+        "room": ["room", "Where."],
+        "message": ["text", "To what."],
+        "by": ["Person", "Who."],
+        "emoji": ["text", "With what."],
+        "on": ["yes", "They took it back if this is false."]
+      }
+    },
+    "command": {
+      "about": "Someone used one of the bot's commands. Warble has checked the values already.",
+      "fields": {
+        "room": ["room", "Where."],
+        "id": ["text", "The message with the command, for a reply."],
+        "by": ["Person", "Who used it."],
+        "name": ["text", "Which one."],
+        "values": ["{any}", "What they filled in. A person is a `Person`, a file is a `File`, and a time is a number."]
+      }
+    },
+    "answer": {
+      "about": "Someone answered a question of the bot, or changed their answer.",
+      "fields": {
+        "room": ["room", "Where."],
+        "question": ["text", "Which one."],
+        "by": ["Person", "Who."],
+        "button": ["number?", "The button they pressed, counted from 0, or nothing if they took it back."],
+        "values": ["{any}", "What they filled in."]
+      }
+    },
+    "typing": {
+      "about": "Someone fills in a field that suggests something. Answer with `suggest`.",
+      "fields": {
+        "id": ["number", "To be repeated in the answer."],
+        "room": ["room", "Where."],
+        "by": ["Person", "Who."],
+        "command": ["text", "For which command."],
+        "param": ["text", "In which field."],
+        "text": ["text", "What it says so far."]
+      }
+    },
+    "joined": {
+      "about": "Someone else came into a room.",
+      "fields": { "room": ["room", "Which one."], "person": ["Person", "Who."] }
+    },
+    "left": {
+      "about": "Someone left a room, or was removed.",
+      "fields": { "room": ["room", "Which one."], "person": ["Person", "Who."] }
+    },
+    "voice_joined": {
+      "about": "Someone else joined voice.",
+      "fields": {
+        "room": ["room", "Where."],
+        "side": ["text", "In which side room, or nothing for the room itself."],
+        "person": ["Person", "Who."]
+      }
+    },
+    "voice_left": {
+      "about": "Someone else left voice.",
+      "fields": {
+        "room": ["room", "Where."],
+        "side": ["text", "In which side room, or nothing for the room itself."],
+        "person": ["Person", "Who."]
+      }
+    },
+    "stream_started": {
+      "about": "Someone shows something.",
+      "fields": { "room": ["room", "Where."], "stream": ["Stream", "What."] }
+    },
+    "stream_ended": {
+      "about": "Someone stopped showing something.",
+      "fields": { "room": ["room", "Where."], "person": ["Person", "Who."] }
+    },
+    "call": {
+      "about": "Someone calls the bot. Pick up by joining voice in their chat, or `decline`.",
+      "fields": { "room": ["room", "The chat with them."], "by": ["Person", "Who."] }
+    },
+    "sound": {
+      "about": "10 ms of what one person says, or of what they show. It comes only after `listen`, and only while there is something to hear.",
+      "fields": {
+        "person": ["Person", "Whose it is."],
+        "stream": ["yes", "It is the sound of their stream, not their voice."],
+        "at": ["time", "When it was heard."],
+        "pcm": ["bytes", "48,000 samples a second, two channels, 16 bits, little-endian."]
+      }
+    },
+    "video": {
+      "about": "One picture of a stream the bot watches, as it was encoded.",
+      "fields": {
+        "person": ["Person", "Whose stream it is."],
+        "at": ["time", "Milliseconds since the stream began."],
+        "key": ["yes", "It needs none of the pictures before it."],
+        "codec": ["text", "`h264`."],
+        "width": ["number", "In pixels."],
+        "height": ["number", "In pixels."],
+        "data": ["bytes", "The encoded picture."]
+      }
+    },
+    "voice_ended": {
+      "about": "The bot isn't in voice any more.",
+      "fields": {}
+    },
+    "done": {
+      "about": "What came of an action that had a number, `n`, in it.",
+      "fields": {
+        "n": ["number", "The number."],
+        "id": ["text?", "The new message, question or chat."],
+        "path": ["text?", "Where the file is."],
+        "error": ["text?", "Why it didn't work."]
+      }
+    },
+    "stop": {
+      "about": "The bot was turned off. The program has a few seconds to end.",
+      "fields": {}
+    }
+  },
+  "actions": {
+    "ready": {
+      "about": "The program can take events now. This has to be the first thing it says.",
+      "fields": { "commands": ["[Command]", "Its commands."] }
+    },
+    "say": {
+      "about": "Writes a message.",
+      "gives": "id",
+      "fields": {
+        "room": ["room", "Where."],
+        "text": ["text", "What."],
+        "reply_to": ["text?", "The message it answers."],
+        "files": ["[text]", "The paths of files to send with it."]
+      }
+    },
+    "edit": {
+      "about": "Changes a message of the bot.",
+      "fields": { "room": ["room", "Where."], "message": ["text", "Which one."], "text": ["text", "What it says from now on."] }
+    },
+    "delete": {
+      "about": "Deletes a message of the bot.",
+      "fields": { "room": ["room", "Where."], "message": ["text", "Which one."] }
+    },
+    "react": {
+      "about": "Reacts to a message, or takes it back.",
+      "fields": {
+        "room": ["room", "Where."],
+        "message": ["text", "Which one."],
+        "emoji": ["text", "With what."],
+        "on": ["yes=true", "False takes it back."]
+      }
+    },
+    "ask": {
+      "about": "Posts a question that people answer with buttons or fields.",
+      "gives": "id",
+      "fields": {
+        "room": ["room", "Where."],
+        "title": ["text", "The question."],
+        "text": ["text=", "More about it."],
+        "to": ["[text]", "The people who see it, or nobody for everyone."],
+        "picture": ["text?", "The path of a picture to show above it."],
+        "buttons": ["[text]", "What to choose from."],
+        "fields": ["[Param]", "What to fill in."],
+        "open": ["yes", "Everyone sees who answered what. Otherwise, only the bot does."],
+        "voice": ["yes", "Adds a button to join voice."],
+        "watch": ["text?", "Adds a button to watch this person's stream."]
+      }
+    },
+    "change": {
+      "about": "Replaces a question. The answers stay.",
+      "fields": {
+        "room": ["room", "Where."],
+        "question": ["text", "Which one."],
+        "title": ["text", "The question."],
+        "text": ["text=", "More about it."],
+        "buttons": ["[text]", "What to choose from."],
+        "fields": ["[Param]", "What to fill in."],
+        "open": ["yes", "Everyone sees who answered what."],
+        "voice": ["yes", "Has a button to join voice."],
+        "watch": ["text?", "Has a button to watch this person's stream."]
+      }
+    },
+    "close": {
+      "about": "Takes no more answers to a question.",
+      "fields": {
+        "room": ["room", "Where."],
+        "question": ["text", "Which one."],
+        "why": ["text=", "What it says below, such as `Closed` or `Friday it is`."],
+        "winner": ["number?", "The button that won, counted from 0."]
+      }
+    },
+    "suggest": {
+      "about": "Suggests something for a field that someone types in.",
+      "fields": { "id": ["number", "The number from `typing`."], "options": ["[text]", "The suggestions, the best first."] }
+    },
+    "save_file": {
+      "about": "Saves a file from a message, and fetches it first if it isn't here yet.",
+      "gives": "path",
+      "fields": {
+        "room": ["room", "Where the message is."],
+        "file": ["text", "Which file."],
+        "to": ["text?", "The path to save it at. Otherwise it goes to the folder for the bot's data."]
+      }
+    },
+    "chat_with": {
+      "about": "Opens the chat with someone the bot shares a room with.",
+      "gives": "room",
+      "fields": { "person": ["text", "Who."] }
+    },
+    "join_voice": {
+      "about": "Joins voice, and leaves where the bot was before.",
+      "fields": {
+        "room": ["room", "Where."],
+        "side": ["text=", "A side room, which is made if there is none with this name, or nothing for the room itself."]
+      }
+    },
+    "leave_voice": { "about": "Leaves voice.", "fields": {} },
+    "decline": {
+      "about": "Doesn't pick up when someone calls.",
+      "fields": { "person": ["text", "Who."] }
+    },
+    "play": {
+      "about": "Plays sound in voice, after what is still to be played.",
+      "fields": { "pcm": ["bytes", "48,000 samples a second, two channels, 16 bits, little-endian."] }
+    },
+    "stop_playing": { "about": "Drops what is still to be played.", "fields": {} },
+    "listen": {
+      "about": "Starts or stops the `sound` events while the bot is in voice.",
+      "fields": { "on": ["yes=true", "Whether to hear."] }
+    },
+    "watch": {
+      "about": "Starts or stops the `video` events of someone's stream.",
+      "fields": { "person": ["text", "Whose."], "on": ["yes=true", "Whether to watch."] }
+    },
+    "status": {
+      "about": "Sets the note below the bot's name.",
+      "fields": { "text": ["text", "The note, or nothing."] }
+    },
+    "log": {
+      "about": "Writes a line to the bot's log, which its owner can read.",
+      "fields": { "text": ["text", "The line."] }
+    }
+  }
+}

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
-//! What the app says. The English text is written where it is used. Other languages are Fluent files that name each
-//! text after its English words, and a text that is missing from one shows in English.
+//! What the app says. The English text is written where it is used, and `languages/en.ftl` is the list of all of it.
+//! Every other language is a copy of that file in the same folder, named after its code. A text that is missing from
+//! one shows in English.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,11 +26,21 @@ pub fn id(english: &str) -> String {
         }
     }
     let out = out.trim_end_matches('-');
-    if out.starts_with(|c: char| c.is_ascii_alphabetic()) { out.to_owned() } else { format!("n-{out}") }
+    let first = if out.starts_with(|c: char| c.is_ascii_alphabetic()) { "" } else { "n-" };
+    let last = if english.starts_with('(') {
+        "-in-brackets"
+    } else if english.starts_with(|c: char| c.is_ascii_lowercase()) {
+        "-in-text"
+    } else if english.ends_with('?') {
+        "-question"
+    } else {
+        ""
+    };
+    format!("{first}{out}{last}")
 }
 
 /// Reads a Fluent file of plain messages. An empty one goes back to English.
-pub fn load(ftl: &str) {
+fn load(ftl: &str) {
     let mut map = HashMap::new();
     let mut last: Option<String> = None;
     for line in ftl.lines() {
@@ -52,9 +63,20 @@ pub fn load(ftl: &str) {
     OTHER.with_borrow_mut(|o| *o = map);
 }
 
+include!(concat!(env!("OUT_DIR"), "/languages.rs"));
+
 /// The languages there are, by their code and their own name.
 pub fn languages() -> Vec<(String, String)> {
-    vec![("en".into(), "English".into())]
+    let name = |ftl: &str| Some(ftl.lines().next()?.strip_prefix('#')?.trim().to_owned());
+    LANGUAGES.iter().map(|(code, ftl)| ((*code).to_owned(), name(ftl).unwrap_or_else(|| (*code).into()))).collect()
+}
+
+/// Shows everything in this language from now on.
+pub fn speak(code: &str) {
+    match LANGUAGES.iter().find(|(c, _)| *c == code && code != "en") {
+        Some((_, ftl)) => load(ftl),
+        None => load(""),
+    }
 }
 
 /// A text in the language the app is set to, with the names in braces filled in.
@@ -80,12 +102,78 @@ macro_rules! t {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    /// The texts in a source file: every string right after `t!(`.
+    fn texts(src: &str) -> Vec<String> {
+        let mut out = vec![];
+        for (at, _) in src.match_indices("t!(") {
+            // Not `format!(` and the like.
+            if src[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let Some(s) = src[at + 3..].trim_start().strip_prefix('"') else { continue };
+            let mut text = String::new();
+            let mut c = s.chars();
+            while let Some(x) = c.next() {
+                match x {
+                    '"' => break,
+                    '\\' => match c.next() {
+                        Some('n') => text.push('\n'),
+                        Some('\n') => c = c.as_str().trim_start().chars(),
+                        Some(x) => text.push(x),
+                        None => break,
+                    },
+                    x => text.push(x),
+                }
+            }
+            out.push(text);
+        }
+        out
+    }
+
+    fn walk(dir: &Path, all: &mut BTreeMap<String, String>) {
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap().path();
+            if f.is_dir() && !f.ends_with("demo") {
+                walk(&f, all);
+            } else if f.extension().is_some_and(|e| e == "rs") && !f.ends_with("text.rs") {
+                for t in texts(&std::fs::read_to_string(&f).unwrap()) {
+                    if let Some(was) = all.insert(id(&t), t.clone()) {
+                        assert_eq!(was, t, "two texts have the same name");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `WARBLE_WRITE=1 cargo test -p warble lists_every_text` writes the list again.
+    #[test]
+    fn lists_every_text() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut all = BTreeMap::new();
+        walk(&here.join("src"), &mut all);
+        let mut ftl = String::from("# English\n\n");
+        for (id, t) in all {
+            let t = t.replace('{', "{ $").replace('}', " }").replace('\n', "\n    ");
+            ftl.push_str(&format!("{id} = {t}\n"));
+        }
+        let file = here.join("languages/en.ftl");
+        if std::env::var_os("WARBLE_WRITE").is_some() {
+            std::fs::write(&file, &ftl).unwrap();
+        }
+        let is = std::fs::read_to_string(&file).unwrap_or_default().replace("\r\n", "\n");
+        assert!(is == ftl, "languages/en.ftl is out of date");
+    }
 
     #[test]
     fn names_texts_after_their_words() {
         assert_eq!(id("Join voice in {name}"), "join-voice-in-name");
         assert_eq!(id("You can’t hear each other"), "you-cant-hear-each-other");
         assert_eq!(id("24 words that bring you back"), "n-24-words-that-bring-you-back");
+        assert_eq!(id("yesterday"), "yesterday-in-text");
+        assert_eq!(id("Quit Warble?"), "quit-warble-question");
     }
 
     #[test]

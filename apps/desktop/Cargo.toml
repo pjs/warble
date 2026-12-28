@@ -18,6 +18,10 @@ name = "pictures"
 path = "src/bin/pictures.rs"
 required-features = ["demo"]
 
+[[bin]]
+name = "warble-console"
+path = "src/bin/console.rs"
+
 [features]
 # Made-up people and rooms, for tests and for pictures of the app.
 demo = []

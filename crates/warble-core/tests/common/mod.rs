@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use warble_core::api::{ChatView, Joining, MeView, MsgView, PersonView, Pick, RequestView, RoomView};
+use warble_core::bots::Tell;
 use warble_core::{Cmd, Config, Core, Event, Machine};
 use warble_crypto::Hash;
 use zeroize::Zeroizing;
@@ -168,9 +169,16 @@ impl Pc {
     pub fn print(&self) {
         eprintln!("---- {}", self.name);
         for e in &self.rest {
-            if let Event::Joining(j) = e {
-                eprintln!("joining: {j:?}");
+            match e {
+                Event::Joining(j) => eprintln!("joining: {j:?}"),
+                Event::Bots(Tell::Log(l)) => eprintln!("log: {l}"),
+                _ => {}
             }
+        }
+        let bots = self.rest.iter().rev().find_map(|e| if let Event::Bots(Tell::List(l)) = e { Some(l) } else { None });
+        for b in bots.into_iter().flatten() {
+            eprintln!("bot {:?} on {} {:?}", b.name, b.on, b.broken);
+            b.log.iter().for_each(|(_, l)| eprintln!("    {l}"));
         }
         for (id, r) in &self.rooms {
             let ready = if r.ready { "" } else { ", no keys" };

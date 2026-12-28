@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use warble_core::program::cli;
 use warble_core::{Config, Core};
 
 use crate::app::App;
@@ -26,6 +27,8 @@ enum Want {
     },
     /// The talk command, for desktops that give apps no shortcuts.
     Talk(&'static str),
+    /// Making and trying bots.
+    Bot(Vec<String>),
     Version,
     Help,
 }
@@ -35,6 +38,7 @@ Warble, peer-to-peer voice and text chat for groups
 
   warble [link]              Opens Warble, or an invite in it
   warble talk on|off|toggle  Holds the talk key, lets go of it, or switches between both
+  warble bot ...             Makes and tries bots, see: warble bot help
   warble --quiet             Starts without a window
   warble --version           Says which version this is";
 
@@ -52,6 +56,8 @@ fn read(args: &[String]) -> Want {
                     _ => Want::Help,
                 };
             }
+            // Everything after it belongs to it.
+            "bot" => return Want::Bot(args.map(str::to_owned).collect()),
             "--quiet" => quiet = true,
             "--version" | "-V" => return Want::Version,
             "--help" | "-h" => return Want::Help,
@@ -183,6 +189,10 @@ pub fn run(args: &[String]) -> i32 {
             return 0;
         }
         Want::Talk(what) => return i32::from(!os::one::hand_over(&dir, &format!("talk {what}"))),
+        Want::Bot(args) => {
+            let places = cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir] };
+            return cli::run(args, &places);
+        }
         Want::Open { quiet, link } => (quiet, link),
     };
     os::update::hooks();
@@ -271,6 +281,10 @@ mod tests {
         assert_eq!(want("talk"), Want::Help);
         let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
         assert_eq!(want(&format!("--unknown {link}")), Want::Open { quiet: false, link: link.into() });
+        assert_eq!(
+            want("bot test --in dice --help"),
+            Want::Bot(["test", "--in", "dice", "--help"].map(str::to_owned).into())
+        );
         assert_eq!(want("--version"), Want::Version);
     }
 

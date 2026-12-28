@@ -1,4 +1,4 @@
-/target
+target/
 /dist
 node_modules/
 __pycache__/
@@ -12,3 +12,5 @@ __pycache__/
 *.p12
 *.pfx
 *.log
+# What an example bot remembers
+/bots/examples/*/data/

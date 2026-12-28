@@ -123,6 +123,15 @@ pub enum Kind {
     When,
 }
 
+/// What someone filled in, ready to go to the bot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Filled {
+    Text(String),
+    Person(Id),
+    File(std::path::PathBuf),
+    Time(i64),
+}
+
 /// One thing a bot command asks for.
 #[derive(Clone, Debug, Default)]
 pub struct Param {
@@ -159,7 +168,6 @@ pub struct Bot {
 #[derive(Clone)]
 pub struct Stream {
     pub title: String,
-    pub game: bool,
     pub quality: String,
     /// The qualities it comes in, the best first.
     pub steps: Vec<String>,
@@ -249,7 +257,6 @@ pub enum Notify {
 pub struct Knock {
     pub who: Id,
     pub by: Id,
-    pub when: String,
     /// They were removed before: who did it, and when.
     pub back: Option<(Id, String)>,
 }
@@ -365,7 +372,6 @@ pub enum Have {
 /// A file someone sent.
 #[derive(Clone, Default)]
 pub struct File {
-    pub id: Id,
     pub name: String,
     pub size: u64,
     pub have: Have,

@@ -9,12 +9,12 @@ use warble_crypto::Hash;
 use warble_crypto::hybrid::Use;
 use warble_crypto::identity::Master;
 use warble_sync::cards::{DeviceGone, Signed};
-use warble_sync::log::{Moment, Profile, What};
+use warble_sync::log::{FileRef, Moment, Profile, What};
 use warble_sync::members::{Act, Icon, Kind, Reset, Role, Setting, handing, resetting};
 use warble_sync::room::Room;
 
 use crate::account::{self, Account, Kept, Secrets};
-use crate::api::{Cmd, Event, InviteView, Opens, Pick, RoomSet, RoomView};
+use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
 use crate::node::{End, Node, clock, cx};
 use crate::people::clean;
 use crate::{Res, files};
@@ -230,11 +230,17 @@ impl Node {
             Cmd::Space { most, daily, each } => self.set_space(most, daily, each)?,
             Cmd::Answer { chat, msg, choice, values } => {
                 let room = self.room_of(&chat, &msg)?;
-                self.answer(&room, &msg, choice, values)?;
+                self.put_in(values, move |n, values| n.answer(&room, &msg, choice, values))?;
             }
             Cmd::Command { chat, bot, name, values } => {
                 let room = self.chat_room(&chat).ok_or("there is no such chat")?;
-                self.say(&room, &What::Command { bot, name, values })?;
+                let (names, values): (Vec<String>, Vec<Put>) = values.into_iter().unzip();
+                self.put_in(values, move |n, values| {
+                    let what = What::Command { bot, name, values: names.into_iter().zip(values).collect() };
+                    let h = n.say(&room, &what)?;
+                    let files: Vec<FileRef> = files::files_in(&what).into_iter().cloned().collect();
+                    n.sent_with(&room, &h, &files)
+                })?;
             }
 
             Cmd::Voice { room, side } => self.join_voice(&room, side)?,
@@ -498,7 +504,7 @@ impl Node {
             tracing::debug!("signed out of {}", id.short());
             self.store.drop_room(p.room.n)?;
         }
-        for (name, _) in self.store.all::<serde::de::IgnoredAny>("")? {
+        for name in self.store.names()? {
             if name != "port" && name != "become" {
                 self.store.unset(&name)?;
             }

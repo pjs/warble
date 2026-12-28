@@ -6,19 +6,20 @@
 use warble_core::api::{self, ChatView, MsgView, PersonView, Reach, RoomView, Talker, Tell};
 use warble_crypto::Hash;
 use warble_net::Way;
-use warble_sync::log::{Field, FieldKind, FileKind, FileRef};
+use warble_sync::log::{Field, FieldKind, FileKind, FileRef, Given};
 use warble_sync::members::{Icon, Role as CoreRole};
 
 use super::Live;
 use super::ids::hex;
 use super::pictures::Size;
-use crate::app::{App, Call, Place};
+use crate::app::{App, Call, Net, Place};
 use crate::dialog::Dlg;
 use crate::model::{
-    Art, Att, Bot, Choice, Command, Device, Emoji, File, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice, Notify,
-    Param, Person, Question, Role, Room, Stream, Wait,
+    Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
+    Notify, Param, Person, Question, Role, Room, Stream, Wait,
 };
 use crate::view::art::{icon_named, preset_picture};
+use crate::view::bots::said;
 use crate::{t, when};
 
 /// The colours behind the first letters of names.
@@ -126,9 +127,7 @@ impl Live {
         let own = &*id == ME;
         let waits = v.asked && !own;
         let was = a.people.entry(id.clone()).or_insert_with(Person::default);
-        if !own || self.now - self.named > 1.5 {
-            was.name.clone_from(&v.name);
-        }
+        was.name.clone_from(&v.name);
         was.art = match (art, &v.bot) {
             (Art::Letter, Some(_)) if matches!(v.face, Icon::Letter) => Art::Icon("bot"),
             (art, _) => art,
@@ -169,11 +168,8 @@ impl Live {
                 .map_or(crate::model::Portrait::Letter, |f| crate::model::Portrait::Preset(f)),
             _ => crate::model::Portrait::Kept(art.clone()),
         };
-        let named = self.now - self.named > 1.5;
         let me = a.edit(ME);
-        if named {
-            me.name.clone_from(&v.name);
-        }
+        me.name.clone_from(&v.name);
         (me.art, me.on) = (art, true);
         color(&v.id).clone_into(&mut me.color);
         a.me.note.clone_from(&v.status);
@@ -230,10 +226,9 @@ impl Live {
         let knocks = v
             .waiting
             .iter()
-            .map(|(who, by, at, back)| Knock {
+            .map(|(who, by, _, back)| Knock {
                 who: self.ids.person(who),
                 by: self.ids.person(by),
-                when: if (0..60_000).contains(&(a.clock - at)) { t!("Now") } else { when::short(*at) },
                 back: back.map(|(who, at)| (self.ids.person(&who), when::ago(at, a.clock))),
             })
             .collect();
@@ -364,7 +359,6 @@ impl Live {
                 let was = p.stream.take();
                 Some(Stream {
                     title: s.title.clone(),
-                    game: s.game,
                     quality: quality(&s.quality),
                     steps: s
                         .layers
@@ -380,6 +374,15 @@ impl Live {
         }
         if let (Some(s), Some(me)) = (&mut a.share, self.ids.me) {
             s.stream.watched_by = watched(&me);
+        }
+        if a.net != Net::Off {
+            let others: Vec<&Id> = match a.voice.as_ref().and_then(|v| Some((a.room(&v.room)?, &v.side))) {
+                Some((r, side)) => r.channel(side).iter().filter(|u| &***u != ME).collect(),
+                None => vec![],
+            };
+            // One who is gone may have a problem. When all of them are gone, it is more likely yours.
+            let gone = others.len() > 1 && others.iter().all(|u| a.person(u).lost);
+            a.net = if gone { Net::Reconnecting } else { Net::Ok };
         }
         a.tidy();
     }
@@ -502,7 +505,13 @@ impl Live {
             id,
             who: self.ids.person(&m.who),
             at: m.at,
-            text: m.text.clone(),
+            text: match &m.command {
+                Some((name, values)) => {
+                    let values: Vec<_> = values.iter().map(|(n, v)| (n.clone(), self.filled(v))).collect();
+                    a.command_text(name, &values)
+                }
+                None => m.text.clone(),
+            },
             edited: m.edited,
             re: m.re.map(|h| h.hex().into()),
             files,
@@ -551,7 +560,7 @@ impl Live {
         };
         let here = matches!(have, Have::Here | Have::Saved);
         let full = here && self.full.as_ref() == Some(&f.id);
-        let mut x = File { id: hex(&f.id), name: f.name.clone(), size: f.size, have, ..File::default() };
+        let mut x = File { name: f.name.clone(), size: f.size, have, ..File::default() };
         let still = a.prefs.calm;
         let kept = was.and_then(|w| w.picture.clone());
         match &f.kind {
@@ -579,17 +588,26 @@ impl Live {
         }
     }
 
-    fn question(&mut self, _: &App, chat: &Id, v: &api::AskView, old: Option<&Question>, load: bool) -> Question {
+    fn question(&mut self, a: &App, chat: &Id, v: &api::AskView, old: Option<&Question>, load: bool) -> Question {
         let q = &v.ask;
         let choices = q.choices.iter().enumerate().map(|(i, text)| {
             let picked = v.answers.iter().filter(|(_, c, _)| *c == Some(i as u32));
             Choice { text: text.clone(), who: picked.map(|(w, ..)| self.ids.person(w)).collect() }
         });
         let choices: Vec<Choice> = choices.collect();
-        let mine = v.answers.iter().find(|(w, ..)| Some(w) == self.ids.me.as_ref());
+        let mine = v.answers.iter().find(|(w, ..)| Some(w) == self.ids.me.as_ref()).map(|(.., values)| values);
         let fields: Vec<Param> = q.fields.iter().map(param).collect();
-        let draft = match old {
-            Some(o) if o.draft.len() == fields.len() => o.draft.clone(),
+        let draft = match (old, mine) {
+            (Some(o), _) if o.draft.len() == fields.len() => o.draft.clone(),
+            (_, Some(l)) if l.len() == fields.len() => l
+                .iter()
+                .map(|v| match self.filled(v) {
+                    Filled::Person(p) => p.to_string(),
+                    // The file itself went out, and may be gone by now.
+                    Filled::File(_) => String::new(),
+                    v => said(a, &v),
+                })
+                .collect(),
             _ => fields.iter().map(|f| f.start.clone()).collect(),
         };
         let picture = q.picture.as_ref().filter(|_| load);
@@ -599,13 +617,22 @@ impl Live {
             picture: picture.and_then(|f| self.pictures.file(f, Size::Chat, true)),
             choices,
             draft,
-            sent: mine.filter(|_| !fields.is_empty()).map(|(.., values)| values.clone()),
+            sent: mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, &self.filled(v))).collect()),
             fields,
             only: !q.only.is_empty(),
             closed: q.closed.clone(),
             won: q.won.map(|n| n as usize),
             voice: q.voice.then(|| chat.clone()),
             stream: q.stream.as_ref().map(|h| self.ids.person(h)),
+        }
+    }
+
+    fn filled(&self, v: &Given) -> Filled {
+        match v {
+            Given::Text(s) => Filled::Text(s.clone()),
+            Given::Person(h) => Filled::Person(self.ids.person(h)),
+            Given::File(f) => Filled::File(f.name.clone().into()),
+            Given::Time(t) => Filled::Time(*t),
         }
     }
 

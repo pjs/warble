@@ -7,15 +7,15 @@ use std::rc::Rc;
 
 use warble_ui::{El, Key, On};
 
-use super::art::{Look, face, face_with, ic, ic_w, room_face, still};
+use super::art::{face, ic, ic_w, room_face, still};
 use super::dialogs::{Foot, copy, dialog, enter};
-use super::parts::{btn, btn_i, ib, pick, seg, with_key};
+use super::parts::{btn, btn_i, ib, pick, pick_named, seg, with_key};
 use super::tags::{button, div, input, label, p as para, span};
-use crate::app::{App, Form, Item, Os};
+use crate::app::{App, Choose, Form, Item, Os};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, NewBot};
-use crate::model::{Att, Command, Id, Kind, ME, Msg, MyBot, Param, Question};
-use crate::{dlg, t};
+use crate::model::{Att, Command, Filled, Id, Kind, ME, Msg, MyBot, Param, Question};
+use crate::{dlg, t, when};
 
 /// One label says both things that matter: this is a bot, and whose it is.
 pub fn owner(a: &App, u: &str) -> String {
@@ -54,6 +54,7 @@ pub fn wrong(f: &Param, v: &str) -> bool {
     let v = v.trim();
     match f.kind {
         Kind::Number { min, max } => !v.is_empty() && !v.parse::<i64>().is_ok_and(|n| n >= min && n <= max),
+        Kind::When => !v.is_empty() && when::read(v, when::now()).is_none(),
         _ => false,
     }
 }
@@ -66,8 +67,40 @@ pub fn filled(fields: &[Param], values: &[String]) -> bool {
     })
 }
 
+/// What goes to the bot.
+pub fn fill(f: &Param, v: &str) -> Filled {
+    let v = v.trim();
+    match f.kind {
+        Kind::Person if !v.is_empty() => Filled::Person(v.into()),
+        Kind::File if !v.is_empty() => Filled::File(v.into()),
+        Kind::When => when::read(v, when::now()).map_or_else(|| Filled::Text(String::new()), Filled::Time),
+        _ => Filled::Text(v.to_owned()),
+    }
+}
+
+/// How a value reads in a message.
+pub fn said(a: &App, v: &Filled) -> String {
+    match v {
+        Filled::Text(s) => s.clone(),
+        Filled::Person(p) => a.name(p),
+        Filled::File(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        Filled::Time(t) => when::moment(*t, when::now()),
+    }
+}
+
+/// The people a field can name.
+fn people(a: &App, chat: &str) -> Vec<(String, String)> {
+    let all: Vec<Id> = match a.with(chat) {
+        Some(u) => vec![ME.into(), u],
+        None => a.room(chat).map(|r| r.members.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default(),
+    };
+    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name(&u))).collect();
+    all.sort_by_key(|x| x.1.to_lowercase());
+    all
+}
+
 /// The same fields serve a bot's question and its commands.
-fn field(f: &Param, v: &str, id: String, set: impl Fn(&mut App, String) + 'static) -> El<App> {
+fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut App, String) + 'static) -> El<App> {
     let set = Rc::new(set);
     let bad = wrong(f, v);
     let s = set.clone();
@@ -76,6 +109,29 @@ fn field(f: &Param, v: &str, id: String, set: impl Fn(&mut App, String) + 'stati
         Kind::Switch => {
             let l = vec![("yes".to_owned(), t!("Yes"), None), ("no".to_owned(), t!("No"), None)];
             seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v))
+        }
+        Kind::Person => {
+            let hint = if f.hint.is_empty() { t!("Choose") } else { f.hint.clone() };
+            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned()))
+        }
+        Kind::File => {
+            let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().into_owned());
+            button("pick")
+                .kid(span("el").kid(name.unwrap_or_else(|| t!("Choose file"))))
+                .kid(ic("paperclip", 14.0))
+                .click(move |a, _| {
+                    let s = s.clone();
+                    a.choose.push(Choose::File(Rc::new(move |a, p| s(a, p.display().to_string()))));
+                })
+        }
+        Kind::When => {
+            let hint = if f.hint.is_empty() { t!("Tomorrow, 20:00") } else { f.hint.clone() };
+            input("in", v, hint)
+                .cls_if(bad, "bad")
+                .attr("id", id)
+                .attr_if(bad, "aria-invalid", "true")
+                .label(f.name.clone())
+                .on(On::Input, move |a, c| s(a, c.text.clone()))
         }
         _ => input("in", v, f.hint.clone())
             .cls_if(bad, "bad")
@@ -86,6 +142,7 @@ fn field(f: &Param, v: &str, id: String, set: impl Fn(&mut App, String) + 'stati
     };
     let limits = match f.kind {
         Kind::Number { min, max } if bad => Some(div("hint badt bfe").kid(t!("{min} to {max}", min = min, max = max))),
+        Kind::When if bad => Some(div("hint badt bfe").kid(t!("Such as tomorrow, 20:00"))),
         _ => None,
     };
     div("bf")
@@ -139,7 +196,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
                             }
                         }
                     });
-                    a.send(Cmd::Vote { chat: c.clone(), msg: m.clone(), at: n, choice: (!on).then_some(i) });
+                    a.send(Cmd::Vote { chat: c.clone(), msg: m.clone(), choice: (!on).then_some(i) });
                 })
         })));
     }
@@ -147,7 +204,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
         let fields = q.fields.iter().enumerate().map(|(i, f)| {
             let (c, m) = at.clone();
             let v = q.draft.get(i).map_or(f.start.as_str(), String::as_str);
-            field(f, v, format!("q {} {n} {i}", at.1), move |a, v| {
+            field(a, chat, f, v, format!("q {} {n} {i}", at.1), move |a, v| {
                 change(a, &c, &m, n, |q| {
                     if q.draft.len() < q.fields.len() {
                         q.draft = q.fields.iter().map(|f| f.start.clone()).collect();
@@ -163,15 +220,16 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
         };
         let (c, m) = at.clone();
         let send = btn("s p", t!("Send answer")).disabled(!ready || shut).click(move |a, _| {
-            let mut said = Vec::new();
+            let mut values = Vec::new();
             change(a, &c, &m, n, |q| {
                 if q.draft.is_empty() {
                     q.draft = q.fields.iter().map(|f| f.start.clone()).collect();
                 }
-                said.clone_from(&q.draft);
-                q.sent = Some(said.clone());
+                values = q.fields.iter().zip(&q.draft).map(|(f, v)| fill(f, v)).collect();
             });
-            a.send(Cmd::Answer { chat: c.clone(), msg: m.clone(), at: n, values: said });
+            let sent = values.iter().map(|v| said(a, v)).collect();
+            change(a, &c, &m, n, |q| q.sent = Some(sent));
+            a.send(Cmd::Answer { chat: c.clone(), msg: m.clone(), values });
         });
         b = b.kid(div("col").css("gap:12px").kids(fields).kid(div("row").kid(span("f1")).kid(send)));
     }
@@ -180,7 +238,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
         let said: Vec<&str> = s.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
         b = b.kid(div("bqs").kid(ic("check", 16.0)).kid(span("f1").kid(said.join(", "))).kid(
             btn("s g", t!("Change")).click(move |a, _| {
-                change(a, &c, &m, n, |q| q.draft = q.sent.take().unwrap_or_default());
+                change(a, &c, &m, n, |q| q.sent = None);
             }),
         ));
     }
@@ -275,7 +333,7 @@ pub fn form(a: &App) -> El<App> {
         c.focus("composer");
     };
     let fields = f.command.params.iter().enumerate().map(|(i, p)| {
-        let e = field(p, &f.values[i], format!("form {i}"), move |a, v| {
+        let e = field(a, &f.chat, p, &f.values[i], format!("form {i}"), move |a, v| {
             let Some(f) = &mut a.form else { return };
             f.values[i].clone_from(&v);
             f.hi = 0;

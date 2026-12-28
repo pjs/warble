@@ -5,10 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
-use warble_core::api::{self, Attach, Have, Opens, Pick, Tell};
+use warble_core::api::{self, Attach, Have, Opens, Pick, Put, Tell};
 use warble_core::{Cmd as Do, bots};
 use warble_media::{Opener, What};
-use warble_sync::log::{FileKind, FileRef};
+use warble_sync::log::{FileKind, FileRef, Given};
 use warble_sync::members::Role as CoreRole;
 use warble_ui::{Ask, Cx};
 use zeroize::Zeroizing;
@@ -18,7 +18,7 @@ use super::{Join, Live, pasted_dir};
 use crate::app::{App, Choose};
 use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
 use crate::dialog::Dlg;
-use crate::model::{Id, Notify, Pending, Portrait, Role};
+use crate::model::{Filled, Id, Notify, Pending, Portrait, Role};
 use crate::os::{self, Chosen, Want};
 use crate::{t, when};
 
@@ -96,7 +96,7 @@ impl Live {
         let h = |i: &Id| ids.hash(i);
         match x {
             // ---- the app itself ----
-            Cmd::Prefs(_) => self.settle(a),
+            Cmd::Prefs => self.settle(a),
             Cmd::Restart => {
                 let place = a.voice.as_ref().map(|v| (v.room.to_string(), v.side.to_string(), a.clock));
                 let args = if a.hidden { vec!["--quiet".into()] } else { vec![] };
@@ -124,10 +124,7 @@ impl Live {
 
             // ---- who you are ----
             Cmd::Finish { name, face } => self.with_pick(face, |face| Do::Finish { name, face }),
-            Cmd::Name(n) => {
-                self.named = a.now;
-                self.send(Do::Name(n));
-            }
+            Cmd::Name(n) => self.send(Do::Name(n)),
             Cmd::Face(p) => self.with_pick(p, Do::Face),
             Cmd::Seed => self.send(Do::Words),
             Cmd::SeedSaved(pass) => match pass {
@@ -246,7 +243,6 @@ impl Live {
                 }
             }
             // Both come with the room by themselves.
-            Cmd::Invites(_) | Cmd::RoomCode(_) => {}
             Cmd::TurnOff { room, invite } => {
                 self.on(h(&room).zip(super::ids::unhex(&invite)), |(room, invite)| Do::TurnOff { room, invite });
             }
@@ -257,7 +253,7 @@ impl Live {
                 let who = ids.hashes(&who);
                 self.on(h(&room), |room| Do::Remove { room, who, since });
             }
-            Cmd::ShareHistory { room, who, .. } => {
+            Cmd::ShareHistory { room, who } => {
                 self.on(h(&room).zip(h(&who)), |(room, who)| Do::ShareHistory { room, who, from: 0 });
             }
             Cmd::MoveRoomOn { room } => {
@@ -301,15 +297,6 @@ impl Live {
             Cmd::React { chat, msg, emoji, yes } => {
                 self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::React { chat, msg, emoji, yes });
             }
-            Cmd::Read(chat) => {
-                // Looking at a chat for a moment is what reads it.
-                if let Some(h) = h(&chat) {
-                    self.send(Do::Look(Some(h)));
-                    self.send(Do::Look(self.said.look));
-                }
-            }
-            // It is compared after every event.
-            Cmd::Draft { .. } => {}
             Cmd::Older(chat) => self.on(h(&chat), Do::Older),
             Cmd::Around { chat, msg } => self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Around { chat, msg }),
             Cmd::Search { text, chat } => {
@@ -382,7 +369,7 @@ impl Live {
             Cmd::Share { source, sound, quality } => self.start_share(a, source, sound, &quality),
             Cmd::ShareSet { sound, quality } => self.set_share(sound, &quality),
             Cmd::StopShare => self.stop_share(),
-            Cmd::Watch { who, volume, .. } => {
+            Cmd::Loud { who, volume } => {
                 if let (Some(p), Some(h)) = (&self.phone, h(&who)) {
                     p.set_loud(&h, volume);
                 }
@@ -394,15 +381,23 @@ impl Live {
             }
 
             // ---- bots ----
-            Cmd::Vote { chat, msg, choice, .. } => {
+            Cmd::Vote { chat, msg, choice } => {
                 let choice = choice.map(|c| c as u32);
                 self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Answer { chat, msg, choice, values: vec![] });
             }
-            Cmd::Answer { chat, msg, values, .. } => {
-                self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Answer { chat, msg, choice: None, values });
+            Cmd::Answer { chat, msg, values } => {
+                self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Answer {
+                    chat,
+                    msg,
+                    choice: None,
+                    values: values.into_iter().map(|v| self.put(v)).collect(),
+                });
             }
             Cmd::Command { chat, bot, name, values } => {
-                self.on(h(&chat).zip(h(&bot)), |(chat, bot)| Do::Command { chat, bot, name, values });
+                self.on(h(&chat).zip(h(&bot)), |(chat, bot)| {
+                    let values = values.into_iter().map(|(n, v)| (n, self.put(v))).collect();
+                    Do::Command { chat, bot, name, values }
+                });
             }
             Cmd::Typing { chat, bot, command, param, text } => {
                 self.on(h(&chat).zip(h(&bot)), |(chat, bot)| {
@@ -474,6 +469,19 @@ impl Live {
             move || files.iter().map(|f| of(f, kind(Pictures::probe(&opener, f)))).collect::<Vec<_>>(),
             move |_, _, files| core.send(Do::Say { chat: h, text, re, files }),
         );
+    }
+
+    /// What someone filled in for a bot.
+    fn put(&self, v: Filled) -> Put {
+        Put::Is(match v {
+            Filled::Text(s) => Given::Text(s),
+            Filled::Time(t) => Given::Time(t),
+            Filled::Person(p) => self.ids.hash(&p).map_or_else(|| Given::Text(String::new()), Given::Person),
+            Filled::File(path) => {
+                let name = name_of(&path);
+                return Put::File(Attach { path, name, kind: FileKind::Other });
+            }
+        })
     }
 
     /// Puts files into the message box, with a small picture of those that have one.
@@ -599,6 +607,17 @@ impl Live {
     pub fn choose(&mut self, _: &mut App, what: Choose) {
         let (want, then): (Want, super::Picking) = match what {
             Choose::Send(pictures) => (Want::Open { pictures, many: true }, Box::new(|l, _, c| l.add_files(c))),
+            Choose::File(then) => {
+                let one = Want::Open { pictures: false, many: false };
+                (
+                    one,
+                    Box::new(move |_, a, c| {
+                        if let Some(p) = c.into_iter().next() {
+                            then(a, p);
+                        }
+                    }),
+                )
+            }
             Choose::Portrait(then) => {
                 let run = move |l: &mut Live, _: &mut App, c: Chosen| {
                     let Some(path) = c.into_iter().next() else { return };

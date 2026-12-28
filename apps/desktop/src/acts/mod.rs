@@ -34,7 +34,7 @@ impl App {
         let was = self.prefs.clone();
         f(&mut self.prefs);
         if self.prefs != was {
-            self.send(Cmd::Prefs(Box::new(self.prefs.clone())));
+            self.send(Cmd::Prefs);
         }
     }
 
@@ -49,10 +49,6 @@ impl App {
                 if !self.invite_links.contains_key(&(room.clone(), *history)) {
                     self.send(Cmd::Invite { room: room.clone(), history: *history });
                 }
-                self.send(Cmd::Invites(room.clone()));
-            }
-            Dlg::Code { room } => {
-                self.send(Cmd::RoomCode(room.clone()));
             }
             Dlg::Share { .. } => {
                 self.send(Cmd::Sources);

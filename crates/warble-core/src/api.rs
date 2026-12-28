@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use warble_crypto::Hash;
 use warble_net::{Talk, Way};
-use warble_sync::log::{Ask, Field, FileKind, FileRef, Preview};
+use warble_sync::log::{Ask, Field, FileKind, FileRef, Given, Preview};
 use warble_sync::members::{Icon, Role};
 use zeroize::Zeroizing;
 
@@ -29,6 +29,14 @@ pub struct Attach {
     pub path: PathBuf,
     pub name: String,
     pub kind: FileKind,
+}
+
+/// What someone fills in for a bot.
+#[derive(Clone, Debug)]
+pub enum Put {
+    Is(Given),
+    /// A file that goes along.
+    File(Attach),
 }
 
 /// What opens the identity lock.
@@ -290,13 +298,13 @@ pub enum Cmd {
         chat: Hash,
         msg: Hash,
         choice: Option<u32>,
-        values: Vec<String>,
+        values: Vec<Put>,
     },
     Command {
         chat: Hash,
         bot: Hash,
         name: String,
-        values: Vec<(String, String)>,
+        values: Vec<(String, Put)>,
     },
 
     // ---- voice ----
@@ -503,6 +511,8 @@ pub struct MsgView {
     pub files: Vec<(FileRef, Have)>,
     pub preview: Option<Box<Preview>>,
     pub ask: Option<Box<AskView>>,
+    /// The command of a bot that they used, and what they filled in.
+    pub command: Option<(String, Vec<(String, Given)>)>,
     pub reactions: Vec<(String, Vec<Hash>)>,
     pub wait: Option<Wait>,
     pub held: Option<bool>,
@@ -512,7 +522,7 @@ pub struct MsgView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AskView {
     pub ask: Ask,
-    pub answers: Vec<(Hash, Option<u32>, Vec<String>)>,
+    pub answers: Vec<(Hash, Option<u32>, Vec<Given>)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

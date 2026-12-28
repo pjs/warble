@@ -5,7 +5,7 @@
 
 use warble_ui::Cx;
 
-use crate::app::{Act, App, Choose, Open, Popup, View, act};
+use crate::app::{Act, App, Choose, Field, Open, Popup, Typed, View, act};
 use crate::cmd::{BotSet, Cmd};
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, MyBot, Person, Portrait, Role};
@@ -15,11 +15,43 @@ use crate::{dlg, t};
 impl App {
     // ---- your name and picture ----
 
-    pub fn rename_me(&mut self, name: &str) {
-        let name = name.trim_start().to_owned();
-        self.edit(ME).name.clone_from(&name);
-        if !name.trim().is_empty() {
-            self.send(Cmd::Name(name.trim().to_owned()));
+    /// Keeps what is being typed until `done_typing`, so that nobody sees half a name.
+    pub fn type_in(&mut self, field: Field, text: &str) {
+        if self.typed.as_ref().is_some_and(|t| t.field != field) {
+            self.done_typing();
+        }
+        let text = text.trim_start().to_owned();
+        self.typed = Some(Typed { field, text, save: Some(self.now + 2.0) });
+    }
+
+    pub fn being_typed(&self, field: &Field) -> Option<&str> {
+        self.typed.as_ref().filter(|t| t.field == *field).map(|t| &*t.text)
+    }
+
+    pub fn done_typing(&mut self) {
+        self.save_typed();
+        self.typed = None;
+    }
+
+    /// Changes what was typed about, and keeps the field as it is. A name can't be empty, so then the
+    /// old one stays.
+    pub fn save_typed(&mut self) {
+        let Some(t) = &mut self.typed else { return };
+        if t.save.take().is_none() {
+            return;
+        }
+        let t = t.clone();
+        let text = t.text.trim().to_owned();
+        match t.field {
+            Field::Relay(room) => self.set_room(&room, |r| r.relay = text),
+            _ if text.is_empty() => {}
+            Field::Room(room) => self.set_room(&room, |r| r.name = text),
+            Field::Me => {
+                if self.name(ME) != text {
+                    self.edit(ME).name.clone_from(&text);
+                    self.send(Cmd::Name(text));
+                }
+            }
         }
     }
 
@@ -82,7 +114,7 @@ impl App {
         self.edit(ME).name.clone_from(&name);
         self.edit(ME).art = crate::view::art::preset(&self.my_face);
         self.send(Cmd::Finish { name, face: self.my_face.picked() });
-        self.send(Cmd::Prefs(Box::new(self.prefs.clone())));
+        self.send(Cmd::Prefs);
         self.filled = Filled::default();
         self.view = View::App;
         self.cur = self.home();

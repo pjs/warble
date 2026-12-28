@@ -17,7 +17,7 @@ use super::out::Then;
 use super::sound::{Film, Loud, Out, Phone, Screen};
 use super::{Live, Wake};
 use crate::app::{App, Net, dm};
-use crate::model::{Att, Id, ME, Play, Shareable, Source, Stream};
+use crate::model::{Att, Id, ME, Play, Shareable, Source};
 use crate::t;
 
 /// How often the rings around faces are looked at, in seconds.

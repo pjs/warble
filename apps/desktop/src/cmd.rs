@@ -5,15 +5,15 @@
 
 use std::path::PathBuf;
 
-use crate::app::Prefs;
-use crate::model::{Id, Notify, Role};
+use crate::model::{Filled, Id, Notify, Role};
 
 /// What the rest of the app does for a click. Where you are in voice, who you call, whether you are muted and what your
 /// status says are not here, because those are compared with what was said last.
 #[derive(Clone, Debug)]
 pub enum Cmd {
     // ---- the app itself ----
-    Prefs(Box<Prefs>),
+    /// Something in the settings changed.
+    Prefs,
     /// Installs the update that is ready and starts again.
     Restart,
     CheckUpdates,
@@ -112,7 +112,6 @@ pub enum Cmd {
         room: Id,
         history: bool,
     },
-    Invites(Id),
     TurnOff {
         room: Id,
         invite: Id,
@@ -131,9 +130,7 @@ pub enum Cmd {
     ShareHistory {
         room: Id,
         who: Id,
-        from: Id,
     },
-    RoomCode(Id),
     /// Goes on without the people whose Warble is too old.
     MoveRoomOn {
         room: Id,
@@ -203,11 +200,6 @@ pub enum Cmd {
         msg: Id,
         emoji: String,
         yes: bool,
-    },
-    Read(Id),
-    Draft {
-        chat: Id,
-        text: String,
     },
     Older(Id),
     /// Loads the messages around one that is not here yet.
@@ -283,10 +275,9 @@ pub enum Cmd {
         quality: String,
     },
     StopShare,
-    Watch {
+    /// How loud someone's stream is for you.
+    Loud {
         who: Id,
-        on: bool,
-        quality: String,
         volume: u32,
     },
     Camera(bool),
@@ -295,14 +286,12 @@ pub enum Cmd {
     Vote {
         chat: Id,
         msg: Id,
-        at: usize,
         choice: Option<usize>,
     },
     Answer {
         chat: Id,
         msg: Id,
-        at: usize,
-        values: Vec<String>,
+        values: Vec<Filled>,
     },
     /// Someone types a value that the bot has suggestions for.
     Typing {
@@ -316,7 +305,7 @@ pub enum Cmd {
         chat: Id,
         bot: Id,
         name: String,
-        values: Vec<(String, String)>,
+        values: Vec<(String, Filled)>,
     },
     NewBot {
         name: String,

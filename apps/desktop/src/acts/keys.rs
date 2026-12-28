@@ -6,8 +6,7 @@
 use warble_ui::{Cx, Key};
 
 use crate::app::{App, View, dm};
-use crate::model::{Id, ME};
-use crate::view::streams;
+use crate::model::Id;
 
 impl App {
     /// What a shortcut is set to.
@@ -102,19 +101,5 @@ impl App {
             return;
         }
         c.take();
-    }
-
-    // ---- shortcuts that work everywhere ----
-
-    /// The talk key went down or up.
-    pub fn talk_key(&mut self, down: bool) {
-        if self.prefs.push {
-            self.edit(ME).talk = down && self.voice.is_some();
-        }
-    }
-
-    /// Whether there is anything to show in the panel.
-    pub fn streams(&self) -> bool {
-        streams::any(self)
     }
 }

@@ -16,11 +16,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use warble_crypto::file::{PIECE, Pieces, SEALED_PIECE, new_key, open, seal, sealed_size};
 use warble_crypto::{Hash, pack, unpack};
 use warble_net::Request;
-use warble_sync::log::{FileKind, FileRef, What};
+use warble_sync::log::{FileKind, FileRef, Given, What};
 use warble_sync::members::{Icon, Kind};
 use warble_sync::store::Store;
 
-use crate::api::{Attach, Event, FileUse, Have};
+use crate::api::{Attach, Event, FileUse, Have, Put};
 use crate::node::{Node, clock};
 use crate::{Fail, Res};
 
@@ -217,6 +217,29 @@ pub fn open_file_to(dir: &Path, f: &FileRef, to: &Path) -> Res<PathBuf> {
     Ok(path)
 }
 
+/// A name that is safe on any system. Whoever sent a file picked its name, so it may try to be a path, or to look like
+/// another kind of file.
+pub fn plain_name(name: &str) -> String {
+    const NEVER: [&str; 6] = ["con", "prn", "aux", "nul", "com", "lpt"];
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let last: String = crate::people::clean(last, 1000)
+        .chars()
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    let last = last.trim_end_matches(['.', ' ']);
+    let (stem, end) = last.rsplit_once('.').map_or((last, String::new()), |(s, e)| (s, format!(".{e}")));
+    let (stem, end) = if end.chars().count() > 20 { (last, String::new()) } else { (stem, end) };
+    let first = last.split('.').next().unwrap_or_default().to_lowercase();
+    let device = NEVER.contains(&&*first)
+        || first.len() == 4 && first.ends_with(|c: char| c.is_ascii_digit()) && NEVER.contains(&&first[..3]);
+    let stem: String = stem.chars().take(120).collect();
+    match (stem.is_empty() && end.is_empty(), device) {
+        (true, _) => "file".into(),
+        (_, true) => format!("_{stem}{end}"),
+        _ => format!("{stem}{end}"),
+    }
+}
+
 fn create_new(to: &Path) -> io::Result<(std::fs::File, PathBuf)> {
     let stem = to.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let end = to.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
@@ -276,21 +299,26 @@ impl Files {
     }
 }
 
+/// The files that something in a chat brings along.
+pub fn files_in(what: &What) -> Vec<&FileRef> {
+    fn file(g: &Given) -> Option<&FileRef> {
+        if let Given::File(f) = g { Some(f) } else { None }
+    }
+    match what {
+        What::Say { files, ask, .. } => files.iter().chain(ask.iter().filter_map(|a| a.picture.as_ref())).collect(),
+        What::EditAsk { ask, .. } => ask.picture.iter().collect(),
+        What::Answer { values, .. } => values.iter().filter_map(file).collect(),
+        What::Command { values, .. } => values.iter().map(|(_, g)| g).filter_map(file).collect(),
+        _ => vec![],
+    }
+}
+
 impl Node {
     // ---- files of messages ----
 
-    /// The files that something in a chat brings along.
-    fn files_in(what: &What) -> Vec<&FileRef> {
-        match what {
-            What::Say { files, ask, .. } => files.iter().chain(ask.iter().filter_map(|a| a.picture.as_ref())).collect(),
-            What::EditAsk { ask, .. } => ask.picture.iter().collect(),
-            _ => vec![],
-        }
-    }
-
     /// Someone said something, which may come with files.
     pub fn note_files(&mut self, room: &Hash, message: &Hash, who: &Hash, what: &What) -> Res {
-        let files = Self::files_in(what);
+        let files = files_in(what);
         if files.is_empty() {
             return Ok(());
         }
@@ -655,21 +683,49 @@ impl Node {
 
     /// Encrypts files, then sends the message that goes with them.
     pub fn attach_files(&self, files: Vec<Attach>, then: impl FnOnce(&mut Self, Vec<FileRef>) -> Res + Send + 'static) {
+        self.try_files(files, move |n, list| {
+            if let Err(e) = list.and_then(|l| then(n, l)) {
+                n.tell(Event::Refused(e.to_string()));
+            }
+        });
+    }
+
+    /// The same, for whoever wants to know what went wrong.
+    pub fn try_files(&self, files: Vec<Attach>, then: impl FnOnce(&mut Self, Res<Vec<FileRef>>) + Send + 'static) {
         let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
         tokio::task::spawn_blocking(move || {
             let done: Res<Vec<FileRef>> = files.into_iter().map(|a| attach(&dir, a)).collect();
             jobs.run(move |n| {
-                let r = done.and_then(|list| {
-                    for f in &list {
-                        n.own_file(f)?;
-                    }
-                    then(n, list)
+                let list = done.and_then(|list| {
+                    list.iter().try_for_each(|f| n.own_file(f))?;
+                    Ok(list)
                 });
-                if let Err(e) = r {
-                    n.tell(Event::Refused(e.to_string()));
-                }
+                then(n, list);
             });
         });
+    }
+
+    /// Encrypts the files among what someone filled in, then goes on.
+    pub fn put_in(
+        &mut self,
+        values: Vec<Put>,
+        then: impl FnOnce(&mut Self, Vec<Given>) -> Res + Send + 'static,
+    ) -> Res {
+        let files: Vec<Attach> =
+            values.iter().filter_map(|p| if let Put::File(a) = p { Some(a.clone()) } else { None }).collect();
+        let fill = move |files: Vec<FileRef>| {
+            let mut files = files.into_iter();
+            let given = values.into_iter().map(|p| match p {
+                Put::Is(g) => g,
+                Put::File(_) => files.next().map(Given::File).unwrap_or_default(),
+            });
+            given.collect()
+        };
+        if files.is_empty() {
+            return then(self, fill(vec![]));
+        }
+        self.attach_files(files, move |n, files| then(n, fill(files)));
+        Ok(())
     }
 
     /// Notes which chat files of this person went to.
@@ -856,6 +912,26 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_stay_in_their_folder() {
+        for (from, to) in [
+            ("notes.txt", "notes.txt"),
+            ("../../.bashrc", ".bashrc"),
+            ("C:\\Windows\\x.dll", "x.dll"),
+            ("..", "file"),
+            ("", "file"),
+            ("a:b?.txt", "a_b_.txt"),
+            ("nul.txt", "_nul.txt"),
+            ("COM1", "_COM1"),
+            ("company.txt", "company.txt"),
+            ("photo\u{202e}gpj.exe", "photogpj.exe"),
+            ("end. . ", "end"),
+        ] {
+            assert_eq!(plain_name(from), to);
+        }
+        assert_eq!(plain_name(&format!("{}.png", "é".repeat(500))).chars().count(), 124);
+    }
 
     #[test]
     fn files_come_back_and_never_replace() {
