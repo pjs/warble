@@ -183,7 +183,7 @@ fn dial(
     div("row")
         .css("width:220px;gap:12px")
         .kid(slide(value as f32, (min as f32, max as f32), title, move |a, v| set(a, v as u32)))
-        .kid(span("num t2").css(format!("width:{wide}px;text-align:right")).kid(shown))
+        .kid(span("num t2").css(format!("flex:none;width:{wide}px;text-align:right;white-space:nowrap")).kid(shown))
 }
 
 fn web(label: String, url: &'static str) -> El<App> {
