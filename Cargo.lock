@@ -9574,6 +9574,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde",
+ "socket2",
  "thiserror 2.0.27",
  "tokio",
  "tracing",

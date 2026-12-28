@@ -4,7 +4,7 @@
 //! The relay that a reachable member's Warble runs for its room, and how the others know it is really that one.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, RwLock};
 
 use iroh_relay::server::{
@@ -17,6 +17,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Socket, Type};
 
 use crate::{Result, failed};
 
@@ -118,6 +119,18 @@ impl AccessControl for Guests {
     }
 }
 
+/// Listens for IPv4 and IPv6 at once. Windows only does that when it is asked to.
+fn both(port: u16) -> std::io::Result<TcpListener> {
+    let s = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+    s.set_only_v6(false)?;
+    // On Windows this would let two programs have the same port. Elsewhere it frees the port right after the last one.
+    #[cfg(unix)]
+    s.set_reuse_address(true)?;
+    s.bind(&SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port)).into())?;
+    s.listen(128)?;
+    Ok(s.into())
+}
+
 /// A relay for the other members, on this device.
 pub struct MemberRelay {
     guests: Guests,
@@ -139,9 +152,8 @@ impl MemberRelay {
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .map_err(failed)?;
-        let any = |p: u16| std::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], p)));
-        let any4 = |p: u16| std::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], p)));
-        let listener = any(port).or_else(|_| any4(port)).or_else(|_| any(0)).or_else(|_| any4(0))?;
+        let any4 = |p: u16| TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], p)));
+        let listener = both(port).or_else(|_| any4(port)).or_else(|_| both(0)).or_else(|_| any4(0))?;
         let port = listener.local_addr()?.port();
         let guests = Guests::default();
         // The plain one is only for checks that relays run, so nobody outside this PC can reach it.

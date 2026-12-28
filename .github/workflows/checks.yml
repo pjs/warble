@@ -86,7 +86,7 @@ jobs:
           persist-credentials: false
       - run: .github/setup.sh
       - run: cargo build --workspace --locked
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
   other:
     name: Talks to the version that people have
