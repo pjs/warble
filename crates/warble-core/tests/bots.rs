@@ -69,8 +69,8 @@ fn a_bot_beside_its_owner() {
     alice.send(Cmd::Bots(Do::List));
     let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Helper"));
     assert!(!b.on && b.rooms.is_empty() && b.fresh);
-    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
     alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![room] }));
+    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
     let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
     bob.until("he sees its commands", |p| {
         let ready =

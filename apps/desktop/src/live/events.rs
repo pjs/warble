@@ -533,10 +533,11 @@ impl Live {
                     }
                     self.bots.insert(id.clone(), b.id);
                     let known = b.person.is_some_and(|h| self.people.contains_key(&h));
+                    let art = self.icon(&b.face);
                     let p = a.edit(&id);
                     if !known {
                         p.name.clone_from(&b.name);
-                        p.art = Art::Icon("bot");
+                        p.art = if matches!(art, Art::Letter) { Art::Icon("bot") } else { art };
                         let bot = Bot { owner: ME.into(), keeps: b.keeps, about: b.about, ..Bot::default() };
                         p.bot = Some(bot);
                     }

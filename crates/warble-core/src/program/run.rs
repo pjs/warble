@@ -18,7 +18,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
+use warble_sync::members::Icon;
+
 use super::messages::{self, Action, Event, StopEvent};
+use crate::people::clean;
 
 /// The file that makes a folder a bot.
 pub const FILE: &str = "bot.toml";
@@ -63,6 +66,16 @@ pub struct Toml {
     pub run: Start,
     /// It also hears what other bots say.
     pub hears_bots: bool,
+}
+
+impl Toml {
+    /// The icon it names, unless that is a picture, which only shows once the bot has shared it.
+    pub fn face(&self) -> Icon {
+        match clean(&self.icon, 40) {
+            n if n.is_empty() || n.contains('.') => Icon::Letter,
+            n => Icon::Preset(n),
+        }
+    }
 }
 
 pub fn read_toml(dir: &Path) -> Result<Toml, String> {

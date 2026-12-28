@@ -18,7 +18,7 @@ use warble_crypto::hybrid::Use;
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::{Hash, random};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
-use warble_sync::log::What;
+use warble_sync::log::{Profile, What};
 use warble_sync::members::{Act, Icon, Kind};
 use warble_sync::store::{Op, Store};
 
@@ -29,7 +29,7 @@ use crate::own::Mine;
 use crate::people::clean;
 use crate::program::{Program, Toml, read_toml};
 use crate::wire::{Signal, Wire};
-use crate::{Config, Core, Res};
+use crate::{Config, Core, Fail, Res};
 
 /// Lines of a bot's log that are kept for its owner.
 const LOG: usize = 300;
@@ -108,13 +108,14 @@ pub enum Tell {
     Log(String),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MyBot {
     /// The name of its folder, or its fingerprint if it runs elsewhere.
     pub id: String,
     pub person: Option<Hash>,
     pub name: String,
     pub about: String,
+    pub face: Icon,
     pub on: bool,
     /// The machine it runs on, or nothing for this one.
     pub host: String,
@@ -252,7 +253,7 @@ impl Node {
             Do::Rooms { id, rooms } => self.set_bot_rooms(&id, &rooms)?,
             Do::Name { id, name } => {
                 let name = clean(&name, 32);
-                let mut r = self.record(&id).ok_or("turn it on first")?;
+                let mut r = self.made_bot(&id)?;
                 r.name.clone_from(&name);
                 self.keep(&record_name(&r.person.id()), Some(&r))?;
                 self.to_bot(&r, Far::Name(name));
@@ -305,6 +306,30 @@ impl Node {
     }
 
     /// Makes the keys of a bot that runs beside its owner. Its own folder holds everything about it.
+    /// The bot of a folder, which gets its keys the first time something is done with it.
+    fn made_bot(&mut self, id: &str) -> Res<Record> {
+        if let Some(r) = self.record(id) {
+            return Ok(r);
+        }
+        let name = match self.bots.found.iter().find(|f| f.0 == id) {
+            Some((_, _, Ok(t))) => clean(&t.name, 32),
+            Some((_, _, Err(e))) => return Err(Fail::Said(e.clone())),
+            None => return Err("there is no such bot".into()),
+        };
+        let r = self.make_bot(id, if name.is_empty() { id } else { &name })?;
+        self.keep(&record_name(&r.person.id()), Some(&r))?;
+        self.dirty.peers = true;
+        Ok(r)
+    }
+
+    /// What one of this person's own bots is called, which is all there is until it joins a room.
+    pub fn bot_profile(&self, who: &Hash) -> Option<Profile> {
+        let r = self.records().into_iter().find(|r| r.person.id() == *who)?;
+        let id = r.id(&self.me.device);
+        let toml = self.bots.found.iter().find(|f| f.0 == id).and_then(|f| f.2.as_ref().ok());
+        Some(Profile { name: r.name, face: toml.map_or(Icon::Letter, Toml::face), nick: false })
+    }
+
     fn make_bot(&self, id: &str, name: &str) -> Res<Record> {
         let secrets = self.secrets()?;
         let (dir, key) = self.bot_place(id)?;
@@ -348,12 +373,8 @@ impl Node {
             self.to_bot(r, Far::On(on));
             return Ok(());
         }
-        if on && known.is_none() {
-            let name =
-                self.bots.found.iter().find(|f| f.0 == id).and_then(|f| f.2.as_ref().ok()).map(|t| t.name.clone());
-            let r = self.make_bot(id, &clean(&name.unwrap_or_else(|| id.to_owned()), 32))?;
-            self.keep(&record_name(&r.person.id()), Some(&r))?;
-            self.dirty.peers = true;
+        if on {
+            self.made_bot(id)?;
         }
         self.store.set(&format!("bot on {id}"), &on)?;
         if on {
@@ -462,7 +483,7 @@ impl Node {
     }
 
     fn set_bot_rooms(&mut self, id: &str, rooms: &[Hash]) -> Res {
-        let r = self.record(id).ok_or("turn it on first")?;
+        let r = self.made_bot(id)?;
         let bot = r.person.id();
         let was = self.bot_rooms(&bot);
         for room in rooms.iter().filter(|x| !was.contains(x)) {
@@ -666,10 +687,11 @@ impl Node {
                 person: r.map(|r| r.person.id()),
                 name: r.map_or_else(|| toml.as_ref().map_or(id.clone(), |t| t.name.clone()), |r| r.name.clone()),
                 about: toml.as_ref().map(|t| t.description.clone()).unwrap_or_default(),
+                face: toml.as_ref().map_or(Icon::Letter, Toml::face),
                 on: self.bots.running.contains_key(id),
                 host: String::new(),
                 rooms: r.map(|r| self.bot_rooms(&r.person.id())).unwrap_or_default(),
-                fresh: r.is_none(),
+                fresh: r.is_none() || self.store.get::<bool>(&format!("bot on {id}")).ok().flatten().is_none(),
                 broken: toml.as_ref().err().cloned().or_else(|| s.and_then(|s| s.broken.clone())),
                 log: s.map(|s| s.log.clone()).unwrap_or_default(),
                 keeps: false,
@@ -689,6 +711,7 @@ impl Node {
                 person: Some(p),
                 name: r.name.clone(),
                 about: s.map(|s| s.about.clone()).unwrap_or_default(),
+                face: self.profile(&p, None).map_or(Icon::Letter, |p| p.face),
                 on: s.is_none_or(|s| s.on) && self.is_online(&p),
                 host: if gone { String::new() } else { host },
                 rooms: self.bot_rooms(&p),

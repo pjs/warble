@@ -193,7 +193,7 @@ impl Node {
             return Some(Profile { name: m.name, face: m.face, nick: false });
         }
         let known = self.places.values().find_map(|p| p.room.own_profile(who));
-        known.cloned().or_else(|| self.doors.names.get(who).cloned())
+        known.cloned().or_else(|| self.doors.names.get(who).cloned()).or_else(|| self.bot_profile(who))
     }
 
     pub fn name_of(&self, who: &Hash) -> String {
@@ -257,22 +257,23 @@ impl Node {
             let l = p.room.list();
             let Some(m) = l.members.get(who) else { continue };
             if let Some(b) = &m.bot {
-                let key = format!("commands {}", who.hex());
-                let commands: Vec<Command> = self.store.get(&key).ok().flatten().unwrap_or_default();
-                let about: String = self.store.get(&format!("about {}", who.hex())).ok().flatten().unwrap_or_default();
-                let quiet = self.store.get(&format!("quiet {}", who.hex())).ok().flatten().unwrap_or(false);
-                v.bot = Some(BotView {
-                    owner: b.owner,
-                    keeps: commands.is_empty() && about.is_empty(),
-                    about,
-                    commands,
-                    quiet,
-                });
+                v.bot = Some(self.bot_view(who, b.owner));
             }
             // The mark for someone whose name looks like another's stays until they are verified.
             v.fresh |= !v.verified && p.is_room() && self.looks_like(&p.room, who).is_some();
         }
+        if v.bot.is_none() && self.bot_profile(who).is_some() {
+            v.bot = Some(self.bot_view(who, self.me.id));
+        }
         v
+    }
+
+    fn bot_view(&self, who: &Hash, owner: Hash) -> BotView {
+        let commands: Vec<Command> =
+            self.store.get(&format!("commands {}", who.hex())).ok().flatten().unwrap_or_default();
+        let about: String = self.store.get(&format!("about {}", who.hex())).ok().flatten().unwrap_or_default();
+        let quiet = self.store.get(&format!("quiet {}", who.hex())).ok().flatten().unwrap_or(false);
+        BotView { owner, keeps: commands.is_empty() && about.is_empty(), about, commands, quiet }
     }
 
     /// The member whose name a newcomer's could be mistaken for.
