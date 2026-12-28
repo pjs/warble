@@ -9,10 +9,10 @@ FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269
 RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ make perl
 WORKDIR /src
 COPY . .
-ARG WARBLE_CHANNEL WARBLE_BUILD WARBLE_VERSION
+ARG TARGETARCH WARBLE_CHANNEL WARBLE_BUILD WARBLE_VERSION
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/target \
     CARGO_TARGET_DIR=/target cargo build --release --locked -p warble-headless \
-    && install -s /target/release/warble-headless /warble-headless
+    && install -D -s /target/release/warble-headless /out/$TARGETARCH/warble-headless
 
 # Bots are most often written in Python or JavaScript, so both are here.
 FROM node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6
@@ -23,7 +23,8 @@ LABEL org.opencontainers.image.title="Warble" \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates python3 python3-pip python3-venv tini \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /warble-headless /usr/local/lib/warble/warble-headless
+ARG TARGETARCH
+COPY --from=build /out/$TARGETARCH/warble-headless /usr/local/lib/warble/
 COPY --chmod=755 docker/warble.sh /usr/local/bin/warble
 COPY LICENSE APP-STORE-EXCEPTION.md /usr/share/doc/warble/
 ENV WARBLE_DATA=/data WARBLE_BOTS=/bots

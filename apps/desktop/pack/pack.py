@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) The Warble Contributors
+
+"""Builds what people download, for the system that it runs on: `pack.py <folder> app|headless`.
+
+`app` makes the installer and what updates need. It takes `vpk`, which is `dotnet tool install -g vpk --version 1.2.161`,
+and on Linux also `mksquashfs` and `dpkg-deb`. `headless` makes Warble without a window for a Linux server.
+
+The full package of the version before can be in the folder already. Then an update only has to load what changed.
+WARBLE_CHANNEL=dev and WARBLE_VERSION=0.2.0-dev.7 make a nightly build. Without WARBLE_FROM=github, the app doesn't
+update itself.
+"""
+
+import os
+import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+ICONS = HERE.parent / "assets/app"
+DEV = os.environ.get("WARBLE_CHANNEL", "").lower() == "dev"
+VERSION = os.environ.get("WARBLE_VERSION") or re.search(r'^version = "(.+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
+ID = "io.github.pjs.warble" + (".dev" if DEV else "")
+TITLE = "Warble Dev" if DEV else "Warble"
+# The name of its links, its icons and its command.
+SHORT = "warble-dev" if DEV else "warble"
+FILE = f"{TITLE.replace(' ', '-')}-{VERSION}"
+ABOUT = "Voice and text chat for groups"
+PAPERS = ["LICENSE", "APP-STORE-EXCEPTION.md"]
+
+
+def run(*command, **more):
+    print("+", *command, flush=True)
+    return subprocess.run([str(c) for c in command], check=True, **more)
+
+
+def cargo(target, *what, static=False):
+    """Builds something and says where it is. Without a target, that is where every other build is too."""
+    env = dict(os.environ)
+    if static:
+        # So that it needs nothing that has to be installed first.
+        env["RUSTFLAGS"] = "-C target-feature=+crt-static"
+    run("cargo", "build", "--release", "--locked", *(["--target", target] if target else []), *what, cwd=ROOT, env=env)
+    return Path(env.get("CARGO_TARGET_DIR", ROOT / "target"), target or "", "release")
+
+
+def papers(folder, package, *targets):
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in PAPERS:
+        shutil.copy(ROOT / name, folder)
+    run(sys.executable, HERE / "licenses.py", folder / "THIRD-PARTY.txt", package, *targets)
+
+
+def vpk(system, folder, out, channel, *more):
+    """Makes the packages for updates, and the first download."""
+    out.mkdir(parents=True, exist_ok=True)
+    run("vpk", f"[{system}]", "pack", "--yes", "--skip-updates", "--packId", ID, "--packVersion", VERSION, "--packDir",
+        folder, "--packTitle", TITLE, "--packAuthors", "The Warble Contributors", "--channel", channel,
+        "--outputDir", out, *more)
+    # They are for other ways of updating.
+    for old in [f"assets.{channel}.json", f"RELEASES-{channel}"]:
+        (out / old).unlink(missing_ok=True)
+
+
+def windows(work, out):
+    target = "x86_64-pc-windows-msvc"
+    built = cargo(target, "-p", "warble", "--bin", "warble", "--bin", "warble-console", static=True)
+    folder = work / "app"
+    papers(folder, "warble", target)
+    shutil.copy(built / "warble.exe", folder / "Warble.exe")
+    # Consoles look for this one first. It waits for the app and shows what it says.
+    shutil.copy(built / "warble-console.exe", folder / "warble.com")
+    built = cargo(target, "-p", "warble-keys", "--no-default-features", static=True)
+    shutil.copy(built / "warble-keys.exe", folder)
+    icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
+    vpk("win", folder, out, "windows-x64", "--mainExe", "Warble.exe", "--icon", icon, "--aumid", ID,
+        "--shortcuts", "StartMenuRoot", "--noPortable")
+    (out / f"{ID}-windows-x64-Setup.exe").replace(out / f"{FILE}-windows-x64-setup.exe")
+
+
+def macos(work, out):
+    targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+    app = work / f"{TITLE}.app"
+    programs, resources = app / "Contents/MacOS", app / "Contents/Resources"
+    programs.mkdir(parents=True)
+    papers(resources, "warble", *targets)
+    os.environ["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
+    built = [cargo(t, "-p", "warble", "--bin", "warble") / "warble" for t in targets]
+    # One download for both kinds of Mac.
+    run("lipo", "-create", *built, "-output", programs / "Warble")
+    shutil.copy(ICONS / ("dev/warble.icns" if DEV else "warble.icns"), resources / "Warble.icns")
+    about = {
+        "CFBundleIdentifier": ID,
+        "CFBundleName": TITLE,
+        "CFBundleDisplayName": TITLE,
+        "CFBundleExecutable": "Warble",
+        "CFBundleIconFile": "Warble",
+        "CFBundlePackageType": "APPL",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleShortVersionString": VERSION.split("-")[0],
+        "CFBundleVersion": VERSION.replace("-dev", ""),
+        "CFBundleURLTypes": [{"CFBundleURLName": ID, "CFBundleURLSchemes": [SHORT]}],
+        "LSApplicationCategoryType": "public.app-category.social-networking",
+        "LSMinimumSystemVersion": "15.0",
+        "NSHighResolutionCapable": True,
+        "NSSupportsAutomaticGraphicsSwitching": True,
+        "NSHumanReadableCopyright": "Copyright (C) The Warble Contributors",
+        "NSMicrophoneUsageDescription": "Your friends hear you through it when you join voice.",
+        "NSAudioCaptureUsageDescription": "Your friends hear the sound of what you share.",
+        "NSCameraUsageDescription": "Warble reads the code on another device with it. It never records video.",
+        "NSLocalNetworkUsageDescription": "Warble finds friends on the same network, and connects to them directly.",
+        "NSFaceIDUsageDescription": "It opens the lock in front of your identity.",
+    }
+    with open(app / "Contents/Info.plist", "wb") as f:
+        plistlib.dump(about, f)
+    # A signature that names nobody. Macs with Apple's chips don't start a program without one.
+    vpk("osx", app, out, "macos", "--mainExe", "Warble", "--noInst", "--signAppIdentity", "-", "--signEntitlements",
+        HERE / "warble.entitlements")
+    disk = work / "disk"
+    disk.mkdir()
+    whole = out / f"{ID}-macos-Portable.zip"
+    run("ditto", "-x", "-k", whole, disk)
+    whole.unlink()
+    run("codesign", "--verify", "--deep", "--strict", disk / f"{TITLE}.app")
+    (disk / "Applications").symlink_to("/Applications")
+    run("hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-format", "ULMO", "-ov",
+        out / f"{FILE}-macos-universal.dmg")
+
+
+def desktop_file(command):
+    return f"""[Desktop Entry]
+Type=Application
+Name={TITLE}
+Comment={ABOUT}
+Exec={command} %u
+Icon={SHORT}
+Terminal=false
+Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/{SHORT};
+StartupWMClass={SHORT}
+"""
+
+
+def icons(to):
+    shutil.copytree(ICONS / ("dev/hicolor" if DEV else "hicolor"), to, dirs_exist_ok=True)
+
+
+def linux(work, out):
+    target = "x86_64-unknown-linux-gnu"
+    program = cargo(None, "-p", "warble", "--bin", "warble") / "warble"
+
+    folder = work / "Warble.AppDir"
+    (folder / "usr/bin").mkdir(parents=True)
+    papers(folder / f"usr/share/doc/{SHORT}", "warble", target)
+    shutil.copy(program, folder / "usr/bin/warble")
+    icons(folder / "usr/share/icons/hicolor")
+    largest = folder / f"usr/share/icons/hicolor/256x256/apps/{SHORT}.png"
+    shutil.copy(largest, folder / f"{SHORT}.png")
+    shutil.copy(largest, folder / ".DirIcon")
+    (folder / f"{ID}.desktop").write_text(desktop_file("warble"))
+    start = folder / "AppRun"
+    start.write_text('#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/warble" "$@"\n')
+    start.chmod(0o755)
+    vpk("linux", folder, out, "linux-x64", "--mainExe", "warble", "--icon", largest)
+    (out / f"{ID}-linux-x64.AppImage").replace(out / f"{FILE}-linux-x86_64.AppImage")
+    # The nightly build is only offered as an AppImage, because a `.deb` can't update itself.
+    if not DEV:
+        deb(work / "deb", out, program, folder / f"usr/share/doc/{SHORT}")
+
+
+def deb(folder, out, program, docs):
+    (folder / "usr/bin").mkdir(parents=True)
+    shutil.copy(program, folder / "usr/bin/warble")
+    icons(folder / "usr/share/icons/hicolor")
+    shutil.copytree(docs, folder / "usr/share/doc/warble")
+    (folder / "usr/share/doc/warble/LICENSE").rename(folder / "usr/share/doc/warble/copyright")
+    entry = folder / f"usr/share/applications/{ID}.desktop"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(desktop_file("warble"))
+    # What the program is linked to. The others are only looked for once it runs.
+    (work := folder / "debian").mkdir()
+    (work / "control").write_text("Source: warble\n")
+    found = run("dpkg-shlibdeps", "-O", "--ignore-missing-info", "usr/bin/warble", cwd=folder, capture_output=True, text=True)
+    shutil.rmtree(work)
+    linked = found.stdout.strip().removeprefix("shlibs:Depends=")
+    size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file()) // 1024
+    (folder / "DEBIAN").mkdir()
+    (folder / "DEBIAN/control").write_text(f"""Package: warble
+Version: {VERSION}
+Architecture: amd64
+Maintainer: The Warble Contributors <1572227+pjs@users.noreply.github.com>
+Installed-Size: {size}
+Depends: {linked}, libxkbcommon0, libxkbcommon-x11-0, libvulkan1 | libgl1
+Recommends: mesa-vulkan-drivers, fonts-noto-color-emoji, xdg-desktop-portal, xdg-utils, gnome-keyring | kwalletmanager
+Section: net
+Priority: optional
+Homepage: https://pjs.github.io/warble/
+Description: Peer-to-peer voice and text chat for groups
+ Voice, text chat, screen sharing and files between the PCs of friends, with
+ end-to-end encryption and no central server or account.
+""")
+    for f in folder.rglob("*"):
+        f.chmod(0o755 if f.is_dir() or f.parent.name == "bin" else 0o644)
+    run("dpkg-deb", "--root-owner-group", "-Zxz", "--build", folder, out / f"warble_{VERSION}_amd64.deb")
+
+
+def headless(work, out):
+    arch = platform.machine()
+    target = f"{arch}-unknown-linux-gnu"
+    program = cargo(None, "-p", "warble-headless") / "warble-headless"
+    name = f"warble-headless-{VERSION}-linux-{arch}"
+    papers(work / name, "warble-headless", target)
+    shutil.copy(program, work / name)
+    out.mkdir(parents=True, exist_ok=True)
+    run("tar", "--owner=0", "--group=0", "--sort=name", "-czf", out / f"{name}.tar.gz", "-C", work, name)
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[2] not in ["app", "headless"]:
+        sys.exit(__doc__)
+    out = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as t:
+        make = {"Windows": windows, "Darwin": macos, "Linux": linux}[platform.system()]
+        (headless if sys.argv[2] == "headless" else make)(Path(t), out)
+    for f in sorted(out.iterdir()):
+        print(f"{f.stat().st_size / 1e6:8.1f} MB  {f.name}")
+
+
+if __name__ == "__main__":
+    main()
