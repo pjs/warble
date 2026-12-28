@@ -134,7 +134,7 @@ impl Sound {
             let line = Out(h);
             let mut out = Sender::new(Kind::Voice, Sort::Music, 2, rate);
             let mut clock = tokio::time::interval(Duration::from_millis(10));
-            for seq in 0u32.. {
+            for seq in 0..=u32::MAX {
                 clock.tick().await;
                 step(&e, &line, &mut out, seq, &done);
             }

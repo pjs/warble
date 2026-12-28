@@ -128,14 +128,13 @@ impl Node {
         }
     }
 
-    /// Who passes things on between this device and another one, if there is no link.
-    /// Who passes things on to a device, and how long it takes to reach them.
+    /// Who passes things on to a device that this one has no link to, and how long it takes to reach them.
     pub fn via(&self, d: &Hash) -> Option<(Hash, u32)> {
         let mut all: Vec<Hash> = self.places.values().flat_map(|p| p.room.between(d).copied()).collect();
         all.retain(|f| self.net.link(f).is_some());
         all.sort_by_key(|f| (self.net.link(f).map(|l| (l.is_relayed(), l.rtt())), *f));
         let f = all.first()?;
-        let ms = self.net.link(f).map_or(0, |l| l.rtt().as_millis() as u32);
+        let ms = self.net.link(f).map_or(0, |l| l.rtt().as_millis() as u32).max(1);
         Some((self.known.get(f)?.person, ms))
     }
 

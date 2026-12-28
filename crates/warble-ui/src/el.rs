@@ -176,6 +176,7 @@ pub enum Body {
     Draw(Draw, bool),
 }
 
+#[expect(clippy::large_enum_variant, reason = "nearly all of them are elements")]
 pub enum Kid<S> {
     /// Holds the place of something that isn't shown, so its neighbours keep their identity.
     None,

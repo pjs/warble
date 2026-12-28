@@ -78,7 +78,7 @@ impl X {
 
     fn app(&self, w: Window) -> String {
         let b = self.property(w, AtomEnum::WM_CLASS.into(), AtomEnum::STRING).unwrap_or_default();
-        let last = b.split(|b| *b == 0).filter(|p| !p.is_empty()).next_back().unwrap_or_default();
+        let last = b.split(|b| *b == 0).rfind(|p| !p.is_empty()).unwrap_or_default();
         last.iter().map(|b| char::from(*b)).collect()
     }
 

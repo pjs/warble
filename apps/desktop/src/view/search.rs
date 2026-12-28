@@ -42,6 +42,7 @@ struct Hit {
     on: Act,
 }
 
+#[expect(clippy::large_enum_variant, reason = "nearly all of them are hits")]
 enum Row {
     Head(String),
     Hit(Hit),

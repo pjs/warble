@@ -16,7 +16,7 @@ use crate::app::{App, Call, Net, Place};
 use crate::dialog::Dlg;
 use crate::model::{
     Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
-    Notify, Param, Person, Question, Role, Room, Stream, Wait,
+    Notify, Param, Question, Role, Room, Stream, Wait,
 };
 use crate::view::art::{icon_named, preset_picture};
 use crate::view::bots::said;
@@ -126,7 +126,7 @@ impl Live {
         });
         let own = &*id == ME;
         let waits = v.asked && !own;
-        let was = a.people.entry(id.clone()).or_insert_with(Person::default);
+        let was = a.people.entry(id.clone()).or_default();
         was.name.clone_from(&v.name);
         was.art = match (art, &v.bot) {
             (Art::Letter, Some(_)) if matches!(v.face, Icon::Letter) => Art::Icon("bot"),
@@ -395,11 +395,12 @@ impl Live {
         self.views.direct.insert(*who, voice);
         self.streams(a);
         let now = a.now;
-        if let Some(c) = a.call.as_mut().filter(|c| c.with == id) {
-            if there && c.since.is_none() {
-                c.since = Some(now);
-                self.calling(false);
-            }
+        if let Some(c) = a.call.as_mut().filter(|c| c.with == id)
+            && there
+            && c.since.is_none()
+        {
+            c.since = Some(now);
+            self.calling(false);
         }
     }
 

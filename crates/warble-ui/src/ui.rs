@@ -900,11 +900,12 @@ impl<S> Ui<S> {
                 self.tell_id(id, On::Over, cx, state);
             }
             self.dirty = true;
-        } else if d.text && far(from) {
-            if let (Some(a), Some(b)) = (self.spot(from, false), self.spot(p, false)) {
-                self.pick = Some((a, b));
-                self.dirty = true;
-            }
+        } else if d.text
+            && far(from)
+            && let (Some(a), Some(b)) = (self.spot(from, false), self.spot(p, false))
+        {
+            self.pick = Some((a, b));
+            self.dirty = true;
         }
     }
 

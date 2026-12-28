@@ -196,6 +196,21 @@ async fn hear<T: DeserializeOwned>(t: &mut Talk, most: usize, wait: Duration) ->
     Ok(unpack(&t.hear(most, wait).await?)?)
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn junk(b: &[u8]) {
+    let _ = unpack::<Knock>(b);
+    let _ = unpack::<Greeting>(b);
+    let _ = unpack::<Asks>(b);
+    let _ = unpack::<Reply>(b);
+    let _ = unpack::<(Prove, String, String)>(b);
+    let _ = unpack::<Verdict>(b);
+    let _ = unpack::<Vec<Welcome>>(b);
+    let _ = unpack::<(Signed<DeviceCard>, Here)>(b);
+    let _ = unpack::<Bundle>(b);
+    let _ = unpack::<BotAsks>(b);
+    let _ = unpack::<BotGets>(b);
+}
+
 // ---- what a device remembers of its doors ----
 
 /// Someone this person wrote to, who hasn't answered yet.
@@ -724,14 +739,15 @@ impl Node {
             if !m.devices.contains_key(&device) {
                 self.act(&k.room, Act::Device(Box::new(a.joining.device.clone())))?;
             }
-        } else if first && !list.waiting.contains_key(&who) {
-            if let Err(e) = self.act(&k.room, Act::Join(a.joining.clone())) {
-                debug!("they can't come in: {e}");
-                return Ok(match self.greeting(id, &[0; 32]) {
-                    Greeting::Room { state, .. } if state != State::Good => Reply::No(state),
-                    _ => Reply::No(State::Off),
-                });
-            }
+        } else if first
+            && !list.waiting.contains_key(&who)
+            && let Err(e) = self.act(&k.room, Act::Join(a.joining.clone()))
+        {
+            debug!("they can't come in: {e}");
+            return Ok(match self.greeting(id, &[0; 32]) {
+                Greeting::Room { state, .. } if state != State::Good => Reply::No(state),
+                _ => Reply::No(State::Off),
+            });
         }
         let list = self.list(&k.room).ok_or("there is no such room")?;
         if list.members.contains_key(&who) {
@@ -1418,12 +1434,12 @@ pub async fn hall(
             Some(Cmd::Finish { name, face }) => finish(c, store, name, face).map(|()| true),
             Some(Cmd::Recover(words)) => {
                 let r = recover(c, store, &words);
-                let _ = out.send(Event::Restored(r.as_ref().map(|()| ()).map_err(|_| "words")));
+                let _ = out.send(Event::Restored(r.as_ref().copied().map_err(|_| "words")));
                 r.map(|()| true)
             }
             Some(Cmd::Restore { path, secret }) => {
                 let r = crate::hold::restore(c, store, &path, &secret);
-                let _ = out.send(Event::Restored(r.as_ref().map(|()| ()).map_err(|_| "secret")));
+                let _ = out.send(Event::Restored(r.as_ref().copied().map_err(|_| "secret")));
                 r.map(|()| true)
             }
             Some(Cmd::LinkHere(words)) if LinkSecret::from_words(&words).is_err() => {

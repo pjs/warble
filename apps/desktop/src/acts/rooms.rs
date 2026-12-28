@@ -281,10 +281,13 @@ impl App {
         let Some(c) = self.chat(room) else { return Vec::new() };
         let mut out: Vec<Id> = Vec::new();
         for m in &c.msgs {
-            if let Some(Notice::Joined { who: u, by, .. }) = &m.notice {
-                if by == who && u != who && self.role(room, u).is_some() && !out.contains(u) {
-                    out.push(u.clone());
-                }
+            if let Some(Notice::Joined { who: u, by, .. }) = &m.notice
+                && by == who
+                && u != who
+                && self.role(room, u).is_some()
+                && !out.contains(u)
+            {
+                out.push(u.clone());
             }
         }
         out

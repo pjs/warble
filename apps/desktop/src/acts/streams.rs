@@ -140,10 +140,10 @@ impl App {
             self.watch.push(who.clone());
             self.tune(who);
         }
-        if let Some(g) = &mut self.grid {
-            if g.focus.as_ref() == Some(who) {
-                g.focus = None;
-            }
+        if let Some(g) = &mut self.grid
+            && g.focus.as_ref() == Some(who)
+        {
+            g.focus = None;
         }
         if self.grid.is_some() && self.grid_order().is_empty() && !(self.share.is_some() && self.mirror) {
             self.grid = None;

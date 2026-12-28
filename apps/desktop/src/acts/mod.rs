@@ -104,12 +104,12 @@ impl App {
 
     /// The answer to a lock: it was you, or it was not.
     pub fn unlocked(&mut self, c: &mut Cx, yes: bool) {
-        if let Some(Dlg::Lock { bad, .. }) = &mut self.dlg {
-            if !yes {
-                *bad = true;
-                c.ask(warble_ui::Ask::Focus("first".into(), true));
-                return;
-            }
+        if let Some(Dlg::Lock { bad, .. }) = &mut self.dlg
+            && !yes
+        {
+            *bad = true;
+            c.ask(warble_ui::Ask::Focus("first".into(), true));
+            return;
         }
         let then: Option<Act> = match self.dlg.take() {
             Some(Dlg::Lock { then, back, .. }) => {

@@ -242,7 +242,7 @@ impl Node {
         }
         for (d, _) in self.known.iter().filter(|(_, k)| k.person == *who) {
             if let Some(l) = self.net.link(d) {
-                v.reach = Reach::Linked(l.way(), l.rtt().as_millis() as u32);
+                v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
             } else if v.reach == Reach::Not && v.online {
                 v.reach = self.via(d).map_or(Reach::Not, |(who, ms)| Reach::Via(who, ms));
             }

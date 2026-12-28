@@ -142,8 +142,8 @@ impl<S> Ui<S> {
         }
         if s.visible {
             for (k, para) in n.paras.iter().enumerate() {
-                let mine = picks.iter().filter(|(a, b, _)| *a == i && *b == k).map(|(_, _, r)| r.clone());
-                self.para(para, mine.last(), s, p);
+                let mut mine = picks.iter().filter(|(a, b, _)| *a == i && *b == k).map(|(_, _, r)| r.clone());
+                self.para(para, mine.next_back(), s, p);
             }
         }
         for k in Self::stacked(&self.tree.nodes, i) {

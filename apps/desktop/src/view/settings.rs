@@ -1038,9 +1038,7 @@ fn keys(a: &App) -> El<App> {
         (t!("New line"), "Shift+Enter"),
     ];
     let mut here: Vec<_> = ["Share screen", "Leave voice"].map(one).into_iter().collect();
-    here.extend(
-        fixed.map(|(l, k)| line(l, None, caps(a, k)).map(|e| e.css("min-height:46px;padding:8px 0"))).into_iter(),
-    );
+    here.extend(fixed.map(|(l, k)| line(l, None, caps(a, k)).map(|e| e.css("min-height:46px;padding:8px 0"))));
     let mut hint = t!("Click a shortcut, then press a key, mouse button or controller button.");
     match a.os {
         Os::Mac => hint += &format!(" {}", t!("The first time, macOS asks you to allow it.")),

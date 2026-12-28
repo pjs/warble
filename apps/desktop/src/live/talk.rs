@@ -359,7 +359,7 @@ impl Live {
     /// Which chat you look at, and what you write in it.
     fn compare_look(&mut self, a: &mut App) {
         let front = !a.hidden && self.focused.contains("main") && a.view == crate::app::View::App && !a.wide;
-        let look = Some(&a.cur).filter(|_| front && a.dlg.is_none()).and_then(|c| self.ids.hash(c));
+        let look = (front && a.dlg.is_none()).then_some(&a.cur).and_then(|c| self.ids.hash(c));
         if look != self.said.look {
             self.said.look = look;
             self.send(Do::Look(look));

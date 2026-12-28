@@ -250,14 +250,15 @@ impl App {
         if text.is_empty() && conv.files.is_empty() {
             return;
         }
-        if conv.files.is_empty() && !text.contains('\n') {
-            if let Some(rest) = text.strip_prefix('/') {
-                // The longest name wins, so that `/poll start` isn't taken for `/poll`.
-                let all = bots::commands(self, &id);
-                let found = all.iter().filter_map(|(bot, x)| Some((bot, x, after(rest, &x.name)?)));
-                if let Some((bot, x, first)) = found.max_by_key(|(_, x, _)| x.name.len()) {
-                    return self.pick_command(c, bot, x, Some(first).filter(|f| !f.is_empty()));
-                }
+        if conv.files.is_empty()
+            && !text.contains('\n')
+            && let Some(rest) = text.strip_prefix('/')
+        {
+            // The longest name wins, so that `/poll start` isn't taken for `/poll`.
+            let all = bots::commands(self, &id);
+            let found = all.iter().filter_map(|(bot, x)| Some((bot, x, after(rest, &x.name)?)));
+            if let Some((bot, x, first)) = found.max_by_key(|(_, x, _)| x.name.len()) {
+                return self.pick_command(c, bot, x, Some(first).filter(|f| !f.is_empty()));
             }
         }
         let files = conv.files.iter().map(|f| f.path.clone()).collect();

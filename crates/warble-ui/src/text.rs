@@ -387,7 +387,7 @@ impl Text {
             return l.clone();
         }
         let mut l = if fit.wrap { self.even(runs, width, fit) } else { (*base).clone() };
-        let keep = if fit.wrap { fit.lines.map(|n| n as usize) } else { Some(1).filter(|_| fit.ellipsis) };
+        let keep = if fit.wrap { fit.lines.map(|n| n as usize) } else { fit.ellipsis.then_some(1) };
         if let Some(n) = keep {
             let more = l.lines.len() > n;
             l.lines.truncate(n);
