@@ -21,5 +21,7 @@ macOS)
 Windows)
     choco install nasm --yes --no-progress
     echo 'C:\Program Files\NASM' >>"$GITHUB_PATH"
+    # The Perl that comes with Git lacks what OpenSSL needs to be built.
+    echo 'OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe' >>"$GITHUB_ENV"
     ;;
 esac

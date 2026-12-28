@@ -20,8 +20,6 @@ const START: i64 = 1_800_000_000_000;
 struct Pc {
     me: Me,
     store: Store,
-    id: Hash,
-    n: i64,
 }
 
 fn pc() -> Pc {
@@ -42,7 +40,7 @@ fn pc() -> Pc {
     let device = card.what.id();
     let me = Me { id: person.id(), device, member: MemberKey::new(device, &key), key, card, person };
     let store = Store::in_memory().unwrap();
-    Pc { me, store, id: Hash([0; 32]), n: 0 }
+    Pc { me, store }
 }
 
 thread_local! {
@@ -54,7 +52,7 @@ fuzz_target!(|b: &[u8]| {
     PC.with(|p| {
         let mut now = START;
         let mut room = Room::create(Cx { store: &p.store, me: &p.me, now }, Kind::Room).unwrap();
-        let other = Hash([9; 32]);
+        let other = Hash::of("another device", &[]);
         room.link_up(Cx { store: &p.store, me: &p.me, now }, other);
         for (own, m) in list {
             now += 1000;
