@@ -59,6 +59,24 @@ impl Picture {
         f(&mut to, &s.data, s.stride, range, matrix, YuvConversionMode::Balanced).map_err(say("colours"))
     }
 
+    /// The picture with four bytes a pixel, red first.
+    pub fn rgba(&self) -> Res<Vec<u8>> {
+        let from = yuv::YuvPlanarImage {
+            y_plane: &self.planes[0],
+            y_stride: self.strides[0],
+            u_plane: &self.planes[1],
+            u_stride: self.strides[1],
+            v_plane: &self.planes[2],
+            v_stride: self.strides[2],
+            width: self.width,
+            height: self.height,
+        };
+        let mut to = vec![0; (self.width * self.height * 4) as usize];
+        let (range, matrix) = (YuvRange::Limited, YuvStandardMatrix::Bt709);
+        yuv::yuv420_to_rgba(&from, &mut to, self.width * 4, range, matrix).map_err(say("colours"))?;
+        Ok(to)
+    }
+
     /// The same picture at another size.
     pub fn scale_to(&self, to: &mut Self, width: u32, height: u32, by: &mut fir::Resizer) -> Res<()> {
         to.fit(width, height);

@@ -381,8 +381,7 @@ impl Work {
             let size = (p.width as u16, p.height as u16);
             // The levels that this picture has no size for get the same one.
             for level in (i..3).filter(|n| asked[*n].0 && (*n == i || i + 1 == count)) {
-                let p =
-                    Packet { level: level as u8, seq: l.seq, key, codec: H264, size, at, data: data.clone() };
+                let p = Packet { level: level as u8, seq: l.seq, key, codec: H264, size, at, data: data.clone() };
                 self.line.send(p);
             }
             l.seq += 1;
@@ -507,10 +506,7 @@ mod tests {
     #[test]
     fn plans_fit_the_screen() {
         let of = |q, game, from| plans(q, game, from).iter().map(|p| (p.size, p.fps)).collect::<Vec<_>>();
-        assert_eq!(
-            of(Quality::Auto, true, (2560, 1440)),
-            [((1920, 1080), 60), ((1280, 720), 60), ((852, 480), 30)]
-        );
+        assert_eq!(of(Quality::Auto, true, (2560, 1440)), [((1920, 1080), 60), ((1280, 720), 60), ((852, 480), 30)]);
         assert_eq!(of(Quality::Source, true, (2560, 1440))[0], ((2560, 1440), 60));
         assert_eq!(of(Quality::Auto, false, (900, 500)), [((900, 500), 30)]);
         assert_eq!(lines((1920, 804)), 1080);

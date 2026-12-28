@@ -29,13 +29,7 @@ impl Player {
     /// Calls `new` from its own thread after every picture.
     pub fn with(new: impl Fn() + Send + 'static) -> Res<Self> {
         let (to, from) = sync_channel::<Packet>(40);
-        let me = Self {
-            to,
-            look: Arc::default(),
-            lost: Arc::default(),
-            rate: Arc::default(),
-            height: Arc::default(),
-        };
+        let me = Self { to, look: Arc::default(), lost: Arc::default(), rate: Arc::default(), height: Arc::default() };
         let (look, lost, rate, height) = (me.look.clone(), me.lost.clone(), me.rate.clone(), me.height.clone());
         std::thread::Builder::new()
             .name("play".into())

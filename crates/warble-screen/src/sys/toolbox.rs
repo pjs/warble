@@ -217,8 +217,7 @@ unsafe fn header(f: &CMFormatDescription, i: usize) -> Option<&[u8]> {
     let (mut at, mut n) = (null::<u8>(), 0);
     // SAFETY: the description owns the bytes, and lives as long as the result.
     unsafe {
-        let code =
-            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(f, i, &mut at, &mut n, null_mut(), null_mut());
+        let code = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(f, i, &mut at, &mut n, null_mut(), null_mut());
         (code == 0 && !at.is_null()).then(|| std::slice::from_raw_parts(at, n))
     }
 }

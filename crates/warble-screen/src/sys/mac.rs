@@ -208,8 +208,7 @@ fn filter(c: &SCShareableContent, id: &str) -> Option<(Retained<SCContentFilter>
         } else {
             let d = c.displays().iter().find(|d| d.displayID() == n)?;
             let by = scale_of(&d);
-            let f =
-                SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::new());
+            let f = SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::new());
             Some((f, ((d.width() as f64 * by) as u32, (d.height() as f64 * by) as u32)))
         }
     }

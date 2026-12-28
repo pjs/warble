@@ -13,12 +13,11 @@ pub mod find;
 #[cfg(feature = "capture")]
 mod sys;
 
+#[cfg(feature = "capture")]
+pub use find::{Found, Kind, What};
 pub use picture::{Picture, Shot};
 pub use play::Player;
 pub use share::{Line, Look, News, Packet, Quality, Share, Shown};
-#[cfg(feature = "capture")]
-pub use find::{Found, Kind, What};
-
 
 /// What can go wrong, in words for the log.
 pub type Res<T> = Result<T, String>;

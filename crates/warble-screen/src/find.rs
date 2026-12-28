@@ -100,9 +100,33 @@ pub(crate) fn is_game_path(path: &str) -> bool {
 pub(crate) fn fills_screens(app: &str) -> bool {
     let a = app.to_lowercase();
     let others = [
-        "firefox", "chrom", "brave", "edge", "opera", "vivaldi", "safari", "vlc", "mpv", "totem", "celluloid", "kodi",
-        "plex", "spotify", "code", "explorer", "obs", "teams", "zoom", "powerpnt", "soffice", "terminal", "remmina",
-        "mstsc", "photos", "video.ui", "warble",
+        "firefox",
+        "chrom",
+        "brave",
+        "edge",
+        "opera",
+        "vivaldi",
+        "safari",
+        "vlc",
+        "mpv",
+        "totem",
+        "celluloid",
+        "kodi",
+        "plex",
+        "spotify",
+        "code",
+        "explorer",
+        "obs",
+        "teams",
+        "zoom",
+        "powerpnt",
+        "soffice",
+        "terminal",
+        "remmina",
+        "mstsc",
+        "photos",
+        "video.ui",
+        "warble",
     ];
     others.iter().any(|o| a.contains(o))
 }

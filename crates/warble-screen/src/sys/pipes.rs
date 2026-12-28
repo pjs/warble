@@ -41,7 +41,10 @@ impl Drop for Running {
 }
 
 /// Runs `work` in a thread. It calls `ready` when it is set up, and then runs the loop until it is told to stop.
-fn run(name: &str, work: impl FnOnce(&pw::main_loop::MainLoopRc) -> Res<Box<dyn std::any::Any>> + Send + 'static) -> Res<Running> {
+fn run(
+    name: &str,
+    work: impl FnOnce(&pw::main_loop::MainLoopRc) -> Res<Box<dyn std::any::Any>> + Send + 'static,
+) -> Res<Running> {
     let (stop, stopped) = pw::channel::channel::<()>();
     let (tx, rx) = mpsc::channel();
     let thread = std::thread::Builder::new()

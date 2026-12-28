@@ -286,11 +286,10 @@ fn work(x: &X, what: &What, slot: &Slot, stop: &AtomicBool, mem: &mut Option<Sha
             old.free(x);
         }
         let Some(m) = mem else { continue };
-        let got = x
-            .c
-            .shm_get_image(from, left, top, w, h, !0, ImageFormat::Z_PIXMAP.into(), m.seg, 0)
-            .map_err(say("X11"))?
-            .reply();
+        let got =
+            x.c.shm_get_image(from, left, top, w, h, !0, ImageFormat::Z_PIXMAP.into(), m.seg, 0)
+                .map_err(say("X11"))?
+                .reply();
         if let Some(p) = pixmap {
             let _ = x.c.free_pixmap(p);
         }
@@ -300,12 +299,12 @@ fn work(x: &X, what: &What, slot: &Slot, stop: &AtomicBool, mem: &mut Option<Sha
         }
         let origin = match what {
             What::Screen(r) => (r.0, r.1),
-            What::Window(win) => x
-                .c
-                .translate_coordinates(*win, x.root, 0, 0)
-                .ok()
-                .and_then(|t| t.reply().ok())
-                .map_or((0, 0), |t| (t.dst_x, t.dst_y)),
+            What::Window(win) => {
+                x.c.translate_coordinates(*win, x.root, 0, 0)
+                    .ok()
+                    .and_then(|t| t.reply().ok())
+                    .map_or((0, 0), |t| (t.dst_x, t.dst_y))
+            }
         };
         let hand = x.c.xfixes_get_cursor_image().ok().and_then(|c| c.reply().ok());
         let at = hand.as_ref().map_or((0, 0, 0), |c| (c.x - origin.0, c.y - origin.1, c.cursor_serial));
