@@ -194,7 +194,8 @@ Warble isn’t signed by Microsoft or Apple, so your system checks with you the 
 - **Windows:** on the blue SmartScreen window, choose **More info**, then **Run anyway**. Smart App Control blocks it
   completely on some PCs.
 - **macOS:** open Warble once, then go to **System Settings**, **Privacy & Security** and choose **Open Anyway**.
-- **Linux:** allow the AppImage to run, or install the `.deb` on Ubuntu and Debian.
+- **Linux:** allow the AppImage to run, or install the `.deb`. Warble needs Ubuntu 24.04, Debian 13, or another
+  system from 2024 or later.
 
 Each [release](https://github.com/pjs/warble/releases/latest) shows how to check that your download was built from this code.
 

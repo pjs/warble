@@ -49,11 +49,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # What is built on an old Linux runs on every newer one.
         include:
           - { name: Windows, os: windows-2025, channel: windows-x64, python: python }
           - { name: macOS, os: macos-26, channel: macos, python: python3 }
-          - { name: Linux, os: ubuntu-22.04, channel: linux-x64, python: python3 }
+          - { name: Linux, os: ubuntu-24.04, channel: linux-x64, python: python3 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     defaults:
@@ -95,6 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # What is built on an old Linux runs on every newer one.
         include:
           - { arch: x86_64, os: ubuntu-22.04 }
           - { arch: aarch64, os: ubuntu-22.04-arm }
