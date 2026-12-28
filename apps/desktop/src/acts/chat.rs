@@ -21,6 +21,14 @@ fn file(m: &Msg, at: usize) -> Option<&File> {
     }
 }
 
+/// What follows the name of a command, if the text starts with it.
+fn after<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let start = text.get(..name.len())?;
+    let rest = &text[name.len()..];
+    let whole = rest.is_empty() || rest.starts_with(char::is_whitespace);
+    (whole && start.to_lowercase() == name).then(|| rest.trim())
+}
+
 impl App {
     // ---- writing ----
 
@@ -42,8 +50,11 @@ impl App {
             .flatten()
             .map(str::to_lowercase);
         if let Some(name) = done {
-            let known = bots::commands(self, &id).into_iter().find(|(_, x)| x.name == name && !x.params.is_empty());
-            if let Some((bot, x)) = known {
+            let all = bots::commands(self, &id);
+            // Unless it could still become a longer one, such as `/poll start` after `/poll`.
+            let longer = all.iter().any(|(_, x)| x.name.strip_prefix(&name).is_some_and(|r| r.starts_with(' ')));
+            let known = all.into_iter().find(|(_, x)| x.name == name && !x.params.is_empty());
+            if let Some((bot, x)) = known.filter(|_| !longer) {
                 return self.pick_command(c, &bot, &x, None);
             }
         }
@@ -237,11 +248,11 @@ impl App {
         }
         if conv.files.is_empty() && !text.contains('\n') {
             if let Some(rest) = text.strip_prefix('/') {
-                let (name, first) =
-                    rest.split_once(char::is_whitespace).map_or((rest, None), |(a, b)| (a, Some(b.trim())));
-                let name = name.to_lowercase();
-                if let Some((bot, x)) = bots::commands(self, &id).into_iter().find(|(_, x)| x.name == name) {
-                    return self.pick_command(c, &bot, &x, first);
+                // The longest name wins, so that `/poll start` isn't taken for `/poll`.
+                let all = bots::commands(self, &id);
+                let found = all.iter().filter_map(|(bot, x)| Some((bot, x, after(rest, &x.name)?)));
+                if let Some((bot, x, first)) = found.max_by_key(|(_, x, _)| x.name.len()) {
+                    return self.pick_command(c, bot, x, Some(first).filter(|f| !f.is_empty()));
                 }
             }
         }
@@ -499,5 +510,20 @@ impl App {
     /// The same, or you have written to each other.
     pub fn met(&self, who: &Id) -> bool {
         self.knows(who) || self.chat(&dm(who)).is_some_and(Chat::has_words)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_more_than_one_word() {
+        assert_eq!(after("poll end", "poll end"), Some(""));
+        assert_eq!(after("Poll Start  Chess or Go? ", "poll start"), Some("Chess or Go?"));
+        assert_eq!(after("poll start now", "poll"), Some("start now"));
+        assert_eq!(after("polls", "poll"), None);
+        assert_eq!(after("pol", "poll"), None);
+        assert_eq!(after("é", "p"), None);
     }
 }

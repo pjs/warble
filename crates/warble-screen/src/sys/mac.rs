@@ -144,12 +144,12 @@ pub fn list() -> Res<Vec<Found>> {
                     still: None,
                 });
             }
-            for (i, d) in c.displays().iter().enumerate() {
+            for d in c.displays().iter() {
                 let by = scale_of(&d);
                 all.push(Found {
                     id: format!("s:{}", d.displayID()),
                     kind: Kind::Screen,
-                    title: format!("{}", i + 1),
+                    title: String::new(),
                     app: String::new(),
                     size: ((d.width() as f64 * by) as u32, (d.height() as f64 * by) as u32),
                     still: None,

@@ -704,6 +704,7 @@ scan-a-code = Scan a code
 scan-or-type-a-code-from-a-device-you-use = Scan or type a code from a device you use
 scan-the-qr-code-instead = Scan the QR code instead
 screen = Screen
+screen-n = Screen { $n }
 screen-sharing = Screen sharing
 screens = Screens
 search = Search

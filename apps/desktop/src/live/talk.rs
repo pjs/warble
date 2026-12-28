@@ -466,9 +466,11 @@ impl Live {
                 vec![]
             });
             let was: Vec<crate::model::Source> = a.sources.iter().map(|s| s.kind).collect();
+            let mut screens = 0;
             a.sources = l
                 .into_iter()
                 .map(|f| {
+                    screens += usize::from(f.kind == warble_screen::Kind::Screen);
                     let pick = f.id == warble_screen::find::PICK;
                     let size = if f.size.0 > 0 { format!("{} × {}", f.size.0, f.size.1) } else { String::new() };
                     Shareable {
@@ -479,7 +481,11 @@ impl Live {
                             warble_screen::Kind::Screen => Source::Screen,
                         },
                         about: if f.app.is_empty() || f.app == f.title { size } else { f.app },
-                        title: if pick { t!("Screen") } else { f.title },
+                        title: match f.kind {
+                            _ if pick => t!("Screen"),
+                            warble_screen::Kind::Screen => t!("Screen {n}", n = screens),
+                            _ => f.title,
+                        },
                         still: f.still.and_then(|s| {
                             let mut p = warble_screen::Picture::new(s.width, s.height);
                             p.read(&s).ok()?;

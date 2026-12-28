@@ -12,7 +12,7 @@ use warble_sync::members::{Bot, Did, Kind};
 use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
-use crate::files::SMALL;
+use crate::files::{SMALL, plain_name};
 use crate::node::{Node, Place};
 use crate::papers::Version;
 use crate::people::clean;
@@ -218,7 +218,7 @@ impl Node {
                 }
                 return Ok(());
             }
-            What::Say { text, re, ask, .. } => {
+            What::Say { text, re, files, ask, .. } => {
                 self.note_files(room, &op.hash, who, what)?;
                 self.note_flood(room, who, op);
                 if own || op.seen {
@@ -231,7 +231,13 @@ impl Node {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows <= self.now && !self.is_blocked(who) {
                     let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
-                    self.tell_of(room, who, &op.hash, text, at_you);
+                    // Without any words, it says what came.
+                    let what = match (text.trim(), ask, files.first()) {
+                        ("", Some(q), _) => clean(&q.title, 200),
+                        ("", _, Some(f)) => plain_name(&f.name),
+                        _ => text.clone(),
+                    };
+                    self.tell_of(room, who, &op.hash, &what, at_you);
                     if self.looking == Some(*room) {
                         self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                         self.read_mark(room)?;

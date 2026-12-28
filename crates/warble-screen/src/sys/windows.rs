@@ -119,7 +119,7 @@ pub fn list() -> Res<Vec<Found>> {
         all.push(Found {
             id: format!("s:{}", m.as_raw_hmonitor() as usize),
             kind: Kind::Screen,
-            title: m.name().unwrap_or_default(),
+            title: String::new(),
             app: String::new(),
             size,
             still: still(None, (i.rcMonitor.left, i.rcMonitor.top), size),

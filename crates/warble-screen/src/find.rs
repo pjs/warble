@@ -24,6 +24,7 @@ pub struct Found {
     /// Names it until it closes.
     pub id: String,
     pub kind: Kind,
+    /// Empty for a screen.
     pub title: String,
     /// The program it belongs to.
     pub app: String,

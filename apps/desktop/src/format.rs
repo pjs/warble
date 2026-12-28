@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+use crate::model::{Att, Msg};
+
 /// A stretch of a line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Piece {
@@ -156,7 +158,20 @@ fn lines<'a>(text: &'a str, out: &mut Vec<Block<'a>>) {
     }
 }
 
-/// A message on one line, without its marks.
+/// A message on one line. Without any words, it is what came with it.
+pub fn line(m: &Msg) -> String {
+    let text = plain(&m.text);
+    match m.files.first() {
+        Some(a) if text.is_empty() => match a {
+            Att::File(f) | Att::Picture(f) | Att::Clip(f) => f.name.clone(),
+            Att::Link(l) => l.url.clone(),
+            Att::Ask(q) => q.title.clone(),
+        },
+        _ => text,
+    }
+}
+
+/// Text on one line, without its marks.
 pub fn plain(text: &str) -> String {
     let mut out = String::new();
     for b in blocks(text) {

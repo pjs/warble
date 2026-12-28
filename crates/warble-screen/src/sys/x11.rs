@@ -141,11 +141,11 @@ pub fn list() -> Res<Vec<Found>> {
             still: x.still(w, 0, 0, g.width, g.height),
         });
     }
-    for (i, (name, r)) in screens(&x).into_iter().enumerate() {
+    for (i, r) in screens(&x).into_iter().enumerate() {
         all.push(Found {
             id: format!("s:{i}"),
             kind: Kind::Screen,
-            title: name,
+            title: String::new(),
             app: String::new(),
             size: (r.2.into(), r.3.into()),
             still: x.still(x.root, r.0, r.1, r.2, r.3),
@@ -156,15 +156,12 @@ pub fn list() -> Res<Vec<Found>> {
 
 type Rect = (i16, i16, u16, u16);
 
-fn screens(x: &X) -> Vec<(String, Rect)> {
+fn screens(x: &X) -> Vec<Rect> {
     let found = x.c.randr_get_monitors(x.root, true).ok().and_then(|m| m.reply().ok());
-    let mut all: Vec<(String, Rect)> = vec![];
-    for m in found.map(|m| m.monitors).unwrap_or_default() {
-        let name = x.c.get_atom_name(m.name).ok().and_then(|n| n.reply().ok()).map(|n| n.name).unwrap_or_default();
-        all.push((String::from_utf8_lossy(&name).into_owned(), (m.x, m.y, m.width, m.height)));
-    }
+    let mut all: Vec<Rect> =
+        found.map(|m| m.monitors).unwrap_or_default().iter().map(|m| (m.x, m.y, m.width, m.height)).collect();
     if all.is_empty() {
-        all.push((String::new(), (0, 0, x.size.0, x.size.1)));
+        all.push((0, 0, x.size.0, x.size.1));
     }
     all
 }
@@ -223,7 +220,7 @@ pub fn watch(id: &str, slot: Arc<Slot>) -> Res<(Running, Option<u32>)> {
     let n: u32 = n.parse().map_err(|_| "no such window")?;
     let what = match kind {
         "x" => What::Window(n),
-        _ => What::Screen(screens(&x).get(n as usize).ok_or("no such screen")?.1),
+        _ => What::Screen(*screens(&x).get(n as usize).ok_or("no such screen")?),
     };
     let pid = if let What::Window(w) = what {
         let _ = x.c.composite_redirect_window(w, Redirect::AUTOMATIC).map(|c| c.ignore_error());

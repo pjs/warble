@@ -419,7 +419,7 @@ fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<El<Ap
                 .label(t!("Jump to the message"))
                 .kid(face_in(a, &r.who, chat, 16.0))
                 .kid(span("b5").css("flex:none").kid(name(&r.who)))
-                .kid(span("el").kid(format::plain(&r.text)))
+                .kid(span("el").kid(format::line(r)))
                 .click(move |a, cx| a.jump(cx, &c, &id)),
         );
     }
@@ -1105,14 +1105,16 @@ pub fn offer(a: &App, id: &Id) -> Offer {
             return Offer::Emoji(at, l);
         }
     }
-    if let Some(w) = c.draft.strip_prefix('/').filter(|w| w.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+    // A name can have more than one word, such as `/poll start`.
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ');
+    if let Some(w) = c.draft.strip_prefix('/').filter(|w| !w.starts_with(' ') && w.chars().all(part)) {
         let w = w.to_lowercase();
         let all = bots::commands(a, id);
         let l: Vec<_> = all.iter().filter(|(_, c)| c.name.starts_with(&w)).cloned().collect();
         if !l.is_empty() {
             return Offer::Commands(l);
         }
-        if !w.is_empty() {
+        if !w.is_empty() && !w.contains(' ') {
             let nap = bots::here(a, id).into_iter().find(|u| {
                 let p = a.person(u);
                 !a.up(u) && p.bot.as_ref().is_some_and(|b| b.commands.iter().any(|c| c.name.starts_with(&w)))
@@ -1224,7 +1226,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
                     .kid(t!("Replying to "))
                     .kid(Element::new("b", "").css("color:var(--t1);font-weight:600").kid(a.name_in(&r.who, id)))
                     .kid(" ")
-                    .kid(span("t3").kid(format::plain(&r.text))),
+                    .kid(span("t3").kid(format::line(r))),
             )
             .kid(ib_s("x", 14.0, t!("Cancel reply")).click(|a, _| {
                 let c = a.cur.clone();
