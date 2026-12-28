@@ -202,7 +202,7 @@ fn a_bot_on_another_machine() {
 #[ignore = "needs another version of Warble"]
 fn a_bot_of_another_version() {
     common::log();
-    let mut alice = Pc::person("Alice");
+    let mut alice = Pc::person_outside("Alice");
     let room = alice.make_room("Lab");
     alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
     let code = alice.hear("a code", |e| match e {

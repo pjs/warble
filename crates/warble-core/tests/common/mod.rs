@@ -56,7 +56,12 @@ impl Pc {
     }
 
     pub fn at(name: &str, dir: PathBuf) -> Self {
-        let (core, events) = Core::start(config(dir.clone(), name)).expect("it starts");
+        Self::with(name, config(dir, name))
+    }
+
+    fn with(name: &str, c: Config) -> Self {
+        let dir = c.dir.clone();
+        let (core, events) = Core::start(c).expect("it starts");
         Self {
             name: name.into(),
             core,
@@ -74,11 +79,19 @@ impl Pc {
     }
 
     pub fn person(name: &str) -> Self {
-        let mut p = Self::new(name);
-        p.until("nobody is here", |p| p.fresh);
-        p.send(Cmd::Finish { name: name.into(), face: Pick::Letter });
-        p.until("there is someone", |p| p.me.as_ref().is_some_and(|m| m.name == name));
-        p
+        Self::new(name).set_up()
+    }
+
+    /// Someone whom other programs can find too.
+    pub fn person_outside(name: &str) -> Self {
+        Self::with(name, Config { outside: true, ..config(folder(name), name) }).set_up()
+    }
+
+    fn set_up(mut self) -> Self {
+        self.until("nobody is here", |p| p.fresh);
+        self.send(Cmd::Finish { name: self.name.clone(), face: Pick::Letter });
+        self.until("there is someone", |p| p.me.as_ref().is_some_and(|m| m.name == p.name));
+        self
     }
 
     /// Closes the app and opens it again.

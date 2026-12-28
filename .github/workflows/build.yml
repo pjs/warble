@@ -41,7 +41,7 @@ env:
   WARBLE_FROM: github
   WARBLE_CHANNEL: ${{ inputs.channel || 'stable' }}
   # What a pull request makes is only there to be tried.
-  WARBLE_VERSION: ${{ inputs.version || '0.0.0-test' }}
+  WARBLE_VERSION: ${{ inputs.version || '0.0.1-test' }}
 
 jobs:
   app:
