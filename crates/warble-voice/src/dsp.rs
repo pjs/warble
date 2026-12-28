@@ -3,7 +3,9 @@
 
 //! Small tools for sound.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::PI;
+#[cfg(any(test, feature = "devices"))]
+use std::f32::consts::TAU;
 
 use crate::codec::RATE;
 

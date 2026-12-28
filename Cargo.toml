@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/warble-core", "crates/warble-crypto", "crates/warble-net", "crates/warble-sync", "crates/warble-ui", "crates/warble-voice", "apps/desktop"]
+members = ["crates/warble-core", "crates/warble-crypto", "crates/warble-net", "crates/warble-screen", "crates/warble-sync", "crates/warble-ui", "crates/warble-voice", "apps/desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,5 +31,11 @@ opt-level = 2
 [profile.dev.package.warble-crypto]
 opt-level = 3
 
+[profile.dev.package.warble-screen]
+opt-level = 3
+
 [profile.dev.package.warble-sync]
 opt-level = 2
+
+[profile.dev.package.warble-voice]
+opt-level = 3

@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Linux. On Wayland the desktop lets the person pick and hands over a PipeWire stream. On X11 Warble looks itself.
+
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, mpsc};
+
+use ashpd::desktop::PersistMode;
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+
+use super::pipes::{self, From};
+use super::x11;
+use crate::find::{Found, Kind, PICK};
+use crate::picture::Slot;
+use crate::share::Hear;
+use crate::{Res, say};
+
+pub fn system_picks() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+pub fn allowed() -> bool {
+    true
+}
+
+pub fn list() -> Res<Vec<Found>> {
+    if system_picks() { Ok(vec![]) } else { x11::list() }
+}
+
+pub fn start(id: &str, kind: Kind, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
+    if id == PICK || system_picks() {
+        let p = pick()?;
+        let video = pipes::watch(p.remote, p.node, slot)?;
+        // The desktop doesn't say whose window it is, so all sound but Warble's goes along.
+        let sound = pipes::listen(From::All, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();
+        return Ok(Box::new((video, sound, p.session)));
+    }
+    let (video, pid) = x11::watch(id, slot)?;
+    let from = match pid {
+        Some(p) if kind != Kind::Screen => From::Program(p),
+        _ => From::All,
+    };
+    let sound = pipes::listen(from, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();
+    Ok(Box::new((video, sound)))
+}
+
+struct Picked {
+    node: u32,
+    remote: OwnedFd,
+    /// The desktop stops the stream when this goes.
+    session: Session,
+}
+
+struct Session(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            let _ = s.send(());
+        }
+    }
+}
+
+/// Asks the desktop to let the person pick something. It answers when they have.
+fn pick() -> Res<Picked> {
+    let (tx, rx) = mpsc::channel();
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    std::thread::Builder::new()
+        .name("portal".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => return drop(tx.send(Err(e.to_string()))),
+            };
+            rt.block_on(async {
+                let ask = async {
+                    let p = Screencast::new().await?;
+                    let session = p.create_session(Default::default()).await?;
+                    let modes = p.available_cursor_modes().await.unwrap_or(CursorMode::HIDDEN);
+                    let cursor =
+                        if modes.contains(CursorMode::EMBEDDED) { CursorMode::EMBEDDED } else { CursorMode::HIDDEN };
+                    let what = SelectSourcesOptions::default()
+                        .set_cursor_mode(cursor)
+                        .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+                        .set_multiple(false)
+                        .set_persist_mode(PersistMode::DoNot);
+                    p.select_sources(&session, what).await?;
+                    let got = p.start(&session, None, Default::default()).await?.response()?;
+                    let node = got.streams().first().map(|s| s.pipe_wire_node_id());
+                    let remote = p.open_pipe_wire_remote(&session, Default::default()).await?;
+                    Ok::<_, ashpd::Error>((session, node, remote))
+                };
+                match ask.await {
+                    Ok((session, Some(node), remote)) => {
+                        let _ = tx.send(Ok((node, remote)));
+                        let _ = ended.await;
+                        let _ = session.close().await;
+                    }
+                    Ok((_, None, _)) => drop(tx.send(Err("nothing was picked".into()))),
+                    Err(e) => drop(tx.send(Err(e.to_string()))),
+                }
+            });
+        })
+        .map_err(say("portal"))?;
+    let (node, remote) = rx.recv().map_err(say("portal"))??;
+    Ok(Picked { node, remote, session: Session(Some(end)) })
+}
