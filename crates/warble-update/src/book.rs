@@ -10,7 +10,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use warble_crypto::release::ReleaseKey;
 
-use crate::signed::{Channel, List, News, Notice};
+use crate::signed::{Channel, List, News, Notice, Signed};
 use crate::{LONGEST, Res};
 
 /// The public keys. The root key and the update keys are made and kept by the maintainer, and their public halves go
@@ -27,8 +27,12 @@ const DEAF: i64 = 30 * DAY;
 
 /// How this crate reaches the web.
 pub trait Web {
-    /// Gets a text of at most so many bytes.
-    fn text(&self, address: &str, most: u64) -> Res<String>;
+    /// Gets a file of at most so many bytes.
+    fn get(&self, address: &str, most: u64) -> Res<Vec<u8>>;
+
+    fn text(&self, address: &str, most: u64) -> Res<String> {
+        Ok(String::from_utf8(self.get(address, most)?)?)
+    }
 }
 
 /// Where updates come from.
@@ -268,7 +272,9 @@ impl Book {
 
     fn get(&self, web: &dyn Web, v: &Version) -> Res<Found> {
         let folder = format!("{}/v{v}", self.place.files);
-        let list = self.list(&web.text(&format!("{folder}/checksums.txt"), LONGEST)?)?;
+        let text = web.text(&format!("{folder}/{}", List::FILE), LONGEST)?;
+        let signatures = web.get(&format!("{folder}/{}", List::SIGNATURES), LONGEST)?;
+        let list = self.list(&Signed::join(&text, &signatures))?;
         if list.version != *v {
             return Err("the list is of another version".into());
         }

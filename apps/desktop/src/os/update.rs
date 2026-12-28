@@ -17,7 +17,7 @@ use velopack::sources::UpdateSource;
 use velopack::{UpdateCheck, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset, VelopackAssetFeed};
 use warble_core::papers::Shelf;
 use warble_ui::window::Waker;
-use warble_update::{Book, Channel, Found, List, Res, Web};
+use warble_update::{Book, Channel, Found, LONGEST, List, Res, Web};
 
 use super::{DEV, News, tell};
 use crate::app::{Update, VERSION};
@@ -129,12 +129,12 @@ fn open(dir: &Path) -> Res<Book> {
     Book::open(dir, if DEV { Channel::Dev } else { Channel::Stable }, VERSION, when::now())
 }
 
-/// How the files for this kind of computer are named.
+/// How the files for this kind of computer are named. One build is for every Mac.
 fn kind() -> String {
-    let os = match std::env::consts::OS {
-        "macos" => "mac",
-        o => o,
-    };
+    let os = std::env::consts::OS;
+    if os == "macos" {
+        return "macos".into();
+    }
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -171,7 +171,7 @@ impl Work {
                 Ok(Do::Check) => self.asked = true,
                 Ok(Do::Heard(who, list)) => match self.book.heard(&list, when::now()) {
                     Ok(true) => {
-                        let version = list.lines().find_map(|l| l.strip_prefix("version ")).unwrap_or_default();
+                        let version = List::version_in(&list).unwrap_or_default();
                         self.friends.push((who, version.to_owned()));
                     }
                     Ok(false) => continue,
@@ -275,13 +275,9 @@ impl Net {
         Ok(Self(c))
     }
 
-    fn get(&self, address: &str) -> Res<reqwest::blocking::Response> {
-        Ok(self.0.get(address).send()?.error_for_status()?)
-    }
-
-    /// Gets a file of exactly this size.
-    fn save(&self, address: &str, size: u64, to: &Path) -> Res {
-        let mut from = self.get(address)?.take(size + 1);
+    /// Gets a file of at most this size.
+    fn save(&self, address: &str, most: u64, to: &Path) -> Res {
+        let mut from = self.0.get(address).send()?.error_for_status()?.take(most);
         let mut out = std::fs::File::create(to)?;
         let mut b = vec![0; 1 << 16];
         loop {
@@ -295,11 +291,11 @@ impl Net {
 }
 
 impl Web for Net {
-    fn text(&self, address: &str, most: u64) -> Res<String> {
+    fn get(&self, address: &str, most: u64) -> Res<Vec<u8>> {
         let r = self.0.get(address).timeout(Duration::from_secs(60)).send()?.error_for_status()?;
-        let mut s = String::new();
-        r.take(most).read_to_string(&mut s)?;
-        Ok(s)
+        let mut b = vec![];
+        r.take(most).read_to_end(&mut b)?;
+        Ok(b)
     }
 }
 
@@ -325,7 +321,7 @@ impl UpdateSource for Source {
     ) -> Result<VelopackAssetFeed, velopack::Error> {
         let name = format!("releases.{channel}.json");
         let file = self.of.list.file(&name).map_err(failed)?;
-        let text = self.web.text(&format!("{}/{name}", self.of.folder), file.size + 1).map_err(failed)?;
+        let text = self.web.text(&format!("{}/{name}", self.of.folder), LONGEST).map_err(failed)?;
         if !file.is_bytes(text.as_bytes()) {
             return Err(failed("the feed isn't what was signed"));
         }
@@ -339,7 +335,7 @@ impl UpdateSource for Source {
         _: Option<Sender<i16>>,
     ) -> Result<(), velopack::Error> {
         let file = self.of.list.file(&asset.FileName).map_err(failed)?;
-        self.web.save(&format!("{}/{}", self.of.folder, asset.FileName), file.size, to).map_err(failed)?;
+        self.web.save(&format!("{}/{}", self.of.folder, asset.FileName), asset.Size, to).map_err(failed)?;
         file.is(to).map_err(|e| {
             let _ = std::fs::remove_file(to);
             failed(e)

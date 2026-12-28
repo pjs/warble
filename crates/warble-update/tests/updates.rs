@@ -65,17 +65,26 @@ fn stable() -> &'static Signer {
 }
 
 #[derive(Default)]
-struct Pretend(RefCell<HashMap<String, String>>);
+struct Pretend(RefCell<HashMap<String, Vec<u8>>>);
 
 impl Web for Pretend {
-    fn text(&self, address: &str, _: u64) -> Res<String> {
+    fn get(&self, address: &str, _: u64) -> Res<Vec<u8>> {
         self.0.borrow().get(address).cloned().ok_or_else(|| format!("there is nothing at {address}").into())
     }
 }
 
 impl Pretend {
     fn put(&self, address: &str, text: String) {
-        self.0.borrow_mut().insert(address.into(), text);
+        self.0.borrow_mut().insert(address.into(), text.into_bytes());
+    }
+
+    /// A release is on the web as two files.
+    fn put_list(&self, version: &str, of: &str) {
+        let whole = list(of);
+        let (text, signatures) = whole.split_once("signature\n").unwrap();
+        self.put(&format!("https://a/files/v{version}/{}", List::FILE), text.into());
+        let signatures = BASE64.decode(signatures.trim().as_bytes()).unwrap();
+        self.0.borrow_mut().insert(format!("https://a/files/v{version}/{}", List::SIGNATURES), signatures);
     }
 }
 
@@ -92,7 +101,7 @@ fn dir(name: &str) -> PathBuf {
 
 fn list(version: &str) -> String {
     let hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    stable().sign(&format!("{}\nchannel stable\nversion {version}\nfile {hash} 4 a file.txt\n", List::WHAT))
+    stable().sign(&format!("{}\n# channel stable\n# version {version}\n{hash}  a file.txt\n", List::WHAT))
 }
 
 fn news(number: u32, offers: &str) -> String {
@@ -110,8 +119,8 @@ fn it_finds_what_the_website_offers() {
 
     // One is paused, so everyone gets the one before it.
     web.put("https://a/news/stable.txt", news(4, "offer 0.1.0 100\noffer 0.1.1 100\noffer 0.1.2 0\n"));
-    web.put("https://a/files/v0.1.0/checksums.txt", list("0.1.0"));
-    web.put("https://a/files/v0.1.1/checksums.txt", list("0.1.1"));
+    web.put_list("0.1.0", "0.1.0");
+    web.put_list("0.1.1", "0.1.1");
     let f = b.check(&web, 2).unwrap().unwrap();
     assert_eq!((f.list.version.to_string().as_str(), f.folder.as_str()), ("0.1.1", "https://a/files/v0.1.1"));
     assert!(b.own().is_some());
@@ -135,7 +144,7 @@ fn it_finds_what_the_website_offers() {
     web.put("https://a/news/stable.txt", news(3, "offer 0.1.9 100\n"));
     assert!(b.check(&web, 5).is_err());
     web.put("https://a/news/stable.txt", news(5, "offer 0.1.9 100\n"));
-    web.put("https://a/files/v0.1.9/checksums.txt", list("0.1.1"));
+    web.put_list("0.1.9", "0.1.1");
     assert!(b.check(&web, 5).is_err());
     std::fs::remove_dir_all(&d).unwrap();
 }

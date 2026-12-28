@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
-//! The texts that are signed. They are plain lines, so that anyone can read them and check a file by hand.
+//! The texts that are signed. They are plain lines, so that anyone can read them, and the list of a release is one that
+//! `sha256sum --check` understands.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -51,6 +52,11 @@ pub struct Signed {
 }
 
 impl Signed {
+    /// Puts a text together with its signatures, which are two files on the web.
+    pub fn join(text: &str, signatures: &[u8]) -> String {
+        format!("{}{MARK}{}\n", text.strip_suffix('\n').unwrap_or(text), BASE64.encode(signatures))
+    }
+
     /// Checks a text that says it is `what`, such as `warble release 1`. Nothing of it is looked at before that.
     pub fn open(whole: &str, what: &str, key: &ReleaseKey) -> Res<Self> {
         if whole.len() as u64 > LONGEST {
@@ -72,7 +78,7 @@ impl Signed {
 
     /// Its lines after the first: a word, and what comes after it.
     fn lines(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.text.lines().skip(1).filter(|l| !l.is_empty()).map(|l| l.split_once(' ').unwrap_or((l, "")))
+        words(&self.text).skip(1)
     }
 
     fn channel(&self, channel: Channel) -> Res {
@@ -88,10 +94,14 @@ impl Signed {
     }
 }
 
+fn words(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let lines = text.lines().filter(|l| !l.is_empty());
+    lines.map(|l| l.strip_prefix("# ").unwrap_or(l)).map(|l| l.split_once(' ').unwrap_or((l, "")))
+}
+
 /// One file of a release.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct File {
-    pub size: u64,
     pub sha256: String,
 }
 
@@ -99,9 +109,6 @@ impl File {
     /// Whether what is on the disk is exactly this.
     pub fn is(&self, path: &Path) -> Res {
         let mut f = std::fs::File::open(path)?;
-        if f.metadata()?.len() != self.size {
-            return Err("it has another size than the signed list says".into());
-        }
         let (mut hash, mut b) = (Sha256::new(), vec![0; 1 << 16]);
         loop {
             match f.read(&mut b)? {
@@ -113,7 +120,7 @@ impl File {
     }
 
     pub fn is_bytes(&self, b: &[u8]) -> bool {
-        b.len() as u64 == self.size && HEXLOWER.encode(&Sha256::digest(b)) == self.sha256
+        HEXLOWER.encode(&Sha256::digest(b)) == self.sha256
     }
 }
 
@@ -126,26 +133,30 @@ pub struct List {
 }
 
 impl List {
-    pub const WHAT: &str = "warble release 1";
+    /// The first line. What isn't a file is a comment for `sha256sum`.
+    pub const WHAT: &str = "# warble release 1";
+    /// Its name among the files of a release. The signatures are next to it, one after the other.
+    pub const FILE: &str = "SHA256SUMS.txt";
+    pub const SIGNATURES: &str = "SHA256SUMS.txt.sigs";
 
     pub fn open(whole: &str, channel: Channel, key: &ReleaseKey) -> Res<Self> {
         let signed = Signed::open(whole, Self::WHAT, key)?;
         signed.channel(channel)?;
         let (mut version, mut files) = (None, BTreeMap::new());
         for (k, v) in signed.lines() {
-            match k {
-                "version" => version = Some(Version::parse(v)?),
-                "file" => {
-                    let mut p = v.splitn(3, ' ');
-                    let (Some(sha256), Some(size), Some(name)) = (p.next(), p.next(), p.next()) else {
-                        return Err("a line of the list is damaged".into());
-                    };
-                    files.insert(name.to_owned(), File { size: size.parse()?, sha256: sha256.to_owned() });
-                }
-                _ => {}
+            if k == "version" {
+                version = Some(Version::parse(v)?);
+            } else if k.len() == 64 {
+                let name = v.strip_prefix([' ', '*']).ok_or("a line of the list is damaged")?;
+                files.insert(name.to_owned(), File { sha256: k.to_owned() });
             }
         }
         Ok(Self { version: version.ok_or("the list has no version")?, files, signed })
+    }
+
+    /// The version that a list says it is of, whether that is true or not.
+    pub fn version_in(whole: &str) -> Option<&str> {
+        words(whole).find(|(k, _)| *k == "version").map(|(_, v)| v)
     }
 
     pub fn file(&self, name: &str) -> Res<&File> {
