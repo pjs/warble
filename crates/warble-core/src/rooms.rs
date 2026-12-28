@@ -441,7 +441,7 @@ impl Node {
             }
         }
         // The devices' own group starts over, too, because a thief may still be in the old one.
-        let me = account.me();
+        let me = account.me()?;
         account.own = Self::start_own(&self.store, &me, self.now)?;
         let old_own = std::mem::replace(&mut self.account.own, account.own);
         account.save(&self.store)?;

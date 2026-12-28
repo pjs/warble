@@ -52,6 +52,19 @@ fn what_people_do_with_messages() {
 }
 
 #[test]
+fn both_find_each_other_again() {
+    let (alice, bob, room) = two(false);
+    let (a, b) = (alice.id(), bob.id());
+    let (mut alice, mut bob) = (alice.again(), bob.again());
+    alice.until("he is back", |p| p.people.get(&b).is_some_and(|b| b.online));
+    bob.until("she is back", |p| p.people.get(&a).is_some_and(|a| a.online));
+    alice.say(room, "still there?");
+    bob.reads(room, "still there?");
+    bob.say(room, "of course");
+    alice.reads(room, "of course");
+}
+
+#[test]
 fn newcomers_learn_the_names() {
     let (mut alice, bob, room) = two(false);
     let link = alice.invite(room, false);

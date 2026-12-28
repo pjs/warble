@@ -293,7 +293,7 @@ impl Node {
         let own = Secrets::of(&master, false);
         let person = master.person();
         let mut a = Account::new(person.clone(), &own.key(), master.copy().public(), &self.machine, clock());
-        a.own = Self::start_own(&store, &a.me(), clock())?;
+        a.own = Self::start_own(&store, &a.me()?, clock())?;
         a.bot = Some(self.me.id);
         let card = BotCard { owner: self.me.id, bot: person.id(), made: clock() };
         let card = Signed::new(&secrets.key(), Use::Bot, card);

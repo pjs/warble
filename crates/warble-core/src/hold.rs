@@ -549,7 +549,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     let mut cards: Vec<DeviceCard> = vec![];
     let mut lost = vec![];
     let mut a = Account::new(b.person, &b.secrets.key(), was.copy, &c.machine, clock());
-    let me = a.me();
+    let me = a.me()?;
     for (n, id) in rooms {
         if id == was.own {
             for op in store.of_kind(n, OpKind::Keep)? {

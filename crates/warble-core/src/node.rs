@@ -261,7 +261,7 @@ impl Node {
         shelf: crate::papers::Shared,
     ) -> Res<(Self, warble_net::Incoming, mpsc::UnboundedReceiver<Job>)> {
         let account = Account::load(&store)?.ok_or("nobody is signed in")?;
-        let me = account.me();
+        let me = account.me()?;
         let options = Options {
             address: account.address,
             device: me.device,

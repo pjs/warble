@@ -1477,7 +1477,7 @@ fn recover(c: &Config, store: &Store, words: &str) -> Res {
 /// Makes this device one of a person's, with a new group for their devices.
 pub fn settle_in(c: &Config, store: &Store, person: Person, s: &Secrets, copy: Vec<u8>) -> Res {
     let mut a = Account::new(person, &s.key(), copy, &c.machine, clock());
-    a.own = Node::start_own(store, &a.me(), clock())?;
+    a.own = Node::start_own(store, &a.me()?, clock())?;
     account::keep(store, &Kept::lock(s, None)?)?;
     a.save(store)
 }
@@ -1492,7 +1492,7 @@ impl Found {
     fn settle(self, store: &Store) -> Res {
         match self {
             Self::Device(mut a, s, w) => {
-                let me = a.me();
+                let me = a.me()?;
                 let cx = warble_sync::room::Cx { store, me: &me, now: clock() };
                 a.own = Room::enter(cx, w.changes)?.id;
                 for (d, h) in w.near {
@@ -1502,7 +1502,7 @@ impl Found {
                 a.save(store)
             }
             Self::Bot(mut a, s, g) => {
-                let me = a.me();
+                let me = a.me()?;
                 a.own = Node::start_own(store, &me, clock())?;
                 a.bot = Some(g.owner.id());
                 for w in g.rooms {

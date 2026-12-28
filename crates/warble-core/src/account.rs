@@ -28,6 +28,8 @@ pub struct Badge {
 pub struct Account {
     pub person: Person,
     pub device: Seed,
+    /// The key that signs in the encryption groups. They only know this one, so it stays the same.
+    member: Vec<u8>,
     pub address: [u8; 32],
     pub card: Signed<DeviceCard>,
     pub badge: Signed<Badge>,
@@ -136,6 +138,7 @@ impl Account {
             card: Signed::new(identity, Use::Device, card),
             badge: Signed::new(identity, Use::Device, badge),
             person,
+            member: pack(&MemberKey::new(device_id(key.public()), &key)),
             device,
             address,
             copy,
@@ -144,17 +147,16 @@ impl Account {
         }
     }
 
-    pub fn me(&self) -> Me {
+    pub fn me(&self) -> Res<Me> {
         let key = Key::from_seed(&self.device);
-        let device = device_id(key.public());
-        Me {
+        Ok(Me {
             person: self.person.clone(),
             id: self.person.id(),
-            device,
-            member: MemberKey::new(device, &key),
+            device: device_id(key.public()),
+            member: unpack(&self.member).map_err(|_| "the keys of this device are damaged")?,
             key,
             card: self.card.clone(),
-        }
+        })
     }
 
     pub fn load(store: &Store) -> Res<Option<Self>> {
