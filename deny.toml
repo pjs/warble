@@ -14,7 +14,7 @@ allow = [
   "MPL-2.0", "Unicode-3.0", "CDLA-Permissive-2.0",
   "GPL-3.0-or-later",
   # These give up every right, as SQLite does with its blessing.
-  "0BSD", "CC0-1.0", "Unlicense", "blessing",
+  "0BSD", "CC0-1.0", "Unlicense", "WTFPL", "blessing",
 ]
 
 [advisories]
