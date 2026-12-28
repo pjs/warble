@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! What the screens ask the rest of the app to do.
+
+use std::path::PathBuf;
+
+use crate::app::Prefs;
+use crate::model::{Id, Notify, Role};
+
+#[derive(Clone, Debug)]
+pub enum Cmd {
+    // ---- the app itself ----
+    Prefs(Box<Prefs>),
+    /// Installs the update that is ready and starts again.
+    Restart,
+    CheckUpdates,
+    /// Opens the date and time settings of the system.
+    FixClock,
+    /// Opens the privacy settings of the system for the mic or the screen.
+    OpenSystemSettings(&'static str),
+    InstallTalkHelper,
+    RemoveTalkHelper,
+    /// Hides the window and keeps running.
+    Hide,
+    Quit,
+
+    // ---- who you are ----
+    Finish {
+        name: String,
+        face: Picked,
+    },
+    Name(String),
+    Face(Picked),
+    Status {
+        text: String,
+        /// How long it stays, in hours, or until midnight for 0.
+        hours: Option<u32>,
+    },
+    /// Asks for the 24 words.
+    Seed,
+    /// The words were written down. The passphrase locks them on this computer, where the system has no lock of its own.
+    SeedSaved(Option<String>),
+    Unlock(String),
+    Recover(String),
+    /// Signs in with the words that another device shows.
+    LinkHere(String),
+    /// Shows a code for another device to use.
+    LinkOther,
+    /// The digits that the other device shows.
+    LinkDigits(String),
+    StopLinking,
+    KeepDevice(Id),
+    RemoveDevice(Id),
+    NewAddress,
+    NewIdentity(String),
+    Export {
+        path: PathBuf,
+        history: bool,
+        pass: Option<String>,
+    },
+    Restore {
+        path: PathBuf,
+        secret: String,
+    },
+    /// How big the history would be in a backup.
+    Weigh,
+
+    // ---- rooms ----
+    MakeRoom {
+        name: String,
+        icon: Picked,
+    },
+    /// Reads what an invite link says, without talking to anyone.
+    ReadInvite(String),
+    Join {
+        link: String,
+        name: String,
+        face: Picked,
+    },
+    StopJoining,
+    LeaveRoom {
+        room: Id,
+        delete: bool,
+    },
+    DeleteRoom(Id),
+    Room {
+        room: Id,
+        what: RoomSet,
+    },
+    Nick {
+        room: Id,
+        name: String,
+        face: Option<Picked>,
+    },
+    Notify {
+        room: Id,
+        what: Notify,
+    },
+    SetRole {
+        room: Id,
+        who: Id,
+        role: Role,
+    },
+    HandOver {
+        room: Id,
+        who: Id,
+        words: String,
+    },
+    /// Takes or refuses a room that its owner hands over to you.
+    TakeOver {
+        room: Id,
+        yes: bool,
+    },
+    Invite {
+        room: Id,
+        history: bool,
+    },
+    Invites(Id),
+    TurnOff {
+        room: Id,
+        invite: Id,
+    },
+    LetIn {
+        room: Id,
+        who: Id,
+        yes: bool,
+    },
+    Remove {
+        room: Id,
+        who: Vec<Id>,
+        /// Takes back what they sent since this time, in milliseconds.
+        since: Option<i64>,
+    },
+    ShareHistory {
+        room: Id,
+        who: Id,
+        from: Id,
+    },
+    RoomCode(Id),
+    /// Goes on without the people whose Warble is too old.
+    MoveRoomOn {
+        room: Id,
+    },
+    AddEmoji {
+        room: Id,
+        name: String,
+        picture: PathBuf,
+    },
+    DeleteEmoji {
+        room: Id,
+        name: String,
+    },
+    TestRelay(String),
+
+    // ---- people ----
+    MyLink,
+    NewDmLink,
+    /// Writes to the person behind a link.
+    Knock(String),
+    Request {
+        who: Id,
+        yes: bool,
+    },
+    Block {
+        who: Id,
+        yes: bool,
+    },
+    SafetyNumber(Id),
+    Verified {
+        who: Id,
+        yes: bool,
+    },
+    Volume {
+        who: Id,
+        percent: u32,
+    },
+    Hush {
+        who: Id,
+        yes: bool,
+    },
+    QuietBot {
+        who: Id,
+        yes: bool,
+    },
+    /// Who holds your messages while you are away.
+    HoldMessages(Option<Id>),
+
+    // ---- messages ----
+    Post {
+        chat: Id,
+        text: String,
+        re: Option<Id>,
+        files: Vec<PathBuf>,
+    },
+    Edit {
+        chat: Id,
+        msg: Id,
+        text: String,
+    },
+    Delete {
+        chat: Id,
+        msg: Id,
+    },
+    React {
+        chat: Id,
+        msg: Id,
+        emoji: String,
+        yes: bool,
+    },
+    Read(Id),
+    Draft {
+        chat: Id,
+        text: String,
+    },
+    Older(Id),
+    /// Loads the messages around one that is not here yet.
+    Around {
+        chat: Id,
+        msg: Id,
+    },
+    Search {
+        text: String,
+        chat: Option<Id>,
+    },
+    GetFile {
+        chat: Id,
+        msg: Id,
+        at: usize,
+    },
+    OpenFile {
+        chat: Id,
+        msg: Id,
+        at: usize,
+    },
+    ShowFile {
+        chat: Id,
+        msg: Id,
+        at: usize,
+    },
+    SaveFile {
+        chat: Id,
+        msg: Id,
+        at: usize,
+        to: PathBuf,
+    },
+    CopyPicture {
+        chat: Id,
+        msg: Id,
+        at: usize,
+    },
+    Play {
+        chat: Id,
+        msg: Id,
+        at: usize,
+        on: bool,
+    },
+    ClearSpace {
+        by: usize,
+        what: Id,
+    },
+
+    // ---- voice and streams ----
+    Voice {
+        room: Id,
+        side: Id,
+    },
+    LeaveVoice,
+    Mute {
+        mic: bool,
+        sound: bool,
+    },
+    Move {
+        room: Id,
+        who: Id,
+        side: Id,
+    },
+    RenameSide {
+        room: Id,
+        side: Id,
+        name: String,
+    },
+    Call(Id),
+    PickUp {
+        who: Id,
+        yes: bool,
+    },
+    HangUp,
+    MicTest(bool),
+    Sources,
+    Share {
+        source: String,
+        sound: bool,
+        quality: String,
+    },
+    ShareSet {
+        sound: bool,
+        quality: String,
+    },
+    StopShare,
+    Watch {
+        who: Id,
+        on: bool,
+        quality: String,
+        volume: u32,
+    },
+    Camera(bool),
+
+    // ---- bots ----
+    Vote {
+        chat: Id,
+        msg: Id,
+        at: usize,
+        choice: Option<usize>,
+    },
+    Answer {
+        chat: Id,
+        msg: Id,
+        at: usize,
+        values: Vec<String>,
+    },
+    Command {
+        chat: Id,
+        bot: Id,
+        name: String,
+        values: Vec<(String, String)>,
+    },
+    NewBot {
+        name: String,
+        language: String,
+    },
+    BotCode {
+        name: String,
+        rooms: Vec<Id>,
+    },
+    AllowBot(bool),
+    Bot {
+        id: Id,
+        what: BotSet,
+    },
+    OpenBotsFolder(Option<Id>),
+    /// Signs you out, so that this computer can run a bot.
+    BecomeBot,
+    RunBot(String),
+    StopBeingBot,
+}
+
+/// What a room is called and how it works.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomSet {
+    Name(String),
+    Icon(Picked),
+    Rate(u32),
+    Relays(bool),
+    Relay(String),
+    History(bool),
+    Limit(u32),
+    Approve(bool),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BotSet {
+    On(bool),
+    Rooms(Vec<Id>),
+    Name(String),
+    Remove,
+}
+
+/// A picture you picked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Picked {
+    #[default]
+    Letter,
+    Preset(&'static str),
+    File(PathBuf),
+    /// Nothing changes.
+    Same,
+}

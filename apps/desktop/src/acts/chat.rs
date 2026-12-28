@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Writing, answering and changing messages, and what is in them.
+
+use warble_ui::{Ask, Cx, Key};
+
+use crate::app::{App, Choose, EmojiFor, Form, Net, dm};
+use crate::cmd::Cmd;
+use crate::dialog::{Dlg, Search};
+use crate::model::{Att, Chat, Command, File, Have, Id, ME, Msg, Param, Pending, Wait};
+use crate::view::bots;
+use crate::view::chat::{Offer, offer, opens};
+use crate::{emoji, t, when};
+
+/// The files in a message that can be saved.
+fn file(m: &Msg, at: usize) -> Option<&File> {
+    match m.files.get(at)? {
+        Att::File(f) | Att::Picture(f) | Att::Clip(f) => Some(f),
+        _ => None,
+    }
+}
+
+impl App {
+    // ---- writing ----
+
+    fn draft(&mut self, text: String) {
+        let id = self.cur.clone();
+        self.chat_mut(&id).draft.clone_from(&text);
+        self.send(Cmd::Draft { chat: id, text });
+    }
+
+    /// Something was typed in the message box.
+    pub fn typed(&mut self, c: &mut Cx) {
+        let id = self.cur.clone();
+        let was = self.chat(&id).map_or(0, |c| c.draft.len());
+        self.caret = c.sel.end;
+        self.hi = 0;
+        self.shut = None;
+        // A command finished with a space opens its form.
+        let done = (c.text.len() == was + 1)
+            .then(|| c.text.strip_prefix('/')?.strip_suffix(' '))
+            .flatten()
+            .map(str::to_lowercase);
+        if let Some(name) = done {
+            let known = bots::commands(self, &id).into_iter().find(|(_, x)| x.name == name && !x.params.is_empty());
+            if let Some((bot, x)) = known {
+                return self.pick_command(c, &bot, &x, None);
+            }
+        }
+        self.draft(c.text.clone());
+    }
+
+    /// Puts marks around what is selected.
+    pub fn wrap(&mut self, c: &mut Cx, a: &str, b: &str) {
+        let id = self.cur.clone();
+        let text = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
+        // The buttons are not part of the box, so its selection comes from what is known here.
+        let r = if c.sel.is_empty() && self.sel { self.selected.clone() } else { c.sel.clone() };
+        let (i, j) = if r.end <= text.len() && r.start <= r.end { (r.start, r.end) } else { (text.len(), text.len()) };
+        if b.is_empty() {
+            // A quote marks its whole line.
+            let start = text[..i].rfind('\n').map_or(0, |n| n + 1);
+            self.draft(format!("{}{a}{}", &text[..start], &text[start..]));
+            c.focus("composer");
+            c.ask(Ask::Select("composer".into(), i + a.len()..j + a.len()));
+            return;
+        }
+        self.draft(format!("{}{a}{}{b}{}", &text[..i], &text[i..j], &text[j..]));
+        self.sel = j > i;
+        c.focus("composer");
+        c.ask(Ask::Select("composer".into(), i + a.len()..j + a.len()));
+    }
+
+    pub fn compose_key(&mut self, c: &mut Cx) {
+        let id = self.cur.clone();
+        let list = offer(self, &id);
+        let n = match &list {
+            Offer::Nothing => 0,
+            Offer::None(_) => {
+                if c.key() == Some(&Key::Escape) {
+                    self.shut = self.chat(&id).map(|c| c.draft.clone());
+                    c.take();
+                }
+                0
+            }
+            Offer::People(_, l) => l.len(),
+            Offer::Emoji(_, l) => l.len(),
+            Offer::Commands(l) => l.len(),
+        };
+        let text = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
+        let plain = !c.mods.ctrl && !c.mods.meta && !c.mods.alt;
+        if n > 0 && plain {
+            match c.key() {
+                Some(Key::Escape) => self.shut = Some(text),
+                Some(Key::Down) => self.hi = (self.hi + 1) % n,
+                Some(Key::Up) => self.hi = (self.hi + n - 1) % n,
+                Some(Key::Enter | Key::Tab) => self.take_offer(c),
+                _ => return,
+            }
+            c.take();
+            c.ask(Ask::ScrollTo("picked".into()));
+            return;
+        }
+        match c.key() {
+            Some(Key::Enter) if plain && !c.mods.shift && self.prefs.enter_sends => self.post(c),
+            // Without it, Ctrl+Enter sends.
+            Some(Key::Enter) if c.mods.main() => self.post(c),
+            Some(Key::Up) if plain && text.is_empty() => {
+                let last = self
+                    .chat(&id)
+                    .and_then(|c| c.msgs.iter().rev().find(|m| &*m.who == ME && !m.text.is_empty()))
+                    .map(|m| m.id.clone());
+                let Some(m) = last else { return };
+                self.edit_message(c, &id, &m);
+            }
+            Some(Key::Escape) if self.chat(&id).is_some_and(|c| c.reply.is_some()) => self.chat_mut(&id).reply = None,
+            _ if !c.sel.is_empty() && c.is("Ctrl+B") => self.wrap(c, "**", "**"),
+            _ if !c.sel.is_empty() && c.is("Ctrl+I") => self.wrap(c, "*", "*"),
+            _ => return,
+        }
+        c.take();
+    }
+
+    /// Takes the offer that is picked above the message box.
+    pub fn take_offer(&mut self, c: &mut Cx) {
+        let id = self.cur.clone();
+        let text = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
+        let caret = self.caret.min(text.len());
+        let (at, put) = match offer(self, &id) {
+            Offer::People(at, l) => (at, format!("@{} ", self.name(&l[self.hi % l.len()]))),
+            Offer::Emoji(at, l) => (at, format!("{} ", l[self.hi % l.len()].0)),
+            Offer::Commands(l) => {
+                let (bot, x) = l[self.hi % l.len()].clone();
+                return self.pick_command(c, &bot, &x, None);
+            }
+            _ => return,
+        };
+        self.hi = 0;
+        self.caret = at + put.len();
+        self.draft(format!("{}{put}{}", &text[..at], &text[caret..]));
+        c.focus("composer");
+        c.ask(Ask::Select("composer".into(), self.caret..self.caret));
+    }
+
+    /// The same command can be picked from the list, finished with a space, or typed or pasted whole.
+    fn pick_command(&mut self, c: &mut Cx, bot: &Id, x: &Command, first: Option<&str>) {
+        let chat = self.cur.clone();
+        self.draft(String::new());
+        self.chat_mut(&chat).reply = None;
+        self.hi = 0;
+        let mut values: Vec<String> = x.params.iter().map(|p| p.start.clone()).collect();
+        if let (Some(f), Some(p), Some(v)) = (first, x.params.first(), values.first_mut()) {
+            let known = p.options.iter().find(|o| o.eq_ignore_ascii_case(f));
+            match known {
+                Some(o) => v.clone_from(o),
+                None if p.kind != crate::model::Kind::Pick => f.clone_into(v),
+                None => {}
+            }
+        }
+        let form = Form { chat, bot: bot.clone(), command: x.clone(), values, focus: None, hi: 0 };
+        if x.params.is_empty() {
+            self.run_command(&form);
+        } else {
+            let typed =
+                x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
+            c.focus(typed.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
+            self.form = Some(form);
+        }
+    }
+
+    pub fn run_command(&mut self, f: &Form) {
+        if self.net == Net::Off {
+            self.toast(t!("You’re offline, so bots can’t answer"));
+            return;
+        }
+        // What was left as it was isn't worth repeating.
+        let same = |p: &Param, v: &str| v.trim().is_empty() || (p.optional && p.start == v);
+        let named: Vec<(String, String)> =
+            f.command.params.iter().zip(&f.values).map(|(p, v)| (p.name.clone(), v.trim().to_owned())).collect();
+        let said: Vec<String> = f
+            .command
+            .params
+            .iter()
+            .zip(&f.values)
+            .filter(|(p, v)| !same(p, v))
+            .map(|(p, v)| if v.parse::<i64>().is_ok() { format!("{} {v}", p.name.to_lowercase()) } else { v.clone() })
+            .collect();
+        let cmd =
+            Cmd::Command { chat: f.chat.clone(), bot: f.bot.clone(), name: f.command.name.clone(), values: named };
+        if !self.send(cmd) {
+            let words = if said.is_empty() { String::new() } else { format!(" {}", said.join(", ")) };
+            self.pretend(&f.chat, Msg { text: format!("`/{}`{words}", f.command.name), ..self.mine() });
+        }
+    }
+
+    // ---- sending ----
+
+    /// A message from you that is written now.
+    fn mine(&self) -> Msg {
+        Msg { who: ME.into(), at: self.clock, ..Msg::default() }
+    }
+
+    /// Adds a message without sending it anywhere.
+    pub(crate) fn pretend(&mut self, chat: &Id, mut m: Msg) {
+        self.made += 1;
+        if m.id.is_empty() {
+            m.id = format!("new{}", self.made).into();
+        }
+        let c = self.chat_mut(chat);
+        c.new = None;
+        c.msgs.push(m);
+    }
+
+    /// What a message to a chat has to wait for. In a room it waits only when nobody else is online to take it. A bot on
+    /// another computer counts.
+    fn waits(&self, chat: &Id) -> Option<Wait> {
+        if let Some(u) = self.with(chat) {
+            return (!self.up(&u) || self.person(&u).asked).then_some(Wait::Person(u));
+        }
+        if self.net == Net::Off {
+            return Some(Wait::Net);
+        }
+        let r = self.room(chat)?;
+        let mut others = r.members.iter().map(|(u, _)| u).filter(|u| &***u != ME).peekable();
+        let any = others.peek().is_some();
+        let here = |u: &Id| self.bots.iter().any(|b| b.id == *u && b.host.is_empty());
+        (any && !others.any(|u| self.up(u) && !here(u))).then_some(Wait::Anyone)
+    }
+
+    pub fn post(&mut self, c: &mut Cx) {
+        let id = self.cur.clone();
+        let conv = self.chat(&id).cloned().unwrap_or_default();
+        let text = conv.draft.trim().to_owned();
+        if text.is_empty() && conv.files.is_empty() {
+            return;
+        }
+        if conv.files.is_empty() && !text.contains('\n') {
+            if let Some(rest) = text.strip_prefix('/') {
+                let (name, first) =
+                    rest.split_once(char::is_whitespace).map_or((rest, None), |(a, b)| (a, Some(b.trim())));
+                let name = name.to_lowercase();
+                if let Some((bot, x)) = bots::commands(self, &id).into_iter().find(|(_, x)| x.name == name) {
+                    return self.pick_command(c, &bot, &x, first);
+                }
+            }
+        }
+        let files = conv.files.iter().map(|f| f.path.clone()).collect();
+        if !self.send(Cmd::Post { chat: id.clone(), text: text.clone(), re: conv.reply.clone(), files }) {
+            let files = conv
+                .files
+                .iter()
+                .map(|f| {
+                    let x = File {
+                        name: f.name.clone(),
+                        size: f.size,
+                        have: Have::Here,
+                        picture: f.picture.clone(),
+                        ..File::default()
+                    };
+                    if f.picture.is_some() { Att::Picture(x) } else { Att::File(x) }
+                })
+                .collect();
+            let m = Msg { text, re: conv.reply.clone(), files, wait: self.waits(&id), ..self.mine() };
+            self.pretend(&id, m);
+        }
+        let conv = self.chat_mut(&id);
+        conv.files.clear();
+        conv.reply = None;
+        self.draft(String::new());
+        self.caret = 0;
+        self.far = 0;
+        c.focus("composer");
+        c.ask(Ask::ScrollEnd("messages".into()));
+    }
+
+    /// Adds files to the message box.
+    pub fn attach(&mut self, files: Vec<Pending>) {
+        let id = self.cur.clone();
+        if self.chat(&id).is_some() || self.room(&id).is_some() {
+            self.chat_mut(&id).files.extend(files);
+        }
+    }
+
+    pub fn pick_files(&mut self, pictures: bool) {
+        self.choose.push(Choose::Send(pictures));
+    }
+
+    // ---- a message that is there ----
+
+    pub fn reply(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
+        self.chat_mut(chat).reply = Some(msg.clone());
+        self.edit = None;
+        c.focus("composer");
+    }
+
+    pub fn edit_message(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
+        let Some(text) = self.chat(chat).and_then(|x| x.msg(msg)).map(|m| m.text.clone()) else { return };
+        let end = text.len();
+        self.edit = Some((msg.clone(), text));
+        c.focus("edit");
+        c.ask(Ask::Select("edit".into(), end..end));
+    }
+
+    pub fn save_edit(&mut self, c: &mut Cx) {
+        let Some((msg, text)) = self.edit.take() else { return };
+        let (chat, text) = (self.cur.clone(), text.trim().to_owned());
+        c.focus("composer");
+        if text.is_empty() {
+            return self.ask(c, Dlg::DeleteMessage { chat, msg });
+        }
+        let Some(m) = self.chat_mut(&chat).msg_mut(&msg) else { return };
+        if m.text != text {
+            m.text.clone_from(&text);
+            m.edited = true;
+            self.send(Cmd::Edit { chat, msg, text });
+        }
+    }
+
+    pub fn stop_edit(&mut self, c: &mut Cx) {
+        self.edit = None;
+        c.focus("composer");
+    }
+
+    pub fn delete_message(&mut self, chat: &Id, msg: &Id) {
+        self.chat_mut(chat).msgs.retain(|m| m.id != *msg);
+        self.send(Cmd::Delete { chat: chat.clone(), msg: msg.clone() });
+        self.shut();
+    }
+
+    pub fn react(&mut self, chat: &Id, msg: &Id, emoji: &str) {
+        let Some(m) = self.chat_mut(chat).msg_mut(msg) else { return };
+        let mut yes = true;
+        match m.reactions.iter_mut().find(|(e, _)| e == emoji) {
+            Some((_, l)) => {
+                if l.iter().any(|u| &**u == ME) {
+                    yes = false;
+                    l.retain(|u| &**u != ME);
+                } else {
+                    l.push(ME.into());
+                }
+            }
+            None => m.reactions.push((emoji.to_owned(), vec![ME.into()])),
+        }
+        m.reactions.retain(|(_, l)| !l.is_empty());
+        if yes {
+            self.used(emoji);
+        }
+        self.send(Cmd::React { chat: chat.clone(), msg: msg.clone(), emoji: emoji.to_owned(), yes });
+    }
+
+    /// Moves an emoji to the front of the ones you use.
+    fn used(&mut self, e: &str) {
+        self.often.retain(|x| x != e);
+        self.often.insert(0, e.to_owned());
+        self.often.truncate(emoji::OFTEN.len() * 2);
+    }
+
+    pub fn pick_emoji(&mut self, c: &mut Cx, to: &EmojiFor, e: &str) {
+        self.menu = None;
+        match to {
+            EmojiFor::Message(chat, msg) => {
+                let there = self
+                    .chat(chat)
+                    .and_then(|x| x.msg(msg))
+                    .is_some_and(|m| m.reactions.iter().any(|(x, l)| x == e && l.iter().any(|u| &**u == ME)));
+                if !there {
+                    self.react(chat, msg, e);
+                }
+            }
+            EmojiFor::Draft(chat) => {
+                self.used(e);
+                let text = self.chat(chat).map(|c| c.draft.clone()).unwrap_or_default();
+                let at = self.caret.min(text.len());
+                let at = (0..=at).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+                self.caret = at + e.len();
+                self.draft(format!("{}{e}{}", &text[..at], &text[at..]));
+                c.focus("composer");
+                c.ask(Ask::Select("composer".into(), self.caret..self.caret));
+            }
+        }
+    }
+
+    pub fn emoji_groups(&self) -> Vec<(String, Vec<&'static str>)> {
+        emoji::groups()
+    }
+
+    /// Whether a text names you.
+    pub fn names_me(&self, chat: &Id, text: &str) -> bool {
+        let nick = self.room(chat).map(|r| r.nick.clone()).filter(|n| !n.is_empty());
+        let names: Vec<String> = [self.name(ME)].into_iter().chain(nick).filter(|n| !n.is_empty()).collect();
+        crate::format::pieces(text, &names).iter().any(|(_, p)| *p == crate::format::Piece::Name)
+    }
+
+    /// When something was said: just now, or the time.
+    pub fn said(&self, at: i64) -> String {
+        if (0..60_000).contains(&(self.clock - at)) { t!("Now") } else { when::clock(at) }
+    }
+
+    /// Opens a chat at one message and lights it up for a moment.
+    pub fn jump(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
+        if self.cur != *chat || self.view != crate::app::View::App {
+            self.go(chat);
+        }
+        let known = self.chat(chat).and_then(|x| x.msgs.iter().rev().position(|m| m.id == *msg));
+        match known {
+            Some(back) => self.shown = self.shown.max(back + 40),
+            None => {
+                self.send(Cmd::Around { chat: chat.clone(), msg: msg.clone() });
+            }
+        }
+        self.hit = Some((msg.clone(), self.now + 2.2));
+        c.ask(Ask::ScrollTo(format!("m-{msg}")));
+    }
+
+    /// The start of what is loaded came into view.
+    pub fn older(&mut self, chat: &Id) {
+        let n = self.chat(chat).map_or(0, |c| c.msgs.len());
+        if self.shown < n {
+            self.shown += 120;
+        } else {
+            self.send(Cmd::Older(chat.clone()));
+        }
+    }
+
+    pub fn open_search(&mut self, c: &mut Cx, one: Option<Id>) {
+        self.ask(c, Dlg::Search(Search { one, ..Search::default() }));
+    }
+
+    // ---- files and clips ----
+
+    fn file_of(&self, chat: &Id, msg: &Id, at: usize) -> Option<&File> {
+        file(self.chat(chat)?.msg(msg)?, at)
+    }
+
+    pub fn copy_picture(&mut self, chat: &Id, msg: &Id, at: usize) {
+        if self.file_of(chat, msg, at).and_then(|f| f.picture.as_ref()).is_some() {
+            self.send(Cmd::CopyPicture { chat: chat.clone(), msg: msg.clone(), at });
+            self.toast(t!("Copied")).icon = Some("check");
+        }
+    }
+
+    pub fn save_file(&mut self, chat: &Id, msg: &Id, at: usize) {
+        let Some(name) = self.file_of(chat, msg, at).map(|f| f.name.clone()) else { return };
+        self.choose.push(Choose::Save { chat: chat.clone(), msg: msg.clone(), at, name });
+    }
+
+    pub fn get_file(&mut self, chat: &Id, msg: &Id, at: usize) {
+        self.send(Cmd::GetFile { chat: chat.clone(), msg: msg.clone(), at });
+    }
+
+    /// Opens a file with the app it belongs to. A program is never started from here: it only shows where it is.
+    pub fn open_file(&mut self, chat: &Id, msg: &Id, at: usize) {
+        let Some(name) = self.file_of(chat, msg, at).map(|f| f.name.clone()) else { return };
+        let (chat, msg) = (chat.clone(), msg.clone());
+        self.send(if opens(&name) { Cmd::OpenFile { chat, msg, at } } else { Cmd::ShowFile { chat, msg, at } });
+    }
+
+    pub fn show_file(&mut self, chat: &Id, msg: &Id, at: usize) {
+        self.send(Cmd::ShowFile { chat: chat.clone(), msg: msg.clone(), at });
+    }
+
+    /// Starts or stops a clip in the chat.
+    pub fn play(&mut self, chat: &Id, msg: &Id, at: usize, on: bool) {
+        let key = (msg.clone(), at);
+        if on {
+            self.playing.entry(key).or_default();
+        } else {
+            self.playing.remove(&key);
+        }
+        self.send(Cmd::Play { chat: chat.clone(), msg: msg.clone(), at, on });
+    }
+
+    // ---- requests from people who have your link ----
+
+    pub fn refuse(&mut self, who: &Id) {
+        self.request = None;
+        self.requests.retain(|u| u != who);
+        self.send(Cmd::Request { who: who.clone(), yes: false });
+        if &*self.cur == "req" {
+            let to = if self.requests.is_empty() { self.home() } else { "req".into() };
+            self.go(&to);
+        }
+        self.toast(t!("Request deleted"));
+    }
+
+    pub fn accept(&mut self, who: &Id) {
+        self.request = None;
+        self.requests.retain(|u| u != who);
+        self.send(Cmd::Request { who: who.clone(), yes: true });
+        self.dm(who);
+    }
+
+    /// Marks a chat as read.
+    pub fn read(&mut self, chat: &Id) {
+        let c: &mut Chat = self.chat_mut(chat);
+        if c.unread > 0 || c.at > 0 {
+            (c.unread, c.at) = (0, 0);
+        }
+        self.send(Cmd::Read(chat.clone()));
+    }
+
+    /// Whether you know someone: you share a room, or you have written to each other.
+    pub fn met(&self, who: &Id) -> bool {
+        self.dms.contains(who)
+            || self.rooms.iter().any(|(_, r)| r.out.is_none() && r.role(who).is_some())
+            || self.chat(&dm(who)).is_some_and(Chat::has_words)
+    }
+}

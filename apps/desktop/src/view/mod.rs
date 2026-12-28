@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Everything the windows show.
+
+pub mod art;
+pub mod bots;
+pub mod chat;
+pub mod dialogs;
+pub mod parts;
+pub mod people;
+pub mod search;
+pub mod settings;
+pub mod setup;
+pub mod shell;
+pub mod streams;
+pub mod tags;
+
+use warble_ui::{El, On};
+
+use crate::app::{App, Net, View};
+use crate::t;
+use tags::{div, span};
+
+/// What every window starts with: the look that fits the system and your settings.
+pub fn frame(a: &App) -> El<App> {
+    let p = &a.prefs;
+    let open = a.view != View::Setup;
+    div("wb")
+        .cls(a.os.class())
+        .cls_if(a.dark(), "dark")
+        .cls_if(a.net == Net::Off, "netoff")
+        .cls_if(p.contrast, "hc")
+        .cls_if(p.calm, "calm")
+        .cls_if(a.rail && open, "rail")
+        .cls_if(a.narrow && open, "nar")
+}
+
+/// The main window.
+pub fn main(a: &App) -> El<App> {
+    frame(a)
+        .on(On::Key, |a, c| a.pressed(c, false))
+        .kid(shell::shell(a))
+        .kid(dialogs::show(a).map(|e| e.key("dialog")))
+        .kid(dialogs::ring(a).map(|e| e.key("ring")))
+        .kid(toasts(a))
+        .kid(a.menu.as_ref().map(|m| {
+            // A click anywhere else closes it.
+            div("")
+                .key("menus")
+                .css("position:absolute;inset:0;z-index:52")
+                .kid(div("").css("position:absolute;inset:0").attr("data-under", "").on(On::Down, |a, _| a.menu = None))
+                .kid(parts::menu(a, m))
+        }))
+}
+
+fn toasts(a: &App) -> El<App> {
+    let list = a.toasts.iter().map(|t| {
+        let id = t.id;
+        let icon = t.icon.map(|n| span(if t.bad { "badt" } else { "t2" }).kid(art::ic(n, 18.0)));
+        let words = if t.more.is_empty() {
+            span("f1").kid(t.text.clone())
+        } else {
+            span("f1").kid(span("b5").css("display:block").kid(t.text.clone())).kid(span("t2 sm").kid(t.more.clone()))
+        };
+        let button = t.button.clone().map(|(l, f)| {
+            parts::btn("s", l).click(move |a, c| {
+                a.untoast(id);
+                f(a, c);
+            })
+        });
+        let shut = t.until.is_none().then(|| parts::ib("x", t!("Dismiss")).click(move |a, _| a.untoast(id)));
+        div("toast").key(id.to_string()).kid(icon).kid(words).kid(button).kid(shut)
+    });
+    div("toasts").role("status").css_if(a.ringing.is_some(), "top:148px").kids(list)
+}

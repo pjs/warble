@@ -1,0 +1,37 @@
+[package]
+name = "warble"
+description = "Peer-to-peer voice and text chat for groups"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "warble"
+path = "src/main.rs"
+
+[[bin]]
+name = "pictures"
+path = "src/bin/pictures.rs"
+required-features = ["demo"]
+
+[features]
+# Made-up people and rooms, for tests and for pictures of the app.
+demo = []
+
+[dependencies]
+bip39 = "2.2"
+emojis = "0.9"
+getrandom = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jiff = "1.1"
+log = "0.4"
+qrcodegen = "1.8"
+sys-locale = "0.3"
+warble-ui = { path = "../../crates/warble-ui" }
+
+[lints]
+workspace = true

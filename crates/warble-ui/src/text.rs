@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Turns styled text into lines of placed glyphs, and remembers the result while it is in use.
+
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
+
+use cosmic_text::{
+    Attrs, Buffer, CacheKey, CacheKeyFlags, Fallback, FeatureTag, FontFeatures, FontSystem, Metrics, PlatformFallback,
+    Shaping, SwashCache, Weight, Wrap, fontdb,
+};
+
+use crate::color::Color;
+use crate::style::Family;
+
+const SANS: &str = "Hanken Grotesk";
+const SERIF: &str = "Warble Serif";
+const MONO: &str = "JetBrains Mono";
+
+/// How a run of text is set. The colour and the decorations don't change where glyphs go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub family: Family,
+    pub size: f32,
+    pub weight: u16,
+    pub italic: bool,
+    pub line: f32,
+    pub spacing: f32,
+    pub tabular: bool,
+    pub color: Color,
+    pub underline: bool,
+    pub strike: bool,
+}
+
+impl Face {
+    pub fn of(s: &crate::style::Style) -> Self {
+        Self {
+            family: s.family,
+            size: s.size,
+            weight: s.weight,
+            italic: s.italic,
+            line: s.line_px(),
+            spacing: s.spacing,
+            tabular: s.tabular,
+            color: s.color,
+            underline: s.underline,
+            strike: s.strike,
+        }
+    }
+
+    fn hash(&self, h: &mut impl Hasher) {
+        self.family.hash(h);
+        for v in [self.size, self.line, self.spacing] {
+            v.to_bits().hash(h);
+        }
+        (self.weight, self.italic, self.tabular).hash(h);
+    }
+
+    fn attrs(&self) -> Attrs<'static> {
+        let family = match self.family {
+            Family::Sans => SANS,
+            Family::Serif => SERIF,
+            Family::Mono => MONO,
+        };
+        let mut a = Attrs::new()
+            .family(cosmic_text::Family::Name(family))
+            .weight(Weight(self.weight))
+            .metrics(Metrics::new(self.size, self.line));
+        if self.italic {
+            a = a.cache_key_flags(CacheKeyFlags::FAKE_ITALIC);
+        }
+        if self.spacing != 0.0 {
+            a = a.letter_spacing(self.spacing / self.size);
+        }
+        if self.tabular {
+            let mut f = FontFeatures::new();
+            f.enable(FeatureTag::new(b"tnum"));
+            a = a.font_features(f);
+        }
+        a
+    }
+}
+
+/// A piece of a paragraph: some text, or room for a small box that sits in the line.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub text: Arc<str>,
+    pub face: Face,
+    /// The element this came from, to find what is under the pointer.
+    pub node: u32,
+    /// The size of the box, and how far it is lifted above the baseline.
+    pub space: Option<(f32, f32, f32)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Glyph {
+    pub font: fontdb::ID,
+    pub id: u16,
+    pub size: f32,
+    pub weight: Weight,
+    pub flags: CacheKeyFlags,
+    pub x: f32,
+    pub y: f32,
+    /// Where the character starts and how wide it is, for the caret and for picking.
+    pub left: f32,
+    pub width: f32,
+    pub run: u16,
+    pub range: Range<u32>,
+    pub rtl: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Line {
+    pub top: f32,
+    pub height: f32,
+    pub baseline: f32,
+    pub width: f32,
+    pub range: Range<usize>,
+    pub glyphs: Vec<Glyph>,
+}
+
+/// A laid out paragraph. Positions are in logical pixels from its top left corner.
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    pub lines: Vec<Line>,
+    pub width: f32,
+    pub height: f32,
+    pub cut: bool,
+    /// The whole text. A box in it counts as a space.
+    pub text: String,
+}
+
+impl Layout {
+    fn line_at(&self, at: usize) -> usize {
+        let last = self.lines.len().saturating_sub(1);
+        self.lines
+            .iter()
+            .position(|l| at < l.range.end || (at == l.range.end && l.glyphs.is_empty()))
+            .unwrap_or(last)
+            .min(last)
+    }
+
+    /// Where the caret goes: the line, and how far along it.
+    pub fn caret(&self, at: usize) -> (usize, f32) {
+        let mut i = self.line_at(at);
+        // The end of a hard line belongs to that line, not to the start of the next.
+        if i > 0 && self.lines[i].range.start > at {
+            i -= 1;
+        }
+        let Some(l) = self.lines.get(i) else { return (0, 0.0) };
+        let mut x = if l.glyphs.first().is_some_and(|g| g.rtl) { l.width } else { 0.0 };
+        for g in &l.glyphs {
+            let (s, e) = (g.range.start as usize, g.range.end as usize);
+            if at >= e {
+                x = if g.rtl { g.left } else { g.left + g.width };
+            } else if at >= s {
+                let part = (at - s) as f32 / (e - s).max(1) as f32;
+                return (i, if g.rtl { g.left + g.width * (1.0 - part) } else { g.left + g.width * part });
+            }
+        }
+        (i, x)
+    }
+
+    /// The place in the text nearest to a point.
+    pub fn hit(&self, x: f32, y: f32) -> usize {
+        let Some(l) = self.lines.iter().find(|l| y < l.top + l.height).or(self.lines.last()) else { return 0 };
+        self.hit_line(l, x)
+    }
+
+    pub fn hit_line(&self, l: &Line, x: f32) -> usize {
+        for g in &l.glyphs {
+            if x >= g.left + g.width {
+                continue;
+            }
+            // One glyph can stand for a few letters, such as "fi".
+            let (s, e) = (g.range.start as usize, g.range.end as usize);
+            let far = ((x - g.left) / g.width.max(0.01)).max(0.0);
+            let far = if g.rtl { 1.0 - far } else { far };
+            let letters = self.text.get(s..e).unwrap_or_default();
+            let stops = letters.grapheme_indices(true).map(|(i, _)| i).chain([e - s]);
+            let off = |i: usize| (i as f32 / (e - s).max(1) as f32 - far).abs();
+            return s + stops.min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(0);
+        }
+        l.glyphs.iter().map(|g| g.range.end as usize).max().unwrap_or(l.range.start)
+    }
+
+    /// The boxes that cover a stretch of the text, one or more to a line.
+    pub fn boxes(&self, range: Range<usize>) -> Vec<(usize, f32, f32)> {
+        let mut out: Vec<(usize, f32, f32)> = Vec::new();
+        for (i, l) in self.lines.iter().enumerate() {
+            for g in &l.glyphs {
+                if (g.range.start as usize) < range.end && (g.range.end as usize) > range.start {
+                    match out.last_mut() {
+                        Some((j, _, end)) if *j == i && (*end - g.left).abs() < 0.75 => *end = g.left + g.width,
+                        _ => out.push((i, g.left, g.left + g.width)),
+                    }
+                }
+            }
+            if l.glyphs.is_empty() && range.start <= l.range.start && range.end > l.range.end {
+                out.push((i, 0.0, 4.0));
+            }
+        }
+        out
+    }
+
+    /// The run under a point, if a glyph is there.
+    pub fn run_at(&self, x: f32, y: f32) -> Option<u16> {
+        let l = self.lines.iter().find(|l| y >= l.top && y < l.top + l.height)?;
+        l.glyphs.iter().find(|g| x >= g.left && x < g.left + g.width).map(|g| g.run)
+    }
+}
+
+/// How a paragraph fits the space it gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fit {
+    pub width: Option<f32>,
+    pub wrap: bool,
+    pub break_any: bool,
+    pub ellipsis: bool,
+    pub lines: Option<u32>,
+}
+
+/// A glyph drawn at a certain size.
+pub struct Bitmap {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub color: bool,
+    pub data: Vec<u8>,
+}
+
+/// Where to look for letters our own fonts don't have: emoji in colour before any font that has them in black.
+struct Others(Vec<&'static str>);
+
+impl Default for Others {
+    fn default() -> Self {
+        let emoji = ["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Twemoji"];
+        Self(emoji.into_iter().chain(PlatformFallback.common_fallback().iter().copied()).collect())
+    }
+}
+
+impl Fallback for Others {
+    fn common_fallback(&self) -> &[&'static str] {
+        &self.0
+    }
+
+    fn forbidden_fallback(&self) -> &[&'static str] {
+        PlatformFallback.forbidden_fallback()
+    }
+
+    fn script_fallback(&self, script: unicode_script::Script, locale: &str) -> &[&'static str] {
+        PlatformFallback.script_fallback(script, locale)
+    }
+}
+
+/// The fonts, and every paragraph on screen.
+pub struct Text {
+    fonts: FontSystem,
+    swash: SwashCache,
+    cache: HashMap<u64, (Rc<Layout>, u32)>,
+    metrics: HashMap<(Family, u16), (f32, f32)>,
+    pass: u32,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl Text {
+    /// Opens Warble's own fonts, and the system's for every script they don't cover.
+    pub fn new(system: bool) -> Self {
+        let own = [
+            &include_bytes!("../fonts/HankenGrotesk.ttf")[..],
+            &include_bytes!("../fonts/WarbleSerif.ttf")[..],
+            &include_bytes!("../fonts/JetBrainsMono.ttf")[..],
+        ];
+        let mut db = fontdb::Database::new();
+        for f in own {
+            db.load_font_source(fontdb::Source::Binary(Arc::new(f)));
+        }
+        if system {
+            db.load_system_fonts();
+        }
+        let locale = std::env::var("LANG").ok().and_then(|l| Some(l.split('.').next()?.replace('_', "-")));
+        let locale = locale.filter(|l| l.len() > 1).unwrap_or_else(|| "en-US".into());
+        let fonts = FontSystem::new_with_locale_and_db_and_fallback(locale, db, Others::default());
+        Self { fonts, swash: SwashCache::new(), cache: HashMap::new(), metrics: HashMap::new(), pass: 0 }
+    }
+
+    /// Lets go of paragraphs that have not been used for a while. Called once per layout.
+    pub fn tick(&mut self) {
+        self.pass += 1;
+        if self.pass % 64 == 0 {
+            let old = self.pass - 64;
+            self.cache.retain(|_, (_, used)| *used >= old);
+        }
+    }
+
+    /// How far a font reaches above and below its baseline, per pixel of size.
+    fn reach(&mut self, face: &Face) -> (f32, f32) {
+        let key = (face.family, face.weight);
+        if let Some(m) = self.metrics.get(&key) {
+            return *m;
+        }
+        let attrs = face.attrs();
+        let query = cosmic_text::fontdb::Query {
+            families: &[attrs.family],
+            weight: attrs.weight,
+            stretch: attrs.stretch,
+            style: attrs.style,
+        };
+        let id = self.fonts.db().query(&query);
+        let m = id.and_then(|id| self.fonts.get_font(id, Weight(face.weight))).map_or((0.95, 0.25), |f| {
+            let m = f.metrics();
+            let em = f32::from(m.units_per_em);
+            (m.ascent / em, -m.descent / em)
+        });
+        self.metrics.insert(key, m);
+        m
+    }
+
+    /// Space above and below the baseline for one run, the line's spare height shared evenly.
+    fn half(&mut self, face: &Face) -> (f32, f32) {
+        let (a, d) = self.reach(face);
+        let (a, d) = ((a * face.size).round(), (d * face.size).round());
+        let spare = face.line - (a + d);
+        let above = a + (spare / 2.0).floor();
+        (above, face.line - above)
+    }
+
+    /// How far a line reaches below its letters.
+    pub fn below(&mut self, face: &Face) -> f32 {
+        self.half(face).1
+    }
+
+    /// Lays out a paragraph, or finds it again.
+    pub fn layout(&mut self, runs: &[Run], fit: Fit) -> Rc<Layout> {
+        let mut h = DefaultHasher::new();
+        for r in runs {
+            r.text.hash(&mut h);
+            r.face.hash(&mut h);
+            r.space.map(|(a, b, c)| (a.to_bits(), b.to_bits(), c.to_bits())).hash(&mut h);
+        }
+        (fit.wrap, fit.break_any).hash(&mut h);
+        let natural = h.finish();
+        let pass = self.pass;
+        let base = if let Some((l, used)) = self.cache.get_mut(&natural) {
+            *used = pass;
+            l.clone()
+        } else {
+            let l = Rc::new(self.shape(runs, None, fit));
+            self.cache.insert(natural, (l.clone(), pass));
+            l
+        };
+        let Some(width) = fit.width else { return base };
+        let too_many = fit.lines.is_some_and(|n| base.lines.len() > n as usize);
+        if base.width <= width + 0.02 && !too_many {
+            return base;
+        }
+        if !fit.wrap && !fit.ellipsis {
+            return base;
+        }
+        (width.to_bits(), fit.ellipsis, fit.lines).hash(&mut h);
+        let key = h.finish();
+        if let Some((l, used)) = self.cache.get_mut(&key) {
+            *used = pass;
+            return l.clone();
+        }
+        let mut l = if fit.wrap { self.shape(runs, Some(width), fit) } else { (*base).clone() };
+        let keep = if fit.wrap { fit.lines.map(|n| n as usize) } else { Some(1).filter(|_| fit.ellipsis) };
+        if let Some(n) = keep {
+            let more = l.lines.len() > n;
+            l.lines.truncate(n);
+            if more || l.lines.last().is_some_and(|x| x.width > width + 0.02) {
+                self.cut(&mut l, runs, width);
+            }
+            l.width = l.lines.iter().map(|x| x.width).fold(0.0, f32::max);
+            l.height = l.lines.last().map_or(0.0, |x| x.top + x.height);
+        }
+        let l = Rc::new(l);
+        self.cache.insert(key, (l.clone(), pass));
+        l
+    }
+
+    /// Ends the last line with three dots.
+    fn cut(&mut self, l: &mut Layout, runs: &[Run], width: f32) {
+        let Some(line) = l.lines.last_mut() else { return };
+        let run = line.glyphs.last().map_or(0, |g| g.run);
+        let Some(face) = runs.get(run as usize).map(|r| r.face.clone()) else { return };
+        let dots = self.layout(&[Run { text: "…".into(), face, node: 0, space: None }], Fit::default());
+        let Some(dot) = dots.lines.first().and_then(|x| x.glyphs.first()) else { return };
+        while line.glyphs.last().is_some_and(|g| g.left + g.width + dot.width > width) {
+            line.glyphs.pop();
+        }
+        let left = line.glyphs.last().map_or(0.0, |g| g.left + g.width);
+        let end = line.glyphs.last().map_or(line.range.start as u32, |g| g.range.end);
+        let run = line.glyphs.last().map_or(run, |g| g.run);
+        line.glyphs.push(Glyph { x: left + dot.x, left, run, range: end..line.range.end as u32, ..dot.clone() });
+        line.width = left + dot.width;
+        l.cut = true;
+    }
+
+    fn shape(&mut self, runs: &[Run], width: Option<f32>, fit: Fit) -> Layout {
+        let Some(first) = runs.first() else { return Layout::default() };
+        let mut buf = Buffer::new_empty(Metrics::new(first.face.size, first.face.line.max(1.0)));
+        buf.set_wrap(match (fit.wrap, fit.break_any) {
+            (false, _) => Wrap::None,
+            (true, _) => Wrap::WordOrGlyph,
+        });
+        buf.set_size(width.map(|w| w.max(1.0)), None);
+        // A box in the line is a space that is spread to the width of the box.
+        let gaps: Vec<f32> = runs
+            .iter()
+            .map(|r| match r.space {
+                Some((w, _, _)) => {
+                    let mut face = r.face.clone();
+                    face.spacing = 0.0;
+                    let plain = self.advance(&face);
+                    (w - plain) / face.size
+                }
+                None => 0.0,
+            })
+            .collect();
+        let spans = runs.iter().enumerate().map(|(i, r)| {
+            let mut a = r.face.attrs().metadata(i);
+            if r.space.is_some() {
+                a = a.letter_spacing(gaps[i]);
+            }
+            (if r.space.is_some() { "\u{a0}" } else { &*r.text }, a)
+        });
+        buf.set_rich_text(spans, &first.face.attrs(), Shaping::Advanced, None);
+        buf.shape_until_scroll(&mut self.fonts, false);
+
+        // Where each hard line starts in the whole text.
+        let mut starts = Vec::with_capacity(buf.lines.len());
+        let whole: usize = runs.iter().map(|r| if r.space.is_some() { 2 } else { r.text.len() }).sum();
+        let mut at = 0;
+        for l in &buf.lines {
+            starts.push(at);
+            at += l.text().len() + l.ending().as_str().len();
+        }
+        let halves: Vec<(f32, f32)> = runs
+            .iter()
+            .map(|r| {
+                let (up, down) = self.half(&r.face);
+                match r.space {
+                    Some((_, h, lift)) => (up.max(h + lift), down.max(-lift)),
+                    None => (up, down),
+                }
+            })
+            .collect();
+        let text = runs.iter().map(|r| if r.space.is_some() { "\u{a0}" } else { &*r.text }).collect();
+        let mut out = Layout { text, ..Layout::default() };
+        let mut top = 0.0;
+        for r in buf.layout_runs() {
+            let start = starts[r.line_i];
+            let (mut up, mut down) = halves[0];
+            let mut glyphs = Vec::with_capacity(r.glyphs.len());
+            let mut right: f32 = 0.0;
+            for g in r.glyphs {
+                let (a, d) = halves.get(g.metadata).copied().unwrap_or((up, down));
+                up = up.max(a);
+                down = down.max(d);
+                right = right.max(g.x + g.w);
+                glyphs.push(Glyph {
+                    font: g.font_id,
+                    id: g.glyph_id,
+                    size: g.font_size,
+                    weight: g.font_weight,
+                    flags: g.cache_key_flags,
+                    x: g.x + g.font_size * g.x_offset,
+                    y: g.y - g.font_size * g.y_offset,
+                    left: g.x,
+                    width: g.w,
+                    run: g.metadata as u16,
+                    range: (start + g.start) as u32..(start + g.end) as u32,
+                    rtl: g.level.is_rtl(),
+                });
+            }
+            let from = glyphs.iter().map(|g| g.range.start as usize).min();
+            let to = glyphs.iter().map(|g| g.range.end as usize).max();
+            let from = from.unwrap_or(start);
+            out.lines.push(Line {
+                top,
+                height: up + down,
+                baseline: top + up,
+                width: right,
+                range: from..to.unwrap_or(from).min(whole.max(from)),
+                glyphs,
+            });
+            top += up + down;
+        }
+        out.width = out.lines.iter().map(|l| l.width).fold(0.0, f32::max);
+        out.height = top;
+        out
+    }
+
+    /// The width of a plain space.
+    fn advance(&mut self, face: &Face) -> f32 {
+        self.layout(&[Run { text: "\u{a0}".into(), face: face.clone(), node: 0, space: None }], Fit::default()).width
+    }
+
+    /// Draws one glyph. The position decides which quarter of a pixel it is drawn for.
+    pub fn key(g: &Glyph, scale: f32, x: f32, y: f32) -> (CacheKey, i32, i32) {
+        CacheKey::new(g.font, g.id, g.size * scale, (x, y.round()), g.weight, g.flags)
+    }
+
+    pub fn bitmap(&mut self, key: CacheKey) -> Option<Bitmap> {
+        let img = self.swash.get_image_uncached(&mut self.fonts, key)?;
+        let p = img.placement;
+        if p.width == 0 || p.height == 0 {
+            return None;
+        }
+        Some(Bitmap {
+            left: p.left,
+            top: p.top,
+            width: p.width,
+            height: p.height,
+            color: img.content == cosmic_text::SwashContent::Color,
+            data: img.data,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face() -> Face {
+        Face {
+            family: Family::Sans,
+            size: 14.0,
+            weight: 400,
+            italic: false,
+            line: 20.0,
+            spacing: 0.0,
+            tabular: false,
+            color: Color::BLACK,
+            underline: false,
+            strike: false,
+        }
+    }
+
+    fn run(text: &str) -> Run {
+        Run { text: text.into(), face: face(), node: 0, space: None }
+    }
+
+    #[test]
+    fn wraps_and_cuts() {
+        let mut t = Text::new(false);
+        let words = [run("Bring soup for the winter map, it drains stamina like mad.")];
+        let one = t.layout(&words, Fit { wrap: true, ..Fit::default() });
+        assert_eq!((one.lines.len(), one.height), (1, 20.0));
+        let many = t.layout(&words, Fit { width: Some(120.0), wrap: true, ..Fit::default() });
+        assert!(many.lines.len() > 2 && many.width <= 120.0);
+        let cut = t.layout(&words, Fit { width: Some(120.0), ellipsis: true, ..Fit::default() });
+        assert!(cut.cut && cut.lines.len() == 1 && cut.width <= 120.0);
+        let two = t.layout(&words, Fit { width: Some(120.0), wrap: true, lines: Some(2), ..Fit::default() });
+        assert!(two.cut && two.lines.len() == 2);
+    }
+
+    #[test]
+    fn finds_the_caret_and_back() {
+        let mut t = Text::new(false);
+        let l = t.layout(&[run("Watch this\nfirst")], Fit { wrap: true, ..Fit::default() });
+        assert_eq!(l.lines.len(), 2);
+        for at in 0..=16 {
+            let (line, x) = l.caret(at);
+            assert_eq!(line, usize::from(at > 10), "at {at}");
+            assert_eq!(l.hit(x + 0.1, l.lines[line].top + 1.0), at);
+        }
+    }
+
+    #[test]
+    fn leaves_room_for_boxes() {
+        let mut t = Text::new(false);
+        let gap = Run { space: Some((20.0, 20.0, -4.0)), ..run("") };
+        let l = t.layout(&[run("a"), gap, run("b")], Fit { wrap: true, ..Fit::default() });
+        let g = l.lines[0].glyphs.iter().find(|g| g.run == 1).unwrap();
+        assert!((g.width - 20.0).abs() < 0.1, "{}", g.width);
+    }
+}

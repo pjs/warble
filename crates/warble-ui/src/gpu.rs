@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Draws scenes with the graphics card.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use wgpu::util::DeviceExt;
+
+use crate::el::{Frame, Picture};
+use crate::paint::{Scene, Shape, Source, Sprite, kind};
+use crate::svg::Svgs;
+use crate::text::Text;
+
+const ATLAS: u32 = 2048;
+const UNUSED: u32 = 240;
+
+/// Drawings packed into one texture, row by row.
+struct Atlas {
+    texture: wgpu::Texture,
+    x: u32,
+    y: u32,
+    row: u32,
+    bytes: u32,
+}
+
+impl Atlas {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, bytes: u32) -> Self {
+        let texture = texture(device, ATLAS, ATLAS, format);
+        Self { texture, x: 1, y: 1, row: 0, bytes }
+    }
+
+    fn put(&mut self, queue: &wgpu::Queue, w: u32, h: u32, data: &[u8]) -> Option<(u32, u32)> {
+        if self.x + w + 1 > ATLAS {
+            self.x = 1;
+            self.y += self.row + 1;
+            self.row = 0;
+        }
+        if self.y + h + 1 > ATLAS || w + 2 > ATLAS {
+            return None;
+        }
+        let at = (self.x, self.y);
+        write(queue, &self.texture, at, (w, h), data, w * self.bytes);
+        self.x += w + 1;
+        self.row = self.row.max(h);
+        Some(at)
+    }
+}
+
+fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+fn write(queue: &wgpu::Queue, to: &wgpu::Texture, at: (u32, u32), size: (u32, u32), data: &[u8], stride: u32) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: to,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: at.0, y: at.1, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
+        wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+    );
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    left: f32,
+    top: f32,
+    color: bool,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum Key {
+    Pixels(u64),
+    Svg(std::sync::Arc<str>, u32, u32),
+    Video(usize),
+}
+
+struct Held {
+    group: wgpu::BindGroup,
+    planes: Vec<wgpu::Texture>,
+    serial: u64,
+    used: u32,
+}
+
+/// The graphics card, shared by all windows.
+pub struct Gpu {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    base_layout: wgpu::BindGroupLayout,
+    planes_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    masks: Atlas,
+    colors: Atlas,
+    slots: HashMap<Sprite, Option<Slot>>,
+    pictures: HashMap<Key, Held>,
+    blank: wgpu::BindGroup,
+    svgs: Svgs,
+    frame: u32,
+}
+
+fn plane(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+impl Gpu {
+    /// Opens the graphics card that can draw to the given window, or any if there is none.
+    pub fn open(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, String> {
+        let adapter = |fallback| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                // The interface is light work. The strong card is left to games.
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: fallback,
+                compatible_surface: surface,
+                ..Default::default()
+            }))
+        };
+        let adapter =
+            adapter(false).or_else(|_| adapter(true)).map_err(|e| format!("no way to draw was found: {e}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("the graphics card could not be opened: {e}"))?;
+
+        let base_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                plane(2),
+                plane(3),
+            ],
+        });
+        let planes_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[plane(0), plane(1), plane(2)],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&base_layout), Some(&planes_layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(include_str!("shapes.wgsl").into()),
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let masks = Atlas::new(&device, wgpu::TextureFormat::R8Unorm, 1);
+        let colors = Atlas::new(&device, wgpu::TextureFormat::Rgba8Unorm, 4);
+        let none = texture(&device, 1, 1, wgpu::TextureFormat::R8Unorm);
+        let blank = group(&device, &planes_layout, &[&none, &none, &none]);
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            pipelines: HashMap::new(),
+            module,
+            layout,
+            base_layout,
+            planes_layout,
+            sampler,
+            masks,
+            colors,
+            slots: HashMap::new(),
+            pictures: HashMap::new(),
+            blank,
+            svgs: Svgs::default(),
+            frame: 0,
+        })
+    }
+
+    fn pipeline(&mut self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        const LAYOUT: [wgpu::VertexAttribute; 13] = wgpu::vertex_attr_array![
+            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+            7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x2, 11 => Uint32, 12 => Float32
+        ];
+        self.pipelines.entry(format).or_insert_with(|| {
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&self.layout),
+                vertex: wgpu::VertexState {
+                    module: &self.module,
+                    entry_point: Some("place"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Shape>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &LAYOUT,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.module,
+                    entry_point: Some("fill"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    fn slot(&mut self, sprite: &Sprite, text: &mut Text) -> Result<Option<Slot>, ()> {
+        if let Some(s) = self.slots.get(sprite) {
+            return Ok(*s);
+        }
+        let made = match sprite {
+            Sprite::Glyph(key) => {
+                text.bitmap(*key).map(|b| (b.width, b.height, b.left as f32, -b.top as f32, b.color, b.data))
+            }
+            Sprite::Icon(src, w, h) => self.svgs.draw(src, *w, *h).map(|r| {
+                let alpha = r.data.chunks_exact(4).map(|p| p[3]).collect();
+                (r.width, r.height, 0.0, 0.0, false, alpha)
+            }),
+        };
+        let Some((w, h, left, top, color, mut data)) = made else {
+            self.slots.insert(sprite.clone(), None);
+            return Ok(None);
+        };
+        let atlas = if color { &mut self.colors } else { &mut self.masks };
+        if color {
+            for p in data.chunks_exact_mut(4) {
+                for i in 0..3 {
+                    p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
+                }
+            }
+        }
+        let Some((x, y)) = atlas.put(&self.queue, w, h, &data) else { return Err(()) };
+        let slot = Slot { x: x as f32, y: y as f32, w: w as f32, h: h as f32, left, top, color };
+        self.slots.insert(sprite.clone(), Some(slot));
+        Ok(Some(slot))
+    }
+
+    /// Finds or draws every letter and icon a scene uses. Starts the atlas over when it is full.
+    fn sprites(&mut self, scene: &mut Scene, text: &mut Text) {
+        'again: for tries in 0..2 {
+            for (at, sprite) in &scene.sprites {
+                let Ok(slot) = self.slot(sprite, text) else {
+                    if tries == 0 {
+                        self.slots.clear();
+                        for a in [&mut self.masks, &mut self.colors] {
+                            (a.x, a.y, a.row) = (1, 1, 0);
+                        }
+                        continue 'again;
+                    }
+                    continue;
+                };
+                let s = &mut scene.shapes[*at as usize];
+                let Some(slot) = slot else {
+                    s.opacity = 0.0;
+                    continue;
+                };
+                if matches!(sprite, Sprite::Glyph(_)) && s.rect[2] == 0.0 {
+                    s.rect = [s.rect[0] + slot.left, s.rect[1] + slot.top, slot.w, slot.h];
+                }
+                let k = ATLAS as f32;
+                s.uv = [slot.x / k, slot.y / k, slot.w / k, slot.h / k];
+                s.kind = if slot.color { kind::COLOR } else { kind::MASK };
+            }
+            return;
+        }
+    }
+
+    fn picture(&mut self, source: &Source) -> Option<Key> {
+        let key = match source {
+            Source::Atlas => return None,
+            Source::Picture(Picture::Pixels { id, .. }, _) => Key::Pixels(*id),
+            Source::Picture(Picture::Svg(s), [w, h]) => Key::Svg(s.clone(), *w, *h),
+            Source::Video(v) => Key::Video(Arc::as_ptr(v).cast::<()>() as usize),
+        };
+        let frame = self.frame;
+        match source {
+            Source::Atlas => {}
+            Source::Picture(p, [w, h]) => {
+                if let Some(held) = self.pictures.get_mut(&key) {
+                    held.used = frame;
+                    return Some(key);
+                }
+                let (w, h, data) = match p {
+                    Picture::Pixels { width, height, data, .. } => {
+                        let mut d = data.to_vec();
+                        for p in d.chunks_exact_mut(4).filter(|p| p[3] != 255) {
+                            for i in 0..3 {
+                                p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
+                            }
+                        }
+                        (*width, *height, d)
+                    }
+                    Picture::Svg(s) => {
+                        let r = self.svgs.draw(s, *w, *h)?;
+                        (r.width, r.height, r.data)
+                    }
+                };
+                if data.len() < (w * h * 4) as usize || w == 0 || h == 0 {
+                    return None;
+                }
+                let t = texture(&self.device, w, h, wgpu::TextureFormat::Rgba8Unorm);
+                write(&self.queue, &t, (0, 0), (w, h), &data, w * 4);
+                let group = group(&self.device, &self.planes_layout, &[&t, &t, &t]);
+                self.pictures.insert(key.clone(), Held { group, planes: vec![t], serial: 0, used: frame });
+            }
+            Source::Video(v) => {
+                let serial = v.serial();
+                if let Some(held) = self.pictures.get_mut(&key)
+                    && held.serial == serial
+                {
+                    held.used = frame;
+                    return Some(key);
+                }
+                let f = v.frame()?;
+                self.video(key.clone(), &f, serial);
+            }
+        }
+        Some(key)
+    }
+
+    fn video(&mut self, key: Key, f: &Frame, serial: u64) {
+        let half = (f.width.div_ceil(2), f.height.div_ceil(2));
+        let sizes = [(f.width, f.height), half, half];
+        let fits = self
+            .pictures
+            .get(&key)
+            .is_some_and(|h| h.planes.len() == 3 && h.planes[0].width() == f.width && h.planes[0].height() == f.height);
+        if !fits {
+            let planes: Vec<_> =
+                sizes.iter().map(|(w, h)| texture(&self.device, *w, *h, wgpu::TextureFormat::R8Unorm)).collect();
+            let group = group(&self.device, &self.planes_layout, &[&planes[0], &planes[1], &planes[2]]);
+            self.pictures.insert(key.clone(), Held { group, planes, serial, used: self.frame });
+        }
+        let Some(held) = self.pictures.get_mut(&key) else { return };
+        held.serial = serial;
+        held.used = self.frame;
+        for i in 0..3 {
+            let (w, h) = sizes[i];
+            if f.planes[i].len() >= (f.strides[i] * (h - 1) + w) as usize {
+                write(&self.queue, &held.planes[i], (0, 0), (w, h), &f.planes[i], f.strides[i]);
+            }
+        }
+    }
+
+    /// Draws a scene onto a texture.
+    pub fn draw(&mut self, scene: &mut Scene, text: &mut Text, to: &wgpu::Texture, back: crate::Color) {
+        self.frame += 1;
+        self.sprites(scene, text);
+        let sources: Vec<Source> = scene.batches.iter().map(|b| b.source.clone()).collect();
+        let keys: Vec<Option<Key>> = sources.iter().map(|s| self.picture(s)).collect();
+        let plain = to.format().remove_srgb_suffix();
+        let view = to.create_view(&wgpu::TextureViewDescriptor { format: Some(plain), ..Default::default() });
+        let size = [to.width() as f32, to.height() as f32, 0.0, 0.0];
+        let screen = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(&size),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let atlases = [&self.masks, &self.colors].map(|a| a.texture.create_view(&Default::default()));
+        let base = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.base_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: screen.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&atlases[0]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&atlases[1]) },
+            ],
+        });
+        let empty = [Shape::default()];
+        let shapes: &[Shape] = if scene.shapes.is_empty() { &empty } else { &scene.shapes };
+        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(shapes),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.pipeline(plain);
+        let pipeline = &self.pipelines[&plain];
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let clear = wgpu::Color {
+                r: f64::from(back.r * back.a),
+                g: f64::from(back.g * back.a),
+                b: f64::from(back.b * back.a),
+                a: f64::from(back.a),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &base, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            for (batch, key) in scene.batches.iter().zip(&keys) {
+                let group = match key {
+                    Some(k) => match self.pictures.get(k) {
+                        Some(h) => &h.group,
+                        None => continue,
+                    },
+                    None if matches!(batch.source, Source::Atlas) => &self.blank,
+                    None => continue,
+                };
+                pass.set_bind_group(1, group, &[]);
+                pass.draw(0..4, batch.from..batch.to);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        let now = self.frame;
+        if now % 60 == 0 {
+            self.pictures.retain(|_, h| h.used + UNUSED > now);
+        }
+    }
+
+    /// Draws a scene to a picture in memory.
+    pub fn snapshot(
+        &mut self,
+        scene: &mut Scene,
+        text: &mut Text,
+        w: u32,
+        h: u32,
+        back: crate::Color,
+    ) -> image::RgbaImage {
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.draw(scene, text, &target, back);
+        let stride = (w * 4).next_multiple_of(256);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let mut out = image::RgbaImage::new(w, h);
+        if let Ok(data) = buffer.slice(..).get_mapped_range() {
+            for (y, row) in data.chunks(stride as usize).enumerate().take(h as usize) {
+                let from = y * (w * 4) as usize;
+                out.as_flat_samples_mut().samples[from..from + (w * 4) as usize]
+                    .copy_from_slice(&row[..(w * 4) as usize]);
+            }
+        }
+        out
+    }
+}
+
+fn group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, planes: &[&wgpu::Texture; 3]) -> wgpu::BindGroup {
+    let views = planes.map(|t| t.create_view(&Default::default()));
+    let entries: Vec<_> = views
+        .iter()
+        .enumerate()
+        .map(|(i, v)| wgpu::BindGroupEntry { binding: i as u32, resource: wgpu::BindingResource::TextureView(v) })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Says where the mistake is, which the graphics layer doesn't.
+    #[test]
+    fn the_shaders_are_right() {
+        let source = include_str!("shapes.wgsl");
+        let module =
+            wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        let mut check = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        check.validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    }
+}

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The standard emoji, by name and by kind.
+
+use emojis::{Emoji, Group};
+
+use crate::t;
+
+/// What the picker starts with until you have used others.
+pub const OFTEN: [&str; 8] = ["👍", "😂", "🔥", "❤️", "🎉", "👀", "😭", "🫡"];
+
+pub fn name(e: &str) -> String {
+    emojis::get(e).map_or_else(|| e.to_owned(), |e| short(e).to_owned())
+}
+
+fn short(e: &'static Emoji) -> &'static str {
+    e.shortcode().unwrap_or_else(|| e.name())
+}
+
+/// Emoji whose name has these letters in it, the ones that start with them first.
+pub fn find(text: &str, most: usize) -> Vec<&'static Emoji> {
+    let text = text.to_lowercase();
+    let mut all: Vec<(usize, &Emoji)> = emojis::iter()
+        .filter_map(|e| {
+            let in_code = e.shortcodes().filter_map(|c| c.find(&text)).min();
+            let in_name = e.name().find(&text).map(|n| n + 1);
+            Some((in_code.into_iter().chain(in_name).min()?, e))
+        })
+        .collect();
+    all.sort_by_key(|(at, _)| *at);
+    all.into_iter().map(|(_, e)| e).take(most).collect()
+}
+
+pub fn groups() -> Vec<(String, Vec<&'static str>)> {
+    let of = |g: Group| g.emojis().map(Emoji::as_str).collect::<Vec<_>>();
+    vec![
+        (t!("Faces"), of(Group::SmileysAndEmotion)),
+        (t!("People"), of(Group::PeopleAndBody)),
+        (t!("Games and things"), [of(Group::Activities), of(Group::Objects)].concat()),
+        (t!("Animals and nature"), of(Group::AnimalsAndNature)),
+        (t!("Food"), of(Group::FoodAndDrink)),
+        (t!("Places"), of(Group::TravelAndPlaces)),
+        (t!("Symbols"), of(Group::Symbols)),
+        (t!("Flags"), of(Group::Flags)),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_by_name() {
+        assert_eq!(find("tada", 1)[0].as_str(), "🎉");
+        assert!(find("fire", 5).iter().any(|e| e.as_str() == "🔥"));
+        assert!(find("zzzz", 5).is_empty());
+    }
+}

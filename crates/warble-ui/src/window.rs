@@ -1,0 +1,903 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Runs a program in the system's windows.
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as Code, NamedKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Theme, Window, WindowAttributes, WindowId, WindowLevel};
+
+use crate::color::Color;
+use crate::css::Sheet;
+use crate::cx::{Ask, Edge, Key, Mods, Press};
+use crate::el::El;
+use crate::geom::Point;
+use crate::gpu::Gpu;
+use crate::paint::Scene;
+use crate::style::Cursor;
+use crate::text::Text;
+use crate::ui::{Button, Event, Ui};
+
+/// Who draws the edge of a window.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Edges {
+    /// The program draws its own top bar. On a Mac the system's three buttons stay.
+    #[default]
+    Own,
+    /// Nothing at all, for a small window that floats.
+    Bare,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    /// Wherever the system puts it.
+    Any,
+    At(f32, f32),
+    /// The top right corner of the screen, this far from its edges.
+    Corner(f32, f32),
+}
+
+/// What a window should be like.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spec {
+    pub title: String,
+    pub size: (f32, f32),
+    pub min: (f32, f32),
+    pub place: Place,
+    pub edges: Edges,
+    /// Stays above everything else.
+    pub top: bool,
+    /// Clicks go to whatever is behind it.
+    pub through: bool,
+    pub full: bool,
+    pub maximized: bool,
+    pub visible: bool,
+    /// Takes the keyboard when it opens, and shows up among the open windows.
+    pub active: bool,
+    /// Lets what is behind it show through.
+    pub clear: bool,
+    /// Keeps the window out of screenshots and recordings.
+    pub hidden_from_capture: bool,
+}
+
+impl Default for Spec {
+    fn default() -> Self {
+        Self {
+            title: "Warble".into(),
+            size: (1200.0, 800.0),
+            min: (480.0, 480.0),
+            place: Place::Any,
+            edges: Edges::Own,
+            top: false,
+            through: false,
+            full: false,
+            maximized: false,
+            visible: true,
+            active: true,
+            clear: false,
+            hidden_from_capture: false,
+        }
+    }
+}
+
+/// What a window is like right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct State {
+    pub size: (f32, f32),
+    pub maximized: bool,
+    pub focused: bool,
+    pub full: bool,
+    /// The system is set to dark.
+    pub dark: bool,
+}
+
+/// Something that was pasted and isn't text.
+pub enum Pasted {
+    Image { width: u32, height: u32, rgba: Vec<u8> },
+    Files(Vec<PathBuf>),
+}
+
+/// A program with windows.
+pub trait Program: Sized + 'static {
+    /// What other threads can send to wake it.
+    type Wake: Send + 'static;
+
+    /// The windows that should be open, by name.
+    fn windows(&self) -> Vec<(String, Spec)>;
+    fn view(&mut self, window: &str, state: State) -> El<Self>;
+    fn woken(&mut self, wake: Self::Wake);
+    /// Does what is due, and tells when to be called again.
+    fn tick(&mut self, now: f64) -> Option<f64>;
+    /// The system asks a window to close.
+    fn close(&mut self, window: &str);
+    /// Files are held over a window. An empty list means they left again.
+    fn files_over(&mut self, window: &str, files: &[PathBuf]);
+    fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>);
+    fn pasted(&mut self, window: &str, what: Pasted);
+    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32));
+    fn focused(&mut self, window: &str, on: bool);
+    /// The colour behind everything, seen while a window grows.
+    fn back(&self, window: &str) -> Color;
+    /// Makes everything larger or smaller.
+    fn zoom(&self) -> f32 {
+        1.0
+    }
+    fn done(&self) -> bool;
+}
+
+/// Wakes the program from another thread.
+pub struct Waker<W: Send + 'static>(EventLoopProxy<Signal<W>>);
+
+impl<W: Send + 'static> Clone for Waker<W> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<W: Send + 'static> Waker<W> {
+    pub fn wake(&self, what: W) {
+        let _ = self.0.send_event(Signal::Wake(what));
+    }
+}
+
+enum Signal<W> {
+    Wake(W),
+    Reader(accesskit_winit::Event),
+}
+
+impl<W> From<accesskit_winit::Event> for Signal<W> {
+    fn from(e: accesskit_winit::Event) -> Self {
+        Self::Reader(e)
+    }
+}
+
+struct Pane<P> {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    ui: Ui<P>,
+    reader: accesskit_winit::Adapter,
+    spec: Spec,
+    scene: Scene,
+    clicks: (Instant, Point, u8, Button),
+    files: Vec<PathBuf>,
+    cursor: Cursor,
+    focused: bool,
+    covered: bool,
+    shown: bool,
+    typing: bool,
+    /// The window's list of what is on it is behind.
+    untold: bool,
+}
+
+struct Runner<P: Program> {
+    program: P,
+    sheet: Rc<Sheet>,
+    text: Rc<RefCell<Text>>,
+    instance: Option<wgpu::Instance>,
+    gpu: Option<Gpu>,
+    panes: HashMap<String, Pane<P>>,
+    proxy: EventLoopProxy<Signal<P::Wake>>,
+    clipboard: Option<arboard::Clipboard>,
+    start: Instant,
+    due: Option<f64>,
+    icon: Option<winit::window::Icon>,
+    failed: Option<String>,
+}
+
+/// Opens the windows and runs until the program is done. `make` gets the way to wake it from other threads.
+pub fn run<P: Program>(
+    sheet: Rc<Sheet>,
+    icon: Option<image::RgbaImage>,
+    make: impl FnOnce(Waker<P::Wake>) -> P,
+) -> Result<(), String> {
+    let mut builder = EventLoop::<Signal<P::Wake>>::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_default_menu(false);
+    }
+    let events = builder.build().map_err(|e| format!("no windows can be opened: {e}"))?;
+    let proxy = events.create_proxy();
+    let icon = icon.and_then(|i| {
+        let (w, h) = i.dimensions();
+        winit::window::Icon::from_rgba(i.into_raw(), w, h).ok()
+    });
+    let mut runner = Runner {
+        program: make(Waker(proxy.clone())),
+        sheet,
+        text: Rc::new(RefCell::new(Text::new(true))),
+        instance: None,
+        gpu: None,
+        panes: HashMap::new(),
+        proxy,
+        clipboard: None,
+        start: Instant::now(),
+        due: None,
+        icon,
+        failed: None,
+    };
+    events.run_app(&mut runner).map_err(|e| e.to_string())?;
+    runner.failed.map_or(Ok(()), Err)
+}
+
+fn cursor(c: Cursor) -> CursorIcon {
+    match c {
+        Cursor::Default => CursorIcon::Default,
+        Cursor::Pointer => CursorIcon::Pointer,
+        Cursor::Text => CursorIcon::Text,
+        Cursor::ColResize => CursorIcon::ColResize,
+        Cursor::NsResize => CursorIcon::NsResize,
+        Cursor::EwResize => CursorIcon::EwResize,
+        Cursor::NwseResize => CursorIcon::NwseResize,
+        Cursor::NeswResize => CursorIcon::NeswResize,
+        Cursor::Grab => CursorIcon::Grab,
+        Cursor::NotAllowed => CursorIcon::NotAllowed,
+    }
+}
+
+fn edge(e: Edge) -> ResizeDirection {
+    match e {
+        Edge::North => ResizeDirection::North,
+        Edge::South => ResizeDirection::South,
+        Edge::East => ResizeDirection::East,
+        Edge::West => ResizeDirection::West,
+        Edge::NorthEast => ResizeDirection::NorthEast,
+        Edge::NorthWest => ResizeDirection::NorthWest,
+        Edge::SouthEast => ResizeDirection::SouthEast,
+        Edge::SouthWest => ResizeDirection::SouthWest,
+    }
+}
+
+fn key(code: &Code) -> Key {
+    match code {
+        Code::Character(c) => Key::Char(c.to_string()),
+        Code::Named(n) => match n {
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::Space => Key::Char(" ".into()),
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::ArrowUp => Key::Up,
+            NamedKey::ArrowDown => Key::Down,
+            NamedKey::ArrowLeft => Key::Left,
+            NamedKey::ArrowRight => Key::Right,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::ContextMenu => Key::Menu,
+            NamedKey::F1 => Key::F(1),
+            NamedKey::F2 => Key::F(2),
+            NamedKey::F3 => Key::F(3),
+            NamedKey::F4 => Key::F(4),
+            NamedKey::F5 => Key::F(5),
+            NamedKey::F6 => Key::F(6),
+            NamedKey::F7 => Key::F(7),
+            NamedKey::F8 => Key::F(8),
+            NamedKey::F9 => Key::F(9),
+            NamedKey::F10 => Key::F(10),
+            NamedKey::F11 => Key::F(11),
+            NamedKey::F12 => Key::F(12),
+            NamedKey::F13 => Key::F(13),
+            NamedKey::F14 => Key::F(14),
+            NamedKey::F15 => Key::F(15),
+            NamedKey::F16 => Key::F(16),
+            NamedKey::F17 => Key::F(17),
+            NamedKey::F18 => Key::F(18),
+            NamedKey::F19 => Key::F(19),
+            NamedKey::F20 => Key::F(20),
+            _ => Key::Other,
+        },
+        _ => Key::Other,
+    }
+}
+
+impl<P: Program> Runner<P> {
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    fn attributes(&self, spec: &Spec, events: &ActiveEventLoop) -> WindowAttributes {
+        let mut a = Window::default_attributes()
+            .with_title(&spec.title)
+            .with_inner_size(LogicalSize::new(spec.size.0, spec.size.1))
+            .with_min_inner_size(LogicalSize::new(spec.min.0, spec.min.1))
+            .with_maximized(spec.maximized)
+            .with_active(spec.active)
+            .with_visible(false)
+            .with_content_protected(spec.hidden_from_capture)
+            .with_window_icon(self.icon.clone())
+            .with_window_level(if spec.top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+        if spec.full {
+            a = a.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        match spec.place {
+            Place::Any => {}
+            Place::At(x, y) => {
+                // A place on a screen that is gone would put the window out of reach.
+                let there = events.available_monitors().any(|m| {
+                    let k = m.scale_factor() as f32;
+                    let (p, s) = (m.position(), m.size());
+                    let (l, t) = (p.x as f32 / k, p.y as f32 / k);
+                    x + 80.0 < l + s.width as f32 / k
+                        && x + spec.size.0 > l + 80.0
+                        && y >= t - 1.0
+                        && y + 40.0 < t + s.height as f32 / k
+                });
+                if there {
+                    a = a.with_position(LogicalPosition::new(x, y));
+                }
+            }
+            Place::Corner(right, top) => {
+                if let Some(m) = events.primary_monitor().or_else(|| events.available_monitors().next()) {
+                    let k = m.scale_factor() as f32;
+                    let (p, s) = (m.position(), m.size());
+                    let x = (p.x as f32 + s.width as f32) / k - spec.size.0 - right;
+                    a = a.with_position(LogicalPosition::new(x, p.y as f32 / k + top));
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            a = a
+                .with_decorations(false)
+                .with_undecorated_shadow(!spec.clear)
+                .with_corner_preference(CornerPreference::Round)
+                .with_skip_taskbar(!spec.active)
+                .with_transparent(spec.clear);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            a = match spec.edges {
+                Edges::Own => {
+                    a.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+                }
+                Edges::Bare => a.with_decorations(false).with_has_shadow(!spec.clear),
+            };
+            a = a.with_transparent(spec.clear).with_accepts_first_mouse(true);
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+            a = a.with_decorations(false).with_transparent(true);
+            a = WindowAttributesExtWayland::with_name(a, "io.github.pjs.warble", "warble");
+            a = WindowAttributesExtX11::with_name(a, "warble", "warble");
+            if !spec.active {
+                a = a.with_x11_window_type(vec![WindowType::Notification]);
+            }
+        }
+        a
+    }
+
+    fn open(&mut self, name: &str, spec: Spec, events: &ActiveEventLoop) -> Result<(), String> {
+        let window = events.create_window(self.attributes(&spec, events)).map_err(|e| e.to_string())?;
+        let window = Arc::new(window);
+        let instance = self.instance.get_or_insert_with(|| {
+            let mut d = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
+            d.backends = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+            wgpu::Instance::new(d.with_env())
+        });
+        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+        if self.gpu.is_none() {
+            self.gpu = Some(Gpu::open(instance.clone(), Some(&surface))?);
+        }
+        let Some(gpu) = &self.gpu else { return Err("the graphics card is gone".into()) };
+        let caps = surface.get_capabilities(&gpu.adapter);
+        // Colours are mixed the way a browser mixes them, so the surface must not convert anything.
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+            .or_else(|| caps.formats.first().copied())
+            .ok_or("the window can't be drawn to")?;
+        let clear = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied];
+        let see_through = spec.clear || cfg!(all(unix, not(target_os = "macos")));
+        let alpha = clear.into_iter().find(|m| see_through && caps.alpha_modes.contains(m));
+        let size = window.inner_size();
+        let plain = format.remove_srgb_suffix();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: Default::default(),
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: alpha.unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            view_formats: if plain == format { vec![] } else { vec![plain] },
+        };
+        surface.configure(&gpu.device, &config);
+        let reader = accesskit_winit::Adapter::with_event_loop_proxy(events, &window, self.proxy.clone());
+        if spec.through {
+            let _ = window.set_cursor_hittest(false);
+        }
+        let pane = Pane {
+            surface,
+            config,
+            ui: Ui::new(self.sheet.clone(), self.text.clone()),
+            reader,
+            spec,
+            scene: Scene::new(1.0),
+            clicks: (Instant::now(), Point::default(), 0, Button::Middle),
+            files: Vec::new(),
+            cursor: Cursor::Default,
+            focused: false,
+            covered: false,
+            shown: false,
+            typing: false,
+            untold: true,
+            window,
+        };
+        self.panes.insert(name.to_owned(), pane);
+        self.draw(name);
+        Ok(())
+    }
+
+    /// Opens, closes and changes windows until they are what the program wants.
+    fn sync(&mut self, events: &ActiveEventLoop) {
+        if self.program.done() {
+            self.panes.clear();
+            events.exit();
+            return;
+        }
+        let want = self.program.windows();
+        self.panes.retain(|name, _| want.iter().any(|(n, _)| n == name));
+        for (name, spec) in want {
+            let Some(p) = self.panes.get_mut(&name) else {
+                if let Err(e) = self.open(&name, spec, events) {
+                    log::error!("a window could not be opened: {e}");
+                    self.failed = Some(e);
+                    events.exit();
+                }
+                continue;
+            };
+            if p.spec == spec {
+                continue;
+            }
+            let was = std::mem::replace(&mut p.spec, spec);
+            let (w, now) = (&p.window, &p.spec);
+            if was.title != now.title {
+                w.set_title(&now.title);
+            }
+            if was.top != now.top {
+                w.set_window_level(if now.top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+            }
+            if was.through != now.through {
+                let _ = w.set_cursor_hittest(!now.through);
+            }
+            if was.full != now.full {
+                w.set_fullscreen(now.full.then_some(Fullscreen::Borderless(None)));
+            }
+            if was.hidden_from_capture != now.hidden_from_capture {
+                w.set_content_protected(now.hidden_from_capture);
+            }
+            if was.size != now.size {
+                let _ = w.request_inner_size(LogicalSize::new(now.size.0, now.size.1));
+            }
+            if was.visible != now.visible {
+                w.set_visible(now.visible);
+                if now.visible {
+                    w.set_minimized(false);
+                    w.focus_window();
+                    p.ui.stale = true;
+                }
+            }
+        }
+    }
+
+    /// Something changed, so every window looks again at what it should show.
+    fn refresh(&mut self) {
+        for p in self.panes.values_mut() {
+            p.ui.stale = true;
+            if p.spec.visible {
+                p.window.request_redraw();
+            }
+        }
+    }
+
+    fn draw(&mut self, name: &str) {
+        let now = self.now();
+        let zoom = self.program.zoom();
+        let Some(p) = self.panes.get_mut(name) else { return };
+        let scale = p.window.scale_factor() as f32 * zoom;
+        let px = p.window.inner_size();
+        if px.width == 0 || px.height == 0 || !p.spec.visible {
+            return;
+        }
+        let size = (px.width as f32 / scale, px.height as f32 / scale);
+        if p.ui.size != size {
+            p.ui.size = size;
+            p.ui.stale = true;
+        }
+        for _ in 0..4 {
+            if !p.ui.stale && !p.ui.sized(&mut self.program, now) {
+                break;
+            }
+            let state = State {
+                size,
+                maximized: p.window.is_maximized(),
+                focused: p.focused,
+                full: p.window.fullscreen().is_some(),
+                dark: p.window.theme() == Some(Theme::Dark),
+            };
+            let root = self.program.view(name, state);
+            p.ui.show(root, now);
+            p.untold = true;
+        }
+        p.ui.frame(now);
+        let Some(gpu) = &mut self.gpu else { return };
+        if (p.config.width, p.config.height) != (px.width, px.height) {
+            (p.config.width, p.config.height) = (px.width, px.height);
+            p.surface.configure(&gpu.device, &p.config);
+        }
+        p.scene = Scene::new(scale);
+        p.ui.draw(&mut p.scene, now);
+        use wgpu::CurrentSurfaceTexture as Got;
+        let frame = match p.surface.get_current_texture() {
+            Got::Success(f) | Got::Suboptimal(f) => f,
+            Got::Outdated | Got::Validation => {
+                p.surface.configure(&gpu.device, &p.config);
+                p.window.request_redraw();
+                return;
+            }
+            Got::Lost => {
+                if let Ok(s) = gpu.instance.create_surface(p.window.clone()) {
+                    s.configure(&gpu.device, &p.config);
+                    p.surface = s;
+                    p.window.request_redraw();
+                }
+                return;
+            }
+            Got::Timeout | Got::Occluded => return,
+        };
+        let back = if p.spec.clear || cfg!(all(unix, not(target_os = "macos"))) {
+            Color::CLEAR
+        } else {
+            self.program.back(name)
+        };
+        gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back);
+        p.window.pre_present_notify();
+        gpu.queue.present(frame);
+        if !p.shown {
+            p.shown = true;
+            p.window.set_visible(true);
+            if p.spec.active {
+                p.window.focus_window();
+            }
+        }
+        if p.untold {
+            p.untold = false;
+            let (ui, title) = (&p.ui, &p.spec.title);
+            p.reader.update_if_active(|| ui.told(title, f64::from(scale)));
+        }
+        let caret = p.ui.caret();
+        if caret.is_some() != p.typing {
+            p.typing = caret.is_some();
+            p.window.set_ime_allowed(p.typing);
+        }
+        if let Some(c) = caret {
+            p.window.set_ime_cursor_area(
+                LogicalPosition::new(c.x * zoom, c.y * zoom),
+                LogicalSize::new(c.w.max(1.0) * zoom, c.h * zoom),
+            );
+        }
+        if p.ui.cursor != p.cursor {
+            p.cursor = p.ui.cursor;
+            p.window.set_cursor(cursor(p.cursor));
+        }
+    }
+
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        self.clipboard.as_mut()
+    }
+
+    /// Does what handlers asked the window for.
+    fn asks(&mut self, name: &str) {
+        let now = self.now();
+        loop {
+            let Some(p) = self.panes.get_mut(name) else { return };
+            let asks = std::mem::take(&mut p.ui.asks);
+            if asks.is_empty() {
+                return;
+            }
+            for a in asks {
+                let Some(p) = self.panes.get_mut(name) else { return };
+                let Some(a) = p.ui.grant(a, &mut self.program, now) else { continue };
+                match a {
+                    Ask::Minimize => p.window.set_minimized(true),
+                    Ask::Maximize => p.window.set_maximized(!p.window.is_maximized()),
+                    Ask::Close => self.program.close(name),
+                    Ask::MoveWindow => {
+                        let _ = p.window.drag_window();
+                        p.ui.event(Event::Up(Button::Middle), &mut self.program, now);
+                    }
+                    Ask::ResizeWindow(e) => {
+                        let _ = p.window.drag_resize_window(edge(e));
+                    }
+                    Ask::Cursor(c) => p.window.set_cursor(cursor(c)),
+                    Ask::Open(url) => open_link(&url),
+                    Ask::Copy(t) => {
+                        if let Some(c) = self.clipboard()
+                            && let Err(e) = c.set_text(t)
+                        {
+                            log::warn!("copying failed: {e}");
+                        }
+                    }
+                    Ask::Paste => self.paste(name),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn paste(&mut self, name: &str) {
+        let now = self.now();
+        let Some(c) = self.clipboard() else { return };
+        if let Ok(files) = c.get().file_list()
+            && !files.is_empty()
+        {
+            return self.program.pasted(name, Pasted::Files(files));
+        }
+        if let Ok(t) = c.get_text()
+            && !t.is_empty()
+        {
+            if let Some(p) = self.panes.get_mut(name) {
+                p.ui.type_text(&t, &mut self.program, now);
+            }
+            return;
+        }
+        if let Ok(i) = c.get_image() {
+            let rgba = match i.bytes {
+                Cow::Owned(b) => b,
+                Cow::Borrowed(b) => b.to_vec(),
+            };
+            self.program.pasted(name, Pasted::Image { width: i.width as u32, height: i.height as u32, rgba });
+        }
+    }
+
+    fn input(&mut self, name: &str, e: Event) {
+        let now = self.now();
+        let Some(p) = self.panes.get_mut(name) else { return };
+        p.ui.event(e, &mut self.program, now);
+        self.asks(name);
+        if self.panes.get(name).is_some_and(|p| p.ui.stale) {
+            self.refresh();
+        } else if let Some(p) = self.panes.get(name)
+            && p.ui.due(now).is_some_and(|d| d <= now)
+        {
+            p.window.request_redraw();
+        }
+        if let Some(p) = self.panes.get_mut(name)
+            && p.ui.cursor != p.cursor
+        {
+            p.cursor = p.ui.cursor;
+            p.window.set_cursor(cursor(p.cursor));
+        }
+    }
+
+    fn named(&self, id: WindowId) -> Option<String> {
+        self.panes.iter().find(|(_, p)| p.window.id() == id).map(|(n, _)| n.clone())
+    }
+}
+
+/// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message.
+pub fn open_link(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(char::is_control) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    let run = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let run = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let run = std::process::Command::new("xdg-open").arg(url).spawn();
+    match run {
+        // Someone has to wait for it, or it stays behind as a zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => log::warn!("the browser could not be opened: {e}"),
+    }
+}
+
+impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        self.sync(events);
+    }
+
+    fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
+        let now = self.now();
+        for p in self.panes.values() {
+            if p.spec.visible && !p.covered && p.ui.due(now).is_some_and(|d| d <= now) {
+                p.window.request_redraw();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, e: Signal<P::Wake>) {
+        match e {
+            Signal::Wake(w) => {
+                self.program.woken(w);
+                self.refresh();
+            }
+            Signal::Reader(e) => {
+                let Some(name) = self.named(e.window_id) else { return };
+                let now = self.now();
+                let zoom = self.program.zoom();
+                let Some(p) = self.panes.get_mut(&name) else { return };
+                match e.window_event {
+                    accesskit_winit::WindowEvent::InitialTreeRequested => {
+                        let scale = p.window.scale_factor() * f64::from(zoom);
+                        let (ui, title) = (&p.ui, &p.spec.title);
+                        p.reader.update_if_active(|| ui.told(title, scale));
+                    }
+                    accesskit_winit::WindowEvent::ActionRequested(r) => {
+                        p.ui.asked(&r, &mut self.program, now);
+                        self.asks(&name);
+                        self.refresh();
+                    }
+                    accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, e: WindowEvent) {
+        let Some(name) = self.named(id) else { return };
+        let zoom = self.program.zoom();
+        let Some(p) = self.panes.get_mut(&name) else { return };
+        p.reader.process_event(&p.window, &e);
+        let scale = p.window.scale_factor() * f64::from(zoom);
+        match e {
+            WindowEvent::RedrawRequested => {
+                self.draw(&name);
+                self.asks(&name);
+            }
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                p.ui.dirty = true;
+                p.ui.stale = true;
+                let k = p.window.scale_factor();
+                let (w, h) = p.window.inner_size().to_logical::<f32>(k).into();
+                let at = p.window.outer_position().map(|a| a.to_logical::<f32>(k));
+                if !p.window.is_maximized() && !p.spec.full && p.shown {
+                    self.program.moved(&name, at.map_or((0.0, 0.0), Into::into), (w, h));
+                }
+                self.draw(&name);
+            }
+            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) => self.refresh(),
+            WindowEvent::Occluded(c) => {
+                p.covered = c;
+                p.window.request_redraw();
+            }
+            WindowEvent::CloseRequested => {
+                self.program.close(&name);
+                self.refresh();
+            }
+            WindowEvent::Focused(on) => {
+                p.focused = on;
+                if !on {
+                    self.input(&name, Event::Away);
+                }
+                self.program.focused(&name, on);
+                self.refresh();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let at = position.to_logical::<f32>(scale);
+                self.input(&name, Event::Move(Point::new(at.x, at.y)));
+            }
+            WindowEvent::CursorLeft { .. } => self.input(&name, Event::Leave),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let b = match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Right => Button::Right,
+                    MouseButton::Middle => Button::Middle,
+                    _ => return,
+                };
+                if state == ElementState::Released {
+                    return self.input(&name, Event::Up(b));
+                }
+                let at = p.ui.pointer.unwrap_or_default();
+                let (since, was, n, which) = p.clicks;
+                let near = (at.x - was.x).abs() < 4.0 && (at.y - was.y).abs() < 4.0;
+                let again = which == b && near && since.elapsed() < Duration::from_millis(450);
+                let n = if again { n % 3 + 1 } else { 1 };
+                p.clicks = (Instant::now(), at, n, b);
+                self.input(&name, Event::Down(b, n));
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (by, glide) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (Point::new(-x * 100.0, -y * 100.0), true),
+                    MouseScrollDelta::PixelDelta(d) => {
+                        let d = d.to_logical::<f32>(scale);
+                        (Point::new(-d.x, -d.y), false)
+                    }
+                };
+                let by = if p.ui.mods.shift && by.x == 0.0 { Point::new(by.y, 0.0) } else { by };
+                self.input(&name, Event::Wheel(by, glide));
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let s = m.state();
+                p.ui.mods = Mods { ctrl: s.control_key(), shift: s.shift_key(), alt: s.alt_key(), meta: s.super_key() };
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                if event.state != ElementState::Pressed || is_synthetic {
+                    return;
+                }
+                let plain = match event.key_without_modifiers() {
+                    Code::Character(c) => c.chars().next(),
+                    _ => None,
+                };
+                let mods = p.ui.mods;
+                let press = Press { key: key(&event.logical_key), plain, mods, repeat: event.repeat };
+                self.input(&name, Event::Press(press));
+                // AltGr counts as Ctrl and Alt together, and types letters.
+                let typed = !mods.meta && (mods.ctrl == mods.alt);
+                if let Some(t) = event.text.filter(|t| typed && !t.chars().any(char::is_control)) {
+                    self.input(&name, Event::Text(t.to_string()));
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(t)) => self.input(&name, Event::Text(t)),
+            WindowEvent::Ime(Ime::Preedit(t, _)) => self.input(&name, Event::Pending(t)),
+            WindowEvent::HoveredFile(f) => {
+                p.files.push(f);
+                let files = p.files.clone();
+                self.program.files_over(&name, &files);
+                self.refresh();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                p.files.clear();
+                self.program.files_over(&name, &[]);
+                self.refresh();
+            }
+            WindowEvent::DroppedFile(f) => {
+                p.files.clear();
+                self.program.files_dropped(&name, vec![f]);
+                self.refresh();
+            }
+            _ => {}
+        }
+        self.sync(events);
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let now = self.now();
+        if self.due.is_none_or(|d| d <= now) {
+            let first = self.due.is_none();
+            self.due = self.program.tick(now);
+            if !first {
+                self.refresh();
+            }
+        }
+        self.sync(events);
+        let frames = self
+            .panes
+            .values()
+            .filter(|p| p.spec.visible && !p.covered)
+            .filter_map(|p| p.ui.due(now).map(|d| if d <= now { now + 0.004 } else { d }));
+        let next = frames.chain(self.due).fold(f64::INFINITY, f64::min);
+        events.set_control_flow(if next.is_finite() {
+            ControlFlow::WaitUntil(self.start + Duration::from_secs_f64(next.max(now)))
+        } else {
+            ControlFlow::Wait
+        });
+    }
+}
