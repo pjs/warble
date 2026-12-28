@@ -51,7 +51,8 @@ jobs:
       matrix:
         include:
           - { name: Windows, os: windows-2025, channel: windows-x64, python: python }
-          - { name: macOS, os: macos-26, channel: macos, python: python3 }
+          # Any Mac can build for both kinds. Those with Intel's chips are the ones that GitHub has free.
+          - { name: macOS, os: macos-26-intel, channel: macos, python: python3 }
           - { name: Linux, os: ubuntu-24.04, channel: linux-x64, python: python3 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
