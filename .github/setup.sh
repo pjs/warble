@@ -6,9 +6,8 @@
 # RUSTUP_TOOLCHAIN.
 set -euo pipefail
 
-parts=()
-for p in "$@"; do parts+=(--component "$p"); done
-rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal "${parts[@]}"
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+for part in "$@"; do rustup component add "$part"; done
 
 case "$RUNNER_OS" in
 Linux)
