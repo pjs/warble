@@ -550,6 +550,14 @@ impl Live {
         }
     }
 
+    fn open_path(&mut self, a: &mut App, p: std::path::PathBuf) {
+        if p.to_string_lossy().ends_with(crate::links::NOTICE) {
+            self.open_notice(a, p);
+        } else {
+            os::open_file(&p);
+        }
+    }
+
     /// Files are kept sealed. Whatever another program should see has to be written out first.
     fn take_out(&mut self, a: &mut App, f: &FileRef, then: &Then, chat: &Id) {
         if let Then::Play(msg, at) = then {
@@ -558,7 +566,8 @@ impl Live {
         }
         let open = *then == Then::Open;
         if let Some(p) = self.saved.get(&f.id).filter(|p| p.exists()) {
-            return if open { os::open_file(p) } else { os::show_file(p) };
+            let p = p.clone();
+            return if open { self.open_path(a, p) } else { os::show_file(&p) };
         }
         let to = if open { os::open_dir().join(super::ids::hex(&f.id[..6]).to_string()) } else { os::downloads() };
         let (dir, f) = (self.core.dir().to_owned(), f.clone());
@@ -570,7 +579,7 @@ impl Live {
                 Ok::<_, std::io::Error>((f.id, p))
             },
             move |l, a, r| match r {
-                Ok((_, p)) if open => os::open_file(&p),
+                Ok((_, p)) if open => l.open_path(a, p),
                 Ok((id, p)) => {
                     os::show_file(&p);
                     l.remember_saved(a, id, p);

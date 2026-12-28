@@ -19,4 +19,19 @@ mod signed;
 pub use book::{Book, Found, Place, State, Web};
 pub use signed::{Channel, File, LONGEST, List, News, Notice, Signed};
 
+/// Where `fuzz/` puts its junk in. It skips the signatures, which it would never get right.
+#[cfg(fuzzing)]
+pub mod junk {
+    use super::{Channel, List, News, Notice, Signed};
+
+    pub fn text(s: &str) {
+        let signed = || Signed { text: s.to_owned(), whole: s.to_owned() };
+        let _ = List::of(signed(), Channel::Stable);
+        let _ = News::of(signed(), Channel::Stable);
+        let _ = Notice::of(signed());
+        let _ = List::version_in(s);
+        let _ = warble_crypto::release::ReleaseKey::from_pem(s).map(|k| Signed::open(s, List::WHAT, &k));
+    }
+}
+
 pub type Res<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

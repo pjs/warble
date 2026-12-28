@@ -12,13 +12,18 @@ pub enum Kind {
     Dm,
 }
 
+/// What the file of a notice about updates is called at the end. Only Warble's maintainer can sign one, and anyone may pass
+/// it on.
+pub const NOTICE: &str = ".warble-notice";
+
 /// Which kind of link this is, if it is one of Warble's.
 pub fn kind(text: &str) -> Option<Kind> {
     let text = text.trim();
     let rest = text
         .strip_prefix("https://")
         .and_then(|t| t.strip_prefix(SITE)?.strip_prefix("/#"))
-        .or_else(|| text.strip_prefix("warble://"))?;
+        .or_else(|| text.strip_prefix("warble://"))
+        .or_else(|| text.strip_prefix("warble-dev://"))?;
     let (kind, secret) = rest.split_once('/')?;
     let fits =
         secret.len() >= 8 && secret.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));

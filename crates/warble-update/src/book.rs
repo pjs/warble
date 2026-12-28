@@ -181,7 +181,7 @@ impl Book {
         }
     }
 
-    /// A notice from a friend, a file or a link. Returns whether it was news.
+    /// A notice from the website, a friend or a file. Returns whether it was news.
     pub fn notice(&mut self, text: &str) -> Res<bool> {
         let root = self.root.as_ref().ok_or("this copy knows no root key")?;
         let n = Notice::open(text, root)?;
@@ -227,6 +227,12 @@ impl Book {
 
     /// Looks for a newer version. This waits for the web.
     pub fn check(&mut self, web: &dyn Web, now: i64) -> Res<Option<Found>> {
+        // There is hardly ever one.
+        if let Ok(t) = web.text(&format!("{}/notice.txt", self.place.news), LONGEST)
+            && let Err(e) = self.notice(&t)
+        {
+            log::warn!("the notice on the website isn't right: {e}");
+        }
         if self.key.is_none() {
             return Err("this copy knows no update key".into());
         }

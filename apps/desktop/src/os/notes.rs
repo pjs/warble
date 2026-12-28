@@ -229,9 +229,9 @@ mod sys {
                 r.text
             };
             let wait = if call { 0i32 } else { -1 };
-            let body = (crate::os::NAME, old.unwrap_or(0), "warble", r.title, text, actions, hints, wait);
+            let body = (crate::os::NAME, old.unwrap_or(0), crate::os::SCHEME, r.title, text, actions, hints, wait);
             let sent = bus.call_method(Some(TO), AT, Some(TO), "Notify", &body);
-            match sent.and_then(|m| Ok(m.body().deserialize::<u32>()?)) {
+            match sent.and_then(|m| m.body().deserialize::<u32>()) {
                 Ok(n) => {
                     if let Ok(mut s) = self.shown.lock() {
                         s.about.insert(n, r.about);

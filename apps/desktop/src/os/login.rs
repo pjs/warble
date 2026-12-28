@@ -26,7 +26,7 @@ mod sys {
     use windows::core::{HSTRING, PCWSTR};
 
     use super::{QUIET, exe};
-    use crate::os::NAME;
+    use crate::os::{NAME, SCHEME};
 
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -63,8 +63,8 @@ mod sys {
 
     pub fn links() {
         let Some(e) = exe() else { return };
-        let k = r"Software\Classes\warble";
-        write(k, None, "URL:Warble");
+        let k = &format!(r"Software\Classes\{SCHEME}");
+        write(k, None, &format!("URL:{NAME}"));
         write(k, Some("URL Protocol"), "");
         write(&format!(r"{k}\DefaultIcon"), None, &format!("\"{}\",0", e.display()));
         write(&format!(r"{k}\shell\open\command"), None, &format!("\"{}\" \"%1\"", e.display()));
@@ -73,7 +73,7 @@ mod sys {
         write(&id, Some("DisplayName"), NAME);
         let icon = crate::os::data_dir().join("warble.png");
         if !icon.exists() {
-            let _ = std::fs::write(&icon, include_bytes!("../../assets/app/warble-256.png"));
+            let _ = std::fs::write(&icon, crate::os::ICON);
         }
         write(&id, Some("IconUri"), &icon.display().to_string());
     }
@@ -127,7 +127,7 @@ mod sys {
     use std::path::PathBuf;
 
     use super::{QUIET, exe};
-    use crate::os::{APP_ID, NAME, home};
+    use crate::os::{APP_ID, NAME, SCHEME, home};
 
     fn config() -> PathBuf {
         let d = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|d| d.is_absolute());
@@ -145,7 +145,7 @@ mod sys {
     }
 
     fn entry(exec: &str, more: &str) -> String {
-        format!("[Desktop Entry]\nType=Application\nName={NAME}\nExec={exec}\nIcon=warble\nTerminal=false\n{more}")
+        format!("[Desktop Entry]\nType=Application\nName={NAME}\nExec={exec}\nIcon={SCHEME}\nTerminal=false\n{more}")
     }
 
     pub fn is_on() -> bool {
@@ -173,9 +173,11 @@ mod sys {
         let Some(e) = exe() else { return };
         let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute());
         let data = data.unwrap_or_else(|| home().join(".local/share"));
-        let more = "Comment=Voice and text chat for groups\nCategories=Network;InstantMessaging;AudioVideo;\n\
-                    MimeType=x-scheme-handler/warble;\nStartupWMClass=warble\n";
-        let text = entry(&format!("{} %u", quoted(&e)), more);
+        let more = format!(
+            "Comment=Voice and text chat for groups\nCategories=Network;InstantMessaging;AudioVideo;\n\
+             MimeType=x-scheme-handler/{SCHEME};\nStartupWMClass={SCHEME}\n"
+        );
+        let text = entry(&format!("{} %u", quoted(&e)), &more);
         let (apps, icons) = (data.join("applications"), data.join("icons/hicolor/256x256/apps"));
         let to = apps.join(format!("{APP_ID}.desktop"));
         if std::fs::read_to_string(&to).is_ok_and(|t| t == text) {
@@ -183,7 +185,7 @@ mod sys {
         }
         let r = std::fs::create_dir_all(&apps)
             .and_then(|()| std::fs::create_dir_all(&icons))
-            .and_then(|()| std::fs::write(icons.join("warble.png"), include_bytes!("../../assets/app/warble-256.png")))
+            .and_then(|()| std::fs::write(icons.join(format!("{SCHEME}.png")), crate::os::ICON))
             .and_then(|()| std::fs::write(&to, text));
         match r {
             Ok(()) => {

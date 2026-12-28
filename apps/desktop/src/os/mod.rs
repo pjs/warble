@@ -40,6 +40,14 @@ pub const DEV: bool = matches!(option_env!("WARBLE_CHANNEL"), Some(c) if c.eq_ig
 
 pub const APP_ID: &str = if DEV { "io.github.pjs.warble.dev" } else { "io.github.pjs.warble" };
 pub const NAME: &str = if DEV { "Warble Dev" } else { "Warble" };
+/// How the links that open this copy start. Its folders, icons and windows go by the same name.
+pub const SCHEME: &str = if DEV { "warble-dev" } else { "warble" };
+/// The app's icon, 256 pixels wide.
+pub const ICON: &[u8] = if DEV {
+    include_bytes!("../../assets/app/dev/warble-256.png")
+} else {
+    include_bytes!("../../assets/app/warble-256.png")
+};
 
 /// What the system has to say.
 pub enum News {
@@ -78,6 +86,8 @@ pub enum News {
     /// What a code in front of the camera says.
     Scanned(String),
     Update(Update),
+    /// A notice about updates was opened here. It is new, or known already, or nobody signed it who may.
+    Notice(Option<bool>),
 }
 
 /// The parts of the system that keep running next to the windows.
@@ -225,7 +235,7 @@ pub fn data_dir() -> PathBuf {
     } else if cfg!(target_os = "macos") {
         home().join("Library").join("Application Support").join(NAME)
     } else {
-        let name = if DEV { "warble-dev" } else { "warble" };
+        let name = SCHEME;
         var("XDG_DATA_HOME").filter(|d| d.is_absolute()).unwrap_or_else(|| home().join(".local/share")).join(name)
     }
 }

@@ -61,9 +61,12 @@ fn swift() {
 }
 
 fn icon() {
-    println!("cargo::rerun-if-changed=assets/app/warble.ico");
+    println!("cargo::rerun-if-changed=assets/app");
+    let dev = std::env::var("WARBLE_CHANNEL").is_ok_and(|c| c.eq_ignore_ascii_case("dev"));
+    let (icon, name) =
+        if dev { ("assets/app/dev/warble.ico", "Warble Dev") } else { ("assets/app/warble.ico", "Warble") };
     let mut r = winresource::WindowsResource::new();
-    r.set_icon("assets/app/warble.ico").set("ProductName", "Warble").set("FileDescription", "Warble");
+    r.set_icon(icon).set("ProductName", name).set("FileDescription", name);
     r.set("LegalCopyright", "Copyright (C) The Warble Contributors");
     if let Err(e) = r.compile() {
         println!("cargo::warning=the program has no icon: {e}");

@@ -37,6 +37,7 @@ const HELP: &str = "\
 Warble, peer-to-peer voice and text chat for groups
 
   warble [link]              Opens Warble, or an invite in it
+  warble [file]              Opens Warble, and a notice about its updates in it
   warble talk on|off|toggle  Holds the talk key, lets go of it, or switches between both
   warble bot ...             Makes and tries bots, see: warble bot help
   warble --quiet             Starts without a window
@@ -62,6 +63,10 @@ fn read(args: &[String]) -> Want {
             "--version" | "-V" => return Want::Version,
             "--help" | "-h" => return Want::Help,
             l if crate::links::kind(l).is_some() => l.clone_into(&mut link),
+            // The copy that runs already may be in another folder.
+            f if f.ends_with(crate::links::NOTICE) => {
+                link = std::path::absolute(f).unwrap_or_else(|_| f.into()).to_string_lossy().into_owned();
+            }
             // The updater and some desktops add arguments of their own.
             _ => {}
         }
@@ -239,9 +244,10 @@ pub fn run(args: &[String]) -> i32 {
     };
     let Ok(exe) = std::env::current_exe() else { return 1 };
     os::links();
-    let icon = image::load_from_memory(include_bytes!("../assets/app/warble-256.png")).ok().map(|i| i.to_rgba8());
+    let icon = image::load_from_memory(os::ICON).ok().map(|i| i.to_rgba8());
+    let about = warble_ui::window::About { id: os::APP_ID, name: os::SCHEME, icon };
     let to_end = core.clone();
-    let done = warble_ui::window::run(crate::sheet(), icon, move |wake| {
+    let done = warble_ui::window::run(crate::sheet(), about, move |wake| {
         if let Some(o) = one {
             o.listen(wake.clone());
         }

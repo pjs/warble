@@ -180,15 +180,16 @@ impl Work {
                         continue;
                     }
                 },
-                Ok(Do::Notice(text, opened)) => match self.book.notice(&text) {
-                    Ok(true) => self.tell_friends(),
-                    Ok(false) if opened => {}
-                    Ok(false) => continue,
-                    Err(e) => {
-                        log::info!("a notice isn't right: {e}");
+                Ok(Do::Notice(text, opened)) => {
+                    let new = self.book.notice(&text).inspect_err(|e| log::info!("a notice isn't right: {e}")).ok();
+                    if opened {
+                        tell(&self.wake, News::Notice(new));
+                    }
+                    if new != Some(true) {
                         continue;
                     }
-                },
+                    self.tell_friends();
+                }
                 Ok(Do::Install(args, to)) => {
                     let ok = self.book.ready().is_some_and(|l| match install(&l, &args) {
                         Ok(()) => true,

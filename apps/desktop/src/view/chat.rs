@@ -108,8 +108,8 @@ fn ending(name: &str) -> String {
     name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default()
 }
 
-/// Only these ever open. Pictures, sound and video open inside Warble, and documents in your usual app. Anything else can
-/// only be saved.
+/// Only these ever open. Pictures, sound and video open inside Warble, and documents in your usual app. Warble also
+/// takes in notices about its updates, which only its maintainer can sign. Anything else can only be saved.
 pub fn opens(name: &str) -> bool {
     matches!(
         ending(name).as_str(),
@@ -128,6 +128,7 @@ pub fn opens(name: &str) -> bool {
             | "mov"
             | "pdf"
             | "txt"
+            | "warble-notice"
     )
 }
 
@@ -990,7 +991,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(u) = conv.and_then(|c| c.flood.clone()).filter(|_| admin) {
         let (c, r, u2) = (id.clone(), id.clone(), u.clone());
-        let words = bold(&t!("{who} has been flooding this room for 10 minutes."), &[("who", a.name_in(&u, &id))]);
+        let words = bold(&t!("{who} has been flooding this room for 10 minutes."), &[("who", a.name_in(&u, id))]);
         e = e.kid(
             bar(true, "triangle-alert", words)
                 .key("flood")
@@ -1000,7 +1001,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(u) = room.and_then(|r| r.offer.as_ref()) {
         let (r1, r2) = (id.clone(), id.clone());
-        let words = bold(&t!("{who} wants to hand you this room. You’d be the owner."), &[("who", a.name_in(u, &id))]);
+        let words = bold(&t!("{who} wants to hand you this room. You’d be the owner."), &[("who", a.name_in(u, id))]);
         e = e.kid(
             bar(false, "crown", words)
                 .key("offer")
@@ -1010,7 +1011,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(u) = conv.and_then(|c| c.old.as_ref()) {
         let r = id.clone();
-        let text = t!("{name} needs to update Warble to stay in this room.", name = a.name_in(u, &id));
+        let text = t!("{name} needs to update Warble to stay in this room.", name = a.name_in(u, id));
         e = e.kid(
             bar(true, "refresh-cw", one(text))
                 .key("old")
@@ -1019,10 +1020,8 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(by) = room.and_then(|r| r.out.as_ref()) {
         let r = id.clone();
-        let text = t!(
-            "{name} removed you from this room. You can still read what was sent before.",
-            name = a.name_in(by, &id)
-        );
+        let text =
+            t!("{name} removed you from this room. You can still read what was sent before.", name = a.name_in(by, id));
         return e.kid(
             div("cmp row gone")
                 .key("gone")

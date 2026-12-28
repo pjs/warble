@@ -76,7 +76,8 @@ fn write<T: Serialize>(kind: &str, t: &T) -> String {
 
 fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<T> {
     let text = text.trim();
-    let rest = text.split_once('#').map(|(_, r)| r).or_else(|| text.strip_prefix("warble://"))?;
+    let page = text.split_once('#').map(|(_, r)| r);
+    let rest = page.or_else(|| text.strip_prefix("warble://")).or_else(|| text.strip_prefix("warble-dev://"))?;
     let code = rest.trim_start_matches('/').strip_prefix(kind)?.strip_prefix('/')?;
     let b = BASE64URL_NOPAD.decode(code.trim_end_matches('/').as_bytes()).ok()?;
     if b.len() > 4000 {

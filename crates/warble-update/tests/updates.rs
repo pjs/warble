@@ -11,7 +11,8 @@ use std::sync::OnceLock;
 use data_encoding::BASE64;
 use libcrux_ml_dsa::ml_dsa_87 as mldsa;
 use slh_dsa::{Sha2_256s, SigningKey};
-use warble_update::{Book, Channel, List, News, Notice, Place, Res, Web};
+use warble_crypto::release::ReleaseKey;
+use warble_update::{Book, Channel, List, News, Notice, Place, Res, Signed, Web};
 
 const DAY: i64 = 86_400_000;
 
@@ -205,5 +206,41 @@ fn a_notice_names_another_key() {
     let web = Pretend::default();
     web.put("https://b/news/stable.txt", next.sign(&format!("{}\nchannel stable\nnumber 1\n", News::WHAT)));
     assert!(b.check(&web, 0).unwrap().is_none());
+
+    // The website can have a newer one, with yet another address.
+    web.put(
+        "https://b/news/notice.txt",
+        root().sign(&format!("{}\nnumber 2\nnews https://c/news\n{}", Notice::WHAT, next.pem())),
+    );
+    web.put("https://c/news/stable.txt", next.sign(&format!("{}\nchannel stable\nnumber 2\n", News::WHAT)));
+    assert!(b.check(&web, 0).unwrap().is_none());
+    assert!(b.newest_notice().unwrap().contains("number 2"));
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The files here were made with `.github/release.py` and OpenSSL, which sign the real releases. Their private keys are
+/// gone.
+#[test]
+fn it_trusts_what_openssl_signs() {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/openssl");
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+    let key = ReleaseKey::from_pem(&read("key.pem")).unwrap();
+
+    let whole = Signed::join(&read(List::FILE), &std::fs::read(folder.join(List::SIGNATURES)).unwrap());
+    let list = List::open(&whole, Channel::Stable, &key).unwrap();
+    assert_eq!(list.version.to_string(), "0.1.0");
+    assert!(list.file("one.bin").unwrap().is_bytes(b"one\n"));
+    assert!(!list.file("two.bin").unwrap().is_bytes(b"one\n"));
+    assert!(List::open(&whole, Channel::Dev, &key).is_err());
+    assert!(List::open(&whole.replace("one.bin", "two.bin"), Channel::Stable, &key).is_err());
+
+    let news = News::open(&read("news.txt"), Channel::Stable, &key).unwrap();
+    assert_eq!(news.best(50).unwrap().to_string(), "0.1.0");
+    assert_eq!(news.best(5).unwrap().to_string(), "0.1.1");
+
+    let root = ReleaseKey::from_pem(&read("root.pem")).unwrap();
+    let notice = Notice::open(&read("notice.txt"), &root).unwrap();
+    assert!(notice.key.is_some());
+    assert_eq!(notice.news.as_deref(), Some("https://b/news"));
+    assert!(Notice::open(&read("notice.txt"), &key).is_err());
 }

@@ -652,7 +652,9 @@ impl Live {
             os::News::Scanned(text) => a.wishes.push(act(move |a, c| a.scanned(c, &text))),
             os::News::Link(l) => {
                 self.show_main(a);
-                if a.view != View::Setup && !l.is_empty() {
+                if l.ends_with(crate::links::NOTICE) {
+                    self.open_notice(a, l.into());
+                } else if a.view != View::Setup && !l.is_empty() {
                     a.wishes.push(act(move |a, c| a.open_link(c, &l)));
                 }
             }
@@ -679,12 +681,37 @@ impl Live {
                 }
             })),
             os::News::Helper(yes) => a.helper = yes,
+            os::News::Notice(new) => {
+                let (text, icon) = match new {
+                    Some(true) => (t!("Warble follows this notice from now on"), "circle-check"),
+                    Some(false) => (t!("Warble knows this notice, or a newer one"), "circle-check"),
+                    None => (t!("This notice isn’t from Warble’s maintainer, so nothing has changed"), "circle-alert"),
+                };
+                a.toast(text).icon = Some(icon);
+            }
             os::News::Update(u) => {
                 let was = a.update.checking;
                 a.update = u;
                 if was && !a.update.checking && a.update.ready.is_none() && !a.update.stale {
                     a.toast(t!("You have the latest version")).icon = Some("circle-check");
                 }
+            }
+        }
+    }
+
+    /// Takes in a notice about updates that someone sent as a file.
+    pub fn open_notice(&mut self, a: &mut App, path: std::path::PathBuf) {
+        use std::io::Read;
+        let text = std::fs::File::open(path).and_then(|f| {
+            let mut s = String::new();
+            f.take(warble_update::LONGEST).read_to_string(&mut s)?;
+            Ok(s)
+        });
+        match text {
+            Ok(t) => self.system.notice(t, true),
+            Err(e) => {
+                log::warn!("a notice can't be read: {e}");
+                a.toast(t!("The file couldn’t be opened")).icon = Some("circle-alert");
             }
         }
     }

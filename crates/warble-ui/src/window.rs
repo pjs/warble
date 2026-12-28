@@ -235,6 +235,15 @@ fn snap(x: f32, w: f32, from: f32, to: f32) -> f32 {
     }
 }
 
+/// What the system knows about the app that the windows belong to.
+pub struct About {
+    /// Its id, such as `org.example.app`.
+    pub id: &'static str,
+    /// Its short name, as in the name of its desktop file.
+    pub name: &'static str,
+    pub icon: Option<image::RgbaImage>,
+}
+
 struct Runner<P: Program> {
     program: P,
     sheet: Rc<Sheet>,
@@ -247,16 +256,14 @@ struct Runner<P: Program> {
     start: Instant,
     due: Option<f64>,
     icon: Option<winit::window::Icon>,
+    id: &'static str,
+    name: &'static str,
     failed: Option<String>,
 }
 
 /// Opens the windows and runs until the program is done, then gives it back. `make` gets the way to wake it from other
 /// threads.
-pub fn run<P: Program>(
-    sheet: Rc<Sheet>,
-    icon: Option<image::RgbaImage>,
-    make: impl FnOnce(Waker<P::Wake>) -> P,
-) -> Result<P, String> {
+pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P::Wake>) -> P) -> Result<P, String> {
     let mut builder = EventLoop::<Signal<P::Wake>>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -265,7 +272,7 @@ pub fn run<P: Program>(
     }
     let events = builder.build().map_err(|e| format!("no windows can be opened: {e}"))?;
     let proxy = events.create_proxy();
-    let icon = icon.and_then(|i| {
+    let icon = about.icon.and_then(|i| {
         let (w, h) = i.dimensions();
         winit::window::Icon::from_rgba(i.into_raw(), w, h).ok()
     });
@@ -281,6 +288,8 @@ pub fn run<P: Program>(
         start: Instant::now(),
         due: None,
         icon,
+        id: about.id,
+        name: about.name,
         failed: None,
     };
     events.run_app(&mut runner).map_err(|e| e.to_string())?;
@@ -434,8 +443,8 @@ impl<P: Program> Runner<P> {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             a = a.with_decorations(false).with_transparent(true);
-            a = WindowAttributesExtWayland::with_name(a, "io.github.pjs.warble", "warble");
-            a = WindowAttributesExtX11::with_name(a, "warble", "warble");
+            a = WindowAttributesExtWayland::with_name(a, self.id, self.name);
+            a = WindowAttributesExtX11::with_name(a, self.name, self.name);
             if !spec.active {
                 a = a.with_x11_window_type(vec![WindowType::Notification]);
             }

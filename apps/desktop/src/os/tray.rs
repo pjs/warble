@@ -71,6 +71,13 @@ fn news(id: &str) -> Option<News> {
     })
 }
 
+/// The icon, 32 pixels wide. A Mac has one of its own for its menu bar.
+const TRAY: &[u8] = if super::DEV {
+    include_bytes!("../../assets/app/dev/tray-32.png")
+} else {
+    include_bytes!("../../assets/app/tray-32.png")
+};
+
 fn pixels(png: &[u8]) -> Option<image::RgbaImage> {
     Some(image::load_from_memory(png).ok()?.to_rgba8())
 }
@@ -80,7 +87,7 @@ mod sys {
     use ksni::blocking::{Handle, TrayMethods};
     use ksni::menu::{MenuItem, StandardItem};
 
-    use super::{News, Now, Wake, Waker, news, pixels};
+    use super::{News, Now, TRAY, Wake, Waker, news, pixels};
     use crate::os::tell;
 
     struct Icon {
@@ -97,7 +104,7 @@ mod sys {
             crate::os::NAME.into()
         }
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            let Some(i) = pixels(include_bytes!("../../assets/app/tray-32.png")) else { return vec![] };
+            let Some(i) = pixels(TRAY) else { return vec![] };
             let (width, height) = (i.width() as i32, i.height() as i32);
             let data = i.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
             vec![ksni::Icon { width, height, data }]
@@ -173,7 +180,7 @@ mod sys {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    use super::{News, Now, Wake, Waker, news, pixels};
+    use super::{News, Now, TRAY, Wake, Waker, news, pixels};
     use crate::os::tell;
 
     pub struct Tray {
@@ -199,11 +206,7 @@ mod sys {
     impl Tray {
         pub fn start(wake: Waker<Wake>) -> Option<Self> {
             let mac = cfg!(target_os = "macos");
-            let png: &[u8] = if mac {
-                include_bytes!("../../assets/app/menu-bar.png")
-            } else {
-                include_bytes!("../../assets/app/tray-32.png")
-            };
+            let png: &[u8] = if mac { include_bytes!("../../assets/app/menu-bar.png") } else { TRAY };
             let i = pixels(png)?;
             let (w, h) = i.dimensions();
             let to = wake.clone();

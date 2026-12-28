@@ -140,7 +140,10 @@ impl List {
     pub const SIGNATURES: &str = "SHA256SUMS.txt.sigs";
 
     pub fn open(whole: &str, channel: Channel, key: &ReleaseKey) -> Res<Self> {
-        let signed = Signed::open(whole, Self::WHAT, key)?;
+        Self::of(Signed::open(whole, Self::WHAT, key)?, channel)
+    }
+
+    pub(crate) fn of(signed: Signed, channel: Channel) -> Res<Self> {
         signed.channel(channel)?;
         let (mut version, mut files) = (None, BTreeMap::new());
         for (k, v) in signed.lines() {
@@ -178,7 +181,10 @@ impl News {
     pub const WHAT: &str = "warble news 1";
 
     pub fn open(whole: &str, channel: Channel, key: &ReleaseKey) -> Res<Self> {
-        let signed = Signed::open(whole, Self::WHAT, key)?;
+        Self::of(Signed::open(whole, Self::WHAT, key)?, channel)
+    }
+
+    pub(crate) fn of(signed: Signed, channel: Channel) -> Res<Self> {
         signed.channel(channel)?;
         let mut offers = BTreeMap::new();
         for (_, v) in signed.lines().filter(|(k, _)| *k == "offer") {
@@ -210,7 +216,10 @@ impl Notice {
     pub const WHAT: &str = "warble notice 1";
 
     pub fn open(whole: &str, root: &ReleaseKey) -> Res<Self> {
-        let signed = Signed::open(whole, Self::WHAT, root)?;
+        Self::of(Signed::open(whole, Self::WHAT, root)?)
+    }
+
+    pub(crate) fn of(signed: Signed) -> Res<Self> {
         let find = |k: &str| signed.lines().find(|(x, _)| *x == k).map(|(_, v)| v.to_owned());
         // The key takes the rest of the text, as the file that `openssl` writes.
         let key = signed.text.find("-----BEGIN").map(|i| ReleaseKey::from_pem(&signed.text[i..])).transpose()?;
