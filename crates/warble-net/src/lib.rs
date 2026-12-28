@@ -12,8 +12,8 @@ mod lan;
 mod net;
 mod relay;
 
-pub use door::{Door, Talk};
-pub use net::{Event, Here, Incoming, Link, Net, Options, Peer, Request, Way};
+pub use door::{Door, Talk, knock_early};
+pub use net::{Event, Here, Incoming, Link, Net, Options, Peer, Request, Way, is_private};
 pub use relay::{MemberRelay, RelaySpec};
 
 use std::sync::Arc;
@@ -91,4 +91,9 @@ async fn read_frame(r: &mut RecvStream, most: usize) -> Result<Vec<u8>> {
     let mut b = vec![0; n];
     r.read_exact(&mut b).await.map_err(|_| Error::Closed)?;
     Ok(b)
+}
+
+/// The public half of an address key, which is what others find a device by.
+pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
+    *iroh::SecretKey::from_bytes(secret).public().as_bytes()
 }

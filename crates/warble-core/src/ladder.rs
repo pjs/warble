@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! How the members of a room find each other: through whoever they both know first, and at a relay only when there is no
+//! other way.
+
+use std::collections::{BTreeSet, HashSet};
+use std::time::{Duration, Instant};
+
+use warble_crypto::{Hash, pack, random};
+use warble_net::{Here, MemberRelay, RelaySpec, Way};
+
+use crate::api::Event;
+use crate::node::{Node, clock};
+use crate::wire::Wire;
+
+const LOOK: Duration = Duration::from_secs(5);
+const DAY: i64 = 86_400_000;
+
+#[derive(Default)]
+pub struct Ladder {
+    /// Someone came straight to this device over the internet since it came online.
+    pub open: bool,
+    relay: Option<MemberRelay>,
+    starting: bool,
+    looked: Option<Instant>,
+    /// Which relays this device waits at now, and whether the public ones too.
+    at: (Vec<RelaySpec>, bool),
+    /// Since when this device has had no link at all.
+    alone: Option<Instant>,
+}
+
+impl Node {
+    /// The relay that this device runs for its rooms, for the others.
+    pub fn relay_specs(&self) -> Vec<RelaySpec> {
+        let Some(r) = &self.ladder.relay else { return vec![] };
+        let ips: BTreeSet<_> = self
+            .net
+            .here()
+            .direct
+            .iter()
+            .map(std::net::SocketAddr::ip)
+            .filter(|ip| !warble_net::is_private(*ip))
+            .collect();
+        r.specs(ips)
+    }
+
+    /// Tells the others where this device is.
+    pub fn say_where(&self, only: Option<&Hash>) {
+        let w = Wire::Here { here: self.here(), open: self.ladder.open };
+        match only {
+            Some(d) => self.send(d, &w),
+            None => self.net.links().iter().for_each(|l| l.send(pack(&w))),
+        }
+    }
+
+    /// Whether two devices may know where the other one is: they have a room or a chat in common.
+    fn belong(&self, a: &Hash, b: &Hash) -> bool {
+        self.places.values().any(|p| {
+            let l = p.room.list();
+            l.device(a).is_some() && l.device(b).is_some()
+        })
+    }
+
+    /// Tells a new link where everyone else is, and everyone else where it is.
+    pub fn introduce(&mut self, d: &Hash) {
+        if let Some(l) = self.net.link(d)
+            && l.came_in()
+            && l.way() == Way::Direct
+            && !self.ladder.open
+        {
+            self.ladder.open = true;
+            self.beat_soon();
+        }
+        self.say_where(Some(d));
+        for l in self.net.links() {
+            let other = l.device();
+            if other != *d && self.belong(d, &other) {
+                self.point_to(&other, d);
+                self.point_to(d, &other);
+            }
+        }
+    }
+
+    /// Tells one device where another is, as this one sees it.
+    fn point_to(&self, to: &Hash, device: &Hash) {
+        let mut here = self.heard.get(device).map(|h| h.here.clone()).unwrap_or_default();
+        if let Some(a) = self.net.link(device).and_then(|l| l.seen_at()) {
+            here.direct.retain(|x| *x != a);
+            here.direct.insert(0, a);
+        }
+        if !here.direct.is_empty() || !here.relays.is_empty() {
+            self.send(to, &Wire::Found { device: *device, here });
+        }
+    }
+
+    pub fn on_here(&mut self, d: &Hash, here: Here, open: bool) {
+        let h = self.heard.entry(*d).or_default();
+        h.open = open;
+        if h.here == here {
+            return;
+        }
+        h.here = here.clone();
+        let _ = self.store.set(&format!("at {}", d.hex()), &here);
+        self.net.hint(d, here);
+        for l in self.net.links() {
+            let other = l.device();
+            if other != *d && self.belong(d, &other) {
+                self.point_to(&other, d);
+            }
+        }
+    }
+
+    pub fn on_found(&mut self, from: &Hash, device: &Hash, here: Here) {
+        if *device != self.me.device && self.known.contains_key(device) && self.belong(from, device) {
+            self.net.hint(device, here);
+        }
+    }
+
+    /// Tries the places where devices were last time.
+    pub fn old_places(&self) {
+        for d in self.known.keys() {
+            if self.net.link(d).is_none()
+                && let Ok(Some(h)) = self.store.get::<Here>(&format!("at {}", d.hex()))
+            {
+                self.net.hint(d, h);
+            }
+        }
+    }
+
+    /// Who passes things on between this device and another one, if there is no link.
+    pub fn via(&self, d: &Hash) -> Option<Hash> {
+        let mut all: Vec<Hash> = self.places.values().flat_map(|p| p.room.between(d).copied()).collect();
+        all.retain(|f| self.net.link(f).is_some());
+        all.sort_by_key(|f| (self.net.link(f).map(|l| (l.is_relayed(), l.rtt())), *f));
+        all.first().and_then(|f| self.known.get(f)).map(|k| k.person)
+    }
+
+    /// The relays that a room has of its own: the one in its settings, and the ones that members run.
+    pub fn relays_of(&self, room: &Hash) -> Vec<RelaySpec> {
+        let Some(p) = self.places.get(room) else { return vec![] };
+        let set = &p.room.list().settings.relay;
+        let mut out = vec![];
+        if !set.is_empty() {
+            out.push(RelaySpec { url: set.clone(), cert: None });
+        }
+        out.extend(p.beats.values().flat_map(|(b, _)| b.relays.iter().cloned()));
+        out.truncate(4);
+        out
+    }
+
+    /// Tries a relay that someone typed in the settings of a room.
+    pub fn test_relay(&self, url: String) {
+        let (net, out) = (self.net.clone(), self.out.clone());
+        tokio::spawn(async move {
+            let mut works = false;
+            if let Ok(door) = net.open_door(random(), &[RelaySpec { url, cert: None }], false, false).await {
+                for _ in 0..40 {
+                    works = !door.at().relays.is_empty();
+                    if works {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                door.close().await;
+            }
+            let _ = out.send(Event::RelayWorks(works));
+        });
+    }
+
+    /// Whether a room lets its members use the public relays. A direct message always does.
+    pub fn may_use_public(&self, room: &Hash) -> bool {
+        self.outside && self.list(room).is_some_and(|l| l.is_direct() || l.settings.relays)
+    }
+
+    pub fn ladder_tick(&mut self) {
+        if self.ladder.looked.is_some_and(|t| t.elapsed() < LOOK) {
+            return;
+        }
+        self.ladder.looked = Some(Instant::now());
+        self.run_relay();
+        let want = self.where_to_wait();
+        if want != self.ladder.at {
+            self.ladder.at = want.clone();
+            let net = self.net.clone();
+            let jobs = self.jobs.clone();
+            tokio::spawn(async move {
+                net.wait_at(&want.0, want.1).await;
+                jobs.run(|n| n.say_where(None));
+            });
+        }
+    }
+
+    /// Someone has to wait at a relay only while nobody in a room can be reached from outside, so that whoever comes
+    /// online finds the way in.
+    fn where_to_wait(&mut self) -> (Vec<RelaySpec>, bool) {
+        let links: HashSet<Hash> = self.net.links().iter().map(warble_net::Link::device).collect();
+        let near: HashSet<Hash> = links.iter().filter(|d| !self.is_beside(d)).copied().collect();
+        if near.is_empty() {
+            self.ladder.alone.get_or_insert_with(Instant::now);
+        } else {
+            self.ladder.alone = None;
+        }
+        // Ten seconds, because the local network and the last known addresses are faster than any relay.
+        let alone = self.ladder.alone.is_some_and(|t| t.elapsed() > Duration::from_secs(4));
+        let mut specs: Vec<RelaySpec> = vec![];
+        let mut public = false;
+        for (id, p) in &self.places {
+            let list = p.room.list();
+            let others = list.devices().filter(|(d, _)| **d != self.me.device && !self.is_beside(d)).count();
+            if others == 0 || !p.room.is_member(&self.me) {
+                continue;
+            }
+            // A device without any link stays where the next friend looks for it.
+            if !(near.is_empty() && alone || !near.is_empty() && self.is_my_turn(id, &near)) {
+                continue;
+            }
+            let own = self.relays_of(id);
+            public |= own.is_empty() && self.may_use_public(id);
+            for r in own {
+                if !specs.contains(&r) {
+                    specs.push(r);
+                }
+            }
+        }
+        // Someone who is linked only over a relay needs it to stay.
+        public |= self.ladder.at.1 && self.net.links().iter().any(warble_net::Link::is_relayed);
+        specs.sort_by(|a, b| a.url.cmp(&b.url));
+        (specs, public)
+    }
+
+    /// Every app works out the same order from the member list and the date, so nobody holds on to the job.
+    fn is_my_turn(&self, room: &Hash, near: &HashSet<Hash>) -> bool {
+        let p = &self.places[room];
+        let list = p.room.list();
+        let around: Vec<Hash> = list.devices().map(|(d, _)| *d).filter(|d| near.contains(d)).collect();
+        if around.is_empty() {
+            // The others of this room are all away, so it is this device that they will look for.
+            return true;
+        }
+        if self.ladder.open || around.iter().any(|d| self.heard.get(d).is_some_and(|h| h.open)) {
+            return false;
+        }
+        let day = clock().div_euclid(DAY);
+        let turn = |d: &Hash| Hash::of("warble turn", &[&room.0, &d.0, &day.to_be_bytes()]);
+        let mine = turn(&self.me.device);
+        let before = around.iter().filter(|d| turn(d) < mine).count();
+        before < if list.members.len() > 2 { 2 } else { 1 }
+    }
+
+    /// A device that can be reached from outside runs a relay for its rooms.
+    fn run_relay(&mut self) {
+        let global = self.net.here().direct.iter().any(|a| !warble_net::is_private(a.ip()));
+        let bot_alone = self.account.bot.is_some() && !self.bots.hosted;
+        let want = self.outside && self.helps.forward && global && (self.ladder.open || bot_alone);
+        if want && self.ladder.relay.is_none() && !self.ladder.starting {
+            self.ladder.starting = true;
+            let port = self.store.get("relay port").ok().flatten().unwrap_or(0);
+            let jobs = self.jobs.clone();
+            tokio::spawn(async move {
+                let r = MemberRelay::start(port).await;
+                jobs.run(|n| {
+                    n.ladder.starting = false;
+                    match r {
+                        Ok(r) => {
+                            let _ = n.store.set("relay port", &r.port);
+                            n.ladder.relay = Some(r);
+                            n.beat_soon();
+                        }
+                        Err(e) => tracing::warn!("the relay for friends couldn't start: {e}"),
+                    }
+                });
+            });
+        } else if !want && let Some(r) = self.ladder.relay.take() {
+            tokio::spawn(r.stop());
+            self.beat_soon();
+        }
+        if let Some(r) = &self.ladder.relay {
+            r.allow(self.known.values().map(|k| k.card.address));
+        }
+    }
+
+    pub async fn stop_relay(&mut self) {
+        if let Some(r) = self.ladder.relay.take() {
+            r.stop().await;
+        }
+    }
+}

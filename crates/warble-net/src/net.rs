@@ -28,7 +28,9 @@ use warble_crypto::{Hash, pack, unpack};
 
 use crate::door::{self, Door, Talk, Ways};
 use crate::relay::{Pins, RelaySpec};
-use crate::{Error, LINK, MESSAGE, Result, VERSION, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
+use crate::{
+    DOOR, Error, LINK, MESSAGE, Result, VERSION, exporter, failed, is_quantum_safe, lan, read_frame, write_frame,
+};
 
 /// A device to keep a link to.
 #[derive(Clone, Debug)]
@@ -121,6 +123,7 @@ struct Inner {
     way: Mutex<Way>,
     conn: Connection,
     dialer: [u8; 32],
+    came_in: bool,
     run: u64,
     out: mpsc::UnboundedSender<Vec<u8>>,
     began: Instant,
@@ -142,6 +145,11 @@ impl Link {
 
     pub fn is_relayed(&self) -> bool {
         self.way() == Way::Relay
+    }
+
+    /// Whether the other device started it.
+    pub fn came_in(&self) -> bool {
+        self.0.came_in
     }
 
     pub fn age(&self) -> Duration {
@@ -270,7 +278,8 @@ fn transport() -> QuicTransportConfig {
         .build()
 }
 
-fn is_private(ip: IpAddr) -> bool {
+/// Whether an address is one that only the same network can use.
+pub fn is_private(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local(),
         IpAddr::V6(a) => {
@@ -287,7 +296,7 @@ impl Net {
             let mut b = Endpoint::builder(presets::Empty)
                 .crypto_provider(crate::provider())
                 .secret_key(secret.clone())
-                .alpns(vec![LINK.to_vec()])
+                .alpns(vec![LINK.to_vec(), DOOR.to_vec()])
                 .transport_config(transport())
                 .ca_tls_config(pins.trust())
                 .relay_mode(RelayMode::Custom(RelayMap::empty()));
@@ -476,6 +485,11 @@ impl Net {
             tokio::spawn(async move {
                 let r = async {
                     let conn = i.accept().map_err(failed)?.await.map_err(failed)?;
+                    if conn.alpn() == DOOR {
+                        let talk = Talk::answer(conn, net.0.address).await?;
+                        let _ = net.0.events.send(Event::Knock(talk)).await;
+                        return Ok(());
+                    }
                     net.greet(conn, Side::Answerer).await
                 };
                 match timeout(Duration::from_secs(20), r).await {
@@ -552,6 +566,7 @@ impl Net {
             way: Mutex::new(way(&conn).unwrap_or_default()),
             conn,
             dialer,
+            came_in: side == Side::Answerer,
             run: theirs.run,
             out,
             began: Instant::now(),

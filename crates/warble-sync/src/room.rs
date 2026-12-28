@@ -498,6 +498,12 @@ impl Room {
         self.peers.contains_key(device)
     }
 
+    /// The devices this one has a link to that have a link to another one.
+    pub fn between(&self, device: &Hash) -> impl Iterator<Item = &Hash> {
+        let has = move |p: &&Peer| p.hello.as_ref().is_some_and(|h| h.links.contains(device));
+        self.peers.iter().filter(move |(_, p)| has(p)).map(|(d, _)| d)
+    }
+
     pub fn chain(&self, device: &Hash) -> Option<&Chain> {
         self.chains.get(device)
     }
@@ -1026,8 +1032,13 @@ impl Room {
         Ok(())
     }
 
+    /// Gives the room new keys although nobody came or went. After this, keys that leaked before are worth nothing.
+    pub fn renew(&mut self, cx: Cx) -> Result<()> {
+        if self.is_in() && self.is_member(cx.me) { self.commit(cx) } else { Ok(()) }
+    }
+
     fn commit(&mut self, cx: Cx) -> Result<()> {
-        let Some((add, remove)) = self.due() else { return Ok(()) };
+        let (add, remove) = self.due().unwrap_or_default();
         let list = self.list().clone();
         let devices = |d: &Hash| self.members.device(d).map(|c| c.key.clone());
         let good = |d: &Hash| {
@@ -1665,6 +1676,52 @@ impl Room {
         Ok(cx.store.save_chain(self.n, &device, c)?)
     }
 
+    /// Lets go of the room's keys, for a device that goes on under a new name. Another device welcomes it again, or it
+    /// starts over by itself if it is the only one there.
+    pub fn begin_again(&mut self, cx: Cx) -> Result<()> {
+        cx.store.clear_group(self.n)?;
+        (self.group, self.before, self.lost, self.wish) = (None, None, false, None);
+        self.line.clear();
+        if self.list().devices().all(|(d, _)| *d == cx.me.device) && self.is_member(cx.me) {
+            let print = self.list().fingerprint();
+            let mut g = Group::create(&cx.me.member, &self.id.0, Some(&print))?;
+            cx.store.save_group(self.n, &g.changes())?;
+            self.save_epoch(cx, g.epoch(), None, None)?;
+            let epoch = g.epoch();
+            self.group = Some(g);
+            self.entered(cx, epoch);
+        }
+        self.hello(cx, None);
+        Ok(())
+    }
+
+    /// What this device has said that nobody has yet, to be left with someone who can't open it.
+    pub fn parcel(&self, cx: Cx) -> Result<Option<(Vec<Hash>, Vec<u8>)>> {
+        let me = cx.me.device;
+        let Some(c) = self.chains.get(&me) else { return Ok(None) };
+        let (Some(from), Some(to)) = (cx.store.first_unreached(self.n, &me)?, c.end()) else { return Ok(None) };
+        let mut items = cx.store.stretch(self.n, &me, from, to, 500)?;
+        items.reverse();
+        if items.last().is_none_or(|i| i.link.place != to) {
+            return Ok(None);
+        }
+        let ops = items.iter().map(|i| i.link.hash()).collect();
+        Ok(Some((ops, pack(&Stretch { device: me, items, sig: c.sig.clone(), floor: false }))))
+    }
+
+    /// Takes in what someone left for this person elsewhere. Gives back what was in it.
+    pub fn take_parcel(&mut self, cx: Cx, b: &[u8]) -> Result<Vec<Hash>> {
+        let s: Stretch = warble_crypto::unpack(b)?;
+        let Some(card) = self.list().device(&s.device).cloned() else {
+            return Err(RoomError::NotAllowed("it is from someone who isn't here"));
+        };
+        if s.items.is_empty() || !self.sound(cx, &card.key, &s)? {
+            return Err(warble_crypto::Error::Forged.into());
+        }
+        cx.store.together(|| self.fit(cx, &s.items, s.sig.as_ref(), false))?;
+        Ok(s.items.iter().map(|i| i.link.hash()).collect())
+    }
+
     /// This person may see further back now, so what was out of reach is asked for again.
     pub fn look_back(&mut self, cx: Cx) -> Result<()> {
         for (d, c) in &mut self.chains {
@@ -1828,15 +1885,12 @@ impl Room {
                     self.event(Event::Ops(gone));
                 }
             }
-            What::Say { files, .. } => {
+            What::Say { .. } => {
                 // It may have been deleted by its author before it came here.
                 let h = l.hash();
                 if cx.store.room_get::<()>(self.n, &format!("dead {} {}", h.hex(), who.hex()))?.is_some() {
                     cx.store.bury(self.n, &h)?;
                     return Ok(());
-                }
-                for f in files {
-                    cx.store.save_file(f, &who, self.n, l.at.ms.min(cx.now))?;
                 }
             }
             _ => {}

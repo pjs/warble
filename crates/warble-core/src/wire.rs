@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! What two linked devices say to each other, and what a room's members say without saving it.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use warble_crypto::Hash;
+use warble_net::{Here, RelaySpec};
+use warble_sync::call::CallMsg;
+use warble_sync::members::SignedChange;
+use warble_sync::room::Msg;
+
+use crate::api::{Command, Showing};
+use crate::hold::{Copy, HeldBag};
+
+/// Between two linked devices.
+#[derive(Serialize, Deserialize)]
+pub enum Wire {
+    Room {
+        room: Hash,
+        msg: Msg,
+    },
+    /// Where this device can be found, and whether others have come straight to it.
+    Here {
+        here: Here,
+        open: bool,
+    },
+    /// Where another device can be found. If it has no link to this one yet, both try at the same moment.
+    Found {
+        device: Hash,
+        here: Here,
+    },
+    /// This device doesn't know that room.
+    Unknown(Hash),
+    /// The changes of a room that the other device belongs to.
+    Start(Vec<SignedChange>),
+    Call {
+        room: Hash,
+        call: Hash,
+        msg: CallMsg,
+    },
+    /// The numbers of the copies of someone's record that this device holds for them.
+    Copies {
+        who: Hash,
+        numbers: Vec<u64>,
+    },
+    WantCopy {
+        who: Hash,
+        number: u64,
+    },
+    Copy(Box<Copy>),
+    /// What a person's own devices keep, for one that had a group of its own until now.
+    Keeps(Vec<(String, warble_sync::log::Moment, Option<Vec<u8>>)>),
+    /// Direct messages for someone who is away, for the bot that holds them, or from it.
+    Hold(HeldBag),
+    /// They have arrived.
+    Held {
+        room: Hash,
+        ops: Vec<Hash>,
+    },
+    /// Something for the bots page, between a person's own device and their bot elsewhere.
+    Bot(crate::bots::Far),
+}
+
+/// To everyone in a room, unsaved.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Signal {
+    Beat(Beat),
+    /// The commands of a bot.
+    Commands {
+        about: String,
+        list: Vec<Command>,
+    },
+    /// The owner or an admin moves someone to another side room.
+    Move {
+        who: Hash,
+        side: String,
+    },
+    RenameSide {
+        side: String,
+        name: String,
+    },
+    /// Someone won't pick up.
+    Decline {
+        call: Hash,
+    },
+    /// Someone types a value for a command, and the bot may suggest some.
+    Typing {
+        bot: Hash,
+        command: String,
+        param: String,
+        text: String,
+    },
+    Suggest {
+        to: Hash,
+        command: String,
+        param: String,
+        text: String,
+        options: Vec<String>,
+    },
+}
+
+/// One short update from a device, every half minute and whenever something changes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Beat {
+    pub time: i64,
+    /// The app is closing.
+    pub bye: bool,
+    pub status: String,
+    pub voice: Option<InVoice>,
+    /// Others have come straight to this device since it came online.
+    pub open: bool,
+    /// The relay it runs for the room.
+    pub relays: Vec<RelaySpec>,
+    /// It forwards voice for a call, whichever it is.
+    pub host: Option<Hash>,
+    /// How good a host it would be.
+    pub score: u32,
+    pub version: (u16, u16, u16),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InVoice {
+    pub call: Hash,
+    /// How many are in it, for telling which of two calls goes on.
+    pub size: u32,
+    /// The side room, or nothing for the room's own voice.
+    pub side: String,
+    pub mute: bool,
+    pub deaf: bool,
+    pub shows: Option<Showing>,
+    /// Whose streams, and in which size.
+    pub watches: BTreeMap<Hash, u8>,
+    /// Only there to watch.
+    pub watching: bool,
+    /// In a side room, with the room's voice quietly underneath.
+    pub hears: bool,
+    pub since: i64,
+}

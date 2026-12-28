@@ -52,7 +52,12 @@ impl Master {
     }
 
     pub fn copy(&self) -> seal::Box {
-        seal::Box::from_seed(derive(&self.0, b"", "warble copy key"))
+        seal::Box::from_seed(*self.copy_seed())
+    }
+
+    /// What the copy key is made from, for a device that still waits for the copy it opens.
+    pub fn copy_seed(&self) -> Zeroizing<[u8; 64]> {
+        Zeroizing::new(derive(&self.0, b"", "warble copy key"))
     }
 
     pub fn backup(&self) -> [u8; 32] {

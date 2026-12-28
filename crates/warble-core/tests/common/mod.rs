@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! A few people with a PC each, all inside one test.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc::UnboundedReceiver;
+use warble_core::api::{ChatView, Joining, MeView, MsgView, PersonView, Pick, RequestView, RoomView};
+use warble_core::{Cmd, Config, Core, Event, Machine};
+use warble_crypto::Hash;
+use zeroize::Zeroizing;
+
+/// One PC, and what its window would show.
+pub struct Pc {
+    pub name: String,
+    pub core: Core,
+    events: UnboundedReceiver<Event>,
+    dir: PathBuf,
+    pub fresh: bool,
+    pub stopped: bool,
+    pub me: Option<MeView>,
+    pub people: BTreeMap<Hash, PersonView>,
+    pub rooms: BTreeMap<Hash, RoomView>,
+    pub chats: BTreeMap<Hash, ChatView>,
+    pub requests: Vec<RequestView>,
+    /// Everything else, newest last.
+    pub rest: Vec<Event>,
+}
+
+pub fn config(dir: PathBuf, name: &str) -> Config {
+    Config {
+        bots: dir.join("bots-here"),
+        dir,
+        key: [7; 32],
+        machine: Machine { name: format!("{name}'s PC"), system: "Linux".into() },
+        outside: false,
+        beside: false,
+        program: None,
+    }
+}
+
+impl Pc {
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("warble-{}-{name}-{:x}", std::process::id(), rand()));
+        Self::at(name, dir)
+    }
+
+    pub fn at(name: &str, dir: PathBuf) -> Self {
+        let (core, events) = Core::start(config(dir.clone(), name)).expect("it starts");
+        Self {
+            name: name.into(),
+            core,
+            events,
+            dir,
+            fresh: false,
+            stopped: false,
+            me: None,
+            people: BTreeMap::new(),
+            rooms: BTreeMap::new(),
+            chats: BTreeMap::new(),
+            requests: vec![],
+            rest: vec![],
+        }
+    }
+
+    pub fn person(name: &str) -> Self {
+        let mut p = Self::new(name);
+        p.until("nobody is here", |p| p.fresh);
+        p.send(Cmd::Finish { name: name.into(), face: Pick::Letter });
+        p.until("there is someone", |p| p.me.as_ref().is_some_and(|m| m.name == name));
+        p
+    }
+
+    /// Closes the app and opens it again.
+    pub fn again(mut self) -> Self {
+        self.send(Cmd::Stop);
+        self.until("it stops", |p| p.stopped);
+        let (name, dir) = (self.name.clone(), std::mem::take(&mut self.dir));
+        drop(self);
+        Self::at(&name, dir)
+    }
+
+    /// Closes the app, and gives back where its things are.
+    pub fn off(mut self) -> (String, PathBuf) {
+        self.send(Cmd::Stop);
+        self.until("it stops", |p| p.stopped);
+        (self.name.clone(), std::mem::take(&mut self.dir))
+    }
+
+    pub fn send(&self, c: Cmd) {
+        self.core.send(c);
+    }
+
+    pub fn id(&self) -> Hash {
+        self.me.as_ref().expect("signed in").id
+    }
+
+    fn take(&mut self, e: Event) {
+        match e {
+            Event::Fresh => self.fresh = true,
+            Event::Stopped => self.stopped = true,
+            Event::Me(m) => self.me = Some(*m),
+            Event::Person(p) => {
+                self.people.insert(p.id, *p);
+            }
+            Event::Room(r) => {
+                self.rooms.insert(r.id, *r);
+            }
+            Event::RoomGone(r) => {
+                self.rooms.remove(&r);
+            }
+            Event::Chat(c) => {
+                self.chats.insert(c.id, *c);
+            }
+            Event::Requests(r) => self.requests = r,
+            e => {
+                if let Event::Refused(why) = &e {
+                    eprintln!("{}: refused: {why}", self.name);
+                }
+                self.rest.push(e);
+            }
+        }
+    }
+
+    /// Takes in what has happened.
+    pub fn see(&mut self) {
+        while let Ok(e) = self.events.try_recv() {
+            self.take(e);
+        }
+    }
+
+    #[track_caller]
+    pub fn until(&mut self, what: &str, ok: impl Fn(&Self) -> bool) {
+        self.within(30, what, ok);
+    }
+
+    #[track_caller]
+    pub fn within(&mut self, secs: u64, what: &str, ok: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            self.see();
+            if ok(self) {
+                return;
+            }
+            if Instant::now() > end {
+                self.print();
+                panic!("{} waited in vain: {what}", self.name);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits for one of the other events, and forgets everything before it.
+    #[track_caller]
+    pub fn hear<T>(&mut self, what: &str, f: impl Fn(&Event) -> Option<T>) -> T {
+        self.until(what, |p| p.rest.iter().any(|e| f(e).is_some()));
+        let i = self.rest.iter().position(|e| f(e).is_some()).expect("it was there a moment ago");
+        let out = f(&self.rest[i]).expect("the same");
+        self.rest.drain(..=i);
+        out
+    }
+
+    pub fn print(&self) {
+        eprintln!("---- {}", self.name);
+        for e in &self.rest {
+            if let Event::Joining(j) = e {
+                eprintln!("joining: {j:?}");
+            }
+        }
+        for (id, r) in &self.rooms {
+            let ready = if r.ready { "" } else { ", no keys" };
+            eprintln!("room {id:?} {:?}{ready}: {} members, out {:?}", r.settings.name, r.members.len(), r.out);
+        }
+        for p in self.people.values() {
+            eprintln!("person {:?} {:?} online {} {:?} asked {}", p.id, p.name, p.online, p.reach, p.asked);
+        }
+        for (id, c) in &self.chats {
+            eprintln!("chat {id:?} unread {}", c.unread);
+            for m in &c.msgs {
+                eprintln!("    {:?} {:?} {:?} {:?}", m.who, m.text, m.wait, m.notice);
+            }
+        }
+    }
+
+    // ---- things people do ----
+
+    pub fn make_room(&mut self, name: &str) -> Hash {
+        self.send(Cmd::MakeRoom { name: name.into(), icon: Pick::Letter });
+        self.until("the room is there", |p| p.rooms.values().any(|r| r.settings.name == name && r.ready));
+        *self.rooms.iter().find(|(_, r)| r.settings.name == name).expect("it is there").0
+    }
+
+    pub fn invite(&mut self, room: Hash, history: bool) -> String {
+        self.send(Cmd::Invite { room, history });
+        self.hear("a link", |e| match e {
+            Event::InviteLink { room: r, link, .. } if *r == room => Some(link.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn join(&mut self, link: &str) -> Hash {
+        self.send(Cmd::Join { link: link.into() });
+        let id = self.hear("they are in", |e| match e {
+            Event::Joining(Joining::In(id)) => Some(*id),
+            _ => None,
+        });
+        self.until("the room has keys", |p| p.rooms.get(&id).is_some_and(|r| r.ready));
+        id
+    }
+
+    pub fn say(&self, chat: Hash, text: &str) {
+        self.send(Cmd::Say { chat, text: text.into(), re: None, files: vec![] });
+    }
+
+    pub fn msg(&self, chat: Hash, text: &str) -> Option<&MsgView> {
+        self.chats.get(&chat)?.msgs.iter().find(|m| m.text == text)
+    }
+
+    #[track_caller]
+    pub fn reads(&mut self, chat: Hash, text: &str) -> MsgView {
+        self.until(&format!("reads {text:?}"), |p| p.msg(chat, text).is_some());
+        self.msg(chat, text).expect("it is there").clone()
+    }
+}
+
+impl Drop for Pc {
+    fn drop(&mut self) {
+        self.core.close();
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+pub fn rand() -> u64 {
+    u64::from_le_bytes(warble_crypto::random())
+}
+
+pub fn secret(s: &str) -> Zeroizing<String> {
+    Zeroizing::new(s.to_owned())
+}
+
+/// Shows what the cores write to their logs, if asked for with `WARBLE_LOG`.
+pub fn log() {
+    if let Ok(f) = std::env::var("WARBLE_LOG") {
+        let _ = tracing_subscriber::fmt().with_env_filter(f).with_test_writer().try_init();
+    }
+}

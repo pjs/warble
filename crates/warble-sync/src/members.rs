@@ -412,11 +412,14 @@ pub struct Members {
     /// The changes that nothing comes after yet.
     heads: BTreeSet<Hash>,
     people: HashMap<Hash, Arc<Person>>,
-    devices: HashMap<Hash, DeviceCard>,
+    devices: HashMap<Hash, Signed<DeviceCard>>,
     list: Arc<List>,
     /// The list goes with the changes as they are now.
     settled: bool,
 }
+
+/// The people and the device that a change was the first to name, to take them out again if it doesn't count.
+type Learned = (Vec<Hash>, Option<(Hash, Option<Signed<DeviceCard>>)>);
 
 #[derive(Clone, Debug)]
 struct Entry {
@@ -470,7 +473,19 @@ impl Members {
 
     /// A device's card, also after it has been removed.
     pub fn device(&self, id: &Hash) -> Option<&DeviceCard> {
+        self.devices.get(id).map(|d| &d.what)
+    }
+
+    /// The card of a device as its person signed it.
+    pub fn card(&self, id: &Hash) -> Option<&Signed<DeviceCard>> {
         self.devices.get(id)
+    }
+
+    /// The change that retired an identity here.
+    pub fn reset_of(&self, old: &Hash) -> Option<&Act> {
+        self.list.resets.get(old)?;
+        let all = self.changes.values().map(|e| &e.signed.change.act);
+        all.into_iter().find(|a| matches!(a, Act::Reset { reset, .. } if reset.old == *old))
     }
 
     /// Makes a change that comes after everything known here. It still has to be [added](Members::add).
@@ -623,7 +638,7 @@ impl Members {
                 fresh = (device.what.id() == c.by).then_some(&device.what.key);
             }
             Act::HandOver { to, sig } => {
-                let by = self.devices.get(&c.by).ok_or(Bad::Forged)?.person;
+                let by = self.devices.get(&c.by).ok_or(Bad::Forged)?.what.person;
                 let p = self.people.get(&by).ok_or(Bad::Forged)?;
                 let said = handing(&c.room, &c.epoch, &by, to);
                 good(p.recovery.check(Use::Handover, &said, sig).is_ok())?;
@@ -639,7 +654,7 @@ impl Members {
             Act::Emoji { name, .. } if name.is_empty() || name.len() > 64 => return Err(Bad::Nonsense),
             _ => {}
         }
-        let key = self.devices.get(&c.by).map(|d| &d.key).or(fresh).ok_or(Bad::Forged)?;
+        let key = self.devices.get(&c.by).map(|d| &d.what.key).or(fresh).ok_or(Bad::Forged)?;
         good(key.check(Use::Operation, &id.0, &signed.sig).is_ok())
     }
 
@@ -651,7 +666,7 @@ impl Members {
     }
 
     /// Notes the keys a change brings, for checking what comes later. Gives back which were new.
-    fn remember(&mut self, act: &Act) -> (Vec<Hash>, Option<(Hash, Option<DeviceCard>)>) {
+    fn remember(&mut self, act: &Act) -> Learned {
         let mut new_people = vec![];
         let mut person = |p: &Person| {
             let id = p.id();
@@ -687,14 +702,14 @@ impl Members {
         if let Some(d) = card {
             let (new, id) = (&d.what, d.what.id());
             let old = self.devices.get(&id);
-            if old.is_none_or(|o| new.version > o.version) {
-                changed = Some((id, self.devices.insert(id, new.clone())));
+            if old.is_none_or(|o| new.version > o.what.version) {
+                changed = Some((id, self.devices.insert(id, d.clone())));
             }
         }
         (new_people, changed)
     }
 
-    fn forget(&mut self, (people, device): (Vec<Hash>, Option<(Hash, Option<DeviceCard>)>)) {
+    fn forget(&mut self, (people, device): Learned) {
         for p in people {
             self.people.remove(&p);
         }
@@ -763,7 +778,7 @@ impl Members {
                 if only.is_some_and(|o| !o.contains(h)) || before.contains(h) || h == removal {
                     continue;
                 }
-                let by = self.devices.get(&c.by).map(|d| d.person);
+                let by = self.devices.get(&c.by).map(|d| d.what.person);
                 if by.is_some_and(|p| who.contains(&p)) && !self.before(&[*h]).contains(removal) {
                     out.insert(*h);
                 }
@@ -819,7 +834,7 @@ impl Members {
     /// Which of several changes goes first when none knew of the others.
     fn order(&self, list: &List, h: &Hash) -> (std::cmp::Reverse<Option<Role>>, bool, i64, Hash) {
         let c = &self.changes[h].signed.change;
-        let role = self.devices.get(&c.by).and_then(|d| list.role(&d.person));
+        let role = self.devices.get(&c.by).and_then(|d| list.role(&d.what.person));
         let removal = matches!(c.act, Act::Remove { .. } | Act::DeviceGone { .. } | Act::Reset { .. });
         (std::cmp::Reverse(role), !removal, c.time, *h)
     }
@@ -921,7 +936,7 @@ impl Members {
             _ => {}
         }
 
-        let me = self.devices.get(&c.by).map(|d| d.person).ok_or("nobody knows that device")?;
+        let me = self.devices.get(&c.by).map(|d| d.what.person).ok_or("nobody knows that device")?;
         let known = l.members.get(&me).is_some_and(|m| m.devices.contains_key(&c.by));
 
         if let Act::Join(j) = &c.act {

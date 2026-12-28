@@ -6,8 +6,9 @@
 //! A door has a key of its own that is in the link, never the key of a device, and a whole endpoint of its own. As long
 //! as a relay can be reached it has no direct paths, so it shows nobody's IP address.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
@@ -36,6 +37,15 @@ pub struct Talk {
 }
 
 impl Talk {
+    /// Lets someone speak who has come to a door.
+    pub(crate) async fn answer(conn: Connection, door: [u8; 32]) -> Result<Self> {
+        if !is_quantum_safe(&conn) {
+            return Err(Error::Stranger);
+        }
+        let (send, recv) = conn.accept_bi().await.map_err(failed)?;
+        Ok(Self { door, side: Side::Answerer, exporter: exporter(&conn)?, conn, send, recv, _own: None })
+    }
+
     pub async fn say(&mut self, b: &[u8]) -> Result<()> {
         write_frame(&mut self.send, b).await
     }
@@ -68,6 +78,13 @@ pub(crate) struct Ways {
     pub pins: Pins,
     pub dht: bool,
     pub dns: bool,
+}
+
+/// Doors that aren't shown outside are found only from this very program, which is all that tests need.
+static NEAR: Mutex<Option<HashMap<[u8; 32], crate::Here>>> = Mutex::new(None);
+
+fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
+    f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
 }
 
 async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<Endpoint> {
@@ -107,6 +124,9 @@ impl Door {
     pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
         let endpoint = endpoint(secret, w, direct, 0).await?;
         let key = *endpoint.id().as_bytes();
+        if !w.dht {
+            near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
+        }
         let ep = endpoint.clone();
         let task = tokio::spawn(async move {
             while let Some(i) = ep.accept().await {
@@ -114,19 +134,7 @@ impl Door {
                 tokio::spawn(async move {
                     let talk = timeout(Duration::from_secs(15), async {
                         let conn = i.accept().map_err(failed)?.await.map_err(failed)?;
-                        if !is_quantum_safe(&conn) {
-                            return Err(Error::Stranger);
-                        }
-                        let (send, recv) = conn.accept_bi().await.map_err(failed)?;
-                        Ok(Talk {
-                            door: key,
-                            side: Side::Answerer,
-                            exporter: exporter(&conn)?,
-                            conn,
-                            send,
-                            recv,
-                            _own: None,
-                        })
+                        Talk::answer(conn, key).await
                     });
                     if let Ok(Ok(t)) = talk.await {
                         let _ = to.send(crate::Event::Knock(t)).await;
@@ -144,14 +152,23 @@ impl Door {
 
     pub async fn close(self) {
         self.task.abort();
+        near(|n| n.remove(&self.key));
         self.endpoint.close().await;
     }
+}
+
+/// Knocks at a door that has no address but its key, before anyone is signed in on this device.
+pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Result<Talk> {
+    let relays = if outside { crate::relay::public().into_values().collect() } else { vec![] };
+    let w = Ways { relays, pins: Pins::default(), dht: outside, dns: outside };
+    knock(door, &crate::Here::default(), &w, true, wait).await
 }
 
 /// Knocks at a door, with a key that is used only this once.
 pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bool, wait: Duration) -> Result<Talk> {
     let ep = endpoint(warble_crypto::random(), w, direct, 0).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
+    let at = if w.dht { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));
     let r = timeout(wait, async {
         let conn = ep.connect(addr, DOOR).await.map_err(failed)?;

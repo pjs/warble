@@ -73,6 +73,8 @@ pub enum OpKind {
     Call = 4,
     Keep = 5,
     Other = 6,
+    /// Only some devices can open it.
+    Sealed = 7,
 }
 
 impl OpKind {
@@ -87,6 +89,7 @@ impl OpKind {
             What::Profile(_) => Self::Profile,
             What::Call { .. } => Self::Call,
             What::Keep { .. } => Self::Keep,
+            What::Sealed { .. } => Self::Sealed,
             _ => Self::Other,
         }
     }
@@ -521,19 +524,19 @@ impl Store {
         .collect()
     }
 
-    /// Messages and calls before a moment, newest first.
+    /// Messages, calls and what is only for some, before a moment, newest first.
     pub fn before(&self, room: i64, at: (Moment, Hash), now: i64, most: usize) -> Result<Vec<Op>> {
         self.ops(
-            "WHERE room = ? AND kind IN (1, 4) AND shows <= ? AND (ms, tick, hash) < (?, ?, ?)
+            "WHERE room = ? AND kind IN (1, 4, 7) AND shows <= ? AND (ms, tick, hash) < (?, ?, ?)
              ORDER BY ms DESC, tick DESC, hash DESC LIMIT ?",
             params![room, now, at.0.ms, at.0.tick, &at.1.0[..], most],
         )
     }
 
-    /// Messages and calls from a moment on, oldest first.
+    /// The same from a moment on, oldest first.
     pub fn after(&self, room: i64, at: (Moment, Hash), now: i64, most: usize) -> Result<Vec<Op>> {
         self.ops(
-            "WHERE room = ? AND kind IN (1, 4) AND shows <= ? AND (ms, tick, hash) >= (?, ?, ?)
+            "WHERE room = ? AND kind IN (1, 4, 7) AND shows <= ? AND (ms, tick, hash) >= (?, ?, ?)
              ORDER BY ms, tick, hash LIMIT ?",
             params![room, now, at.0.ms, at.0.tick, &at.1.0[..], most],
         )
@@ -572,6 +575,20 @@ impl Store {
         let mut q =
             self.db.prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND kind = 1 AND seen = 0 AND ms <= ?")?;
         Ok(q.execute(params![room, at.ms])?)
+    }
+
+    /// The first place in a chain that nobody else has yet.
+    pub fn first_unreached(&self, room: i64, device: &Hash) -> Result<Option<u64>> {
+        let mut q =
+            self.db.prepare_cached("SELECT min(place) FROM op WHERE room = ? AND reached = 0 AND device = ?")?;
+        Ok(q.query_row(params![room, &device.0[..]], |r| r.get(0))?)
+    }
+
+    /// Takes out everything that was said, except what people are called. What others have can be asked for again.
+    pub fn forget_history(&self) -> Result<()> {
+        self.db.execute("DELETE FROM op WHERE kind NOT IN (3, 5)", [])?;
+        self.db.execute_batch("DELETE FROM chain; DELETE FROM file; DELETE FROM dead; DELETE FROM draft; VACUUM;")?;
+        Ok(())
     }
 
     /// The messages of one device up to a place have reached someone. Gives back the ones that had been waiting.

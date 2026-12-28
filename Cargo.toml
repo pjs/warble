@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/warble-crypto", "crates/warble-net", "crates/warble-sync", "crates/warble-ui", "apps/desktop"]
+members = ["crates/warble-core", "crates/warble-crypto", "crates/warble-net", "crates/warble-sync", "crates/warble-ui", "apps/desktop"]
 
 [workspace.package]
 version = "0.1.0"
