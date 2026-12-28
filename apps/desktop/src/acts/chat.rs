@@ -168,13 +168,17 @@ impl App {
                 None => {}
             }
         }
-        let form = Form { chat, bot: bot.clone(), command: x.clone(), values, focus: None, hi: 0 };
+        let form = Form { chat, bot: bot.clone(), command: x.clone(), values: values.clone(), focus: None, hi: 0 };
         if x.params.is_empty() {
             self.run_command(&form);
         } else {
             let typed =
                 x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
             c.focus(typed.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
+            // Typing replaces what the bot suggests.
+            if let Some(i) = typed.filter(|i| !values[*i].is_empty()) {
+                c.ask(Ask::Select(format!("form {i}"), 0..values[i].len()));
+            }
             self.form = Some(form);
         }
     }

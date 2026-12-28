@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::{mpsc, watch};
 
 const SERVICE: &str = "_warble._udp.local.";
@@ -24,6 +24,53 @@ fn name(address: &[u8; 32], day: u64) -> String {
     let mut h = blake3::Hasher::new_derive_key("warble 2026 name on the local network");
     h.update(address).update(&day.to_be_bytes());
     h.finalize().to_hex()[..32].to_owned()
+}
+
+fn announce(daemon: &ServiceDaemon, address: &[u8; 32], port: u16, day: u64) -> Option<String> {
+    let n = name(address, day);
+    // The host has a name of the same kind, never the PC's own.
+    let host = format!("{}.local.", &n[16..]);
+    let s = ServiceInfo::new(SERVICE, &n[..16], &host, "", port, None::<HashMap<String, String>>).ok()?;
+    let full = s.get_fullname().to_owned();
+    daemon.register(s.enable_addr_auto()).ok()?;
+    Some(full)
+}
+
+fn read(s: &ResolvedService) -> (String, Vec<SocketAddr>) {
+    let n = s.get_fullname().split('.').next().unwrap_or_default().to_owned();
+    (n, s.get_addresses().iter().map(|ip| SocketAddr::new(ip.to_ip_addr(), s.get_port())).collect())
+}
+
+/// Something that is on the local network for as long as this exists.
+pub(crate) struct Shown(ServiceDaemon);
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+/// Announces a door, so that a code also works between two devices at home while the internet is down.
+pub(crate) fn show(door: &[u8; 32], port: u16) -> Option<Shown> {
+    let shown = Shown(ServiceDaemon::new().ok()?);
+    announce(&shown.0, door, port, today())?;
+    Some(shown)
+}
+
+/// Waits until a door is found.
+pub(crate) async fn find(door: &[u8; 32]) -> Option<Vec<SocketAddr>> {
+    let asking = Shown(ServiceDaemon::new().ok()?);
+    let events = asking.0.browse(SERVICE).ok()?;
+    let names = table(&[*door], today());
+    while let Ok(e) = events.recv_async().await {
+        if let ServiceEvent::ServiceResolved(s) = e
+            && let (n, at) = read(&s)
+            && names.contains_key(&n)
+        {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// Announces this device and tells of every known one it finds.
@@ -49,13 +96,7 @@ pub(crate) async fn run(
                     for old in ours.drain(..) {
                         let _ = daemon.unregister(&old);
                     }
-                    let n = name(&me, day);
-                    // The host has a name of the same kind, never the PC's own.
-                    let host = format!("{}.local.", &n[16..]);
-                    if let Ok(s) = ServiceInfo::new(SERVICE, &n[..16], &host, "", port, None::<HashMap<String, String>>) {
-                        ours.push(s.get_fullname().to_owned());
-                        let _ = daemon.register(s.enable_addr_auto());
-                    }
+                    ours.extend(announce(&daemon, &me, port, day));
                     names = table(&known.borrow_and_update(), day);
                 }
             }
@@ -74,8 +115,7 @@ pub(crate) async fn run(
             e = events.recv_async() => {
                 let Ok(e) = e else { return };
                 let ServiceEvent::ServiceResolved(s) = e else { continue };
-                let n = s.get_fullname().split('.').next().unwrap_or_default().to_owned();
-                let at: Vec<_> = s.get_addresses().iter().map(|ip| SocketAddr::new(ip.to_ip_addr(), s.get_port())).collect();
+                let (n, at) = read(&s);
                 if let Some(d) = names.get(&n) {
                     let _ = found.send((*d, at.clone())).await;
                 }

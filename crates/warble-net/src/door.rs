@@ -13,14 +13,17 @@ use std::time::Duration;
 
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr};
 use iroh_mainline_address_lookup::DhtAddressLookup;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
 use crate::relay::Pins;
-use crate::{DOOR, Error, Result, exporter, failed, is_quantum_safe, read_frame, write_frame};
+use crate::{DOOR, Error, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
+
+/// How long the local network still has to answer once the internet had nothing to say.
+const NEARBY: Duration = Duration::from_secs(3);
 
 /// A conversation with someone at a door. Whatever is said is up to the caller, who has to have it proven over
 /// [`Talk::exporter`].
@@ -118,6 +121,7 @@ pub struct Door {
     pub key: [u8; 32],
     endpoint: Endpoint,
     task: tokio::task::JoinHandle<()>,
+    _near: Option<lan::Shown>,
 }
 
 impl Door {
@@ -127,6 +131,8 @@ impl Door {
         if !w.dht {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
         }
+        let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
+        let near = port.filter(|_| direct && w.dht).and_then(|p| lan::show(&key, p));
         let ep = endpoint.clone();
         let task = tokio::spawn(async move {
             while let Some(i) = ep.accept().await {
@@ -142,7 +148,7 @@ impl Door {
                 });
             }
         });
-        Ok(Self { key, endpoint, task })
+        Ok(Self { key, endpoint, task, _near: near })
     }
 
     /// Where it can be found right now.
@@ -171,7 +177,26 @@ pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bo
     let at = if w.dht { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));
     let r = timeout(wait, async {
-        let conn = ep.connect(addr, DOOR).await.map_err(failed)?;
+        let far = ep.connect(addr, DOOR);
+        let lan = direct && w.dht;
+        let near = async {
+            if let Some(at) = lan::find(&door).await
+                && let Ok(c) =
+                    ep.connect(EndpointAddr::from_parts(id, at.into_iter().map(TransportAddr::Ip)), DOOR).await
+            {
+                return c;
+            }
+            std::future::pending().await
+        };
+        tokio::pin!(near);
+        let conn = tokio::select! {
+            c = &mut near, if lan => c,
+            r = far => match r {
+                Ok(c) => c,
+                Err(e) if !lan => return Err(failed(e)),
+                Err(e) => timeout(NEARBY, near).await.map_err(|_| failed(e))?,
+            },
+        };
         if !is_quantum_safe(&conn) {
             return Err(Error::Stranger);
         }
