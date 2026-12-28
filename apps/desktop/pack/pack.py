@@ -28,7 +28,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 ICONS = HERE.parent / "assets/app"
 DEV = os.environ.get("WARBLE_CHANNEL", "").lower() == "dev"
-VERSION = os.environ.get("WARBLE_VERSION") or re.search(r'^version = "(.+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
+CARGO = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+VERSION = os.environ.get("WARBLE_VERSION") or re.search(r'^version = "(.+)"', CARGO, re.M)[1]
 ID = "io.github.pjs.warble" + (".dev" if DEV else "")
 TITLE = "Warble Dev" if DEV else "Warble"
 # The name of its links, its icons and its command.
@@ -71,26 +72,28 @@ def vpk(system, folder, out, channel, *more):
         (out / name).unlink(missing_ok=True)
     # The version before was only there to compare with. It has a release of its own.
     feed = out / f"releases.{channel}.json"
-    assets = json.loads(feed.read_text())["Assets"]
+    assets = json.loads(feed.read_text(encoding="utf-8"))["Assets"]
     for a in assets:
         if a["Version"] != VERSION:
             (out / a["FileName"]).unlink()
-    feed.write_text(json.dumps({"Assets": [a for a in assets if a["Version"] == VERSION]}, indent=1) + "\n")
+    ours = [a for a in assets if a["Version"] == VERSION]
+    feed.write_text(json.dumps({"Assets": ours}, indent=1) + "\n", encoding="utf-8")
 
 
 def windows(work, out):
     target = "x86_64-pc-windows-msvc"
-    built = cargo(target, "-p", "warble", "--bin", "warble", "--bin", "warble-console", static=True)
     folder = work / "app"
     papers(folder, "warble", target)
+    built = cargo(target, "-p", "warble", "--bin", "warble", "--bin", "warble-console", static=True)
     shutil.copy(built / "warble.exe", folder / "Warble.exe")
     # Consoles look for this one first. It waits for the app and shows what it says.
     shutil.copy(built / "warble-console.exe", folder / "warble.com")
     built = cargo(target, "-p", "warble-keys", "--no-default-features", static=True)
     shutil.copy(built / "warble-keys.exe", folder)
     icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
-    vpk("win", folder, out, "windows-x64", "--mainExe", "Warble.exe", "--icon", icon, "--aumid", ID,
-        "--shortcuts", "StartMenuRoot", "--noPortable")
+    # 22000 is the first Windows 11. The installer says so on an older one.
+    vpk("win", folder, out, "windows-x64", "--runtime", "win10.0.22000-x64", "--mainExe", "Warble.exe", "--icon", icon,
+        "--aumid", ID, "--shortcuts", "StartMenuRoot", "--noPortable")
     (out / f"{ID}-windows-x64-Setup.exe").replace(out / f"{FILE}-windows-x64-setup.exe")
 
 

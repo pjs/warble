@@ -27,7 +27,7 @@ MORE = [
 def crates(package, target):
     """The crates that are linked into the program, without those that only help to build or test it."""
     run = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
-    data = json.loads(subprocess.run(run, cwd=ROOT, check=True, capture_output=True, text=True).stdout)
+    data = json.loads(subprocess.run(run, cwd=ROOT, check=True, capture_output=True).stdout)
     known = {p["id"]: p for p in data["packages"]}
     needs = {n["id"]: n["deps"] for n in data["resolve"]["nodes"]}
     todo = [i for i, p in known.items() if p["name"] == package and i in data["workspace_members"]]
@@ -47,7 +47,7 @@ def texts(folder, named):
     files = [f for f in files if f.suffix.lower() in ["", ".txt", ".md", ".mit", ".apache", ".bsd"] or "LICENSE" in f.name]
     if named and (folder / named).is_file():
         files.append((folder / named).resolve())
-    return list(dict.fromkeys(f.read_text(errors="replace").strip() for f in files))
+    return list(dict.fromkeys(f.read_text(encoding="utf-8", errors="replace").strip() for f in files))
 
 
 def main():
@@ -62,7 +62,7 @@ def main():
             about = (p["license"] or "see below") + (f", by {by}" if by else "")
             parts[f"{p['name']} {p['version']}"] = (about, p["repository"], found)
     for name, about, files in MORE:
-        parts[name] = (about, None, [(ROOT / f).read_text().strip() for f in files])
+        parts[name] = (about, None, [(ROOT / f).read_text(encoding="utf-8").strip() for f in files])
 
     # Many share the same text, so each text is there once, after the names of those that use it.
     shared = {}
