@@ -111,6 +111,13 @@ fn a_huge_picture_waits_to_be_asked_for() {
     assert_eq!(o.look(&png, (64, 64), false), Err(Fail::Huge));
     let i = o.look(&png, (64, 64), true).unwrap();
     assert_eq!((i[0].width, i[0].height), (64, 64));
+    // A small file that says each of its frames is huge.
+    let mut gif = vec![];
+    let i = RgbaImage::from_pixel(30, 20, Rgba([9, 9, 9, 255]));
+    image::codecs::gif::GifEncoder::new(&mut gif).encode_frames([Frame::new(i.clone()), Frame::new(i)]).unwrap();
+    gif[6..10].copy_from_slice(&[0x60, 0xea, 0x60, 0xea]);
+    assert_eq!(o.ask(&gif), Ok(What::Picture { width: 60_000, height: 60_000, frames: 1 }));
+    assert!(matches!(o.look(&gif, (64, 64), true), Err(Fail::Huge)));
 }
 
 fn a_picture_is_cut_to_a_square() {

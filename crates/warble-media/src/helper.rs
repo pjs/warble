@@ -241,8 +241,12 @@ fn smaller(i: RgbaImage, fit: (u32, u32)) -> RgbaImage {
     imageops::resize(&i, tw, th, imageops::FilterType::CatmullRom)
 }
 
-/// The frames of a moving picture, one by one.
-fn frames(b: &[u8], f: ImageFormat) -> Option<image::Frames<'_>> {
+/// The frames of a moving picture, one by one. A huge one doesn't move, as each frame takes as much memory as a whole
+/// picture, and a tiny file can ask for any number of them.
+fn frames(b: &[u8], f: ImageFormat, pixels: u64) -> Option<image::Frames<'_>> {
+    if pixels > crate::MOST_PIXELS {
+        return None;
+    }
     let c = Cursor::new(b);
     match f {
         ImageFormat::Gif => Some(GifDecoder::new(c).ok()?.into_frames()),
@@ -261,7 +265,8 @@ fn frames(b: &[u8], f: ImageFormat) -> Option<image::Frames<'_>> {
 fn look(host: &Host, size: u64, fit: (u32, u32), most: u64) -> Res<()> {
     let b = bytes(host, size)?;
     let (f, w, h, way) = size_of(&b)?;
-    if u64::from(w) * u64::from(h) > most {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > most {
         return Err(HUGE);
     }
     let send = |i: RgbaImage, ms: u32| {
@@ -271,7 +276,7 @@ fn look(host: &Host, size: u64, fit: (u32, u32), most: u64) -> Res<()> {
     };
     let (mut sent, mut count) = (0, 0);
     let mut held = None;
-    for f in frames(&b, f).into_iter().flatten().map_while(Result::ok) {
+    for f in frames(&b, f, pixels).into_iter().flatten().map_while(Result::ok) {
         let (n, by) = f.delay().numer_denom_ms();
         // Browsers show very short frames for a tenth of a second, and people have made their pictures for that.
         let ms = n / by.max(1);
@@ -539,7 +544,9 @@ fn ask(host: &Host, size: u64) -> Res<()> {
     if format_of(&head).is_some() {
         let b = bytes(host, size)?;
         let (f, width, height, _) = size_of(&b)?;
-        let more = frames(&b, f).map_or(1, |f| f.take(1000).take_while(Result::is_ok).count() as u32);
+        let pixels = (u64::from(width) * u64::from(height)).max(1);
+        let most = (MOVING / pixels + 2).min(1000) as usize;
+        let more = frames(&b, f, pixels).map_or(1, |f| f.take(most).take_while(Result::is_ok).count() as u32);
         return host.say(&Say::What { kind: 1, width, height, more: more.max(1), still: vec![] });
     }
     let mut f = film(host, size)?;

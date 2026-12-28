@@ -80,7 +80,8 @@ impl Incoming {
     pub fn put(&mut self, seq: u32, data: &[u8], now: f64) {
         let Some((head, data)) = data.split_first() else { return };
         let Some(units) = Decoder::units(data) else { return };
-        if self.next.is_some_and(|n| seq < n) {
+        // Nobody talks long enough to get to the last numbers, and there has to be one after each.
+        if seq > u32::MAX / 2 || self.next.is_some_and(|n| seq < n) {
             return;
         }
         // Someone who starts over after a long time, or with a new device, counts from the beginning.
@@ -358,6 +359,17 @@ mod tests {
         assert!(r.delay <= 30.0 + 10.0 + 5.0, "{} ms", r.delay);
         let whole = r.heard.len() as f64 / 960.0;
         assert!((whole - 1000.0).abs() <= 1.0, "{whole} units");
+    }
+
+    #[test]
+    fn numbers_nobody_gets_to_are_ignored() {
+        let mut p = vec![wrap(Level::Full, false)];
+        Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap().encode(&hum(1, 1), &mut p).unwrap();
+        let mut b = Incoming::new().unwrap();
+        b.put(u32::MAX, &p, 0.0);
+        assert!(!b.is_live());
+        b.put(5, &p, 0.0);
+        assert!(b.is_live());
     }
 
     #[test]
