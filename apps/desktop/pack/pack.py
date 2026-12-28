@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +43,17 @@ PAPERS = ["LICENSE", "APP-STORE-EXCEPTION.md"]
 def run(*command, **more):
     print("+", *command, flush=True)
     return subprocess.run([str(c) for c in command], check=True, **more)
+
+
+def again(times, *command):
+    """Runs something that fails now and then for no reason of ours."""
+    for left in reversed(range(times)):
+        try:
+            return run(*command)
+        except subprocess.CalledProcessError:
+            if not left:
+                raise
+            time.sleep(10)
 
 
 def cargo(target, *what, static=False):
@@ -152,8 +164,9 @@ def macos(work, out):
     run("codesign", "--verify", "--deep", "--strict", disk / f"{TITLE}.app")
     starts(disk / f"{TITLE}.app/Contents/MacOS/Warble")
     (disk / "Applications").symlink_to("/Applications")
-    run("hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-format", "ULMO", "-ov",
-        out / f"{FILE}-macos-universal.dmg")
+    # It fills a disk that it can't let go of while macOS still looks through the new files on it.
+    again(10, "hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-format", "ULMO", "-ov",
+          out / f"{FILE}-macos-universal.dmg")
 
 
 def desktop_file(command):
