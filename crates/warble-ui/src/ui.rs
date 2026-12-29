@@ -569,6 +569,10 @@ impl<S> Ui<S> {
             self.want_focus = Some((id.to_owned(), all));
             return false;
         };
+        // What only holds others together hands it on to the first of them.
+        let nodes = &self.tree.nodes;
+        let first = || (i + 1..nodes.len()).find(|n| nodes[*n].takes_focus() && self.is_in(*n, i));
+        let i = if nodes[i].takes_focus() { i } else { first().unwrap_or(i) };
         let id = self.tree.nodes[i].id;
         self.focus = Some(id);
         self.ring = false;
@@ -1215,8 +1219,11 @@ impl<S> Ui<S> {
         self.ring = ring;
         self.dirty = true;
         if was != id {
-            self.tell_id(was, On::Blur, self.cx(now), state);
-            self.tell_id(id, On::Focus, self.cx(now), state);
+            for (id, what) in [(was, On::Blur), (id, On::Focus)] {
+                if let Some(i) = id.and_then(|id| self.tree.index(id)) {
+                    self.tell(i, what, self.cx(now), state);
+                }
+            }
         }
     }
 
@@ -1421,10 +1428,33 @@ impl<S> Ui<S> {
                     let cx = Cx { value: (value + by).clamp(min, max), keyboard: true, ..self.cx(now) };
                     self.ring = true;
                     self.tell(i, On::Input, cx, state);
+                } else {
+                    self.turn(matches!(p.key, Key::Left | Key::Up), state, now);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Picks the choice before or after the one that has the keyboard.
+    fn turn(&mut self, back: bool, state: &mut S, now: f64) {
+        let nodes = &self.tree.nodes;
+        let is = |i: usize, role| nodes[i].attr("role") == Some(role);
+        let Some(i) = self.focus.and_then(|f| self.tree.index(f)).filter(|&i| is(i, "radio")) else { return };
+        let mut group = i;
+        while !is(group, "radiogroup") {
+            match nodes[group].parent {
+                NONE => return,
+                up => group = up as usize,
+            }
+        }
+        let fine = |n: &usize| is(*n, "radio") && nodes[*n].takes_focus() && self.is_in(*n, group);
+        let all: Vec<usize> = (group..nodes.len()).filter(fine).collect();
+        let Some(at) = all.iter().position(|n| *n == i) else { return };
+        let to = all[(at + if back { all.len() - 1 } else { 1 }) % all.len()];
+        let cx = Cx { keyboard: true, pointer: nodes[to].rect.center(), ..self.cx(now) };
+        self.set_focus(Some(nodes[to].id), true, state, now);
+        self.tell(to, On::Click, cx, state);
     }
 
     fn edit_key(&mut self, p: &Press, state: &mut S, now: f64) -> bool {

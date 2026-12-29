@@ -645,6 +645,7 @@ plays-quietly-under-your-side-room = Plays quietly under your side room.
 pm = PM
 pop-out = Pop out
 pop-outs = Pop-outs
+position = Position
 press-a-key = Press a key
 privacy = Privacy
 privacy-policy = Privacy policy

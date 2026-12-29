@@ -168,13 +168,14 @@ impl App {
                 None => {}
             }
         }
-        let form = Form { chat, bot: bot.clone(), command: x.clone(), values: values.clone(), focus: None, hi: 0 };
+        let typed =
+            x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
+        let form = Form { chat, bot: bot.clone(), command: x.clone(), values: values.clone(), focus: typed, hi: 0 };
         if x.params.is_empty() {
             self.run_command(&form);
         } else {
-            let typed =
-                x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
-            c.focus(typed.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
+            let first = typed.or_else(|| values.iter().position(String::is_empty));
+            c.focus(first.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
             // Typing replaces what the bot suggests.
             if let Some(i) = typed.filter(|i| values[*i] == x.params[*i].start && !values[*i].is_empty()) {
                 c.ask(Ask::Select(format!("form {i}"), 0..values[i].len()));
@@ -478,16 +479,26 @@ impl App {
         self.send(Cmd::ShowFile { chat: chat.clone(), msg: msg.clone(), at });
     }
 
-    /// Starts or stops a clip in the chat.
+    /// Starts a clip or a sound in the chat, or lets it wait where it is. A site's own player closes instead.
     pub fn play(&mut self, chat: &Id, msg: &Id, at: usize, on: bool) {
         let key = (msg.clone(), at);
         if on {
-            self.playing.entry(key).or_default();
-        } else {
+            let p = self.playing.entry(key).or_default();
+            (p.chat, p.paused) = (chat.clone(), false);
+        } else if self.tube.take_if(|t| t.key == key).is_some() {
             self.playing.remove(&key);
-            self.tube.take_if(|t| t.key == key);
+        } else if let Some(p) = self.playing.get_mut(&key) {
+            p.paused = true;
         }
         self.send(Cmd::Play { chat: chat.clone(), msg: msg.clone(), at, on });
+    }
+
+    /// Goes on somewhere else in what is playing.
+    pub fn seek(&mut self, msg: &Id, at: usize, to: f64) {
+        let now = self.now;
+        if let Some(p) = self.playing.get_mut(&(msg.clone(), at)) {
+            (p.at, p.jump) = (to, Some((to, now)));
+        }
     }
 
     // ---- requests from people who have your link ----

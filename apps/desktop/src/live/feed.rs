@@ -77,7 +77,7 @@ fn left(until: i64, now: i64) -> String {
         0 => t!("Less than an hour left"),
         1 => t!("1 hour left"),
         2..=47 => t!("{n} hours left", n = hours),
-        _ => t!("{n} days left", n = hours / 24),
+        _ => t!("{n} days left", n = (hours + 12) / 24),
     }
 }
 

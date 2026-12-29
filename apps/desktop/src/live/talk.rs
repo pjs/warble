@@ -425,7 +425,8 @@ impl Live {
     // ---- who talks ----
 
     pub fn next_beat(&self, a: &App) -> f64 {
-        if a.voice.is_some() || a.call.is_some() || a.mic_test.is_some() || !self.clips.is_empty() {
+        let plays = |p: &Play| !p.paused || p.jump.is_some_and(|(_, since)| since.is_finite());
+        if a.voice.is_some() || a.call.is_some() || a.mic_test.is_some() || a.playing.values().any(plays) {
             self.beat
         } else {
             f64::INFINITY
@@ -439,12 +440,25 @@ impl Live {
         }
         self.beat = a.now + BEAT;
         let mut changed = false;
+        let mut jumps = vec![];
         for (k, c) in &self.clips {
             if let Some(p) = a.playing.get_mut(k) {
+                if let Some((to, since)) = p.jump {
+                    // The slider has to rest for a moment, because every jump starts anew.
+                    if a.now - since > 0.15 {
+                        p.jump = Some((to, f64::INFINITY));
+                        c.pause(true);
+                        jumps.push((k.clone(), p.chat.clone(), to));
+                    }
+                    continue;
+                }
                 let at = c.at();
                 changed |= (at * 4.0) as i64 != (p.at * 4.0) as i64;
                 p.at = at;
             }
+        }
+        for ((msg, at), chat, to) in jumps {
+            self.start_clip(a, &chat, &msg, at, to);
         }
         let (Some(voice), Some(phone)) = (&self.voice, &self.phone) else { return changed };
         let level = voice.level();
@@ -681,10 +695,16 @@ impl Live {
 
     pub fn play_clip(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize, on: bool) {
         let key = (msg.clone(), at);
-        self.clips.remove(&key);
-        if !on {
-            return;
+        if let Some(c) = self.clips.get(&key) {
+            return c.pause(!on);
         }
+        if on {
+            self.start_clip(a, chat, msg, at, 0.0);
+        }
+    }
+
+    fn start_clip(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize, from: f64) {
+        let key = (msg.clone(), at);
         let Some((_, f, have)) = self.file_ref(chat, msg, at) else {
             a.playing.remove(&key);
             // A link with a video plays in its site's own player.
@@ -701,7 +721,7 @@ impl Live {
             move || {
                 let r = warble_core::Reader::open(&dir, &f).map_err(|e| log::warn!("a clip is gone: {e}")).ok()?;
                 let of = Arc::new(super::pictures::Sealed(r));
-                let c = Clip::start(&opener, of, 0.0, Box::new(Loud(voice.feed())));
+                let c = Clip::start(&opener, of, from, Box::new(Loud(voice.feed())));
                 let c = Arc::new(c.map_err(|e| log::warn!("a clip can't be played: {e:?}")).ok()?);
                 let weak = Arc::downgrade(&c);
                 let _ = std::thread::Builder::new().name("clip".into()).spawn(move || {
@@ -723,8 +743,11 @@ impl Live {
                     a.toast(t!("This file can’t be played")).icon = Some("circle-alert");
                     return;
                 };
-                if a.playing.contains_key(&key) {
-                    a.playing.insert(key.clone(), Play { at: 0.0, video: Some(Arc::new(Film(c.clone()))) });
+                if let Some(p) = a.playing.get_mut(&key) {
+                    c.pause(p.paused);
+                    // The slider may have moved again since then.
+                    p.jump.take_if(|(_, since)| since.is_infinite());
+                    p.video = Some(Arc::new(Film(c.clone())));
                     l.clips.insert(key, c);
                 }
             },

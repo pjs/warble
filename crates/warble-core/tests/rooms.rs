@@ -52,6 +52,24 @@ fn what_people_do_with_messages() {
 }
 
 #[test]
+fn asking_for_an_invite_again_makes_no_other() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lounge");
+    let secret = |l: &str| warble_core::links::RoomLink::read(l).map(|l| l.secret).unwrap();
+    let first = secret(&alice.invite(room, false));
+    assert_eq!(secret(&alice.invite(room, false)), first);
+    assert_ne!(secret(&alice.invite(room, true)), first);
+    let mut alice = alice.again();
+    assert_eq!(secret(&alice.invite(room, false)), first);
+    alice.until("two invites", |p| p.rooms[&room].invites.len() == 2);
+    let old: Vec<_> = alice.rooms[&room].invites.iter().filter(|i| !i.history).map(|i| i.id).collect();
+    alice.send(Cmd::TurnOff { room, invite: old[0] });
+    alice.until("it is off", |p| p.rooms[&room].invites.len() == 1);
+    assert_ne!(secret(&alice.invite(room, false)), first);
+}
+
+#[test]
 fn both_find_each_other_again() {
     let (alice, bob, room) = two(false);
     let (a, b) = (alice.id(), bob.id());

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use image::codecs::{gif::GifDecoder, jpeg::JpegEncoder, png::PngDecoder, webp::WebPDecoder};
 use image::metadata::Orientation;
@@ -456,6 +457,11 @@ struct Eyes {
     long: usize,
     /// When the pictures that are still inside the decoder are due.
     times: BTreeMap<u32, ()>,
+    /// By how many seconds decoding has fallen behind the clip.
+    late: f64,
+    last: u32,
+    /// It waits for a picture that needs no earlier one.
+    lost: bool,
 }
 
 const START: [u8; 4] = [0, 0, 0, 1];
@@ -480,7 +486,16 @@ impl Eyes {
                 at += 2 + len;
             }
         }
-        Some(Self { id: t.id, dec: Decoder::new().ok()?, head, long, times: BTreeMap::new() })
+        Some(Self {
+            id: t.id,
+            dec: Decoder::new().ok()?,
+            head,
+            long,
+            times: BTreeMap::new(),
+            late: 0.0,
+            last: 0,
+            lost: false,
+        })
     }
 
     /// The parts of a packet.
@@ -497,6 +512,29 @@ impl Eyes {
     /// Whether decoding may begin with this packet.
     fn is_key(&self, b: &[u8]) -> bool {
         self.parts(b).any(|p| p.first().is_some_and(|t| t & 31 == 5))
+    }
+
+    /// Whether no other picture needs this one.
+    fn is_spare(&self, b: &[u8]) -> bool {
+        self.parts(b).all(|p| p.first().is_some_and(|t| t & 0x60 == 0))
+    }
+
+    /// Like `see`, but leaves out pictures while this computer is too slow for all of them, first the ones that no
+    /// other needs. The sound comes from the same thread, and it must never run dry.
+    fn keep_up(&mut self, b: &[u8], at: u32) -> Option<(u32, warble_screen::Picture)> {
+        self.lost = (self.lost || self.late > 0.6) && !self.is_key(b);
+        if self.lost || self.late > 0.1 && self.is_spare(b) {
+            return None;
+        }
+        let began = Instant::now();
+        let p = self.see(b, at);
+        // Handing the picture over takes some time, too.
+        self.late = (self.late + began.elapsed().as_secs_f64() * 1.25).min(1.0);
+        if let Some((at, _)) = &p {
+            let gap = at.saturating_sub(std::mem::replace(&mut self.last, *at));
+            self.late = (self.late - f64::from(gap) / 1000.0).max(0.0);
+        }
+        p
     }
 
     fn see(&mut self, b: &[u8], at: u32) -> Option<(u32, warble_screen::Picture)> {
@@ -585,7 +623,7 @@ impl Film {
             let base = self.from.tracks().iter().find(|t| t.id == p.track_id)?.time_base;
             let at = base.and_then(|b| b.calc_time(p.pts)).map_or(0, millis);
             if let Some(e) = self.eyes.as_mut().filter(|e| e.id == p.track_id) {
-                if let Some((at, p)) = e.see(&p.data, at) {
+                if let Some((at, p)) = e.keep_up(&p.data, at) {
                     return Some(Bit::Seen(at, p));
                 }
             } else if let Some(e) = self.ears.as_mut().filter(|e| e.id == p.track_id) {
@@ -634,6 +672,31 @@ fn ask(host: &Host, size: u64) -> Res<()> {
     host.say(&Say::What { kind: 3, width, height, more: f.ms, still })
 }
 
+/// A picture of a clip, about as large as it shows in the chat, at two pixels for each point.
+fn for_chat(p: &warble_screen::Picture) -> (u32, u32, Vec<u8>) {
+    let by = (p.width / 864).max(p.height / 648).max(1);
+    let (w, h) = ((p.width / by) & !1, (p.height / by) & !1);
+    if by == 1 || w == 0 || h == 0 {
+        return (p.width, p.height, p.planes.concat());
+    }
+    let mut out = Vec::with_capacity((w * h * 3 / 2) as usize);
+    let (by, area) = (by as usize, by * by);
+    let mut sums = vec![0u32; w as usize];
+    for (plane, (stride, k)) in p.planes.iter().zip(p.strides.iter().zip([1, 2, 2])) {
+        let sums = &mut sums[..(w / k) as usize];
+        for lines in plane.chunks(*stride as usize * by).take((h / k) as usize) {
+            sums.fill(0);
+            for line in lines.chunks(*stride as usize) {
+                for (sum, some) in sums.iter_mut().zip(line.chunks_exact(by)) {
+                    *sum += some.iter().map(|b| u32::from(*b)).sum::<u32>();
+                }
+            }
+            out.extend(sums.iter().map(|s| (s / area) as u8));
+        }
+    }
+    (w, h, out)
+}
+
 fn play(host: &Host, size: u64, from: u32) -> Res<()> {
     let mut f = film(host, size)?;
     if from > 0 {
@@ -645,8 +708,8 @@ fn play(host: &Host, size: u64, from: u32) -> Res<()> {
             // After a jump the decoder has to start at an earlier picture, which nobody needs to see.
             Bit::Seen(at, _) if at + 200 < from => {}
             Bit::Seen(at, p) => {
-                let planes = p.planes.concat();
-                host.say(&Say::Video { at, width: p.width, height: p.height, planes })?;
+                let (width, height, planes) = for_chat(&p);
+                host.say(&Say::Video { at, width, height, planes })?;
             }
             Bit::Heard(at, mut s) => {
                 if !begun {

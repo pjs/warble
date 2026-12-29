@@ -387,10 +387,14 @@ pub struct File {
     pub length: Option<f64>,
 }
 
-/// A clip that is playing in the chat.
+/// A clip or a sound that is playing in the chat.
 #[derive(Clone, Default)]
 pub struct Play {
+    pub chat: Id,
     pub at: f64,
+    pub paused: bool,
+    /// Where to go on, as soon as the slider has rested there since then.
+    pub jump: Option<(f64, f64)>,
     pub video: Option<Arc<dyn Video>>,
 }
 

@@ -35,7 +35,8 @@ use crate::people::clean;
 use crate::{Config, Fail, Res, files};
 
 /// An invite works for a week.
-const WEEK: i64 = 7 * 86_400_000;
+const WEEK: i64 = 7 * DAY;
+const DAY: i64 = 86_400_000;
 /// A code for a new device works for five minutes.
 const CODE: i64 = 5 * 60_000;
 /// How many message requests wait at once.
@@ -514,7 +515,24 @@ impl Node {
         Ok(())
     }
 
+    /// The last invite of this kind that was made here, if it is less than a day old and still works.
+    fn last_invite(&self, room: &Hash, history: bool) -> Option<RoomLink> {
+        let l = self.store.get::<RoomLink>(&made(room, history)).ok()??;
+        let i = self.list(room)?.invites.get(&RoomLink::id(&l.secret))?;
+        let fresh = l.until > clock() + WEEK - DAY;
+        (fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
+    }
+
+    /// Makes an invite. Whoever asks again a little later gets the same one.
     pub fn invite(&mut self, room: &Hash, history: bool) -> Res {
+        if let Some(l) = self.last_invite(room, history)
+            && let Some(address) = l.doors.first().copied()
+        {
+            self.store.set(&format!("link {}", hex(&address)), &l)?;
+            self.refresh_doors();
+            self.door_is_open(&address);
+            return Ok(());
+        }
         let p = self.places.get(room).ok_or("there is no such room")?;
         let secret: [u8; 32] = random();
         let answer: [u8; 32] = random();
@@ -552,6 +570,7 @@ impl Node {
             doors: contacts.iter().map(|c| c.address).collect(),
         };
         self.store.set(&format!("link {}", hex(&contacts[0].address)), &link)?;
+        self.store.set(&made(room, history), &link)?;
         self.refresh_doors();
         Ok(())
     }
@@ -1093,6 +1112,11 @@ impl Node {
         let rooms = rooms.iter().filter(|r| self.places.contains_key(r)).map(|r| self.welcome(r)).collect();
         Ok(BotGets { name, owner: self.me.person.clone(), card, rooms, devices: vec![self.myself()] })
     }
+}
+
+/// Where the last invite of each kind is kept.
+fn made(room: &Hash, history: bool) -> String {
+    format!("made {} {history}", hex(&room.0))
 }
 
 fn hex(b: &[u8]) -> String {

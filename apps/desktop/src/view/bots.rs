@@ -105,18 +105,19 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     let bad = wrong(f, v);
     let s = set.clone();
     let control = match f.kind {
-        Kind::Pick => pick(v, &f.options, &f.name, move |a, v| s(a, v.to_owned())),
+        Kind::Pick => pick(v, &f.options, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id),
         Kind::Switch => {
             let l = vec![("yes".to_owned(), t!("Yes"), None), ("no".to_owned(), t!("No"), None)];
-            seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v))
+            seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v)).attr("id", id)
         }
         Kind::Person => {
             let hint = if f.hint.is_empty() { t!("Choose") } else { f.hint.clone() };
-            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned()))
+            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
         }
         Kind::File => {
             let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().into_owned());
             button("pick")
+                .attr("id", id)
                 .kid(span("el").kid(name.unwrap_or_else(|| t!("Choose file"))))
                 .kid(ic("paperclip", 14.0))
                 .click(move |a, _| {
@@ -393,7 +394,8 @@ pub fn form(a: &App) -> El<App> {
                 Some(Key::Down) if n > 0 => turn(a, 1),
                 Some(Key::Up) if n > 0 => turn(a, n - 1),
                 Some(Key::Enter) if n > 0 => take(a, &list[hi % n]),
-                Some(Key::Enter) => run(a, c),
+                // On a button, it presses that.
+                Some(Key::Enter) if c.typing => run(a, c),
                 Some(Key::Escape) => quit(a, c),
                 _ => return,
             }

@@ -604,7 +604,7 @@ impl Live {
     /// Files are kept sealed. Whatever another program should see has to be written out first.
     fn take_out(&mut self, a: &mut App, f: &FileRef, then: &Then, chat: &Id) {
         if let Then::Play(msg, at) = then {
-            a.playing.insert((msg.clone(), *at), crate::model::Play::default());
+            a.playing.insert((msg.clone(), *at), crate::model::Play { chat: chat.clone(), ..Default::default() });
             return self.play_clip(a, chat, msg, *at, true);
         }
         let open = *then == Then::Open;

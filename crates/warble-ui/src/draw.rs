@@ -209,12 +209,18 @@ impl<S> Ui<S> {
             }
             Body::Slider { min, max, value, .. } => {
                 let k = ((value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
-                let track = Rect::new(r.x, (r.center().y - 2.0).round(), r.w, 4.0);
+                // A thin one gets its knob when the pointer is over it.
+                let thin = s.vars.get("--thin").is_some();
+                let high = if thin { 3.0 } else { 4.0 };
+                let track = Rect::new(r.x, (r.center().y - high / 2.0).round(), r.w, high);
                 p.fill(track, [2.0; 4], named(s, "--fill2").unwrap_or(s.color.fade(0.15)));
                 let on = named(s, "--sc").or_else(|| named(s, "--t1")).unwrap_or(s.color);
                 p.fill(Rect { w: r.w * k, ..track }, [2.0; 4], on);
-                let knob = Rect::new(r.x + (r.w - 14.0) * k, track.y - 5.0, 14.0, 14.0);
                 let focused = n.has(crate::tree::flag::RING);
+                if thin && !focused && !n.has(crate::tree::flag::HOVER) {
+                    return;
+                }
+                let knob = Rect::new(r.x + (r.w - 14.0) * k, track.y - 5.0, 14.0, 14.0);
                 let black = |a| Color::BLACK.fade(a);
                 let ring = |spread, color| Shadow { inset: false, x: 0.0, y: 0.0, blur: 0.0, spread, color };
                 if focused {
