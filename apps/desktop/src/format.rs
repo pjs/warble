@@ -36,9 +36,17 @@ impl Piece {
 /// The length of a stretch between two marks, marks included.
 fn between(s: &str, mark: &str) -> Option<usize> {
     let rest = s.strip_prefix(mark)?;
-    let letter = mark.chars().next()?;
-    let end = rest.find([letter, '\n'])?;
-    (end > 0 && rest[end..].starts_with(mark)).then_some(end + 2 * mark.len())
+    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let mut end = line.find(mark).filter(|e| *e > 0)?;
+    let letter = &mark[..1];
+    if mark.len() == 2 {
+        // Of three marks in a row, the first belongs to something inside, as in `***both***`.
+        let run = line[end..].bytes().take_while(|b| *b == letter.as_bytes()[0]).count();
+        end += usize::from(run == 3);
+    }
+    // A sum such as `2 * 3 * 4` has no marks in it.
+    let loose = mark != "`" && (line.starts_with(char::is_whitespace) || line[..end].ends_with(char::is_whitespace));
+    (!loose).then_some(end + 2 * mark.len())
 }
 
 fn link(s: &str) -> Option<usize> {
@@ -253,8 +261,15 @@ mod tests {
             cut("*x* ~~y~~ `z`"),
             [("*x*", Italic), (" ", Plain), ("~~y~~", Strike), (" ", Plain), ("`z`", Code)]
         );
-        assert_eq!(cut("2 * 3 * 4"), [("2 ", Plain), ("* 3 *", Italic), (" 4", Plain)]);
+        assert_eq!(cut("2 * 3 * 4 ** 5 ** 6 ~~ 7 ~~"), [("2 * 3 * 4 ** 5 ** 6 ~~ 7 ~~", Plain)]);
+        assert_eq!(cut("` a `"), [("` a `", Code)]);
         assert_eq!(cut("**a"), [("**a", Plain)]);
+        assert_eq!(cut("**a\nb** *****"), [("**a\nb** *****", Plain)]);
+        // Marks inside of marks.
+        assert_eq!(cut("***both***"), [("***both***", Bold)]);
+        assert_eq!(cut("**a *b* c** d"), [("**a *b* c**", Bold), (" d", Plain)]);
+        assert_eq!(cut("**a *b***"), [("**a *b***", Bold)]);
+        assert_eq!(cut("~~a **b** ~ c~~"), [("~~a **b** ~ c~~", Strike)]);
         assert_eq!(cut(":owl: at 10:30:15"), [(":owl:", Emoji), (" at 10", Plain), (":30:", Emoji), ("15", Plain)]);
     }
 

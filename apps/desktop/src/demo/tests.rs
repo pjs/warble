@@ -158,3 +158,58 @@ fn no_heading_without_a_list() {
     s.show();
     assert!(heads(&s) < with);
 }
+
+/// A list of devices is as wide as their names, which often differ only at the end.
+#[test]
+fn a_list_shows_whole_names() {
+    let mut s = screen("mic", SIZE, false).unwrap();
+    s.app.mics = vec!["CABLE Output (VB-Audio Virtual Cable)".into(), "CABLE Output (VB-Audio Virtual Cable B)".into()];
+    s.show();
+    let wide = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect(what)].rect.w;
+    assert!(s.click("[aria-haspopup=menu]"));
+    let long = wide(&s, "[id=menu]");
+    s.app.mics.truncate(1);
+    s.app.mics[0].truncate(5);
+    s.app.menu = None;
+    s.show();
+    assert!(s.click("[aria-haspopup=menu]"));
+    assert!(long > wide(&s, "[id=menu]") + 60.0, "{long}");
+}
+
+/// What was marked while writing looks the same once it is sent.
+#[test]
+fn marks_stay_after_sending() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let chat = s.app.cur.clone();
+    s.app.chat_mut(&chat).msgs.push(super::say(
+        "marks",
+        "alice",
+        super::at(0, 23, 0),
+        "*slanted* ~~gone, and **bold**~~",
+    ));
+    s.show();
+    let looks = |t: &str| {
+        let n = s.stage.ui.tree.nodes.iter().find(|n| n.text.as_deref() == Some(t));
+        let st = &n.unwrap_or_else(|| panic!("{t}")).style;
+        (st.italic, st.strike)
+    };
+    assert_eq!((looks("slanted"), looks("gone, and "), looks("bold")), ((true, false), (false, true), (false, true)));
+}
+
+/// A link is part of the text around it. It goes over as many lines as it needs, and only its own words open it.
+#[test]
+fn a_long_link_wraps() {
+    let mut s = screen("main", (480.0, 480.0), false).unwrap();
+    let chat = s.app.cur.clone();
+    let link = format!("https://a.example/{}", "long/".repeat(40));
+    let text = format!("Look at this: {link} and tell me");
+    s.app.chat_mut(&chat).msgs.push(super::say("link", "alice", super::at(0, 23, 0), &text));
+    s.show();
+    let ui = &s.stage.ui;
+    let i = s.stage.find(".url").expect("the link");
+    let n = &ui.tree.nodes[i];
+    assert!(n.rect.right() <= 480.0 && n.rect.h > 60.0, "{:?}", n.rect);
+    let at = |x: f32, y: f32| ui.at(warble_ui::Point::new(x, y));
+    assert_eq!(at(n.rect.x + 40.0, n.rect.center().y), Some(i));
+    assert_ne!(at(n.rect.x + 4.0, n.rect.y + 6.0), Some(i), "the words before it are not the link");
+}

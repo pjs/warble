@@ -44,6 +44,17 @@ impl Kill {
         self.child.end();
     }
 
+    /// How it ended, for the log.
+    fn how(&self) -> String {
+        // It closes its end a moment before it is gone.
+        std::thread::sleep(Duration::from_millis(20));
+        #[cfg(unix)]
+        let end = self.child.lock().unwrap_or_else(PoisonError::into_inner).try_wait().ok().flatten();
+        #[cfg(windows)]
+        let end = self.child.code().map(|c| format!("code {c:#x}"));
+        end.map_or_else(String::new, |e| format!(": {e}"))
+    }
+
     fn due(&self, at: Option<Instant>) {
         *self.due.lock().unwrap_or_else(PoisonError::into_inner) = at;
     }
@@ -181,7 +192,11 @@ impl Opener {
             match h.next(of) {
                 Ok(Say::Done) => break Ok(()),
                 Ok(s) => each(s),
-                Err(Fail::Gone) => return Err(Fail::Gone),
+                Err(Fail::Gone) => {
+                    // Without this line, nobody could tell why pictures don't show on a computer where it never runs.
+                    tracing::warn!("the helper that opens files ended before it was done{}", h.kill.how());
+                    return Err(Fail::Gone);
+                }
                 Err(e) => break Err(e),
             }
         };
@@ -256,6 +271,7 @@ mod box_ {
         SECURITY_CAPABILITIES,
     };
     use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+    use windows::Win32::System::Diagnostics::Debug as dbg;
     use windows::Win32::System::JobObjects as job;
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading as thr;
@@ -272,6 +288,14 @@ mod box_ {
     unsafe impl Sync for Child {}
 
     impl Child {
+        /// How it ended, if it has.
+        pub fn code(&self) -> Option<u32> {
+            let mut code = 0;
+            // SAFETY: the handle is open until this is dropped.
+            unsafe { thr::GetExitCodeProcess(self.process, &mut code) }.ok()?;
+            (code != 259).then_some(code)
+        }
+
         pub fn end(&self) {
             // SAFETY: both handles are open until this is dropped.
             unsafe {
@@ -331,6 +355,8 @@ mod box_ {
         // SAFETY: every structure says how large it is and lives until the process has started. What is opened here is
         // closed here, unless it is handed on.
         unsafe {
+            // Should it not be able to start, that goes into the log and not into a box of the system.
+            dbg::SetErrorMode(dbg::THREAD_ERROR_MODE(dbg::GetErrorMode()) | dbg::SEM_FAILCRITICALERRORS);
             let name = w!("io.github.pjs.warble.open");
             let sid = CreateAppContainerProfile(name, w!("Warble"), w!("Opens files for Warble"), None)
                 .or_else(|_| DeriveAppContainerSidFromAppContainerName(name))?;

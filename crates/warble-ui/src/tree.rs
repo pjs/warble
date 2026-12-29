@@ -468,8 +468,12 @@ impl<S> Tree<S> {
             s.width = crate::style::Len::Px(w);
             s.height = crate::style::Len::Px(h);
         }
-        if tag == "i" {
-            s.italic = true;
+        s.italic |= matches!(tag, "i" | "em");
+        s.strike = tag == "s";
+        // A line through or under words also goes through whatever is among them.
+        if s.display == Display::Inline {
+            s.strike |= up.1.strike;
+            s.underline |= up.1.underline;
         }
         let own: Vec<_> =
             decls().filter(|d| d.name.starts_with("--")).map(|d| (d.name.to_string(), d.value.clone())).collect();

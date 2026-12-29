@@ -138,7 +138,11 @@ impl Live {
                 }
             }
             News::Back { .. } => a.toasts.retain(|t| t.icon != Some("headphone-off")),
-            News::Blocked(yes) => a.mic_blocked = yes,
+            News::Blocked(yes) => {
+                if std::mem::replace(&mut a.mic_blocked, yes) && !yes {
+                    a.toast(t!("Your mic works again")).icon = Some("mic");
+                }
+            }
             News::TalksMuted => {
                 let warn = a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
                 if warn && !a.talking_muted {

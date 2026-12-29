@@ -51,7 +51,13 @@ impl Live {
             }
             Event::Chat(v) => self.on_chat(a, *v),
             Event::Requests(l) => self.on_requests(a, l),
-            Event::Words(w) => a.seed = w.into_iter().map(str::to_owned).collect(),
+            Event::Words(w) => {
+                a.seed = w.into_iter().map(str::to_owned).collect();
+                if std::mem::take(&mut self.renewing) {
+                    a.toast(t!("Your identity was reset")).icon = Some("shield-check");
+                    a.wishes.push(act(|a, c| a.ask(c, Dlg::recovery(None))));
+                }
+            }
             Event::Unlocked(yes) => a.wishes.push(act(move |a, c| a.unlocked(c, yes))),
             Event::NeedsLock => {
                 // The lock closed again in the meantime, so it asks once more and then does the same.
@@ -171,6 +177,7 @@ impl Live {
             }
             Event::Bots(t) => self.on_bots(a, t),
             Event::Refused(why) => {
+                self.renewing = false;
                 log::warn!("refused: {why}");
                 a.toast(plain(&why)).icon = Some("circle-alert");
             }
@@ -711,7 +718,17 @@ impl Live {
                     a.ask(c, Dlg::TalkHelper { game: game.clone() });
                 }
             })),
-            os::News::Helper(yes) => a.helper = yes,
+            os::News::Helper(yes) => {
+                // The first word about it says how things are. After that, someone has set it up or removed it.
+                let was = std::mem::replace(&mut a.helper, yes);
+                if std::mem::replace(&mut self.helper_known, true) && was != yes {
+                    if yes {
+                        a.toast(t!("Your shortcuts work in every game now")).icon = Some("circle-check");
+                    } else {
+                        a.toast(t!("Helper removed"));
+                    }
+                }
+            }
             #[cfg(target_os = "linux")]
             os::News::Dark(yes) => a.dark_system = yes,
             #[cfg(target_os = "macos")]

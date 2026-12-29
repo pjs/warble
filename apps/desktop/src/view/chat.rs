@@ -65,7 +65,7 @@ fn inline(a: &App, text: &str, chat: &Id, names: &[(String, Id)]) -> Vec<Kid<App
                 Kid::El(Element::new("strong", "").css("font-weight:650").kids(inline(a, inner, chat, names)))
             }
             Piece::Strike => Kid::El(Element::new("s", "").kids(inline(a, inner, chat, names))),
-            Piece::Italic => Kid::El(Element::new("em", "").kid(inner)),
+            Piece::Italic => Kid::El(Element::new("em", "").kids(inline(a, inner, chat, names))),
             Piece::Emoji => emo(a, whole, chat).map_or_else(|| Kid::Text(whole.into()), Kid::El),
             Piece::Name => {
                 let u = names.iter().find(|(n, _)| *n == whole[1..]).map_or_else(|| ME.into(), |(_, u)| u.clone());

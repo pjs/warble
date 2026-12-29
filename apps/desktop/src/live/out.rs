@@ -163,7 +163,10 @@ impl Live {
             Cmd::KeepDevice(d) => self.on(h(&d), Do::KeepDevice),
             Cmd::RemoveDevice(d) => self.on(h(&d), Do::RemoveDevice),
             Cmd::NewAddress => self.send(Do::NewAddress),
-            Cmd::NewIdentity(w) => self.send(Do::NewIdentity(hide(w))),
+            Cmd::NewIdentity(w) => {
+                self.renewing = true;
+                self.send(Do::NewIdentity(hide(w)));
+            }
             Cmd::Export { path, history, pass } => {
                 self.send(Do::Export { path, history, pass: pass.map(hide) });
             }

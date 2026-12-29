@@ -179,6 +179,10 @@ pub struct Live {
     tube: Option<tube::Playing>,
     /// The player has the keyboard.
     tube_types: bool,
+    /// The identity is being reset, and new words are to come.
+    renewing: bool,
+    /// Whether the talk key helper is there has been said once.
+    helper_known: bool,
     spelling: spelling::Spelling,
 }
 
@@ -272,6 +276,8 @@ impl App {
             focused: HashSet::new(),
             tube: None,
             tube_types: false,
+            renewing: false,
+            helper_known: false,
             spelling: spelling::Spelling::default(),
             core,
         };

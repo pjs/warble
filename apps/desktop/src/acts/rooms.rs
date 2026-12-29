@@ -391,8 +391,10 @@ impl App {
 
     pub fn delete_room(&mut self, room: &Id) {
         self.shut();
+        let name = self.room(room).map(|r| r.name.clone()).unwrap_or_default();
         self.send(Cmd::DeleteRoom(room.clone()));
         self.forget(room);
+        self.toast(t!("{name} deleted", name = name));
     }
 
     // ---- voice in a room ----
@@ -451,9 +453,11 @@ impl App {
         let cmd = Cmd::AddEmoji { room: room.clone(), name: name.clone(), picture: path.clone() };
         self.shut();
         self.send(cmd);
+        let done = t!(":{name}: is ready to use", name = e.name);
         if let Some(r) = self.room_mut(room) {
             r.emoji.push(e);
         }
+        self.toast(done).icon = Some("check");
     }
 
     pub fn delete_emoji(&mut self, room: &Id, name: &str) {

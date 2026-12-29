@@ -674,7 +674,9 @@ impl<S> Ui<S> {
                 }
             }
         }
-        (n.seen && n.rect.has(p) && clip.has(p)).then_some(i)
+        // The box around a link that goes over two lines also holds words that aren't part of it.
+        let inline = n.style.display == crate::style::Display::Inline;
+        (n.seen && !inline && n.rect.has(p) && clip.has(p)).then_some(i)
     }
 
     fn path(&self, i: Option<usize>) -> Vec<u64> {
