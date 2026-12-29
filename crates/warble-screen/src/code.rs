@@ -63,7 +63,7 @@ pub fn use_card(yes: bool) {
     CARD_OFF.store(!yes, Relaxed);
 }
 
-fn has_card() -> bool {
+pub(crate) fn has_card() -> bool {
     CARD && !CARD_OFF.load(Relaxed)
 }
 

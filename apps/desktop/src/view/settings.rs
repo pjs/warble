@@ -79,6 +79,7 @@ fn list(
             [line].into_iter().chain(l.into_iter().map(|(k, l, i)| {
                 button("ri set-i")
                     .key(k)
+                    .attr("id", format!("tab-{k}"))
                     .cls_if(k == now, "sel")
                     .label(l.clone())
                     .tip(l)
@@ -105,6 +106,7 @@ fn list(
                 l.into_iter().map(|(k, l, i)| {
                     button("nr")
                         .key(k)
+                        .attr("id", format!("tab-{k}"))
                         .cls_if(k == now, "sel")
                         .attr_if(k == now, "aria-current", "page")
                         .kid(ic(i, 18.0))
@@ -517,7 +519,13 @@ fn general(a: &App) -> El<App> {
         ),
         None => (
             here,
-            if a.update.stale { t!("Last checked today.") } else { format!("{}.", t!("You have the latest version")) },
+            if a.update.failed {
+                format!("{}.", t!("Warble couldn’t check for updates"))
+            } else if a.update.stale {
+                t!("Last checked today.")
+            } else {
+                format!("{}.", t!("You have the latest version"))
+            },
             btn("", t!("Check now")).disabled(a.update.checking).click(|a, _| a.check_updates()),
         ),
     };
@@ -1114,6 +1122,17 @@ fn connection(a: &App) -> El<App> {
         )
         .head(t!("Improve connections"))
         .group(vec![
+            a.lan_blocked
+                .then(|| {
+                    line(
+                        t!("macOS keeps Warble off your local network"),
+                        Some(t!("Friends in the same home may connect less directly.")),
+                        btn("", t!("Open System Settings")).click(|a, _| {
+                            a.send(Cmd::OpenSystemSettings("network"));
+                        }),
+                    )
+                })
+                .flatten(),
             switch(
                 p.forward,
                 t!("Help friends connect through you"),

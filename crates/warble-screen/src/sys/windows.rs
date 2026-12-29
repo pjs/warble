@@ -350,6 +350,8 @@ pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
         let pid = w.process_id().map_err(say("the window"))?;
         // SAFETY: it only looks where the window is.
         let m = unsafe { gdi::MonitorFromWindow(hwnd(&w), gdi::MONITOR_DEFAULTTONEAREST) };
+        // SAFETY: it only looks at the window, and one that is gone counts as not minimized.
+        slot.tell_small(move || unsafe { wm::IsIconic(HWND(n as *mut c_void)) }.as_bool());
         (watch(w, hdr(m), what.cursor, &slot)?, pid, true)
     } else {
         let m = Monitor::from_raw_hmonitor(n as *mut c_void);

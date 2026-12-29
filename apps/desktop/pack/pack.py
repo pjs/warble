@@ -148,6 +148,7 @@ def macos(work, out):
         "NSMicrophoneUsageDescription": "Your friends hear you through it when you join voice.",
         "NSAudioCaptureUsageDescription": "Your friends hear the sound of what you share.",
         "NSCameraUsageDescription": "Warble reads the code on another device with it. It never records video.",
+        "NSBonjourServices": ["_warble._udp"],
         "NSLocalNetworkUsageDescription": "Warble finds friends on the same network, and connects to them directly.",
         "NSFaceIDUsageDescription": "It opens the lock in front of your identity.",
     }

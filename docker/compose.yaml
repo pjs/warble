@@ -9,14 +9,20 @@ services:
     image: ghcr.io/pjs/warble
     container_name: warble
     restart: unless-stopped
-    # Finds the fastest way to your friends more often than Docker's own network does. To use that anyway, take this
-    # line out, and add `WARBLE_PORT: 47100` and `ports: ["47100:47100/udp"]`.
+    # The computer's own network. Warble takes any port that is free, so it gets along with everything else there, and it
+    # can ask your router to let friends in.
     network_mode: host
+    # Docker's own network works too. For that, put a # before the line above, and take it away from the lines below and
+    # from WARBLE_PORT. If a friend is then only reached through a relay, forward UDP port 47100 on your router.
+    # ports:
+    #   - 47100:47100/udp
+    #   - 47100:47100/tcp
     environment:
       # Works once. It does nothing after that, so it can stay here.
       WARBLE_CODE: ""
       # What your PC calls this computer. Its own name if this is empty.
       WARBLE_NAME: ""
+      # WARBLE_PORT: 47100
       # The user that the files belong to. `id` shows yours.
       PUID: 1000
       PGID: 1000

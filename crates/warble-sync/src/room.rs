@@ -164,8 +164,10 @@ struct Stretch {
     items: Vec<Item>,
     /// By the device itself, over the last of them. Without it, the place after vouches for them.
     sig: Option<Signature>,
-    /// There is nothing before these for whoever asked.
+    /// There is nothing before these for whoever asked. If there are none, there is nothing up to `top`.
     floor: bool,
+    /// The last place that this is about.
+    top: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -546,6 +548,11 @@ impl Room {
         self.chains.get(device)
     }
 
+    /// The devices whose chain went two ways, and the first place that two things claim.
+    pub fn clashes(&self) -> impl Iterator<Item = (&Hash, u64)> {
+        self.chains.iter().filter_map(|(d, c)| Some((d, c.clash?)))
+    }
+
     pub fn newest(&self) -> Moment {
         self.newest
     }
@@ -574,16 +581,22 @@ impl Room {
         devices.filter_map(of).collect()
     }
 
-    /// Whether everyone who has the room's keys belongs in it. Nothing new is sent while someone doesn't.
+    /// Whether everyone who has the room's keys belongs in it. Nothing new is sent while someone doesn't, or once the room
+    /// speaks a format that this version can't.
     fn may_send(&self) -> bool {
         let list = self.list();
-        self.is_in() && self.group.as_ref().is_some_and(|g| g.members().iter().all(|(_, d)| list.device(d).is_some()))
+        !list.has_moved()
+            && self.is_in()
+            && self.group.as_ref().is_some_and(|g| g.members().iter().all(|(_, d)| list.device(d).is_some()))
     }
 
     /// Adds something to this device's chain and sends it.
     pub fn say(&mut self, cx: Cx, what: &What) -> Result<Hash> {
         if !self.is_member(cx.me) {
             return Err(RoomError::NotAllowed("only members write here"));
+        }
+        if self.list().has_moved() {
+            return Err(RoomError::NotAllowed("the room needs a newer version of Warble"));
         }
         let body = write_body(what);
         if body.len() > crate::log::BODY {
@@ -1033,7 +1046,7 @@ impl Room {
             self.hello_due = None;
             self.hello(cx, None);
         }
-        if self.is_in() && self.is_member(cx.me) {
+        if self.is_in() && self.is_member(cx.me) && !self.list().has_moved() {
             match self.due() {
                 None => self.due = None,
                 Some(_) => {
@@ -1072,7 +1085,8 @@ impl Room {
 
     /// Gives the room new keys although nobody came or went. After this, keys that leaked before are worth nothing.
     pub fn renew(&mut self, cx: Cx) -> Result<()> {
-        if self.is_in() && self.is_member(cx.me) { self.commit(cx) } else { Ok(()) }
+        let may = self.is_in() && self.is_member(cx.me) && !self.list().has_moved();
+        if may { self.commit(cx) } else { Ok(()) }
     }
 
     fn commit(&mut self, cx: Cx) -> Result<()> {
@@ -1287,7 +1301,7 @@ impl Room {
     // ---- being welcomed ----
 
     fn ask_welcome(&mut self, cx: Cx, peer: Hash) -> Result<()> {
-        if !self.is_member(cx.me) {
+        if !self.is_member(cx.me) || self.list().has_moved() {
             return Ok(());
         }
         let fresh = match &self.wish {
@@ -1675,18 +1689,18 @@ impl Room {
         let sure = start == u64::MAX || start == 0 || cx.store.at_place(self.n, &device, start - 1)?.is_some();
         let floor = sure && items.first().map_or(start > lo, |i| i.link.place <= start);
         let sig = c.sig.clone().filter(|_| c.end() == Some(hi));
-        Ok(Some(Stretch { device, items, sig, floor: floor && start > 0 }))
+        Ok(Some(Stretch { device, items, sig, floor: floor && start > 0, top: hi }))
     }
 
     fn on_run(&mut self, cx: Cx, from: Hash, s: Stretch) -> Result<()> {
-        if let Some(p) = self.peers.get_mut(&from) {
-            p.asked.remove(&s.device);
-        }
+        let asked = self.peers.get_mut(&from).is_some_and(|p| p.asked.remove(&s.device).is_some());
         let Some(card) = self.members.device(&s.device) else { return Ok(()) };
         let key = card.key.clone();
         if s.items.is_empty() {
-            if s.floor {
-                self.set_floor(cx, s.device, None)?;
+            // Whatever comes later in the chain may still be for this device.
+            let floor = self.chains.get(&s.device).map_or(0, |c| c.floor);
+            if s.floor && asked && s.top >= floor && s.top < i64::MAX as u64 {
+                self.set_floor(cx, s.device, s.top + 1)?;
             }
             return Ok(());
         }
@@ -1699,7 +1713,7 @@ impl Room {
             return Ok(());
         }
         if s.floor {
-            self.set_floor(cx, s.device, Some(first))?;
+            self.set_floor(cx, s.device, first)?;
         }
         let end = self.chains.get(&s.device).and_then(Chain::end).unwrap_or(0);
         self.send(from, Msg::Got { device: s.device, place: end });
@@ -1708,9 +1722,9 @@ impl Room {
         self.fill(cx, from, s.device, top)
     }
 
-    fn set_floor(&mut self, cx: Cx, device: Hash, place: Option<u64>) -> Result<()> {
+    fn set_floor(&mut self, cx: Cx, device: Hash, place: u64) -> Result<()> {
         let c = self.chains.entry(device).or_default();
-        c.floor = place.unwrap_or_else(|| c.parts.first().map_or(u64::MAX >> 2, |p| p.0));
+        c.floor = place;
         Ok(cx.store.save_chain(self.n, &device, c)?)
     }
 
@@ -1744,7 +1758,7 @@ impl Room {
             return Ok(None);
         }
         let ops = items.iter().map(|i| i.link.hash()).collect();
-        Ok(Some((ops, pack(&Stretch { device: me, items, sig: c.sig.clone(), floor: false }))))
+        Ok(Some((ops, pack(&Stretch { device: me, items, sig: c.sig.clone(), floor: false, top: to }))))
     }
 
     /// Takes in what someone left for this person elsewhere. Gives back what was in it.
@@ -1769,6 +1783,8 @@ impl Room {
             }
         }
         self.have_due = Some(cx.now);
+        // What is still on its way was gathered under the old rule.
+        self.peers.values_mut().for_each(|p| p.asked.clear());
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             self.hello(cx, Some(d));
         }

@@ -33,9 +33,10 @@ impl Live {
             Event::Fresh => self.fresh(a),
             Event::Me(v) => {
                 self.on_me(a, &v);
+                self.system.look_nearby();
                 self.said.note = (a.me.note.clone(), a.me.clear.clone());
                 if v.bot.is_none() {
-                    self.system.stay(a, true);
+                    self.follow_login(a);
                 }
             }
             Event::Person(v) => self.on_person(a, &v),
@@ -709,6 +710,8 @@ impl Live {
                 }
             })),
             os::News::Helper(yes) => a.helper = yes,
+            #[cfg(target_os = "macos")]
+            os::News::Nearby(yes) => a.lan_blocked = !yes,
             os::News::Notice(new) => {
                 let (text, icon) = match new {
                     Some(true) => (t!("Warble follows this notice from now on"), "circle-check"),
@@ -720,7 +723,10 @@ impl Live {
             os::News::Update(u) => {
                 let was = a.update.checking;
                 a.update = u;
-                if was && !a.update.checking && a.update.ready.is_none() && !a.update.stale {
+                let done = was && !a.update.checking && a.update.ready.is_none();
+                if done && a.update.failed {
+                    a.toast(t!("Warble couldn’t check for updates")).icon = Some("circle-alert");
+                } else if done && !a.update.stale && a.update.newer.is_none() {
                     a.toast(t!("You have the latest version")).icon = Some("circle-check");
                 }
             }

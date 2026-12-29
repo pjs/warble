@@ -160,6 +160,8 @@ pub struct Node {
     pub machine: Machine,
     pub outside: bool,
     pub crowd: usize,
+    /// The port that was set by hand, or 0.
+    pub port: u16,
     pub store: Store,
     pub account: Account,
     pub me: Me,
@@ -304,6 +306,7 @@ impl Node {
             machine: c.machine.clone(),
             outside: c.outside,
             crowd: c.crowd,
+            port: c.port,
             files: Files::new(&store)?,
             store,
             account,

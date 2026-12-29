@@ -740,6 +740,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     font: 500 13px/19px var(--sans);
     color: rgba(255,255,255,.8);
 }
+.far.dim { background: rgba(0,0,0,.55); color: #fff }
 .vid .ov {
     position: absolute;
     left: 0;

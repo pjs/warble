@@ -225,7 +225,7 @@ fn settings(size: (u32, u32), sound: bool, cursor: bool) -> Retained<SCStreamCon
         s.setWidth(size.0 as usize);
         s.setHeight(size.1 as usize);
         s.setPixelFormat(BGRA);
-        s.setMinimumFrameInterval(CMTime { value: 1, timescale: 60, flags: CMTimeFlags::Valid, epoch: 0 });
+        s.setMinimumFrameInterval(CMTime { value: 1, timescale: 120, flags: CMTimeFlags::Valid, epoch: 0 });
         s.setShowsCursor(cursor);
         s.setQueueDepth(4);
         if sound {

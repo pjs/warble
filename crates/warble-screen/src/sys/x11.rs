@@ -230,11 +230,14 @@ pub fn watch(id: &str, cursor: bool, slot: Arc<Slot>) -> Res<(Running, Option<u3
     };
     let stop = Arc::new(AtomicBool::new(false));
     let end = stop.clone();
+    let small = Arc::new(AtomicBool::new(false));
+    let is_small = small.clone();
+    slot.tell_small(move || is_small.load(Relaxed));
     let thread = std::thread::Builder::new()
         .name("screen".into())
         .spawn(move || {
             let mut mem = None;
-            if let Err(e) = work(&x, &what, cursor, &slot, &end, &mut mem) {
+            if let Err(e) = work(&x, &what, cursor, &slot, (&end, &small), &mut mem) {
                 slot.end(e);
             }
             if let Some(m) = mem {
@@ -250,7 +253,14 @@ enum What {
     Screen(Rect),
 }
 
-fn work(x: &X, what: &What, cursor: bool, slot: &Slot, stop: &AtomicBool, mem: &mut Option<Shared>) -> Res<()> {
+fn work(
+    x: &X,
+    what: &What,
+    cursor: bool,
+    slot: &Slot,
+    (stop, small): (&AtomicBool, &AtomicBool),
+    mem: &mut Option<Shared>,
+) -> Res<()> {
     let step = Duration::from_micros(16_600);
     let mut due = Instant::now();
     let mut before: Vec<u8> = vec![];
@@ -266,7 +276,9 @@ fn work(x: &X, what: &What, cursor: bool, slot: &Slot, stop: &AtomicBool, mem: &
             What::Window(win) => {
                 let Ok(g) = x.c.get_geometry(*win).map_err(say("X11"))?.reply() else { return Err("closed".into()) };
                 let shows = x.c.get_window_attributes(*win).ok().and_then(|a| a.reply().ok());
-                if shows.is_none_or(|a| a.map_state != MapState::VIEWABLE) {
+                let gone = shows.is_none_or(|a| a.map_state != MapState::VIEWABLE);
+                small.store(gone, Relaxed);
+                if gone {
                     // It's minimised. The last picture stays.
                     std::thread::sleep(Duration::from_millis(200));
                     continue;

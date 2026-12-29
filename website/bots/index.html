@@ -44,6 +44,7 @@
       <pre><code>docker run -d --name warble --network host --restart unless-stopped \
   -e WARBLE_CODE=K7QM-4TXR-9WBN \
   -v ./data:/data -v ./bots:/bots ghcr.io/pjs/warble</code></pre>
+      <p>With <code>--network host</code>, Warble takes any port that is free and can ask your router to let friends in. It works on Docker’s own network too: put <code>-e WARBLE_PORT=47100 -p 47100:47100/udp -p 47100:47100/tcp</code> in its place. If a friend is then only reached through a relay, forward UDP port 47100 on your router.</p>
       <p>The image is for x86-64 and ARM64. <code>PUID</code> and <code>PGID</code> pick the user that the files belong to, which are 1000 unless you set them.</p>
 
       <h2>On Unraid</h2>

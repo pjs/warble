@@ -14,8 +14,8 @@ use std::time::Duration;
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr};
-use iroh_mainline_address_lookup::DhtAddressLookup;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
@@ -24,6 +24,9 @@ use crate::{DOOR, Error, Result, exporter, failed, is_quantum_safe, lan, read_fr
 
 /// How long the local network still has to answer once the internet had nothing to say.
 const NEARBY: Duration = Duration::from_secs(3);
+
+/// How long someone who knocks waits for the DHT before they try without it.
+const DHT: Duration = Duration::from_secs(3);
 
 /// A conversation with someone at a door. Whatever is said is up to the caller, who has to have it proven over
 /// [`Talk::exporter`].
@@ -90,7 +93,8 @@ fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
     f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
 }
 
-async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<Endpoint> {
+/// The endpoint, and what lets it into the DHT.
+async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
     let map = RelayMap::empty();
     for r in &w.relays {
         map.insert(r.url.clone(), r.clone());
@@ -102,31 +106,31 @@ async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<En
         .ca_tls_config(w.pins.trust())
         .relay_mode(RelayMode::Custom(map));
     let filter = if direct { AddrFilter::unfiltered() } else { AddrFilter::relay_only() };
-    if w.dht {
-        b = b.address_lookup(DhtAddressLookup::builder().addr_filter(filter.clone()));
-    }
     if w.dns {
-        b = b.address_lookup(PkarrPublisher::n0_dns()).address_lookup(DnsAddressLookup::n0_dns()).addr_filter(filter);
+        b = b.address_lookup(PkarrPublisher::n0_dns()).address_lookup(DnsAddressLookup::n0_dns());
+        b = b.addr_filter(filter.clone());
     }
     b = if direct {
         b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port))).map_err(failed)?
     } else {
         b.clear_ip_transports()
     };
-    b.bind().await.map_err(failed)
+    let ep = b.bind().await.map_err(failed)?;
+    let dht = w.dht.then(|| crate::join_dht(&ep, filter));
+    Ok((ep, dht))
 }
 
 /// A door that is open for as long as this exists.
 pub struct Door {
     pub key: [u8; 32],
     endpoint: Endpoint,
-    task: tokio::task::JoinHandle<()>,
+    task: JoinHandle<()>,
     _near: Option<lan::Shown>,
 }
 
 impl Door {
     pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
-        let endpoint = endpoint(secret, w, direct, 0).await?;
+        let (endpoint, _) = endpoint(secret, w, direct, 0).await?;
         let key = *endpoint.id().as_bytes();
         if !w.dht {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
@@ -172,12 +176,17 @@ pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Resul
 
 /// Knocks at a door, with a key that is used only this once.
 pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bool, wait: Duration) -> Result<Talk> {
-    let ep = endpoint(warble_crypto::random(), w, direct, 0).await?;
+    let (ep, dht) = endpoint(warble_crypto::random(), w, direct, 0).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
     let at = if w.dht { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));
     let r = timeout(wait, async {
-        let far = ep.connect(addr, DOOR);
+        let far = async {
+            if let Some(d) = dht {
+                let _ = timeout(DHT, d).await;
+            }
+            ep.connect(addr, DOOR).await
+        };
         let lan = direct && w.dht;
         let near = async {
             if let Some(at) = lan::find(&door).await

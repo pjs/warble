@@ -170,6 +170,7 @@ pub fn open_settings(which: &str) {
     let to = match which {
         "mic" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
         "camera" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+        "network" => "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork",
         _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     };
     #[cfg(target_os = "windows")]

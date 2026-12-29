@@ -10,3 +10,5 @@ MACOSX_DEPLOYMENT_TARGET = "15.0"
 # used, and not only that every chip has it.
 CC_aarch64_pc_windows_msvc = "clang-cl"
 CFLAGS_aarch64_pc_windows_msvc = "-DOPUS_ARM_MAY_HAVE_NEON_INTR"
+# The AV1 decoder was published without a file that its code for ARM needs. See vendor/README.md.
+C_INCLUDE_PATH = { value = "vendor/rav1d", relative = true }

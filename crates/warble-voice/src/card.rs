@@ -74,16 +74,35 @@ fn hurry() {
 
 /// The part of the system that has the sound cards.
 pub fn host() -> cpal::Host {
-    // PipeWire speaks PulseAudio's language too, and that way it also lists microphones that other apps make.
     #[cfg(target_os = "linux")]
-    for id in [cpal::HostId::PulseAudio, cpal::HostId::PipeWire] {
+    for id in [BEST, cpal::HostId::PipeWire] {
         if let Ok(h) = cpal::host_from_id(id)
-            && h.default_output_device().or_else(|| h.default_input_device()).is_some()
+            && works(&h)
         {
             return h;
         }
     }
     cpal::default_host()
+}
+
+/// PipeWire speaks PulseAudio's language too, and that way it also lists microphones that other apps make.
+#[cfg(target_os = "linux")]
+const BEST: cpal::HostId = cpal::HostId::PulseAudio;
+
+/// The best part of the system for it, if another one had to do until now.
+#[cfg(target_os = "linux")]
+pub fn better(than: &cpal::Host) -> Option<cpal::Host> {
+    (than.id() != BEST).then(|| cpal::host_from_id(BEST).ok()).flatten().filter(works)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn better(_: &cpal::Host) -> Option<cpal::Host> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn works(h: &cpal::Host) -> bool {
+    h.default_output_device().or_else(|| h.default_input_device()).is_some()
 }
 
 pub fn name(d: &cpal::Device) -> String {

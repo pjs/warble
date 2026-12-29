@@ -87,7 +87,8 @@ pub struct Ui<S> {
     /// Text dragged along with the pointer.
     pub carried: Option<String>,
     want_focus: Option<(String, bool)>,
-    want_scroll: Option<String>,
+    /// What to scroll to, and whether it goes to the middle.
+    want_scroll: Option<(String, bool)>,
     want_select: Option<(String, std::ops::Range<usize>)>,
     /// What waits for the focus to be where it was asked to be.
     want_then: Vec<Ask>,
@@ -488,8 +489,8 @@ impl<S> Ui<S> {
             self.want_focus = None;
             self.asks.append(&mut self.want_then);
         }
-        if let Some(id) = self.want_scroll.take() {
-            self.scroll_to(&id);
+        if let Some((id, middle)) = self.want_scroll.take() {
+            self.scroll_to(&id, middle);
             self.want_scroll = None;
         }
         if let Some((id, r)) = self.want_select.take()
@@ -525,12 +526,12 @@ impl<S> Ui<S> {
         true
     }
 
-    pub fn scroll_to(&mut self, id: &str) -> bool {
+    pub fn scroll_to(&mut self, id: &str, middle: bool) -> bool {
         let Some(i) = self.by_name(id) else {
-            self.want_scroll = Some(id.to_owned());
+            self.want_scroll = Some((id.to_owned(), middle));
             return false;
         };
-        self.reveal(i, true);
+        self.reveal(i, middle);
         true
     }
 
@@ -825,7 +826,8 @@ impl<S> Ui<S> {
         match a {
             // The screen is about to change, and what this is about may only be there afterwards.
             Ask::Focus(id, all) if self.stale => self.want_focus = Some((id, all)),
-            Ask::ScrollTo(id) if self.stale => self.want_scroll = Some(id),
+            Ask::ScrollTo(id) if self.stale => self.want_scroll = Some((id, true)),
+            Ask::Show(id) if self.stale => self.want_scroll = Some((id, false)),
             Ask::Paste | Ask::Type(_) if self.stale && self.want_focus.is_some() => self.want_then.push(a),
             Ask::Focus(id, all) => {
                 self.focus_on(&id, all, now);
@@ -835,7 +837,10 @@ impl<S> Ui<S> {
             Ask::Step(by) => self.step(by),
             Ask::Type(t) => self.type_text(&t, state, now),
             Ask::ScrollTo(id) => {
-                self.scroll_to(&id);
+                self.scroll_to(&id, true);
+            }
+            Ask::Show(id) => {
+                self.scroll_to(&id, false);
             }
             Ask::ScrollEnd(id) => self.scroll_end(&id),
             a => return Some(a),

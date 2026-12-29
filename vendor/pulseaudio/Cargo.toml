@@ -1,0 +1,25 @@
+[package]
+name = "pulseaudio"
+version = "0.3.2"
+edition = "2024"
+authors = ["Colin Marc <hi@colinmarc.com>"]
+description = "A native rust implementation of the PulseAudio protocol."
+license = "MIT"
+repository = "https://github.com/colinmarc/pulseaudio-rs"
+publish = false
+
+[features]
+_integration-tests = []
+
+[dependencies]
+bitflags = "2"
+byteorder = "1"
+enum-primitive-derive = "0.3"
+futures = "0.3"
+log = "0.4"
+mio = { version = "1", features = ["os-ext", "os-poll", "net"] }
+num-traits = "0.2"
+thiserror = "1"
+
+[lints.clippy]
+all = { level = "allow", priority = -1 }

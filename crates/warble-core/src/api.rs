@@ -377,6 +377,8 @@ pub struct Showing {
     pub sound: bool,
     /// The sizes it comes in, the largest first: width, height, frames a second and kbps.
     pub layers: Vec<(u32, u32, u32, u32)>,
+    /// The window is minimized, so its picture stands still.
+    pub small: bool,
 }
 
 // ---- what comes back ----
@@ -491,16 +493,54 @@ pub enum Have {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
-    Made { by: Hash },
-    Joined { who: Hash, by: Hash, like: Option<String>, open: bool },
-    Bot { who: Hash, by: Hash },
-    DeviceAdded { who: Hash },
-    DeviceGone { who: Hash },
-    Removed { who: Vec<Hash>, by: Hash, cleared: bool, links: bool },
-    Left { who: Hash },
-    Reset { who: Hash },
-    Owner { who: Hash },
-    Call { who: Hash, ms: Option<u32> },
+    Made {
+        by: Hash,
+    },
+    Joined {
+        who: Hash,
+        by: Hash,
+        like: Option<String>,
+        open: bool,
+    },
+    Bot {
+        who: Hash,
+        by: Hash,
+    },
+    DeviceAdded {
+        who: Hash,
+    },
+    DeviceGone {
+        who: Hash,
+    },
+    Removed {
+        who: Vec<Hash>,
+        by: Hash,
+        cleared: bool,
+        links: bool,
+    },
+    Left {
+        who: Hash,
+    },
+    Reset {
+        who: Hash,
+    },
+    Owner {
+        who: Hash,
+    },
+    /// While the room was split, `by` removed these people or gave them another role, and that no longer counts.
+    Overruled {
+        who: Vec<Hash>,
+        by: Hash,
+        role: bool,
+    },
+    /// A device of theirs sent two different things in the same place of its chain.
+    TwoWays {
+        who: Hash,
+    },
+    Call {
+        who: Hash,
+        ms: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -541,6 +581,8 @@ pub struct ChatView {
     pub reply: Option<Hash>,
     pub flood: Option<Hash>,
     pub old: Option<Hash>,
+    /// It needs a newer version of Warble than this one.
+    pub moved: bool,
     /// There are older messages in the database.
     pub more: bool,
     /// The newest message is in the list.

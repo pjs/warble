@@ -298,6 +298,27 @@ fn everyone_gets_every_message() {
 }
 
 #[test]
+fn a_room_that_moved_on_stands_still() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    w.say(0, "before");
+    w.run(3000);
+    w.act(0, Act::Format(u16::MAX));
+    w.run(3000);
+    let epoch = w.with(1, |r, _| r.epoch());
+    for i in 0..2 {
+        assert!(w.with(i, |r, cx| r.say(cx, &What::text("after"))).is_err());
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+    }
+    w.run(40_000);
+    assert_eq!(w.with(1, |r, _| r.epoch()), epoch, "nobody changes keys that the others left behind");
+    assert_eq!(w.texts(1), ["before"]);
+    // Leaving still works.
+    w.act(1, Act::Leave);
+    w.run(3000);
+    assert_eq!(w.role(0, 1), None);
+}
+
+#[test]
 fn messages_reach_people_through_others() {
     let mut w = World::room(&["Carol", "Bob", "Alice", "Dave"]);
     // A chain: Carol - Bob - Alice - Dave.
@@ -520,6 +541,28 @@ fn history_is_unlocked_with_one_click() {
     w.run(3000);
     // Bob joined before anything was said, so he can give all of it.
     w.agree_on(&[0, 1, 2], &["long ago", "ages ago", "welcome"]);
+}
+
+#[test]
+fn newcomers_get_what_is_said_while_they_are_away() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    w.say(0, "long ago");
+    w.run(1000);
+    w.pcs.push(Pc::new("Alice"));
+    w.join(2, 0);
+    w.run(2000);
+    // Until now, nothing that Carol said is for Alice.
+    assert!(w.texts(2).is_empty());
+    w.groups(&[&[0, 1]]);
+    w.say(0, "for all of you");
+    w.run(1000);
+    w.groups(&[&[1, 2]]);
+    w.run(2000);
+    assert_eq!(w.texts(2), ["for all of you"]);
+    w.groups(&[&[0, 1, 2]]);
+    w.say(0, "welcome back");
+    w.run(1000);
+    assert_eq!(w.texts(2), ["for all of you", "welcome back"]);
 }
 
 #[test]

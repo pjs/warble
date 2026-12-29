@@ -365,8 +365,7 @@ fn message_menu(a: &App, m: &Msg, chat: &Id) -> Vec<Item> {
         c.copy(text.clone());
         a.toast(t!("Text copied")).icon = Some("check");
     });
-    let room = a.room(chat);
-    if room.is_some_and(|r| r.out.is_some()) {
+    if a.is_closed(chat) {
         return vec![copy];
     }
     let (c1, m1, c2, m2, c3, m3) = (chat.clone(), id.clone(), chat.clone(), id.clone(), chat.clone(), id.clone());
@@ -413,7 +412,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
     let me = &*m.who == ME;
     let conv = a.chat(chat)?;
     let room = a.room(chat).is_some().then(|| chat.clone());
-    let gone = a.room(chat).is_some_and(|r| r.out.is_some());
+    let gone = a.is_closed(chat);
     let re = m.re.as_ref().and_then(|r| conv.msg(r));
     let to_me = !me && (a.names_me(chat, &m.text) || re.is_some_and(|r| &*r.who == ME));
     let name = |u: &str| room.as_ref().map_or_else(|| a.name(u), |r| a.name_in(u, r));
@@ -839,6 +838,19 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
         }
         Notice::Left { who } => ("log-out", bold(&t!("{who} left."), &[("who", name(who))]), None),
         Notice::Owner { who } => ("crown", bold(&t!("{who} is now the owner."), &[("who", name(who))]), None),
+        Notice::Overruled { who, by, role } => {
+            let start = if *role {
+                t!("{by} changed what {who} can do while the room was split. That doesn’t count any more.")
+            } else {
+                t!("{by} removed {who} while the room was split. That doesn’t count any more.")
+            };
+            let names: Vec<String> = who.iter().map(name).collect();
+            ("triangle-alert", bold(&start, &[("by", name(by)), ("who", self::who(&names))]), None)
+        }
+        Notice::TwoWays { who } => {
+            let text = t!("A device of {who} sent two different messages as one. Both are here, and it starts over.");
+            ("triangle-alert", bold(&text, &[("who", name(who))]), None)
+        }
         Notice::Call { who, length } => (
             "phone",
             vec![Kid::Text(t!("Call with {name}, {time}", name = a.name(who), time = when::lasted(*length)).into())],
@@ -1118,6 +1130,24 @@ fn dock(a: &App, id: &Id) -> El<App> {
                 .kid(span("f1 t2").kid(text))
                 .kid(btn("", t!("Delete room")).click(move |a, c| a.ask(c, Dlg::DeleteRoom { room: r.clone() }))),
         );
+    }
+    if conv.is_some_and(|c| c.moved) {
+        let update = if a.update.ready.is_some() {
+            btn("p", t!("Restart to update")).click(|a, _| {
+                a.send(Cmd::Restart);
+            })
+        } else {
+            btn("p", t!("Update")).click(|a, _| {
+                a.settings("general");
+                a.check_updates();
+            })
+        };
+        let text = if room.is_some() {
+            t!("This room has moved to a newer version of Warble. Update to rejoin.")
+        } else {
+            t!("This chat has moved to a newer version of Warble. Update to go on.")
+        };
+        return e.kid(div("cmp row gone").key("gone").kid(span("f1 t2").kid(text)).kid(update));
     }
     e.kid(composer(a, id).key("composer"))
 }

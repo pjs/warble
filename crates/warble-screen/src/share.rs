@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use fast_image_resize::Resizer;
 use warble_voice::{Kind, Sender as Voice, Sort, UNIT};
 
-use crate::code::{Encode, H264, Plan, Plays, best, broke, encoder, rate};
+use crate::code::{Encode, H264, Plan, Plays, best, broke, encoder, has_card, rate};
 use crate::picture::{Slot, Took, fit};
 use crate::{Picture, Res, Shot, say};
 
@@ -103,13 +103,17 @@ impl Look {
 pub enum News {
     /// The sizes there are, the largest first: width, height, pictures in a second, and kilobits in a second.
     Sizes(Vec<(u32, u32, u32, u32)>),
+    /// The window was minimized, or it is back. While it is minimized, the last picture stays.
+    Small(bool),
     /// The window was closed, or it can't be captured any more.
     Ended(String),
 }
 
 /// The three plans for a picture of this size.
-pub fn plans(q: Quality, game: bool, from: (u32, u32)) -> Vec<Plan> {
+pub fn plans(q: Quality, game: bool, from: (u32, u32), fast: bool) -> Vec<Plan> {
     let (most, fps, bits) = match q {
+        Quality::Smooth if fast => ((1920, 1080), 120, 0.055),
+        Quality::Source if fast && lines(from) <= 1440 => ((3840, 2160), 120, 0.055),
         Quality::Auto if game => ((1920, 1080), 60, 0.070),
         Quality::Auto => ((2560, 1440), 30, 0.060),
         Quality::Smooth => ((1920, 1080), 60, 0.080),
@@ -123,7 +127,7 @@ pub fn plans(q: Quality, game: bool, from: (u32, u32)) -> Vec<Plan> {
         Plan { size, fps, kbps: (kbps as u32).clamp(400, 30_000), text }
     };
     let mut all = vec![one(most, fps, bits)];
-    for (most, fps) in [((1280, 720), fps), ((854, 480), fps.min(30))] {
+    for (most, fps) in [((1280, 720), fps.min(60)), ((854, 480), fps.min(30))] {
         // A size that is hardly smaller than the one before it helps nobody.
         if lines(fit(from, most)) * 10 <= lines(all[all.len() - 1].size) * 8 {
             all.push(one(most, fps, 0.055));
@@ -200,12 +204,14 @@ impl Share {
             changed: Instant::now(),
             levels: vec![],
             made_for: None,
+            not_fast: false,
             told: vec![],
             by: Resizer::new(),
             slow: 0,
             busy: 0.0,
             calm: Instant::now(),
             next_look: Instant::now(),
+            small: (false, Instant::now()),
         };
         let end = stop.clone();
         let thread = std::thread::Builder::new()
@@ -301,7 +307,9 @@ struct Work {
     fresh: bool,
     changed: Instant,
     levels: Vec<Size>,
-    made_for: Option<(Quality, (u32, u32))>,
+    made_for: Option<(Quality, (u32, u32), bool)>,
+    /// This computer has no time for 120 pictures a second.
+    not_fast: bool,
     told: Vec<(u32, u32, u32, u32)>,
     by: Resizer,
     /// How many times the pictures became fewer, because this computer can't keep up.
@@ -309,6 +317,8 @@ struct Work {
     busy: f64,
     calm: Instant,
     next_look: Instant,
+    /// Whether the window is minimized, and when that is looked at again.
+    small: (bool, Instant),
 }
 
 /// A still picture gets a little better with every frame, for this long.
@@ -319,7 +329,11 @@ impl Work {
         let mut shots = 0u64;
         while !stop.load(Relaxed) {
             let now = Instant::now();
-            let due = self.levels.iter().filter(|l| l.enc.is_some()).map(|l| l.due).min();
+            self.see_small(now);
+            // A picture that stands still is sent once, and then there is nothing to do until the next one.
+            let settle = now - self.changed < SETTLE;
+            let more = |l: &&Size| l.enc.is_some() && (l.key || l.seen != shots || settle);
+            let due = self.levels.iter().filter(more).map(|l| l.due).min();
             let wait = due.map_or(Duration::from_millis(40), |d| d.saturating_duration_since(now));
             let took = match self.slot.take(wait.min(Duration::from_millis(40))) {
                 Took::Shot(s) => Some(s),
@@ -359,6 +373,18 @@ impl Work {
         None
     }
 
+    /// Tells when the window was minimized or came back.
+    fn see_small(&mut self, now: Instant) {
+        if now < self.small.1 {
+            return;
+        }
+        let small = self.slot.is_small();
+        if small != self.small.0 {
+            let _ = self.news.send(News::Small(small));
+        }
+        self.small = (small, now + Duration::from_millis(500));
+    }
+
     fn is_held(&self) -> bool {
         match self.set.lock().unwrap_or_else(PoisonError::into_inner).hold {
             Hold::No => false,
@@ -370,10 +396,16 @@ impl Work {
     /// Makes the sizes new after the picture's size or the quality changed.
     fn plan(&mut self, from: (u32, u32)) {
         let quality = self.set.lock().unwrap_or_else(PoisonError::into_inner).quality;
-        if self.made_for == Some((quality, from)) {
+        // Only a graphics card makes this many, and only games have them.
+        let fast = self.game
+            && !self.not_fast
+            && matches!(quality, Quality::Smooth | Quality::Source)
+            && has_card()
+            && self.slot.is_fast();
+        if self.made_for == Some((quality, from, fast)) {
             return;
         }
-        self.made_for = Some((quality, from));
+        self.made_for = Some((quality, from, fast));
         let old: Vec<u32> = self.levels.iter().map(|l| l.seq).collect();
         let size = |(i, plan): (usize, Plan)| Size {
             plan,
@@ -386,7 +418,7 @@ impl Work {
             key: true,
             failed: 0,
         };
-        self.levels = plans(quality, self.game, from).into_iter().enumerate().map(size).collect();
+        self.levels = plans(quality, self.game, from, fast).into_iter().enumerate().map(size).collect();
         self.tell();
     }
 
@@ -519,7 +551,9 @@ impl Work {
         if took > Duration::from_millis(1) {
             self.busy += (took.as_secs_f64() / step - self.busy) * 0.05;
         }
-        if self.busy > 0.85 && self.slow < 3 {
+        if self.busy > 0.85 && self.made_for.is_some_and(|(.., fast)| fast) {
+            (self.not_fast, self.busy, self.calm) = (true, 0.5, Instant::now());
+        } else if self.busy > 0.85 && self.slow < 3 {
             (self.slow, self.busy, self.calm) = (self.slow + 1, 0.5, Instant::now());
             self.tell();
         } else if self.busy > 0.4 {
@@ -609,6 +643,7 @@ impl Hear {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
     use std::sync::mpsc::channel;
 
     use super::*;
@@ -618,24 +653,32 @@ mod tests {
 
     #[test]
     fn plans_fit_the_screen() {
-        let of = |q, game, from| plans(q, game, from).iter().map(|p| (p.size, p.fps)).collect::<Vec<_>>();
+        let of = |q, game, from| plans(q, game, from, false).iter().map(|p| (p.size, p.fps)).collect::<Vec<_>>();
         assert_eq!(of(Quality::Auto, true, (2560, 1440)), [((1920, 1080), 60), ((1280, 720), 60), ((852, 480), 30)]);
         assert_eq!(of(Quality::Source, true, (2560, 1440))[0], ((2560, 1440), 60));
         assert_eq!(of(Quality::Auto, false, (900, 500)), [((900, 500), 30)]);
         assert_eq!(lines((1920, 804)), 1080);
         assert_eq!(lines((1920, 1080)), 1080);
-        let top = plans(Quality::Auto, true, (1920, 1080))[0].kbps;
+        let top = plans(Quality::Auto, true, (1920, 1080), false)[0].kbps;
         assert!((7000..10_000).contains(&top), "{top}");
+        let fast = |q, from| plans(q, true, from, true).iter().map(|p| p.fps).collect::<Vec<_>>();
+        assert_eq!(fast(Quality::Smooth, (2560, 1440)), [120, 60, 30]);
+        assert_eq!(fast(Quality::Source, (2560, 1440)), [120, 60, 30]);
+        assert_eq!(fast(Quality::Source, (3840, 2160)), [60, 60, 30], "that many of these are too much for any line");
+        assert_eq!(fast(Quality::Auto, (1920, 1080))[0], 60);
     }
 
     #[derive(Default)]
     struct Pretend {
         watched: Mutex<[Asked; 3]>,
         sent: Mutex<Vec<Packet>>,
+        /// How many times it was asked who watches.
+        rounds: AtomicU32,
     }
 
     impl Line for Pretend {
         fn watched(&self) -> [Asked; 3] {
+            self.rounds.fetch_add(1, Relaxed);
             let mut w = self.watched.lock().unwrap();
             let now = *w;
             w.iter_mut().for_each(|w| w.key = false);
@@ -702,6 +745,36 @@ mod tests {
         let end = rx.iter().find(|n| matches!(n, News::Ended(_)));
         assert_eq!(end, Some(News::Ended("closed".into())));
         drop(share);
+    }
+
+    #[test]
+    fn it_rests_while_nothing_moves() {
+        let line = Arc::new(Pretend::default());
+        let slot = Arc::new(Slot::default());
+        let small = Arc::new(AtomicBool::new(false));
+        let is_small = small.clone();
+        slot.tell_small(move || is_small.load(Relaxed));
+        let (tx, rx) = channel();
+        let _share = Share::new(slot.clone(), true, Quality::Auto, line.clone(), tx).unwrap();
+        line.watched.lock().unwrap()[0] = Asked { on: true, key: true, plays: 0 };
+        slot.put(|s| *s = drawn(320, 180, 0));
+        std::thread::sleep(SETTLE + Duration::from_millis(500));
+        let sent = std::mem::take(&mut *line.sent.lock().unwrap()).len();
+        assert!(sent > 5, "{sent}");
+        line.rounds.store(0, Relaxed);
+        small.store(true, Relaxed);
+        std::thread::sleep(Duration::from_millis(1000));
+        let rounds = line.rounds.load(Relaxed);
+        assert!((5..40).contains(&rounds), "it looked {rounds} times whether there is something to do");
+        assert!(line.sent.lock().unwrap().is_empty());
+        assert_eq!(rx.try_iter().last(), Some(News::Small(true)));
+        // Someone who comes now gets the last picture.
+        line.watched.lock().unwrap()[0].key = true;
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(line.sent.lock().unwrap().iter().map(|p| p.key).collect::<Vec<_>>(), [true]);
+        small.store(false, Relaxed);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(rx.try_iter().last(), Some(News::Small(false)));
     }
 
     #[test]

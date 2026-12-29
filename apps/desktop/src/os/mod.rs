@@ -10,6 +10,8 @@ mod game;
 mod keys;
 mod lock;
 mod login;
+#[cfg(target_os = "macos")]
+mod nearby;
 mod notes;
 pub mod one;
 #[cfg(target_os = "macos")]
@@ -83,6 +85,9 @@ pub enum News {
     Pressed(String),
     /// Warble's talk command was run: on, off, or the other way around.
     Talk(Option<bool>),
+    /// The system lets Warble look for friends on the local network, or not. Only a Mac asks before that.
+    #[cfg(target_os = "macos")]
+    Nearby(bool),
     /// There is no camera, or it isn't allowed.
     NoCamera,
     /// What a code in front of the camera says.
@@ -100,6 +105,8 @@ pub struct System {
     update: update::Updater,
     notes: notes::Notes,
     login: Option<bool>,
+    #[cfg(target_os = "macos")]
+    nearby: bool,
 }
 
 /// Hands something to the windows from any thread.
@@ -117,6 +124,8 @@ impl System {
             update: update::Updater::start(wake.clone(), dir),
             notes: notes::Notes::start(wake.clone()),
             login: None,
+            #[cfg(target_os = "macos")]
+            nearby: false,
             wake,
         }
     }
@@ -131,10 +140,25 @@ impl System {
         self.login = Some(p.login);
     }
 
-    /// Someone is signed in, so Warble may start with the computer.
-    pub fn stay(&mut self, a: &App, yes: bool) {
-        if login::is_on() != (yes && a.prefs.login) {
-            login::set(yes && a.prefs.login);
+    /// Someone is signed in, so Warble may start with the computer. `put` says whether it has seen to that before. Gives
+    /// true if someone took it out again in the system's own settings, which counts like the switch in Warble.
+    pub fn stay(&mut self, login: bool, put: &mut bool) -> bool {
+        let on = login::is_on();
+        let out = login && *put && !on;
+        if out {
+            self.login = Some(false);
+        } else if on != login {
+            login::set(login);
+        }
+        *put = login && !out;
+        out
+    }
+
+    /// Someone is signed in, so the network is in use, and from now on Warble notices whether the system lets it.
+    pub fn look_nearby(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !std::mem::replace(&mut self.nearby, true) {
+            nearby::watch(self.wake.clone());
         }
     }
 

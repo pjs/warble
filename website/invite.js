@@ -37,21 +37,34 @@ function read(kind, code) {
   return kind === "room" ? { room: name(), by: name() } : { by: name() };
 }
 
-/** The download that fits this computer comes first. */
+/** What fits this computer: its download comes first, and an invite shows only that one. */
 function sort() {
   const says = navigator.userAgentData?.platform || navigator.platform || "";
-  const mine = /win/i.test(says) ? "windows" : /mac/i.test(says) ? "macos" : /linux/i.test(says) ? "linux" : "";
-  for (const list of document.querySelectorAll(".downloads")) {
-    const b = list.querySelector(`[data-for="${mine}"]`);
-    if (b && !/android/i.test(navigator.userAgent)) list.prepend(b);
+  const phone = /android|iphone|ipad/i.test(navigator.userAgent);
+  const system = /win/i.test(says) ? "windows" : /mac/i.test(says) ? "macos" : /linux/i.test(says) ? "linux" : "";
+  const mine = document.querySelectorAll(`[data-for="${phone ? "" : system}"]`);
+  for (const e of mine) {
+    if (e.matches("[data-only]")) e.hidden = false;
+    if (e.matches(".downloads *")) e.parentElement.prepend(e);
+    if (e.matches("details")) e.open = true;
+    if (e.matches("a[data-only]")) e.addEventListener("click", () => got(e));
   }
+  $("phone").hidden = !phone;
+  $("open").hidden = $("new").parentElement.hidden = phone;
+}
+
+/** Once the download has started, the page says what comes next. */
+function got(button) {
+  $("new").textContent = "Installed it?";
+  $("then").textContent = "Come back to this page and press Open in Warble.";
+  button.lastChild.textContent = "Download again";
 }
 
 /** On a Windows PC with an ARM chip, the button is for that version. Not every browser says which chip it has. */
 async function arm() {
   const about = await navigator.userAgentData?.getHighEntropyValues(["architecture"]);
   if (about?.platform !== "Windows" || about.architecture !== "arm") return;
-  for (const b of document.querySelectorAll('[data-for="windows"]')) b.href = $("arm").href;
+  for (const b of document.querySelectorAll('a[data-for="windows"]')) b.href = $("arm").href;
 }
 
 function show() {

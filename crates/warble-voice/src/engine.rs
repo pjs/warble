@@ -366,7 +366,15 @@ impl Keeper {
 
     fn look(&mut self) {
         self.looked = Some(Instant::now());
-        let names = card::all(&self.host);
+        let mut names = card::all(&self.host);
+        if names.0.is_empty() && names.1.is_empty() {
+            // The system's sound service may have started again, and what is left of the old one finds nothing any more.
+            self.host = card::host();
+            names = card::all(&self.host);
+        } else if let Some(h) = card::better(&self.host) {
+            (self.host, self.mic, self.speakers) = (h, None, None);
+            names = card::all(&self.host);
+        }
         if names != self.names {
             self.tell(News::Devices { mics: names.0.clone(), speakers: names.1.clone() });
             self.names = names;

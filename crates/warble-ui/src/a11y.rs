@@ -288,7 +288,10 @@ impl<S> Ui<S> {
             Action::ShowContextMenu => {
                 self.tell(i, On::Menu, cx, state);
             }
-            Action::Focus => self.set_focus(Some(id), true, state, now),
+            Action::Focus => {
+                self.set_focus(Some(id), true, state, now);
+                self.reveal(i, false);
+            }
             Action::Blur => self.set_focus(None, false, state, now),
             Action::ScrollIntoView => self.reveal(i, false),
             Action::SetValue | Action::ReplaceSelectedText => match &r.data {

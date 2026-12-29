@@ -257,7 +257,10 @@ impl Node {
         let want = self.outside && self.helps.forward && global && (self.ladder.open || bot_alone);
         if want && self.ladder.relay.is_none() && !self.ladder.starting {
             self.ladder.starting = true;
-            let port = self.store.get("relay port").ok().flatten().unwrap_or(0);
+            // Where the port for links is set by hand, it is the only one that others can reach, so the relay takes the
+            // same number. The one is for UDP and the other for TCP.
+            let last = || self.store.get("relay port").ok().flatten().unwrap_or(0);
+            let port = if self.port == 0 { last() } else { self.port };
             let jobs = self.jobs.clone();
             tokio::spawn(async move {
                 let r = MemberRelay::start(port).await;

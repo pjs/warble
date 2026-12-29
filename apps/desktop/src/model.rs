@@ -175,6 +175,8 @@ pub struct Stream {
     pub watched_by: Vec<Id>,
     /// Only a public relay leads to them, so no picture comes.
     pub far: bool,
+    /// The window that is shared is minimized, so its picture stands still.
+    pub small: bool,
     pub video: Option<Arc<dyn Video>>,
     /// Stands in for the video while there is none.
     pub still: Option<Picture>,
@@ -491,6 +493,16 @@ pub enum Notice {
     Owner {
         who: Id,
     },
+    /// While the room was split, `by` removed these people or gave them another role, and that no longer counts.
+    Overruled {
+        who: Vec<Id>,
+        by: Id,
+        role: bool,
+    },
+    /// A device of theirs sent two different things as one.
+    TwoWays {
+        who: Id,
+    },
     /// A call that ended, and how long it was in seconds.
     Call {
         who: Id,
@@ -573,6 +585,8 @@ pub struct Chat {
     pub flood: Option<Id>,
     /// Who still runs a Warble that is too old for this room.
     pub old: Option<Id>,
+    /// It needs a newer Warble than this one.
+    pub moved: bool,
 }
 
 impl Chat {

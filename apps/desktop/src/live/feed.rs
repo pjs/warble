@@ -383,6 +383,7 @@ impl Live {
                     sound: s.sound,
                     watched_by: watched(&t.who),
                     far: t.far,
+                    small: s.small,
                     video: was.as_ref().and_then(|w| w.video.clone()),
                     still: was.filter(|w| w.title == s.title).and_then(|w| w.still),
                 })
@@ -484,6 +485,7 @@ impl Live {
         c.late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
         c.flood = v.flood.as_ref().map(|h| self.ids.person(h));
         c.old = v.old.as_ref().map(|h| self.ids.person(h));
+        c.moved = v.moved;
         self.views.chats.insert(id.clone(), v);
     }
 
@@ -709,6 +711,8 @@ fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
         api::Notice::Left { who } => Notice::Left { who: p(who) },
         api::Notice::Reset { who } => Notice::Reset { who: p(who) },
         api::Notice::Owner { who } => Notice::Owner { who: p(who) },
+        api::Notice::Overruled { who, by, role } => Notice::Overruled { who: ids.people(who), by: p(by), role: *role },
+        api::Notice::TwoWays { who } => Notice::TwoWays { who: p(who) },
         api::Notice::Call { who, ms: Some(ms) } => Notice::Call { who: other(who), length: f64::from(*ms) / 1000.0 },
         api::Notice::Call { who, ms: None } => Notice::Missed { who: other(who), out: Some(who) == ids.me.as_ref() },
     }

@@ -150,7 +150,7 @@ pub fn room(a: &App, id: &Id) -> El<App> {
     let quiet = r.notify == Notify::Nothing;
     let un = (unread > 0 || at > 0 || !r.knocks.is_empty()) && !quiet;
     let none: Id = "".into();
-    let joins = a.net != Net::Off && r.out.is_none() && !a.here(id, "");
+    let joins = a.net != Net::Off && !a.is_closed(id) && !a.here(id, "");
     let over = a.drop.as_ref().filter(|(x, _)| x == id).map(|(_, s)| s.clone());
 
     let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
@@ -879,7 +879,7 @@ fn head(a: &App) -> Vec<El<App>> {
     }
     let id = a.cur.clone();
     let Some(r) = a.room(&id) else { return Vec::new() };
-    if r.out.is_some() {
+    if a.is_closed(&id) {
         return vec![title(a, &id), span("f1")];
     }
     let mine = a.voice.as_ref().is_some_and(|v| v.room == id);
