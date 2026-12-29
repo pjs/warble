@@ -663,6 +663,9 @@ impl Node {
                 let r = crate::files::open_file_to(&dir, &f, &to);
                 jobs.run(move |me| {
                     if me.talks.turn == turn {
+                        if let (Some(p), Ok(to)) = (&mut me.bots.program, &r) {
+                            p.saved(to);
+                        }
                         me.done(n, |d| match r {
                             Ok(p) => d.path = Some(p.display().to_string()),
                             Err(e) => d.error = Some(text(e)),
