@@ -133,11 +133,22 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
         div("vid")
             .cls_if(show, "show")
             .kid(picture(s, true, text))
-            .kid(s.far.then(|| {
-                let who = a.name_here(u);
-                div("far")
-                    .kid(t!("You reach {name} only through a public relay, and those don’t carry streams.", name = who))
-            }))
+            .kid(match (s.far, s.small) {
+                (true, _) => {
+                    let who = a.name_here(u);
+                    let l =
+                        t!("You reach {name} only through a public relay, and those don’t carry streams.", name = who);
+                    Some(div("far").kid(l))
+                }
+                (_, true) if &**u == ME => {
+                    Some(div("far dim").kid(t!("This window is minimized, so the others see its last picture.")))
+                }
+                (_, true) => {
+                    let l = t!("{name} has minimized this window. You see its last picture.", name = a.name_here(u));
+                    Some(div("far dim").kid(l))
+                }
+                _ => None,
+            })
             .kid((at == At::Window).then(|| label(a, u, s)))
             .kid(ov)
             .kid(more),

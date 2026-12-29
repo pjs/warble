@@ -143,6 +143,20 @@ fn a_bot_beside_its_owner() {
     assert!(dir.join("data").is_dir());
 }
 
+/// A bot that can't stay up isn't shown as if it were fine.
+#[test]
+fn a_bot_that_crashes() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    write(alice.core.dir(), "Shaky", "raise SystemExit(3)\n");
+    alice.send(Cmd::Bots(Do::List));
+    let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Shaky"));
+    assert_eq!(b.broken, None);
+    alice.send(Cmd::Bots(Do::On { id: b.id, on: true }));
+    let why = alice.hear("it crashed", |e| list(e, |b| b.on && b.broken.is_some())).broken.unwrap();
+    assert!(why.contains("starting again"), "{why}");
+}
+
 #[test]
 fn a_bot_on_another_machine() {
     common::log();

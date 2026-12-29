@@ -45,6 +45,8 @@ pub struct Kept {
     pub bots: Option<PathBuf>,
     /// The app has said once that it keeps running after its window closes.
     pub said_hidden: bool,
+    /// Warble has put itself among the programs that start with the computer.
+    pub starts: bool,
     /// The room and side room to go back to after an update, and when that was.
     pub rejoin: Option<(String, String, i64)>,
     pub talk_commands: bool,

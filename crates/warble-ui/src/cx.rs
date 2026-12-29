@@ -118,6 +118,8 @@ pub enum Ask {
     /// Types text into the focused field.
     Type(String),
     ScrollTo(String),
+    /// Scrolls only as far as it takes to see this element.
+    Show(String),
     /// Scrolls the element with this `id` to its end.
     ScrollEnd(String),
     Minimize,

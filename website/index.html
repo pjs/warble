@@ -25,23 +25,24 @@
     </header>
     <main>
       <section id="invite" class="invite" hidden>
+        <svg viewBox="2 8 60 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M5 10V31M9.5 22.79V35.54M14 32.33V43.33M18.5 39.5V53.5M23 34.67V45.67M27.5 27.71V39.96M32 18V37M36.5 27.71V39.96M41 34.67V45.67M45.5 39.5V53.5M50 32.33V43.33M54.5 22.79V35.54M59 10V31"/></svg>
         <h1 id="what"></h1>
         <p id="who"></p>
-        <div class="buttons"><a class="button" id="open" href="#">Open in Warble</a></div>
-        <p>Nothing connects until you press Join there.</p>
-        <hr>
-        <h2>New to Warble?</h2>
-        <ol>
-          <li>Download it for free. There’s no account to make.</li>
-          <li>Open it and pick a name for yourself.</li>
-          <li>Open this invite once more, or copy it and paste it into Warble.</li>
-        </ol>
-        <div class="buttons downloads">
-          <a class="button" data-for="windows" href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-windows-x64-setup.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg><span>Windows<small>11 or later</small></span></a>
-          <a class="button" data-for="macos" href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-macos-universal.dmg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg><span>macOS<small>15 or later</small></span></a>
-          <a class="button" data-for="linux" href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-linux-x86_64.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg><span>Linux<small>AppImage</small></span></a>
+        <a class="button" id="open" href="#">Open in Warble</a>
+        <p id="phone" hidden>Warble runs on Windows, macOS and Linux. Open this invite on your computer.</p>
+        <div class="new">
+          <b id="new">New to Warble?</b>
+          <p id="then">Get it, then come back to this page and open your invite.</p>
+          <div class="buttons">
+            <a class="button small quiet" data-for="windows" data-only href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-windows-x64-setup.exe" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg>Get Warble for Windows</a>
+            <a class="button small quiet" data-for="macos" data-only href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-macos-universal.dmg" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg>Get Warble for Mac</a>
+            <a class="button small quiet" data-for="linux" data-only href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-linux-x86_64.AppImage" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg>Get Warble for Linux</a>
+            <a class="button small plain" href="./" target="_blank">Other systems</a>
+          </div>
+          <p class="note" data-for="windows" data-only hidden>Windows will warn you the first time. <a href="#first">Here’s why</a></p>
+          <p class="note" data-for="macos" data-only hidden>macOS will block it the first time. <a href="#first">Here’s why</a></p>
         </div>
-        <button class="button quiet" id="copy" type="button">Copy the invite</button>
+        <p class="note">Your invite stays in your browser. This page never sends it anywhere. <button id="copy" type="button">Copy it</button></p>
       </section>
 
       <div id="home">
@@ -85,11 +86,11 @@
       <section id="first" class="text">
         <h2>Why your PC may warn you the first time</h2>
         <p>Warble isn’t signed by Microsoft or Apple, so your system checks with you the first time you open it.</p>
-        <details>
+        <details data-for="windows">
           <summary>Windows</summary>
           <p>On the blue SmartScreen window, choose <b>More info</b>, then <b>Run anyway</b>. On some PCs with Windows 11, Smart App Control blocks Warble completely.</p>
         </details>
-        <details>
+        <details data-for="macos">
           <summary>macOS</summary>
           <ol>
             <li>Drag Warble into Applications and open it once. macOS says that it can’t check it.</li>
@@ -97,7 +98,7 @@
             <li>After an update, macOS may ask again for the microphone and for screen recording.</li>
           </ol>
         </details>
-        <details>
+        <details data-for="linux">
           <summary>Linux</summary>
           <p>Allow the AppImage to run in its properties, or with <code>chmod +x Warble-*.AppImage</code>. On Ubuntu and Debian you can install the <a href="https://github.com/pjs/warble/releases/download/v0.1.0/warble_0.1.0_amd64.deb">.deb</a> instead, with <code>sudo apt install ./warble_0.1.0_amd64.deb</code>. Warble needs Ubuntu 24.04, Debian 13, or another system from 2024 or later.</p>
         </details>

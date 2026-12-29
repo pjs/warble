@@ -334,6 +334,12 @@ impl Program {
         self.ready
     }
 
+    /// Why it can't answer right now: it is broken, or it crashed and isn't back yet.
+    pub fn trouble(&self) -> Option<String> {
+        let back = self.crashes == 0 || self.ready;
+        self.broken.clone().or_else(|| (!back).then(|| "It crashed and is starting again. Its log says why.".into()))
+    }
+
     pub fn pipe(&self) -> Option<Pipe> {
         self.running.as_ref().filter(|_| self.ready).map(|r| r.pipe.clone())
     }

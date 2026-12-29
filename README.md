@@ -31,7 +31,6 @@
 ## Getting started
 
 <p><picture>
-<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/pictures/steps-phone-dark.svg">
 <source media="(max-width: 600px)" srcset=".github/pictures/steps-phone.svg">
 <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/steps-dark.svg">
 <img src=".github/pictures/steps.svg" width="100%" alt="1. Make a room: install Warble, pick a name for yourself and create a room. 2. Send the link: drop the invite in any chat. It opens Warble, or shows where to get it. 3. Press Join: you’re in the room’s voice, with echo and background noise cleaned up.">
@@ -40,10 +39,9 @@
 ## Features
 
 <p>
-<picture><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset=".github/pictures/voice-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/voice-still.webp"><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/voice-dark.webp"><img src=".github/pictures/voice.webp" width="50%" alt="Friends in a room’s voice, with a ring around whoever is talking"></picture><!--
+<picture><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme:dark)" srcset=".github/pictures/voice-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/voice-still.webp"><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/voice-dark.webp"><img src=".github/pictures/voice.webp" width="50%" alt="Friends in a room’s voice, with a ring around whoever is talking"></picture><!--
 --><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/streams-dark.webp"><img src=".github/pictures/streams.webp" alt="Two friends sharing a game and a plan at the same time" width="50%"></picture>
 <picture>
-<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/pictures/talk-phone-dark.svg">
 <source media="(max-width: 600px)" srcset=".github/pictures/talk-phone.svg">
 <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/talk-dark.svg">
 <img src=".github/pictures/talk.svg" width="100%" alt="Voice chat: low-latency voice you can hop in and out of. Split off into a side room when a few of you queue up. Screen sharing: share a game or your whole screen, with sound, at 1080p and 60 fps or higher. Pop a friend’s out over your game.">
@@ -52,9 +50,8 @@
 
 <p>
 <picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/chat-dark.webp"><img src=".github/pictures/chat.webp" alt="A chat message with a map marked up for the group" width="50%"></picture><!--
---><picture><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset=".github/pictures/bots-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/bots-still.webp"><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/bots-dark.webp"><img src=".github/pictures/bots.webp" width="50%" alt="A bot asking who is in for tonight, and a vote being added"></picture>
+--><picture><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme:dark)" srcset=".github/pictures/bots-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/bots-still.webp"><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/bots-dark.webp"><img src=".github/pictures/bots.webp" width="50%" alt="A bot asking who is in for tonight, and a vote being added"></picture>
 <picture>
-<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/pictures/write-phone-dark.svg">
 <source media="(max-width: 600px)" srcset=".github/pictures/write-phone.svg">
 <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/write-dark.svg">
 <img src=".github/pictures/write.svg" width="100%" alt="Text chat: pictures, files of any size, replies, reactions and search. It’s all still there next week. Bots: polls, dice rolls, music, or something only your group would want. They run on your own PC.">
@@ -88,7 +85,6 @@ Most chat apps send everything through a company’s servers. Warble connects yo
 three ways:
 
 <p><picture>
-<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/pictures/ways-phone-dark.svg">
 <source media="(max-width: 600px)" srcset=".github/pictures/ways-phone.svg">
 <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/ways-dark.svg">
 <img src=".github/pictures/ways.svg" width="100%" alt="1. Straight to each other: what Warble tries first, at home or across the internet. 2. Through a friend: if two routers won’t connect, someone else in the room passes it along. 3. Through a relay: the last resort. A public relay carries it and can’t read any of it.">

@@ -18,6 +18,7 @@ use super::out::Then;
 use super::sound::{Film, Loud, Out, Phone, Screen};
 use super::{Live, Wake};
 use crate::app::{App, Net, dm};
+use crate::dialog::Dlg;
 use crate::model::{Att, Id, ME, Play, Shareable, Source, Tube};
 use crate::t;
 
@@ -40,6 +41,20 @@ fn name_of(q: &str) -> Quality {
         "Sharp" => Quality::Sharp,
         "Source" => Quality::Source,
         _ => Quality::Auto,
+    }
+}
+
+/// How long the list of what can be shared stands before it is made anew.
+const LOOK: f64 = 2.5;
+
+/// Keeps what was listed before where it was, and picks the same thing again. Something else never takes the place of
+/// what was picked: once that has closed, nothing is.
+fn in_place(old: &[Shareable], new: &mut [Shareable], dlg: Option<&mut Dlg>) {
+    new.sort_by_key(|n| old.iter().position(|o| o.id == n.id).unwrap_or(usize::MAX));
+    let Some(Dlg::Share { kind, at, .. }) = dlg else { return };
+    let of = |l: &[Shareable]| l.iter().filter(|s| s.kind == *kind).map(|s| s.id.clone()).collect::<Vec<_>>();
+    if let Some(id) = of(old).get(*at) {
+        *at = of(new).iter().position(|n| n == id).unwrap_or(usize::MAX);
     }
 }
 
@@ -475,14 +490,18 @@ impl Live {
     // ---- sharing the screen ----
 
     pub fn find_sources(&mut self) {
-        self.away(warble_screen::find::list, |_, a, r| {
+        self.away(warble_screen::find::list, |live, a, r| {
             let l = r.unwrap_or_else(|e| {
                 log::warn!("nothing can be shared: {e}");
                 vec![]
             });
+            // Where the desktop shows its own list, there is nothing to look for again.
+            if l.iter().any(|f| f.id != warble_screen::find::PICK) {
+                live.sources_at = a.now + LOOK;
+            }
             let was: Vec<crate::model::Source> = a.sources.iter().map(|s| s.kind).collect();
             let mut screens = 0;
-            a.sources = l
+            let mut new: Vec<Shareable> = l
                 .into_iter()
                 .map(|f| {
                     screens += usize::from(f.kind == warble_screen::Kind::Screen);
@@ -509,9 +528,11 @@ impl Live {
                     }
                 })
                 .collect();
+            in_place(&a.sources, &mut new, a.dlg.as_mut());
+            a.sources = new;
             // The first list opens where there is something to pick.
             if was.is_empty()
-                && let Some(crate::dialog::Dlg::Share { kind, .. }) = &mut a.dlg
+                && let Some(Dlg::Share { kind, .. }) = &mut a.dlg
                 && !a.sources.iter().any(|s| s.kind == *kind)
                 && let Some(s) = a.sources.first()
             {
@@ -595,6 +616,17 @@ impl Live {
                 s.layers = l;
                 let s = s.clone();
                 self.send(Do::Show(Some(s)));
+            }
+            warble_screen::News::Small(small) => {
+                if let Some(s) = &mut a.share {
+                    s.stream.small = small;
+                }
+                let Some(s) = &mut self.showing else { return };
+                s.small = small;
+                let s = s.clone();
+                if !s.layers.is_empty() {
+                    self.send(Do::Show(Some(s)));
+                }
             }
             warble_screen::News::Ended(why) => {
                 log::info!("the share ended: {why}");
@@ -697,5 +729,35 @@ impl Live {
         } else {
             self.tell_missed(a, &u);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_picked_stays_picked() {
+        let list = |ids: &[&str]| -> Vec<Shareable> {
+            let one = |id: &&str| Shareable {
+                id: (*id).into(),
+                kind: Source::Window,
+                about: String::new(),
+                title: (*id).into(),
+                still: None,
+            };
+            ids.iter().map(one).collect()
+        };
+        let mut dlg = Dlg::Share { kind: Source::Window, at: 1, sound: false, quality: 0 };
+        let mut after = |old: &[&str], new: &[&str]| {
+            let mut new = list(new);
+            in_place(&list(old), &mut new, Some(&mut dlg));
+            let Dlg::Share { at, .. } = &dlg else { unreachable!() };
+            (new.iter().map(|s| s.id.clone()).collect::<Vec<_>>().join(" "), new.get(*at).map(|s| s.id.clone()))
+        };
+        assert_eq!(after(&["a", "b"], &["c", "b", "a"]), ("a b c".into(), Some("b".into())));
+        assert_eq!(after(&["a", "b", "c"], &["b", "d", "c"]), ("b c d".into(), Some("b".into())));
+        assert_eq!(after(&["b", "c", "d"], &["d", "c"]), ("c d".into(), None));
+        assert_eq!(after(&["c", "d"], &["d", "c", "e"]), ("c d e".into(), None));
     }
 }

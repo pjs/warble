@@ -41,6 +41,7 @@ impl App {
             sound,
             watched_by: Vec::new(),
             far: false,
+            small: false,
             video: None,
             still: s.still,
         };

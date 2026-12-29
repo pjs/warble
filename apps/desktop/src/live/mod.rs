@@ -157,6 +157,8 @@ pub struct Live {
     /// Files to open or show once they are here.
     opening: HashMap<[u8; 32], (Id, FileRef, out::Then)>,
     beat: f64,
+    /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
+    sources_at: f64,
     health: talk::Health,
     camera: Option<os::Camera>,
     /// What happens with the file that is being chosen, and how many times that was asked.
@@ -255,6 +257,7 @@ impl App {
             probed: HashMap::new(),
             opening: HashMap::new(),
             beat: 0.0,
+            sources_at: f64::INFINITY,
             health: talk::Health::default(),
             camera: None,
             picking: None,
@@ -341,6 +344,16 @@ impl Live {
         self.send(warble_core::Cmd::OpenPort(p.open_port));
     }
 
+    /// Starts with the computer or not, as the switch says, unless that was changed outside Warble.
+    fn follow_login(&mut self, a: &mut App) {
+        let was = self.kept.starts;
+        if self.system.stay(a.prefs.login, &mut self.kept.starts) {
+            a.prefs.login = false;
+            self.settle(a);
+        }
+        self.kept.dirty |= self.kept.starts != was;
+    }
+
     fn keep(&mut self, a: &App) {
         let k = &mut self.kept;
         k.rail = a.rail && !a.narrow;
@@ -394,6 +407,12 @@ impl Live {
         changed |= self.compare(a);
         self.check_spelling(a);
         changed |= self.listen(a);
+        if a.now >= self.sources_at {
+            self.sources_at = f64::INFINITY;
+            if matches!(a.dlg, Some(Dlg::Share { .. })) {
+                self.find_sources();
+            }
+        }
         if a.toasts.iter().any(|t| t.until.is_some_and(|t| t <= a.now)) {
             a.toasts.retain(|t| t.until.is_none_or(|t| t > a.now));
             changed = true;
@@ -434,6 +453,7 @@ impl Live {
             a.now + (60_000 - a.clock.rem_euclid(60_000)) as f64 / 1000.0 + 0.05,
             if self.kept.dirty { self.keep_at } else { f64::INFINITY },
             self.next_beat(a),
+            self.sources_at,
         ];
         Due { next: soon.into_iter().reduce(f64::min), changed }
     }
@@ -610,6 +630,13 @@ impl Program for App {
     fn close(&mut self, window: &str) {
         match window.split_once(' ') {
             None if window == "main" => {
+                let talks = self.voice.is_some() || self.call.is_some();
+                let asked = matches!(self.dlg, Some(Dlg::Quit));
+                // Nobody should drop out of a call because they closed a window.
+                if !self.prefs.background && talks && !asked && self.view != View::Setup {
+                    self.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
+                    return;
+                }
                 if !self.prefs.background || self.view == View::Setup {
                     self.leave();
                     self.quit = true;
@@ -659,7 +686,10 @@ impl Program for App {
 
     fn focused(&mut self, window: &str, on: bool) {
         live!(self, l => {
-            if on { l.focused.insert(window.to_owned()) } else { l.focused.remove(window) }
+            if on { l.focused.insert(window.to_owned()) } else { l.focused.remove(window) };
+            if on && self.view != View::Setup {
+                l.follow_login(self);
+            }
         });
     }
 

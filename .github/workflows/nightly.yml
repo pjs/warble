@@ -102,3 +102,13 @@ jobs:
             --notes "The newest work on Warble, as it was last night. It installs beside Warble and may break."
         env:
           GH_TOKEN: ${{ github.token }}
+      # Two weeks of them are enough to find out when something broke. The tags stay, because the numbers follow from them.
+      - name: Take away old ones
+        continue-on-error: true
+        run: |
+          gh release list --limit 1000 --json tagName --jq '.[].tagName | select(contains("-dev."))' |
+            sort --version-sort | head --lines=-14 |
+            while read -r tag; do gh release delete "$tag" --yes; done
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}

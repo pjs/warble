@@ -298,6 +298,27 @@ fn everyone_gets_every_message() {
 }
 
 #[test]
+fn a_room_that_moved_on_stands_still() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    w.say(0, "before");
+    w.run(3000);
+    w.act(0, Act::Format(u16::MAX));
+    w.run(3000);
+    let epoch = w.with(1, |r, _| r.epoch());
+    for i in 0..2 {
+        assert!(w.with(i, |r, cx| r.say(cx, &What::text("after"))).is_err());
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+    }
+    w.run(40_000);
+    assert_eq!(w.with(1, |r, _| r.epoch()), epoch, "nobody changes keys that the others left behind");
+    assert_eq!(w.texts(1), ["before"]);
+    // Leaving still works.
+    w.act(1, Act::Leave);
+    w.run(3000);
+    assert_eq!(w.role(0, 1), None);
+}
+
+#[test]
 fn messages_reach_people_through_others() {
     let mut w = World::room(&["Carol", "Bob", "Alice", "Dave"]);
     // A chain: Carol - Bob - Alice - Dave.

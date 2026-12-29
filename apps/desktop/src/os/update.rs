@@ -215,9 +215,16 @@ impl Work {
         self.show(true);
         let web = match Net::new() {
             Ok(w) => w,
-            Err(e) => return log::warn!("updates can't be looked for: {e}"),
+            Err(e) => {
+                log::warn!("updates can't be looked for: {e}");
+                self.shown.failed = true;
+                self.asked = false;
+                return self.show(false);
+            }
         };
-        match self.book.check(&web, when::now()) {
+        let r = self.book.check(&web, when::now());
+        self.shown.failed = r.is_err();
+        match r {
             Ok(Some(f)) if self.book.ready().is_none_or(|r| r.version < f.list.version) => {
                 self.shown.newer = Some(f.list.version.to_string());
                 match fetch(&f, web) {
@@ -242,6 +249,7 @@ impl Work {
             newer: self.shown.newer.clone(),
             stale: self.on && self.book.behind(when::now()),
             checking: checking && self.asked,
+            failed: self.shown.failed,
             seen: self.friends.last().cloned(),
             own: false,
         };

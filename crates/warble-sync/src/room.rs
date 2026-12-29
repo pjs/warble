@@ -546,6 +546,11 @@ impl Room {
         self.chains.get(device)
     }
 
+    /// The devices whose chain went two ways, and the first place that two things claim.
+    pub fn clashes(&self) -> impl Iterator<Item = (&Hash, u64)> {
+        self.chains.iter().filter_map(|(d, c)| Some((d, c.clash?)))
+    }
+
     pub fn newest(&self) -> Moment {
         self.newest
     }
@@ -574,16 +579,22 @@ impl Room {
         devices.filter_map(of).collect()
     }
 
-    /// Whether everyone who has the room's keys belongs in it. Nothing new is sent while someone doesn't.
+    /// Whether everyone who has the room's keys belongs in it. Nothing new is sent while someone doesn't, or once the room
+    /// speaks a format that this version can't.
     fn may_send(&self) -> bool {
         let list = self.list();
-        self.is_in() && self.group.as_ref().is_some_and(|g| g.members().iter().all(|(_, d)| list.device(d).is_some()))
+        !list.has_moved()
+            && self.is_in()
+            && self.group.as_ref().is_some_and(|g| g.members().iter().all(|(_, d)| list.device(d).is_some()))
     }
 
     /// Adds something to this device's chain and sends it.
     pub fn say(&mut self, cx: Cx, what: &What) -> Result<Hash> {
         if !self.is_member(cx.me) {
             return Err(RoomError::NotAllowed("only members write here"));
+        }
+        if self.list().has_moved() {
+            return Err(RoomError::NotAllowed("the room needs a newer version of Warble"));
         }
         let body = write_body(what);
         if body.len() > crate::log::BODY {
@@ -1033,7 +1044,7 @@ impl Room {
             self.hello_due = None;
             self.hello(cx, None);
         }
-        if self.is_in() && self.is_member(cx.me) {
+        if self.is_in() && self.is_member(cx.me) && !self.list().has_moved() {
             match self.due() {
                 None => self.due = None,
                 Some(_) => {
@@ -1072,7 +1083,8 @@ impl Room {
 
     /// Gives the room new keys although nobody came or went. After this, keys that leaked before are worth nothing.
     pub fn renew(&mut self, cx: Cx) -> Result<()> {
-        if self.is_in() && self.is_member(cx.me) { self.commit(cx) } else { Ok(()) }
+        let may = self.is_in() && self.is_member(cx.me) && !self.list().has_moved();
+        if may { self.commit(cx) } else { Ok(()) }
     }
 
     fn commit(&mut self, cx: Cx) -> Result<()> {
@@ -1287,7 +1299,7 @@ impl Room {
     // ---- being welcomed ----
 
     fn ask_welcome(&mut self, cx: Cx, peer: Hash) -> Result<()> {
-        if !self.is_member(cx.me) {
+        if !self.is_member(cx.me) || self.list().has_moved() {
             return Ok(());
         }
         let fresh = match &self.wish {

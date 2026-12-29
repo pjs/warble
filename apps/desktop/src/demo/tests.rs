@@ -80,3 +80,36 @@ fn a_player_is_cut_out_where_something_lies_over_it() {
     let l = holes(&mut s);
     assert_eq!((l.len(), l[0].rect.w, l[0].rect.h), (1, SIZE.0, SIZE.1));
 }
+
+/// The sidebar of the settings is longer than a small window, so the page that is open has to be in sight.
+#[test]
+fn the_open_page_is_seen_in_the_sidebar() {
+    let mut s = screen("sgeneral", (668.0, 520.0), false).unwrap();
+    for tab in ["about", "profile", "keys"] {
+        s.app.settings(tab);
+        s.show();
+        for ask in std::mem::take(&mut s.app.asks) {
+            s.stage.ui.grant(ask, &mut s.app, 0.0);
+        }
+        s.show();
+        let at = |what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect(what)].rect;
+        let (list, button) = (at("[data-side=]"), at(&format!("[id=tab-{tab}]")));
+        assert!(button.y >= list.y && button.bottom() <= list.bottom(), "{tab}: {button:?} in {list:?}");
+    }
+}
+
+#[test]
+fn closing_the_window_in_voice_asks_first() {
+    use crate::dialog::Dlg;
+    use warble_ui::window::Program;
+    let mut s = screen("main", SIZE, false).unwrap();
+    assert!(s.app.voice.is_some());
+    s.app.dlg = None;
+    s.app.prefs.background = false;
+    s.app.close("main");
+    s.show();
+    assert!(!s.app.quit && matches!(s.app.dlg, Some(Dlg::Quit)));
+    // Whoever closes it once more means it.
+    s.app.close("main");
+    assert!(s.app.quit);
+}

@@ -219,6 +219,8 @@ pub struct Update {
     /// Updates have not been found for a long time.
     pub stale: bool,
     pub checking: bool,
+    /// The last check didn't work out, for example because there is no internet.
+    pub failed: bool,
     /// A friend who already has a newer one, and which.
     pub seen: Option<(String, String)>,
 }
@@ -520,6 +522,8 @@ pub struct App {
     pub deaf: bool,
     pub(crate) mute_before: bool,
     pub mic_blocked: bool,
+    /// The system keeps Warble off the local network.
+    pub lan_blocked: bool,
     /// You talk while you are muted.
     pub talking_muted: bool,
     /// Your internet can't keep up.
@@ -727,6 +731,7 @@ impl Default for App {
             deaf: false,
             mute_before: false,
             mic_blocked: false,
+            lan_blocked: false,
             talking_muted: false,
             slow: false,
             share: None,
@@ -909,6 +914,11 @@ impl App {
 
     pub fn chat(&self, id: &str) -> Option<&Chat> {
         self.chats.get(id)
+    }
+
+    /// Nothing can be written here: you were removed, or it needs a newer Warble than this one.
+    pub fn is_closed(&self, chat: &str) -> bool {
+        self.room(chat).is_some_and(|r| r.out.is_some()) || self.chat(chat).is_some_and(|c| c.moved)
     }
 
     pub fn chat_mut(&mut self, id: &str) -> &mut Chat {
@@ -1113,6 +1123,7 @@ impl App {
     pub fn settings(&mut self, tab: &'static str) {
         self.view = View::Settings;
         self.tab = tab;
+        self.asks.push(Ask::Show(format!("tab-{tab}")));
         self.menu = None;
         self.left_menu();
     }
@@ -1121,6 +1132,7 @@ impl App {
         self.view = View::Room;
         self.room_tab = tab;
         self.room_set = room.clone();
+        self.asks.push(Ask::Show(format!("tab-{tab}")));
         self.menu = None;
         self.left_menu();
     }
@@ -1198,7 +1210,7 @@ impl App {
     }
 
     pub fn join(&mut self, room: &Id, side: &Id) {
-        if self.room(room).is_none_or(|r| r.out.is_some()) || self.here(room, side) {
+        if self.room(room).is_none() || self.is_closed(room) || self.here(room, side) {
             return;
         }
         if self.voice.as_ref().is_none_or(|v| v.room != *room) {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["fuzz"]
+exclude = ["fuzz", "vendor"]
 members = ["crates/warble-core", "crates/warble-crypto", "crates/warble-embed", "crates/warble-keys", "crates/warble-media", "crates/warble-net", "crates/warble-screen", "crates/warble-spell", "crates/warble-sync", "crates/warble-ui", "crates/warble-update", "crates/warble-voice", "apps/desktop", "apps/headless", "bots/rust"]
 # What `cargo run` starts.
 default-members = ["apps/desktop"]
@@ -22,6 +22,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 [workspace.lints.clippy]
 chunks_exact_to_as_chunks = "allow"
 type_complexity = "allow"
+
+# See vendor/README.md.
+[patch.crates-io]
+pulseaudio = { path = "vendor/pulseaudio" }
 
 [profile.release]
 lto = "thin"

@@ -16,7 +16,6 @@ use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, pr
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
 };
-use iroh_mainline_address_lookup::DhtAddressLookup;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -333,8 +332,6 @@ impl Net {
                     .map_err(failed)?;
             }
             if o.outside {
-                // Only those who know the address key can look it up, and only members do.
-                b = b.address_lookup(DhtAddressLookup::builder().addr_filter(AddrFilter::unfiltered()));
                 // n0 never learns an IP address from the record there. It holds only a relay, and only while there is one.
                 b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(AddrFilter::relay_only()));
                 b = b.address_lookup(DnsAddressLookup::n0_dns());
@@ -373,6 +370,8 @@ impl Net {
         let mut tasks = vec![tokio::spawn(net.clone().accept()), tokio::spawn(net.clone().watch_here())];
         if o.outside {
             tasks.push(tokio::spawn(net.clone().look_around()));
+            // Only those who know the address key can look it up, and only members do.
+            tasks.push(crate::join_dht(&net.0.endpoint, AddrFilter::unfiltered()));
         }
         *net.0.tasks.lock().expect("nobody panics here") = tasks;
         Ok((net, Incoming { events: r1, packets: r2, streams: r3 }))

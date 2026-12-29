@@ -23,6 +23,10 @@ use warble_crypto::{Hash, bytes, pack, random};
 use crate::cards::{BotCard, DeviceCard, DeviceGone, Signed, check_device};
 use crate::log::FileRef;
 
+/// The room formats that this version speaks, oldest first. A format covers the encryption of a room and how voices are
+/// packed, so everyone in a room has to use the same one. Every version speaks at least the first.
+pub const FORMATS: &[u16] = &[1];
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Role {
     #[default]
@@ -213,6 +217,10 @@ pub enum Act {
         file: FileRef,
     },
     NoEmoji(String),
+    /// The formats that the device which made this can speak. One that never said so speaks only the first.
+    Formats(Vec<u16>),
+    /// Moves the room to a newer format. Whoever can't speak it has to update before they can go on here.
+    Format(u16),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -298,21 +306,73 @@ pub struct Invite {
 /// What a change did, for the lines in the chat.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Did {
-    Made { by: Hash },
-    Joined { who: Hash, by: Hash, history: bool },
-    Bot { who: Hash, by: Hash },
-    Waits { who: Hash, by: Hash },
-    TurnedAway { who: Hash, by: Hash },
-    DeviceAdded { who: Hash, device: Hash },
-    DeviceGone { who: Hash, device: Hash },
-    Removed { who: Vec<Hash>, by: Hash, since: Option<i64> },
-    Left { who: Hash },
-    Role { who: Hash, role: Role, by: Hash },
-    Offered { to: Hash, by: Hash },
-    Owner { who: Hash },
-    Reset { old: Hash, new: Hash },
-    Set { by: Hash, what: Setting },
-    Unlocked { who: Hash, by: Hash, from: i64 },
+    Made {
+        by: Hash,
+    },
+    Joined {
+        who: Hash,
+        by: Hash,
+        history: bool,
+    },
+    Bot {
+        who: Hash,
+        by: Hash,
+    },
+    Waits {
+        who: Hash,
+        by: Hash,
+    },
+    TurnedAway {
+        who: Hash,
+        by: Hash,
+    },
+    DeviceAdded {
+        who: Hash,
+        device: Hash,
+    },
+    DeviceGone {
+        who: Hash,
+        device: Hash,
+    },
+    Removed {
+        who: Vec<Hash>,
+        by: Hash,
+        since: Option<i64>,
+    },
+    Left {
+        who: Hash,
+    },
+    Role {
+        who: Hash,
+        role: Role,
+        by: Hash,
+    },
+    Offered {
+        to: Hash,
+        by: Hash,
+    },
+    Owner {
+        who: Hash,
+    },
+    Reset {
+        old: Hash,
+        new: Hash,
+    },
+    Set {
+        by: Hash,
+        what: Setting,
+    },
+    Unlocked {
+        who: Hash,
+        by: Hash,
+        from: i64,
+    },
+    /// While the room was split, someone was removed or got a new role, and the other half did something that goes first.
+    Overruled {
+        who: Vec<Hash>,
+        by: Hash,
+        role: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -344,6 +404,10 @@ pub struct List {
     pub was_admin: BTreeSet<Hash>,
     /// The offer of the room that is waiting for an answer: its change, from, to.
     pub offer: Option<(Hash, Hash, Hash)>,
+    /// The format the room was moved to, or 0 while it has the first.
+    pub format: u16,
+    /// What the devices said they can speak.
+    pub formats: BTreeMap<Hash, Vec<u16>>,
     pub events: Vec<Event>,
 }
 
@@ -363,6 +427,16 @@ impl List {
 
     pub fn device(&self, id: &Hash) -> Option<&DeviceCard> {
         self.members.values().find_map(|m| m.devices.get(id))
+    }
+
+    /// Whether a device can speak a format.
+    pub fn speaks(&self, device: &Hash, format: u16) -> bool {
+        self.formats.get(device).map_or(format == 1, |f| f.contains(&format))
+    }
+
+    /// The room has a format that is too new for this version.
+    pub fn has_moved(&self) -> bool {
+        self.format > 1 && !FORMATS.contains(&self.format)
     }
 
     pub fn is_direct(&self) -> bool {
@@ -652,6 +726,7 @@ impl Members {
             Act::Set(Setting::Rate(r)) if !(32..=256).contains(r) => return Err(Bad::Nonsense),
             Act::Set(Setting::Relay(r)) if r.len() > 500 => return Err(Bad::Nonsense),
             Act::Emoji { name, .. } if name.is_empty() || name.len() > 64 => return Err(Bad::Nonsense),
+            Act::Formats(f) if f.is_empty() || f.len() > 16 => return Err(Bad::Nonsense),
             _ => {}
         }
         let key = self.devices.get(&c.by).map(|d| &d.what.key).or(fresh).ok_or(Bad::Forged)?;
@@ -809,16 +884,16 @@ impl Members {
             let best = (0..ready.len()).min_by_key(|i| self.order(&list, &ready[*i])).expect("there is one");
             let h = ready.swap_remove(best);
             let c = &self.changes[&h].signed.change;
-            let was_dropped = dropped.contains(&h);
-            if (!was_dropped || matches!(c.act, Act::Join(_) | Act::Invite(_)))
-                && let Ok(did) = self.apply(&mut list, &h, c, dropped)
-            {
+            let may_count = !dropped.contains(&h) || matches!(c.act, Act::Join(_) | Act::Invite(_));
+            if may_count && let Ok(did) = self.apply(&mut list, &h, c, dropped) {
                 if let Act::Remove { .. } = &c.act
                     && let Some(Did::Removed { who, .. }) = &did
                 {
                     removals.push((h, who.clone()));
                 }
                 list.events.extend(did.map(|did| Event { id: h, time: c.time, did }));
+            } else if let Some(did) = self.overruled(&list, c) {
+                list.events.push(Event { id: h, time: c.time, did });
             }
             for n in next.remove(&h).unwrap_or_default() {
                 let l = left.get_mut(&n).expect("every change was counted");
@@ -829,6 +904,21 @@ impl Members {
             }
         }
         (list, removals)
+    }
+
+    /// What to say about a change that counted where it was made, and no longer does. Mostly someone else did the same, and
+    /// there is nothing to say.
+    fn overruled(&self, l: &List, c: &Change) -> Option<Did> {
+        let by = self.devices.get(&c.by)?.what.person;
+        let (who, role) = match &c.act {
+            Act::Remove { who, .. } => (who.iter().filter(|w| l.members.contains_key(w)).copied().collect(), false),
+            Act::Role { who, role } => {
+                let same = l.role(who) == Some(*role) || l.gone.get(who).is_some_and(|g| g.by == *who);
+                (if same { vec![] } else { vec![*who] }, true)
+            }
+            _ => return None,
+        };
+        (!who.is_empty()).then_some(Did::Overruled { who, by, role })
     }
 
     /// Which of several changes goes first when none knew of the others.
@@ -1154,6 +1244,19 @@ impl Members {
                 l.emoji.remove(name).ok_or("no such emoji")?;
                 Ok(None)
             }
+            Act::Formats(f) => {
+                l.formats.insert(c.by, f.clone());
+                Ok(None)
+            }
+            Act::Format(to) => {
+                may(*to > l.format.max(1))?;
+                // The owner and the admins may leave someone behind, and so may people among their own devices or in a
+                // direct message, where nobody has a say over the others. Anyone else waits until everyone is ready.
+                let shared = matches!(l.kind, Some(Kind::Room));
+                may(runs || (!shared && !bot) || l.devices().all(|(d, _)| l.speaks(d, *to)))?;
+                l.format = *to;
+                Ok(None)
+            }
             Act::Make { .. } | Act::Join(_) | Act::Device(_) | Act::DeviceGone { .. } | Act::Reset { .. } => {
                 unreachable!("these were dealt with above")
             }
@@ -1347,6 +1450,8 @@ pub(crate) mod tests {
         act(&mut n, &o, 90, Act::Role { who: b.id(), role: Role::Admin });
         merge(&mut m, &mut n);
         assert_eq!(m.list().role(&b.id()), Some(Role::Admin), "the owner made them an admin, and admins stay");
+        let said = Did::Overruled { who: vec![b.id()], by: a.id(), role: false };
+        assert!(m.list().events.iter().any(|e| e.did == said), "the chat says why B is back");
     }
 
     #[test]
@@ -1438,6 +1543,43 @@ pub(crate) mod tests {
         assert!(!act(&mut m, &a, 40, Act::Leave), "the removed device has no say");
         assert!(!act(&mut m, &a, 40, Act::Device(Box::new(a.card.clone()))), "nor can it come back by itself");
         assert_eq!(m.list().members[&a.id()].devices.len(), 1);
+    }
+
+    #[test]
+    fn a_room_moves_on_once_everyone_can() {
+        let (o, a, b) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &o, &b, 20);
+        assert!(m.list().speaks(&a.dev(), 1) && !m.list().speaks(&a.dev(), 2));
+        assert!(act(&mut m, &o, 30, Act::Formats(vec![1, 2])));
+        assert!(act(&mut m, &a, 31, Act::Formats(vec![1, 2])));
+        assert!(!act(&mut m, &a, 32, Act::Format(2)), "B would be left behind");
+        assert!(!act(&mut m, &o, 33, Act::Format(1)), "it has that one already");
+        let (mut n, mut k) = (m.clone(), m.clone());
+        assert!(act(&mut k, &b, 40, Act::Formats(vec![1, 2, 3])));
+        assert!(act(&mut k, &a, 41, Act::Format(2)));
+        assert_eq!(k.list().format, 2);
+        assert!(k.list().has_moved(), "this version only speaks the first");
+        assert!(!act(&mut k, &o, 42, Act::Format(1)), "there is no way back");
+        // The owner doesn't have to wait, and of two moves at once the lists agree on one.
+        assert!(act(&mut n, &o, 50, Act::Format(2)));
+        merge(&mut n, &mut k);
+        assert_eq!((n.list().format, k.list().format), (2, 2));
+        assert!(act(&mut m, &o, 60, Act::Set(Setting::Name("still the first".into()))));
+        assert!(!m.list().has_moved());
+    }
+
+    #[test]
+    fn either_side_moves_a_direct_message() {
+        let (a, b, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = Members::default();
+        let kind = Kind::Direct(Box::new(b.person.clone()));
+        m.add_all(vec![Members::start(&a.key, kind, a.person.clone(), a.card.clone(), 0)]);
+        assert!(act(&mut m, &b, 10, Act::Device(Box::new(b.card.clone()))));
+        assert!(!act(&mut m, &x, 15, Act::Format(2)));
+        assert!(act(&mut m, &b, 20, Act::Format(2)));
+        assert!(m.list().has_moved());
     }
 
     #[test]

@@ -427,6 +427,7 @@ impl Node {
             (v.draft, v.reply) = (text, re);
         }
         v.old = self.too_old(room)?;
+        v.moved = rooms.iter().any(|r| self.places[r].room.list().has_moved());
         Ok(Some(v))
     }
 
@@ -473,6 +474,15 @@ impl Node {
                 v.msgs.push(MsgView { notice: Some(notice), ..blank(e.id, who, e.time) });
             }
         }
+        for (d, place) in p.room.clashes() {
+            if let Some(who) = p.room.person_of(d)
+                && let Some((_, l)) = self.store.at_place(n, d, place)?
+                && (first..=last).contains(&l.at.ms)
+            {
+                let id = Hash::of("warble clash", &[&room.0, &d.0]);
+                v.msgs.push(MsgView { notice: Some(Notice::TwoWays { who }), ..blank(id, who, l.at.ms) });
+            }
+        }
         Ok(())
     }
 
@@ -496,6 +506,7 @@ impl Node {
             Did::Left { who } => (*who, Notice::Left { who: *who }),
             Did::Reset { new, .. } => (*new, Notice::Reset { who: *new }),
             Did::Owner { who } => (*who, Notice::Owner { who: *who }),
+            Did::Overruled { who, by, role } => (*by, Notice::Overruled { who: who.clone(), by: *by, role: *role }),
             _ => return None,
         })
     }

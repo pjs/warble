@@ -229,7 +229,20 @@ struct Watcher {
     queue: mpsc::Sender<Shot>,
     /// Something got lost, so it waits for a picture that stands by itself.
     lost: bool,
+    /// The last one for them couldn't go out in time.
+    late: bool,
     trouble: Instant,
+}
+
+/// Whether it takes most of the ways, and not only one, that have trouble.
+fn mostly(all: usize, bad: usize) -> bool {
+    all > 1 && bad * 3 >= all * 2
+}
+
+/// Whether the pictures are too much for this device's own line.
+fn too_much<'a>(watchers: impl Iterator<Item = &'a Watcher>) -> bool {
+    let bad: Vec<bool> = watchers.filter(|w| w.path == Path::Direct).map(|w| w.late || w.level > w.most).collect();
+    mostly(bad.len(), bad.iter().filter(|b| **b).count())
 }
 
 /// One picture on its way to someone who watches.
@@ -424,7 +437,7 @@ impl Hub {
             let (queue, take) = mpsc::channel(4);
             tokio::spawn(send_pictures(net.clone(), c.tag, mine, r.clone(), take));
             let (path, trouble) = (r.path.clone(), Instant::now());
-            let w = Watcher { path, level: most, most, plays, queue, lost: true, trouble };
+            let w = Watcher { path, level: most, most, plays, queue, lost: true, late: false, trouble };
             c.watchers.insert(r.to, w);
             c.keys_wanted[usize::from(most)] = true;
         }
@@ -486,8 +499,8 @@ impl Hub {
         out
     }
 
-    /// Whether this device's line is too weak to send to everyone in the call. One listener with trouble may have a weak
-    /// line themselves, but not most of them.
+    /// Whether this device's line is too weak to send its voice or its stream to everyone in the call. One of them with
+    /// trouble may have a weak line themselves, but not most of them.
     pub fn is_weak(&self) -> bool {
         let s = self.state();
         let Some(c) = &s.call else { return false };
@@ -498,7 +511,7 @@ impl Hub {
             let slow = || s.net.as_ref()?.link(&r.to).map(|l| l.delay() > Duration::from_millis(120));
             bad += usize::from(c.level_for(r) > 0 || slow() == Some(true));
         }
-        n > 1 && bad * 3 >= n * 2
+        mostly(n, bad) || too_much(c.watchers.values())
     }
 
     /// Sends one piece of sound at one level to whoever gets that level.
@@ -619,6 +632,7 @@ impl Hub {
             if hosted {
                 sent = Some(fine);
             }
+            w.late = !fine;
             if fine {
                 w.lost = false;
                 // After a while without trouble, a better picture is tried again.
@@ -974,6 +988,21 @@ mod tests {
         assert!(s.listeners(call, &b, 0, 0).is_empty());
         assert!(s.listeners(call, &a, 7, 0).is_empty());
         assert!(s.listeners([8; 8], &a, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn a_stream_can_be_too_much_for_the_line() {
+        let w = |path: Path, level, late| {
+            let (queue, _) = mpsc::channel(1);
+            Watcher { path, level, most: 0, plays: 0, queue, lost: true, late, trouble: Instant::now() }
+        };
+        let fine = || w(Path::Direct, 0, false);
+        assert!(!too_much([fine(), fine()].iter()), "it waits for the first picture, which is no trouble");
+        assert!(!too_much([w(Path::Direct, 1, true)].iter()), "with one of them it may be their line");
+        assert!(!too_much([w(Path::Direct, 1, true), fine()].iter()));
+        assert!(too_much([w(Path::Direct, 1, false), w(Path::Direct, 0, true), fine()].iter()));
+        let host = || w(Path::Host(Hash([1; 48])), 1, true);
+        assert!(!too_much([host(), host()].iter()), "someone else sends it on already");
     }
 
     #[test]

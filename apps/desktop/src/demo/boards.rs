@@ -135,6 +135,7 @@ pub const ALL: &[&str] = &[
     "leaveroom",
     "offer",
     "out",
+    "toonew",
     "sprofile",
     "sdevices",
     "srecovery",
@@ -154,6 +155,7 @@ pub const ALL: &[&str] = &[
     "stale",
     "schats",
     "sconn",
+    "lanblocked",
     "sabout",
     "recovery",
     "recheck",
@@ -570,6 +572,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 Notice::Reset { who: who("grace") },
                 Notice::Removed { who: ids(&["victor"]), by: ME.into(), cleared: true, link: false },
                 Notice::Owner { who: ME.into() },
+                Notice::Overruled { who: ids(&["heidi", "victor"]), by: who("dave"), role: false },
+                Notice::TwoWays { who: who("walter") },
             ];
             l.extend(all.into_iter().enumerate().map(|(i, n)| notice(&format!("s{i}"), at(0, 18, 1 + i as i64), n)));
             l.extend(end);
@@ -752,6 +756,11 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 r.out = Some("judy".into());
             }
         }
+        "toonew" => {
+            open(a, "build");
+            place(a, "build", "", &[]);
+            a.chat_mut("build").moved = true;
+        }
         "sprofile" => settings(a, "profile"),
         "sdevices" => settings(a, "devices"),
         "srecovery" => settings(a, "recovery"),
@@ -776,6 +785,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "snotif" => settings(a, "notify"),
         "schats" => settings(a, "chats"),
         "sconn" => settings(a, "connection"),
+        "lanblocked" => {
+            (a.os, a.lan_blocked) = (Os::Mac, true);
+            settings(a, "connection");
+        }
         "sabout" => settings(a, "about"),
         "linuxkeys" => {
             a.os = Os::Linux;

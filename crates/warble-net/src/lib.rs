@@ -20,7 +20,10 @@ pub use relay::{MemberRelay, RelaySpec};
 
 use std::sync::Arc;
 
+use iroh::Endpoint;
+use iroh::address_lookup::AddrFilter;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh_mainline_address_lookup::DhtAddressLookup;
 use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 
@@ -72,6 +75,23 @@ fn is_quantum_safe(c: &Connection) -> bool {
 }
 
 /// A value that only the two ends of this connection know.
+/// Lets an endpoint find others in the DHT and be found there. This looks up a few names first, which takes half a minute
+/// when no name server answers, and nothing at home may wait for that.
+fn join_dht(ep: &Endpoint, filter: AddrFilter) -> tokio::task::JoinHandle<()> {
+    let ep = ep.clone();
+    tokio::spawn(async move {
+        let b = DhtAddressLookup::builder().secret_key(ep.secret_key().clone()).addr_filter(filter);
+        match tokio::task::spawn_blocking(move || b.build()).await {
+            Ok(Ok(dht)) => {
+                if let Ok(l) = ep.address_lookup() {
+                    l.add(dht);
+                }
+            }
+            e => tracing::warn!("the DHT can't be used: {:?}", e.map(|r| r.err())),
+        }
+    })
+}
+
 fn exporter(c: &Connection) -> Result<[u8; 32]> {
     let mut out = [0; 32];
     c.export_keying_material(&mut out, b"EXPORTER-warble", b"").map_err(|_| Error::Closed)?;

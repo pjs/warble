@@ -892,7 +892,6 @@ fn talk_helper(a: &App, game: Option<&str>) -> El<App> {
 
 fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<App> {
     let list: Vec<_> = a.sources.iter().filter(|s| s.kind == kind).collect();
-    let at = at.min(list.len().saturating_sub(1));
     let names = Dlg::qualities();
     let all: Vec<String> =
         names.iter().enumerate().map(|(i, (l, _))| if i == 0 { t!("Auto quality") } else { l.clone() }).collect();
@@ -983,7 +982,7 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
         .foot(span("f1"))
         .foot(how)
         .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
-        .foot(btn("p", t!("Share")).disabled(list.is_empty()).click(|a, _| a.start_share()))
+        .foot(btn("p", t!("Share")).disabled(at >= list.len()).click(|a, _| a.start_share()))
         .show()
 }
 

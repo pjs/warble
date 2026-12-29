@@ -592,7 +592,7 @@ impl Node {
         let p = self.bots.program.as_ref();
         self.to_owner(&Far::State {
             on: true,
-            broken: p.and_then(|p| p.broken.clone()),
+            broken: p.and_then(Program::trouble),
             keeps: p.is_none(),
             about: p.map(|p| p.toml.description.clone()).unwrap_or_default(),
         });
