@@ -11,7 +11,7 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 
 use super::pipes::{self, From};
 use super::x11;
-use crate::find::{Found, Kind, PICK};
+use crate::find::{Found, Kind, PICK, What};
 use crate::picture::Slot;
 use crate::share::Hear;
 use crate::{Res, say};
@@ -38,17 +38,17 @@ pub fn list() -> Res<Vec<Found>> {
     Ok(vec![Found { id: PICK.into(), kind: Kind::Screen, title, app, size: (0, 0), still: None }])
 }
 
-pub fn start(id: &str, kind: Kind, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
-    if id == PICK || system_picks() {
-        let p = pick()?;
+pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
+    if what.id == PICK || system_picks() {
+        let p = pick(what.cursor)?;
         let video = pipes::watch(p.remote, p.node, slot)?;
         // The desktop doesn't say whose window it is, so all sound but Warble's goes along.
         let sound = pipes::listen(From::All, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();
         return Ok(Box::new((video, sound, p.session)));
     }
-    let (video, pid) = x11::watch(id, slot)?;
+    let (video, pid) = x11::watch(what.id, what.cursor, slot)?;
     let from = match pid {
-        Some(p) if kind != Kind::Screen => From::Program(p),
+        Some(p) if what.kind != Kind::Screen => From::Program(p),
         _ => From::All,
     };
     let sound = pipes::listen(from, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();
@@ -73,7 +73,7 @@ impl Drop for Session {
 }
 
 /// Asks the desktop to let the person pick something. It answers when they have.
-fn pick() -> Res<Picked> {
+fn pick(cursor: bool) -> Res<Picked> {
     let (tx, rx) = mpsc::channel();
     let (end, ended) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
@@ -88,8 +88,11 @@ fn pick() -> Res<Picked> {
                     let p = Screencast::new().await?;
                     let session = p.create_session(Default::default()).await?;
                     let modes = p.available_cursor_modes().await.unwrap_or(CursorMode::HIDDEN);
-                    let cursor =
-                        if modes.contains(CursorMode::EMBEDDED) { CursorMode::EMBEDDED } else { CursorMode::HIDDEN };
+                    let cursor = if cursor && modes.contains(CursorMode::EMBEDDED) {
+                        CursorMode::EMBEDDED
+                    } else {
+                        CursorMode::HIDDEN
+                    };
                     let what = SelectSourcesOptions::default()
                         .set_cursor_mode(cursor)
                         .set_sources(SourceType::MONITOR | SourceType::WINDOW)

@@ -12,6 +12,8 @@ mod lock;
 mod login;
 mod notes;
 pub mod one;
+#[cfg(target_os = "macos")]
+mod opened;
 pub mod secret;
 mod tray;
 pub mod update;
@@ -107,6 +109,8 @@ pub fn tell(wake: &Waker<Wake>, n: News) {
 
 impl System {
     pub fn start(wake: Waker<Wake>, dir: &Path) -> Self {
+        #[cfg(target_os = "macos")]
+        opened::listen(wake.clone());
         Self {
             tray: tray::Tray::start(wake.clone()),
             keys: keys::Keys::start(wake.clone()),
@@ -288,6 +292,14 @@ pub fn machine() -> warble_core::Machine {
         name = if cfg!(target_os = "macos") { "Mac".into() } else { "PC".into() };
     }
     warble_core::Machine { name, system: self::name() }
+}
+
+/// Whether this account can have programs that run as administrator. Only Windows asks for that.
+pub fn is_admin() -> bool {
+    #[cfg(windows)]
+    return warble_keys::is_admin();
+    #[cfg(not(windows))]
+    true
 }
 
 /// Whether the sound of what is shared can go along without the voices of the call.

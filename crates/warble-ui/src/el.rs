@@ -130,6 +130,17 @@ pub struct Frame {
     pub strides: [u32; 3],
 }
 
+/// Where a [`Body::Hole`] ended up, in window coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hole {
+    pub name: Arc<str>,
+    pub rect: Rect,
+    /// The part of it that isn't scrolled or cut away.
+    pub seen: Rect,
+    /// What is drawn over it.
+    pub under: Vec<Rect>,
+}
+
 /// A stretch of a text field that looks different from the rest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ink {
@@ -172,6 +183,8 @@ pub enum Body {
         step: f32,
         value: f32,
     },
+    /// Room for something that isn't drawn by Warble, such as the player of a site. The program is told where it is.
+    Hole(Arc<str>),
     /// Draws itself. `true` asks for a new frame every time the screen is ready for one.
     Draw(Draw, bool),
 }

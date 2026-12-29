@@ -21,6 +21,11 @@ pub enum Want {
 /// Lets someone choose. It waits for them, so it runs on a thread of its own.
 pub fn choose(w: Want) -> Chosen {
     let d = rfd::FileDialog::new();
+    #[cfg(windows)]
+    let d = match above::window() {
+        Some(w) => d.set_parent(&w),
+        None => d,
+    };
     match w {
         Want::Open { pictures, many } => {
             let d = if pictures {
@@ -37,6 +42,43 @@ pub fn choose(w: Want) -> Chosen {
         }
         Want::Backup => d.add_filter(t!("Warble backup"), &["wbk"]).pick_file().into_iter().collect(),
         Want::Save { name } => d.set_directory(downloads()).set_file_name(name).save_file().into_iter().collect(),
+    }
+}
+
+/// Windows puts a window for choosing files into a corner of the screen, unless it knows which window it belongs to.
+#[cfg(windows)]
+mod above {
+    use raw_window_handle::{
+        DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    pub struct Window(Win32WindowHandle);
+
+    /// The window of Warble's that is in front.
+    pub fn window() -> Option<Window> {
+        // SAFETY: both only look, and a window that is gone gives no process.
+        let w = unsafe {
+            let w = GetForegroundWindow();
+            let mut id = 0;
+            GetWindowThreadProcessId(w, Some(&mut id));
+            (id == GetCurrentProcessId()).then_some(w)?
+        };
+        std::num::NonZeroIsize::new(w.0 as isize).map(|w| Window(Win32WindowHandle::new(w)))
+    }
+
+    impl HasWindowHandle for Window {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            // SAFETY: Windows checks the handle itself, so one that is gone does no harm.
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(self.0)) })
+        }
+    }
+
+    impl HasDisplayHandle for Window {
+        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+            Ok(DisplayHandle::windows())
+        }
     }
 }
 

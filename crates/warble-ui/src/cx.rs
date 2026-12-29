@@ -152,6 +152,8 @@ pub struct Cx {
     pub mods: Mods,
     pub press: Option<Press>,
     pub text: String,
+    /// Which letter of a text field a menu was asked for at, counted in bytes.
+    pub letter: Option<usize>,
     /// What is picked in the focused text field. With nothing picked, both ends are where the caret is.
     pub sel: Range<usize>,
     pub value: f32,

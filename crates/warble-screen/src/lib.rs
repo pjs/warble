@@ -3,6 +3,7 @@
 
 //! Shows a game, a window or a screen to the others in a call, and plays what they show.
 
+mod av1;
 pub mod code;
 pub mod picture;
 pub mod play;
@@ -17,7 +18,7 @@ mod sys;
 pub use find::{Found, Kind, What};
 pub use picture::{Picture, Shot};
 pub use play::Player;
-pub use share::{Line, Look, News, Packet, Quality, Share, Shown};
+pub use share::{Asked, Line, Look, News, Packet, Quality, Share, Shown};
 
 /// What can go wrong, in words for the log.
 pub type Res<T> = Result<T, String>;

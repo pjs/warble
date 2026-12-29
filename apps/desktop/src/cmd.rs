@@ -21,6 +21,8 @@ pub enum Cmd {
     FixClock,
     /// Opens the privacy settings of the system for the mic or the screen.
     OpenSystemSettings(&'static str),
+    /// Puts a word into the dictionary.
+    AddWord(String),
     InstallTalkHelper,
     RemoveTalkHelper,
     /// Hides the window and keeps running.
@@ -190,6 +192,8 @@ pub enum Cmd {
         chat: Id,
         msg: Id,
         text: String,
+        /// It links to something else than before.
+        new_link: bool,
     },
     Delete {
         chat: Id,

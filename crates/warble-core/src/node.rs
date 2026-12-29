@@ -21,7 +21,7 @@ use warble_sync::store::Store;
 
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, PersonView, RoomView, Talker};
-use crate::calls::Calls;
+use crate::calls::{Calls, Offer};
 use crate::doors::Doors;
 use crate::files::Files;
 use crate::ladder::Ladder;
@@ -159,6 +159,7 @@ pub struct Node {
     pub talks: crate::program::Talks,
     pub machine: Machine,
     pub outside: bool,
+    pub crowd: usize,
     pub store: Store,
     pub account: Account,
     pub me: Me,
@@ -189,9 +190,11 @@ pub struct Node {
     pub bots: crate::bots::Bots,
     pub hold: crate::hold::Hold,
     pub helps: Helping,
+    pub host: Offer,
     pub beat_due: Option<Instant>,
     pub unknown: HashMap<Hash, Instant>,
-    pub clock_told: bool,
+    /// Whether someone was told that the clock is wrong, and how sure that was.
+    pub clock_told: Option<bool>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     pub end: Option<End>,
@@ -286,6 +289,7 @@ impl Node {
         }
         let kept = kept(&store)?;
         let helps = store.get("helps")?.unwrap_or_default();
+        let upload = store.get("upload")?.unwrap_or(0);
         hub.start(me.device, net.clone());
         let who = |n: String| crate::own::hash(n.split_once(' ')?.1);
         for (n, v) in store.all::<u32>("volume ")? {
@@ -299,6 +303,7 @@ impl Node {
             bots_dir: c.bots.clone(),
             machine: c.machine.clone(),
             outside: c.outside,
+            crowd: c.crowd,
             files: Files::new(&store)?,
             store,
             account,
@@ -338,9 +343,10 @@ impl Node {
             talks: crate::program::Talks::default(),
             hold: crate::hold::Hold::default(),
             helps,
+            host: Offer::new(upload),
             beat_due: Some(Instant::now()),
             unknown: HashMap::new(),
-            clock_told: false,
+            clock_told: None,
             next_show: None,
             end: None,
             ticks: 0,
@@ -820,6 +826,7 @@ impl Node {
             self.hold_tick()?;
             self.bots_tick()?;
             self.doors_tick();
+            self.look_at_host();
         }
         Ok(())
     }

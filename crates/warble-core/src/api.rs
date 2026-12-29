@@ -344,10 +344,11 @@ pub enum Cmd {
     },
     /// This device shows something, or stops.
     Show(Option<Showing>),
-    /// This device watches someone, or stops.
+    /// This device watches someone and can play these formats apart from H.264, or stops.
     Watch {
         who: Hash,
         level: u8,
+        plays: u8,
         on: bool,
     },
 
@@ -435,6 +436,8 @@ pub struct Talker {
     /// Nothing has come from them for a few seconds.
     pub quiet: bool,
     pub shows: Option<Showing>,
+    /// Only a public relay leads to them, and streams don't go that way.
+    pub far: bool,
     pub watches: Vec<Hash>,
     /// Only watching a stream.
     pub watching: bool,
@@ -695,8 +698,13 @@ pub enum Event {
         who: Hash,
         out: bool,
     },
-    /// The clock of this PC differs from everyone else's by this many milliseconds.
-    ClockOff(i64),
+    /// The clock of this PC is this many milliseconds ahead of the friends', or behind if it is less than nothing. When it
+    /// is right again, this is nothing.
+    ClockOff {
+        ms: i64,
+        /// There are enough friends to go by their time instead. With fewer, theirs may be the wrong ones.
+        sure: bool,
+    },
     Weighed(u64),
     Exported(bool),
     /// Whether the recovery code or a backup file worked, and otherwise what is wrong: the "words", the "secret" of the

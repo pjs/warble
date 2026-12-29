@@ -21,6 +21,8 @@ use warble_crypto::media::{Base, Receiver, Sender};
 use warble_crypto::{Hash, pack, unpack};
 use warble_net::Net;
 
+use crate::wire::Want;
+
 /// What a sound is.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
@@ -63,6 +65,19 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
+/// The format that everyone plays. Others have numbers of their own, which only `warble-screen` knows.
+pub const H264: u8 = 1;
+
+/// What the people who watch one size of a stream need.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Watched {
+    pub on: bool,
+    /// Someone needs a picture that stands by itself.
+    pub key: bool,
+    /// The formats that all of them can play apart from H.264.
+    pub plays: u8,
+}
+
 /// Takes what the others in the call send. It is called from the network's threads, so it must not wait.
 pub trait Sink: Send + Sync {
     fn sound(&self, from: &Hash, kind: Kind, level: u8, seq: u32, data: &[u8]);
@@ -90,16 +105,20 @@ pub struct Route {
     pub voice: bool,
     /// They listen to the room itself.
     pub room: bool,
-    /// They watch this device's stream, at this level at best.
-    pub watches: Option<u8>,
+    /// They watch this device's stream, and how they want it.
+    pub watches: Option<Want>,
+    /// Which kinds of sound from them are meant for this device: voice, the room, and a stream's.
+    pub hears: [bool; 3],
+    /// This device watches them.
+    pub shown: bool,
 }
 
 /// A call that this device passes on for others.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fan {
     pub call: Tag,
-    /// The devices that hear, each with where they are: the voice they hear and whose streams they watch.
-    pub to: Vec<Hash>,
+    /// Who is to hear each device: its voice, what it says to the room, and the sound of its stream.
+    pub hears: HashMap<Tag, [Vec<Hash>; 3]>,
     pub watchers: HashMap<Tag, Vec<(Hash, u8)>>,
 }
 
@@ -113,6 +132,7 @@ pub fn tag(h: &Hash) -> Tag {
 /// What the first byte of a packet says.
 const FOR_YOU: u8 = 1;
 const PASS_ON: u8 = 2;
+/// One for everyone who is to hear it: the call, the level, the kind, and whether the host itself is among them.
 const FAN_OUT: u8 = 3;
 /// How well things arrive: from whom, for whom, and the best level the way can carry.
 const WISH: u8 = 4;
@@ -134,7 +154,8 @@ struct About {
 enum To {
     You,
     Device(Tag),
-    Everyone,
+    /// All who watch, and whether the host itself is one of them.
+    Everyone(bool),
 }
 
 /// What stands in front of a sound once it is open.
@@ -204,10 +225,20 @@ struct Watcher {
     level: u8,
     /// The best size they asked for.
     most: u8,
-    queue: mpsc::Sender<(u8, bool, Bytes)>,
+    plays: u8,
+    queue: mpsc::Sender<Shot>,
     /// Something got lost, so it waits for a picture that stands by itself.
     lost: bool,
     trouble: Instant,
+}
+
+/// One picture on its way to someone who watches.
+struct Shot {
+    level: u8,
+    key: bool,
+    /// Whoever hosts the call watches, too.
+    too: bool,
+    data: Bytes,
 }
 
 struct InCall {
@@ -247,11 +278,26 @@ struct State {
     net: Option<Net>,
     call: Option<InCall>,
     fans: Vec<Fan>,
-    /// When each size of a stream last came by, for passing on the one that fits.
-    sizes: HashMap<(Tag, Tag), [Option<Instant>; LEVELS]>,
+    /// When each level of a sound or stream last came by, for passing on the one that fits.
+    came: HashMap<(Tag, Tag, u8), [Option<Instant>; LEVELS]>,
+    /// The level of a voice that someone else's line can carry, for passing on the right one.
+    wishes: HashMap<(Hash, Tag), u8>,
     volumes: HashMap<Hash, u32>,
     hushed: HashSet<Hash>,
     people: HashMap<Hash, Hash>,
+}
+
+impl State {
+    /// Who gets this piece of a sound from the host. Everyone is to have it once, at the level that suits their line.
+    fn listeners(&mut self, call: Tag, from: &Hash, kind: u8, level: u8) -> Vec<Hash> {
+        let by = tag(from);
+        let fan = self.fans.iter().find(|f| f.call == call).and_then(|f| f.hears.get(&by));
+        let Some(to) = fan.and_then(|h| h.get(usize::from(kind))) else { return vec![] };
+        let came = self.came.entry((call, by, kind)).or_default();
+        came[usize::from(level)] = Some(Instant::now());
+        let want = |d: &Hash| self.wishes.get(&(*d, by)).copied().unwrap_or(0);
+        to.iter().filter(|d| *d != from && fits(came, want(d)) == level).copied().collect()
+    }
 }
 
 /// Everything about voice and streams that the network, the core and the sound card share.
@@ -288,6 +334,11 @@ impl Hub {
     /// Whether this device is in a call or carries one, so that everything else has to wait.
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
+    }
+
+    /// Whether this device sends a call on to everyone in it.
+    pub fn is_host(&self) -> bool {
+        !self.state().fans.is_empty()
     }
 
     /// The keys of a call: this device's own place in it, and who has the others.
@@ -356,10 +407,13 @@ impl Hub {
         if c.routes == routes {
             return;
         }
+        // Whoever isn't watched any more may show something else the next time.
+        c.orders.retain(|d, _| routes.iter().any(|r| r.to == *d && r.shown));
         c.watchers.retain(|d, w| routes.iter().any(|r| r.to == *d && r.watches.is_some() && r.path == w.path));
         for r in &routes {
-            let Some(most) = r.watches else { continue };
+            let Some(Want { level: most, plays }) = r.watches else { continue };
             if let Some(w) = c.watchers.get_mut(&r.to) {
+                w.plays = plays;
                 if w.most != most {
                     (w.most, w.level, w.lost) = (most, most, true);
                     c.keys_wanted[usize::from(most)] = true;
@@ -369,7 +423,8 @@ impl Hub {
             // Only a few pictures wait for each of them, so a stream never falls behind.
             let (queue, take) = mpsc::channel(4);
             tokio::spawn(send_pictures(net.clone(), c.tag, mine, r.clone(), take));
-            let w = Watcher { path: r.path.clone(), level: most, most, queue, lost: true, trouble: Instant::now() };
+            let (path, trouble) = (r.path.clone(), Instant::now());
+            let w = Watcher { path, level: most, most, plays, queue, lost: true, trouble };
             c.watchers.insert(r.to, w);
             c.keys_wanted[usize::from(most)] = true;
         }
@@ -379,7 +434,8 @@ impl Hub {
     pub fn set_fans(&self, fans: Vec<Fan>) {
         let mut s = self.state();
         self.busy.store(s.call.is_some() || !fans.is_empty(), Ordering::Relaxed);
-        s.sizes.retain(|(c, _), _| fans.iter().any(|f| f.call == *c));
+        s.came.retain(|(c, ..), _| fans.iter().any(|f| f.call == *c));
+        s.wishes.retain(|(_, t), _| fans.iter().any(|f| f.hears.contains_key(t)));
         s.fans = fans;
     }
 
@@ -430,6 +486,21 @@ impl Hub {
         out
     }
 
+    /// Whether this device's line is too weak to send to everyone in the call. One listener with trouble may have a weak
+    /// line themselves, but not most of them.
+    pub fn is_weak(&self) -> bool {
+        let s = self.state();
+        let Some(c) = &s.call else { return false };
+        let all = c.routes.iter().filter(|r| r.voice && r.path == Path::Direct);
+        let (mut n, mut bad) = (0, 0);
+        for r in all {
+            n += 1;
+            let slow = || s.net.as_ref()?.link(&r.to).map(|l| l.delay() > Duration::from_millis(120));
+            bad += usize::from(c.level_for(r) > 0 || slow() == Some(true));
+        }
+        n > 1 && bad * 3 >= n * 2
+    }
+
     /// Sends one piece of sound at one level to whoever gets that level.
     pub fn send_sound(&self, kind: Kind, level: u8, seq: u32, data: &[u8]) {
         let mut s = self.state();
@@ -451,8 +522,13 @@ impl Hub {
         // The same bytes go to everyone, except that the ones for a relay are all equally long.
         let mut plain: Option<Vec<u8>> = None;
         let mut padded: Option<Vec<u8>> = None;
-        let mut hosts = vec![];
+        let host = to.iter().find_map(|r| if let Path::Host(d) = r.path { Some(d) } else { None });
+        let mut hosted = false;
         for r in &to {
+            if host == Some(r.to) && r.path == Path::Direct {
+                // It keeps a copy of what it sends on.
+                continue;
+            }
             let next = match &r.path {
                 Path::Direct => r.to,
                 Path::Via(d) | Path::Host(d) => *d,
@@ -468,27 +544,32 @@ impl Hub {
                 Path::Direct => [&[FOR_YOU][..], b].concat(),
                 Path::Via(_) => [&[PASS_ON][..], &tag(&r.to), &[FOR_YOU], b].concat(),
                 Path::Host(d) => {
-                    if hosts.contains(d) {
+                    if std::mem::replace(&mut hosted, true) {
                         continue;
                     }
-                    hosts.push(*d);
-                    [&[FAN_OUT][..], &c.tag, &[level], b].concat()
+                    let too = to.iter().any(|r| r.to == *d && r.path == Path::Direct);
+                    [&[FAN_OUT][..], &c.tag, &[level, kind as u8, u8::from(too)], b].concat()
                 }
             };
             link.packet(p.into());
         }
     }
 
-    /// Which sizes of this device's stream someone watches, and which of them need a picture that stands by itself.
-    pub fn watched(&self) -> [(bool, bool); LEVELS] {
+    /// Which sizes of this device's stream someone watches.
+    pub fn watched(&self) -> [Watched; LEVELS] {
         let mut s = self.state();
-        let mut out = [(false, false); LEVELS];
+        let mut out = [Watched::default(); LEVELS];
         let Some(c) = &mut s.call else { return out };
+        // Whoever hosts may give someone another size than they asked for, so those people have to agree on all of them.
+        let hosted = |w: &Watcher| matches!(w.path, Path::Host(_));
+        let all = c.watchers.values().filter(|w| hosted(w)).fold(u8::MAX, |p, w| p & w.plays);
         for w in c.watchers.values() {
-            out[usize::from(w.level)].0 = true;
+            let o = &mut out[usize::from(w.level)];
+            let plays = if hosted(w) { all } else { w.plays };
+            (o.on, o.plays) = (true, if o.on { o.plays & plays } else { plays });
         }
         for (o, k) in out.iter_mut().zip(&mut c.keys_wanted) {
-            o.1 = o.0 && std::mem::take(k);
+            o.key = o.on && std::mem::take(k);
         }
         out
     }
@@ -519,19 +600,26 @@ impl Hub {
         }
         let Some(b) = c.video.as_mut().and_then(|x| x.seal(&f.write()).ok()) else { return };
         let b = Bytes::from(b);
-        let mut hosted = HashSet::new();
+        let ready = |w: &Watcher| w.level == f.level && (f.key || !w.lost);
+        // Whoever hosts gets one for everyone, and keeps a copy if they watch, too.
+        let all = c.watchers.values().filter(|w| ready(w));
+        let host = all.into_iter().find_map(|w| if let Path::Host(h) = w.path { Some(h) } else { None });
+        let too = host.is_some_and(|h| c.watchers.get(&h).is_some_and(ready));
+        let mut sent = None;
         for (d, w) in &mut c.watchers {
-            if w.level != f.level || (w.lost && !f.key) {
+            if !ready(w) || Some(*d) == host {
                 continue;
             }
-            let host = c.routes.iter().find(|r| r.to == *d).and_then(|r| match r.path {
-                Path::Host(h) => Some(h),
-                _ => None,
-            });
-            if host.is_some_and(|h| !hosted.insert(h)) {
-                continue;
+            let hosted = matches!(w.path, Path::Host(_));
+            let shot = || Shot { level: f.level, key: f.key, too, data: b.clone() };
+            let fine = match sent.filter(|_| hosted) {
+                Some(fine) => fine,
+                None => w.queue.try_send(shot()).is_ok(),
+            };
+            if hosted {
+                sent = Some(fine);
             }
-            if w.queue.try_send((f.level, f.key, b.clone())).is_ok() {
+            if fine {
                 w.lost = false;
                 // After a while without trouble, a better picture is tried again.
                 if w.level > w.most && w.trouble.elapsed() > Duration::from_secs(12) {
@@ -547,6 +635,9 @@ impl Hub {
                 c.keys_wanted[usize::from(w.level)] = true;
             }
         }
+        if let Some(w) = host.filter(|_| too).and_then(|h| c.watchers.get_mut(&h)) {
+            w.lost = sent != Some(true);
+        }
     }
 
     // ---- for the network ----
@@ -557,25 +648,28 @@ impl Hub {
             Some(&FOR_YOU) => self.sound(net, from, &b[1..]),
             Some(&PASS_ON) if b.len() > 9 => {
                 let to: Tag = b[1..9].try_into().expect("it is eight long");
+                if let Some(&[WISH, .., level]) = b.get(9..19).filter(|_| b.len() == 19) {
+                    let mut s = self.state();
+                    if s.fans.iter().any(|f| f.hears.contains_key(&to)) {
+                        s.wishes.insert((from, to), level.min(LEVELS as u8 - 1));
+                    }
+                }
                 // Only between devices that this one has a link to and knows.
                 let next = net.links().into_iter().find(|l| tag(&l.device()) == to && l.device() != from);
                 if let Some(l) = next {
                     l.packet(b.slice(9..));
                 }
             }
-            Some(&FAN_OUT) if b.len() > 10 => {
+            Some(&FAN_OUT) if b.len() > 12 => {
                 let call: Tag = b[1..9].try_into().expect("it is eight long");
-                let (level, rest) = (b[9], &b[10..]);
-                let own = self.state().call.as_ref().is_some_and(|c| c.tag == call);
-                let to: Vec<Hash> = {
-                    let s = self.state();
-                    let Some(f) = s.fans.iter().find(|f| f.call == call) else { return };
-                    f.to.iter().filter(|d| **d != from).copied().collect()
-                };
-                if own {
+                let ([level, kind, too], rest) = ([b[9], b[10], b[11]], &b[12..]);
+                if usize::from(level) >= LEVELS {
+                    return;
+                }
+                let to = self.state().listeners(call, &from, kind, level);
+                if too == 1 {
                     self.sound(net, from, rest);
                 }
-                let _ = level;
                 let p: Bytes = [&[FOR_YOU][..], rest].concat().into();
                 for l in to.iter().filter_map(|d| net.link(d)) {
                     l.packet(p.clone());
@@ -611,7 +705,12 @@ impl Hub {
     fn sound(&self, net: &Net, by: Hash, sealed: &[u8]) {
         let Some((from, b)) = self.open(sealed) else { return };
         let Some((kind, level, seq, data)) = read_head(&b) else { return };
-        if kind == Kind::Video {
+        let meant = self.state().call.as_ref().is_some_and(|c| {
+            let r = c.routes.iter().find(|r| r.to == from);
+            // Until the first beat came from them, it isn't known where they are.
+            r.is_none_or(|r| r.hears.get(kind as usize) == Some(&true))
+        });
+        if kind == Kind::Video || !meant {
             return;
         }
         if kind == Kind::Voice {
@@ -686,15 +785,16 @@ impl Hub {
     pub fn stream(self: Arc<Self>, net: Net, from: Hash, about: Vec<u8>, mut r: RecvStream) {
         let Ok(a) = unpack::<About>(&about) else { return };
         tokio::spawn(async move {
+            let own = matches!(a.to, To::You | To::Everyone(true));
             let next: Vec<Hash> = match a.to {
                 To::You => vec![],
                 To::Device(t) => net.links().iter().map(|l| l.device()).filter(|d| tag(d) == t && *d != from).collect(),
-                To::Everyone => {
+                To::Everyone(_) => {
                     let mut s = self.state();
-                    let State { fans, sizes, .. } = &mut *s;
+                    let State { fans, came, .. } = &mut *s;
                     let fan = fans.iter().find(|f| f.call == a.call).and_then(|f| f.watchers.get(&a.by));
                     let Some(to) = fan.filter(|_| usize::from(a.level) < LEVELS) else { return };
-                    let came = sizes.entry((a.call, a.by)).or_default();
+                    let came = came.entry((a.call, a.by, Kind::Video as u8)).or_default();
                     came[usize::from(a.level)] = Some(Instant::now());
                     to.iter().filter(|(_, want)| fits(came, *want) == a.level).map(|(d, _)| *d).collect()
                 }
@@ -706,7 +806,7 @@ impl Hub {
             }
             let b = Bytes::from(b);
             for d in next {
-                if let Some(l) = net.link(&d) {
+                if let Some(l) = net.link(&d).filter(|l| !l.is_public()) {
                     let (b, about) = (b.clone(), pack(&About { to: To::You, ..a }));
                     tokio::spawn(async move {
                         let r = async {
@@ -719,7 +819,9 @@ impl Hub {
                     });
                 }
             }
-            self.picture(&net, &b);
+            if own {
+                self.picture(&net, &b);
+            }
         });
     }
 
@@ -729,6 +831,9 @@ impl Hub {
         let mut s = self.state();
         let Some(me) = s.me else { return };
         let Some(c) = &mut s.call else { return };
+        if c.routes.iter().any(|r| r.to == from && !r.shown) {
+            return;
+        }
         let level = f.level;
         let (ready, ask) = c.orders.entry(from).or_default().take(f, Instant::now());
         let route = c.routes.iter().find(|r| r.to == from).map(|r| r.path.clone());
@@ -763,19 +868,9 @@ impl Route {
 }
 
 impl InCall {
-    /// Whoever hosts sends one level on to everyone, so it is the one that the weakest of them can hear.
+    /// The level that the way to someone can carry. Whoever hosts picks it for each of them from all that are sent.
     fn level_for(&self, r: &Route) -> u8 {
-        let one = |d: &Hash| self.levels.get(d).copied().unwrap_or(0);
-        match &r.path {
-            Path::Host(h) => {
-                let all = self.routes.iter().filter(|x| x.path == Path::Host(*h));
-                let mut levels: Vec<u8> = all.map(|x| one(&x.to)).collect();
-                levels.sort_unstable();
-                // One bad line doesn't spoil it for the others, so nine in ten decide.
-                levels.get(levels.len() * 9 / 10).copied().unwrap_or(0)
-            }
-            _ => one(&r.to),
-        }
+        self.levels.get(&r.to).copied().unwrap_or(0)
     }
 }
 
@@ -823,19 +918,19 @@ impl Order {
 }
 
 /// Sends the pictures of a stream to one device, each on a QUIC stream of its own.
-async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::Receiver<(u8, bool, Bytes)>) {
-    while let Some((level, key, b)) = take.recv().await {
+async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::Receiver<Shot>) {
+    while let Some(Shot { level, key, too, data }) = take.recv().await {
         let (next, to) = match r.path {
             Path::Direct => (r.to, To::You),
             Path::Via(d) => (d, To::Device(tag(&r.to))),
-            Path::Host(d) => (d, To::Everyone),
+            Path::Host(d) => (d, To::Everyone(too)),
         };
-        let Some(l) = net.link(&next) else { continue };
-        // Pictures never go over a public relay.
+        // The public relays are for everyone, so pictures never go there.
+        let Some(l) = net.link(&next).filter(|l| !l.is_public()) else { continue };
         let about = pack(&About { call, by, level, key, to });
         let send = async {
             let mut s = l.stream(&about, VIDEO).await?;
-            s.write_all(&b).await.map_err(std::io::Error::other)?;
+            s.write_all(&data).await.map_err(std::io::Error::other)?;
             let _ = s.finish();
             Ok::<_, warble_net::Error>(())
         };
@@ -860,6 +955,25 @@ mod tests {
         assert_eq!(read_head(&b[..5]), None);
         let f = Frame { level: 2, seq: 9, key: true, codec: 1, size: (1920, 1080), at: 5, data: vec![1, 2, 3] };
         assert_eq!(Frame::read(&f.write()), Some(f));
+    }
+
+    #[test]
+    fn a_host_picks_for_each_listener() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(|n| Hash([n; 48]));
+        let call = [9; 8];
+        let hears = HashMap::from([(tag(&a), [vec![b, c, d], vec![b], vec![]])]);
+        let mut s = State { fans: vec![Fan { call, hears, ..Fan::default() }], ..State::default() };
+        assert_eq!(s.listeners(call, &a, 0, 0), [b, c, d]);
+        s.wishes.insert((c, tag(&a)), 2);
+        // Nothing smaller comes yet, so it still gets what there is.
+        assert_eq!(s.listeners(call, &a, 0, 0), [b, c, d]);
+        assert_eq!(s.listeners(call, &a, 0, 2), [c]);
+        assert_eq!(s.listeners(call, &a, 0, 0), [b, d]);
+        assert_eq!(s.listeners(call, &a, 1, 0), [b]);
+        // Nobody hears someone who isn't in the call, a kind that doesn't exist, or another call.
+        assert!(s.listeners(call, &b, 0, 0).is_empty());
+        assert!(s.listeners(call, &a, 7, 0).is_empty());
+        assert!(s.listeners([8; 8], &a, 0, 0).is_empty());
     }
 
     #[test]

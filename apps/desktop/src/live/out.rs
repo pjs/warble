@@ -112,6 +112,7 @@ impl Live {
             Cmd::CheckUpdates => self.system.check_updates(),
             Cmd::FixClock => self.send(Do::TrustFriends(true)),
             Cmd::OpenSystemSettings(which) => os::open_settings(which),
+            Cmd::AddWord(w) => self.add_word(w),
             Cmd::InstallTalkHelper => self.system.install_helper(),
             Cmd::RemoveTalkHelper => self.system.remove_helper(),
             Cmd::Hide => {
@@ -293,8 +294,12 @@ impl Live {
 
             // ---- messages ----
             Cmd::Post { chat, text, re, files } => self.post(a, &chat, text, re.and_then(|r| h(&r)), files),
-            Cmd::Edit { chat, msg, text } => {
-                self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Edit { chat, msg, text });
+            Cmd::Edit { chat, msg, text, new_link } => {
+                let Some((chat, msg)) = h(&chat).zip(h(&msg)) else { return };
+                self.send(Do::Edit { chat, msg, text: text.clone() });
+                if new_link {
+                    self.show_link(a, chat, msg, &text);
+                }
             }
             Cmd::Delete { chat, msg } => self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Delete { chat, msg }),
             Cmd::React { chat, msg, emoji, yes } => {

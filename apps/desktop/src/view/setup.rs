@@ -144,7 +144,10 @@ pub fn setup(a: &App) -> El<App> {
             let meter = div("meter").kid(test.then(|| {
                 Element::new("i", "").css(format!("width:{level}%;animation:none;transition:width 60ms linear"))
             }));
-            let words = if heard {
+            let none = a.mics.is_empty();
+            let words = if none {
+                t!("There’s no microphone here yet. You can plug one in at any time.")
+            } else if heard {
                 t!("Sounds good. Friends will hear you clearly.")
             } else {
                 t!("Let’s make sure your mic works.")
@@ -163,9 +166,13 @@ pub fn setup(a: &App) -> El<App> {
                                 a.set(|p| v.clone_into(&mut p.mic));
                             }),
                         ))
-                        .kid(div("li").kid(div("lt").kid(meter)).kid(
-                            btn("", if test { t!("Stop") } else { t!("Test mic") }).click(|a, _| a.toggle_mic_test()),
-                        ))
+                        .kid(
+                            div("li").kid(div("lt").kid(meter)).kid(
+                                btn("", if test { t!("Stop") } else { t!("Test mic") })
+                                    .disabled(none && !test)
+                                    .click(|a, _| a.toggle_mic_test()),
+                            ),
+                        )
                         .kid(row(
                             t!("Speakers"),
                             None,

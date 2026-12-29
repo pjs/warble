@@ -45,7 +45,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::ScreenBlocked => screen_blocked(),
         Dlg::MicBlocked => mic_blocked(a),
         Dlg::TalkCommands => talk_commands(),
-        Dlg::TalkHelper { game } => talk_helper(game.as_deref()),
+        Dlg::TalkHelper { game } => talk_helper(a, game.as_deref()),
         Dlg::NewDm { text } => new_dm(a, text),
         Dlg::MyLink { ask } => my_link(a, *ask),
         Dlg::Verify { who, qr } => verify(a, who, *qr),
@@ -863,11 +863,17 @@ fn talk_commands() -> El<App> {
 }
 
 /// Windows hides the keyboard from ordinary apps while a game runs as administrator. Warble itself never runs that way.
-fn talk_helper(game: Option<&str>) -> El<App> {
+fn talk_helper(a: &App, game: Option<&str>) -> El<App> {
     let title = match game {
         Some(g) => t!("{game} hides your talk key", game = g),
         None => t!("Set up the talk key helper"),
     };
+    if !a.admin {
+        let text = t!(
+            "This game runs as administrator, so Windows keeps your keys from Warble. Only an administrator’s account can get around that, and yours isn’t one. In games like this, let Warble listen for your voice instead."
+        );
+        return dialog(title, 440.0).sub(text).foot(btn("p", t!("OK")).attr("id", "ok").click(|a, _| a.shut())).show();
+    }
     let text = if game.is_some() {
         t!(
             "It runs as administrator, so Windows keeps your keys from Warble. A small helper can watch for the shortcuts you chose, and nothing else. Windows asks you once."

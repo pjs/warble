@@ -155,6 +155,26 @@ fn find(name: &str, dir: &Path, places: &[PathBuf]) -> Option<PathBuf> {
     places.iter().find_map(|p| near(p))
 }
 
+/// Whether this only points to the Microsoft Store. Windows puts a python.exe like that where Python isn't installed.
+#[cfg(windows)]
+fn is_shop_sign(p: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    p.parent().is_some_and(|d| d.ends_with("Microsoft\\WindowsApps"))
+        && !std::process::Command::new(p)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+fn is_shop_sign(_: &Path) -> bool {
+    false
+}
+
 /// The program to run, and what goes in front of its other words.
 fn program(name: &str, dir: &Path) -> Result<PathBuf, String> {
     let places = places();
@@ -162,7 +182,7 @@ fn program(name: &str, dir: &Path) -> Result<PathBuf, String> {
         let own = if cfg!(windows) { "Scripts\\python.exe" } else { "bin/python" };
         let own = [".venv", "venv"].iter().map(|v| dir.join(v).join(own)).find(|p| p.is_file());
         let names: &[&str] = if cfg!(windows) { &["py", "python", "python3"] } else { &["python3", "python"] };
-        let any = || names.iter().find_map(|n| find(n, dir, &places));
+        let any = || names.iter().find_map(|n| find(n, dir, &places).filter(|p| !is_shop_sign(p)));
         return own.or_else(any).ok_or_else(|| {
             "Python isn't installed here. Get it from python.org, then turn the bot on again.".to_owned()
         });

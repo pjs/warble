@@ -285,6 +285,7 @@ impl App {
         conv.reply = None;
         self.draft(String::new());
         self.caret = 0;
+        self.sel = false;
         self.far = 0;
         c.focus("composer");
         c.ask(Ask::ScrollEnd("messages".into()));
@@ -327,9 +328,10 @@ impl App {
         }
         let Some(m) = self.chat_mut(&chat).msg_mut(&msg) else { return };
         if m.text != text {
+            let new_link = crate::format::first_link(&m.text) != crate::format::first_link(&text);
             m.text.clone_from(&text);
             m.edited = true;
-            self.send(Cmd::Edit { chat, msg, text });
+            self.send(Cmd::Edit { chat, msg, text, new_link });
         }
     }
 
@@ -483,6 +485,7 @@ impl App {
             self.playing.entry(key).or_default();
         } else {
             self.playing.remove(&key);
+            self.tube.take_if(|t| t.key == key);
         }
         self.send(Cmd::Play { chat: chat.clone(), msg: msg.clone(), at, on });
     }

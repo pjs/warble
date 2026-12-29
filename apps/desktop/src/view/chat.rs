@@ -47,6 +47,11 @@ fn names(a: &App, chat: &str) -> Vec<(String, Id)> {
     }
 }
 
+/// Only what they are called.
+pub fn names_in(a: &App, chat: &str) -> Vec<String> {
+    names(a, chat).into_iter().map(|(n, _)| n).collect()
+}
+
 fn inline(a: &App, text: &str, chat: &Id, names: &[(String, Id)]) -> Vec<Kid<App>> {
     let only: Vec<String> = names.iter().map(|(n, _)| n.clone()).collect();
     let mut out: Vec<Kid<App>> = Vec::new();
@@ -235,37 +240,53 @@ fn link(a: &App, m: &Msg, chat: &Id, n: usize, l: &Link) -> El<App> {
         let url = l.url.clone();
         move |a: &mut App, c: &mut Cx| a.browse(c, &url)
     };
-    let Some(length) = l.length else {
+    if !l.plays {
         return div("lkc").css("width:400px").kid(l.still.as_ref().map(|s| still(s, "").css("aspect-ratio:16/9"))).kid(
             div("cap")
                 .kid(div("xs t3").kid(l.site.clone()))
                 .kid(button("b6").css("text-align:left").kid(l.title.clone()).click(web))
                 .kid((!l.text.is_empty()).then(|| div("t2 sm").css("margin-top:2px").kid(l.text.clone()))),
         );
-    };
-    let play = a.playing.get(&(m.id.clone(), n));
+    }
+    let key = (m.id.clone(), n);
+    let tube = a.tube.as_ref().filter(|t| t.key == key);
+    let play = a.playing.get(&key);
     let (c1, m1) = (chat.clone(), m.id.clone());
+    let turn = move |on| {
+        let (c, m) = (c1.clone(), m1.clone());
+        move |a: &mut App, _: &mut Cx| a.play(&c, &m, n, on)
+    };
     let screen = div("").css("position:relative;aspect-ratio:16/9;background:#0e0e0d");
     let screen = match (play.and_then(|p| p.video.clone()), &l.still) {
         (Some(v), _) => screen.kid(div("scene").body(Body::Video { of: v, cover: true })),
         (None, Some(p)) => screen.kid(still(p, "scene")),
         _ => screen,
     };
-    let screen = match play {
-        Some(p) => screen.kid(playing(p.at, length, move |a, _| a.play(&c1, &m1, n, false))),
-        None => screen
-            .kid(play_button(t!("Play {name}", name = l.title), move |a, _| a.play(&c1, &m1, n, true)))
-            .kid(span("dur num").kid(when::length(length))),
+    let length = l.length.unwrap_or_default();
+    let screen = match (tube, play) {
+        // The player of the site goes over the picture. Until it has something to show, a circle turns.
+        (Some(t), _) => screen
+            .kid((!t.ready).then(|| div("play").kid(span("spin"))))
+            .kid((!t.full).then(|| div("").css("position:absolute;inset:0").body(Body::Hole("tube".into())))),
+        (None, Some(p)) => screen.kid(playing(p.at, length, turn(false))),
+        _ => screen
+            .kid(play_button(t!("Play {name}", name = l.title), turn(true)))
+            .kid(l.length.map(|l| span("dur num").kid(when::length(l)))),
     };
+    let end = tube.map(|_| button("lk").css("flex:none").kid(t!("Stop")).click(turn(false)));
     div("lkc").kid(screen).kid(
         div("cap").kid(div("b6").kid(l.title.clone())).kid(
-            div("row t3 sm").css("justify-content:space-between").kid(span("el").kid(l.text.clone())).kid(
-                button("lk row")
-                    .css("gap:5px;flex:none")
-                    .kid(t!("Watch on {site}", site = l.site))
-                    .kid(ic("external-link", 14.0))
-                    .click(web),
-            ),
+            div("row t3 sm")
+                .css("justify-content:space-between;gap:14px")
+                .kid(span("el f1").kid(l.text.clone()))
+                .kid(end)
+                .kid(
+                    button("lk row")
+                        .css("gap:5px;flex:none")
+                        .kid(t!("Watch on {site}", site = l.site))
+                        .kid(ic("external-link", 14.0))
+                        .click(web),
+                ),
         ),
     )
 }
@@ -437,7 +458,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
         );
     }
     if let Some(t) = editing {
-        inner = inner.kid(edit_box(t).key("edit"));
+        inner = inner.kid(edit_box(a, t, chat).key("edit"));
     } else if !m.text.is_empty() {
         inner = inner.kid(text(a, &m.text, m.edited, chat).key("text"));
     }
@@ -544,7 +565,60 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
     )
 }
 
-fn edit_box(text: &str) -> El<App> {
+/// The menu of a box for messages. For a word that may be misspelled, it offers what may have been meant.
+fn box_menu(a: &mut App, c: &mut Cx, id: &'static str, text: &str) {
+    let names = names_in(a, &a.cur);
+    let put = move |c: &mut Cx, r: std::ops::Range<usize>, new: &str| {
+        c.focus(id);
+        c.ask(Ask::Select(id.into(), r));
+        c.ask(Ask::Type(new.to_owned()));
+    };
+    let mut items = vec![];
+    let at = c.letter.filter(|_| a.prefs.spelling);
+    let word = at.and_then(|at| format::words(text, &names).into_iter().find(|r| (r.start..=r.end).contains(&at)));
+    if let Some(r) = word
+        && let Some(Some(hints)) = a.spelled.get(&text[r.clone()])
+    {
+        for h in hints {
+            let (r, h2) = (r.clone(), h.clone());
+            items.push(Item::new(h).on(move |_, c| put(c, r.clone(), &h2)));
+        }
+        let word = text[r].to_owned();
+        items.push(Item::new(t!("Add to dictionary")).on(move |a, c| {
+            a.spelled.insert(word.clone(), None);
+            a.send(Cmd::AddWord(word.clone()));
+            c.focus(id);
+        }));
+        items.push(Item::sep());
+    }
+    let (sel, all) = (c.sel.clone(), 0..text.len());
+    if let Some(s) = text.get(sel.clone()).filter(|s| !s.is_empty()) {
+        let (s1, s2) = (s.to_owned(), s.to_owned());
+        items.push(Item::new(t!("Cut")).key("Ctrl+X").on(move |_, c| {
+            c.copy(s1.clone());
+            put(c, sel.clone(), "");
+        }));
+        items.push(Item::new(t!("Copy")).key("Ctrl+C").on(move |_, c| {
+            c.copy(s2.clone());
+            c.focus(id);
+        }));
+    }
+    items.push(Item::new(t!("Paste")).key("Ctrl+V").on(move |_, c| {
+        c.focus(id);
+        c.ask(Ask::Paste);
+    }));
+    if !text.is_empty() {
+        items.push(Item::new(t!("Select all")).key("Ctrl+A").on(move |_, c| {
+            c.focus(id);
+            c.ask(Ask::Select(id.into(), all.clone()));
+        }));
+    }
+    a.items(c, items, Open::default());
+}
+
+fn edit_box(a: &App, text: &str, chat: &Id) -> El<App> {
+    let marks = ink(a, text, &names_in(a, chat), text.len());
+    let t2 = text.to_owned();
     div("cmp")
         .css("margin:4px 0 6px;border-radius:var(--r3)")
         .kid(
@@ -552,6 +626,8 @@ fn edit_box(text: &str) -> El<App> {
                 .attr("id", "edit")
                 .label(t!("Edit message"))
                 .css("padding:9px 13px")
+                .field(|f| f.ink = marks)
+                .menu(move |a, c| box_menu(a, c, "edit", &t2))
                 .on(On::Input, |a, c| {
                     if let Some((_, t)) = &mut a.edit {
                         t.clone_from(&c.text);
@@ -958,12 +1034,26 @@ fn dock(a: &App, id: &Id) -> El<App> {
         e = e.kid(bar(true, "wifi-off", one(t!("You’re offline. Messages send when you’re back."))).key("offline"));
     }
     if let Some(off) = &a.clock_off {
-        let text = t!("Your {pc}’s clock looks wrong. It’s {off} your friends’.", pc = a.os.pc(), off = off);
-        e = e.kid(bar(true, "clock", one(text)).key("clock").kid(btn("s", t!("Use their time")).click(|a, _| {
+        let (pc, time) = (a.os.pc(), off.by.clone());
+        let text = match (off.sure, off.ahead) {
+            (true, true) => {
+                t!("Your {pc}’s clock looks wrong. It’s {time} ahead of your friends’.", pc = pc, time = time)
+            }
+            (true, false) => {
+                t!("Your {pc}’s clock looks wrong. It’s {time} behind your friends’.", pc = pc, time = time)
+            }
+            _ => t!(
+                "Friends can’t see your new messages yet, because your {pc}’s clock is {time} ahead.",
+                pc = pc,
+                time = time
+            ),
+        };
+        let fix = btn("s", t!("Use their time")).click(|a, _| {
             a.clock_off = None;
             a.send(Cmd::FixClock);
             a.toast(t!("Your messages go by your friends’ time now")).icon = Some("circle-check");
-        })));
+        });
+        e = e.kid(bar(true, "clock", one(text)).key("clock").kid(off.sure.then_some(fix)));
     }
     let knocks = room.filter(|_| admin).map(|r| r.knocks.as_slice()).unwrap_or_default();
     match knocks {
@@ -1034,8 +1124,9 @@ fn dock(a: &App, id: &Id) -> El<App> {
 
 // ---- writing ----
 
-/// The box shows formatting as you type. Letters keep their width, so the caret always lines up.
-fn ink(text: &str, names: &[String]) -> Vec<Ink> {
+/// The box shows formatting as you type. Letters keep their width, so the caret always lines up. The word that ends at the
+/// caret isn't done yet, so nothing is wrong with it.
+fn ink(a: &App, text: &str, names: &[String], caret: usize) -> Vec<Ink> {
     let mut out = Vec::new();
     for (r, p) in format::pieces(text, names) {
         let class = match p {
@@ -1053,6 +1144,11 @@ fn ink(text: &str, names: &[String]) -> Vec<Ink> {
         out.push(Ink { range: r.start..r.start + m, class: "mark" });
         out.push(Ink { range: r.start + m..r.end - m, class });
         out.push(Ink { range: r.end - m..r.end, class: "mark" });
+    }
+    if a.prefs.spelling {
+        let wrong = |r: &std::ops::Range<usize>| matches!(a.spelled.get(&text[r.clone()]), Some(Some(_)));
+        let all = format::words(text, names).into_iter().filter(|r| r.end != caret && wrong(r));
+        out.extend(all.map(|range| Ink { range, class: "wrong" }));
     }
     out
 }
@@ -1263,13 +1359,14 @@ fn composer(a: &App, id: &Id) -> El<App> {
 
     let ready = !v.trim().is_empty() || !conv.files.is_empty();
     let (c1, c2) = (id.clone(), id.clone());
-    let names: Vec<String> = names(a, id).into_iter().map(|(n, _)| n).collect();
-    let marks = ink(&v, &names);
+    let marks = ink(a, &v, &names_in(a, id), a.caret);
+    let v2 = v.clone();
     let hint = t!("Message {name}", name = name);
     let field = textarea("", v, hint.clone())
         .attr("id", "composer")
         .label(hint)
         .field(|f| f.ink = marks)
+        .menu(move |a, c| box_menu(a, c, "composer", &v2))
         .on(On::Input, |a, c| a.typed(c))
         .on(On::Select, |a, c| {
             a.sel = !c.sel.is_empty();

@@ -27,6 +27,8 @@ enum Want {
     },
     /// The talk command, for desktops that give apps no shortcuts.
     Talk(&'static str),
+    /// Ends the Warble that is running.
+    Quit,
     /// Making and trying bots.
     Bot(Vec<String>),
     Version,
@@ -39,6 +41,7 @@ Warble, peer-to-peer voice and text chat for groups
   warble [link]              Opens Warble, or an invite in it
   warble [file]              Opens Warble, and a notice about its updates in it
   warble talk on|off|toggle  Holds the talk key, lets go of it, or switches between both
+  warble quit                Ends the Warble that is running
   warble bot ...             Makes and tries bots, see: warble bot help
   warble --quiet             Starts without a window
   warble --version           Says which version this is";
@@ -57,6 +60,7 @@ fn read(args: &[String]) -> Want {
                     _ => Want::Help,
                 };
             }
+            "quit" => return Want::Quit,
             // Everything after it belongs to it.
             "bot" => return Want::Bot(args.map(str::to_owned).collect()),
             "--quiet" => quiet = true,
@@ -194,6 +198,7 @@ pub fn run(args: &[String]) -> i32 {
             return 0;
         }
         Want::Talk(what) => return i32::from(!os::one::hand_over(&dir, &format!("talk {what}"))),
+        Want::Quit => return i32::from(!os::one::hand_over(&dir, "quit")),
         Want::Bot(args) => {
             let places = cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir] };
             return cli::run(args, &places);
@@ -230,6 +235,7 @@ pub fn run(args: &[String]) -> i32 {
         machine: os::machine(),
         bots: os::bots_folder(&kept),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
+        crowd: warble_core::CROWD,
         port: 0,
         beside: false,
         program: None,
@@ -286,6 +292,7 @@ mod tests {
         assert_eq!(want("--quiet"), Want::Open { quiet: true, link: String::new() });
         assert_eq!(want("talk toggle"), Want::Talk("toggle"));
         assert_eq!(want("talk"), Want::Help);
+        assert_eq!(want("quit"), Want::Quit);
         let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
         assert_eq!(want(&format!("--unknown {link}")), Want::Open { quiet: false, link: link.into() });
         assert_eq!(

@@ -3,7 +3,7 @@
 
 //! What people share: beside the chat, in windows of their own, and on the whole screen.
 
-use warble_ui::{Ask, Cx, El, Kid, On};
+use warble_ui::{Ask, Cx, El, On};
 
 use super::art::{Look, app_icon, face_in, face_with, ic};
 use super::parts::{btn, ib, slide, window_buttons, with_key};
@@ -69,7 +69,7 @@ fn quality(a: &App, u: &Id) -> El<App> {
     })
 }
 
-/// The picture of a stream: what is live, or the last still of it.
+/// The picture of a stream: what is live, or the last still of it. In small pictures, the edges may be cut off.
 pub fn picture(s: &Stream, whole: bool, label: String) -> El<App> {
     match (&s.video, &s.still) {
         (Some(v), _) => div("scene").body(Body::Video { of: v.clone(), cover: !whole }),
@@ -99,7 +99,6 @@ pub fn label(a: &App, u: &Id, s: &Stream) -> El<App> {
 /// One live picture with its controls.
 fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El<App>> {
     let s = info(a, u)?;
-    let whole = matches!(at, At::Full | At::Window);
     let mut ov = div("ov bt").on(On::Click, |_, c| {
         // Clicks beside the buttons go to the picture.
         if c.boxes.is_empty() {
@@ -133,7 +132,12 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
     Some(
         div("vid")
             .cls_if(show, "show")
-            .kid(picture(s, whole, text))
+            .kid(picture(s, true, text))
+            .kid(s.far.then(|| {
+                let who = a.name_here(u);
+                div("far")
+                    .kid(t!("You reach {name} only through a public relay, and those don’t carry streams.", name = who))
+            }))
             .kid((at == At::Window).then(|| label(a, u, s)))
             .kid(ov)
             .kid(more),
@@ -468,7 +472,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
         div("popw").css("position:absolute;inset:0").kid(div("").css(format!("opacity:{see};height:100%")).kid(e))
     };
     if p.through {
-        return frame(div("vid").css("aspect-ratio:auto").kid(picture(s, false, s.title.clone())));
+        return frame(div("vid").css("aspect-ratio:auto").kid(picture(s, true, s.title.clone())));
     }
     let (u1, u2, u3, u4) = (u.clone(), u.clone(), u.clone(), u.clone());
     let clear = span("row").css("gap:2px").tip(t!("Opacity")).kid(ic("eye", 16.0)).kid(
@@ -634,7 +638,7 @@ pub fn full(a: &App) -> Option<El<App>> {
             a.full = None;
         }
     });
-    Some(div("fullv").kid(e).kid(Kid::El(talkers(a, u))))
+    Some(div("fullv").kid(e).kid(a.prefs.show_talkers.then(|| talkers(a, u))))
 }
 
 #[cfg(test)]

@@ -78,7 +78,7 @@ impl App {
                 self.shut();
                 self.send(Cmd::Knock(link.to_owned()));
             }
-            None => self.link_wrong = Some(t!("That isn’t a Warble invite.")),
+            None => self.bad_invite(t!("That isn’t a Warble invite.")),
         }
     }
 

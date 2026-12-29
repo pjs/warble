@@ -44,6 +44,7 @@ pub fn config(dir: PathBuf, name: &str) -> Config {
         key: [7; 32],
         machine: Machine { name: format!("{name}'s PC"), system: "Linux".into() },
         outside: false,
+        crowd: warble_core::CROWD,
         port: 0,
         beside: false,
         program: None,
@@ -80,6 +81,11 @@ impl Pc {
 
     pub fn person(name: &str) -> Self {
         Self::new(name).set_up()
+    }
+
+    /// Someone for whom three people are already a crowd.
+    pub fn person_in_crowd(name: &str) -> Self {
+        Self::with(name, Config { crowd: 2, ..config(folder(name), name) }).set_up()
     }
 
     /// Someone whom other programs can find too.

@@ -61,6 +61,8 @@ pub struct What<'a> {
     pub kind: Kind,
     pub quality: Quality,
     pub sound: bool,
+    /// Whether the mouse pointer is in the picture.
+    pub cursor: bool,
 }
 
 /// Whether this computer lets Warble see the screen. Asks for it where the system wants to be asked.
@@ -75,7 +77,7 @@ impl Share {
         let mut share = Self::new(slot.clone(), w.kind == Kind::Game, w.quality, line, news)?;
         share.set(w.quality, w.sound);
         let hear = share.hear(sound);
-        share.keep(sys::start(w.id, w.kind, slot, hear)?);
+        share.keep(sys::start(&w, slot, hear)?);
         Ok(share)
     }
 }

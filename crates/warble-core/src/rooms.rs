@@ -17,6 +17,7 @@ use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
 use crate::node::{End, Node, clock, cx};
 use crate::people::clean;
+use crate::wire::Want;
 use crate::{Res, files};
 
 /// How long the identity keys stay open once the lock was opened. It covers the thing that asked for it, no more.
@@ -265,7 +266,7 @@ impl Node {
             Cmd::Call(who) => self.call(&who)?,
             Cmd::PickUp { who, yes } => self.pick_up(&who, yes)?,
             Cmd::Show(s) => self.show(s),
-            Cmd::Watch { who, level, on } => self.watch(&who, level, on)?,
+            Cmd::Watch { who, level, plays, on } => self.watch(&who, on.then_some(Want { level, plays }))?,
 
             Cmd::Bots(b) => self.bot_command(b)?,
 
@@ -275,7 +276,6 @@ impl Node {
             }
             Cmd::TrustFriends(yes) => {
                 self.store.set("trust friends", &yes)?;
-                self.clock_told = yes;
             }
             Cmd::Helps(h) => {
                 self.helps = h;

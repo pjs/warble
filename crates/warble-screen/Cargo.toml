@@ -35,14 +35,21 @@ capture = [
 
 [dependencies]
 fast_image_resize = "6"
+libc = "0.2"
 openh264-sys2 = "0.9"
 tracing = "0.1"
 warble-voice = { path = "../warble-voice", default-features = false }
 yuv = "0.8"
 
+# Its fast parts for ARM are written in a way that Microsoft's assembler doesn't read.
+[target.'cfg(not(all(target_env = "msvc", target_arch = "aarch64")))'.dependencies]
+rav1d = { version = "1.1", default-features = false, features = ["asm", "bitdepth_8", "bitdepth_16"] }
+
+[target.'cfg(all(target_env = "msvc", target_arch = "aarch64"))'.dependencies]
+rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", optional = true, default-features = false, features = ["tokio", "screencast"] }
-libc = "0.2"
 pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }
 tokio = { version = "1", optional = true, features = ["rt", "macros"] }
 x11rb = { version = "0.14", optional = true, features = ["composite", "randr", "shm", "xfixes"] }

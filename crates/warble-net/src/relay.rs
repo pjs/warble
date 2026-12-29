@@ -183,6 +183,12 @@ impl MemberRelay {
     }
 }
 
+pub(crate) fn is_public(u: &iroh::RelayUrl) -> bool {
+    static ALL: std::sync::LazyLock<HashSet<iroh::RelayUrl>> =
+        std::sync::LazyLock::new(|| public().into_keys().collect());
+    ALL.contains(u)
+}
+
 /// The public relays that n0 runs, by address.
 pub(crate) fn public() -> HashMap<iroh::RelayUrl, Arc<iroh::RelayConfig>> {
     let map = iroh::RelayMode::Default.relay_map();

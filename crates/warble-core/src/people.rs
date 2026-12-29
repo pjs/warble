@@ -19,6 +19,9 @@ use crate::node::{Node, clock, cx};
 use crate::papers::{VERSION, Version};
 use crate::wire::{Beat, Signal};
 
+/// In milliseconds.
+const DAY: i64 = 86_400_000;
+
 /// Someone counts as online for this long after the last sign of them.
 const AROUND: Duration = Duration::from_secs(70);
 const BEAT: Duration = Duration::from_secs(30);
@@ -162,22 +165,29 @@ impl Node {
                 each.insert(k.person, c);
             }
         }
-        if each.len() < 3 {
-            return;
-        }
         let mut all: Vec<i64> = each.into_values().collect();
         all.sort_unstable();
+        if all.len() < 3 {
+            // Too few to say whose clock is wrong. But a message from more than a day ahead isn't shown to anyone yet.
+            let ms = all.last().map_or(0, |far| -far);
+            return self.tell_clock(ms > DAY, ms, false);
+        }
         let mid = all[all.len() / 2];
         let trust = self.store.get::<bool>("trust friends").ok().flatten();
-        if mid.abs() > 86_400_000 {
-            // A whole day is never put right without asking.
-            if !self.clock_told {
-                self.clock_told = true;
-                self.tell(Event::ClockOff(mid));
-            }
+        // A whole day is never put right without asking.
+        self.tell_clock(mid.abs() > DAY && trust != Some(true), -mid, true);
+        if mid.abs() > DAY {
             self.shift = if trust == Some(true) { mid } else { 0 };
         } else {
             self.shift = if mid.abs() > 30_000 { mid } else { 0 };
+        }
+    }
+
+    fn tell_clock(&mut self, off: bool, ms: i64, sure: bool) {
+        let now = off.then_some(sure);
+        if self.clock_told != now {
+            self.clock_told = now;
+            self.tell(Event::ClockOff { ms: if off { ms } else { 0 }, sure });
         }
     }
 

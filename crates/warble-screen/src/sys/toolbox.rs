@@ -20,10 +20,13 @@ use objc2_core_video::{
 };
 use objc2_video_toolbox as vt;
 
-use crate::code::{Encode, Made, Plan};
+use crate::code::{Encode, H264, Made, Plan};
 use crate::{Picture, Res};
 
-pub fn encoder(plan: Plan) -> Res<Box<dyn Encode>> {
+pub fn encoder(plan: Plan, codec: u8) -> Res<Box<dyn Encode>> {
+    if codec != H264 {
+        return Err("no Mac makes it".into());
+    }
     Ok(Box::new(Toolbox::new(plan)?))
 }
 

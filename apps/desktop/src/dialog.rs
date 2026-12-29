@@ -297,6 +297,18 @@ impl Dlg {
         ]
     }
 
+    /// Whether it shows something that would let others in as you: a recovery code, a link code, or a passphrase.
+    pub fn is_secret(&self) -> bool {
+        matches!(
+            self,
+            Self::Recovery { step: 0 | 1, .. }
+                | Self::LinkDevice { step: 0 | 1, .. }
+                | Self::Hand { words: Some(_), .. }
+                | Self::Reset { .. }
+                | Self::Export { see: true, .. }
+        )
+    }
+
     /// Whether it opens with the keyboard in a field.
     pub fn types(&self) -> bool {
         matches!(

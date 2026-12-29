@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use fast_image_resize::Resizer;
 use warble_voice::{Kind, Sender as Voice, Sort, UNIT};
 
-use crate::code::{Encode, H264, Plan, encoder};
+use crate::code::{Encode, H264, Plan, Plays, best, broke, encoder, rate};
 use crate::picture::{Slot, Took, fit};
 use crate::{Picture, Res, Shot, say};
 
@@ -45,10 +45,21 @@ pub struct Packet {
     pub data: Vec<u8>,
 }
 
+/// What those who watch one size need.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Asked {
+    /// Someone watches it.
+    pub on: bool,
+    /// Someone needs a picture that stands by itself.
+    pub key: bool,
+    /// What all of them can play apart from H.264.
+    pub plays: Plays,
+}
+
 /// The way to those who watch.
 pub trait Line: Send + Sync {
-    /// Which sizes someone watches, and which of them need a picture that stands by itself.
-    fn watched(&self) -> [(bool, bool); 3];
+    /// Who watches which size.
+    fn watched(&self) -> [Asked; 3];
     fn send(&self, p: Packet);
 }
 
@@ -131,7 +142,19 @@ pub fn lines(size: (u32, u32)) -> u32 {
 struct Set {
     quality: Quality,
     sound: bool,
+    hold: Hold,
 }
+
+/// Whether what is captured goes out.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    No,
+    Yes,
+    /// It was held until just now. For a moment, what comes in may still show what was to stay hidden.
+    Was(Instant),
+}
+
+const AFTER: Duration = Duration::from_secs(1);
 
 /// A stream from this computer. It ends when this is dropped.
 pub struct Share {
@@ -147,8 +170,19 @@ pub struct Share {
 impl Share {
     /// Encodes what comes into `slot` until `capture` ends or this is dropped.
     pub fn new(slot: Arc<Slot>, game: bool, quality: Quality, line: Arc<dyn Line>, news: Sender<News>) -> Res<Self> {
+        Self::with(slot, game, quality, line, news, Maker { best, encoder })
+    }
+
+    fn with(
+        slot: Arc<Slot>,
+        game: bool,
+        quality: Quality,
+        line: Arc<dyn Line>,
+        news: Sender<News>,
+        maker: Maker,
+    ) -> Res<Self> {
         let look = Arc::new(Look::default());
-        let set = Arc::new(Mutex::new(Set { quality, sound: true }));
+        let set = Arc::new(Mutex::new(Set { quality, sound: true, hold: Hold::No }));
         let stop = Arc::new(AtomicBool::new(false));
         let mut work = Work {
             slot: slot.clone(),
@@ -156,9 +190,11 @@ impl Share {
             set: set.clone(),
             line,
             news,
+            maker,
             game,
             began: Instant::now(),
             shot: None,
+            held: None,
             whole: Picture::default(),
             fresh: false,
             changed: Instant::now(),
@@ -190,7 +226,19 @@ impl Share {
     }
 
     pub fn set(&self, quality: Quality, sound: bool) {
-        *self.set.lock().unwrap_or_else(PoisonError::into_inner) = Set { quality, sound };
+        let mut s = self.set.lock().unwrap_or_else(PoisonError::into_inner);
+        (s.quality, s.sound) = (quality, sound);
+    }
+
+    /// Keeps showing the last picture for as long as something is on the screen that nobody else may see. To be called
+    /// before it is drawn, and again after it is gone.
+    pub fn hold(&self, yes: bool) {
+        let mut s = self.set.lock().unwrap_or_else(PoisonError::into_inner);
+        match (yes, s.hold) {
+            (true, _) => s.hold = Hold::Yes,
+            (false, Hold::Yes) => s.hold = Hold::Was(Instant::now()),
+            _ => {}
+        }
     }
 
     /// What it shows, for the one who shares.
@@ -215,9 +263,18 @@ impl Drop for Share {
     }
 }
 
+/// Where the encoders come from.
+#[derive(Clone, Copy)]
+struct Maker {
+    best: fn(Plays) -> u8,
+    encoder: fn(Plan, Plays, bool) -> Res<Box<dyn Encode>>,
+}
+
 struct Size {
     plan: Plan,
     enc: Option<Box<dyn Encode>>,
+    /// The format that was best when the encoder was made. It may have come out as another one.
+    meant: u8,
     small: Picture,
     seq: u32,
     due: Instant,
@@ -233,9 +290,12 @@ struct Work {
     set: Arc<Mutex<Set>>,
     line: Arc<dyn Line>,
     news: Sender<News>,
+    maker: Maker,
     game: bool,
     began: Instant,
     shot: Option<Shot>,
+    /// The newest one that came while nothing may go out.
+    held: Option<Shot>,
     /// The shot with its colours apart, once someone needs it.
     whole: Picture,
     fresh: bool,
@@ -261,16 +321,27 @@ impl Work {
             let now = Instant::now();
             let due = self.levels.iter().filter(|l| l.enc.is_some()).map(|l| l.due).min();
             let wait = due.map_or(Duration::from_millis(40), |d| d.saturating_duration_since(now));
-            match self.slot.take(wait.min(Duration::from_millis(40))) {
-                Took::Shot(s) => {
-                    if let Some(old) = self.shot.replace(s) {
-                        self.slot.give_back(old);
-                    }
-                    (self.fresh, self.changed) = (true, Instant::now());
-                    shots += 1;
-                }
-                Took::Nothing => {}
+            let took = match self.slot.take(wait.min(Duration::from_millis(40))) {
+                Took::Shot(s) => Some(s),
+                Took::Nothing => None,
                 Took::End(why) => return (!stop.load(Relaxed)).then_some(why),
+            };
+            // What came last during the hold is what the screen shows after it, and nothing new comes until that changes.
+            let new = if self.is_held() {
+                if let Some(old) = took.and_then(|s| self.held.replace(s)) {
+                    self.slot.give_back(old);
+                }
+                None
+            } else {
+                let held = self.held.take();
+                took.or(held)
+            };
+            if let Some(s) = new {
+                if let Some(old) = self.shot.replace(s) {
+                    self.slot.give_back(old);
+                }
+                (self.fresh, self.changed) = (true, Instant::now());
+                shots += 1;
             }
             let Some(s) = &self.shot else { continue };
             let from = (s.width, s.height);
@@ -288,6 +359,14 @@ impl Work {
         None
     }
 
+    fn is_held(&self) -> bool {
+        match self.set.lock().unwrap_or_else(PoisonError::into_inner).hold {
+            Hold::No => false,
+            Hold::Yes => true,
+            Hold::Was(t) => t.elapsed() < AFTER,
+        }
+    }
+
     /// Makes the sizes new after the picture's size or the quality changed.
     fn plan(&mut self, from: (u32, u32)) {
         let quality = self.set.lock().unwrap_or_else(PoisonError::into_inner).quality;
@@ -299,8 +378,9 @@ impl Work {
         let size = |(i, plan): (usize, Plan)| Size {
             plan,
             enc: None,
+            meant: H264,
             small: Picture::default(),
-            seq: old.get(i).copied().unwrap_or(0),
+            seq: old.get(i).copied().unwrap_or_else(|| first(200)),
             due: Instant::now(),
             seen: 0,
             key: true,
@@ -311,8 +391,11 @@ impl Work {
     }
 
     fn tell(&mut self) {
-        let one = |p: &Plan| (p.size.0, p.size.1, slower(p.fps, self.slow), p.kbps);
-        let now: Vec<_> = self.levels.iter().map(|l| one(&l.plan)).collect();
+        let one = |l: &Size| {
+            let (p, codec) = (&l.plan, l.enc.as_ref().map_or(H264, |e| e.codec()));
+            (p.size.0, p.size.1, slower(p.fps, self.slow), rate(codec, p.kbps))
+        };
+        let now: Vec<_> = self.levels.iter().map(one).collect();
         if self.told != now {
             self.told.clone_from(&now);
             let _ = self.news.send(News::Sizes(now));
@@ -325,19 +408,27 @@ impl Work {
         let mut watched = asked;
         // A picture that has fewer sizes sends its smallest to those who want a smaller one.
         for i in (self.levels.len()..3).rev() {
-            let (w, k) = watched[i];
-            watched[i - 1].0 |= w;
-            watched[i - 1].1 |= k;
+            let (small, large) = (watched[i], &mut watched[i - 1]);
+            if small.on {
+                let plays = if large.on { large.plays & small.plays } else { small.plays };
+                *large = Asked { on: true, key: large.key | small.key, plays };
+            }
         }
         let settle = now - self.changed < SETTLE;
         let count = self.levels.len();
+        let mut anew = false;
         for i in 0..count {
             let l = &mut self.levels[i];
-            if !watched[i].0 {
+            if !watched[i].on {
                 l.enc = None;
                 continue;
             }
-            l.key |= watched[i].1 || l.enc.is_none();
+            // Someone came who can't play the format, or the last of them left.
+            let plays = watched[i].plays;
+            if l.meant != (self.maker.best)(plays) {
+                l.enc = None;
+            }
+            l.key |= watched[i].key || l.enc.is_none();
             if l.enc.is_none() {
                 l.due = now;
             }
@@ -359,14 +450,24 @@ impl Work {
                 &l.small
             };
             if l.enc.is_none() {
-                let e = encoder(l.plan, l.failed > 0)?;
+                l.meant = (self.maker.best)(plays);
+                let e = (self.maker.encoder)(l.plan, plays, l.failed > 0)?;
                 tracing::info!("{} makes {:?}", e.name(), l.plan);
                 l.enc = Some(e);
+                anew = true;
             }
             let Some(e) = &mut l.enc else { continue };
             let at = (now - self.began).as_millis() as u32;
+            let codec = e.codec();
             let made = match e.encode(p, l.key, at) {
                 Ok(m) => m,
+                Err(e) if codec != H264 => {
+                    // H.264 is tried next, on the graphics card as well.
+                    tracing::warn!("the graphics card stopped making AV1: {e}");
+                    broke(codec);
+                    l.enc = None;
+                    continue;
+                }
                 Err(e) => {
                     // It starts again with a new encoder, and gives up only when that never helps.
                     (l.enc, l.failed) = (None, l.failed + 1);
@@ -381,11 +482,14 @@ impl Work {
             l.failed = 0;
             let size = (p.width as u16, p.height as u16);
             // The levels that this picture has no size for get the same one.
-            for level in (i..3).filter(|n| asked[*n].0 && (*n == i || i + 1 == count)) {
-                let p = Packet { level: level as u8, seq: l.seq, key, codec: H264, size, at, data: data.clone() };
+            for level in (i..3).filter(|n| asked[*n].on && (*n == i || i + 1 == count)) {
+                let p = Packet { level: level as u8, seq: l.seq, key, codec, size, at, data: data.clone() };
                 self.line.send(p);
             }
             l.seq += 1;
+        }
+        if anew {
+            self.tell();
         }
         if self.look.wanted.load(Relaxed) && self.next_look <= now {
             if self.fresh {
@@ -436,6 +540,13 @@ fn slower(fps: u32, times: u32) -> u32 {
     }
 }
 
+/// The number that a stream starts with, if it sends no more than this many things in a second. Whoever watches takes what
+/// has a lower number than the last one for something that came late, so each stream has to start above the one before.
+fn first(rate: u32) -> u32 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (now.as_secs() % 10_000_000) as u32 * rate
+}
+
 /// Sends the sound of what is shared, once it is cut into units.
 pub struct Hear {
     line: Arc<dyn warble_voice::Line>,
@@ -460,10 +571,10 @@ impl Hear {
         }
         Self {
             line: Arc::new(Nobody),
-            set: Arc::new(Mutex::new(Set { quality: Quality::Auto, sound: true })),
+            set: Arc::new(Mutex::new(Set { quality: Quality::Auto, sound: true, hold: Hold::No })),
             voice: Voice::new(Kind::Screen, Sort::Music, 2, 128),
             pcm: vec![],
-            seq: 0,
+            seq: first(100),
             quiet: 0,
         }
     }
@@ -502,7 +613,8 @@ mod tests {
 
     use super::*;
     use crate::Player;
-    use crate::code::drawn;
+    use crate::av1::ball;
+    use crate::code::{AV1, Decode, Decoder, Made, PLAYS_AV1, drawn, is_broken};
 
     #[test]
     fn plans_fit_the_screen() {
@@ -518,20 +630,29 @@ mod tests {
 
     #[derive(Default)]
     struct Pretend {
-        watched: Mutex<[(bool, bool); 3]>,
+        watched: Mutex<[Asked; 3]>,
         sent: Mutex<Vec<Packet>>,
     }
 
     impl Line for Pretend {
-        fn watched(&self) -> [(bool, bool); 3] {
+        fn watched(&self) -> [Asked; 3] {
             let mut w = self.watched.lock().unwrap();
             let now = *w;
-            w.iter_mut().for_each(|w| w.1 = false);
+            w.iter_mut().for_each(|w| w.key = false);
             now
         }
         fn send(&self, p: Packet) {
             self.sent.lock().unwrap().push(p);
         }
+    }
+
+    #[test]
+    fn a_later_stream_starts_above_the_one_before() {
+        let one = first(200);
+        std::thread::sleep(Duration::from_millis(1100));
+        // Not even the fastest stream gets as far as the next one starts.
+        assert!(first(200) >= one + 200);
+        assert!(first(100) < u32::MAX / 2, "sound ignores numbers above that");
     }
 
     #[test]
@@ -550,7 +671,8 @@ mod tests {
         assert!(line.sent.lock().unwrap().is_empty());
         let News::Sizes(sizes) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("no sizes") };
         assert_eq!((sizes[0].1, sizes[0].2), (720, 60));
-        *line.watched.lock().unwrap() = [(true, true), (false, false), (true, true)];
+        let asked = Asked { on: true, key: true, plays: 0 };
+        *line.watched.lock().unwrap() = [asked, Asked::default(), asked];
         feed(30);
         std::thread::sleep(Duration::from_millis(100));
         let sent = std::mem::take(&mut *line.sent.lock().unwrap());
@@ -580,5 +702,131 @@ mod tests {
         let end = rx.iter().find(|n| matches!(n, News::Ended(_)));
         assert_eq!(end, Some(News::Ended("closed".into())));
         drop(share);
+    }
+
+    #[test]
+    fn it_keeps_secrets() {
+        let line = Arc::new(Pretend::default());
+        let slot = Arc::new(Slot::default());
+        let (tx, _rx) = channel();
+        let share = Share::new(slot.clone(), true, Quality::Auto, line.clone(), tx).unwrap();
+        line.watched.lock().unwrap()[0] = Asked { on: true, key: true, plays: 0 };
+        let mut d = Decoder::new().unwrap();
+        let mut p = Picture::default();
+        // How bright the last picture is that went out.
+        let mut bright = |ms| {
+            std::thread::sleep(Duration::from_millis(ms));
+            for f in std::mem::take(&mut *line.sent.lock().unwrap()) {
+                d.decode(&f.data, &mut p).unwrap();
+            }
+            p.planes[0].first().copied().unwrap_or(0)
+        };
+        let show = |c: u8| {
+            slot.put(|s| {
+                (s.width, s.height, s.stride) = (320, 180, 1280);
+                s.data = vec![c; 320 * 180 * 4];
+            });
+        };
+        show(100);
+        let usual = bright(300);
+        assert!((80..130).contains(&usual), "{usual}");
+        share.hold(true);
+        share.hold(true);
+        show(255);
+        // Even someone who comes now sees what was there before.
+        line.watched.lock().unwrap()[0].key = true;
+        assert!(bright(300).abs_diff(usual) < 6);
+        share.hold(false);
+        show(250);
+        assert!(bright(300).abs_diff(usual) < 6);
+        show(20);
+        assert!(bright(300).abs_diff(usual) < 6);
+        assert!(bright(900) < 50, "it goes on with the last one");
+        show(255);
+        assert!(bright(300) > 200);
+    }
+
+    /// A graphics card that makes AV1 of a ball, whatever it gets, until it breaks.
+    struct Ball(usize);
+
+    static WORKS: AtomicBool = AtomicBool::new(true);
+
+    impl Encode for Ball {
+        fn codec(&self) -> u8 {
+            AV1
+        }
+        fn encode(&mut self, _: &Picture, key: bool, _: u32) -> Res<Option<Made>> {
+            if !WORKS.load(Relaxed) {
+                return Err("it went away".into());
+            }
+            self.0 = if key { 0 } else { self.0 + 1 };
+            let all = ball();
+            // The one after the last is a whole one again.
+            Ok(Some((self.0 % 6 == 0, all[self.0 % 12].to_vec())))
+        }
+        fn rate(&mut self, _: u32) {}
+        fn name(&self) -> &'static str {
+            "A ball"
+        }
+    }
+
+    #[test]
+    fn it_sends_what_everyone_can_play() {
+        let card = Maker {
+            best: |plays| if plays & PLAYS_AV1 != 0 && !is_broken(AV1) { AV1 } else { H264 },
+            encoder: |plan, plays, _| {
+                if plays & PLAYS_AV1 != 0 && !is_broken(AV1) { Ok(Box::new(Ball(0))) } else { encoder(plan, 0, true) }
+            },
+        };
+        let line = Arc::new(Pretend::default());
+        let slot = Arc::new(Slot::default());
+        let (tx, rx) = channel();
+        let _share = Share::with(slot.clone(), true, Quality::Auto, line.clone(), tx, card).unwrap();
+        let player = Player::new().unwrap();
+        let mut seen = 0;
+        // Shows some pictures to someone who plays this, and gives back the formats in which they came.
+        let mut show = |plays, small: Option<Plays>| {
+            let asked = |plays| Asked { on: true, key: false, plays };
+            *line.watched.lock().unwrap() = [asked(plays), small.map(asked).unwrap_or_default(), Asked::default()];
+            for t in 0..14 {
+                slot.put(|s| *s = drawn(320, 180, t));
+                std::thread::sleep(Duration::from_millis(17));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let sent = std::mem::take(&mut *line.sent.lock().unwrap());
+            let sent: Vec<_> = sent.into_iter().filter(|p| p.level == 0).collect();
+            assert!(sent.len() > 4, "{}", sent.len());
+            for (i, w) in sent.windows(2).enumerate() {
+                assert_eq!(w[0].seq + 1, w[1].seq);
+                assert!(w[0].codec == w[1].codec || w[1].key, "number {i} begins another format");
+            }
+            for p in &sent {
+                assert_eq!(p.size, (320, 180));
+                assert!(player.push(p.clone()));
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            seen += sent.len() as u64;
+            let until = Instant::now() + Duration::from_secs(5);
+            while player.look().serial() < seen && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(player.look().serial(), seen, "all of them can be seen");
+            (sent[0].codec, sent[sent.len() - 1].codec)
+        };
+        assert_eq!(show(PLAYS_AV1, None), (AV1, AV1));
+        let kbps = |rx: &std::sync::mpsc::Receiver<News>| match rx.try_iter().last() {
+            Some(News::Sizes(l)) => l[0].3,
+            n => panic!("{n:?}"),
+        };
+        let little = kbps(&rx);
+        // Someone comes who plays nothing but H.264, and leaves again.
+        assert_eq!(show(0, None).1, H264);
+        assert_eq!(kbps(&rx) * 6 / 10, little);
+        assert_eq!(show(PLAYS_AV1, None).1, AV1);
+        // They ask for a smaller size, but this picture has only one.
+        assert_eq!(show(PLAYS_AV1, Some(0)).1, H264);
+        assert_eq!(show(PLAYS_AV1, Some(PLAYS_AV1)).1, AV1);
+        WORKS.store(false, Relaxed);
+        assert_eq!(show(PLAYS_AV1, None).1, H264);
     }
 }

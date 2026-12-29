@@ -40,6 +40,29 @@ impl Picture {
         }
     }
 
+    /// Leaves out what is right of and below this size. Some graphics cards make AV1 a little larger than it should be.
+    /// Says `false` if the picture is smaller than that.
+    pub fn cut(&mut self, width: u32, height: u32) -> bool {
+        let (width, height) = (width & !1, height & !1);
+        if width < 2 || height < 2 || width > self.width || height > self.height {
+            return false;
+        }
+        if (width, height) == (self.width, self.height) {
+            return true;
+        }
+        for (i, p) in self.planes.iter_mut().enumerate() {
+            let half = |n: u32| if i == 0 { n as usize } else { n as usize / 2 };
+            let (stride, w) = (self.strides[i] as usize, half(width));
+            for y in 1..half(height) {
+                p.copy_within(y * stride..y * stride + w, y * w);
+            }
+            p.truncate(w * half(height));
+            self.strides[i] = w as u32;
+        }
+        (self.width, self.height) = (width, height);
+        true
+    }
+
     /// Reads a picture of the screen.
     pub fn read(&mut self, s: &Shot) -> Res<()> {
         self.fit(s.width, s.height);
@@ -210,6 +233,23 @@ pub fn fit(size: (u32, u32), into: (u32, u32)) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_cuts_what_is_too_much() {
+        let mut p = Picture::default();
+        p.read(&crate::code::drawn(320, 192, 3)).unwrap();
+        let whole = p.clone();
+        assert!(p.cut(320, 192) && p.planes == whole.planes);
+        assert!(p.cut(318, 180));
+        assert_eq!((p.width, p.height, p.strides), (318, 180, [318, 159, 159]));
+        assert_eq!(p.planes[0].len(), 318 * 180);
+        assert_eq!(p.planes[2].len(), 159 * 90);
+        for y in [0, 1, 179] {
+            assert_eq!(p.planes[0][y * 318..(y + 1) * 318], whole.planes[0][y * 320..y * 320 + 318]);
+        }
+        assert_eq!(p.planes[1][89 * 159..], whole.planes[1][89 * 160..89 * 160 + 159]);
+        assert!(!p.cut(320, 180) && !p.cut(0, 0));
+    }
 
     #[test]
     fn it_fits() {

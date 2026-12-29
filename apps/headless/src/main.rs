@@ -95,6 +95,7 @@ fn start() -> i32 {
         machine: warble_core::Machine { name: s.name.clone(), system: std::env::consts::OS.into() },
         bots: s.bots.clone(),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
+        crowd: warble_core::CROWD,
         port: s.port,
         beside: false,
         program: s.bot.as_ref().map(|b| s.bots.join(b)),
