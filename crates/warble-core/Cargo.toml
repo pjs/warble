@@ -35,6 +35,7 @@ xattr = "1.6"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+warble-net = { path = "../warble-net", features = ["pretend"] }
 
 [lints]
 workspace = true

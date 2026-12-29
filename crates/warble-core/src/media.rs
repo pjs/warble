@@ -19,7 +19,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use warble_crypto::media::{Base, Receiver, Sender};
 use warble_crypto::{Hash, pack, unpack};
-use warble_net::Net;
+use warble_net::{Link, Net};
 
 use crate::wire::Want;
 
@@ -138,6 +138,8 @@ const FAN_OUT: u8 = 3;
 const WISH: u8 = 4;
 /// A stream needs a picture that stands by itself.
 const KEY: u8 = 5;
+/// Like `PASS_ON`, for the sound of a stream. It doesn't go over a public relay, and only this tells that it is one.
+const PASS_STREAM: u8 = 6;
 
 /// What is in front of the pictures of a stream, which each have a QUIC stream of their own.
 #[derive(Serialize, Deserialize)]
@@ -546,7 +548,7 @@ impl Hub {
                 Path::Direct => r.to,
                 Path::Via(d) | Path::Host(d) => *d,
             };
-            let Some(link) = net.link(&next) else { continue };
+            let Some(link) = net.link(&next).filter(|l| may_carry(l, kind)) else { continue };
             let sealed = if link.is_relayed() { &mut padded } else { &mut plain };
             if sealed.is_none() {
                 let pad = if link.is_relayed() { pad } else { 0 };
@@ -555,7 +557,10 @@ impl Hub {
             let Some(b) = sealed.as_deref() else { continue };
             let p = match &r.path {
                 Path::Direct => [&[FOR_YOU][..], b].concat(),
-                Path::Via(_) => [&[PASS_ON][..], &tag(&r.to), &[FOR_YOU], b].concat(),
+                Path::Via(_) => {
+                    let how = if kind == Kind::Sound { PASS_STREAM } else { PASS_ON };
+                    [&[how][..], &tag(&r.to), &[FOR_YOU], b].concat()
+                }
                 Path::Host(d) => {
                     if std::mem::replace(&mut hosted, true) {
                         continue;
@@ -660,7 +665,7 @@ impl Hub {
     pub fn packet(&self, net: &Net, from: Hash, b: Bytes) {
         match b.first() {
             Some(&FOR_YOU) => self.sound(net, from, &b[1..]),
-            Some(&PASS_ON) if b.len() > 9 => {
+            Some(&how @ (PASS_ON | PASS_STREAM)) if b.len() > 9 => {
                 let to: Tag = b[1..9].try_into().expect("it is eight long");
                 if let Some(&[WISH, .., level]) = b.get(9..19).filter(|_| b.len() == 19) {
                     let mut s = self.state();
@@ -670,22 +675,20 @@ impl Hub {
                 }
                 // Only between devices that this one has a link to and knows.
                 let next = net.links().into_iter().find(|l| tag(&l.device()) == to && l.device() != from);
-                if let Some(l) = next {
+                if let Some(l) = next.filter(|l| how == PASS_ON || may_carry(l, Kind::Sound)) {
                     l.packet(b.slice(9..));
                 }
             }
             Some(&FAN_OUT) if b.len() > 12 => {
                 let call: Tag = b[1..9].try_into().expect("it is eight long");
                 let ([level, kind, too], rest) = ([b[9], b[10], b[11]], &b[12..]);
-                if usize::from(level) >= LEVELS {
-                    return;
-                }
+                let Some(k) = Kind::of(kind).filter(|_| usize::from(level) < LEVELS) else { return };
                 let to = self.state().listeners(call, &from, kind, level);
                 if too == 1 {
                     self.sound(net, from, rest);
                 }
                 let p: Bytes = [&[FOR_YOU][..], rest].concat().into();
-                for l in to.iter().filter_map(|d| net.link(d)) {
+                for l in to.iter().filter_map(|d| net.link(d)).filter(|l| may_carry(l, k)) {
                     l.packet(p.clone());
                 }
             }
@@ -820,7 +823,7 @@ impl Hub {
             }
             let b = Bytes::from(b);
             for d in next {
-                if let Some(l) = net.link(&d).filter(|l| !l.is_public()) {
+                if let Some(l) = net.link(&d).filter(|l| may_carry(l, Kind::Video)) {
                     let (b, about) = (b.clone(), pack(&About { to: To::You, ..a }));
                     tokio::spawn(async move {
                         let r = async {
@@ -870,6 +873,11 @@ fn fits(came: &[Option<Instant>; LEVELS], want: u8) -> u8 {
 
 /// Streams go after voice and before chat.
 const VIDEO: i32 = 20;
+
+/// The public relays are for everyone, so streams never go there, neither their pictures nor their sound.
+fn may_carry(l: &Link, kind: Kind) -> bool {
+    !matches!(kind, Kind::Sound | Kind::Video) || !l.is_public()
+}
 
 impl Route {
     fn hears(&self, kind: Kind) -> bool {
@@ -939,8 +947,7 @@ async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::R
             Path::Via(d) => (d, To::Device(tag(&r.to))),
             Path::Host(d) => (d, To::Everyone(too)),
         };
-        // The public relays are for everyone, so pictures never go there.
-        let Some(l) = net.link(&next).filter(|l| !l.is_public()) else { continue };
+        let Some(l) = net.link(&next).filter(|l| may_carry(l, Kind::Video)) else { continue };
         let about = pack(&About { call, by, level, key, to });
         let send = async {
             let mut s = l.stream(&about, VIDEO).await?;

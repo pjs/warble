@@ -73,6 +73,7 @@ impl Node {
             };
             // Who is in voice is told at once and signed. The rest only shares the room's key.
             self.signal(&id, &Signal::Beat(beat), news == Some(id));
+            self.tell_far(&id);
         }
     }
 
@@ -139,6 +140,7 @@ impl Node {
             if p.beats.len() != n {
                 self.dirty.rooms.insert(*id);
             }
+            p.far.retain(|_, (_, t)| t.elapsed() < AROUND);
         }
         Ok(())
     }
@@ -429,6 +431,10 @@ impl Node {
             }
             Signal::Suggest { to, command, param, text, options } if signed && to == self.me.id => {
                 self.tell(Event::Bots(crate::bots::Tell::Suggest { bot: who, command, param, text, options }));
+                Ok(())
+            }
+            Signal::Far(all) => {
+                self.on_far(room, from, all);
                 Ok(())
             }
             _ => Ok(()),

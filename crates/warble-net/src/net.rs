@@ -121,6 +121,8 @@ pub struct Request {
 
 struct Inner {
     device: Hash,
+    #[cfg(feature = "pretend")]
+    own: Hash,
     way: Mutex<Way>,
     conn: Connection,
     dialer: [u8; 32],
@@ -141,6 +143,10 @@ impl Link {
     }
 
     pub fn way(&self) -> Way {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_far(&self.0.own, &self.0.device) {
+            return Way::Relay;
+        }
         *self.0.way.lock().expect("nobody panics here")
     }
 
@@ -155,6 +161,10 @@ impl Link {
 
     /// Whether it goes over one of the public relays, and not over one that belongs to a room.
     pub fn is_public(&self) -> bool {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_far(&self.0.own, &self.0.device) {
+            return true;
+        }
         let paths = self.0.conn.paths();
         let p = paths.iter().find(|p| p.is_selected());
         p.is_some_and(|p| matches!(p.remote_addr(), TransportAddr::Relay(u) if crate::relay::is_public(u)))
@@ -590,6 +600,8 @@ impl Net {
         let dialer = if side == Side::Caller { self.0.address } else { peer.address };
         let link = Link(Arc::new(Inner {
             device: peer.device,
+            #[cfg(feature = "pretend")]
+            own: self.0.device,
             way: Mutex::new(way(&conn).unwrap_or_default()),
             conn,
             dialer,

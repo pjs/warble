@@ -12,6 +12,7 @@ use warble_core::api::{Notice, Showing};
 use warble_core::media::{Frame, Kind, Sink};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
+use warble_net::pretend::set_far;
 
 /// Remembers what was heard.
 #[derive(Default)]
@@ -188,6 +189,90 @@ fn a_crowd() {
     std::thread::sleep(Duration::from_millis(500));
     let got = others.map(|e| e.frames.lock().unwrap().len());
     assert!(got[0] == 0 && got[1] > 25 && got[2] == 0, "{got:?} of 30 pictures");
+}
+
+/// Shows something small for a second. Returns how many of 30 pictures each of the others saw.
+fn show(from: &Pc, first: u32, to: &[&Arc<Ear>]) -> Vec<usize> {
+    to.iter().for_each(|e| e.frames.lock().unwrap().clear());
+    for seq in first..first + 30 {
+        let f = Frame { level: 0, seq, key: seq == first, codec: 0, size: (96, 54), at: seq * 33, data: vec![7; 5000] };
+        from.core.media().send_video(&f);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    to.iter().map(|e| e.frames.lock().unwrap().len()).collect()
+}
+
+/// Nothing of a stream goes over a public relay, also not when someone else passes it on, and whoever watches is told.
+fn far_from(all: &mut [Pc; 3], room: Hash, [x, by, y]: [usize; 3]) {
+    let (who, [dx, db, dy]) = (all[x].id(), [x, by, y].map(|i| device(&all[i])));
+    let e = ear(&all[y]);
+    let layers = vec![(960, 540, 30, 1500)];
+    all[x].send(Cmd::Show(Some(Showing { title: "Editor".into(), sound: true, layers, ..Showing::default() })));
+    let far = |all: &mut [Pc; 3], yes: bool| {
+        all[y].until("they are told how far it is", |p| {
+            p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == who && t.shows.is_some() && t.far == yes)
+        });
+    };
+    set_far(dx, dy, true);
+    far(all, false);
+    all[y].send(Cmd::Watch { who, level: 0, plays: 0, on: true });
+    all[x].until("someone watches", |p| p.core.media().watched()[0].on);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(speak(&all[x], Kind::Voice, &[&e])[0] > 90);
+    let heard = speak(&all[x], Kind::Sound, &[&e]);
+    assert!(heard[0] > 90, "{heard:?} of 100");
+    let seen = show(&all[x], 0, &[&e]);
+    assert!(seen[0] > 25, "{seen:?} of 30");
+
+    // From one moment to the next, a public relay is part of that way, too.
+    set_far(db, dy, true);
+    let heard = speak(&all[x], Kind::Sound, &[&e]);
+    assert_eq!(heard, [0]);
+    assert_eq!(show(&all[x], 30, &[&e]), [0]);
+    far(all, true);
+    all[x].until("nobody gets it", |p| !p.core.media().watched()[0].on);
+    assert!(speak(&all[x], Kind::Voice, &[&e])[0] > 90);
+
+    // And it is gone again.
+    set_far(db, dy, false);
+    far(all, false);
+    all[x].until("someone watches", |p| p.core.media().watched()[0].on);
+    let heard = speak(&all[x], Kind::Sound, &[&e]);
+    assert!(heard[0] > 90, "{heard:?} of 100");
+}
+
+fn three_with_streams(new: fn(&str) -> Pc) -> ([Pc; 3], Hash) {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol"].map(new);
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids = all.each_ref().map(Pc::id);
+    all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    (all, room)
+}
+
+#[test]
+fn a_stream_that_someone_passes_on() {
+    let (mut all, room) = three_with_streams(Pc::person);
+    far_from(&mut all, room, [0, 1, 2]);
+}
+
+#[test]
+fn a_stream_that_the_host_passes_on() {
+    let (mut all, room) = three_with_streams(Pc::person_in_crowd);
+    let until = Instant::now() + Duration::from_secs(20);
+    while all.iter().filter(|p| p.core.media().is_host()).count() != 1 {
+        assert!(Instant::now() < until, "nobody hosts, or several do");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let host = all.iter().position(|p| p.core.media().is_host()).unwrap();
+    far_from(&mut all, room, [(host + 1) % 3, host, (host + 2) % 3]);
 }
 
 #[test]
