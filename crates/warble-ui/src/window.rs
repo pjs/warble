@@ -69,6 +69,9 @@ pub struct Spec {
     pub active: bool,
     /// Lets what is behind it show through.
     pub clear: bool,
+    /// Lets a blurred picture of what is behind it show through wherever nothing is drawn, the way the Mac's own windows
+    /// do, either light or dark. The other systems don't have that. A window has it from the start or not at all.
+    pub glass: Option<Glass>,
     /// Keeps the window out of screenshots and recordings.
     pub hidden_from_capture: bool,
     /// Floats over everything as a picture does: 16 to 9, and drawn to the edges of the screen when it is let go near
@@ -91,9 +94,23 @@ impl Default for Spec {
             visible: true,
             active: true,
             clear: false,
+            glass: None,
             hidden_from_capture: false,
             floats: false,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Glass {
+    Light,
+    Dark,
+}
+
+impl Spec {
+    /// Whether something can be seen through the parts of it where nothing is drawn.
+    fn sees_through(&self) -> bool {
+        self.clear || if cfg!(target_os = "macos") { self.glass.is_some() } else { cfg!(unix) }
     }
 }
 
@@ -217,12 +234,72 @@ struct Pane<P> {
     rests: Option<f64>,
     /// Since when it waits to be drawn.
     waits: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    blur: Option<Blur>,
 }
 
 impl<P> Pane<P> {
     fn draw_soon(&mut self) {
         self.waits.get_or_insert_with(Instant::now);
         self.window.request_redraw();
+    }
+}
+
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    // SAFETY: NSVisualEffectView may have subclasses, and this one has nothing to drop.
+    #[unsafe(super(objc2_app_kit::NSVisualEffectView))]
+    #[thread_kind = objc2::MainThreadOnly]
+    struct Backdrop;
+
+    impl Backdrop {
+        /// Clicks are for the window, never for what lies below it.
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _: objc2_foundation::NSPoint) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
+            None
+        }
+    }
+);
+
+/// The blurred picture of what is behind a window. It lies below everything that Warble draws.
+#[cfg(target_os = "macos")]
+struct Blur(objc2::rc::Retained<Backdrop>);
+
+#[cfg(target_os = "macos")]
+impl Blur {
+    fn new(w: &Window, look: Glass) -> Option<Self> {
+        use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
+        use objc2_app_kit::{
+            NSAutoresizingMaskOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSWindowOrderingMode,
+        };
+        let main = MainThreadMarker::new()?;
+        let RawWindowHandle::AppKit(h) = w.window_handle().ok()?.as_raw() else { return None };
+        // SAFETY: the view lives as long as its window, which is borrowed here.
+        let view = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+        // SAFETY: this is how a view is made, and the class adds nothing that has to be set.
+        let blur: objc2::rc::Retained<Backdrop> =
+            unsafe { msg_send![Backdrop::alloc(main), initWithFrame: view.bounds()] };
+        // The material for sidebars lets less through than the design asks for.
+        blur.setMaterial(NSVisualEffectMaterial::Popover);
+        blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        blur.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        // Warble draws on a layer of the view itself, which would be below all views in it.
+        blur.setWantsLayer(true);
+        blur.layer()?.setZPosition(-1.0);
+        view.addSubview_positioned_relativeTo(&blur, NSWindowOrderingMode::Below, None);
+        let blur = Self(blur);
+        blur.set(look);
+        Some(blur)
+    }
+
+    /// Warble can be dark while the system is light, and the other way round.
+    fn set(&self, look: Glass) {
+        use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+        // SAFETY: both names are constants of the system.
+        let name = unsafe { if look == Glass::Dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
+        self.0.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
     }
 }
 
@@ -483,7 +560,7 @@ impl<P: Program> Runner<P> {
                 }
                 Edges::Bare => a.with_decorations(false).with_has_shadow(!spec.clear),
             };
-            a = a.with_transparent(spec.clear).with_accepts_first_mouse(true);
+            a = a.with_transparent(spec.sees_through()).with_accepts_first_mouse(true);
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -506,6 +583,8 @@ impl<P: Program> Runner<P> {
         if spec.edges == Edges::Own {
             tall_bar(&window);
         }
+        #[cfg(target_os = "macos")]
+        let blur = spec.glass.and_then(|g| Blur::new(&window, g));
         let window = Arc::new(window);
         let instance = self.instance.get_or_insert_with(|| {
             let mut d = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
@@ -527,8 +606,7 @@ impl<P: Program> Runner<P> {
             .or_else(|| caps.formats.first().copied())
             .ok_or("the window can't be drawn to")?;
         let clear = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied];
-        let see_through = spec.clear || cfg!(all(unix, not(target_os = "macos")));
-        let alpha = clear.into_iter().find(|m| see_through && caps.alpha_modes.contains(m));
+        let alpha = clear.into_iter().find(|m| spec.sees_through() && caps.alpha_modes.contains(m));
         let size = window.inner_size();
         let plain = format.remove_srgb_suffix();
         let config = wgpu::SurfaceConfiguration {
@@ -568,6 +646,8 @@ impl<P: Program> Runner<P> {
             untold: true,
             rests: None,
             waits: None,
+            #[cfg(target_os = "macos")]
+            blur,
             window,
         };
         self.panes.insert(name.to_owned(), pane);
@@ -609,6 +689,10 @@ impl<P: Program> Runner<P> {
             }
             if was.full != now.full {
                 w.set_fullscreen(now.full.then_some(Fullscreen::Borderless(None)));
+            }
+            #[cfg(target_os = "macos")]
+            if let (Some(p), Some(look)) = (&p.blur, now.glass.filter(|_| was.glass != now.glass)) {
+                p.set(look);
             }
             if was.hidden_from_capture != now.hidden_from_capture {
                 w.set_content_protected(now.hidden_from_capture);
@@ -735,11 +819,7 @@ impl<P: Program> Runner<P> {
             }
             Got::Timeout | Got::Occluded => return,
         };
-        let back = if p.spec.clear || cfg!(all(unix, not(target_os = "macos"))) {
-            Color::CLEAR
-        } else {
-            self.program.back(name)
-        };
+        let back = if p.spec.sees_through() { Color::CLEAR } else { self.program.back(name) };
         gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back);
         p.window.pre_present_notify();
         gpu.queue.present(frame);
