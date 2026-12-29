@@ -76,6 +76,11 @@ impl App {
             // The same key again means that the desktop should think again.
             self.send(Cmd::AskKeys);
         }
+        let other = self.prefs.keys.iter().find(|(n, k)| *n != which && !key.is_empty() && k == key).map(|k| k.0);
+        if let Some(n) = other {
+            let name = crate::view::settings::key_name(n);
+            self.toast(t!("{name} has no shortcut any more", name = name)).icon = Some("keyboard");
+        }
         self.set(|p| {
             for (n, k) in &mut p.keys {
                 if *n == which {
@@ -100,7 +105,11 @@ impl App {
         let chat = self.view == View::App && (self.room(&self.cur).is_some() || self.cur.starts_with('@'));
         let set = |a: &Self, c: &Cx, n: &str| !a.key(n).is_empty() && c.is(a.key(n));
         // A desktop that gives out the shortcuts keeps their keys to itself. Those that it didn't give out work here.
-        let here = |a: &Self, n: &str| a.desk_keys.is_some() && a.desk_gave(n).is_none_or(str::is_empty);
+        // Outside of voice nobody else listens for them.
+        let here = |a: &Self, n: &str| {
+            let none = a.desk_keys.is_some() && a.desk_gave(n).is_none_or(str::is_empty);
+            none || a.voice.is_none() && a.call.is_none()
+        };
         if c.is("Ctrl+K") {
             self.open_search(c, None);
         } else if c.is("Ctrl+F") {
@@ -128,6 +137,15 @@ impl App {
             let at = all.iter().position(|x| *x == self.cur);
             let by = if c.is("Alt+Down") { 1 } else { all.len() - 1 };
             self.go(&all[at.map_or(0, |i| (i + by) % all.len())]);
+        } else if chat
+            && !c.typing
+            && c.is("Ctrl+V")
+            && self.dlg.is_none()
+            && self.menu.is_none()
+            && self.full.is_none()
+        {
+            c.focus("composer");
+            c.ask(warble_ui::Ask::Paste);
         } else if chat && !c.typing && self.dlg.is_none() && self.menu.is_none() && self.full.is_none() {
             // Typing anywhere writes a message.
             let text = c.press.as_ref().and_then(|p| p.text.clone()).filter(|t| t != " ");

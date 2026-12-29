@@ -205,10 +205,20 @@ impl App {
 
     /// The button in the top bar.
     pub fn toggle_streams(&mut self) {
+        let alone = !self.panel && !self.mirror && self.streams() && !self.others_stream();
         match &mut self.grid {
             Some(g) if g.hidden => g.hidden = false,
             Some(_) => self.streams_back(),
+            None if alone => self.show_self(),
             None => self.toggle_panel(),
+        }
+    }
+
+    /// Whether someone else shares something where you are looking.
+    fn others_stream(&self) -> bool {
+        match self.with(&self.cur) {
+            Some(u) => self.stream(&u).is_some(),
+            None => self.live(&self.cur).iter().any(|u| &**u != ME),
         }
     }
 

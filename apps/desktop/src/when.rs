@@ -252,7 +252,9 @@ pub fn whole_days(ms: u64) -> String {
 /// How big a file is.
 pub fn size(bytes: u64) -> String {
     let b = bytes as f64;
-    if b < 1e6 {
+    if bytes == 0 {
+        "0 KB".into()
+    } else if b < 1e6 {
         format!("{} KB", (b / 1e3).round().max(1.0))
     } else if b < 1e9 {
         let m = b / 1e6;

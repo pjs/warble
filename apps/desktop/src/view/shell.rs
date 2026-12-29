@@ -367,7 +367,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
                     .kid(conn),
             )
             .kid(share_button(a))
-            .kid(with_key(a, hang_up(t!("Leave voice"), t!("Leave")), "Ctrl+Shift+L"))
+            .kid(with_key(a, hang_up(t!("Leave voice"), t!("Leave")), a.key("Leave voice")))
             .kid(mic_row(a)),
     )
 }
@@ -399,7 +399,7 @@ pub fn share_button(a: &App) -> El<App> {
                 a.items(c, items, Open { up: true, ..Open::default() });
             })
         }
-        None => with_key(a, ib("monitor-up", t!("Share screen")), "Ctrl+Shift+S").click(|a, c| a.open_share(c)),
+        None => with_key(a, ib("monitor-up", t!("Share screen")), a.key("Share screen")).click(|a, c| a.open_share(c)),
     }
 }
 
@@ -496,7 +496,7 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
             let items = device_items(a, true);
             a.items(c, items, Open::default());
         });
-    let mic = if bad { mic } else { with_key(a, mic, "Ctrl+Shift+M") };
+    let mic = if bad { mic } else { with_key(a, mic, a.key("Mute")) };
     let ear =
         ib(if a.deaf { "headphone-off" } else { "headphones" }, if a.deaf { t!("Undeafen") } else { t!("Deafen") })
             .cls_if(a.deaf, "off")
@@ -506,7 +506,7 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
                 let items = device_items(a, false);
                 a.items(c, items, Open::default());
             });
-    let ear = with_key(a, ear, "Ctrl+Shift+D");
+    let ear = with_key(a, ear, a.key("Deafen"));
     let gear = with_key(a, ib("settings", t!("Settings")), "Ctrl+,")
         .cls_if(a.view == View::Settings, "on")
         .click(|a, _| if a.view == View::Settings { a.view = View::App } else { a.settings("profile") });

@@ -577,6 +577,8 @@ pub struct Chat {
     /// Messages that name you.
     pub at: u32,
     pub msgs: Vec<Msg>,
+    /// Older ones are there, but not loaded.
+    pub more: bool,
     /// The first message you had not read when you last looked.
     pub new: Option<Id>,
     /// Older messages that came in late: how many, from whom, and the first of them.

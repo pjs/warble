@@ -121,11 +121,10 @@ impl Foot {
 
     pub fn ok(self, d: Dialog, label: String, f: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
         let skip = self.skip.unwrap_or_else(|| act(|a, _| a.shut()));
-        d.foot(self.left)
-            .foot(span("f1"))
-            .foot(btn("g", self.no).click(move |a, c| skip(a, c)))
-            .foot(btn(self.class, label).attr("id", "ok").disabled(self.off).click(f))
-            .show()
+        let ok = btn(self.class, label).attr("id", "ok").disabled(self.off).click(f);
+        // Enter says yes, but never to something that can't be undone.
+        let ok = if self.class == "p" && !self.off { ok.attr("data-first", "1") } else { ok };
+        d.foot(self.left).foot(span("f1")).foot(btn("g", self.no).click(move |a, c| skip(a, c))).foot(ok).show()
     }
 }
 
@@ -241,7 +240,10 @@ fn new(a: &App, join: bool, name: &str, icon: &Portrait, link: &str) -> El<App> 
         &join,
         vec![(false, t!("Create"), None), (true, t!("Join with an invite"), None)],
         t!("New or join"),
-        |a, j| dlg!(a, Dlg::New { join, .. } => *join = j),
+        |a, j| {
+            dlg!(a, Dlg::New { join, .. } => *join = j);
+            a.asks.push(warble_ui::Ask::Focus("first".into(), false));
+        },
     );
     let d = dialog(title, 440.0).kid(div("").kid(tabs));
     if !join {
@@ -476,7 +478,10 @@ pub fn invites(a: &App, room: &Id, size: f32) -> Vec<El<App>> {
                         .kid(div("").kid(if &*i.by == ME { t!("Yours") } else { a.name(&i.by) }))
                         .kid(div("ld").kid(words)),
                 )
-                .kid(btn("s g dt", t!("Turn off")).click(move |a, _| a.turn_off_invite(&r, &id)))
+                .kid(
+                    (&*i.by == ME || a.admin(room))
+                        .then(|| btn("s g dt", t!("Turn off")).click(move |a, _| a.turn_off_invite(&r, &id))),
+                )
         })
         .collect()
 }
@@ -533,6 +538,7 @@ fn switch(a: &App, to: Option<&Place>, call: Option<&Id>) -> El<App> {
     } else {
         t!("You’ll leave voice in {name}.", name = a.voice.as_ref().map(place).unwrap_or_default())
     };
+    let text = if a.streams() { format!("{text} {}", t!("Your screen won’t be shared any more.")) } else { text };
     let title = match (to, call) {
         (_, Some(u)) => t!("Call {name}?", name = a.name(u)),
         (Some(p), _) => t!("Switch to {name}?", name = place(p)),
@@ -1529,6 +1535,7 @@ fn address() -> El<App> {
     Foot::new().ok(d, t!("Change address"), |a, c| {
         a.lock(c, t!("Warble wants to change this device’s address."), |a, _| {
             a.send(Cmd::NewAddress);
+            a.shut();
             a.toast(t!("This device has a new address")).icon = Some("check");
         });
     })

@@ -482,6 +482,7 @@ impl Live {
         c.msgs = msgs;
         (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
         c.new = v.new.map(|h| h.hex().into());
+        c.more = v.more;
         c.late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
         c.flood = v.flood.as_ref().map(|h| self.ids.person(h));
         c.old = v.old.as_ref().map(|h| self.ids.person(h));

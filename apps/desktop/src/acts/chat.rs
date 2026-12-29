@@ -262,6 +262,7 @@ impl App {
                 return self.pick_command(c, bot, x, Some(first).filter(|f| !f.is_empty()));
             }
         }
+        let text = emoji::fill(&text, &self.own_emoji(&id));
         let files = conv.files.iter().map(|f| f.path.clone()).collect();
         if !self.send(Cmd::Post { chat: id.clone(), text: text.clone(), re: conv.reply.clone(), files }) {
             let files = conv
@@ -320,9 +321,15 @@ impl App {
         c.ask(Ask::Select("edit".into(), end..end));
     }
 
+    /// What a room calls its own emoji.
+    fn own_emoji(&self, chat: &str) -> Vec<String> {
+        self.room(chat).map(|r| r.emoji.iter().map(|e| e.name.clone()).collect()).unwrap_or_default()
+    }
+
     pub fn save_edit(&mut self, c: &mut Cx) {
         let Some((msg, text)) = self.edit.take() else { return };
-        let (chat, text) = (self.cur.clone(), text.trim().to_owned());
+        let chat = self.cur.clone();
+        let text = emoji::fill(text.trim(), &self.own_emoji(&chat));
         c.focus("composer");
         if text.is_empty() {
             return self.ask(c, Dlg::DeleteMessage { chat, msg });

@@ -3,6 +3,7 @@
 
 //! The standard emoji, by name and by kind.
 
+use crate::format::Piece;
 use emojis::{Emoji, Group, UnicodeVersion};
 
 use crate::t;
@@ -24,19 +25,51 @@ fn short(e: &'static Emoji) -> &'static str {
     e.shortcode().unwrap_or_else(|| e.name())
 }
 
-/// Emoji whose name has these letters in it, the ones that start with them first.
+/// Emoji whose name has these letters in it: first the one that is called just that, then the ones that start with them.
 pub fn find(text: &str, most: usize) -> Vec<&'static Emoji> {
     let text = text.to_lowercase();
-    let mut all: Vec<(usize, &Emoji)> = emojis::iter()
+    let mut all: Vec<((bool, usize, usize), &Emoji)> = emojis::iter()
         .filter(is_known)
         .filter_map(|e| {
-            let in_code = e.shortcodes().filter_map(|c| c.find(&text)).min();
-            let in_name = e.name().find(&text).map(|n| n + 1);
-            Some((in_code.into_iter().chain(in_name).min()?, e))
+            let of = |name: &str, more| name.find(&text).map(|at| (name.len() > text.len(), at + more, name.len()));
+            let in_code = e.shortcodes().filter_map(|c| of(c, 0));
+            Some((in_code.chain(of(e.name(), 1)).min()?, e))
         })
         .collect();
     all.sort_by_key(|(at, _)| *at);
     all.into_iter().map(|(_, e)| e).take(most).collect()
+}
+
+/// Puts emoji where their names stand between colons, except in code and links. A room's own ones keep their names.
+pub fn fill(text: &str, own: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, part) in text.split("```").enumerate() {
+        if i > 0 {
+            out.push_str("```");
+        }
+        for (r, piece) in crate::format::pieces(part, &[]) {
+            let part = &part[r];
+            if i % 2 == 1 || matches!(piece, Piece::Code | Piece::Link) {
+                out.push_str(part);
+                continue;
+            }
+            let mut rest = part;
+            while let Some(at) = rest.find(':') {
+                let (before, name) = (&rest[..=at], &rest[at + 1..]);
+                let name = name.split_once(':').map(|(n, _)| n).filter(|n| !own.iter().any(|o| o == n));
+                if let Some((n, e)) = name.and_then(|n| Some((n, emojis::get_by_shortcode(n)?))) {
+                    out.push_str(&before[..at]);
+                    out.push_str(e.as_str());
+                    rest = &rest[at + n.len() + 2..];
+                } else {
+                    out.push_str(before);
+                    rest = &rest[at + 1..];
+                }
+            }
+            out.push_str(rest);
+        }
+    }
+    out
 }
 
 pub fn groups() -> Vec<(String, Vec<&'static str>)> {
@@ -64,5 +97,18 @@ mod tests {
         assert!(find("zzzz", 5).is_empty());
         assert_eq!(find("bird", 5)[0].as_str(), "🐦");
         assert!(!groups()[0].1.contains(&"\u{1faeb}"));
+        assert_eq!(find("fire", 5)[0].as_str(), "🔥");
+        assert_eq!(find("heart", 5)[0].as_str(), "❤️");
+    }
+
+    #[test]
+    fn names_become_emoji() {
+        let own = ["tada".to_owned(), "owl".to_owned()];
+        assert_eq!(fill("so :fire: and **:+1:**, :owl:", &own), "so 🔥 and **👍**, :owl:");
+        assert_eq!(fill(":tada:", &own), ":tada:");
+        assert_eq!(fill(":tada::tada:", &[]), "🎉🎉");
+        for same in ["at 10:30:45", "`:fire:`", "```\n:fire:\n```", "https://a.example/:fire:", ":", "::", "a: b :c"] {
+            assert_eq!(fill(same, &[]), same);
+        }
     }
 }

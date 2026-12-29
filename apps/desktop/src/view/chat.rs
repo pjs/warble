@@ -465,6 +465,18 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
                 .kid(span("el").kid(format::line(r)))
                 .click(move |a, cx| a.jump(cx, &c, &id)),
         );
+    } else if let Some(id) = m.re.clone() {
+        let c = chat.clone();
+        inner = inner.kid(if conv.more {
+            button("rp")
+                .key("re")
+                .label(t!("Jump to the message"))
+                .kid(span("el").kid(t!("An earlier message")))
+                .click(move |a, cx| a.jump(cx, &c, &id))
+        } else {
+            // It was deleted, or it is from before you came.
+            div("rp").key("re").kid(span("el").kid(t!("The original message isn’t here")))
+        });
     }
     if first {
         inner = inner.kid(
@@ -1478,7 +1490,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
             button("send")
                 .label(t!("Send"))
                 .tip(t!("Send"))
-                .attr("data-key", a.keys("Enter"))
+                .attr("data-key", a.keys(if a.prefs.enter_sends { "Enter" } else { "Ctrl+Enter" }))
                 .attr("data-keep-focus", "")
                 .disabled(!ready)
                 .kid(ic_w(if ready { "arrow-up" } else { "corner-down-left" }, 18.0, if ready { 2.0 } else { 1.55 }))

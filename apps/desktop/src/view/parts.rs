@@ -25,7 +25,7 @@ pub fn ib_s(icon: &'static str, size: f32, label: impl Into<String>) -> El<App> 
 
 /// The shortcut that is shown next to a label.
 pub fn with_key(a: &App, e: El<App>, key: &str) -> El<App> {
-    e.attr("data-key", a.keys(key))
+    if key.is_empty() { e } else { e.attr("data-key", a.keys(key)) }
 }
 
 pub fn pressed(e: El<App>, on: bool) -> El<App> {

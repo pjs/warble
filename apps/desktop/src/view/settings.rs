@@ -759,7 +759,7 @@ fn voice(a: &App) -> El<App> {
 }
 
 /// What a shortcut is called in your language.
-fn key_name(k: &str) -> String {
+pub fn key_name(k: &str) -> String {
     match k {
         "Push to talk" => t!("Push to talk"),
         "Talk to the room" => t!("Talk to the room"),
