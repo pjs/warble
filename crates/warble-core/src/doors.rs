@@ -518,7 +518,8 @@ impl Node {
     /// The last invite of this kind that was made here, if it is less than a day old and still works.
     fn last_invite(&self, room: &Hash, history: bool) -> Option<RoomLink> {
         let l = self.store.get::<RoomLink>(&made(room, history)).ok()??;
-        let i = self.list(room)?.invites.get(&RoomLink::id(&l.secret))?;
+        let list = self.list(room)?;
+        let i = list.invites.get(&RoomLink::id(&l.secret))?;
         let fresh = l.until > clock() + WEEK - DAY;
         (fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
     }

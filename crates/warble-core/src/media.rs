@@ -210,15 +210,66 @@ impl Frame {
 
 /// How well sounds arrive from one other device.
 struct Ear {
-    first: u32,
-    top: u32,
+    /// The unit that comes after the newest packet, and whether silence follows it.
+    next: u32,
+    quiet: bool,
     got: u32,
+    lost: u32,
     since: Instant,
     /// The best level the way carries, and how long things have been good.
     level: u8,
     good: u32,
     /// Who hands the packets over.
     by: Hash,
+}
+
+impl Ear {
+    fn new(by: Hash) -> Self {
+        Self { next: 0, quiet: true, got: 0, lost: 0, since: Instant::now(), level: 0, good: 0, by }
+    }
+
+    /// Counts a packet that holds this many units, and those that are missing before it. The numbers run on while
+    /// someone is silent, so not every gap is a loss.
+    fn take(&mut self, seq: u32, long: u32, last: bool) {
+        self.got += 1;
+        if seq < self.next && self.next - seq < 100 {
+            // It was taken for lost.
+            self.lost = self.lost.saturating_sub(1);
+            return;
+        }
+        let gap = seq.saturating_sub(self.next) / long;
+        if !self.quiet && gap <= 30 {
+            self.lost += gap;
+        }
+        (self.next, self.quiet) = (seq.saturating_add(long), last);
+    }
+
+    /// Which level the way can carry, once there is enough to tell.
+    fn judge(&mut self, slow: bool, now: Instant) -> Option<u8> {
+        let all = self.got + self.lost;
+        if now - self.since < Duration::from_secs(2) || all < 50 {
+            return None;
+        }
+        let lost = self.lost as f32 / all as f32;
+        let want = if lost > 0.12 || slow {
+            2
+        } else if lost > 0.015 {
+            1
+        } else {
+            0
+        };
+        // It gets worse at once and better only after a while.
+        if want >= self.level {
+            (self.level, self.good) = (want, 0);
+        } else {
+            self.good += 1;
+            if self.good >= 5 {
+                (self.level, self.good) = (self.level - 1, 0);
+            }
+        }
+        (self.got, self.lost, self.since) = (0, 0, now);
+        Some(self.level)
+    }
 }
 
 /// One device that watches this one.
@@ -731,7 +782,7 @@ impl Hub {
             return;
         }
         if kind == Kind::Voice {
-            self.judge(net, by, from, level, seq);
+            self.judge(net, by, from, level, seq, warble_voice::jitter::ends(data));
         }
         if let Some(k) = self.sink() {
             k.sound(&from, kind, level, seq, data);
@@ -739,44 +790,16 @@ impl Hub {
     }
 
     /// Works out how well someone's voice arrives, and tells them which level the way can carry.
-    fn judge(&self, net: &Net, by: Hash, from: Hash, level: u8, seq: u32) {
+    fn judge(&self, net: &Net, by: Hash, from: Hash, level: u8, seq: u32, last: bool) {
         let mut s = self.state();
         let Some(me) = s.me else { return };
         let Some(c) = &mut s.call else { return };
-        let now = Instant::now();
-        let new = || Ear { first: seq, top: seq, got: 0, since: now, level: 0, good: 0, by };
-        let e = c.ears.entry(from).or_insert_with(new);
-        (e.top, e.got, e.by) = (e.top.max(seq), e.got + 1, by);
-        // Two seconds are enough to tell, and a start after silence begins anew.
-        if seq > e.top.saturating_add(500) || seq < e.first {
-            *e = new();
-            return;
-        }
-        if now - e.since < Duration::from_secs(2) {
-            return;
-        }
-        let step = if level == 2 { 2 } else { 1 };
-        let sent = ((e.top - e.first) / step + 1).max(1);
-        let lost = 1.0 - (e.got as f32 / sent as f32).min(1.0);
+        let e = c.ears.entry(from).or_insert_with(|| Ear::new(by));
+        e.by = by;
+        e.take(seq, if level == 2 { 2 } else { 1 }, last);
         let slow = net.link(&by).is_some_and(|l| l.delay() > Duration::from_millis(120));
-        let want = if lost > 0.12 || slow {
-            2
-        } else if lost > 0.015 {
-            1
-        } else {
-            0
-        };
-        // It gets worse at once and better only after a while.
-        if want >= e.level {
-            (e.level, e.good) = (want, 0);
-        } else {
-            e.good += 1;
-            if e.good >= 5 {
-                (e.level, e.good) = (e.level - 1, 0);
-            }
-        }
-        (e.first, e.top, e.got, e.since) = (seq + 1, seq + 1, 0, now);
-        let wish = [&[WISH][..], &tag(&me), &[e.level]].concat();
+        let Some(level) = e.judge(slow, Instant::now()) else { return };
+        let wish = [&[WISH][..], &tag(&me), &[level]].concat();
         let route = c.routes.iter().find(|r| r.to == from).map(|r| r.path.clone());
         drop(s);
         self.answer(net, &from, route.as_ref(), wish);
@@ -976,6 +999,38 @@ mod tests {
         assert_eq!(read_head(&b[..5]), None);
         let f = Frame { level: 2, seq: 9, key: true, codec: 1, size: (1920, 1080), at: 5, data: vec![1, 2, 3] };
         assert_eq!(Frame::read(&f.write()), Some(f));
+    }
+
+    #[test]
+    fn silence_is_no_loss() {
+        let later = Instant::now() + Duration::from_secs(5);
+        let mut e = Ear::new(Hash([1; 48]));
+        // Three sentences with pauses between them.
+        for (from, to) in [(1000, 1040), (1060, 1100), (1900, 1950)] {
+            (from..=to).for_each(|n| e.take(n, 1, n == to));
+        }
+        assert_eq!((e.got, e.lost), (133, 0));
+        assert_eq!(e.judge(false, later), Some(0));
+        assert_eq!(e.judge(false, later), None, "there is nothing new");
+        // Every fifth one gets lost, and two come in the wrong order.
+        for n in (2000..2100).filter(|n| n % 5 != 3) {
+            e.take(
+                if n == 2020 {
+                    2021
+                } else if n == 2021 {
+                    2020
+                } else {
+                    n
+                },
+                1,
+                false,
+            );
+        }
+        assert!((18..=20).contains(&e.lost), "{}", e.lost);
+        assert_eq!(e.judge(false, later + Duration::from_secs(3)), Some(2));
+        // Light packets hold two units.
+        (0..100).for_each(|n| e.take(2100 + n * 2, 2, false));
+        assert_eq!(e.lost, 0);
     }
 
     #[test]
