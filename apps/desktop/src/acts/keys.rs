@@ -5,7 +5,8 @@
 
 use warble_ui::{Cx, Key};
 
-use crate::app::{App, DeskKeys, View, act, dm};
+use crate::app::{Act, App, DeskKeys, View, act, dm};
+use crate::cmd::Cmd;
 use crate::model::Id;
 use crate::t;
 
@@ -23,17 +24,40 @@ impl App {
         let now = DeskKeys { keys, opens };
         let new = none(&now) && !self.desk_keys.as_ref().is_some_and(none);
         self.desk_keys = Some(now);
-        if self.prefs.push && new {
-            let t = self.toast(t!("Your desktop gave push to talk no key"));
-            t.more = t!("Nobody hears you until it has one.");
-            (t.icon, t.bad) = (Some("mic-off"), true);
-            t.button = Some((t!("Settings"), act(|a, _| a.settings("keys"))));
+        if new {
+            self.check_talk_key();
         }
+    }
+
+    /// Says so when nobody can hear you because push to talk has no key.
+    pub fn check_talk_key(&mut self) {
+        if !self.prefs.push {
+            return;
+        }
+        let (text, button): (String, (String, Act)) = if self.key("Push to talk").is_empty() {
+            (t!("Push to talk has no key yet"), (t!("Settings"), act(|a, _| a.settings("keys"))))
+        } else if self.desk_gave("Push to talk") == Some("") {
+            let again = act(|a: &mut Self, _: &mut Cx| {
+                a.send(Cmd::AskKeys);
+            });
+            (t!("Your desktop gave push to talk no key"), (t!("Ask again"), again))
+        } else {
+            return;
+        };
+        let t = self.toast(text);
+        t.more = t!("Nobody hears you until it has one.");
+        (t.icon, t.bad) = (Some("mic-off"), true);
+        t.button = Some(button);
+    }
+
+    /// What the desktop made of a shortcut that it was asked for. That is nothing if it has no key.
+    fn desk_gave(&self, name: &str) -> Option<&str> {
+        self.desk_keys.as_ref()?.keys.iter().find(|(n, _)| *n == name).map(|(_, k)| &**k)
     }
 
     /// What the desktop made of a shortcut, if that isn't what was chosen here.
     pub fn by_desk(&self, name: &str) -> Option<String> {
-        let (_, theirs) = self.desk_keys.as_ref()?.keys.iter().find(|(n, _)| *n == name)?;
+        let theirs = self.desk_gave(name)?;
         if theirs.is_empty() {
             return Some(t!("Your desktop gave it no key."));
         }
@@ -48,6 +72,10 @@ impl App {
     /// A key was pressed for the shortcut that is being recorded.
     pub fn captured(&mut self, key: &str) {
         let Some(which) = self.capture.take() else { return };
+        if !key.is_empty() && key == self.key(which) && self.desk_gave(which) == Some("") {
+            // The same key again means that the desktop should think again.
+            self.send(Cmd::AskKeys);
+        }
         self.set(|p| {
             for (n, k) in &mut p.keys {
                 if *n == which {
@@ -71,6 +99,8 @@ impl App {
         }
         let chat = self.view == View::App && (self.room(&self.cur).is_some() || self.cur.starts_with('@'));
         let set = |a: &Self, c: &Cx, n: &str| !a.key(n).is_empty() && c.is(a.key(n));
+        // A desktop that gives out the shortcuts keeps their keys to itself. Those that it didn't give out work here.
+        let here = |a: &Self, n: &str| a.desk_keys.is_some() && a.desk_gave(n).is_none_or(str::is_empty);
         if c.is("Ctrl+K") {
             self.open_search(c, None);
         } else if c.is("Ctrl+F") {
@@ -81,6 +111,10 @@ impl App {
         } else if c.is("Ctrl+,") {
             self.dlg = None;
             self.settings("profile");
+        } else if set(self, c, "Mute") && here(self, "Mute") {
+            self.toggle_mute();
+        } else if set(self, c, "Deafen") && here(self, "Deafen") {
+            self.toggle_deaf();
         } else if set(self, c, "Leave voice") {
             self.leave();
         } else if set(self, c, "Share screen") {

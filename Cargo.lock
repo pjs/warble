@@ -9853,6 +9853,7 @@ dependencies = [
  "block2 0.6.2",
  "dispatch2",
  "fast_image_resize",
+ "futures-util",
  "libc",
  "objc2 0.6.5",
  "objc2-core-audio-types",

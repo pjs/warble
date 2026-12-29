@@ -54,6 +54,10 @@ impl Keys {
         self.0.record(on);
     }
 
+    pub fn ask_again(&mut self) {
+        self.0.ask_again();
+    }
+
     pub fn open_desktop(&mut self) {
         self.0.open_desktop();
     }

@@ -14,6 +14,7 @@ default = ["capture"]
 # Finding and capturing what is on this computer's screens. A bot only watches.
 capture = [
     "dep:ashpd",
+    "dep:futures-util",
     "dep:block2",
     "dep:dispatch2",
     "dep:objc2",
@@ -51,6 +52,7 @@ rav1d = { version = "=1.1.0", default-features = false, features = ["bitdepth_8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", optional = true, default-features = false, features = ["tokio", "screencast"] }
+futures-util = { version = "0.3", optional = true, default-features = false }
 pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }
 tokio = { version = "1", optional = true, features = ["rt", "macros"] }
 x11rb = { version = "0.14", optional = true, features = ["composite", "randr", "shm", "xfixes"] }

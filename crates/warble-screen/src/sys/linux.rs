@@ -8,6 +8,7 @@ use std::sync::{Arc, mpsc};
 
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use futures_util::StreamExt as _;
 
 use super::pipes::{self, From};
 use super::x11;
@@ -40,7 +41,7 @@ pub fn list() -> Res<Vec<Found>> {
 
 pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
     if what.id == PICK || system_picks() {
-        let p = pick(what.cursor)?;
+        let p = pick(what.cursor, slot.clone())?;
         let video = pipes::watch(p.remote, p.node, slot)?;
         // The desktop doesn't say whose window it is, so all sound but Warble's goes along.
         let sound = pipes::listen(From::All, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();
@@ -73,7 +74,7 @@ impl Drop for Session {
 }
 
 /// Asks the desktop to let the person pick something. It answers when they have.
-fn pick(cursor: bool) -> Res<Picked> {
+fn pick(cursor: bool, slot: Arc<Slot>) -> Res<Picked> {
     let (tx, rx) = mpsc::channel();
     let (end, ended) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
@@ -107,8 +108,20 @@ fn pick(cursor: bool) -> Res<Picked> {
                 match ask.await {
                     Ok((session, Some(node), remote)) => {
                         let _ = tx.send(Ok((node, remote)));
-                        let _ = ended.await;
-                        let _ = session.close().await;
+                        // The desktop has a button of its own to stop it, and it ends when the shared window closes.
+                        let closed = async {
+                            match session.receive_closed().await {
+                                Ok(mut c) => drop(c.next().await),
+                                Err(e) => {
+                                    tracing::warn!("nobody will hear when the desktop stops the stream: {e}");
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = ended => drop(session.close().await),
+                            () = closed => slot.end("the desktop stopped it"),
+                        }
                     }
                     Ok((_, None, _)) => drop(tx.send(Err("nothing was picked".into()))),
                     Err(e) => drop(tx.send(Err(e.to_string()))),

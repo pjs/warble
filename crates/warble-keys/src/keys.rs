@@ -174,6 +174,12 @@ impl Keys {
         self.plan = p;
     }
 
+    /// Asks the desktop for the shortcuts once more, although it has said no to the same ones.
+    pub fn ask_again(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.sys.ask_again(&self.plan);
+    }
+
     /// Lets the desktop show its own list of the shortcuts, to change them there.
     pub fn open_desktop(&mut self) {
         #[cfg(target_os = "linux")]
@@ -288,6 +294,12 @@ mod linux {
                 Self::X11(x) => x.plan(p),
                 Self::Portal(x) => x.plan(p),
                 Self::Nothing => {}
+            }
+        }
+
+        pub fn ask_again(&mut self, p: &Plan) {
+            if let Self::Portal(x) = self {
+                x.ask_again(p);
             }
         }
 

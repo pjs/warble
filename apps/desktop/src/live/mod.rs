@@ -61,7 +61,8 @@ pub enum Wake {
     Picture(Key, Result<Vec<Image>, Fail>),
     Sound(warble_voice::News),
     /// The stream from this computer.
-    Share(warble_screen::News),
+    /// The number says which of the streams it is about.
+    Share(u64, warble_screen::News),
     System(os::News),
     Spelled(Vec<warble_spell::Checked>),
     Tube(warble_embed::News),
@@ -151,6 +152,10 @@ pub struct Live {
     used: Vec<api::FileUse>,
     share: Option<warble_screen::Share>,
     showing: Option<api::Showing>,
+    /// Which stream `share` is.
+    shared: u64,
+    /// The one that is to take its place, once the person has picked something.
+    coming: Option<talk::Coming>,
     clips: HashMap<(Id, usize), Arc<Clip>>,
     /// What the files in the message boxes are.
     probed: HashMap<PathBuf, FileKind>,
@@ -258,6 +263,8 @@ impl App {
             used: vec![],
             share: None,
             showing: None,
+            shared: 0,
+            coming: None,
             clips: HashMap::new(),
             probed: HashMap::new(),
             opening: HashMap::new(),
@@ -473,7 +480,7 @@ impl Live {
                 self.fresh_picture(a, &k);
             }
             Wake::Sound(n) => self.on_sound(a, n),
-            Wake::Share(n) => self.on_share(a, n),
+            Wake::Share(no, n) => self.on_share(a, no, n),
             Wake::System(n) => self.on_system(a, n),
             Wake::Tube(n) => self.on_tube(a, n),
             Wake::Spelled(w) => a.spelled.extend(w.into_iter().map(|w| (w.word, w.wrong))),

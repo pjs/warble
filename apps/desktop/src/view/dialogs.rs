@@ -1656,7 +1656,7 @@ fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
         Portrait::Own(p, _) => own_emoji(name, p).css("width:48px;height:48px"),
         _ => ic_w("image-plus", 24.0, 1.55),
     };
-    let r = room.clone();
+    let (r, r2) = (room.clone(), room.clone());
     let d = dialog(t!("Add an emoji"), 400.0).kid(
         div("row")
             .css("gap:16px;margin-top:6px")
@@ -1667,7 +1667,7 @@ fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
                     .kid(show)
                     .click(|a, _| a.pick_picture(|a, p| dlg!(a, Dlg::NewEmoji { face, .. } => *face = p))),
             )
-            .kid(div("f1").kid(label("lab").kid(t!("Name"))).kid(
+            .kid(div("f1").kid(label("lab").kid(t!("Name"))).kid(enter(
                 input("in", name, "").attr("id", "first").label(t!("Name")).field(|f| f.max = Some(24)).on(
                     On::Input,
                     |a, c| {
@@ -1675,7 +1675,12 @@ fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
                         dlg!(a, Dlg::NewEmoji { name, .. } => *name = n);
                     },
                 ),
-            )),
+                move |a, _| {
+                    if fits {
+                        a.add_emoji(&r2);
+                    }
+                },
+            ))),
     );
     Foot::new().off(!fits).ok(d, t!("Add"), move |a, _| a.add_emoji(&r))
 }

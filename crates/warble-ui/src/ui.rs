@@ -151,7 +151,7 @@ impl<S> Ui<S> {
     }
 
     /// A window or a menu that opens takes the keyboard, so that nothing is typed into what lies under it. When it
-    /// closes, what was in use before gets the keyboard back.
+    /// closes, what had the keyboard before gets it back.
     fn hand_over(&mut self, now: f64) {
         let nodes = &self.tree.nodes;
         let open: Vec<(usize, u64)> = (0..nodes.len())
@@ -176,8 +176,7 @@ impl<S> Ui<S> {
                 continue;
             }
             let was = self.focus.and_then(|f| self.tree.index(f));
-            let used = was.filter(|&f| self.ring || self.tree.nodes[f].is_field());
-            self.over_all.push((id, used.map(|f| (self.tree.nodes[f].id, self.ring))));
+            self.over_all.push((id, was.map(|f| (self.tree.nodes[f].id, self.ring))));
             if was.is_some_and(|f| self.is_in(f, i)) {
                 continue;
             }
@@ -926,6 +925,8 @@ impl<S> Ui<S> {
                 self.with_edit(now, |e, _| e.pending.clear());
                 self.type_text(&t, state, now);
             }
+            // On Wayland, one comes after every picture, and mostly there is nothing in it.
+            Event::Pending(t) if self.pending() == Some(&*t) => {}
             Event::Pending(t) => {
                 self.with_edit(now, |e, _| e.pending = t);
                 self.stale = true;
@@ -1224,6 +1225,12 @@ impl<S> Ui<S> {
     fn field(&self) -> Option<usize> {
         let i = self.tree.index(self.focus?)?;
         self.tree.nodes[i].is_field().then_some(i)
+    }
+
+    /// What an input method has begun to write in the field that has the keyboard.
+    fn pending(&self) -> Option<&str> {
+        let n = &self.tree.nodes[self.field()?];
+        Some(&self.tree.keep.get(&n.id)?.edit.as_ref()?.pending)
     }
 
     /// Whether the keyboard goes into a text field, and where its caret is.

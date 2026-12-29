@@ -3,6 +3,7 @@
 
 //! Keeps the microphone and the speakers running while they are needed, and carries on when one of them goes away.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
@@ -111,7 +112,8 @@ pub struct Voice {
 }
 
 impl Voice {
-    pub fn start(set: Settings) -> std::io::Result<(Self, mpsc::Receiver<News>)> {
+    /// `keep` is a file for how loud other apps were, while they are turned down.
+    pub fn start(set: Settings, keep: Option<PathBuf>) -> std::io::Result<(Self, mpsc::Receiver<News>)> {
         let (to, todo) = mpsc::channel();
         let (news, out) = mpsc::channel();
         let s = Arc::new(Shared {
@@ -132,7 +134,7 @@ impl Voice {
         // Some systems only let the thread that opened a device close it, so one thread does both.
         std::thread::Builder::new()
             .name("warble-sound".into())
-            .spawn(move || Keeper::new(shared, set, back).run(&todo))?;
+            .spawn(move || Keeper::new(shared, set, back, keep).run(&todo))?;
         Ok((Self { to, s }, out))
     }
 
@@ -239,7 +241,7 @@ struct Keeper {
 }
 
 impl Keeper {
-    fn new(s: Arc<Shared>, set: Settings, back: mpsc::Sender<Msg>) -> Self {
+    fn new(s: Arc<Shared>, set: Settings, back: mpsc::Sender<Msg>, keep: Option<PathBuf>) -> Self {
         Self {
             s,
             set,
@@ -257,7 +259,7 @@ impl Keeper {
             rings: vec![],
             blocked: false,
             instead: [None, None],
-            others: Others::default(),
+            others: Others::new(keep),
         }
     }
 
@@ -623,7 +625,7 @@ mod tests {
 
     #[test]
     fn a_voice_gets_through() {
-        let (v, _news) = Voice::start(Settings { sounds: false, ..Settings::default() }).unwrap();
+        let (v, _news) = Voice::start(Settings { sounds: false, ..Settings::default() }, None).unwrap();
         let clean = Cleanup { noise: false, echo: false, gain: false, push: true, ..Cleanup::default() };
         v.set(Settings { clean, sounds: false, ..Settings::default() });
         let wire = Arc::new(Wire(Mixer::default()));
@@ -654,7 +656,7 @@ mod tests {
     #[test]
     #[ignore = "needs a sound card"]
     fn real_devices() {
-        let (v, news) = Voice::start(Settings::default()).unwrap();
+        let (v, news) = Voice::start(Settings::default(), None).unwrap();
         v.test(true);
         std::thread::sleep(Duration::from_secs(2));
         println!("{:?}", news.try_iter().collect::<Vec<_>>());

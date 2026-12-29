@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use warble_core::Cmd as Do;
 use warble_core::api::Showing;
@@ -35,6 +36,14 @@ pub struct Health {
     good: u32,
 }
 
+/// A stream that the system is still asking about.
+pub struct Coming {
+    no: u64,
+    showing: Showing,
+    /// What it told before it was known to be on.
+    news: Vec<warble_screen::News>,
+}
+
 fn name_of(q: &str) -> Quality {
     match q {
         "Smooth" => Quality::Smooth,
@@ -62,7 +71,8 @@ impl Live {
     // ---- the sound card ----
 
     pub fn start_sound(&mut self) {
-        let (voice, news) = match Voice::start(Settings::default()) {
+        let (voice, news) = match Voice::start(Settings::default(), Some(crate::os::data_dir().join("turned-down.txt")))
+        {
             Ok(v) => v,
             Err(e) => return log::error!("there is no sound: {e}"),
         };
@@ -546,7 +556,6 @@ impl Live {
     }
 
     pub fn start_share(&mut self, a: &App, id: String, sound: bool, quality: &str) {
-        self.share = None;
         let of = a.sources.iter().find(|s| s.id == id);
         let kind = match of.map(|s| s.kind) {
             Some(Source::Game) => warble_screen::Kind::Game,
@@ -554,15 +563,18 @@ impl Live {
             _ => warble_screen::Kind::Window,
         };
         let (title, game) = of.map_or((String::new(), false), |s| (s.title.clone(), s.kind == Source::Game));
-        self.showing = Some(Showing { title, game, sound, ..Showing::default() });
         let Some(phone) = self.phone.clone() else { return };
-        let (hub, quality) = (self.core.media().clone(), name_of(quality));
-        let cursor = a.prefs.stream_cursor;
+        let no = self.coming.as_ref().map_or(self.shared, |c| c.no) + 1;
+        let showing = Showing { title, game, sound, ..Showing::default() };
+        self.coming = Some(Coming { no, showing, news: vec![] });
+        let on = Arc::new(AtomicBool::new(false));
+        let out = Arc::new(Out { hub: self.core.media().clone(), on: on.clone() });
+        let (quality, cursor) = (name_of(quality), a.prefs.stream_cursor);
         let (news, heard) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
         let _ = std::thread::Builder::new().name("share news".into()).spawn(move || {
             for n in heard {
-                wake.wake(Wake::Share(n));
+                wake.wake(Wake::Share(no, n));
             }
         });
         // The system may ask for permission, or let the person pick, so this can take a while.
@@ -572,23 +584,34 @@ impl Live {
                     return Err(None);
                 }
                 let w = warble_screen::What { id: &id, kind, quality, sound, cursor };
-                Share::start(w, Arc::new(Out(hub)), phone, news).map_err(|e| Some(e.to_string()))
+                Share::start(w, out, phone, news).map_err(|e| Some(e.to_string()))
             },
-            |l, a, r| match r {
-                Ok(s) if a.share.is_some() => {
-                    s.hold(a.shows_secret());
-                    l.share = Some(s);
-                    if let Some(s) = &mut a.share {
-                        s.asking = false;
+            move |l, a, r| {
+                // Something else was picked since then.
+                let Some(c) = l.coming.take_if(|c| c.no == no) else { return };
+                match r {
+                    Ok(s) => {
+                        if let Some(stream) = a.next_share.take() {
+                            a.share = Some(crate::app::Share { stream, asking: false });
+                        }
+                        let Some(of) = &mut a.share else { return };
+                        of.asking = false;
+                        s.hold(a.shows_secret());
+                        // The one before ends first, so that the two never go out together.
+                        l.share = None;
+                        (l.share, l.shared, l.showing) = (Some(s), no, Some(c.showing));
+                        on.store(true, Relaxed);
+                        c.news.into_iter().for_each(|n| l.on_share(a, no, n));
                     }
-                }
-                Ok(_) => {}
-                Err(why) => {
-                    if let Some(w) = why {
-                        log::warn!("the screen can't be shared: {w}");
+                    Err(why) => {
+                        if let Some(w) = why {
+                            log::warn!("the screen can't be shared: {w}");
+                        }
+                        // What was shared before still is.
+                        if a.next_share.take().is_none() {
+                            a.wishes.push(crate::app::act(App::screen_refused));
+                        }
                     }
-                    l.showing = None;
-                    a.wishes.push(crate::app::act(App::screen_refused));
                 }
             },
         );
@@ -614,7 +637,13 @@ impl Live {
         }
     }
 
-    pub fn on_share(&mut self, a: &mut App, n: warble_screen::News) {
+    pub fn on_share(&mut self, a: &mut App, no: u64, n: warble_screen::News) {
+        if let Some(c) = self.coming.as_mut().filter(|c| c.no == no) {
+            return c.news.push(n);
+        }
+        if no != self.shared {
+            return;
+        }
         match n {
             warble_screen::News::Sizes(l) => {
                 let Some(s) = &mut self.showing else { return };
@@ -637,7 +666,9 @@ impl Live {
             }
             warble_screen::News::Ended(why) => {
                 log::info!("the share ended: {why}");
-                if a.share.is_some() {
+                if let Some(stream) = a.next_share.take() {
+                    a.share = Some(crate::app::Share { stream, asking: true });
+                } else if a.share.is_some() {
                     a.stop_share();
                     a.toast(t!("Your screen isn’t shared any more")).icon = Some("monitor-x");
                 }

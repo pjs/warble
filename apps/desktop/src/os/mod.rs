@@ -246,6 +246,11 @@ impl System {
         });
     }
 
+    /// Asks the desktop for the shortcuts again.
+    pub fn ask_keys(&mut self) {
+        self.keys.ask_again();
+    }
+
     /// Lets the desktop show the shortcuts that it gave out.
     pub fn open_keys(&mut self) {
         self.keys.open_desktop();

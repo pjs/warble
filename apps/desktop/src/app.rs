@@ -541,6 +541,8 @@ pub struct App {
     /// Your internet can't keep up.
     pub slow: bool,
     pub share: Option<Share>,
+    /// The stream that takes its place as soon as the system has let you pick something else.
+    pub next_share: Option<Stream>,
     /// Shows your own stream.
     pub mirror: bool,
     /// The sound of whoever talks, in five bands.
@@ -754,6 +756,7 @@ impl Default for App {
             talking_muted: false,
             slow: false,
             share: None,
+            next_share: None,
             mirror: false,
             bands: [0.0; 5],
             view: View::App,
@@ -1248,11 +1251,15 @@ impl App {
         if self.voice.as_ref().is_none_or(|v| v.room != *room) {
             self.share = None;
         }
+        let new = self.voice.is_none();
         self.put(&ME.into(), room, side);
         self.voice = Some(Place { room: room.clone(), side: side.clone() });
         self.call = None;
         self.folds.insert(room.clone(), true);
         self.talking_muted = false;
+        if new {
+            self.check_talk_key();
+        }
     }
 
     pub fn move_to(&mut self, who: &Id, room: &Id, side: &Id) {

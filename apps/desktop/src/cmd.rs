@@ -27,6 +27,8 @@ pub enum Cmd {
     RemoveTalkHelper,
     /// Lets the desktop show the shortcuts that it gave out.
     OpenDeskKeys,
+    /// Asks the desktop for the shortcuts again, after it gave none.
+    AskKeys,
     /// Hides the window and keeps running.
     Hide,
 

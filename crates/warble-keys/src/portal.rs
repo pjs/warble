@@ -66,9 +66,31 @@ fn which(id: &str) -> Option<usize> {
     NAMES.iter().position(|(n, _)| id.strip_prefix(n).is_some_and(|r| r.is_empty() || r.starts_with('-')))
 }
 
+/// Writes a key the way Warble does. GNOME says `Press <Control><Shift>m`, in the language of the desktop.
+fn plain(theirs: &str) -> String {
+    let theirs = theirs.trim();
+    let Some(at) = theirs.find('<') else { return theirs.strip_prefix("Press ").unwrap_or(theirs).to_owned() };
+    let mut out = String::new();
+    let mut rest = &theirs[at..];
+    while let Some((m, after)) = rest.strip_prefix('<').and_then(|r| r.split_once('>')) {
+        out += match m {
+            "Control" | "Primary" => "Ctrl",
+            m => m,
+        };
+        out.push('+');
+        rest = after;
+    }
+    let mut key = rest.chars();
+    match (key.next(), key.next()) {
+        (Some(k), None) => out.extend(k.to_uppercase()),
+        _ => out += &rest.replace('_', " "),
+    }
+    out
+}
+
 /// What the desktop calls the key of each shortcut that was asked for.
 fn given(wanted: &[usize], got: &[Shortcut]) -> Vec<(usize, String)> {
-    let key = |i: usize| got.iter().find(|s| which(s.id()) == Some(i)).map(|s| s.trigger_description().to_owned());
+    let key = |i: usize| got.iter().find(|s| which(s.id()) == Some(i)).map(|s| plain(s.trigger_description()));
     wanted.iter().map(|i| (*i, key(*i).unwrap_or_default())).collect()
 }
 
@@ -100,6 +122,11 @@ impl Portal {
             self.asked = Some(p.want.clone());
             let _ = self.to.send(Order::Bind(p.want.clone()));
         }
+    }
+
+    pub fn ask_again(&mut self, p: &Plan) {
+        self.asked = None;
+        self.plan(p);
     }
 
     pub fn open(&self) {
@@ -204,6 +231,20 @@ mod tests {
             ("Mouse 4", None),
         ] {
             assert_eq!(trigger(&Combo::read(c)).as_deref(), t);
+        }
+    }
+
+    #[test]
+    fn reads_what_a_desktop_calls_a_key() {
+        for (theirs, ours) in [
+            ("Press <Control><Shift>m", "Ctrl+Shift+M"),
+            ("Press F7", "F7"),
+            ("Appuyez sur <Alt>Page_Up", "Alt+Page Up"),
+            ("Ctrl+Shift+M", "Ctrl+Shift+M"),
+            ("", ""),
+            ("<", "<"),
+        ] {
+            assert_eq!(plain(theirs), ours);
         }
     }
 

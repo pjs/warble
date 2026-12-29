@@ -45,7 +45,12 @@ impl App {
             video: None,
             still: s.still,
         };
-        self.share = Some(Share { stream, asking: self.core.is_some() });
+        if self.core.is_some() && self.streams() {
+            // What is shared now goes on until then, so that nothing is lost when you change your mind.
+            self.next_share = Some(stream);
+        } else {
+            self.share = Some(Share { stream, asking: self.core.is_some() });
+        }
     }
 
     pub fn set_share(&mut self, f: impl FnOnce(&mut Stream)) {
@@ -56,6 +61,7 @@ impl App {
     }
 
     pub fn stop_share(&mut self) {
+        self.next_share = None;
         if self.share.take().is_some() {
             self.send(Cmd::StopShare);
         }

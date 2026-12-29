@@ -117,6 +117,8 @@ fn closing_the_window_in_voice_asks_first() {
 /// On Wayland the desktop has the last word about the shortcuts, and says so.
 #[test]
 fn a_desktop_that_gives_out_shortcuts() {
+    use warble_ui::{Key, Mods, Press};
+
     use crate::app::DeskKeys;
     let mut s = screen("sptt", SIZE, false).unwrap();
     s.app.prefs.push = true;
@@ -134,6 +136,16 @@ fn a_desktop_that_gives_out_shortcuts() {
     assert!(s.app.by_desk("Push to talk").is_some() && s.app.by_desk("Mute").is_none());
     s.app.given_keys(vec![("Push to talk", "F9".into())], true);
     assert!(s.app.by_desk("Push to talk").unwrap().contains("F9"));
+    // It said no, so the key works at least while Warble is in front.
+    s.app.given_keys(vec![("Mute", String::new())], true);
+    let mods = Mods { ctrl: !cfg!(target_os = "macos"), meta: cfg!(target_os = "macos"), shift: true, alt: false };
+    let mute = Press { key: Key::Char("m".into()), plain: Some('m'), mods, repeat: false, text: None };
+    let was = s.app.mute;
+    s.key(mute.clone());
+    assert_ne!(s.app.mute, was);
+    s.app.given_keys(vec![("Mute", "Ctrl+Shift+M".into())], true);
+    s.key(mute.clone());
+    assert_ne!(s.app.mute, was);
     s.app.settings("keys");
     s.show();
 }
@@ -212,4 +224,30 @@ fn a_long_link_wraps() {
     let at = |x: f32, y: f32| ui.at(warble_ui::Point::new(x, y));
     assert_eq!(at(n.rect.x + 40.0, n.rect.center().y), Some(i));
     assert_ne!(at(n.rect.x + 4.0, n.rect.y + 6.0), Some(i), "the words before it are not the link");
+}
+
+#[test]
+fn what_opens_takes_the_keyboard() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let has = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        let n = &ui.tree.nodes[ui.tree.index(ui.focus?)?];
+        n.attr("id").or(n.attr("aria-label")).map(str::to_owned)
+    };
+    assert!(s.click("[id=composer]"));
+    assert!(s.click("[aria-label=Emoji]"));
+    assert_eq!(has(&s).as_deref(), Some("find-emoji"));
+    let draft = |s: &super::Screen| s.app.chat(&s.app.cur).unwrap().draft.clone();
+    s.stage.event(&mut s.app, warble_ui::Event::Text("tada".into()));
+    s.show();
+    assert_eq!(draft(&s), "");
+    s.app.menu = None;
+    s.show();
+    assert_eq!(has(&s).as_deref(), Some("Emoji"), "it goes back to where it was");
+    // Making a room opens its invite, and nothing is typed behind that.
+    let room = s.app.cur.clone();
+    s.app.dlg = Some(crate::dialog::Dlg::Invite { room: room.clone(), history: false, all: false, fresh: true });
+    s.app.go(&room);
+    s.show();
+    assert_eq!(has(&s).as_deref(), Some("dialog"));
 }

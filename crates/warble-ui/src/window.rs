@@ -212,6 +212,8 @@ struct Pane<P> {
     covered: bool,
     shown: bool,
     typing: bool,
+    /// Where the system was told that the caret is, for the window of an input method.
+    caret: Option<[f32; 4]>,
     /// The window's list of what is on it is behind.
     untold: bool,
     /// When a window that floats has come to rest.
@@ -566,6 +568,7 @@ impl<P: Program> Runner<P> {
             covered: false,
             shown: false,
             typing: false,
+            caret: None,
             untold: true,
             rests: None,
             waits: None,
@@ -770,13 +773,15 @@ impl<P: Program> Runner<P> {
         let caret = p.ui.caret();
         if caret.is_some() != p.typing {
             p.typing = caret.is_some();
+            p.caret = None;
             p.window.set_ime_allowed(p.typing);
         }
-        if let Some(c) = caret {
-            p.window.set_ime_cursor_area(
-                LogicalPosition::new(c.x * zoom, c.y * zoom),
-                LogicalSize::new(c.w.max(1.0) * zoom, c.h * zoom),
-            );
+        // It is only said when it changes. On Wayland every time is answered, and the answer asks for a new picture.
+        if let Some(c) = caret.map(|c| [c.x * zoom, c.y * zoom, c.w.max(1.0) * zoom, c.h * zoom])
+            && p.caret != Some(c)
+        {
+            p.caret = Some(c);
+            p.window.set_ime_cursor_area(LogicalPosition::new(c[0], c[1]), LogicalSize::new(c[2], c[3]));
         }
         if p.ui.cursor != p.cursor {
             p.cursor = p.ui.cursor;
@@ -1060,6 +1065,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::Focused(on) => {
                 p.focused = on;
                 p.ui.awake = on;
+                p.caret = None;
                 if !on {
                     self.input(&name, Event::Away);
                 }
@@ -1146,6 +1152,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 let press = Press { key: key(&event.logical_key), plain, mods, repeat: event.repeat, text };
                 self.input(&name, Event::Press(press));
             }
+            WindowEvent::Ime(Ime::Enabled) => p.caret = None,
             WindowEvent::Ime(Ime::Commit(t)) => self.input(&name, Event::Text(t)),
             WindowEvent::Ime(Ime::Preedit(t, _)) => self.input(&name, Event::Pending(t)),
             WindowEvent::HoveredFile(f) => {
