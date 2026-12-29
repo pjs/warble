@@ -109,6 +109,16 @@ pub fn name(d: &cpal::Device) -> String {
     d.description().map(|d| d.name().to_owned()).unwrap_or_default()
 }
 
+/// What an app gets by listening to the speakers is no microphone, though Linux lists it as one.
+fn is_echo(d: &cpal::Device) -> bool {
+    let id = d.id().map(|i| i.id().to_owned()).unwrap_or_default();
+    echoes(&id) || echoes(&name(d))
+}
+
+fn echoes(name: &str) -> bool {
+    cfg!(target_os = "linux") && (name.ends_with(".monitor") || name.starts_with("Monitor of "))
+}
+
 /// The names of all microphones, and of all speakers.
 pub fn all(h: &cpal::Host) -> (Vec<String>, Vec<String>) {
     let inputs = h.input_devices().map(Iterator::collect::<Vec<_>>);
@@ -117,9 +127,7 @@ pub fn all(h: &cpal::Host) -> (Vec<String>, Vec<String>) {
         let mut names: Vec<String> = vec![];
         for d in l.unwrap_or_default() {
             let n = name(&d);
-            // What an app would get by listening to the speakers is no microphone.
-            let echo = input && (n.starts_with("Monitor of ") || n.ends_with(".monitor"));
-            if !n.is_empty() && !echo && !names.contains(&n) {
+            if !n.is_empty() && !(input && is_echo(&d)) && !names.contains(&n) {
                 names.push(n);
             }
         }
@@ -136,7 +144,12 @@ pub fn find(h: &cpal::Host, want: &str, input: bool) -> Option<cpal::Device> {
         (false, false) => h.output_devices().ok().map(Iterator::collect),
     };
     let named = all.into_iter().flatten().find(|d| name(d) == want);
-    named.or_else(|| if input { h.default_input_device() } else { h.default_output_device() })
+    if !input {
+        return named.or_else(|| h.default_output_device());
+    }
+    // Without a microphone, Linux may pick what the speakers play, and everybody would hear themselves.
+    let usual = || h.default_input_device().filter(|d| !is_echo(d));
+    named.or_else(usual).or_else(|| h.input_devices().ok()?.find(|d| !is_echo(d)))
 }
 
 /// The way of running a device that needs the least work.
@@ -356,6 +369,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn what_the_speakers_play_is_no_microphone() {
+        assert!(echoes("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor") && echoes("Monitor of Built-in Audio"));
+        assert!(!echoes("alsa_input.usb-Mic-00.mono") && !echoes("Studio Monitor Mic"));
+    }
 
     #[test]
     fn a_first_gulp_is_forgotten() {

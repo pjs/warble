@@ -93,10 +93,7 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
         .kid(bot_tag(a, u, true))
         .kid(note(a, u, true))
         .kid(talk.then(|| speaking(a)))
-        .kid(
-            (me && a.share.is_some())
-                .then(|| span("").css("margin-right:2px;display:grid").kid(ic("monitor-up", 14.0))),
-        )
+        .kid((me && a.streams()).then(|| span("").css("margin-right:2px;display:grid").kid(ic("monitor-up", 14.0))))
         .kid(stream.map(|_| span("").css("width:18px;flex:none")));
     let row =
         div("rw keep").key(u.clone()).css("position:relative").kid(row).kid(stream.and_then(|_| watch_button(a, u)));
@@ -883,7 +880,7 @@ fn head(a: &App) -> Vec<El<App>> {
         return vec![title(a, &id), span("f1")];
     }
     let mine = a.voice.as_ref().is_some_and(|v| v.room == id);
-    let shown = a.live(&id).len() + usize::from(a.share.is_some() && mine);
+    let shown = a.live(&id).len() + usize::from(a.streams() && mine);
     let n = r.members.len();
     let sides: Vec<Id> = r.sides().cloned().collect();
     let (i1, i2) = (id.clone(), id.clone());
@@ -943,8 +940,8 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
     out.push(span("f1"));
     if p.on && p.bot.is_none() && !p.asked && a.net != Net::Off {
         if call.is_some() {
-            if a.share.is_some() || p.stream.is_some() {
-                out.push(live(a, usize::from(a.share.is_some()) + usize::from(p.stream.is_some())));
+            if a.streams() || p.stream.is_some() {
+                out.push(live(a, usize::from(a.streams()) + usize::from(p.stream.is_some())));
             }
         } else {
             let who = u.clone();

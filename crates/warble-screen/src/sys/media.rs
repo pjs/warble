@@ -16,8 +16,25 @@ use crate::av1;
 use crate::code::{AV1, Encode, Made, Plan};
 use crate::{Picture, Res, say};
 
+/// Whether this Windows has Media Foundation. The N editions come without it. Warble loads it only when it is used, so it
+/// has to ask here first.
+pub fn has_media_foundation() -> bool {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::core::w;
+    static THERE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        // SAFETY: these are parts of Windows, and they stay loaded.
+        [w!("mfplat.dll"), w!("mf.dll"), w!("mfreadwrite.dll")]
+            .into_iter()
+            .all(|n| unsafe { LoadLibraryExW(n, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok())
+    });
+    *THERE
+}
+
 pub fn encoder(plan: Plan, codec: u8) -> Res<Box<dyn Encode>> {
     static START: Once = Once::new();
+    if !has_media_foundation() {
+        return Err("this Windows has no Media Foundation".into());
+    }
     // SAFETY: COM and Media Foundation may be started from any thread, and stay on until the program ends.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

@@ -203,6 +203,7 @@ impl Live {
             speakers: std::mem::take(&mut a.speakers),
             talk_commands: a.talk_commands,
             no_stream_sound: a.no_stream_sound,
+            desk_keys: a.desk_keys.clone(),
             spelled: std::mem::take(&mut a.spelled),
             helper: a.helper,
             admin: a.admin,
@@ -672,6 +673,7 @@ impl Live {
                 }
             }
             os::News::NoKeys => a.talk_commands = true,
+            os::News::Given(keys, opens) => a.given_keys(keys, opens),
             os::News::Talk(on) => {
                 let on = on.unwrap_or(!self.commanded);
                 self.commanded = on;
@@ -710,6 +712,8 @@ impl Live {
                 }
             })),
             os::News::Helper(yes) => a.helper = yes,
+            #[cfg(target_os = "linux")]
+            os::News::Dark(yes) => a.dark_system = yes,
             #[cfg(target_os = "macos")]
             os::News::Nearby(yes) => a.lan_blocked = !yes,
             os::News::Notice(new) => {

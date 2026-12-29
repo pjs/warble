@@ -5,13 +5,40 @@
 
 use warble_ui::{Cx, Key};
 
-use crate::app::{App, View, dm};
+use crate::app::{App, DeskKeys, View, act, dm};
 use crate::model::Id;
+use crate::t;
 
 impl App {
     /// What a shortcut is set to.
     pub fn key(&self, name: &str) -> &str {
-        self.prefs.keys.iter().find(|(n, _)| *n == name).map_or("", |(_, k)| k)
+        let k = self.prefs.keys.iter().find(|(n, _)| *n == name).map_or("", |(_, k)| k.as_str());
+        // A desktop that gives out the shortcuts takes no buttons of the mouse.
+        if self.desk_keys.is_some() && k.contains("ouse") { "" } else { k }
+    }
+
+    /// The desktop has decided about the shortcuts that it was asked for.
+    pub fn given_keys(&mut self, keys: Vec<(&'static str, String)>, opens: bool) {
+        let none = |d: &DeskKeys| d.keys.iter().any(|(n, k)| *n == "Push to talk" && k.is_empty());
+        let now = DeskKeys { keys, opens };
+        let new = none(&now) && !self.desk_keys.as_ref().is_some_and(none);
+        self.desk_keys = Some(now);
+        if self.prefs.push && new {
+            let t = self.toast(t!("Your desktop gave push to talk no key"));
+            t.more = t!("Nobody hears you until it has one.");
+            (t.icon, t.bad) = (Some("mic-off"), true);
+            t.button = Some((t!("Settings"), act(|a, _| a.settings("keys"))));
+        }
+    }
+
+    /// What the desktop made of a shortcut, if that isn't what was chosen here.
+    pub fn by_desk(&self, name: &str) -> Option<String> {
+        let (_, theirs) = self.desk_keys.as_ref()?.keys.iter().find(|(n, _)| *n == name)?;
+        if theirs.is_empty() {
+            return Some(t!("Your desktop gave it no key."));
+        }
+        let same = crate::keys::same(self.key(name), theirs);
+        (!same).then(|| t!("In your desktop, it is {key}.", key = theirs))
     }
 
     pub fn start_capture(&mut self, which: Option<&'static str>) {

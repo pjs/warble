@@ -10,6 +10,8 @@ mod game;
 mod keys;
 mod lock;
 mod login;
+#[cfg(target_os = "linux")]
+mod look;
 #[cfg(target_os = "macos")]
 mod nearby;
 mod notes;
@@ -81,6 +83,8 @@ pub enum News {
     Helper(bool),
     /// This desktop gives apps no shortcuts.
     NoKeys,
+    /// What the desktop calls the keys of the shortcuts that it was asked for, and whether it can show them.
+    Given(Vec<(&'static str, String)>, bool),
     /// What was pressed for a shortcut that is being recorded.
     Pressed(String),
     /// Warble's talk command was run: on, off, or the other way around.
@@ -88,6 +92,9 @@ pub enum News {
     /// The system lets Warble look for friends on the local network, or not. Only a Mac asks before that.
     #[cfg(target_os = "macos")]
     Nearby(bool),
+    /// The desktop is set to dark, or not. Elsewhere, the windows know that themselves.
+    #[cfg(target_os = "linux")]
+    Dark(bool),
     /// There is no camera, or it isn't allowed.
     NoCamera,
     /// What a code in front of the camera says.
@@ -118,6 +125,8 @@ impl System {
     pub fn start(wake: Waker<Wake>, dir: &Path) -> Self {
         #[cfg(target_os = "macos")]
         opened::listen(wake.clone());
+        #[cfg(target_os = "linux")]
+        look::watch(wake.clone());
         Self {
             tray: tray::Tray::start(wake.clone()),
             keys: keys::Keys::start(wake.clone()),
@@ -218,6 +227,11 @@ impl System {
             let key = lock::open(&why).map_err(|e| log::info!("the lock stays closed: {e}")).ok();
             tell(&wake, News::Unlocked(key));
         });
+    }
+
+    /// Lets the desktop show the shortcuts that it gave out.
+    pub fn open_keys(&mut self) {
+        self.keys.open_desktop();
     }
 
     // ---- the talk key helper ----
@@ -327,6 +341,10 @@ pub fn is_admin() -> bool {
 }
 
 /// Whether the sound of what is shared can go along without the voices of the call.
+pub fn desk_keys() -> Option<crate::app::DeskKeys> {
+    warble_keys::by_desktop().then(Default::default)
+}
+
 pub fn shares_sound() -> bool {
     warble_screen::find::shares_sound()
 }

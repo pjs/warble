@@ -18,6 +18,9 @@ pub enum Heard {
     Pressed(String),
     /// This desktop gives apps no shortcuts.
     Nothing,
+    /// The desktop gives out the shortcuts itself. These are the ones that it was asked for by number, with what it
+    /// calls their key, or nothing if they have none. `opens` says whether it can show them to be changed.
+    Given { keys: Vec<(usize, String)>, opens: bool },
     /// A game that runs as administrator hides the keys.
     Hidden(Option<String>),
     /// The helper for such games is there, or gone.
@@ -171,6 +174,12 @@ impl Keys {
         self.plan = p;
     }
 
+    /// Lets the desktop show its own list of the shortcuts, to change them there.
+    pub fn open_desktop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.sys.open_desktop();
+    }
+
     /// Puts the helper for games that run as administrator in place, with the shortcuts as they are now.
     pub fn install_helper(&mut self) {
         #[cfg(windows)]
@@ -262,7 +271,7 @@ mod linux {
     impl Sys {
         pub fn start(shared: &Arc<Shared>) -> Self {
             // Under Wayland, X11 would only tell about the keys of old programs.
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty()) {
+            if crate::by_desktop() {
                 return Self::Portal(Portal::start(shared.clone()));
             }
             match X11::start(shared.clone()) {
@@ -279,6 +288,12 @@ mod linux {
                 Self::X11(x) => x.plan(p),
                 Self::Portal(x) => x.plan(p),
                 Self::Nothing => {}
+            }
+        }
+
+        pub fn open_desktop(&self) {
+            if let Self::Portal(x) = self {
+                x.open();
             }
         }
     }

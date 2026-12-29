@@ -153,7 +153,8 @@ mod sys {
 
     impl Tray {
         pub fn start(wake: Waker<Wake>) -> Option<Self> {
-            let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // Only a desktop without a tray says so. One that has a tray stays silent.
+            let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let icon = Icon { wake, now: Now::default(), there: there.clone() };
             // A desktop without a tray, such as plain GNOME, may get one later.
             let h = icon.assume_sni_available(true).spawn();

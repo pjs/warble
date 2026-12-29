@@ -254,7 +254,8 @@ fn more(a: &mut App, chat: &str, l: Vec<Msg>) {
 }
 
 fn mine(a: &mut App) {
-    a.share = Some(Share { stream: stream("The Lantern Coast", "sea", "Auto", true, &["alice", "bob"]) });
+    let stream = stream("The Lantern Coast", "sea", "Auto", true, &["alice", "bob"]);
+    a.share = Some(Share { stream, asking: false });
 }
 
 fn members(a: &mut App, room: &str, who: &[&str]) {

@@ -38,7 +38,7 @@ use crate::picture::Slot;
 use crate::share::Hear;
 use crate::{Res, Shot, say};
 
-pub use super::media::encoder;
+pub use super::media::{encoder, has_media_foundation};
 
 pub fn system_picks() -> bool {
     false

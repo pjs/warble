@@ -115,6 +115,7 @@ impl Live {
             Cmd::AddWord(w) => self.add_word(w),
             Cmd::InstallTalkHelper => self.system.install_helper(),
             Cmd::RemoveTalkHelper => self.system.remove_helper(),
+            Cmd::OpenDeskKeys => self.system.open_keys(),
             Cmd::Hide => {
                 if !self.kept.said_hidden {
                     self.kept.said_hidden = true;

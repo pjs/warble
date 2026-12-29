@@ -141,7 +141,8 @@ pub trait Program: Sized + 'static {
     fn files_over(&mut self, window: &str, files: &[PathBuf]);
     fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>);
     fn pasted(&mut self, window: &str, what: Pasted);
-    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32));
+    /// A window is somewhere else, or as large as this. `maximized` says that it fills the screen for now.
+    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool);
     fn focused(&mut self, window: &str, on: bool);
     /// The colour behind everything, seen while a window grows.
     fn back(&self, window: &str) -> Color;
@@ -583,7 +584,18 @@ impl<P: Program> Runner<P> {
             return;
         }
         let want = self.program.windows();
-        self.panes.retain(|name, _| want.iter().any(|(n, _)| n == name));
+        // Wayland can't hide a window. It is closed instead, and opened again when it should be seen.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let want = {
+            let wayland = winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(events);
+            want.into_iter().filter(|(_, spec)| spec.visible || !wayland).collect::<Vec<_>>()
+        };
+        for (name, p) in self.panes.extract_if(|name, _| !want.iter().any(|(n, _)| n == name)) {
+            // Nothing more is heard of a window that is gone.
+            if p.focused {
+                self.program.focused(&name, false);
+            }
+        }
         for (name, spec) in want {
             let Some(p) = self.panes.get_mut(&name) else {
                 if let Err(e) = self.open(&name, spec, events) {
@@ -1007,8 +1019,11 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.rests = (p.spec.floats && p.shown).then_some(self.start.elapsed().as_secs_f64() + 0.25);
                 let (w, h) = p.window.inner_size().to_logical::<f32>(k).into();
                 let at = p.window.outer_position().map(|a| a.to_logical::<f32>(k));
-                if !p.window.is_maximized() && !p.spec.full && p.shown {
-                    self.program.moved(&name, at.map_or((0.0, 0.0), Into::into), (w, h));
+                // Windows moves a minimized window far away and makes it nothing at all.
+                let there = w > 0.0 && h > 0.0 && p.window.is_minimized() != Some(true);
+                if there && !p.spec.full && p.shown {
+                    let maximized = p.window.is_maximized();
+                    self.program.moved(&name, at.map_or((0.0, 0.0), Into::into), (w, h), maximized);
                 }
                 self.draw(&name);
             }

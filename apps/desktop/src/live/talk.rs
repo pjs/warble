@@ -574,6 +574,9 @@ impl Live {
                 Ok(s) if a.share.is_some() => {
                     s.hold(a.shows_secret());
                     l.share = Some(s);
+                    if let Some(s) = &mut a.share {
+                        s.asking = false;
+                    }
                 }
                 Ok(_) => {}
                 Err(why) => {

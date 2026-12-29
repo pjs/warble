@@ -118,6 +118,8 @@ pub struct Call {
 #[derive(Clone)]
 pub struct Share {
     pub stream: Stream,
+    /// It hasn't begun yet. The system may still ask what to share, or whether it may be shared at all.
+    pub asking: bool,
 }
 
 /// A stream in a window of its own that stays on top.
@@ -377,6 +379,15 @@ pub struct Toast {
     pub button: Option<(String, Act)>,
 }
 
+/// The shortcuts that a desktop gives out itself, as on Wayland.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeskKeys {
+    /// What the desktop calls the key of each one that it was asked for. That is nothing if it has none.
+    pub keys: Vec<(&'static str, String)>,
+    /// It can show them, to change them there.
+    pub opens: bool,
+}
+
 /// What the app remembers about how it should look and behave.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -618,6 +629,8 @@ pub struct App {
     pub no_stream_sound: bool,
     /// This desktop gives apps no shortcuts, so Warble's own commands stand in.
     pub talk_commands: bool,
+    /// The desktop gives out the shortcuts that work everywhere.
+    pub desk_keys: Option<DeskKeys>,
     pub my_link: String,
     pub camera: Option<Arc<dyn Video>>,
     pub camera_blocked: bool,
@@ -793,6 +806,7 @@ impl Default for App {
             sources: Vec::new(),
             no_stream_sound: false,
             talk_commands: false,
+            desk_keys: None,
             my_link: String::new(),
             camera: None,
             camera_blocked: false,
@@ -998,6 +1012,11 @@ impl App {
 
     pub fn here(&self, room: &str, side: &str) -> bool {
         self.voice.as_ref().is_some_and(|v| &*v.room == room && &*v.side == side)
+    }
+
+    /// Whether your own stream is on.
+    pub fn streams(&self) -> bool {
+        self.share.as_ref().is_some_and(|s| !s.asking)
     }
 
     /// Whether the main window shows something that nobody who watches this screen may see. The window is hidden from

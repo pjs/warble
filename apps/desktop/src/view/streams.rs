@@ -290,7 +290,7 @@ struct Shown {
 
 fn shown(a: &App) -> Shown {
     let room = a.room(&a.cur).map(|_| a.cur.clone());
-    let mine = a.share.is_some()
+    let mine = a.streams()
         && match (&a.call, &a.voice) {
             (Some(c), _) => a.cur == crate::app::dm(&c.with),
             (None, Some(v)) => Some(&v.room) == room.as_ref(),
@@ -530,7 +530,7 @@ pub fn pass_through(u: &Id) -> El<App> {
 pub fn window(a: &App, maximized: bool) -> El<App> {
     let Some(w) = &a.grid else { return div("") };
     let mut every = a.grid_order();
-    if a.share.is_some() && a.mirror {
+    if a.streams() && a.mirror {
         every.push(ME.into());
     }
     let watched = |u: &&Id| &***u == ME || a.watch.contains(u);

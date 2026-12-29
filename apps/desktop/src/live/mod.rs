@@ -208,6 +208,7 @@ impl App {
             admin: os::is_admin(),
             talk_commands: kept.talk_commands,
             no_stream_sound: !os::shares_sound(),
+            desk_keys: os::desk_keys(),
             update: Update { own: !os::update::can(), ..Update::default() },
             clock: when::now(),
             hidden: quiet && system.can_hide(),
@@ -509,8 +510,10 @@ impl Live {
 
     fn windows(&self, a: &App) -> Vec<(String, Spec)> {
         let spot = |n: &str| self.kept.spots.get(n).copied().filter(|_| a.prefs.remember_windows || n == "main");
-        let place = |s: Option<Spot>| s.map_or(At::Any, |s| At::At(s.x, s.y));
-        let size = |s: Option<Spot>, usual: (f32, f32)| s.map_or(usual, |s| (s.w, s.h));
+        // A window that has only ever filled the screen has no place and size of its own.
+        let own = |s: Option<Spot>| s.filter(|s| s.w > 0.0 && s.h > 0.0);
+        let place = |s: Option<Spot>| own(s).map_or(At::Any, |s| At::At(s.x, s.y));
+        let size = |s: Option<Spot>, usual: (f32, f32)| own(s).map_or(usual, |s| (s.w, s.h));
         let main = spot("main");
         let mut out = vec![(
             "main".to_owned(),
@@ -600,7 +603,10 @@ impl Program for App {
     }
 
     fn view(&mut self, window: &str, s: State) -> El<Self> {
-        self.dark_system = s.dark;
+        // On Linux the windows don't know it, and the desktop tells it by itself.
+        if !cfg!(target_os = "linux") {
+            self.dark_system = s.dark;
+        }
         match window.split_once(' ') {
             None if window == "main" => {
                 self.maximized = s.maximized;
@@ -671,15 +677,11 @@ impl Program for App {
         });
     }
 
-    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32)) {
-        let maximized = window == "main" && self.maximized;
+    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool) {
         live!(self, l => {
             let s = l.kept.spots.entry(window.to_owned()).or_default();
-            if maximized {
-                s.maximized = true;
-            } else {
-                *s = Spot { x: at.0, y: at.1, w: size.0, h: size.1, maximized: false };
-            }
+            // Where it goes when it no longer fills the screen stays as it was.
+            *s = if maximized { Spot { maximized, ..*s } } else { Spot { x: at.0, y: at.1, w: size.0, h: size.1, maximized } };
             l.kept.dirty = true;
         });
     }

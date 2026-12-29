@@ -80,6 +80,10 @@ fn run(end: &AtomicBool, seen: &Seen, wake: &Waker<Wake>) -> Result<(), Error> {
     if !may() {
         return Err("it isn't allowed".into());
     }
+    #[cfg(windows)]
+    if !warble_screen::has_media_foundation() {
+        return Err("this Windows has no Media Foundation".into());
+    }
     let near = CameraFormat::new(Resolution::new(1280, 720), FrameFormat::MJPEG, 30);
     let formats = &[FrameFormat::YUYV, FrameFormat::NV12, FrameFormat::MJPEG, FrameFormat::GRAY];
     let want = RequestedFormat::with_formats(RequestedFormatType::Closest(near), formats);

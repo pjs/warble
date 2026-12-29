@@ -155,6 +155,10 @@ impl Page {
 
     fn group(mut self, rows: Vec<Option<El<App>>>) -> Self {
         let head = self.title.take().map(|t| h3("").kid(t));
+        // Without rooms, for example, there is nothing to head.
+        if rows.iter().all(Option::is_none) {
+            return self;
+        }
         self.inner = self.inner.kid(head).kid(div("grp").kids(rows));
         self
     }
@@ -648,7 +652,11 @@ fn voice(a: &App) -> El<App> {
     if p.push {
         talking.push(line(
             t!("Hold to talk"),
-            a.talk_commands.then(|| t!("Set in your desktop’s keyboard settings.")),
+            if a.talk_commands {
+                Some(t!("Set in your desktop’s keyboard settings."))
+            } else {
+                a.by_desk("Push to talk")
+            },
             if a.talk_commands {
                 btn("", t!("Show commands")).click(|a, c| a.ask(c, Dlg::TalkCommands))
             } else {
@@ -861,7 +869,7 @@ fn notifications(a: &App) -> El<App> {
         .group(vec![
             line(
                 title.clone(),
-                Some(t!("You can choose differently for each room below.")),
+                (!a.rooms.is_empty()).then(|| t!("You can choose differently for each room below.")),
                 notify_pick(p.notify, &title, false, |a, n| a.set(|p| p.notify = n)),
             ),
             switch(p.quiet_in_games, t!("Stay quiet in full-screen games"), Some(t!("Calls still ring.")), |p, v| {
@@ -1023,7 +1031,7 @@ fn space(a: &App, pg: Page) -> Page {
 
 /// Only the keys you need in the middle of a game work everywhere. The rest would take shortcuts away from other apps.
 fn keys(a: &App) -> El<App> {
-    let one = |k: &'static str| line(key_name(k), None, capture(a, k));
+    let one = |k: &'static str| line(key_name(k), a.by_desk(k), capture(a, k));
     let mut any: Vec<_> = ["Push to talk", "Talk to the room", "Mute", "Deafen"].map(one).into_iter().collect();
     if a.os == Os::Windows {
         any.push(line(
@@ -1057,7 +1065,20 @@ fn keys(a: &App) -> El<App> {
     ];
     let mut here: Vec<_> = ["Share screen", "Leave voice"].map(one).into_iter().collect();
     here.extend(fixed.map(|(l, k)| line(l, None, caps(a, k)).map(|e| e.css("min-height:46px;padding:8px 0"))));
-    let mut hint = t!("Click a shortcut, then press a key, mouse button or controller button.");
+    if a.desk_keys.as_ref().is_some_and(|d| d.opens) {
+        any.push(line(
+            t!("Your desktop’s own list"),
+            Some(t!("Your desktop gives out these shortcuts and can change them.")),
+            btn("", t!("Open")).click(|a, _| {
+                a.send(Cmd::OpenDeskKeys);
+            }),
+        ));
+    }
+    let mut hint = if a.desk_keys.is_some() {
+        t!("Click a shortcut, then press a key or controller button. Your desktop takes no mouse buttons.")
+    } else {
+        t!("Click a shortcut, then press a key, mouse button or controller button.")
+    };
     match a.os {
         Os::Mac => hint += &format!(" {}", t!("The first time, macOS asks you to allow it.")),
         Os::Linux => hint += &format!(" {}", t!("Your desktop may ask you to allow it.")),

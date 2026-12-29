@@ -25,6 +25,8 @@ pub enum Cmd {
     AddWord(String),
     InstallTalkHelper,
     RemoveTalkHelper,
+    /// Lets the desktop show the shortcuts that it gave out.
+    OpenDeskKeys,
     /// Hides the window and keeps running.
     Hide,
 

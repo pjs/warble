@@ -3,7 +3,7 @@
 
 //! The shortcuts that work in any app.
 
-use warble_keys::Heard;
+use warble_keys::{Combo, Heard, by_desktop};
 use warble_ui::window::Waker;
 
 use super::{News, tell};
@@ -22,6 +22,10 @@ impl Keys {
                 Heard::Key(i, down) => News::Key(EVERYWHERE.get(i).copied().unwrap_or_default(), down),
                 Heard::Pressed(k) => News::Pressed(k),
                 Heard::Nothing => News::NoKeys,
+                Heard::Given { keys, opens } => {
+                    let name = |i: usize| EVERYWHERE.get(i).copied().unwrap_or_default();
+                    News::Given(keys.into_iter().map(|(i, k)| (name(i), k)).collect(), opens)
+                }
                 Heard::Hidden(game) => News::Hidden(game),
                 Heard::Helper(yes) => News::Helper(yes),
             };
@@ -33,7 +37,8 @@ impl Keys {
         let get = |p: &Prefs, name: &str| {
             let k = p.keys.iter().find(|k| k.0 == name).map(|k| k.1.clone()).unwrap_or_default();
             // Without it, nobody waits for the talk key.
-            if name == EVERYWHERE[0] && !p.push { String::new() } else { k }
+            let idle = name == EVERYWHERE[0] && !p.push;
+            if idle || by_desktop() && Combo::read(&k).is_mouse() { String::new() } else { k }
         };
         let want = EVERYWHERE.map(|n| get(p, n));
         let usual = EVERYWHERE.map(|n| get(&Prefs::default(), n));
@@ -47,6 +52,10 @@ impl Keys {
     /// A shortcut is being recorded in the settings.
     pub fn record(&mut self, on: bool) {
         self.0.record(on);
+    }
+
+    pub fn open_desktop(&mut self) {
+        self.0.open_desktop();
     }
 
     pub fn install_helper(&mut self) {

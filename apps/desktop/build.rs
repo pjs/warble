@@ -15,6 +15,13 @@ fn main() {
     }
     if target == "windows" {
         icon();
+        // The N editions of Windows come without these, and Warble should start there all the same.
+        if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+            for dll in ["mf.dll", "mfplat.dll", "mfreadwrite.dll"] {
+                println!("cargo::rustc-link-arg-bins=/DELAYLOAD:{dll}");
+            }
+            println!("cargo::rustc-link-arg-bins=delayimp.lib");
+        }
     }
 }
 

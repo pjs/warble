@@ -45,7 +45,7 @@ impl App {
             video: None,
             still: s.still,
         };
-        self.share = Some(Share { stream });
+        self.share = Some(Share { stream, asking: self.core.is_some() });
     }
 
     pub fn set_share(&mut self, f: impl FnOnce(&mut Stream)) {
