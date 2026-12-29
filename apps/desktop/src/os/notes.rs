@@ -279,6 +279,8 @@ mod sys {
 
     impl Sys {
         pub fn new(wake: Waker<Wake>) -> Self {
+            // Nobody answers to those of an earlier run any more, and what they say may be gone.
+            clear();
             Self { wake, shown: Default::default() }
         }
 
@@ -312,10 +314,14 @@ mod sys {
                 return;
             }
             self.shown.clear();
-            let clear = || ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(crate::os::APP_ID));
-            if let Err(e) = clear() {
-                log::debug!("no notification to take away: {e}");
-            }
+            clear();
+        }
+    }
+
+    fn clear() {
+        let all = || ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(crate::os::APP_ID));
+        if let Err(e) = all() {
+            log::debug!("no notification to take away: {e}");
         }
     }
 }
@@ -403,6 +409,8 @@ mod sys {
                 let c = UNUserNotificationCenter::currentNotificationCenter();
                 let d = Delegate::new(wake, shown.clone());
                 c.setDelegate(Some(ProtocolObject::from_ref(&*d)));
+                // Nobody answers to those of an earlier run any more, and what they say may be gone.
+                c.removeAllDeliveredNotifications();
                 (c, d)
             });
             Self { center, shown, next: 0, asked: Cell::new(false) }

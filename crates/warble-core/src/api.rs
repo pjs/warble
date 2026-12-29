@@ -680,6 +680,8 @@ pub struct Told {
 pub enum Event {
     /// There is nobody here yet.
     Fresh,
+    /// Another device of this person signed this one out. [`Event::Fresh`] comes next.
+    TakenOff,
     Me(Box<MeView>),
     Person(Box<PersonView>),
     Room(Box<RoomView>),

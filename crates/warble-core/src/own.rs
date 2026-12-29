@@ -207,6 +207,7 @@ impl Node {
         let Some(m) = list.members.get(&self.me.id) else { return Ok(()) };
         if !m.devices.contains_key(&self.me.device) {
             // Another device removed this one.
+            self.tell(Event::TakenOff);
             return self.signed_out();
         }
         let cards: Vec<_> =

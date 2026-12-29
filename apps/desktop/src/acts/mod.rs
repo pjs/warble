@@ -171,7 +171,7 @@ impl App {
             Scan::Device => {
                 if text.split_whitespace().count() == 12 {
                     self.shut();
-                    self.send(Cmd::LinkHere(text.to_owned()));
+                    self.link_here(text.to_owned());
                 }
             }
         }

@@ -274,6 +274,28 @@ fn menus_open_with_the_keyboard() {
     assert!(s.app.menu.is_none());
 }
 
+/// Enter takes what is suggested, and sends the command after that.
+#[test]
+fn a_command_is_sent_after_a_suggestion() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("botfill", SIZE, false).unwrap();
+    let first = |s: &super::Screen| crate::view::bots::suggestions(s.app.form.as_ref().unwrap()).first().cloned();
+    let want = first(&s).expect("there is something to pick");
+    assert!(s.stage.ui.focus_on("form 0", false, 0.0));
+    s.key(press(Key::Enter));
+    assert_eq!((s.app.form.as_ref().unwrap().values[0].clone(), first(&s)), (want, None));
+    s.key(press(Key::Enter));
+    assert!(s.app.form.is_none());
+    // Esc puts the suggestions away first.
+    let mut s = screen("botfill", SIZE, false).unwrap();
+    assert!(s.stage.ui.focus_on("form 0", false, 0.0));
+    s.key(press(Key::Escape));
+    assert!(s.app.form.is_some() && first(&s).is_none());
+    s.key(press(Key::Escape));
+    assert!(s.app.form.is_none());
+}
+
 #[test]
 fn a_screen_reader_hears_all_of_it() {
     let s = screen("main", SIZE, false).unwrap();

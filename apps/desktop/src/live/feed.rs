@@ -180,8 +180,9 @@ impl Live {
         color(&v.id).clone_into(&mut me.color);
         a.me.note.clone_from(&v.status);
         a.me.clear = match v.until {
-            Some(t) if !v.status.is_empty() => t!("Until {time}", time = when::clock(t)),
-            _ => String::new(),
+            _ if v.status.is_empty() => String::new(),
+            Some(t) => t!("Until {time}", time = when::clock(t)),
+            None => t!("Never"),
         };
         a.code_saved = v.safe != api::Safe::Unsaved;
         a.locked = v.safe == api::Safe::Passphrase;
@@ -308,9 +309,6 @@ impl Live {
         self.sort_rooms(a);
         self.views.rooms.insert(v.id, v.clone());
         a.chat_mut(&id);
-        if new && a.cur.as_ref() == "home" && a.view == crate::app::View::App && a.rooms.len() == 1 {
-            a.go(&id);
-        }
         if self.goto == Some(v.id) {
             self.goto = None;
             a.shut();
@@ -324,6 +322,24 @@ impl Live {
             a.go(&id);
         }
         self.streams(a);
+    }
+
+    /// Opens the chat that was open last, or the first room if that one is gone. The core tells of them one by one, so
+    /// it may take a moment.
+    pub fn land(&mut self, a: &mut App) -> bool {
+        if a.view != crate::app::View::App || &*a.cur != "home" || a.rooms.is_empty() {
+            self.lands = None;
+            return false;
+        }
+        let by = *self.lands.get_or_insert(a.now + 0.5);
+        let last: Id = self.kept.last.as_str().into();
+        let inside = a.room(&last).is_some_and(|r| r.out.is_none());
+        if inside || a.with(&last).is_some_and(|u| a.dms.contains(&u)) {
+            a.go(&last);
+        } else if last.is_empty() || a.now >= by {
+            a.go(&a.home());
+        }
+        &*a.cur != "home"
     }
 
     /// Rooms keep the order they were made or joined in.
@@ -499,8 +515,9 @@ impl Live {
         (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
         c.new = v.new.map(|h| h.hex().into());
         c.more = v.more;
-        c.late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
-        c.flood = v.flood.as_ref().map(|h| self.ids.person(h));
+        let late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
+        c.late = late.filter(|(.., first)| c.jumped.as_ref() != Some(first));
+        c.flood = v.flood.as_ref().map(|h| self.ids.person(h)).filter(|f| c.ignored.as_ref() != Some(f));
         c.old = v.old.as_ref().map(|h| self.ids.person(h));
         c.moved = v.moved;
         self.views.chats.insert(id.clone(), v);

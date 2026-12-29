@@ -42,7 +42,7 @@ pub fn safety_number(a: &Hash, b: &Hash) -> String {
 /// The letters and digits of a bot's code. None of them is easily taken for another.
 const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// What a link code holds: 132 bits as 12 words, or 256 bits in a QR code.
+/// What a link code holds: 128 bits as 12 words, or 256 bits in a QR code.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct LinkSecret(Vec<u8>);
 
@@ -52,12 +52,15 @@ impl LinkSecret {
         Self(random::<32>().to_vec())
     }
 
-    /// For typing. Each of the 12 words adds 11 bits.
+    /// For typing. Each of the 12 words adds 11 bits. The last four check the others, so that most wrong words are found
+    /// before anyone looks for the other device.
     pub fn short() -> Self {
-        let mut b: [u8; 17] = random();
-        // The last word fills only half of the last byte.
-        b[16] &= 0xf0;
-        Self(b.to_vec())
+        let b: [u8; 16] = random();
+        Self([&b[..], &[Self::check(&b)]].concat())
+    }
+
+    fn check(b: &[u8]) -> u8 {
+        Hash::of("warble link words", &[b]).0[0] & 0xf0
     }
 
     pub fn words(&self) -> Vec<&'static str> {
@@ -81,7 +84,8 @@ impl LinkSecret {
                 n += 1;
             }
         }
-        if n == 132 { Ok(Self(out.to_vec())) } else { Err(Error::Words) }
+        let right = n == 132 && out[16] == Self::check(&out[..16]);
+        if right { Ok(Self(out.to_vec())) } else { Err(Error::Words) }
     }
 
     /// For a bot on another computer, which may have nothing but a line to type in: a code such as `K7QM-4TXR-9WBN`. It
@@ -153,12 +157,17 @@ mod tests {
 
     #[test]
     fn link_words_go_both_ways() {
-        for _ in 0..50 {
+        let mut missed = 0;
+        for i in 0..200 {
             let s = LinkSecret::short();
-            let words = s.words();
+            let mut words = s.words();
             assert_eq!(words.len(), 12);
             assert_eq!(LinkSecret::from_words(&words.join(" ")).unwrap().0, s.0);
+            let other = LinkSecret::short().words()[0];
+            let was = std::mem::replace(&mut words[i % 12], other);
+            missed += usize::from(was != other && LinkSecret::from_words(&words.join(" ")).is_ok());
         }
+        assert!(missed < 40, "{missed} of 200 wrong words weren't found");
         assert!(LinkSecret::from_words("abandon ability").is_err());
         assert!(LinkSecret::from_words(&["abandon"; 13].join(" ")).is_err());
         assert!(LinkSecret::from_words(&["warble"; 12].join(" ")).is_err());

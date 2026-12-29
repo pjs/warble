@@ -978,7 +978,14 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
             .kid(
                 div("")
                     .css("aspect-ratio:16/9;border-radius:8px;overflow:hidden;position:relative;box-shadow:0 0 0 1px var(--line);background:#0e0e0d")
-                    .kid(s.still.as_ref().map(|p| still(p, "scene"))),
+                    .kid(match &s.still {
+                        Some(p) => still(p, "scene"),
+                        // Some windows give no picture before they are shared.
+                        None => span("scene").css("display:grid;place-items:center;color:#8a8a86").kid(ic(
+                            if kind == Source::Screen { "monitor" } else { "app-window" },
+                            28.0,
+                        )),
+                    }),
             )
             .kid(div("el b5").css("padding:7px 4px 0").kid(s.title.clone()))
             .kid(div("xs t3").css("padding:0 4px 4px").kid(s.about.clone()))
@@ -1255,10 +1262,16 @@ pub fn word_entry(
     edit: impl Fn(&mut App, &dyn Fn(&mut Vec<String>)) + 'static,
 ) -> El<App> {
     let edit: Words = Rc::new(edit);
+    let list = bip39::Language::English.word_list();
     let boxes = words.iter().enumerate().map(|(i, w)| {
+        // While someone is still at a word, only its start has to be right.
+        let over = words[i + 1..].iter().any(|w| !w.is_empty());
+        let fits = |x: &&str| if over { *x == w } else { x.starts_with(w.as_str()) };
+        let bad = !w.is_empty() && !list.iter().any(fits);
         let edit = edit.clone();
         let next = i + 1 < words.len();
         div("row in")
+            .cls_if(bad, "bad")
             .css("height:32px;padding:0 4px 0 8px;gap:6px")
             .kid(span("xs t3 num").css("width:16px").kid((i + 1).to_string()))
             .kid(
@@ -1281,7 +1294,7 @@ pub fn word_entry(
                         });
                         // A space goes on to the next word, the way one would write them down.
                         if ends && next {
-                            c.focus(format!("word{}", i + 1));
+                            c.ask(warble_ui::Ask::Focus(format!("word{}", i + 1), true));
                         }
                     }),
             )

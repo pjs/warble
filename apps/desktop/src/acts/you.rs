@@ -99,7 +99,7 @@ impl App {
         if self.step == Step::Mic && to != Step::Mic && self.mic_test.is_some() {
             self.toggle_mic_test();
         }
-        if self.step == Step::Digits && to != Step::Digits {
+        if std::mem::take(&mut self.filled.asking) || self.step == Step::Digits && to != Step::Digits {
             self.send(Cmd::StopLinking);
         }
         self.filled.wrong = None;
@@ -107,6 +107,13 @@ impl App {
         if matches!(to, Step::Name | Step::Words | Step::Code | Step::Bot) {
             c.focus("first");
         }
+    }
+
+    /// Signs in with the words that another device shows.
+    pub fn link_here(&mut self, words: String) -> bool {
+        self.filled.asking = true;
+        self.filled.wrong = None;
+        self.send(Cmd::LinkHere(words))
     }
 
     pub fn finish_setup(&mut self) {

@@ -107,9 +107,8 @@ pub fn list() -> Res<Vec<Found>> {
             app,
             size,
             still: match still(Some(hwnd(&w)), (0, 0), size) {
-                // SAFETY: it only looks at the window. A minimized one has no pictures to give.
-                Some(s) if is_black(&s) && !unsafe { wm::IsIconic(hwnd(&w)) }.as_bool() => seen(w).or(Some(s)),
-                s => s,
+                Some(s) if !is_black(&s) => Some(s),
+                _ => seen(w).filter(|s| !is_black(s)),
             },
         });
     }
@@ -187,12 +186,12 @@ fn still(window: Option<HWND>, at: (i32, i32), (width, height): (u32, u32)) -> O
     ok.then(|| s.small(STILL.0, STILL.1)).flatten()
 }
 
-/// Some windows give the graphics card all of their work, and only black when they are asked to draw themselves. The
-/// capture itself sees them.
+/// Some windows give the graphics card all of their work, and only black when they are asked to draw themselves. Those of
+/// programs that run as administrator don't even get the question. The capture itself sees them all.
 fn seen(w: Window) -> Option<Shot> {
     let slot = Arc::new(Slot::default());
     let watching = watch(w, None, false, &slot).ok()?;
-    let got = slot.take(Duration::from_millis(400));
+    let got = slot.take(Duration::from_millis(800));
     drop(watching);
     match got {
         Took::Shot(s) => s.small(STILL.0, STILL.1),

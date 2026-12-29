@@ -50,6 +50,11 @@ fn near(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.015)
 }
 
+/// The same loudness for another number of channels. An app can play one sound in mono and another in stereo.
+fn fit(at: &[f32], n: usize) -> Vec<f32> {
+    if at.len() == n { at.to_vec() } else { vec![at.iter().copied().fold(0.0, f32::max); n] }
+}
+
 impl Others {
     /// What is left to be turned up again is kept in this file.
     pub fn new(keep: Option<PathBuf>) -> Self {
@@ -64,8 +69,11 @@ impl Others {
     /// Takes this share off everyone else's loudness, or gives it back.
     pub fn duck(&mut self, by: Option<f32>) {
         if by == self.by {
-            if by.is_none() && !self.owed.is_empty() && self.system.is_new() {
-                self.raise();
+            match by {
+                None if !self.owed.is_empty() && self.system.is_new() => self.raise(),
+                // Something else began to play while someone talks.
+                Some(by) if self.system.is_new() => self.lower(by),
+                _ => {}
             }
             return;
         }
@@ -73,16 +81,21 @@ impl Others {
         // Another share starts from what it was before, too.
         self.raise();
         if let Some(by) = by {
-            self.lower((1.0 - by).clamp(0.0, 1.0));
+            self.lower(by);
         }
     }
 
-    fn lower(&mut self, to: f32) {
+    /// Turns down whatever isn't yet.
+    fn lower(&mut self, by: f32) {
+        let to = (1.0 - by).clamp(0.0, 1.0);
         let mut all = vec![];
         self.system.each(&mut |p| {
+            if self.down.iter().any(|(id, _)| *id == p.id) {
+                return None;
+            }
             // It may have started at what it was turned down to the last time.
             let was = match self.owed.get(&p.app) {
-                Some(o) if near(&o.now, &p.at) => o.was.clone(),
+                Some(o) if near(&fit(&o.now, p.at.len()), &p.at) => fit(&o.was, p.at.len()),
                 _ => p.at,
             };
             // The system writes whole percents.
@@ -90,10 +103,14 @@ impl Others {
             all.push((p.id, p.app, Down { was, now }));
             None
         });
+        if all.is_empty() {
+            return;
+        }
         self.owed.extend(all.iter().map(|(_, app, d)| (app.clone(), d.clone())));
         self.save();
-        self.down = all.into_iter().map(|(id, _, d)| (id, d)).collect();
-        let down = &self.down;
+        let new = self.down.len();
+        self.down.extend(all.into_iter().map(|(id, _, d)| (id, d)));
+        let down = &self.down[new..];
         self.system.each(&mut |p| down.iter().find(|(id, _)| *id == p.id).map(|(_, d)| d.now.clone()));
     }
 
@@ -108,7 +125,7 @@ impl Others {
             let d = down.iter().find(|(id, _)| *id == p.id).map(|(_, d)| d).or_else(|| owed.get(&p.app))?;
             done.push(p.app);
             // If it isn't where it was put, then someone else has set it, and it stays like that.
-            near(&d.now, &p.at).then(|| d.was.clone())
+            near(&fit(&d.now, p.at.len()), &p.at).then(|| fit(&d.was, p.at.len()))
         });
         if !done.is_empty() {
             self.owed.retain(|app, _| !done.contains(app));
@@ -458,6 +475,42 @@ mod tests {
         f.play("clips");
         o.duck(None);
         assert_eq!(f.at("clips"), [1.0, 0.8]);
+    }
+
+    #[test]
+    fn what_begins_meanwhile_goes_down_too() {
+        let f = Fake::default();
+        let mut o = others(&f, None);
+        f.play("music");
+        o.duck(Some(0.5));
+        f.play("clips");
+        o.duck(Some(0.5));
+        assert_eq!((f.at("music"), f.at("clips")), (vec![0.5, 0.4], vec![0.5, 0.4]));
+        o.duck(None);
+        assert_eq!((f.at("music"), f.at("clips")), (vec![1.0, 0.8], vec![1.0, 0.8]));
+    }
+
+    #[test]
+    fn mono_and_stereo_from_one_app() {
+        let f = Fake::default();
+        let mut o = others(&f, None);
+        let play = |n: usize| {
+            f.play("web");
+            let t = &mut *f.0.borrow_mut();
+            let at = t.kept.get("web").map_or(1.0, |k| k[0]);
+            t.plays.last_mut().unwrap().at = vec![at; n];
+        };
+        for _ in 0..3 {
+            play(2);
+            play(1);
+            o.duck(Some(0.4));
+            f.end("web");
+            o.duck(None);
+        }
+        play(2);
+        assert_eq!(f.at("web"), [0.6, 0.6], "the system starts it where it was");
+        o.duck(None);
+        assert_eq!(f.at("web"), [1.0, 1.0]);
     }
 
     #[test]

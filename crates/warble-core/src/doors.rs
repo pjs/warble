@@ -39,6 +39,8 @@ const WEEK: i64 = 7 * DAY;
 const DAY: i64 = 86_400_000;
 /// A code for a new device works for five minutes.
 const CODE: i64 = 5 * 60_000;
+/// How long a new device looks for the one that shows the words.
+const FIND: Duration = Duration::from_secs(45);
 /// How many message requests wait at once.
 const REQUESTS: usize = 50;
 /// How many spare contacts each device leaves in a room.
@@ -1524,11 +1526,17 @@ pub async fn hall(
                 Ok(false)
             }
             Some(Cmd::LinkHere(words)) => {
-                linking = Some(tokio::spawn(link_here(c.machine.clone(), c.outside, words, out.clone())));
+                let new = tokio::spawn(link_here(c.machine.clone(), c.outside, words, out.clone()));
+                if let Some(old) = linking.replace(new) {
+                    old.abort();
+                }
                 Ok(false)
             }
             Some(Cmd::RunBot(code)) => {
-                linking = Some(tokio::spawn(run_bot(c.machine.clone(), c.outside, code, out.clone())));
+                let new = tokio::spawn(run_bot(c.machine.clone(), c.outside, code, out.clone()));
+                if let Some(old) = linking.replace(new) {
+                    old.abort();
+                }
                 Ok(false)
             }
             Some(Cmd::StopLinking) => {
@@ -1617,9 +1625,9 @@ impl Found {
     }
 }
 
-async fn meet_at(secret: &LinkSecret, outside: bool) -> Res<Talk> {
+async fn meet_at(secret: &LinkSecret, outside: bool, patience: Duration) -> Res<Talk> {
     let door = warble_net::address_of(&secret.address());
-    let until = Instant::now() + Duration::from_millis(CODE as u64);
+    let until = Instant::now() + patience;
     loop {
         match warble_net::knock_early(door, outside, TURN).await {
             Ok(mut t) => {
@@ -1637,7 +1645,8 @@ async fn meet_at(secret: &LinkSecret, outside: bool) -> Res<Talk> {
 
 async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
     let secret = LinkSecret::from_words(&words)?;
-    let mut t = meet_at(&secret, outside).await?;
+    // The other device shows the words already, so it is there, or they are wrong.
+    let mut t = meet_at(&secret, outside, FIND).await?;
     let (digits, key) = pair_up(&mut t, secret.key()).await?;
     let _ = out.send(Event::Linking(Linking::Show(digits)));
     let b = t.hear(BIG, Duration::from_millis(CODE as u64)).await?;
@@ -1654,7 +1663,7 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
 
 async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
     let secret = LinkSecret::from_code(&code)?;
-    let mut t = meet_at(&secret, outside).await?;
+    let mut t = meet_at(&secret, outside, Duration::from_millis(CODE as u64)).await?;
     let (_, key) = pair_up(&mut t, secret.key()).await?;
     let _ = out.send(Event::Bots(crate::bots::Tell::Waiting));
     let master = Master::new();

@@ -590,8 +590,12 @@ pub struct Chat {
     pub draft: String,
     pub files: Vec<Pending>,
     pub reply: Option<Id>,
+    /// You jumped to the late messages that begin with this one, so they aren't offered again.
+    pub jumped: Option<Id>,
     /// Someone has been flooding this room.
     pub flood: Option<Id>,
+    /// You know about this one, and don't mind.
+    pub ignored: Option<Id>,
     /// Who still runs a Warble that is too old for this room.
     pub old: Option<Id>,
     /// It needs a newer Warble than this one.

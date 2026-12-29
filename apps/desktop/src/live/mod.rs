@@ -91,6 +91,8 @@ struct Said {
     /// The call that was asked for is there.
     in_call: Option<Hash>,
     asked_at: f64,
+    /// Another device of yours signed this one out.
+    taken_off: bool,
     mute: (bool, bool),
     watch: HashMap<Hash, (u8, u8)>,
     note: (String, String),
@@ -164,6 +166,8 @@ pub struct Live {
     beat: f64,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
     sources_at: f64,
+    /// Until when the start waits for the chat that was open last.
+    lands: Option<f64>,
     health: talk::Health,
     camera: Option<os::Camera>,
     /// What happens with the file that is being chosen, and how many times that was asked.
@@ -270,6 +274,7 @@ impl App {
             opening: HashMap::new(),
             beat: 0.0,
             sources_at: f64::INFINITY,
+            lands: None,
             health: talk::Health::default(),
             camera: None,
             picking: None,
@@ -451,6 +456,11 @@ impl Live {
             self.each_minute(a);
             changed = true;
         }
+        changed |= self.land(a);
+        if a.view == View::App && *a.cur != *self.kept.last && (a.room(&a.cur).is_some() || a.with(&a.cur).is_some()) {
+            self.kept.last = a.cur.to_string();
+            self.kept.dirty = true;
+        }
         let seen = (a.rail && !a.narrow, a.panel_width, a.mirror);
         if seen != (self.kept.rail, self.kept.panel, self.kept.mirror) || a.often != self.kept.often {
             self.kept.dirty = true;
@@ -468,6 +478,7 @@ impl Live {
             if self.kept.dirty { self.keep_at } else { f64::INFINITY },
             self.next_beat(a),
             self.sources_at,
+            self.lands.unwrap_or(f64::INFINITY),
         ];
         Due { next: soon.into_iter().reduce(f64::min), changed }
     }

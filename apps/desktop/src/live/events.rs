@@ -31,6 +31,7 @@ impl Live {
     pub fn heard(&mut self, a: &mut App, e: Event) {
         match e {
             Event::Fresh => self.fresh(a),
+            Event::TakenOff => self.said.taken_off = true,
             Event::Me(v) => {
                 self.on_me(a, &v);
                 self.system.look_nearby();
@@ -197,6 +198,7 @@ impl Live {
         self.people.clear();
         self.strangers.clear();
         self.kept.order.clear();
+        self.kept.last.clear();
         let step = a.step;
         *a = App {
             os: a.os,
@@ -225,6 +227,11 @@ impl Live {
         };
         if left {
             a.step = Step::Start;
+        }
+        if std::mem::take(&mut self.said.taken_off) {
+            let t = a.toast(t!("This {pc} was signed out", pc = a.os.pc()));
+            (t.icon, t.until) = (Some("log-out"), None);
+            t.more = t!("Another of your devices removed it.");
         }
     }
 
@@ -282,9 +289,11 @@ impl Live {
                     a.asks.push(Ask::Focus("first".into(), false));
                 }
             }
+            // It may have been stopped just now.
+            Linking::Show(_) if !a.filled.asking => {}
             Linking::Show(d) => {
                 a.filled.digits = d;
-                a.filled.wrong = None;
+                a.filled.asking = false;
                 a.step = Step::Digits;
             }
             Linking::Done(name) => {
@@ -307,9 +316,16 @@ impl Live {
             }
             Linking::Failed if setup => {
                 a.filled.asking = false;
-                a.filled.wrong = Some(t!("Your other device can’t be reached. Get a new code and try again."));
+                a.filled.wrong = Some(if a.step == Step::Words {
+                    t!("Your other device can’t be found. Check the words, or get a new code there.")
+                } else {
+                    t!("Your other device can’t be reached. Get a new code and try again.")
+                });
                 if a.step == Step::Digits {
                     a.step = Step::Words;
+                }
+                if a.step == Step::Words {
+                    a.asks.push(Ask::Focus("first".into(), true));
                 }
             }
             Linking::Wrong => dlg!(a, Dlg::LinkDevice { step, .. } => *step = 2),

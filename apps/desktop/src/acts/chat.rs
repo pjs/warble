@@ -170,7 +170,15 @@ impl App {
         }
         let typed =
             x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
-        let form = Form { chat, bot: bot.clone(), command: x.clone(), values: values.clone(), focus: typed, hi: 0 };
+        let form = Form {
+            chat,
+            bot: bot.clone(),
+            command: x.clone(),
+            values: values.clone(),
+            focus: typed,
+            hi: 0,
+            done: false,
+        };
         if x.params.is_empty() {
             self.run_command(&form);
         } else {

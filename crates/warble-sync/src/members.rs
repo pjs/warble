@@ -1154,7 +1154,9 @@ impl Members {
                 out.sort();
                 out.dedup();
                 for w in &out {
-                    self.take_out(l, w, h, me, c.time, last);
+                    // A bot that only goes along with its owner comes back the same way.
+                    let owner = l.members[w].bot.as_ref().map(|b| b.owner).filter(|o| out.contains(o));
+                    self.take_out(l, w, h, owner.unwrap_or(me), c.time, last);
                     if let Some(s) = since.filter(|_| runs) {
                         l.cleared.push((*w, s, c.time));
                     }
@@ -1658,9 +1660,21 @@ pub(crate) mod tests {
         assert!(!act(&mut m, &o, 35, Act::Role { who: bot.id(), role: Role::Admin }));
         act(&mut m, &o, 36, Act::Role { who: a.id(), role: Role::Member });
         assert!(act(&mut m, &o, 40, Act::Remove { who: vec![bot.id()], last: vec![], since: None }));
-        assert!(!act(&mut m, &a, 50, add), "an admin took it out, so an admin lets it back in");
+        assert!(!act(&mut m, &a, 50, add.clone()), "an admin took it out, so an admin lets it back in");
         assert!(act(&mut m, &a, 60, Act::Leave));
         assert_eq!(m.list().members.len(), 1);
+        // One that had to go because its owner did comes back with them.
+        bring(&mut m, &o, &a, 70);
+        act(&mut m, &o, 75, Act::Role { who: a.id(), role: Role::Admin });
+        assert!(act(&mut m, &a, 80, add.clone()));
+        act(&mut m, &o, 85, Act::Role { who: a.id(), role: Role::Member });
+        assert!(act(&mut m, &o, 90, Act::Remove { who: vec![a.id()], last: vec![], since: None }));
+        assert_eq!(m.list().members.len(), 1);
+        let i = invite(&mut m, &o, 100, false);
+        let r = m.room();
+        act(&mut m, &o, 100, a.joining(r, &i, 100));
+        assert!(act(&mut m, &o, 105, Act::LetIn { who: a.id(), yes: true }));
+        assert!(act(&mut m, &a, 110, add));
     }
 
     #[test]

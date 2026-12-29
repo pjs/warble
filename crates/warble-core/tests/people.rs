@@ -110,13 +110,22 @@ fn a_second_device() {
     alice.say(room, "before the laptop");
     let l = alice.invite(room, true);
     bob.join(&l);
+    bob.say(room, "read on the PC");
+    alice.reads(room, "read on the PC");
+    alice.until("it is new", |p| p.chats[&room].unread == 1);
+    alice.send(Cmd::Look(Some(room)));
+    alice.until("she read it", |p| p.chats[&room].unread == 0);
+    alice.send(Cmd::Look(None));
     let mut laptop = link(&mut alice, "Laptop");
     laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     laptop.reads(room, "before the laptop");
+    laptop.reads(room, "read on the PC");
+    laptop.until("nothing is new there either", |p| p.chats[&room].unread == 0);
     laptop.say(room, "from the laptop");
     let m = bob.reads(room, "from the laptop");
     assert_eq!(m.who, alice.id());
     alice.reads(room, "from the laptop");
+    assert_eq!(alice.chats[&room].unread, 0, "nobody has to read what they wrote themselves");
     bob.say(room, "to both");
     laptop.reads(room, "to both");
     alice.reads(room, "to both");
@@ -131,6 +140,7 @@ fn a_second_device() {
     }
     bob.reads(alice.id(), "just us");
     alice.reads(bob.id(), "just us");
+    assert_eq!(alice.chats[&bob.id()].unread, 0);
 
     // One is taken off the list again.
     let gone = laptop.me.as_ref().unwrap().device;

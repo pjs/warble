@@ -203,6 +203,7 @@ struct Pane<P> {
     spec: Spec,
     scene: Scene,
     clicks: (Instant, Point, u8, Button),
+    finger: Option<crate::touch::Finger>,
     /// Where the mouse went down on something that moves the window, or pulls at this edge of it.
     pull: Option<(Point, Option<ResizeDirection>)>,
     /// The edge of the window under the mouse, and whether a button went down anywhere else and is still down.
@@ -386,6 +387,24 @@ fn cursor(c: Cursor) -> CursorIcon {
         Cursor::NeswResize => CursorIcon::NeswResize,
         Cursor::Grab => CursorIcon::Grab,
         Cursor::NotAllowed => CursorIcon::NotAllowed,
+    }
+}
+
+/// Where the mouse was when it was clicked, in the pixels of the window. A program can put it somewhere and click at once,
+/// as those that control a computer from afar do. Windows then tells of the click before it tells of the way there.
+#[cfg(windows)]
+fn clicked_at(w: &Window) -> Option<PhysicalPosition<f64>> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetMessagePos;
+    let RawWindowHandle::Win32(h) = w.window_handle().ok()?.as_raw() else { return None };
+    // SAFETY: the window is open, and the point is only written to.
+    unsafe {
+        let at = GetMessagePos();
+        // Two signed halves, because a screen can lie to the left of the first one.
+        let mut p = POINT { x: i32::from(at as u16 as i16), y: i32::from((at >> 16) as u16 as i16) };
+        let known = ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p).as_bool();
+        known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
     }
 }
 
@@ -614,6 +633,7 @@ impl<P: Program> Runner<P> {
             spec,
             scene: Scene::new(1.0),
             clicks: (Instant::now(), Point::default(), 0, Button::Middle),
+            finger: None,
             pull: None,
             edge: None,
             down: false,
@@ -872,14 +892,15 @@ impl<P: Program> Runner<P> {
         self.clipboard.as_mut()
     }
 
-    /// Hands the window to the system, which moves it with the mouse. On Linux that has to wait until the mouse moves:
-    /// after a quick click the button is up again before the desktop hears of it, and the window would stay on the mouse.
+    /// Hands the window to the system, which moves it with the mouse. Except on a Mac, that has to wait until the mouse
+    /// moves: after a quick click the button is up again before the system hears of it. The window would stay on the mouse,
+    /// and the next click would only let go of it.
     fn pull(&mut self, name: &str, to: Option<Point>) {
         let now = self.now();
         let Some(p) = self.panes.get_mut(name) else { return };
         let Some((from, edge)) = p.pull else { return };
         let far = to.is_some_and(|to| (to.x - from.x).hypot(to.y - from.y) >= 3.0);
-        if cfg!(all(unix, not(target_os = "macos"))) && !far {
+        if !cfg!(target_os = "macos") && !far {
             return;
         }
         p.pull = None;
@@ -1004,6 +1025,28 @@ impl<P: Program> Runner<P> {
             p.cursor = p.ui.cursor;
             p.window.set_cursor(cursor(p.cursor));
         }
+    }
+
+    /// The mouse is somewhere else in a window, in its pixels.
+    fn moved(&mut self, name: &str, to: PhysicalPosition<f64>) {
+        let zoom = self.program.zoom();
+        let Some(p) = self.panes.get_mut(name) else { return };
+        let at = to.to_logical::<f32>(p.window.scale_factor() * f64::from(zoom));
+        let at = Point::new(at.x, at.y);
+        // A Mac has edges to pull at outside of the window. Elsewhere they go with the system's bar, which Warble's
+        // windows don't have.
+        let pulls = !cfg!(target_os = "macos")
+            && p.spec.edges == Edges::Own
+            && !p.down
+            && !p.window.is_maximized()
+            && p.window.fullscreen().is_none();
+        let edge = pulls.then(|| edge_at(to, p.window.inner_size(), p.window.scale_factor())).flatten();
+        if edge != p.edge {
+            p.edge = edge;
+            p.window.set_cursor(edge.map_or_else(|| cursor(p.cursor), CursorIcon::from));
+        }
+        self.pull(name, Some(at));
+        self.input(name, if edge.is_some() { Event::Leave } else { Event::Move(at) });
     }
 
     fn named(&self, id: WindowId) -> Option<String> {
@@ -1141,29 +1184,25 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 self.program.focused(&name, on);
                 self.refresh();
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                let at = position.to_logical::<f32>(scale);
-                let at = Point::new(at.x, at.y);
-                // A Mac has edges to pull at outside of the window. Elsewhere they go with the system's bar, which Warble's
-                // windows don't have.
-                let pulls = !cfg!(target_os = "macos")
-                    && p.spec.edges == Edges::Own
-                    && !p.down
-                    && !p.window.is_maximized()
-                    && p.window.fullscreen().is_none();
-                let edge = pulls.then(|| edge_at(position, p.window.inner_size(), p.window.scale_factor())).flatten();
-                if edge != p.edge {
-                    p.edge = edge;
-                    p.window.set_cursor(edge.map_or_else(|| cursor(p.cursor), CursorIcon::from));
-                }
-                self.pull(&name, Some(at));
-                if edge.is_some() {
-                    return self.input(&name, Event::Leave);
-                }
-                self.input(&name, Event::Move(at));
-            }
+            WindowEvent::CursorMoved { position, .. } => self.moved(&name, position),
             WindowEvent::CursorLeft { .. } => self.input(&name, Event::Leave),
+            WindowEvent::Touch(t) => {
+                let at = t.location.to_logical::<f32>(scale);
+                let at = Point::new(at.x, at.y);
+                let now = self.start.elapsed().as_secs_f64();
+                for e in crate::touch::touch(&mut p.finger, (t.id, t.phase), at, now, |at| p.ui.goes_along(at)) {
+                    self.input(&name, e);
+                }
+                if let Some(p) = self.panes.get_mut(&name) {
+                    p.pull = None;
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
+                #[cfg(windows)]
+                if let Some(at) = clicked_at(&p.window) {
+                    self.moved(&name, at);
+                }
+                let Some(p) = self.panes.get_mut(&name) else { return };
                 let b = match button {
                     MouseButton::Left => Button::Left,
                     MouseButton::Right => Button::Right,

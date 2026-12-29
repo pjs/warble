@@ -270,7 +270,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
 
 /// What a command's field offers while someone types in it.
 pub fn suggestions(f: &Form) -> Vec<String> {
-    let Some(i) = f.focus else { return Vec::new() };
+    let Some(i) = f.focus.filter(|_| !f.done) else { return Vec::new() };
     let (Some(p), Some(v)) = (f.command.params.get(i), f.values.get(i)) else { return Vec::new() };
     if p.kind == Kind::Pick {
         return Vec::new();
@@ -298,7 +298,7 @@ fn take(a: &mut App, x: &str) {
         if let Some(i) = f.focus {
             x.clone_into(&mut f.values[i]);
         }
-        f.hi = 0;
+        (f.hi, f.done) = (0, true);
     }
 }
 
@@ -335,7 +335,7 @@ pub fn form(a: &App) -> El<App> {
         let e = field(a, &f.chat, p, &f.values[i], format!("form {i}"), move |a, v| {
             let Some(f) = &mut a.form else { return };
             f.values[i].clone_from(&v);
-            f.hi = 0;
+            (f.hi, f.done) = (0, false);
             let p = &f.command.params[i];
             let what = p.suggests.then(|| Cmd::Typing {
                 chat: f.chat.clone(),
@@ -349,8 +349,8 @@ pub fn form(a: &App) -> El<App> {
             }
         });
         div("").css("display:contents").key(p.name.clone()).kid(e).on(On::Focus, move |a, c| {
-            if let Some(f) = &mut a.form {
-                f.focus = Some(i);
+            if let Some(f) = a.form.as_mut().filter(|f| f.focus != Some(i)) {
+                (f.focus, f.done) = (Some(i), false);
             }
             c.pass();
         })
@@ -394,6 +394,11 @@ pub fn form(a: &App) -> El<App> {
                 Some(Key::Enter) if n > 0 => take(a, &list[hi % n]),
                 // On a button, it presses that.
                 Some(Key::Enter) if c.typing => run(a, c),
+                Some(Key::Escape) if n > 0 => {
+                    if let Some(f) = &mut a.form {
+                        f.done = true;
+                    }
+                }
                 Some(Key::Escape) => quit(a, c),
                 _ => return,
             }

@@ -74,7 +74,9 @@ pub fn note_edit(a: &App) -> El<App> {
             button("ntc q").kid(q).click(move |a, _| a.save_note(&n, true))
         }))
     } else {
-        row.kid(span("t3 xs f1").kid(t!("Clear after"))).kids(
+        // One that is on already says until when.
+        let when = Some(&clear).filter(|c| !changed && c.starts_with(&t!("Until {time}", time = "")));
+        row.kid(span("t3 xs f1").kid(when.cloned().unwrap_or_else(|| t!("Clear after")))).kids(
             [t!("30 min"), t!("1 hour"), t!("1 day"), t!("Never")].into_iter().map(|c| {
                 let (on, v) = (c == clear, c.clone());
                 button("ntc")

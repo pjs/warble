@@ -164,7 +164,11 @@ fn shown((w, h): (u32, u32)) -> (f32, f32) {
 /// Starts a file in the chat, or lets it wait.
 fn turn(chat: &Id, m: &Msg, n: usize, on: bool) -> impl Fn(&mut App, &mut Cx) + 'static {
     let (c, m) = (chat.clone(), m.id.clone());
-    move |a, _| a.play(&c, &m, n, on)
+    move |a, cx| {
+        a.play(&c, &m, n, on);
+        // The space bar goes on with it.
+        cx.focus(format!("play {m} {n}"));
+    }
 }
 
 /// How far something is that plays, how long it is, and a way to go on somewhere else.
@@ -186,7 +190,13 @@ fn playing(p: &Play, length: f64, chat: &Id, m: &Msg, n: usize) -> El<App> {
         .click(turn(chat, m, n, p.paused))
         .kid(
             div("ov bt")
-                .kid(button("vb").label(label).click(turn(chat, m, n, p.paused)).kid(ic(icon, 16.0)))
+                .kid(
+                    button("vb")
+                        .attr("id", format!("play {} {n}", m.id))
+                        .label(label)
+                        .click(turn(chat, m, n, p.paused))
+                        .kid(ic(icon, 16.0)),
+                )
                 .kids(progress(p, length, m, n)),
         )
 }
@@ -832,6 +842,12 @@ pub fn bold(text: &str, names: &[(&str, String)]) -> Vec<Kid<App>> {
     out
 }
 
+/// Where it says that someone joined, the last time if they were gone in between.
+fn last_came<'a>(msgs: &'a [Msg], who: &Id) -> Option<&'a Id> {
+    let came = |m: &&Msg| matches!(&m.notice, Some(Notice::Joined { who: w, .. }) if w == who);
+    msgs.iter().rfind(came).map(|m| &m.id)
+}
+
 fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
     let lk = |l: String| button("lk").kid(l);
     let name = |u: &Id| a.name_in(u, chat);
@@ -854,6 +870,7 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
                 )
             } else if &**who != ME
                 && a.room(chat).is_some_and(|r| r.history && r.out.is_none() && r.role(who).is_some())
+                && a.chat(chat).is_some_and(|c| last_came(&c.msgs, who) == Some(&m.id))
             {
                 let (c, u, id) = (chat.clone(), who.clone(), m.id.clone());
                 Some(lk(t!("Share earlier messages")).click(move |a, cx| {
@@ -1038,10 +1055,15 @@ pub fn chat(a: &App) -> El<App> {
         let c = id.clone();
         button("late")
             .key("late")
-            .kid(span("").kid(t!("{n} earlier messages from {names}", n = n, names = who(&names))))
-            .kid(span("lk").css("padding:0 6px").kid(t!("Jump to them")))
+            .kid(span("").kid(if n == 1 {
+                t!("An earlier message from {name}", name = who(&names))
+            } else {
+                t!("{n} earlier messages from {names}", n = n, names = who(&names))
+            }))
+            .kid(span("lk").css("padding:0 6px").kid(if n == 1 { t!("Jump to it") } else { t!("Jump to them") }))
             .click(move |a, cx| {
-                a.chat_mut(&c).late = None;
+                let chat = a.chat_mut(&c);
+                (chat.late, chat.jumped) = (None, Some(first.clone()));
                 a.jump(cx, &c, &first);
             })
     });
@@ -1160,7 +1182,10 @@ fn dock(a: &App, id: &Id) -> El<App> {
         e = e.kid(
             bar(true, "triangle-alert", words)
                 .key("flood")
-                .kid(btn("s g", t!("Ignore")).click(move |a, _| a.chat_mut(&c).flood = None))
+                .kid(btn("s g", t!("Ignore")).click(move |a, _| {
+                    let c = a.chat_mut(&c);
+                    c.ignored = c.flood.take();
+                }))
                 .kid(btn("s", t!("Remove and clear")).click(move |a, cx| a.ask(cx, Dlg::remove_and_clear(&u2, &r)))),
         );
     }
@@ -1185,8 +1210,11 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(by) = room.and_then(|r| r.out.as_ref()) {
         let r = id.clone();
-        let text =
-            t!("{name} removed you from this room. You can still read what was sent before.", name = a.name_in(by, id));
+        let text = if **by == *ME {
+            t!("You left this room. You can still read what was sent before.")
+        } else {
+            t!("{name} removed you from this room. You can still read what was sent before.", name = a.name_in(by, id))
+        };
         return e.kid(
             div("cmp row gone")
                 .key("gone")

@@ -42,7 +42,7 @@ pub struct Filled {
     pub name: String,
     pub words: Vec<String>,
     pub bot: String,
-    /// Waits for you to approve the bot on your own computer.
+    /// Looks for your other device, or waits for you to approve the bot there.
     pub asking: bool,
     pub digits: String,
     pub backup: Option<(std::path::PathBuf, u64, String)>,
@@ -83,6 +83,16 @@ fn foot(at: usize, back: Step, label: String, off: bool, on: impl Fn(&mut App, &
 
 fn back(to: Step) -> El<App> {
     btn("g", t!("Back")).css("margin-left:-12px").click(go(to))
+}
+
+/// Something takes a while, and can be stopped.
+fn waiting(what: String) -> El<App> {
+    div("row").kid(span("f1")).kid(span("spin")).kid(span("t2 sm").role("status").kid(what)).kid(
+        btn("g", t!("Cancel")).click(|a, _| {
+            a.filled.asking = false;
+            a.send(Cmd::StopLinking);
+        }),
+    )
 }
 
 fn row(title: String, about: Option<String>, end: impl IntoKid<App>) -> El<App> {
@@ -299,12 +309,20 @@ pub fn setup(a: &App) -> El<App> {
                         .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)))
                         .kid(camera),
                     wrong(a),
-                    div("row").css("margin-top:28px").kid(back(Step::Back)).kid(span("f1")).kid(
-                        btn("p", t!("Continue")).disabled(!full(&f.words)).click(move |a, _| {
-                            let words = a.filled.words.join(" ");
-                            a.send(if link { Cmd::LinkHere(words) } else { Cmd::Recover(words) });
-                        }),
-                    ),
+                    if f.asking {
+                        waiting(t!("Looking for your other device")).css("margin-top:28px;gap:8px")
+                    } else {
+                        div("row").css("margin-top:28px").kid(back(Step::Back)).kid(span("f1")).kid(
+                            btn("p", t!("Continue")).disabled(!full(&f.words)).click(move |a, _| {
+                                let words = a.filled.words.join(" ");
+                                if link {
+                                    a.link_here(words)
+                                } else {
+                                    a.send(Cmd::Recover(words))
+                                };
+                            }),
+                        )
+                    },
                 ],
             )
         }
@@ -338,17 +356,10 @@ pub fn setup(a: &App) -> El<App> {
                     a.filled.bot =
                         letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-");
                 });
-            let mut foot = div("row").css("margin-top:30px;gap:8px");
-            foot = if f.asking {
-                foot.kid(span("f1"))
-                    .kid(span("spin"))
-                    .kid(span("t2 sm").kid(t!("Approve this on your own {pc}", pc = pc)))
-                    .kid(btn("g", t!("Cancel")).click(|a, _| {
-                        a.filled.asking = false;
-                        a.send(Cmd::StopLinking);
-                    }))
+            let foot = if f.asking {
+                waiting(t!("Approve this on your own {pc}", pc = pc)).css("margin-top:30px;gap:8px")
             } else {
-                foot.kid(back(Step::Back)).kid(span("f1")).kid(
+                div("row").css("margin-top:30px;gap:8px").kid(back(Step::Back)).kid(span("f1")).kid(
                     btn("p", t!("Connect")).disabled(f.bot.len() < 14).click(|a, _| {
                         a.filled.asking = true;
                         a.filled.wrong = None;

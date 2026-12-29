@@ -229,12 +229,19 @@ impl Node {
                 self.note_files(room, &op.hash, who, what)?;
                 self.note_flood(room, who, op);
                 if own || op.seen {
+                    if !op.seen {
+                        // Another device of yours wrote it.
+                        self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                    }
                     self.for_program(room, who, op, what);
                     return Ok(());
                 }
                 // Someone who is let in with history hasn't missed what was said before they came.
                 let since = self.list(room).and_then(|l| l.members.get(&self.me.id).map(|m| m.joined)).unwrap_or(0);
-                if op.link.at.ms < since {
+                // What another device of yours has read before this one was linked isn't new here either.
+                let read =
+                    || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
+                if op.link.at.ms < since || op.link.at.ms < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows <= self.now && !self.is_blocked(who) {
                     let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
@@ -255,7 +262,7 @@ impl Node {
             What::Command { bot, .. } => {
                 self.note_files(room, &op.hash, who, what)?;
                 // It is there to be seen, but only the bot has to do something about it.
-                if !own && !op.seen && *bot != self.me.id {
+                if !op.seen && (own || *bot != self.me.id) {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 }
             }

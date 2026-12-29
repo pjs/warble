@@ -895,6 +895,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 values: vec!["Pap".into(), "60".into()],
                 focus: Some(0),
                 hi: 0,
+                done: false,
             });
         }
         "botplay" => {

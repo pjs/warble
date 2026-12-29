@@ -172,6 +172,8 @@ pub struct Form {
     pub focus: Option<usize>,
     /// The suggestion that is picked.
     pub hi: usize,
+    /// One was taken, or none is wanted, so there are none until something else is typed.
+    pub done: bool,
 }
 
 /// What Warble keeps on the disk.

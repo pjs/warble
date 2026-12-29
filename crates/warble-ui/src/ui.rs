@@ -693,6 +693,19 @@ impl<S> Ui<S> {
         out
     }
 
+    /// Whether something under a point goes along with whatever pulls at it, such as a slider.
+    pub fn goes_along(&self, p: Point) -> bool {
+        let mut at = self.at(p).map_or(NONE, |i| i as u32);
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            if matches!(n.body, Body::Slider { .. }) || n.handler(On::Drag).is_some() {
+                return true;
+            }
+            at = n.parent;
+        }
+        false
+    }
+
     /// The topmost element under a point.
     pub fn at(&self, p: Point) -> Option<usize> {
         if self.tree.nodes.is_empty() {

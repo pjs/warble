@@ -499,6 +499,10 @@ impl Node {
     }
 
     fn add_bot(&mut self, r: &Record, room: &Hash) -> Res {
+        let kept_out = self.list(room).is_some_and(|l| l.gone.get(&r.person.id()).is_some_and(|g| g.by != self.me.id));
+        if kept_out && !self.runs(room, &self.me.id) {
+            return Err("an admin removed this bot, so only an admin can let it back in".into());
+        }
         let act = Act::Bot {
             person: Box::new(r.person.clone()),
             card: Box::new(r.card.clone()),
