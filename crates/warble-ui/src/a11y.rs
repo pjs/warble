@@ -106,7 +106,8 @@ impl Out {
 }
 
 impl<S> Ui<S> {
-    pub(crate) fn words(&self, i: usize, out: &mut String) {
+    /// The words of an element, if need be without those on buttons.
+    pub(crate) fn words(&self, i: usize, buttons: bool, out: &mut String) {
         let n = &self.tree.nodes[i];
         if n.attr("aria-hidden").is_some() {
             return;
@@ -116,12 +117,19 @@ impl<S> Ui<S> {
         } else if let Some(l) = n.attr("aria-label") {
             out.push_str(l);
         } else {
-            for &k in &n.kids {
-                if !out.is_empty() && !out.ends_with(' ') {
-                    out.push(' ');
-                }
-                self.words(k as usize, out);
+            self.words_in(i, buttons, out);
+        }
+    }
+
+    fn words_in(&self, i: usize, buttons: bool, out: &mut String) {
+        for &k in &self.tree.nodes[i].kids {
+            if !buttons && self.tree.nodes[k as usize].tag == "button" {
+                continue;
             }
+            if !out.is_empty() && !out.ends_with(' ') && !self.flows(k as usize) {
+                out.push(' ');
+            }
+            self.words(k as usize, buttons, out);
         }
     }
 
@@ -231,16 +239,12 @@ impl<S> Ui<S> {
                 | Role::ListBoxOption
                 | Role::Heading
                 | Role::Paragraph
+                | Role::Article
         );
         let label = n.attr("aria-label").map(str::to_owned).or_else(|| {
             named.then(|| {
                 let mut s = String::new();
-                for &c in &n.kids {
-                    if !s.is_empty() && !s.ends_with(' ') {
-                        s.push(' ');
-                    }
-                    self.words(c as usize, &mut s);
-                }
+                self.words_in(i, role != Role::Article, &mut s);
                 s.trim().to_owned()
             })
         });
@@ -310,7 +314,7 @@ impl<S> Ui<S> {
             }
             _ => {}
         }
-        self.tell_all(&n.kids, out, &mut kids, named || role == Role::Article);
+        self.tell_all(&n.kids, out, &mut kids, named);
         if role == Role::Log {
             // Only the newest one is read out by itself, without the buttons in it.
             let last = kids.last().and_then(|k| out.node(*k));

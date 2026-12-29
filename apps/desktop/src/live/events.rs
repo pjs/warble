@@ -166,6 +166,7 @@ impl Live {
             Event::Exported(false) => a.toast(t!("The backup couldn’t be saved")).icon = Some("circle-alert"),
             Event::Restored(r) => self.on_restored(a, r),
             Event::RelayWorks(yes) => {
+                a.testing = false;
                 if yes {
                     a.toast(t!("Your relay works")).icon = Some("circle-check");
                 } else {
@@ -624,6 +625,11 @@ impl Live {
                 }
             }
             Tell::Made { .. } => {}
+            Tell::Started(folder) => {
+                if let Some((id, _)) = self.bots.iter().find(|(_, f)| **f == folder) {
+                    a.started(&id.clone());
+                }
+            }
             Tell::Code { code, .. } => dlg!(a, Dlg::NewBot(b) => b.code = code),
             Tell::Asks { machine } => {
                 let (host, about) = machine.split_once('\n').unwrap_or((&machine, ""));

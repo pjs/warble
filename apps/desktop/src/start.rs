@@ -220,7 +220,14 @@ pub fn run(args: &[String]) -> i32 {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    let Some(one) = os::one::start(&dir, &link) else { return 0 };
+    let one = match os::one::start(&dir, &link) {
+        os::one::Start::First(o) => o,
+        os::one::Start::Second => return 0,
+        os::one::Start::Stuck => {
+            say(&t!("Warble is running already, but it doesn’t answer. Close it, or restart this computer."));
+            return 1;
+        }
+    };
     Notebook::open(&dir);
     log::info!("{} {} on {}", os::NAME, crate::app::VERSION, os::name());
     if os::update::at_start(&dir, args) {
@@ -259,9 +266,7 @@ pub fn run(args: &[String]) -> i32 {
     let about = warble_ui::window::About { id: os::APP_ID, name: os::SCHEME, icon };
     let to_end = core.clone();
     let done = warble_ui::window::run(crate::sheet(), about, move |wake| {
-        if let Some(o) = one {
-            o.listen(wake.clone());
-        }
+        one.listen(wake.clone());
         #[cfg(unix)]
         os::one::end_in_order(wake.clone());
         if !link.is_empty() {

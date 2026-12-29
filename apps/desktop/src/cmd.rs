@@ -354,6 +354,8 @@ pub enum RoomSet {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BotSet {
     On(bool),
+    /// Turns it on for the first time, in these rooms.
+    Start(Vec<Id>),
     Rooms(Vec<Id>),
     Name(String),
     Remove,

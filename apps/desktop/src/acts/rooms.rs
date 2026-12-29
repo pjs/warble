@@ -227,7 +227,11 @@ impl App {
 
     pub fn test_relay(&mut self) {
         let Some(url) = self.room(&self.room_set).map(|r| r.relay.clone()) else { return };
-        self.send(Cmd::TestRelay(url));
+        if !warble_net::is_address(&url) {
+            self.toast(t!("That isn’t an address")).icon = Some("circle-alert");
+            return;
+        }
+        self.testing = self.send(Cmd::TestRelay(url));
     }
 
     pub fn set_notify(&mut self, room: &Id, what: Notify) {
@@ -382,6 +386,19 @@ impl App {
     }
 
     // ---- leaving ----
+
+    /// Whether nobody stays behind when you leave a room. Your own bots go with you.
+    pub fn is_last_in(&self, room: &Id) -> bool {
+        let stays = |u: &Id| &**u != ME && self.person(u).bot.as_ref().is_none_or(|b| &*b.owner != ME);
+        !self.room(room).is_some_and(|r| r.members.iter().any(|(u, _)| stays(u)))
+    }
+
+    /// An owner picks a new one first, if there is someone to pick.
+    pub fn ask_leave(&mut self, c: &mut Cx, room: &Id) {
+        let own = self.room(room).and_then(|r| r.role(ME)) == Some(Role::Owner);
+        let ask = if own && !self.is_last_in(room) { Dlg::LeaveOwn { room: room.clone() } } else { Dlg::leave(room) };
+        self.ask(c, ask);
+    }
 
     fn forget(&mut self, room: &Id) {
         self.rooms.retain(|(r, _)| r != room);
@@ -558,6 +575,19 @@ impl App {
         t.icon = Some("headphone-off");
         t.until = None;
         t.button = Some((t!("Change"), act(|a, _| a.settings("voice"))));
+    }
+
+    /// There is nothing left to speak into, or to hear with.
+    pub fn no_device(&mut self, mic: bool) {
+        let (title, more) = if mic {
+            (t!("No microphone"), t!("Nobody can hear you until you plug one in."))
+        } else {
+            (t!("No speakers"), t!("You can’t hear anyone until you plug some in."))
+        };
+        let t = self.toast(title);
+        t.more = more;
+        t.icon = Some("headphone-off");
+        t.until = None;
     }
 
     /// Your internet can't keep up with this many people.

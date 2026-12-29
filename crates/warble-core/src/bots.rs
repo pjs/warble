@@ -47,6 +47,11 @@ pub enum Do {
         id: String,
         on: bool,
     },
+    /// Turns one on for the first time, in these rooms.
+    Start {
+        id: String,
+        rooms: Vec<Hash>,
+    },
     Rooms {
         id: String,
         rooms: Vec<Hash>,
@@ -97,6 +102,8 @@ pub enum Tell {
     },
     /// This machine waits for the owner to say yes.
     Waiting,
+    /// It was turned on for the first time, and that worked.
+    Started(String),
     Suggest {
         bot: Hash,
         command: String,
@@ -242,6 +249,16 @@ impl Node {
     }
 
     pub fn bot_command(&mut self, d: Do) -> Res {
+        let r = self.do_for_bots(d);
+        if r.is_err() {
+            // The app may already show what didn't work out.
+            self.bots.shown.clear();
+        }
+        self.show_bots();
+        r
+    }
+
+    fn do_for_bots(&mut self, d: Do) -> Res {
         match d {
             Do::List => self.look_for_bots(),
             Do::New { name, language } => {
@@ -250,6 +267,13 @@ impl Node {
                 self.tell(Event::Bots(Tell::Made { name, folder }));
             }
             Do::On { id, on } => self.turn_bot(&id, on)?,
+            Do::Start { id, rooms } => {
+                // What it says about itself may have changed since the last look.
+                self.look_for_bots();
+                self.set_bot_rooms(&id, &rooms)?;
+                self.turn_bot(&id, true)?;
+                self.tell(Event::Bots(Tell::Started(id)));
+            }
             Do::Rooms { id, rooms } => self.set_bot_rooms(&id, &rooms)?,
             Do::Name { id, name } => {
                 let name = clean(&name, 32);
@@ -285,7 +309,6 @@ impl Node {
                 }
             }
         }
-        self.show_bots();
         Ok(())
     }
 

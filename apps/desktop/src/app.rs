@@ -709,6 +709,8 @@ pub struct App {
     pub typed: Option<Typed>,
     /// The field for a relay of your own is open.
     pub own_relay: bool,
+    /// Whether a relay that was typed is being tried.
+    pub testing: bool,
     /// What this computer runs, such as `Windows 11`.
     pub system: String,
     pub usage: Usage,
@@ -865,6 +867,7 @@ impl Default for App {
             my_face: Portrait::Letter,
             typed: None,
             own_relay: false,
+            testing: false,
             system: String::new(),
             usage: Usage::default(),
             usage_by: 0,

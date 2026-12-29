@@ -1379,7 +1379,7 @@ impl<S> Ui<S> {
                     let n = &self.tree.nodes[run.node as usize];
                     match n.attr("data-copy") {
                         Some(t) => out.push_str(t),
-                        None => self.words(run.node as usize, &mut out),
+                        None => self.words(run.node as usize, true, &mut out),
                     }
                 }
                 at += '\u{a0}'.len_utf8();
@@ -1430,7 +1430,8 @@ impl<S> Ui<S> {
                     self.tell(i, On::Click, cx, state);
                 }
             }
-            Key::Menu => {
+            // Many keyboards have no key for menus.
+            k if *k == Key::Menu || *k == Key::F(10) && p.mods.shift => {
                 if let Some(i) = self.focus.and_then(|f| self.tree.index(f)) {
                     let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
                     self.tell(i, On::Menu, cx, state);

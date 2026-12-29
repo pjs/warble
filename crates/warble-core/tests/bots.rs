@@ -69,8 +69,20 @@ fn a_bot_beside_its_owner() {
     alice.send(Cmd::Bots(Do::List));
     let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Helper"));
     assert!(!b.on && b.rooms.is_empty() && b.fresh);
-    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![room] }));
-    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
+    // A mistake in its description is told once, and nothing starts.
+    let start = || Cmd::Bots(Do::Start { id: b.id.clone(), rooms: vec![room] });
+    let toml = std::fs::read_to_string(dir.join("bot.toml")).unwrap();
+    std::fs::write(dir.join("bot.toml"), format!("surprise = 3\n{toml}")).unwrap();
+    alice.send(start());
+    alice.hear("the list says why it can't start", |e| list(e, |b| b.broken.is_some() && !b.on));
+    alice.hear("it is told", |e| matches!(e, Event::Refused(_)).then_some(()));
+    std::fs::write(dir.join("bot.toml"), toml).unwrap();
+    alice.send(start());
+    alice.hear("it starts", |e| match e {
+        Event::Bots(Tell::Started(id)) => (*id == b.id).then_some(()),
+        Event::Refused(why) => panic!("{why}"),
+        _ => None,
+    });
     let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
     bob.until("he sees its commands", |p| {
         let ready =

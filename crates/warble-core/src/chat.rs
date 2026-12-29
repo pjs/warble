@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use warble_crypto::file::new_key;
 use warble_crypto::{Hash, pack, seal, unpack};
 use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
-use warble_sync::members::{Bot, Did, Kind, Member};
+use warble_sync::members::{Bot, Did, Invite, Kind, Member};
 use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
@@ -476,7 +476,7 @@ impl Node {
         }
         for e in &p.room.list().events {
             if (first..=last).contains(&e.time)
-                && let Some((who, notice)) = self.notice(p, &e.did)
+                && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
                 v.msgs.push(MsgView { notice: Some(notice), ..blank(e.id, who, e.time) });
             }
@@ -494,7 +494,7 @@ impl Node {
     }
 
     /// The line in the chat for a change of the member list, if it has one.
-    fn notice(&self, p: &Place, did: &Did) -> Option<(Hash, Notice)> {
+    fn notice(&self, p: &Place, change: &Hash, did: &Did) -> Option<(Hash, Notice)> {
         let l = p.room.list();
         Some(match did {
             Did::Made { by } if p.is_room() => (*by, Notice::Made { by: *by }),
@@ -506,8 +506,8 @@ impl Node {
             Did::DeviceAdded { who, .. } if p.is_room() => (*who, Notice::DeviceAdded { who: *who }),
             Did::DeviceGone { who, .. } => (*who, Notice::DeviceGone { who: *who }),
             Did::Removed { who, by, since } => {
-                let links =
-                    l.invites.values().any(|i| i.by == self.me.id && i.off.is_some() && i.card.until > self.now);
+                let ended = |i: &&Invite| i.off == Some(*change) && i.card.until > self.now;
+                let links = l.invites.values().filter(ended).any(|i| i.by == self.me.id);
                 (*by, Notice::Removed { who: who.clone(), by: *by, cleared: since.is_some(), links })
             }
             Did::Left { who } => (*who, Notice::Left { who: *who }),

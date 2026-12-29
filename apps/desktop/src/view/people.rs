@@ -334,7 +334,6 @@ pub fn room_items(a: &App, id: &Id) -> Vec<Item> {
     })
     .collect();
     let (i1, i2, i3, i4, i5, i6) = (i(), i(), i(), i(), i(), i());
-    let own = r.role(ME) == Some(Role::Owner);
     let quiet = r.notify == Notify::Nothing;
     out.extend([
         Item::new(t!("New side room"))
@@ -351,7 +350,7 @@ pub fn room_items(a: &App, id: &Id) -> Vec<Item> {
         Item::new(t!("Room settings")).icon("settings").on(move |a, _| a.room_settings("general", &i5)),
         Item::sep(),
         Item::new(t!("Leave room")).icon("log-out").danger().on(move |a, c| {
-            a.ask(c, if own { Dlg::LeaveOwn { room: i6.clone() } } else { Dlg::leave(&i6) });
+            a.ask_leave(c, &i6);
         }),
     ]);
     out

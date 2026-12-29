@@ -618,8 +618,13 @@ fn leave(a: &App, room: &Id, delete: bool, own: bool) -> El<App> {
         .filter(|(u, _)| a.person(u).bot.as_ref().is_some_and(|b| &*b.owner == ME))
         .map(|(u, _)| a.name(u))
         .collect();
-    let mut text = if own {
+    let last = a.is_last_in(room);
+    let mut text = if last {
+        t!("Nobody else is in it, so the room ends for good.")
+    } else if own && r.members.iter().any(|(_, role)| *role == Role::Admin) {
         t!("Nobody will be the owner. The admins keep running the room.")
+    } else if own {
+        t!("Nobody will be the owner, and there are no admins to run the room.")
     } else {
         t!("You’ll need a new invite to come back.")
     };
@@ -636,7 +641,7 @@ fn leave(a: &App, room: &Id, delete: bool, own: bool) -> El<App> {
             div("")
                 .css("display:contents")
                 .kid(span("b5").kid(t!("Delete its history from your devices")))
-                .kid(span("hint").css("display:block").kid(t!("Everyone else keeps theirs."))),
+                .kid((!last).then(|| span("hint").css("display:block").kid(t!("Everyone else keeps theirs.")))),
             |a, on| dlg!(a, Dlg::Leave { delete, .. } => *delete = on),
         )),
     );

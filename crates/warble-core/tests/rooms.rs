@@ -4,7 +4,7 @@
 mod common;
 
 use common::Pc;
-use warble_core::api::{Attach, Have, Notice, Opens, Pick, RoomSet, Safe};
+use warble_core::api::{Attach, Have, Joining, Notice, Opens, Pick, RoomSet, Safe};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_sync::log::FileKind;
@@ -167,8 +167,15 @@ fn asking_to_come_in() {
     let link = alice.invite(room, false);
     alice.say(room, "from before");
     alice.reads(room, "from before");
+    let b = bob.id();
+    let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
+    bob.send(Cmd::Join { link: link.clone() });
+    alice.until("he asks", asks);
+    bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting)).then_some(()));
+    bob.send(Cmd::StopJoining);
+    alice.until("he changed his mind", |p| !asks(p));
     bob.send(Cmd::Join { link });
-    alice.until("he asks", |p| p.rooms[&room].waiting.iter().any(|w| w.0 == bob.id()));
+    alice.until("he asks again", asks);
     bob.see();
     assert!(bob.rooms.get(&room).is_none_or(|r| !r.ready), "nobody let him in yet");
     alice.send(Cmd::LetIn { room, who: bob.id(), yes: true });

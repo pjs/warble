@@ -449,6 +449,7 @@ impl Live {
                 let Some(id) = self.bots.get(&id).cloned() else { return };
                 self.send(Do::Bots(match what {
                     BotSet::On(on) => bots::Do::On { id, on },
+                    BotSet::Start(r) => bots::Do::Start { id, rooms: ids.hashes(&r) },
                     BotSet::Rooms(r) => bots::Do::Rooms { id, rooms: ids.hashes(&r) },
                     BotSet::Name(name) => bots::Do::Name { id, name },
                     BotSet::Remove => bots::Do::Remove(id),

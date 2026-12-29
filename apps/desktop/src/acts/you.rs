@@ -327,6 +327,19 @@ impl App {
         self.set_bot(id, on);
     }
 
+    /// Turns a bot on for the first time.
+    pub fn start_bot(&mut self, id: &Id, rooms: Vec<Id>) {
+        if !self.send(Cmd::Bot { id: id.clone(), what: BotSet::Start(rooms.clone()) }) {
+            self.bot_rooms(id, rooms);
+            self.set_bot(id, true);
+            self.started(id);
+        }
+    }
+
+    pub fn started(&mut self, id: &Id) {
+        self.toast(t!("{name} is online", name = self.name(id))).icon = Some("circle-check");
+    }
+
     pub fn set_bot(&mut self, id: &Id, on: bool) {
         if let Some(b) = self.bot_mut(id) {
             b.on = on;

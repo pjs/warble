@@ -619,9 +619,7 @@ pub fn turn_on(a: &App, id: &Id, picked: &[Id]) -> El<App> {
         a.lock(c, t!("Warble wants to turn on {name}.", name = a.name(&i)), move |a, _| {
             let rooms = rooms_of(&mut a.dlg).cloned().unwrap_or_default();
             a.shut();
-            a.bot_rooms(&i, rooms);
-            a.set_bot(&i, true);
-            a.toast(t!("{name} is online", name = a.name(&i))).icon = Some("circle-check");
+            a.start_bot(&i, rooms);
         });
     })
 }
@@ -695,8 +693,12 @@ pub fn gone(a: &App, id: &Id) -> El<App> {
         a.lock(c, t!("Warble wants to remove {name}.", name = a.name(&i)), move |a, _| {
             let name = a.name(&i);
             a.shut();
+            let here = a.bots.iter().any(|b| b.id == i && b.host.is_empty());
             a.remove_bot(&i);
-            a.toast(t!("{name} removed", name = name));
+            let t = a.toast(t!("{name} removed", name = name));
+            if here {
+                t.more = t!("Its folder is still in your bots folder.");
+            }
         });
     })
 }

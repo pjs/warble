@@ -137,14 +137,17 @@ impl Live {
         use warble_voice::News;
         match n {
             News::Devices { mics, speakers } => (a.mics, a.speakers) = (mics, speakers),
-            News::Unplugged { mic, now } => {
+            News::Unplugged { mic, was, now } => {
                 let list = if mic { &mut a.mics } else { &mut a.speakers };
                 if let Some(i) = list.iter().position(|d| *d == now) {
                     list.swap(0, i);
                 }
                 if a.voice.is_some() || a.call.is_some() {
-                    let gone = if mic { a.prefs.mic.clone() } else { a.prefs.speakers.clone() };
-                    a.unplugged(&gone, mic);
+                    if now.is_empty() {
+                        a.no_device(mic);
+                    } else {
+                        a.unplugged(&was, mic);
+                    }
                 }
             }
             News::Back { .. } => a.toasts.retain(|t| t.icon != Some("headphone-off")),

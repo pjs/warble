@@ -22,7 +22,7 @@ use warble_crypto::{Hash, pack, random, seal, unpack};
 use warble_net::{Door, Here, Net, Talk};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
 use warble_sync::log::{Contact, Named, Profile, What};
-use warble_sync::members::{Act, Icon, InviteCard, Joining as Newcomer, Kind, SignedChange, joining};
+use warble_sync::members::{Act, Icon, InviteCard, Joining as Newcomer, Kind, SignedChange, joining, taking_back};
 use warble_sync::room::Room;
 use warble_sync::store::{OpKind, Store};
 
@@ -96,6 +96,8 @@ struct Asks {
     /// Signed for the invite, or only the device if its person is in the room already.
     joining: Box<Newcomer>,
     here: Here,
+    /// They don't want to come in any more: since when, and signed.
+    not: Option<(i64, Signature)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,6 +263,10 @@ pub struct Doors {
     opening: HashSet<[u8; 32]>,
     code: Option<Code>,
     joining: Option<(RoomLink, AbortHandle)>,
+    /// The room has the request and hasn't answered yet.
+    waits: bool,
+    /// The rooms that still have to hear that someone doesn't wait any more.
+    taking_back: HashMap<Hash, AbortHandle>,
     talks: JoinSet<()>,
     writing: HashMap<Hash, AbortHandle>,
     back: Option<Instant>,
@@ -632,14 +638,45 @@ impl Node {
 
     pub fn stop_joining(&mut self) {
         let _ = self.store.unset("joining");
-        if let Some((_, t)) = self.doors.joining.take() {
+        if let Some((link, t)) = self.doors.joining.take() {
             t.abort();
+            if std::mem::take(&mut self.doors.waits) {
+                self.say_no_more(link);
+            }
         }
+    }
+
+    /// Tells the room that this person doesn't wait any more, or someone would let them in after all.
+    fn say_no_more(&mut self, link: RoomLink) {
+        let (net, jobs, room) = (self.net.clone(), self.jobs.clone(), link.room);
+        let public = self.outside;
+        let task = tokio::spawn(async move {
+            let mut wait = 3.0f32;
+            while link.until > clock() {
+                match go_in(&net, &jobs, &link, public, true).await {
+                    Ok(Some(Joining::In(room))) => {
+                        // Someone was faster.
+                        jobs.run(move |n| n.tell(Event::Joining(Joining::In(room))));
+                        return;
+                    }
+                    Ok(Some(_)) => return,
+                    Ok(None) => {}
+                    Err(e) => debug!("nobody heard it yet: {e}"),
+                }
+                tokio::time::sleep(Duration::from_secs_f32(wait)).await;
+                wait = (wait * 1.5).min(300.0);
+            }
+        });
+        self.doors.taking_back.insert(room, task.abort_handle());
     }
 
     fn go_in(&mut self, link: RoomLink) {
         let (net, jobs, l) = (self.net.clone(), self.jobs.clone(), link.clone());
         let public = self.outside;
+        self.doors.waits = false;
+        if let Some(t) = self.doors.taking_back.remove(&link.room) {
+            t.abort();
+        }
         self.tell(Event::Joining(Joining::Looking));
         let task = tokio::spawn(async move {
             let mut wait = 3.0f32;
@@ -648,7 +685,7 @@ impl Node {
                     jobs.run(|n| n.joined(Joining::Expired));
                     return;
                 }
-                match go_in(&net, &jobs, &l, public).await {
+                match go_in(&net, &jobs, &l, public, false).await {
                     Ok(Some(end)) => {
                         jobs.run(move |n| n.joined(end));
                         return;
@@ -759,6 +796,11 @@ impl Node {
             if !m.devices.contains_key(&device) {
                 self.act(&k.room, Act::Device(Box::new(a.joining.device.clone())))?;
             }
+        } else if let Some((made, sig)) = &a.not {
+            if list.waiting.contains_key(&who) {
+                self.act(&k.room, Act::TakeBack { who, device, made: *made, sig: sig.clone() })?;
+            }
+            return Ok(Reply::No(State::Off));
         } else if first
             && !list.waiting.contains_key(&who)
             && let Err(e) = self.act(&k.room, Act::Join(a.joining.clone()))
@@ -1270,7 +1312,9 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
 // ---- talks, seen from outside ----
 
 /// Tries every door of an invite. Gives how it ended, or nothing if it has to be tried again.
-async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool) -> Res<Option<Joining>> {
+///
+/// With `not`, it says that this person doesn't want to come in any more.
+async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) -> Res<Option<Joining>> {
     let id = RoomLink::id(&l.secret);
     let mut tries = JoinSet::new();
     for (i, door) in l.doors.iter().copied().enumerate() {
@@ -1344,6 +1388,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool) -> Res<Option
                 consent: n.me.key.sign(Use::Join, &what),
             }),
             here: n.here(),
+            not: not.then(|| (made, n.me.key.sign(Use::Join, &taking_back(&room, &n.me.id, made)))),
         }
     });
     let asks = asks.await?;
@@ -1363,7 +1408,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool) -> Res<Option
                 }));
             }
             Reply::Waits => {
-                jobs.run(|n| n.tell(Event::Joining(Joining::Waiting)));
+                jobs.run(|n| {
+                    n.doors.waits = true;
+                    n.tell(Event::Joining(Joining::Waiting));
+                });
                 wait = Duration::from_secs(86_400);
             }
             Reply::No(s) => return Ok(Some(no(s))),

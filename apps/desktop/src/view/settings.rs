@@ -336,7 +336,9 @@ fn my_bots(a: &App) -> El<App> {
     let rows = a.bots.iter().map(|b| {
         let n = a.name(&b.id);
         let keeps = a.person(&b.id).bot.as_ref().is_some_and(|x| x.keeps);
-        let about = if b.fresh {
+        let about = if let Some(why) = b.broken.as_ref().filter(|_| b.fresh) {
+            t!("Can’t start: {why}", why = why)
+        } else if b.fresh {
             t!("New. Turn it on to pick its rooms.")
         } else if let Some(why) = &b.broken {
             t!("Stopped: {why}", why = why)
@@ -639,9 +641,12 @@ fn voice(a: &App) -> El<App> {
                 Element::new("i", "").css(format!("width:{level}%;animation:none;transition:width 60ms linear"))
             }))
         };
+    // It keeps its width, so that a second click in the same place stops it again.
+    let hear = btn("", if test { t!("Stop") } else { t!("Hear yourself") }).css("min-width:112px");
+    let live = test || a.voice.is_some() || a.call.is_some();
     let mic_test = div("li")
-        .kid(div("lt").kid(div("").kid(t!("Mic test"))).kid(meter(test, "margin-top:9px")))
-        .kid(btn("", if test { t!("Stop") } else { t!("Hear yourself") }).click(|a, _| a.toggle_mic_test()));
+        .kid(div("lt").kid(div("").kid(t!("Mic test"))).kid(meter(live, "margin-top:9px")))
+        .kid(hear.click(|a, _| a.toggle_mic_test()));
     let modes = seg(
         &p.push,
         vec![(false, t!("Voice activation"), None), (true, t!("Push to talk"), None)],
@@ -1330,7 +1335,11 @@ pub fn room_settings(a: &App) -> El<App> {
                             })
                             .disabled(!ok),
                         )
-                        .kid(span("num t2").css("width:64px;text-align:right").kid(t!("{n} kbps", n = r.rate))),
+                        .kid(
+                            span("num t2")
+                                .css("width:72px;text-align:right;white-space:nowrap")
+                                .kid(t!("{n} kbps", n = r.rate)),
+                        ),
                 )])
                 .show()
         }
@@ -1345,7 +1354,12 @@ pub fn room_settings(a: &App) -> El<App> {
                             .attr("id", "relay")
                             .disabled(!ok),
                     )
-                    .kid(btn("", t!("Test")).disabled(empty).click(|a, _| a.test_relay()))
+                    .kid(
+                        btn("", if a.testing { t!("Testing") } else { t!("Test") })
+                            .css("min-width:72px")
+                            .disabled(empty || a.testing)
+                            .click(|a, _| a.test_relay()),
+                    )
             });
             let title = t!("Use your own relay");
             page(t!("Connection"))
@@ -1438,7 +1452,7 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
                 t!("Leave this room"),
                 None,
                 btn("dt", t!("Leave")).click(move |a, c| {
-                    a.ask(c, if own { Dlg::LeaveOwn { room: i7.clone() } } else { Dlg::leave(&i7) });
+                    a.ask_leave(c, &i7);
                 }),
             ),
         ])

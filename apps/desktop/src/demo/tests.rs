@@ -252,6 +252,28 @@ fn what_opens_takes_the_keyboard() {
     assert_eq!(has(&s).as_deref(), Some("dialog"));
 }
 
+/// Whoever uses no mouse gets to every menu, too.
+#[test]
+fn menus_open_with_the_keyboard() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key, shift: bool| {
+        let mods = Mods { shift, ..Mods::default() };
+        Press { key, plain: None, mods, repeat: false, text: None }
+    };
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    for key in [press(Key::F(10), true), press(Key::Menu, false)] {
+        let i = s.stage.find("[data-room=owls]").unwrap();
+        s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
+        s.key(key);
+        assert!(s.app.menu.is_some());
+        s.key(press(Key::Escape, false));
+        assert!(s.app.menu.is_none());
+    }
+    s.key(press(Key::F(10), false));
+    assert!(s.app.menu.is_none());
+}
+
 #[test]
 fn a_screen_reader_hears_all_of_it() {
     let s = screen("main", SIZE, false).unwrap();
@@ -260,6 +282,13 @@ fn a_screen_reader_hears_all_of_it() {
     for x in ["Bob, 11:02: gg all. same time tomorrow?", "Yesterday", "Frank joined with Alice’s invite.", "👍 3"] {
         assert!(is(x), "{x}");
     }
+    // What happened is one thing to say, with the time, but without what can be done about it.
+    let mut s = screen("remove", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0);
+    let last = all.nodes.iter().rfind(|(_, n)| format!("{:?}", n.role()) == "Article").unwrap();
+    assert_eq!(last.1.label(), Some("Walter joined with Frank’s invite. Now"));
     let mut mute = vec![];
     for name in boards::ALL {
         let s = screen(name, SIZE, false).unwrap();

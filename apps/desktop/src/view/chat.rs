@@ -45,6 +45,9 @@ fn names(a: &App, chat: &str) -> Vec<(String, Id)> {
         if !r.nick.is_empty() {
             l.push((r.nick.clone(), ME.into()));
         }
+        // Someone who goes by another name in this room may have been mentioned by their own.
+        let own = r.members.iter().map(|(u, _)| (a.name(u), u.clone())).filter(|n| !n.0.is_empty() && !l.contains(n));
+        l.extend(own.collect::<Vec<_>>());
         l
     } else {
         a.with(chat).into_iter().chain([Id::from(ME)]).map(|u| (a.name(&u), u)).collect()
@@ -328,10 +331,16 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
             .css("padding:6px")
             .tip(t!("Downloads automatically when someone who has it is online"))
             .kid(ic("clock", 16.0)),
-        Have::There => ib("download", t!("Download")).click(act(App::get_file)),
-        _ if can && f.length.is_none() => btn("s", t!("Open")).click(act(App::open_file)),
-        Have::Saved => btn("s", t!("Show in folder")).click(act(App::show_file)),
-        Have::Here => btn("s", t!("Save")).click(act(App::save_file)),
+        Have::There => {
+            ib("download", t!("Download")).label(t!("Download {name}", name = f.name)).click(act(App::get_file))
+        }
+        _ if can && f.length.is_none() => {
+            btn("s", t!("Open")).label(t!("Open {name}", name = f.name)).click(act(App::open_file))
+        }
+        Have::Saved => {
+            btn("s", t!("Show in folder")).label(t!("Show {name} in folder", name = f.name)).click(act(App::show_file))
+        }
+        Have::Here => btn("s", t!("Save")).label(t!("Save {name}", name = f.name)).click(act(App::save_file)),
     };
     let e = div("file")
         .kid(match (f.length, play.is_some_and(|p| !p.paused)) {
@@ -931,7 +940,7 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             ("sparkles", words, None)
         }
     };
-    div("sys")
+    Element::new("article", "sys")
         .key(m.id.clone())
         .attr("id", format!("m-{}", m.id))
         .attr("data-hold", "")

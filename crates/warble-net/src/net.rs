@@ -587,7 +587,7 @@ impl Net {
             if public { crate::relay::public() } else { HashMap::new() };
         for s in specs {
             self.0.pins.add(s);
-            if let Ok(u) = s.url.parse::<RelayUrl>() {
+            if let Some(u) = crate::relay::address(&s.url) {
                 want.insert(u.clone(), Arc::new(RelayConfig::new(u, None)));
             }
         }
@@ -616,7 +616,7 @@ impl Net {
     fn ways(&self, specs: &[RelaySpec], public: bool) -> Ways {
         specs.iter().for_each(|s| self.0.pins.add(s));
         let mut relays: Vec<_> = if public { crate::relay::public().into_values().collect() } else { vec![] };
-        let own = specs.iter().filter_map(|s| s.url.parse::<RelayUrl>().ok());
+        let own = specs.iter().filter_map(|s| crate::relay::address(&s.url));
         relays.extend(own.map(|u| Arc::new(RelayConfig::new(u, None))));
         Ways { relays, pins: self.0.pins.clone(), dht: self.0.outside, dns: self.0.outside && public }
     }

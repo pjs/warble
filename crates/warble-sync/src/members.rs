@@ -137,6 +137,11 @@ pub fn joining(room: &Hash, invite: &[u8; 16], person: &Hash, device: &Hash, mad
     pack(&(room, invite, person, device, made))
 }
 
+/// What someone signs who doesn't want to come in any more.
+pub fn taking_back(room: &Hash, person: &Hash, made: i64) -> Vec<u8> {
+    pack(&(room, person, made, "taken back"))
+}
+
 /// What the recovery key signs to hand a room over.
 pub fn handing(room: &Hash, epoch: &Hash, from: &Hash, to: &Hash) -> Vec<u8> {
     pack(&(room, epoch, from, to))
@@ -221,6 +226,14 @@ pub enum Act {
     Formats(Vec<u16>),
     /// Moves the room to a newer format. Whoever can't speak it has to update before they can go on here.
     Format(u16),
+    /// Someone who waits doesn't want to come in any more. They are no member, so one of the members passes it on.
+    TakeBack {
+        who: Hash,
+        device: Hash,
+        made: i64,
+        /// By the device that asked.
+        sig: Signature,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -282,6 +295,8 @@ pub struct Member {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Waiting {
     pub member: Member,
+    /// When they asked, by their own clock.
+    pub asked: i64,
     /// They were removed before, by whom, and when.
     pub back: Option<(Hash, i64)>,
 }
@@ -717,6 +732,10 @@ impl Members {
                 let said = handing(&c.room, &c.epoch, &by, to);
                 good(p.recovery.check(Use::Handover, &said, sig).is_ok())?;
             }
+            Act::TakeBack { who, device, made, sig } => {
+                let d = self.devices.get(device).filter(|d| d.what.person == *who).ok_or(Bad::Early)?;
+                good(d.what.key.check(Use::Join, &taking_back(&c.room, who, *made), sig).is_ok())?;
+            }
             Act::Bot { person, card, device } => {
                 let owner = self.people.get(&card.what.owner).ok_or(Bad::Early)?;
                 good(card.what.bot == person.id() && card.check(&owner.identity, Use::Bot).is_ok())?;
@@ -1068,7 +1087,7 @@ impl Members {
             };
             let back = l.gone.get(&who).filter(|g| g.by != who).map(|g| (g.by, g.at));
             if !owner && (shaky || l.settings.approve || back.is_some()) {
-                l.waiting.insert(who, Waiting { member, back });
+                l.waiting.insert(who, Waiting { member, asked: j.made, back });
                 return Ok(Some(Did::Waits { who, by }));
             }
             l.gone.remove(&who);
@@ -1110,6 +1129,12 @@ impl Members {
                 l.gone.remove(who);
                 l.members.insert(*who, m);
                 Ok(Some(Did::Joined { who: *who, by, history: open }))
+            }
+            Act::TakeBack { who, made, .. } => {
+                // One that is older than what they asked for last says nothing about it.
+                l.waiting.get(who).filter(|w| w.asked <= *made).ok_or("nobody is waiting")?;
+                l.waiting.remove(who);
+                Ok(Some(Did::TurnedAway { who: *who, by: *who }))
             }
             Act::Remove { who, last, since } => {
                 let mut out: Vec<Hash> = vec![];
@@ -1469,6 +1494,28 @@ pub(crate) mod tests {
         assert!(act(&mut m, &o, 40, Act::LetIn { who: a.id(), yes: true }));
         assert_eq!(m.list().role(&a.id()), Some(Role::Member));
         assert_eq!(m.list().members[&a.id()].from, 40);
+    }
+
+    #[test]
+    fn whoever_waits_can_change_their_mind() {
+        let (o, a, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        act(&mut m, &o, 1, Act::Set(Setting::Approve(true)));
+        let r = m.room();
+        let i = invite(&mut m, &o, 5, false);
+        assert!(act(&mut m, &o, 10, a.joining(r, &i, 10)));
+        let back = |by: &Pal, made: i64| {
+            let sig = by.key.sign(Use::Join, &taking_back(&r, &a.id(), made));
+            Act::TakeBack { who: a.id(), device: a.dev(), made, sig }
+        };
+        assert!(!act(&mut m, &o, 11, back(&x, 11)), "only they can say so");
+        assert!(act(&mut m, &o, 12, back(&a, 12)));
+        assert!(m.list().waiting.is_empty() && !m.list().members.contains_key(&a.id()));
+        assert!(!act(&mut m, &o, 13, Act::LetIn { who: a.id(), yes: true }));
+        // They ask again, and what they took back before doesn't count for that.
+        assert!(act(&mut m, &o, 20, a.joining(r, &i, 20)));
+        assert!(!act(&mut m, &o, 21, back(&a, 12)));
+        assert!(act(&mut m, &o, 22, Act::LetIn { who: a.id(), yes: true }));
     }
 
     #[test]
