@@ -228,11 +228,22 @@ impl Opener {
     pub fn shrink(&self, of: &dyn Source, side: u32) -> Result<Vec<u8>, Fail> {
         let mut png = vec![];
         self.run(of, &Job::Shrink { size: of.size(), side }, |s| {
-            if let Say::Png(b) = s {
+            if let Say::Small(b) = s {
                 png = b;
             }
         })?;
         if png.is_empty() { Err(Fail::Broken) } else { Ok(png) }
+    }
+
+    /// Makes a picture small enough to go along with a message, in the shape that it has. Gives a JPEG.
+    pub fn still(&self, of: &dyn Source, side: u32, most: usize) -> Result<Vec<u8>, Fail> {
+        let mut out = vec![];
+        self.run(of, &Job::Still { size: of.size(), side, most: most as u32 }, |s| {
+            if let Say::Small(b) = s {
+                out = b;
+            }
+        })?;
+        if out.is_empty() || out.len() > most { Err(Fail::Broken) } else { Ok(out) }
     }
 
     /// Says what a file is.

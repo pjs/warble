@@ -362,13 +362,10 @@ impl Live {
     fn on_dm_info(&mut self, a: &mut App, r: Result<api::DmInfo, &'static str>) {
         let i = match r {
             Ok(i) => i,
+            Err("own") => return a.bad_invite(t!("That’s your own link. Send it to someone else.")),
             Err(_) => return a.bad_invite(t!("That link doesn’t work any more.")),
         };
         let u = self.ids.person(&i.who);
-        if &*u == ME {
-            a.toast(t!("That’s your own link"));
-            return;
-        }
         if i.known {
             self.send(Do::Direct(i.who));
         } else {
@@ -686,7 +683,7 @@ impl Live {
                 self.commanded = on;
                 self.on_key(a, "Push to talk", on);
             }
-            os::News::NoCamera => a.camera_blocked = true,
+            os::News::NoCamera(why) => a.no_camera = Some(why),
             os::News::Scanned(text) => a.wishes.push(act(move |a, c| a.scanned(c, &text))),
             os::News::Link(l) => {
                 self.show_main(a);

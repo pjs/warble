@@ -301,7 +301,8 @@ impl Dlg {
     pub fn is_secret(&self) -> bool {
         matches!(
             self,
-            Self::Recovery { step: 0 | 1, .. }
+            Self::Recovery { .. }
+                | Self::Import { locked: false, .. }
                 | Self::LinkDevice { step: 0 | 1, .. }
                 | Self::Hand { words: Some(_), .. }
                 | Self::Reset { .. }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use warble_core::api::{self, Attach, Have, Opens, Pick, Put, Tell};
 use warble_core::{Cmd as Do, bots};
-use warble_media::{Opener, What};
+use warble_media::{Opener, STILL, What};
 use warble_sync::log::{FileKind, FileRef, Given};
 use warble_sync::members::Role as CoreRole;
 use warble_ui::{Ask, Cx};
@@ -53,6 +53,26 @@ fn kind(w: What) -> FileKind {
         What::Picture { width, height, .. } => FileKind::Picture { w: width, h: height },
         What::Sound { ms } => FileKind::Sound { ms },
         What::Clip { width, height, ms, still } => FileKind::Clip { w: width, h: height, ms, still },
+    }
+}
+
+/// The small picture that goes along with a clip.
+fn still_of(k: &FileKind) -> &[u8] {
+    if let FileKind::Clip { still, .. } = k { still } else { &[] }
+}
+
+/// The stills of several clips share the room that a message has for them.
+fn lighten(o: &Opener, kinds: &mut [FileKind]) {
+    if kinds.iter().map(|k| still_of(k).len()).sum::<usize>() <= STILL {
+        return;
+    }
+    let each = STILL / kinds.iter().filter(|k| !still_of(k).is_empty()).count();
+    for k in kinds {
+        if let FileKind::Clip { still, .. } = k
+            && still.len() > each
+        {
+            *still = o.still(&*still, 640, each).unwrap_or_default();
+        }
     }
 }
 
@@ -128,17 +148,20 @@ impl Live {
             Cmd::Finish { name, face } => self.with_pick(face, |face| Do::Finish { name, face }),
             Cmd::Name(n) => self.send(Do::Name(n)),
             Cmd::Face(p) => self.with_pick(p, Do::Face),
-            Cmd::Seed => self.send(Do::Words),
-            Cmd::SeedSaved(pass) => match pass {
-                Some(p) => self.send(Do::WordsSaved(Some(Opens::Passphrase(hide(p))))),
-                None if a.os == crate::app::Os::Linux => self.send(Do::WordsSaved(None)),
-                None => {
-                    // The system keeps a key of its own for it, and only gives it out to you.
-                    self.system.make_lock(|l, key| {
-                        l.send(Do::WordsSaved(key.map(Opens::System)));
-                    });
+            Cmd::Seed => {
+                self.system.find_lock();
+                self.send(Do::Words);
+            }
+            Cmd::SeedSaved(pass) => self.send(Do::WordsSaved(pass.map(|p| Opens::Passphrase(hide(p))))),
+            // The system keeps a key of its own for it, and only gives it out to you.
+            Cmd::SeedLocked => self.system.make_lock(|l, a, key| {
+                if let Some(key) = key {
+                    l.send(Do::WordsSaved(Some(Opens::System(key))));
+                    a.done_recovery();
+                } else {
+                    a.lock_failed = true;
                 }
-            },
+            }),
             Cmd::Unlock(what) => {
                 if self.safe == api::Safe::Passphrase {
                     self.send(Do::Unlock(Opens::Passphrase(hide(what))));
@@ -388,7 +411,7 @@ impl Live {
             }
             Cmd::Camera(on) => {
                 self.camera = on.then(|| os::Camera::start(self.wake.clone()));
-                a.camera_blocked = false;
+                a.no_camera = None;
                 a.camera = self.camera.as_ref().map(os::Camera::video);
             }
 
@@ -470,15 +493,22 @@ impl Live {
         }
         let Some(h) = self.ids.hash(chat) else { return };
         self.said.drafts.insert(chat.clone(), (String::new(), None));
-        let known = files.iter().all(|f| self.probed.contains_key(f));
-        let of = |p: &PathBuf, kind: FileKind| Attach { path: p.clone(), name: name_of(p), kind };
-        if known {
-            let files = files.iter().map(|f| of(f, self.probed.remove(f).unwrap_or_default())).collect();
+        let known: Vec<Option<FileKind>> = files.iter().map(|f| self.probed.remove(f)).collect();
+        if known.iter().all(|k| k.as_ref().is_some_and(|k| still_of(k).is_empty())) {
+            let kinds = files.into_iter().zip(known.into_iter().flatten());
+            let files = kinds.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect();
             return self.send(Do::Say { chat: h, text, re, files });
         }
         let (opener, core) = (self.pictures.opener.clone(), self.core.clone());
         self.away(
-            move || files.iter().map(|f| of(f, kind(Pictures::probe(&opener, f)))).collect::<Vec<_>>(),
+            move || {
+                let kinds = known.into_iter().zip(&files);
+                let mut kinds: Vec<_> =
+                    kinds.map(|(k, f)| k.unwrap_or_else(|| kind(Pictures::probe(&opener, f)))).collect();
+                lighten(&opener, &mut kinds);
+                let all = files.into_iter().zip(kinds);
+                all.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect::<Vec<_>>()
+            },
             move |_, _, files| core.send(Do::Say { chat: h, text, re, files }),
         );
     }

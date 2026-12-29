@@ -22,12 +22,13 @@ fn main() {
         Some("--try") => std::process::exit(break_out(&args[1..])),
         _ => {}
     }
-    let tests: [(&str, fn()); 9] = [
+    let tests: [(&str, fn()); 10] = [
         ("pictures_are_opened_and_fit", pictures_are_opened_and_fit),
         ("a_moving_picture_gives_its_frames", a_moving_picture_gives_its_frames),
         ("a_huge_picture_waits_to_be_asked_for", a_huge_picture_waits_to_be_asked_for),
         ("a_tiny_file_takes_no_long_time", a_tiny_file_takes_no_long_time),
         ("a_picture_is_cut_to_a_square", a_picture_is_cut_to_a_square),
+        ("a_picture_gets_light_enough_for_a_message", a_picture_gets_light_enough_for_a_message),
         ("files_say_what_they_are", files_say_what_they_are),
         ("rubbish_opens_nothing", rubbish_opens_nothing),
         ("a_clip_plays", a_clip_plays),
@@ -154,6 +155,29 @@ fn a_picture_is_cut_to_a_square() {
     let b = opener().shrink(&picture(900, 700, ImageFormat::Jpeg), 512).unwrap();
     let i = image::load_from_memory(&b).unwrap();
     assert_eq!((i.width(), i.height()), (512, 512));
+}
+
+fn a_picture_gets_light_enough_for_a_message() {
+    let o = opener();
+    // Noise is the hardest to make small.
+    let mut seed = 1u32;
+    let noise = image::RgbImage::from_fn(1280, 720, |_, _| {
+        image::Rgb([0; 3].map(|_: u8| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        }))
+    });
+    let mut b = std::io::Cursor::new(vec![]);
+    noise.write_to(&mut b, ImageFormat::Png).unwrap();
+    let b = b.into_inner();
+    for most in [40_000, 4000] {
+        let s = o.still(&b, 640, most).unwrap();
+        assert!(s.len() <= most, "{}", s.len());
+        let i = image::load_from_memory(&s).unwrap();
+        assert!((1.6..1.95).contains(&(f64::from(i.width()) / f64::from(i.height()))), "{}x{}", i.width(), i.height());
+    }
+    let i = image::load_from_memory(&o.still(&picture(900, 700, ImageFormat::Jpeg), 640, 40_000).unwrap()).unwrap();
+    assert_eq!(i.width(), 640);
 }
 
 fn files_say_what_they_are() {

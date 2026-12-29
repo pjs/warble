@@ -411,6 +411,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     let search = (r.members.len() > LONG).then(|| {
         input("mq", find, t!("Find a member"))
             .attr("id", "find-member")
+            .attr("data-first", "")
             .label(t!("Find a member"))
             .on(On::Input, |a, c| {
                 if let Some(Popup::Members { find, .. }) = a.menu.as_mut().map(|m| &mut m.what) {

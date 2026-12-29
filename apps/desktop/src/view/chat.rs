@@ -149,7 +149,9 @@ pub fn file_icon(name: &str) -> &'static str {
 fn shown((w, h): (u32, u32)) -> (f32, f32) {
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
     let k = (432.0 / w).min(324.0 / h).min(1.0);
-    ((w * k).round().max(48.0), w / h)
+    let wide = (w * k).round().max(48.0);
+    // One that is very narrow or very flat is cut off, so that it never fills the chat or shrinks to a line.
+    (wide, (w / h).clamp(wide / 324.0, wide / 48.0))
 }
 
 /// A clip that is playing: the button to stop it, how far it is, and how long.
@@ -688,6 +690,11 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
         })
         .collect();
     let any = !own.is_empty();
+    // Enter takes the first one that was found.
+    let mut first = a
+        .room(chat)
+        .and_then(|r| r.emoji.iter().find(|e| !q.is_empty() && e.name.contains(&q)))
+        .map(|e| format!(":{}:", e.name));
     let mut list = div("sc").css("height:252px;margin-top:4px").attr("id", "emoji-list").on(On::Scroll, |a, c| {
         if c.scroll.y < 300.0 {
             a.emoji_rows += 1;
@@ -710,6 +717,7 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
         }
     } else {
         let found: Vec<&str> = emoji::find(&q, 80).iter().map(|e| e.as_str()).collect();
+        first = first.or_else(|| found.first().map(|e| (*e).to_owned()));
         if !found.is_empty() {
             list = list.kid(head(t!("Emoji"))).kid(grid(&found));
         } else if !any {
@@ -722,11 +730,18 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
             div("row in").css("height:32px;gap:8px;padding:0 9px").kid(ic("search", 14.0)).kid(
                 super::tags::input("", find, t!("Find an emoji"))
                     .attr("id", "find-emoji")
+                    .attr("data-first", "")
                     .label(t!("Find an emoji"))
                     .css("border:0;background:none;flex:1;min-width:0")
                     .on(On::Input, |a, c| {
                         if let Some(Popup::Emoji { find, .. }) = a.menu.as_mut().map(|m| &mut m.what) {
                             find.clone_from(&c.text);
+                        }
+                    })
+                    .on(On::Key, move |a, c| {
+                        if let (Some(Key::Enter), Some(e)) = (c.key(), &first) {
+                            c.take();
+                            a.pick_emoji(c, &to, e);
                         }
                     }),
             ),

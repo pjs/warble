@@ -39,8 +39,11 @@ pub enum Cmd {
     Face(Picked),
     /// Asks for the 24 words.
     Seed,
-    /// The words were written down. The passphrase locks them on this computer, where the system has no lock of its own.
+    /// The words were written down. The passphrase locks the identity on this computer, where the system has no lock of
+    /// its own.
     SeedSaved(Option<String>),
+    /// The same, with the system's own lock.
+    SeedLocked,
     Unlock(String),
     Recover(String),
     /// Signs in with the words that another device shows.

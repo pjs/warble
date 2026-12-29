@@ -302,10 +302,10 @@ impl Live {
         }
         if new && self.making && v.members.len() == 1 {
             self.making = false;
-            a.go(&id);
             let invite = Dlg::Invite { room: id.clone(), history: false, all: false, fresh: true };
             a.wants(&invite);
             a.dlg = Some(invite);
+            a.go(&id);
         }
         self.streams(a);
     }

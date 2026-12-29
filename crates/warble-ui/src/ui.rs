@@ -87,6 +87,8 @@ pub struct Ui<S> {
     /// Text dragged along with the pointer.
     pub carried: Option<String>,
     want_focus: Option<(String, bool)>,
+    /// The windows and menus that are open inside this one, and what had the keyboard before each of them.
+    over_all: Vec<(u64, Option<(u64, bool)>)>,
     /// What to scroll to, and whether it goes to the middle.
     want_scroll: Option<(String, bool)>,
     want_select: Option<(String, std::ops::Range<usize>)>,
@@ -118,6 +120,7 @@ impl<S> Ui<S> {
             next: std::cell::Cell::new(f64::INFINITY),
             carried: None,
             want_focus: None,
+            over_all: Vec::new(),
             want_scroll: None,
             want_select: None,
             want_then: Vec::new(),
@@ -144,6 +147,60 @@ impl<S> Ui<S> {
             self.place();
         }
         self.wishes(now);
+        self.hand_over(now);
+    }
+
+    /// A window or a menu that opens takes the keyboard, so that nothing is typed into what lies under it. When it
+    /// closes, what was in use before gets the keyboard back.
+    fn hand_over(&mut self, now: f64) {
+        let nodes = &self.tree.nodes;
+        let open: Vec<(usize, u64)> = (0..nodes.len())
+            .filter(|&i| nodes[i].seen && nodes[i].takes_focus())
+            .filter(|&i| matches!(nodes[i].attr("role"), Some("dialog" | "menu")))
+            .map(|i| (i, nodes[i].id))
+            .collect();
+        for n in (0..self.over_all.len()).rev() {
+            if open.iter().any(|(_, id)| *id == self.over_all[n].0) {
+                continue;
+            }
+            let (_, back) = self.over_all.remove(n);
+            if self.focus.is_none()
+                && let Some((id, ring)) = back
+                && self.tree.index(id).is_some_and(|i| self.tree.nodes[i].takes_focus())
+            {
+                (self.focus, self.ring) = (Some(id), ring);
+            }
+        }
+        for (i, id) in open {
+            if self.over_all.iter().any(|(o, _)| *o == id) {
+                continue;
+            }
+            let was = self.focus.and_then(|f| self.tree.index(f));
+            let used = was.filter(|&f| self.ring || self.tree.nodes[f].is_field());
+            self.over_all.push((id, used.map(|f| (self.tree.nodes[f].id, self.ring))));
+            if was.is_some_and(|f| self.is_in(f, i)) {
+                continue;
+            }
+            let first = (i..self.tree.nodes.len())
+                .find(|&n| self.tree.nodes[n].attr("data-first").is_some() && self.is_in(n, i));
+            let to = &self.tree.nodes[first.unwrap_or(i)];
+            (self.focus, self.ring) = (Some(to.id), false);
+            if let Some(e) = self.tree.keep.get_mut(&to.id).and_then(|k| k.edit.as_mut()) {
+                e.touched = now;
+            }
+        }
+    }
+
+    /// Whether one element is another one, or in it.
+    fn is_in(&self, what: usize, of: usize) -> bool {
+        let mut at = what as u32;
+        while at != NONE {
+            if at as usize == of {
+                return true;
+            }
+            at = self.tree.nodes[at as usize].parent;
+        }
+        false
     }
 
     /// The label of whatever the pointer rests on.

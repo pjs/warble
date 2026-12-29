@@ -853,6 +853,13 @@ impl<P: Program> Runner<P> {
                             log::warn!("copying failed: {e}");
                         }
                     }
+                    Ask::CopySecret(t) => {
+                        if let Some(c) = self.clipboard()
+                            && let Err(e) = copy_secret(c, t)
+                        {
+                            log::warn!("copying failed: {e}");
+                        }
+                    }
                     Ask::CopyPicture(p) => {
                         if let crate::Picture::Pixels { width, height, data, .. } = p.at(0.0).0
                             && let Some(c) = self.clipboard()
@@ -924,6 +931,20 @@ impl<P: Program> Runner<P> {
     fn named(&self, id: WindowId) -> Option<String> {
         self.panes.iter().find(|(_, p)| p.window.id() == id).map(|(n, _)| n.clone())
     }
+}
+
+/// Tells the system's own history, its clipboard in the cloud and other programs that keep one to leave this out.
+fn copy_secret(c: &mut arboard::Clipboard, text: String) -> Result<(), arboard::Error> {
+    #[cfg(target_os = "macos")]
+    use arboard::SetExtApple as _;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    use arboard::SetExtLinux as _;
+    #[cfg(windows)]
+    use arboard::SetExtWindows as _;
+    let to = c.set().exclude_from_history();
+    #[cfg(windows)]
+    let to = to.exclude_from_cloud().exclude_from_monitoring();
+    to.text(text)
 }
 
 /// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message.

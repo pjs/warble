@@ -218,6 +218,7 @@ fn engine(me: &Rc<Inner>, env: &ICoreWebView2Environment, c: ICoreWebView2Contro
         s.SetIsGeneralAutofillEnabled(false)?;
         let black = COREWEBVIEW2_COLOR { A: 255, R: 0, G: 0, B: 0 };
         c.cast::<ICoreWebView2Controller2>()?.SetDefaultBackgroundColor(black)?;
+        c.SetIsVisible(false)?;
         rules(me, env, &view)?;
         watch(me, &c, &view)?;
         *me.engine.borrow_mut() = Some((c, view.clone()));
@@ -394,6 +395,8 @@ impl Inner {
             let _ = SetWindowRgn(self.host, Some(shape(p)), true);
             let _ = SetWindowPos(self.host, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if let Some((c, _)) = &*self.engine.borrow() {
+                // It was made in a window that didn't show yet, and doesn't notice by itself that it does now.
+                let _ = c.SetIsVisible(true);
                 let _ = c.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
                 let _ = c.NotifyParentWindowPositionChanged();
             }

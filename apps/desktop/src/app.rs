@@ -18,6 +18,7 @@ use crate::model::{
     Art, Chat, Command, Device, Id, Invite, ME, Msg, MyBot, Notify, Person, Play, Portrait, Role, Room, Shareable,
     Stream, Tube,
 };
+use crate::os::NoCamera;
 use crate::t;
 use crate::view::setup::{Filled, Step};
 
@@ -633,13 +634,18 @@ pub struct App {
     pub desk_keys: Option<DeskKeys>,
     pub my_link: String,
     pub camera: Option<Arc<dyn Video>>,
-    pub camera_blocked: bool,
+    /// Why the camera shows nothing.
+    pub no_camera: Option<NoCamera>,
     /// Who is calling.
     pub ringing: Option<Id>,
     /// Your 24 words, only while they are on the screen.
     pub seed: Vec<String>,
     /// The words are locked on this computer.
     pub locked: bool,
+    /// The system has no lock of its own for them that works here, so it takes a passphrase.
+    pub no_lock: bool,
+    /// The system was asked to lock them and didn't.
+    pub lock_failed: bool,
     /// What another device has to type to link.
     pub link_words: Vec<String>,
     pub link_minutes: u32,
@@ -809,10 +815,12 @@ impl Default for App {
             desk_keys: None,
             my_link: String::new(),
             camera: None,
-            camera_blocked: false,
+            no_camera: None,
             ringing: None,
             seed: Vec::new(),
             locked: false,
+            no_lock: false,
+            lock_failed: false,
             link_words: Vec::new(),
             link_minutes: 10,
             devices: Vec::new(),
@@ -1024,6 +1032,11 @@ impl App {
     pub fn shows_secret(&self) -> bool {
         self.dlg.as_ref().is_some_and(Dlg::is_secret)
             || self.view == View::Setup && matches!(self.step, Step::Words | Step::Code | Step::Backup)
+    }
+
+    /// Whether the system can lock the identity by itself: with Windows Hello, or with Touch ID.
+    pub fn has_lock(&self) -> bool {
+        self.os != Os::Linux && !self.no_lock
     }
 
     pub fn dark(&self) -> bool {

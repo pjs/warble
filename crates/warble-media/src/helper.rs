@@ -140,6 +140,7 @@ fn work(host: &Host) {
         let r = match job {
             Job::Look { size, fit, most } => look(host, size, fit, most),
             Job::Shrink { size, side } => shrink(host, size, side),
+            Job::Still { size, side, most } => still(host, size, side, most),
             Job::Ask { size } => ask(host, size),
             Job::Play { size, from } => play(host, size, from),
             Job::Bytes(_) => Err(BROKEN),
@@ -181,6 +182,7 @@ pub(crate) fn junk(file: &[u8]) {
     for job in [
         Job::Look { size, fit: (400, 300), most: 1 << 20 },
         Job::Shrink { size, side: 64 },
+        Job::Still { size, side: 64, most: 4000 },
         Job::Ask { size },
         Job::Play { size, from: 0 },
         Job::Play { size, from: 1500 },
@@ -329,7 +331,45 @@ fn shrink(host: &Host, size: u64, side: u32) -> Res<()> {
     let i = smaller(i, (side, side));
     let mut png = Cursor::new(vec![]);
     i.write_to(&mut png, ImageFormat::Png).map_err(broken)?;
-    host.say(&Say::Png(png.into_inner()))
+    host.say(&Say::Small(png.into_inner()))
+}
+
+fn still(host: &Host, size: u64, side: u32, most: u32) -> Res<()> {
+    let b = bytes(host, size)?;
+    let (f, w, h, way) = size_of(&b)?;
+    if u64::from(w) * u64::from(h) > crate::MOST_PIXELS * 2 {
+        return Err(HUGE);
+    }
+    let i = first(&b, f, way, crate::MOST_PIXELS * 2)?.into_rgba8();
+    host.say(&Say::Small(light(i, side, most as usize)?))
+}
+
+/// A JPEG that has no more bytes than it may. What doesn't fit gets coarser first, and then smaller.
+fn light(i: RgbaImage, side: u32, most: usize) -> Res<Vec<u8>> {
+    let mut i = smaller(i, (side, side));
+    // A JPEG has no see-through parts, so they become white, like the page the picture is from.
+    for p in i.pixels_mut() {
+        let a = u32::from(p.0[3]);
+        for c in &mut p.0[..3] {
+            *c = ((u32::from(*c) * a + 255 * (255 - a)) / 255) as u8;
+        }
+    }
+    let mut side = side.min(i.width().max(i.height()));
+    loop {
+        let rgb = DynamicImage::ImageRgba8(i.clone()).into_rgb8();
+        for quality in [75, 60, 45] {
+            let mut out = vec![];
+            JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb).map_err(broken)?;
+            if out.len() <= most {
+                return Ok(out);
+            }
+        }
+        side = side * 3 / 4;
+        if side < 16 {
+            return Err(HUGE);
+        }
+        i = smaller(i, (side, side));
+    }
 }
 
 // ---- sound and clips ----
@@ -590,11 +630,7 @@ fn ask(host: &Host, size: u64) -> Res<()> {
     let p = best.ok_or(BROKEN)?;
     let (width, height) = if f.size.0 > 0 && f.size.1 > 0 { f.size } else { (p.width, p.height) };
     let i = RgbaImage::from_raw(p.width, p.height, p.rgba().map_err(broken)?).ok_or(BROKEN)?;
-    let i = smaller(i, (640, 640));
-    let mut still = vec![];
-    JpegEncoder::new_with_quality(&mut still, 70)
-        .encode_image(&DynamicImage::ImageRgba8(i).into_rgb8())
-        .map_err(broken)?;
+    let still = light(i, 640, crate::STILL)?;
     host.say(&Say::What { kind: 3, width, height, more: f.ms, still })
 }
 

@@ -55,6 +55,14 @@ pub const ICON: &[u8] = if DEV {
     include_bytes!("../../assets/app/warble-256.png")
 };
 
+/// Why there is no picture from a camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCamera {
+    Missing,
+    /// The system doesn't allow it, or something else has it.
+    Blocked,
+}
+
 /// What the system has to say.
 pub enum News {
     /// One of the shortcuts that work everywhere went down or up.
@@ -95,8 +103,8 @@ pub enum News {
     /// The desktop is set to dark, or not. Elsewhere, the windows know that themselves.
     #[cfg(target_os = "linux")]
     Dark(bool),
-    /// There is no camera, or it isn't allowed.
-    NoCamera,
+    /// The camera shows nothing, and why.
+    NoCamera(NoCamera),
     /// What a code in front of the camera says.
     Scanned(String),
     Update(Update),
@@ -211,12 +219,21 @@ impl System {
 
     // ---- the lock ----
 
+    /// Finds out whether the system can lock something away. That can change while Warble runs.
+    pub fn find_lock(&self) {
+        let wake = self.wake.clone();
+        let _ = std::thread::Builder::new().name("lock".into()).spawn(move || {
+            let works = lock::works();
+            wake.wake(Wake::Do(Box::new(move |_, a| a.no_lock = !works)));
+        });
+    }
+
     /// Makes a key that the system only gives out to the person at this computer.
-    pub fn make_lock(&self, then: impl FnOnce(&mut Live, Option<Zeroizing<[u8; 32]>>) + Send + 'static) {
+    pub fn make_lock(&self, then: impl FnOnce(&mut Live, &mut App, Option<Zeroizing<[u8; 32]>>) + Send + 'static) {
         let wake = self.wake.clone();
         let _ = std::thread::Builder::new().name("lock".into()).spawn(move || {
             let key = lock::make().map_err(|e| log::warn!("the system has no lock for the identity: {e}")).ok();
-            wake.wake(Wake::Do(Box::new(move |l, _| then(l, key))));
+            wake.wake(Wake::Do(Box::new(move |l, a| then(l, a, key))));
         });
     }
 

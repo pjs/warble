@@ -98,3 +98,6 @@ pub enum Fail {
 
 /// The most pixels a picture may have before someone has to ask for it.
 pub const MOST_PIXELS: u64 = 50_000_000;
+
+/// The most bytes that the small pictures in one message may have together. A message with a long text still fits then.
+pub const STILL: usize = 40_000;

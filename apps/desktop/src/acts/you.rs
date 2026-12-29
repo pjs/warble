@@ -165,7 +165,16 @@ impl App {
         crate::codes::passphrase(5)
     }
 
+    /// Locks the identity with a passphrase, or else with what the system has for that. The system may ask first, and
+    /// it can say no.
     pub fn lock_identity(&mut self, pass: Option<String>) {
+        self.lock_failed = false;
+        if pass.is_none() {
+            if !self.send(Cmd::SeedLocked) {
+                self.done_recovery();
+            }
+            return;
+        }
         self.locked = true;
         self.send(Cmd::SeedSaved(pass));
         self.done_recovery();
@@ -176,7 +185,7 @@ impl App {
         self.done_recovery();
     }
 
-    fn done_recovery(&mut self) {
+    pub fn done_recovery(&mut self) {
         self.code_saved = true;
         self.seed.clear();
         let back = match self.dlg.take() {

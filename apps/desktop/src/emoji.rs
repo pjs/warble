@@ -62,6 +62,7 @@ mod tests {
         assert_eq!(find("tada", 1)[0].as_str(), "🎉");
         assert!(find("fire", 5).iter().any(|e| e.as_str() == "🔥"));
         assert!(find("zzzz", 5).is_empty());
+        assert_eq!(find("bird", 5)[0].as_str(), "🐦");
         assert!(!groups()[0].1.contains(&"\u{1faeb}"));
     }
 }
