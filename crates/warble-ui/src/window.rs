@@ -151,6 +151,10 @@ pub trait Program: Sized + 'static {
     fn holes(&mut self, _window: &str, _on: RawWindowHandle, _holes: &[Hole], _scale: f32) {}
     /// The mouse went down in a window, and not in one of its holes.
     fn pressed(&mut self, _window: &str) {}
+    /// What the desktop gave along for bringing this window to the front. It works once.
+    fn token(&mut self, _window: &str) -> Option<String> {
+        None
+    }
     /// Makes everything larger or smaller.
     fn zoom(&self) -> f32 {
         1.0
@@ -242,6 +246,49 @@ fn tall_bar(w: &Window) {
         n.setToolbar(Some(&NSToolbar::new(main)));
         n.setToolbarStyle(NSWindowToolbarStyle::Unified);
     }
+}
+
+/// On Wayland a window comes to the front only with a token, which the desktop gives to whatever the person clicked.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn to_front(w: &Window, token: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use wayland_backend::client::{Backend, ObjectId};
+    use wayland_client::globals::{GlobalListContents, registry_queue_init};
+    use wayland_client::protocol::{wl_registry::WlRegistry, wl_surface::WlSurface};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+    struct Nothing;
+    impl Dispatch<WlRegistry, GlobalListContents> for Nothing {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: <WlRegistry as Proxy>::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    wayland_client::delegate_noop!(Nothing: ignore XdgActivationV1);
+
+    let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(s)) =
+        (w.display_handle()?.as_raw(), w.window_handle()?.as_raw())
+    else {
+        return Ok(());
+    };
+    // SAFETY: both belong to the window, which is borrowed until this is over.
+    let (all, surface) = unsafe {
+        let all = Connection::from_backend(Backend::from_foreign_display(d.display.as_ptr().cast()));
+        (all, ObjectId::from_ptr(WlSurface::interface(), s.surface.as_ptr().cast())?)
+    };
+    let surface = WlSurface::from_id(&all, surface)?;
+    let (globals, queue) = registry_queue_init::<Nothing>(&all)?;
+    let activation: XdgActivationV1 = globals.bind(&queue.handle(), 1..=1, ())?;
+    activation.activate(token.to_owned(), &surface);
+    activation.destroy();
+    all.flush()?;
+    Ok(())
 }
 
 /// How near to an edge of the screen a floating window has to be, and how far from it that it ends up.
@@ -504,7 +551,16 @@ impl<P: Program> Runner<P> {
     }
 
     fn open(&mut self, name: &str, spec: Spec, events: &ActiveEventLoop) -> Result<(), String> {
-        let window = events.create_window(self.attributes(&spec, events)).map_err(|e| e.to_string())?;
+        let look = self.attributes(&spec, events);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let look = match self.program.token(name) {
+            Some(t) if spec.active => {
+                use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+                look.with_activation_token(winit::window::ActivationToken::from_raw(t))
+            }
+            _ => look,
+        };
+        let window = events.create_window(look).map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
         if spec.edges == Edges::Own {
             tall_bar(&window);
@@ -844,6 +900,12 @@ impl<P: Program> Runner<P> {
                     Ask::Front => {
                         p.window.set_minimized(false);
                         p.window.focus_window();
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        if let Some(t) = self.program.token(name)
+                            && let Err(e) = to_front(&p.window, &t)
+                        {
+                            log::info!("the window stays where it is: {e}");
+                        }
                     }
                     Ask::Maximize => p.window.set_maximized(!p.window.is_maximized()),
                     Ask::Close => self.program.close(name),
@@ -962,7 +1024,11 @@ pub fn open_link(url: &str) {
     #[cfg(target_os = "macos")]
     let run = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let run = std::process::Command::new("xdg-open").arg(url).spawn();
+    let run = {
+        let mut c = std::process::Command::new("xdg-open");
+        // What Warble itself was started with is of no use to the browser.
+        c.arg(url).env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID").spawn()
+    };
     match run {
         // Someone has to wait for it, or it stays behind as a zombie.
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),

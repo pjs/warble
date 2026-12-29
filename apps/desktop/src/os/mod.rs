@@ -68,6 +68,9 @@ pub enum News {
     /// One of the shortcuts that work everywhere went down or up.
     Key(&'static str, bool),
     Open,
+    /// What the desktop gave along for bringing the window to the front. It comes before whatever does that.
+    #[cfg(target_os = "linux")]
+    Token(String),
     Mute,
     Deafen,
     StopSharing,

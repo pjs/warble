@@ -29,10 +29,18 @@ fn name(dir: &Path) -> std::io::Result<Name<'static>> {
     }
 }
 
+/// What the desktop gave to the program that it started, which lets it come to the front.
+pub fn token() -> Option<String> {
+    let t = std::env::var("XDG_ACTIVATION_TOKEN").or_else(|_| std::env::var("DESKTOP_STARTUP_ID")).ok()?;
+    let fine = cfg!(target_os = "linux") && !t.is_empty() && t.len() < 1024 && !t.contains(char::is_control);
+    fine.then_some(t)
+}
+
 /// Says something to the one that already runs. Returns whether there is one.
 pub fn hand_over(dir: &Path, what: &str) -> bool {
     let Some(mut s) = name(dir).ok().and_then(|n| Stream::connect(n).ok()) else { return false };
-    if writeln!(s, "{}", what.replace(['\n', '\r'], "")).is_err() {
+    let what = what.replace(['\n', '\r', '\t'], "");
+    if writeln!(s, "{what}\t{}", token().unwrap_or_default()).is_err() {
         return false;
     }
     let mut answer = [0; 1];
@@ -76,9 +84,14 @@ impl One {
                 let mut line = String::new();
                 if (&mut r).take(LONGEST).read_line(&mut line).is_ok() {
                     let _ = r.get_mut().write_all(b"!");
+                    let (what, token) = line.split_once('\t').unwrap_or((&line, ""));
+                    #[cfg(target_os = "linux")]
+                    if !token.trim().is_empty() {
+                        tell(&wake, News::Token(token.trim().to_owned()));
+                    }
                     tell(
                         &wake,
-                        match line.trim() {
+                        match what.trim() {
                             "talk on" => News::Talk(Some(true)),
                             "talk off" => News::Talk(Some(false)),
                             "talk toggle" => News::Talk(None),
@@ -110,7 +123,7 @@ mod tests {
             l
         });
         assert!(start(&dir, "warble://room/abcdefgh").is_none());
-        assert_eq!(heard.join().unwrap(), "warble://room/abcdefgh\n");
+        assert!(heard.join().unwrap().starts_with("warble://room/abcdefgh\t"));
         // It is gone now, so the next one is the first again.
         assert!(start(&dir, "").unwrap().is_some());
         std::fs::remove_dir_all(&dir).unwrap();

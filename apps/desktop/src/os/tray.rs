@@ -118,7 +118,8 @@ mod sys {
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip { title: self.now.tip(), ..ksni::ToolTip::default() }
         }
-        fn activate(&mut self, _: i32, _: i32, _: Option<String>) {
+        fn activate(&mut self, _: i32, _: i32, token: Option<String>) {
+            token.into_iter().for_each(|t| tell(&self.wake, News::Token(t)));
             tell(&self.wake, News::Open);
         }
         fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -126,8 +127,9 @@ mod sys {
                 if id.is_empty() {
                     return MenuItem::Separator;
                 }
-                let activate = Box::new(move |t: &mut Self, _: Option<String>| {
+                let activate = Box::new(move |t: &mut Self, token: Option<String>| {
                     if let Some(n) = news(id) {
+                        token.into_iter().for_each(|k| tell(&t.wake, News::Token(k)));
                         tell(&t.wake, n);
                     }
                 });

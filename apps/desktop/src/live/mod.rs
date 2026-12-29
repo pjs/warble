@@ -731,6 +731,10 @@ impl Program for App {
         if self.prefs.large { 1.15 } else { 1.0 }
     }
 
+    fn token(&mut self, window: &str) -> Option<String> {
+        self.token.take_if(|_| window == "main")
+    }
+
     fn done(&self) -> bool {
         self.quit
     }

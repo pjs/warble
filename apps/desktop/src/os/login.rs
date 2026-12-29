@@ -175,7 +175,7 @@ mod sys {
         let data = data.unwrap_or_else(|| home().join(".local/share"));
         let more = format!(
             "Comment=Voice and text chat for groups\nCategories=Network;InstantMessaging;AudioVideo;\n\
-             MimeType=x-scheme-handler/{SCHEME};\nStartupWMClass={SCHEME}\n"
+             MimeType=x-scheme-handler/{SCHEME};\nStartupNotify=true\nStartupWMClass={SCHEME}\n"
         );
         let text = entry(&format!("{} %u", quoted(&e)), &more);
         let (apps, icons) = (data.join("applications"), data.join("icons/hicolor/256x256/apps"));

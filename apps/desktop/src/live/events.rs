@@ -627,6 +627,8 @@ impl Live {
         match n {
             os::News::Key(name, down) => self.on_key(a, name, down),
             os::News::Open => self.show_main(a),
+            #[cfg(target_os = "linux")]
+            os::News::Token(t) => a.token = Some(t),
             os::News::Mute => a.toggle_mute(),
             os::News::Deafen => a.toggle_deaf(),
             os::News::StopSharing => a.stop_share(),

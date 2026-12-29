@@ -187,6 +187,12 @@ mod sys {
                         if let Some(a) = about {
                             tell(&wake, a.clicked(&what));
                         }
+                    } else if member == "ActivationToken" {
+                        // It comes right before the click that it belongs to.
+                        let Ok((n, t)) = m.body().deserialize::<(u32, String)>() else { continue };
+                        if shown.lock().is_ok_and(|s| s.about.contains_key(&n)) {
+                            tell(&wake, crate::os::News::Token(t));
+                        }
                     } else if member == "NotificationClosed" {
                         let Ok((n, _)) = m.body().deserialize::<(u32, u32)>() else { continue };
                         if let Ok(mut s) = shown.lock() {

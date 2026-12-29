@@ -29,5 +29,11 @@ winit = "0.30"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSToolbar", "NSView", "NSWindow"] }
 
+# The same ones that winit uses, for bringing a window to the front.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
 [lints]
 workspace = true

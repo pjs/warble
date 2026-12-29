@@ -180,6 +180,7 @@ Icon={SHORT}
 Terminal=false
 Categories=Network;InstantMessaging;
 MimeType=x-scheme-handler/{SHORT};
+StartupNotify=true
 StartupWMClass={SHORT}
 """
 

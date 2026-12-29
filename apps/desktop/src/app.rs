@@ -541,6 +541,8 @@ pub struct App {
     /// Your internet can't keep up.
     pub slow: bool,
     pub share: Option<Share>,
+    /// What the desktop gave along for bringing the main window to the front.
+    pub token: Option<String>,
     /// The stream that takes its place as soon as the system has let you pick something else.
     pub next_share: Option<Stream>,
     /// Shows your own stream.
@@ -756,6 +758,7 @@ impl Default for App {
             talking_muted: false,
             slow: false,
             share: None,
+            token: None,
             next_share: None,
             mirror: false,
             bands: [0.0; 5],

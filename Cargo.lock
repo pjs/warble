@@ -9920,6 +9920,9 @@ dependencies = [
  "taffy",
  "unicode-script",
  "unicode-segmentation",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "winit",
 ]

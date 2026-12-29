@@ -261,7 +261,10 @@ pub fn run(args: &[String]) -> i32 {
             os::tell(&wake, os::News::Link(link));
         }
         let system = System::start(wake.clone(), &dir);
-        App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake)
+        let mut a =
+            App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake);
+        a.token = os::one::token().filter(|_| !quiet);
+        a
     });
     match done {
         Ok(app) => {
