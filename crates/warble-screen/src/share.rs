@@ -614,7 +614,7 @@ mod tests {
     use super::*;
     use crate::Player;
     use crate::av1::ball;
-    use crate::code::{AV1, Decode, Decoder, Made, PLAYS_AV1, drawn, is_broken};
+    use crate::code::{AV1, Decode, Decoder, Made, PLAYS_AV1, drawn};
 
     #[test]
     fn plans_fit_the_screen() {
@@ -749,7 +749,9 @@ mod tests {
     /// A graphics card that makes AV1 of a ball, whatever it gets, until it breaks.
     struct Ball(usize);
 
+    /// Whether the card works, and whether anyone has noticed that it doesn't.
     static WORKS: AtomicBool = AtomicBool::new(true);
+    static NOTICED: AtomicBool = AtomicBool::new(false);
 
     impl Encode for Ball {
         fn codec(&self) -> u8 {
@@ -757,6 +759,7 @@ mod tests {
         }
         fn encode(&mut self, _: &Picture, key: bool, _: u32) -> Res<Option<Made>> {
             if !WORKS.load(Relaxed) {
+                NOTICED.store(true, Relaxed);
                 return Err("it went away".into());
             }
             self.0 = if key { 0 } else { self.0 + 1 };
@@ -772,11 +775,13 @@ mod tests {
 
     #[test]
     fn it_sends_what_everyone_can_play() {
+        // What the real card in this computer can do doesn't count.
+        fn can(plays: Plays) -> bool {
+            plays & PLAYS_AV1 != 0 && !NOTICED.load(Relaxed)
+        }
         let card = Maker {
-            best: |plays| if plays & PLAYS_AV1 != 0 && !is_broken(AV1) { AV1 } else { H264 },
-            encoder: |plan, plays, _| {
-                if plays & PLAYS_AV1 != 0 && !is_broken(AV1) { Ok(Box::new(Ball(0))) } else { encoder(plan, 0, true) }
-            },
+            best: |plays| if can(plays) { AV1 } else { H264 },
+            encoder: |plan, plays, _| if can(plays) { Ok(Box::new(Ball(0))) } else { encoder(plan, 0, true) },
         };
         let line = Arc::new(Pretend::default());
         let slot = Arc::new(Slot::default());
@@ -828,5 +833,6 @@ mod tests {
         assert_eq!(show(PLAYS_AV1, Some(PLAYS_AV1)).1, AV1);
         WORKS.store(false, Relaxed);
         assert_eq!(show(PLAYS_AV1, None).1, H264);
+        assert!(NOTICED.load(Relaxed));
     }
 }
