@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/title-dark.svg">
   <img src=".github/pictures/title.svg" alt="Warble" width="176">
   </picture>
-</h1>
+</p>
 
 <h3 align="center">Peer-to-peer voice and text chat for groups, written in Rust.</h3>
 
@@ -15,100 +15,51 @@
   <a href="LICENSE"><img src=".github/pictures/license.svg" alt="License: GPL-3.0-or-later"></a>
 </p>
 
+<!-- GitHub underlines any space inside a link, so these stay on one line each. -->
 <p align="center">
-  <a href="https://github.com/pjs/warble/releases/latest">
-    <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/windows-dark.svg">
-    <img src=".github/pictures/windows.svg" alt="Download for Windows, 11 or later" width="204">
-    </picture>
-  </a>
-  <a href="https://github.com/pjs/warble/releases/latest">
-    <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/macos-dark.svg">
-    <img src=".github/pictures/macos.svg" alt="Download for macOS, 15 or later" width="204">
-    </picture>
-  </a>
-  <a href="https://github.com/pjs/warble/releases/latest">
-    <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/linux-dark.svg">
-    <img src=".github/pictures/linux.svg" alt="Download for Linux, AppImage or .deb" width="204">
-    </picture>
-  </a>
+<a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/windows-dark.svg"><img src=".github/pictures/windows.svg" alt="Download for Windows, 11 or later" width="216"></picture></a><!--
+--><a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/macos-dark.svg"><img src=".github/pictures/macos.svg" alt="Download for macOS, 15 or later" width="216"></picture></a><!--
+--><a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/linux-dark.svg"><img src=".github/pictures/linux.svg" alt="Download for Linux, AppImage or .deb" width="216"></picture></a><br>
+<small><a href="#faq">Why your PC may warn you the first time</a></small>
 </p>
 
-<p align="center"><a href="#faq">Why your PC may warn you the first time</a></p>
-
-<picture>
+<p><picture>
 <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/room-dark.webp">
 <img src=".github/pictures/room.webp" alt="A Warble room with friends in voice, the chat open and a friend’s game being streamed">
-</picture>
+</picture></p>
 
 ## Getting started
 
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <h3>1</h3>
-      <b>Make a room</b><br>
-      Install Warble, pick a name for yourself and create a room.
-    </td>
-    <td width="33%" valign="top">
-      <h3>2</h3>
-      <b>Send the link</b><br>
-      Drop the invite in any chat. It opens Warble, or shows where to get it.
-    </td>
-    <td width="33%" valign="top">
-      <h3>3</h3>
-      <b>Press Join</b><br>
-      You’re in the room’s voice, with echo and background noise cleaned up.
-    </td>
-  </tr>
-</table>
+<p><picture>
+<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/pictures/steps-phone-dark.svg">
+<source media="(max-width: 600px)" srcset=".github/pictures/steps-phone.svg">
+<source media="(prefers-color-scheme: dark)" srcset=".github/pictures/steps-dark.svg">
+<img src=".github/pictures/steps.svg" width="100%" alt="1. Make a room: install Warble, pick a name for yourself and create a room. 2. Send the link: drop the invite in any chat. It opens Warble, or shows where to get it. 3. Press Join: you’re in the room’s voice, with echo and background noise cleaned up.">
+</picture></p>
 
 ## Features
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <picture>
-      <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset=".github/pictures/voice-still-dark.webp">
-      <source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/voice-still.webp">
-      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/voice-dark.webp">
-      <img src=".github/pictures/voice.webp" alt="Friends in a room’s voice, with a ring around whoever is talking">
-      </picture>
-      <h3>Voice chat</h3>
-      Low-latency voice you can hop in and out of. Split off into a side room when a few of you queue up.
-    </td>
-    <td width="50%" valign="top">
-      <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/streams-dark.webp">
-      <img src=".github/pictures/streams.webp" alt="Two friends sharing a game and a plan at the same time">
-      </picture>
-      <h3>Screen sharing</h3>
-      Share a game or your whole screen, with sound, at 1080p and 60 fps or higher. Pop a friend’s out over your game.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/chat-dark.webp">
-      <img src=".github/pictures/chat.webp" alt="A chat message with a map marked up for the group">
-      </picture>
-      <h3>Text chat</h3>
-      Pictures, files of any size, replies, reactions and search. It’s all still there next week.
-    </td>
-    <td width="50%" valign="top">
-      <picture>
-      <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset=".github/pictures/bots-still-dark.webp">
-      <source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/bots-still.webp">
-      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/bots-dark.webp">
-      <img src=".github/pictures/bots.webp" alt="A bot asking who is in for tonight, and a vote being added">
-      </picture>
-      <h3>Bots</h3>
-      Polls, dice rolls, music, or something only your group would want. They run on your own PC.
-    </td>
-  </tr>
-</table>
+<p>
+<picture><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset=".github/pictures/voice-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/voice-still.webp"><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/voice-dark.webp"><img src=".github/pictures/voice.webp" width="50%" alt="Friends in a room’s voice, with a ring around whoever is talking"></picture><!--
+--><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/streams-dark.webp"><img src=".github/pictures/streams.webp" alt="Two friends sharing a game and a plan at the same time" width="50%"></picture>
+<picture>
+<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/pictures/talk-phone-dark.svg">
+<source media="(max-width: 600px)" srcset=".github/pictures/talk-phone.svg">
+<source media="(prefers-color-scheme: dark)" srcset=".github/pictures/talk-dark.svg">
+<img src=".github/pictures/talk.svg" width="100%" alt="Voice chat: low-latency voice you can hop in and out of. Split off into a side room when a few of you queue up. Screen sharing: share a game or your whole screen, with sound, at 1080p and 60 fps or higher. Pop a friend’s out over your game.">
+</picture>
+</p>
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/chat-dark.webp"><img src=".github/pictures/chat.webp" alt="A chat message with a map marked up for the group" width="50%"></picture><!--
+--><picture><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset=".github/pictures/bots-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset=".github/pictures/bots-still.webp"><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/bots-dark.webp"><img src=".github/pictures/bots.webp" width="50%" alt="A bot asking who is in for tonight, and a vote being added"></picture>
+<picture>
+<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/pictures/write-phone-dark.svg">
+<source media="(max-width: 600px)" srcset=".github/pictures/write-phone.svg">
+<source media="(prefers-color-scheme: dark)" srcset=".github/pictures/write-dark.svg">
+<img src=".github/pictures/write.svg" width="100%" alt="Text chat: pictures, files of any size, replies, reactions and search. It’s all still there next week. Bots: polls, dice rolls, music, or something only your group would want. They run on your own PC.">
+</picture>
+</p>
 
 - **Direct messages and calls.** One-to-one, with the same encryption and screen sharing as a room.
 - **Always on, if you want it.** [Run a bot in Docker](https://pjs.github.io/warble/bots/) on a NAS, Raspberry Pi or
@@ -136,34 +87,12 @@ A bot is a program with full access to the PC it runs on, so only run ones you t
 Most chat apps send everything through a company’s servers. Warble connects your PCs to each other instead, in one of
 three ways:
 
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/direct-dark.svg">
-      <img src=".github/pictures/direct.svg" alt="Alice and Bob, with a line between them">
-      </picture>
-      <br><b>1. Straight to each other</b><br>
-      What Warble tries first, at home or across the internet.
-    </td>
-    <td width="33%" valign="top">
-      <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/friend-dark.svg">
-      <img src=".github/pictures/friend.svg" alt="Alice and Bob, with Carol between them">
-      </picture>
-      <br><b>2. Through a friend</b><br>
-      If two routers won’t connect, someone else in the room passes it along.
-    </td>
-    <td width="33%" valign="top">
-      <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/pictures/relay-dark.svg">
-      <img src=".github/pictures/relay.svg" alt="Alice and Bob, with a locked relay between them">
-      </picture>
-      <br><b>3. Through a relay</b><br>
-      The last resort. A public relay carries it and can’t read any of it.
-    </td>
-  </tr>
-</table>
+<p><picture>
+<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/pictures/ways-phone-dark.svg">
+<source media="(max-width: 600px)" srcset=".github/pictures/ways-phone.svg">
+<source media="(prefers-color-scheme: dark)" srcset=".github/pictures/ways-dark.svg">
+<img src=".github/pictures/ways.svg" width="100%" alt="1. Straight to each other: what Warble tries first, at home or across the internet. 2. Through a friend: if two routers won’t connect, someone else in the room passes it along. 3. Through a relay: the last resort. A public relay carries it and can’t read any of it.">
+</picture></p>
 
 Friends find each other through people already in the room, then through a public address network called the Mainline DHT.
 A room can turn public relays off.
@@ -236,7 +165,8 @@ You need [Rust](https://rustup.rs). On Linux, also install the PipeWire and Wayl
 and Debian is:
 
 ```sh
-sudo apt install clang cmake nasm pkg-config libasound2-dev libdbus-1-dev libpipewire-0.3-dev libudev-dev libwayland-dev
+sudo apt install clang cmake nasm pkg-config libasound2-dev libdbus-1-dev \
+  libpipewire-0.3-dev libudev-dev libwayland-dev
 ```
 
 On Windows and macOS, install [CMake](https://cmake.org/download/) and [NASM](https://www.nasm.us) too, or on a Windows PC
