@@ -133,7 +133,7 @@ impl Node {
             self.voice_news(&room);
             return Ok(());
         }
-        self.leave_voice();
+        self.hang_up();
         let list = self.list(&room).ok_or("there is no such room")?;
         if !list.members.contains_key(&self.me.id) {
             return Err("only members join".into());
@@ -163,6 +163,15 @@ impl Node {
     }
 
     pub fn leave_voice(&mut self) {
+        self.end_call(false);
+    }
+
+    /// The same, because this person wants to. Nobody can say then that the other one didn't answer.
+    pub fn hang_up(&mut self) {
+        self.end_call(true);
+    }
+
+    fn end_call(&mut self, wanted: bool) {
         let Some(mut m) = self.calls.mine.take() else { return };
         if let Some(list) = self.list(&m.room) {
             m.call.leave(call_cx!(self, list));
@@ -178,8 +187,11 @@ impl Node {
         self.calls.watches.clear();
         if m.first && self.places.get(&m.room).is_some_and(crate::node::Place::is_direct) {
             let ms = m.met.then(|| (clock() - m.began).clamp(0, i64::from(u32::MAX)) as u32);
-            let _ = self.say(&m.room, &What::Call { ms });
+            let hung_up = wanted && !m.met;
+            let what = if hung_up { What::HungUp } else { What::Call { ms } };
+            let _ = self.say(&m.room, &what);
             if !m.met
+                && !hung_up
                 && let Some(who) = self.places[&m.room].with(&self.me.id)
             {
                 self.tell(Event::Missed { who, out: true });

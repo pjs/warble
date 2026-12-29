@@ -265,6 +265,8 @@ pub struct Room {
     notes: HashMap<Hash, Signed<Note>>,
     line: Vec<Hash>,
     chains: HashMap<Hash, Chain>,
+    /// Where this device's own chain ended when it took this room off itself before. It goes on from there.
+    past: Option<(u64, Hash)>,
     paces: HashMap<Hash, Pace>,
     peers: BTreeMap<Hash, Peer>,
     /// Devices that asked to be welcomed.
@@ -294,6 +296,11 @@ pub struct Room {
 
 fn list_devices(list: &List) -> HashSet<Hash> {
     list.devices().map(|(d, _)| *d).collect()
+}
+
+/// Under what name the end of this device's own chain is kept after the room itself is gone.
+fn past(room: &Hash) -> String {
+    format!("past {}", room.hex())
 }
 
 impl Room {
@@ -369,7 +376,9 @@ impl Room {
     }
 
     fn with(cx: Cx, n: i64, members: Members, group: Option<Group>) -> Self {
+        let past = cx.store.get::<(Hash, u64, Hash)>(&past(&members.room())).ok().flatten();
         Self {
+            past: past.filter(|(d, ..)| *d == cx.me.device).map(|(_, place, top)| (place, top)),
             id: members.room(),
             n,
             members,
@@ -519,12 +528,12 @@ impl Room {
     /// Takes in what [`Self::names`] gave, and returns those that are right.
     pub fn take_names(&mut self, cx: Cx, list: Vec<Signed<Named>>) -> Result<Vec<(Hash, Profile)>> {
         let good: Vec<_> = list.into_iter().filter(|p| self.is_signed(p)).collect();
-        cx.store.room_set(self.n, NAMES, &good)?;
         let mut out = vec![];
         for p in good {
             out.extend(self.person_of(&p.what.by).map(|w| (w, p.what.profile.clone())));
             self.note_profile(p);
         }
+        cx.store.room_set(self.n, NAMES, &self.profiles.values().collect::<Vec<_>>())?;
         Ok(out)
     }
 
@@ -614,17 +623,17 @@ impl Room {
             return Err(RoomError::NotAllowed("it is too long"));
         }
         let me = cx.me.device;
-        let chain = self.chains.entry(me).or_default();
-        if chain.clash.is_some() {
+        if self.chains.get(&me).is_some_and(|c| c.clash.is_some()) {
             return Err(RoomError::NotAllowed("this device has to start over with a new key"));
         }
-        let place = chain.end().map_or(0, |e| e + 1);
+        let end = self.own_end(&me);
+        let place = end.map_or(0, |(e, _)| e + 1);
         let at = Moment::next(cx.now, self.newest.min(Moment { ms: cx.now + AHEAD, tick: 0 }));
         let link = Link {
             room: self.id,
             by: me,
             place,
-            prev: chain.top.unwrap_or(Hash::ZERO),
+            prev: end.map_or(Hash::ZERO, |(_, top)| top),
             epoch: self.group.as_ref().map_or(Hash::ZERO, Group::epoch),
             at,
             body: body_hash(&body),
@@ -638,6 +647,21 @@ impl Room {
             self.send_live(cx, &Live::Op { item, sig })?;
         }
         Ok(hash)
+    }
+
+    /// The last thing this device said here, also if it isn't here any more.
+    fn own_end(&self, me: &Hash) -> Option<(u64, Hash)> {
+        let c = self.chains.get(me).and_then(|c| Some((c.end()?, c.top?)));
+        c.into_iter().chain(self.past).max_by_key(|(e, _)| *e)
+    }
+
+    /// Takes the room off this device, with everything in it. The others still have what this device said, and two things
+    /// in one place would count as a forgery, so where its chain ended is kept.
+    pub fn forget(&self, cx: Cx) -> Result<()> {
+        if let Some((place, top)) = self.own_end(&cx.me.device) {
+            cx.store.set(&past(&self.id), &(cx.me.device, place, top))?;
+        }
+        Ok(cx.store.drop_room(self.n)?)
     }
 
     /// Sends something that isn't saved. The signed kind says for certain who it is from.
@@ -1595,6 +1619,7 @@ impl Room {
                         continue;
                     }
                     let own = device == cx.me.device;
+                    let known = self.past.filter(|_| own).map(|(e, _)| e);
                     if own {
                         self.reached(cx, from, place)?;
                     }
@@ -1609,7 +1634,7 @@ impl Room {
                         // The same place, but something else stands there. Ask for theirs with its signature.
                         want.push((device, place, place));
                     }
-                    if own && end.is_none_or(|e| place > e) {
+                    if own && end.max(known).is_none_or(|e| place > e) {
                         self.event(Event::SetBack);
                     }
                 }

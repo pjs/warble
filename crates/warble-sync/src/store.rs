@@ -87,7 +87,7 @@ impl OpKind {
             | What::React { .. }
             | What::Answer { .. } => Self::About,
             What::Profile(_) => Self::Profile,
-            What::Call { .. } => Self::Call,
+            What::Call { .. } | What::HungUp => Self::Call,
             What::Keep { .. } => Self::Keep,
             What::Sealed { .. } => Self::Sealed,
             _ => Self::Other,

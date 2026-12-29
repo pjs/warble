@@ -287,7 +287,7 @@ impl Node {
                 self.take_keep(name, op.link.at, value.clone())?;
             }
             What::InviteKeys { id, answer, contacts } => self.note_invite(room, id, answer, contacts)?,
-            What::Call { ms: None } if !own && self.places[room].is_direct() => {
+            What::Call { ms: None } | What::HungUp if !own && self.places[room].is_direct() => {
                 self.tell(Event::Missed { who: *who, out: false });
             }
             _ => {}
@@ -553,6 +553,7 @@ impl Node {
             }
             Some(What::Command { name, values, .. }) => m.command = Some((clean(&name, 100), values)),
             Some(What::Call { ms }) => m.notice = Some(Notice::Call { who, ms }),
+            Some(What::HungUp) => m.notice = Some(Notice::HungUp { who }),
             _ => return Ok(None),
         }
         let mut answers: Vec<(Hash, Option<u32>, Vec<Given>)> = vec![];

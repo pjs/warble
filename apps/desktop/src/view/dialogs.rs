@@ -1156,7 +1156,11 @@ fn verify(a: &App, u: &Id, show: bool) -> El<App> {
     let inner = if show { qr(a.qr(&code.replace(' ', "")), 168.0) } else { fives(&code).css("font-size:19px") };
     let (u1, u2) = (u.clone(), u.clone());
     dialog(if done { t!("{name} is verified", name = n) } else { t!("Verify {name}", name = n) }, 460.0)
-        .sub(t!("Compare these numbers in person or on a call. If they match, you’re talking to the right person."))
+        .sub(if show {
+            t!("In person, one of you presses Scan and points the camera at the other’s code. If it matches, you’re talking to the right person.")
+        } else {
+            t!("Compare these numbers in person or on a call. If they match, you’re talking to the right person.")
+        })
         .kid(div("box").css("padding:20px 12px;margin-top:6px;height:208px;display:grid;place-items:center").kid(inner))
         .foot(
             btn_i("g", if show { "hash" } else { "qr-code" }, if show { t!("Numbers") } else { t!("QR code") })

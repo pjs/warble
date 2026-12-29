@@ -593,7 +593,7 @@ impl App {
     /// Your internet can't keep up with this many people.
     pub fn struggling(&mut self) {
         self.slow = true;
-        let n = self.mates().len();
+        let n = self.mates().iter().filter(|u| !self.is_bot(u)).count();
         let t = self.toast(t!("Your internet is struggling"));
         t.more = t!("Voices may cut out with {n} people.", n = n);
         t.icon = Some("signal");

@@ -266,6 +266,11 @@ pub fn setup(a: &App) -> El<App> {
                     .kid(btn("s", t!("Choose file")).click(|a, _| a.pick_backup())),
             };
             let off = !full(&f.words) || f.backup.is_none();
+            let open = |a: &mut App| {
+                let Some((path, ..)) = a.filled.backup.clone() else { return };
+                let words = a.filled.words.join(" ");
+                a.send(Cmd::Restore { path, secret: words });
+            };
             screen(
                 "backup",
                 true,
@@ -273,20 +278,33 @@ pub fn setup(a: &App) -> El<App> {
                     title(t!("Open your backup")),
                     under(t!("Enter the recovery code you had when you made it."), 22.0),
                     file,
-                    word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)),
-                    wrong(a),
-                    div("row").css("margin-top:28px").kid(back(Step::Back)).kid(span("f1")).kid(
-                        btn("p", t!("Open backup")).disabled(off).click(|a, _| {
-                            let Some((path, ..)) = a.filled.backup.clone() else { return };
-                            let words = a.filled.words.join(" ");
-                            a.send(Cmd::Restore { path, secret: words });
-                        }),
+                    enter(
+                        word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)),
+                        move |a, _| {
+                            if !off {
+                                open(a);
+                            }
+                        },
                     ),
+                    wrong(a),
+                    div("row")
+                        .css("margin-top:28px")
+                        .kid(back(Step::Back))
+                        .kid(span("f1"))
+                        .kid(btn("p", t!("Open backup")).disabled(off).click(move |a, _| open(a))),
                 ],
             )
         }
         Step::Words | Step::Code => {
             let link = a.step == Step::Words;
+            let on = move |a: &mut App| {
+                let words = a.filled.words.join(" ");
+                if link {
+                    a.link_here(words)
+                } else {
+                    a.send(Cmd::Recover(words))
+                };
+            };
             let camera = link.then(|| {
                 btn_i("s g", "camera", t!("Scan the QR code instead"))
                     .css("margin-top:8px")
@@ -305,23 +323,27 @@ pub fn setup(a: &App) -> El<App> {
                         },
                         22.0,
                     ),
-                    div("")
-                        .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)))
-                        .kid(camera),
+                    enter(
+                        div("")
+                            .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| {
+                                f(&mut a.filled.words)
+                            }))
+                            .kid(camera),
+                        move |a, _| {
+                            if full(&a.filled.words) && !a.filled.asking {
+                                on(a);
+                            }
+                        },
+                    ),
                     wrong(a),
                     if f.asking {
                         waiting(t!("Looking for your other device")).css("margin-top:28px;gap:8px")
                     } else {
-                        div("row").css("margin-top:28px").kid(back(Step::Back)).kid(span("f1")).kid(
-                            btn("p", t!("Continue")).disabled(!full(&f.words)).click(move |a, _| {
-                                let words = a.filled.words.join(" ");
-                                if link {
-                                    a.link_here(words)
-                                } else {
-                                    a.send(Cmd::Recover(words))
-                                };
-                            }),
-                        )
+                        div("row")
+                            .css("margin-top:28px")
+                            .kid(back(Step::Back))
+                            .kid(span("f1"))
+                            .kid(btn("p", t!("Continue")).disabled(!full(&f.words)).click(move |a, _| on(a)))
                     },
                 ],
             )

@@ -708,6 +708,17 @@ impl Node {
         self.tell(Event::Joining(end));
     }
 
+    /// What everyone in a room is called, from someone who was there before.
+    pub fn take_names(&mut self, room: &Hash, names: Vec<Signed<Named>>) -> Res {
+        let cx = cx!(self);
+        let names = self.places.get_mut(room).ok_or("there is no such chat")?.room.take_names(cx, names)?;
+        for (who, p) in names {
+            self.want_icon(&p.face, &who, room)?;
+            self.dirty.people.insert(who);
+        }
+        Ok(())
+    }
+
     /// Takes in the room that a door led to.
     fn enter(&mut self, room: &Hash, w: Welcome) -> Res {
         if w.changes.first().map(SignedChange::id) != Some(*room) {
@@ -727,17 +738,10 @@ impl Node {
             }
             self.add_place(r);
         }
-        let cx = cx!(self);
-        let names = self.places.get_mut(room).ok_or("there is no such chat")?.room.take_names(cx, w.names)?;
-        for (who, p) in names {
-            self.want_icon(&p.face, &who, room)?;
-            self.dirty.people.insert(who);
-        }
+        self.take_names(room, w.names)?;
         self.keep::<bool>(&format!("left/{}", room.hex()), None)?;
         self.keep(&format!("room/{}", room.hex()), Some(&true))?;
-        for c in self.own_cards() {
-            let _ = self.act(room, Act::Device(Box::new(c)));
-        }
+        self.bring_devices(room);
         self.refresh_now();
         for (d, here) in w.near {
             self.net.hint(&d, here);

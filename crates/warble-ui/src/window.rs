@@ -390,10 +390,11 @@ fn cursor(c: Cursor) -> CursorIcon {
     }
 }
 
-/// Where the mouse was when it was clicked, in the pixels of the window. A program can put it somewhere and click at once,
-/// as those that control a computer from afar do. Windows then tells of the click before it tells of the way there.
+/// Where the mouse was when it did what Windows is just telling of, in the pixels of the window. A program can put it
+/// somewhere and click at once, as those that control a computer from afar do. Windows then tells of the click before it
+/// tells of the way there.
 #[cfg(windows)]
-fn clicked_at(w: &Window) -> Option<PhysicalPosition<f64>> {
+fn mouse_at(w: &Window) -> Option<PhysicalPosition<f64>> {
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::WindowsAndMessaging::GetMessagePos;
@@ -1185,6 +1186,13 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 self.refresh();
             }
             WindowEvent::CursorMoved { position, .. } => self.moved(&name, position),
+            // Windows doesn't tell where the mouse is if it comes back to the very place where it was seen last.
+            #[cfg(windows)]
+            WindowEvent::CursorEntered { .. } => {
+                if let Some(at) = mouse_at(&p.window) {
+                    self.moved(&name, at);
+                }
+            }
             WindowEvent::CursorLeft { .. } => self.input(&name, Event::Leave),
             WindowEvent::Touch(t) => {
                 let at = t.location.to_logical::<f32>(scale);
@@ -1199,7 +1207,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 #[cfg(windows)]
-                if let Some(at) = clicked_at(&p.window) {
+                if let Some(at) = mouse_at(&p.window) {
                     self.moved(&name, at);
                 }
                 let Some(p) = self.panes.get_mut(&name) else { return };

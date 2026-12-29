@@ -13,7 +13,7 @@ use warble_sync::members::{Icon, Role as CoreRole};
 use super::Live;
 use super::ids::{Ids, hex};
 use super::pictures::Size;
-use crate::app::{App, Call, Net, Place};
+use crate::app::{App, Call, Net, Place, View};
 use crate::dialog::Dlg;
 use crate::model::{
     Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
@@ -324,6 +324,10 @@ impl Live {
                 }
             }
             None => a.rooms.push((id.clone(), room)),
+        }
+        // There is nothing left to set in a room that you are out of.
+        if v.out.is_some() && a.view == View::Room && a.room_set == id {
+            a.go(&id);
         }
         self.sort_rooms(a);
         self.views.rooms.insert(v.id, v.clone());
@@ -765,6 +769,8 @@ fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
         api::Notice::TwoWays { who } => Notice::TwoWays { who: p(who) },
         api::Notice::Call { who, ms: Some(ms) } => Notice::Call { who: other(who), length: f64::from(*ms) / 1000.0 },
         api::Notice::Call { who, ms: None } => Notice::Missed { who: other(who), out: Some(who) == ids.me.as_ref() },
+        api::Notice::HungUp { who } if Some(who) == ids.me.as_ref() => Notice::Called { who: other(who) },
+        api::Notice::HungUp { who } => Notice::Missed { who: other(who), out: false },
     }
 }
 
@@ -834,6 +840,12 @@ mod tests {
             assert!(matches!(n(Some(1000)), Notice::Call { who, .. } if who == ids.person(&bob)));
             let Notice::Missed { who: named, out } = n(None) else { panic!("nobody answered") };
             assert_eq!((named, out), (ids.person(&bob), who == me));
+            // Whoever hangs up doesn't read that the other one didn't answer.
+            match notice(&ids, &api::Notice::HungUp { who }, Some(ids.person(&bob))) {
+                Notice::Called { who: named } => assert_eq!((named, who), (ids.person(&bob), me)),
+                Notice::Missed { who: named, out } => assert_eq!((named, who, out), (ids.person(&bob), bob, false)),
+                _ => panic!("it is about a call"),
+            }
         }
     }
 }

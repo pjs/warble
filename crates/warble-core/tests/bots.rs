@@ -151,6 +151,16 @@ fn a_bot_beside_its_owner() {
     use_it(&bob, room, bot, "test chat", vec![]);
     bob.until("a direct message", |p| says(p, bot, "Only you and me: True"));
 
+    // Out of the room and in again, it goes on where it was.
+    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![] }));
+    bob.until("it is out of the room", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![room] }));
+    bob.until("it is back", |p| p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    use_it(&bob, room, bot, "echo", vec![("Text", text("back"))]);
+    bob.reads(room, "back back");
+
     // It starts again when its files are saved, and remembers what it kept.
     use_it(&bob, room, bot, "test count", vec![]);
     bob.until("one", |p| says(p, bot, "1"));
@@ -228,6 +238,24 @@ fn a_bot_on_another_machine() {
     alice.within(60, "it is online again", |p| p.people[&bot].online);
     use_it(&alice, room, bot, "test count", vec![]);
     alice.reads(room, "2");
+
+    // Someone puts an old copy of its files back. It goes on with a new key, and its owner still finds it.
+    let device = tower.me.as_ref().unwrap().device;
+    let (name, dir) = tower.off();
+    let old = common::folder("old copy");
+    common::copy(&dir, &old);
+    let mut tower = Pc::at(&name, dir);
+    alice.within(60, "it is online after the copy", |p| p.people[&bot].online);
+    use_it(&alice, room, bot, "test count", vec![]);
+    alice.reads(room, "3");
+    tower.until("it is back", |p| p.me.is_some());
+    drop(tower);
+    let mut tower = Pc::at(&name, old);
+    tower.within(60, "it has a new key", |p| p.me.as_ref().is_some_and(|m| m.id == bot && m.device != device));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    alice.within(60, "it is online with the new key", |p| p.people[&bot].online);
+    use_it(&alice, room, bot, "echo", vec![("Text", text("new key")), ("Times", text("1"))]);
+    alice.reads(room, "new key");
 
     alice.send(Cmd::Bots(Do::Remove(b.id)));
     tower.until("nobody is here any more", |p| p.fresh);

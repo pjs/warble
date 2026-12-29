@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -35,6 +35,19 @@ pub struct Pc {
 
 pub fn folder(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("warble-{}-{name}-{:x}", std::process::id(), rand()))
+}
+
+/// Copies a folder with everything in it.
+pub fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(f.file_name());
+        if f.file_type().unwrap().is_dir() {
+            copy(&f.path(), &to);
+        } else {
+            std::fs::copy(f.path(), to).unwrap();
+        }
+    }
 }
 
 pub fn config(dir: PathBuf, name: &str) -> Config {

@@ -359,6 +359,29 @@ fn a_host_with_a_poor_line() {
     assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
 }
 
+/// Someone calls without ever having written, so the chat between the two begins with the call.
+#[test]
+fn a_first_call() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let link = alice.invite(room, true);
+    bob.join(&link);
+    let (a, b) = (alice.id(), bob.id());
+    alice.until("he is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    alice.send(Cmd::Call(b));
+    let start = std::time::Instant::now();
+    bob.hear("it rings", |e| matches!(e, Event::Ringing { who, on: true } if *who == a).then_some(()));
+    assert!(start.elapsed() < Duration::from_secs(5), "it took {:?}", start.elapsed());
+    bob.send(Cmd::PickUp { who: a, yes: true });
+    bob.hear("he is in", |e| matches!(e, Event::InCall(Some(_))).then_some(()));
+    let (ea, eb) = (ear(&alice), ear(&bob));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(speak(&alice, Kind::Voice, &[&eb])[0] > 90);
+    assert!(speak(&bob, Kind::Voice, &[&ea])[0] > 90);
+}
+
 #[test]
 fn a_call() {
     common::log();
@@ -396,6 +419,19 @@ fn a_call() {
     bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
     bob.send(Cmd::PickUp { who: a, yes: false });
     alice.hear("he doesn't want to", |e| matches!(e, Event::Missed { out: true, .. }).then_some(()));
+
+    // This time she hangs up again before he can answer.
+    alice.send(Cmd::Call(b));
+    bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+    alice.send(Cmd::LeaveVoice);
+    bob.hear("it was a missed call", |e| matches!(e, Event::Missed { out: false, .. }).then_some(()));
+    for p in [&mut alice, &mut bob] {
+        let other = if p.id() == a { b } else { a };
+        p.until("the chat says so", |p| {
+            let hung_up = |n: &Notice| matches!(n, Notice::HungUp { who } if *who == a);
+            p.chats[&other].msgs.iter().any(|m| m.notice.as_ref().is_some_and(hung_up))
+        });
+    }
 
     // And this time she is blocked while it rings.
     alice.send(Cmd::Call(b));

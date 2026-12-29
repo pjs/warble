@@ -543,6 +543,10 @@ pub enum Notice {
         who: Hash,
         ms: Option<u32>,
     },
+    /// They called, and hung up before anyone answered.
+    HungUp {
+        who: Hash,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

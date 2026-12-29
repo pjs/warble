@@ -148,6 +148,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     };
     div("bf")
         .cls_if(matches!(f.kind, Kind::Number { .. }), "nm")
+        .cls_if(matches!(f.kind, Kind::When), "wh")
         .kid(label("lab").kid(f.name.clone()).kid(f.optional.then(|| span("t3").kid(format!(", {}", t!("optional"))))))
         .kid(control)
         .kid(limits)

@@ -151,6 +151,66 @@ fn a_second_device() {
     bob.reads(room, "without the laptop");
 }
 
+/// Whoever can't read what was said before they came gets the names from the one who let them in. A second device gets
+/// them from the first.
+#[test]
+fn a_second_device_knows_the_names() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    alice.say(room, "not for newcomers");
+    let l = alice.invite(room, false);
+    bob.join(&l);
+    let knows = |p: &Pc| p.people.get(&alice.id()).is_some_and(|a| a.name == "Alice");
+    bob.until("he knows her", knows);
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    laptop.until("it knows her too", knows);
+    let mut laptop = laptop.again();
+    laptop.until("it still does", knows);
+}
+
+/// Whoever was removed and comes back brings their other devices along.
+#[test]
+fn coming_back_with_two_devices() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    laptop.say(room, "one");
+    alice.reads(room, "one");
+    for by in ["Alice", "Bob"] {
+        if by == "Alice" {
+            alice.send(Cmd::Remove { room, who: vec![bob.id()], since: None });
+        } else {
+            bob.send(Cmd::LeaveRoom { room, delete: true });
+        }
+        alice.until("he is out", |p| p.rooms[&room].members.len() == 1);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let l = alice.invite(room, true);
+        bob.send(Cmd::Join { link: l });
+        // Someone who was removed has to be let in.
+        if by == "Alice" {
+            alice.until("he asks", |p| !p.rooms[&room].waiting.is_empty());
+            alice.send(Cmd::LetIn { room, who: bob.id(), yes: true });
+        }
+        bob.until("he is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready && r.members.len() == 2));
+        for (p, text) in [(&laptop, "from the laptop"), (&bob, "from the PC")] {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            p.say(room, &format!("{text} after {by}"));
+        }
+        for p in [&mut alice, &mut bob, &mut laptop] {
+            p.reads(room, &format!("from the PC after {by}"));
+            p.reads(room, &format!("from the laptop after {by}"));
+        }
+    }
+}
+
 #[test]
 fn coming_back_with_the_words() {
     common::log();
@@ -184,4 +244,129 @@ fn coming_back_with_the_words() {
     back.say(room, "new PC, same me");
     let m = bob.reads(room, "new PC, same me");
     assert_eq!(m.who, id);
+}
+
+/// An old copy of the files is put back, for example with a disk image. The others know messages that this device doesn't
+/// have any more, so it goes on with a new key, as the same person, and nothing else is lost.
+#[test]
+fn an_old_copy_of_the_files() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    bob.say(room, "before the copy");
+    alice.reads(room, "before the copy");
+    let (id, device) = (bob.id(), bob.me.as_ref().unwrap().device);
+    let (name, dir) = bob.off();
+    let old = common::folder("old copy");
+    common::copy(&dir, &old);
+    let mut bob = Pc::at(&name, dir);
+    bob.until("his room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    bob.say(room, "after the copy");
+    alice.reads(room, "after the copy");
+    drop(bob);
+
+    let mut bob = Pc::at(&name, old);
+    bob.until("he has a new key", |p| p.me.as_ref().is_some_and(|m| m.device != device));
+    assert_eq!((bob.id(), bob.fresh), (id, false));
+    bob.until("only that one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    bob.reads(room, "before the copy");
+    bob.reads(room, "after the copy");
+    bob.say(room, "with the new key");
+    alice.reads(room, "with the new key");
+    alice.say(room, "welcome back");
+    bob.reads(room, "welcome back");
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::TakenOff)));
+}
+
+/// The same with another device of the same person, which goes on as if nothing had happened.
+#[test]
+fn an_old_copy_beside_another_device() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    bob.say(room, "before the copy");
+    laptop.reads(room, "before the copy");
+    alice.reads(room, "before the copy");
+    let (device, other) = (bob.me.as_ref().unwrap().device, laptop.me.as_ref().unwrap().device);
+    let (name, dir) = bob.off();
+    let old = common::folder("old copy");
+    common::copy(&dir, &old);
+    let mut bob = Pc::at(&name, dir);
+    bob.until("his room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    bob.say(room, "after the copy");
+    alice.reads(room, "after the copy");
+    laptop.reads(room, "after the copy");
+    drop(bob);
+
+    let mut bob = Pc::at(&name, old);
+    bob.until("he has a new key", |p| p.me.as_ref().is_some_and(|m| m.device != device));
+    let mut want = [bob.me.as_ref().unwrap().device, other];
+    want.sort();
+    for p in [&mut bob, &mut laptop] {
+        p.until("the old key is off the list", |p| {
+            let mut all: Vec<_> = p.me.as_ref().unwrap().devices.iter().map(|d| d.id).collect();
+            all.sort();
+            all == want
+        });
+    }
+    bob.reads(room, "after the copy");
+    bob.say(room, "with the new key");
+    laptop.say(room, "from the laptop");
+    for p in [&mut alice, &mut bob, &mut laptop] {
+        p.reads(room, "with the new key");
+        p.reads(room, "from the laptop");
+    }
+    for p in [&bob, &laptop] {
+        assert!(!p.rest.iter().any(|e| matches!(e, Event::TakenOff)));
+    }
+}
+
+/// Two copies run at the same time, as when a whole virtual machine was cloned. Both say something in the same place.
+#[test]
+fn two_copies_at_once() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    bob.say(room, "before the copy");
+    alice.reads(room, "before the copy");
+    let (id, old) = (bob.id(), bob.me.as_ref().unwrap().device);
+    let (name, dir) = bob.off();
+    let twin = common::folder("twin");
+    common::copy(&dir, &twin);
+    let mut twins = [Pc::at(&name, dir), Pc::at("Twin", twin)];
+    for (p, text) in twins.iter_mut().zip(["one", "two"]) {
+        p.until("the room is back", |p| p.rooms.contains_key(&room));
+        p.say(room, text);
+    }
+    for p in &mut twins {
+        p.until("it has a key of its own", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.device != old));
+    }
+    assert_ne!(twins[0].me.as_ref().unwrap().device, twins[1].me.as_ref().unwrap().device);
+    for (p, text) in twins.iter_mut().zip(["three", "four"]) {
+        p.until("it is in the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+        p.say(room, text);
+        alice.reads(room, text);
+    }
+    let [mut a, mut b] = twins;
+    for p in [&mut a, &mut b] {
+        p.until("they know each other", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 2));
+    }
+    a.reads(room, "four");
+    b.reads(room, "three");
+    alice.say(room, "to both of you");
+    for p in [&mut a, &mut b] {
+        p.reads(room, "to both of you");
+        assert!(!p.rest.iter().any(|e| matches!(e, Event::TakenOff)));
+    }
 }

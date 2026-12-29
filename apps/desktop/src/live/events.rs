@@ -428,11 +428,13 @@ impl Live {
             }
             Joining::In(room) => {
                 a.waiting = None;
+                let id = self.ids.chat(&room);
+                // After a restart only the room itself knows what it is called.
+                let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
                 if here {
                     self.goto = Some(room);
-                } else {
+                } else if !self.making && !name.is_empty() {
                     // Whoever let you in took a while, and you are doing something else by now.
-                    let id = self.ids.chat(&room);
                     let t = a.toast(t!("You’re in {room} now", room = name));
                     t.icon = Some("circle-check");
                     t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
@@ -530,6 +532,10 @@ impl Live {
     }
 
     pub fn tell_missed(&mut self, a: &App, u: &Id) {
+        // Whoever looks at the chat sees it there.
+        if a.cur == dm(u) && a.view == View::App && !a.hidden && self.in_front() {
+            return;
+        }
         self.system.note(Note {
             id: format!("missed {u}"),
             title: a.name(u),

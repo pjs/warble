@@ -197,12 +197,15 @@ pub struct Node {
     pub helps: Helping,
     pub host: Offer,
     pub beat_due: Option<Instant>,
-    pub unknown: HashMap<Hash, Instant>,
+    /// When another device was last asked about a room that this one doesn't have, and whether to ask it again.
+    pub unknown: HashMap<(Hash, Hash), (Instant, bool)>,
     /// Whether someone was told that the clock is wrong, and how sure that was.
     pub clock_told: Option<bool>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     pub end: Option<End>,
+    /// This device got a new key. It starts over in a moment, and until then it still goes by the old one.
+    pub new_key: bool,
     ticks: u64,
     refused: VecDeque<String>,
 }
@@ -355,6 +358,7 @@ impl Node {
             clock_told: None,
             next_show: None,
             end: None,
+            new_key: false,
             ticks: 0,
             refused: VecDeque::new(),
         };
@@ -567,6 +571,11 @@ impl Node {
             room::Event::Epoch => {
                 self.dirty.rooms.insert(*id);
                 self.greet(id)?;
+                // Whoever has just come in learns at once that this device is in voice, or calls them.
+                if self.calls.is_in(id) {
+                    let soon = Instant::now() + Duration::from_millis(300);
+                    self.beat_due = Some(self.beat_due.map_or(soon, |t| t.min(soon)));
+                }
                 if *id == self.account.own && std::mem::take(&mut self.hold.ring_due) {
                     self.new_ring()?;
                 }
@@ -654,10 +663,12 @@ impl Node {
                 match self.places.get_mut(&room) {
                     Some(p) => p.room.receive(cx, *d, msg)?,
                     None => {
-                        // Once every few seconds is enough.
-                        let again = Instant::now() - Duration::from_secs(5);
-                        if self.unknown.get(&room).is_none_or(|t| *t < again) {
-                            self.unknown.insert(room, Instant::now());
+                        // Once every few seconds is enough. If it said no the last time, this device may have been let
+                        // in since, so it isn't forgotten that there is something to ask.
+                        if let Some((_, again)) = self.unknown.get_mut(&(room, *d)) {
+                            *again = true;
+                        } else {
+                            self.unknown.insert((room, *d), (Instant::now(), false));
                             self.send(d, &Wire::Unknown(room));
                         }
                     }
@@ -667,9 +678,18 @@ impl Node {
                 if self.relevant(&room, d) {
                     let all = self.places[&room].room.members().missing(&[]);
                     self.send(d, &Wire::Start(all));
+                    // It can't read what was said before it came, and people say their names only once.
+                    self.send(d, &Wire::Names(room, self.places[&room].room.names()));
                 }
             }
             Wire::Start(changes) => self.on_start(d, changes)?,
+            Wire::Names(room, names) => {
+                let ours =
+                    self.known.get(d).is_some_and(|k| k.person == self.me.id || self.account.bot == Some(k.person));
+                if ours && self.places.contains_key(&room) {
+                    self.take_names(&room, names)?;
+                }
+            }
             Wire::Here { here, open } => self.on_here(d, here, open),
             Wire::Found { device, here } => self.on_found(d, &device, here),
             Wire::Call { room, call, msg } => self.on_call_msg(d, room, call, msg)?,
@@ -814,6 +834,17 @@ impl Node {
 
     // ---- time ----
 
+    fn ask_about_unknown(&mut self) {
+        let old = |t: &Instant| t.elapsed() > Duration::from_secs(3);
+        let due: Vec<_> = self.unknown.iter().filter(|(_, (t, _))| old(t)).map(|(k, _)| *k).collect();
+        for (room, d) in due {
+            if self.unknown.remove(&(room, d)).is_some_and(|(_, again)| again) && !self.places.contains_key(&room) {
+                self.unknown.insert((room, d), (Instant::now(), false));
+                self.send(&d, &Wire::Unknown(room));
+            }
+        }
+    }
+
     fn tick(&mut self) -> Res {
         self.ticks += 1;
         self.calls_tick()?;
@@ -830,6 +861,7 @@ impl Node {
         if self.beat_due.is_none_or(|t| t <= Instant::now()) {
             self.beat();
         }
+        self.ask_about_unknown();
         self.ladder_tick();
         if self.ticks.is_multiple_of(20) {
             self.check_shows()?;

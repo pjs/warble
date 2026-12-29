@@ -519,6 +519,10 @@ pub enum Notice {
         who: Id,
         out: bool,
     },
+    /// You called someone, and hung up before they answered.
+    Called {
+        who: Id,
+    },
     /// The start of the room.
     Made {
         by: Id,

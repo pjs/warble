@@ -395,6 +395,9 @@ impl Node {
         }
         self.dirty.doors = true;
         self.after_list_for_bots(id)?;
+        if !self.new_key && self.is_retired(id) {
+            self.needs_new_key()?;
+        }
         Ok(())
     }
 

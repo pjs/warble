@@ -366,3 +366,24 @@ fn what_the_chat_says_about_the_room() {
         });
     }
 }
+
+#[test]
+fn leaving_and_coming_back() {
+    let (mut alice, mut bob, room) = two(true);
+    bob.say(room, "one");
+    bob.say(room, "two");
+    alice.reads(room, "two");
+    let device = bob.me.as_ref().unwrap().device;
+    bob.send(Cmd::LeaveRoom { room, delete: true });
+    alice.until("he is gone", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bob.id()));
+    bob.until("the room is gone", |p| !p.rooms.contains_key(&room));
+    let link = alice.invite(room, true);
+    bob.join(&link);
+    bob.say(room, "three");
+    alice.reads(room, "three");
+    alice.say(room, "four");
+    bob.reads(room, "four");
+    // What he said before is there again, and he didn't need a new key for that.
+    bob.reads(room, "one");
+    assert_eq!(bob.me.as_ref().unwrap().device, device);
+}

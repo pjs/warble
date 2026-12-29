@@ -220,6 +220,8 @@ pub enum What {
     },
     /// Spare one-off addresses this device answers at, for invites made while it is away.
     Spares(Vec<Contact>),
+    /// Someone called, and hung up before the other one answered.
+    HungUp,
 }
 
 /// A one-off address made for an invite, and the device behind it.

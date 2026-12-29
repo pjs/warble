@@ -936,6 +936,7 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             vec![Kid::Text(t!("Call with {name}, {time}", name = a.name(who), time = when::lasted(*length)).into())],
             None,
         ),
+        Notice::Called { who } => ("phone", bold(&t!("You called {who}."), &[("who", name(who))]), None),
         Notice::Missed { who, out } => {
             let words = if *out {
                 bold(&t!("{who} didn’t answer."), &[("who", name(who))])
@@ -1069,7 +1070,7 @@ pub fn chat(a: &App) -> El<App> {
     });
     let intro = match (&with, room) {
         (Some(u), _) if empty => Some(hello(a, u)),
-        (None, Some(r)) if r.members.len() == 1 => Some(fresh(a, &id)),
+        (None, Some(r)) if r.members.len() == 1 && r.out.is_none() => Some(fresh(a, &id)),
         _ => None,
     };
     let reads = with.as_ref().and_then(|u| Some((u, a.person(u).bot.as_ref()?))).map(|(_, b)| {
