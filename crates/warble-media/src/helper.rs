@@ -30,10 +30,13 @@ const HUGE: u8 = 1;
 const BROKEN: u8 = 2;
 
 /// Pixels that all frames of a moving picture have together, at the size they are shown at.
-const MOVING: u64 = 120_000_000;
+const MOVING: u64 = if cfg!(fuzzing) { SLOW } else { 120_000_000 };
 
 /// Pixels that all frames have together at their own size. Shown small, a tiny file could otherwise go on for minutes.
-const WORK: u64 = 600_000_000;
+const WORK: u64 = if cfg!(fuzzing) { SLOW } else { 600_000_000 };
+
+/// Looking for mistakes with junk data makes everything a hundred times slower.
+const SLOW: u64 = 10_000_000;
 
 /// The way to the app.
 struct Pipe {
@@ -170,6 +173,9 @@ pub(crate) fn junk(file: &[u8]) {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+    if size_of(file).is_ok_and(|(_, w, h, _)| u64::from(w) * u64::from(h) > SLOW / 4) {
+        return;
     }
     let size = file.len() as u64;
     for job in [
