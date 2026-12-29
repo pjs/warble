@@ -544,6 +544,28 @@ fn history_is_unlocked_with_one_click() {
 }
 
 #[test]
+fn newcomers_get_what_is_said_while_they_are_away() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    w.say(0, "long ago");
+    w.run(1000);
+    w.pcs.push(Pc::new("Alice"));
+    w.join(2, 0);
+    w.run(2000);
+    // Until now, nothing that Carol said is for Alice.
+    assert!(w.texts(2).is_empty());
+    w.groups(&[&[0, 1]]);
+    w.say(0, "for all of you");
+    w.run(1000);
+    w.groups(&[&[1, 2]]);
+    w.run(2000);
+    assert_eq!(w.texts(2), ["for all of you"]);
+    w.groups(&[&[0, 1, 2]]);
+    w.say(0, "welcome back");
+    w.run(1000);
+    assert_eq!(w.texts(2), ["for all of you", "welcome back"]);
+}
+
+#[test]
 fn deletes_reach_those_who_were_away() {
     let mut w = World::room(&["Carol", "Bob", "Alice"]);
     w.groups(&[&[0, 1]]);
