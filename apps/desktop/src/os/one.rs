@@ -84,10 +84,10 @@ impl One {
                 let mut line = String::new();
                 if (&mut r).take(LONGEST).read_line(&mut line).is_ok() {
                     let _ = r.get_mut().write_all(b"!");
-                    let (what, token) = line.split_once('\t').unwrap_or((&line, ""));
+                    let (what, _token) = line.split_once('\t').unwrap_or((&line, ""));
                     #[cfg(target_os = "linux")]
-                    if !token.trim().is_empty() {
-                        tell(&wake, News::Token(token.trim().to_owned()));
+                    if !_token.trim().is_empty() {
+                        tell(&wake, News::Token(_token.trim().to_owned()));
                     }
                     tell(
                         &wake,

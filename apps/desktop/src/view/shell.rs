@@ -933,7 +933,7 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
             Some(at) => span("num").kid(lasted(a.now - at)),
             None => span("").kid(t!("Calling")),
         }),
-        None if !p.on => Some(span("").kid(t!("Last seen {when}", when = p.seen))),
+        None if !p.on => Some(span("").kid(a.last_seen(u))),
         None => Some(a.note_of(u)).filter(|n| !n.is_empty()).map(|n| span("").kid(n)),
     };
     out.extend(say.map(|s| span("t3 sm el").css("padding-left:3px").kid(s)));
@@ -1020,8 +1020,9 @@ pub fn shell(a: &App) -> El<App> {
         let over = a.narrow && !a.rail;
         body = body.kid(side(a)).kid(over.then(|| div("cover").key("cover").on(On::Down, |a, _| a.rail = true)));
         body = match a.view {
-            View::Settings => body.kid(settings::settings(a).key("settings")),
-            View::Room => body.kid(settings::room_settings(a).key("room settings")),
+            // Each page scrolls by itself, so none opens where another one was left.
+            View::Settings => body.kid(settings::settings(a).key(format!("settings {}", a.tab))),
+            View::Room => body.kid(settings::room_settings(a).key(format!("room {} {}", a.room_set, a.room_tab))),
             _ => {
                 let streams = a.panel && (a.one || (a.wide && !a.watch.is_empty()));
                 let inside = match &*a.cur {

@@ -114,19 +114,10 @@ impl Node {
     }
 
     pub fn people_tick(&mut self) -> Res {
-        // Whoever hasn't been heard from drops off, and when they were last around is noted.
-        let mut gone = vec![];
-        for (who, v) in &self.sent_people {
-            if v.online != self.is_online(who) {
-                gone.push(*who);
-            }
-        }
-        for who in gone {
-            if !self.is_online(&who) {
-                self.store.set(&format!("seen {}", who.hex()), &clock())?;
-            }
-            self.dirty.people.insert(who);
-        }
+        // Whoever hasn't been heard from drops off.
+        let gone: Vec<Hash> =
+            self.sent_people.iter().filter(|(w, v)| v.online != self.is_online(w)).map(|(w, _)| *w).collect();
+        self.dirty.people.extend(gone);
         if let Some((_, Some(until))) = self.status()
             && until <= clock()
         {

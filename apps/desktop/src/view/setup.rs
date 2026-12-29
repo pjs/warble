@@ -200,6 +200,14 @@ pub fn setup(a: &App) -> El<App> {
                     div("grp").kid(row(l1.clone(), None, sw(a.prefs.login, l1, |a, v| a.set(|p| p.login = v)))).kid(
                         row(l2.clone(), Some(quit), sw(a.prefs.background, l2, |a, v| a.set(|p| p.background = v))),
                     ),
+                    // Windows asks as soon as the network is in use, and it doesn't say why.
+                    if a.os == Os::Windows {
+                        para("t3 sm").css("margin-top:12px").kid(t!(
+                            "Windows may ask about its firewall next. If you allow it, friends connect to you faster."
+                        ))
+                    } else {
+                        div("").css("display:none")
+                    },
                     foot(3, Step::Mic, t!("Finish"), false, |a, _| a.finish_setup()),
                 ],
             )
@@ -335,6 +343,10 @@ pub fn setup(a: &App) -> El<App> {
                 foot.kid(span("f1"))
                     .kid(span("spin"))
                     .kid(span("t2 sm").kid(t!("Approve this on your own {pc}", pc = pc)))
+                    .kid(btn("g", t!("Cancel")).click(|a, _| {
+                        a.filled.asking = false;
+                        a.send(Cmd::StopLinking);
+                    }))
             } else {
                 foot.kid(back(Step::Back)).kid(span("f1")).kid(
                     btn("p", t!("Connect")).disabled(f.bot.len() < 14).click(|a, _| {

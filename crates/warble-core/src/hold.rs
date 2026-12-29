@@ -546,8 +546,8 @@ struct Backup {
     person: warble_crypto::identity::Person,
 }
 
-/// Whether a backup asks for a passphrase. The others open with the recovery code.
-pub fn asks_for_passphrase(path: &Path) -> bool {
+/// Whether a backup asks for a passphrase. The others open with the recovery code. Nothing if it is no backup.
+pub fn asks_for_passphrase(path: &Path) -> Option<bool> {
     let read = || -> Res<bool> {
         let mut f = std::fs::File::open(path)?;
         let (mut magic, mut n) = ([0; MAGIC.len()], [0; 4]);
@@ -561,7 +561,7 @@ pub fn asks_for_passphrase(path: &Path) -> bool {
         f.read_exact(&mut head)?;
         Ok(matches!(unpack(&head)?, Lock::Passphrase(_)))
     };
-    read().unwrap_or(false)
+    read().ok()
 }
 
 fn write_backup(path: &Path, db: &Path, key: &[u8; 32], lock: &Lock) -> Res {

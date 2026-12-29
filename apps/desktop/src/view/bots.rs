@@ -445,6 +445,9 @@ fn rooms_of(d: &mut Option<Dlg>) -> Option<&mut Vec<Id>> {
 /// The rooms a bot may be in.
 fn room_list(a: &App, picked: &[Id]) -> El<App> {
     let all = a.rooms.iter().filter(|(_, r)| r.out.is_none());
+    if all.clone().next().is_none() {
+        return para("t2").kid(t!("You aren’t in a room yet."));
+    }
     div("lbt").kid(span("lab").kid(t!("Rooms"))).kid(div("sc bqr").kids(all.map(|(id, r)| {
         let on = picked.contains(id);
         let i = id.clone();

@@ -24,7 +24,11 @@ use crate::{emoji, t, when};
 
 /// A room's own emoji.
 pub fn own_emoji(name: &str, of: &Picture) -> El<App> {
-    span("emo").role("img").label(name).body(Body::Picture { of: of.clone(), cover: true })
+    span("emo")
+        .role("img")
+        .label(name)
+        .attr("data-copy", format!(":{name}:"))
+        .body(Body::Picture { of: of.clone(), cover: true })
 }
 
 /// One emoji: a letter from the font, or `:name:` for one of the room's own.

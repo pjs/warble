@@ -1502,7 +1502,7 @@ fn members(a: &App, id: &Id) -> El<App> {
             Some(_) if !a.up(u) => Some(t!("Turned off")),
             Some(b) if b.keeps => Some(t!("Keeps this room going")),
             Some(b) => Some(b.about.clone()),
-            None if !a.up(u) => Some(t!("Last seen {when}", when = p.seen)),
+            None if !a.up(u) => Some(a.last_seen(u)),
             None => (!note.is_empty()).then_some(note),
         };
         let (u1, r1) = (u.clone(), id.clone());

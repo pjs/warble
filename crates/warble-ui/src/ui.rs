@@ -1362,12 +1362,28 @@ impl<S> Ui<S> {
         let picks = self.picks();
         let mut out = String::new();
         for (i, p, r) in picks {
-            let para = &self.tree.nodes[i].paras[p];
-            let whole: String = para.runs.iter().map(|r| if r.space.is_some() { "\u{a0}" } else { &*r.text }).collect();
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(whole.get(r).unwrap_or_default());
+            let mut at = 0;
+            for run in self.tree.nodes[i].paras[p].runs.iter() {
+                let Some((_, h, _)) = run.space else {
+                    let (from, to) = (r.start.max(at), r.end.min(at + run.text.len()));
+                    out.push_str(run.text.get(from.saturating_sub(at)..to.saturating_sub(at)).unwrap_or_default());
+                    at += run.text.len();
+                    continue;
+                };
+                // A box among the words, such as a small picture, goes by its name. One without a height is only room
+                // around something.
+                if h > 0.0 && r.start <= at && r.end > at {
+                    let n = &self.tree.nodes[run.node as usize];
+                    match n.attr("data-copy") {
+                        Some(t) => out.push_str(t),
+                        None => self.words(run.node as usize, &mut out),
+                    }
+                }
+                at += '\u{a0}'.len_utf8();
+            }
         }
         let out = out.replace('\u{a0}', " ");
         (!out.trim().is_empty()).then_some(out)

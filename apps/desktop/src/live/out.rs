@@ -734,7 +734,10 @@ fn picked_backup(a: &mut App, c: Chosen) {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or_else(String::new, |d| when::short(d.as_millis() as i64));
-    let locked = warble_core::asks_for_passphrase(&path);
+    let Some(locked) = warble_core::asks_for_passphrase(&path) else {
+        a.toast(t!("That file is no Warble backup")).icon = Some("circle-alert");
+        return;
+    };
     if a.view == crate::app::View::Setup && !locked {
         a.filled.backup = Some((path, m.len(), saved));
         a.filled.wrong = None;

@@ -206,6 +206,11 @@ pub fn run(args: &[String]) -> i32 {
         Want::Open { quiet, link } => (quiet, link),
     };
     os::update::hooks();
+    // Started by the system, it may stand in one of the system's own folders, and that is where windows for choosing
+    // files would open. A folder that something stands in also can't be replaced on Windows.
+    if let Some(home) = std::env::home_dir() {
+        let _ = std::env::set_current_dir(home);
+    }
     if let Err(e) = std::fs::create_dir_all(&dir) {
         say(&t!("Warble can’t use its folder {folder}: {error}", folder = dir.display(), error = e));
         return 1;

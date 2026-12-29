@@ -128,8 +128,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
     } else if on {
         t!("{how}, {ms} ms", how = p.how, ms = p.ms)
     } else {
-        let seen = if p.seen.is_empty() { t!("earlier today") } else { p.seen.clone() };
-        t!("Offline, last seen {when}", when = seen)
+        if p.seen.is_empty() { t!("Offline") } else { t!("Offline, last seen {when}", when = p.seen) }
     };
     let status = match role {
         Some(Role::Owner) => format!("{} · {status}", t!("Owner")),
@@ -381,7 +380,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
         let doing = if p.bot.is_some() {
             bots::owner(a, u)
         } else if !up {
-            if p.seen.is_empty() { t!("Offline") } else { t!("Last seen {when}", when = p.seen) }
+            a.last_seen(u)
         } else {
             let n = a.note_of(u);
             if n.is_empty() && p.fresh { t!("New here") } else { n }

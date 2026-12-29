@@ -231,9 +231,11 @@ impl App {
 
     pub fn reset_identity(&mut self, _: &mut Cx) {
         let Some(Dlg::Reset { words }) = &self.dlg else { return };
-        let words = words.join(" ");
-        self.shut();
-        self.send(Cmd::NewIdentity(words));
+        // It stays until it worked, so nobody types all the words again because one of them was wrong.
+        let cmd = Cmd::NewIdentity(words.join(" "));
+        if !self.send(cmd) {
+            self.shut();
+        }
     }
 
     // ---- backups ----

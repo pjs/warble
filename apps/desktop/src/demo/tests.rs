@@ -273,3 +273,19 @@ fn a_screen_reader_hears_all_of_it() {
     }
     assert!(mute.is_empty(), "{mute:#?}");
 }
+
+#[test]
+fn copied_text_is_whole() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let own = s.app.room("owls").unwrap().emoji[0].name.clone();
+    let text = format!("look :{own}: at https://example.com/a now");
+    s.app.chat_mut("owls").msgs.last_mut().unwrap().text.clone_from(&text);
+    s.show();
+    let words = s.stage.find("look ").unwrap();
+    let nodes = &s.stage.ui.tree.nodes;
+    let at = nodes[nodes[words].parent as usize].rect;
+    s.stage.event(&mut s.app, warble_ui::Event::Move(warble_ui::Point::new(at.x + 5.0, at.y + 8.0)));
+    s.stage.event(&mut s.app, warble_ui::Event::Down(warble_ui::Button::Left, 3));
+    s.stage.event(&mut s.app, warble_ui::Event::Up(warble_ui::Button::Left));
+    assert_eq!(s.stage.ui.picked().as_deref(), Some(text.as_str()));
+}

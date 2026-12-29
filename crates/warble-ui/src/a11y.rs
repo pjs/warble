@@ -106,7 +106,7 @@ impl Out {
 }
 
 impl<S> Ui<S> {
-    fn words(&self, i: usize, out: &mut String) {
+    pub(crate) fn words(&self, i: usize, out: &mut String) {
         let n = &self.tree.nodes[i];
         if n.attr("aria-hidden").is_some() {
             return;

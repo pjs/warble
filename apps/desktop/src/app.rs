@@ -914,6 +914,12 @@ impl App {
         }
     }
 
+    /// When someone who isn't here now was last here.
+    pub fn last_seen(&self, who: &str) -> String {
+        let p = self.person(who);
+        if p.seen.is_empty() { t!("Offline") } else { t!("Last seen {when}", when = p.seen) }
+    }
+
     /// Someone's picture in a room.
     pub fn art_in(&self, who: &str, room: &str) -> &Art {
         let there = self.room(room).and_then(|r| r.nicks.iter().find(|n| &*n.0 == who));

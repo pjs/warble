@@ -883,6 +883,13 @@ impl Node {
         }
         self.show_program(&d);
         for who in d.people {
+            // Someone was here a moment ago and is gone, whether they said so or not.
+            if self.sent_people.get(&who).is_some_and(|v| v.online)
+                && !self.is_online(&who)
+                && let Err(e) = self.store.set(&format!("seen {}", who.hex()), &clock())
+            {
+                warn!("when someone was last here can't be kept: {e}");
+            }
             let v = self.person_view(&who);
             if self.sent_people.get(&who) != Some(&v) {
                 self.sent_people.insert(who, v.clone());
