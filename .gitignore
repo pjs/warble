@@ -1,0 +1,19 @@
+target/
+/dist
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+.env
+.env.*
+*.pem
+# Public keys, which everyone may see
+!/crates/warble-update/keys/*.pem
+!/crates/warble-update/tests/openssl/*.pem
+*.key
+*.p12
+*.pfx
+*.log
+# What an example bot remembers
+/bots/examples/*/data/

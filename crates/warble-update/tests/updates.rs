@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Updates from a pretend website, with pretend keys.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use data_encoding::BASE64;
+use libcrux_ml_dsa::ml_dsa_87 as mldsa;
+use slh_dsa::{Sha2_256s, SigningKey};
+use warble_crypto::release::ReleaseKey;
+use warble_update::{Book, Channel, List, News, Notice, Place, Res, Signed, Web};
+
+const DAY: i64 = 86_400_000;
+
+/// Signs the way the release workflow does.
+struct Signer {
+    lattice: mldsa::MLDSA87KeyPair,
+    hash: SigningKey<Sha2_256s>,
+}
+
+impl Signer {
+    fn new(n: u8) -> Self {
+        let hash = SigningKey::<Sha2_256s>::slh_keygen_internal(&[n; 32], &[n + 1; 32], &[n + 2; 32]);
+        Self { lattice: mldsa::generate_key_pair([n; 32]), hash }
+    }
+
+    fn pem(&self) -> String {
+        let lattice = [
+            &[0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13][..],
+            &[0x03, 0x82, 0x0a, 0x21, 0x00],
+            self.lattice.verification_key.as_ref(),
+        ];
+        let hash = [
+            &[0x30, 0x50, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x18][..],
+            &[0x03, 0x41, 0x00],
+            &self.hash.as_ref().to_vec(),
+        ];
+        let one = |b: Vec<u8>| {
+            let t = BASE64.encode(&b);
+            let l: Vec<&str> = t.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect();
+            format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", l.join("\n"))
+        };
+        one(lattice.concat()) + &one(hash.concat())
+    }
+
+    fn sign(&self, text: &str) -> String {
+        let what = text.lines().next().unwrap().as_bytes();
+        let l = mldsa::sign(&self.lattice.signing_key, text.as_bytes(), what, [7; 32]).unwrap();
+        let h = self.hash.try_sign_with_context(text.as_bytes(), what, None).unwrap();
+        format!("{text}signature\n{}\n", BASE64.encode(&[l.as_ref().as_slice(), &h.to_vec()].concat()))
+    }
+}
+
+fn root() -> &'static Signer {
+    static S: OnceLock<Signer> = OnceLock::new();
+    S.get_or_init(|| Signer::new(1))
+}
+
+fn stable() -> &'static Signer {
+    static S: OnceLock<Signer> = OnceLock::new();
+    S.get_or_init(|| Signer::new(11))
+}
+
+#[derive(Default)]
+struct Pretend(RefCell<HashMap<String, Vec<u8>>>);
+
+impl Web for Pretend {
+    fn get(&self, address: &str, _: u64) -> Res<Vec<u8>> {
+        self.0.borrow().get(address).cloned().ok_or_else(|| format!("there is nothing at {address}").into())
+    }
+}
+
+impl Pretend {
+    fn put(&self, address: &str, text: String) {
+        self.0.borrow_mut().insert(address.into(), text.into_bytes());
+    }
+
+    /// A release is on the web as two files.
+    fn put_list(&self, version: &str, of: &str) {
+        let whole = list(of);
+        let (text, signatures) = whole.split_once("signature\n").unwrap();
+        self.put(&format!("https://a/files/v{version}/{}", List::FILE), text.into());
+        let signatures = BASE64.decode(signatures.trim().as_bytes()).unwrap();
+        self.0.borrow_mut().insert(format!("https://a/files/v{version}/{}", List::SIGNATURES), signatures);
+    }
+}
+
+fn place() -> Place {
+    Place { news: "https://a/news".into(), files: "https://a/files".into(), releases: "https://a/list".into() }
+}
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("warble-update-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn list(version: &str) -> String {
+    let hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    stable().sign(&format!("{}\n# channel stable\n# version {version}\n{hash}  a file.txt\n", List::WHAT))
+}
+
+fn news(number: u32, offers: &str) -> String {
+    stable().sign(&format!("{}\nchannel stable\nnumber {number}\n{offers}", News::WHAT))
+}
+
+#[test]
+fn it_finds_what_the_website_offers() {
+    let d = dir("finds");
+    let keys = (root().pem(), stable().pem());
+    let open = |v: &str, now| Book::with(&d, Channel::Stable, v, now, (&keys.0, &keys.1), place()).unwrap();
+    let web = Pretend::default();
+    let mut b = open("0.1.0", 0);
+    assert!(b.check(&web, 1).is_err());
+
+    // One is paused, so everyone gets the one before it.
+    web.put("https://a/news/stable.txt", news(4, "offer 0.1.0 100\noffer 0.1.1 100\noffer 0.1.2 0\n"));
+    web.put_list("0.1.0", "0.1.0");
+    web.put_list("0.1.1", "0.1.1");
+    let f = b.check(&web, 2).unwrap().unwrap();
+    assert_eq!((f.list.version.to_string().as_str(), f.folder.as_str()), ("0.1.1", "https://a/files/v0.1.1"));
+    assert!(b.own().is_some());
+    let file = d.join("a file.txt");
+    std::fs::write(&file, "test").unwrap();
+    f.list.file("a file.txt").unwrap().is(&file).unwrap();
+    std::fs::write(&file, "tesT").unwrap();
+    assert!(f.list.file("a file.txt").unwrap().is(&file).is_err());
+    assert!(f.list.file("another").is_err());
+
+    // It stays ready over a restart, and is what friends get once it runs.
+    b.set_ready(&f.list);
+    let mut b = open("0.1.0", 3);
+    assert_eq!(b.ready().unwrap().version.to_string(), "0.1.1");
+    assert!(b.try_ready().is_some() && open("0.1.0", 3).try_ready().is_none());
+    let b = open("0.1.1", 4);
+    assert!(b.ready().is_none() && b.own().unwrap().contains("version 0.1.1"));
+
+    // Old news doesn't come back, and neither does a list of something else.
+    let mut b = b;
+    web.put("https://a/news/stable.txt", news(3, "offer 0.1.9 100\n"));
+    assert!(b.check(&web, 5).is_err());
+    web.put("https://a/news/stable.txt", news(5, "offer 0.1.9 100\n"));
+    web.put_list("0.1.9", "0.1.1");
+    assert!(b.check(&web, 5).is_err());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn nobody_else_can_sign() {
+    let d = dir("forged");
+    let keys = (root().pem(), stable().pem());
+    let mut b = Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
+    let good = list("0.1.1");
+    assert!(!b.heard(&good.replace("version 0.1.1", "version 0.1.2"), 0).unwrap_or(false));
+    assert!(b.heard(&root().sign(&format!("{}\nchannel stable\nversion 0.1.1\n", List::WHAT)), 0).is_err());
+    // News never passes for a list, and one for Dev never for Stable.
+    assert!(b.heard(&news(1, "offer 0.1.1 100\n"), 0).is_err());
+    assert!(b.heard(&stable().sign(&format!("{}\nchannel dev\nversion 0.1.1\n", List::WHAT)), 0).is_err());
+    assert!(b.heard(&good, 0).unwrap());
+    // Without keys nothing is trusted.
+    let mut none = Book::with(&d, Channel::Stable, "0.1.0", 0, ("", "no key yet"), place()).unwrap();
+    assert!(!none.trusts() && none.heard(&good, 0).is_err() && none.check(&Pretend::default(), 0).is_err());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn it_says_when_updates_are_held_back() {
+    let d = dir("behind");
+    let keys = (root().pem(), stable().pem());
+    let mut b = Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
+    assert!(!b.behind(29 * DAY) && b.behind(31 * DAY));
+    let web = Pretend::default();
+    web.put("https://a/news/stable.txt", news(1, "offer 0.1.0 100\n"));
+    b.check(&web, 40 * DAY).unwrap();
+    assert!(b.heard(&list("0.1.1"), 40 * DAY).unwrap());
+    assert!(!b.heard(&list("0.1.1"), 40 * DAY).unwrap());
+    assert!(!b.behind(40 * DAY + DAY / 2) && b.behind(41 * DAY + 1));
+    // Once the news names it, even if it is paused, nothing is hidden.
+    web.put("https://a/news/stable.txt", news(2, "offer 0.1.0 100\noffer 0.1.1 0\n"));
+    assert!(b.check(&web, 41 * DAY).unwrap().is_none());
+    assert!(!b.behind(43 * DAY));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_notice_names_another_key() {
+    let d = dir("notice");
+    let keys = (root().pem(), stable().pem());
+    let open = || Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
+    let mut b = open();
+    let next = Signer::new(21);
+    let n = format!("{}\nnumber 1\nnews https://b/news\n{}", Notice::WHAT, next.pem());
+    assert!(b.notice(&stable().sign(&n)).is_err());
+    let n = root().sign(&n);
+    assert!(b.notice(&n).unwrap());
+    assert!(!b.notice(&n).unwrap());
+    // The old key counts for nothing any more, also after a restart.
+    let mut b = open();
+    assert_eq!(b.newest_notice(), Some(n.as_str()));
+    assert!(b.heard(&list("0.1.1"), 0).is_err());
+    let web = Pretend::default();
+    web.put("https://b/news/stable.txt", next.sign(&format!("{}\nchannel stable\nnumber 1\n", News::WHAT)));
+    assert!(b.check(&web, 0).unwrap().is_none());
+
+    // The website can have a newer one, with yet another address.
+    web.put(
+        "https://b/news/notice.txt",
+        root().sign(&format!("{}\nnumber 2\nnews https://c/news\n{}", Notice::WHAT, next.pem())),
+    );
+    web.put("https://c/news/stable.txt", next.sign(&format!("{}\nchannel stable\nnumber 2\n", News::WHAT)));
+    assert!(b.check(&web, 0).unwrap().is_none());
+    assert!(b.newest_notice().unwrap().contains("number 2"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The files here were made with `.github/release.py` and OpenSSL, which sign the real releases. Their private keys are
+/// gone.
+#[test]
+fn it_trusts_what_openssl_signs() {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/openssl");
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+    let key = ReleaseKey::from_pem(&read("key.pem")).unwrap();
+
+    let whole = Signed::join(&read(List::FILE), &std::fs::read(folder.join(List::SIGNATURES)).unwrap());
+    let list = List::open(&whole, Channel::Stable, &key).unwrap();
+    assert_eq!(list.version.to_string(), "0.1.0");
+    assert!(list.file("one.bin").unwrap().is_bytes(b"one\n"));
+    assert!(!list.file("two.bin").unwrap().is_bytes(b"one\n"));
+    assert!(List::open(&whole, Channel::Dev, &key).is_err());
+    assert!(List::open(&whole.replace("one.bin", "two.bin"), Channel::Stable, &key).is_err());
+
+    let news = News::open(&read("news.txt"), Channel::Stable, &key).unwrap();
+    assert_eq!(news.best(50).unwrap().to_string(), "0.1.0");
+    assert_eq!(news.best(5).unwrap().to_string(), "0.1.1");
+
+    let root = ReleaseKey::from_pem(&read("root.pem")).unwrap();
+    let notice = Notice::open(&read("notice.txt"), &root).unwrap();
+    assert!(notice.key.is_some());
+    assert_eq!(notice.news.as_deref(), Some("https://b/news"));
+    assert!(Notice::open(&read("notice.txt"), &key).is_err());
+}

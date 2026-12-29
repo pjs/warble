@@ -1,0 +1,70 @@
+# Throws junk at everything that reads what others send. `cargo +nightly fuzz run <target>` starts one, and all of them
+# run on every change.
+[package]
+name = "warble-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+warble-core = { path = "../crates/warble-core" }
+warble-crypto = { path = "../crates/warble-crypto" }
+warble-media = { path = "../crates/warble-media" }
+warble-net = { path = "../crates/warble-net" }
+warble-screen = { path = "../crates/warble-screen" }
+warble-sync = { path = "../crates/warble-sync" }
+warble-update = { path = "../crates/warble-update" }
+warble-voice = { path = "../crates/warble-voice" }
+
+[[bin]]
+name = "messages"
+path = "targets/messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "room"
+path = "targets/room.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "texts"
+path = "targets/texts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "files"
+path = "targets/files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "voice"
+path = "targets/voice.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream"
+path = "targets/stream.rs"
+test = false
+doc = false
+bench = false
+
+# It isn't part of Warble, and needs a Rust that Warble doesn't.
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"

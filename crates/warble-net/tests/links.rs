@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Links between several devices on this computer, without anything from outside.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::time::timeout;
+use warble_crypto::hybrid::{Key, Seed};
+use warble_crypto::{Hash, random};
+use warble_net::{Event, Here, Incoming, MemberRelay, Net, Options, Peer, Talk, Way};
+
+struct Dev {
+    net: Net,
+    inc: Incoming,
+    peer: Peer,
+}
+
+async fn dev() -> Dev {
+    let secret: [u8; 32] = random();
+    let key = Key::from_seed(&Seed::new());
+    let device = Hash(random());
+    let address = *iroh::SecretKey::from_bytes(&secret).public().as_bytes();
+    let peer = Peer { device, key: key.public().clone(), address, dial: true };
+    let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
+    Dev { net, inc, peer }
+}
+
+impl Dev {
+    async fn next<T>(&mut self, what: &str, mut f: impl FnMut(Event) -> Option<T>) -> T {
+        let r = timeout(Duration::from_secs(20), async {
+            loop {
+                let e = self.inc.events.recv().await.expect("it is running");
+                if let Some(t) = f(e) {
+                    return t;
+                }
+            }
+        });
+        r.await.unwrap_or_else(|_| panic!("no {what}"))
+    }
+
+    fn here(&self) -> Here {
+        let port = self.net.port();
+        Here { direct: vec![([127, 0, 0, 1], port).into()], relays: vec![] }
+    }
+}
+
+fn up(e: Event) -> Option<warble_net::Link> {
+    if let Event::Up(l) = e { Some(l) } else { None }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_talk() {
+    let (mut a, mut b) = (dev().await, dev().await);
+    a.net.set_peers(vec![b.peer.clone()]);
+    b.net.set_peers(vec![a.peer.clone()]);
+    a.net.hint(&b.peer.device, b.here());
+    let (la, lb) = (a.next("link", up).await, b.next("link", up).await);
+    assert_eq!((la.device(), lb.device()), (b.peer.device, a.peer.device));
+    la.send(b"one".to_vec());
+    la.send(b"two".to_vec());
+    for want in [b"one", b"two"] {
+        let got = b.next("message", |e| if let Event::Message(_, m) = e { Some(m) } else { None }).await;
+        assert_eq!(got, want);
+    }
+    lb.packet(Bytes::from_static(b"voice"));
+    assert_eq!(a.inc.packets.recv().await.unwrap().1, "voice");
+    let mut s = lb.stream(b"about", 20).await.unwrap();
+    s.write_all(b"picture").await.unwrap();
+    s.finish().unwrap();
+    let (_, about, mut r) = a.inc.streams.recv().await.unwrap();
+    assert_eq!((about, r.read_to_end(100).await.unwrap()), (b"about".to_vec(), b"picture".to_vec()));
+    let mut q = la.ask(b"file?", 0).await.unwrap();
+    let mut there = b.next("question", |e| if let Event::Asked(_, w, r) = e { Some((w, r)) } else { None }).await;
+    assert_eq!(there.0, b"file?");
+    there.1.send.write_all(b"yes").await.unwrap();
+    there.1.send.finish().unwrap();
+    assert_eq!(q.recv.read_to_end(10).await.unwrap(), b"yes");
+    assert_eq!(la.way(), Way::Lan);
+    // One goes offline, and the other notices.
+    b.net.stop().await;
+    a.next("end", |e| matches!(e, Event::Down(_)).then_some(())).await;
+}
+
+/// Both dial at the same moment, again and again, and each time they settle on one link.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_calls_at_once() {
+    let (mut a, mut b) = (dev().await, dev().await);
+    a.net.hint(&b.peer.device, b.here());
+    for i in 0..5u8 {
+        a.net.set_peers(vec![b.peer.clone()]);
+        b.net.set_peers(vec![a.peer.clone()]);
+        a.net.hint(&b.peer.device, b.here());
+        b.net.hint(&a.peer.device, a.here());
+        a.next("link", up).await;
+        b.next("link", up).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        a.net.link(&b.peer.device).expect("one is left").send(vec![i]);
+        let got = b.next("message", |e| if let Event::Message(_, m) = e { Some(m) } else { None }).await;
+        assert_eq!(got, [i]);
+        a.net.set_peers(vec![]);
+        b.net.set_peers(vec![]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while a.inc.events.try_recv().is_ok() {}
+        while b.inc.events.try_recv().is_ok() {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_get_nothing() {
+    let (mut a, b) = (dev().await, dev().await);
+    // B thinks they know A, but A has never heard of B.
+    b.net.set_peers(vec![a.peer.clone()]);
+    b.net.hint(&a.peer.device, a.here());
+    let waited = timeout(Duration::from_secs(3), async { while up(a.inc.events.recv().await.unwrap()).is_none() {} });
+    assert!(waited.await.is_err());
+    assert!(b.net.link(&a.peer.device).is_none());
+    // Nor does it help to have the right address key with another device's name.
+    let mut fake = b.peer.clone();
+    fake.device = Hash(random());
+    a.net.set_peers(vec![fake]);
+    let waited = timeout(Duration::from_secs(3), async { while up(a.inc.events.recv().await.unwrap()).is_none() {} });
+    assert!(waited.await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn through_a_member() {
+    let (mut a, mut b) = (dev().await, dev().await);
+    let relay = MemberRelay::start(0).await.unwrap();
+    relay.allow([a.peer.address, b.peer.address]);
+    let specs = relay.specs([[127, 0, 0, 1].into()]);
+    a.net.wait_at(&specs, false).await;
+    b.net.wait_at(&specs, false).await;
+    a.net.set_peers(vec![b.peer.clone()]);
+    b.net.set_peers(vec![a.peer.clone()]);
+    a.net.hint(&b.peer.device, Here { direct: vec![], relays: specs.clone() });
+    let (la, _) = (a.next("link through the relay", up).await, b.next("link through the relay", up).await);
+    la.send(b"hello".to_vec());
+    let got = b.next("message", |e| if let Event::Message(_, m) = e { Some(m) } else { None }).await;
+    assert_eq!(got, b"hello");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_turns_strangers_away() {
+    let (mut a, b) = (dev().await, dev().await);
+    let relay = MemberRelay::start(0).await.unwrap();
+    relay.allow([a.peer.address]);
+    let specs = relay.specs([[127, 0, 0, 1].into()]);
+    a.net.wait_at(&specs, false).await;
+    b.net.set_peers(vec![a.peer.clone()]);
+    a.net.set_peers(vec![b.peer.clone()]);
+    b.net.hint(&a.peer.device, Here { direct: vec![], relays: specs });
+    let waited = timeout(Duration::from_secs(4), async { while up(a.inc.events.recv().await.unwrap()).is_none() {} });
+    assert!(waited.await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_knocks() {
+    let (mut a, b) = (dev().await, dev().await);
+    let relay = MemberRelay::start(0).await.unwrap();
+    let secret: [u8; 32] = random();
+    let specs = relay.specs([[127, 0, 0, 1].into()]);
+    // The one who knocks uses a key nobody knows, so this relay is open to it here.
+    let direct = a.net.open_door(secret, &[], false, true).await.unwrap();
+    let ask = |n: Net, key, at| async move { n.knock(key, &at, false, true, Duration::from_secs(10)).await };
+    let port = loop {
+        if let Some(p) = direct.at().direct.first().map(|a| a.port()) {
+            break p;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let at = Here { direct: vec![([127, 0, 0, 1], port).into()], relays: vec![] };
+    let mut t: Talk = ask(b.net.clone(), direct.key, at).await.unwrap();
+    t.say(b"knock").await.unwrap();
+    let mut there = a.next("knock", |e| if let Event::Knock(t) = e { Some(t) } else { None }).await;
+    assert_eq!(there.hear(100, Duration::from_secs(5)).await.unwrap(), b"knock");
+    assert_eq!((there.door, there.exporter), (direct.key, t.exporter));
+    there.say(b"come in").await.unwrap();
+    assert_eq!(t.hear(100, Duration::from_secs(5)).await.unwrap(), b"come in");
+    t.end().await;
+    direct.close().await;
+    // A door that shows no address can be found only through a relay.
+    let hidden = a.net.open_door(secret, &specs, false, false).await.unwrap();
+    assert!(hidden.at().direct.is_empty());
+    hidden.close().await;
+}

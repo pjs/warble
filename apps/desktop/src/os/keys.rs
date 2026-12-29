@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The shortcuts that work in any app.
+
+use warble_keys::Heard;
+use warble_ui::window::Waker;
+
+use super::{News, tell};
+use crate::app::Prefs;
+use crate::live::Wake;
+
+/// The ones that work everywhere. The others only do while Warble is in front, so that no other app loses them.
+const EVERYWHERE: [&str; 4] = ["Push to talk", "Talk to the room", "Mute", "Deafen"];
+
+pub struct Keys(warble_keys::Keys);
+
+impl Keys {
+    pub fn start(wake: Waker<Wake>) -> Self {
+        Self(warble_keys::Keys::start(move |h| {
+            let n = match h {
+                Heard::Key(i, down) => News::Key(EVERYWHERE.get(i).copied().unwrap_or_default(), down),
+                Heard::Pressed(k) => News::Pressed(k),
+                Heard::Nothing => News::NoKeys,
+                Heard::Hidden(game) => News::Hidden(game),
+                Heard::Helper(yes) => News::Helper(yes),
+            };
+            tell(&wake, n);
+        }))
+    }
+
+    pub fn set(&mut self, p: &Prefs) {
+        let get = |p: &Prefs, name: &str| {
+            let k = p.keys.iter().find(|k| k.0 == name).map(|k| k.1.clone()).unwrap_or_default();
+            // Without it, nobody waits for the talk key.
+            if name == EVERYWHERE[0] && !p.push { String::new() } else { k }
+        };
+        let want = EVERYWHERE.map(|n| get(p, n));
+        let usual = EVERYWHERE.map(|n| get(&Prefs::default(), n));
+        self.0.set(&want, p.push || want != usual);
+    }
+
+    pub fn busy(&mut self, in_voice: bool) {
+        self.0.on(in_voice);
+    }
+
+    /// A shortcut is being recorded in the settings.
+    pub fn record(&mut self, on: bool) {
+        self.0.record(on);
+    }
+
+    pub fn install_helper(&mut self) {
+        self.0.install_helper();
+    }
+
+    pub fn remove_helper(&mut self) {
+        self.0.remove_helper();
+    }
+}

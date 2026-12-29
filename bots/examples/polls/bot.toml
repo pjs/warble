@@ -1,0 +1,4 @@
+name = "Polls"
+description = "Asks everyone something and counts the votes"
+icon = "chart-column"
+run = "python bot.py"

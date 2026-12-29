@@ -1,0 +1,15 @@
+# Only what the build reads.
+*
+!.cargo
+!Cargo.toml
+!Cargo.lock
+!apps
+!bots
+!crates
+!docker/warble.sh
+!LICENSE
+!APP-STORE-EXCEPTION.md
+**/target
+**/node_modules
+**/__pycache__
+bots/examples/*/data

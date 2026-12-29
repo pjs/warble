@@ -1,0 +1,4 @@
+name = "Dice"
+description = "Rolls dice"
+icon = "dices"
+run = "cargo run --release --quiet"

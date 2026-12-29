@@ -1,0 +1,657 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Keeps the microphone and the speakers running while they are needed, and carries on when one of them goes away.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
+
+use crate::card::{self, Listening, Speakers};
+use crate::codec::{Sort, UNIT};
+use crate::duck::Others;
+use crate::mic::{Cleanup, Gate, Mic};
+use crate::mix::{Feed, Mixer};
+use crate::send::{From, Kind, Line, Sender};
+use crate::sounds::Sound;
+
+/// What the user picked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// The names of the devices, or nothing for whatever the system would pick.
+    pub mic: String,
+    pub speakers: String,
+    pub clean: Cleanup,
+    pub volume: f32,
+    /// Whether the app makes sounds of its own.
+    pub sounds: bool,
+    /// How much of their loudness other apps lose while someone talks, from 0 to 1.
+    pub duck: Option<f32>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mic: String::new(),
+            speakers: String::new(),
+            clean: Cleanup::default(),
+            volume: 1.0,
+            sounds: true,
+            duck: None,
+        }
+    }
+}
+
+/// What happened to the sound card.
+#[derive(Clone, Debug, PartialEq)]
+pub enum News {
+    Devices {
+        mics: Vec<String>,
+        speakers: Vec<String>,
+    },
+    /// The device someone picked is gone, and this one is used for now. The microphone comes first.
+    Unplugged {
+        mic: bool,
+        now: String,
+    },
+    /// It is back in use.
+    Back {
+        mic: bool,
+        now: String,
+    },
+    /// The system doesn't let the app use the microphone, or does again.
+    Blocked(bool),
+    /// They talk, but nobody hears it.
+    TalksMuted,
+}
+
+enum Msg {
+    Set(Settings),
+    /// Whether there is a call, and whether the microphone is part of it.
+    Call(bool, bool),
+    Test,
+    Play(Sound),
+    Stop(Sound),
+    Look,
+    /// A device stopped working.
+    Broken {
+        mic: bool,
+        denied: bool,
+    },
+}
+
+struct Shared {
+    mixer: Mixer,
+    mute: AtomicBool,
+    deaf: AtomicBool,
+    /// The talk key, and the one for talking to the room.
+    key: AtomicBool,
+    room_key: AtomicBool,
+    line: RwLock<Option<Arc<dyn Line>>>,
+    /// What the room allows, in kbps.
+    rate: AtomicU32,
+    clean: Mutex<Cleanup>,
+    test: AtomicBool,
+    level: AtomicU32,
+    open: AtomicBool,
+    /// Something the speakers have to run for.
+    news: mpsc::Sender<News>,
+}
+
+impl Shared {
+    fn line(&self) -> Option<Arc<dyn Line>> {
+        self.line.read().expect("nobody panics here").clone()
+    }
+}
+
+/// The app's sound. Everything returns at once, and a thread does the work.
+pub struct Voice {
+    to: mpsc::Sender<Msg>,
+    s: Arc<Shared>,
+}
+
+impl Voice {
+    pub fn start(set: Settings) -> std::io::Result<(Self, mpsc::Receiver<News>)> {
+        let (to, todo) = mpsc::channel();
+        let (news, out) = mpsc::channel();
+        let s = Arc::new(Shared {
+            mixer: Mixer::default(),
+            mute: AtomicBool::new(false),
+            deaf: AtomicBool::new(false),
+            key: AtomicBool::new(false),
+            room_key: AtomicBool::new(false),
+            line: RwLock::new(None),
+            rate: AtomicU32::new(128),
+            clean: Mutex::new(set.clean),
+            test: AtomicBool::new(false),
+            level: AtomicU32::new(0),
+            open: AtomicBool::new(false),
+            news,
+        });
+        let (shared, back) = (s.clone(), to.clone());
+        // Some systems only let the thread that opened a device close it, so one thread does both.
+        std::thread::Builder::new()
+            .name("warble-sound".into())
+            .spawn(move || Keeper::new(shared, set, back).run(&todo))?;
+        Ok((Self { to, s }, out))
+    }
+
+    fn send(&self, m: Msg) {
+        let _ = self.to.send(m);
+    }
+
+    pub fn set(&self, set: Settings) {
+        *self.s.clean.lock().expect("nobody panics here") = set.clean;
+        self.send(Msg::Set(set));
+    }
+
+    /// Joins a call whose room allows this many kbps, or leaves.
+    /// Without `mic` it only plays, for someone who watches a stream and isn't in voice.
+    pub fn call(&self, line: Option<(Arc<dyn Line>, u32)>, mic: bool) {
+        *self.s.line.write().expect("nobody panics here") = line.as_ref().map(|l| l.0.clone());
+        if let Some((_, rate)) = &line {
+            self.s.rate.store(*rate, Ordering::Relaxed);
+        } else {
+            self.s.mixer.keep(&[]);
+        }
+        self.send(Msg::Call(line.is_some(), mic));
+    }
+
+    pub fn mute(&self, mic: bool, sound: bool) {
+        self.s.mute.store(mic || sound, Ordering::Relaxed);
+        self.s.deaf.store(sound, Ordering::Relaxed);
+    }
+
+    /// The talk key went down or up.
+    pub fn talk(&self, down: bool) {
+        self.s.key.store(down, Ordering::Relaxed);
+    }
+
+    /// The key for talking to the room from a side room went down or up.
+    pub fn talk_to_room(&self, down: bool) {
+        self.s.room_key.store(down, Ordering::Relaxed);
+    }
+
+    /// Plays back what the microphone hears, so that people can check it.
+    pub fn test(&self, on: bool) {
+        self.s.test.store(on, Ordering::Relaxed);
+        self.send(Msg::Test);
+    }
+
+    pub fn play(&self, s: Sound) {
+        self.send(Msg::Play(s));
+    }
+
+    /// Ends a sound that goes on until someone answers.
+    pub fn stop(&self, s: Sound) {
+        self.send(Msg::Stop(s));
+    }
+
+    /// Looks again which devices there are.
+    pub fn look(&self) {
+        self.send(Msg::Look);
+    }
+
+    /// Plays something longer, such as a file.
+    pub fn feed(&self) -> Feed {
+        let f = self.s.mixer.feed(1.0);
+        self.send(Msg::Look);
+        f
+    }
+
+    pub fn mixer(&self) -> &Mixer {
+        &self.s.mixer
+    }
+
+    /// How loud the microphone is, from 0 to 1 as a meter shows it.
+    pub fn level(&self) -> f32 {
+        crate::dsp::meter(f32::from_bits(self.s.level.load(Ordering::Relaxed)))
+    }
+
+    /// Whether the others hear this person right now.
+    pub fn is_talking(&self) -> bool {
+        self.s.open.load(Ordering::Relaxed)
+    }
+}
+
+struct Keeper {
+    s: Arc<Shared>,
+    set: Settings,
+    back: mpsc::Sender<Msg>,
+    host: cpal::Host,
+    in_call: bool,
+    /// The microphone is part of the call.
+    hears: bool,
+    mic: Option<Listening>,
+    speakers: Option<Speakers>,
+    /// What the speakers play, for taking it out of what the microphone hears.
+    heard: Arc<Mutex<Option<rtrb::Producer<f32>>>>,
+    names: (Vec<String>, Vec<String>),
+    looked: Option<Instant>,
+    retry: Option<Instant>,
+    /// The speakers stay on for a moment after the last sound.
+    needed: Instant,
+    rings: Vec<(Sound, Instant)>,
+    blocked: bool,
+    /// The devices that are in use instead of those that were picked.
+    instead: [Option<String>; 2],
+    others: Others,
+}
+
+impl Keeper {
+    fn new(s: Arc<Shared>, set: Settings, back: mpsc::Sender<Msg>) -> Self {
+        Self {
+            s,
+            set,
+            back,
+            host: card::host(),
+            in_call: false,
+            hears: false,
+            mic: None,
+            speakers: None,
+            heard: Arc::default(),
+            names: (vec![], vec![]),
+            looked: None,
+            retry: None,
+            needed: Instant::now(),
+            rings: vec![],
+            blocked: false,
+            instead: [None, None],
+            others: Others::default(),
+        }
+    }
+
+    fn tell(&self, n: News) {
+        let _ = self.s.news.send(n);
+    }
+
+    fn run(mut self, todo: &mpsc::Receiver<Msg>) {
+        loop {
+            let busy = self.in_call || self.speakers.is_some();
+            let wait = Duration::from_millis(if busy { 100 } else { 1000 });
+            match todo.recv_timeout(wait) {
+                Ok(m) => self.take(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            self.keep_going();
+        }
+        self.others.duck(None);
+    }
+
+    fn take(&mut self, m: Msg) {
+        match m {
+            Msg::Set(set) => {
+                if set.mic != self.set.mic {
+                    (self.mic, self.instead[0]) = (None, None);
+                }
+                if set.speakers != self.set.speakers {
+                    (self.speakers, self.instead[1]) = (None, None);
+                }
+                self.set = set;
+                self.retry = None;
+            }
+            Msg::Call(yes, mic) => {
+                (self.in_call, self.hears) = (yes, yes && mic);
+                self.retry = None;
+            }
+            Msg::Test => self.retry = None,
+            Msg::Play(s) => {
+                if self.set.sounds {
+                    self.s.mixer.play(s.pcm(), 1.0);
+                    if s.again().is_some() {
+                        self.rings.retain(|(r, _)| *r != s);
+                        self.rings.push((s, Instant::now()));
+                    }
+                }
+            }
+            Msg::Stop(s) => self.rings.retain(|(r, _)| *r != s),
+            Msg::Look => self.looked = None,
+            Msg::Broken { mic, denied } => {
+                if mic {
+                    self.mic = None;
+                    self.set_blocked(denied);
+                } else {
+                    self.speakers = None;
+                }
+                // A device that was just pulled out may still be listed for a moment.
+                self.retry = Some(Instant::now() + Duration::from_millis(300));
+                self.looked = None;
+            }
+        }
+    }
+
+    fn set_blocked(&mut self, yes: bool) {
+        if self.blocked != yes {
+            self.blocked = yes;
+            self.tell(News::Blocked(yes));
+        }
+    }
+
+    fn keep_going(&mut self) {
+        for (s, at) in &mut self.rings {
+            if s.again().is_some_and(|a| at.elapsed().as_secs_f32() > a) {
+                *at = Instant::now();
+                self.s.mixer.play(s.pcm(), 1.0);
+            }
+        }
+        let active = self.hears || self.s.test.load(Ordering::Relaxed);
+        if active || self.in_call || self.s.mixer.has_clips() || !self.rings.is_empty() {
+            self.needed = Instant::now();
+        }
+        if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(if active { 3 } else { 30 })) {
+            self.look();
+        }
+        self.s.mixer.set(self.set.volume, self.s.deaf.load(Ordering::Relaxed));
+
+        if self.retry.is_none_or(|t| t <= Instant::now()) {
+            self.retry = None;
+            if active && self.mic.is_none() {
+                self.open_mic();
+            }
+            if self.needed.elapsed() < Duration::from_secs(4) && self.speakers.is_none() {
+                self.open_speakers();
+            }
+        }
+        if !active && self.mic.take().is_some() {
+            self.s.level.store(0, Ordering::Relaxed);
+            self.s.open.store(false, Ordering::Relaxed);
+        }
+        if self.needed.elapsed() > Duration::from_secs(5) {
+            self.speakers = None;
+        }
+        let duck = self.set.duck.filter(|_| self.in_call && self.s.mixer.is_anyone_talking());
+        self.others.duck(duck);
+    }
+
+    fn look(&mut self) {
+        self.looked = Some(Instant::now());
+        let names = card::all(&self.host);
+        if names != self.names {
+            self.tell(News::Devices { mics: names.0.clone(), speakers: names.1.clone() });
+            self.names = names;
+        }
+        // Whatever was picked goes back to work as soon as it is there again.
+        if self.instead[0].is_some() && self.names.0.contains(&self.set.mic) {
+            self.mic = None;
+        }
+        if self.instead[1].is_some() && self.names.1.contains(&self.set.speakers) {
+            self.speakers = None;
+        }
+    }
+
+    /// Notes which device is in use, and tells if it isn't the one that was picked.
+    fn note(&mut self, mic: bool, now: String) {
+        let want = if mic { &self.set.mic } else { &self.set.speakers };
+        let i = usize::from(!mic);
+        if want.is_empty() || *want == now {
+            if self.instead[i].take().is_some() {
+                self.tell(News::Back { mic, now });
+            }
+        } else if self.instead[i].as_ref() != Some(&now) {
+            self.instead[i] = Some(now.clone());
+            self.tell(News::Unplugged { mic, now });
+        }
+    }
+
+    fn trouble(&self, mic: bool) -> card::Trouble {
+        let back = self.back.clone();
+        Box::new(move |e| {
+            let denied = e.kind() == cpal::ErrorKind::PermissionDenied;
+            if matches!(
+                e.kind(),
+                cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged
+            ) {
+                tracing::trace!("sound card: {e}");
+                return;
+            }
+            tracing::debug!("the sound card stopped: {e}");
+            let _ = back.send(Msg::Broken { mic, denied });
+        })
+    }
+
+    fn open_mic(&mut self) {
+        let Some(d) = card::find(&self.host, &self.set.mic, true) else {
+            self.retry = Some(Instant::now() + Duration::from_secs(2));
+            return;
+        };
+        // Half a second of what the speakers play.
+        let (tx, rx) = rtrb::RingBuffer::new(UNIT * 50);
+        *self.heard.lock().expect("nobody panics here") = Some(tx);
+        let mut ear = Ear::new(self.s.clone(), rx);
+        match card::listen(&d, move |unit| ear.hear(unit), self.trouble(true)) {
+            Ok(l) => {
+                self.set_blocked(false);
+                self.note(true, l.name.clone());
+                self.mic = Some(l);
+            }
+            Err(e) => {
+                tracing::debug!("no microphone: {e}");
+                self.set_blocked(e.kind() == cpal::ErrorKind::PermissionDenied);
+                self.retry = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+    }
+
+    fn open_speakers(&mut self) {
+        let Some(d) = card::find(&self.host, &self.set.speakers, false) else {
+            self.retry = Some(Instant::now() + Duration::from_secs(2));
+            return;
+        };
+        let (s, heard) = (self.s.clone(), self.heard.clone());
+        let mix = move |bit: &mut [f32]| {
+            let line = s.line();
+            s.mixer.mix(line.as_deref(), bit, |_, _, _| {});
+            if let Some(h) = heard.lock().expect("nobody panics here").as_mut() {
+                for c in bit.chunks_exact(2) {
+                    let _ = h.push((c[0] + c[1]) * 0.5);
+                }
+            }
+        };
+        match card::play(&d, mix, self.trouble(false)) {
+            Ok(p) => {
+                self.note(false, p.name.clone());
+                self.speakers = Some(p);
+            }
+            Err(e) => {
+                tracing::debug!("no speakers: {e}");
+                self.retry = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// Everything that happens to one unit of sound from the microphone.
+struct Ear {
+    s: Arc<Shared>,
+    speakers: rtrb::Consumer<f32>,
+    mic: Mic,
+    voice: Sender,
+    room: Sender,
+    to_room: bool,
+    /// Counts all units, also those nobody hears, so that the others know how long a pause was.
+    unit: u32,
+    loop_back: Option<Feed>,
+    muted_for: u32,
+    told: Option<Instant>,
+}
+
+impl Ear {
+    fn new(s: Arc<Shared>, speakers: rtrb::Consumer<f32>) -> Self {
+        let set = *s.clean.lock().expect("nobody panics here");
+        let rate = s.rate.load(Ordering::Relaxed);
+        let sender = |k| Sender::new(k, Sort::Speech, 1, rate);
+        Self {
+            s,
+            speakers,
+            mic: Mic::new(set),
+            voice: sender(Kind::Voice),
+            room: sender(Kind::Room),
+            to_room: false,
+            unit: 0,
+            loop_back: None,
+            muted_for: 0,
+            told: None,
+        }
+    }
+
+    fn hear(&mut self, unit: &mut [f32]) {
+        let set = *self.s.clean.lock().expect("nobody panics here");
+        self.mic.set(set);
+        while self.speakers.slots() >= UNIT {
+            let mut heard = [0.0; UNIT];
+            heard.iter_mut().for_each(|h| *h = self.speakers.pop().unwrap_or(0.0));
+            self.mic.hears_speakers(&heard);
+        }
+        let ch = self.mic.channels();
+        let mut pcm: Vec<f32> = if ch == 2 { unit.to_vec() } else { to_mono(unit) };
+        let on = |k: &AtomicBool| k.load(Ordering::Relaxed);
+        let to_room = on(&self.s.room_key);
+        // The key for the room opens the microphone also for those who otherwise just talk.
+        let gate = self.mic.run(&mut pcm, on(&self.s.key) || to_room);
+        self.s.level.store(self.mic.level.to_bits(), Ordering::Relaxed);
+        self.unit = self.unit.wrapping_add(1);
+        self.play_back(&pcm, ch);
+
+        let line = self.s.line();
+        let muted = on(&self.s.mute);
+        self.warn(muted && line.is_some() && !set.push && self.mic.speech);
+        let open = gate != Gate::Shut && !muted && line.is_some();
+        self.s.open.store(open, Ordering::Relaxed);
+        let Some(line) = line else { return };
+        let rate = self.s.rate.load(Ordering::Relaxed);
+        self.voice.set(ch, rate);
+        self.room.set(ch, rate);
+        if to_room != self.to_room || !open {
+            // Whoever heard the voice until now has to know that it goes on elsewhere or not at all.
+            let quiet = vec![0.0; UNIT * ch];
+            let was = if self.to_room { &mut self.room } else { &mut self.voice };
+            if was.is_live() {
+                was.push(&*line, self.unit, if open { &quiet } else { &pcm }, true);
+            }
+            self.to_room = to_room;
+        }
+        if !open {
+            return;
+        }
+        let to = if to_room { &mut self.room } else { &mut self.voice };
+        if gate == Gate::Opens {
+            let before = self.mic.before();
+            let first = self.unit.wrapping_sub(before.len() as u32);
+            for (i, b) in before.iter().enumerate().filter(|(_, b)| b.len() == UNIT * ch) {
+                to.push(&*line, first.wrapping_add(i as u32), b, false);
+            }
+        }
+        to.push(&*line, self.unit, &pcm, gate == Gate::Last);
+        let both: Vec<f32> = if ch == 2 { pcm } else { pcm.iter().flat_map(|s| [*s, *s]).collect() };
+        self.s.mixer.show(&both);
+    }
+
+    fn play_back(&mut self, pcm: &[f32], ch: usize) {
+        if !self.s.test.load(Ordering::Relaxed) {
+            self.loop_back = None;
+            return;
+        }
+        let f = self.loop_back.get_or_insert_with(|| self.s.mixer.feed(1.0));
+        if f.left() > 0.5 {
+            f.clear();
+        }
+        let both: Vec<f32> = if ch == 2 { pcm.to_vec() } else { pcm.iter().flat_map(|s| [*s, *s]).collect() };
+        f.push(&both);
+    }
+
+    /// Says so when someone has talked for a while without being heard.
+    fn warn(&mut self, wasted: bool) {
+        self.muted_for = if wasted { self.muted_for + 1 } else { self.muted_for.saturating_sub(1) };
+        if self.muted_for > 60 && self.told.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
+            self.told = Some(Instant::now());
+            self.muted_for = 0;
+            let _ = self.s.news.send(News::TalksMuted);
+        }
+    }
+}
+
+/// Both sides together, or the louder one if the other hears next to nothing, as with a microphone on one side only.
+fn to_mono(pcm: &[f32]) -> Vec<f32> {
+    let power = |s: usize| pcm.iter().skip(s).step_by(2).map(|x| x * x).sum::<f32>();
+    let (l, r) = (power(0), power(1));
+    let mix = |c: &[f32]| match () {
+        () if l > r * 30.0 => c[0],
+        () if r > l * 30.0 => c[1],
+        () => (c[0] + c[1]) * 0.5,
+    };
+    pcm.chunks_exact(2).map(mix).collect()
+}
+
+impl Mixer {
+    /// Whether this device is one of those that are heard.
+    pub fn knows(&self, from: &From) -> bool {
+        self.health().iter().any(|(f, _)| f == from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::Level;
+    use crate::codec::tests::{hum, power};
+
+    /// Hands everything that is sent straight to a second mixer.
+    struct Wire(Mixer);
+
+    impl Line for Wire {
+        fn wanted(&self, kind: Kind) -> [bool; 3] {
+            [kind == Kind::Voice, false, false]
+        }
+
+        fn send(&self, kind: Kind, _: Level, seq: u32, packet: &[u8]) {
+            self.0.put(&[1; 48], kind, seq, packet);
+        }
+
+        fn gain(&self, _: &From, _: Kind) -> f32 {
+            1.0
+        }
+    }
+
+    #[test]
+    fn a_voice_gets_through() {
+        let (v, _news) = Voice::start(Settings { sounds: false, ..Settings::default() }).unwrap();
+        let clean = Cleanup { noise: false, echo: false, gain: false, push: true, ..Cleanup::default() };
+        v.set(Settings { clean, sounds: false, ..Settings::default() });
+        let wire = Arc::new(Wire(Mixer::default()));
+        *v.s.line.write().unwrap() = Some(wire.clone());
+        let (_tx, rx) = rtrb::RingBuffer::new(480);
+        let mut ear = Ear::new(v.s.clone(), rx);
+        v.talk(true);
+        let said = hum(100, 2);
+        let mut heard = vec![];
+        for (i, c) in said.chunks(UNIT * 2).enumerate() {
+            if i == 60 {
+                v.mute(true, false);
+            }
+            ear.hear(&mut c.to_vec());
+            let mut out = [0.0; UNIT * 2];
+            wire.0.mix(None, &mut out, |_, _, _| {});
+            heard.extend(out);
+            assert_eq!(v.is_talking(), i < 60);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let r = power(&heard[20 * 960..50 * 960]) / power(&said[20 * 960..50 * 960]);
+        assert!((0.5..1.5).contains(&r), "it is {r} as loud");
+        assert_eq!(power(&heard[80 * 960..]), 0.0);
+        assert!(v.level() > 0.5);
+    }
+
+    /// Needs a sound server, so it only runs when it is asked for.
+    #[test]
+    #[ignore = "needs a sound card"]
+    fn real_devices() {
+        let (v, news) = Voice::start(Settings::default()).unwrap();
+        v.test(true);
+        std::thread::sleep(Duration::from_secs(2));
+        println!("{:?}", news.try_iter().collect::<Vec<_>>());
+        println!("level {}", v.level());
+        v.play(Sound::Join);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}

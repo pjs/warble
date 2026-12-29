@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Everything Warble does without a window.
+//!
+//! [`Core::start`] runs it on a thread of its own. Whatever is on the screen, or a bot without one, sends it a [`Cmd`]
+//! and hears back through [`Event`]s, which always say how things stand now, so that nobody has to keep count.
+
+mod account;
+pub mod api;
+pub mod bots;
+mod calls;
+mod chat;
+mod doors;
+mod files;
+mod hold;
+mod ladder;
+pub mod links;
+pub mod media;
+mod node;
+mod own;
+pub mod papers;
+mod people;
+pub mod program;
+mod rooms;
+mod wire;
+
+/// Where `fuzz/` puts its junk in.
+#[cfg(fuzzing)]
+pub mod junk {
+    use warble_crypto::unpack;
+
+    /// The first byte picks who reads it.
+    pub fn message(b: &[u8]) {
+        match b.split_first() {
+            Some((0, b)) => drop(unpack::<crate::wire::Wire>(b)),
+            Some((1, b)) => drop(unpack::<crate::wire::Signal>(b)),
+            Some((2, b)) => crate::doors::junk(b),
+            Some((3, b)) => crate::hold::junk(b),
+            _ => {}
+        }
+    }
+
+    pub fn text(s: &str) {
+        for text in [s, &format!("warble://room/{s}"), &format!("warble://dm/{s}")] {
+            let _ = crate::links::RoomLink::read(text);
+            let _ = crate::links::DmLink::read(text);
+        }
+        crate::program::junk(s);
+    }
+}
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub use account::Machine;
+pub use api::{Cmd, Event};
+pub use files::{Reader, open_file, open_file_to};
+pub use hold::asks_for_passphrase;
+use tokio::sync::mpsc;
+use warble_sync::room::RoomError;
+use warble_sync::store::{Store, StoreError};
+
+/// Why something didn't happen.
+#[derive(Debug)]
+pub enum Fail {
+    /// It needs the keys behind the identity lock.
+    Locked,
+    Said(String),
+}
+
+type Res<T = ()> = Result<T, Fail>;
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Locked => f.write_str("the identity lock is closed"),
+            Self::Said(s) => f.write_str(s),
+        }
+    }
+}
+
+impl std::error::Error for Fail {}
+
+impl From<&str> for Fail {
+    fn from(s: &str) -> Self {
+        Self::Said(s.to_owned())
+    }
+}
+
+macro_rules! fails {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Fail {
+            fn from(e: $t) -> Self {
+                Self::Said(e.to_string())
+            }
+        }
+    )*};
+}
+fails!(RoomError, StoreError, warble_crypto::Error, warble_net::Error, std::io::Error, serde_json::Error);
+
+/// How much this device does for others.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Helping {
+    /// Passes on voice and streams for people who can't reach each other.
+    pub forward: bool,
+    /// The most of the upload that goes to that, in kbps, or 0 for no limit.
+    pub most: u32,
+}
+
+impl Default for Helping {
+    fn default() -> Self {
+        Self { forward: true, most: 0 }
+    }
+}
+
+pub struct Config {
+    /// Where everything is kept.
+    pub dir: PathBuf,
+    /// The key of the database, which the system's password store holds.
+    pub key: [u8; 32],
+    pub machine: Machine,
+    /// Where the folders of bots are.
+    pub bots: PathBuf,
+    /// Whether to use the local network, the DHT, name servers, the router and public relays. Tests turn it off.
+    pub outside: bool,
+    /// The port to use, or 0 for the same as the last time.
+    pub port: u16,
+    /// A bot that runs beside its owner, in the same app.
+    pub beside: bool,
+    /// The folder of the program behind a bot.
+    pub program: Option<PathBuf>,
+}
+
+/// A running core.
+#[derive(Clone)]
+pub struct Core {
+    cmds: mpsc::UnboundedSender<Cmd>,
+    media: Arc<media::Hub>,
+    papers: papers::Shared,
+    dir: Arc<PathBuf>,
+    thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl Core {
+    /// Opens the database and starts. Fails if the key doesn't fit.
+    pub fn start(c: Config) -> Res<(Self, mpsc::UnboundedReceiver<Event>)> {
+        std::fs::create_dir_all(files::folder(&c.dir))?;
+        let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
+        let (cmds, todo) = mpsc::unbounded_channel();
+        let (out, events) = mpsc::unbounded_channel();
+        let media = Arc::new(media::Hub::default());
+        let dir = Arc::new(c.dir.clone());
+        let hub = media.clone();
+        let papers = papers::Shared::default();
+        let shelf = papers.clone();
+        let thread = std::thread::Builder::new().name("warble-core".into()).spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+            match rt {
+                Ok(rt) => rt.block_on(node::run(c, store, todo, out, hub, shelf)),
+                Err(e) => tracing::error!("the core couldn't start: {e}"),
+            }
+        })?;
+        let thread = Arc::new(Mutex::new(Some(thread)));
+        Ok((Self { cmds, media, papers, dir, thread }, events))
+    }
+
+    pub fn send(&self, c: Cmd) {
+        let _ = self.cmds.send(c);
+    }
+
+    /// What friends get from here when their Warble is older. See [`papers`].
+    pub fn has_papers(&self, of: papers::Shelf) {
+        *self.papers.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = of;
+    }
+
+    /// Stops, and waits until everything is saved and the others know that this device is gone. The program has to do
+    /// this before it ends.
+    pub fn close(&self) {
+        self.send(Cmd::Stop);
+        let thread = self.thread.lock().expect("nobody panics here").take();
+        if let Some(t) = thread {
+            let _ = t.join();
+        }
+    }
+
+    /// Voice and streams, which don't go through the core's own thread.
+    pub fn media(&self) -> &Arc<media::Hub> {
+        &self.media
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}

@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) The Warble Contributors
+
+# Warble Dev: every night on which `dev` has changed, all checks run, the long ones too, and a build of it goes out. It is
+# signed with a key of its own that the live Warble doesn't trust.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+
+jobs:
+  plan:
+    name: Has it changed?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      version: ${{ steps.plan.outputs.version }}
+      new: ${{ steps.plan.outputs.new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        run: |
+          if ! git checkout --quiet dev; then
+            echo '::warning::There is no branch named dev'
+            echo new=false >>"$GITHUB_OUTPUT"
+            exit
+          fi
+          commit=$(git rev-parse HEAD)
+          base=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if git tag --points-at HEAD | grep -q -- -dev; then new=false; else new=true; fi
+          last=$(git tag --list "v$base-dev.*" | sed 's/.*-dev\.//' | sort -n | tail -n 1)
+          if [ "$(grep -c 'BEGIN PUBLIC KEY' crates/warble-update/keys/dev.pem)" != 2 ]; then
+            echo "::warning file=crates/warble-update/keys/dev.pem::Nothing is released before the public dev key is here"
+            new=false
+          fi
+          printf 'commit=%s\nversion=%s-dev.%s\nnew=%s\n' "$commit" "$base" "$((${last:-0} + 1))" "$new" |
+            tee -a "$GITHUB_OUTPUT"
+
+  checks:
+    name: Checks
+    needs: plan
+    if: needs.plan.outputs.new == 'true'
+    uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.plan.outputs.commit }}
+      long: true
+
+  build:
+    name: Build
+    needs: [plan, checks]
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.plan.outputs.commit }}
+      version: ${{ needs.plan.outputs.version }}
+      channel: dev
+
+  sign:
+    name: Sign and publish
+    needs: [plan, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    environment: dev
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: files
+      - run: |
+          python3 .github/release.py check files dev "$VERSION"
+          python3 .github/release.py sign files dev
+        env:
+          UPDATE_KEYS: ${{ secrets.UPDATE_KEYS }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: files/*
+      - run: |
+          gh release create "v$VERSION" files/* --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --prerelease \
+            --title "Warble Dev $VERSION" --generate-notes \
+            --notes "The newest work on Warble, as it was last night. It installs beside Warble and may break."
+        env:
+          GH_TOKEN: ${{ github.token }}

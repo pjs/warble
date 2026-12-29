@@ -1,0 +1,33 @@
+[package]
+name = "warble-ui"
+description = "The drawing, layout, text and accessibility layer behind Warble's interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+accesskit = "0.25"
+accesskit_winit = "0.34"
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
+bytemuck = { version = "1", features = ["derive"] }
+cosmic-text = "0.19"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+pollster = "0.4"
+resvg = { version = "0.51", default-features = false }
+taffy = "0.17"
+unicode-script = "0.5"
+unicode-segmentation = "1"
+wgpu = "31"
+winit = "0.30"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSToolbar", "NSView", "NSWindow"] }
+
+[lints]
+workspace = true

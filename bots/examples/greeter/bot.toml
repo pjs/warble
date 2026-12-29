@@ -1,0 +1,4 @@
+name = "Greeter"
+description = "Welcomes new people"
+icon = "hand"
+run = "node bot.js"

@@ -1,0 +1,948 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Pictures and files. They lie on the disk just as they travel: encrypted, under the hash of what is in them. The key
+//! is only ever in a message, so a file here is of no use to anyone who isn't in the chat.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use data_encoding::HEXLOWER;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use warble_crypto::file::{PIECE, Pieces, SEALED_PIECE, new_key, open, seal, sealed_size};
+use warble_crypto::{Hash, pack, unpack};
+use warble_net::Request;
+use warble_sync::log::{FileKind, FileRef, Given, What};
+use warble_sync::members::{Icon, Kind};
+use warble_sync::store::Store;
+
+use crate::api::{Attach, Event, FileUse, Have, Put};
+use crate::node::{Node, clock};
+use crate::{Fail, Res};
+
+/// Files up to this size load by themselves.
+pub const SMALL: u64 = 25 * 1024 * 1024;
+/// Pictures of people and rooms are never bigger than this.
+const ICON: u64 = 2 * 1024 * 1024;
+/// How much from one person loads by itself in a day, unless this device says otherwise.
+pub const DAILY: u64 = 1 << 30;
+/// This much of the disk is left alone.
+const SPARE: u64 = 200 * 1024 * 1024;
+const AT_ONCE: usize = 4;
+/// Files go last of everything.
+const PRIORITY: i32 = -10;
+
+pub type FileId = [u8; 32];
+
+/// What one device asks another for.
+#[derive(Serialize, Deserialize)]
+pub enum Wanted {
+    File { id: FileId, from: u64 },
+    Paper(crate::papers::Paper),
+}
+
+/// A file this device is trying to get.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Want {
+    by: Hash,
+    room: Hash,
+    /// Someone tapped it.
+    asked: bool,
+}
+
+struct Coming {
+    from: Hash,
+    got: u64,
+    task: tokio::task::AbortHandle,
+}
+
+pub struct Files {
+    /// Chats to look at again, because something in them is still waiting.
+    pub waiting: HashSet<Hash>,
+    wants: HashMap<FileId, Want>,
+    coming: HashMap<FileId, Coming>,
+    /// Who said that they don't have a file, and when.
+    without: HashMap<(FileId, Hash), Instant>,
+    saves: HashMap<FileId, Vec<PathBuf>>,
+    /// Files of this person that nobody else has yet, since when.
+    unsent: HashMap<FileId, i64>,
+    /// How much of someone's files loaded by itself today.
+    today: (i64, HashMap<Hash, u64>),
+    most: Option<u64>,
+    daily: u64,
+    each: u64,
+    /// Pictures of people and rooms that were looked for already.
+    icons: HashSet<FileId>,
+    checked: Option<Instant>,
+}
+
+pub fn folder(dir: &Path) -> PathBuf {
+    dir.join("files")
+}
+
+pub fn place(dir: &Path, id: &FileId) -> PathBuf {
+    folder(dir).join(HEXLOWER.encode(id))
+}
+
+fn half(dir: &Path, id: &FileId) -> PathBuf {
+    folder(dir).join(format!("{}.part", HEXLOWER.encode(id)))
+}
+
+fn want_name(id: &FileId) -> String {
+    format!("want {}", HEXLOWER.encode(id))
+}
+
+fn unsent_name(id: &FileId) -> String {
+    format!("unsent {}", HEXLOWER.encode(id))
+}
+
+fn id_of(hex: &str) -> Option<FileId> {
+    HEXLOWER.decode(hex.as_bytes()).ok()?.try_into().ok()
+}
+
+/// Hashes what is written on its way through.
+struct Hashing<W>(W, blake3::Hasher);
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1.update(&b[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Encrypts something into the folder of files.
+fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind) -> Res<FileRef> {
+    let key = new_key();
+    let temp = folder(dir).join(format!("{}.new", HEXLOWER.encode(&warble_crypto::random::<16>())));
+    let mut counted = Counted(from, 0);
+    let mut to = Hashing(BufWriter::new(std::fs::File::create(&temp)?), blake3::Hasher::new());
+    let done = seal(&key, &mut counted, &mut to).and_then(|()| to.flush());
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e.into());
+    }
+    let id = *to.1.finalize().as_bytes();
+    drop(to.0);
+    if counted.1 != size {
+        let _ = std::fs::remove_file(&temp);
+        return Err("the file changed while it was read".into());
+    }
+    std::fs::rename(&temp, place(dir, &id))?;
+    Ok(FileRef { id, key, size, name: name.to_owned(), kind })
+}
+
+struct Counted<R>(R, u64);
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(b)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+}
+
+pub fn seal_bytes(dir: &Path, b: &[u8], name: &str) -> Res<FileRef> {
+    seal_from(dir, b, b.len() as u64, name, FileKind::default())
+}
+
+/// Reads a file that is here into memory.
+pub fn open_file(dir: &Path, f: &FileRef) -> Res<Vec<u8>> {
+    let mut out = Vec::with_capacity(f.size.min(SMALL * 4) as usize);
+    open(&f.key, BufReader::new(std::fs::File::open(place(dir, &f.id))?), &mut out)?;
+    Ok(out)
+}
+
+/// Reads any part of a file that is here, without opening the rest.
+pub struct Reader {
+    file: Mutex<(std::fs::File, u64, Vec<u8>)>,
+    pieces: Pieces,
+    size: u64,
+}
+
+impl Reader {
+    pub fn open(dir: &Path, f: &FileRef) -> Res<Self> {
+        let file = std::fs::File::open(place(dir, &f.id))?;
+        Ok(Self { file: Mutex::new((file, u64::MAX, vec![])), pieces: Pieces::new(&f.key), size: f.size })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Fills as much of `to` as the piece at this place holds.
+    pub fn read_at(&self, at: u64, to: &mut [u8]) -> std::io::Result<usize> {
+        if at >= self.size || to.is_empty() {
+            return Ok(0);
+        }
+        let mut s = self.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (file, open, piece) = &mut *s;
+        let n = at / PIECE as u64;
+        if *open != n {
+            *open = u64::MAX;
+            piece.clear();
+            file.seek(SeekFrom::Start(n * SEALED_PIECE as u64))?;
+            file.take(SEALED_PIECE as u64).read_to_end(piece)?;
+            let last = n == (self.size - 1) / PIECE as u64;
+            self.pieces.open(n, last, piece).map_err(std::io::Error::other)?;
+            *open = n;
+        }
+        let from = piece.get((at % PIECE as u64) as usize..).unwrap_or_default();
+        let len = from.len().min(to.len());
+        to[..len].copy_from_slice(&from[..len]);
+        Ok(len)
+    }
+}
+
+/// Decrypts a file that is here to somewhere else. It never replaces anything: if the name is taken, the new file gets
+/// a number. Gives back where it went.
+pub fn open_file_to(dir: &Path, f: &FileRef, to: &Path) -> Res<PathBuf> {
+    let from = BufReader::new(std::fs::File::open(place(dir, &f.id))?);
+    let (file, path) = create_new(to)?;
+    let mut out = BufWriter::new(file);
+    if let Err(e) = open(&f.key, from, &mut out).and_then(|()| out.flush()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e.into());
+    }
+    drop(out);
+    from_the_internet(&path);
+    Ok(path)
+}
+
+/// A name that is safe on any system. Whoever sent a file picked its name, so it may try to be a path, or to look like
+/// another kind of file.
+pub fn plain_name(name: &str) -> String {
+    const NEVER: [&str; 6] = ["con", "prn", "aux", "nul", "com", "lpt"];
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let last: String = crate::people::clean(last, 1000)
+        .chars()
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    let last = last.trim_end_matches(['.', ' ']);
+    let (stem, end) = last.rsplit_once('.').map_or((last, String::new()), |(s, e)| (s, format!(".{e}")));
+    let (stem, end) = if end.chars().count() > 20 { (last, String::new()) } else { (stem, end) };
+    let first = last.split('.').next().unwrap_or_default().to_lowercase();
+    let device = NEVER.contains(&&*first)
+        || first.len() == 4 && first.ends_with(|c: char| c.is_ascii_digit()) && NEVER.contains(&&first[..3]);
+    let stem: String = stem.chars().take(120).collect();
+    match (stem.is_empty() && end.is_empty(), device) {
+        (true, _) => "file".into(),
+        (_, true) => format!("_{stem}{end}"),
+        _ => format!("{stem}{end}"),
+    }
+}
+
+fn create_new(to: &Path) -> io::Result<(std::fs::File, PathBuf)> {
+    let stem = to.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let end = to.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut path = to.to_owned();
+    for n in 2..1000 {
+        match std::fs::File::create_new(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                path = to.with_file_name(format!("{stem} ({n}){end}"))
+            }
+            r => return Ok((r?, path)),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// Marks a file as downloaded, so that the system runs its usual checks when someone opens it.
+fn from_the_internet(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let now = clock() / 1000;
+        let _ = xattr::set(path, "com.apple.quarantine", format!("0083;{now:x};Warble;").as_bytes());
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = path;
+}
+
+impl Files {
+    pub fn new(store: &Store) -> Res<Self> {
+        let wants = store.all::<Want>("want ")?;
+        let unsent = store.all::<i64>("unsent ")?;
+        let id = |n: &str| n.split_once(' ').and_then(|(_, h)| id_of(h));
+        Ok(Self {
+            waiting: HashSet::new(),
+            wants: wants.into_iter().filter_map(|(n, w)| Some((id(&n)?, w))).collect(),
+            coming: HashMap::new(),
+            without: HashMap::new(),
+            saves: HashMap::new(),
+            unsent: unsent.into_iter().filter_map(|(n, t)| Some((id(&n)?, t))).collect(),
+            today: store.get("today")?.unwrap_or_default(),
+            most: store.get("space")?.unwrap_or_default(),
+            daily: store.get("daily")?.unwrap_or(DAILY),
+            each: store.get("each")?.unwrap_or(SMALL),
+            icons: HashSet::new(),
+            checked: None,
+        })
+    }
+
+    /// Whether nobody else has this file of ours yet.
+    pub fn is_unsent(&self, id: &FileId) -> bool {
+        self.unsent.contains_key(id)
+    }
+}
+
+/// The files that something in a chat brings along.
+pub fn files_in(what: &What) -> Vec<&FileRef> {
+    fn file(g: &Given) -> Option<&FileRef> {
+        if let Given::File(f) = g { Some(f) } else { None }
+    }
+    match what {
+        What::Say { files, ask, .. } => files.iter().chain(ask.iter().filter_map(|a| a.picture.as_ref())).collect(),
+        What::EditAsk { ask, .. } => ask.picture.iter().collect(),
+        What::Answer { values, .. } => values.iter().filter_map(file).collect(),
+        What::Command { values, .. } => values.iter().map(|(_, g)| g).filter_map(file).collect(),
+        _ => vec![],
+    }
+}
+
+impl Node {
+    // ---- files of messages ----
+
+    /// Someone said something, which may come with files.
+    pub fn note_files(&mut self, room: &Hash, message: &Hash, who: &Hash, what: &What) -> Res {
+        let files = files_in(what);
+        if files.is_empty() {
+            return Ok(());
+        }
+        let n = self.places[room].room.n;
+        let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
+        for f in files {
+            let known = self.store.file(&f.id)?.is_some();
+            self.store.save_file(f, who, n, self.now)?;
+            if known || *who == self.me.id {
+                continue;
+            }
+            let bot = self.account.bot.is_some();
+            let used = self.used_today(who);
+            if f.size <= self.files.each && (bot || used + f.size <= self.files.daily) && !self.is_blocked(who) {
+                *self.files.today.1.entry(*who).or_default() += f.size;
+                self.store.set("today", &self.files.today)?;
+                self.want(f, who, room, false)?;
+            }
+        }
+        self.store.set(&format!("files {n} {}", message.hex()), &ids)?;
+        Ok(())
+    }
+
+    fn used_today(&mut self, who: &Hash) -> u64 {
+        let day = clock().div_euclid(86_400_000);
+        if self.files.today.0 != day {
+            self.files.today = (day, HashMap::new());
+        }
+        self.files.today.1.get(who).copied().unwrap_or(0)
+    }
+
+    /// The files of messages that were deleted go too, from this device and for good.
+    pub fn sweep_files(&mut self, room: &Hash) -> Res {
+        let Some(n) = self.places.get(room).map(|p| p.room.n) else { return Ok(()) };
+        for (name, ids) in self.store.all::<Vec<FileId>>(&format!("files {n} "))? {
+            let Some(h) = name.rsplit_once(' ').and_then(|(_, h)| crate::own::hash(h)) else { continue };
+            if self.store.op(n, &h)?.is_some_and(|o| o.what.is_none()) {
+                for id in ids {
+                    self.forget_file(&id)?;
+                }
+                self.store.unset(&name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything of a room that is being deleted.
+    pub fn drop_files_of(&mut self, n: i64) -> Res {
+        for f in self.store.files()? {
+            if f.room == n {
+                self.forget_file(&f.file.id)?;
+            }
+        }
+        for (name, _) in self.store.all::<Vec<FileId>>(&format!("files {n} "))? {
+            self.store.unset(&name)?;
+        }
+        Ok(())
+    }
+
+    fn forget_file(&mut self, id: &FileId) -> Res {
+        self.stop_file(id);
+        self.unwant(id)?;
+        self.sent_file(id)?;
+        self.store.drop_file(id)?;
+        let _ = std::fs::remove_file(place(&self.dir, id));
+        self.dirty.files = true;
+        Ok(())
+    }
+
+    /// Notes a file that this device made itself.
+    pub fn own_file(&mut self, f: &FileRef) -> Res {
+        let n = self.places.get(&self.account.own).map_or(0, |p| p.room.n);
+        self.store.save_file(f, &self.me.id, n, self.now)?;
+        self.store.set_file_here(&f.id, true, self.now)?;
+        self.dirty.files = true;
+        Ok(())
+    }
+
+    /// The icon of a room and its emoji.
+    pub fn want_room(&mut self, room: &Hash) -> Res {
+        let Some(l) = self.list(room) else { return Ok(()) };
+        let (icon, by) = (l.settings.icon.clone(), self.me.id);
+        let emoji: Vec<(FileRef, Hash)> = l.emoji.values().cloned().collect();
+        self.want_icon(&icon, &by, room)?;
+        emoji.iter().try_for_each(|(f, by)| self.want_small(f, by, room))
+    }
+
+    /// Someone's picture, a room's, or an emoji. Those always load.
+    pub fn want_icon(&mut self, i: &Icon, who: &Hash, room: &Hash) -> Res {
+        let Icon::File(f) = i else { return Ok(()) };
+        self.want_small(f, who, room)
+    }
+
+    pub fn want_small(&mut self, f: &FileRef, who: &Hash, room: &Hash) -> Res {
+        if f.size > ICON
+            || !self.files.icons.insert(f.id)
+            || self.store.file(&f.id)?.is_some_and(|s| s.here)
+            || self.files.wants.contains_key(&f.id)
+        {
+            return Ok(());
+        }
+        let own = self.places.get(&self.account.own).map_or(0, |p| p.room.n);
+        self.store.save_file(f, who, own, self.now)?;
+        self.want(f, who, room, false)
+    }
+
+    fn want(&mut self, f: &FileRef, by: &Hash, room: &Hash, asked: bool) -> Res {
+        let w = Want { by: *by, room: *room, asked };
+        self.store.set(&want_name(&f.id), &w)?;
+        self.files.wants.insert(f.id, w);
+        self.look_for_files(None);
+        Ok(())
+    }
+
+    fn unwant(&mut self, id: &FileId) -> Res {
+        if self.files.wants.remove(id).is_some() {
+            self.store.unset(&want_name(id))?;
+        }
+        Ok(())
+    }
+
+    fn stop_file(&mut self, id: &FileId) {
+        if let Some(c) = self.files.coming.remove(id) {
+            c.task.abort();
+        }
+        let _ = std::fs::remove_file(half(&self.dir, id));
+    }
+
+    // ---- getting them ----
+
+    pub fn get_file(&mut self, chat: &Hash, id: &FileId) -> Res {
+        let room = self.chat_room(chat).ok_or("there is no such chat")?;
+        let s = self.store.file(id)?.ok_or("there is no such file")?;
+        if s.here {
+            self.store.set_file_here(id, true, self.now)?;
+            self.tell(Event::File { id: *id, saved: None });
+            return Ok(());
+        }
+        if fs4::available_space(&self.dir).unwrap_or(u64::MAX) < sealed_size(s.file.size) + SPARE {
+            return Err("There isn't enough free space on this disk for the file.".into());
+        }
+        self.files.without.retain(|(f, _), _| f != id);
+        self.dirty.chats.insert(room);
+        self.want(&s.file, &s.by, &room, true)
+    }
+
+    pub fn save_file(&mut self, chat: &Hash, id: &FileId, to: PathBuf) -> Res {
+        let s = self.store.file(id)?.ok_or("there is no such file")?;
+        if !s.here {
+            self.files.saves.entry(*id).or_default().push(to);
+            return self.get_file(chat, id);
+        }
+        self.store.set_file_here(id, true, self.now)?;
+        self.save_to(s.file, to);
+        Ok(())
+    }
+
+    fn save_to(&self, f: FileRef, to: PathBuf) {
+        let (dir, out) = (self.dir.clone(), self.out.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = out.send(match open_file_to(&dir, &f, &to) {
+                Ok(p) => Event::File { id: f.id, saved: Some(p) },
+                Err(e) => Event::Refused(e.to_string()),
+            });
+        });
+    }
+
+    /// Devices in a room that may have a file and haven't said that they don't.
+    fn holders(&self, id: &FileId, room: &Hash) -> Vec<Hash> {
+        let mut all = self.linked_in(room);
+        all.retain(|d| self.files.without.get(&(*id, *d)).is_none_or(|t| t.elapsed() > Duration::from_secs(60)));
+        all
+    }
+
+    /// Asks someone for whatever is still missing.
+    pub fn look_for_files(&mut self, new: Option<&Hash>) {
+        if let Some(d) = new {
+            self.files.without.retain(|(_, w), _| w != d);
+        }
+        let mut wants: Vec<(FileId, Want)> = self.files.wants.iter().map(|(i, w)| (*i, w.clone())).collect();
+        wants.sort_by_key(|(_, w)| !w.asked);
+        for (id, w) in wants {
+            if self.files.coming.len() >= AT_ONCE {
+                return;
+            }
+            if self.files.coming.contains_key(&id) {
+                continue;
+            }
+            let mut from = self.holders(&id, &w.room);
+            // Whoever sent it is the likeliest to have it, and a short way is better than a long one.
+            from.sort_by_key(|d| {
+                let l = self.net.link(d);
+                let sender = self.known.get(d).is_some_and(|k| k.person == w.by);
+                (!sender, l.as_ref().is_some_and(warble_net::Link::is_relayed), l.map(|l| l.rtt()))
+            });
+            let Some(d) = from.first().copied() else { continue };
+            let big = self.store.file(&id).ok().flatten().is_none_or(|s| s.file.size > SMALL);
+            let Some(l) = self.net.link(&d) else { continue };
+            if big && l.is_relayed() && !self.may_carry(&d) {
+                continue;
+            }
+            let Ok(Some(s)) = self.store.file(&id) else { continue };
+            let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
+            let task = tokio::spawn(async move {
+                let j = jobs.clone();
+                let r = fetch(&dir, &l, &s.file, move |got| {
+                    j.run(move |n| {
+                        if let Some(c) = n.files.coming.get_mut(&id) {
+                            c.got = got;
+                            n.show_file(&id);
+                        }
+                    });
+                });
+                let r = r.await;
+                jobs.run(move |n| {
+                    if let Err(e) = n.file_came(&id, &d, r) {
+                        tracing::warn!("a file couldn't be noted: {e}");
+                    }
+                });
+            });
+            self.files.coming.insert(id, Coming { from: d, got: 0, task: task.abort_handle() });
+            self.show_file(&id);
+        }
+    }
+
+    /// Big files don't go over the public relays, because those are for everyone.
+    fn may_carry(&self, d: &Hash) -> bool {
+        let Some(k) = self.known.get(d) else { return false };
+        self.places.values().any(|p| {
+            let l = p.room.list();
+            !l.settings.relay.is_empty() && l.members.contains_key(&k.person)
+        })
+    }
+
+    fn show_file(&mut self, id: &FileId) {
+        if let Some(w) = self.files.wants.get(id) {
+            self.dirty.chats.insert(w.room);
+        }
+    }
+
+    fn file_came(&mut self, id: &FileId, d: &Hash, r: Res<Came>) -> Res {
+        self.files.coming.remove(id);
+        let want = self.files.wants.get(id).cloned();
+        match r {
+            Ok(Came::All) => {
+                self.store.set_file_here(id, true, self.now)?;
+                self.show_file(id);
+                self.unwant(id)?;
+                self.dirty.files = true;
+                self.dirty.everyone |=
+                    want.as_ref().is_some_and(|w| self.places.get(&w.room).is_none_or(|p| p.kind == Kind::Own));
+                for to in self.files.saves.remove(id).unwrap_or_default() {
+                    if let Some(s) = self.store.file(id)? {
+                        self.save_to(s.file, to);
+                    }
+                }
+                self.tell(Event::File { id: *id, saved: None });
+                self.file_for_program(id);
+            }
+            Ok(Came::NotThere) => {
+                self.files.without.insert((*id, *d), Instant::now());
+                self.show_file(id);
+            }
+            Err(e) => {
+                tracing::debug!("a file didn't come: {e}");
+                self.files.without.insert((*id, *d), Instant::now());
+                self.show_file(id);
+            }
+        }
+        self.look_for_files(None);
+        Ok(())
+    }
+
+    /// A link went away. Files that were coming over it are asked for elsewhere.
+    pub fn files_lost(&mut self, d: &Hash) {
+        self.files.without.retain(|(_, w), _| w != d);
+        let lost: Vec<FileId> = self.files.coming.iter().filter(|(_, c)| c.from == *d).map(|(i, _)| *i).collect();
+        for id in lost {
+            if let Some(c) = self.files.coming.remove(&id) {
+                c.task.abort();
+            }
+            self.show_file(&id);
+        }
+        self.look_for_files(None);
+    }
+
+    /// Where a file is, for the chat.
+    pub fn have(&self, f: &FileRef, room: &Hash) -> Have {
+        if self.store.file(&f.id).ok().flatten().is_some_and(|s| s.here) {
+            return Have::Here;
+        }
+        if let Some(c) = self.files.coming.get(&f.id) {
+            let from = self.known.get(&c.from).map_or(c.from, |k| k.person);
+            return Have::Coming(from, c.got as f32 / sealed_size(f.size).max(1) as f32);
+        }
+        if self.holders(&f.id, room).is_empty() { Have::Nowhere } else { Have::There }
+    }
+
+    // ---- giving them ----
+
+    pub fn on_asked(&mut self, d: &Hash, what: &[u8], r: Request) {
+        let (id, from) = match unpack::<Wanted>(what) {
+            Ok(Wanted::File { id, from }) => (id, from),
+            Ok(Wanted::Paper(p)) => return self.give_paper(p, r),
+            Err(_) => return,
+        };
+        let here = self.store.file(&id).ok().flatten().is_some_and(|s| s.here);
+        let path = here.then(|| place(&self.dir, &id));
+        let own = self.known.get(d).is_none_or(|k| k.person == self.me.id) || self.is_beside(d);
+        let (net, hub, jobs) = (self.net.clone(), self.hub.clone(), self.jobs.clone());
+        tokio::spawn(async move {
+            let Request { mut send, .. } = r;
+            let file = match path {
+                Some(p) => tokio::fs::File::open(p).await.ok(),
+                None => None,
+            };
+            let Some(mut f) = file else {
+                let _ = send.write_all(&[0]).await;
+                let _ = send.finish();
+                return;
+            };
+            let all = async {
+                send.write_all(&[1]).await.map_err(io::Error::other)?;
+                f.seek(SeekFrom::Start(from)).await?;
+                let mut b = vec![0; 64 * 1024];
+                loop {
+                    let n = f.read(&mut b).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    // A file waits as soon as it would hold up someone's voice.
+                    while hub.is_busy() && net.links().iter().any(|l| l.delay() > Duration::from_millis(40)) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    send.write_all(&b[..n]).await.map_err(io::Error::other)?;
+                }
+                send.finish().map_err(io::Error::other)?;
+                send.stopped().await.map_err(io::Error::other)?;
+                Ok::<_, io::Error>(())
+            };
+            if all.await.is_ok() && !own {
+                jobs.run(move |n| {
+                    let _ = n.sent_file(&id);
+                });
+            }
+        });
+    }
+
+    /// Someone else has a file of this person now.
+    fn sent_file(&mut self, id: &FileId) -> Res {
+        if self.files.unsent.remove(id).is_some() {
+            self.store.unset(&unsent_name(id))?;
+            if let Some(s) = self.store.file(id)? {
+                let room = self.places.iter().find(|(_, p)| p.room.n == s.room).map(|(id, _)| *id);
+                self.dirty.chats.extend(room);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- sending them ----
+
+    /// Encrypts files, then sends the message that goes with them.
+    pub fn attach_files(&self, files: Vec<Attach>, then: impl FnOnce(&mut Self, Vec<FileRef>) -> Res + Send + 'static) {
+        self.try_files(files, move |n, list| {
+            if let Err(e) = list.and_then(|l| then(n, l)) {
+                n.tell(Event::Refused(e.to_string()));
+            }
+        });
+    }
+
+    /// The same, for whoever wants to know what went wrong.
+    pub fn try_files(&self, files: Vec<Attach>, then: impl FnOnce(&mut Self, Res<Vec<FileRef>>) + Send + 'static) {
+        let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
+        tokio::task::spawn_blocking(move || {
+            let done: Res<Vec<FileRef>> = files.into_iter().map(|a| attach(&dir, a)).collect();
+            jobs.run(move |n| {
+                let list = done.and_then(|list| {
+                    list.iter().try_for_each(|f| n.own_file(f))?;
+                    Ok(list)
+                });
+                then(n, list);
+            });
+        });
+    }
+
+    /// Encrypts the files among what someone filled in, then goes on.
+    pub fn put_in(
+        &mut self,
+        values: Vec<Put>,
+        then: impl FnOnce(&mut Self, Vec<Given>) -> Res + Send + 'static,
+    ) -> Res {
+        let files: Vec<Attach> =
+            values.iter().filter_map(|p| if let Put::File(a) = p { Some(a.clone()) } else { None }).collect();
+        let fill = move |files: Vec<FileRef>| {
+            let mut files = files.into_iter();
+            let given = values.into_iter().map(|p| match p {
+                Put::Is(g) => g,
+                Put::File(_) => files.next().map(Given::File).unwrap_or_default(),
+            });
+            given.collect()
+        };
+        if files.is_empty() {
+            return then(self, fill(vec![]));
+        }
+        self.attach_files(files, move |n, files| then(n, fill(files)));
+        Ok(())
+    }
+
+    /// Notes which chat files of this person went to.
+    pub fn sent_with(&mut self, room: &Hash, message: &Hash, files: &[FileRef]) -> Res {
+        let Some(n) = self.places.get(room).map(|p| p.room.n) else { return Ok(()) };
+        if files.is_empty() {
+            return Ok(());
+        }
+        for f in files {
+            self.store.drop_file(&f.id)?;
+            self.store.save_file(f, &self.me.id, n, self.now)?;
+            self.store.set_file_here(&f.id, true, self.now)?;
+            if f.size <= SMALL {
+                self.files.unsent.insert(f.id, self.now);
+                self.store.set(&unsent_name(&f.id), &self.now)?;
+            }
+        }
+        let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
+        self.store.set(&format!("files {n} {}", message.hex()), &ids)?;
+        self.dirty.files = true;
+        Ok(())
+    }
+
+    // ---- space ----
+
+    pub fn files_tick(&mut self) -> Res {
+        if !self.files.wants.is_empty() {
+            self.look_for_files(None);
+        }
+        // Whoever has the message but doesn't load the file by itself is no reason to say that it waits forever.
+        let late: Vec<FileId> =
+            self.files.unsent.iter().filter(|(_, t)| self.now - **t > 90_000).map(|(i, _)| *i).collect();
+        for id in late {
+            let room = self.store.file(&id)?.map(|s| s.room);
+            let room = room.and_then(|n| self.places.iter().find(|(_, p)| p.room.n == n).map(|(id, _)| *id));
+            match room {
+                Some(r) if self.linked_in(&r).iter().all(|d| self.is_beside(d)) => {}
+                _ => self.sent_file(&id)?,
+            }
+        }
+        if self.files.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.files.checked = Some(Instant::now());
+            self.make_space()?;
+        }
+        Ok(())
+    }
+
+    /// Clears the oldest files of whoever takes up the most, once the disk is nearly full or they take more than they
+    /// may. What this person sent stays.
+    fn make_space(&mut self) -> Res {
+        let free = fs4::available_space(&self.dir).unwrap_or(u64::MAX);
+        let all = fs4::total_space(&self.dir).unwrap_or(0);
+        let tight = (all / 10).saturating_sub(free);
+        let mut files: Vec<_> = self.store.files()?.into_iter().filter(|f| f.here).collect();
+        let used: u64 = files.iter().map(|f| sealed_size(f.file.size)).sum();
+        let much = self.files.most.map_or(0, |m| used.saturating_sub(m));
+        let mut over = tight.max(much);
+        if over == 0 {
+            return Ok(());
+        }
+        if much == 0 {
+            // A file that was just opened doesn't vanish because something else fills the disk.
+            files.retain(|f| self.now - f.used > 60 * 60_000);
+        }
+        files.retain(|f| f.by != self.me.id && f.file.size > 0 && f.room != self.places[&self.account.own].room.n);
+        files.sort_by_key(|f| std::cmp::Reverse(f.used));
+        let mut each: HashMap<Hash, u64> = HashMap::new();
+        for f in &files {
+            *each.entry(f.by).or_default() += sealed_size(f.file.size);
+        }
+        while over > 0 {
+            let Some((who, _)) = each.iter().max_by_key(|(_, n)| **n).map(|(w, n)| (*w, *n)) else { break };
+            let Some(i) = files.iter().rposition(|f| f.by == who) else {
+                each.remove(&who);
+                continue;
+            };
+            let f = files.remove(i);
+            let size = sealed_size(f.file.size);
+            self.clear_file(&f.file.id)?;
+            *each.entry(who).or_default() -= size;
+            over = over.saturating_sub(size);
+        }
+        Ok(())
+    }
+
+    /// Takes a file off this disk. The chat still shows where it was, and it can be loaded again.
+    pub fn clear_file(&mut self, id: &FileId) -> Res {
+        self.store.set_file_here(id, false, self.now)?;
+        let _ = std::fs::remove_file(place(&self.dir, id));
+        if let Some(s) = self.store.file(id)? {
+            self.dirty.chats.extend(self.places.iter().find(|(_, p)| p.room.n == s.room).map(|(i, _)| *i));
+        }
+        self.dirty.files = true;
+        Ok(())
+    }
+
+    pub fn set_space(&mut self, most: Option<u64>, daily: u64, each: u64) -> Res {
+        (self.files.most, self.files.daily, self.files.each, self.files.checked) = (most, daily, each, None);
+        self.store.set("each", &each)?;
+        self.store.set("space", &most)?;
+        Ok(self.store.set("daily", &daily)?)
+    }
+
+    pub fn file_uses(&self) -> Res<Vec<FileUse>> {
+        let rooms: HashMap<i64, Hash> = self.places.iter().map(|(id, p)| (p.room.n, *id)).collect();
+        let own = self.account.own;
+        let all = self.store.files()?.into_iter().filter(|f| f.here);
+        let all = all.filter_map(|f| {
+            let room = *rooms.get(&f.room)?;
+            (room != own).then_some(FileUse { file: f.file, by: f.by, room, used: f.used })
+        });
+        Ok(all.collect())
+    }
+}
+
+fn attach(dir: &Path, a: Attach) -> Res<FileRef> {
+    let f = std::fs::File::open(&a.path)?;
+    let size = f.metadata()?.len();
+    seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind)
+}
+
+enum Came {
+    All,
+    NotThere,
+}
+
+/// Loads a file from another device, going on where an earlier try stopped.
+async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)) -> Res<Came> {
+    let size = sealed_size(f.size);
+    let part = half(dir, &f.id);
+    let mut got = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
+    // Whole pieces only, so that what is there makes sense.
+    got = (got.min(size) / SEALED_PIECE as u64) * SEALED_PIECE as u64;
+    if got == size {
+        got = 0;
+    }
+    let mut r = l.ask(&pack(&Wanted::File { id: f.id, from: got }), PRIORITY).await?;
+    let mut there = [0];
+    let slow = || Fail::from("nothing came for too long");
+    let first = tokio::time::timeout(Duration::from_secs(20), r.recv.read_exact(&mut there)).await;
+    first.map_err(|_| slow())?.map_err(io::Error::other)?;
+    if there != [1] {
+        return Ok(Came::NotThere);
+    }
+    let mut file = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).await?;
+    file.set_len(got).await?;
+    file.seek(SeekFrom::Start(got)).await?;
+    let mut told = Instant::now();
+    let mut b = vec![0; 64 * 1024];
+    while got < size {
+        let most = b.len().min((size - got) as usize);
+        let n = tokio::time::timeout(Duration::from_secs(60), r.recv.read(&mut b[..most])).await;
+        let n = n.map_err(|_| slow())?.map_err(io::Error::other)?;
+        let Some(n) = n.filter(|n| *n > 0) else { break };
+        file.write_all(&b[..n]).await?;
+        got += n as u64;
+        if told.elapsed() > Duration::from_millis(200) {
+            told = Instant::now();
+            tell(got);
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    if got < size {
+        return Err("the other side stopped halfway".into());
+    }
+    let (to, id) = (place(dir, &f.id), f.id);
+    tokio::task::spawn_blocking(move || {
+        let mut h = blake3::Hasher::new();
+        let mut from = std::fs::File::open(&part)?;
+        from.rewind()?;
+        io::copy(&mut from, &mut h)?;
+        if *h.finalize().as_bytes() != id {
+            let _ = std::fs::remove_file(&part);
+            return Err(Fail::from("the file is not what it should be"));
+        }
+        std::fs::rename(&part, &to)?;
+        Ok(Came::All)
+    })
+    .await
+    .map_err(|e| Fail::Said(e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_stay_in_their_folder() {
+        for (from, to) in [
+            ("notes.txt", "notes.txt"),
+            ("../../.bashrc", ".bashrc"),
+            ("C:\\Windows\\x.dll", "x.dll"),
+            ("..", "file"),
+            ("", "file"),
+            ("a:b?.txt", "a_b_.txt"),
+            ("nul.txt", "_nul.txt"),
+            ("COM1", "_COM1"),
+            ("company.txt", "company.txt"),
+            ("photo\u{202e}gpj.exe", "photogpj.exe"),
+            ("end. . ", "end"),
+        ] {
+            assert_eq!(plain_name(from), to);
+        }
+        assert_eq!(plain_name(&format!("{}.png", "é".repeat(500))).chars().count(), 124);
+    }
+
+    #[test]
+    fn files_come_back_and_never_replace() {
+        let dir = std::env::temp_dir().join(format!("warble-files-{}", std::process::id()));
+        std::fs::create_dir_all(folder(&dir)).unwrap();
+        let f = seal_bytes(&dir, b"hello", "a.txt").unwrap();
+        assert_eq!(open_file(&dir, &f).unwrap(), b"hello");
+        assert_ne!(std::fs::read(place(&dir, &f.id)).unwrap(), b"hello");
+        let to = dir.join("a.txt");
+        assert_eq!(open_file_to(&dir, &f, &to).unwrap(), to);
+        assert_eq!(open_file_to(&dir, &f, &to).unwrap(), dir.join("a (2).txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

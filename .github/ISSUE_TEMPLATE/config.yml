@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/pjs/warble/discussions
+    about: For help, and for anything that is neither a bug nor an idea.
+  - name: Report a security problem
+    url: https://github.com/pjs/warble/security/advisories/new
+    about: Only the maintainer sees it. Please don't open an issue for it.

@@ -1,0 +1,32 @@
+[package]
+name = "warble-crypto"
+description = "Keys, signatures and encryption for Warble, put together from published standards"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+argon2 = "0.6"
+aws-lc-rs = "1.20"
+bip39 = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+data-encoding = "2"
+libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["std", "mldsa87"] }
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["std", "mlkem1024"] }
+openmls = { version = "0.10", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "0.7", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "0.5", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_memory_storage = { version = "0.7", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "0.7", features = ["draft-ietf-mls-pq-ciphersuites"] }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+serde = { version = "1", features = ["derive", "rc"] }
+sframe = "2.1"
+slh-dsa = { version = "0.2", default-features = false, features = ["alloc"] }
+thiserror = "2"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[lints]
+workspace = true

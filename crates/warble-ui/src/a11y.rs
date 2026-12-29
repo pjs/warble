@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Describes the screen to screen readers, and does what they ask.
+
+use accesskit::{
+    Action, ActionData, ActionRequest, Live, Node as Told, NodeId, Rect as Bounds, Role, TextDirection, TextPosition,
+    TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
+};
+
+use crate::cx::Cx;
+use crate::el::{Body, On};
+use crate::tree::{Node, flag};
+use crate::ui::Ui;
+
+const ROOT: NodeId = NodeId(1);
+
+fn role<S>(n: &Node<S>) -> Role {
+    if let Some(r) = n.attr("role") {
+        return match r {
+            "alert" => Role::Alert,
+            "button" => Role::Button,
+            "checkbox" => Role::CheckBox,
+            "dialog" => Role::Dialog,
+            "group" => Role::Group,
+            "img" => Role::Image,
+            "link" => Role::Link,
+            "list" => Role::List,
+            "listbox" => Role::ListBox,
+            "listitem" => Role::ListItem,
+            "log" => Role::Log,
+            "menu" => Role::Menu,
+            "menuitem" => Role::MenuItem,
+            "menuitemcheckbox" => Role::MenuItemCheckBox,
+            "menuitemradio" => Role::MenuItemRadio,
+            "meter" => Role::Meter,
+            "option" => Role::ListBoxOption,
+            "progressbar" => Role::ProgressIndicator,
+            "radio" => Role::RadioButton,
+            "radiogroup" => Role::RadioGroup,
+            "search" => Role::SearchInput,
+            "status" => Role::Status,
+            "switch" => Role::Switch,
+            "tab" => Role::Tab,
+            "tablist" => Role::TabList,
+            "toolbar" => Role::Toolbar,
+            "tooltip" => Role::Tooltip,
+            _ => Role::GenericContainer,
+        };
+    }
+    match (n.tag, &n.body) {
+        ("button", _) => Role::Button,
+        ("nav", _) => Role::Navigation,
+        ("main", _) => Role::Main,
+        ("header", _) => Role::Header,
+        ("h1" | "h2" | "h3", _) => Role::Heading,
+        ("p", _) => Role::Paragraph,
+        (_, Body::Slider { .. }) => Role::Slider,
+        (_, Body::Field(f)) if f.secret => Role::PasswordInput,
+        (_, Body::Field(f)) if f.multiline => Role::MultilineTextInput,
+        (_, Body::Field(_)) => Role::TextInput,
+        (_, Body::Picture { .. } | Body::Video { .. }) if n.attr("aria-label").is_some() => Role::Image,
+        _ => Role::GenericContainer,
+    }
+}
+
+impl<S> Ui<S> {
+    fn words(&self, i: usize, out: &mut String) {
+        let n = &self.tree.nodes[i];
+        if n.attr("aria-hidden").is_some() {
+            return;
+        }
+        if let Some(t) = &n.text {
+            out.push_str(t);
+        } else if let Some(l) = n.attr("aria-label") {
+            out.push_str(l);
+        } else {
+            for &k in &n.kids {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                self.words(k as usize, out);
+            }
+        }
+    }
+
+    /// Everything on the screen, the way a screen reader wants it.
+    pub fn told(&self, name: &str, scale: f64) -> TreeUpdate {
+        let mut nodes = Vec::new();
+        let mut root = Told::new(Role::Window);
+        root.set_label(name);
+        root.set_bounds(Bounds::new(0.0, 0.0, f64::from(self.size.0) * scale, f64::from(self.size.1) * scale));
+        if !self.tree.nodes.is_empty() {
+            let mut kids = Vec::new();
+            self.tell_node(0, scale, &mut nodes, &mut kids, false);
+            root.set_children(kids);
+        }
+        nodes.push((ROOT, root));
+        let focus = self.focus.filter(|f| nodes.iter().any(|(id, _)| id.0 == *f)).map_or(ROOT, NodeId);
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo { root: ROOT, toolkit_name: Some("Warble".into()), toolkit_version: None }),
+            tree_id: TreeId::ROOT,
+            focus,
+        }
+    }
+
+    fn tell_node(&self, i: usize, scale: f64, nodes: &mut Vec<(NodeId, Told)>, up: &mut Vec<NodeId>, whole: bool) {
+        let n = &self.tree.nodes[i];
+        if n.attr("aria-hidden").is_some() || n.has(flag::INERT) || !n.seen {
+            return;
+        }
+        let r = n.rect;
+        let k = |v: f32| f64::from(v) * scale;
+        let bounds = Bounds::new(k(r.x), k(r.y), k(r.right()), k(r.bottom()));
+        if let Some(text) = &n.text {
+            if whole || text.trim().is_empty() {
+                return;
+            }
+            let mut t = Told::new(Role::Label);
+            t.set_value(text.to_string());
+            t.set_bounds(bounds);
+            nodes.push((NodeId(n.id), t));
+            up.push(NodeId(n.id));
+            return;
+        }
+        let role = role(n);
+        let plain = role == Role::GenericContainer && n.attr("aria-label").is_none() && !n.takes_focus();
+        if plain {
+            // Boxes that only hold others are left out.
+            for &c in &n.kids {
+                self.tell_node(c as usize, scale, nodes, up, whole);
+            }
+            return;
+        }
+        let mut t = Told::new(role);
+        t.set_bounds(bounds);
+        let named = matches!(
+            role,
+            Role::Button
+                | Role::Link
+                | Role::MenuItem
+                | Role::MenuItemCheckBox
+                | Role::MenuItemRadio
+                | Role::RadioButton
+                | Role::Switch
+                | Role::CheckBox
+                | Role::Tab
+                | Role::ListBoxOption
+                | Role::Heading
+                | Role::Paragraph
+        );
+        let label = n.attr("aria-label").map(str::to_owned).or_else(|| {
+            named.then(|| {
+                let mut s = String::new();
+                for &c in &n.kids {
+                    if !s.is_empty() && !s.ends_with(' ') {
+                        s.push(' ');
+                    }
+                    self.words(c as usize, &mut s);
+                }
+                s.trim().to_owned()
+            })
+        });
+        let label = label.filter(|l| !l.is_empty()).or_else(|| n.attr("data-tip").map(str::to_owned));
+        if let Some(l) = label {
+            if role == Role::Paragraph { t.set_value(l) } else { t.set_label(l) }
+        }
+        if n.has(flag::DISABLED) {
+            t.set_disabled();
+        }
+        if n.takes_focus() {
+            t.add_action(Action::Focus);
+        }
+        if n.handler(On::Click).is_some() {
+            t.add_action(Action::Click);
+        }
+        if n.handler(On::Menu).is_some() {
+            t.add_action(Action::ShowContextMenu);
+        }
+        if let Some(v) = n.attr("aria-pressed").or(n.attr("aria-checked")) {
+            t.set_toggled(Toggled::from(v == "true"));
+        }
+        if let Some(v) = n.attr("aria-selected") {
+            t.set_selected(v == "true");
+        }
+        if let Some(v) = n.attr("aria-expanded") {
+            t.set_expanded(v == "true");
+        }
+        if let Some(v) = n.attr("aria-description") {
+            t.set_description(v);
+        }
+        if let Some(v) = n.attr("data-key").filter(|v| !v.is_empty()) {
+            t.set_keyboard_shortcut(v);
+        }
+        match role {
+            Role::Status | Role::Log => t.set_live(Live::Polite),
+            Role::Alert => t.set_live(Live::Assertive),
+            Role::Dialog => t.set_modal(),
+            Role::Heading => t.set_level(n.tag.as_bytes().get(1).map_or(2, |c| usize::from(c.saturating_sub(b'0')))),
+            _ => {}
+        }
+        let mut kids = Vec::new();
+        match &n.body {
+            Body::Slider { min, max, step, value } => {
+                t.set_min_numeric_value(f64::from(*min));
+                t.set_max_numeric_value(f64::from(*max));
+                t.set_numeric_value_step(f64::from(*step));
+                t.set_numeric_value(f64::from(*value));
+                t.add_action(Action::SetValue);
+                t.add_action(Action::Increment);
+                t.add_action(Action::Decrement);
+            }
+            Body::Field(f) => {
+                if !f.hint.is_empty() {
+                    t.set_placeholder(f.hint.clone());
+                    if t.label().is_none() {
+                        t.set_label(f.hint.clone());
+                    }
+                }
+                t.add_action(Action::SetValue);
+                t.add_action(Action::ReplaceSelectedText);
+                t.add_action(Action::SetTextSelection);
+                self.tell_field(i, f.secret, scale, &mut t, nodes, &mut kids);
+            }
+            _ => {}
+        }
+        for &c in &n.kids {
+            self.tell_node(c as usize, scale, nodes, &mut kids, named);
+        }
+        t.set_children(kids);
+        nodes.push((NodeId(n.id), t));
+        up.push(NodeId(n.id));
+    }
+
+    /// The lines of a text field, so a screen reader can follow the caret.
+    fn tell_field(
+        &self,
+        i: usize,
+        secret: bool,
+        scale: f64,
+        t: &mut Told,
+        nodes: &mut Vec<(NodeId, Told)>,
+        kids: &mut Vec<NodeId>,
+    ) {
+        let n = &self.tree.nodes[i];
+        let text = n.edit_text.clone().unwrap_or_default();
+        let (lines, at) = self.field_lines(i);
+        let shown = if secret { "•".repeat(text.chars().count()) } else { text };
+        t.set_value(shown.clone());
+        let line_id = |l: usize| NodeId(n.id ^ (0x9E37_79B9_7F4A_7C15u64.wrapping_mul(l as u64 + 1)));
+        let ends: Vec<usize> =
+            (0..lines.lines.len()).map(|l| lines.lines.get(l + 1).map_or(shown.len(), |x| x.range.start)).collect();
+        for (l, line) in lines.lines.iter().enumerate() {
+            let part = shown.get(line.range.start..ends[l]).unwrap_or_default();
+            let mut run = Told::new(Role::TextRun);
+            run.set_value(part);
+            run.set_character_lengths(part.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+            run.set_text_direction(TextDirection::LeftToRight);
+            let (x, y) = (f64::from(at.x) * scale, f64::from(at.y + line.top) * scale);
+            run.set_bounds(Bounds::new(x, y, x + f64::from(line.width) * scale, y + f64::from(line.height) * scale));
+            nodes.push((line_id(l), run));
+            kids.push(line_id(l));
+        }
+        let Some(e) = self.tree.keep.get(&n.id).and_then(|k| k.edit.as_ref()) else { return };
+        let spot = |at: usize| {
+            let l = lines.lines.iter().rposition(|l| l.range.start <= at).unwrap_or(0);
+            let from = lines.lines.get(l).map_or(0, |l| l.range.start);
+            TextPosition { node: line_id(l), character_index: shown.get(from..at).map_or(0, |s| s.chars().count()) }
+        };
+        if !lines.lines.is_empty() && !secret {
+            t.set_text_selection(TextSelection { anchor: spot(e.anchor), focus: spot(e.caret) });
+        }
+    }
+
+    /// Does what a screen reader asks for.
+    pub fn asked(&mut self, r: &ActionRequest, state: &mut S, now: f64) {
+        let id = r.target_node.0;
+        let Some(i) = self.tree.index(id) else { return };
+        let cx = Cx { keyboard: true, ..self.cx(now) };
+        match r.action {
+            Action::Click => {
+                if self.tree.nodes[i].takes_focus() {
+                    self.set_focus(Some(id), true, state, now);
+                }
+                self.tell(i, On::Click, cx, state);
+            }
+            Action::ShowContextMenu => {
+                self.tell(i, On::Menu, cx, state);
+            }
+            Action::Focus => self.set_focus(Some(id), true, state, now),
+            Action::Blur => self.set_focus(None, false, state, now),
+            Action::ScrollIntoView => self.reveal(i, false),
+            Action::SetValue | Action::ReplaceSelectedText => match &r.data {
+                Some(ActionData::Value(v)) => {
+                    self.set_focus(Some(id), true, state, now);
+                    if r.action == Action::SetValue
+                        && let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut())
+                    {
+                        e.pick_all();
+                    }
+                    self.type_text(v, state, now);
+                }
+                Some(ActionData::NumericValue(v)) => {
+                    self.tell(i, On::Input, Cx { value: *v as f32, ..cx }, state);
+                }
+                _ => {}
+            },
+            Action::Increment | Action::Decrement => {
+                if let Body::Slider { min, max, step, value } = self.tree.nodes[i].body {
+                    let to = if r.action == Action::Increment { value + step } else { value - step };
+                    self.tell(i, On::Input, Cx { value: to.clamp(min, max), ..cx }, state);
+                }
+            }
+            _ => {}
+        }
+        self.stale = true;
+    }
+}

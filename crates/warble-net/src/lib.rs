@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Links between PCs.
+//!
+//! [`Net`] keeps a link to every device it is told about, by whatever way works: on the same network, straight over the
+//! internet, or through a relay. Before anything else crosses a link, both sides prove with their device keys who they
+//! are, over a value that only this connection has. A device that isn't expected gets no further than that.
+
+mod door;
+mod lan;
+mod net;
+mod relay;
+
+pub use door::{Door, Talk, knock_early};
+pub use net::{Event, Here, Incoming, Link, Net, Options, Peer, Request, Way, is_private};
+pub use relay::{MemberRelay, RelaySpec};
+
+use std::sync::Arc;
+
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use rustls::NamedGroup;
+use rustls::crypto::CryptoProvider;
+
+/// The version of what devices say to each other. This build also speaks the one before, once there is one.
+pub const VERSION: u16 = 1;
+
+const LINK: &[u8] = b"warble/1";
+const DOOR: &[u8] = b"warble/door/1";
+
+/// The most one message may take.
+pub const MESSAGE: usize = 8 << 20;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the connection failed: {0}")]
+    Connection(String),
+    #[error("the connection closed")]
+    Closed,
+    #[error("the other side sent something that makes no sense")]
+    Nonsense,
+    #[error("the other side couldn't prove who it is")]
+    Stranger,
+    #[error("it took too long")]
+    TooSlow,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn failed(e: impl std::fmt::Display) -> Error {
+    Error::Connection(e.to_string())
+}
+
+/// The key exchanges this build offers. Links between devices use nothing but the first, and [`is_quantum_safe`] makes
+/// sure of it. The second is there only for relays, which see nothing but encrypted links and may not know the first.
+fn provider() -> Arc<CryptoProvider> {
+    let mut p = (*iroh_relay::tls::default_provider()).clone();
+    p.kx_groups.retain(|g| [NamedGroup::X25519MLKEM768, NamedGroup::X25519].contains(&g.name()));
+    p.kx_groups.sort_by_key(|g| g.name() != NamedGroup::X25519MLKEM768);
+    Arc::new(p)
+}
+
+/// Whether a connection was set up with X25519MLKEM768. An attacker who records it today can't open it with a quantum
+/// computer later.
+fn is_quantum_safe(c: &Connection) -> bool {
+    let data = c.handshake_data().and_then(|d| d.downcast::<noq::crypto::rustls::HandshakeData>().ok());
+    data.and_then(|d| d.negotiated_key_exchange_group) == Some(NamedGroup::X25519MLKEM768)
+}
+
+/// A value that only the two ends of this connection know.
+fn exporter(c: &Connection) -> Result<[u8; 32]> {
+    let mut out = [0; 32];
+    c.export_keying_material(&mut out, b"EXPORTER-warble", b"").map_err(|_| Error::Closed)?;
+    Ok(out)
+}
+
+async fn write_frame(s: &mut SendStream, b: &[u8]) -> Result<()> {
+    s.write_all(&(b.len() as u32).to_be_bytes()).await.map_err(failed)?;
+    s.write_all(b).await.map_err(failed)
+}
+
+async fn read_frame(r: &mut RecvStream, most: usize) -> Result<Vec<u8>> {
+    let mut n = [0; 4];
+    r.read_exact(&mut n).await.map_err(|_| Error::Closed)?;
+    let n = u32::from_be_bytes(n) as usize;
+    if n > most {
+        return Err(Error::Nonsense);
+    }
+    let mut b = vec![0; n];
+    r.read_exact(&mut b).await.map_err(|_| Error::Closed)?;
+    Ok(b)
+}
+
+/// The public half of an address key, which is what others find a device by.
+pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
+    *iroh::SecretKey::from_bytes(secret).public().as_bytes()
+}
+
+/// Where `fuzz/` puts its junk in.
+#[cfg(fuzzing)]
+pub mod junk {
+    pub fn hello(b: &[u8]) {
+        crate::net::junk(b);
+    }
+}

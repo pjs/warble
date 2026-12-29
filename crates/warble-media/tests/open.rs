@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Opens real files in a real, locked-down helper. The helper is this same program, started again, which is why it
+//! brings its own `main`.
+
+use std::io::{Cursor, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use image::{Delay, DynamicImage, Frame, ImageFormat, Rgba, RgbaImage};
+use warble_media::{Clip, Fail, HELPER, MOST_PIXELS, Opener, Speaker, What, helper, lock};
+
+const CLIP: &[u8] = include_bytes!("files/clip.mp4");
+const OPUS: &[u8] = include_bytes!("files/tone.ogg");
+const MP3: &[u8] = include_bytes!("files/tone.mp3");
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some(HELPER) => std::process::exit(helper()),
+        Some("--try") => std::process::exit(break_out(&args[1..])),
+        _ => {}
+    }
+    let tests: [(&str, fn()); 8] = [
+        ("pictures_are_opened_and_fit", pictures_are_opened_and_fit),
+        ("a_moving_picture_gives_its_frames", a_moving_picture_gives_its_frames),
+        ("a_huge_picture_waits_to_be_asked_for", a_huge_picture_waits_to_be_asked_for),
+        ("a_picture_is_cut_to_a_square", a_picture_is_cut_to_a_square),
+        ("files_say_what_they_are", files_say_what_they_are),
+        ("rubbish_opens_nothing", rubbish_opens_nothing),
+        ("a_clip_plays", a_clip_plays),
+        ("nothing_gets_out", nothing_gets_out),
+    ];
+    let only = args.iter().find(|a| !a.starts_with('-'));
+    for (name, test) in tests {
+        if only.is_none_or(|o| name.contains(o.as_str())) {
+            test();
+            println!("test {name} ... ok");
+        }
+    }
+}
+
+/// What someone who took over the helper would try. Says so if it works.
+fn break_out(how: &[String]) -> i32 {
+    if lock::down().is_err() {
+        return 2;
+    }
+    let out = match how[0].as_str() {
+        "nothing" => true,
+        "read" => std::fs::read(&how[1]).is_ok(),
+        "write" => std::fs::write(&how[1], "x").is_ok(),
+        "list" => std::fs::read_dir(&how[1]).is_ok(),
+        "call" => std::net::TcpStream::connect(&how[1]).is_ok(),
+        "start" => std::process::Command::new(&how[1]).spawn().is_ok(),
+        _ => false,
+    };
+    if out {
+        // The way the helper says that it's done.
+        let _ = std::io::stdout().write_all(&[1, 0, 0, 0, 7]);
+    }
+    1
+}
+
+fn opener() -> Opener {
+    Opener::new(std::env::current_exe().unwrap(), vec![HELPER.into()])
+}
+
+fn picture(w: u32, h: u32, f: ImageFormat) -> Vec<u8> {
+    let i = RgbaImage::from_fn(w, h, |x, _| if x < w / 2 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
+    let mut b = Cursor::new(vec![]);
+    let i = DynamicImage::ImageRgba8(i);
+    if f == ImageFormat::Jpeg { i.into_rgb8().write_to(&mut b, f) } else { i.write_to(&mut b, f) }.unwrap();
+    b.into_inner()
+}
+
+fn pictures_are_opened_and_fit() {
+    let o = opener();
+    for f in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Gif] {
+        let i = o.look(&picture(400, 200, f), (100, 100), false).unwrap();
+        assert_eq!((i.len(), i[0].width, i[0].height, i[0].ms), (1, 100, 50, 0), "{f:?}");
+        let (l, r) = (&i[0].rgba[25 * 400 + 40..][..4], &i[0].rgba[25 * 400 + 320..][..4]);
+        assert!(l[0] > 240 && l[2] < 15 && r[0] < 15 && r[2] > 240, "{f:?}: {l:?} {r:?}");
+        // One that is small enough stays as it is.
+        let i = o.look(&picture(40, 20, f), (100, 100), false).unwrap();
+        assert_eq!((i[0].width, i[0].height), (40, 20));
+    }
+}
+
+fn a_moving_picture_gives_its_frames() {
+    let mut b = vec![];
+    {
+        let mut e = image::codecs::gif::GifEncoder::new(&mut b);
+        for (c, ms) in [(10, 200), (120, 50), (250, 0)] {
+            let i = RgbaImage::from_pixel(30, 20, Rgba([c, c, c, 255]));
+            e.encode_frame(Frame::from_parts(i, 0, 0, Delay::from_numer_denom_ms(ms, 1))).unwrap();
+        }
+    }
+    let i = opener().look(&b, (300, 300), false).unwrap();
+    assert_eq!(i.iter().map(|i| i.ms).collect::<Vec<_>>(), [200, 50, 100]);
+    assert!(i[0].rgba[0] < 30 && i[2].rgba[0] > 230);
+}
+
+fn a_huge_picture_waits_to_be_asked_for() {
+    let o = opener();
+    let side = (MOST_PIXELS as f64).sqrt() as u32 + 10;
+    let b = image::GrayImage::new(side, side);
+    let mut png = Cursor::new(vec![]);
+    b.write_to(&mut png, ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    assert_eq!(o.look(&png, (64, 64), false), Err(Fail::Huge));
+    let i = o.look(&png, (64, 64), true).unwrap();
+    assert_eq!((i[0].width, i[0].height), (64, 64));
+    // A small file that says each of its frames is huge.
+    let mut gif = vec![];
+    let i = RgbaImage::from_pixel(30, 20, Rgba([9, 9, 9, 255]));
+    image::codecs::gif::GifEncoder::new(&mut gif).encode_frames([Frame::new(i.clone()), Frame::new(i)]).unwrap();
+    gif[6..10].copy_from_slice(&[0x60, 0xea, 0x60, 0xea]);
+    assert_eq!(o.ask(&gif), Ok(What::Picture { width: 60_000, height: 60_000, frames: 1 }));
+    assert!(matches!(o.look(&gif, (64, 64), true), Err(Fail::Huge)));
+}
+
+fn a_picture_is_cut_to_a_square() {
+    let b = opener().shrink(&picture(900, 700, ImageFormat::Jpeg), 512).unwrap();
+    let i = image::load_from_memory(&b).unwrap();
+    assert_eq!((i.width(), i.height()), (512, 512));
+}
+
+fn files_say_what_they_are() {
+    let o = opener();
+    let is = |b: &[u8]| o.ask(&b.to_vec()).unwrap();
+    assert_eq!(is(&picture(33, 21, ImageFormat::WebP)), What::Picture { width: 33, height: 21, frames: 1 });
+    for (name, b) in [("opus", OPUS), ("mp3", MP3)] {
+        let What::Sound { ms } = is(b) else { panic!("{name}: {:?}", is(b)) };
+        assert!((950..1120).contains(&ms), "{name}: {ms}");
+    }
+    let What::Clip { width: 160, height: 90, ms, still } = is(CLIP) else { panic!("{:?}", is(CLIP)) };
+    assert!((1950..2100).contains(&ms), "{ms}");
+    let i = image::load_from_memory(&still).unwrap();
+    assert_eq!((i.width(), i.height()), (160, 90));
+}
+
+fn rubbish_opens_nothing() {
+    let o = opener();
+    let mut seed = 7u32;
+    let mut rubbish = vec![0u8; 50_000];
+    for b in &mut rubbish {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *b = (seed >> 24) as u8;
+    }
+    assert!(o.look(&rubbish, (50, 50), false).is_err());
+    assert!(o.ask(&rubbish).is_err());
+    assert!(o.ask(&Vec::new()).is_err());
+    // A file that starts well and goes wrong later must not hurt either.
+    for good in [CLIP, OPUS, MP3, &picture(300, 200, ImageFormat::Png)] {
+        for at in [30, good.len() / 3, good.len() / 2] {
+            let mut b = good.to_vec();
+            b[at..].iter_mut().zip(&rubbish).for_each(|(b, r)| *b = *r);
+            let _ = o.ask(&b);
+            let _ = o.look(&b, (50, 50), false);
+        }
+    }
+    // And the next one still opens.
+    assert!(o.look(&picture(30, 20, ImageFormat::Png), (50, 50), false).is_ok());
+}
+
+/// Plays into nowhere, at the speed of a real one.
+#[derive(Default)]
+struct Pretend(Mutex<(usize, Option<Instant>)>);
+
+struct Shared(Arc<Pretend>);
+
+impl Speaker for Shared {
+    fn push(&self, pcm: &[f32]) {
+        let mut s = self.0.0.lock().unwrap();
+        s.0 += pcm.len() / 2;
+        s.1.get_or_insert_with(Instant::now);
+    }
+    fn left(&self) -> f64 {
+        let all = self.0.0.lock().unwrap().0 as f64 / 48000.0;
+        all - self.played()
+    }
+    fn played(&self) -> f64 {
+        let s = self.0.0.lock().unwrap();
+        s.1.map_or(0.0, |t| t.elapsed().as_secs_f64()).min(s.0 as f64 / 48000.0)
+    }
+    fn pause(&self, _: bool) {}
+}
+
+fn a_clip_plays() {
+    let o = opener();
+    for (from, frames) in [(0.0, 45..=50), (1.0, 20..=28)] {
+        let ears = Arc::new(Pretend::default());
+        let c = Clip::start(&o, Arc::new(CLIP.to_vec()), from, Box::new(Shared(ears.clone()))).unwrap();
+        let begin = Instant::now();
+        while !c.is_over() && begin.elapsed() < Duration::from_secs(6) {
+            c.serial();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let took = begin.elapsed().as_secs_f64();
+        assert!((took - (2.0 - from)).abs() < 0.5, "from {from} it took {took}");
+        assert!(frames.contains(&c.serial()), "from {from} there were {} pictures", c.serial());
+        assert!((c.at() - 2.0).abs() < 0.15, "it ended at {}", c.at());
+        let p = c.picture().unwrap();
+        assert_eq!((p.width, p.height), (160, 90));
+        let heard = ears.0.lock().unwrap().0 as f64 / 48000.0;
+        assert!((heard - (2.0 - from)).abs() < 0.1, "from {from} there was {heard} s of sound");
+    }
+}
+
+fn nothing_gets_out() {
+    let dir = std::env::temp_dir().join(format!("warble-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = dir.join("secret");
+    std::fs::write(&secret, "key").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = port.local_addr().unwrap().to_string();
+    let program = if cfg!(windows) { r"C:\Windows\System32\whoami.exe" } else { "/bin/ls" };
+    let new = dir.join("new");
+    let exe = std::env::current_exe().unwrap();
+    let gets_out = |how: &str, what: &str| {
+        Opener::new(exe.clone(), vec!["--try".into(), how.into(), what.into()]).ask(&vec![0u8; 9]).is_ok()
+    };
+    assert!(gets_out("nothing", "-"), "the trial itself has to work");
+    for (how, what) in [
+        ("read", secret.to_str().unwrap()),
+        ("write", new.to_str().unwrap()),
+        ("list", dir.to_str().unwrap()),
+        ("call", &port),
+        ("start", program),
+    ] {
+        assert!(!gets_out(how, what), "it could {how}");
+    }
+    assert!(!new.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

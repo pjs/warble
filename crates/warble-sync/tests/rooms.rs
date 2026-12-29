@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Rooms on several simulated PCs that come and go. There is no network here: a list of links says who can reach whom,
+//! and messages take a moment to arrive.
+
+use std::collections::{BTreeSet, VecDeque};
+
+use warble_crypto::hybrid::{Key, Seed, Single, Use};
+use warble_crypto::identity::{Master, Person};
+use warble_crypto::mls::MemberKey;
+use warble_crypto::{Hash, random};
+use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
+use warble_sync::log::{Moment, What};
+use warble_sync::members::{Act, InviteCard, Joining, Kind, Role, Setting, joining, resetting};
+use warble_sync::room::{Cx, Event, Me, Msg, Out, Room, To};
+use warble_sync::store::Store;
+
+const START: i64 = 1_800_000_000_000;
+
+struct Pc {
+    name: &'static str,
+    me: Me,
+    master: Master,
+    store: Store,
+    room: Option<Room>,
+    events: Vec<Event>,
+}
+
+fn device(master: &Master, person: &Person) -> Me {
+    let key = Key::from_seed(&Seed::new());
+    let card = DeviceCard {
+        person: person.id(),
+        key: key.public().clone(),
+        address: random(),
+        inbox: vec![],
+        name: "PC".into(),
+        system: "Linux".into(),
+        made: START,
+        version: 0,
+    };
+    let card = Signed::new(&Key::from_seed(&master.identity()), Use::Device, card);
+    let device = card.what.id();
+    Me { id: person.id(), device, member: MemberKey::new(device, &key), key, card, person: person.clone() }
+}
+
+impl Pc {
+    fn new(name: &'static str) -> Self {
+        let master = Master::new();
+        let person = master.person();
+        let me = device(&master, &person);
+        Self { name, me, master, store: Store::in_memory().unwrap(), room: None, events: vec![] }
+    }
+
+    /// Another PC of the same person.
+    fn other(&self, name: &'static str) -> Self {
+        let me = device(&self.master, &self.me.person);
+        Self { name, me, master: self.master.clone(), store: Store::in_memory().unwrap(), room: None, events: vec![] }
+    }
+}
+
+struct World {
+    now: i64,
+    pcs: Vec<Pc>,
+    links: BTreeSet<(usize, usize)>,
+    wire: VecDeque<(i64, usize, usize, Msg)>,
+    sent: usize,
+}
+
+impl World {
+    /// A room made by the first, with everyone else let in and all links up.
+    fn room(names: &[&'static str]) -> Self {
+        let pcs = names.iter().map(|n| Pc::new(n)).collect();
+        let mut w = Self { now: START, pcs, links: BTreeSet::new(), wire: VecDeque::new(), sent: 0 };
+        let p = &mut w.pcs[0];
+        p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START }, Kind::Room).unwrap());
+        for i in 1..names.len() {
+            w.join(i, 0);
+            for j in 0..i {
+                w.connect(i, j);
+            }
+            w.run(1500);
+        }
+        w.agree(&(0..names.len()).collect::<Vec<_>>());
+        w
+    }
+
+    fn with<T>(&mut self, i: usize, f: impl FnOnce(&mut Room, Cx) -> T) -> T {
+        let p = &mut self.pcs[i];
+        let cx = Cx { store: &p.store, me: &p.me, now: self.now };
+        let r = f(p.room.as_mut().unwrap(), cx);
+        self.gather(i);
+        r
+    }
+
+    fn gather(&mut self, i: usize) {
+        let out = self.pcs[i].room.as_mut().map(Room::take).unwrap_or_default();
+        for o in out {
+            match o {
+                Out::Event(e) => self.pcs[i].events.push(e),
+                Out::Send(to, m) => {
+                    let to: Vec<usize> = match to {
+                        To::One(d) => (0..self.pcs.len()).filter(|j| self.pcs[*j].me.device == d).collect(),
+                        To::All => (0..self.pcs.len()).filter(|j| self.linked(i, *j)).collect(),
+                    };
+                    for j in to {
+                        if !self.linked(i, j) {
+                            continue;
+                        }
+                        self.sent += 1;
+                        // Everything crosses the wire as bytes, as it would for real.
+                        let m = warble_crypto::unpack(&warble_crypto::pack(&m)).unwrap();
+                        self.wire.push_back((self.now + 20, i, j, m));
+                    }
+                }
+            }
+        }
+    }
+
+    fn linked(&self, a: usize, b: usize) -> bool {
+        self.links.contains(&(a.min(b), a.max(b)))
+    }
+
+    fn connect(&mut self, a: usize, b: usize) {
+        if !self.links.insert((a.min(b), a.max(b))) {
+            return;
+        }
+        for (x, y) in [(a, b), (b, a)] {
+            let d = self.pcs[y].me.device;
+            self.with(x, |r, cx| r.link_up(cx, d));
+        }
+    }
+
+    fn cut(&mut self, a: usize, b: usize) {
+        if !self.links.remove(&(a.min(b), a.max(b))) {
+            return;
+        }
+        self.wire.retain(|(_, x, y, _)| (*x, *y) != (a, b) && (*x, *y) != (b, a));
+        for (x, y) in [(a, b), (b, a)] {
+            let d = self.pcs[y].me.device;
+            self.with(x, |r, cx| r.link_down(cx, &d));
+        }
+    }
+
+    /// Only the PCs in one group can reach each other.
+    fn groups(&mut self, groups: &[&[usize]]) {
+        for a in 0..self.pcs.len() {
+            for b in 0..a {
+                let together = groups.iter().any(|g| g.contains(&a) && g.contains(&b));
+                if together { self.connect(a, b) } else { self.cut(a, b) }
+            }
+        }
+    }
+
+    fn run(&mut self, ms: i64) {
+        let end = self.now + ms;
+        while self.now < end {
+            while self.wire.front().is_some_and(|m| m.0 <= self.now) {
+                let (_, from, to, m) = self.wire.pop_front().unwrap();
+                let d = self.pcs[from].me.device;
+                self.with(to, |r, cx| r.receive(cx, d, m)).unwrap();
+            }
+            for i in 0..self.pcs.len() {
+                if self.pcs[i].room.is_some() {
+                    self.with(i, |r, cx| r.tick(cx)).unwrap();
+                }
+            }
+            self.now += 20;
+        }
+    }
+
+    fn show(&self, when: &str) {
+        println!("{when} at {}", self.now - START);
+        for p in &self.pcs {
+            if let Some(r) = &p.room {
+                println!("  {:12} {}", p.name, r.trace());
+            }
+        }
+    }
+
+    fn act(&mut self, i: usize, act: Act) {
+        let name = self.pcs[i].name;
+        self.with(i, |r, cx| r.act(cx, act)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+
+    fn say(&mut self, i: usize, text: &str) -> Hash {
+        self.with(i, |r, cx| r.say(cx, &What::text(text))).unwrap()
+    }
+
+    fn invite(&mut self, by: usize, history: bool) -> ([u8; 16], Single) {
+        let (id, key) = (random(), Single::from_seed(&random()));
+        let until = self.now + 7 * 86_400_000;
+        let card = InviteCard { id, key: key.public().to_vec(), answer: vec![], until, history, once: false };
+        self.act(by, Act::Invite(card));
+        (id, key)
+    }
+
+    /// `who` comes in through a fresh invite of `by`.
+    fn join(&mut self, who: usize, by: usize) {
+        let i = self.invite(by, false);
+        self.join_with(who, by, &i);
+    }
+
+    fn join_with(&mut self, who: usize, by: usize, (invite, key): &([u8; 16], Single)) {
+        let room = self.pcs[by].room.as_ref().unwrap().id;
+        let me = &self.pcs[who].me;
+        let said = joining(&room, invite, &me.id, &me.device, self.now);
+        let j = Joining {
+            person: me.person.clone(),
+            device: me.card.clone(),
+            invite: *invite,
+            made: self.now,
+            ticket: key.sign(Use::Join, &said),
+            consent: me.key.sign(Use::Join, &said),
+        };
+        self.act(by, Act::Join(Box::new(j)));
+        self.learn(who, by);
+        self.connect(who, by);
+    }
+
+    /// Hands `who` the changes `by` has.
+    fn learn(&mut self, who: usize, by: usize) {
+        let changes = self.pcs[by].room.as_ref().unwrap().members().missing(&[]);
+        let p = &mut self.pcs[who];
+        if p.room.is_none() {
+            p.room = Some(Room::enter(Cx { store: &p.store, me: &p.me, now: self.now }, changes).unwrap());
+        }
+    }
+
+    fn texts(&self, i: usize) -> Vec<String> {
+        let p = &self.pcs[i];
+        let all = p.store.after(p.room.as_ref().unwrap().n, (Moment::default(), Hash::ZERO), self.now, 100_000);
+        let text = |o: warble_sync::store::Op| match o.what {
+            Some(What::Say { text, .. }) => Some(text),
+            _ => None,
+        };
+        all.unwrap().into_iter().filter_map(text).collect()
+    }
+
+    /// Everyone here has the same keys, the same list and the same messages.
+    fn agree(&self, who: &[usize]) {
+        let first = self.pcs[who[0]].room.as_ref().unwrap();
+        for &i in who {
+            let (r, name) = (self.pcs[i].room.as_ref().unwrap(), self.pcs[i].name);
+            assert!(r.is_in(), "{name} is not in");
+            assert_eq!(r.list().fingerprint(), first.list().fingerprint(), "{name} has another list");
+            assert_eq!(r.epoch(), first.epoch(), "{name} is in another epoch");
+            assert_eq!(r.code(), first.code());
+        }
+        let group: BTreeSet<Hash> = (0..64).filter_map(|n| first.at(n)).collect();
+        let list: BTreeSet<Hash> = first.list().devices().map(|(d, _)| *d).collect();
+        assert_eq!(group, list, "the keys and the list name other devices");
+    }
+
+    fn agree_on(&self, who: &[usize], texts: &[&str]) {
+        self.agree(who);
+        for &i in who {
+            assert_eq!(self.texts(i), texts, "{}", self.pcs[i].name);
+        }
+    }
+
+    fn id(&self, i: usize) -> Hash {
+        self.pcs[i].me.id
+    }
+
+    fn role(&self, seen_by: usize, who: usize) -> Option<Role> {
+        self.pcs[seen_by].room.as_ref().unwrap().list().role(&self.id(who))
+    }
+
+    fn remove(&mut self, by: usize, who: usize) {
+        let who = vec![self.id(who)];
+        let last = self.pcs[by].room.as_ref().unwrap().last_of(&who);
+        self.act(by, Act::Remove { who, last, since: None });
+    }
+
+    fn saw(&mut self, i: usize, e: &Event) -> bool {
+        self.pcs[i].events.contains(e)
+    }
+}
+
+#[test]
+fn everyone_gets_every_message() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.say(0, "hi");
+    w.run(100);
+    w.say(1, "hello");
+    w.say(2, "hey");
+    w.run(500);
+    w.agree(&[0, 1, 2]);
+    assert_eq!(w.texts(0).len(), 3);
+    assert_eq!(w.texts(0), w.texts(1));
+    assert_eq!(w.texts(0), w.texts(2));
+    // Nobody sends anything twice when everyone is linked to everyone.
+    let before = w.sent;
+    w.say(0, "once");
+    w.run(200);
+    assert_eq!(w.sent - before, 4, "two copies and two answers");
+}
+
+#[test]
+fn messages_reach_people_through_others() {
+    let mut w = World::room(&["Carol", "Bob", "Alice", "Dave"]);
+    // A chain: Carol - Bob - Alice - Dave.
+    w.groups(&[&[0, 1], &[1, 2], &[2, 3]]);
+    w.run(2000);
+    let h = w.say(0, "pass it on");
+    w.run(1000);
+    w.agree_on(&[0, 1, 2, 3], &["pass it on"]);
+    assert!(w.saw(0, &Event::Reached(vec![h])));
+}
+
+#[test]
+fn friends_at_different_times() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.groups(&[]);
+    let h = w.say(0, "anyone?");
+    w.run(1000);
+    assert!(!w.saw(0, &Event::Reached(vec![h])), "nobody has it yet");
+    // Carol meets Bob, leaves, and only then Bob meets Alice.
+    w.groups(&[&[0, 1]]);
+    w.run(1000);
+    assert!(w.saw(0, &Event::Reached(vec![h])));
+    w.groups(&[&[1, 2]]);
+    w.run(1000);
+    w.say(2, "me");
+    w.run(500);
+    w.groups(&[&[0, 1]]);
+    w.run(1000);
+    w.agree_on(&[0, 1, 2], &["anyone?", "me"]);
+}
+
+#[test]
+fn a_long_absence_is_caught_up() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.groups(&[&[0, 1]]);
+    for n in 0..300 {
+        w.say(n % 2, &format!("message {n}"));
+        w.run(1200);
+    }
+    // The keys change too while Alice is away.
+    w.act(0, Act::Role { who: w.id(1), role: Role::Admin });
+    w.run(1000);
+    w.act(0, Act::Role { who: w.id(1), role: Role::Member });
+    w.run(1000);
+    w.groups(&[&[1, 2]]);
+    w.run(3000);
+    w.agree(&[0, 1, 2]);
+    assert_eq!(w.texts(2).len(), 300);
+    assert_eq!(w.texts(2), w.texts(0));
+}
+
+#[test]
+fn two_changes_at_the_same_moment() {
+    let mut w = World::room(&["Carol", "Bob", "Alice", "Dave", "Erin"]);
+    // Cut the room in two, let each half change something, and join them before anyone settles in.
+    w.act(0, Act::Role { who: w.id(1), role: Role::Admin });
+    w.run(12_000);
+    w.groups(&[&[0, 2], &[1, 3, 4]]);
+    w.run(100);
+    w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+    w.act(1, Act::Role { who: w.id(3), role: Role::Admin });
+    w.run(1000);
+    assert_ne!(w.pcs[0].room.as_ref().unwrap().epoch(), w.pcs[1].room.as_ref().unwrap().epoch());
+    w.groups(&[&[0, 1, 2, 3, 4]]);
+    w.run(20_000);
+    w.agree(&[0, 1, 2, 3, 4]);
+    assert_eq!((w.role(4, 2), w.role(4, 3)), (Some(Role::Admin), Some(Role::Admin)), "both changes stand");
+}
+
+#[test]
+fn a_long_split_mends() {
+    let mut w = World::room(&["Carol", "Bob", "Alice", "Dave"]);
+    w.pcs.push(Pc::new("Erin"));
+    w.pcs.push(Pc::new("Frank"));
+    w.run(15_000);
+    // One half lets Erin in on Monday, the other lets Frank in on Tuesday.
+    w.groups(&[&[0, 1], &[2, 3]]);
+    w.join(4, 0);
+    w.connect(4, 1);
+    w.run(20_000);
+    w.say(0, "Monday");
+    w.run(100);
+    w.say(4, "I am new");
+    w.run(86_400);
+    w.join(5, 2);
+    w.connect(5, 3);
+    w.run(20_000);
+    w.say(3, "Tuesday");
+    w.run(100);
+    w.say(5, "so am I");
+    w.run(20_000);
+    w.agree(&[0, 1, 4]);
+    w.agree(&[2, 3, 5]);
+    // Now Bob meets Alice.
+    w.connect(1, 2);
+    w.run(40_000);
+    w.agree(&[0, 1, 2, 3, 4, 5]);
+    let texts = ["Monday", "I am new", "Tuesday", "so am I"];
+    // The two newcomers see only what came after them.
+    for i in 0..4 {
+        assert_eq!(w.texts(i), texts, "{}", w.pcs[i].name);
+    }
+    assert_eq!(w.texts(5), ["Tuesday", "so am I"]);
+}
+
+#[test]
+fn a_removed_member_gets_nothing_new() {
+    let mut w = World::room(&["Carol", "Bob", "Mallory"]);
+    w.say(2, "before");
+    w.run(15_000);
+    w.remove(0, 2);
+    w.run(1000);
+    w.say(0, "just us");
+    w.run(2000);
+    w.agree_on(&[0, 1], &["before", "just us"]);
+    assert_eq!(w.texts(2), ["before"]);
+    assert!(w.saw(2, &Event::Out));
+    let r = w.with(2, |r, cx| r.say(cx, &What::text("still here")));
+    assert!(r.is_err());
+}
+
+#[test]
+fn a_removed_member_cannot_use_a_split() {
+    let mut w = World::room(&["Carol", "Bob", "Mallory", "Dave"]);
+    w.pcs.push(Pc::new("Eve"));
+    w.act(0, Act::Role { who: w.id(1), role: Role::Admin });
+    w.run(15_000);
+    // Mallory keeps Dave and lets Eve in, while Bob removes Mallory on the other side.
+    w.groups(&[&[0, 1], &[2, 3]]);
+    w.remove(1, 2);
+    w.join(4, 2);
+    w.connect(4, 3);
+    w.run(20_000);
+    w.say(1, "secret plans");
+    w.say(3, "where is everyone");
+    w.say(2, "with me");
+    w.run(1000);
+    // Mallory comes near the others first, and learns nothing.
+    w.connect(1, 2);
+    w.run(20_000);
+    assert!(!w.texts(2).contains(&"secret plans".to_owned()));
+    w.connect(1, 3);
+    w.connect(1, 4);
+    w.run(30_000);
+    w.agree(&[0, 1, 3]);
+    let list = w.pcs[0].room.as_ref().unwrap().list().clone();
+    assert!(list.waiting.contains_key(&w.id(4)), "Eve waits for someone's yes");
+    assert!(!w.texts(4).contains(&"secret plans".to_owned()));
+    assert!(w.texts(0).contains(&"where is everyone".to_owned()), "Dave's words are not lost");
+    assert!(!w.texts(0).contains(&"with me".to_owned()), "Mallory's don't count after the removal");
+}
+
+#[test]
+fn a_second_device_and_its_removal() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    let laptop = w.pcs[1].other("Bob's laptop");
+    w.pcs.push(laptop);
+    w.say(1, "from the PC");
+    w.run(500);
+    let card = Box::new(w.pcs[2].me.card.clone());
+    w.act(1, Act::Device(card));
+    w.learn(2, 1);
+    w.connect(2, 1);
+    w.connect(2, 0);
+    w.run(2000);
+    w.agree_on(&[0, 1, 2], &["from the PC"]);
+    w.say(2, "from the laptop");
+    w.run(500);
+    let gone = DeviceGone { person: w.id(1), device: w.pcs[1].me.device, made: w.now };
+    let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Device, gone);
+    let last = w.pcs[2].room.as_ref().unwrap().last_of(&[w.id(1)]).into_iter().find(|l| l.device == w.pcs[1].me.device);
+    w.act(2, Act::DeviceGone { card, last });
+    w.run(15_000);
+    w.say(0, "bye PC");
+    w.run(500);
+    w.agree_on(&[0, 2], &["from the PC", "from the laptop", "bye PC"]);
+    assert_eq!(w.texts(1).len(), 2);
+}
+
+#[test]
+fn a_stolen_pc_is_shut_out_by_a_reset() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    w.say(0, "mine");
+    w.run(500);
+    let new = Pc::new("Carol again");
+    let (old, id) = (w.id(0), new.me.id);
+    let sig = w.pcs[0].master.recovery().sign(Use::Reset, &resetting(&old, &id));
+    let reset = warble_sync::members::Reset { old, new: new.me.person.clone(), sig };
+    let act = Act::Reset { reset: Box::new(reset), device: Box::new(new.me.card.clone()) };
+    w.pcs.push(new);
+    w.learn(2, 1);
+    w.with(2, |r, cx| r.act(cx, act)).unwrap();
+    w.connect(2, 1);
+    w.run(15_000);
+    w.say(1, "is it you?");
+    w.run(1000);
+    w.agree(&[1, 2]);
+    assert_eq!(w.role(1, 2), Some(Role::Owner));
+    assert_eq!(w.texts(2), ["mine", "is it you?"]);
+    assert_eq!(w.texts(0), ["mine"], "the thief gets nothing new");
+}
+
+#[test]
+fn history_is_unlocked_with_one_click() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    w.say(0, "long ago");
+    w.run(100);
+    w.say(1, "ages ago");
+    w.run(1000);
+    w.pcs.push(Pc::new("Alice"));
+    w.join(2, 1);
+    w.connect(2, 0);
+    w.run(2000);
+    w.say(0, "welcome");
+    w.run(1000);
+    assert_eq!(w.texts(2), ["welcome"]);
+    w.act(1, Act::Unlock { who: w.id(2), from: 0 });
+    w.run(500);
+    w.with(2, |r, cx| r.look_back(cx)).unwrap();
+    w.run(3000);
+    // Bob joined before anything was said, so he can give all of it.
+    w.agree_on(&[0, 1, 2], &["long ago", "ages ago", "welcome"]);
+}
+
+#[test]
+fn deletes_reach_those_who_were_away() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.groups(&[&[0, 1]]);
+    let oops = w.say(1, "oops");
+    w.say(1, "fine");
+    w.run(500);
+    let r = w.with(0, |r, cx| r.say(cx, &What::Delete { of: vec![oops] }));
+    r.unwrap();
+    w.run(500);
+    w.groups(&[&[1, 2]]);
+    w.run(2000);
+    w.agree_on(&[0, 1, 2], &["fine"]);
+    // Bob is no admin, so he can't delete what Carol said.
+    let mine = w.say(0, "Carol's");
+    w.groups(&[&[0, 1, 2]]);
+    w.run(1000);
+    w.with(1, |r, cx| r.say(cx, &What::Delete { of: vec![mine] })).unwrap();
+    w.run(1000);
+    w.agree_on(&[0, 1, 2], &["fine", "Carol's"]);
+}
+
+#[test]
+fn a_restart_loses_nothing() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    w.say(0, "one");
+    w.run(12_000);
+    w.groups(&[]);
+    w.say(1, "two");
+    let p = &mut w.pcs[1];
+    let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    w.connect(0, 1);
+    w.run(1000);
+    w.say(1, "three");
+    w.run(500);
+    w.agree_on(&[0, 1], &["one", "two", "three"]);
+}
+
+#[test]
+fn an_old_disk_image_is_noticed() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.run(12_000);
+    // Bob's PC goes back to before he said "two", then says something else in its place.
+    let copy = Store::in_memory().unwrap();
+    w.say(1, "one");
+    w.run(500);
+    let p = &w.pcs[1];
+    p.store.copy_to(&copy).unwrap();
+    w.say(1, "two");
+    w.run(500);
+    let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
+    w.groups(&[&[0, 2]]);
+    let p = &mut w.pcs[1];
+    p.store = copy;
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.events.clear();
+    w.groups(&[&[0, 1, 2]]);
+    w.run(2000);
+    assert!(w.saw(1, &Event::SetBack), "the others have newer messages of this device");
+    assert_eq!(w.texts(1), ["one", "two"], "and hand them back");
+}
+
+#[test]
+fn a_chain_that_goes_two_ways_stops() {
+    let mut w = World::room(&["Carol", "Mallory", "Alice"]);
+    w.run(12_000);
+    w.say(1, "one");
+    w.run(500);
+    let copy = Store::in_memory().unwrap();
+    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.groups(&[&[0, 1]]);
+    w.say(1, "yes");
+    w.run(500);
+    w.groups(&[]);
+    let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
+    let p = &mut w.pcs[1];
+    p.store = copy;
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    w.groups(&[&[1, 2]]);
+    w.say(1, "no");
+    w.run(500);
+    w.groups(&[&[0, 2]]);
+    w.run(2000);
+    let d = w.pcs[1].me.device;
+    for i in [0, 2] {
+        assert!(w.saw(i, &Event::Clash(d)), "{} noticed", w.pcs[i].name);
+        assert_eq!(BTreeSet::from_iter(w.texts(i)), BTreeSet::from(["one", "yes", "no"].map(str::to_owned)));
+    }
+}
+
+/// A random schedule: six people who meet in changing groups, talk, change roles and remove someone. It always ends with
+/// everyone together, and everyone who is left then has the same room.
+fn schedule(seed: u64) {
+    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut roll = move |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 20) as usize % n
+    };
+    let mut w = World::room(&["Carol", "Bob", "Alice", "Dave", "Erin", "Frank"]);
+    w.act(0, Act::Role { who: w.id(1), role: Role::Admin });
+    w.run(12_000);
+    let inside = |w: &World, by: usize, who: usize| w.role(by, who).is_some();
+    let mut said = 0;
+    for step in 0..14 {
+        // Everyone lands in one of three places, and not everyone there finds everyone else.
+        let mut places: [Vec<usize>; 3] = Default::default();
+        for i in 0..6 {
+            places[roll(3)].push(i);
+        }
+        let groups: Vec<&[usize]> = places.iter().map(Vec::as_slice).collect();
+        w.groups(&groups);
+        for p in &places {
+            if p.len() > 3 {
+                w.cut(p[0], p[p.len() - 1]);
+            }
+        }
+        w.run(500 + roll(3) as i64 * 8000);
+        let i = roll(6);
+        if inside(&w, i, i) && i < 2 {
+            w.say(i, &format!("{} {step}", w.pcs[i].name));
+            said += 1;
+        }
+        let who = 2 + roll(4);
+        match roll(6) {
+            0 | 1 => {
+                let new = if w.role(0, who) == Some(Role::Admin) { Role::Member } else { Role::Admin };
+                if inside(&w, 0, who) {
+                    w.act(0, Act::Role { who: w.id(who), role: new });
+                }
+            }
+            2 => w.act(1, Act::Set(Setting::Limit(50 + step))),
+            3 if w.role(1, who) == Some(Role::Member) => w.remove(1, who),
+            4 => {
+                // Someone lets in a stranger, who may have to wait if a split is mended.
+                let by = roll(6);
+                if inside(&w, by, by) && w.pcs.len() < 9 {
+                    let n = w.pcs.len();
+                    w.pcs.push(Pc::new(["Grace", "Heidi", "Ivan"][n - 6]));
+                    w.join(n, by);
+                }
+            }
+            _ => {}
+        }
+        w.run(300);
+    }
+    let all: Vec<usize> = (0..w.pcs.len()).collect();
+    w.groups(&[&all]);
+    w.run(90_000);
+    let left: Vec<usize> = all.iter().copied().filter(|i| inside(&w, 0, *i)).collect();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.agree(&left))).is_err() {
+        w.show(&format!("seed {seed}"));
+        w.run(60_000);
+        w.show("a minute later");
+        panic!("seed {seed}");
+    }
+    assert_eq!(w.texts(0).len(), said, "seed {seed}");
+    for i in left.into_iter().filter(|i| *i < 6) {
+        assert_eq!(w.texts(i), w.texts(0), "seed {seed}, {}", w.pcs[i].name);
+    }
+}
+
+/// Runs a few schedules, or as many as `SEEDS` says, from `FROM` on. The keys differ each time, so a seed only fixes who
+/// does what when.
+fn schedules(part: u64) {
+    let number = |name, or| std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(or);
+    let (n, from) = (number("SEEDS", 8), number("FROM", 0));
+    let failed: Vec<u64> = (from..from + n)
+        .filter(|s| s % 4 == part)
+        .filter(|s| std::panic::catch_unwind(|| schedule(*s)).is_err())
+        .collect();
+    assert!(failed.is_empty(), "these ended up different: {failed:?}");
+}
+
+#[test]
+fn staggered_schedules_end_up_the_same_1() {
+    schedules(0);
+}
+
+#[test]
+fn staggered_schedules_end_up_the_same_2() {
+    schedules(1);
+}
+
+#[test]
+fn staggered_schedules_end_up_the_same_3() {
+    schedules(2);
+}
+
+#[test]
+fn staggered_schedules_end_up_the_same_4() {
+    schedules(3);
+}

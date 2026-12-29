@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! You: your name, devices, recovery code and backups, your bots, and what you set for one person.
+
+use warble_ui::Cx;
+
+use crate::app::{Act, App, Choose, Field, Open, Popup, Typed, View, act};
+use crate::cmd::{BotSet, Cmd};
+use crate::dialog::Dlg;
+use crate::model::{Art, Bot, Id, ME, MyBot, Person, Portrait, Role};
+use crate::view::setup::{Filled, Step};
+use crate::{dlg, t};
+
+impl App {
+    // ---- your name and picture ----
+
+    /// Keeps what is being typed until `done_typing`, so that nobody sees half a name.
+    pub fn type_in(&mut self, field: Field, text: &str) {
+        if self.typed.as_ref().is_some_and(|t| t.field != field) {
+            self.done_typing();
+        }
+        let text = text.trim_start().to_owned();
+        self.typed = Some(Typed { field, text, save: Some(self.now + 2.0) });
+    }
+
+    pub fn being_typed(&self, field: &Field) -> Option<&str> {
+        self.typed.as_ref().filter(|t| t.field == *field).map(|t| &*t.text)
+    }
+
+    pub fn done_typing(&mut self) {
+        self.save_typed();
+        self.typed = None;
+    }
+
+    /// Changes what was typed about, and keeps the field as it is. A name can't be empty, so then the
+    /// old one stays.
+    pub fn save_typed(&mut self) {
+        let Some(t) = &mut self.typed else { return };
+        if t.save.take().is_none() {
+            return;
+        }
+        let t = t.clone();
+        let text = t.text.trim().to_owned();
+        match t.field {
+            Field::Relay(room) => self.set_room(&room, |r| r.relay = text),
+            _ if text.is_empty() => {}
+            Field::Room(room) => self.set_room(&room, |r| r.name = text),
+            Field::Me => {
+                if self.name(ME) != text {
+                    self.edit(ME).name.clone_from(&text);
+                    self.send(Cmd::Name(text));
+                }
+            }
+        }
+    }
+
+    pub fn set_face(&mut self, p: Portrait) {
+        if let Portrait::Own(of, _) = &p {
+            self.edit(ME).art = Art::Picture(of.clone());
+        } else {
+            self.edit(ME).art = crate::view::art::preset(&p);
+        }
+        self.send(Cmd::Face(p.picked()));
+        self.my_face = p;
+    }
+
+    pub fn pick_picture(&mut self, then: impl Fn(&mut Self, Portrait) + 'static) {
+        self.choose.push(Choose::Portrait(std::rc::Rc::new(then)));
+    }
+
+    pub fn greeting(&self) -> String {
+        let name = self.name(ME);
+        match crate::when::hour(self.clock) {
+            5..12 => t!("Good morning, {name}", name = name),
+            12..18 => t!("Good afternoon, {name}", name = name),
+            _ => t!("Good evening, {name}", name = name),
+        }
+    }
+
+    /// Opens your own card with the keyboard in the status line.
+    pub fn open_status(&mut self, c: &mut Cx) {
+        let at = Open { up: true, ..Open::default() };
+        self.open(c, Popup::Person { who: ME.into(), room: None }, at);
+        c.focus("note");
+    }
+
+    // ---- first launch ----
+
+    pub fn setup_step(&mut self, c: &mut Cx, to: Step) {
+        let words = match to {
+            Step::Words => 12,
+            Step::Code | Step::Backup => 24,
+            _ => 0,
+        };
+        if words != self.filled.words.len() {
+            self.filled.words = vec![String::new(); words];
+        }
+        if self.step == Step::Mic && to != Step::Mic && self.mic_test.is_some() {
+            self.toggle_mic_test();
+        }
+        if self.step == Step::Digits && to != Step::Digits {
+            self.send(Cmd::StopLinking);
+        }
+        self.filled.wrong = None;
+        self.step = to;
+        if matches!(to, Step::Name | Step::Words | Step::Code | Step::Bot) {
+            c.focus("first");
+        }
+    }
+
+    pub fn finish_setup(&mut self) {
+        let name = self.filled.name.trim().to_owned();
+        self.edit(ME).name.clone_from(&name);
+        self.edit(ME).art = crate::view::art::preset(&self.my_face);
+        self.send(Cmd::Finish { name, face: self.my_face.picked() });
+        self.send(Cmd::Prefs);
+        self.filled = Filled::default();
+        self.view = View::App;
+        self.cur = self.home();
+    }
+
+    // ---- the mic ----
+
+    pub fn toggle_mic_test(&mut self) {
+        let on = self.mic_test.is_none();
+        self.mic_test = on.then_some(0.0);
+        self.mic_heard = false;
+        self.send(Cmd::MicTest(on));
+    }
+
+    /// What the mic or the speakers are called. Without a choice, the system's own is used.
+    pub fn device_name(&self, mic: bool) -> String {
+        let (pick, all) = if mic { (&self.prefs.mic, &self.mics) } else { (&self.prefs.speakers, &self.speakers) };
+        if !pick.is_empty() {
+            return pick.clone();
+        }
+        all.first().cloned().unwrap_or_else(|| t!("None found"))
+    }
+
+    pub fn set_push(&mut self, on: bool) {
+        self.set(|p| p.push = on);
+    }
+
+    pub fn use_push(&mut self, c: &mut Cx) {
+        self.menu = None;
+        self.set_push(true);
+        if self.key("Push to talk").is_empty() {
+            self.settings("voice");
+            c.focus("key Push to talk");
+        }
+    }
+
+    // ---- the recovery code ----
+
+    pub fn open_recovery(&mut self, c: &mut Cx) {
+        self.lock(c, t!("Warble wants to show your recovery code."), |a, c| {
+            let back = a.dlg.take();
+            a.ask(c, Dlg::recovery(back));
+        });
+    }
+
+    /// A passphrase to use when you can't think of one: words from the same list as the recovery code.
+    pub fn suggest(&self) -> String {
+        crate::codes::passphrase(5)
+    }
+
+    pub fn lock_identity(&mut self, pass: Option<String>) {
+        self.locked = true;
+        self.send(Cmd::SeedSaved(pass));
+        self.done_recovery();
+    }
+
+    pub fn recovery_saved(&mut self, _: &mut Cx) {
+        self.send(Cmd::SeedSaved(None));
+        self.done_recovery();
+    }
+
+    fn done_recovery(&mut self) {
+        self.code_saved = true;
+        self.seed.clear();
+        let back = match self.dlg.take() {
+            Some(Dlg::Recovery { back, .. }) => back,
+            _ => None,
+        };
+        self.dlg = back.map(|b| *b);
+        self.toast(t!("Recovery code saved")).icon = Some("shield-check");
+    }
+
+    // ---- devices ----
+
+    pub fn type_digits(&mut self, c: &mut Cx, v: String) {
+        let done = v.len() == 6;
+        dlg!(self, Dlg::LinkDevice { digits, step, .. } => {
+            digits.clone_from(&v);
+            *step = 1;
+        });
+        if done && !self.send(Cmd::LinkDigits(v)) {
+            self.shut();
+            self.toast(t!("Device linked")).icon = Some("circle-check");
+        }
+        c.focus("first");
+    }
+
+    pub fn keep_device(&mut self, id: &Id) {
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == *id) {
+            d.old = false;
+        }
+        self.send(Cmd::KeepDevice(id.clone()));
+    }
+
+    pub fn remove_device(&mut self, c: &mut Cx, id: &Id) {
+        let name = self.devices.iter().find(|d| d.id == *id).map(|d| d.name.clone()).unwrap_or_default();
+        let i = id.clone();
+        self.lock(c, t!("Warble wants to remove {name}.", name = name), move |a, _| {
+            a.shut();
+            a.devices.retain(|d| d.id != i);
+            a.send(Cmd::RemoveDevice(i.clone()));
+            a.toast(t!("{name} removed", name = name));
+        });
+    }
+
+    pub fn reset_identity(&mut self, _: &mut Cx) {
+        let Some(Dlg::Reset { words }) = &self.dlg else { return };
+        let words = words.join(" ");
+        self.shut();
+        self.send(Cmd::NewIdentity(words));
+    }
+
+    // ---- backups ----
+
+    pub fn export(&mut self, _: &mut Cx) {
+        let Some(Dlg::Export { history, pass, .. }) = self.dlg.clone() else { return };
+        self.shut();
+        self.choose.push(Choose::Export { history, pass });
+    }
+
+    pub fn pick_backup(&mut self) {
+        self.choose.push(Choose::Backup);
+    }
+
+    pub fn import(&mut self) {
+        let Some(Dlg::Import { path, pass, .. }) = &self.dlg else { return };
+        if pass.trim().is_empty() {
+            return;
+        }
+        let cmd = Cmd::Restore { path: path.clone(), secret: pass.trim().to_owned() };
+        self.send(cmd);
+    }
+
+    pub fn clear_space(&mut self, by: usize, what: &Id, size: u64) {
+        if let Some(x) = self.usage.parts[by].iter_mut().find(|(w, _)| w == what) {
+            x.1 = 0;
+        }
+        self.usage.total = self.usage.total.saturating_sub(size);
+        self.send(Cmd::ClearSpace { by, what: what.clone() });
+        self.toast(t!("{size} cleared", size = crate::when::size(size)));
+    }
+
+    /// Closes the window but keeps running.
+    pub fn hide(&mut self) {
+        self.shut();
+        self.send(Cmd::Hide);
+        self.hidden = true;
+    }
+
+    // ---- one person ----
+
+    pub fn set_volume(&mut self, who: &Id, percent: u32) {
+        self.edit(who).volume = percent;
+        self.send(Cmd::Volume { who: who.clone(), percent });
+    }
+
+    pub fn set_hush(&mut self, who: &Id, yes: bool) {
+        self.edit(who).hush = yes;
+        self.send(Cmd::Hush { who: who.clone(), yes });
+    }
+
+    pub fn set_verified(&mut self, who: &Id, yes: bool) {
+        self.edit(who).verified = yes;
+        self.send(Cmd::Verified { who: who.clone(), yes });
+        self.shut();
+        let name = self.name(who);
+        if yes {
+            self.toast(t!("{name} is verified", name = name)).icon = Some("shield-check");
+        } else {
+            self.toast(t!("{name} is no longer verified", name = name));
+        }
+    }
+
+    pub fn quiet_bot(&mut self, who: &Id, yes: bool) {
+        self.menu = None;
+        if let Some(b) = &mut self.edit(who).bot {
+            b.quiet = yes;
+        }
+        self.send(Cmd::QuietBot { who: who.clone(), yes });
+    }
+
+    // ---- your bots ----
+
+    fn bot_mut(&mut self, id: &Id) -> Option<&mut MyBot> {
+        self.bots.iter_mut().find(|b| b.id == *id)
+    }
+
+    /// The switch in the list. The first time, Warble says what a bot can do.
+    pub fn flip_bot(&mut self, id: &Id, on: bool) {
+        let Some(b) = self.bot_mut(id) else { return };
+        if on && b.fresh {
+            let rooms = b.rooms.clone();
+            self.wishes.push(act({
+                let id = id.clone();
+                move |a, c| a.ask(c, Dlg::BotOn { id: id.clone(), rooms: rooms.clone() })
+            }));
+            return;
+        }
+        self.set_bot(id, on);
+    }
+
+    pub fn set_bot(&mut self, id: &Id, on: bool) {
+        if let Some(b) = self.bot_mut(id) {
+            b.on = on;
+            b.fresh = b.fresh && !on;
+            b.broken = None;
+        }
+        if !self.send(Cmd::Bot { id: id.clone(), what: BotSet::On(on) }) {
+            self.edit(id).on = on;
+        }
+    }
+
+    /// Its rooms see it come and go like anyone else, with a line that says who added it.
+    pub fn bot_rooms(&mut self, id: &Id, rooms: Vec<Id>) {
+        let Some(b) = self.bot_mut(id) else { return };
+        let was = std::mem::replace(&mut b.rooms, rooms.clone());
+        if self.send(Cmd::Bot { id: id.clone(), what: BotSet::Rooms(rooms.clone()) }) {
+            return;
+        }
+        for (r, room) in &mut self.rooms {
+            room.members.retain(|(u, _)| u != id || rooms.contains(r));
+            if rooms.contains(r) && !was.contains(r) {
+                room.members.push((id.clone(), Role::Member));
+            }
+        }
+    }
+
+    pub fn name_bot(&mut self, id: &Id, name: &str) {
+        self.edit(id).name = name.to_owned();
+        self.send(Cmd::Bot { id: id.clone(), what: BotSet::Name(name.to_owned()) });
+    }
+
+    pub fn make_bot(&mut self, name: &str, language: &str) {
+        self.shut();
+        if !self.send(Cmd::NewBot { name: name.to_owned(), language: language.to_owned() }) {
+            self.new_bot(name, "", true);
+        }
+        let t = self.toast(t!("{name} is in your bots folder", name = name));
+        t.icon = Some("circle-check");
+        t.button = Some((
+            t!("Open folder"),
+            act(|a, _| {
+                a.send(Cmd::OpenBotsFolder(None));
+            }),
+        ));
+    }
+
+    fn new_bot(&mut self, name: &str, host: &str, fresh: bool) -> Id {
+        self.made += 1;
+        let id: Id = format!("bot{}", self.made).into();
+        let bot = Bot { owner: ME.into(), keeps: !host.is_empty(), ..Bot::default() };
+        let p =
+            Person { name: name.to_owned(), art: Art::Icon("bot"), on: !fresh, bot: Some(bot), ..Person::default() };
+        self.people.insert(id.clone(), p);
+        self.bots.push(MyBot { id: id.clone(), on: !fresh, host: host.to_owned(), fresh, ..MyBot::default() });
+        id
+    }
+
+    /// Another computer used the code. It may run the bot now.
+    pub fn allow_bot(&mut self) {
+        let Some(Dlg::NewBot(b)) = self.dlg.clone() else { return };
+        self.shut();
+        let name = b.name.trim().to_owned();
+        if !self.send(Cmd::AllowBot(true)) {
+            let id = self.new_bot(&name, &b.host, false);
+            self.bot_rooms(&id, b.rooms);
+        }
+        self.toast(t!("{name} is online", name = name)).icon = Some("circle-check");
+    }
+
+    pub fn remove_bot(&mut self, id: &Id) {
+        self.bot_rooms(id, Vec::new());
+        self.bots.retain(|b| b.id != *id);
+        if self.holder.as_ref() == Some(id) {
+            self.holder = None;
+        }
+        self.dms.retain(|u| u != id);
+        if self.cur == crate::app::dm(id) {
+            self.go(&self.home());
+        }
+        self.send(Cmd::Bot { id: id.clone(), what: BotSet::Remove });
+    }
+
+    /// Runs what had to wait for an event of its own.
+    pub fn grant_wishes(&mut self, c: &mut Cx) {
+        for f in std::mem::take(&mut self.wishes) {
+            let f: Act = f;
+            f(self, c);
+        }
+    }
+}

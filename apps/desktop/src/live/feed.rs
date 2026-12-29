@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Turns what the core says into what the screens show.
+
+use warble_core::api::{self, ChatView, MsgView, PersonView, Reach, RoomView, Talker, Tell};
+use warble_crypto::Hash;
+use warble_net::Way;
+use warble_sync::log::{Field, FieldKind, FileKind, FileRef, Given};
+use warble_sync::members::{Icon, Role as CoreRole};
+
+use super::Live;
+use super::ids::{Ids, hex};
+use super::pictures::Size;
+use crate::app::{App, Call, Net, Place};
+use crate::dialog::Dlg;
+use crate::model::{
+    Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
+    Notify, Param, Question, Role, Room, Stream, Wait,
+};
+use crate::view::art::{icon_named, preset_picture};
+use crate::view::bots::said;
+use crate::{t, when};
+
+/// The colours behind the first letters of names.
+const COLORS: [&str; 12] = [
+    "#CFDDB8", "#DACBE8", "#F3CFC0", "#BFD9E6", "#D9D3EE", "#C9DDE3", "#E9CFC6", "#D3DCC6", "#EBDCB4", "#E6D3C3",
+    "#CBDCE6", "#F0DDB8",
+];
+
+pub fn color(h: &Hash) -> &'static str {
+    COLORS[usize::from(h.0[0]) % COLORS.len()]
+}
+
+pub fn role(r: CoreRole) -> Role {
+    match r {
+        CoreRole::Member => Role::Member,
+        CoreRole::Admin => Role::Admin,
+        CoreRole::Owner => Role::Owner,
+    }
+}
+
+fn param(f: &Field) -> Param {
+    let kind = match f.kind {
+        FieldKind::Text => Kind::Text,
+        FieldKind::Number { min, max } => Kind::Number { min, max },
+        FieldKind::Pick => Kind::Pick,
+        FieldKind::Switch => Kind::Switch,
+        FieldKind::Person => Kind::Person,
+        FieldKind::File => Kind::File,
+        FieldKind::When => Kind::When,
+    };
+    let start = match (kind, f.start.as_str()) {
+        (Kind::Pick, "") => f.options.first().cloned().unwrap_or_default(),
+        (_, s) => s.to_owned(),
+    };
+    Param {
+        name: f.name.clone(),
+        kind,
+        hint: f.hint.clone(),
+        start,
+        optional: f.optional,
+        options: f.options.clone(),
+        suggests: f.suggests,
+    }
+}
+
+pub fn command(c: &api::Command) -> Command {
+    Command { name: c.name.clone(), about: c.about.clone(), params: c.params.iter().map(param).collect() }
+}
+
+/// How long something still lasts, in words.
+fn left(until: i64, now: i64) -> String {
+    let hours = (until - now).max(0) / 3_600_000;
+    match hours {
+        0 => t!("Less than an hour left"),
+        1 => t!("1 hour left"),
+        2..=47 => t!("{n} hours left", n = hours),
+        _ => t!("{n} days left", n = hours / 24),
+    }
+}
+
+/// What a quality such as `1080p60` is called on the screen.
+pub fn quality(q: &str) -> String {
+    match q.split_once('p') {
+        Some((lines, fps)) if fps.parse::<u32>().is_ok() => t!("{lines}p, {fps} fps", lines = lines, fps = fps),
+        _ => q.to_owned(),
+    }
+}
+
+impl Live {
+    pub fn icon(&mut self, i: &Icon) -> Art {
+        match i {
+            Icon::Letter => Art::Letter,
+            Icon::Preset(n) => {
+                preset_picture(n).map(Art::Picture).or_else(|| icon_named(n).map(Art::Icon)).unwrap_or_default()
+            }
+            Icon::File(f) => self.pictures.file(f, Size::Small, true).map_or(Art::Letter, Art::Picture),
+        }
+    }
+
+    // ---- people ----
+
+    pub fn on_person(&mut self, a: &mut App, v: &PersonView) {
+        let id = self.ids.person(&v.id);
+        let art = self.icon(&v.face);
+        let (how, detail, ms) = match v.reach {
+            Reach::Linked(Way::Lan, ms) => (t!("Same network"), "LAN".to_owned(), ms),
+            Reach::Linked(Way::Direct, ms) => (t!("Direct"), "IPv4".to_owned(), ms),
+            Reach::Linked(Way::DirectV6, ms) => (t!("Direct"), "IPv6".to_owned(), ms),
+            Reach::Linked(Way::Relay, ms) => (t!("Relay"), t!("Looking for a better path"), ms),
+            Reach::Via(who, ms) => {
+                let name = a.name(&self.ids.person(&who));
+                (t!("Through {name}", name = name), t!("Forwarded by a member"), ms)
+            }
+            Reach::Not => (String::new(), String::new(), 0),
+        };
+        let here = self.beside.contains(&v.id);
+        let (how, ms) = if here { (t!("This device"), 0) } else { (how, ms) };
+        let bot = v.bot.as_ref().map(|b| Bot {
+            owner: self.ids.person(&b.owner),
+            keeps: b.keeps,
+            about: b.about.clone(),
+            commands: b.commands.iter().map(command).collect(),
+            quiet: b.quiet,
+        });
+        let own = &*id == ME;
+        let waits = v.asked && !own;
+        let was = a.people.entry(id.clone()).or_default();
+        was.name.clone_from(&v.name);
+        was.art = match (art, &v.bot) {
+            (Art::Letter, Some(_)) if matches!(v.face, Icon::Letter) => Art::Icon("bot"),
+            (art, _) => art,
+        };
+        color(&v.id).clone_into(&mut was.color);
+        was.on = own || v.online || here;
+        was.seen = if v.seen > 0 { when::ago(v.seen, a.clock) } else { String::new() };
+        was.note.clone_from(&v.status);
+        was.how = how;
+        was.detail = if waits { t!("Until they accept") } else { detail };
+        was.ms = ms;
+        was.verified = v.verified;
+        was.fresh = v.fresh;
+        was.blocked = v.blocked;
+        was.hush = v.hush;
+        was.volume = v.volume;
+        was.asked = waits;
+        was.bot = bot;
+        self.people.insert(v.id, v.clone());
+        if own {
+            a.me.note.clone_from(&v.status);
+        }
+        let known = a.chat(&crate::app::dm(&id)).is_some();
+        if waits && !known {
+            a.chat_mut(&crate::app::dm(&id));
+        }
+    }
+
+    pub fn on_me(&mut self, a: &mut App, v: &api::MeView) {
+        let first = self.ids.me.is_none();
+        self.ids.me = Some(v.id);
+        let art = self.icon(&v.face);
+        a.my_face = match (&v.face, &art) {
+            (Icon::Letter, _) => crate::model::Portrait::Letter,
+            (Icon::Preset(n), _) => crate::view::art::FACES
+                .iter()
+                .find(|f| *f == n)
+                .map_or(crate::model::Portrait::Letter, |f| crate::model::Portrait::Preset(f)),
+            _ => crate::model::Portrait::Kept(art.clone()),
+        };
+        let me = a.edit(ME);
+        me.name.clone_from(&v.name);
+        (me.art, me.on) = (art, true);
+        color(&v.id).clone_into(&mut me.color);
+        a.me.note.clone_from(&v.status);
+        a.me.clear = match v.until {
+            Some(t) if !v.status.is_empty() => t!("Until {time}", time = when::clock(t)),
+            _ => String::new(),
+        };
+        a.code_saved = v.safe != api::Safe::Unsaved;
+        a.locked = v.safe == api::Safe::Passphrase;
+        self.safe = v.safe;
+        a.holder = v.holds.as_ref().map(|h| self.ids.person(h));
+        let now = a.clock;
+        a.devices = v.devices.iter().map(|d| device(d, now)).collect();
+        if let Some(owner) = v.bot {
+            // This computer is signed in as a bot, so there is nothing to read here.
+            a.view = crate::app::View::Setup;
+            a.step = crate::view::setup::Step::Running;
+            let (me, owner) = (Id::from(ME), self.ids.person(&owner));
+            a.edit(ME).bot = Some(Bot { owner, ..Bot::default() });
+            a.filled.running = Some((me, self.ids.rooms.len()));
+            a.filled.asking = false;
+        } else if first && a.view == crate::app::View::Setup {
+            if a.step == crate::view::setup::Step::Digits {
+                a.toast(t!("Welcome back, {name}", name = v.name)).icon = Some("circle-check");
+            }
+            a.view = crate::app::View::App;
+            a.cur = "home".into();
+        }
+    }
+
+    // ---- rooms ----
+
+    pub fn on_room(&mut self, a: &mut App, v: &RoomView) {
+        let new = self.ids.rooms.insert(v.id);
+        let id = self.ids.chat(&v.id);
+        let s = &v.settings;
+        let art = self.icon(&s.icon);
+        let mut nicks = vec![];
+        let mut nick = String::new();
+        for (who, name, face) in &v.nicks {
+            let who = self.ids.person(who);
+            if &*who == ME {
+                nick.clone_from(name);
+            } else {
+                let art = if matches!(face, Icon::Letter) { None } else { Some(self.icon(face)) };
+                nicks.push((who, name.clone(), art));
+            }
+        }
+        let emoji = v
+            .emoji
+            .iter()
+            .filter_map(|(name, f, by)| {
+                let picture = self.pictures.file(f, Size::Small, a.prefs.calm)?;
+                Some(Emoji { name: name.clone(), picture, by: self.ids.person(by) })
+            })
+            .collect();
+        let knocks = v
+            .waiting
+            .iter()
+            .map(|(who, by, _, back)| Knock {
+                who: self.ids.person(who),
+                by: self.ids.person(by),
+                back: back.map(|(who, at)| (self.ids.person(&who), when::ago(at, a.clock))),
+            })
+            .collect();
+        let voice = self.voice(a, &id, &v.voice);
+        let room = Room {
+            name: s.name.clone(),
+            art,
+            members: v.members.iter().map(|(u, r)| (self.ids.person(u), role(*r))).collect(),
+            nick,
+            nicks,
+            notify: match v.tell {
+                Tell::All => Notify::All,
+                Tell::Mentions => Notify::Mentions,
+                Tell::Nothing => Notify::Nothing,
+            },
+            voice,
+            knocks,
+            out: v.out.as_ref().map(|h| self.ids.person(h)),
+            offer: v.offer.as_ref().map(|h| self.ids.person(h)),
+            emoji,
+            history: s.history,
+            rate: s.rate,
+            relays: s.relays,
+            relay: s.relay.clone(),
+            limit: s.limit,
+            approve: s.approve,
+        };
+        if let Some(c) = &v.code {
+            a.codes.insert(id.clone(), c.clone());
+        }
+        let invites = v.invites.iter().map(|i| Invite {
+            id: hex(&i.id),
+            by: self.ids.person(&i.by),
+            left: left(i.until, a.clock),
+            history: i.history,
+            used: i.used,
+        });
+        a.invites.insert(id.clone(), invites.collect());
+        // The link may have been turned off, here or by someone else.
+        let mine: Vec<bool> = v.invites.iter().filter(|i| Some(i.by) == self.ids.me).map(|i| i.history).collect();
+        a.invite_links.retain(|(r, history), _| *r != id || mine.contains(history));
+        match a.room_mut(&id) {
+            Some(r) => *r = room,
+            None => a.rooms.push((id.clone(), room)),
+        }
+        self.sort_rooms(a);
+        self.views.rooms.insert(v.id, v.clone());
+        a.chat_mut(&id);
+        if new && a.cur.as_ref() == "home" && a.view == crate::app::View::App && a.rooms.len() == 1 {
+            a.go(&id);
+        }
+        if self.goto == Some(v.id) {
+            self.goto = None;
+            a.shut();
+            a.go(&id);
+        }
+        if new && self.making && v.members.len() == 1 {
+            self.making = false;
+            a.go(&id);
+            let invite = Dlg::Invite { room: id.clone(), history: false, all: false, fresh: true };
+            a.wants(&invite);
+            a.dlg = Some(invite);
+        }
+        self.streams(a);
+    }
+
+    /// Rooms keep the order they were made or joined in.
+    fn sort_rooms(&mut self, a: &mut App) {
+        for (id, _) in &a.rooms {
+            if !self.kept.order.iter().any(|o| **o == **id) {
+                self.kept.order.push(id.to_string());
+                self.kept.dirty = true;
+            }
+        }
+        let order = &self.kept.order;
+        a.rooms.sort_by_key(|(id, _)| order.iter().position(|o| **o == **id).unwrap_or(usize::MAX));
+    }
+
+    /// Who is in voice. Where you are goes by what you did last, not by what the core has heard of yet.
+    fn voice(&self, a: &App, room: &Id, v: &[(String, Vec<Talker>)]) -> Vec<(Id, Vec<Id>)> {
+        let mine = a.voice.as_ref().filter(|p| p.room == *room).map(|p| p.side.clone());
+        let mut out: Vec<(Id, Vec<Id>)> = v
+            .iter()
+            .map(|(side, l)| {
+                let side: Id = side.as_str().into();
+                let here = mine.as_ref() == Some(&side);
+                let l = l.iter().filter(|t| !t.watching).map(|t| self.ids.person(&t.who));
+                (side, l.filter(|u| here || &**u != ME).collect())
+            })
+            .collect();
+        if out.first().is_none_or(|(n, _)| !n.is_empty()) {
+            out.insert(0, ("".into(), vec![]));
+        }
+        if let Some(side) = mine {
+            match out.iter_mut().find(|(n, _)| *n == side) {
+                Some((_, l)) if l.iter().any(|u| &**u == ME) => {}
+                Some((_, l)) => l.push(ME.into()),
+                None => out.push((side, vec![ME.into()])),
+            }
+        }
+        out.retain(|(n, l)| n.is_empty() || !l.is_empty());
+        out
+    }
+
+    /// Everything about the people in voice that isn't where they are: what they show, and whether they hear you.
+    pub fn streams(&mut self, a: &mut App) {
+        let mut all: Vec<Talker> = vec![];
+        for v in self.views.rooms.values() {
+            all.extend(v.voice.iter().flat_map(|(_, l)| l.iter().cloned()));
+        }
+        all.extend(self.views.direct.values().flatten().cloned());
+        let watched = |who: &Hash| {
+            let l = all.iter().filter(|t| t.watches.contains(who) && t.who != *who);
+            let mut l: Vec<Id> = l.map(|t| self.ids.person(&t.who)).collect();
+            l.sort();
+            l.dedup();
+            l
+        };
+        for (id, p) in &mut a.people {
+            if &**id == ME {
+                continue;
+            }
+            let h = self.ids.hash(id);
+            let t = h.and_then(|h| all.iter().find(|t| t.who == h));
+            (p.mute, p.deaf, p.lost) = t.map_or((false, false, false), |t| (t.mute, t.deaf, t.quiet));
+            p.stream = t.and_then(|t| {
+                let s = t.shows.as_ref()?;
+                let was = p.stream.take();
+                Some(Stream {
+                    title: s.title.clone(),
+                    quality: quality(&s.quality),
+                    steps: s
+                        .layers
+                        .iter()
+                        .map(|l| quality(&format!("{}p{}", warble_screen::share::lines((l.0, l.1)), l.2)))
+                        .collect(),
+                    sound: s.sound,
+                    watched_by: watched(&t.who),
+                    video: was.as_ref().and_then(|w| w.video.clone()),
+                    still: was.filter(|w| w.title == s.title).and_then(|w| w.still),
+                })
+            });
+        }
+        if let (Some(s), Some(me)) = (&mut a.share, self.ids.me) {
+            s.stream.watched_by = watched(&me);
+        }
+        if a.net != Net::Off {
+            let others: Vec<&Id> = match a.voice.as_ref().and_then(|v| Some((a.room(&v.room)?, &v.side))) {
+                Some((r, side)) => r.channel(side).iter().filter(|u| &***u != ME).collect(),
+                None => vec![],
+            };
+            // One who is gone may have a problem. When all of them are gone, it is more likely yours.
+            let gone = others.len() > 1 && others.iter().all(|u| a.person(u).lost);
+            a.net = if gone { Net::Reconnecting } else { Net::Ok };
+        }
+        a.tidy();
+    }
+
+    // ---- calls ----
+
+    pub fn on_direct(&mut self, a: &mut App, who: &Hash, voice: Vec<Talker>) {
+        let id = self.ids.person(who);
+        let there = voice.iter().any(|t| t.who == *who && !t.watching);
+        self.views.direct.insert(*who, voice);
+        self.streams(a);
+        let now = a.now;
+        if let Some(c) = a.call.as_mut().filter(|c| c.with == id)
+            && there
+            && c.since.is_none()
+        {
+            c.since = Some(now);
+            self.calling(false);
+        }
+    }
+
+    // ---- messages ----
+
+    pub fn on_chat(&mut self, a: &mut App, v: ChatView) {
+        let id = self.ids.chat(&v.id);
+        let new = !self.views.chats.contains_key(&id);
+        if let Some(who) = a.with(&id) {
+            let listed = a.dms.contains(&who);
+            if !listed && !a.requests.contains(&who) && !a.person(&who).blocked && !v.msgs.is_empty() {
+                a.dms.push(who);
+            }
+        }
+        let c = a.chat_mut(&id);
+        if new && c.draft.is_empty() {
+            c.draft.clone_from(&v.draft);
+            c.reply = v.reply.map(|h| h.hex().into());
+            self.said.drafts.insert(id.clone(), (c.draft.clone(), c.reply.clone()));
+        }
+        self.views.chats.insert(id.clone(), v);
+        self.show_chat(a, &id);
+        self.sort_dms(a);
+    }
+
+    /// The newest conversation comes first.
+    fn sort_dms(&self, a: &mut App) {
+        let last = |u: &Id| {
+            let c = self.views.chats.get(&crate::app::dm(u));
+            std::cmp::Reverse(c.and_then(|c| c.msgs.last()).map_or(0, |m| m.at))
+        };
+        a.dms.sort_by_key(last);
+    }
+
+    /// Makes the messages of a chat anew from what the core said last.
+    pub fn show_chat(&mut self, a: &mut App, id: &Id) {
+        let Some(v) = self.views.chats.remove(id) else { return };
+        let was = std::mem::take(&mut a.chat_mut(id).msgs);
+        let load = a.cur == *id;
+        let msgs: Vec<Msg> = v
+            .msgs
+            .iter()
+            .map(|m| {
+                let mid: Id = m.id.hex().into();
+                let old = was.iter().find(|x| x.id == mid);
+                self.message(a, id, m, mid, old, load)
+            })
+            .collect();
+        let looked = self.said.look == self.ids.hash(id) && self.said.look.is_some();
+        let far = a.far;
+        let last = |l: &[Msg]| l.last().map(|m| m.id.clone());
+        let grew = !was.is_empty() && last(&was) != last(&msgs) && msgs.len() > was.len();
+        if grew && load {
+            if far > 0 {
+                a.far = 2;
+            }
+            if a.wide {
+                a.missed += (msgs.len() - was.len()) as u32;
+            }
+        }
+        let c = a.chat_mut(id);
+        c.msgs = msgs;
+        (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
+        c.new = v.new.map(|h| h.hex().into());
+        c.late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
+        c.flood = v.flood.as_ref().map(|h| self.ids.person(h));
+        c.old = v.old.as_ref().map(|h| self.ids.person(h));
+        self.views.chats.insert(id.clone(), v);
+    }
+
+    pub fn message(&mut self, a: &App, chat: &Id, m: &MsgView, id: Id, old: Option<&Msg>, load: bool) -> Msg {
+        let wait = m.wait.map(|w| match w {
+            api::Wait::Net => Wait::Net,
+            api::Wait::Anyone => Wait::Anyone,
+            api::Wait::Person(h) => Wait::Person(self.ids.person(&h)),
+        });
+        let mut files: Vec<Att> = vec![];
+        for (i, (f, have)) in m.files.iter().enumerate() {
+            let was = old.and_then(|o| o.files.get(i));
+            files.push(self.file(a, f, have, was, load));
+        }
+        if let Some(p) = &m.preview {
+            files.push(Att::Link(Link {
+                url: p.url.clone(),
+                site: p.site.clone(),
+                title: p.title.clone(),
+                text: p.text.clone(),
+                still: if load { self.pictures.bytes(&p.still) } else { None },
+                length: (p.ms > 0).then(|| f64::from(p.ms) / 1000.0),
+            }));
+        }
+        if let Some(q) = &m.ask {
+            let was = old.and_then(|o| {
+                o.files.iter().find_map(|f| match f {
+                    Att::Ask(q) => Some(q),
+                    _ => None,
+                })
+            });
+            files.push(Att::Ask(self.question(a, chat, q, was, load)));
+        }
+        Msg {
+            got: old.is_some_and(|o| o.got || o.wait.is_some() && wait.is_none()),
+            id,
+            who: self.ids.person(&m.who),
+            at: m.at,
+            text: match &m.command {
+                Some((name, values)) => {
+                    let values: Vec<_> = values.iter().map(|(n, v)| (n.clone(), self.filled(v))).collect();
+                    a.command_text(name, &values)
+                }
+                None => m.text.clone(),
+            },
+            edited: m.edited,
+            re: m.re.map(|h| h.hex().into()),
+            files,
+            reactions: m.reactions.iter().map(|(e, l)| (e.clone(), self.ids.people(l))).collect(),
+            wait,
+            held: m.held,
+            notice: m.notice.as_ref().map(|n| notice(&self.ids, n, a.with(chat))),
+        }
+    }
+
+    fn file(&mut self, a: &App, f: &FileRef, have: &api::Have, old: Option<&Att>, load: bool) -> Att {
+        let was = match old {
+            Some(Att::File(x) | Att::Picture(x) | Att::Clip(x)) => Some(x),
+            _ => None,
+        };
+        let have = match have {
+            api::Have::There => Have::There,
+            api::Have::Nowhere => Have::Nowhere,
+            api::Have::Coming(h, part) => Have::Coming(self.ids.person(h), *part),
+            api::Have::Here if self.saved.contains_key(&f.id) => Have::Saved,
+            api::Have::Here => Have::Here,
+        };
+        let here = matches!(have, Have::Here | Have::Saved);
+        let full = here && self.full.as_ref() == Some(&f.id);
+        let mut x = File { name: f.name.clone(), size: f.size, have, ..File::default() };
+        let still = a.prefs.calm;
+        let kept = was.and_then(|w| w.picture.clone());
+        match &f.kind {
+            FileKind::Picture { w, h } => {
+                x.shape = Some((*w, *h));
+                if here && load {
+                    let small = self.pictures.file(f, Size::Chat, still);
+                    x.picture = small.or(kept);
+                    if full {
+                        x.picture = self.pictures.file(f, Size::Full, still).or(x.picture);
+                    }
+                }
+                Att::Picture(x)
+            }
+            FileKind::Clip { w, h, ms, still } => {
+                (x.shape, x.length) = (Some((*w, *h)), Some(f64::from(*ms) / 1000.0));
+                x.picture = if load { self.pictures.bytes(still) } else { None };
+                Att::Clip(x)
+            }
+            FileKind::Sound { ms } => {
+                x.length = Some(f64::from(*ms) / 1000.0);
+                Att::File(x)
+            }
+            FileKind::Other => Att::File(x),
+        }
+    }
+
+    fn question(&mut self, a: &App, chat: &Id, v: &api::AskView, old: Option<&Question>, load: bool) -> Question {
+        let q = &v.ask;
+        let choices = q.choices.iter().enumerate().map(|(i, text)| {
+            let picked = v.answers.iter().filter(|(_, c, _)| *c == Some(i as u32));
+            Choice { text: text.clone(), who: picked.map(|(w, ..)| self.ids.person(w)).collect() }
+        });
+        let choices: Vec<Choice> = choices.collect();
+        let mine = v.answers.iter().find(|(w, ..)| Some(w) == self.ids.me.as_ref()).map(|(.., values)| values);
+        let fields: Vec<Param> = q.fields.iter().map(param).collect();
+        let draft = match (old, mine) {
+            (Some(o), _) if o.draft.len() == fields.len() => o.draft.clone(),
+            (_, Some(l)) if l.len() == fields.len() => l
+                .iter()
+                .map(|v| match self.filled(v) {
+                    Filled::Person(p) => p.to_string(),
+                    // The file itself went out, and may be gone by now.
+                    Filled::File(_) => String::new(),
+                    v => said(a, &v),
+                })
+                .collect(),
+            _ => fields.iter().map(|f| f.start.clone()).collect(),
+        };
+        let picture = q.picture.as_ref().filter(|_| load);
+        Question {
+            title: q.title.clone(),
+            text: q.text.clone(),
+            picture: picture.and_then(|f| self.pictures.file(f, Size::Chat, true)),
+            choices,
+            draft,
+            sent: mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, &self.filled(v))).collect()),
+            fields,
+            only: !q.only.is_empty(),
+            closed: q.closed.clone(),
+            won: q.won.map(|n| n as usize),
+            voice: q.voice.then(|| chat.clone()),
+            stream: q.stream.as_ref().map(|h| self.ids.person(h)),
+        }
+    }
+
+    fn filled(&self, v: &Given) -> Filled {
+        match v {
+            Given::Text(s) => Filled::Text(s.clone()),
+            Given::Person(h) => Filled::Person(self.ids.person(h)),
+            Given::File(f) => Filled::File(f.name.clone().into()),
+            Given::Time(t) => Filled::Time(*t),
+        }
+    }
+
+    /// Where you are in voice after someone moved you.
+    pub fn on_moved(&mut self, a: &mut App, by: &Hash, side: &str) {
+        let Some(v) = &a.voice else { return };
+        let to = Place { room: v.room.clone(), side: side.into() };
+        a.join(&to.room.clone(), &to.side);
+        self.said.voice = Some(to);
+        let by = self.ids.person(by);
+        a.moved(&by);
+    }
+
+    /// Someone wants to talk, or no longer does.
+    pub fn on_ring(&mut self, a: &mut App, who: &Hash, on: bool) {
+        let id = self.ids.person(who);
+        if on && a.call.as_ref().is_some_and(|c: &Call| c.with == id) {
+            return;
+        }
+        if on {
+            a.ringing = Some(id);
+        } else if a.ringing.as_ref() == Some(&id) {
+            a.ringing = None;
+        }
+        self.ring(a, on);
+    }
+}
+
+fn device(d: &api::DeviceView, now: i64) -> Device {
+    let small = ["laptop", "book"].iter().any(|w| d.name.to_lowercase().contains(w));
+    let away = now - d.seen;
+    Device {
+        id: d.id.hex().into(),
+        name: d.name.clone(),
+        system: d.system.clone(),
+        icon: if small { "laptop" } else { "monitor" },
+        seen: if d.here {
+            t!("this device")
+        } else if away < 120_000 {
+            t!("Online now")
+        } else {
+            t!("Last seen {when}", when = when::ago(d.seen, now))
+        },
+        here: d.here,
+        old: !d.here && away > 60 * 86_400_000,
+    }
+}
+
+fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
+    let p = |h: &Hash| ids.person(h);
+    // Whoever called, it was a call with the other person.
+    let other = |h: &Hash| with.clone().unwrap_or_else(|| p(h));
+    match n {
+        api::Notice::Made { by } => Notice::Made { by: p(by) },
+        api::Notice::Joined { who, by, like, open } => {
+            Notice::Joined { who: p(who), by: p(by), like: like.clone(), open: *open }
+        }
+        api::Notice::Bot { who, by } => Notice::BotAdded { who: p(who), by: p(by) },
+        api::Notice::DeviceAdded { who } => Notice::DeviceAdded { who: p(who) },
+        api::Notice::DeviceGone { who } => Notice::DeviceGone { who: p(who) },
+        api::Notice::Removed { who, by, cleared, links } => {
+            Notice::Removed { who: ids.people(who), by: p(by), cleared: *cleared, link: *links }
+        }
+        // Nobody does that to someone who leaves.
+        api::Notice::Left { who } => Notice::Left { who: p(who) },
+        api::Notice::Reset { who } => Notice::Reset { who: p(who) },
+        api::Notice::Owner { who } => Notice::Owner { who: p(who) },
+        api::Notice::Call { who, ms: Some(ms) } => Notice::Call { who: other(who), length: f64::from(*ms) / 1000.0 },
+        api::Notice::Call { who, ms: None } => Notice::Missed { who: other(who), out: Some(who) == ids.me.as_ref() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words() {
+        assert_eq!(quality("1080p60"), "1080p, 60 fps");
+        assert_eq!(quality("Source"), "Source");
+        assert_eq!(left(5 * 86_400_000 + 1, 0), "5 days left");
+        assert_eq!(left(1000, 5000), "Less than an hour left");
+    }
+
+    #[test]
+    fn a_call_is_with_the_other_person() {
+        let (me, bob) = (Hash([1; 48]), Hash([2; 48]));
+        let ids = Ids { me: Some(me), ..Ids::default() };
+        for who in [me, bob] {
+            let n = |ms| notice(&ids, &api::Notice::Call { who, ms }, Some(ids.person(&bob)));
+            assert!(matches!(n(Some(1000)), Notice::Call { who, .. } if who == ids.person(&bob)));
+            let Notice::Missed { who: named, out } = n(None) else { panic!("nobody answered") };
+            assert_eq!((named, out), (ids.person(&bob), who == me));
+        }
+    }
+}

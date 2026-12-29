@@ -1,0 +1,705 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! What the screens ask for, handed on to the core or the system.
+
+use std::path::{Path, PathBuf};
+
+use warble_core::api::{self, Attach, Have, Opens, Pick, Put, Tell};
+use warble_core::{Cmd as Do, bots};
+use warble_media::{Opener, What};
+use warble_sync::log::{FileKind, FileRef, Given};
+use warble_sync::members::Role as CoreRole;
+use warble_ui::{Ask, Cx};
+use zeroize::Zeroizing;
+
+use super::pictures::{Pictures, Plain, Size};
+use super::{Join, Live, pasted_dir};
+use crate::app::{App, Choose};
+use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
+use crate::dialog::Dlg;
+use crate::model::{Filled, Id, Notify, Pending, Portrait, Role};
+use crate::os::{self, Chosen, Want};
+use crate::{t, when};
+
+/// What happens to a file once it is here.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Then {
+    Open,
+    Show,
+    /// It plays in this message, at this place.
+    Play(Id, usize),
+}
+
+/// How many pixels a side of a face, an icon or an emoji has.
+const FACE: u32 = 256;
+
+/// Makes what someone picked ready for the core. A picture is made small, and nothing else in its file goes along.
+pub fn pick(o: &Opener, p: &Picked) -> Pick {
+    match p {
+        Picked::Letter => Pick::Letter,
+        Picked::Preset(n) => Pick::Preset((*n).to_owned()),
+        Picked::Same => Pick::Same,
+        Picked::File(p) => match Plain::open(p).ok().and_then(|f| o.shrink(&f, FACE).ok()) {
+            Some(png) => Pick::Data(png),
+            None => Pick::Same,
+        },
+    }
+}
+
+fn kind(w: What) -> FileKind {
+    match w {
+        What::Other => FileKind::Other,
+        What::Picture { width, height, .. } => FileKind::Picture { w: width, h: height },
+        What::Sound { ms } => FileKind::Sound { ms },
+        What::Clip { width, height, ms, still } => FileKind::Clip { w: width, h: height, ms, still },
+    }
+}
+
+fn hide(s: String) -> Zeroizing<String> {
+    Zeroizing::new(s)
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+impl Live {
+    /// Makes a picture ready on another thread, and then sends what it is for.
+    fn with_pick(&self, p: Picked, then: impl FnOnce(Pick) -> Do + Send + 'static) {
+        if !matches!(p, Picked::File(_)) {
+            return self.send(then(pick(&self.pictures.opener, &p)));
+        }
+        let (core, opener) = (self.core.clone(), self.pictures.opener.clone());
+        self.away(move || pick(&opener, &p), move |_, _, p| core.send(then(p)));
+    }
+
+    /// The file at one place of a message, and where it is.
+    pub fn file_ref(&self, chat: &Id, msg: &Id, at: usize) -> Option<(warble_crypto::Hash, FileRef, Have)> {
+        let h = self.ids.hash(msg)?;
+        let of = self.views.chats.get(chat).and_then(|v| v.msgs.iter().find(|m| m.id == h));
+        let (f, have) = of?.files.get(at)?;
+        Some((self.ids.hash(chat)?, f.clone(), *have))
+    }
+
+    /// Gets a file and does something with it when it has come.
+    pub fn when_here(&mut self, chat: &Id, f: &FileRef, then: Then) {
+        self.opening.insert(f.id, (chat.clone(), f.clone(), then));
+        if let Some(chat) = self.ids.hash(chat) {
+            self.send(Do::GetFile { chat, file: f.id });
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn act(&mut self, a: &mut App, c: &mut Cx, x: Cmd) {
+        let ids = self.ids.clone();
+        let h = |i: &Id| ids.hash(i);
+        match x {
+            // ---- the app itself ----
+            Cmd::Prefs => self.settle(a),
+            Cmd::Restart => {
+                let place = a.voice.as_ref().map(|v| (v.room.to_string(), v.side.to_string(), a.clock));
+                let args = if a.hidden { vec!["--quiet".into()] } else { vec![] };
+                if self.system.install(args) {
+                    self.kept.rejoin = place;
+                    a.leave();
+                    a.quit = true;
+                } else {
+                    let t = a.toast(t!("The update couldn’t be installed"));
+                    (t.icon, t.bad) = (Some("circle-alert"), true);
+                }
+            }
+            Cmd::CheckUpdates => self.system.check_updates(),
+            Cmd::FixClock => self.send(Do::TrustFriends(true)),
+            Cmd::OpenSystemSettings(which) => os::open_settings(which),
+            Cmd::InstallTalkHelper => self.system.install_helper(),
+            Cmd::RemoveTalkHelper => self.system.remove_helper(),
+            Cmd::Hide => {
+                if !self.kept.said_hidden {
+                    self.kept.said_hidden = true;
+                    self.kept.dirty = true;
+                    self.system.say_hidden(a.voice.is_some() || a.call.is_some());
+                }
+            }
+
+            // ---- who you are ----
+            Cmd::Finish { name, face } => self.with_pick(face, |face| Do::Finish { name, face }),
+            Cmd::Name(n) => self.send(Do::Name(n)),
+            Cmd::Face(p) => self.with_pick(p, Do::Face),
+            Cmd::Seed => self.send(Do::Words),
+            Cmd::SeedSaved(pass) => match pass {
+                Some(p) => self.send(Do::WordsSaved(Some(Opens::Passphrase(hide(p))))),
+                None if a.os == crate::app::Os::Linux => self.send(Do::WordsSaved(None)),
+                None => {
+                    // The system keeps a key of its own for it, and only gives it out to you.
+                    self.system.make_lock(|l, key| {
+                        l.send(Do::WordsSaved(key.map(Opens::System)));
+                    });
+                }
+            },
+            Cmd::Unlock(what) => {
+                if self.safe == api::Safe::Passphrase {
+                    self.send(Do::Unlock(Opens::Passphrase(hide(what))));
+                } else if self.safe == api::Safe::System {
+                    self.system.ask_who(&what);
+                } else {
+                    // Nothing is locked yet, or it was turned down.
+                    a.wishes.push(crate::app::act(|a, c| a.unlocked(c, true)));
+                }
+            }
+            Cmd::Recover(w) => {
+                self.said.file = false;
+                self.send(Do::Recover(hide(w)));
+            }
+            Cmd::LinkHere(w) => self.send(Do::LinkHere(w)),
+            Cmd::LinkOther => {
+                a.link_words.clear();
+                self.send(Do::LinkOther);
+            }
+            Cmd::LinkDigits(d) => self.send(Do::LinkDigits(d)),
+            Cmd::StopLinking => self.send(Do::StopLinking),
+            Cmd::KeepDevice(d) => self.on(h(&d), Do::KeepDevice),
+            Cmd::RemoveDevice(d) => self.on(h(&d), Do::RemoveDevice),
+            Cmd::NewAddress => self.send(Do::NewAddress),
+            Cmd::NewIdentity(w) => self.send(Do::NewIdentity(hide(w))),
+            Cmd::Export { path, history, pass } => {
+                self.send(Do::Export { path, history, pass: pass.map(hide) });
+            }
+            Cmd::Restore { path, secret } => {
+                self.said.file = true;
+                self.send(Do::Restore { path, secret: hide(secret) });
+            }
+            Cmd::Weigh => self.send(Do::Weigh),
+
+            // ---- rooms ----
+            Cmd::MakeRoom { name, icon } => {
+                // It opens as soon as it is there.
+                self.making = true;
+                self.with_pick(icon, |icon| Do::MakeRoom { name, icon });
+            }
+            Cmd::ReadInvite(l) => {
+                self.reading.clone_from(&l);
+                self.send(Do::ReadInvite(l));
+            }
+            Cmd::Join { link, name, face } => {
+                let other = name != a.name(crate::model::ME);
+                let info = self.join.take().filter(|j| j.link == link).and_then(|j| j.info);
+                let nick = (other || !matches!(face, Picked::Same) && a.my_face.picked() != face)
+                    .then(|| (if other { name } else { String::new() }, face));
+                self.join = Some(Join { link: link.clone(), nick, info });
+                self.send(Do::Join { link });
+            }
+            Cmd::StopJoining => {
+                self.join = None;
+                a.waiting = None;
+                self.send(Do::StopJoining);
+            }
+            Cmd::LeaveRoom { room, delete } => self.on(h(&room), |room| Do::LeaveRoom { room, delete }),
+            Cmd::DeleteRoom(r) => self.on(h(&r), Do::DeleteRoom),
+            Cmd::Room { room, what } => {
+                let Some(room) = h(&room) else { return };
+                let what = match what {
+                    RoomSet::Icon(p) => {
+                        return self.with_pick(p, move |p| Do::Room { room, what: api::RoomSet::Icon(p) });
+                    }
+                    RoomSet::Name(n) => api::RoomSet::Name(n),
+                    RoomSet::Rate(n) => api::RoomSet::Rate(n),
+                    RoomSet::Relays(y) => api::RoomSet::Relays(y),
+                    RoomSet::Relay(r) => api::RoomSet::Relay(r),
+                    RoomSet::History(y) => api::RoomSet::History(y),
+                    RoomSet::Limit(n) => api::RoomSet::Limit(n),
+                    RoomSet::Approve(y) => api::RoomSet::Approve(y),
+                };
+                self.send(Do::Room { room, what });
+            }
+            Cmd::Nick { room, name, face } => {
+                let Some(room) = h(&room) else { return };
+                self.with_pick(face.unwrap_or(Picked::Letter), move |face| Do::Nick { room, name, face });
+            }
+            Cmd::Notify { room, what } => {
+                let what = match what {
+                    Notify::All => Tell::All,
+                    Notify::Mentions => Tell::Mentions,
+                    Notify::Nothing => Tell::Nothing,
+                };
+                self.on(h(&room), |room| Do::Notify { room, what });
+            }
+            Cmd::SetRole { room, who, role } => {
+                let role = match role {
+                    Role::Member => CoreRole::Member,
+                    Role::Admin => CoreRole::Admin,
+                    Role::Owner => CoreRole::Owner,
+                };
+                self.on(h(&room).zip(h(&who)), |(room, who)| Do::SetRole { room, who, role });
+            }
+            Cmd::HandOver { room, who, words } => {
+                self.on(h(&room).zip(h(&who)), |(room, who)| Do::HandOver { room, who, words: hide(words) });
+            }
+            Cmd::TakeOver { room, yes } => self.on(h(&room), |room| Do::TakeOver { room, yes }),
+            Cmd::Invite { room, history } => {
+                if a.invite_links.contains_key(&(room.clone(), history)) {
+                    return;
+                }
+                if !self.invites.contains(&(room.clone(), history)) {
+                    self.invites.push((room.clone(), history));
+                    self.on(h(&room), |room| Do::Invite { room, history });
+                }
+            }
+            // Both come with the room by themselves.
+            Cmd::TurnOff { room, invite } => {
+                self.on(h(&room).zip(super::ids::unhex(&invite)), |(room, invite)| Do::TurnOff { room, invite });
+            }
+            Cmd::LetIn { room, who, yes } => {
+                self.on(h(&room).zip(h(&who)), |(room, who)| Do::LetIn { room, who, yes });
+            }
+            Cmd::Remove { room, who, since } => {
+                let who = ids.hashes(&who);
+                self.on(h(&room), |room| Do::Remove { room, who, since });
+            }
+            Cmd::ShareHistory { room, who } => {
+                self.on(h(&room).zip(h(&who)), |(room, who)| Do::ShareHistory { room, who, from: 0 });
+            }
+            Cmd::MoveRoomOn { room } => {
+                // Whoever still runs an old Warble is left behind, and can come back with an update and an invite.
+                let old = a.chat(&room).and_then(|c| c.old.clone());
+                self.on(h(&room), |room| Do::MoveOn { room, without: old.and_then(|o| ids.hash(&o)) });
+            }
+            Cmd::AddEmoji { room, name, picture } => {
+                let Some(room) = h(&room) else { return };
+                self.with_pick(Picked::File(picture), move |p| Do::AddEmoji {
+                    room,
+                    name,
+                    png: if let Pick::Data(b) = p { b } else { vec![] },
+                });
+            }
+            Cmd::DeleteEmoji { room, name } => self.on(h(&room), |room| Do::DeleteEmoji { room, name }),
+            Cmd::TestRelay(url) => self.send(Do::TestRelay(url)),
+
+            // ---- people ----
+            Cmd::MyLink => self.send(Do::MyLink),
+            Cmd::NewDmLink => self.send(Do::NewDmLink),
+            Cmd::Knock(l) => {
+                self.reading.clone_from(&l);
+                self.send(Do::ReadDmLink(l));
+            }
+            Cmd::Request { who, yes } => self.on(h(&who), |who| Do::Request { who, yes }),
+            Cmd::Block { who, yes } => self.on(h(&who), |who| Do::Block { who, yes }),
+            Cmd::SafetyNumber(u) => self.on(h(&u), Do::SafetyNumber),
+            Cmd::Verified { who, yes } => self.on(h(&who), |who| Do::Verified { who, yes }),
+            Cmd::Volume { who, percent } => self.on(h(&who), |who| Do::Volume { who, percent }),
+            Cmd::Hush { who, yes } => self.on(h(&who), |who| Do::Hush { who, yes }),
+            Cmd::QuietBot { who, yes } => self.on(h(&who), |who| Do::QuietBot { who, yes }),
+            Cmd::HoldMessages(u) => self.send(Do::HoldMessages(u.and_then(|u| h(&u)))),
+
+            // ---- messages ----
+            Cmd::Post { chat, text, re, files } => self.post(a, &chat, text, re.and_then(|r| h(&r)), files),
+            Cmd::Edit { chat, msg, text } => {
+                self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Edit { chat, msg, text });
+            }
+            Cmd::Delete { chat, msg } => self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Delete { chat, msg }),
+            Cmd::React { chat, msg, emoji, yes } => {
+                self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::React { chat, msg, emoji, yes });
+            }
+            Cmd::Older(chat) => self.on(h(&chat), Do::Older),
+            Cmd::Around { chat, msg } => self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Around { chat, msg }),
+            Cmd::Search { text, chat } => {
+                if text.trim().is_empty() {
+                    a.found.clear();
+                } else {
+                    self.send(Do::Search { text, chat: chat.and_then(|i| h(&i)) });
+                }
+            }
+            Cmd::GetFile { chat, msg, at } => {
+                if let Some((chat, f, have)) = self.file_ref(&chat, &msg, at) {
+                    if have == Have::Here {
+                        // It is here, but so large that someone has to ask for it.
+                        self.pictures.again(&f, Size::Chat);
+                    } else {
+                        self.send(Do::GetFile { chat, file: f.id });
+                    }
+                }
+            }
+            Cmd::OpenFile { chat, msg, at } => self.open_or_show(a, &chat, &msg, at, Then::Open),
+            Cmd::ShowFile { chat, msg, at } => self.open_or_show(a, &chat, &msg, at, Then::Show),
+            Cmd::SaveFile { chat, msg, at, to } => {
+                if let Some((chat, f, _)) = self.file_ref(&chat, &msg, at) {
+                    self.send(Do::SaveFile { chat, file: f.id, to });
+                }
+            }
+            Cmd::CopyPicture { chat, msg, at } => {
+                let of = a.chat(&chat).and_then(|c| c.msg(&msg)).and_then(|m| match m.files.get(at)? {
+                    crate::model::Att::Picture(f) => f.picture.clone(),
+                    _ => None,
+                });
+                if let Some(p) = of {
+                    c.ask(Ask::CopyPicture(p));
+                }
+            }
+            Cmd::Play { chat, msg, at, on } => self.play_clip(a, &chat, &msg, at, on),
+            Cmd::ClearSpace { by, what } => {
+                let of: Vec<[u8; 32]> =
+                    self.used.iter().filter(|f| self.part(by, f) == what).map(|f| f.file.id).collect();
+                for id in of {
+                    self.send(Do::ClearFile(id));
+                }
+            }
+
+            // ---- voice and streams ----
+            Cmd::Move { room, who, side } => {
+                self.on(h(&room).zip(h(&who)), |(room, who)| Do::Move { room, who, side: side.to_string() });
+            }
+            Cmd::RenameSide { room, side, name } => {
+                if let Some(v) = self.said.voice.as_mut().filter(|v| v.room == room && v.side == side) {
+                    v.side = name.as_str().into();
+                }
+                self.on(h(&room), |room| Do::RenameSide { room, side: side.to_string(), name });
+            }
+            Cmd::PickUp { who, yes } => {
+                if yes {
+                    (self.said.voice, self.said.call) = (None, Some(who.clone()));
+                    (self.said.in_call, self.said.asked_at) = (None, a.now);
+                }
+                self.ring(a, false);
+                self.system.call(a, &who, false);
+                self.on(h(&who), |who| Do::PickUp { who, yes });
+            }
+            Cmd::MicTest(on) => {
+                if let Some(v) = &self.voice {
+                    v.test(on);
+                }
+            }
+            Cmd::Sources => self.find_sources(),
+            Cmd::Share { source, sound, quality } => self.start_share(a, source, sound, &quality),
+            Cmd::ShareSet { sound, quality } => self.set_share(sound, &quality),
+            Cmd::StopShare => self.stop_share(),
+            Cmd::Loud { who, volume } => {
+                if let (Some(p), Some(h)) = (&self.phone, h(&who)) {
+                    p.set_loud(&h, volume);
+                }
+            }
+            Cmd::Camera(on) => {
+                self.camera = on.then(|| os::Camera::start(self.wake.clone()));
+                a.camera_blocked = false;
+                a.camera = self.camera.as_ref().map(os::Camera::video);
+            }
+
+            // ---- bots ----
+            Cmd::Vote { chat, msg, choice } => {
+                let choice = choice.map(|c| c as u32);
+                self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Answer { chat, msg, choice, values: vec![] });
+            }
+            Cmd::Answer { chat, msg, values } => {
+                self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Answer {
+                    chat,
+                    msg,
+                    choice: None,
+                    values: values.into_iter().map(|v| self.put(v)).collect(),
+                });
+            }
+            Cmd::Command { chat, bot, name, values } => {
+                self.on(h(&chat).zip(h(&bot)), |(chat, bot)| {
+                    let values = values.into_iter().map(|(n, v)| (n, self.put(v))).collect();
+                    Do::Command { chat, bot, name, values }
+                });
+            }
+            Cmd::Typing { chat, bot, command, param, text } => {
+                self.on(h(&chat).zip(h(&bot)), |(chat, bot)| {
+                    Do::Bots(bots::Do::Typing { chat, bot, command, param, text })
+                });
+            }
+            Cmd::NewBot { name, language } => self.send(Do::Bots(bots::Do::New { name, language })),
+            Cmd::BotCode { name, rooms } => {
+                self.send(Do::Bots(bots::Do::Code { name, rooms: ids.hashes(&rooms) }));
+            }
+            Cmd::AllowBot(yes) => self.send(Do::Bots(bots::Do::Allow(yes))),
+            Cmd::Bot { id, what } => {
+                let Some(id) = self.bots.get(&id).cloned() else { return };
+                self.send(Do::Bots(match what {
+                    BotSet::On(on) => bots::Do::On { id, on },
+                    BotSet::Rooms(r) => bots::Do::Rooms { id, rooms: ids.hashes(&r) },
+                    BotSet::Name(name) => bots::Do::Name { id, name },
+                    BotSet::Remove => bots::Do::Remove(id),
+                }));
+            }
+            Cmd::OpenBotsFolder(id) => {
+                let dir = os::bots_folder(&self.kept);
+                let _ = std::fs::create_dir_all(&dir);
+                let one = id.and_then(|i| self.bots.get(&i)).map(|f| dir.join(f)).filter(|d| d.is_dir());
+                os::open_folder(&one.unwrap_or(dir));
+            }
+            // The code it takes is what signs this person out, so that nothing is lost before there is one.
+            Cmd::BecomeBot => {}
+            Cmd::RunBot(code) => self.send(Do::RunBot(code)),
+            Cmd::StopBeingBot => self.send(Do::Bots(bots::Do::Quit)),
+        }
+    }
+
+    /// Sends something about people and rooms that are known.
+    fn on<T>(&self, of: Option<T>, what: impl FnOnce(T) -> Do) {
+        match of {
+            Some(x) => self.send(what(x)),
+            None => log::warn!("something was asked about someone who isn't known"),
+        }
+    }
+
+    // ---- sending ----
+
+    fn post(&mut self, a: &mut App, chat: &Id, text: String, re: Option<warble_crypto::Hash>, files: Vec<PathBuf>) {
+        if let Some(u) = a.with(chat)
+            && let Some(link) = self.strangers.remove(&u)
+        {
+            // The first message to someone goes out with the link, and they decide whether to take it.
+            if !files.is_empty() {
+                a.toast(t!("Files can be sent once {name} accepts", name = a.name(&u)));
+            }
+            if text.trim().is_empty() {
+                self.strangers.insert(u, link);
+            } else {
+                self.send(Do::Knock { link, text });
+            }
+            return;
+        }
+        let Some(h) = self.ids.hash(chat) else { return };
+        self.said.drafts.insert(chat.clone(), (String::new(), None));
+        let known = files.iter().all(|f| self.probed.contains_key(f));
+        let of = |p: &PathBuf, kind: FileKind| Attach { path: p.clone(), name: name_of(p), kind };
+        if known {
+            let files = files.iter().map(|f| of(f, self.probed.remove(f).unwrap_or_default())).collect();
+            return self.send(Do::Say { chat: h, text, re, files });
+        }
+        let (opener, core) = (self.pictures.opener.clone(), self.core.clone());
+        self.away(
+            move || files.iter().map(|f| of(f, kind(Pictures::probe(&opener, f)))).collect::<Vec<_>>(),
+            move |_, _, files| core.send(Do::Say { chat: h, text, re, files }),
+        );
+    }
+
+    /// What someone filled in for a bot.
+    fn put(&self, v: Filled) -> Put {
+        Put::Is(match v {
+            Filled::Text(s) => Given::Text(s),
+            Filled::Time(t) => Given::Time(t),
+            Filled::Person(p) => self.ids.hash(&p).map_or_else(|| Given::Text(String::new()), Given::Person),
+            Filled::File(path) => {
+                let name = name_of(&path);
+                return Put::File(Attach { path, name, kind: FileKind::Other });
+            }
+        })
+    }
+
+    /// Puts files into the message box, with a small picture of those that have one.
+    pub fn add_files(&mut self, files: Vec<PathBuf>) {
+        let opener = self.pictures.opener.clone();
+        self.away(
+            move || {
+                let mut out = vec![];
+                for path in files.into_iter().filter(|f| f.is_file()).take(50) {
+                    let size = path.metadata().map_or(0, |m| m.len());
+                    let k = kind(Pictures::probe(&opener, &path));
+                    let picture = match &k {
+                        FileKind::Picture { .. } => {
+                            let f = Plain::open(&path).ok();
+                            f.and_then(|f| opener.look(&f, (480, 480), true).ok()).and_then(super::pictures::shown)
+                        }
+                        FileKind::Clip { still, .. } => {
+                            opener.look(still, (480, 480), false).ok().and_then(super::pictures::shown)
+                        }
+                        _ => None,
+                    };
+                    out.push((Pending { name: name_of(&path), size, path, picture }, k));
+                }
+                out
+            },
+            |l, a, files| {
+                let mut all = vec![];
+                for (p, k) in files {
+                    l.probed.insert(p.path.clone(), k);
+                    all.push(p);
+                }
+                a.attach(all);
+                a.asks.push(Ask::Focus("composer".into(), false));
+            },
+        );
+    }
+
+    /// A picture that was pasted becomes a file first.
+    pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
+        let dir = pasted_dir(&self.dir);
+        self.away(
+            move || {
+                let img = image::RgbaImage::from_raw(width, height, rgba)?;
+                std::fs::create_dir_all(&dir).ok()?;
+                let name = format!("{}.png", when::file_name(when::now()));
+                let path = dir.join(name);
+                img.save_with_format(&path, image::ImageFormat::Png).ok()?;
+                Some(path)
+            },
+            |l, _, p| {
+                if let Some(p) = p {
+                    l.add_files(vec![p]);
+                }
+            },
+        );
+    }
+
+    // ---- files that are there ----
+
+    fn open_or_show(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize, then: Then) {
+        let Some((_, f, have)) = self.file_ref(chat, msg, at) else { return };
+        if have == Have::Here || self.saved.get(&f.id).is_some_and(|p| p.exists()) {
+            self.take_out(a, &f, &then, chat);
+        } else {
+            self.when_here(chat, &f, then);
+        }
+    }
+
+    fn open_path(&mut self, a: &mut App, p: std::path::PathBuf) {
+        if p.to_string_lossy().ends_with(crate::links::NOTICE) {
+            self.open_notice(a, p);
+        } else {
+            os::open_file(&p);
+        }
+    }
+
+    /// Files are kept sealed. Whatever another program should see has to be written out first.
+    fn take_out(&mut self, a: &mut App, f: &FileRef, then: &Then, chat: &Id) {
+        if let Then::Play(msg, at) = then {
+            a.playing.insert((msg.clone(), *at), crate::model::Play::default());
+            return self.play_clip(a, chat, msg, *at, true);
+        }
+        let open = *then == Then::Open;
+        if let Some(p) = self.saved.get(&f.id).filter(|p| p.exists()) {
+            let p = p.clone();
+            return if open { self.open_path(a, p) } else { os::show_file(&p) };
+        }
+        let to = if open { os::open_dir().join(super::ids::hex(&f.id[..6]).to_string()) } else { os::downloads() };
+        let (dir, f) = (self.core.dir().to_owned(), f.clone());
+        self.away(
+            move || {
+                std::fs::create_dir_all(&to)?;
+                let p =
+                    warble_core::open_file_to(&dir, &f, &os::free_name(&to, &f.name)).map_err(std::io::Error::other)?;
+                Ok::<_, std::io::Error>((f.id, p))
+            },
+            move |l, a, r| match r {
+                Ok((_, p)) if open => l.open_path(a, p),
+                Ok((id, p)) => {
+                    os::show_file(&p);
+                    l.remember_saved(a, id, p);
+                }
+                Err(e) => {
+                    log::warn!("a file can't be written: {e}");
+                    a.toast(t!("The file couldn’t be opened")).icon = Some("circle-alert");
+                }
+            },
+        );
+    }
+
+    fn remember_saved(&mut self, a: &mut App, id: [u8; 32], p: PathBuf) {
+        self.kept.saved.insert(super::ids::hex(&id).to_string(), p.clone());
+        self.kept.dirty = true;
+        self.saved.insert(id, p);
+        let cur = a.cur.clone();
+        self.show_chat(a, &cur);
+    }
+
+    /// A file that was asked for has come, or was saved.
+    pub fn on_file(&mut self, a: &mut App, id: [u8; 32], saved: Option<PathBuf>) {
+        if let Some(p) = saved {
+            self.remember_saved(a, id, p);
+            a.toast(t!("Saved")).icon = Some("circle-check");
+        }
+        if let Some((chat, f, then)) = self.opening.remove(&id) {
+            self.take_out(a, &f, &then, &chat);
+        }
+    }
+
+    // ---- files to choose ----
+
+    pub fn choose(&mut self, _: &mut App, what: Choose) {
+        let (want, then): (Want, super::Picking) = match what {
+            Choose::Send(pictures) => (Want::Open { pictures, many: true }, Box::new(|l, _, c| l.add_files(c))),
+            Choose::File(then) => {
+                let one = Want::Open { pictures: false, many: false };
+                (
+                    one,
+                    Box::new(move |_, a, c| {
+                        if let Some(p) = c.into_iter().next() {
+                            then(a, p);
+                        }
+                    }),
+                )
+            }
+            Choose::Portrait(then) => {
+                let run = move |l: &mut Live, _: &mut App, c: Chosen| {
+                    let Some(path) = c.into_iter().next() else { return };
+                    l.framing = Some(then);
+                    let opener = l.pictures.opener.clone();
+                    l.away(
+                        move || {
+                            let f = Plain::open(&path).ok()?;
+                            let p = super::pictures::shown(opener.look(&f, (FACE * 2, FACE * 2), true).ok()?)?;
+                            Some((p, path))
+                        },
+                        move |l, a, r| match (r, l.framing.take()) {
+                            (Some((p, path)), Some(then)) => then(a, Portrait::Own(p, path)),
+                            _ => a.toast(t!("That picture can’t be opened")).icon = Some("circle-alert"),
+                        },
+                    );
+                };
+                (Want::Open { pictures: true, many: false }, Box::new(run))
+            }
+            Choose::Backup => (Want::Backup, Box::new(|_, a, c| picked_backup(a, c))),
+            Choose::Save { chat, msg, at, name } => {
+                let save = move |_: &mut Live, a: &mut App, c: Chosen| {
+                    if let Some(to) = c.into_iter().next() {
+                        a.send(Cmd::SaveFile { chat, msg, at, to });
+                    }
+                };
+                (Want::Save { name }, Box::new(save))
+            }
+            Choose::Export { history, pass } => {
+                let name = format!("Warble {}.wbk", when::file_day(when::now()));
+                let save = move |_: &mut Live, a: &mut App, c: Chosen| {
+                    if let Some(path) = c.into_iter().next() {
+                        a.send(Cmd::Export { path, history, pass });
+                    }
+                };
+                (Want::Save { name }, Box::new(save))
+            }
+        };
+        // What follows stays on this thread, and only the choice crosses over. The newest window counts.
+        self.picking = Some(then);
+        self.asked += 1;
+        let n = self.asked;
+        self.away(
+            move || os::choose(want),
+            move |l, a, c| {
+                if n == l.asked
+                    && let Some(then) = l.picking.take()
+                {
+                    then(l, a, c);
+                }
+            },
+        );
+    }
+}
+
+/// A backup was picked, on the first launch or later.
+fn picked_backup(a: &mut App, c: Chosen) {
+    let Some(path) = c.into_iter().next() else { return };
+    let Ok(m) = path.metadata() else { return };
+    let saved = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(String::new, |d| when::short(d.as_millis() as i64));
+    let locked = warble_core::asks_for_passphrase(&path);
+    if a.view == crate::app::View::Setup && !locked {
+        a.filled.backup = Some((path, m.len(), saved));
+        a.filled.wrong = None;
+        return;
+    }
+    let d = Dlg::Import { path, size: m.len(), saved, locked, pass: String::new(), bad: false };
+    a.wishes.push(crate::app::act(move |a, c| a.ask(c, d.clone())));
+}

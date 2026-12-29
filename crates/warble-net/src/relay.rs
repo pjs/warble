@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The relay that a reachable member's Warble runs for its room, and how the others know it is really that one.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, RwLock};
+
+use iroh_relay::server::{
+    Access, AccessControl, CertConfig, ClientRequest, RelayConfig, Server, ServerConfig, TlsConfig,
+};
+use iroh_relay::tls::CaTlsConfig;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Socket, Type};
+
+use crate::{Result, failed};
+
+/// A relay to use: its address, and the fingerprint of its certificate if no authority vouches for it.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct RelaySpec {
+    pub url: String,
+    pub cert: Option<[u8; 32]>,
+}
+
+/// The relays whose certificates no authority signed, each with its fingerprint. A fingerprint counts for its own host
+/// and no other.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Pins(Arc<RwLock<HashSet<Pin>>>);
+
+type Pin = (String, [u8; 32]);
+
+fn host(url: &str) -> Option<String> {
+    let u: iroh::RelayUrl = url.parse().ok()?;
+    Some(u.host_str()?.trim_matches(['[', ']']).to_owned())
+}
+
+impl Pins {
+    pub fn add(&self, r: &RelaySpec) {
+        if let (Some(c), Some(h)) = (r.cert, host(&r.url)) {
+            self.0.write().expect("nobody panics here").insert((h, c));
+        }
+    }
+
+    /// Trusts what the usual authorities signed, and what is pinned.
+    pub fn trust(&self) -> CaTlsConfig {
+        let pins = self.clone();
+        CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider: Arc<CryptoProvider>| {
+            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let usual = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(std::io::Error::other)?;
+            Ok(Arc::new(Verifier { usual, pins: pins.clone() }) as Arc<dyn ServerCertVerifier>)
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct Verifier {
+    usual: Arc<WebPkiServerVerifier>,
+    pins: Pins,
+}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        between: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let print = *blake3::hash(cert).as_bytes();
+        if self.pins.0.read().expect("nobody panics here").contains(&(name.to_str().into_owned(), print)) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.usual.verify_server_cert(cert, between, name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.usual.supported_verify_schemes()
+    }
+}
+
+/// Who may use the relay: the members of the rooms this device is in.
+#[derive(Clone, Debug, Default)]
+struct Guests(Arc<RwLock<HashSet<[u8; 32]>>>);
+
+impl AccessControl for Guests {
+    async fn on_connect(&self, r: &ClientRequest) -> Access {
+        if self.0.read().expect("nobody panics here").contains(r.endpoint_id().as_bytes()) {
+            Access::Allow
+        } else {
+            Access::Deny { reason: None }
+        }
+    }
+}
+
+/// Listens for IPv4 and IPv6 at once. Windows only does that when it is asked to.
+fn both(port: u16) -> std::io::Result<TcpListener> {
+    let s = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+    s.set_only_v6(false)?;
+    // On Windows this would let two programs have the same port. Elsewhere it frees the port right after the last one.
+    #[cfg(unix)]
+    s.set_reuse_address(true)?;
+    s.bind(&SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port)).into())?;
+    s.listen(128)?;
+    Ok(s.into())
+}
+
+/// A relay for the other members, on this device.
+pub struct MemberRelay {
+    guests: Guests,
+    server: Server,
+    pub cert: [u8; 32],
+    pub port: u16,
+}
+
+impl MemberRelay {
+    /// Starts it on a port, or on any that is free if that one is taken.
+    pub async fn start(port: u16) -> Result<Self> {
+        let made = rcgen::generate_simple_self_signed(vec!["warble".into()]).map_err(failed)?;
+        let cert = made.cert.der().clone();
+        let print = *blake3::hash(&cert).as_bytes();
+        let key = PrivateKeyDer::try_from(made.signing_key.serialize_der()).map_err(failed)?;
+        let tls = rustls::ServerConfig::builder_with_provider(crate::provider())
+            .with_safe_default_protocol_versions()
+            .map_err(failed)?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(failed)?;
+        let any4 = |p: u16| TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], p)));
+        let listener = both(port).or_else(|_| any4(port)).or_else(|_| both(0)).or_else(|_| any4(0))?;
+        let port = listener.local_addr()?.port();
+        let guests = Guests::default();
+        // The plain one is only for checks that relays run, so nobody outside this PC can reach it.
+        let mut relay = RelayConfig::new(([127, 0, 0, 1], 0));
+        let cert = CertConfig::Manual { server_config: tls };
+        relay.tls = Some(TlsConfig::from_https_listener(listener, cert)?);
+        relay.access = Arc::new(guests.clone());
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        let server = Server::spawn(config).await.map_err(failed)?;
+        Ok(Self { guests, server, cert: print, port })
+    }
+
+    /// Says who may use it. Everyone else is turned away.
+    pub fn allow(&self, who: impl IntoIterator<Item = [u8; 32]>) {
+        *self.guests.0.write().expect("nobody panics here") = who.into_iter().collect();
+    }
+
+    /// What to tell the others, for each address this device can be reached at.
+    pub fn specs(&self, at: impl IntoIterator<Item = std::net::IpAddr>) -> Vec<RelaySpec> {
+        let url = |ip| format!("https://{}/", SocketAddr::new(ip, self.port));
+        at.into_iter().map(|ip| RelaySpec { url: url(ip), cert: Some(self.cert) }).collect()
+    }
+
+    pub async fn stop(self) {
+        let _ = self.server.shutdown().await;
+    }
+}
+
+/// The public relays that n0 runs, by address.
+pub(crate) fn public() -> HashMap<iroh::RelayUrl, Arc<iroh::RelayConfig>> {
+    let map = iroh::RelayMode::Default.relay_map();
+    map.relays::<Vec<_>>().into_iter().map(|r| (r.url.clone(), r)).collect()
+}

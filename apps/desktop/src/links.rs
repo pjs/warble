@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Warble's own links. They are ordinary web links, so every chat app makes them clickable. The part after the # stays
+//! in the browser and never reaches a server.
+
+pub const SITE: &str = "pjs.github.io/warble";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Room,
+    Dm,
+}
+
+/// What the file of a notice about updates is called at the end. Only Warble's maintainer can sign one, and anyone may pass
+/// it on.
+pub const NOTICE: &str = ".warble-notice";
+
+/// Which kind of link this is, if it is one of Warble's.
+pub fn kind(text: &str) -> Option<Kind> {
+    let text = text.trim();
+    let rest = text
+        .strip_prefix("https://")
+        .and_then(|t| t.strip_prefix(SITE)?.strip_prefix("/#"))
+        .or_else(|| text.strip_prefix("warble://"))
+        .or_else(|| text.strip_prefix("warble-dev://"))?;
+    let (kind, secret) = rest.split_once('/')?;
+    let fits =
+        secret.len() >= 8 && secret.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    match kind {
+        "room" if fits => Some(Kind::Room),
+        "dm" if fits => Some(Kind::Dm),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_its_own_links() {
+        assert_eq!(kind(" https://pjs.github.io/warble/#room/q7Zk2vXn9TfR "), Some(Kind::Room));
+        assert_eq!(kind("warble://dm/q7Zk2vXn9TfR"), Some(Kind::Dm));
+        assert_eq!(kind("https://pjs.github.io/warble/#room/short"), None);
+        assert_eq!(kind("https://example.com/#room/q7Zk2vXn9TfR"), None);
+        assert_eq!(kind("https://pjs.github.io/warble/#room/q7Zk2v<b>9TfR"), None);
+    }
+}

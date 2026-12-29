@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Voice, streams and clips: tells the core what changed on the screens, and shows who talks.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use warble_core::Cmd as Do;
+use warble_core::api::Showing;
+use warble_crypto::Hash;
+use warble_media::Clip;
+use warble_screen::{Quality, Share};
+use warble_voice::{Cleanup, Settings, Sound, Voice};
+
+use super::out::Then;
+use super::sound::{Film, Loud, Out, Phone, Screen};
+use super::{Live, Wake};
+use crate::app::{App, Net, dm};
+use crate::model::{Att, Id, ME, Play, Shareable, Source};
+use crate::t;
+
+/// How often the rings around faces are looked at, in seconds.
+const BEAT: f64 = 1.0 / 15.0;
+/// How long it may take to get into a call.
+const ENTER: f64 = 12.0;
+
+/// How well the voices arrive.
+#[derive(Default)]
+pub struct Health {
+    next: f64,
+    bad: u32,
+    good: u32,
+}
+
+fn name_of(q: &str) -> Quality {
+    match q {
+        "Smooth" => Quality::Smooth,
+        "Sharp" => Quality::Sharp,
+        "Source" => Quality::Source,
+        _ => Quality::Auto,
+    }
+}
+
+impl Live {
+    // ---- the sound card ----
+
+    pub fn start_sound(&mut self) {
+        let (voice, news) = match Voice::start(Settings::default()) {
+            Ok(v) => v,
+            Err(e) => return log::error!("there is no sound: {e}"),
+        };
+        let voice = Arc::new(voice);
+        let wake = self.wake.clone();
+        let _ = std::thread::Builder::new().name("sound news".into()).spawn(move || {
+            for n in news {
+                wake.wake(Wake::Sound(n));
+            }
+        });
+        self.phone = Some(Phone::new(self.core.media().clone(), voice.clone(), self.wake.clone()));
+        self.voice = Some(voice);
+    }
+
+    pub fn set_sound(&mut self, a: &App) {
+        let p = &a.prefs;
+        let now = Settings {
+            mic: p.mic.clone(),
+            speakers: p.speakers.clone(),
+            clean: Cleanup {
+                echo: p.echo,
+                noise: p.noise,
+                gain: p.gain,
+                stereo: p.stereo,
+                volume: p.mic_volume as f32 / 100.0,
+                gate: (!p.gate_auto).then_some(p.gate as f32 / 100.0),
+                push: p.push,
+                release: p.release,
+            },
+            volume: p.speaker_volume as f32 / 100.0,
+            sounds: p.sounds,
+            duck: p.duck.then_some(p.duck_by as f32 / 100.0),
+        };
+        if let Some(v) = self.voice.as_ref().filter(|_| self.said.sound.as_ref() != Some(&now)) {
+            v.set(now.clone());
+            self.said.sound = Some(now);
+        }
+    }
+
+    pub fn play(&self, s: Sound) {
+        if let Some(v) = &self.voice {
+            v.play(s);
+        }
+    }
+
+    pub fn ring(&self, a: &App, on: bool) {
+        let Some(v) = &self.voice else { return };
+        if on && a.ringing.is_some() {
+            v.play(Sound::Ring);
+        } else {
+            v.stop(Sound::Ring);
+        }
+    }
+
+    /// The sound while you wait for someone to answer.
+    pub fn calling(&self, on: bool) {
+        let Some(v) = &self.voice else { return };
+        if on { v.play(Sound::Calling) } else { v.stop(Sound::Calling) }
+    }
+
+    pub fn on_sound(&mut self, a: &mut App, n: warble_voice::News) {
+        use warble_voice::News;
+        match n {
+            News::Devices { mics, speakers } => (a.mics, a.speakers) = (mics, speakers),
+            News::Unplugged { mic, now } => {
+                let list = if mic { &mut a.mics } else { &mut a.speakers };
+                if let Some(i) = list.iter().position(|d| *d == now) {
+                    list.swap(0, i);
+                }
+                if a.voice.is_some() || a.call.is_some() {
+                    let gone = if mic { a.prefs.mic.clone() } else { a.prefs.speakers.clone() };
+                    a.unplugged(&gone, mic);
+                }
+            }
+            News::Back { .. } => a.toasts.retain(|t| t.icon != Some("headphone-off")),
+            News::Blocked(yes) => a.mic_blocked = yes,
+            News::TalksMuted => a.talking_muted = a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some()),
+        }
+    }
+
+    // ---- what changed on the screens ----
+
+    /// Tells the core and the sound card what is different from what they know. Says whether the screens change by it.
+    pub fn compare(&mut self, a: &mut App) -> bool {
+        let mut changed = self.compare_place(a);
+        let mute = (a.mute || a.deaf, a.deaf);
+        if self.said.mute != mute {
+            let was = std::mem::replace(&mut self.said.mute, mute);
+            self.send(Do::Mute { mic: mute.0, sound: mute.1 });
+            if let Some(v) = &self.voice {
+                v.mute(mute.0, mute.1);
+                if a.voice.is_some() || a.call.is_some() {
+                    v.play(match (was.1, mute.1, mute.0) {
+                        (false, true, _) => Sound::Deafen,
+                        (true, false, _) => Sound::Undeafen,
+                        (_, _, true) => Sound::Mute,
+                        _ => Sound::Unmute,
+                    });
+                }
+            }
+        }
+        changed |= self.compare_watched(a);
+        self.compare_line(a);
+        self.compare_beside(a);
+        self.compare_look(a);
+        if self.showing.is_some() && a.share.is_none() {
+            self.stop_share();
+        }
+        let note = (a.me.note.clone(), a.me.clear.clone());
+        if note != self.said.note && self.ids.me.is_some() {
+            if note.0 != self.said.note.0 || !note.1.is_empty() && !note.1.starts_with(&t!("Until {time}", time = "")) {
+                let left = match note.1.as_str() {
+                    c if c == t!("30 min") => Some(30),
+                    c if c == t!("1 day") => Some(24 * 60),
+                    c if c == t!("Never") => None,
+                    _ => Some(60),
+                };
+                let until = left.filter(|_| !note.0.is_empty()).map(|m| a.clock + m * 60_000);
+                self.send(Do::Status { text: note.0.clone(), until });
+            }
+            self.said.note = note;
+        }
+        let clips: Vec<(Id, usize)> = self
+            .clips
+            .iter()
+            .filter(|(k, c)| c.is_over() || !a.playing.contains_key(k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in clips {
+            self.clips.remove(&k);
+            a.playing.remove(&k);
+            changed = true;
+        }
+        changed
+    }
+
+    fn compare_place(&mut self, a: &mut App) -> bool {
+        let call = a.call.as_ref().map(|c| c.with.clone());
+        if self.said.voice != a.voice || self.said.call != call {
+            let was = self.said.voice.is_some() || self.said.call.is_some();
+            let new_call = self.said.call != call;
+            self.said.asked_at = a.now;
+            match (&a.voice, &call) {
+                (Some(v), _) => {
+                    if let Some(room) = self.ids.hash(&v.room) {
+                        if self.said.in_call != Some(room) {
+                            self.said.in_call = None;
+                        }
+                        self.send(Do::Voice { room, side: v.side.to_string() });
+                    }
+                    self.play(Sound::Join);
+                }
+                (None, Some(u)) => {
+                    self.said.in_call = None;
+                    if let Some(who) = self.ids.hash(u).filter(|_| new_call) {
+                        self.send(Do::Call(who));
+                    }
+                }
+                (None, None) => {
+                    self.said.in_call = None;
+                    // Someone who still watches a stream stays for that, without voice.
+                    self.send(Do::LeaveVoice);
+                    self.said.watch.clear();
+                    if was {
+                        self.play(Sound::Leave);
+                    }
+                }
+            }
+            self.calling(a.call.as_ref().is_some_and(|c| c.since.is_none()));
+            (self.said.voice, self.said.call) = (a.voice.clone(), call);
+            return true;
+        }
+        // It never came to anything.
+        if (a.voice.is_some() || a.call.is_some())
+            && self.said.in_call.is_none()
+            && a.now - self.said.asked_at > ENTER
+            && a.net != Net::Off
+        {
+            self.gone_from_call(a);
+            return true;
+        }
+        false
+    }
+
+    /// The core is in no call any more, and nobody here asked for that.
+    pub fn gone_from_call(&mut self, a: &mut App) {
+        self.calling(false);
+        a.leave();
+        (self.said.voice, self.said.call, self.said.in_call) = (None, None, None);
+        self.said.watch.clear();
+    }
+
+    fn compare_watched(&mut self, a: &mut App) -> bool {
+        let mut want: HashMap<Hash, u8> = HashMap::new();
+        for u in &a.watch {
+            if let Some(h) = self.ids.hash(u) {
+                want.insert(h, self.level(a, u));
+            }
+        }
+        let mut changed = false;
+        for (h, level) in &want {
+            if self.said.watch.get(h) == Some(level) {
+                continue;
+            }
+            self.send(Do::Watch { who: *h, level: *level, on: true });
+            let Some(p) = &self.phone else { continue };
+            let u = self.ids.person(h);
+            p.set_loud(h, a.stream_volume(&u));
+            if let Some(v) = p.watch(h)
+                && let Some(s) = &mut a.edit(&u).stream
+                && s.video.is_none()
+            {
+                s.video = Some(v);
+                changed = true;
+            }
+        }
+        for h in self.said.watch.keys().filter(|h| !want.contains_key(h)) {
+            self.send(Do::Watch { who: *h, level: 0, on: false });
+            if let Some(p) = &self.phone {
+                p.unwatch(h);
+            }
+            if let Some(s) = &mut a.edit(&self.ids.person(h)).stream {
+                s.video = None;
+                changed = true;
+            }
+        }
+        self.said.watch = want;
+        // Your own stream is only shown to you when you ask.
+        if let Some(s) = &mut a.share {
+            let on = a.mirror;
+            if on != s.stream.video.is_some()
+                && let Some(x) = &self.share
+            {
+                let look = x.look();
+                look.wanted.store(on, std::sync::atomic::Ordering::Relaxed);
+                s.stream.video = if on { Some(Arc::new(Screen(look))) } else { None };
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Which size of a stream is worth getting: the one that was picked, or one that fits how large it is shown.
+    fn level(&self, a: &App, u: &Id) -> u8 {
+        let Some(sizes) = self.sizes(u) else { return 0 };
+        let last = sizes.len().saturating_sub(1).min(2) as u8;
+        let picked = a.watch_quality.get(u).and_then(|q| q.split('p').next()?.trim().parse::<u32>().ok());
+        if let Some(l) = picked {
+            let at = sizes.iter().position(|s| *s <= l).unwrap_or(usize::from(last));
+            return (at as u8).min(last);
+        }
+        let popped = a.pops.iter().any(|(p, _)| p == u);
+        let big = a.full.as_ref() == Some(u) || a.large.as_ref() == Some(u) || a.wide && a.watch.len() < 3;
+        let focus = a.grid.as_ref().and_then(|g| g.focus.as_ref());
+        let level = if big || focus == Some(u) {
+            0
+        } else if popped {
+            1
+        } else {
+            match a.watch.len() {
+                0..=2 => 0,
+                3..=6 => 1,
+                _ => 2,
+            }
+        };
+        level.min(last)
+    }
+
+    /// The numbers of lines a stream comes in, the most first.
+    pub fn sizes(&self, u: &Id) -> Option<Vec<u32>> {
+        let h = self.ids.hash(u)?;
+        let rooms = self.views.rooms.values().flat_map(|r| &r.voice).flat_map(|(_, l)| l);
+        let mut all = rooms.chain(self.views.direct.values().flatten());
+        let s = all.find(|t| t.who == h && t.shows.is_some())?.shows.as_ref()?;
+        Some(s.layers.iter().map(|l| warble_screen::share::lines((l.0, l.1))).collect())
+    }
+
+    /// The speakers and the microphone run only while there is something for them.
+    fn compare_line(&mut self, a: &App) {
+        let rate = a.voice.as_ref().and_then(|v| a.room(&v.room)).map_or(128, |r| r.rate);
+        let talks = a.voice.is_some() || a.call.is_some();
+        let line = (talks || !self.said.watch.is_empty()).then_some(rate);
+        let now = (line, talks);
+        if self.said.line == Some(now) {
+            return;
+        }
+        self.said.line = Some(now);
+        if let (Some(v), Some(p)) = (&self.voice, &self.phone) {
+            v.call(line.map(|r| (p.clone() as Arc<dyn warble_voice::Line>, r)), talks);
+        }
+    }
+
+    /// Who is in the same call, but in another part of the room.
+    fn compare_beside(&mut self, a: &App) {
+        let mut who = HashSet::new();
+        if let Some((v, r)) = a.voice.as_ref().and_then(|v| Some((v, a.room(&v.room)?))) {
+            for (_, l) in r.voice.iter().filter(|(n, _)| *n != v.side) {
+                who.extend(l.iter().filter_map(|u| self.ids.hash(u)));
+            }
+        }
+        let now = (who, if a.prefs.under { a.prefs.under_by } else { 0 });
+        if self.said.under.as_ref() != Some(&now) {
+            if let Some(p) = &self.phone {
+                p.set_beside(now.0.clone(), now.1);
+            }
+            self.said.under = Some(now);
+        }
+    }
+
+    /// Which chat you look at, and what you write in it.
+    fn compare_look(&mut self, a: &mut App) {
+        let front = !a.hidden && self.focused.contains("main") && a.view == crate::app::View::App && !a.wide;
+        let look = (front && a.dlg.is_none()).then_some(&a.cur).and_then(|c| self.ids.hash(c));
+        if look != self.said.look {
+            self.said.look = look;
+            self.send(Do::Look(look));
+        }
+        for (id, c) in &a.chats {
+            let known = self.said.drafts.get(id);
+            if known.is_some_and(|k| k.0 == c.draft && k.1 == c.reply)
+                || known.is_none() && c.draft.is_empty() && c.reply.is_none()
+            {
+                continue;
+            }
+            let Some(chat) = self.ids.hash(id) else { continue };
+            let re = c.reply.as_ref().and_then(|r| self.ids.hash(r));
+            self.said.drafts.insert(id.clone(), (c.draft.clone(), c.reply.clone()));
+            self.core.send(Do::Draft { chat, text: c.draft.clone(), re });
+        }
+    }
+
+    // ---- who talks ----
+
+    pub fn next_beat(&self, a: &App) -> f64 {
+        if a.voice.is_some() || a.call.is_some() || a.mic_test.is_some() || !self.clips.is_empty() {
+            self.beat
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// Looks at the voices and the meters. Says whether the screens change by it.
+    pub fn listen(&mut self, a: &mut App) -> bool {
+        if a.now < self.beat || !self.next_beat(a).is_finite() {
+            return false;
+        }
+        self.beat = a.now + BEAT;
+        let mut changed = false;
+        for (k, c) in &self.clips {
+            if let Some(p) = a.playing.get_mut(k) {
+                let at = c.at();
+                changed |= (at * 4.0) as i64 != (p.at * 4.0) as i64;
+                p.at = at;
+            }
+        }
+        let (Some(voice), Some(phone)) = (&self.voice, &self.phone) else { return changed };
+        let level = voice.level();
+        if a.mic_test.is_some() {
+            a.mic_heard |= level > 0.25;
+            changed |= a.mic_test.is_some_and(|l| (l - level).abs() > 0.01);
+            a.mic_test = Some(level);
+        }
+        a.mic_level = level;
+        if a.voice.is_none() && a.call.is_none() {
+            return changed;
+        }
+        let talking = phone.talking();
+        for u in a.mates() {
+            let on =
+                if &*u == ME { voice.is_talking() } else { self.ids.hash(&u).is_some_and(|h| talking.contains(&h)) };
+            let p = a.edit(&u);
+            changed |= p.talk != on;
+            p.talk = on;
+        }
+        // People in other parts of the room can be heard, too.
+        let beside: Vec<Id> = self.said.under.iter().flat_map(|u| &u.0).map(|h| self.ids.person(h)).collect();
+        for u in beside {
+            let on = a.prefs.under && self.ids.hash(&u).is_some_and(|h| talking.contains(&h));
+            let p = a.edit(&u);
+            changed |= p.talk != on;
+            p.talk = on;
+        }
+        let bands = voice.mixer().bands();
+        if a.anyone_talking() || a.bands.iter().any(|b| *b > 0.02) {
+            changed |= a.bands != bands;
+            a.bands = bands;
+        }
+        if a.now >= self.health.next {
+            self.health.next = a.now + 4.0;
+            let all: Vec<_> = voice.mixer().health().into_iter().filter(|(_, h)| h.came + h.lost > 60).collect();
+            let bad = all.iter().filter(|(_, h)| f64::from(h.lost) > f64::from(h.came + h.lost) * 0.12).count();
+            // Only when most of them arrive badly is it this end that can't keep up.
+            if !all.is_empty() && bad * 2 > all.len() {
+                (self.health.bad, self.health.good) = (self.health.bad + 1, 0);
+            } else {
+                (self.health.bad, self.health.good) = (0, self.health.good + 1);
+            }
+            if self.health.bad == 3 && !a.slow {
+                a.struggling();
+                changed = true;
+            }
+            if self.health.good >= 5 && a.slow {
+                a.slow = false;
+                a.toasts.retain(|t| t.icon != Some("signal"));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    // ---- sharing the screen ----
+
+    pub fn find_sources(&mut self) {
+        self.away(warble_screen::find::list, |_, a, r| {
+            let l = r.unwrap_or_else(|e| {
+                log::warn!("nothing can be shared: {e}");
+                vec![]
+            });
+            let was: Vec<crate::model::Source> = a.sources.iter().map(|s| s.kind).collect();
+            let mut screens = 0;
+            a.sources = l
+                .into_iter()
+                .map(|f| {
+                    screens += usize::from(f.kind == warble_screen::Kind::Screen);
+                    let pick = f.id == warble_screen::find::PICK;
+                    let size = if f.size.0 > 0 { format!("{} × {}", f.size.0, f.size.1) } else { String::new() };
+                    Shareable {
+                        id: f.id,
+                        kind: match f.kind {
+                            warble_screen::Kind::Game => Source::Game,
+                            warble_screen::Kind::Window => Source::Window,
+                            warble_screen::Kind::Screen => Source::Screen,
+                        },
+                        about: if f.app.is_empty() || f.app == f.title { size } else { f.app },
+                        title: match f.kind {
+                            _ if pick => t!("Screen"),
+                            warble_screen::Kind::Screen => t!("Screen {n}", n = screens),
+                            _ => f.title,
+                        },
+                        still: f.still.and_then(|s| {
+                            let mut p = warble_screen::Picture::new(s.width, s.height);
+                            p.read(&s).ok()?;
+                            Some(warble_ui::Picture::pixels(p.width, p.height, p.rgba().ok()?))
+                        }),
+                    }
+                })
+                .collect();
+            // The first list opens where there is something to pick.
+            if was.is_empty()
+                && let Some(crate::dialog::Dlg::Share { kind, .. }) = &mut a.dlg
+                && !a.sources.iter().any(|s| s.kind == *kind)
+                && let Some(s) = a.sources.first()
+            {
+                *kind = s.kind;
+            }
+        });
+    }
+
+    pub fn start_share(&mut self, a: &App, id: String, sound: bool, quality: &str) {
+        self.share = None;
+        let of = a.sources.iter().find(|s| s.id == id);
+        let kind = match of.map(|s| s.kind) {
+            Some(Source::Game) => warble_screen::Kind::Game,
+            Some(Source::Screen) => warble_screen::Kind::Screen,
+            _ => warble_screen::Kind::Window,
+        };
+        let (title, game) = of.map_or((String::new(), false), |s| (s.title.clone(), s.kind == Source::Game));
+        self.showing = Some(Showing { title, game, sound, ..Showing::default() });
+        let Some(phone) = self.phone.clone() else { return };
+        let (hub, quality) = (self.core.media().clone(), name_of(quality));
+        let (news, heard) = std::sync::mpsc::channel();
+        let wake = self.wake.clone();
+        let _ = std::thread::Builder::new().name("share news".into()).spawn(move || {
+            for n in heard {
+                wake.wake(Wake::Share(n));
+            }
+        });
+        // The system may ask for permission, or let the person pick, so this can take a while.
+        self.away(
+            move || {
+                if !warble_screen::find::allowed() {
+                    return Err(None);
+                }
+                let w = warble_screen::What { id: &id, kind, quality, sound };
+                Share::start(w, Arc::new(Out(hub)), phone, news).map_err(|e| Some(e.to_string()))
+            },
+            |l, a, r| match r {
+                Ok(s) if a.share.is_some() => l.share = Some(s),
+                Ok(_) => {}
+                Err(why) => {
+                    if let Some(w) = why {
+                        log::warn!("the screen can't be shared: {w}");
+                    }
+                    l.showing = None;
+                    a.wishes.push(crate::app::act(App::screen_refused));
+                }
+            },
+        );
+    }
+
+    pub fn set_share(&mut self, sound: bool, quality: &str) {
+        if let Some(s) = &self.share {
+            s.set(name_of(quality), sound);
+        }
+        if let Some(s) = &mut self.showing {
+            s.sound = sound;
+            let s = s.clone();
+            if !s.layers.is_empty() {
+                self.send(Do::Show(Some(s)));
+            }
+        }
+    }
+
+    pub fn stop_share(&mut self) {
+        self.share = None;
+        if self.showing.take().is_some() {
+            self.send(Do::Show(None));
+        }
+    }
+
+    pub fn on_share(&mut self, a: &mut App, n: warble_screen::News) {
+        match n {
+            warble_screen::News::Sizes(l) => {
+                let Some(s) = &mut self.showing else { return };
+                let Some(top) = l.first() else { return };
+                s.quality = format!("{}p{}", warble_screen::share::lines((top.0, top.1)), top.2);
+                s.layers = l;
+                let s = s.clone();
+                self.send(Do::Show(Some(s)));
+            }
+            warble_screen::News::Ended(why) => {
+                log::info!("the share ended: {why}");
+                if a.share.is_some() {
+                    a.stop_share();
+                    a.toast(t!("Your screen isn’t shared any more")).icon = Some("monitor-x");
+                }
+                self.stop_share();
+            }
+        }
+    }
+
+    // ---- clips and sounds in the chat ----
+
+    pub fn play_clip(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize, on: bool) {
+        let key = (msg.clone(), at);
+        self.clips.remove(&key);
+        if !on {
+            return;
+        }
+        let Some((_, f, have)) = self.file_ref(chat, msg, at) else {
+            a.playing.remove(&key);
+            // A link with a video plays in its site's own player.
+            return self.play_link(a, chat, msg, at);
+        };
+        if have != warble_core::api::Have::Here {
+            a.playing.remove(&key);
+            self.when_here(chat, &f, Then::Play(msg.clone(), at));
+            return;
+        }
+        let Some(voice) = self.voice.clone() else { return };
+        let (dir, opener, wake) = (self.core.dir().to_owned(), self.pictures.opener.clone(), self.wake.clone());
+        self.away(
+            move || {
+                let r = warble_core::Reader::open(&dir, &f).map_err(|e| log::warn!("a clip is gone: {e}")).ok()?;
+                let of = Arc::new(super::pictures::Sealed(r));
+                let c = Clip::start(&opener, of, 0.0, Box::new(Loud(voice.feed())));
+                let c = Arc::new(c.map_err(|e| log::warn!("a clip can't be played: {e:?}")).ok()?);
+                let weak = Arc::downgrade(&c);
+                let _ = std::thread::Builder::new().name("clip".into()).spawn(move || {
+                    let mut seen = 0;
+                    while let Some(c) = weak.upgrade() {
+                        let now = c.serial();
+                        drop(c);
+                        if std::mem::replace(&mut seen, now) != now {
+                            wake.paint();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                    }
+                });
+                Some(c)
+            },
+            move |l, a, c| {
+                let Some(c) = c else {
+                    a.playing.remove(&key);
+                    a.toast(t!("This file can’t be played")).icon = Some("circle-alert");
+                    return;
+                };
+                if a.playing.contains_key(&key) {
+                    a.playing.insert(key.clone(), Play { at: 0.0, video: Some(Arc::new(Film(c.clone()))) });
+                    l.clips.insert(key, c);
+                }
+            },
+        );
+    }
+
+    fn play_link(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize) {
+        let m = a.chat(chat).and_then(|c| c.msg(msg));
+        let url = m.and_then(|m| match m.files.get(at)? {
+            Att::Link(l) => Some(l.url.clone()),
+            _ => None,
+        });
+        if let Some(u) = url {
+            a.asks.push(warble_ui::Ask::Open(u));
+        }
+    }
+
+    // ---- calls ----
+
+    pub fn on_missed(&mut self, a: &mut App, who: &Hash, out: bool) {
+        let u = self.ids.person(who);
+        if out {
+            if a.call.as_ref().is_some_and(|c| c.with == u) {
+                self.gone_from_call(a);
+            }
+            if a.cur != dm(&u) || a.hidden {
+                let v = u.clone();
+                let t = a.toast(t!("{name} didn’t answer", name = a.name(&u)));
+                t.icon = Some("phone-missed");
+                t.button = Some((t!("Call again"), crate::app::act(move |a, c| a.ask_call(c, &v))));
+            }
+        } else {
+            self.tell_missed(a, &u);
+        }
+    }
+}

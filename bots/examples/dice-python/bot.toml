@@ -1,0 +1,4 @@
+name = "Dice"
+description = "Rolls dice"
+icon = "dices"
+run = "python bot.py"

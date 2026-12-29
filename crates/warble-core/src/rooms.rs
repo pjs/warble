@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! Doing what someone asks for, and how a room looks.
+
+use std::time::{Duration, Instant};
+
+use warble_crypto::Hash;
+use warble_crypto::hybrid::Use;
+use warble_crypto::identity::Master;
+use warble_sync::cards::{DeviceGone, Signed};
+use warble_sync::log::{FileRef, Moment, Profile, What};
+use warble_sync::members::{Act, Icon, Kind, Reset, Role, Setting, handing, resetting};
+use warble_sync::room::Room;
+
+use crate::account::{self, Account, Kept, Secrets};
+use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
+use crate::node::{End, Node, clock, cx};
+use crate::people::clean;
+use crate::{Res, files};
+
+/// How long the identity keys stay open once the lock was opened. It covers the thing that asked for it, no more.
+const OPEN: Duration = Duration::from_secs(60);
+
+impl Node {
+    pub fn command(&mut self, c: Cmd) -> Res {
+        match c {
+            // These only make sense while nobody is signed in.
+            Cmd::Finish { .. } | Cmd::Recover(_) | Cmd::LinkHere(_) => {
+                return Err("someone is signed in already".into());
+            }
+            Cmd::Restore { path, secret } => self.bring_back(path, secret),
+            Cmd::RunBot(code) => return self.become_bot(&code),
+            Cmd::Name(n) => self.set_mine(Some(clean(&n, 32)), Pick::Same)?,
+            Cmd::Face(f) => self.set_mine(None, f)?,
+            Cmd::Status { text, until } => self.set_status(text, until)?,
+            Cmd::Words => {
+                let s = self.secrets()?;
+                let m = s.master.as_ref().ok_or("the words were written down, and exist only there")?;
+                self.tell(Event::Words(m.words()));
+            }
+            Cmd::WordsSaved(with) => self.words_saved(with.as_ref())?,
+            Cmd::Unlock(with) => {
+                let s = self.kept.open(Some(&with));
+                self.tell(Event::Unlocked(s.is_some()));
+                self.open = s.map(|s| (s, Instant::now() + OPEN));
+            }
+            Cmd::Lock => self.open = None,
+            Cmd::LinkOther => self.link_other()?,
+            Cmd::LinkDigits(d) => self.link_digits(d),
+            Cmd::StopLinking => self.stop_linking(),
+            Cmd::KeepDevice(d) => self.store.set(&format!("device {}", d.hex()), &clock())?,
+            Cmd::RemoveDevice(d) => self.remove_device(&d)?,
+            Cmd::NewAddress => self.new_address()?,
+            Cmd::NewIdentity(words) => self.new_identity(&words)?,
+            Cmd::Export { path, history, pass } => self.export(path, history, pass)?,
+            Cmd::Weigh => self.weigh()?,
+
+            Cmd::MakeRoom { name, icon } => {
+                let name = clean(&name, 48);
+                if name.is_empty() {
+                    return Err("a room needs a name".into());
+                }
+                let r = Room::create(cx!(self), Kind::Room)?;
+                let id = self.add_place(r);
+                self.act(&id, Act::Set(Setting::Name(name)))?;
+                self.set_icon(&id, icon)?;
+                for c in self.own_cards() {
+                    let _ = self.act(&id, Act::Device(Box::new(c)));
+                }
+                self.keep(&format!("room/{}", id.hex()), Some(&true))?;
+                self.greet(&id)?;
+                self.tell(Event::Joining(crate::api::Joining::In(id)));
+            }
+            Cmd::ReadInvite(text) => self.read_invite(&text),
+            Cmd::Join { link } => self.join(&link)?,
+            Cmd::StopJoining => self.stop_joining(),
+            Cmd::LeaveRoom { room, delete } => self.leave_room(&room, delete)?,
+            Cmd::DeleteRoom(room) => {
+                let id = self.chat_room(&room).ok_or("there is no such room")?;
+                self.keep(&format!("left/{}", id.hex()), Some(&true))?;
+                self.drop_place(&id)?;
+            }
+            Cmd::Room { room, what } => {
+                let s = match what {
+                    RoomSet::Icon(p) => return self.set_icon(&room, p),
+                    RoomSet::Name(n) => Setting::Name(clean(&n, 48)),
+                    RoomSet::Rate(r) => Setting::Rate(r.clamp(16, 256)),
+                    RoomSet::Relays(b) => Setting::Relays(b),
+                    RoomSet::Relay(r) => Setting::Relay(r.trim().to_owned()),
+                    RoomSet::History(b) => Setting::History(b),
+                    RoomSet::Limit(n) => Setting::Limit(n),
+                    RoomSet::Approve(b) => Setting::Approve(b),
+                };
+                self.act(&room, Act::Set(s))?;
+            }
+            Cmd::Nick { room, name, face } => {
+                let old = self.places.get(&room).and_then(|p| p.room.profile(&self.me.id).cloned());
+                let old = old.filter(|p| p.nick).map_or(Icon::Letter, |p| p.face);
+                let face = self.icon(face, old)?;
+                if let Icon::File(f) = &face {
+                    self.own_file(f)?;
+                }
+                self.go_by(&room, Profile { name: clean(&name, 32), face, nick: true })?;
+                self.dirty.rooms.insert(room);
+            }
+            Cmd::Notify { room, what } => {
+                self.keep(&format!("tell/{}", room.hex()), Some(&what))?;
+                self.dirty.rooms.insert(room);
+            }
+            Cmd::SetRole { room, who, role } => {
+                self.act(&room, Act::Role { who, role })?;
+            }
+            Cmd::HandOver { room, who, words } => {
+                let m = Master::from_words(&words)?;
+                if m.person().id() != self.me.id {
+                    return Err("these are the words of someone else".into());
+                }
+                let epoch = self.places.get(&room).and_then(|p| p.room.epoch()).unwrap_or(Hash::ZERO);
+                let sig = m.recovery().sign(Use::Handover, &handing(&room, &epoch, &self.me.id, &who));
+                self.act(&room, Act::HandOver { to: who, sig: Box::new(sig) })?;
+            }
+            Cmd::TakeOver { room, yes } => {
+                let offer = self.list(&room).and_then(|l| l.offer).ok_or("nobody offers this room")?;
+                self.act(&room, Act::TakeOver { offer: offer.0, yes })?;
+            }
+            Cmd::Invite { room, history } => self.invite(&room, history)?,
+            Cmd::TurnOff { room, invite } => {
+                self.act(&room, Act::TurnOff(invite))?;
+            }
+            Cmd::LetIn { room, who, yes } => {
+                self.act(&room, Act::LetIn { who, yes })?;
+            }
+            Cmd::Remove { room, who, since } => {
+                let last = self.places.get(&room).map(|p| p.room.last_of(&who)).unwrap_or_default();
+                self.act(&room, Act::Remove { who, last, since })?;
+                if let Some(p) = self.places.get_mut(&room) {
+                    p.flooder = None;
+                }
+            }
+            Cmd::ShareHistory { room, who, from } => {
+                self.act(&room, Act::Unlock { who, from })?;
+            }
+            Cmd::AddEmoji { room, name, png } => {
+                let file = files::seal_bytes(&self.dir, &png, &format!("{name}.png"))?;
+                self.own_file(&file)?;
+                self.act(&room, Act::Emoji { name: clean(&name, 32), file })?;
+            }
+            Cmd::DeleteEmoji { room, name } => {
+                self.act(&room, Act::NoEmoji(name))?;
+            }
+            Cmd::SafetyNumber(who) => self.safety_number(&who),
+            Cmd::TestRelay(url) => self.test_relay(url),
+
+            Cmd::MyLink => self.my_link()?,
+            Cmd::NewDmLink => self.new_dm_link()?,
+            Cmd::ReadDmLink(text) => self.read_dm_link(&text),
+            Cmd::Knock { link, text } => self.write_to(&link, text)?,
+            Cmd::Direct(who) => {
+                self.direct(&who)?;
+                self.dirty.people.insert(who);
+            }
+            Cmd::Request { who, yes } => self.answer_request(&who, yes)?,
+            Cmd::Block { who, yes } => {
+                self.keep(&format!("block/{}", who.hex()), yes.then_some(&true))?;
+                self.hub.hush(&who, yes || self.is_hushed(&who));
+                if yes {
+                    self.cut_off(&who);
+                }
+            }
+            Cmd::Verified { who, yes } => {
+                self.keep(&format!("verified/{}", who.hex()), yes.then_some(&true))?;
+            }
+            Cmd::Volume { who, percent } => {
+                self.store.set(&format!("volume {}", who.hex()), &percent.min(200))?;
+                self.hub.volume(&who, percent.min(200));
+                self.dirty.people.insert(who);
+            }
+            Cmd::Hush { who, yes } => {
+                self.store.set(&format!("hush {}", who.hex()), &yes)?;
+                self.hub.hush(&who, yes || self.is_blocked(&who));
+                self.dirty.people.insert(who);
+            }
+            Cmd::QuietBot { who, yes } => {
+                self.store.set(&format!("quiet {}", who.hex()), &yes)?;
+                self.dirty.people.insert(who);
+            }
+            Cmd::HoldMessages(bot) => self.keep("holds", bot.as_ref())?,
+
+            Cmd::Say { chat, text, re, files } => self.post(&chat, text, re, files)?,
+            Cmd::Edit { chat, msg, text } => self.edit(&chat, &msg, text)?,
+            Cmd::Delete { chat, msg } => {
+                let room = self.room_of(&chat, &msg)?;
+                self.say(&room, &What::Delete { of: vec![msg] })?;
+            }
+            Cmd::React { chat, msg, emoji, yes } => {
+                let room = self.room_of(&chat, &msg)?;
+                self.say(&room, &What::React { of: msg, emoji: clean(&emoji, 32), on: yes })?;
+            }
+            Cmd::Preview { chat, msg, preview } => {
+                let room = self.room_of(&chat, &msg)?;
+                self.say(&room, &What::Preview { of: msg, preview })?;
+            }
+            Cmd::Look(chat) => self.look(chat)?,
+            Cmd::Draft { chat, text, re } => self.store.set_draft(&chat, &text, re.as_ref())?,
+            Cmd::Older(chat) => {
+                if let Some(id) = self.chat_room(&chat)
+                    && let Some(p) = self.places.get_mut(&id)
+                {
+                    p.loaded += 60;
+                    self.dirty.chats.insert(id);
+                }
+            }
+            Cmd::Around { chat, msg } => {
+                if let Some(id) = self.chat_room(&chat)
+                    && let Some(p) = self.places.get_mut(&id)
+                {
+                    p.around = Some(msg);
+                    self.dirty.chats.insert(id);
+                }
+            }
+            Cmd::Newest(chat) => {
+                if let Some(id) = self.chat_room(&chat)
+                    && let Some(p) = self.places.get_mut(&id)
+                {
+                    (p.around, p.loaded) = (None, 60);
+                    self.dirty.chats.insert(id);
+                }
+            }
+            Cmd::Search { text, chat } => self.search(text, chat)?,
+            Cmd::GetFile { chat, file } => self.get_file(&chat, &file)?,
+            Cmd::SaveFile { chat, file, to } => self.save_file(&chat, &file, to)?,
+            Cmd::ClearFile(id) => self.clear_file(&id)?,
+            Cmd::Space { most, daily, each } => self.set_space(most, daily, each)?,
+            Cmd::Answer { chat, msg, choice, values } => {
+                let room = self.room_of(&chat, &msg)?;
+                self.put_in(values, move |n, values| n.answer(&room, &msg, choice, values))?;
+            }
+            Cmd::Command { chat, bot, name, values } => {
+                let room = self.chat_room(&chat).ok_or("there is no such chat")?;
+                let (names, values): (Vec<String>, Vec<Put>) = values.into_iter().unzip();
+                self.put_in(values, move |n, values| {
+                    let what = What::Command { bot, name, values: names.into_iter().zip(values).collect() };
+                    let h = n.say(&room, &what)?;
+                    let files: Vec<FileRef> = files::files_in(&what).into_iter().cloned().collect();
+                    n.sent_with(&room, &h, &files)
+                })?;
+            }
+
+            Cmd::Voice { room, side } => self.join_voice(&room, side)?,
+            Cmd::LeaveVoice => self.leave_voice(),
+            Cmd::Mute { mic, sound } => self.mute(mic, sound),
+            Cmd::HearRoom(yes) => self.hear_room(yes),
+            Cmd::OpenPort(yes) => self.net.open_port(yes),
+            Cmd::MoveOn { room, without } => {
+                if let Some(who) = without {
+                    let mut l: Vec<Hash> = self.store.get(&crate::chat::behind(&room))?.unwrap_or_default();
+                    l.push(who);
+                    self.store.set(&crate::chat::behind(&room), &l)?;
+                }
+                self.dirty.chats.insert(room);
+            }
+            Cmd::Move { room, who, side } => self.move_someone(&room, who, side),
+            Cmd::RenameSide { room, side, name } => self.rename_side(&room, side, clean(&name, 32)),
+            Cmd::Call(who) => self.call(&who)?,
+            Cmd::PickUp { who, yes } => self.pick_up(&who, yes)?,
+            Cmd::Show(s) => self.show(s),
+            Cmd::Watch { who, level, on } => self.watch(&who, level, on)?,
+
+            Cmd::Bots(b) => self.bot_command(b)?,
+
+            Cmd::Woke => {
+                let net = self.net.clone();
+                tokio::spawn(async move { net.wake().await });
+            }
+            Cmd::TrustFriends(yes) => {
+                self.store.set("trust friends", &yes)?;
+                self.clock_told = yes;
+            }
+            Cmd::Helps(h) => {
+                self.helps = h;
+                self.store.set("helps", &h)?;
+                self.beat_soon();
+            }
+            Cmd::Door(t) => self.on_knock(*t),
+            Cmd::Stop => self.end = Some(End::Stop),
+        }
+        Ok(())
+    }
+
+    fn is_hushed(&self, who: &Hash) -> bool {
+        self.store.get(&format!("hush {}", who.hex())).ok().flatten().unwrap_or(false)
+    }
+
+    fn set_icon(&mut self, room: &Hash, p: Pick) -> Res {
+        let old = self.list(room).ok_or("there is no such room")?.settings.icon.clone();
+        let icon = self.icon(p, old.clone())?;
+        if icon != old {
+            if let Icon::File(f) = &icon {
+                self.own_file(f)?;
+            }
+            self.act(room, Act::Set(Setting::Icon(icon)))?;
+        }
+        Ok(())
+    }
+
+    fn leave_room(&mut self, room: &Hash, delete: bool) -> Res {
+        if self.calls.is_in(room) {
+            self.leave_voice();
+        }
+        let id = *room;
+        self.act(room, Act::Leave)?;
+        if delete {
+            // The others have to hear of it before the room is gone from here.
+            let jobs = self.jobs.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                jobs.run(move |n| {
+                    let _ = n.keep(&format!("left/{}", id.hex()), Some(&true));
+                    let _ = n.drop_place(&id);
+                });
+            });
+        }
+        Ok(())
+    }
+
+    /// This person is no longer in a room.
+    pub fn on_out(&mut self, room: &Hash) -> Res {
+        if self.calls.is_in(room) {
+            self.leave_voice();
+        }
+        self.dirty.record = true;
+        Ok(())
+    }
+
+    /// Where this person has a say over messages, everything the removed ones may still pass on is off by now.
+    pub fn after_removal(&mut self, room: &Hash, who: &[Hash]) -> Res {
+        self.calls.drop_people(room, who);
+        self.dirty.doors = true;
+        Ok(())
+    }
+
+    pub fn room_view(&self, id: &Hash) -> Option<RoomView> {
+        let p = self.places.get(id)?;
+        let l = p.room.list();
+        let inside = l.members.contains_key(&self.me.id);
+        let mut members: Vec<(Hash, Role)> = l.members.iter().map(|(w, m)| (*w, m.role)).collect();
+        members.sort_by_key(|(w, r)| (std::cmp::Reverse(*r), self.name_of(w).to_lowercase()));
+        let nicks = l.members.keys().filter_map(|w| {
+            let n = p.room.profile(w).filter(|p| p.nick)?;
+            Some((*w, clean(&n.name, 32), n.face.clone()))
+        });
+        let waiting = l.waiting.iter().map(|(w, x)| (*w, x.member.by, x.member.joined, x.back));
+        let live = l.invites.iter().filter(|(_, i)| i.off.is_none() && i.card.until > self.now);
+        let live = live.filter(|(_, i)| !(i.card.once && i.used > 0));
+        Some(RoomView {
+            id: *id,
+            settings: l.settings.clone(),
+            members,
+            nicks: nicks.collect(),
+            tell: self.tells(id),
+            voice: self.voice_view(id),
+            waiting: if self.runs(id, &self.me.id) { waiting.collect() } else { vec![] },
+            out: if inside { None } else { Some(l.gone.get(&self.me.id).map_or(self.me.id, |g| g.by)) },
+            offer: l.offer.filter(|(_, _, to)| *to == self.me.id).map(|(_, from, _)| from),
+            emoji: l.emoji.iter().map(|(n, (f, by))| (n.clone(), f.clone(), *by)).collect(),
+            invites: live
+                .map(|(id, i)| InviteView {
+                    id: *id,
+                    by: i.by,
+                    until: i.card.until,
+                    history: i.card.history,
+                    used: i.used,
+                })
+                .collect(),
+            code: p.room.code(),
+            ready: p.room.is_in(),
+        })
+    }
+
+    // ---- this person's keys ----
+
+    fn words_saved(&mut self, with: Option<&Opens>) -> Res {
+        let s = self.secrets()?;
+        let s = Secrets { identity: s.identity.clone(), backup: s.backup, master: None };
+        self.kept = Kept::lock(&s, with)?;
+        account::keep(&self.store, &self.kept)?;
+        self.open = None;
+        self.dirty.me = true;
+        Ok(())
+    }
+
+    pub fn remove_device(&mut self, d: &Hash) -> Res {
+        let s = self.secrets()?;
+        let card = DeviceGone { person: self.me.id, device: *d, made: self.now };
+        let card = Signed::new(&s.key(), Use::Device, card);
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            let p = &self.places[&id];
+            if p.room.list().members.get(&self.me.id).is_some_and(|m| m.devices.contains_key(d)) {
+                let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == *d);
+                self.act(&id, Act::DeviceGone { card: card.clone(), last })?;
+            }
+        }
+        self.dirty.me = true;
+        Ok(())
+    }
+
+    fn new_address(&mut self) -> Res {
+        let s = self.secrets()?;
+        let secret: [u8; 32] = warble_crypto::random();
+        let mut card = self.me.card.what.clone();
+        (card.address, card.version) = (warble_net::address_of(&secret), card.version + 1);
+        let card = Signed::new(&s.key(), Use::Device, card);
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            if self.places[&id].room.is_member(&self.me) {
+                self.act(&id, Act::Device(Box::new(card.clone())))?;
+            }
+        }
+        (self.account.address, self.account.card) = (secret, card);
+        self.account.save(&self.store)?;
+        self.again_soon();
+        Ok(())
+    }
+
+    /// Starts over once what was just said had time to go out.
+    pub fn again_soon(&self) {
+        let jobs = self.jobs.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            jobs.run(|n| n.end = Some(End::Again));
+        });
+    }
+
+    /// Retires this identity and takes a new one, with the words that prove whose it is.
+    fn new_identity(&mut self, words: &str) -> Res {
+        let old = Master::from_words(words)?;
+        if old.person().id() != self.me.id {
+            return Err("these are the words of someone else".into());
+        }
+        let new = Master::new();
+        let (person, secrets) = (new.person(), Secrets::of(&new, true));
+        let mut account = Account::new(person.clone(), &secrets.key(), new.copy().public(), &self.machine, self.now);
+        let sig = old.recovery().sign(Use::Reset, &resetting(&self.me.id, &person.id()));
+        let reset = Reset { old: self.me.id, new: person, sig };
+        let mine = self.mine();
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            let p = &self.places[&id];
+            if p.kind != Kind::Own && p.room.list().members.contains_key(&self.me.id) {
+                let act = Act::Reset { reset: Box::new(reset.clone()), device: Box::new(account.card.clone()) };
+                self.act(&id, act)?;
+            }
+        }
+        // The devices' own group starts over, too, because a thief may still be in the old one.
+        let me = account.me()?;
+        account.own = Self::start_own(&self.store, &me, self.now)?;
+        let old_own = std::mem::replace(&mut self.account.own, account.own);
+        account.save(&self.store)?;
+        account::keep(&self.store, &Kept::lock(&secrets, None)?)?;
+        let mut carry: Vec<(String, (Moment, Option<Vec<u8>>))> = vec![];
+        for (k, at, v) in self.keeps.snapshot() {
+            // The old link names the old identity.
+            if k != "link" && !k.starts_with("read/") {
+                carry.push((k, (at, v)));
+            }
+        }
+        for (k, v) in carry {
+            self.store.set(&format!("copied {k}"), &v)?;
+        }
+        self.store.set("me again", &mine)?;
+        self.store.set("begin again", &true)?;
+        if let Some(p) = self.places.remove(&old_own) {
+            self.store.drop_room(p.room.n)?;
+        }
+        self.tell(Event::Words(new.words()));
+        self.again_soon();
+        Ok(())
+    }
+
+    /// After an old disk image came back, or two messages claim one place, this device goes on with a new key.
+    pub fn needs_new_key(&mut self) -> Res {
+        if self.account.bot.is_some() {
+            return Ok(());
+        }
+        let Ok(s) = self.secrets() else {
+            self.tell(Event::NeedsLock);
+            self.doors.new_key_due = true;
+            return Ok(());
+        };
+        let old = self.me.device;
+        let mut account =
+            Account::new(self.me.person.clone(), &s.key(), self.account.copy.clone(), &self.machine, self.now);
+        account.own = self.account.own;
+        let gone = Signed::new(&s.key(), Use::Device, DeviceGone { person: self.me.id, device: old, made: self.now });
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            let last = self.places[&id].room.last_of(&[self.me.id]).into_iter().find(|l| l.device == old);
+            let _ = self.act(&id, Act::Device(Box::new(account.card.clone())));
+            let _ = self.act(&id, Act::DeviceGone { card: gone.clone(), last });
+        }
+        account.save(&self.store)?;
+        self.store.set("begin again", &true)?;
+        self.again_soon();
+        Ok(())
+    }
+
+    /// Another device of this person took this one out.
+    pub fn signed_out(&mut self) -> Res {
+        for (id, p) in &self.places {
+            tracing::debug!("signed out of {}", id.short());
+            self.store.drop_room(p.room.n)?;
+        }
+        for name in self.store.names()? {
+            if name != "port" && name != "become" {
+                self.store.unset(&name)?;
+            }
+        }
+        self.end = Some(End::Again);
+        Ok(())
+    }
+
+    /// Things that can only be done once everything is running.
+    pub fn bring_to_life(&mut self) {
+        let all = self.store.get::<bool>("begin again").ok().flatten() == Some(true);
+        let some: Vec<Hash> = self.store.get("begin again in").ok().flatten().unwrap_or_default();
+        for id in self.places.keys().copied().filter(|id| all || some.contains(id)).collect::<Vec<_>>() {
+            if let Err(e) = self.begin_again(&id) {
+                tracing::warn!("a room can't start over: {e}");
+            }
+        }
+        for name in ["begin again", "begin again in"] {
+            let _ = self.store.unset(name);
+        }
+        // A device that is new here says so in each room its person is in.
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            let l = self.places[&id].room.list().clone();
+            if l.members.get(&self.me.id).is_some_and(|m| !m.devices.contains_key(&self.me.device)) {
+                let card = self.me.card.clone();
+                if let Err(e) = self.act(&id, Act::Device(Box::new(card))) {
+                    tracing::debug!("this device can't be added: {e}");
+                }
+            }
+        }
+        if let Ok(Some(m)) = self.store.get::<crate::own::Mine>("me again") {
+            let _ = self.keep("me", Some(&m));
+            let _ = self.store.unset("me again");
+        }
+        self.start_bots();
+        self.start_program();
+    }
+}

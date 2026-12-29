@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The database. Everything Warble remembers is in one file, encrypted with SQLCipher under a key that the system keeps.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use warble_crypto::hybrid::Signature;
+use warble_crypto::mls::State;
+use warble_crypto::{Hash, pack, unpack};
+
+use crate::log::{Item, Link, Moment, What, read_body};
+use crate::members::SignedChange;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("the database: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("the database holds something this version can't read")]
+    Damaged,
+    #[error("the key does not open the database")]
+    WrongKey,
+}
+
+impl From<warble_crypto::Error> for StoreError {
+    fn from(_: warble_crypto::Error) -> Self {
+        Self::Damaged
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+const SCHEMA: &str = "
+CREATE TABLE kv (name TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE room (n INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE);
+CREATE TABLE room_kv (room INTEGER NOT NULL, name TEXT NOT NULL, value BLOB NOT NULL, PRIMARY KEY (room, name)) WITHOUT ROWID;
+CREATE TABLE change (room INTEGER NOT NULL, id BLOB NOT NULL, data BLOB NOT NULL, PRIMARY KEY (room, id));
+CREATE TABLE mls (room INTEGER NOT NULL, name BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY (room, name));
+CREATE TABLE epoch (n INTEGER PRIMARY KEY, room INTEGER NOT NULL, name BLOB NOT NULL, prev BLOB, at INTEGER NOT NULL,
+    heads BLOB NOT NULL, bytes BLOB, UNIQUE (room, name));
+CREATE TABLE note (room INTEGER NOT NULL, device BLOB NOT NULL, data BLOB NOT NULL, PRIMARY KEY (room, device));
+CREATE TABLE chain (room INTEGER NOT NULL, device BLOB NOT NULL, data BLOB NOT NULL, PRIMARY KEY (room, device));
+CREATE TABLE op (n INTEGER PRIMARY KEY, room INTEGER NOT NULL, hash BLOB NOT NULL, device BLOB NOT NULL,
+    place INTEGER NOT NULL, ms INTEGER NOT NULL, tick INTEGER NOT NULL, link BLOB NOT NULL, body BLOB,
+    kind INTEGER NOT NULL, target BLOB, shows INTEGER NOT NULL, seen INTEGER NOT NULL, reached INTEGER NOT NULL,
+    words TEXT, UNIQUE (room, hash));
+CREATE INDEX op_place ON op (room, device, place);
+CREATE INDEX op_time ON op (room, kind, ms, tick, hash);
+CREATE INDEX op_target ON op (room, target) WHERE target IS NOT NULL;
+CREATE INDEX op_unseen ON op (room, ms) WHERE seen = 0 AND kind = 1;
+CREATE INDEX op_waits ON op (room) WHERE reached = 0;
+CREATE TABLE file (id BLOB PRIMARY KEY, data BLOB NOT NULL, by BLOB NOT NULL, room INTEGER NOT NULL,
+    size INTEGER NOT NULL, here INTEGER NOT NULL, used INTEGER NOT NULL);
+CREATE TABLE dead (room INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY (room, hash)) WITHOUT ROWID;
+CREATE TABLE draft (room BLOB PRIMARY KEY, text TEXT NOT NULL, re BLOB);
+PRAGMA user_version = 1;
+";
+
+/// What an operation is, for finding it again quickly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum OpKind {
+    /// It was deleted, or its body has not come yet.
+    Empty = 0,
+    Message = 1,
+    /// It changes another one: an edit, a reaction, an answer.
+    About = 2,
+    Profile = 3,
+    Call = 4,
+    Keep = 5,
+    Other = 6,
+    /// Only some devices can open it.
+    Sealed = 7,
+}
+
+impl OpKind {
+    fn of(w: &What) -> Self {
+        match w {
+            What::Say { .. } | What::Command { .. } => Self::Message,
+            What::Edit { .. }
+            | What::EditAsk { .. }
+            | What::Preview { .. }
+            | What::React { .. }
+            | What::Answer { .. } => Self::About,
+            What::Profile(_) => Self::Profile,
+            What::Call { .. } => Self::Call,
+            What::Keep { .. } => Self::Keep,
+            What::Sealed { .. } => Self::Sealed,
+            _ => Self::Other,
+        }
+    }
+}
+
+fn target(w: &What) -> Option<Hash> {
+    match w {
+        What::Edit { of, .. }
+        | What::EditAsk { of, .. }
+        | What::Preview { of, .. }
+        | What::React { of, .. }
+        | What::Answer { of, .. } => Some(*of),
+        _ => None,
+    }
+}
+
+fn words(w: &What) -> Option<String> {
+    let What::Say { text, files, .. } = w else { return None };
+    let names = files.iter().map(|f| f.name.as_str());
+    Some(std::iter::once(text.as_str()).chain(names).collect::<Vec<_>>().join("\n").to_lowercase())
+}
+
+/// A chain as far as it is here.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Chain {
+    /// The stretches that are here, first and last place of each, in order. The end of the last is the newest.
+    pub parts: Vec<(u64, u64)>,
+    pub top: Option<Hash>,
+    pub sig: Option<Signature>,
+    pub at: Moment,
+    /// Nothing before this place is meant for this device.
+    pub floor: u64,
+    /// Two different operations claimed this place, so nothing after it counts.
+    pub clash: Option<u64>,
+}
+
+impl Chain {
+    pub fn end(&self) -> Option<u64> {
+        self.parts.last().map(|p| p.1)
+    }
+
+    pub fn has(&self, place: u64) -> bool {
+        self.parts.iter().any(|(a, b)| (*a..=*b).contains(&place))
+    }
+
+    pub fn add(&mut self, from: u64, to: u64) {
+        self.parts.push((from, to));
+        self.parts.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.parts.len());
+        for (a, b) in self.parts.drain(..) {
+            match out.last_mut() {
+                Some(l) if a <= l.1.saturating_add(1) => l.1 = l.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        self.parts = out;
+    }
+
+    /// The newest stretch that is missing below `top`, if any.
+    pub fn gap(&self, top: u64) -> Option<(u64, u64)> {
+        let mut hi = top;
+        for (a, b) in self.parts.iter().rev() {
+            if *b < hi {
+                return Some((b + 1, hi)).filter(|(_, hi)| *hi >= self.floor).map(|(lo, hi)| (lo.max(self.floor), hi));
+            }
+            if *a == 0 {
+                return None;
+            }
+            hi = a - 1;
+        }
+        (hi >= self.floor).then_some((self.floor, hi))
+    }
+}
+
+/// An operation as the database holds it.
+#[derive(Clone, Debug)]
+pub struct Op {
+    pub hash: Hash,
+    pub link: Link,
+    pub what: Option<What>,
+    pub shows: i64,
+    pub seen: bool,
+    pub reached: bool,
+}
+
+/// One epoch of a room: its name, the one before it, and the commit that led here.
+#[derive(Clone, Debug)]
+pub struct Epoch {
+    pub name: Hash,
+    pub prev: Option<Hash>,
+    pub at: i64,
+    /// The changes that were known when it began.
+    pub heads: Vec<Hash>,
+    pub commit: Option<Vec<u8>>,
+}
+
+/// A file someone sent, and how much of it is here.
+#[derive(Clone, Debug)]
+pub struct Stored {
+    pub file: crate::log::FileRef,
+    pub by: Hash,
+    pub room: i64,
+    pub here: bool,
+    pub used: i64,
+}
+
+pub struct Store {
+    db: Connection,
+}
+
+fn hash(row: &Row, i: usize) -> rusqlite::Result<Hash> {
+    let b = row.get_ref(i)?.as_blob()?;
+    b.try_into().map(Hash).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(i, b.len() as i64))
+}
+
+#[expect(clippy::type_complexity, reason = "it is the row as it stands")]
+fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool, bool)> {
+    Ok((hash(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+}
+
+const OP: &str = "SELECT hash, link, body, shows, seen, reached FROM op";
+
+impl Store {
+    /// Opens the database, or makes a new one.
+    pub fn open(path: &Path, key: &[u8; 32]) -> Result<Self> {
+        Self::ready(Connection::open(path)?, key)
+    }
+
+    /// One that lives in memory only, for tests.
+    pub fn in_memory() -> Result<Self> {
+        Self::ready(Connection::open_in_memory()?, &[0; 32])
+    }
+
+    fn ready(db: Connection, key: &[u8; 32]) -> Result<Self> {
+        let hex = zeroize::Zeroizing::new(format!("x'{}'", warble_crypto::hex(key)));
+        // A wrong key is reported to the caller, so SQLCipher needn't print anything.
+        let _ = db.pragma_update(None, "cipher_log_level", "NONE");
+        db.pragma_update(None, "key", hex.as_str())?;
+        // The first read shows whether the key fits.
+        let version: i64 = match db.pragma_query_value(None, "user_version", |r| r.get(0)) {
+            Ok(v) => v,
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::NotADatabase => {
+                return Err(StoreError::WrongKey);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        // Each message is on disk before it is sent, so a crash never loses a place in the chain.
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "secure_delete", "ON")?;
+        db.set_prepared_statement_cache_capacity(100);
+        match version {
+            0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
+            1 => {}
+            _ => return Err(StoreError::Damaged),
+        }
+        Ok(Self { db })
+    }
+
+    /// Copies everything into another, empty database.
+    pub fn copy_to(&self, other: &Self) -> Result<()> {
+        for t in ["kv", "room", "room_kv", "change", "mls", "epoch", "note", "chain", "op", "file", "dead", "draft"] {
+            let mut q = self.db.prepare(&format!("SELECT * FROM {t}"))?;
+            let n = q.column_count();
+            let marks = vec!["?"; n].join(", ");
+            let mut add = other.db.prepare(&format!("INSERT INTO {t} VALUES ({marks})"))?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let row = (0..n).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()?;
+                add.execute(rusqlite::params_from_iter(row))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes in what another database has of a room and this one doesn't. Gives back whether the whole room is new here.
+    pub fn take_room(&self, other: &Self, from: i64, id: &Hash) -> Result<bool> {
+        let here = self.rooms()?.into_iter().find(|(_, r)| r == id).map(|(n, _)| n);
+        let n = match here {
+            Some(n) => n,
+            None => self.add_room(id)?,
+        };
+        // Who is in a room that is here is known better here. The keys belong to the device that made the other database.
+        let tables: &[&str] = match here {
+            Some(_) => &["op", "dead", "file"],
+            None => &["room_kv", "change", "epoch", "note", "chain", "op", "dead", "file"],
+        };
+        for t in tables {
+            let mut q = other.db.prepare(&format!("SELECT * FROM {t} WHERE room = ?"))?;
+            let all: Vec<String> = q.column_names().map(str::to_owned).collect();
+            // Both count their rows for themselves.
+            let columns: Vec<(usize, &String)> = all.iter().enumerate().filter(|(_, c)| *c != "n").collect();
+            let names = columns.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>().join(", ");
+            let marks = vec!["?"; columns.len()].join(", ");
+            let mut add = self.db.prepare(&format!("INSERT OR IGNORE INTO {t} ({names}) VALUES ({marks})"))?;
+            let mut rows = q.query([from])?;
+            while let Some(r) = rows.next()? {
+                let row = columns.iter().map(|(i, c)| match c.as_str() {
+                    "room" => Ok(n.into()),
+                    // The files themselves are elsewhere, and what is old isn't news.
+                    "here" => Ok(0.into()),
+                    "seen" if here.is_some() => Ok(1.into()),
+                    _ => r.get(*i),
+                });
+                add.execute(rusqlite::params_from_iter(
+                    row.collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()?,
+                ))?;
+            }
+        }
+        if here.is_some() {
+            let mut mine = self.chains(n)?;
+            for (device, old) in other.chains(from)? {
+                let c = mine.entry(device).or_insert_with(|| Chain { floor: old.floor, ..Chain::default() });
+                if old.end() > c.end() {
+                    (c.top, c.sig, c.at) = (old.top, old.sig, old.at);
+                }
+                old.parts.iter().for_each(|(a, b)| c.add(*a, *b));
+                c.clash = c.clash.into_iter().chain(old.clash).min();
+                self.save_chain(n, &device, c)?;
+            }
+        }
+        // What was deleted on either side stays deleted.
+        self.db.execute(
+            "UPDATE op SET body = NULL, words = NULL, target = NULL, kind = 0, seen = 1
+             WHERE room = ?1 AND body IS NOT NULL AND hash IN (SELECT hash FROM dead WHERE room = ?1)",
+            [n],
+        )?;
+        Ok(here.is_none())
+    }
+
+    /// Notes that no file is here, for a database that came without them.
+    pub fn set_files_away(&self) -> Result<()> {
+        self.db.execute("UPDATE file SET here = 0", [])?;
+        Ok(())
+    }
+
+    /// Runs several writes as one, so that a crash leaves all of them or none.
+    pub fn together<T, E: From<StoreError>>(
+        &self,
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        if !self.db.is_autocommit() {
+            return f();
+        }
+        self.db.execute_batch("BEGIN IMMEDIATE").map_err(StoreError::from)?;
+        let r = f();
+        let end = if r.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        self.db.execute_batch(end).map_err(StoreError::from)?;
+        r
+    }
+
+    // ---- names and values ----
+
+    pub fn get<T: for<'a> Deserialize<'a>>(&self, name: &str) -> Result<Option<T>> {
+        let mut q = self.db.prepare_cached("SELECT value FROM kv WHERE name = ?")?;
+        let v: Option<Vec<u8>> = q.query_row([name], |r| r.get(0)).optional()?;
+        Ok(v.map(|v| unpack(&v)).transpose()?)
+    }
+
+    pub fn set<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.db.prepare_cached("REPLACE INTO kv VALUES (?, ?)")?.execute(params![name, pack(value)])?;
+        Ok(())
+    }
+
+    pub fn unset(&self, name: &str) -> Result<()> {
+        self.db.prepare_cached("DELETE FROM kv WHERE name = ?")?.execute([name])?;
+        Ok(())
+    }
+
+    /// The names of everything there is.
+    pub fn names(&self) -> Result<Vec<String>> {
+        let mut q = self.db.prepare_cached("SELECT name FROM kv ORDER BY name")?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Everything whose name starts like this.
+    pub fn all<T: for<'a> Deserialize<'a>>(&self, prefix: &str) -> Result<Vec<(String, T)>> {
+        let mut q = self.db.prepare_cached("SELECT name, value FROM kv WHERE substr(name, 1, ?) = ? ORDER BY name")?;
+        let rows = q.query_map(params![prefix.chars().count(), prefix], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = vec![];
+        for r in rows {
+            let (n, v) = r?;
+            out.push((n[prefix.len()..].to_owned(), unpack(&v)?));
+        }
+        Ok(out)
+    }
+
+    // ---- rooms ----
+
+    pub fn rooms(&self) -> Result<Vec<(i64, Hash)>> {
+        let mut q = self.db.prepare_cached("SELECT n, id FROM room ORDER BY n")?;
+        Ok(q.query_map([], |r| Ok((r.get(0)?, hash(r, 1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_room(&self, id: &Hash) -> Result<i64> {
+        self.db.execute("INSERT INTO room (id) VALUES (?)", [&id.0[..]])?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    /// Forgets a room with everything in it.
+    pub fn drop_room(&self, room: i64) -> Result<()> {
+        for t in ["room_kv", "change", "mls", "epoch", "note", "chain", "op", "dead"] {
+            self.db.execute(&format!("DELETE FROM {t} WHERE room = ?"), [room])?;
+        }
+        self.db.execute("DELETE FROM draft WHERE room = (SELECT id FROM room WHERE n = ?)", [room])?;
+        self.db.execute("DELETE FROM room WHERE n = ?", [room])?;
+        Ok(())
+    }
+
+    pub fn room_get<T: for<'a> Deserialize<'a>>(&self, room: i64, name: &str) -> Result<Option<T>> {
+        let mut q = self.db.prepare_cached("SELECT value FROM room_kv WHERE room = ? AND name = ?")?;
+        let v: Option<Vec<u8>> = q.query_row(params![room, name], |r| r.get(0)).optional()?;
+        Ok(v.map(|v| unpack(&v)).transpose()?)
+    }
+
+    pub fn room_set<T: Serialize>(&self, room: i64, name: &str, value: &T) -> Result<()> {
+        self.db.prepare_cached("REPLACE INTO room_kv VALUES (?, ?, ?)")?.execute(params![room, name, pack(value)])?;
+        Ok(())
+    }
+
+    // ---- who is in a room, and its keys ----
+
+    pub fn save_change(&self, room: i64, c: &SignedChange) -> Result<()> {
+        let mut q = self.db.prepare_cached("INSERT OR IGNORE INTO change VALUES (?, ?, ?)")?;
+        q.execute(params![room, &c.id().0[..], pack(c)])?;
+        Ok(())
+    }
+
+    pub fn changes(&self, room: i64) -> Result<Vec<SignedChange>> {
+        let mut q = self.db.prepare_cached("SELECT data FROM change WHERE room = ? ORDER BY rowid")?;
+        let rows = q.query_map([room], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|r| Ok(unpack(&r?)?)).collect()
+    }
+
+    pub fn save_group(&self, room: i64, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
+        for (k, v) in changes {
+            match v {
+                Some(v) => self.db.prepare_cached("REPLACE INTO mls VALUES (?, ?, ?)")?.execute(params![room, k, v])?,
+                None => {
+                    self.db.prepare_cached("DELETE FROM mls WHERE room = ? AND name = ?")?.execute(params![room, k])?
+                }
+            };
+        }
+        Ok(())
+    }
+
+    pub fn clear_group(&self, room: i64) -> Result<()> {
+        self.db.execute("DELETE FROM mls WHERE room = ?", [room])?;
+        Ok(())
+    }
+
+    pub fn group(&self, room: i64) -> Result<State> {
+        let mut q = self.db.prepare_cached("SELECT name, value FROM mls WHERE room = ?")?;
+        Ok(q.query_map([room], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_epoch(&self, room: i64, e: &Epoch) -> Result<()> {
+        let mut q = self.db.prepare_cached(
+            "INSERT INTO epoch (room, name, prev, at, heads, bytes) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET bytes = coalesce(bytes, excluded.bytes), prev = coalesce(prev, excluded.prev)",
+        )?;
+        let prev = e.prev.as_ref().map(|p| &p.0[..]);
+        q.execute(params![room, &e.name.0[..], prev, e.at, pack(&e.heads), e.commit])?;
+        Ok(())
+    }
+
+    pub fn epoch(&self, room: i64, name: &Hash) -> Result<Option<Epoch>> {
+        let mut q = self.db.prepare_cached("SELECT prev, at, heads, bytes FROM epoch WHERE room = ? AND name = ?")?;
+        let row = q
+            .query_row(params![room, &name.0[..]], |r| {
+                let prev = match r.get_ref(0)? {
+                    rusqlite::types::ValueRef::Null => None,
+                    _ => Some(hash(r, 0)?),
+                };
+                Ok((prev, r.get(1)?, r.get::<_, Vec<u8>>(2)?, r.get(3)?))
+            })
+            .optional()?;
+        row.map(|(prev, at, heads, commit)| Ok(Epoch { name: *name, prev, at, heads: unpack(&heads)?, commit }))
+            .transpose()
+    }
+
+    /// The names of the epochs that led to this one, newest first.
+    pub fn line(&self, room: i64, from: &Hash, most: usize) -> Result<Vec<Hash>> {
+        let mut out = vec![];
+        let mut next = Some(*from);
+        let mut q = self.db.prepare_cached("SELECT prev FROM epoch WHERE room = ? AND name = ?")?;
+        while let Some(n) = next.filter(|_| out.len() < most) {
+            out.push(n);
+            next = q
+                .query_row(params![room, &n.0[..]], |r| match r.get_ref(0)? {
+                    rusqlite::types::ValueRef::Null => Ok(None),
+                    _ => hash(r, 0).map(Some),
+                })
+                .optional()?
+                .flatten();
+        }
+        Ok(out)
+    }
+
+    pub fn drop_epoch(&self, room: i64, name: &Hash) -> Result<()> {
+        self.db.execute("DELETE FROM epoch WHERE room = ? AND name = ?", params![room, &name.0[..]])?;
+        Ok(())
+    }
+
+    /// Commits are kept for a year. The names stay.
+    pub fn drop_commits(&self, before: i64) -> Result<()> {
+        self.db.execute("UPDATE epoch SET bytes = NULL WHERE at < ? AND bytes IS NOT NULL", [before])?;
+        Ok(())
+    }
+
+    pub fn save_note<T: Serialize>(&self, room: i64, device: &Hash, note: &T) -> Result<()> {
+        let mut q = self.db.prepare_cached("REPLACE INTO note VALUES (?, ?, ?)")?;
+        q.execute(params![room, &device.0[..], pack(note)])?;
+        Ok(())
+    }
+
+    pub fn notes<T: for<'a> Deserialize<'a>>(&self, room: i64) -> Result<Vec<T>> {
+        let mut q = self.db.prepare_cached("SELECT data FROM note WHERE room = ?")?;
+        let rows = q.query_map([room], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|r| Ok(unpack(&r?)?)).collect()
+    }
+
+    // ---- what was said ----
+
+    pub fn save_chain(&self, room: i64, device: &Hash, c: &Chain) -> Result<()> {
+        let mut q = self.db.prepare_cached("REPLACE INTO chain VALUES (?, ?, ?)")?;
+        q.execute(params![room, &device.0[..], pack(c)])?;
+        Ok(())
+    }
+
+    pub fn chains(&self, room: i64) -> Result<HashMap<Hash, Chain>> {
+        let mut q = self.db.prepare_cached("SELECT device, data FROM chain WHERE room = ?")?;
+        let rows = q.query_map([room], |r| Ok((hash(r, 0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        rows.map(|r| r.map_err(StoreError::from).and_then(|(d, c)| Ok((d, unpack(&c)?)))).collect()
+    }
+
+    /// Saves an operation. Gives back whether it is new here.
+    pub fn save_op(&self, room: i64, item: &Item, shows: i64, seen: bool, reached: bool) -> Result<bool> {
+        let (l, h) = (&item.link, item.link.hash());
+        let what = item.body.as_ref().and_then(|b| read_body(b));
+        let kind = what.as_ref().map_or(OpKind::Empty, OpKind::of);
+        // A body that can't be read is from a newer version. It is kept as it is.
+        let kind = if what.is_none() && item.body.is_some() { OpKind::Other } else { kind };
+        let mut q = self.db.prepare_cached(
+            "INSERT INTO op (room, hash, device, place, ms, tick, link, body, kind, target, shows, seen, reached, words)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET body = excluded.body, kind = excluded.kind, target = excluded.target,
+                words = excluded.words, shows = excluded.shows, seen = excluded.seen
+             WHERE op.body IS NULL AND excluded.body IS NOT NULL",
+        )?;
+        let n = q.execute(params![
+            room,
+            &h.0[..],
+            &l.by.0[..],
+            l.place,
+            l.at.ms,
+            l.at.tick,
+            pack(l),
+            item.body.as_deref(),
+            kind as i64,
+            what.as_ref().and_then(target).map(|t| t.0.to_vec()),
+            shows,
+            seen,
+            reached,
+            what.as_ref().and_then(words),
+        ])?;
+        Ok(n > 0)
+    }
+
+    fn read_op(&self, raw: (Hash, Vec<u8>, Option<Vec<u8>>, i64, bool, bool)) -> Result<Op> {
+        let (hash, link, body, shows, seen, reached) = raw;
+        Ok(Op { hash, link: unpack(&link)?, what: body.and_then(|b| read_body(&b)), shows, seen, reached })
+    }
+
+    fn ops(&self, rest: &str, p: impl rusqlite::Params) -> Result<Vec<Op>> {
+        let mut q = self.db.prepare_cached(&format!("{OP} {rest}"))?;
+        let rows = q.query_map(p, op)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|r| self.read_op(r)).collect()
+    }
+
+    pub fn op(&self, room: i64, hash: &Hash) -> Result<Option<Op>> {
+        Ok(self.ops("WHERE room = ? AND hash = ?", params![room, &hash.0[..]])?.pop())
+    }
+
+    /// The operations of one chain between two places, newest first, as they travel.
+    pub fn stretch(&self, room: i64, device: &Hash, from: u64, to: u64, most: usize) -> Result<Vec<Item>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT link, body FROM op WHERE room = ? AND device = ? AND place BETWEEN ? AND ? ORDER BY place DESC LIMIT ?",
+        )?;
+        let rows = q.query_map(params![room, &device.0[..], from, to, most], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+        })?;
+        rows.map(|r| {
+            let (l, b) = r?;
+            Ok(Item { link: unpack(&l)?, body: b.map(Arc::new) })
+        })
+        .collect()
+    }
+
+    /// Messages, calls and what is only for some, before a moment, newest first.
+    pub fn before(&self, room: i64, at: (Moment, Hash), now: i64, most: usize) -> Result<Vec<Op>> {
+        self.ops(
+            "WHERE room = ? AND kind IN (1, 4, 7) AND shows <= ? AND (ms, tick, hash) < (?, ?, ?)
+             ORDER BY ms DESC, tick DESC, hash DESC LIMIT ?",
+            params![room, now, at.0.ms, at.0.tick, &at.1.0[..], most],
+        )
+    }
+
+    /// The same from a moment on, oldest first.
+    pub fn after(&self, room: i64, at: (Moment, Hash), now: i64, most: usize) -> Result<Vec<Op>> {
+        self.ops(
+            "WHERE room = ? AND kind IN (1, 4, 7) AND shows <= ? AND (ms, tick, hash) >= (?, ?, ?)
+             ORDER BY ms, tick, hash LIMIT ?",
+            params![room, now, at.0.ms, at.0.tick, &at.1.0[..], most],
+        )
+    }
+
+    /// Everything that changes one message, in order.
+    pub fn about(&self, room: i64, message: &Hash) -> Result<Vec<Op>> {
+        self.ops("WHERE room = ? AND target = ? ORDER BY ms, tick, hash", params![room, &message.0[..]])
+    }
+
+    pub fn of_kind(&self, room: i64, kind: OpKind) -> Result<Vec<Op>> {
+        self.ops("WHERE room = ? AND kind = ? ORDER BY ms, tick, hash", params![room, kind as i64])
+    }
+
+    /// The operations that have come since a row, for a program that follows along.
+    pub fn unseen(&self, room: i64, now: i64) -> Result<Vec<Op>> {
+        self.ops("WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ? ORDER BY ms, tick, hash", params![room, now])
+    }
+
+    /// When the next message that has to wait may show.
+    pub fn next_show(&self, now: i64) -> Result<Option<i64>> {
+        let mut q = self.db.prepare_cached("SELECT min(shows) FROM op WHERE shows > ?")?;
+        Ok(q.query_row([now], |r| r.get(0))?)
+    }
+
+    pub fn set_seen(&self, room: i64, hashes: &[Hash]) -> Result<()> {
+        let mut q = self.db.prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND hash = ?")?;
+        for h in hashes {
+            q.execute(params![room, &h.0[..]])?;
+        }
+        Ok(())
+    }
+
+    /// Marks everything up to a moment as seen.
+    pub fn set_seen_until(&self, room: i64, at: Moment) -> Result<usize> {
+        let mut q =
+            self.db.prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND kind = 1 AND seen = 0 AND ms <= ?")?;
+        Ok(q.execute(params![room, at.ms])?)
+    }
+
+    /// The first place in a chain that nobody else has yet.
+    pub fn first_unreached(&self, room: i64, device: &Hash) -> Result<Option<u64>> {
+        let mut q =
+            self.db.prepare_cached("SELECT min(place) FROM op WHERE room = ? AND reached = 0 AND device = ?")?;
+        Ok(q.query_row(params![room, &device.0[..]], |r| r.get(0))?)
+    }
+
+    /// Takes out everything that was said, except what people are called. What others have can be asked for again.
+    pub fn forget_history(&self) -> Result<()> {
+        self.db.execute("DELETE FROM op WHERE kind NOT IN (3, 5)", [])?;
+        self.db.execute_batch("DELETE FROM chain; DELETE FROM file; DELETE FROM dead; DELETE FROM draft; VACUUM;")?;
+        Ok(())
+    }
+
+    /// The messages of one device up to a place have reached someone. Gives back the ones that had been waiting.
+    pub fn set_reached(&self, room: i64, device: &Hash, place: u64) -> Result<Vec<Hash>> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT hash FROM op WHERE room = ? AND reached = 0 AND device = ? AND place <= ?")?;
+        let p = params![room, &device.0[..], place];
+        let out = q.query_map(p, |r| hash(r, 0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !out.is_empty() {
+            let mut q = self.db.prepare_cached(
+                "UPDATE op SET reached = 1 WHERE room = ? AND reached = 0 AND device = ? AND place <= ?",
+            )?;
+            q.execute(params![room, &device.0[..], place])?;
+        }
+        Ok(out)
+    }
+
+    /// Takes the body out of an operation. Its place in the chain stays.
+    pub fn delete_op(&self, room: i64, hash: &Hash) -> Result<bool> {
+        let mut q = self.db.prepare_cached(
+            "UPDATE op SET body = NULL, words = NULL, target = NULL, kind = 0, seen = 1 WHERE room = ? AND hash = ? AND body IS NOT NULL",
+        )?;
+        Ok(q.execute(params![room, &hash.0[..]])? > 0)
+    }
+
+    /// Notes that a message was deleted, whether it is here or still to come. Gives back whether it was here.
+    pub fn bury(&self, room: i64, hash: &Hash) -> Result<bool> {
+        self.db.prepare_cached("INSERT OR IGNORE INTO dead VALUES (?, ?)")?.execute(params![room, &hash.0[..]])?;
+        self.db
+            .prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND hash = ? AND body IS NULL")?
+            .execute(params![room, &hash.0[..]])?;
+        self.delete_op(room, hash)
+    }
+
+    pub fn is_dead(&self, room: i64, hash: &Hash) -> Result<bool> {
+        let mut q = self.db.prepare_cached("SELECT 1 FROM dead WHERE room = ? AND hash = ?")?;
+        Ok(q.exists(params![room, &hash.0[..]])?)
+    }
+
+    /// The hash of whatever stands at a place in a chain.
+    pub fn at_place(&self, room: i64, device: &Hash, place: u64) -> Result<Option<(Hash, Link)>> {
+        let mut q = self.db.prepare_cached("SELECT hash, link FROM op WHERE room = ? AND device = ? AND place = ?")?;
+        let r = q.query_row(params![room, &device.0[..], place], |r| Ok((hash(r, 0)?, r.get::<_, Vec<u8>>(1)?)));
+        r.optional()?.map(|(h, l)| Ok((h, unpack(&l)?))).transpose()
+    }
+
+    /// The first place of a chain that is not older than a moment.
+    pub fn first_since(&self, room: i64, device: &Hash, ms: i64) -> Result<Option<u64>> {
+        let mut q = self.db.prepare_cached("SELECT min(place) FROM op WHERE room = ? AND device = ? AND ms >= ?")?;
+        Ok(q.query_row(params![room, &device.0[..], ms], |r| r.get(0))?)
+    }
+
+    /// The messages of some devices in a stretch of time.
+    pub fn said_by(&self, room: i64, devices: &[Hash], from: i64, to: i64) -> Result<Vec<Op>> {
+        let mut out = vec![];
+        for d in devices {
+            out.extend(self.ops(
+                "WHERE room = ? AND device = ? AND ms BETWEEN ? AND ? AND kind IN (1, 2)",
+                params![room, &d.0[..], from, to],
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Places whose text is missing though nobody deleted it, as far as this device knows.
+    pub fn holes(&self, room: i64, most: usize) -> Result<Vec<Hash>> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT hash FROM op WHERE room = ? AND kind = 0 AND seen = 0 ORDER BY ms DESC LIMIT ?")?;
+        Ok(q.query_map(params![room, most], |r| hash(r, 0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Finds messages that hold every one of the words, newest first.
+    pub fn search(&self, text: &str, room: Option<i64>, now: i64, most: usize) -> Result<Vec<(i64, Op)>> {
+        let words: Vec<String> = text.to_lowercase().split_whitespace().map(ToOwned::to_owned).collect();
+        if words.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut q = self.db.prepare_cached(
+            "SELECT hash, link, body, shows, seen, reached, room, words FROM op
+             WHERE kind = 1 AND shows <= ? AND (? IS NULL OR room = ?) AND instr(words, ?) > 0
+             ORDER BY ms DESC, tick DESC",
+        )?;
+        let mut rows = q.query(params![now, room, room, words[0]])?;
+        let mut out = vec![];
+        while let Some(r) = rows.next()? {
+            let text = r.get_ref(7)?.as_str().unwrap_or_default();
+            if words.iter().all(|w| text.contains(w.as_str())) {
+                out.push((r.get(6)?, self.read_op(op(r)?)?));
+                if out.len() == most {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The newest message of a room.
+    pub fn newest(&self, room: i64) -> Result<Moment> {
+        let mut q =
+            self.db.prepare_cached("SELECT ms, tick FROM op WHERE room = ? ORDER BY ms DESC, tick DESC LIMIT 1")?;
+        let m = q.query_row([room], |r| Ok(Moment { ms: r.get(0)?, tick: r.get(1)? })).optional()?;
+        Ok(m.unwrap_or_default())
+    }
+
+    // ---- files ----
+
+    pub fn save_file(&self, f: &crate::log::FileRef, by: &Hash, room: i64, now: i64) -> Result<()> {
+        let mut q = self.db.prepare_cached("INSERT OR IGNORE INTO file VALUES (?, ?, ?, ?, ?, 0, ?)")?;
+        q.execute(params![&f.id[..], pack(f), &by.0[..], room, f.size, now])?;
+        Ok(())
+    }
+
+    pub fn file(&self, id: &[u8; 32]) -> Result<Option<Stored>> {
+        Ok(self.files_where("WHERE id = ?", params![&id[..]])?.pop())
+    }
+
+    pub fn files(&self) -> Result<Vec<Stored>> {
+        self.files_where("", [])
+    }
+
+    fn files_where(&self, rest: &str, p: impl rusqlite::Params) -> Result<Vec<Stored>> {
+        let mut q = self.db.prepare_cached(&format!("SELECT data, by, room, here, used FROM file {rest}"))?;
+        let rows = q.query_map(p, |r| Ok((r.get::<_, Vec<u8>>(0)?, hash(r, 1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        rows.map(|r| {
+            let (data, by, room, here, used) = r?;
+            Ok(Stored { file: unpack(&data)?, by, room, here, used })
+        })
+        .collect()
+    }
+
+    pub fn set_file_here(&self, id: &[u8; 32], here: bool, now: i64) -> Result<()> {
+        self.db.prepare_cached("UPDATE file SET here = ?, used = ? WHERE id = ?")?.execute(params![
+            here,
+            now,
+            &id[..]
+        ])?;
+        Ok(())
+    }
+
+    pub fn drop_file(&self, id: &[u8; 32]) -> Result<()> {
+        self.db.execute("DELETE FROM file WHERE id = ?", [&id[..]])?;
+        Ok(())
+    }
+
+    // ---- unsent text ----
+
+    pub fn set_draft(&self, room: &Hash, text: &str, re: Option<&Hash>) -> Result<()> {
+        if text.is_empty() && re.is_none() {
+            self.db.prepare_cached("DELETE FROM draft WHERE room = ?")?.execute([&room.0[..]])?;
+        } else {
+            let mut q = self.db.prepare_cached("REPLACE INTO draft VALUES (?, ?, ?)")?;
+            q.execute(params![&room.0[..], text, re.map(|r| &r.0[..])])?;
+        }
+        Ok(())
+    }
+
+    pub fn drafts(&self) -> Result<Vec<(Hash, String, Option<Hash>)>> {
+        let mut q = self.db.prepare_cached("SELECT room, text, re FROM draft")?;
+        let rows = q.query_map([], |r| {
+            let re = match r.get_ref(2)? {
+                rusqlite::types::ValueRef::Null => None,
+                _ => Some(hash(r, 2)?),
+            };
+            Ok((hash(r, 0)?, r.get(1)?, re))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log::{body_hash, write_body};
+
+    fn item(place: u64, ms: i64, what: &What) -> Item {
+        let body = write_body(what);
+        let link = Link {
+            room: Hash([1; 48]),
+            by: Hash([2; 48]),
+            place,
+            prev: Hash::ZERO,
+            epoch: Hash::ZERO,
+            at: Moment { ms, tick: 0 },
+            body: body_hash(&body),
+        };
+        Item { link, body: Some(Arc::new(body)) }
+    }
+
+    #[test]
+    fn the_file_is_encrypted_and_comes_back() {
+        let dir = std::env::temp_dir().join(format!("warble-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let s = Store::open(&path, &[7; 32]).unwrap();
+            s.set("name", &"Carol".to_owned()).unwrap();
+        }
+        assert!(matches!(Store::open(&path, &[8; 32]), Err(StoreError::WrongKey)));
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(5).any(|w| w == b"Carol") && !raw.starts_with(b"SQLite format 3"));
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        assert_eq!(s.get::<String>("name").unwrap().as_deref(), Some("Carol"));
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn chains_know_their_gaps() {
+        let mut c = Chain::default();
+        assert_eq!(c.gap(9), Some((0, 9)));
+        c.add(5, 9);
+        assert_eq!(c.gap(9), Some((0, 4)));
+        c.add(0, 2);
+        assert_eq!((c.gap(9), c.gap(12)), (Some((3, 4)), Some((10, 12))));
+        c.add(3, 4);
+        assert_eq!((c.parts.clone(), c.gap(9), c.end()), (vec![(0, 9)], None, Some(9)));
+        let c = Chain { floor: 4, parts: vec![(6, 9)], ..Chain::default() };
+        assert_eq!(c.gap(9), Some((4, 5)));
+        let c = Chain { floor: 6, parts: vec![(6, 9)], ..Chain::default() };
+        assert_eq!(c.gap(9), None);
+    }
+
+    #[test]
+    fn messages_are_found_again() {
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        let all: Vec<_> = ["one fish", "Two FISH", "red"].iter().map(|t| What::text(*t)).collect();
+        for (n, w) in all.iter().enumerate() {
+            assert!(s.save_op(r, &item(n as u64, n as i64 * 10, w), 0, false, false).unwrap());
+        }
+        let top = (Moment { ms: i64::MAX, tick: 0 }, Hash([255; 48]));
+        assert_eq!(s.before(r, top, 5, 2).unwrap().len(), 2);
+        let found = s.search("fish two", None, 5, 10).unwrap();
+        assert_eq!(found.len(), 1);
+        let h = found[0].1.hash;
+        assert_eq!(s.set_reached(r, &Hash([2; 48]), 1).unwrap().len(), 2);
+        assert!(s.delete_op(r, &h).unwrap());
+        assert!(s.op(r, &h).unwrap().unwrap().what.is_none());
+        assert!(s.search("two", None, 5, 10).unwrap().is_empty());
+        assert_eq!(s.unseen(r, 5).unwrap().len(), 2);
+        s.drop_room(r).unwrap();
+        assert!(s.rooms().unwrap().is_empty());
+    }
+
+    #[test]
+    fn writes_go_together() {
+        let s = Store::in_memory().unwrap();
+        let r: std::result::Result<(), StoreError> = s.together(|| {
+            s.set("a", &1u8)?;
+            Err(StoreError::Damaged)
+        });
+        assert!(r.is_err());
+        assert_eq!(s.get::<u8>("a").unwrap(), None);
+    }
+}

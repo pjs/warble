@@ -1,0 +1,46 @@
+[package]
+name = "warble-voice"
+description = "Warble's sound: capture, cleanup, Opus, the jitter buffer and the mix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+default = ["devices"]
+# The microphone and the speakers. A bot has neither.
+devices = ["dep:cpal", "dep:libc", "dep:nnnoiseless", "dep:rtrb", "dep:sonora", "dep:windows"]
+
+[dependencies]
+cpal = { version = "0.18", optional = true }
+nnnoiseless = { version = "0.5", default-features = false, optional = true }
+opusic-sys = { version = "0.7", features = ["dred"] }
+rtrb = { version = "0.4", optional = true }
+sonora = { version = "0.3", optional = true }
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", optional = true, features = ["pipewire", "pulseaudio", "realtime-dbus"] }
+
+# How Opus finds out what an ARM chip can do on Windows is made for 32 bits. All of those with 64 have what it looks for.
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+opusic-sys = { version = "0.7", features = ["no-runtime-feature-detection"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+cpal = { version = "0.18", optional = true, features = ["realtime"] }
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

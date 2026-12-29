@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! What the microphone hears, without the echo, the noise and the pauses.
+
+use nnnoiseless::DenoiseState;
+use sonora::config::{AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, MaxProcessingRate, Pipeline};
+use sonora::{AudioProcessing, Config, StreamConfig};
+
+use crate::codec::{RATE, UNIT};
+use crate::dsp::meter;
+
+/// How the sound of the microphone is worked on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cleanup {
+    pub echo: bool,
+    pub noise: bool,
+    pub gain: bool,
+    pub stereo: bool,
+    /// How loud the microphone is made before anything else, where 1 changes nothing.
+    pub volume: f32,
+    /// How loud something has to be to open the microphone, from 0 to 1, or nothing to work it out.
+    pub gate: Option<f32>,
+    /// The microphone opens with a key.
+    pub push: bool,
+    /// How long it stays open after the key goes up, in milliseconds.
+    pub release: u32,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Self { echo: true, noise: true, gain: true, stereo: false, volume: 1.0, gate: None, push: false, release: 200 }
+    }
+}
+
+impl Cleanup {
+    fn channels(&self) -> usize {
+        if self.stereo { 2 } else { 1 }
+    }
+}
+
+/// How many units before the first word go out with it, so that it isn't cut off.
+const BEFORE: usize = 3;
+/// How long the microphone stays open between words, in units.
+const HANG: u32 = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gate {
+    Shut,
+    /// It has just opened. The units from right before belong to it.
+    Opens,
+    Open,
+    /// This is the last unit for now.
+    Last,
+}
+
+pub struct Mic {
+    set: Cleanup,
+    apm: AudioProcessing,
+    noise: Vec<Box<DenoiseState<'static>>>,
+    /// The loudness of the room when nobody talks.
+    floor: f32,
+    units: u32,
+    sure: u32,
+    hang: u32,
+    before: std::collections::VecDeque<Vec<f32>>,
+    /// How loud it was before cleaning, for the meter.
+    pub level: f32,
+    /// Someone talks, whether or not the microphone is open.
+    pub speech: bool,
+}
+
+fn processing(c: &Cleanup) -> AudioProcessing {
+    let gain = GainController2 {
+        adaptive_digital: Some(AdaptiveDigital {
+            max_gain_db: 30.0,
+            initial_gain_db: 8.0,
+            ..AdaptiveDigital::default()
+        }),
+        ..GainController2::default()
+    };
+    let config = Config {
+        pipeline: Pipeline { maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz, ..Pipeline::default() },
+        high_pass_filter: (c.echo || c.noise).then(HighPassFilter::default),
+        echo_canceller: c.echo.then(EchoCanceller::default),
+        gain_controller2: c.gain.then_some(gain),
+        ..Config::default()
+    };
+    AudioProcessing::builder()
+        .config(config)
+        .capture_config(StreamConfig::new(RATE, c.channels() as u16))
+        .render_config(StreamConfig::new(RATE, 1))
+        .build()
+}
+
+impl Mic {
+    pub fn new(set: Cleanup) -> Self {
+        Self {
+            apm: processing(&set),
+            noise: (0..set.channels()).map(|_| DenoiseState::new()).collect(),
+            set,
+            floor: 0.002,
+            units: 0,
+            sure: 0,
+            hang: 0,
+            before: std::collections::VecDeque::new(),
+            level: 0.0,
+            speech: false,
+        }
+    }
+
+    pub fn set(&mut self, set: Cleanup) {
+        let build = |c: &Cleanup| (c.echo, c.noise, c.gain, c.stereo);
+        let (old, new) = (build(&self.set), build(&set));
+        self.set = set;
+        if old != new {
+            self.apm = processing(&set);
+            self.noise = (0..set.channels()).map(|_| DenoiseState::new()).collect();
+            self.before.clear();
+        }
+    }
+
+    pub fn channels(&self) -> usize {
+        self.set.channels()
+    }
+
+    /// One unit of what the speakers play, in one channel, so that it can be taken out of what the microphone hears.
+    pub fn hears_speakers(&mut self, unit: &[f32]) {
+        if self.set.echo {
+            let mut out = [0.0; UNIT];
+            let _ = self.apm.process_render_f32(&[unit], &mut [&mut out]);
+        }
+    }
+
+    /// Cleans one unit in place, and says whether it should be sent. `key` is whether the talk key is down.
+    pub fn run(&mut self, pcm: &mut [f32], key: bool) -> Gate {
+        let n = self.channels();
+        assert_eq!(pcm.len(), UNIT * n);
+        pcm.iter_mut().for_each(|s| *s *= self.set.volume);
+        let peak = pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
+        self.level = peak.max(self.level * 0.85);
+
+        let part = |c: usize| pcm.iter().skip(c).step_by(n).copied().collect::<Vec<f32>>();
+        let mut parts: Vec<Vec<f32>> = (0..n).map(part).collect();
+        let from = parts.clone();
+        let input: Vec<&[f32]> = from.iter().map(Vec::as_slice).collect();
+        let mut output: Vec<&mut [f32]> = parts.iter_mut().map(Vec::as_mut_slice).collect();
+        let _ = self.apm.set_stream_delay_ms(20);
+        if let Err(e) = self.apm.process_capture_f32(&input, &mut output) {
+            tracing::debug!("the sound wasn't cleaned: {e:?}");
+        }
+
+        let mut voice = 0f32;
+        for (p, d) in parts.iter_mut().zip(&mut self.noise) {
+            // The network that finds the noise knows sound as whole numbers.
+            let big: Vec<f32> = p.iter().map(|s| s * 32767.0).collect();
+            let mut out = [0.0; UNIT];
+            voice = voice.max(d.process_frame(&mut out, &big));
+            if self.set.noise {
+                p.iter_mut().zip(out).for_each(|(p, o)| *p = o / 32767.0);
+            }
+        }
+        for (c, p) in parts.iter().enumerate() {
+            pcm.iter_mut().skip(c).step_by(n).zip(p).for_each(|(s, p)| *s = *p);
+        }
+        self.gate(pcm, voice, key)
+    }
+
+    fn gate(&mut self, pcm: &[f32], voice: f32, key: bool) -> Gate {
+        self.units = self.units.saturating_add(1);
+        let loud = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
+        if voice < 0.3 {
+            // The floor sinks fast and rises slowly, so that a long word doesn't become a part of it.
+            let k = if loud < self.floor { 0.2 } else { 0.01 };
+            self.floor += (loud - self.floor) * k;
+        }
+        let over = match self.set.gate {
+            // An even loudness that the user picked counts alone.
+            Some(g) => meter(self.level) >= g,
+            // In the first second the network hasn't got used to the room yet and takes any noise for a voice.
+            None if self.units < 100 => voice > 0.9 && loud > 0.002,
+            None => (voice > 0.55 && loud > self.floor * 1.8 && loud > 0.0006) || voice > 0.9 && loud > 0.002,
+        };
+        self.sure = if over { self.sure + 1 } else { 0 };
+        self.speech = self.sure >= 2 || (over && self.hang > 0);
+
+        let was = self.hang > 0;
+        let on = if self.set.push { key } else { self.speech };
+        if on {
+            let release = if self.set.push { self.set.release.div_ceil(10) } else { HANG };
+            self.hang = release + 1;
+        } else {
+            self.hang = self.hang.saturating_sub(1);
+        }
+        let is = self.hang > 0;
+        if !is && !was {
+            self.before.push_back(pcm.to_vec());
+            if self.before.len() > BEFORE {
+                self.before.pop_front();
+            }
+        }
+        match (was, is) {
+            (false, false) => Gate::Shut,
+            (false, true) => Gate::Opens,
+            (true, true) => Gate::Open,
+            (true, false) => Gate::Last,
+        }
+    }
+
+    /// What was heard right before the microphone opened.
+    pub fn before(&mut self) -> Vec<Vec<f32>> {
+        if self.set.push {
+            self.before.clear()
+        }
+        self.before.drain(..).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::tests::{hum, power};
+
+    fn noise(n: usize, loud: f32) -> Vec<f32> {
+        let mut x = 1u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32 - 0.5) * 2.0 * loud
+        };
+        (0..n).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn it_opens_for_a_key_and_shuts_after() {
+        let mut m = Mic::new(Cleanup { push: true, release: 50, ..Cleanup::default() });
+        let mut got = vec![];
+        for i in 0..40 {
+            let mut pcm = vec![0.01; UNIT];
+            got.push(m.run(&mut pcm, (10..20).contains(&i)));
+        }
+        assert_eq!(got[9], Gate::Shut);
+        assert_eq!(got[10], Gate::Opens);
+        assert_eq!(got[24], Gate::Open);
+        assert_eq!(got[25], Gate::Last);
+        assert_eq!(got[26], Gate::Shut);
+    }
+
+    #[test]
+    fn noise_goes_and_doesnt_open_it() {
+        let mut m = Mic::new(Cleanup { gain: false, ..Cleanup::default() });
+        let mut left = vec![];
+        let mut open = 0;
+        for c in noise(300 * UNIT, 0.05).chunks(UNIT) {
+            let mut pcm = c.to_vec();
+            open += u32::from(m.run(&mut pcm, false) != Gate::Shut);
+            left.extend(pcm);
+        }
+        let end = &left[200 * UNIT..];
+        assert!(power(end) < 0.1 * 0.05 * 0.05 / 3.0, "{}", power(end));
+        assert!(open < 10, "open for {open} of 300 units");
+    }
+
+    #[test]
+    fn a_set_gate_goes_by_loudness() {
+        let mut m = Mic::new(Cleanup { gate: Some(0.6), noise: false, gain: false, echo: false, ..Cleanup::default() });
+        let quiet = (0..50).map(|_| m.run(&mut vec![0.005; UNIT], false)).filter(|g| *g != Gate::Shut).count();
+        assert_eq!(quiet, 0);
+        let voice = hum(50, 1);
+        let loud = voice.chunks(UNIT).map(|c| m.run(&mut c.to_vec(), false)).filter(|g| *g != Gate::Shut).count();
+        assert!(loud > 40, "{loud}");
+    }
+
+    #[test]
+    fn the_speakers_are_taken_out() {
+        let mut m = Mic::new(Cleanup { noise: false, gain: false, ..Cleanup::default() });
+        let played = hum(600, 1);
+        let (mut heard, mut left) = (vec![], vec![]);
+        for (i, c) in played.chunks(UNIT).enumerate() {
+            m.hears_speakers(c);
+            // It reaches the microphone 30 ms later and quieter.
+            let mut pcm: Vec<f32> = match i.checked_sub(3) {
+                Some(j) => played[j * UNIT..(j + 1) * UNIT].iter().map(|s| s * 0.4).collect(),
+                None => vec![0.0; UNIT],
+            };
+            heard.extend_from_slice(&pcm);
+            m.run(&mut pcm, false);
+            left.extend(pcm);
+        }
+        let end = 400 * UNIT;
+        let r = power(&left[end..]) / power(&heard[end..]);
+        assert!(r < 0.02, "{r} of the echo is left");
+    }
+}

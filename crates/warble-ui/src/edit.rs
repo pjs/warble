@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The text inside a field while someone types in it.
+
+use std::ops::Range;
+
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::text::Layout;
+
+/// How far a movement or a deletion goes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    Letter,
+    Word,
+    Line,
+    All,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Edit {
+    pub text: String,
+    pub caret: usize,
+    /// The other end of the selection.
+    pub anchor: usize,
+    /// Text an input method is still putting together, shown at the caret.
+    pub pending: String,
+    pub scroll: f32,
+    /// When the caret last moved, so it doesn't blink while typing.
+    pub touched: f64,
+    goal: Option<f32>,
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
+    typing: bool,
+}
+
+impl Edit {
+    pub fn new(text: &str) -> Self {
+        Self { text: text.to_owned(), caret: text.len(), anchor: text.len(), ..Self::default() }
+    }
+
+    /// Takes over a value the app set.
+    pub fn sync(&mut self, text: &str) {
+        if self.text != text {
+            text.clone_into(&mut self.text);
+            self.caret = text.len();
+            self.anchor = text.len();
+            self.typing = false;
+        }
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.caret.min(self.anchor)..self.caret.max(self.anchor)
+    }
+
+    pub fn picked(&self) -> &str {
+        &self.text[self.range()]
+    }
+
+    fn save(&mut self, typing: bool) {
+        if !(typing && self.typing) {
+            self.undo.push((self.text.clone(), self.caret));
+            if self.undo.len() > 200 {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.typing = typing;
+        self.goal = None;
+    }
+
+    /// Puts text in place of whatever is picked.
+    pub fn insert(&mut self, new: &str, multiline: bool, max: Option<usize>) -> bool {
+        let clean: String = new.replace("\r\n", "\n").replace('\r', "\n");
+        let clean = if multiline { clean } else { clean.replace('\n', " ") };
+        let mut clean: String = clean.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+        if let Some(max) = max {
+            let room = max.saturating_sub(self.text.chars().count() - self.picked().chars().count());
+            clean = clean.chars().take(room).collect();
+        }
+        if clean.is_empty() && self.caret == self.anchor {
+            return false;
+        }
+        let typing =
+            clean.graphemes(true).count() == 1 && !clean.contains(char::is_whitespace) && self.caret == self.anchor;
+        self.save(typing);
+        let r = self.range();
+        self.text.replace_range(r.clone(), &clean);
+        self.caret = r.start + clean.len();
+        self.anchor = self.caret;
+        true
+    }
+
+    pub fn delete(&mut self, back: bool, step: Step) -> bool {
+        if self.caret == self.anchor {
+            self.anchor = if back { self.before(self.caret, step) } else { self.after(self.caret, step) };
+            if self.anchor == self.caret {
+                return false;
+            }
+        }
+        self.save(false);
+        let r = self.range();
+        self.text.replace_range(r.clone(), "");
+        self.caret = r.start;
+        self.anchor = r.start;
+        true
+    }
+
+    fn swap(&mut self, undo: bool) -> bool {
+        let (from, to) = if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let Some((text, caret)) = from.pop() else { return false };
+        to.push((std::mem::replace(&mut self.text, text), self.caret));
+        self.caret = caret.min(self.text.len());
+        self.anchor = self.caret;
+        self.typing = false;
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.swap(true)
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.swap(false)
+    }
+
+    fn before(&self, at: usize, step: Step) -> usize {
+        let head = &self.text[..at];
+        match step {
+            Step::Letter => head.grapheme_indices(true).next_back().map_or(0, |(i, _)| i),
+            Step::Word => {
+                head.split_word_bound_indices().rev().find(|(_, w)| !w.trim().is_empty()).map_or(0, |(i, _)| i)
+            }
+            Step::Line => head.rfind('\n').map_or(0, |i| i + 1),
+            Step::All => 0,
+        }
+    }
+
+    fn after(&self, at: usize, step: Step) -> usize {
+        let tail = &self.text[at..];
+        at + match step {
+            Step::Letter => tail.graphemes(true).next().map_or(0, str::len),
+            Step::Word => tail
+                .split_word_bound_indices()
+                .find(|(_, w)| !w.trim().is_empty())
+                .map_or(tail.len(), |(i, w)| i + w.len()),
+            Step::Line => tail.find('\n').unwrap_or(tail.len()),
+            Step::All => tail.len(),
+        }
+    }
+
+    /// Moves the caret along the text. `keep` leaves the other end of the selection where it is.
+    pub fn walk(&mut self, back: bool, step: Step, keep: bool) {
+        let r = self.range();
+        self.caret = if !keep && !r.is_empty() && step == Step::Letter {
+            if back { r.start } else { r.end }
+        } else if back {
+            self.before(self.caret, step)
+        } else {
+            self.after(self.caret, step)
+        };
+        if !keep {
+            self.anchor = self.caret;
+        }
+        self.goal = None;
+        self.typing = false;
+    }
+
+    /// Moves the caret up or down a line. Returns `false` when there is no line that way.
+    pub fn climb(&mut self, up: bool, keep: bool, lines: &Layout) -> bool {
+        let (line, x) = lines.caret(self.caret);
+        let goal = *self.goal.get_or_insert(x);
+        let to = if up { line.checked_sub(1) } else { Some(line + 1).filter(|l| *l < lines.lines.len()) };
+        let Some(to) = to else { return false };
+        self.caret = lines.hit_line(&lines.lines[to], goal).min(self.text.len());
+        if !keep {
+            self.anchor = self.caret;
+        }
+        self.typing = false;
+        true
+    }
+
+    /// Puts the caret somewhere, as a click does.
+    pub fn go(&mut self, at: usize, keep: bool) {
+        self.caret = at.min(self.text.len());
+        while !self.text.is_char_boundary(self.caret) {
+            self.caret -= 1;
+        }
+        if !keep {
+            self.anchor = self.caret;
+        }
+        self.goal = None;
+        self.typing = false;
+    }
+
+    /// Picks the word at a place, as a double click does.
+    pub fn pick_word(&mut self, at: usize) {
+        let word = self.text.split_word_bound_indices().find(|(i, w)| at >= *i && at < i + w.len());
+        if let Some((i, w)) = word {
+            (self.anchor, self.caret) = (i, i + w.len());
+        } else {
+            self.go(at, false);
+        }
+    }
+
+    pub fn pick_all(&mut self) {
+        (self.anchor, self.caret) = (0, self.text.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_and_undoes() {
+        let mut e = Edit::new("hello");
+        assert!(e.insert(" ", false, None));
+        for c in ["w", "o", "w"] {
+            e.insert(c, false, None);
+        }
+        assert_eq!(e.text, "hello wow");
+        assert!(e.undo());
+        assert_eq!(e.text, "hello ");
+        assert!(e.redo());
+        assert_eq!(e.text, "hello wow");
+        assert!(e.delete(true, Step::Word));
+        assert_eq!(e.text, "hello ");
+    }
+
+    #[test]
+    fn keeps_letters_whole() {
+        let mut e = Edit::new("né👩‍🚀");
+        e.walk(true, Step::Letter, false);
+        assert_eq!(e.caret, "né".len());
+        e.delete(true, Step::Letter);
+        assert_eq!(e.text, "n👩‍🚀");
+        e.insert("a\nb", false, None);
+        assert_eq!(e.text, "na b👩‍🚀");
+    }
+
+    #[test]
+    fn stops_at_the_limit() {
+        let mut e = Edit::new("abc");
+        assert!(e.insert("defg", false, Some(5)));
+        assert_eq!(e.text, "abcde");
+        assert!(!e.insert("x", false, Some(5)));
+    }
+}

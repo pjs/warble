@@ -1,0 +1,1606 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! One window's worth of interface: takes in what the mouse and the keyboard do, keeps focus, scrolling and
+//! typing, and hands out shapes to draw.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::css::Sheet;
+use crate::cx::{Ask, Cx, Key, Mods, Press};
+use crate::edit::{Edit, Step};
+use crate::el::{Anchor, Body, El, On};
+use crate::geom::{Point, Rect};
+use crate::layout::{Boxes, shift};
+use crate::style::{Cursor, Len, Move, Overflow, Position};
+use crate::text::{Face, Fit, Layout, Run, Text};
+use crate::tree::{NONE, Node, Tree, flag};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+/// What reaches a window from outside.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Move(Point),
+    Leave,
+    /// The button that went down, and how many clicks in a row this makes.
+    Down(Button, u8),
+    Up(Button),
+    /// How far to scroll, and whether to glide there.
+    Wheel(Point, bool),
+    Press(Press),
+    /// Text from an input method.
+    Text(String),
+    Pending(String),
+    /// The window lost the keyboard.
+    Away,
+}
+
+struct Pressed {
+    path: Vec<u64>,
+    button: Button,
+    at: Point,
+    drag: Option<u64>,
+    field: Option<u64>,
+    slider: Option<u64>,
+    bar: Option<(u64, f32)>,
+    clicks: u8,
+    text: bool,
+    carry: Option<String>,
+    carrying: bool,
+}
+
+/// A place in the text of the page: which paragraph, and where in it.
+type Spot = (u64, usize, usize);
+
+pub struct Ui<S> {
+    pub tree: Tree<S>,
+    pub text: Rc<RefCell<Text>>,
+    pub size: (f32, f32),
+    pub focus: Option<u64>,
+    /// Whether the focused element shows its ring.
+    ring: bool,
+    hover: Vec<u64>,
+    pub pointer: Option<Point>,
+    pub mods: Mods,
+    pressed: Option<Pressed>,
+    pub asks: Vec<Ask>,
+    pub cursor: Cursor,
+    /// The state changed, so the screen has to be described again.
+    pub stale: bool,
+    /// Something about the looks changed.
+    pub dirty: bool,
+    pick: Option<(Spot, Spot)>,
+    over: Option<u64>,
+    rest: Option<(u64, f64)>,
+    pub tip: Option<u64>,
+    /// When a moving picture shows its next frame.
+    pub(crate) next: std::cell::Cell<f64>,
+    /// Text dragged along with the pointer.
+    pub carried: Option<String>,
+    want_focus: Option<(String, bool)>,
+    want_scroll: Option<String>,
+    want_select: Option<(String, std::ops::Range<usize>)>,
+    /// What waits for the focus to be where it was asked to be.
+    want_then: Vec<Ask>,
+}
+
+impl<S> Ui<S> {
+    pub fn new(sheet: Rc<Sheet>, text: Rc<RefCell<Text>>) -> Self {
+        Self {
+            tree: Tree::new(sheet),
+            text,
+            size: (0.0, 0.0),
+            focus: None,
+            ring: false,
+            hover: Vec::new(),
+            pointer: None,
+            mods: Mods::default(),
+            pressed: None,
+            asks: Vec::new(),
+            cursor: Cursor::Default,
+            stale: true,
+            dirty: true,
+            pick: None,
+            over: None,
+            rest: None,
+            tip: None,
+            next: std::cell::Cell::new(f64::INFINITY),
+            carried: None,
+            want_focus: None,
+            want_scroll: None,
+            want_select: None,
+            want_then: Vec::new(),
+        }
+    }
+
+    /// Shows a new screen.
+    pub fn show(&mut self, root: El<S>, now: f64) {
+        let held = self.hold_scroll();
+        let opener = root.attrs.iter().find(|(n, _)| *n == "data-opener").and_then(|(_, v)| v.parse().ok());
+        let root = self.with_tip(root);
+        self.tree.build(root);
+        // Whatever opened a menu stays lit until the menu closes.
+        if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
+            self.tree.nodes[i].attrs.push(("data-open", crate::css::atom("data-open"), String::new()));
+        }
+        self.stale = false;
+        self.dirty = true;
+        if self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus())) {
+            self.focus = None;
+        }
+        self.settle(now);
+        if self.let_go(&held) {
+            self.place();
+        }
+        self.wishes(now);
+    }
+
+    /// The label of whatever the pointer rests on.
+    fn with_tip(&self, root: El<S>) -> El<S> {
+        let Some(n) = self.tip.and_then(|t| self.tree.index(t)).map(|i| &self.tree.nodes[i]) else { return root };
+        let Some(text) = n.attr("data-tip").filter(|t| !t.is_empty()) else { return root };
+        let mut up = self.tip.and_then(|t| self.tree.index(t)).map_or(NONE, |i| i as u32);
+        let mut side = false;
+        while up != NONE && !side {
+            let n = &self.tree.nodes[up as usize];
+            side = n.attr("data-side").is_some();
+            up = n.parent;
+        }
+        let anchor =
+            if side { Anchor::Beside { of: n.rect, gap: 8.0, middle: true } } else { Anchor::Tip { of: n.rect } };
+        let key = n.attr("data-key").filter(|k| !k.is_empty()).map(|k| El::new("span", "").kid(k));
+        root.kid(El::new("div", "tip").key("tip").role("tooltip").anchor(anchor).kid(text).kid(key))
+    }
+
+    /// Styles and lays out until nothing changes any more.
+    fn settle(&mut self, now: f64) {
+        self.flags();
+        for _ in 0..3 {
+            self.tree.style(now, self.size);
+            self.layout();
+            if !self.sizes_changed() {
+                break;
+            }
+        }
+        self.place();
+        self.refresh_hover();
+        self.dirty = false;
+    }
+
+    /// Brings the screen up to the present. Call before drawing.
+    pub fn frame(&mut self, now: f64) {
+        let gliding = self.glide();
+        if self.dirty || self.tree.moving || gliding {
+            self.settle(now);
+        }
+        self.watch_tip(now);
+        if gliding {
+            self.tree.moving = true;
+        }
+    }
+
+    /// Tells everything that depends on its own size when that has changed. Returns whether the screen has to be shown
+    /// again.
+    pub fn sized(&mut self, state: &mut S, now: f64) -> bool {
+        let changed: Vec<usize> = (0..self.tree.nodes.len())
+            .filter(|&i| {
+                let n = &self.tree.nodes[i];
+                n.seen
+                    && n.handler(On::Size).is_some()
+                    && self
+                        .tree
+                        .keep
+                        .get(&n.id)
+                        .is_none_or(|k| (k.size.0 - n.rect.w).abs() > 0.5 || (k.size.1 - n.rect.h).abs() > 0.5)
+            })
+            .collect();
+        for i in &changed {
+            let n = &self.tree.nodes[*i];
+            self.tree.keep.entry(n.id).or_default().size = (n.rect.w, n.rect.h);
+            self.tell(*i, On::Size, self.cx(now), state);
+        }
+        !changed.is_empty()
+    }
+
+    /// When the next frame is due even if nothing happens.
+    pub fn due(&self, now: f64) -> Option<f64> {
+        if self.tree.moving || self.dirty || self.stale {
+            return Some(now);
+        }
+        let tip = self.rest.filter(|_| self.tip.is_none()).map(|(_, since)| since + 0.38);
+        let caret = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref()).map(|e| {
+            let t = now - e.touched;
+            now + 0.53 - t.rem_euclid(0.53)
+        });
+        let next = tip.into_iter().chain(caret).fold(self.next.get(), f64::min);
+        next.is_finite().then_some(next)
+    }
+
+    fn flags(&mut self) {
+        const LIVE: u16 = flag::HOVER | flag::ACTIVE | flag::FOCUS | flag::RING | flag::FOCUS_IN | flag::RING_IN;
+        let pressed = self.pressed.as_ref().filter(|p| p.button == Button::Left && !p.carrying).map(|p| p.path.clone());
+        for n in &mut self.tree.nodes {
+            n.flags &= !LIVE;
+            if self.hover.contains(&n.id) {
+                n.flags |= flag::HOVER;
+                if pressed.as_ref().is_some_and(|p| p.contains(&n.id)) {
+                    n.flags |= flag::ACTIVE;
+                }
+            }
+        }
+        let Some(mut at) = self.focus.and_then(|f| self.tree.index(f)) else { return };
+        let ring = self.ring || self.tree.nodes[at].is_field();
+        self.tree.nodes[at].flags |= flag::FOCUS | if ring { flag::RING } else { 0 };
+        loop {
+            self.tree.nodes[at].flags |= flag::FOCUS_IN | if ring { flag::RING_IN } else { 0 };
+            let up = self.tree.nodes[at].parent;
+            if up == NONE {
+                break;
+            }
+            at = up as usize;
+        }
+    }
+
+    fn layout(&mut self) {
+        let mut text = self.text.borrow_mut();
+        text.tick();
+        let placed = Boxes::run(&self.tree.nodes, &mut text, self.size);
+        for (n, p) in self.tree.nodes.iter_mut().zip(placed) {
+            n.rect = p.rect;
+            n.reach = p.reach;
+            n.paras = p.paras;
+            n.seen = p.seen;
+        }
+    }
+
+    /// Keeps the inner size of every element that rules depend on. Tells whether one of them changed.
+    fn sizes_changed(&mut self) -> bool {
+        let mut changed = false;
+        for n in &mut self.tree.nodes {
+            if n.style.container.is_some() {
+                let b = crate::style::Basis::default();
+                let px = |l: &Len| l.px(n.rect.w, &b).unwrap_or(0.0);
+                let inner = (
+                    n.rect.w - px(&n.style.pad[1]) - px(&n.style.pad[3]),
+                    n.rect.h - px(&n.style.pad[0]) - px(&n.style.pad[2]),
+                );
+                if (n.inner.0 - inner.0).abs() > 0.5 || (n.inner.1 - inner.1).abs() > 0.5 {
+                    n.inner = inner;
+                    changed = true;
+                }
+                if let Some(k) = self.tree.keep.get_mut(&n.id) {
+                    k.inner = inner;
+                }
+            }
+        }
+        changed
+    }
+
+    /// How far an element can scroll.
+    fn room(n: &Node<S>) -> (f32, f32) {
+        let x = if n.style.overflow[0] == Overflow::Scroll { (n.reach.0 - n.rect.w).max(0.0) } else { 0.0 };
+        let y = if n.style.overflow[1] == Overflow::Scroll { (n.reach.1 - n.rect.h).max(0.0) } else { 0.0 };
+        (x, y)
+    }
+
+    /// Moves everything to where it is seen: scrolled, shifted, and next to what it belongs to.
+    fn place(&mut self) {
+        let count = self.tree.nodes.len();
+        // Boxes come from the layout as if nothing was scrolled. What is added on the way down is kept per node.
+        let mut offset = vec![Point::default(); count];
+        let (mut late, mut shifted) = (Vec::new(), Vec::new());
+        let order = self.order();
+        for &i in &order {
+            let mut n = &self.tree.nodes[i];
+            let mut o = if n.parent == NONE { Point::default() } else { self.inside(n.parent as usize, i, &offset) };
+            for m in n.style.transform.iter() {
+                if let Move::Translate(x, y) = m {
+                    let b = crate::style::Basis::default();
+                    o.x += x.px(n.rect.w, &b).unwrap_or(0.0);
+                    o.y += y.px(n.rect.h, &b).unwrap_or(0.0);
+                }
+            }
+            if let Some(a) = n.anchor {
+                let at = n.rect;
+                let to = self.anchored(i, a);
+                o = Point::new(to.x - at.x, to.y - at.y);
+                n = &self.tree.nodes[i];
+                late.push(i);
+            }
+            offset[i] = o;
+            shifted.push(i);
+            if n.style.scrolls() {
+                let room = Self::room(n);
+                let (id, stick) = (n.id, n.stick);
+                if let Some(k) = self.tree.keep.get_mut(&id) {
+                    if stick && k.at_end {
+                        k.scroll.1 = room.1;
+                        k.goal = None;
+                    }
+                    k.scroll = (k.scroll.0.clamp(0.0, room.0), k.scroll.1.clamp(0.0, room.1));
+                }
+            }
+        }
+        for i in shifted {
+            let o = offset[i];
+            let n = &mut self.tree.nodes[i];
+            n.rect = n.rect.shift(o.x, o.y);
+            let scroll = self.tree.keep.get(&n.id).map_or((0.0, 0.0), |k| k.scroll);
+            for p in &mut n.paras {
+                p.rect = p.rect.shift(o.x - scroll.0, o.y - scroll.1);
+            }
+        }
+    }
+
+    /// Every node, parents before their children.
+    fn order(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.tree.nodes.len());
+        let mut todo = vec![0usize];
+        while let Some(i) = todo.pop() {
+            out.push(i);
+            todo.extend(self.tree.nodes[i].flow.iter().rev().map(|k| *k as usize));
+        }
+        if self.tree.nodes.is_empty() { Vec::new() } else { out }
+    }
+
+    /// How far the contents of a node have moved, for a child that may be fixed to something further out.
+    fn inside(&self, parent: usize, child: usize, offset: &[Point]) -> Point {
+        let fixed = self.tree.nodes[child].style.position == Position::Absolute;
+        let mut at = parent;
+        loop {
+            let p = &self.tree.nodes[at];
+            let o = offset[at];
+            // An element placed by hand moves with what it is placed in, and scrolls with it only if that scrolls.
+            if fixed && p.style.position == Position::Static && p.parent != NONE {
+                at = p.parent as usize;
+                continue;
+            }
+            let k =
+                self.tree.keep.get(&p.id).map_or((0.0, 0.0), |k| if p.style.scrolls() { k.scroll } else { (0.0, 0.0) });
+            return Point::new(o.x - k.0, o.y - k.1);
+        }
+    }
+
+    fn anchored(&mut self, i: usize, a: Anchor) -> Point {
+        let (w, h) = (self.tree.nodes[i].rect.w, self.tree.nodes[i].rect.h);
+        let (sw, sh) = self.size;
+        let keep_in = |v: f32, size: f32, room: f32, edge: f32| v.min(room - size - edge).max(edge);
+        let id = self.tree.nodes[i].id;
+        match a {
+            Anchor::Below { of, gap, end } | Anchor::Above { of, gap, end } => {
+                let x = if end { of.right() - w } else { of.x };
+                let over = of.y - h - gap;
+                let mut y = if matches!(a, Anchor::Above { .. }) { over.max(8.0) } else { of.bottom() + gap };
+                if y + h > sh - 8.0 {
+                    y = if over > 8.0 { over } else { sh - h - 8.0 };
+                }
+                Point::new(keep_in(x, w, sw, 8.0).round(), keep_in(y, h, sh, 8.0).round())
+            }
+            Anchor::Beside { of, gap, middle } => {
+                let right = of.right() + gap;
+                let x = if right + w > sw - 8.0 { of.x - gap - w } else { right };
+                let y = if middle { of.center().y - h / 2.0 } else { of.y - 5.0 };
+                Point::new(x.max(6.0).round(), keep_in(y, h, sh, 6.0).round())
+            }
+            Anchor::Tip { of } => {
+                let below = of.bottom() + 34.0 < sh;
+                let y = if below { of.bottom() + 6.0 } else { of.y - h - 6.0 };
+                Point::new(keep_in(of.center().x - w / 2.0, w, sw, 6.0).round(), y.round())
+            }
+            Anchor::Window => {
+                let keep = self.tree.keep.entry(id).or_default();
+                let middle = ((sh - h) / 2.0).round();
+                let top = match keep.held {
+                    Some((top, for_h)) if for_h == sh => top,
+                    _ => middle,
+                };
+                keep.held = Some((top, sh));
+                Point::new(((sw - w) / 2.0).round(), top.min(sh - 32.0 - h).max(32.0).round())
+            }
+        }
+    }
+
+    /// Remembers what is at the top of every list that sticks to its end, in case more is put in above it.
+    fn hold_scroll(&self) -> Vec<(u64, u64, f32)> {
+        let mut out = Vec::new();
+        for n in self.tree.nodes.iter().filter(|n| n.stick && n.seen) {
+            if self.tree.keep.get(&n.id).is_some_and(|k| k.at_end) {
+                continue;
+            }
+            let mut todo: Vec<u32> = n.kids.iter().rev().copied().collect();
+            let mut depth = 0;
+            while let Some(k) = todo.pop() {
+                let kid = &self.tree.nodes[k as usize];
+                if kid.attr("data-hold").is_some() {
+                    if kid.rect.bottom() > n.rect.y + 60.0 {
+                        out.push((n.id, kid.id, kid.rect.y));
+                        break;
+                    }
+                } else if depth < 3 {
+                    depth += 1;
+                    todo.extend(kid.kids.iter().rev());
+                }
+            }
+        }
+        out
+    }
+
+    fn let_go(&mut self, held: &[(u64, u64, f32)]) -> bool {
+        let mut any = false;
+        for (list, kid, y) in held {
+            let Some(now) = self.tree.index(*kid).map(|i| self.tree.nodes[i].rect.y) else { continue };
+            if let Some(k) = self.tree.keep.get_mut(list)
+                && (now - y).abs() > 0.5
+            {
+                k.scroll.1 += now - y;
+                any = true;
+            }
+        }
+        if any {
+            self.layout();
+        }
+        any
+    }
+
+    fn wishes(&mut self, now: f64) {
+        if let Some((id, all)) = self.want_focus.take() {
+            self.focus_on(&id, all, now);
+            self.want_focus = None;
+            self.asks.append(&mut self.want_then);
+        }
+        if let Some(id) = self.want_scroll.take() {
+            self.scroll_to(&id);
+            self.want_scroll = None;
+        }
+        if let Some((id, r)) = self.want_select.take()
+            && self.focus_on(&id, false, now)
+        {
+            self.with_edit(now, |e, _| {
+                e.go(r.start, false);
+                e.go(r.end, true);
+            });
+        }
+    }
+
+    /// What has this name. If a dialog and the page under it use the same one, the dialog's counts.
+    fn by_name(&self, id: &str) -> Option<usize> {
+        self.tree.nodes.iter().rposition(|n| n.attr("id") == Some(id))
+    }
+
+    pub fn focus_on(&mut self, id: &str, all: bool, now: f64) -> bool {
+        let Some(i) = self.by_name(id) else {
+            self.want_focus = Some((id.to_owned(), all));
+            return false;
+        };
+        let id = self.tree.nodes[i].id;
+        self.focus = Some(id);
+        self.ring = false;
+        self.dirty = true;
+        if let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut()) {
+            e.touched = now;
+            if all {
+                e.pick_all();
+            }
+        }
+        true
+    }
+
+    pub fn scroll_to(&mut self, id: &str) -> bool {
+        let Some(i) = self.by_name(id) else {
+            self.want_scroll = Some(id.to_owned());
+            return false;
+        };
+        self.reveal(i, true);
+        true
+    }
+
+    pub fn scroll_end(&mut self, id: &str) {
+        if let Some(i) = self.by_name(id) {
+            let n = &self.tree.nodes[i];
+            let (id, room) = (n.id, Self::room(n).1);
+            if let Some(k) = self.tree.keep.get_mut(&id) {
+                k.at_end = true;
+                k.scroll.1 = room;
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Scrolls until an element can be seen.
+    pub(crate) fn reveal(&mut self, i: usize, middle: bool) {
+        let r = self.tree.nodes[i].rect;
+        let mut at = self.tree.nodes[i].parent;
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            if n.style.scrolls() {
+                let (id, view, room) = (n.id, n.rect, Self::room(n).1);
+                if let Some(k) = self.tree.keep.get_mut(&id) {
+                    let by = if middle {
+                        r.center().y - view.center().y
+                    } else if r.y < view.y {
+                        r.y - view.y - 6.0
+                    } else if r.bottom() > view.bottom() {
+                        r.bottom() - view.bottom() + 6.0
+                    } else {
+                        0.0
+                    };
+                    k.scroll.1 = (k.scroll.1 + by).clamp(0.0, room);
+                    k.at_end = k.scroll.1 >= room - 2.0;
+                }
+                self.dirty = true;
+                return;
+            }
+            at = n.parent;
+        }
+    }
+
+    fn glide(&mut self) -> bool {
+        let mut any = false;
+        for k in self.tree.keep.values_mut() {
+            if let Some(goal) = k.goal {
+                let left = goal - k.scroll.1;
+                if left.abs() < 0.6 {
+                    k.scroll.1 = goal;
+                    k.goal = None;
+                } else {
+                    k.scroll.1 += left * 0.28;
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    // ---- finding things ----
+
+    /// The part of the window an element can be seen in.
+    fn clip(&self, i: usize) -> Rect {
+        let mut r = Rect::new(0.0, 0.0, self.size.0, self.size.1);
+        let mut at = i;
+        loop {
+            let n = &self.tree.nodes[at];
+            let out = n.style.position == Position::Absolute;
+            let mut up = n.parent;
+            while out && up != NONE && self.tree.nodes[up as usize].style.position == Position::Static {
+                up = self.tree.nodes[up as usize].parent;
+            }
+            if up == NONE || n.anchor.is_some() {
+                return r;
+            }
+            at = up as usize;
+            if self.tree.nodes[at].style.clips() {
+                r = r.cross(&self.tree.nodes[at].rect);
+            }
+        }
+    }
+
+    /// The order children are drawn in: what is placed by hand comes later, by its depth.
+    pub fn stacked(nodes: &[Node<S>], i: usize) -> Vec<u32> {
+        let flow = &nodes[i].flow;
+        let level = |k: u32| {
+            let s = &nodes[k as usize].style;
+            let flex = matches!(nodes[i].style.display, crate::style::Display::Flex | crate::style::Display::Grid);
+            match s.z {
+                Some(z) if s.position != Position::Static || flex => (z, i32::from(z == 0)),
+                _ => (0, i32::from(s.position != Position::Static)),
+            }
+        };
+        let mut out = flow.clone();
+        if flow.iter().any(|k| level(*k) != (0, 0)) {
+            out.sort_by_key(|k| level(*k));
+        }
+        out
+    }
+
+    /// The topmost element under a point.
+    pub fn at(&self, p: Point) -> Option<usize> {
+        if self.tree.nodes.is_empty() {
+            return None;
+        }
+        self.at_in(0, p, Rect::new(0.0, 0.0, self.size.0, self.size.1))
+    }
+
+    fn at_in(&self, i: usize, p: Point, clip: Rect) -> Option<usize> {
+        let n = &self.tree.nodes[i];
+        if n.text.is_some() || !n.seen && n.style.display == crate::style::Display::None {
+            return None;
+        }
+        let inner = if n.style.clips() { clip.cross(&n.rect) } else { clip };
+        if n.style.clips() && !inner.has(p) {
+            return None;
+        }
+        for k in Self::stacked(&self.tree.nodes, i).into_iter().rev() {
+            let kid = &self.tree.nodes[k as usize];
+            let c = if kid.anchor.is_some() { Rect::new(0.0, 0.0, self.size.0, self.size.1) } else { inner };
+            if let Some(hit) = self.at_in(k as usize, p, c) {
+                return Some(hit);
+            }
+        }
+        if !n.style.pointer || !n.style.visible || n.has(flag::INERT) {
+            return None;
+        }
+        for para in &n.paras {
+            if para.rect.has(p) && clip.has(p) {
+                let (x, y) = (p.x - para.rect.x, p.y - para.rect.y);
+                let line = para.lines.lines.iter().find(|l| y >= l.top && y < l.top + l.height);
+                let by = line.map_or(0.0, |l| shift(para.align, para.rect.w, l.width));
+                if let Some(r) = para.lines.run_at(x - by, y).and_then(|r| para.runs.get(r as usize)) {
+                    let t = &self.tree.nodes[r.node as usize];
+                    let owner = if t.text.is_some() { t.parent as usize } else { r.node as usize };
+                    if owner != i && self.tree.nodes[owner].style.pointer {
+                        return Some(owner);
+                    }
+                }
+            }
+        }
+        (n.seen && n.rect.has(p) && clip.has(p)).then_some(i)
+    }
+
+    fn path(&self, i: Option<usize>) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut at = i.map_or(NONE, |i| i as u32);
+        while at != NONE {
+            out.push(self.tree.nodes[at as usize].id);
+            at = self.tree.nodes[at as usize].parent;
+        }
+        out
+    }
+
+    fn refresh_hover(&mut self) {
+        let hit = self
+            .pointer
+            .filter(|_| self.pressed.as_ref().is_none_or(|p| p.drag.is_none() && p.slider.is_none()))
+            .and_then(|p| self.at(p));
+        if self.pressed.as_ref().is_some_and(|p| p.drag.is_some() || p.slider.is_some()) {
+            return;
+        }
+        let path = self.path(hit);
+        if path != self.hover {
+            self.hover = path;
+            self.dirty = true;
+        }
+        self.cursor = hit.map_or(Cursor::Default, |i| {
+            let n = &self.tree.nodes[i];
+            if n.is_field()
+                || (n.style.cursor == Cursor::Default && self.spot(self.pointer.unwrap_or_default(), true).is_some())
+            {
+                Cursor::Text
+            } else {
+                n.style.cursor
+            }
+        });
+    }
+
+    fn watch_tip(&mut self, now: f64) {
+        let on = self
+            .hover
+            .iter()
+            .filter(|_| self.pressed.is_none())
+            .find(|id| {
+                self.tree
+                    .index(**id)
+                    .is_some_and(|i| self.tree.nodes[i].attr("data-tip").is_some_and(|t| !t.is_empty()))
+            })
+            .copied();
+        match (on, self.rest) {
+            (Some(id), Some((r, since))) if r == id => {
+                if now - since >= 0.38 && self.tip != Some(id) {
+                    self.tip = Some(id);
+                    self.stale = true;
+                }
+            }
+            (Some(id), _) => {
+                self.rest = Some((id, now));
+                self.stale |= self.tip.take().is_some();
+            }
+            (None, _) => {
+                self.rest = None;
+                self.stale |= self.tip.take().is_some();
+            }
+        }
+    }
+
+    // ---- telling the app ----
+
+    pub(crate) fn cx(&self, now: f64) -> Cx {
+        Cx {
+            window: Point::new(self.size.0, self.size.1),
+            pointer: self.pointer.unwrap_or_default(),
+            mods: self.mods,
+            now,
+            sel: self.sel(),
+            clicks: self.pressed.as_ref().map_or(0, |p| p.clicks),
+            ..Cx::default()
+        }
+    }
+
+    fn sel(&self) -> std::ops::Range<usize> {
+        let edit = || self.tree.keep.get(&self.tree.nodes[self.field()?].id)?.edit.as_ref();
+        edit().map_or(0..0, Edit::range)
+    }
+
+    /// Calls the nearest handler from an element outwards. Returns the element that had it.
+    pub(crate) fn tell(&mut self, from: usize, what: On, mut cx: Cx, state: &mut S) -> Option<u64> {
+        let mut at = from as u32;
+        let mut found = None;
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            let off = n.has(flag::DISABLED) && matches!(what, On::Click | On::Menu | On::Down | On::Input);
+            if off {
+                return found;
+            }
+            if let Some(h) = n.handler(what) {
+                cx.rect = n.rect;
+                cx.around = if n.parent == NONE { n.rect } else { self.tree.nodes[n.parent as usize].rect };
+                cx.pass = what == On::Key;
+                cx.id = n.id;
+                cx.context = what == On::Menu && !cx.keyboard;
+                cx.boxes.clear();
+                let mut up = at;
+                while up != NONE && matches!(what, On::Click | On::Menu | On::Down) {
+                    let n = &self.tree.nodes[up as usize];
+                    cx.boxes.push((n.classes.clone(), n.rect));
+                    up = n.parent;
+                }
+                found = Some(n.id);
+                h(state, &mut cx);
+                self.stale = true;
+                self.asks.append(&mut cx.asks);
+                if !cx.pass {
+                    return found;
+                }
+            }
+            let n = &self.tree.nodes[at as usize];
+            // Pressing a button never counts as pressing what it lies on.
+            if what == On::Down && (n.tag == "button" || n.is_field()) {
+                return found;
+            }
+            at = self.tree.nodes[at as usize].parent;
+        }
+        if what == On::Key { None } else { found }
+    }
+
+    fn tell_id(&mut self, id: Option<u64>, what: On, cx: Cx, state: &mut S) {
+        if let Some(i) = id.and_then(|id| self.tree.index(id))
+            && self.tree.nodes[i].handler(what).is_some()
+        {
+            self.tell(i, what, cx, state);
+        }
+    }
+
+    pub fn event(&mut self, e: Event, state: &mut S, now: f64) {
+        let was = (self.focus, self.sel());
+        self.take_in(e, state, now);
+        if self.focus.is_some() && self.focus == was.0 && self.sel() != was.1 {
+            self.tell_id(self.focus, On::Select, self.cx(now), state);
+        }
+    }
+
+    /// Does what a handler asked for, or gives it back if that takes a window.
+    pub fn grant(&mut self, a: Ask, state: &mut S, now: f64) -> Option<Ask> {
+        match a {
+            // The screen is about to change, and what this is about may only be there afterwards.
+            Ask::Focus(id, all) if self.stale => self.want_focus = Some((id, all)),
+            Ask::ScrollTo(id) if self.stale => self.want_scroll = Some(id),
+            Ask::Paste | Ask::Type(_) if self.stale && self.want_focus.is_some() => self.want_then.push(a),
+            Ask::Focus(id, all) => {
+                self.focus_on(&id, all, now);
+            }
+            Ask::Blur => self.set_focus(None, false, state, now),
+            Ask::Select(id, range) => self.want_select = Some((id, range)),
+            Ask::Step(by) => self.step(by),
+            Ask::Type(t) => self.type_text(&t, state, now),
+            Ask::ScrollTo(id) => {
+                self.scroll_to(&id);
+            }
+            Ask::ScrollEnd(id) => self.scroll_end(&id),
+            a => return Some(a),
+        }
+        None
+    }
+
+    fn take_in(&mut self, e: Event, state: &mut S, now: f64) {
+        match e {
+            Event::Move(p) => self.moved(p, state, now),
+            Event::Leave => {
+                if self.pressed.is_none() {
+                    self.pointer = None;
+                    let was = self.hover.clone();
+                    self.refresh_hover();
+                    self.crossed(&was, state, now);
+                }
+            }
+            Event::Down(b, clicks) => self.down(b, clicks, state, now),
+            Event::Up(b) => self.up(b, state, now),
+            Event::Wheel(by, glide) => self.wheel(by, glide, state, now),
+            Event::Press(p) => self.press(p, state, now),
+            Event::Text(t) => {
+                self.with_edit(now, |e, _| e.pending.clear());
+                self.type_text(&t, state, now);
+            }
+            Event::Pending(t) => {
+                self.with_edit(now, |e, _| e.pending = t);
+                self.stale = true;
+            }
+            Event::Away => {
+                self.pressed = None;
+                self.carried = None;
+                self.over = None;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn crossed(&mut self, was: &[u64], state: &mut S, now: f64) {
+        let is = self.hover.clone();
+        for id in was.iter().filter(|i| !is.contains(i)) {
+            self.tell_id(Some(*id), On::Leave, self.cx(now), state);
+        }
+        for id in is.iter().rev().filter(|i| !was.contains(i)) {
+            self.tell_id(Some(*id), On::Enter, self.cx(now), state);
+        }
+    }
+
+    fn moved(&mut self, p: Point, state: &mut S, now: f64) {
+        self.pointer = Some(p);
+        let was = self.hover.clone();
+        self.refresh_hover();
+        self.crossed(&was, state, now);
+        let far = |a: Point| (a.x - p.x).hypot(a.y - p.y) > 4.0;
+        let Some(d) = &mut self.pressed else {
+            if let Some(i) = self.hover.first().and_then(|id| self.tree.index(*id)) {
+                self.tell(i, On::Move, self.cx(now), state);
+            }
+            return;
+        };
+        let from = d.at;
+        if let Some((list, grab)) = d.bar {
+            if let Some(i) = self.tree.index(list) {
+                let n = &self.tree.nodes[i];
+                let (view, room) = (n.rect, Self::room(n).1);
+                let bar = crate::draw::thumb(view.h, n.reach.1, 0.0).1;
+                if let Some(k) = self.tree.keep.get_mut(&list) {
+                    k.scroll.1 = ((p.y - view.y - grab) / (view.h - bar - 4.0).max(1.0) * room).clamp(0.0, room);
+                    k.at_end = k.scroll.1 >= room - 2.0;
+                    k.goal = None;
+                }
+                self.dirty = true;
+                self.scrolled(i, state, now);
+            }
+        } else if let Some(s) = d.slider {
+            self.slide(s, p, state, now);
+        } else if let Some(f) = d.field {
+            if let Some(i) = self.tree.index(f) {
+                let at = self.field_at(i, p);
+                self.with_edit(now, |e, _| e.go(at, true));
+            }
+        } else if d.drag.is_some() {
+            let id = d.drag;
+            let cx = Cx { from, ..self.cx(now) };
+            self.tell_id(id, On::Drag, cx, state);
+        } else if d.carry.is_some() && (d.carrying || far(from)) {
+            d.carrying = true;
+            let what = d.carry.clone();
+            self.carried.clone_from(&what);
+            let mut target = self.at(p).map_or(NONE, |i| i as u32);
+            while target != NONE && self.tree.nodes[target as usize].handler(On::Drop).is_none() {
+                target = self.tree.nodes[target as usize].parent;
+            }
+            let id = (target != NONE).then(|| self.tree.nodes[target as usize].id);
+            if id != self.over {
+                self.tell_id(self.over, On::Leave, self.cx(now), state);
+                self.over = id;
+                let cx = Cx { text: what.unwrap_or_default(), ..self.cx(now) };
+                self.tell_id(id, On::Over, cx, state);
+            }
+            self.dirty = true;
+        } else if d.text
+            && far(from)
+            && let (Some(a), Some(b)) = (self.spot(from, false), self.spot(p, false))
+        {
+            self.pick = Some((a, b));
+            self.dirty = true;
+        }
+    }
+
+    fn down(&mut self, button: Button, clicks: u8, state: &mut S, now: f64) {
+        let Some(p) = self.pointer else { return };
+        self.stale |= self.tip.take().is_some();
+        self.rest = None;
+        let hit = self.at(p);
+        let path = self.path(hit);
+        let had_pick = self.pick.take().is_some();
+        let mut d = Pressed {
+            path,
+            button,
+            at: p,
+            drag: None,
+            field: None,
+            slider: None,
+            bar: None,
+            clicks,
+            text: false,
+            carry: None,
+            carrying: false,
+        };
+        self.dirty = true;
+        let Some(hit) = hit else { return };
+        if button == Button::Left
+            && let Some(bar) = self.bar_at(p)
+        {
+            d.bar = Some(bar);
+            self.pressed = Some(d);
+            return;
+        }
+        // The keyboard follows the mouse to whatever can take it.
+        let mut at = hit as u32;
+        let mut focus = None;
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            if button == Button::Left && focus.is_none() && n.takes_focus() {
+                focus = Some(at as usize);
+            }
+            if button == Button::Left
+                && d.drag.is_none()
+                && n.handler(On::Drag).is_some()
+                && focus.is_none_or(|f| f == at as usize)
+            {
+                d.drag = Some(n.id);
+            }
+            if d.carry.is_none() {
+                d.carry = n.attr("data-drag").map(str::to_owned);
+            }
+            at = n.parent;
+        }
+        if button == Button::Left {
+            let keeps = self
+                .hover
+                .iter()
+                .any(|h| self.tree.index(*h).is_some_and(|i| self.tree.nodes[i].attr("data-keep-focus").is_some()));
+            if let Some(f) = focus {
+                let n = &self.tree.nodes[f];
+                let id = n.id;
+                let (field, slider) = (n.is_field(), matches!(n.body, Body::Slider { .. }));
+                if !keeps || field {
+                    self.set_focus(Some(id), false, state, now);
+                }
+                if field {
+                    d.field = Some(id);
+                    let to = self.field_at(f, p);
+                    let keep = self.mods.shift;
+                    self.with_edit(now, |e, _| match clicks {
+                        1 => e.go(to, keep),
+                        2 => e.pick_word(to),
+                        _ => e.pick_all(),
+                    });
+                } else if slider {
+                    d.slider = Some(id);
+                }
+            } else if self.spot(p, true).is_some() || self.spot(p, false).is_some() {
+                d.text = true;
+                if clicks == 2 {
+                    self.pick_word(p);
+                    d.text = false;
+                } else if clicks > 2 {
+                    self.pick_para(p);
+                    d.text = false;
+                }
+            } else if !keeps && !had_pick {
+                self.set_focus(None, false, state, now);
+            }
+        }
+        let slider = d.slider;
+        self.pressed = Some(d);
+        if let Some(s) = slider {
+            self.slide(s, p, state, now);
+        }
+        self.tell(hit, On::Down, self.cx(now), state);
+    }
+
+    fn up(&mut self, button: Button, state: &mut S, now: f64) {
+        let Some(p) = self.pointer else { return };
+        let Some(d) = self.pressed.take_if(|d| d.button == button) else { return };
+        self.dirty = true;
+        self.carried = None;
+        if d.carrying {
+            let cx = Cx { text: d.carry.unwrap_or_default(), ..self.cx(now) };
+            let over = self.over.take();
+            self.tell_id(over, On::Drop, cx, state);
+            return;
+        }
+        if d.bar.is_some() {
+            return;
+        }
+        if d.drag.is_some() {
+            let cx = Cx { from: d.at, ..self.cx(now) };
+            self.tell_id(d.drag, On::Up, cx, state);
+        }
+        if self.pick.is_some() && button == Button::Left {
+            return;
+        }
+        self.refresh_hover();
+        let here = self.path(self.at(p));
+        let Some(both) = here.iter().find(|i| d.path.contains(i)).and_then(|id| self.tree.index(*id)) else { return };
+        match button {
+            Button::Left => {
+                self.tell(both, On::Click, Cx { clicks: d.clicks, ..self.cx(now) }, state);
+            }
+            Button::Right => {
+                self.tell(both, On::Menu, self.cx(now), state);
+            }
+            Button::Middle => {}
+        }
+    }
+
+    fn wheel(&mut self, by: Point, glide: bool, state: &mut S, now: f64) {
+        let Some(mut at) = self.pointer.and_then(|p| self.at(p)).map(|i| i as u32) else { return };
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            let (rx, ry) = Self::room(n);
+            let id = n.id;
+            let sideways = by.x.abs() > by.y.abs() || (ry == 0.0 && rx > 0.0);
+            let up = n.parent;
+            if (sideways && rx > 0.0) || (!sideways && ry > 0.0) {
+                let Some(k) = self.tree.keep.get_mut(&id) else { return };
+                if sideways {
+                    let d = if by.x == 0.0 { by.y } else { by.x };
+                    k.scroll.0 = (k.scroll.0 + d).clamp(0.0, rx);
+                } else {
+                    let to = (k.goal.unwrap_or(k.scroll.1) + by.y).clamp(0.0, ry);
+                    if glide {
+                        k.goal = Some(to);
+                    } else {
+                        k.goal = None;
+                        k.scroll.1 = to;
+                    }
+                    k.at_end = to >= ry - 2.0;
+                }
+                self.dirty = true;
+                self.scrolled(at as usize, state, now);
+                return;
+            }
+            at = up;
+        }
+    }
+
+    fn scrolled(&mut self, i: usize, state: &mut S, now: f64) {
+        let n = &self.tree.nodes[i];
+        if n.handler(On::Scroll).is_none() {
+            return;
+        }
+        let room = Self::room(n).1;
+        let y = self.tree.keep.get(&n.id).map_or(0.0, |k| k.goal.unwrap_or(k.scroll.1));
+        let cx = Cx { scroll: Point::new(y, room - y), ..self.cx(now) };
+        self.tell(i, On::Scroll, cx, state);
+    }
+
+    /// The scroll bar under a point: its list, and where on the bar the point is.
+    fn bar_at(&self, p: Point) -> Option<(u64, f32)> {
+        self.hover.iter().find_map(|id| {
+            let i = self.tree.index(*id)?;
+            let n = &self.tree.nodes[i];
+            let room = Self::room(n).1;
+            if room < 1.0 || n.style.scrollbar.is_clear() || p.x < n.rect.right() - 11.0 || !n.rect.has(p) {
+                return None;
+            }
+            let k = self.tree.keep.get(id)?;
+            let (top, h) = crate::draw::thumb(n.rect.h, n.reach.1, k.scroll.1);
+            let y = p.y - n.rect.y - top;
+            (y >= -2.0 && y <= h + 2.0).then_some((*id, y))
+        })
+    }
+
+    pub fn set_focus(&mut self, id: Option<u64>, ring: bool, state: &mut S, now: f64) {
+        if self.focus == id && self.ring == ring {
+            return;
+        }
+        let was = std::mem::replace(&mut self.focus, id);
+        self.ring = ring;
+        self.dirty = true;
+        if was != id {
+            self.tell_id(was, On::Blur, self.cx(now), state);
+            self.tell_id(id, On::Focus, self.cx(now), state);
+        }
+    }
+
+    // ---- typing ----
+
+    fn field(&self) -> Option<usize> {
+        let i = self.tree.index(self.focus?)?;
+        self.tree.nodes[i].is_field().then_some(i)
+    }
+
+    /// Whether the keyboard goes into a text field, and where its caret is.
+    pub fn caret(&self) -> Option<Rect> {
+        let i = self.field()?;
+        let n = &self.tree.nodes[i];
+        let e = self.tree.keep.get(&n.id)?.edit.as_ref()?;
+        let (lines, origin) = self.field_lines(i);
+        let (line, x) = lines.caret(e.caret);
+        let l = lines.lines.get(line)?;
+        Some(Rect::new(origin.x + x, origin.y + l.top, 1.0, l.height))
+    }
+
+    /// The text of a field as it is laid out, and where it starts.
+    pub fn field_lines(&self, i: usize) -> (Rc<Layout>, Point) {
+        let n = &self.tree.nodes[i];
+        let Body::Field(f) = &n.body else { return (Rc::default(), Point::default()) };
+        let b = crate::style::Basis::default();
+        let px = |k: usize| n.style.pad[k].px(n.rect.w, &b).unwrap_or(0.0) + n.style.border[k];
+        let inner = Rect::new(n.rect.x + px(3), n.rect.y + px(0), n.rect.w - px(1) - px(3), n.rect.h - px(0) - px(2));
+        let shown = n.edit_text.clone().unwrap_or_default();
+        let shown = if f.secret { "•".repeat(shown.chars().count()) } else { shown };
+        let runs = field_runs(&shown, &f.ink, &Face::of(&n.style));
+        let fit =
+            Fit { width: f.multiline.then_some(inner.w + 0.01), wrap: f.multiline, break_any: true, ..Fit::default() };
+        let lines = self.text.borrow_mut().layout(&runs, fit);
+        let k = self.tree.keep.get(&n.id);
+        let scroll = k.and_then(|k| k.edit.as_ref()).map_or(0.0, |e| e.scroll);
+        let y = if f.multiline { inner.y - scroll } else { inner.y + (inner.h - lines.height).max(0.0) / 2.0 };
+        let x = if f.multiline { inner.x } else { inner.x - scroll };
+        (lines, Point::new(x, y))
+    }
+
+    fn field_at(&self, i: usize, p: Point) -> usize {
+        let (lines, o) = self.field_lines(i);
+        let at = lines.hit(p.x - o.x, p.y - o.y);
+        let n = &self.tree.nodes[i];
+        if matches!(&n.body, Body::Field(f) if f.secret) {
+            let text = n.edit_text.as_deref().unwrap_or_default();
+            return text.char_indices().nth(at / "•".len()).map_or(text.len(), |(i, _)| i);
+        }
+        at
+    }
+
+    /// Works on the focused field, then keeps its caret in view.
+    fn with_edit<R>(&mut self, now: f64, f: impl FnOnce(&mut Edit, &Layout) -> R) -> Option<R> {
+        let i = self.field()?;
+        let (lines, _) = self.field_lines(i);
+        let id = self.tree.nodes[i].id;
+        let e = self.tree.keep.get_mut(&id)?.edit.as_mut()?;
+        e.touched = now;
+        let out = f(e, &lines);
+        let text = {
+            let mut t = e.text.clone();
+            t.insert_str(e.range().end.min(t.len()), &e.pending);
+            t
+        };
+        self.tree.nodes[i].edit_text = Some(text);
+        self.follow_caret(i);
+        self.dirty = true;
+        Some(out)
+    }
+
+    fn follow_caret(&mut self, i: usize) {
+        let Some(c) = self.caret() else { return };
+        let n = &self.tree.nodes[i];
+        let (r, id) = (n.rect, n.id);
+        let multi = matches!(&n.body, Body::Field(f) if f.multiline);
+        let b = crate::style::Basis::default();
+        let px = |k: usize| n.style.pad[k].px(r.w, &b).unwrap_or(0.0);
+        let (lo, hi, a, z) = if multi {
+            (r.y + px(0), r.bottom() - px(2), c.y, c.bottom())
+        } else {
+            (r.x + px(3), r.right() - px(1) - 1.0, c.x, c.x + 1.0)
+        };
+        if let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut()) {
+            if a < lo {
+                e.scroll = (e.scroll - (lo - a)).max(0.0);
+            } else if z > hi {
+                e.scroll += z - hi;
+            }
+            if e.text.is_empty() {
+                e.scroll = 0.0;
+            }
+        }
+    }
+
+    fn changed(&mut self, state: &mut S, now: f64) {
+        let Some(i) = self.field() else { return };
+        let id = self.tree.nodes[i].id;
+        let text = self.tree.keep.get(&id).and_then(|k| k.edit.as_ref()).map(|e| e.text.clone()).unwrap_or_default();
+        let cx = Cx { text, ..self.cx(now) };
+        self.tell(i, On::Input, cx, state);
+        self.stale = true;
+    }
+
+    pub fn type_text(&mut self, t: &str, state: &mut S, now: f64) {
+        let Some(i) = self.field() else { return };
+        let Body::Field(f) = &self.tree.nodes[i].body else { return };
+        let (multi, max) = (f.multiline, f.max);
+        if self.with_edit(now, |e, _| e.insert(t, multi, max)) == Some(true) {
+            self.changed(state, now);
+        }
+    }
+
+    /// Where the caret is in the focused field, for whoever completes what is typed there.
+    pub fn typed(&self) -> Option<(&str, usize)> {
+        let i = self.field()?;
+        let e = self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref()?;
+        Some((&e.text, e.caret))
+    }
+
+    /// The text that is picked, on the page or in a field.
+    pub fn picked(&self) -> Option<String> {
+        if let Some(i) = self.field() {
+            let secret = matches!(&self.tree.nodes[i].body, Body::Field(f) if f.secret);
+            let e = self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref()?;
+            if !e.picked().is_empty() && !secret {
+                return Some(e.picked().to_owned());
+            }
+        }
+        let picks = self.picks();
+        let mut out = String::new();
+        for (i, p, r) in picks {
+            let para = &self.tree.nodes[i].paras[p];
+            let whole: String = para.runs.iter().map(|r| if r.space.is_some() { "\u{a0}" } else { &*r.text }).collect();
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(whole.get(r).unwrap_or_default());
+        }
+        let out = out.replace('\u{a0}', " ");
+        (!out.trim().is_empty()).then_some(out)
+    }
+
+    fn press(&mut self, p: Press, state: &mut S, now: f64) {
+        self.mods = p.mods;
+        self.stale |= self.tip.take().is_some();
+        self.rest = None;
+        let from = self.focus.and_then(|f| self.tree.index(f)).unwrap_or(0);
+        if self.tree.nodes.is_empty() {
+            return;
+        }
+        let cx = Cx {
+            press: Some(p.clone()),
+            keyboard: true,
+            typing: self.field().is_some(),
+            text: self.typed().map(|t| t.0.to_owned()).unwrap_or_default(),
+            ..self.cx(now)
+        };
+        if self.tell(from, On::Key, cx, state).is_some() {
+            return;
+        }
+        if self.field().is_some() && self.edit_key(&p, state, now) {
+            return;
+        }
+        let main = p.mods.main();
+        match &p.key {
+            Key::Tab if !main && !p.mods.alt => self.tab(p.mods.shift, state, now),
+            Key::Char(c) if main && c.eq_ignore_ascii_case("c") => {
+                if let Some(t) = self.picked() {
+                    self.asks.push(Ask::Copy(t));
+                }
+            }
+            Key::Enter | Key::Char(_) if self.focus.is_some() && !main => {
+                let space = matches!(&p.key, Key::Char(c) if c == " ");
+                if (space || p.key == Key::Enter)
+                    && !p.repeat
+                    && let Some(i) = self.focus.and_then(|f| self.tree.index(f))
+                    && self.tree.nodes[i].tag == "button"
+                {
+                    self.ring = true;
+                    let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
+                    self.tell(i, On::Click, cx, state);
+                }
+            }
+            Key::Menu => {
+                if let Some(i) = self.focus.and_then(|f| self.tree.index(f)) {
+                    let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
+                    self.tell(i, On::Menu, cx, state);
+                }
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down => {
+                if let Some(i) = self.focus.and_then(|f| self.tree.index(f))
+                    && let Body::Slider { min, max, step, value } = self.tree.nodes[i].body
+                {
+                    let by = if matches!(p.key, Key::Left | Key::Down) { -step } else { step };
+                    let cx = Cx { value: (value + by).clamp(min, max), keyboard: true, ..self.cx(now) };
+                    self.ring = true;
+                    self.tell(i, On::Input, cx, state);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_key(&mut self, p: &Press, state: &mut S, now: f64) -> bool {
+        let Some(i) = self.field() else { return false };
+        let Body::Field(f) = &self.tree.nodes[i].body else { return false };
+        let (multi, secret) = (f.multiline, f.secret);
+        let mac = cfg!(target_os = "macos");
+        let main = p.mods.main();
+        let keep = p.mods.shift;
+        let step = if mac && p.mods.meta {
+            Step::Line
+        } else if (mac && p.mods.alt) || (!mac && p.mods.ctrl) {
+            Step::Word
+        } else {
+            Step::Letter
+        };
+        let letter = p.plain.map(|c| c.to_ascii_lowercase());
+        let changed = match &p.key {
+            Key::Left => self.with_edit(now, |e, _| e.walk(true, step, keep)).map(|()| false),
+            Key::Right => self.with_edit(now, |e, _| e.walk(false, step, keep)).map(|()| false),
+            Key::Home => self
+                .with_edit(now, |e, _| e.walk(true, if main { Step::All } else { Step::Line }, keep))
+                .map(|()| false),
+            Key::End => self
+                .with_edit(now, |e, _| e.walk(false, if main { Step::All } else { Step::Line }, keep))
+                .map(|()| false),
+            Key::Up | Key::Down if multi => {
+                let up = p.key == Key::Up;
+                self.with_edit(now, |e, l| {
+                    if !e.climb(up, keep, l) {
+                        e.walk(up, Step::All, keep);
+                    }
+                })
+                .map(|()| false)
+            }
+            Key::Backspace => self.with_edit(now, |e, _| e.delete(true, step)),
+            Key::Delete => self.with_edit(now, |e, _| e.delete(false, step)),
+            Key::Enter if multi => {
+                self.type_text("\n", state, now);
+                return true;
+            }
+            _ if main && !p.mods.alt => match letter {
+                Some('a') => self.with_edit(now, |e, _| e.pick_all()).map(|()| false),
+                Some('c' | 'x') => {
+                    if secret {
+                        return true;
+                    }
+                    let picked = self.with_edit(now, |e, _| e.picked().to_owned()).unwrap_or_default();
+                    if picked.is_empty() {
+                        return false;
+                    }
+                    self.asks.push(Ask::Copy(picked));
+                    if letter == Some('x') {
+                        self.with_edit(now, |e, _| e.delete(true, Step::Letter))
+                    } else {
+                        Some(false)
+                    }
+                }
+                Some('v') => {
+                    self.asks.push(Ask::Paste);
+                    Some(false)
+                }
+                Some('z') if keep => self.with_edit(now, |e, _| e.redo()),
+                Some('z') => self.with_edit(now, |e, _| e.undo()),
+                Some('y') => self.with_edit(now, |e, _| e.redo()),
+                _ => return false,
+            },
+            _ => {
+                let Some(t) = &p.text else { return false };
+                self.type_text(t, state, now);
+                return true;
+            }
+        };
+        if changed == Some(true) {
+            self.changed(state, now);
+        }
+        true
+    }
+
+    /// Moves the focus this many buttons on in the menu that is open.
+    pub fn step(&mut self, by: i32) {
+        let nodes = &self.tree.nodes;
+        let Some(menu) = nodes.iter().rposition(|n| n.seen && n.attr("role") == Some("menu")) else { return };
+        let inside = |mut i: usize| loop {
+            if i == menu {
+                return true;
+            }
+            match nodes[i].parent {
+                NONE => return false,
+                p => i = p as usize,
+            }
+        };
+        let all: Vec<usize> =
+            (0..nodes.len()).filter(|&i| nodes[i].tag == "button" && nodes[i].takes_focus() && inside(i)).collect();
+        if all.is_empty() {
+            return;
+        }
+        let now = self.focus.and_then(|f| all.iter().position(|&i| nodes[i].id == f));
+        let next = match now {
+            Some(n) => (n as i32 + by).rem_euclid(all.len() as i32) as usize,
+            None if by < 0 => all.len() - 1,
+            None => 0,
+        };
+        self.focus = Some(nodes[all[next]].id);
+        self.ring = true;
+        self.dirty = true;
+        self.reveal(all[next], false);
+    }
+
+    /// Moves the focus to the next element that can take it, staying inside a window or a menu that is open.
+    fn tab(&mut self, back: bool, state: &mut S, now: f64) {
+        let nodes = &self.tree.nodes;
+        let trap = nodes.iter().rposition(|n| n.seen && matches!(n.attr("role"), Some("dialog" | "menu")));
+        let within = |i: usize| {
+            let Some(t) = trap else { return true };
+            let mut at = i as u32;
+            while at != NONE {
+                if at as usize == t {
+                    return i != t;
+                }
+                at = nodes[at as usize].parent;
+            }
+            false
+        };
+        let all: Vec<usize> = (0..nodes.len())
+            .filter(|i| {
+                let n = &nodes[*i];
+                n.takes_focus()
+                    && n.seen
+                    && n.style.visible
+                    && n.rect.w > 0.0
+                    && n.attr("tabindex") != Some("-1")
+                    && within(*i)
+            })
+            .collect();
+        if all.is_empty() {
+            return;
+        }
+        let at = self.focus.and_then(|f| self.tree.index(f)).and_then(|i| all.iter().position(|a| *a == i));
+        let next = match (at, back) {
+            (Some(i), false) => (i + 1) % all.len(),
+            (Some(i), true) => (i + all.len() - 1) % all.len(),
+            (None, false) => 0,
+            (None, true) => all.len() - 1,
+        };
+        let i = all[next];
+        let id = self.tree.nodes[i].id;
+        self.set_focus(Some(id), true, state, now);
+        self.reveal(i, false);
+    }
+
+    fn slide(&mut self, id: u64, p: Point, state: &mut S, now: f64) {
+        let Some(i) = self.tree.index(id) else { return };
+        let n = &self.tree.nodes[i];
+        let Body::Slider { min, max, step, value } = n.body else { return };
+        let k = ((p.x - n.rect.x - 7.0) / (n.rect.w - 14.0).max(1.0)).clamp(0.0, 1.0);
+        let to = (min + ((max - min) * k / step).round() * step).clamp(min, max);
+        if to != value {
+            let cx = Cx { value: to, ..self.cx(now) };
+            self.tell(i, On::Input, cx, state);
+        }
+    }
+
+    // ---- picking text on the page ----
+
+    /// The place in the page's text nearest to a point. With `on`, only if the point is on the text itself.
+    fn spot(&self, p: Point, on: bool) -> Option<Spot> {
+        let mut best: Option<(f32, Spot)> = None;
+        for i in 0..self.tree.nodes.len() {
+            let n = &self.tree.nodes[i];
+            if n.paras.is_empty() || !self.can_pick(i) {
+                continue;
+            }
+            for (k, para) in n.paras.iter().enumerate() {
+                let r = para.rect;
+                if on && !(r.has(p) && self.clip(i).has(p)) {
+                    continue;
+                }
+                let dy = if p.y < r.y {
+                    r.y - p.y
+                } else if p.y >= r.bottom() {
+                    p.y - r.bottom()
+                } else {
+                    0.0
+                };
+                if on {
+                    let l = para.lines.lines.iter().find(|l| p.y - r.y < l.top + l.height)?;
+                    if p.x > r.x + shift(para.align, r.w, l.width) + l.width + 2.0 {
+                        continue;
+                    }
+                }
+                if best.as_ref().is_none_or(|(d, _)| dy < *d) {
+                    let at = if p.y >= r.bottom() { usize::MAX } else { para.lines.hit(p.x - r.x, p.y - r.y) };
+                    best = Some((dy, (n.id, k, at)));
+                }
+            }
+        }
+        best.filter(|(d, _)| !on || *d == 0.0).map(|(_, s)| s)
+    }
+
+    /// Text can be picked inside elements marked for it.
+    fn can_pick(&self, i: usize) -> bool {
+        let mut at = i as u32;
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            if n.tag == "button" || !n.style.select {
+                return false;
+            }
+            if n.attr("data-pick").is_some() {
+                return true;
+            }
+            at = n.parent;
+        }
+        false
+    }
+
+    fn pick_word(&mut self, p: Point) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some((id, k, at)) = self.spot(p, true) else { return };
+        let Some(i) = self.tree.index(id) else { return };
+        let whole: String = self.tree.nodes[i].paras[k]
+            .runs
+            .iter()
+            .map(|r| if r.space.is_some() { "\u{a0}" } else { &*r.text })
+            .collect();
+        if let Some((s, w)) = whole.split_word_bound_indices().find(|(s, w)| at >= *s && at <= s + w.len()) {
+            self.pick = Some(((id, k, s), (id, k, s + w.len())));
+        }
+    }
+
+    fn pick_para(&mut self, p: Point) {
+        if let Some((id, k, _)) = self.spot(p, true) {
+            self.pick = Some(((id, k, 0), (id, k, usize::MAX)));
+        }
+    }
+
+    /// Every stretch of picked text: the node, its paragraph, and the part of it.
+    pub fn picks(&self) -> Vec<(usize, usize, std::ops::Range<usize>)> {
+        let Some((a, b)) = self.pick else { return Vec::new() };
+        let place = |s: &Spot| self.order().iter().position(|i| self.tree.nodes[*i].id == s.0).map(|i| (i, s.1, s.2));
+        let (Some(a), Some(b)) = (place(&a), place(&b)) else { return Vec::new() };
+        let (from, to) = if a <= b { (a, b) } else { (b, a) };
+        let mut out = Vec::new();
+        for (at, i) in self.order().into_iter().enumerate().skip(from.0).take(to.0 + 1 - from.0) {
+            let n = &self.tree.nodes[i];
+            if n.paras.is_empty() || !self.can_pick(i) {
+                continue;
+            }
+            for (k, para) in n.paras.iter().enumerate() {
+                if (at, k) < (from.0, from.1) || (at, k) > (to.0, to.1) {
+                    continue;
+                }
+                let len = para.runs.iter().map(|r| if r.space.is_some() { 2 } else { r.text.len() }).sum();
+                let s = if (at, k) == (from.0, from.1) { from.2.min(len) } else { 0 };
+                let e = if (at, k) == (to.0, to.1) { to.2.min(len) } else { len };
+                if s < e {
+                    out.push((i, k, s..e));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Splits a field's text into runs wherever it changes its looks.
+pub fn field_runs(text: &str, ink: &[crate::el::Ink], face: &Face) -> Vec<Run> {
+    let run = |t: &str, face: Face, n: u32| Run { text: t.into(), face, node: n, space: None };
+    if ink.is_empty() || text.is_empty() {
+        return vec![run(text, face.clone(), 0)];
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (n, i) in ink.iter().enumerate() {
+        let (s, e) = (i.range.start.max(at).min(text.len()), i.range.end.min(text.len()));
+        if s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
+        }
+        if s > at {
+            out.push(run(&text[at..s], face.clone(), 0));
+        }
+        let mut f = face.clone();
+        match i.class {
+            "bold" => f.weight = 600,
+            "italic" => f.italic = true,
+            "strike" => f.strike = true,
+            _ => {}
+        }
+        out.push(run(&text[s..e], f, n as u32 + 1));
+        at = e;
+    }
+    if at < text.len() {
+        out.push(run(&text[at..], face.clone(), 0));
+    }
+    out
+}

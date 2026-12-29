@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) The Warble Contributors -->
+<CommunityApplications>
+  <Profile>The makers of Warble, free and end-to-end encrypted voice and text chat with no central server.</Profile>
+  <Icon>https://raw.githubusercontent.com/pjs/warble/main/templates/warble.png</Icon>
+  <WebPage>https://pjs.github.io/warble/</WebPage>
+  <Forum>https://github.com/pjs/warble/discussions</Forum>
+</CommunityApplications>

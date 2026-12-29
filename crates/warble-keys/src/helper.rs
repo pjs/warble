@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! The talk key helper: setting it up, running it, and hearing from it.
+//!
+//! It lives in a folder that ordinary programs can't change, next to the shortcuts it watches. A scheduled task without
+//! a schedule starts it, which is how Windows lets an ordinary program start something as administrator that an
+//! administrator has allowed before. It writes to a pipe which shortcut went down or up, and never reads from it.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::windows::io::FromRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT, SetNamedPipeHandleState,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
+    ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+use crate::combo::{Combo, Watch};
+use crate::raw::Listener;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+const FOLDER: &str = "Warble Talk Key";
+const PROGRAM: &str = "warble-keys.exe";
+const LIST: &str = "shortcuts.txt";
+const TASK: &str = "Warble talk key";
+/// Doesn't open a console window.
+const NO_WINDOW: u32 = 0x0800_0000;
+/// Sent every second, so that each side notices when the other one is gone.
+const STILL_HERE: u8 = 0xff;
+
+fn folder() -> Result<PathBuf, Error> {
+    // SAFETY: the system hands out a string that ends with a zero, and it is given back.
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)?;
+        let s = p.to_string();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0.cast()));
+        Ok(PathBuf::from(s?).join(FOLDER))
+    }
+}
+
+pub fn is_there() -> bool {
+    folder().is_ok_and(|f| f.join(PROGRAM).exists() && f.join(LIST).exists())
+}
+
+/// The shortcuts the helper was set up with.
+fn list() -> Result<Vec<Combo>, Error> {
+    Ok(std::fs::read_to_string(folder()?.join(LIST))?.lines().map(Combo::read).collect())
+}
+
+/// Whether the helper watches just these.
+pub fn watches(want: &[Combo]) -> bool {
+    list().is_ok_and(|l| l == want)
+}
+
+fn write(c: &Combo) -> String {
+    let m = [(c.ctrl, "Ctrl+"), (c.alt, "Alt+"), (c.shift, "Shift+")];
+    m.iter().filter(|m| m.0).map(|m| m.1).collect::<String>() + &c.key
+}
+
+/// The pipe of whoever is signed in here.
+fn pipe(user: &str) -> String {
+    format!(r"\\.\pipe\warble-keys-{user}")
+}
+
+/// The id Windows gave this user.
+fn user() -> Result<String, Error> {
+    // SAFETY: the buffer is as large as the system asked for, and both the token and the string are given back.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let mut n = 0;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut n);
+        // Whole words, because the struct in it wants that.
+        let mut buf = vec![0u64; (n as usize).div_ceil(8)];
+        let r = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), n, &mut n);
+        let _ = CloseHandle(token);
+        r?;
+        let sid = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let mut s = PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut s)?;
+        let out = s.to_string();
+        LocalFree(Some(HLOCAL(s.0.cast())));
+        Ok(out?)
+    }
+}
+
+// ---- what Warble does ----
+
+/// Runs the helper that came with Warble as administrator. Windows asks about it.
+fn as_admin(args: &str) -> Result<(), Error> {
+    let exe = std::env::current_exe()?.with_file_name(PROGRAM);
+    let (exe, args) = (HSTRING::from(exe.as_os_str()), HSTRING::from(args));
+    let mut i = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: the strings live until the call returns, and the process handle is closed.
+    unsafe {
+        ShellExecuteExW(&mut i)?;
+        WaitForSingleObject(i.hProcess, INFINITE);
+        let mut code = 1;
+        let r = GetExitCodeProcess(i.hProcess, &mut code);
+        let _ = CloseHandle(i.hProcess);
+        r?;
+        if code == 0 { Ok(()) } else { Err(format!("it ended with {code}").into()) }
+    }
+}
+
+/// Puts the helper in place, or changes its shortcuts.
+pub fn ask_to_install(want: &[Combo]) -> Result<(), Error> {
+    // Written as numbers, so that no key can be mistaken for an end of a word.
+    let hex = |c: &Combo| write(c).bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let all: Vec<String> = want.iter().map(|c| format!("x{}", hex(c))).collect();
+    as_admin(&format!("install {} {}", user()?, all.join(" ")))
+}
+
+pub fn ask_to_remove() -> Result<(), Error> {
+    as_admin("remove")
+}
+
+/// Hears from the helper until it is dropped.
+pub struct Line(Arc<AtomicBool>);
+
+impl Line {
+    /// `lost` is called when the helper can't be reached.
+    pub fn start(
+        mut tell: impl FnMut(usize, bool) + Send + 'static,
+        lost: impl FnOnce() + Send + 'static,
+    ) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = stop.clone();
+        let run = move || {
+            let mut down = std::collections::BTreeSet::new();
+            let r = hear(&end, |i, on| {
+                if on {
+                    down.insert(i)
+                } else {
+                    down.remove(&i)
+                };
+                tell(i, on);
+            });
+            for i in down {
+                tell(i, false);
+            }
+            if r.is_err() && !end.load(Ordering::Relaxed) {
+                lost();
+            }
+        };
+        std::thread::Builder::new().name("helper".into()).spawn(run).ok()?;
+        Some(Self(stop))
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn hear(end: &AtomicBool, mut tell: impl FnMut(usize, bool)) -> Result<(), Error> {
+    let name = pipe(&user()?);
+    let run = Command::new("schtasks").args(["/run", "/tn", TASK]).creation_flags(NO_WINDOW).output()?;
+    if !run.status.success() {
+        return Err("Windows doesn't start it".into());
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut pipe = loop {
+        match File::open(&name) {
+            Ok(f) => break f,
+            Err(e) if Instant::now() > until => return Err(e.into()),
+            Err(_) if end.load(Ordering::Relaxed) => return Ok(()),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let mut b = [0; 1];
+    while !end.load(Ordering::Relaxed) {
+        pipe.read_exact(&mut b)?;
+        if b[0] != STILL_HERE {
+            tell(usize::from(b[0] >> 1), b[0] & 1 != 0);
+        }
+    }
+    Ok(())
+}
+
+// ---- what the helper does ----
+
+pub fn main(args: &[String]) -> Result<(), Error> {
+    match args {
+        [what, user, keys @ ..] if what == "install" => install(user, keys),
+        [what] if what == "remove" => remove(),
+        [what] if what == "run" => run(),
+        _ => Err("This belongs to Warble, which starts it by itself.".into()),
+    }
+}
+
+fn schtasks(args: &[&str]) -> Result<(), Error> {
+    let r = Command::new("schtasks").args(args).creation_flags(NO_WINDOW).output()?;
+    if r.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&r.stderr).trim().into()) }
+}
+
+/// The task that starts the helper. It has no schedule.
+fn task(user: &str, exe: &str) -> String {
+    let exe = exe.replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Sees Warble's shortcuts in games that run as administrator. Warble starts it while you are in voice.</Description>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="User">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="User">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>run</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+fn unhex(s: &str) -> Option<String> {
+    let s = s.strip_prefix('x')?;
+    let b: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect();
+    let text = String::from_utf8(b?).ok()?;
+    (text.len() < 64 && !text.contains(char::is_control)).then_some(text)
+}
+
+fn install(user: &str, keys: &[String]) -> Result<(), Error> {
+    if !user.starts_with("S-1-") || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || keys.len() > 8 {
+        return Err("This isn't what Warble sends.".into());
+    }
+    let keys: Option<Vec<String>> = keys.iter().map(|k| unhex(k)).collect();
+    let keys = keys.ok_or("This isn't what Warble sends.")?;
+    // One that runs keeps its file from being replaced.
+    let _ = schtasks(&["/end", "/tn", TASK]);
+    let dir = folder()?;
+    std::fs::create_dir_all(&dir)?;
+    let exe = dir.join(PROGRAM);
+    let from = std::env::current_exe()?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while let Err(e) = std::fs::copy(&from, &exe) {
+        if Instant::now() > until {
+            return Err(e.into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::write(dir.join(LIST), keys.join("\n"))?;
+    let xml = dir.join("task.xml");
+    let text = task(user, &exe.display().to_string());
+    let wide: Vec<u8> = [0xfeffu16].into_iter().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&xml, wide)?;
+    let r = schtasks(&["/create", "/f", "/tn", TASK, "/xml", &xml.display().to_string()]);
+    let _ = std::fs::remove_file(&xml);
+    r
+}
+
+fn remove() -> Result<(), Error> {
+    let _ = schtasks(&["/end", "/tn", TASK]);
+    let _ = schtasks(&["/delete", "/f", "/tn", TASK]);
+    let dir = folder()?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while let Err(e) = std::fs::remove_dir_all(&dir) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            break;
+        }
+        if Instant::now() > until {
+            return Err(e.into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// Opens the pipe. Only this user may read it, and nobody may write to it.
+fn open_pipe(user: &str) -> Result<File, Error> {
+    let rules = HSTRING::from(format!("D:P(A;;FR;;;{user})(A;;FA;;;BA)(A;;FA;;;SY)"));
+    let name = HSTRING::from(pipe(user));
+    // SAFETY: the rules live until the pipe is made, and are given back. The handle belongs to the file from then on.
+    unsafe {
+        let mut d = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&rules, SDDL_REVISION_1, &mut d, None)?;
+        let a = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: d.0,
+            bInheritHandle: false.into(),
+        };
+        let h = CreateNamedPipeW(
+            &name,
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            256,
+            0,
+            0,
+            Some(&a),
+        );
+        let e = windows::core::Error::from_thread();
+        LocalFree(Some(HLOCAL(d.0)));
+        if h.is_invalid() {
+            return Err(e.into());
+        }
+        // Waits for Warble, but not forever.
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            // 535 says that someone is connected already.
+            match ConnectNamedPipe(h, None) {
+                Err(e) if e.code().0 & 0xffff == 535 => break,
+                _ if Instant::now() > until => {
+                    let _ = CloseHandle(h);
+                    return Err("Warble doesn't listen".into());
+                }
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        let _ = SetNamedPipeHandleState(h, Some(&(PIPE_READMODE_BYTE | PIPE_WAIT)), None, None);
+        Ok(File::from_raw_handle(h.0))
+    }
+}
+
+/// Watches the shortcuts for as long as Warble listens.
+fn run() -> Result<(), Error> {
+    let want = list()?;
+    let mut pipe = open_pipe(&user()?)?;
+    let (tx, rx) = channel::<u8>();
+    let (keys, mouse) = (want.iter().any(Combo::is_keyboard), want.iter().any(Combo::is_mouse));
+    let mut w = Watch::default();
+    w.set(want);
+    let _listener = Listener::start(keys, mouse, move |name, down| {
+        for (i, on) in w.key(name, down) {
+            let _ = tx.send((i as u8) << 1 | u8::from(on));
+        }
+    })?;
+    loop {
+        let b = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(b) => b,
+            Err(RecvTimeoutError::Timeout) => STILL_HERE,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        if pipe.write_all(&[b]).is_err() {
+            // Warble has closed, or nobody is in voice any more.
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_handed_over() {
+        let c = Combo::read("Ctrl+Shift+M");
+        assert_eq!(write(&c), "Ctrl+Shift+M");
+        assert_eq!(unhex("x4d6f7573652034").as_deref(), Some("Mouse 4"));
+        assert_eq!(unhex("x"), Some(String::new()));
+        assert_eq!(unhex("x0a"), None);
+        assert_eq!(unhex("4d"), None);
+        assert!(install("somebody & more", &[]).is_err());
+        let t = task("S-1-5-21-1", r"C:\Program Files\Warble Talk Key\warble-keys.exe");
+        assert!(t.contains("HighestAvailable") && t.contains("S-1-5-21-1") && !t.contains("Trigger"));
+    }
+
+    #[test]
+    fn the_pipe_takes_one_reader() {
+        let me = user().unwrap();
+        assert!(me.starts_with("S-1-"), "{me}");
+        let name = pipe(&me);
+        let reader = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut f = loop {
+                match File::open(&name) {
+                    Ok(f) => break f,
+                    Err(e) => assert!(Instant::now() < until, "{e}"),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let mut b = [0; 2];
+            f.read_exact(&mut b).unwrap();
+            b
+        });
+        let mut p = open_pipe(&me).unwrap();
+        p.write_all(&[STILL_HERE, 3]).unwrap();
+        assert_eq!(reader.join().unwrap(), [STILL_HERE, 3]);
+    }
+}

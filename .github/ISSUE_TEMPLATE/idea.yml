@@ -1,0 +1,19 @@
+name: Idea
+description: Something Warble could do, or do better.
+labels: [idea]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do that you can't, or not easily?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could Warble help with it?
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Such as how other apps do it, or a picture.
