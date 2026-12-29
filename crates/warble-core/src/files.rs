@@ -240,7 +240,7 @@ pub fn plain_name(name: &str) -> String {
     }
 }
 
-fn create_new(to: &Path) -> io::Result<(std::fs::File, PathBuf)> {
+pub fn create_new(to: &Path) -> io::Result<(std::fs::File, PathBuf)> {
     let stem = to.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let end = to.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut path = to.to_owned();

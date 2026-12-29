@@ -528,7 +528,13 @@ impl Pretend {
                 let from = self.files.get(&a.file).ok_or("there is no such file")?;
                 let own = self.program.data.join(from.file_name().unwrap_or_default());
                 let to = a.to.map_or(own, |t| self.program.dir.join(t));
-                std::fs::copy(from, &to).map_err(|e| e.to_string())?;
+                let copy = || -> std::io::Result<PathBuf> {
+                    let (mut file, to) = crate::files::create_new(&to)?;
+                    std::io::copy(&mut std::fs::File::open(from)?, &mut file)?;
+                    Ok(to)
+                };
+                let to = copy().map_err(|e| e.to_string())?;
+                self.program.saved(&to);
                 d.path = Some(to.display().to_string());
             }
             Action::ChatWith(a) => {

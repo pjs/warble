@@ -5,7 +5,7 @@
 //!
 //! This part knows nothing about rooms, so that a bot can also run in a pretend one.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -257,6 +257,8 @@ pub struct Program {
     again: Option<Instant>,
     /// What its files looked like when it was started, and at the last look.
     files: (u64, u64),
+    /// Files in its folder that it saved itself, which are no reason to start it again.
+    saved: HashSet<PathBuf>,
 }
 
 impl Program {
@@ -277,6 +279,7 @@ impl Program {
             crashes: 0,
             again: None,
             files: (0, 0),
+            saved: HashSet::new(),
         };
         p.launch();
         p
@@ -286,7 +289,7 @@ impl Program {
         self.again = None;
         self.ready = false;
         self.broken = None;
-        let now = look(&self.dir);
+        let now = look(&self.dir, &self.saved);
         self.files = (now, now);
         self.started = Instant::now();
         let started = read_toml(&self.dir).and_then(|t| {
@@ -370,7 +373,7 @@ impl Program {
             self.launch();
             return Some("Starting again");
         }
-        let now = look(&self.dir);
+        let now = look(&self.dir, &self.saved);
         let before = std::mem::replace(&mut self.files.1, now);
         // Whoever saves several files at once is given a moment for it.
         if now != self.files.0 && now == before {
@@ -378,6 +381,16 @@ impl Program {
             return Some("Its files changed, so it starts again");
         }
         None
+    }
+
+    /// Notes a new file that was saved because the program asked for it.
+    pub fn saved(&mut self, path: &Path) {
+        // The program may have written the way there in another form.
+        if let (Ok(dir), Ok(path)) = (self.dir.canonicalize(), path.canonicalize())
+            && let Ok(p) = path.strip_prefix(dir)
+        {
+            self.saved.insert(p.to_owned());
+        }
     }
 
     pub fn restart(&mut self) {
@@ -403,8 +416,8 @@ async fn end(mut r: Running) {
     let _ = r.over.await;
 }
 
-/// A number that changes when a file of the bot does.
-fn look(dir: &Path) -> u64 {
+/// A number that changes when a file of the bot does, apart from those it saved itself.
+fn look(dir: &Path, saved: &HashSet<PathBuf>) -> u64 {
     const NOT: [&str; 6] = [DATA, "target", "node_modules", "__pycache__", "venv", "Cargo.lock"];
     let mut hash = DefaultHasher::new();
     let mut left = 3000;
@@ -419,6 +432,9 @@ fn look(dir: &Path) -> u64 {
                 continue;
             }
             left -= 1;
+            if e.path().strip_prefix(dir).is_ok_and(|p| saved.contains(p)) {
+                continue;
+            }
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() {
                 dirs.push(e.path());
@@ -621,6 +637,26 @@ mod tests {
         assert_eq!(w("python bot.py"), ["python", "bot.py"]);
         assert_eq!(w(" node  'my bot.js' \"\" "), ["node", "my bot.js", ""]);
         assert!(w("  ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_changes_by_others_start_it_again() {
+        let dir = std::env::temp_dir().join(format!("warble-look-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("maps")).unwrap();
+        // It can't run, but its files are looked after all the same.
+        std::fs::write(dir.join(FILE), "name = \"Dice\"\nrun = \"no-such-program\"\n").unwrap();
+        let mut p = Program::start(&dir, &dir.join(DATA), Arc::new(|_| {}));
+        assert_eq!((p.tick(), p.tick()), (None, None));
+        for name in ["here.txt", "maps/../maps/b.txt"] {
+            std::fs::write(dir.join(name), "abc").unwrap();
+            p.saved(&dir.join(name));
+            assert_eq!((p.tick(), p.tick(), p.tick()), (None, None, None), "it saved {name} itself");
+        }
+        std::fs::write(dir.join("bot.py"), "print()").unwrap();
+        assert_eq!(p.tick(), None, "there may be more to come");
+        assert!(p.tick().is_some());
+        assert_eq!((p.tick(), p.tick()), (None, None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
