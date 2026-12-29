@@ -223,6 +223,7 @@ impl Slot {
         self.new.notify_all();
     }
 
+    #[cfg(any(feature = "capture", test))]
     #[cfg_attr(target_os = "macos", expect(dead_code, reason = "ScreenCaptureKit goes on with a minimized window"))]
     pub(crate) fn tell_small(&self, by: impl Fn() -> bool + Send + 'static) {
         *self.small.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(by));

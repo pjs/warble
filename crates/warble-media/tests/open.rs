@@ -22,10 +22,11 @@ fn main() {
         Some("--try") => std::process::exit(break_out(&args[1..])),
         _ => {}
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 9] = [
         ("pictures_are_opened_and_fit", pictures_are_opened_and_fit),
         ("a_moving_picture_gives_its_frames", a_moving_picture_gives_its_frames),
         ("a_huge_picture_waits_to_be_asked_for", a_huge_picture_waits_to_be_asked_for),
+        ("a_tiny_file_takes_no_long_time", a_tiny_file_takes_no_long_time),
         ("a_picture_is_cut_to_a_square", a_picture_is_cut_to_a_square),
         ("files_say_what_they_are", files_say_what_they_are),
         ("rubbish_opens_nothing", rubbish_opens_nothing),
@@ -118,6 +119,35 @@ fn a_huge_picture_waits_to_be_asked_for() {
     gif[6..10].copy_from_slice(&[0x60, 0xea, 0x60, 0xea]);
     assert_eq!(o.ask(&gif), Ok(What::Picture { width: 60_000, height: 60_000, frames: 1 }));
     assert!(matches!(o.look(&gif, (64, 64), true), Err(Fail::Huge)));
+}
+
+/// A moving picture that says how large it is and how large each of its frames is. They have one pixel in them.
+fn empty_gif(all: (u16, u16), each: (u16, u16), n: usize) -> Vec<u8> {
+    let size = |(w, h): (u16, u16)| [w.to_le_bytes(), h.to_le_bytes()].concat();
+    let mut b = [&b"GIF89a"[..], &size(all), &[0x80, 0, 0], &[0; 6]].concat();
+    for _ in 0..n {
+        b.extend([0x21, 0xf9, 4, 4, 5, 0, 0, 0, 0x2c, 0, 0, 0, 0]);
+        b.extend([&size(each)[..], &[0, 2, 2, 0x44, 1, 0]].concat());
+    }
+    b.push(0x3b);
+    b
+}
+
+fn a_tiny_file_takes_no_long_time() {
+    let o = opener();
+    // It goes on for as long as it can without anyone having to wait.
+    let small = o.look(&empty_gif((30, 20), (1, 1), 500), (100, 100), false).unwrap();
+    assert_eq!(small.len(), 500);
+    let large = o.look(&empty_gif((4000, 3000), (1, 1), 500), (100, 100), false).unwrap();
+    assert!((10..100).contains(&large.len()), "{}", large.len());
+    // Frames that are far larger than the picture, and one without any size.
+    let began = Instant::now();
+    for b in [empty_gif((10, 10), (60_000, 60_000), 50), empty_gif((44, 0), (10_000, 60_000), 50)] {
+        assert_eq!(o.look(&b, (100, 100), false), Err(Fail::Broken));
+        assert!(o.shrink(&b, 64).is_err());
+        let _ = o.ask(&b);
+    }
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
 }
 
 fn a_picture_is_cut_to_a_square() {

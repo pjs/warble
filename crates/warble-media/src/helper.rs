@@ -32,6 +32,9 @@ const BROKEN: u8 = 2;
 /// Pixels that all frames of a moving picture have together, at the size they are shown at.
 const MOVING: u64 = 120_000_000;
 
+/// Pixels that all frames have together at their own size. Shown small, a tiny file could otherwise go on for minutes.
+const WORK: u64 = 600_000_000;
+
 /// The way to the app.
 struct Pipe {
     from: Box<dyn Read + Send>,
@@ -170,7 +173,7 @@ pub(crate) fn junk(file: &[u8]) {
     }
     let size = file.len() as u64;
     for job in [
-        Job::Look { size, fit: (400, 300), most: 1 << 22 },
+        Job::Look { size, fit: (400, 300), most: 1 << 20 },
         Job::Shrink { size, side: 64 },
         Job::Ask { size },
         Job::Play { size, from: 0 },
@@ -210,6 +213,9 @@ fn size_of(b: &[u8]) -> Res<(ImageFormat, u32, u32, Orientation)> {
     let f = format_of(b).ok_or(BROKEN)?;
     let mut d = ImageReader::with_format(Cursor::new(b), f).into_decoder().map_err(broken)?;
     let (w, h) = d.dimensions();
+    if w == 0 || h == 0 {
+        return Err(BROKEN);
+    }
     let way = d.orientation().unwrap_or(Orientation::NoTransforms);
     let turned = matches!(
         way,
@@ -249,7 +255,14 @@ fn frames(b: &[u8], f: ImageFormat, pixels: u64) -> Option<image::Frames<'_>> {
     }
     let c = Cursor::new(b);
     match f {
-        ImageFormat::Gif => Some(GifDecoder::new(c).ok()?.into_frames()),
+        ImageFormat::Gif => {
+            let mut d = GifDecoder::new(c).ok()?;
+            // Each frame says how large it is, too. It takes room beside the picture so far and the one it becomes.
+            let mut limits = image::Limits::no_limits();
+            limits.max_alloc = Some(pixels * 4 * 3 + (256 << 10));
+            d.set_limits(limits).ok()?;
+            Some(d.into_frames())
+        }
         ImageFormat::WebP => {
             let d = WebPDecoder::new(c).ok()?;
             d.has_animation().then(|| d.into_frames())
@@ -274,7 +287,7 @@ fn look(host: &Host, size: u64, fit: (u32, u32), most: u64) -> Res<()> {
         let n = u64::from(i.width()) * u64::from(i.height());
         host.say(&Say::Image { width: i.width(), height: i.height(), ms, rgba: i.into_raw() }).map(|()| n)
     };
-    let (mut sent, mut count) = (0, 0);
+    let (mut sent, mut count, mut work) = (0, 0, 0);
     let mut held = None;
     for f in frames(&b, f, pixels).into_iter().flatten().map_while(Result::ok) {
         let (n, by) = f.delay().numer_denom_ms();
@@ -285,7 +298,8 @@ fn look(host: &Host, size: u64, fit: (u32, u32), most: u64) -> Res<()> {
             sent += send(i, ms)?;
             count += 1;
         }
-        if sent > MOVING {
+        work += pixels;
+        if sent > MOVING || work > WORK {
             break;
         }
     }
