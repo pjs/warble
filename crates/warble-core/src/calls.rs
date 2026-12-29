@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use warble_crypto::{Hash, pack};
+use warble_net::Link;
 use warble_sync::call::{Call, CallCx, CallMsg, CallOut};
 use warble_sync::log::What;
 
@@ -57,6 +58,8 @@ pub struct Calls {
     seen: VecDeque<Hash>,
     /// The large call that this device passes on for the others.
     host: Option<Hash>,
+    /// Whom this device only reaches through a public relay, as it last told each room. The others aren't in here.
+    far: HashMap<Hash, Vec<Hash>>,
     beats: u32,
 }
 
@@ -662,10 +665,10 @@ impl Node {
             if v.call != m.call.id || !m.call.who().contains(&d) {
                 continue;
             }
-            let Some(path) = self.path(&m.room, host, &d) else { continue };
+            let Some((path, far)) = self.path(&m.room, host, &d) else { continue };
             let who = self.known.get(&d).map_or(d, |k| k.person);
             let to = hears(&v, &own, &self.me.id);
-            let watches = v.watches.get(&self.me.id).filter(|_| own.shows.is_some() && !self.is_far(&m.room, host, &d));
+            let watches = v.watches.get(&self.me.id).filter(|_| own.shows.is_some() && !far);
             routes.push(Route {
                 to: d,
                 path,
@@ -684,29 +687,49 @@ impl Node {
         self.host_of(&m.room, &m.call.id).filter(|h| *h != self.me.device && self.net.link(h).is_some())
     }
 
-    /// The way to another device in the same call.
-    fn path(&self, room: &Hash, host: Option<Hash>, d: &Hash) -> Option<Path> {
-        let link = self.net.link(d);
+    /// The way to another device in the same call, and whether a public relay is part of it. Those carry no streams.
+    fn path(&self, room: &Hash, host: Option<Hash>, d: &Hash) -> Option<(Path, bool)> {
+        let p = self.places.get(room)?;
+        let is_far = |l: &Link, f: &Hash| l.is_public() || p.far.get(f).is_some_and(|(all, _)| all.contains(d));
         if let Some(h) = host.filter(|h| h != d) {
-            return Some(Path::Host(h));
+            return Some((Path::Host(h), self.net.link(&h).is_some_and(|l| is_far(&l, &h))));
         }
+        let link = self.net.link(d);
         if link.as_ref().is_some_and(|l| !l.is_relayed()) {
-            return Some(Path::Direct);
+            return Some((Path::Direct, false));
         }
-        // A member who passes it on is better than any relay, where one lost packet holds up the rest.
-        let mut all: Vec<Hash> = self.places.get(room)?.room.between(d).copied().filter(|f| self.may_pass(f)).collect();
-        all.sort_by_key(|f| (self.net.link(f).map(|l| (l.is_relayed(), l.rtt())), *f));
-        all.first().map(|f| Path::Via(*f)).or(link.map(|_| Path::Direct))
+        let between = p.room.between(d).filter(|f| self.may_pass(f));
+        let all = between.filter_map(|f| self.net.link(f).map(|l| (is_far(&l, f), l.is_relayed(), l.rtt(), *f)));
+        around(link.map(|l| l.is_public()), all)
     }
 
-    /// Whether only a public relay leads to a device. Those carry no streams.
+    /// Whether every way to a device needs a public relay.
     fn is_far(&self, room: &Hash, host: Option<Hash>, d: &Hash) -> bool {
-        let next = match self.path(room, host, d) {
-            Some(Path::Direct) => *d,
-            Some(Path::Via(f) | Path::Host(f)) => f,
-            None => return false,
-        };
-        self.net.link(&next).is_some_and(|l| l.is_public())
+        self.path(room, host, d).is_some_and(|(_, far)| far)
+    }
+
+    /// Those in voice in a room that this device only reaches through a public relay.
+    fn far_in(&self, room: &Hash) -> Vec<Hash> {
+        let all = self.talkers(room).into_iter().map(|(d, _)| d);
+        all.filter(|d| self.net.link(d).is_some_and(|l| l.is_public())).collect()
+    }
+
+    /// Tells a room who they are, if there are any or were some until now.
+    pub fn tell_far(&mut self, room: &Hash) {
+        let all = self.far_in(room);
+        let was = if all.is_empty() { self.calls.far.remove(room) } else { self.calls.far.insert(*room, all.clone()) };
+        if was.is_some() || !all.is_empty() {
+            self.signal(room, &Signal::Far(all), false);
+        }
+    }
+
+    pub fn on_far(&mut self, room: &Hash, from: Hash, all: Vec<Hash>) {
+        let Some(p) = self.places.get_mut(room) else { return };
+        let was = p.far.insert(from, (all.clone(), Instant::now())).map(|(was, _)| was).unwrap_or_default();
+        if was != all {
+            self.dirty.rooms.insert(*room);
+            self.set_routes();
+        }
     }
 
     /// Whether someone passes voices on for others.
@@ -760,12 +783,32 @@ impl Node {
                 }
             }
             self.run_for_host();
+            for r in self.places.keys().copied().collect::<Vec<_>>() {
+                if self.calls.far.get(&r).map_or(&[][..], |f| f) != self.far_in(&r) {
+                    self.tell_far(&r);
+                }
+            }
             if self.calls.mine.is_some() {
                 self.set_routes();
                 self.dirty.rooms.extend(self.calls.room());
             }
         }
         Ok(())
+    }
+}
+
+/// The best way to a device without a straight link, and whether a public relay is part of it. `own` says whether the link
+/// there goes over a public relay, if there is one. The others can pass things on: whether a public relay is part of the
+/// way over them, whether the link to them is relayed, and how long it takes.
+fn around(own: Option<bool>, others: impl Iterator<Item = (bool, bool, Duration, Hash)>) -> Option<(Path, bool)> {
+    let best = others.min();
+    match (best, own) {
+        // A member who passes it on is better than any relay, where one lost packet holds up the rest.
+        (Some((false, .., f)), _) => Some((Path::Via(f), false)),
+        // One who needs a public relay for it is only better than nothing.
+        (_, Some(public)) => Some((Path::Direct, public)),
+        (Some((true, .., f)), None) => Some((Path::Via(f), true)),
+        (None, None) => None,
     }
 }
 
@@ -777,4 +820,24 @@ fn hears(listener: &InVoice, talker: &InVoice, who: &Hash) -> [bool; 3] {
     let voice = listener.side == talker.side || talker.side.is_empty() && listener.hears;
     let room = listener.side.is_empty() || listener.hears;
     [there && voice, there && room, talker.shows.is_some() && listener.watches.contains_key(who)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_go_around_public_relays() {
+        let (a, b) = (Hash([1; 48]), Hash([2; 48]));
+        let ms = Duration::from_millis;
+        let way = |own, all: &[(bool, bool, Duration, Hash)]| around(own, all.iter().copied());
+        // The quickest member who can pass everything on.
+        assert_eq!(way(None, &[(false, false, ms(30), a), (false, false, ms(20), b)]), Some((Path::Via(b), false)));
+        assert_eq!(way(Some(true), &[(true, false, ms(5), a), (false, true, ms(90), b)]), Some((Path::Via(b), false)));
+        // One who only gets there over a public relay is no better than the link that is there already.
+        assert_eq!(way(Some(false), &[(true, false, ms(5), a)]), Some((Path::Direct, false)));
+        assert_eq!(way(Some(true), &[(true, false, ms(5), a)]), Some((Path::Direct, true)));
+        assert_eq!(way(None, &[(true, false, ms(5), a)]), Some((Path::Via(a), true)));
+        assert_eq!(way(None, &[]), None);
+    }
 }

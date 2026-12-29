@@ -65,6 +65,8 @@ pub struct Place {
     pub room: Room,
     pub kind: Kind,
     pub beats: HashMap<Hash, (Beat, Instant)>,
+    /// Whom each device in voice only reaches through a public relay.
+    pub far: HashMap<Hash, (Vec<Hash>, Instant)>,
     /// How many messages are on the screen, and around which one if not the newest.
     pub loaded: usize,
     pub around: Option<Hash>,
@@ -88,6 +90,7 @@ impl Place {
             room,
             kind,
             beats: HashMap::new(),
+            far: HashMap::new(),
             loaded: 60,
             around: None,
             new: None,

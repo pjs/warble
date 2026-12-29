@@ -74,7 +74,6 @@ fn is_quantum_safe(c: &Connection) -> bool {
     data.and_then(|d| d.negotiated_key_exchange_group) == Some(NamedGroup::X25519MLKEM768)
 }
 
-/// A value that only the two ends of this connection know.
 /// Lets an endpoint find others in the DHT and be found there. This looks up a few names first, which takes half a minute
 /// when no name server answers, and nothing at home may wait for that.
 fn join_dht(ep: &Endpoint, filter: AddrFilter) -> tokio::task::JoinHandle<()> {
@@ -92,6 +91,7 @@ fn join_dht(ep: &Endpoint, filter: AddrFilter) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// A value that only the two ends of this connection know.
 fn exporter(c: &Connection) -> Result<[u8; 32]> {
     let mut out = [0; 32];
     c.export_keying_material(&mut out, b"EXPORTER-warble", b"").map_err(|_| Error::Closed)?;
@@ -118,6 +118,32 @@ async fn read_frame(r: &mut RecvStream, most: usize) -> Result<Vec<u8>> {
 /// The public half of an address key, which is what others find a device by.
 pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
     *iroh::SecretKey::from_bytes(secret).public().as_bytes()
+}
+
+/// For tests, where all devices are on one computer: links that look as if they went over a public relay.
+#[cfg(feature = "pretend")]
+pub mod pretend {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use warble_crypto::Hash;
+
+    static FAR: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
+
+    pub fn set_far(a: Hash, b: Hash, yes: bool) {
+        let mut all = FAR.lock().expect("nobody panics here");
+        for pair in [[a, b], [b, a]] {
+            if yes {
+                all.insert(pair)
+            } else {
+                all.remove(&pair)
+            };
+        }
+    }
+
+    pub(crate) fn is_far(a: &Hash, b: &Hash) -> bool {
+        FAR.lock().expect("nobody panics here").contains(&[*a, *b])
+    }
 }
 
 /// Where `fuzz/` puts its junk in.

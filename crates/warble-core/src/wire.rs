@@ -101,6 +101,9 @@ pub enum Signal {
         text: String,
         options: Vec<String>,
     },
+    /// Those in voice that this device only reaches through a public relay, so it can't pass streams on to them. It
+    /// comes with every beat while there are any.
+    Far(Vec<Hash>),
 }
 
 /// One short update from a device, every half minute and whenever something changes.
