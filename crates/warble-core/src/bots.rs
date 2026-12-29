@@ -399,6 +399,7 @@ impl Node {
             machine: self.machine.clone(),
             bots: self.bots_dir.clone(),
             outside: self.outside,
+            crowd: self.crowd,
             port: 0,
             beside: true,
             program: folder,

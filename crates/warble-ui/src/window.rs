@@ -12,17 +12,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as Code, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Theme, Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::color::Color;
 use crate::css::Sheet;
 use crate::cx::{Ask, Cx, Edge, Key, Mods, Press};
-use crate::el::El;
+use crate::el::{El, Hole};
 use crate::geom::Point;
 use crate::gpu::Gpu;
 use crate::paint::Scene;
@@ -144,6 +145,11 @@ pub trait Program: Sized + 'static {
     fn focused(&mut self, window: &str, on: bool);
     /// The colour behind everything, seen while a window grows.
     fn back(&self, window: &str) -> Color;
+    /// Where the holes in a window are, each time that it is drawn, for whatever the system shows in them. One point is
+    /// this many of the system's own, which are pixels, except on a Mac.
+    fn holes(&mut self, _window: &str, _on: RawWindowHandle, _holes: &[Hole], _scale: f32) {}
+    /// The mouse went down in a window, and not in one of its holes.
+    fn pressed(&mut self, _window: &str) {}
     /// Makes everything larger or smaller.
     fn zoom(&self) -> f32 {
         1.0
@@ -194,6 +200,11 @@ struct Pane<P> {
     clicks: (Instant, Point, u8, Button),
     /// Where the mouse went down on something that moves the window, or pulls at this edge of it.
     pull: Option<(Point, Option<ResizeDirection>)>,
+    /// The edge of the window under the mouse, and whether a button went down anywhere else and is still down.
+    edge: Option<ResizeDirection>,
+    down: bool,
+    /// Whether there were holes in it last time.
+    holes: bool,
     files: Vec<PathBuf>,
     cursor: Cursor,
     focused: bool,
@@ -204,6 +215,15 @@ struct Pane<P> {
     untold: bool,
     /// When a window that floats has come to rest.
     rests: Option<f64>,
+    /// Since when it waits to be drawn.
+    waits: Option<Instant>,
+}
+
+impl<P> Pane<P> {
+    fn draw_soon(&mut self) {
+        self.waits.get_or_insert_with(Instant::now);
+        self.window.request_redraw();
+    }
 }
 
 /// Makes the system's bar at the top as tall as Warble's own, so that its three buttons stand in the middle.
@@ -211,7 +231,6 @@ struct Pane<P> {
 fn tall_bar(w: &Window) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSToolbar, NSView, NSWindowToolbarStyle};
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let (Some(main), Ok(h)) = (MainThreadMarker::new(), w.window_handle()) else { return };
     let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
     // SAFETY: the view lives as long as its window, which is borrowed here.
@@ -225,6 +244,9 @@ fn tall_bar(w: &Window) {
 /// How near to an edge of the screen a floating window has to be, and how far from it that it ends up.
 const NEAR: f32 = 56.0;
 const GAP: f32 = 16.0;
+
+/// How long a window may wait to be drawn before it goes ahead of the others.
+const LATE: Duration = Duration::from_millis(80);
 
 /// Where a window of this width goes that was let go at `x`, between `from` and `to`.
 fn snap(x: f32, w: f32, from: f32, to: f32) -> f32 {
@@ -315,6 +337,28 @@ fn cursor(c: Cursor) -> CursorIcon {
         Cursor::Grab => CursorIcon::Grab,
         Cursor::NotAllowed => CursorIcon::NotAllowed,
     }
+}
+
+/// Which edge of a window of this size a point is at. Everything is in pixels, and `k` is how many make up a point.
+fn edge_at(p: PhysicalPosition<f64>, size: PhysicalSize<u32>, k: f64) -> Option<ResizeDirection> {
+    use ResizeDirection::*;
+    // Corners are larger, because they are harder to hit.
+    let (near, corner) = (5.0 * k, 14.0 * k);
+    let (x, y) = (p.x, p.y);
+    let (x2, y2) = (f64::from(size.width) - x, f64::from(size.height) - y);
+    if x.min(y).min(x2).min(y2) >= near {
+        return None;
+    }
+    Some(match (x < corner, x2 < corner, y < corner, y2 < corner) {
+        (true, _, true, _) => NorthWest,
+        (_, true, true, _) => NorthEast,
+        (true, _, _, true) => SouthWest,
+        (_, true, _, true) => SouthEast,
+        _ if x < near => West,
+        _ if x2 < near => East,
+        _ if y < near => North,
+        _ => South,
+    })
 }
 
 fn edge(e: Edge) -> ResizeDirection {
@@ -512,6 +556,9 @@ impl<P: Program> Runner<P> {
             scene: Scene::new(1.0),
             clicks: (Instant::now(), Point::default(), 0, Button::Middle),
             pull: None,
+            edge: None,
+            down: false,
+            holes: false,
             files: Vec::new(),
             cursor: Cursor::Default,
             focused: false,
@@ -520,6 +567,7 @@ impl<P: Program> Runner<P> {
             typing: false,
             untold: true,
             rests: None,
+            waits: None,
             window,
         };
         self.panes.insert(name.to_owned(), pane);
@@ -610,7 +658,7 @@ impl<P: Program> Runner<P> {
         for p in self.panes.values_mut() {
             p.ui.stale = true;
             if p.spec.visible {
-                p.window.request_redraw();
+                p.draw_soon();
             }
         }
     }
@@ -650,8 +698,17 @@ impl<P: Program> Runner<P> {
     fn draw(&mut self, name: &str) {
         let now = self.now();
         let zoom = self.program.zoom();
+        if let Some(p) = self.panes.get_mut(name) {
+            p.waits = None;
+        }
         let Some((px, scale)) = self.look(name, now) else { return };
+        let all = self.program.windows();
         let Some(p) = self.panes.get_mut(name) else { return };
+        // What is to stay hidden must not be seen even in the first frame.
+        if !p.spec.hidden_from_capture && all.iter().any(|(n, s)| n == name && s.hidden_from_capture) {
+            p.spec.hidden_from_capture = true;
+            p.window.set_content_protected(true);
+        }
         p.ui.frame(now);
         let Some(gpu) = &mut self.gpu else { return };
         if (p.config.width, p.config.height) != (px.width, px.height) {
@@ -659,20 +716,20 @@ impl<P: Program> Runner<P> {
             p.surface.configure(&gpu.device, &p.config);
         }
         p.scene = Scene::new(scale);
-        p.ui.draw(&mut p.scene, now);
+        let holes = p.ui.draw(&mut p.scene, now);
         use wgpu::CurrentSurfaceTexture as Got;
         let frame = match p.surface.get_current_texture() {
             Got::Success(f) | Got::Suboptimal(f) => f,
             Got::Outdated | Got::Validation => {
                 p.surface.configure(&gpu.device, &p.config);
-                p.window.request_redraw();
+                p.draw_soon();
                 return;
             }
             Got::Lost => {
                 if let Ok(s) = gpu.instance.create_surface(p.window.clone()) {
                     s.configure(&gpu.device, &p.config);
                     p.surface = s;
-                    p.window.request_redraw();
+                    p.draw_soon();
                 }
                 return;
             }
@@ -711,7 +768,16 @@ impl<P: Program> Runner<P> {
         }
         if p.ui.cursor != p.cursor {
             p.cursor = p.ui.cursor;
-            p.window.set_cursor(cursor(p.cursor));
+            if p.edge.is_none() {
+                p.window.set_cursor(cursor(p.cursor));
+            }
+        }
+        if p.holes || !holes.is_empty() {
+            p.holes = !holes.is_empty();
+            let scale = if cfg!(target_os = "macos") { zoom } else { scale };
+            if let Ok(h) = p.window.window_handle() {
+                self.program.holes(name, h.as_raw(), &holes, scale);
+            }
         }
     }
 
@@ -830,10 +896,10 @@ impl<P: Program> Runner<P> {
         self.asks(name);
         if self.panes.get(name).is_some_and(|p| p.ui.stale) {
             self.refresh();
-        } else if let Some(p) = self.panes.get(name)
+        } else if let Some(p) = self.panes.get_mut(name)
             && p.ui.due(now).is_some_and(|d| d <= now)
         {
-            p.window.request_redraw();
+            p.draw_soon();
         }
         if let Some(p) = self.panes.get_mut(name)
             && p.ui.cursor != p.cursor
@@ -873,9 +939,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
         let now = self.now();
-        for p in self.panes.values() {
+        for p in self.panes.values_mut() {
             if p.spec.visible && !p.covered && p.ui.due(now).is_some_and(|d| d <= now) {
-                p.window.request_redraw();
+                p.draw_soon();
             }
         }
     }
@@ -887,9 +953,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 self.refresh();
             }
             Signal::Paint => {
-                for p in self.panes.values() {
-                    if p.spec.visible && !p.covered {
-                        p.window.request_redraw();
+                for p in self.panes.values_mut() {
+                    if p.spec.visible && !p.covered && p.scene.video {
+                        p.draw_soon();
                     }
                 }
             }
@@ -925,6 +991,14 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::RedrawRequested => {
                 self.draw(&name);
                 self.asks(&name);
+                // Windows asks for the topmost window first, every time. With a video in it that takes long to draw, the
+                // others would never get their turn.
+                let late = |p: &Pane<P>| p.waits.is_some_and(|t| t.elapsed() > LATE);
+                let other = self.panes.iter().filter(|(_, p)| late(p)).min_by_key(|(_, p)| p.waits);
+                if let Some(name) = other.map(|(n, _)| n.clone()) {
+                    self.draw(&name);
+                    self.asks(&name);
+                }
             }
             WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
                 p.ui.dirty = true;
@@ -941,7 +1015,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) => self.refresh(),
             WindowEvent::Occluded(c) => {
                 p.covered = c;
-                p.window.request_redraw();
+                p.draw_soon();
             }
             WindowEvent::CloseRequested => {
                 self.program.close(&name);
@@ -949,6 +1023,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             }
             WindowEvent::Focused(on) => {
                 p.focused = on;
+                p.ui.awake = on;
                 if !on {
                     self.input(&name, Event::Away);
                 }
@@ -958,7 +1033,22 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::CursorMoved { position, .. } => {
                 let at = position.to_logical::<f32>(scale);
                 let at = Point::new(at.x, at.y);
+                // A Mac has edges to pull at outside of the window. Elsewhere they go with the system's bar, which Warble's
+                // windows don't have.
+                let pulls = !cfg!(target_os = "macos")
+                    && p.spec.edges == Edges::Own
+                    && !p.down
+                    && !p.window.is_maximized()
+                    && p.window.fullscreen().is_none();
+                let edge = pulls.then(|| edge_at(position, p.window.inner_size(), p.window.scale_factor())).flatten();
+                if edge != p.edge {
+                    p.edge = edge;
+                    p.window.set_cursor(edge.map_or_else(|| cursor(p.cursor), CursorIcon::from));
+                }
                 self.pull(&name, Some(at));
+                if edge.is_some() {
+                    return self.input(&name, Event::Leave);
+                }
                 self.input(&name, Event::Move(at));
             }
             WindowEvent::CursorLeft { .. } => self.input(&name, Event::Leave),
@@ -969,6 +1059,14 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     MouseButton::Middle => Button::Middle,
                     _ => return,
                 };
+                if let Some(e) = p.edge.filter(|_| b == Button::Left && state == ElementState::Pressed) {
+                    p.pull = Some((Point::new(f32::MIN, f32::MIN), Some(e)));
+                    return self.pull(&name, None);
+                }
+                p.down = state == ElementState::Pressed;
+                if p.down && p.holes {
+                    self.program.pressed(&name);
+                }
                 if state == ElementState::Released {
                     p.pull = None;
                     return self.input(&name, Event::Up(b));
@@ -1063,5 +1161,24 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         } else {
             ControlFlow::Wait
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_edge_to_pull_at() {
+        use ResizeDirection::*;
+        let at = |x: f64, y: f64| edge_at(PhysicalPosition::new(x, y), PhysicalSize::new(800, 600), 1.0);
+        assert_eq!(at(400.0, 300.0), None);
+        assert_eq!(at(10.0, 10.0), None, "only the very edge counts, also at a corner");
+        assert_eq!((at(2.0, 300.0), at(798.0, 300.0)), (Some(West), Some(East)));
+        assert_eq!((at(400.0, 0.0), at(400.0, 599.0)), (Some(North), Some(South)));
+        assert_eq!((at(12.0, 1.0), at(799.0, 8.0)), (Some(NorthWest), Some(NorthEast)));
+        assert_eq!((at(1.0, 590.0), at(790.0, 598.0)), (Some(SouthWest), Some(SouthEast)));
+        // On a sharper screen, the same place has more pixels.
+        assert_eq!(edge_at(PhysicalPosition::new(8.0, 300.0), PhysicalSize::new(800, 600), 2.0), Some(West));
     }
 }

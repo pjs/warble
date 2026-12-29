@@ -9,6 +9,11 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text::Layout;
 
+/// How long the caret is shown, and then hidden, while it blinks.
+const BLINK: f64 = 0.53;
+/// It stays on after this many of those, so a window that nobody uses stands still.
+const BLINKS: f64 = 20.0;
+
 /// How far a movement or a deletion goes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -48,6 +53,15 @@ impl Edit {
             self.anchor = text.len();
             self.typing = false;
         }
+    }
+
+    /// Whether the caret shows, and when that changes.
+    pub fn blinks(&self, now: f64) -> (bool, Option<f64>) {
+        let n = ((now - self.touched) / BLINK).floor();
+        if n >= BLINKS {
+            return (true, None);
+        }
+        (n.rem_euclid(2.0) == 0.0, Some(self.touched + (n + 1.0) * BLINK))
     }
 
     pub fn range(&self) -> Range<usize> {
@@ -227,6 +241,21 @@ mod tests {
         assert_eq!(e.text, "hello wow");
         assert!(e.delete(true, Step::Word));
         assert_eq!(e.text, "hello ");
+    }
+
+    #[test]
+    fn stops_blinking() {
+        let mut e = Edit { touched: 5.0, ..Edit::default() };
+        let (mut now, mut shown) = (5.0, vec![]);
+        while let (on, Some(next)) = e.blinks(now) {
+            shown.push(on);
+            assert!(next > now);
+            now = next + 1e-6;
+        }
+        assert_eq!(shown, [true, false].repeat(10));
+        assert_eq!(e.blinks(now), (true, None));
+        e.touched = now;
+        assert!(e.blinks(now + 0.6).1.is_some());
     }
 
     #[test]

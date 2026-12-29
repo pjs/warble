@@ -379,8 +379,11 @@ fn hang_up(label: String, tip: String) -> El<App> {
     button("leave").label(label).tip(tip).kid(ic("phone-off", 16.0)).click(|a, _| a.leave())
 }
 
-/// A blocked mic says so, with the way to fix it right there.
+/// A blocked mic says so, with the way to fix it right there. A missing one only says so.
 fn mic_row(a: &App) -> Option<El<App>> {
+    if a.mics.is_empty() && !a.mic_blocked {
+        return Some(div("shr bad").role("status").kid(span("f1 el").kid(t!("No microphone found"))));
+    }
     a.mic_blocked.then(|| {
         let text = if a.call.is_some() { t!("They can’t hear you") } else { t!("Nobody can hear you") };
         div("shr bad")
@@ -480,6 +483,8 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
     let muted = a.mute || a.deaf;
     let label = if bad {
         t!("Your mic is blocked")
+    } else if a.mics.is_empty() {
+        t!("No microphone found")
     } else if muted {
         t!("Unmute")
     } else {

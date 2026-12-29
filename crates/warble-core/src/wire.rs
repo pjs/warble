@@ -124,6 +124,15 @@ pub struct Beat {
     pub notice: u64,
 }
 
+/// How someone wants to have a stream.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Want {
+    /// The best size.
+    pub level: u8,
+    /// The formats they can play apart from H.264, with one bit for each.
+    pub plays: u8,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InVoice {
     pub call: Hash,
@@ -134,11 +143,12 @@ pub struct InVoice {
     pub mute: bool,
     pub deaf: bool,
     pub shows: Option<Showing>,
-    /// Whose streams, and in which size.
-    pub watches: BTreeMap<Hash, u8>,
+    pub watches: BTreeMap<Hash, Want>,
     /// Only there to watch.
     pub watching: bool,
     /// In a side room, with the room's voice quietly underneath.
     pub hears: bool,
+    /// Sending to everyone is too much for their line, so one member should do it for the whole call.
+    pub weak: bool,
     pub since: i64,
 }

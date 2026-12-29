@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
-//! From pictures to H.264 and back.
+//! From pictures to H.264 or AV1, and back.
 
 use std::ffi::{c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use openh264_sys2 as h264;
 use openh264_sys2::API;
 
-use crate::{Picture, Res};
+use crate::{Picture, Res, av1};
 
-/// How a frame is packed. Every Warble reads H.264, so that is what is sent.
+/// How a frame is packed. Every Warble plays H.264.
 pub const H264: u8 = 1;
+/// The same picture in much less data, but only newer graphics cards can make it.
+pub const AV1: u8 = 2;
+
+/// What someone can play apart from H.264, with one bit for each format.
+pub type Plays = u8;
+pub const PLAYS_AV1: Plays = 1;
+/// What this Warble plays.
+pub const PLAYS: Plays = PLAYS_AV1;
 
 /// What an encoder is to make.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +37,9 @@ pub struct Plan {
 pub type Made = (bool, Vec<u8>);
 
 pub trait Encode: Send {
+    fn codec(&self) -> u8 {
+        H264
+    }
     /// Encodes a picture taken at `at` milliseconds. Some encoders give a frame only after the next picture.
     fn encode(&mut self, p: &Picture, key: bool, at: u32) -> Res<Option<Made>>;
     fn rate(&mut self, kbps: u32);
@@ -39,30 +51,68 @@ pub trait Decode: Send {
     fn decode(&mut self, b: &[u8], to: &mut Picture) -> Res<bool>;
 }
 
-/// The best encoder this computer has. `safe` leaves the graphics card out.
-pub fn encoder(plan: Plan, safe: bool) -> Res<Box<dyn Encode>> {
-    #[cfg(all(feature = "capture", any(windows, target_os = "macos")))]
-    if !safe && !BROKEN.load(Relaxed) {
-        match crate::sys::encoder(plan).and_then(|e| prove(e, plan)) {
-            Ok(e) => return Ok(e),
-            Err(e) => {
-                tracing::info!("the graphics card can't encode this: {e}");
-                BROKEN.store(true, Relaxed);
+/// How much of the data that H.264 needs is enough for the same picture.
+pub fn rate(codec: u8, kbps: u32) -> u32 {
+    if codec == AV1 { kbps * 6 / 10 } else { kbps }
+}
+
+static CARD_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the graphics card may encode. It counts for every encoder that is made from now on.
+pub fn use_card(yes: bool) {
+    CARD_OFF.store(!yes, Relaxed);
+}
+
+fn has_card() -> bool {
+    CARD && !CARD_OFF.load(Relaxed)
+}
+
+/// The best format for people who can play all of `plays`, as far as is known about this computer.
+pub fn best(plays: Plays) -> u8 {
+    if has_card() && plays & PLAYS_AV1 != 0 && !is_broken(AV1) && cfg!(windows) { AV1 } else { H264 }
+}
+
+/// The best encoder this computer has for people who can play all of `plays`. `safe` leaves the graphics card out.
+pub fn encoder(plan: Plan, plays: Plays, safe: bool) -> Res<Box<dyn Encode>> {
+    for codec in [best(plays), H264] {
+        if has_card() && !safe && !is_broken(codec) {
+            let plan = Plan { kbps: rate(codec, plan.kbps), ..plan };
+            match card(plan, codec).and_then(|e| prove(e, plan)) {
+                Ok(e) => return Ok(e),
+                Err(e) => {
+                    let name = if codec == AV1 { "AV1" } else { "H.264" };
+                    tracing::info!("the graphics card can't make {name}: {e}");
+                    broke(codec);
+                }
             }
         }
     }
-    let _ = safe;
     Ok(Box::new(Encoder::new(plan)?))
 }
 
-/// The graphics card failed once, so it isn't asked again until Warble starts anew.
+/// Whether there is a way to the graphics card here.
+const CARD: bool = cfg!(all(feature = "capture", any(windows, target_os = "macos")));
+
 #[cfg(all(feature = "capture", any(windows, target_os = "macos")))]
-static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(all(feature = "capture", any(windows, target_os = "macos")))]
-use std::sync::atomic::Ordering::Relaxed;
+use crate::sys::encoder as card;
+
+#[cfg(not(all(feature = "capture", any(windows, target_os = "macos"))))]
+fn card(_: Plan, _: u8) -> Res<Box<dyn Encode>> {
+    Err("there is no way to it".into())
+}
+
+/// The formats that the graphics card failed at once. It isn't asked for them again until Warble starts anew.
+static BROKEN: AtomicU8 = AtomicU8::new(0);
+
+pub fn is_broken(codec: u8) -> bool {
+    BROKEN.load(Relaxed) & 1 << codec != 0
+}
+
+pub fn broke(codec: u8) {
+    BROKEN.fetch_or(1 << codec, Relaxed);
+}
 
 /// Drivers differ a lot, so an encoder has to show that every Warble can read what it makes.
-#[cfg_attr(not(all(feature = "capture", any(windows, target_os = "macos"))), allow(dead_code))]
 fn prove(mut e: Box<dyn Encode>, plan: Plan) -> Res<Box<dyn Encode>> {
     let mut p = Picture::new(plan.size.0, plan.size.1);
     let (w, h) = (p.width as usize, p.height as usize);
@@ -70,14 +120,15 @@ fn prove(mut e: Box<dyn Encode>, plan: Plan) -> Res<Box<dyn Encode>> {
         *y = 30 + (i % w * 180 / w) as u8;
     }
     p.planes[1][..w / 2 * (h / 4)].fill(170);
-    let (mut d, mut q) = (Decoder::new()?, Picture::default());
+    let mut d = decoder(e.codec()).ok_or("nobody plays that")??;
+    let mut q = Picture::default();
     for t in 0..4 {
         let whole = t % 2 == 0;
         let (key, b) = e.encode(&p, whole, t * 1000 / plan.fps)?.ok_or("it gave nothing")?;
         if whole && !key {
             return Err("it didn't start anew".into());
         }
-        if !d.decode(&b, &mut q)? || (q.width, q.height) != (p.width, p.height) {
+        if !d.decode(&b, &mut q)? || !q.cut(p.width, p.height) {
             return Err("nobody could read it".into());
         }
     }
@@ -87,8 +138,13 @@ fn prove(mut e: Box<dyn Encode>, plan: Plan) -> Res<Box<dyn Encode>> {
     }
 }
 
-pub fn decoder() -> Res<Box<dyn Decode>> {
-    Ok(Box::new(Decoder::new()?))
+/// What plays a format, or nothing if this computer can't.
+pub fn decoder(codec: u8) -> Option<Res<Box<dyn Decode>>> {
+    match codec {
+        H264 => Some(Decoder::new().map(|d| Box::new(d) as _)),
+        AV1 if !av1::stopped() => Some(av1::Decoder::new().map(|d| Box::new(d) as _)),
+        _ => None,
+    }
 }
 
 fn ok(what: &str, code: impl Into<i64>) -> Res<()> {
@@ -274,7 +330,7 @@ impl Decoder {
 }
 
 /// The largest picture that is taken from someone else.
-const MOST: (c_int, c_int) = (4096, 2304);
+pub const MOST: (c_int, c_int) = (4096, 2304);
 
 impl Decode for Decoder {
     fn decode(&mut self, b: &[u8], to: &mut Picture) -> Res<bool> {
@@ -288,30 +344,40 @@ impl Decode for Decoder {
         }
         // SAFETY: a finished picture has this part of the union.
         let s = unsafe { about.UsrData.sSystemBuffer };
-        let (w, h) = (s.iWidth, s.iHeight);
-        let small = w <= MOST.0 && h <= MOST.1 || w <= MOST.1 && h <= MOST.0;
-        if w < 2 || h < 2 || !small || s.iStride[0] < w || s.iStride[1] < w / 2 {
-            return Err(format!("a picture of {w} by {h}"));
-        }
-        let (w, h) = (w as usize & !1, h as usize & !1);
-        *to = Picture {
-            width: w as u32,
-            height: h as u32,
-            planes: std::array::from_fn(|i| {
-                let (w, h, stride) = if i == 0 { (w, h, s.iStride[0]) } else { (w / 2, h / 2, s.iStride[1]) };
-                let mut plane = Vec::with_capacity(w * h);
-                for y in 0..h {
-                    // SAFETY: the decoder's planes have this many lines of this length.
-                    plane.extend_from_slice(unsafe {
-                        std::slice::from_raw_parts(planes[i].add(y * stride as usize), w)
-                    });
-                }
-                plane
-            }),
-            strides: [w as u32, w as u32 / 2, w as u32 / 2],
-        };
+        let strides = [s.iStride[0], s.iStride[1], s.iStride[1]].map(|n| n as isize);
+        // SAFETY: the decoder keeps the picture until it gets the next frame.
+        *to = unsafe { copy((s.iWidth, s.iHeight), planes.map(<*mut u8>::cast_const), strides)? };
         Ok(true)
     }
+}
+
+/// Copies a picture out of a decoder, without what is between its lines.
+///
+/// # Safety
+/// The planes must have as many lines as the picture says, each as long as its stride.
+pub unsafe fn copy((w, h): (c_int, c_int), planes: [*const u8; 3], strides: [isize; 3]) -> Res<Picture> {
+    let small = w <= MOST.0 && h <= MOST.1 || w <= MOST.1 && h <= MOST.0;
+    let long = strides[0] >= w as isize && strides[1..].iter().all(|s| *s >= w as isize / 2);
+    if w < 2 || h < 2 || !small || !long || planes.iter().any(|p| p.is_null()) {
+        return Err(format!("a picture of {w} by {h}"));
+    }
+    let (w, h) = (w as usize & !1, h as usize & !1);
+    Ok(Picture {
+        width: w as u32,
+        height: h as u32,
+        planes: std::array::from_fn(|i| {
+            let (w, h) = if i == 0 { (w, h) } else { (w / 2, h / 2) };
+            let mut plane = Vec::with_capacity(w * h);
+            for y in 0..h {
+                // SAFETY: the caller promises that this line is there.
+                plane.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(planes[i].offset(y as isize * strides[i]), w)
+                });
+            }
+            plane
+        }),
+        strides: [w as u32, w as u32 / 2, w as u32 / 2],
+    })
 }
 
 impl Drop for Decoder {
@@ -380,7 +446,7 @@ mod tests {
     fn an_encoder_has_to_prove_itself() {
         let plan = Plan { size: (320, 180), fps: 30, kbps: 800, text: false };
         assert!(prove(Box::new(Encoder::new(plan).unwrap()), plan).is_ok());
-        assert!(encoder(plan, false).is_ok());
+        assert!(encoder(plan, PLAYS, false).is_ok());
         let wrong = Plan { size: (160, 90), ..plan };
         assert!(prove(Box::new(Encoder::new(wrong).unwrap()), plan).is_err());
     }

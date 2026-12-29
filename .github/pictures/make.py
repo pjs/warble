@@ -26,11 +26,77 @@ DOWNLOAD = '<path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 
 LOCK = '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
 LINES = 'fill="none" stroke-linecap="round" stroke-linejoin="round"'
 
+# Those that begin with `page` are GitHub's own.
 LOOKS = {
-    "": dict(ink="#0d0d0d", on="#fff", soft="#c9c7c0", text="#52514e", line="#0b0b0b1f", good="#3f8f3a", node="#fff"),
-    "-dark": dict(
-        ink="#f3f1ea", on="#1b1a19", soft="#5b5952", text="#c0bdb3", line="#f3f1ea29", good="#6cb564", node="#0d1117"
+    "": dict(
+        ink="#0d0d0d",
+        on="#fff",
+        soft="#c9c7c0",
+        text="#52514e",
+        line="#0b0b0b1f",
+        good="#3f8f3a",
+        node="#fff",
+        card="#fbfbf9",
+        page="#fff",
+        page_ink="#1f2328",
+        page_text="#59636e",
     ),
+    "-dark": dict(
+        ink="#f3f1ea",
+        on="#1b1a19",
+        soft="#5b5952",
+        text="#c0bdb3",
+        line="#f3f1ea29",
+        good="#6cb564",
+        node="#0d1117",
+        card="#161b22",
+        page="#0d1117",
+        page_ink="#f0f6fc",
+        page_text="#9198a1",
+    ),
+}
+
+# A README on GitHub is this wide on a computer, and about this wide on a phone, where a picture of its own is shown.
+WIDE, NARROW = 830, 360
+
+STEPS = [
+    ("Make a room", "Install Warble, pick a name for yourself and create a room."),
+    ("Send the link", "Drop the invite in any chat. It opens Warble, or shows where to get it."),
+    ("Press Join", "You’re in the room’s voice, with echo and background noise cleaned up."),
+]
+WAYS = [
+    (["Alice", "Bob"], "1. Straight to each other", "What Warble tries first, at home or across the internet."),
+    (
+        ["Alice", "Carol", "Bob"],
+        "2. Through a friend",
+        "If two routers won’t connect, someone else in the room passes it along.",
+    ),
+    (
+        ["Alice", "Relay", "Bob"],
+        "3. Through a relay",
+        "The last resort. A public relay carries it and can’t read any of it.",
+    ),
+]
+# What stands under the pictures of each pair.
+FEATURES = {
+    "talk": [
+        (
+            "Voice chat",
+            "Low-latency voice you can hop in and out of. Split off into a side room when a few of you queue up.",
+        ),
+        (
+            "Screen sharing",
+            "Share a game or your whole screen, with sound, at 1080p and 60 fps or higher. Pop a friend’s out over"
+            " your game.",
+        ),
+    ],
+    "write": [
+        (
+            "Text chat",
+            "Pictures, files of any size, replies, reactions and search. It’s all still there next week.",
+        ),
+        ("Bots", "Polls, dice rolls, music, or something only your group would want. They run on your own PC."),
+    ],
 }
 
 FACES = {
@@ -49,6 +115,7 @@ def version():
 
 def svg(width, height, body, label=""):
     says = f' role="img" aria-label="{label}"' if label else ""
+    height = f"{height:g}"
     size = f'width="{width}" height="{height}" viewBox="0 0 {width} {height}"'
     return f'<svg xmlns="http://www.w3.org/2000/svg" {size}{says}>{body}</svg>\n'
 
@@ -56,7 +123,7 @@ def svg(width, height, body, label=""):
 class Letters:
     """Draws words with one weight of one of Warble's fonts."""
 
-    def __init__(self, file, **axes):
+    def __init__(self, name, file, **axes):
         from fontTools.ttLib import TTFont
         from fontTools.varLib.instancer import instantiateVariableFont
 
@@ -66,6 +133,7 @@ class Letters:
         self.glyphs = self.font.getGlyphSet()
         self.names = self.font.getBestCmap()
         self.em = self.font["head"].unitsPerEm
+        self.name, self.used = name, set()
 
     def width(self, words, size, space=0.0):
         return sum(self.glyphs[self.names[ord(c)]].width * size / self.em + space for c in words)
@@ -84,6 +152,50 @@ class Letters:
             x += glyph.width * by + space
         return f'<path fill="{fill}" d="{pen.getCommands()}"/>'
 
+    def lines(self, words, size, room):
+        """Breaks words into lines that fit."""
+        out = [""]
+        for w in words.split():
+            longer = f"{out[-1]} {w}".strip()
+            if self.width(longer, size) <= room:
+                out[-1] = longer
+            else:
+                out.append(w)
+        # A word alone at the end gets company.
+        if len(out) > 1 and " " not in out[-1] and out[-2].count(" ") > 1:
+            rest, last = out[-2].rsplit(" ", 1)
+            if self.width(f"{last} {out[-1]}", size) <= room:
+                out[-2:] = [rest, f"{last} {out[-1]}"]
+        return out
+
+    def write(self, words, x, y, size, high, room, fill):
+        """Draws lines of words from `y` down. Gives back where they end."""
+        out, by = "", size / self.em
+        for line in self.lines(words, size, room):
+            # Where a browser would put the letters in a line this high.
+            out += f'<g fill="{fill}" transform="translate({x:g} {y + high / 2 + size * 0.34:g}) scale({by:g} {-by:g})">'
+            at = 0
+            for c in map(ord, line):
+                if c != 32:
+                    out += f'<use href="#{self.name}{c}" x="{at:g}"/>'
+                    self.used.add(c)
+                at += self.glyphs[self.names[c]].width
+            out += "</g>"
+            y += high
+        return out, y
+
+    def shapes(self):
+        """The letters that were written since the last time, each of them once."""
+        from fontTools.pens.svgPathPen import SVGPathPen
+
+        out = ""
+        for c in sorted(self.used):
+            pen = SVGPathPen(self.glyphs, ntos=lambda n: f"{n:.0f}")
+            self.glyphs[self.names[c]].draw(pen)
+            out += f'<path id="{self.name}{c}" d="{pen.getCommands()}"/>'
+        self.used = set()
+        return out
+
 
 def title(look, serif):
     mark = f'<path transform="translate(24 -12) scale(2)" d="{MARK}" stroke="{look["ink"]}" stroke-width="3" {LINES}/>'
@@ -94,12 +206,13 @@ def button(look, name, needs, bold, plain):
     icon = f'<g transform="translate(18 19) scale(.9167)" stroke="{look["on"]}" stroke-width="1.75" {LINES}>{DOWNLOAD}</g>'
     words = bold.draw(name, 52, 28, 17, look["on"]) + plain.draw(needs, 52, 45, 13, look["soft"])
     box = f'<rect width="204" height="60" rx="10" fill="{look["ink"]}"/>'
-    return svg(204, 60, box + icon + words, f"Download for {name}")
+    # GitHub has no gaps between pictures, so each brings its own.
+    return svg(216, 72, f'<g transform="translate(6 6)">{box}{icon}{words}</g>', f"Download for {name}")
 
 
-def way(look, stops, plain):
+def way(look, stops, wide, plain):
     """Two friends, what is between them, and something on its way."""
-    wide, body, dots = 264, "", ""
+    body, dots = "", ""
     at = [24 + i * (wide - 48) / (len(stops) - 1) for i in range(len(stops))]
     relay = "Relay" in stops
     color = look["text"] if relay else look["good"]
@@ -119,17 +232,81 @@ def way(look, stops, plain):
                 f" {LINES}>{LOCK}</g>"
             )
         else:
-            body += (
-                f'<g transform="translate({x - 22:g} 0) scale(1.1)"><clipPath id="{who}"><circle cx="20" cy="20" r="20"/>'
-                f'</clipPath><g clip-path="url(#{who})">{FACES[who]}</g></g>'
-            )
+            body += f'<g transform="translate({x - 22:g} 0) scale(1.1)" clip-path="url(#face)">{FACES[who]}</g>'
         body += plain.draw(who, x, 62, 13, look["text"], middle=True)
+    return body + dots
+
+
+def written(width, height, body, *letters):
+    return svg(width, height, "<defs>" + "".join(a.shapes() for a in letters) + "</defs>" + body)
+
+
+def ways(look, phone, bold, plain):
+    """The three ways to connect, beside each other or one below the other."""
+    gap, side = 12, 18
+    wide = NARROW if phone else (WIDE - 2 * gap) / 3
+    inside = wide - 2 * side
+    cards, high = [], []
+    for stops, name, words in WAYS:
+        text, y = bold.write(name, side, 104, 16, 22, inside, look["ink"])
+        more, y = plain.write(words, side, y + 4, 14, 20, inside, look["text"])
+        cards.append(f'<g transform="translate({side} 20)">{way(look, stops, inside, plain)}</g>{text}{more}')
+        high.append(y + 18)
+    if not phone:
+        high = [max(high)] * 3
+    body, x, y = "", 0, 0
+    for card, h in zip(cards, high):
+        box = f'<rect x=".5" y=".5" width="{wide - 1:.2f}" height="{h - 1:g}" rx="11.5"'
+        body += f'<g transform="translate({x:.2f} {y:g})">{box} fill="{look["card"]}" stroke="{look["line"]}"/>{card}</g>'
+        if phone:
+            y += h + gap
+        else:
+            x += wide + gap
     style = (
         "<style>.dot{opacity:0;animation:go 2.2s cubic-bezier(.45,.05,.55,.95) infinite}"
         "@keyframes go{0%{transform:none;opacity:0}8%,42%{opacity:1}50%,to{transform:translateX(var(--far));opacity:0}}"
         "@media(prefers-reduced-motion:reduce){.dot{animation:none}}</style>"
+        '<clipPath id="face"><circle cx="20" cy="20" r="20"/></clipPath>'
     )
-    return svg(wide, 68, style + body + dots, " to ".join(stops))
+    return written(NARROW if phone else WIDE, sum(high) + 2 * gap if phone else high[0], style + body, bold, plain)
+
+
+def steps(look, phone, serif, bold, plain):
+    """How to begin, in three steps."""
+    gap = 24
+    wide = NARROW if phone else (WIDE - 2 * gap) / 3
+    # On a phone the number stands beside the words.
+    left = 44 if phone else 0
+    body, end = "", 0
+    for i, (name, words) in enumerate(STEPS):
+        x, y = (left, end) if phone else (i * (wide + gap), 0)
+        body += serif.draw(str(i + 1), x - left, y + 29, 32, look["page_text"])
+        text, y = bold.write(name, x, y + (6 if phone else 44), 17 if phone else 16, 24, wide - left, look["page_ink"])
+        more, y = plain.write(words, x, y + 4, 16 if phone else 15, 22, wide - left, look["page_text"])
+        body += text + more
+        end = y + 20 if phone else max(end, y)
+    if phone:
+        end -= 20
+    return written(NARROW if phone else WIDE, end + 4, behind(look, phone) + body, bold, plain)
+
+
+def features(look, phone, pair, bold, plain):
+    """What stands under two pictures that stand beside each other."""
+    wide = NARROW if phone else WIDE
+    gap = 8.8 if phone else 20
+    body, end = "", 0
+    for i, (name, words) in enumerate(pair):
+        x = i * (wide + gap) / 2
+        text, y = bold.write(name, x, 4, 16, 24, (wide - gap) / 2, look["page_ink"])
+        more, y = plain.write(words, x, y + 2, 14 if phone else 15, 19 if phone else 22, (wide - gap) / 2, look["page_text"])
+        body += text + more
+        end = max(end, y)
+    return written(wide, end + 4, behind(look, phone) + body, bold, plain)
+
+
+def behind(look, phone):
+    """GitHub may show the wrong one of a phone's pictures to those who chose their own look, and it stays readable."""
+    return f'<rect width="100%" height="100%" fill="{look["page"]}"/>' if phone else ""
 
 
 def badge(name, value):
@@ -163,16 +340,19 @@ def main():
             if (HERE / name).read_text() != new:
                 sys.exit(f"{name} is out of date. Run .github/pictures/make.py")
         return
-    serif = Letters("WarbleSerif.ttf", wght=500)
-    plain, bold = Letters("HankenGrotesk.ttf", wght=400), Letters("HankenGrotesk.ttf", wght=600)
+    serif = Letters("s", "WarbleSerif.ttf", wght=500)
+    plain, bold = Letters("p", "HankenGrotesk.ttf", wght=400), Letters("b", "HankenGrotesk.ttf", wght=600)
     files = badges()
     for end, look in LOOKS.items():
         files[f"title{end}.svg"] = title(look, serif)
         for name, needs in [("Windows", "11 or later"), ("macOS", "15 or later"), ("Linux", "AppImage or .deb")]:
             files[f"{name.lower()}{end}.svg"] = button(look, name, needs, bold, plain)
-        files[f"direct{end}.svg"] = way(look, ["Alice", "Bob"], plain)
-        files[f"friend{end}.svg"] = way(look, ["Alice", "Carol", "Bob"], plain)
-        files[f"relay{end}.svg"] = way(look, ["Alice", "Relay", "Bob"], plain)
+        for phone in [False, True]:
+            to = ("-phone" if phone else "") + end
+            files[f"steps{to}.svg"] = steps(look, phone, serif, bold, plain)
+            files[f"ways{to}.svg"] = ways(look, phone, bold, plain)
+            for name, pair in FEATURES.items():
+                files[f"{name}{to}.svg"] = features(look, phone, pair, bold, plain)
     for name, text in files.items():
         (HERE / name).write_text(text)
 

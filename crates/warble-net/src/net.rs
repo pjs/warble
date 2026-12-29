@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use iroh::address_lookup::AddrFilter;
+use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
@@ -49,8 +49,8 @@ pub struct Options {
     pub key: Key,
     /// The port from last time, so that other people's routers and notes still fit.
     pub port: u16,
-    /// Whether to look on the same network, in the DHT and at n0's name server, and to ask the router for a port. Tests
-    /// turn all of it off.
+    /// Whether to look on the same network, in the DHT and at n0's name server, and to ask the router for a port. What
+    /// n0's server holds names a relay and never an IP address. Tests turn all of it off.
     pub outside: bool,
 }
 
@@ -147,6 +147,18 @@ impl Link {
 
     pub fn is_relayed(&self) -> bool {
         self.way() == Way::Relay
+    }
+
+    /// How many bytes this device has sent over it.
+    pub fn sent(&self) -> u64 {
+        self.0.conn.stats().udp_tx.bytes
+    }
+
+    /// Whether it goes over one of the public relays, and not over one that belongs to a room.
+    pub fn is_public(&self) -> bool {
+        let paths = self.0.conn.paths();
+        let p = paths.iter().find(|p| p.is_selected());
+        p.is_some_and(|p| matches!(p.remote_addr(), TransportAddr::Relay(u) if crate::relay::is_public(u)))
     }
 
     /// Whether the other device started it.
@@ -323,6 +335,9 @@ impl Net {
             if o.outside {
                 // Only those who know the address key can look it up, and only members do.
                 b = b.address_lookup(DhtAddressLookup::builder().addr_filter(AddrFilter::unfiltered()));
+                // n0 never learns an IP address from the record there. It holds only a relay, and only while there is one.
+                b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(AddrFilter::relay_only()));
+                b = b.address_lookup(DnsAddressLookup::n0_dns());
             }
             Ok(b)
         };

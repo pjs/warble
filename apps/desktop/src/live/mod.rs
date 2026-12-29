@@ -16,7 +16,9 @@ pub mod pictures;
 pub mod prefs;
 mod preview;
 mod sound;
+mod spelling;
 mod talk;
+mod tube;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -24,13 +26,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use raw_window_handle::RawWindowHandle;
 use warble_core::api::{self, ChatView, PersonView, RoomView, Talker};
 use warble_core::{Core, Event};
 use warble_crypto::Hash;
 use warble_media::{Clip, Fail, Image};
 use warble_sync::log::{FileKind, FileRef};
 use warble_ui::window::{Due, Edges, Pasted, Place as At, Program, Spec, State, Waker};
-use warble_ui::{Color, Cx, El};
+use warble_ui::{Color, Cx, El, Hole};
 use warble_voice::Voice;
 
 use self::ids::Ids;
@@ -60,6 +63,8 @@ pub enum Wake {
     /// The stream from this computer.
     Share(warble_screen::News),
     System(os::News),
+    Spelled(Vec<warble_spell::Checked>),
+    Tube(warble_embed::News),
     Do(Job),
 }
 
@@ -86,11 +91,13 @@ struct Said {
     in_call: Option<Hash>,
     asked_at: f64,
     mute: (bool, bool),
-    watch: HashMap<Hash, u8>,
+    watch: HashMap<Hash, (u8, u8)>,
     note: (String, String),
     line: Option<(Option<u32>, bool)>,
     sound: Option<warble_voice::Settings>,
     under: Option<(HashSet<Hash>, u32)>,
+    /// The devices that were asked about because nobody has used them for long.
+    old: HashSet<Id>,
     /// Someone comes back with a backup file, not with the recovery code alone.
     file: bool,
 }
@@ -132,6 +139,8 @@ pub struct Live {
     /// The rooms and kinds that invites were asked for, in turn.
     invites: Vec<(Id, bool)>,
     join: Option<Join>,
+    /// A link that Warble was opened with. It waits until there is someone to open it for.
+    link: Option<String>,
     /// The link that is being read.
     reading: String,
     /// The room to open as soon as it is there.
@@ -165,6 +174,10 @@ pub struct Live {
     tries: Option<Tries>,
     minute: i64,
     focused: HashSet<String>,
+    tube: Option<tube::Playing>,
+    /// The player has the keyboard.
+    tube_types: bool,
+    spelling: spelling::Spelling,
 }
 
 impl App {
@@ -190,6 +203,7 @@ impl App {
             mirror: kept.mirror,
             system: os::name(),
             bots_folder: os::nice(&os::bots_folder(&kept)),
+            admin: os::is_admin(),
             talk_commands: kept.talk_commands,
             no_stream_sound: !os::shares_sound(),
             update: Update { own: !os::update::can(), ..Update::default() },
@@ -229,6 +243,7 @@ impl App {
             strangers: HashMap::new(),
             invites: vec![],
             join: None,
+            link: None,
             reading: String::new(),
             goto: None,
             refused: None,
@@ -251,6 +266,9 @@ impl App {
             tries: Some(tries),
             minute: 0,
             focused: HashSet::new(),
+            tube: None,
+            tube_types: false,
+            spelling: spelling::Spelling::default(),
             core,
         };
         l.start_sound();
@@ -356,6 +374,13 @@ impl Live {
             }
             a.grant_wishes(c);
         }
+        if a.view != View::Setup
+            && let Some(l) = self.link.take()
+        {
+            a.wishes.push(act(move |a, c| a.open_link(c, &l)));
+            a.grant_wishes(c);
+            changed = true;
+        }
         if let Some((room, _)) = &self.rejoin
             && a.net == Net::Ok
             && a.room(room).is_some()
@@ -364,8 +389,10 @@ impl Live {
             a.join(&room, &side);
             changed = true;
         }
+        self.end_tube(a);
         c.asks.append(&mut a.asks);
         changed |= self.compare(a);
+        self.check_spelling(a);
         changed |= self.listen(a);
         if a.toasts.iter().any(|t| t.until.is_some_and(|t| t <= a.now)) {
             a.toasts.retain(|t| t.until.is_none_or(|t| t > a.now));
@@ -421,6 +448,8 @@ impl Live {
             Wake::Sound(n) => self.on_sound(a, n),
             Wake::Share(n) => self.on_share(a, n),
             Wake::System(n) => self.on_system(a, n),
+            Wake::Tube(n) => self.on_tube(a, n),
+            Wake::Spelled(w) => a.spelled.extend(w.into_iter().map(|w| (w.word, w.wrong))),
             Wake::Do(f) => f(self, a),
         }
     }
@@ -470,7 +499,8 @@ impl Live {
                 place: place(main),
                 maximized: main.is_some_and(|s| s.maximized),
                 visible: !a.hidden,
-                full: a.full.is_some(),
+                full: a.full.is_some() || a.tube.as_ref().is_some_and(|t| t.full),
+                hidden_from_capture: a.shows_secret(),
                 ..Spec::default()
             },
         )];
@@ -555,6 +585,10 @@ impl Program for App {
             None if window == "main" => {
                 self.maximized = s.maximized;
                 self.fit(s.size);
+                // Before it is drawn, so that nobody sees it even for a moment.
+                if let Some(s) = self.live.as_ref().and_then(|l| l.share.as_ref()) {
+                    s.hold(self.shows_secret());
+                }
                 view::main(self)
             }
             None => view::frame(self).kid(view::streams::window(self, s.maximized)),
@@ -629,6 +663,18 @@ impl Program for App {
         });
     }
 
+    fn holes(&mut self, window: &str, on: RawWindowHandle, holes: &[Hole], scale: f32) {
+        if window == "main" {
+            live!(self, l => l.place_tube(self, on, holes.first(), scale));
+        }
+    }
+
+    fn pressed(&mut self, window: &str) {
+        if window == "main" {
+            live!(self, l => l.leave_tube());
+        }
+    }
+
     fn back(&self, window: &str) -> Color {
         if window != "main" {
             return Color::from_hex("#111110").unwrap_or(Color::BLACK);
@@ -661,6 +707,7 @@ impl App {
             }
             l.core.close();
             drop(l.system);
+            os::forget_opened();
         }
     }
 }

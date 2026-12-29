@@ -5,6 +5,7 @@
 
 use warble_core::api::{self, ChatView, MsgView, PersonView, Reach, RoomView, Talker, Tell};
 use warble_crypto::Hash;
+use warble_embed::Video;
 use warble_net::Way;
 use warble_sync::log::{Field, FieldKind, FileKind, FileRef, Given};
 use warble_sync::members::{Icon, Role as CoreRole};
@@ -183,6 +184,17 @@ impl Live {
         a.holder = v.holds.as_ref().map(|h| self.ids.person(h));
         let now = a.clock;
         a.devices = v.devices.iter().map(|d| device(d, now)).collect();
+        let old = a.devices.iter().find(|d| d.old && !self.said.old.contains(&d.id));
+        if let Some((id, name)) = old.map(|d| (d.id.clone(), d.name.clone()))
+            && a.view != crate::app::View::Setup
+        {
+            self.said.old.insert(id);
+            let toast = a.toast(t!("{name} hasn’t been used for 90 days", name = name));
+            toast.more = t!("It still has the keys to your rooms. Is it still yours?");
+            toast.icon = Some("laptop");
+            toast.until = None;
+            toast.button = Some((t!("Your devices"), crate::app::act(|a, _| a.settings("devices"))));
+        }
         if let Some(owner) = v.bot {
             // This computer is signed in as a bot, so there is nothing to read here.
             a.view = crate::app::View::Setup;
@@ -370,6 +382,7 @@ impl Live {
                         .collect(),
                     sound: s.sound,
                     watched_by: watched(&t.who),
+                    far: t.far,
                     video: was.as_ref().and_then(|w| w.video.clone()),
                     still: was.filter(|w| w.title == s.title).and_then(|w| w.still),
                 })
@@ -485,16 +498,29 @@ impl Live {
             let was = old.and_then(|o| o.files.get(i));
             files.push(self.file(a, f, have, was, load));
         }
-        if let Some(p) = &m.preview {
-            files.push(Att::Link(Link {
-                url: p.url.clone(),
-                site: p.site.clone(),
-                title: p.title.clone(),
-                text: p.text.clone(),
-                still: if load { self.pictures.bytes(&p.still) } else { None },
-                length: (p.ms > 0).then(|| f64::from(p.ms) / 1000.0),
-            }));
-        }
+        let shown = m.preview.as_deref().map(|p| Link {
+            url: p.url.clone(),
+            // The card names the site that the link really leads to.
+            site: crate::links::site(&p.url),
+            title: p.title.clone(),
+            text: p.text.clone(),
+            still: if load { self.pictures.bytes(&p.still) } else { None },
+            length: (p.ms > 0).then(|| f64::from(p.ms) / 1000.0),
+            plays: Video::read(&p.url).is_some(),
+        });
+        // A video can be played even if whoever sent it doesn't say what it is.
+        let bare = || {
+            let url = crate::format::first_link(&m.text).filter(|u| Video::read(u).is_some())?;
+            let site = crate::links::site(url);
+            Some(Link {
+                url: url.into(),
+                title: t!("Video on {site}", site = site),
+                site,
+                plays: true,
+                ..Link::default()
+            })
+        };
+        files.extend(shown.or_else(bare).map(Att::Link));
         if let Some(q) = &m.ask {
             let was = old.and_then(|o| {
                 o.files.iter().find_map(|f| match f {
@@ -641,6 +667,9 @@ impl Live {
     }
 }
 
+/// How long a device can be out of sight before Warble asks whether to remove it. It still has the keys to every room.
+const OLD: i64 = 90 * 86_400_000;
+
 fn device(d: &api::DeviceView, now: i64) -> Device {
     let small = ["laptop", "book"].iter().any(|w| d.name.to_lowercase().contains(w));
     let away = now - d.seen;
@@ -657,7 +686,7 @@ fn device(d: &api::DeviceView, now: i64) -> Device {
             t!("Last seen {when}", when = when::ago(d.seen, now))
         },
         here: d.here,
-        old: !d.here && away > 60 * 86_400_000,
+        old: !d.here && away > OLD,
     }
 }
 

@@ -173,6 +173,8 @@ pub struct Stream {
     pub steps: Vec<String>,
     pub sound: bool,
     pub watched_by: Vec<Id>,
+    /// Only a public relay leads to them, so no picture comes.
+    pub far: bool,
     pub video: Option<Arc<dyn Video>>,
     /// Stands in for the video while there is none.
     pub still: Option<Picture>,
@@ -390,6 +392,18 @@ pub struct Play {
     pub video: Option<Arc<dyn Video>>,
 }
 
+/// A video from a site that plays in the chat. There is only one at a time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tube {
+    pub chat: Id,
+    /// The message, and which of its files.
+    pub key: (Id, usize),
+    /// It has something to show.
+    pub ready: bool,
+    /// It fills the screen.
+    pub full: bool,
+}
+
 /// What a link leads to, fetched by whoever sent it.
 #[derive(Clone, Default)]
 pub struct Link {
@@ -399,6 +413,8 @@ pub struct Link {
     pub text: String,
     pub still: Option<Picture>,
     pub length: Option<f64>,
+    /// Whether Warble has a player for it.
+    pub plays: bool,
 }
 
 /// One answer people can pick, and who did.

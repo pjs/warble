@@ -42,6 +42,11 @@ pub fn main(a: &App) -> El<App> {
         .on(On::Key, |a, c| a.pressed(c))
         .kid(shell::shell(a))
         .kid(streams::full(a).map(|e| e.key("full")))
+        .kid(a.tube.as_ref().filter(|t| t.full).map(|_| {
+            div("fullv")
+                .key("tube")
+                .kid(div("").css("position:absolute;inset:0").body(warble_ui::Body::Hole("tube".into())))
+        }))
         .kid(dialogs::show(a).map(|e| e.key("dialog")))
         .kid(dialogs::ring(a).map(|e| e.key("ring")))
         .kid(toasts(a))

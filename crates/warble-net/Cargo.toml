@@ -12,15 +12,16 @@ publish.workspace = true
 [dependencies]
 blake3 = "1.8"
 bytes = "1"
-iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem", "fast-apple-datapath"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs", "fast-apple-datapath"] }
 iroh-mainline-address-lookup = "0.6"
-iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-ring-ml-kem"] }
+iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-aws-lc-rs"] }
 mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
+netdev = "0.48"
 # Only for the type that says which key exchange a connection used.
-noq = { version = "1.7", default-features = false, features = ["rustls-ring"] }
+noq = { version = "1.7", default-features = false, features = ["rustls-aws-lc-rs"] }
 portmapper = "0.20"
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 socket2 = "0.6"
 thiserror = "2"
@@ -28,6 +29,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tracing = "0.1"
 warble-crypto = { path = "../warble-crypto" }
 webpki-roots = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Power"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", features = ["CFString"] }
 
 [lints]
 workspace = true

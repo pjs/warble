@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::Pc;
 use warble_core::api::{Notice, Showing};
@@ -113,9 +113,9 @@ fn three_in_voice() {
     bob.until("he sees that she shows something", |p| {
         p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == a && t.shows.as_ref() == Some(&s))
     });
-    assert!(alice.core.media().watched().iter().all(|w| !w.0));
-    bob.send(Cmd::Watch { who: a, level: 1, on: true });
-    alice.until("he watches", |p| p.core.media().watched()[1].0);
+    assert!(alice.core.media().watched().iter().all(|w| !w.on));
+    bob.send(Cmd::Watch { who: a, level: 1, plays: 0, on: true });
+    alice.until("he watches", |p| p.core.media().watched()[1].on);
     let picture: Vec<u8> = (0..200_000u32).map(|i| (i * 7) as u8).collect();
     for seq in 0..60 {
         let f = Frame { level: 1, seq, key: seq == 0, codec: 0, size: (960, 540), at: seq * 33, data: picture.clone() };
@@ -127,6 +127,67 @@ fn three_in_voice() {
     assert!(f.len() > 50, "{} of 60 pictures", f.len());
     assert!(f.iter().all(|f| f.data == picture));
     assert!(ec.frames.lock().unwrap().is_empty());
+}
+
+/// One member sends everything to everyone, and it is still only heard by those who are meant to.
+#[test]
+fn a_crowd() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol", "Dave"].map(Pc::person_in_crowd);
+    let room = all[0].make_room("Hall");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids = all.each_ref().map(Pc::id);
+    let ears = all.each_ref().map(ear);
+    all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    let until = Instant::now() + Duration::from_secs(20);
+    while all.iter().filter(|p| p.core.media().is_host()).count() != 1 {
+        assert!(Instant::now() < until, "nobody hosts, or several do");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    // Whoever hosts, the test needs to know who the others are.
+    let host = all.iter().position(|p| p.core.media().is_host()).unwrap();
+    let [x, y, z] = [1, 2, 3].map(|n| (host + n) % 4);
+    let heard = speak(&all[x], Kind::Voice, &[&ears[host], &ears[y], &ears[z]]);
+    assert!(heard.iter().all(|n| (91..=100).contains(n)), "{heard:?} of 100");
+    let heard = speak(&all[host], Kind::Voice, &[&ears[x], &ears[y], &ears[z]]);
+    assert!(heard.iter().all(|n| (91..=100).contains(n)), "{heard:?} of 100");
+
+    // One goes to a side room, and one of the others shows something that only one of them watches.
+    all[z].send(Cmd::Voice { room, side: "Quiet corner".into() });
+    all.iter_mut().for_each(|p| in_voice(p, room, "Quiet corner", &[ids[z]]));
+    let layers = vec![(1920, 1080, 60, 8000), (960, 540, 30, 1500)];
+    all[x].send(Cmd::Show(Some(Showing { title: "Editor".into(), sound: true, layers, ..Showing::default() })));
+    all[y].until("they see that something is shown", |p| {
+        p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == ids[x] && t.shows.is_some() && !t.far)
+    });
+    all[y].send(Cmd::Watch { who: ids[x], level: 0, plays: 1, on: true });
+    all[x].until("someone watches", |p| {
+        let w = p.core.media().watched();
+        w[0].on && w[0].plays == 1 && !w[1].on
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let others = [&ears[host], &ears[y], &ears[z]];
+    let heard = speak(&all[x], Kind::Voice, &others);
+    assert!(heard[..2].iter().all(|n| *n > 90) && heard[2] == 0, "{heard:?} of 100");
+    let heard = speak(&all[z], Kind::Voice, &[&ears[host], &ears[x], &ears[y]]);
+    assert_eq!(heard, [0; 3]);
+    let heard = speak(&all[z], Kind::Room, &[&ears[host], &ears[x], &ears[y]]);
+    assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
+    let heard = speak(&all[x], Kind::Sound, &others);
+    assert!(heard[0] == 0 && heard[1] > 90 && heard[2] == 0, "{heard:?} of 100");
+    for seq in 0..30 {
+        let f = Frame { level: 0, seq, key: seq == 0, codec: 2, size: (96, 54), at: seq * 33, data: vec![7; 50_000] };
+        all[x].core.media().send_video(&f);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let got = others.map(|e| e.frames.lock().unwrap().len());
+    assert!(got[0] == 0 && got[1] > 25 && got[2] == 0, "{got:?} of 30 pictures");
 }
 
 #[test]

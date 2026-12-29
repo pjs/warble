@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::Color;
-use crate::el::{Picture, Video};
+use crate::el::{Hole, Picture, Video};
 use crate::geom::Rect;
 use crate::style::{Fade, Gradient};
 use crate::text::{Glyph, Text};
@@ -83,11 +83,13 @@ pub struct Scene {
     pub batches: Vec<Batch>,
     pub sprites: Vec<(u32, Sprite)>,
     pub scale: f32,
+    /// There is a video in it, so it has to be drawn again for each new picture.
+    pub video: bool,
 }
 
 impl Scene {
     pub fn new(scale: f32) -> Self {
-        Self { shapes: Vec::new(), batches: Vec::new(), sprites: Vec::new(), scale }
+        Self { shapes: Vec::new(), batches: Vec::new(), sprites: Vec::new(), scale, video: false }
     }
 
     fn push(&mut self, shape: Shape, source: Source) {
@@ -123,9 +125,21 @@ pub struct Painter<'a> {
     /// The text colour of the element being drawn.
     pub color: Color,
     pub now: f64,
+    pub holes: Vec<Hole>,
 }
 
 impl Painter<'_> {
+    /// Something is drawn here, which may be over a hole.
+    pub fn over_holes(&mut self, r: Rect) {
+        let r = r.cross(&self.frame.clip.rect);
+        for h in &mut self.holes {
+            let c = r.cross(&h.seen);
+            if c.w > 0.0 && c.h > 0.0 && !h.under.iter().any(|u| u.cross(&c) == c) {
+                h.under.push(c);
+            }
+        }
+    }
+
     fn snap(&self, r: Rect) -> [f32; 4] {
         let k = self.scene.scale;
         let (x, y) = ((r.x * k).round(), (r.y * k).round());
@@ -288,6 +302,7 @@ impl Painter<'_> {
         if r.is_empty() || self.off(&r, 0.0) {
             return;
         }
+        self.scene.video = true;
         let Some(f) = of.frame() else { return };
         let rect = self.snap(r);
         let mut s = self.base(rect, radii, kind::VIDEO);

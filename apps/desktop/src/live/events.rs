@@ -14,7 +14,7 @@ use warble_ui::Ask;
 use warble_voice::Sound;
 
 use super::{Join, Live, door};
-use crate::app::{App, Net, View, Waiting, act, dm};
+use crate::app::{App, ClockOff, Net, View, Waiting, act, dm};
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};
 use crate::os::{self, Note};
@@ -43,6 +43,9 @@ impl Live {
             Event::RoomGone(h) => self.on_room_gone(a, &h),
             Event::Direct { who, voice } => self.on_direct(a, &who, voice),
             Event::Online(yes) => {
+                if !yes && a.net != Net::Off && (a.voice.is_some() || a.call.is_some()) {
+                    self.play(Sound::Lost);
+                }
                 a.net = if yes { Net::Ok } else { Net::Off };
             }
             Event::Chat(v) => self.on_chat(a, *v),
@@ -89,7 +92,7 @@ impl Live {
                 a.invite_links.insert((id, history), link);
             }
             Event::DmLink(l) => a.my_link = l,
-            Event::Sent { chat, msg, text } => self.on_sent(a, chat, msg, &text),
+            Event::Sent { chat, msg, text } => self.show_link(a, chat, msg, &text),
             Event::Told(t) => self.on_told(a, &t),
             Event::Found { text, chat, hits } => {
                 let asked = match &a.dlg {
@@ -115,7 +118,7 @@ impl Live {
                 self.on_ring(a, &who, on);
                 let u = self.ids.person(&who);
                 if on && a.ringing.as_ref() == Some(&u) {
-                    let away = a.hidden || !self.focused.contains("main");
+                    let away = a.hidden || !self.in_front();
                     self.system.call(a, &u, away);
                 } else if !on {
                     self.system.call(a, &u, false);
@@ -142,11 +145,9 @@ impl Live {
                 }
             }
             Event::Missed { who, out } => self.on_missed(a, &who, out),
-            Event::ClockOff(ms) => {
-                a.clock_off = (ms.abs() >= 60_000).then(|| {
-                    let by = when::lasted(ms.unsigned_abs() as f64 / 1000.0);
-                    if ms > 0 { t!("{time} ahead of", time = by) } else { t!("{time} behind", time = by) }
-                });
+            Event::ClockOff { ms, sure } => {
+                let by = when::whole_days(ms.unsigned_abs());
+                a.clock_off = (ms != 0).then_some(ClockOff { by, ahead: ms > 0, sure });
             }
             Event::NewerSeen { from, list } => {
                 let who = a.name(&self.ids.person(&from));
@@ -201,7 +202,9 @@ impl Live {
             speakers: std::mem::take(&mut a.speakers),
             talk_commands: a.talk_commands,
             no_stream_sound: a.no_stream_sound,
+            spelled: std::mem::take(&mut a.spelled),
             helper: a.helper,
+            admin: a.admin,
             update: a.update.clone(),
             view: View::Setup,
             filled: a.filled.clone(),
@@ -446,7 +449,7 @@ impl Live {
     fn on_told(&mut self, a: &mut App, t: &api::Told) {
         let chat = self.ids.chat(&t.chat);
         let u = self.ids.person(&t.who);
-        let front = self.focused.contains("main") && !a.hidden;
+        let front = self.in_front() && !a.hidden;
         if front && a.cur == chat && a.view == View::App {
             return;
         }
@@ -480,7 +483,8 @@ impl Live {
         });
     }
 
-    fn on_sent(&mut self, a: &App, chat: Hash, msg: Hash, text: &str) {
+    /// Puts a preview of the first link into a message of yours.
+    pub fn show_link(&mut self, a: &App, chat: Hash, msg: Hash, text: &str) {
         if !a.prefs.previews {
             return;
         }
@@ -678,8 +682,8 @@ impl Live {
                 self.show_main(a);
                 if l.ends_with(crate::links::NOTICE) {
                     self.open_notice(a, l.into());
-                } else if a.view != View::Setup && !l.is_empty() {
-                    a.wishes.push(act(move |a, c| a.open_link(c, &l)));
+                } else if !l.is_empty() {
+                    self.link = Some(l);
                 }
             }
             os::News::Answer(u, yes) => {

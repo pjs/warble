@@ -160,7 +160,7 @@ pub fn play(
     let (c, format) = pick(d.supported_output_configs()?).ok_or_else(none)?;
     let ch = usize::from(c.channels);
     let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(c.sample_rate as usize / 4 * ch);
-    // The most that the device has taken at once.
+    // The most that the device takes at once.
     let most = Arc::new(AtomicUsize::new(BUFFER as usize));
     let asked = most.clone();
     let all = tx.slots();
@@ -196,7 +196,7 @@ pub fn play(
     })
     .map_err(|e| cpal::Error::with_message(cpal::ErrorKind::Other, e.to_string()))?;
     let thread = run.thread();
-    let feed = Feeder { rx, most, thread, ch };
+    let feed = Feeder { rx, most, takes: Takes::new(BUFFER as usize), thread, ch };
     let stream = match format {
         SampleFormat::F32 => output::<f32>(d, c, feed, trouble),
         SampleFormat::I32 => output::<i32>(d, c, feed, trouble),
@@ -210,8 +210,39 @@ pub fn play(
 struct Feeder {
     rx: rtrb::Consumer<f32>,
     most: Arc<AtomicUsize>,
+    takes: Takes,
     thread: std::thread::Thread,
     ch: usize,
+}
+
+/// How much a device takes at once. Some take far more the first time than they ever do again, and all that is kept
+/// ready for that would only be a delay.
+struct Takes {
+    least: usize,
+    most: usize,
+    /// The most since the last look back, how many times it took something since then, and after how many to look back.
+    lately: usize,
+    times: u32,
+    look: u32,
+}
+
+impl Takes {
+    fn new(least: usize) -> Self {
+        Self { least, most: least, lately: 0, times: 0, look: 100 }
+    }
+
+    /// The device takes `n`. Returns what to keep ready for the next time.
+    fn takes(&mut self, n: usize) -> usize {
+        self.lately = self.lately.max(n);
+        self.times += 1;
+        if n > self.most {
+            // It was too soon to expect less, so it waits longer from now on.
+            (self.most, self.lately, self.times, self.look) = (n, 0, 0, self.look.saturating_mul(2));
+        } else if self.times >= self.look {
+            (self.most, self.lately, self.times) = (self.lately.max(self.least), 0, 0);
+        }
+        self.most
+    }
 }
 
 fn output<T: SizedSample + FromSample<f32>>(
@@ -221,7 +252,7 @@ fn output<T: SizedSample + FromSample<f32>>(
     trouble: Trouble,
 ) -> Result<cpal::Stream, cpal::Error> {
     let fill = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-        f.most.fetch_max(out.len() / f.ch, Ordering::Relaxed);
+        f.most.store(f.takes.takes(out.len() / f.ch), Ordering::Relaxed);
         for o in out {
             *o = T::from_sample(f.rx.pop().unwrap_or(0.0));
         }
@@ -301,4 +332,21 @@ where
         thread.unpark();
     };
     d.build_input_stream(c, take, trouble, Some(Duration::from_secs(3)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_gulp_is_forgotten() {
+        let mut t = Takes::new(240);
+        assert_eq!(t.takes(1056), 1056);
+        let later: Vec<_> = (0..200).map(|_| t.takes(480)).collect();
+        assert_eq!((later[0], later[199]), (1056, 480));
+        // One that comes back is kept ready for longer.
+        assert_eq!(t.takes(960), 960);
+        assert!((0..399).all(|_| t.takes(100) == 960));
+        assert_eq!(t.takes(100), 240);
+    }
 }

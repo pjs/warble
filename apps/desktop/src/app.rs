@@ -16,7 +16,7 @@ use crate::dialog::Dlg;
 use crate::live::Live;
 use crate::model::{
     Art, Chat, Command, Device, Id, Invite, ME, Msg, MyBot, Notify, Person, Play, Portrait, Role, Room, Shareable,
-    Stream,
+    Stream, Tube,
 };
 use crate::t;
 use crate::view::setup::{Filled, Step};
@@ -81,6 +81,15 @@ impl Os {
     pub fn pc(self) -> &'static str {
         if self == Self::Mac { "Mac" } else { "PC" }
     }
+}
+
+/// This PC's clock isn't like the friends'.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClockOff {
+    pub by: String,
+    pub ahead: bool,
+    /// Enough of them agree to go by their time.
+    pub sure: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -402,6 +411,7 @@ pub struct Prefs {
     pub disk: String,
     pub daily: String,
     pub enter_sends: bool,
+    pub spelling: bool,
     pub forward: bool,
     pub upload: String,
     pub notify: Notify,
@@ -464,6 +474,7 @@ impl Default for Prefs {
             disk: "No limit".into(),
             daily: "1 GB a day".into(),
             enter_sends: true,
+            spelling: true,
             forward: true,
             upload: "No limit".into(),
             notify: Notify::Mentions,
@@ -560,10 +571,11 @@ pub struct App {
     /// The message under the pointer or the keyboard.
     pub hover: Option<Id>,
     pub playing: HashMap<(Id, usize), Play>,
+    pub tube: Option<Tube>,
     /// The time of day, in milliseconds since 1970.
     pub clock: i64,
     /// What the clock of this computer is off by, in words.
-    pub clock_off: Option<String>,
+    pub clock_off: Option<ClockOff>,
     /// How many messages are drawn.
     pub shown: usize,
     /// 1 when the chat is scrolled up, 2 when something new came in meanwhile.
@@ -658,8 +670,12 @@ pub struct App {
     pub found: Vec<(Id, Msg)>,
     pub filled: Filled,
     pub step: Step,
+    /// The words that were looked up. For a wrong one, it says what may have been meant.
+    pub spelled: HashMap<String, Option<Vec<String>>>,
     /// The helper that sees the talk key in games that run as administrator is there.
     pub helper: bool,
+    /// This account can have programs that run as administrator, which the helper has to be.
+    pub admin: bool,
     /// The picture you picked for yourself.
     pub my_face: Portrait,
     /// What you are typing in a field that has no button to save it.
@@ -747,6 +763,7 @@ impl Default for App {
             hit: None,
             hover: None,
             playing: HashMap::new(),
+            tube: None,
             clock: 0,
             clock_off: None,
             shown: 120,
@@ -809,7 +826,9 @@ impl Default for App {
             found: Vec::new(),
             filled: Filled::default(),
             step: Step::Start,
+            spelled: HashMap::new(),
             helper: false,
+            admin: true,
             my_face: Portrait::Letter,
             typed: None,
             own_relay: false,
@@ -971,6 +990,13 @@ impl App {
         self.voice.as_ref().is_some_and(|v| &*v.room == room && &*v.side == side)
     }
 
+    /// Whether the main window shows something that nobody who watches this screen may see. The window is hidden from
+    /// captures for that long where the system can do that, and Warble's own stream stands still.
+    pub fn shows_secret(&self) -> bool {
+        self.dlg.as_ref().is_some_and(Dlg::is_secret)
+            || self.view == View::Setup && matches!(self.step, Step::Words | Step::Code | Step::Backup)
+    }
+
     pub fn dark(&self) -> bool {
         self.prefs.theme == Theme::Dark || (self.prefs.theme == Theme::System && self.dark_system)
     }
@@ -1057,6 +1083,9 @@ impl App {
         self.request = None;
         if let Some(c) = self.chats.get_mut(id) {
             (c.unread, c.at) = (0, 0);
+        }
+        if self.dlg.is_none() {
+            self.asks.push(Ask::Focus("composer".into(), false));
         }
         self.left_menu();
     }

@@ -23,7 +23,7 @@ use crate::api::{Attach, Pick};
 use crate::files::{FileId, plain_name};
 use crate::node::{Dirty, Node};
 use crate::people::clean;
-use crate::wire::Signal;
+use crate::wire::{Signal, Want};
 use crate::{Fail, Res};
 
 pub mod cli;
@@ -482,7 +482,8 @@ impl Node {
                 }
             }
             Action::Watch(a) => {
-                self.watch(&hash(&a.person)?, 0, a.on)?;
+                // Bots get H.264, which every video library reads.
+                self.watch(&hash(&a.person)?, a.on.then(Want::default))?;
                 self.show_sound();
             }
             Action::Status(a) => self.set_status(a.text, None)?,

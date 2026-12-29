@@ -214,7 +214,7 @@ impl Shared {
 }
 
 /// Captures a window or a screen from the list. Also says which program the window belongs to.
-pub fn watch(id: &str, slot: Arc<Slot>) -> Res<(Running, Option<u32>)> {
+pub fn watch(id: &str, cursor: bool, slot: Arc<Slot>) -> Res<(Running, Option<u32>)> {
     let x = X::open()?;
     let (kind, n) = id.split_once(':').ok_or("no such window")?;
     let n: u32 = n.parse().map_err(|_| "no such window")?;
@@ -234,7 +234,7 @@ pub fn watch(id: &str, slot: Arc<Slot>) -> Res<(Running, Option<u32>)> {
         .name("screen".into())
         .spawn(move || {
             let mut mem = None;
-            if let Err(e) = work(&x, &what, &slot, &end, &mut mem) {
+            if let Err(e) = work(&x, &what, cursor, &slot, &end, &mut mem) {
                 slot.end(e);
             }
             if let Some(m) = mem {
@@ -250,7 +250,7 @@ enum What {
     Screen(Rect),
 }
 
-fn work(x: &X, what: &What, slot: &Slot, stop: &AtomicBool, mem: &mut Option<Shared>) -> Res<()> {
+fn work(x: &X, what: &What, cursor: bool, slot: &Slot, stop: &AtomicBool, mem: &mut Option<Shared>) -> Res<()> {
     let step = Duration::from_micros(16_600);
     let mut due = Instant::now();
     let mut before: Vec<u8> = vec![];
@@ -303,7 +303,7 @@ fn work(x: &X, what: &What, slot: &Slot, stop: &AtomicBool, mem: &mut Option<Sha
                     .map_or((0, 0), |t| (t.dst_x, t.dst_y))
             }
         };
-        let hand = x.c.xfixes_get_cursor_image().ok().and_then(|c| c.reply().ok());
+        let hand = cursor.then(|| x.c.xfixes_get_cursor_image().ok()?.reply().ok()).flatten();
         let at = hand.as_ref().map_or((0, 0, 0), |c| (c.x - origin.0, c.y - origin.1, c.cursor_serial));
         let bytes = &m.bytes()[..len];
         if bytes == before && at == pointer {

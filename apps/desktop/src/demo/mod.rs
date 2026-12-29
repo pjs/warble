@@ -393,6 +393,7 @@ fn chats(a: &mut App) {
         text: "Slow Lantern".into(),
         still: Some(scene("camp")),
         length: Some(872.0),
+        plays: true,
     };
     let watch = "Watch this first, it is a good run through\nhttps://youtube.com/watch?v=big-box-rules";
     let dice = vec![
@@ -492,6 +493,7 @@ pub fn stream(title: &str, of: &str, quality: &str, sound: bool, watched_by: &[&
         steps: crate::demo::steps(quality),
         sound,
         watched_by: ids(watched_by),
+        far: false,
         video: None,
         still: Some(scene(of)),
     }

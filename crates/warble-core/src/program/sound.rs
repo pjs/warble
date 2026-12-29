@@ -100,6 +100,9 @@ impl Sink for Ears {
     }
 
     fn video(&self, from: &Hash, f: Frame) {
+        if f.codec != crate::media::H264 {
+            return;
+        }
         let Some(person) = self.state().people.get(from).cloned() else { return };
         let Some(p) = self.pipe() else { return };
         let e = VideoEvent {

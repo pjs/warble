@@ -64,6 +64,8 @@ pub struct Ui<S> {
     pub text: Rc<RefCell<Text>>,
     pub size: (f32, f32),
     pub focus: Option<u64>,
+    /// Whether what is typed goes to this window.
+    pub awake: bool,
     /// Whether the focused element shows its ring.
     ring: bool,
     hover: Vec<u64>,
@@ -98,6 +100,7 @@ impl<S> Ui<S> {
             text,
             size: (0.0, 0.0),
             focus: None,
+            awake: true,
             ring: false,
             hover: Vec::new(),
             pointer: None,
@@ -215,10 +218,8 @@ impl<S> Ui<S> {
             return Some(now);
         }
         let tip = self.rest.filter(|_| self.tip.is_none()).map(|(_, since)| since + 0.38);
-        let caret = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref()).map(|e| {
-            let t = now - e.touched;
-            now + 0.53 - t.rem_euclid(0.53)
-        });
+        let edit = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref());
+        let caret = edit.filter(|_| self.awake).and_then(|e| e.blinks(now).1);
         let next = tip.into_iter().chain(caret).fold(self.next.get(), f64::min);
         next.is_finite().then_some(next)
     }
@@ -290,8 +291,40 @@ impl<S> Ui<S> {
         (x, y)
     }
 
+    /// How far the text of a field can scroll inside it.
+    fn field_room(&self, i: usize) -> f32 {
+        let n = &self.tree.nodes[i];
+        let Body::Field(f) = &n.body else { return 0.0 };
+        let b = crate::style::Basis::default();
+        let px = |k: usize| n.style.pad[k].px(n.rect.w, &b).unwrap_or(0.0) + n.style.border[k];
+        let lines = self.field_lines(i).0;
+        // The caret after the last letter needs a place too.
+        let room = if f.multiline {
+            lines.height - (n.rect.h - px(0) - px(2))
+        } else {
+            lines.width + 2.0 - (n.rect.w - px(1) - px(3))
+        };
+        room.max(0.0)
+    }
+
+    /// A field that grew with its text doesn't have to scroll any more.
+    fn settle_fields(&mut self) {
+        for i in 0..self.tree.nodes.len() {
+            let id = self.tree.nodes[i].id;
+            let edit = |t: &Tree<S>| t.keep.get(&id).and_then(|k| k.edit.as_ref()).map_or(0.0, |e| e.scroll);
+            if !matches!(self.tree.nodes[i].body, Body::Field(_)) || edit(&self.tree) <= 0.0 {
+                continue;
+            }
+            let room = self.field_room(i);
+            if let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut()) {
+                e.scroll = e.scroll.min(room);
+            }
+        }
+    }
+
     /// Moves everything to where it is seen: scrolled, shifted, and next to what it belongs to.
     fn place(&mut self) {
+        self.settle_fields();
         let count = self.tree.nodes.len();
         // Boxes come from the layout as if nothing was scrolled. What is added on the way down is kept per node.
         let mut offset = vec![Point::default(); count];
@@ -742,6 +775,10 @@ impl<S> Ui<S> {
                 cx.pass = what == On::Key;
                 cx.id = n.id;
                 cx.context = what == On::Menu && !cx.keyboard;
+                if what == On::Menu && n.is_field() {
+                    let caret = || self.tree.keep.get(&n.id)?.edit.as_ref().map(|e| e.caret);
+                    cx.letter = if cx.keyboard { caret() } else { Some(self.field_at(at as usize, cx.pointer)) };
+                }
                 cx.boxes.clear();
                 let mut up = at;
                 while up != NONE && matches!(what, On::Click | On::Menu | On::Down) {
@@ -1047,6 +1084,14 @@ impl<S> Ui<S> {
             let id = n.id;
             let sideways = by.x.abs() > by.y.abs() || (ry == 0.0 && rx > 0.0);
             let up = n.parent;
+            if !sideways && matches!(&n.body, Body::Field(f) if f.multiline) {
+                let room = self.field_room(at as usize);
+                if let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut()).filter(|_| room > 0.0) {
+                    e.scroll = (e.scroll + by.y).clamp(0.0, room);
+                    self.dirty = true;
+                    return;
+                }
+            }
             if (sideways && rx > 0.0) || (!sideways && ry > 0.0) {
                 let Some(k) = self.tree.keep.get_mut(&id) else { return };
                 if sideways {
@@ -1583,7 +1628,8 @@ pub fn field_runs(text: &str, ink: &[crate::el::Ink], face: &Face) -> Vec<Run> {
     let mut at = 0;
     for (n, i) in ink.iter().enumerate() {
         let (s, e) = (i.range.start.max(at).min(text.len()), i.range.end.min(text.len()));
-        if s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+        // That is only a line, which doesn't change the letters.
+        if i.class == "wrong" || s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
             continue;
         }
         if s > at {

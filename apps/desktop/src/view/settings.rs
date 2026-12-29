@@ -897,6 +897,12 @@ fn chats(a: &App) -> El<App> {
                 |p, v| p.enter_sends = v,
             ),
             switch(
+                p.spelling,
+                t!("Check spelling"),
+                Some(t!("This happens on your device. What you type goes nowhere.")),
+                |p, v| p.spelling = v,
+            ),
+            switch(
                 p.previews,
                 t!("Link previews"),
                 Some(t!("The site sees your IP address, but not your friends’.")),
@@ -1014,17 +1020,21 @@ fn keys(a: &App) -> El<App> {
     if a.os == Os::Windows {
         any.push(line(
             t!("In games that run as administrator"),
-            Some(if a.helper {
+            Some(if !a.admin && !a.helper {
+                t!("Windows blocks shortcuts there. Only an administrator’s account can have the helper that fixes that.")
+            } else if a.helper {
                 t!("The helper watches only the shortcuts above.")
             } else {
                 t!("Windows blocks shortcuts there. A small helper fixes that.")
             }),
-            if a.helper {
-                btn("", t!("Remove helper")).click(|a, _| {
+            if !a.admin && !a.helper {
+                None
+            } else if a.helper {
+                Some(btn("", t!("Remove helper")).click(|a, _| {
                     a.send(Cmd::RemoveTalkHelper);
-                })
+                }))
             } else {
-                btn("", t!("Set up")).click(|a, c| a.ask(c, Dlg::TalkHelper { game: None }))
+                Some(btn("", t!("Set up")).click(|a, c| a.ask(c, Dlg::TalkHelper { game: None })))
             },
         ));
     }

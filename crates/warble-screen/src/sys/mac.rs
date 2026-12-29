@@ -29,7 +29,7 @@ use objc2_screen_capture_kit::{
     SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
-use crate::find::{Found, Kind, STILL, fills_screens, is_game_path};
+use crate::find::{Found, Kind, STILL, What, fills_screens, is_game_path};
 use crate::picture::{Slot, fit};
 use crate::share::Hear;
 use crate::{Res, Shot, say};
@@ -190,7 +190,7 @@ fn still(id: &str, size: (u32, u32)) -> Option<Shot> {
         unsafe {
             SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
                 &filter,
-                &settings(to, false),
+                &settings(to, false, false),
                 Some(&done),
             );
         }
@@ -218,7 +218,7 @@ fn filter(c: &SCShareableContent, id: &str) -> Option<(Retained<SCContentFilter>
     }
 }
 
-fn settings(size: (u32, u32), sound: bool) -> Retained<SCStreamConfiguration> {
+fn settings(size: (u32, u32), sound: bool, cursor: bool) -> Retained<SCStreamConfiguration> {
     // SAFETY: plain settings on an object that nobody uses yet.
     unsafe {
         let s = SCStreamConfiguration::new();
@@ -226,7 +226,7 @@ fn settings(size: (u32, u32), sound: bool) -> Retained<SCStreamConfiguration> {
         s.setHeight(size.1 as usize);
         s.setPixelFormat(BGRA);
         s.setMinimumFrameInterval(CMTime { value: 1, timescale: 60, flags: CMTimeFlags::Valid, epoch: 0 });
-        s.setShowsCursor(true);
+        s.setShowsCursor(cursor);
         s.setQueueDepth(4);
         if sound {
             s.setCapturesAudio(true);
@@ -367,8 +367,8 @@ impl Drop for Running {
     }
 }
 
-pub fn start(id: &str, _: Kind, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
-    let what = id.to_string();
+pub fn start(w: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
+    let (what, cursor) = (w.id.to_string(), w.cursor);
     let hear = Mutex::new(Some(hear));
     let name = what.clone();
     let made = content(move |c| {
@@ -384,7 +384,7 @@ pub fn start(id: &str, _: Kind, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send
             let s = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
-                &settings(size, true),
+                &settings(size, true, cursor),
                 Some(ProtocolObject::from_ref(&*t)),
             );
             for kind in [SCStreamOutputType::Screen, SCStreamOutputType::Audio] {
@@ -421,7 +421,7 @@ pub fn start(id: &str, _: Kind, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send
                 if size != now && size.0 >= 16 && size.1 >= 16 {
                     now = size;
                     // SAFETY: a stream takes new settings at any time.
-                    unsafe { follow.0.updateConfiguration_completionHandler(&settings(size, true), None) };
+                    unsafe { follow.0.updateConfiguration_completionHandler(&settings(size, true, cursor), None) };
                 }
             }
         })

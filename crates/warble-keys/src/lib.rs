@@ -24,3 +24,5 @@ mod x11;
 pub use combo::{Combo, Watch};
 #[cfg(feature = "app")]
 pub use keys::{Heard, Keys};
+#[cfg(all(feature = "app", windows))]
+pub use raw::is_admin;

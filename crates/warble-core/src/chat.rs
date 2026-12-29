@@ -511,7 +511,7 @@ impl Node {
                 m.text = tidy(&text);
                 m.re = re;
                 m.files = files.into_iter().map(|f| self.file_view(f, room)).collect();
-                m.preview = preview;
+                m.preview = preview.filter(|p| p.url.contains("://") && m.text.contains(&p.url));
                 asked = ask;
             }
             Some(What::Command { name, values, .. }) => m.command = Some((clean(&name, 100), values)),
@@ -544,9 +544,17 @@ impl Node {
                 continue;
             }
             match o.what {
-                Some(What::Edit { text, .. }) if w == who => (m.text, m.edited) = (tidy(&text), true),
+                Some(What::Edit { text, .. }) if w == who => {
+                    let text = tidy(&text);
+                    // The picture of a page goes with the link to it.
+                    m.preview = m.preview.take().filter(|_| link(&m.text) == link(&text));
+                    (m.text, m.edited) = (text, true);
+                }
                 Some(What::EditAsk { ask, .. }) if w == who => asked = Some(ask),
-                Some(What::Preview { preview, .. }) if w == who => m.preview = preview,
+                Some(What::Preview { preview, .. }) if w == who => {
+                    // A card is only ever about a link that the message has.
+                    m.preview = preview.filter(|p| p.url.contains("://") && m.text.contains(&p.url));
+                }
                 Some(What::React { emoji, on, .. }) => {
                     let emoji = clean(&emoji, 32);
                     let i = m.reactions.iter().position(|(e, _)| *e == emoji);
@@ -645,6 +653,11 @@ impl Node {
 }
 
 /// A line in the chat with nothing in it yet.
+/// The first link in a text, with whatever touches it.
+fn link(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|w| w.contains("://"))
+}
+
 pub fn blank(id: Hash, who: Hash, at: i64) -> MsgView {
     MsgView {
         id,

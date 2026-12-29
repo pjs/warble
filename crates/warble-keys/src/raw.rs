@@ -14,10 +14,13 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevation, TokenElevationType,
+    TokenElevationTypeLimited,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 use windows::Win32::UI::Input::{
@@ -291,6 +294,25 @@ fn hides_keys() -> Option<Option<String>> {
         let n = GetWindowTextW(w, &mut t);
         let title = String::from_utf16_lossy(&t[..n.max(0) as usize]).trim().to_owned();
         Some((!title.is_empty()).then_some(title))
+    }
+}
+
+/// Whether this account can have programs that run as administrator, which the helper has to be.
+pub fn is_admin() -> bool {
+    let mut token = HANDLE::default();
+    let mut kind = TOKEN_ELEVATION_TYPE::default();
+    let mut n = 0;
+    // SAFETY: the buffer is as large as it says, and the token is closed again. The process's own handle needs no closing.
+    unsafe {
+        let me = GetCurrentProcess();
+        if OpenProcessToken(me, TOKEN_QUERY, &mut token).is_err() {
+            return true;
+        }
+        let size = size_of::<TOKEN_ELEVATION_TYPE>() as u32;
+        let r = GetTokenInformation(token, TokenElevationType, Some((&raw mut kind).cast()), size, &mut n);
+        let _ = CloseHandle(token);
+        // An administrator's programs run with less at first. For anyone else there is nothing more to get.
+        r.is_err() || kind == TokenElevationTypeLimited || is_elevated(me).unwrap_or(true)
     }
 }
 

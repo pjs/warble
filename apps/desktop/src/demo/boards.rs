@@ -6,9 +6,9 @@
 use warble_ui::Cx;
 
 use super::{INVITE, NOW, OLD_INVITE, at, backup, friday, ids, knock, notice, rush, say, scene, stream};
-use crate::app::{App, Call, Form, Grid, Net, Os, Pop, Share, Theme, View, Waiting, act};
+use crate::app::{App, Call, ClockOff, Form, Grid, Net, Os, Pop, Share, Theme, View, Waiting, act};
 use crate::dialog::{Dlg, Door, Find, NewBot, Scan, Search};
-use crate::model::{Art, Att, Choice, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Wait};
+use crate::model::{Art, Att, Choice, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Tube, Wait};
 use crate::view::setup::Step;
 
 /// What to do once the first picture is there.
@@ -73,6 +73,7 @@ pub const ALL: &[&str] = &[
     "msgmenu",
     "files",
     "video",
+    "youtube",
     "format",
     "image",
     "drop",
@@ -500,6 +501,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             open(a, "build");
             unread(a, &[("dice", 1, 2), ("@alice", 1, 1)]);
         }
+        "youtube" => {
+            open(a, "dice");
+            a.tube = Some(Tube { chat: "dice".into(), key: ("d2".into(), 0), ready: true, full: false });
+        }
         "video" => {
             open(a, "dice");
             unread(a, &[("build", 1, 0), ("@alice", 1, 1)]);
@@ -569,7 +574,9 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             l.extend(all.into_iter().enumerate().map(|(i, n)| notice(&format!("s{i}"), at(0, 18, 1 + i as i64), n)));
             l.extend(end);
         }
-        "clock" => a.clock_off = Some("12 minutes".into()),
+        "clock" => {
+            a.clock_off = Some(ClockOff { by: crate::when::whole_days(2 * 86_400_000), ahead: true, sure: true })
+        }
         "old" => a.chat_mut("owls").old = Some("dave".into()),
         "search" => show(a, Dlg::Search(Search::default())),
         "find" => show(a, Dlg::Search(Search { text: "the".into(), ..Search::default() })),

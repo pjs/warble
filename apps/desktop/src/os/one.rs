@@ -82,6 +82,7 @@ impl One {
                             "talk on" => News::Talk(Some(true)),
                             "talk off" => News::Talk(Some(false)),
                             "talk toggle" => News::Talk(None),
+                            "quit" => News::Quit,
                             l => News::Link(l.to_owned()),
                         },
                     );

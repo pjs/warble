@@ -27,7 +27,7 @@ pub mod window;
 pub use color::Color;
 pub use css::Sheet;
 pub use cx::{Ask, Cx, Edge, Key, Mods, Press};
-pub use el::{Anchor, Body, El, IntoKid, Kid, On, Picture};
+pub use el::{Anchor, Body, El, Hole, IntoKid, Kid, On, Picture};
 pub use geom::{Point, Rect};
 pub use gpu::Gpu;
 pub use paint::{Painter, Scene};

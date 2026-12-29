@@ -40,6 +40,7 @@ impl App {
             steps: Vec::new(),
             sound,
             watched_by: Vec::new(),
+            far: false,
             video: None,
             still: s.still,
         };

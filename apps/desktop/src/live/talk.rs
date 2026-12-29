@@ -9,6 +9,7 @@ use std::sync::Arc;
 use warble_core::Cmd as Do;
 use warble_core::api::Showing;
 use warble_crypto::Hash;
+use warble_embed::Video;
 use warble_media::Clip;
 use warble_screen::{Quality, Share};
 use warble_voice::{Cleanup, Settings, Sound, Voice};
@@ -17,7 +18,7 @@ use super::out::Then;
 use super::sound::{Film, Loud, Out, Phone, Screen};
 use super::{Live, Wake};
 use crate::app::{App, Net, dm};
-use crate::model::{Att, Id, ME, Play, Shareable, Source};
+use crate::model::{Att, Id, ME, Play, Shareable, Source, Tube};
 use crate::t;
 
 /// How often the rings around faces are looked at, in seconds.
@@ -123,7 +124,13 @@ impl Live {
             }
             News::Back { .. } => a.toasts.retain(|t| t.icon != Some("headphone-off")),
             News::Blocked(yes) => a.mic_blocked = yes,
-            News::TalksMuted => a.talking_muted = a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some()),
+            News::TalksMuted => {
+                let warn = a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
+                if warn && !a.talking_muted {
+                    self.play(Sound::Muted);
+                }
+                a.talking_muted = warn;
+            }
         }
     }
 
@@ -147,6 +154,10 @@ impl Live {
                     });
                 }
             }
+        }
+        warble_screen::code::use_card(a.prefs.hardware);
+        if let Some(s) = &self.share {
+            s.hold(a.shows_secret());
         }
         changed |= self.compare_watched(a);
         self.compare_line(a);
@@ -225,6 +236,7 @@ impl Live {
             && a.now - self.said.asked_at > ENTER
             && a.net != Net::Off
         {
+            self.play(Sound::Lost);
             self.gone_from_call(a);
             return true;
         }
@@ -240,18 +252,21 @@ impl Live {
     }
 
     fn compare_watched(&mut self, a: &mut App) -> bool {
-        let mut want: HashMap<Hash, u8> = HashMap::new();
+        // The best size, and what this computer plays.
+        let mut want: HashMap<Hash, (u8, u8)> = HashMap::new();
         for u in &a.watch {
             if let Some(h) = self.ids.hash(u) {
-                want.insert(h, self.level(a, u));
+                let plays = self.phone.as_ref().map_or(0, |p| p.plays(&h));
+                want.insert(h, (self.level(a, u), plays));
             }
         }
         let mut changed = false;
-        for (h, level) in &want {
-            if self.said.watch.get(h) == Some(level) {
+        for (h, how) in &want {
+            if self.said.watch.get(h) == Some(how) {
                 continue;
             }
-            self.send(Do::Watch { who: *h, level: *level, on: true });
+            let (level, plays) = *how;
+            self.send(Do::Watch { who: *h, level, plays, on: true });
             let Some(p) = &self.phone else { continue };
             let u = self.ids.person(h);
             p.set_loud(h, a.stream_volume(&u));
@@ -264,7 +279,7 @@ impl Live {
             }
         }
         for h in self.said.watch.keys().filter(|h| !want.contains_key(h)) {
-            self.send(Do::Watch { who: *h, level: 0, on: false });
+            self.send(Do::Watch { who: *h, level: 0, plays: 0, on: false });
             if let Some(p) = &self.phone {
                 p.unwatch(h);
             }
@@ -358,7 +373,7 @@ impl Live {
 
     /// Which chat you look at, and what you write in it.
     fn compare_look(&mut self, a: &mut App) {
-        let front = !a.hidden && self.focused.contains("main") && a.view == crate::app::View::App && !a.wide;
+        let front = !a.hidden && self.in_front() && a.view == crate::app::View::App && !a.wide;
         let look = (front && a.dlg.is_none()).then_some(&a.cur).and_then(|c| self.ids.hash(c));
         if look != self.said.look {
             self.said.look = look;
@@ -517,6 +532,7 @@ impl Live {
         self.showing = Some(Showing { title, game, sound, ..Showing::default() });
         let Some(phone) = self.phone.clone() else { return };
         let (hub, quality) = (self.core.media().clone(), name_of(quality));
+        let cursor = a.prefs.stream_cursor;
         let (news, heard) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
         let _ = std::thread::Builder::new().name("share news".into()).spawn(move || {
@@ -530,11 +546,14 @@ impl Live {
                 if !warble_screen::find::allowed() {
                     return Err(None);
                 }
-                let w = warble_screen::What { id: &id, kind, quality, sound };
+                let w = warble_screen::What { id: &id, kind, quality, sound, cursor };
                 Share::start(w, Arc::new(Out(hub)), phone, news).map_err(|e| Some(e.to_string()))
             },
             |l, a, r| match r {
-                Ok(s) if a.share.is_some() => l.share = Some(s),
+                Ok(s) if a.share.is_some() => {
+                    s.hold(a.shows_secret());
+                    l.share = Some(s);
+                }
                 Ok(_) => {}
                 Err(why) => {
                     if let Some(w) = why {
@@ -648,7 +667,15 @@ impl Live {
             Att::Link(l) => Some(l.url.clone()),
             _ => None,
         });
-        if let Some(u) = url {
+        a.tube = None;
+        let Some(u) = url else { return };
+        if a.prefs.embeds
+            && warble_embed::works()
+            && let Some(v) = Video::read(&u)
+        {
+            self.tube = Some(super::tube::Playing { video: v, link: u, player: None });
+            a.tube = Some(Tube { chat: chat.clone(), key: (msg.clone(), at), ready: false, full: false });
+        } else {
             a.asks.push(warble_ui::Ask::Open(u));
         }
     }

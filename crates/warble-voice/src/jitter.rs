@@ -81,7 +81,7 @@ impl Incoming {
         let Some((head, data)) = data.split_first() else { return };
         let Some(units) = Decoder::units(data) else { return };
         // Nobody talks long enough to get to the last numbers, and there has to be one after each.
-        if seq > u32::MAX / 2 || self.next.is_some_and(|n| seq < n) {
+        if seq > u32::MAX / 2 {
             return;
         }
         // Someone who starts over after a long time, or with a new device, counts from the beginning.
@@ -90,6 +90,9 @@ impl Incoming {
             self.transit.clear();
             self.early.clear();
             self.next = None;
+        }
+        if self.next.is_some_and(|n| seq < n) {
+            return;
         }
         self.level = match (head >> 1) & 3 {
             0 => Level::Full,
@@ -370,6 +373,21 @@ mod tests {
         assert!(!b.is_live());
         b.put(5, &p, 0.0);
         assert!(b.is_live());
+    }
+
+    #[test]
+    fn whoever_starts_over_is_heard_again() {
+        let mut p = vec![wrap(Level::Full, false)];
+        Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap().encode(&hum(1, 1), &mut p).unwrap();
+        let mut b = Incoming::new().unwrap();
+        b.put(5000, &p, 0.0);
+        b.put(5001, &p, 10.0);
+        b.next = Some(5002);
+        b.early.clear();
+        b.put(4990, &p, 20.0);
+        assert!(b.early.is_empty(), "this one is only late");
+        b.put(1, &p, 6000.0);
+        assert!(b.early.contains_key(&1));
     }
 
     #[test]
