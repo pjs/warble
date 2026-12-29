@@ -127,10 +127,22 @@ impl Node {
     }
 
     /// Answers a bot's question. Unless everyone may see the answers, only the bot can open it.
-    pub fn answer(&mut self, room: &Hash, msg: &Hash, choice: Option<u32>, values: Vec<Given>) -> Res {
+    pub fn answer(&mut self, room: &Hash, msg: &Hash, mut choice: Option<u32>, mut values: Vec<Given>) -> Res {
         let op = self.store.op(self.places[room].room.n, msg)?.ok_or("there is no such message")?;
         let what = self.opened(room, &op);
         let Some(What::Say { ask: Some(ask), .. }) = what else { return Err("nothing was asked there".into()) };
+        // An answer takes the place of the one before. With both buttons and fields, people answer one after the other,
+        // so the other half goes along.
+        let now = self.msg_view(room, &op)?.and_then(|m| m.ask);
+        if let Some(v) = now.filter(|v| !v.ask.choices.is_empty() && !v.ask.fields.is_empty())
+            && let Some((_, picked, given)) = v.answers.into_iter().find(|(w, ..)| *w == self.me.id)
+        {
+            if !values.is_empty() {
+                choice = picked;
+            } else if given.len() == v.ask.fields.len() {
+                values = given;
+            }
+        }
         let answer = What::Answer { of: *msg, choice, values };
         let h = if ask.open && ask.only.is_empty() {
             self.say(room, &answer)?

@@ -144,7 +144,19 @@ impl Opener {
         };
         #[cfg(windows)]
         let h = {
-            let (to, from, child) = box_::spawn(&self.0.exe, &self.0.args).map_err(|e| gone(e.into()))?;
+            // Now and then, the system doesn't find the container that it has just made. A moment later, it does.
+            let mut tries = 0;
+            let (to, from, child) = loop {
+                match box_::spawn(&self.0.exe, &self.0.args) {
+                    Ok(h) => break h,
+                    Err(e) if tries < 3 => {
+                        tracing::debug!("the helper that opens files didn't start yet: {e}");
+                        std::thread::sleep(Duration::from_millis(50 << (2 * tries)));
+                        tries += 1;
+                    }
+                    Err(e) => return Err(gone(e.into())),
+                }
+            };
             Helper {
                 to: Some(Box::new(BufWriter::new(to))),
                 from: Box::new(BufReader::with_capacity(1 << 20, from)),
@@ -271,6 +283,7 @@ mod box_ {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
 
     use windows::Win32::Foundation::{
         CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HLOCAL, LocalFree, SetHandleInformation,
@@ -354,7 +367,11 @@ mod box_ {
         }
     }
 
+    /// Whether a helper has started. The first ones would get into each other's way while the container is made.
+    static KNOWN: Mutex<bool> = Mutex::new(false);
+
     pub fn spawn(exe: &Path, args: &[String]) -> Result<(File, File, Child)> {
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
         let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
         let mut line: Vec<u16> = [u16::from(b'"')]
             .into_iter()
@@ -369,10 +386,14 @@ mod box_ {
             // Should it not be able to start, that goes into the log and not into a box of the system.
             dbg::SetErrorMode(dbg::THREAD_ERROR_MODE(dbg::GetErrorMode()) | dbg::SEM_FAILCRITICALERRORS);
             let name = w!("io.github.pjs.warble.open");
-            let sid = CreateAppContainerProfile(name, w!("Warble"), w!("Opens files for Warble"), None)
-                .or_else(|_| DeriveAppContainerSidFromAppContainerName(name))?;
+            let sid = if *known {
+                DeriveAppContainerSidFromAppContainerName(name)?
+            } else {
+                CreateAppContainerProfile(name, w!("Warble"), w!("Opens files for Warble"), None)
+                    .or_else(|_| DeriveAppContainerSidFromAppContainerName(name))?
+            };
             // Where everyone may read programs already, this isn't needed and may be refused.
-            if let Err(e) = allow(PCWSTR(path.as_ptr()), sid) {
+            if !*known && let Err(e) = allow(PCWSTR(path.as_ptr()), sid) {
                 tracing::debug!("the helper's rights stay as they are: {e}");
             }
             let how = SECURITY_ATTRIBUTES {
@@ -427,6 +448,8 @@ mod box_ {
             let _ = CloseHandle(out_w);
             // From here on both ends are closed with the files.
             let (to, from) = (File::from_raw_handle(in_w.0), File::from_raw_handle(out_r.0));
+            // An update may have put another file in its place, so after a failure all of it is done again.
+            *known = started.is_ok();
             started?;
             let j = job::CreateJobObjectW(None, None)?;
             let mut limits = job::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();

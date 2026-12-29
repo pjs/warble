@@ -1036,7 +1036,14 @@ fn space(a: &App, pg: Page) -> Page {
 
 /// Only the keys you need in the middle of a game work everywhere. The rest would take shortcuts away from other apps.
 fn keys(a: &App) -> El<App> {
-    let one = |k: &'static str| line(key_name(k), a.by_desk(k), capture(a, k));
+    let one = |k: &'static str| {
+        let again = (a.desk_gave(k) == Some("")).then(|| {
+            btn("s g", t!("Ask again")).click(|a, _| {
+                a.send(Cmd::AskKeys);
+            })
+        });
+        line(key_name(k), a.by_desk(k), again)?.kid(capture(a, k)).into()
+    };
     let mut any: Vec<_> = ["Push to talk", "Talk to the room", "Mute", "Deafen"].map(one).into_iter().collect();
     if a.os == Os::Windows {
         any.push(line(

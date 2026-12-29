@@ -101,7 +101,9 @@ class RoomActions(RoomBase):
         return self._bot._do("react", None, room=self, message=message, emoji=emoji, on=on)
 
     def ask(self, title, *, text="", to=(), picture=None, buttons=(), fields=(), open=False, voice=False, watch=None):
-        """Posts a question that people answer with buttons or fields. Gives its id."""
+        """Posts a question that people answer with buttons or fields. With both, each answer holds the button and
+        the fields as they are by then. Gives its id.
+        """
         return self._bot._do(
             "ask",
             "id",

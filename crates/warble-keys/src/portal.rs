@@ -118,7 +118,8 @@ impl Portal {
     pub fn plan(&mut self, p: &Plan) {
         self.on.store(p.on, std::sync::atomic::Ordering::Relaxed);
         // The desktop shows a window of its own the first time, so this waits until someone is in voice and wants it.
-        if p.on && p.may_ask && self.asked.as_ref() != Some(&p.want) {
+        // From then on, it has to know of every change, also back to the usual keys.
+        if p.on && (p.may_ask || self.asked.is_some()) && self.asked.as_ref() != Some(&p.want) {
             self.asked = Some(p.want.clone());
             let _ = self.to.send(Order::Bind(p.want.clone()));
         }

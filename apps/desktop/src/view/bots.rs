@@ -218,7 +218,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
             filled(&q.fields, &q.draft)
         };
         let (c, m) = at.clone();
-        let send = btn("s p", t!("Send answer")).disabled(!ready || shut).click(move |a, _| {
+        let send = Rc::new(move |a: &mut App| {
             let mut values = Vec::new();
             change(a, &c, &m, n, |q| {
                 if q.draft.is_empty() {
@@ -230,7 +230,16 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
             change(a, &c, &m, n, |q| q.sent = Some(sent));
             a.send(Cmd::Answer { chat: c.clone(), msg: m.clone(), values });
         });
-        b = b.kid(div("col").css("gap:12px").kids(fields).kid(div("row").kid(span("f1")).kid(send)));
+        let go = send.clone();
+        let done = btn("s p", t!("Send answer")).disabled(!ready || shut).click(move |a, _| go(a));
+        let all = div("col").css("gap:12px").kids(fields).kid(div("row").kid(span("f1")).kid(done));
+        b = b.kid(all.on(On::Key, move |a, c| {
+            if c.typing && ready && !shut && c.key() == Some(&Key::Enter) {
+                send(a);
+            } else {
+                c.pass();
+            }
+        }));
     }
     if let Some(s) = &q.sent {
         let (c, m) = at.clone();

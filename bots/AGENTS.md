@@ -381,7 +381,7 @@ Those with a `room` belong to a room, as in `room.say`. The others belong to `bo
 | `emoji` | text | With what. |
 | `on` | yes or no, `yes` by default | False takes it back. |
 
-**`ask`** Posts a question that people answer with buttons or fields. Gives its id.
+**`ask`** Posts a question that people answer with buttons or fields. With both, each answer holds the button and the fields as they are by then. Gives its id.
 
 | Name | Kind | What it is |
 | --- | --- | --- |

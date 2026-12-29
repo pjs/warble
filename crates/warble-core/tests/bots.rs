@@ -140,7 +140,9 @@ fn a_bot_beside_its_owner() {
     bob.until("it closes", |p| {
         let m = p.chats[&room].msgs.iter().find(|m| m.id == q).unwrap();
         let a = m.ask.as_ref().unwrap();
-        a.ask.closed.as_deref() == Some("Done") && a.ask.won == Some(1)
+        // What he wrote before goes along.
+        let both = a.answers.iter().any(|(w, c, v)| *w == p.id() && *c == Some(1) && v.len() == 1);
+        a.ask.closed.as_deref() == Some("Done") && a.ask.won == Some(1) && both
     });
     alice.see();
     assert!(!alice.chats[&room].msgs.iter().any(|m| m.id == q), "the question was only for Bob");

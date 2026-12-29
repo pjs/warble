@@ -39,7 +39,10 @@ export interface RoomActions extends RoomBase {
   /** Reacts to a message, or takes it back. */
   react(message: string | { id: string }, emoji: string, on?: boolean): Promise<void>;
 
-  /** Posts a question that people answer with buttons or fields. Gives its id. */
+  /**
+   * Posts a question that people answer with buttons or fields. With both, each answer holds the button and the
+   * fields as they are by then. Gives its id.
+   */
   ask(title: string, more?: {
     text?: string;
     to?: (string | Person)[];

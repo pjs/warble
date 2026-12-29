@@ -297,6 +297,22 @@ fn a_command_is_sent_after_a_suggestion() {
 }
 
 #[test]
+fn enter_answers_a_question() {
+    use warble_ui::{Key, Mods, Press};
+
+    use crate::model::Att;
+    let mut s = screen("botyou", SIZE, false).unwrap();
+    let sent = |s: &super::Screen| match &s.app.chats["owls"].msgs.last().unwrap().files[0] {
+        Att::Ask(q) => q.sent.clone(),
+        _ => None,
+    };
+    assert!(s.stage.ui.focus_on("q bq 0 1", false, 0.0));
+    assert_eq!(sent(&s), None);
+    s.key(Press { key: Key::Enter, plain: None, mods: Mods::default(), repeat: false, text: None });
+    assert_eq!(sent(&s), Some(vec!["Hollow Crown".into(), String::new()]));
+}
+
+#[test]
 fn a_screen_reader_hears_all_of_it() {
     let s = screen("main", SIZE, false).unwrap();
     let all = s.stage.ui.told("Warble", 1.0);

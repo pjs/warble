@@ -51,7 +51,7 @@ impl App {
     }
 
     /// What the desktop made of a shortcut that it was asked for. That is nothing if it has no key.
-    fn desk_gave(&self, name: &str) -> Option<&str> {
+    pub fn desk_gave(&self, name: &str) -> Option<&str> {
         self.desk_keys.as_ref()?.keys.iter().find(|(n, _)| *n == name).map(|(_, k)| &**k)
     }
 

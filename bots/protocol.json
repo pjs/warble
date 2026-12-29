@@ -265,7 +265,7 @@
       }
     },
     "ask": {
-      "about": "Posts a question that people answer with buttons or fields.",
+      "about": "Posts a question that people answer with buttons or fields. With both, each answer holds the button and the fields as they are by then.",
       "gives": "id",
       "fields": {
         "room": ["room", "Where."],
