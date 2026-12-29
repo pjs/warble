@@ -5,6 +5,8 @@
 
 #![no_main]
 
+use std::cell::RefCell;
+
 use libfuzzer_sys::fuzz_target;
 use warble_crypto::hybrid::{Key, Seed, Use};
 use warble_crypto::identity::Master;
@@ -43,13 +45,20 @@ fn pc() -> Pc {
     Pc { me, store }
 }
 
+/// How many rooms a device makes before a new one takes its place. They all stay in its store, which is in memory.
+const ROOMS: u32 = 10_000;
+
 thread_local! {
-    static PC: Pc = pc();
+    static PC: RefCell<(Pc, u32)> = RefCell::new((pc(), 0));
 }
 
 fuzz_target!(|b: &[u8]| {
     let Ok(list) = unpack::<Vec<(bool, Msg)>>(b) else { return };
-    PC.with(|p| {
+    PC.with_borrow_mut(|(p, rooms)| {
+        *rooms += 1;
+        if *rooms > ROOMS {
+            (*p, *rooms) = (pc(), 1);
+        }
         let mut now = START;
         let mut room = Room::create(Cx { store: &p.store, me: &p.me, now }, Kind::Room).unwrap();
         let other = Hash::of("another device", &[]);
