@@ -36,7 +36,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Unlock { room, who, msg } => unlock(a, room, who, msg),
         Dlg::Leave { room, delete, own } => leave(a, room, *delete, *own),
         Dlg::LeaveOwn { room } => leave_own(a, room),
-        Dlg::Hand { room, who, words } => hand(a, room, who.as_ref(), words.as_ref()),
+        Dlg::Hand { room, who, words, bad } => hand(a, room, who.as_ref(), words.as_ref(), *bad),
         Dlg::Remove { who, room, clear, since, too } => remove(a, who, room, *clear, *since, too),
         Dlg::Block { who } => block(a, who),
         Dlg::DeleteMessage { chat, msg } => delete_message(a, chat, msg),
@@ -654,28 +654,41 @@ fn delete_room(a: &App, room: &Id) -> El<App> {
 fn leave_own(a: &App, room: &Id) -> El<App> {
     let name = a.room(room).map(|r| r.name.clone()).unwrap_or_default();
     let (r1, r2) = (room.clone(), room.clone());
+    let admins = a.room(room).is_some_and(|r| r.members.iter().any(|(_, role)| *role == Role::Admin));
+    let sub = if admins {
+        t!("You own {name}. Pick a new owner, or leave it to the admins.", name = name)
+    } else {
+        t!("You own {name}, and it has no admins. Without a new owner, nobody can run it.", name = name)
+    };
     dialog(t!("Hand over the room first?"), 430.0)
-        .sub(t!("You own {name}. Pick a new owner, or leave it to the admins.", name = name))
+        .sub(sub)
         .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
         .foot(span("f1"))
         .foot(btn("dt", t!("Leave anyway")).click(move |a, c| {
             a.ask(c, Dlg::Leave { room: r1.clone(), delete: false, own: true });
         }))
         .foot(btn("p", t!("Choose an owner")).click(move |a, c| {
-            a.ask(c, Dlg::Hand { room: r2.clone(), who: None, words: None });
+            a.ask(c, Dlg::Hand { room: r2.clone(), who: None, words: None, bad: false });
         }))
         .show()
 }
 
-fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>) -> El<App> {
+fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: bool) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
     if let (Some(w), Some(u)) = (words, to) {
         let d = dialog(t!("Enter your recovery code"), 560.0)
             .sub(t!("This proves it’s you. {name} then accepts, and you become an admin.", name = a.name(u)));
         let d = d.kid(word_entry(w, 3, |a, f| {
-            if let Some(Dlg::Hand { words: Some(w), .. }) = &mut a.dlg {
+            if let Some(Dlg::Hand { words: Some(w), bad, .. }) = &mut a.dlg {
+                *bad = false;
                 f(w);
             }
+        }));
+        let d = d.kid(bad.then(|| {
+            div("hint badt")
+                .role("alert")
+                .css("margin-top:10px")
+                .kid(t!("That isn’t your recovery code. Check the words."))
         }));
         return Foot::new().off(!full(w)).ok(d, t!("Hand over"), |a, _| a.hand_over());
     }

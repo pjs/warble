@@ -176,6 +176,7 @@ impl Live {
                 a.safety.insert(self.ids.person(&who), number);
             }
             Event::Bots(t) => self.on_bots(a, t),
+            Event::Offered(yes) => a.offered(yes),
             Event::Refused(why) => {
                 self.renewing = false;
                 log::warn!("refused: {why}");

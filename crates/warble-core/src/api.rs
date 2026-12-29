@@ -388,6 +388,8 @@ pub struct Showing {
 pub enum Reach {
     #[default]
     Not,
+    /// The link to them ended a moment ago without a goodbye.
+    Lost,
     Linked(Way, u32),
     /// Through another member, who is this far away.
     Via(Hash, u32),
@@ -767,6 +769,8 @@ pub enum Event {
     Bots(crate::bots::Tell),
     /// Something was refused, and why.
     Refused(String),
+    /// Whether the words were the right ones to offer a room to someone else.
+    Offered(bool),
     Stopped,
 }
 

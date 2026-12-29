@@ -125,6 +125,8 @@ pub enum Dlg {
         room: Id,
         who: Option<Id>,
         words: Option<Vec<String>>,
+        /// The words were the wrong ones.
+        bad: bool,
     },
     Remove {
         who: Id,

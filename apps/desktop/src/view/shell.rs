@@ -7,7 +7,7 @@ use warble_ui::{Ask, El, On};
 
 use super::art::{Look, face_with, faces, ic, ic_w, room_face, wave};
 use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, pressed, who, window_buttons, with_key};
-use super::people::{bot_tag, note, open_person, room_items};
+use super::people::{bot_tag, note, open_person, reached, room_items};
 use super::tags::{Element, button, div, header, i as italic, main, nav, span};
 use super::{chat, settings, setup, streams};
 use crate::app::{App, Item, Net, Open, Os, Popup, Theme, VERSION, View, dm};
@@ -300,7 +300,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
         let answered = c.since.is_some();
         let p = a.person(&c.with);
         let id = dm(&c.with);
-        let sub = if answered { format!("{}, {} ms", p.how, p.ms) } else { t!("Calling") };
+        let sub = if answered { reached(p) } else { t!("Calling") };
         return Some(
             div("vcard")
                 .kid(

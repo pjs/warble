@@ -615,6 +615,7 @@ impl Node {
                 self.hub.linked(&d, true);
                 self.dirty_person_of(&d);
                 self.on_link_for_bots(&d);
+                self.on_way();
             }
             E::Down(d) => {
                 let cx = cx!(self);
@@ -622,8 +623,12 @@ impl Node {
                     p.room.link_down(cx, &d);
                 }
                 self.hub.linked(&d, false);
+                if let Some(h) = self.heard.get_mut(&d) {
+                    h.lost = !h.bye;
+                }
                 self.files_lost(&d);
                 self.dirty_person_of(&d);
+                self.on_way();
             }
             E::Message(d, b) => {
                 if let Ok(w) = unpack::<Wire>(&b) {
@@ -631,7 +636,10 @@ impl Node {
                 }
             }
             E::Asked(d, what, r) => self.on_asked(&d, &what, r),
-            E::Way(d, _) => self.dirty_person_of(&d),
+            E::Way(d, _) => {
+                self.dirty_person_of(&d);
+                self.on_way();
+            }
             E::Here(_) => self.say_where(None),
             E::Knock(t) => self.on_knock(t),
         }

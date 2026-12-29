@@ -222,7 +222,10 @@ fn the_owner_goes() {
         Event::Words(w) => Some(w.join(" ")),
         _ => None,
     });
+    alice.send(Cmd::HandOver { room, who: bob.id(), words: common::secret(&words.replacen(' ', " not ", 1)) });
+    alice.hear("the words are wrong", |e| matches!(e, Event::Offered(false)).then_some(()));
     alice.send(Cmd::HandOver { room, who: bob.id(), words: common::secret(&words) });
+    alice.hear("they are right", |e| matches!(e, Event::Offered(true)).then_some(()));
     bob.until("it is offered", |p| p.rooms[&room].offer.is_some());
     bob.send(Cmd::TakeOver { room, yes: true });
     let b = bob.id();

@@ -1110,9 +1110,12 @@ fn connection(a: &App) -> El<App> {
             "arrow-up-down"
         } else if x.how == t!("Relay") {
             "server"
+        } else if x.how == t!("Reconnecting") {
+            "wifi-off"
         } else {
             "users"
         };
+        let ms = (x.ms > 0).then(|| t!("{n} ms", n = x.ms));
         let tone = if x.ms > 80 { "var(--warnt)" } else { "var(--t3)" };
         Some(
             div("li")
@@ -1121,7 +1124,7 @@ fn connection(a: &App) -> El<App> {
                 .kid(face(a, u, 26.0))
                 .kid(div("lt").kid(div("").kid(a.name(u))))
                 .kid(span("row t2").css("gap:8px;width:190px").kid(ic(icon, 16.0)).kid(x.how.clone()))
-                .kid(span("num").css(format!("width:56px;text-align:right;color:{tone}")).kid(t!("{n} ms", n = x.ms))),
+                .kid(span("num").css(format!("width:56px;text-align:right;color:{tone}")).kid(ms)),
         )
     });
     let rows: Vec<_> = rows.collect();
@@ -1407,7 +1410,7 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
             t!("Hand over the room"),
             Some(t!("Pick a new owner. You’ll need your recovery code.")),
             btn("", t!("Hand over"))
-                .click(move |a, c| a.ask(c, Dlg::Hand { room: i6.clone(), who: None, words: None })),
+                .click(move |a, c| a.ask(c, Dlg::Hand { room: i6.clone(), who: None, words: None, bad: false })),
         )
     });
     page(t!("General"))

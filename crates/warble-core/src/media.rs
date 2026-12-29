@@ -287,8 +287,31 @@ struct Watcher {
     trouble: Instant,
 }
 
+impl Watcher {
+    /// Notes whether a picture could go out, and picks the size of the next ones. Returns whether they have to start
+    /// with one that stands by itself.
+    fn after(&mut self, fine: bool, sizes: u8) -> bool {
+        self.late = !fine;
+        if fine {
+            self.lost = false;
+            // After a while without trouble, a better picture is tried again.
+            let again = self.level > self.most && self.trouble.elapsed() > Duration::from_secs(12);
+            if again {
+                (self.level, self.lost, self.trouble) = (self.level - 1, true, Instant::now());
+            }
+            return again;
+        }
+        // It is too much for them. The next smaller size may fit.
+        if !self.lost && self.trouble.elapsed() > Duration::from_secs(2) && self.level + 1 < sizes {
+            self.level += 1;
+        }
+        (self.lost, self.trouble) = (true, Instant::now());
+        true
+    }
+}
+
 /// Whether it takes most of the ways, and not only one, that have trouble.
-fn mostly(all: usize, bad: usize) -> bool {
+pub fn mostly(all: usize, bad: usize) -> bool {
     all > 1 && bad * 3 >= all * 2
 }
 
@@ -674,6 +697,7 @@ impl Hub {
         let all = c.watchers.values().filter(|w| ready(w));
         let host = all.into_iter().find_map(|w| if let Path::Host(h) = w.path { Some(h) } else { None });
         let too = host.is_some_and(|h| c.watchers.get(&h).is_some_and(ready));
+        let sizes = c.sizes;
         let mut sent = None;
         for (d, w) in &mut c.watchers {
             if !ready(w) || Some(*d) == host {
@@ -688,25 +712,14 @@ impl Hub {
             if hosted {
                 sent = Some(fine);
             }
-            w.late = !fine;
-            if fine {
-                w.lost = false;
-                // After a while without trouble, a better picture is tried again.
-                if w.level > w.most && w.trouble.elapsed() > Duration::from_secs(12) {
-                    (w.level, w.lost, w.trouble) = (w.level - 1, true, Instant::now());
-                    c.keys_wanted[usize::from(w.level)] = true;
-                }
-            } else {
-                // It is too much for them. The next smaller size may fit.
-                if !w.lost && w.trouble.elapsed() > Duration::from_secs(2) && w.level + 1 < c.sizes {
-                    w.level += 1;
-                }
-                (w.lost, w.trouble) = (true, Instant::now());
+            if w.after(fine, sizes) {
                 c.keys_wanted[usize::from(w.level)] = true;
             }
         }
-        if let Some(w) = host.filter(|_| too).and_then(|h| c.watchers.get_mut(&h)) {
-            w.lost = sent != Some(true);
+        if let (Some(w), Some(fine)) = (host.filter(|_| too).and_then(|h| c.watchers.get_mut(&h)), sent)
+            && w.after(fine, sizes)
+        {
+            c.keys_wanted[usize::from(w.level)] = true;
         }
     }
 
@@ -981,9 +994,7 @@ async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::R
         // A picture that takes this long would only show the past.
         let _ = tokio::time::timeout(Duration::from_millis(400), send).await;
         // Once the line fills up, it is better to send less than to make the voices wait.
-        while l.delay() > Duration::from_millis(80) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        l.room().await;
     }
 }
 

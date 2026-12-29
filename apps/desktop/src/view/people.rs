@@ -11,7 +11,7 @@ use super::parts::{btn, btn_i, ib_s, kbd, slide, sw};
 use super::tags::{button, div, input, p as para, span};
 use crate::app::{App, Item, Net, Open, Popup, dm};
 use crate::dialog::Dlg;
-use crate::model::{Id, ME, Notify, Role};
+use crate::model::{Id, ME, Notify, Person, Role};
 use crate::t;
 
 /// The small status text beside a name. With `fit`, a status shows only where there is room to read it, and steps aside
@@ -126,7 +126,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
     } else if mine {
         if on { t!("Online") } else { t!("Turned off") }
     } else if on {
-        t!("{how}, {ms} ms", how = p.how, ms = p.ms)
+        reached(p)
     } else {
         if p.seen.is_empty() { t!("Offline") } else { t!("Offline, last seen {when}", when = p.seen) }
     };
@@ -434,6 +434,15 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     )
 }
 
+/// How you reach someone who is online, and how long it takes.
+pub fn reached(p: &Person) -> String {
+    match p.ms {
+        _ if p.how.is_empty() => t!("Online"),
+        0 => p.how.clone(),
+        ms => t!("{how}, {ms} ms", how = p.how, ms = ms),
+    }
+}
+
 /// How you reach everyone you are talking with.
 pub fn connections(a: &App) -> El<App> {
     let others: Vec<Id> = match (&a.call, &a.voice) {
@@ -442,7 +451,8 @@ pub fn connections(a: &App) -> El<App> {
         _ => Vec::new(),
     };
     let others: Vec<Id> = others.into_iter().filter(|u| &**u != ME).collect();
-    let lost = others.iter().find(|u| a.person(u).lost).cloned();
+    // One whose link only just broke may come back by itself.
+    let lost = others.iter().find(|u| a.person(u).lost && a.person(u).how.is_empty()).cloned();
     let used = if lost.is_some() { 230 } else { 96 };
     let rows = others.iter().map(|u| {
         let p = a.person(u);

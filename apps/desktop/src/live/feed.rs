@@ -125,6 +125,7 @@ impl Live {
                 let name = a.name(&self.ids.person(&who));
                 (t!("Through {name}", name = name), t!("Forwarded by a member"), ms)
             }
+            Reach::Lost => (t!("Reconnecting"), String::new(), 0),
             Reach::Not => (String::new(), String::new(), 0),
         };
         let here = self.beside.contains(&v.id);

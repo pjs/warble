@@ -40,6 +40,8 @@ pub struct Heard {
     pub clock: Option<i64>,
     /// The link is new, so every room starts over with it.
     pub again: bool,
+    /// The link ended without a goodbye.
+    pub lost: bool,
     pub status: String,
     pub score: u32,
     pub version: Version,
@@ -48,7 +50,7 @@ pub struct Heard {
 impl Node {
     pub fn on_heard(&mut self, d: &Hash) {
         let h = self.heard.entry(*d).or_default();
-        (h.last, h.bye, h.again) = (Some(Instant::now()), false, true);
+        (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, false);
     }
 
     // ---- beats ----
@@ -246,8 +248,9 @@ impl Node {
         for (d, _) in self.known.iter().filter(|(_, k)| k.person == *who) {
             if let Some(l) = self.net.link(d) {
                 v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
-            } else if v.reach == Reach::Not && v.online {
-                v.reach = self.via(d).map_or(Reach::Not, |(who, ms)| Reach::Via(who, ms));
+            } else if matches!(v.reach, Reach::Not | Reach::Lost) && v.online {
+                let lost = if self.heard.get(d).is_some_and(|h| h.lost) { Reach::Lost } else { Reach::Not };
+                v.reach = self.via(d).map_or(lost, |(who, ms)| Reach::Via(who, ms));
             }
             if self.is_near(d)
                 && let Some(h) = self.heard.get(d)

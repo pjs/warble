@@ -113,13 +113,14 @@ impl Node {
                 self.act(&room, Act::Role { who, role })?;
             }
             Cmd::HandOver { room, who, words } => {
-                let m = Master::from_words(&words)?;
-                if m.person().id() != self.me.id {
-                    return Err("these are the words of someone else".into());
-                }
+                let Some(m) = Master::from_words(&words).ok().filter(|m| m.person().id() == self.me.id) else {
+                    self.tell(Event::Offered(false));
+                    return Ok(());
+                };
                 let epoch = self.places.get(&room).and_then(|p| p.room.epoch()).unwrap_or(Hash::ZERO);
                 let sig = m.recovery().sign(Use::Handover, &handing(&room, &epoch, &self.me.id, &who));
                 self.act(&room, Act::HandOver { to: who, sig: Box::new(sig) })?;
+                self.tell(Event::Offered(true));
             }
             Cmd::TakeOver { room, yes } => {
                 let offer = self.list(&room).and_then(|l| l.offer).ok_or("nobody offers this room")?;

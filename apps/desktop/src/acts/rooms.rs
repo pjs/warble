@@ -344,10 +344,21 @@ impl App {
     }
 
     pub fn hand_over(&mut self) {
-        let Some(Dlg::Hand { room, who: Some(who), words: Some(words) }) = self.dlg.clone() else { return };
-        self.shut();
-        self.send(Cmd::HandOver { room, who: who.clone(), words: words.join(" ") });
-        self.toast(t!("{name} has to accept first", name = self.name(&who)));
+        let Some(Dlg::Hand { room, who: Some(who), words: Some(words), .. }) = self.dlg.clone() else { return };
+        if !self.send(Cmd::HandOver { room, who, words: words.join(" ") }) {
+            self.offered(true);
+        }
+    }
+
+    /// Whether the words were right.
+    pub fn offered(&mut self, yes: bool) {
+        let Some(Dlg::Hand { who: Some(who), bad, .. }) = &mut self.dlg else { return };
+        *bad = !yes;
+        if yes {
+            let who = who.clone();
+            self.shut();
+            self.toast(t!("{name} has to accept first", name = self.name(&who)));
+        }
     }
 
     /// Someone hands you a room. You decide, and everyone sees who the owner is now.
