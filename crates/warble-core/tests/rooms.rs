@@ -52,6 +52,23 @@ fn what_people_do_with_messages() {
 }
 
 #[test]
+fn what_nobody_gets_waits_for_nobody() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    alice.say(room, "just me");
+    alice.reads(room, "just me");
+    let link = alice.invite(room, false);
+    bob.join(&link);
+    // Long enough for a message to say what it waits for.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    alice.see();
+    assert_eq!(alice.reads(room, "just me").wait, None);
+    assert!(bob.msg(room, "just me").is_none());
+}
+
+#[test]
 fn asking_for_an_invite_again_makes_no_other() {
     common::log();
     let mut alice = Pc::person("Alice");

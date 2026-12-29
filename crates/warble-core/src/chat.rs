@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use warble_crypto::file::new_key;
 use warble_crypto::{Hash, pack, seal, unpack};
 use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
-use warble_sync::members::{Bot, Did, Kind};
+use warble_sync::members::{Bot, Did, Kind, Member};
 use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
@@ -25,7 +25,14 @@ const SOON: i64 = 2000;
 pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
     let hidden = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    text.chars().filter(|c| ok(c) && !hidden(*c)).collect()
+    // No language needs more than a few accents on one letter. A pile of them runs over the messages around it.
+    let accent = |c: char| matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
+    let mut pile = 0;
+    let mut fits = |c: char| {
+        pile = if accent(c) { pile + 1 } else { 0 };
+        pile <= 4
+    };
+    text.chars().filter(|c| ok(c) && !hidden(*c) && fits(*c)).collect()
 }
 
 /// Whether a text names someone, as in `@Alice`.
@@ -612,8 +619,9 @@ impl Node {
         }
         let list = p.room.list();
         let own = |b: &Option<Bot>| b.as_ref().is_some_and(|b| b.owner == self.me.id);
-        if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && !own(&m.bot)) {
-            // Nobody else is in the room yet, so there is nobody to wait for.
+        let for_them = |m: &Member| !own(&m.bot) && m.from <= op.link.at.ms;
+        if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && for_them(m)) {
+            // Nobody else was in the room yet, and whoever came later doesn't get what was said before.
             return None;
         }
         if self.is_cut_off() {
@@ -705,5 +713,6 @@ mod tests {
     #[test]
     fn text_is_tidied() {
         assert_eq!(tidy("a\u{202e}b\nc\u{7}"), "ab\nc");
+        assert_eq!(tidy(&format!("a{}b", "\u{301}".repeat(30))), format!("a{}b", "\u{301}".repeat(4)));
     }
 }

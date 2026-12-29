@@ -619,6 +619,12 @@ impl Live {
                 std::fs::create_dir_all(&to)?;
                 let p =
                     warble_core::open_file_to(&dir, &f, &os::free_name(&to, &f.name)).map_err(std::io::Error::other)?;
+                if open {
+                    // It goes away with Warble, and so would anything that is changed in it.
+                    let mut may = std::fs::metadata(&p)?.permissions();
+                    may.set_readonly(true);
+                    std::fs::set_permissions(&p, may)?;
+                }
                 Ok::<_, std::io::Error>((f.id, p))
             },
             move |l, a, r| match r {

@@ -220,6 +220,10 @@ impl Live {
 
     pub fn on_room(&mut self, a: &mut App, v: &RoomView) {
         let new = self.ids.rooms.insert(v.id);
+        // The room itself takes the place of the line that waits for it.
+        if v.out.is_none() && self.join.as_ref().and_then(|j| j.info.as_ref()).is_some_and(|i| i.room == v.id) {
+            a.waiting = None;
+        }
         let id = self.ids.chat(&v.id);
         let s = &v.settings;
         let art = self.icon(&s.icon);
