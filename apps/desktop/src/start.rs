@@ -257,6 +257,8 @@ pub fn run(args: &[String]) -> i32 {
         if let Some(o) = one {
             o.listen(wake.clone());
         }
+        #[cfg(unix)]
+        os::one::end_in_order(wake.clone());
         if !link.is_empty() {
             os::tell(&wake, os::News::Link(link));
         }

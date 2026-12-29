@@ -538,7 +538,7 @@ impl Node {
             for (name, (_, c, vals)) in
                 self.store.all::<(Moment, Option<u32>, Vec<Given>)>(&format!("answer {n} {} ", op.hash.hex()))?
             {
-                if let Some(w) = name.rsplit_once(' ').and_then(|(_, h)| crate::own::hash(h)) {
+                if let Some(w) = crate::own::hash(&name) {
                     put(w, c, vals);
                 }
             }

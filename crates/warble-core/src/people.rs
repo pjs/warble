@@ -198,7 +198,7 @@ impl Node {
     /// What someone is called, in a room or everywhere.
     pub fn profile(&self, who: &Hash, room: Option<&Hash>) -> Option<Profile> {
         if let Some(p) = room.and_then(|r| self.places.get(r)).and_then(|p| p.room.profile(who)) {
-            return Some(p.clone());
+            return Some(p);
         }
         if *who == self.me.id {
             let m = self.mine();
@@ -294,8 +294,8 @@ impl Node {
         let name = plain(&room.profile(who)?.name);
         let joined = l.members.get(who)?.joined;
         l.members.iter().filter(|(w, m)| *w != who && m.joined < joined).find_map(|(w, _)| {
-            let n = &room.profile(w)?.name;
-            (!name.is_empty() && plain(n) == name).then(|| clean(n, 32))
+            let n = room.profile(w)?.name;
+            (!name.is_empty() && plain(&n) == name).then(|| clean(&n, 32))
         })
     }
 

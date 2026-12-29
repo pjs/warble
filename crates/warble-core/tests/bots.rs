@@ -115,6 +115,15 @@ fn a_bot_beside_its_owner() {
     let q = bob.chats[&room].msgs.iter().find(open).unwrap().id;
     bob.send(Cmd::Answer { chat: room, msg: q, choice: None, values: vec![text("Because")] });
     bob.reads(room, "Bob wrote Because");
+    bob.until("it shows what he answered", |p| {
+        let m = p.chats[&room].msgs.iter().find(|m| m.id == q).unwrap();
+        m.ask
+            .as_ref()
+            .unwrap()
+            .answers
+            .iter()
+            .any(|(w, c, v)| *w == p.id() && c.is_none() && *v == [Given::Text("Because".into())])
+    });
     bob.send(Cmd::Answer { chat: room, msg: q, choice: Some(1), values: vec![] });
     bob.until("it closes", |p| {
         let m = p.chats[&room].msgs.iter().find(|m| m.id == q).unwrap();

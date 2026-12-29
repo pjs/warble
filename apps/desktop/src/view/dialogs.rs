@@ -574,8 +574,8 @@ fn nick(a: &App, room: &Id, name: &str, who: &Portrait) -> El<App> {
             |a, _| a.save_nick(false),
         ))
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::Nick { face, .. } => *face = p)));
-    let left =
-        (!r.nick.is_empty()).then(|| btn("g", t!("Use {name}", name = a.name(ME))).click(|a, _| a.save_nick(true)));
+    let left = (!r.nick.is_empty() || r.face.is_some())
+        .then(|| btn("g", t!("Use {name}", name = a.name(ME))).click(|a, _| a.save_nick(true)));
     Foot::new().off(name.trim().is_empty()).left(left).ok(d, t!("Save"), |a, _| a.save_nick(false))
 }
 
@@ -807,13 +807,15 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
     let ratio = w as f32 / h.max(1) as f32;
     // As large as fits, whichever side is the tight one.
     let width = (a.size.0 * 0.86).min(1080.0).min((a.size.1 - 140.0) * ratio);
+    // The line above it has room for its words, however narrow the picture is.
+    let whole = width.max((a.size.0 * 0.86).min(420.0));
     div("scrim").css("background:rgba(12,12,11,.88);padding:0").on(On::Down, |a, _| a.shut()).kid(
         div("")
             .role("dialog")
             .label(f.name.clone())
             .attr("id", "dialog")
             .attr("tabindex", "-1")
-            .css(format!("width:{width}px;color:#fff;outline:none"))
+            .css(format!("width:{whole}px;color:#fff;outline:none"))
             .on(On::Down, |_, _| {})
             .kid(
                 div("row")
@@ -836,7 +838,10 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
             )
             .kid(
                 div("")
-                    .css(format!("position:relative;aspect-ratio:{ratio};border-radius:var(--r3);overflow:hidden"))
+                    .css(format!(
+                        "position:relative;width:{width}px;margin:0 auto;aspect-ratio:{ratio};\
+                         border-radius:var(--r3);overflow:hidden"
+                    ))
                     .kid(f.picture.as_ref().map(|p| still(p, "scene"))),
             ),
     )

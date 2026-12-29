@@ -489,9 +489,20 @@ impl Room {
     }
 
     /// The name and picture someone goes by in this room: the ones for this room, else their own.
-    pub fn profile(&self, who: &Hash) -> Option<&Profile> {
-        let nick = self.profiles.get(&(*who, true)).map(|p| &p.what.profile).filter(|p| !p.name.is_empty());
-        nick.or_else(|| self.own_profile(who))
+    pub fn profile(&self, who: &Hash) -> Option<Profile> {
+        let own = self.own_profile(who);
+        let Some(nick) = self.nick(who) else { return own.cloned() };
+        let mut p = nick.clone();
+        if p.name.is_empty() {
+            p.name = own?.name.clone();
+        }
+        Some(p)
+    }
+
+    /// What someone goes by only here. Without a name or without a picture, that part is the same as everywhere.
+    pub fn nick(&self, who: &Hash) -> Option<&Profile> {
+        let p = &self.profiles.get(&(*who, true))?.what.profile;
+        (!p.name.is_empty() || p.face != crate::members::Icon::Letter).then_some(p)
     }
 
     pub fn own_profile(&self, who: &Hash) -> Option<&Profile> {

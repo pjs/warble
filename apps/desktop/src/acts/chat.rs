@@ -193,7 +193,7 @@ impl App {
         let same = |p: &Param, v: &str| v.trim().is_empty() || (p.optional && p.start == v);
         let all = f.command.params.iter().zip(&f.values).filter(|(p, v)| !same(p, v));
         let values: Vec<(String, Filled)> = all.map(|(p, v)| (p.name.clone(), fill(p, v))).collect();
-        let text = self.command_text(&f.command.name, &values);
+        let text = self.command_text(&f.chat, &f.command.name, &values);
         let cmd = Cmd::Command { chat: f.chat.clone(), bot: f.bot.clone(), name: f.command.name.clone(), values };
         if !self.send(cmd) {
             self.pretend(&f.chat, Msg { text, ..self.mine() });
@@ -201,9 +201,9 @@ impl App {
     }
 
     /// How a command reads in the chat.
-    pub fn command_text(&self, name: &str, values: &[(String, Filled)]) -> String {
+    pub fn command_text(&self, chat: &str, name: &str, values: &[(String, Filled)]) -> String {
         let one = |(name, v): &(String, Filled)| {
-            let s = said(self, v);
+            let s = said(self, chat, v);
             if s.parse::<i64>().is_ok() { format!("{} {s}", name.to_lowercase()) } else { s }
         };
         let words = values.iter().map(one).collect::<Vec<_>>().join(", ");

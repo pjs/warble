@@ -251,3 +251,25 @@ fn what_opens_takes_the_keyboard() {
     s.show();
     assert_eq!(has(&s).as_deref(), Some("dialog"));
 }
+
+#[test]
+fn a_screen_reader_hears_all_of_it() {
+    let s = screen("main", SIZE, false).unwrap();
+    let all = s.stage.ui.told("Warble", 1.0);
+    let is = |x: &str| all.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|l| l.contains(x)));
+    for x in ["Bob, 11:02: gg all. same time tomorrow?", "Yesterday", "Frank joined with Alice’s invite.", "👍 3"] {
+        assert!(is(x), "{x}");
+    }
+    let mut mute = vec![];
+    for name in boards::ALL {
+        let s = screen(name, SIZE, false).unwrap();
+        for (_, n) in s.stage.ui.told("Warble", 1.0).nodes {
+            let kind = format!("{:?}", n.role());
+            let named = ["Button", "Switch", "Slider", "TextInput", "Dialog", "MenuItem", "RadioButton", "Tab"];
+            if named.contains(&kind.as_str()) && n.label().is_none_or(str::is_empty) {
+                mute.push(format!("{name}: {kind} {:?}", n.bounds()));
+            }
+        }
+    }
+    assert!(mute.is_empty(), "{mute:#?}");
+}

@@ -64,7 +64,6 @@ impl About {
 
 /// One notification, ready for the system.
 struct Ready {
-    #[cfg_attr(target_os = "windows", expect(dead_code, reason = "Windows takes all of them away at once"))]
     id: String,
     title: String,
     text: String,
@@ -111,7 +110,11 @@ impl Notes {
     }
 
     pub fn end_call(&self, who: &Id) {
-        let _ = self.0.send(Do::Close(format!("call {who}")));
+        self.close(format!("call {who}"));
+    }
+
+    pub fn close(&self, id: String) {
+        let _ = self.0.send(Do::Close(id));
     }
 }
 
@@ -270,11 +273,13 @@ mod sys {
 
     pub struct Sys {
         wake: Waker<Wake>,
+        /// The ones that weren't taken away.
+        shown: std::collections::HashSet<String>,
     }
 
     impl Sys {
         pub fn new(wake: Waker<Wake>) -> Self {
-            Self { wake }
+            Self { wake, shown: Default::default() }
         }
 
         pub fn show(&mut self, r: Ready) {
@@ -293,13 +298,20 @@ mod sys {
                 tell(&wake, about.clicked(b.as_deref().unwrap_or_default()));
                 Ok(())
             });
-            if let Err(e) = t.show() {
-                log::warn!("a notification can't be shown: {e}");
+            match t.show() {
+                Ok(()) if r.id.is_empty() => {}
+                Ok(()) => _ = self.shown.insert(r.id),
+                Err(e) => log::warn!("a notification can't be shown: {e}"),
             }
         }
 
-        /// Only calls are taken away again, and they are the only ones that stay by themselves.
-        pub fn close(&mut self, _: &str) {
+        /// They can only go all at once, so they wait until none is left that anyone would miss. A call stays until it
+        /// is taken away, so that can't wait.
+        pub fn close(&mut self, id: &str) {
+            if !self.shown.remove(id) || !(self.shown.is_empty() || id.starts_with("call ")) {
+                return;
+            }
+            self.shown.clear();
             let clear = || ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(crate::os::APP_ID));
             if let Err(e) = clear() {
                 log::debug!("no notification to take away: {e}");

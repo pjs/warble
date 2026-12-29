@@ -17,7 +17,7 @@ use crate::app::{App, Call, Net, Place};
 use crate::dialog::Dlg;
 use crate::model::{
     Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
-    Notify, Param, Question, Role, Room, Stream, Wait,
+    Notify, Param, Portrait, Question, Role, Room, Stream, Wait,
 };
 use crate::view::art::{icon_named, preset_picture};
 use crate::view::bots::said;
@@ -86,6 +86,17 @@ pub fn quality(q: &str) -> String {
     match q.split_once('p') {
         Some((lines, fps)) if fps.parse::<u32>().is_ok() => t!("{lines}p, {fps} fps", lines = lines, fps = fps),
         _ => q.to_owned(),
+    }
+}
+
+/// Your own picture, the way it is picked.
+fn portrait(face: &Icon, art: &Art) -> Portrait {
+    match face {
+        Icon::Letter => Portrait::Letter,
+        Icon::Preset(n) => {
+            crate::view::art::FACES.iter().find(|f| *f == n).map_or(Portrait::Letter, |f| Portrait::Preset(f))
+        }
+        _ => Portrait::Kept(art.clone()),
     }
 }
 
@@ -161,14 +172,7 @@ impl Live {
         let first = self.ids.me.is_none();
         self.ids.me = Some(v.id);
         let art = self.icon(&v.face);
-        a.my_face = match (&v.face, &art) {
-            (Icon::Letter, _) => crate::model::Portrait::Letter,
-            (Icon::Preset(n), _) => crate::view::art::FACES
-                .iter()
-                .find(|f| *f == n)
-                .map_or(crate::model::Portrait::Letter, |f| crate::model::Portrait::Preset(f)),
-            _ => crate::model::Portrait::Kept(art.clone()),
-        };
+        a.my_face = portrait(&v.face, &art);
         let me = a.edit(ME);
         me.name.clone_from(&v.name);
         (me.art, me.on) = (art, true);
@@ -220,15 +224,15 @@ impl Live {
         let s = &v.settings;
         let art = self.icon(&s.icon);
         let mut nicks = vec![];
-        let mut nick = String::new();
+        let (mut nick, mut own) = (String::new(), None);
         for (who, name, face) in &v.nicks {
             let who = self.ids.person(who);
+            let art = if matches!(face, Icon::Letter) { None } else { Some(self.icon(face)) };
             if &*who == ME {
                 nick.clone_from(name);
-            } else {
-                let art = if matches!(face, Icon::Letter) { None } else { Some(self.icon(face)) };
-                nicks.push((who, name.clone(), art));
+                own = art.as_ref().map(|art| portrait(face, art));
             }
+            nicks.push((who, name.clone(), art));
         }
         let emoji = v
             .emoji
@@ -253,6 +257,7 @@ impl Live {
             art,
             members: v.members.iter().map(|(u, r)| (self.ids.person(u), role(*r))).collect(),
             nick,
+            face: own,
             nicks,
             notify: match v.tell {
                 Tell::All => Notify::All,
@@ -285,8 +290,14 @@ impl Live {
         // The link may have been turned off, here or by someone else.
         let mine: Vec<bool> = v.invites.iter().filter(|i| Some(i.by) == self.ids.me).map(|i| i.history).collect();
         a.invite_links.retain(|(r, history), _| *r != id || mine.contains(history));
-        match a.room_mut(&id) {
-            Some(r) => *r = room,
+        let asks: Vec<Id> = room.knocks.iter().map(|k| k.who.clone()).collect();
+        let was = a.room_mut(&id).map(|r| std::mem::replace(r, room.clone()));
+        match was {
+            Some(was) => {
+                for who in asks.iter().filter(|u| !was.knocks.iter().any(|k| k.who == **u)) {
+                    self.tell_knock(a, &id, who);
+                }
+            }
             None => a.rooms.push((id.clone(), room)),
         }
         self.sort_rooms(a);
@@ -541,7 +552,7 @@ impl Live {
             text: match &m.command {
                 Some((name, values)) => {
                     let values: Vec<_> = values.iter().map(|(n, v)| (n.clone(), self.filled(v))).collect();
-                    a.command_text(name, &values)
+                    a.command_text(chat, name, &values)
                 }
                 None => m.text.clone(),
             },
@@ -614,7 +625,7 @@ impl Live {
                     Filled::Person(p) => p.to_string(),
                     // The file itself went out, and may be gone by now.
                     Filled::File(_) => String::new(),
-                    v => said(a, &v),
+                    v => said(a, chat, &v),
                 })
                 .collect(),
             _ => fields.iter().map(|f| f.start.clone()).collect(),
@@ -626,7 +637,7 @@ impl Live {
             picture: picture.and_then(|f| self.pictures.file(f, Size::Chat, true)),
             choices,
             draft,
-            sent: mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, &self.filled(v))).collect()),
+            sent: mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, chat, &self.filled(v))).collect()),
             fields,
             only: !q.only.is_empty(),
             closed: q.closed.clone(),

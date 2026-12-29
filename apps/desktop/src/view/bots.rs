@@ -79,10 +79,10 @@ pub fn fill(f: &Param, v: &str) -> Filled {
 }
 
 /// How a value reads in a message.
-pub fn said(a: &App, v: &Filled) -> String {
+pub fn said(a: &App, chat: &str, v: &Filled) -> String {
     match v {
         Filled::Text(s) => s.clone(),
-        Filled::Person(p) => a.name(p),
+        Filled::Person(p) => a.name_in(p, chat),
         Filled::File(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         Filled::Time(t) => when::moment(*t, when::now()),
     }
@@ -94,7 +94,7 @@ fn people(a: &App, chat: &str) -> Vec<(String, String)> {
         Some(u) => vec![ME.into(), u],
         None => a.room(chat).map(|r| r.members.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default(),
     };
-    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name(&u))).collect();
+    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name_in(&u, chat))).collect();
     all.sort_by_key(|x| x.1.to_lowercase());
     all
 }
@@ -165,11 +165,9 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     let own = a.person(&m.who).bot.as_ref().map(|b| a.name(&b.owner)).unwrap_or_default();
     let shut = q.closed.is_some();
     let at = (chat.clone(), m.id.clone());
-    let mut b = div("bqb").kid(
-        div("")
-            .kid(div("b6").kid(q.title.clone()))
-            .kid((!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(q.text.clone()))),
-    );
+    let mut b = div("bqb").kid(div("").kid(div("b6").kid(q.title.clone())).kid(
+        (!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(super::chat::text(a, &q.text, false, chat))),
+    ));
     if !q.choices.is_empty() {
         b = b.kid(div("col").css("gap:6px").kids(q.choices.iter().enumerate().map(|(i, o)| {
             let on = o.who.iter().any(|u| &**u == ME);
@@ -228,7 +226,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
                 }
                 values = q.fields.iter().zip(&q.draft).map(|(f, v)| fill(f, v)).collect();
             });
-            let sent = values.iter().map(|v| said(a, v)).collect();
+            let sent = values.iter().map(|v| said(a, &c, v)).collect();
             change(a, &c, &m, n, |q| q.sent = Some(sent));
             a.send(Cmd::Answer { chat: c.clone(), msg: m.clone(), values });
         });

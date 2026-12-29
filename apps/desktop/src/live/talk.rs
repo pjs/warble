@@ -406,6 +406,9 @@ impl Live {
         let look = (front && a.dlg.is_none()).then_some(&a.cur).and_then(|c| self.ids.hash(c));
         if look != self.said.look {
             self.said.look = look;
+            if look.is_some() {
+                self.system.read(&a.cur);
+            }
             self.send(Do::Look(look));
         }
         for (id, c) in &a.chats {

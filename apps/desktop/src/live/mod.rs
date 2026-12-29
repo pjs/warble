@@ -524,7 +524,7 @@ impl Live {
     fn windows(&self, a: &App) -> Vec<(String, Spec)> {
         let spot = |n: &str| self.kept.spots.get(n).copied().filter(|_| a.prefs.remember_windows || n == "main");
         // A window that has only ever filled the screen has no place and size of its own.
-        let own = |s: Option<Spot>| s.filter(|s| s.w > 0.0 && s.h > 0.0);
+        let own = |s: Option<Spot>| s.filter(|s| s.w >= 200.0 && s.h >= 100.0);
         let place = |s: Option<Spot>| own(s).map_or(At::Any, |s| At::At(s.x, s.y));
         let size = |s: Option<Spot>, usual: (f32, f32)| own(s).map_or(usual, |s| (s.w, s.h));
         let main = spot("main");
@@ -563,7 +563,7 @@ impl Live {
                 title: format!("{} · Warble", a.name(u)),
                 size: size(s, (440.0, 248.0)),
                 min: (300.0, 169.0),
-                place: s.map_or(corner, |s| At::At(s.x, s.y)),
+                place: own(s).map_or(corner, |s| At::At(s.x, s.y)),
                 edges: Edges::Bare,
                 top: true,
                 through: p.through,

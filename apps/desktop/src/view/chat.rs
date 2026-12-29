@@ -393,9 +393,10 @@ fn message_menu(a: &App, m: &Msg, chat: &Id) -> Vec<Item> {
         Item::new(t!("Reply")).icon("reply").on(move |a, c| a.reply(c, &c1, &m1)),
         Item::new(t!("React")).icon("smile").stay().on(move |a, _| {
             let to = EmojiFor::Message(c2.clone(), m2.clone());
+            a.menus += 1;
             if let Some(m) = &mut a.menu {
                 m.what = Popup::Emoji { find: String::new(), to };
-                (m.width, m.label) = (Some(324.0), t!("Emoji"));
+                (m.width, m.label, m.serial) = (Some(324.0), t!("Emoji"), a.menus);
                 m.sub.clear();
             }
         }),
@@ -558,6 +559,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
         let right = Open { right: true, ..Open::default() };
         div("mbar")
             .key("bar")
+            .attr("data-keep-focus", "")
             .kids(quick)
             .kid(ib("smile", t!("React")).attr("data-react", "1").click(move |a, c| {
                 pick_emoji(a, c, EmojiFor::Message(c1.clone(), m1.clone()), right);
@@ -579,6 +581,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
         Element::new("article", "m")
             .key(m.id.clone())
             .attr("id", format!("m-{}", m.id))
+            .label(format!("{}, {}: {}", name(&m.who), when::short(m.at), format::line(m)))
             .attr("data-hold", "")
             .cls_if(first, "first")
             .cls_if(to_me, "men")
@@ -836,7 +839,9 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
                         .kid(ic("check", 14.0))
                         .kid(t!("Can see earlier messages")),
                 )
-            } else if &**who != ME && a.room(chat).is_some_and(|r| r.history && r.out.is_none()) {
+            } else if &**who != ME
+                && a.room(chat).is_some_and(|r| r.history && r.out.is_none() && r.role(who).is_some())
+            {
                 let (c, u, id) = (chat.clone(), who.clone(), m.id.clone());
                 Some(lk(t!("Share earlier messages")).click(move |a, cx| {
                     a.ask(cx, Dlg::Unlock { room: c.clone(), who: u.clone(), msg: id.clone() });

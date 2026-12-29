@@ -77,6 +77,8 @@ pub enum News {
     Leave,
     Settings,
     Quit,
+    /// To end without a question, because a command or the system says so.
+    End,
     /// A notification was clicked, about this message.
     Chat(Id, Option<String>),
     /// The button of one, to answer that message.
@@ -198,6 +200,14 @@ impl System {
 
     pub fn note(&mut self, n: Note) {
         self.notes.show(n);
+    }
+
+    /// A chat was read, so what it said outside the window is no news any more.
+    pub fn read(&mut self, chat: &str) {
+        let missed = format!("missed {}", chat.trim_start_matches('@'));
+        for id in [chat.to_owned(), missed, format!("knock {chat}")] {
+            self.notes.close(id);
+        }
     }
 
     /// Shows a call outside the window, or takes it away again.

@@ -280,7 +280,9 @@ pub struct Room {
     pub members: Vec<(Id, Role)>,
     /// Your name in this room, if it is a different one.
     pub nick: String,
-    /// The names and pictures others go by only here.
+    /// Your picture in this room, if it is a different one.
+    pub face: Option<Portrait>,
+    /// The names and pictures people go by only here. Without a name, it is their usual one.
     pub nicks: Vec<(Id, String, Option<Art>)>,
     pub notify: Notify,
     /// Who is in voice: the room itself first, with no name, then its side rooms.
@@ -312,6 +314,7 @@ impl Default for Room {
             art: Art::Letter,
             members: Vec::new(),
             nick: String::new(),
+            face: None,
             nicks: Vec::new(),
             notify: Notify::Mentions,
             voice: vec![("".into(), Vec::new())],

@@ -96,8 +96,8 @@ impl Node {
                 self.act(&room, Act::Set(s))?;
             }
             Cmd::Nick { room, name, face } => {
-                let old = self.places.get(&room).and_then(|p| p.room.profile(&self.me.id).cloned());
-                let old = old.filter(|p| p.nick).map_or(Icon::Letter, |p| p.face);
+                let old = self.places.get(&room).and_then(|p| p.room.nick(&self.me.id));
+                let old = old.map_or(Icon::Letter, |p| p.face.clone());
                 let face = self.icon(face, old)?;
                 if let Icon::File(f) = &face {
                     self.own_file(f)?;
@@ -347,7 +347,7 @@ impl Node {
         let mut members: Vec<(Hash, Role)> = l.members.iter().map(|(w, m)| (*w, m.role)).collect();
         members.sort_by_key(|(w, r)| (std::cmp::Reverse(*r), self.name_of(w).to_lowercase()));
         let nicks = l.members.keys().filter_map(|w| {
-            let n = p.room.profile(w).filter(|p| p.nick)?;
+            let n = p.room.nick(w)?;
             Some((*w, clean(&n.name, 32), n.face.clone()))
         });
         let waiting = l.waiting.iter().map(|(w, x)| (*w, x.member.by, x.member.joined, x.back));
@@ -359,7 +359,8 @@ impl Node {
             members,
             nicks: nicks.collect(),
             tell: self.tells(id),
-            voice: self.voice_view(id),
+            // From outside, nobody can tell who is talking.
+            voice: if inside { self.voice_view(id) } else { vec![] },
             waiting: if self.runs(id, &self.me.id) { waiting.collect() } else { vec![] },
             out: if inside { None } else { Some(l.gone.get(&self.me.id).map_or(self.me.id, |g| g.by)) },
             offer: l.offer.filter(|(_, _, to)| *to == self.me.id).map(|(_, from, _)| from),

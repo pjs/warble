@@ -906,7 +906,10 @@ impl App {
     pub fn name_in(&self, who: &str, room: &str) -> String {
         match self.room(room) {
             Some(r) if who == ME && !r.nick.is_empty() => r.nick.clone(),
-            Some(r) => r.nicks.iter().find(|n| &*n.0 == who).map_or_else(|| self.name(who), |n| n.1.clone()),
+            Some(r) => {
+                let nick = r.nicks.iter().find(|n| &*n.0 == who && !n.1.is_empty());
+                nick.map_or_else(|| self.name(who), |n| n.1.clone())
+            }
             None => self.name(who),
         }
     }

@@ -95,7 +95,7 @@ impl One {
                             "talk on" => News::Talk(Some(true)),
                             "talk off" => News::Talk(Some(false)),
                             "talk toggle" => News::Talk(None),
-                            "quit" => News::Quit,
+                            "quit" => News::End,
                             l => News::Link(l.to_owned()),
                         },
                     );
@@ -103,6 +103,32 @@ impl One {
             }
         });
     }
+}
+
+/// The system asks before it shuts down, so there is time to tell the others that this device goes away.
+#[cfg(unix)]
+pub fn end_in_order(wake: Waker<Wake>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let _ = std::thread::Builder::new().name("end".into()).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_io().build() else { return };
+        rt.block_on(async {
+            let (Ok(mut asked), Ok(mut key)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
+            else {
+                return;
+            };
+            for again in [false, true] {
+                tokio::select! {
+                    _ = asked.recv() => {}
+                    _ = key.recv() => {}
+                }
+                if again {
+                    // Whoever asks twice doesn't want to wait.
+                    std::process::exit(1);
+                }
+                tell(&wake, News::End);
+            }
+        });
+    });
 }
 
 #[cfg(test)]

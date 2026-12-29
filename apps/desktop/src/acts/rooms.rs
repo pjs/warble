@@ -239,7 +239,8 @@ impl App {
 
     pub fn ask_nick(&mut self, c: &mut Cx, room: &Id) {
         let name = self.name_in(ME, room);
-        self.ask(c, Dlg::Nick { room: room.clone(), name, face: self.my_face.clone() });
+        let face = self.room(room).and_then(|r| r.face.clone()).unwrap_or_else(|| self.my_face.clone());
+        self.ask(c, Dlg::Nick { room: room.clone(), name, face });
     }
 
     /// Keeps the name for one room, or goes back to the usual one.
@@ -252,8 +253,10 @@ impl App {
         if usual || name == self.name(ME) {
             name.clear();
         }
+        let usual = usual || face.is(&self.my_face);
         if let Some(r) = self.room_mut(&room) {
             r.nick.clone_from(&name);
+            r.face = (!usual).then(|| face.clone());
         }
         self.shut();
         self.send(Cmd::Nick { room, name, face: (!usual).then(|| face.picked()) });
@@ -268,7 +271,7 @@ impl App {
             *r = role;
         }
         self.send(Cmd::SetRole { room: room.clone(), who: who.clone(), role });
-        let name = self.name(who);
+        let name = self.name_in(who, room);
         self.toast(if on {
             t!("{name} is now an admin", name = name)
         } else {

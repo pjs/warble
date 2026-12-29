@@ -410,7 +410,15 @@ impl Live {
             }
             Joining::In(room) => {
                 a.waiting = None;
-                self.goto = Some(room);
+                if here {
+                    self.goto = Some(room);
+                } else {
+                    // Whoever let you in took a while, and you are doing something else by now.
+                    let id = self.ids.chat(&room);
+                    let t = a.toast(t!("You’re in {room} now", room = name));
+                    t.icon = Some("circle-check");
+                    t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
+                }
                 if let Some((name, face)) = self.join.take().and_then(|j| j.nick) {
                     self.away(
                         {
@@ -431,7 +439,7 @@ impl Live {
                 if here {
                     a.shut();
                 }
-                if self.ids.rooms.contains(&room) {
+                if here && self.ids.rooms.contains(&room) {
                     self.goto = None;
                     a.go(&self.ids.chat(&room));
                 }
@@ -459,7 +467,7 @@ impl Live {
         if front && a.cur == chat && a.view == View::App {
             return;
         }
-        if a.prefs.quiet_in_games && !front && os::is_game_in_front() {
+        if self.is_quiet(a) {
             return;
         }
         if a.prefs.notify_sound {
@@ -476,6 +484,31 @@ impl Live {
         let text = if a.prefs.show_text { crate::format::plain(&t.text) } else { t!("New message") };
         let face = a.person(&u).art.clone();
         self.system.note(Note { id: chat.to_string(), title, text, chat: Some(chat), msg: Some(t.msg.hex()), face });
+    }
+
+    /// Whether something is in front that nobody wants to be called away from.
+    fn is_quiet(&self, a: &App) -> bool {
+        a.prefs.quiet_in_games && (a.hidden || !self.in_front()) && os::is_game_in_front()
+    }
+
+    /// Someone waits until you let them into a room.
+    pub fn tell_knock(&mut self, a: &App, room: &Id, who: &Id) {
+        let front = self.in_front() && !a.hidden;
+        let Some(r) = a.room(room).filter(|r| !front && r.notify != Notify::Nothing) else { return };
+        if self.is_quiet(a) {
+            return;
+        }
+        if a.prefs.notify_sound {
+            self.play(Sound::Message);
+        }
+        self.system.note(Note {
+            id: format!("knock {room}"),
+            title: r.name.clone(),
+            text: t!("{name} would like to join", name = a.name(who)),
+            chat: Some(room.clone()),
+            msg: None,
+            face: a.person(who).art.clone(),
+        });
     }
 
     pub fn tell_missed(&mut self, a: &App, u: &Id) {
@@ -646,6 +679,10 @@ impl Live {
                 }
                 self.show_main(a);
                 a.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
+            }
+            os::News::End => {
+                a.leave();
+                a.quit = true;
             }
             os::News::Leave => a.leave(),
             os::News::Chat(id, msg) => {

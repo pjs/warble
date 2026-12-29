@@ -220,7 +220,7 @@ struct Pane<P> {
     caret: Option<[f32; 4]>,
     /// The window's list of what is on it is behind.
     untold: bool,
-    /// When a window that floats has come to rest.
+    /// When it has come to rest after it was moved or resized.
     rests: Option<f64>,
     /// Since when it waits to be drawn.
     waits: Option<Instant>,
@@ -695,10 +695,12 @@ impl<P: Program> Runner<P> {
         }
     }
 
-    /// Tidies up floating windows that were just moved or resized. Returns when to look again.
+    /// Remembers where windows that were just moved or resized are now, and tidies up the floating ones. While a window
+    /// is still on its way, it may say things that don't belong together, like the place of a large one that isn't
+    /// large yet. Returns when to look again.
     fn settle(&mut self, now: f64) -> f64 {
         let mut next = f64::INFINITY;
-        for p in self.panes.values_mut() {
+        for (name, p) in &mut self.panes {
             let Some(at) = p.rests else { continue };
             if at > now {
                 next = next.min(at);
@@ -707,6 +709,15 @@ impl<P: Program> Runner<P> {
             p.rests = None;
             let k = p.window.scale_factor();
             let size: LogicalSize<f32> = p.window.inner_size().to_logical(k);
+            // Windows moves a minimized window far away and makes it tiny.
+            let there = size.width > 0.0 && size.height > 0.0 && p.window.is_minimized() != Some(true);
+            if there && !p.spec.full && p.window.fullscreen().is_none() {
+                let at = p.window.outer_position().map_or((0.0, 0.0), |a| a.to_logical::<f32>(k).into());
+                self.program.moved(name, at, (size.width, size.height), p.window.is_maximized());
+            }
+            if !p.spec.floats || !there {
+                continue;
+            }
             let h = (size.width * 9.0 / 16.0).round();
             if (size.height - h).abs() > 1.0 {
                 let _ = p.window.request_inner_size(LogicalSize::new(size.width, h));
@@ -1107,16 +1118,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
                 p.ui.dirty = true;
                 p.ui.stale = true;
-                let k = p.window.scale_factor();
-                p.rests = (p.spec.floats && p.shown).then_some(self.start.elapsed().as_secs_f64() + 0.25);
-                let (w, h) = p.window.inner_size().to_logical::<f32>(k).into();
-                let at = p.window.outer_position().map(|a| a.to_logical::<f32>(k));
-                // Windows moves a minimized window far away and makes it nothing at all.
-                let there = w > 0.0 && h > 0.0 && p.window.is_minimized() != Some(true);
-                if there && !p.spec.full && p.shown {
-                    let maximized = p.window.is_maximized();
-                    self.program.moved(&name, at.map_or((0.0, 0.0), Into::into), (w, h), maximized);
-                }
+                p.rests = p.shown.then_some(self.start.elapsed().as_secs_f64() + 0.25);
                 self.draw(&name);
             }
             WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) => self.refresh(),
@@ -1125,6 +1127,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.draw_soon();
             }
             WindowEvent::CloseRequested => {
+                self.settle(f64::INFINITY);
                 self.program.close(&name);
                 self.refresh();
             }
