@@ -6,6 +6,7 @@
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::prelude::*;
@@ -19,7 +20,14 @@ use crate::live::Wake;
 const LONGEST: u64 = 16_384;
 
 /// How long to wait for one that has the data but doesn't answer, because it is just starting or ending.
-const PATIENCE: Duration = Duration::from_secs(6);
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// This one is about to end, so it takes nothing on any more. Whoever is opened now waits for the data instead.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn ending() {
+    ENDING.store(true, Ordering::Relaxed);
+}
 
 pub struct One {
     door: Option<Listener>,
@@ -137,11 +145,18 @@ impl One {
                 return;
             };
             for s in door.incoming().flatten() {
+                if ENDING.load(Ordering::Relaxed) {
+                    // No answer tells them to wait.
+                    continue;
+                }
                 let mut r = BufReader::new(s);
                 let mut line = String::new();
                 if (&mut r).take(LONGEST).read_line(&mut line).is_ok() {
-                    let _ = r.get_mut().write_all(b"!");
                     let (what, _token) = line.split_once('\t').unwrap_or((&line, ""));
+                    if what.trim() == "quit" {
+                        ending();
+                    }
+                    let _ = r.get_mut().write_all(b"!");
                     #[cfg(target_os = "linux")]
                     if !_token.trim().is_empty() {
                         tell(&wake, News::Token(_token.trim().to_owned()));
@@ -182,6 +197,7 @@ pub fn end_in_order(wake: Waker<Wake>) {
                     // Whoever asks twice doesn't want to wait.
                     std::process::exit(1);
                 }
+                ending();
                 tell(&wake, News::End);
             }
         });

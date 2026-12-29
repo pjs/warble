@@ -747,6 +747,9 @@ impl Program for App {
     }
 
     fn done(&self) -> bool {
+        if self.quit && self.live.is_some() {
+            os::one::ending();
+        }
         self.quit
     }
 }

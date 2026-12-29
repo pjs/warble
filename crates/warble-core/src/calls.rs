@@ -15,7 +15,7 @@ use crate::Res;
 use crate::api::{Event, Showing, Talker};
 use crate::media::{Fan, Kind, Path, Route, mostly, tag};
 use crate::node::{Node, clock};
-use crate::people::clean;
+use crate::people::{BEAT, clean};
 use crate::wire::{Beat, InVoice, Signal, Want, Wire};
 
 /// How long it rings.
@@ -42,6 +42,8 @@ struct Mine {
 const WEAK: u8 = 3;
 /// What a device whose line is poor right now scores as a host. Only one that is too weak for the call is worse.
 const POOR: u32 = 2;
+/// What each device in the call that a host gets through to badly takes off its score. The rest of it is less than this.
+const REACH: u32 = 1000;
 
 #[derive(Default)]
 pub struct Calls {
@@ -65,6 +67,13 @@ pub struct Calls {
     beats: u32,
     /// How many looks in a row found this device's line poor, and when it last was.
     poor: (u8, Option<Instant>),
+    /// To how many of those in voice the way is a bad one, at the last look and for longer than that.
+    bad: [u32; 2],
+    /// For how many looks in a row someone else would have been the better host for that reason.
+    fewer: u32,
+    /// The score that the others know. They decide by it, so this device does, too. Otherwise two could each wait for the
+    /// other to pass a call on.
+    pub told: u32,
 }
 
 impl Calls {
@@ -554,13 +563,16 @@ impl Node {
         }
         let links = self.net.links();
         let straight = links.iter().filter(|l| !l.is_relayed()).count() as u32;
-        1 + straight * 10
+        let all = 1
+            + straight * 10
             + if self.ladder.open { 200 } else { 0 }
             + if self.account.bot.is_some() { 100 } else { 0 }
             + if self.host.place.wired { 60 } else { 0 }
             + if self.host.place.mains { 60 } else { 0 }
             + (self.host.upload / 50).min(200)
-            + if self.net.links().iter().any(|l| l.delay() > Duration::from_millis(80)) { 0 } else { 50 }
+            + if links.iter().any(|l| l.delay() > Duration::from_millis(80)) { 0 } else { 50 };
+        // To get through well to all of them counts more than anything else.
+        (REACH * 100u32.saturating_sub(self.calls.bad[1])).max(POOR + 1) + all.min(REACH - 10)
     }
 
     /// Notices when the way to most others is a bad one, and not only the way to one of them.
@@ -569,6 +581,10 @@ impl Node {
         let long = Duration::from_millis;
         let poor = |l: &&Link| l.is_silent() || l.loss() > 0.03 || l.rtt() > long(200) || l.delay() > long(80);
         let bad = links.iter().filter(poor).count();
+        let voices: HashSet<Hash> = self.places.keys().flat_map(|r| self.talkers(r)).map(|(d, _)| d).collect();
+        let worse = |l: &&Link| l.is_silent() || l.loss() > 0.08 || l.rtt() > long(200) || l.delay() > long(120);
+        let now = links.iter().filter(worse).filter(|l| voices.contains(&l.device())).count() as u32;
+        self.calls.bad = [now, now.min(self.calls.bad[0])];
         let (n, last) = &mut self.calls.poor;
         *n = if mostly(links.len(), bad) { n.saturating_add(1) } else { 0 };
         if *n >= 2 {
@@ -577,6 +593,7 @@ impl Node {
             }
             *last = Some(Instant::now());
         }
+        self.hub.set_poor(*n >= 2);
     }
 
     /// Learns what this device has to offer as a host. Its line is at least as fast as what went over it without anyone
@@ -655,10 +672,16 @@ impl Node {
             }
             let p = &self.places[&room];
             let best = p.beats.iter().filter(|(d, _)| self.can_host(d, &room)).map(|(_, (b, _))| b.score).max();
-            let score = self.host_score();
-            // Whoever hosts goes on with it, unless it is too much for them and someone else can do it.
-            let stays = now == Some(self.me.device) && (score > POOR || best.is_none_or(|b| b <= score));
-            if stays || now.is_none() && score > 0 && best.is_none_or(|b| score >= b) {
+            let (score, told) = (self.host_score(), self.calls.told);
+            // Whoever hosts goes on with it, unless it is too much for them and someone else can do it, or someone else
+            // has been getting through to more of them for a while.
+            let fewer = score > POOR && best.is_some_and(|b| b / REACH > score / REACH);
+            if now == Some(self.me.device) {
+                self.calls.fewer = if fewer { self.calls.fewer + 1 } else { 0 };
+            }
+            let fine = score > POOR && self.calls.fewer < 5;
+            let stays = now == Some(self.me.device) && (fine || best.is_none_or(|b| b <= score));
+            if stays || now.is_none() && told > 0 && best.is_none_or(|b| told >= b) {
                 host = Some(call);
             }
         }
@@ -836,6 +859,11 @@ impl Node {
                 }
             }
             self.look_at_line();
+            let (score, told) = (self.host_score(), self.calls.told);
+            let old = self.beat_due.is_some_and(|t| t < Instant::now() + BEAT - Duration::from_secs(4));
+            if self.calls.mine.is_some() && old && (score / REACH, score > POOR) != (told / REACH, told > POOR) {
+                self.beat_soon();
+            }
             self.run_for_host();
             for r in self.places.keys().copied().collect::<Vec<_>>() {
                 if self.calls.far.get(&r).map_or(&[][..], |f| f) != self.far_in(&r) {

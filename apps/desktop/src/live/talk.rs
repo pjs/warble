@@ -34,6 +34,8 @@ pub struct Health {
     next: f64,
     bad: u32,
     good: u32,
+    /// It was said that it is this end.
+    said: bool,
 }
 
 /// A stream that the system is still asking about.
@@ -501,16 +503,25 @@ impl Live {
         if a.now >= self.health.next {
             self.health.next = a.now + 4.0;
             let all: Vec<_> = voice.mixer().health().into_iter().filter(|(_, h)| h.came + h.lost > 60).collect();
-            let bad = all.iter().filter(|(_, h)| f64::from(h.lost) > f64::from(h.came + h.lost) * 0.12).count();
-            // Only when most of them arrive badly is it this end that can't keep up.
-            if !all.is_empty() && bad * 2 > all.len() {
+            let poor = |h: &warble_voice::jitter::Health| f64::from(h.lost) > f64::from(h.came + h.lost) * 0.12;
+            let all: Vec<(Hash, bool)> = all.into_iter().map(|(d, h)| (Hash(d), poor(&h))).collect();
+            // One of them alone may have a poor line themselves.
+            if !all.is_empty() && all.iter().filter(|(_, bad)| *bad).count() * 2 > all.len() {
                 (self.health.bad, self.health.good) = (self.health.bad + 1, 0);
             } else {
                 (self.health.bad, self.health.good) = (0, self.health.good + 1);
             }
-            if self.health.bad == 3 && !a.slow {
-                a.struggling();
-                changed = true;
+            if self.health.bad >= 3 {
+                changed |= !a.slow;
+                a.slow = true;
+                if !self.health.said && self.core.media().is_own_line(&all) {
+                    self.health.said = true;
+                    a.struggling();
+                    changed = true;
+                }
+            }
+            if self.health.good >= 5 {
+                self.health.said = false;
             }
             if self.health.good >= 5 && a.slow {
                 a.slow = false;

@@ -89,6 +89,24 @@ pub fn quality(q: &str) -> String {
     }
 }
 
+/// Works out whether it is this computer that can't reach the others in voice.
+fn look_at_net(a: &mut App) {
+    if a.net == Net::Off {
+        return;
+    }
+    let others: Vec<&Id> = match a.voice.as_ref().and_then(|v| Some((a.room(&v.room)?, &v.side))) {
+        Some((r, side)) => r.channel(side).iter().filter(|u| &***u != ME).collect(),
+        None => vec![],
+    };
+    // One who is gone may have a problem. When all of them are gone, it is more likely yours. After a while they aren't in
+    // the list any more, but that changes nothing until someone can be reached again.
+    let away = [String::new(), t!("Reconnecting"), t!("This device")];
+    let reached = || a.people.iter().any(|(u, p)| &**u != ME && p.on && !away.contains(&p.how));
+    let still = a.net == Net::Reconnecting && a.voice.is_some() && (!others.is_empty() || !reached());
+    let gone = others.iter().all(|u| a.person(u).lost) && (others.len() > 1 || still);
+    a.net = if gone { Net::Reconnecting } else { Net::Ok };
+}
+
 /// Your own picture, the way it is picked.
 fn portrait(face: &Icon, art: &Art) -> Portrait {
     match face {
@@ -159,6 +177,7 @@ impl Live {
         was.volume = v.volume;
         was.asked = waits;
         was.bot = bot;
+        look_at_net(a);
         self.people.insert(v.id, v.clone());
         if own {
             a.me.note.clone_from(&v.status);
@@ -394,6 +413,8 @@ impl Live {
             l.dedup();
             l
         };
+        let cut = a.net == Net::Reconnecting;
+        let shaky: Vec<Id> = a.watch.iter().filter(|u| cut || a.person(u).lost).cloned().collect();
         for (id, p) in &mut a.people {
             if &**id == ME {
                 continue;
@@ -424,16 +445,11 @@ impl Live {
         if let (Some(s), Some(me)) = (&mut a.share, self.ids.me) {
             s.stream.watched_by = watched(&me);
         }
-        if a.net != Net::Off {
-            let others: Vec<&Id> = match a.voice.as_ref().and_then(|v| Some((a.room(&v.room)?, &v.side))) {
-                Some((r, side)) => r.channel(side).iter().filter(|u| &***u != ME).collect(),
-                None => vec![],
-            };
-            // One who is gone may have a problem. When all of them are gone, it is more likely yours.
-            let gone = others.len() > 1 && others.iter().all(|u| a.person(u).lost);
-            a.net = if gone { Net::Reconnecting } else { Net::Ok };
-        }
+        look_at_net(a);
+        let now = a.now;
+        a.cut_off.extend(shaky.into_iter().filter(|u| a.stream(u).is_none()).map(|u| (u, now)).collect::<Vec<_>>());
         a.tidy();
+        a.watch_again();
     }
 
     // ---- calls ----
@@ -762,6 +778,51 @@ mod tests {
         assert_eq!(quality("Source"), "Source");
         assert_eq!(left(5 * 86_400_000 + 1, 0), "5 days left");
         assert_eq!(left(1000, 5000), "Less than an hour left");
+    }
+
+    #[test]
+    fn a_connection_that_is_gone() {
+        let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
+        let a = &mut s.app;
+        let owls = a.voice.clone().unwrap().room;
+        let all: Vec<Id> = a.room(&owls).unwrap().channel("").iter().filter(|u| &***u != ME).cloned().collect();
+        assert!(all.len() > 1);
+        a.net = Net::Ok;
+        a.edit(&all[0]).lost = true;
+        look_at_net(a);
+        assert!(a.net == Net::Ok, "it is only one of them");
+        for (u, p) in &mut a.people {
+            (p.lost, p.how) = (all.contains(u), t!("Reconnecting"));
+        }
+        look_at_net(a);
+        assert!(a.net == Net::Reconnecting);
+        // They drop out of the list one after the other.
+        for n in (0..all.len()).rev() {
+            a.room_mut(&owls).unwrap().voice[0].1.retain(|u| &**u == ME || all[..n].contains(u));
+            look_at_net(a);
+            assert!(a.net == Net::Reconnecting, "{n} left");
+        }
+        a.edit(&all[0]).how = t!("Direct");
+        look_at_net(a);
+        assert!(a.net == Net::Ok, "someone can be reached again");
+    }
+
+    #[test]
+    fn streams_open_again_after_a_cut() {
+        let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
+        let a = &mut s.app;
+        let bob: Id = "bob".into();
+        a.watch(&bob);
+        let stream = a.edit(&bob).stream.take();
+        assert!(stream.is_some());
+        a.cut_off.push((bob.clone(), a.now));
+        a.tidy();
+        a.watch_again();
+        assert!(!a.watch.contains(&bob));
+        a.panel = false;
+        a.edit(&bob).stream = stream;
+        a.watch_again();
+        assert!(a.watch.contains(&bob) && a.panel && a.cut_off.is_empty());
     }
 
     #[test]

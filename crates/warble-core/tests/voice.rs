@@ -315,21 +315,38 @@ fn a_cut() {
     assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
 }
 
+/// Waits until exactly one of them passes the call on, and says which one.
+fn host(all: &[Pc; 3], what: &str, ok: &dyn Fn(usize) -> bool) -> usize {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let hosts: Vec<usize> = (0..3).filter(|i| all[*i].core.media().is_host()).collect();
+        if hosts.len() == 1 && ok(hosts[0]) {
+            return hosts[0];
+        }
+        assert!(Instant::now() < until, "{what}: {hosts:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One good way out of two isn't enough if someone else has two.
+#[test]
+fn a_host_that_gets_through_to_fewer() {
+    let (all, _) = three_with_streams(Pc::person_in_crowd);
+    let first = host(&all, "one of them hosts", &|_| true);
+    let [x, y] = [1, 2].map(|n| (first + n) % 3);
+    set_delay(device(&all[first]), device(&all[x]), Duration::from_millis(300));
+    host(&all, "the one with two good ways hosts", &|h| h == y);
+    std::thread::sleep(Duration::from_secs(3));
+    host(&all, "it stays like that", &|h| h == y);
+    let ears = all.each_ref().map(ear);
+    let heard = speak(&all[x], Kind::Voice, &[&ears[first], &ears[y]]);
+    assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
+}
+
 /// Whoever passes everything on gets a poor line, so someone else takes over.
 #[test]
 fn a_host_with_a_poor_line() {
     let (all, _) = three_with_streams(Pc::person_in_crowd);
-    let host = |all: &[Pc; 3], what: &str, ok: &dyn Fn(usize) -> bool| {
-        let until = Instant::now() + Duration::from_secs(20);
-        loop {
-            let hosts: Vec<usize> = (0..3).filter(|i| all[*i].core.media().is_host()).collect();
-            if hosts.len() == 1 && ok(hosts[0]) {
-                return hosts[0];
-            }
-            assert!(Instant::now() < until, "{what}: {hosts:?}");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    };
     let first = host(&all, "one of them hosts", &|_| true);
     let [x, y] = [1, 2].map(|n| (first + n) % 3);
     let ears = all.each_ref().map(ear);

@@ -374,6 +374,8 @@ struct State {
     volumes: HashMap<Hash, u32>,
     hushed: HashSet<Hash>,
     people: HashMap<Hash, Hash>,
+    /// The way to most others is a bad one.
+    poor: bool,
 }
 
 impl State {
@@ -573,6 +575,23 @@ impl Hub {
             out[usize::from(c.level_for(r))] = true;
         }
         out
+    }
+
+    pub fn set_poor(&self, yes: bool) {
+        self.state().poor = yes;
+    }
+
+    /// Voices arrive badly from some devices, or well. Says whether this device's own line is to blame, and not that of
+    /// a single one who hands all of them over.
+    pub fn is_own_line(&self, voices: &[(Hash, bool)]) -> bool {
+        let s = self.state();
+        let by = |d: &Hash| s.call.as_ref().and_then(|c| c.ears.get(d)).map_or(*d, |e| e.by);
+        let mut ways: HashMap<Hash, (usize, usize)> = HashMap::new();
+        for (d, bad) in voices {
+            let w = ways.entry(by(d)).or_default();
+            *w = (w.0 + 1, w.1 + usize::from(*bad));
+        }
+        s.poor || mostly(ways.len(), ways.values().filter(|(n, bad)| bad * 2 > *n).count())
     }
 
     /// Whether this device's line is too weak to send its voice or its stream to everyone in the call. One of them with
@@ -868,7 +887,7 @@ impl Hub {
                             let _ = s.finish();
                             Ok::<_, warble_net::Error>(())
                         };
-                        let _ = tokio::time::timeout(Duration::from_millis(500), r).await;
+                        let _ = tokio::time::timeout(patience(a.key, 500), r).await;
                     });
                 }
             }
@@ -905,6 +924,12 @@ fn fits(came: &[Option<Instant>; LEVELS], want: u8) -> u8 {
     let live = |l: &u8| came[usize::from(*l)].is_some_and(|t| t.elapsed() < Duration::from_secs(1));
     let want = want.min(LEVELS as u8 - 1);
     (want..LEVELS as u8).find(live).or_else(|| (0..want).rev().find(live)).unwrap_or(want)
+}
+
+/// How long a picture may take. One that stands by itself is worth more time: on a line that loses a lot, a picture every
+/// now and then is better than none at all.
+fn patience(key: bool, ms: u64) -> Duration {
+    Duration::from_millis(if key { 1500 } else { ms })
 }
 
 /// Streams go after voice and before chat.
@@ -992,7 +1017,7 @@ async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::R
             Ok::<_, warble_net::Error>(())
         };
         // A picture that takes this long would only show the past.
-        let _ = tokio::time::timeout(Duration::from_millis(400), send).await;
+        let _ = tokio::time::timeout(patience(key, 400), send).await;
         // Once the line fills up, it is better to send less than to make the voices wait.
         l.room().await;
     }

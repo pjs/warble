@@ -24,7 +24,7 @@ const DAY: i64 = 86_400_000;
 
 /// Someone counts as online for this long after the last sign of them.
 const AROUND: Duration = Duration::from_secs(70);
-const BEAT: Duration = Duration::from_secs(30);
+pub const BEAT: Duration = Duration::from_secs(30);
 
 /// What this device knows of another one since it started.
 #[derive(Default)]
@@ -60,6 +60,8 @@ impl Node {
         self.beat_due = Some(Instant::now() + BEAT);
         let status = self.status().map(|(t, _)| t).unwrap_or_default();
         let news = self.calls.news.take();
+        let score = self.host_score();
+        self.calls.told = score;
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let beat = Beat {
                 time: clock(),
@@ -69,7 +71,7 @@ impl Node {
                 open: self.ladder.open,
                 relays: self.relay_specs(),
                 host: self.hosting(&id),
-                score: self.host_score(),
+                score,
                 version: VERSION,
                 notice: self.papers.notice(),
             };

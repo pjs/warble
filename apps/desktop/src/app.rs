@@ -566,6 +566,8 @@ pub struct App {
     pub panel: bool,
     pub wide: bool,
     pub watch: Vec<Id>,
+    /// Streams that ended because a connection did, and when. They open again once they are back.
+    pub cut_off: Vec<(Id, f64)>,
     /// Shows a crossed-out screen only after the pointer has left once.
     pub just: HashSet<Id>,
     pub drop: Option<(Id, Id)>,
@@ -777,6 +779,7 @@ impl Default for App {
             folded_at: -1.0,
             panel: false,
             wide: false,
+            cut_off: Vec::new(),
             watch: Vec::new(),
             just: HashSet::new(),
             drop: None,
@@ -1294,6 +1297,7 @@ impl App {
         self.share = None;
         self.slow = false;
         self.talking_muted = false;
+        self.cut_off.clear();
     }
 
     pub fn toggle_mute(&mut self) {

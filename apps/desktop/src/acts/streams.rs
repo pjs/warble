@@ -283,6 +283,20 @@ impl App {
         }
     }
 
+    /// Opens the streams again that a lost connection had closed. After a few minutes nobody expects that any more.
+    pub fn watch_again(&mut self) {
+        let now = self.now;
+        self.cut_off.retain(|(_, t)| now - t < 180.0);
+        let here: Vec<Id> =
+            self.cut_off.iter().filter(|(u, _)| self.stream(u).is_some()).map(|(u, _)| u.clone()).collect();
+        self.cut_off.retain(|(u, _)| !here.contains(u));
+        for u in here {
+            let menu = self.menu.take();
+            self.watch(&u);
+            self.menu = menu;
+        }
+    }
+
     /// An invite to share again after the system said no.
     pub fn screen_refused(&mut self, c: &mut Cx) {
         self.share = None;
