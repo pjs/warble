@@ -178,7 +178,11 @@ async fn endpoint(
     } else {
         b.clear_ip_transports()
     };
-    let ep = b.bind().await.map_err(failed)?;
+    let ep = match b.bind().await {
+        // Someone else took the port in the meantime.
+        Err(_) if port.is_some() => return Box::pin(endpoint(key, w, direct, shown, names, None)).await,
+        r => r.map_err(failed)?,
+    };
     if let Some(q) = quiet {
         q.watch(&ep);
     }
