@@ -272,7 +272,6 @@ pub struct Knock {
 pub struct Emoji {
     pub name: String,
     pub picture: Picture,
-    pub by: Id,
 }
 
 #[derive(Clone)]

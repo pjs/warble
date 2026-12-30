@@ -13,7 +13,7 @@ use crate::edit::Edit;
 use crate::el::{Body, El, Handler, Kid, On};
 use crate::geom::Rect;
 use crate::layout::Para;
-use crate::style::{Animation, Display, Ease, MOVING, Prop, Style, Timing};
+use crate::style::{Animation, Display, Ease, MOVING, Move, Prop, Style, Timing};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -134,8 +134,10 @@ pub struct Tree<S> {
     pub moving: bool,
     /// Something small moves on and on, like a wheel that turns while something loads.
     pub turning: bool,
-    /// Something is moving that changes where things go.
-    pub shifting: bool,
+    /// Something is moving that changes where things go, or how something else looks.
+    shifting: bool,
+    /// What goes on moving forever, with the style of what it is in.
+    turners: Vec<(usize, u64, Rc<Style>)>,
 }
 
 impl<S> Tree<S> {
@@ -151,6 +153,7 @@ impl<S> Tree<S> {
             moving: false,
             turning: false,
             shifting: false,
+            turners: Vec::new(),
         }
     }
 
@@ -526,6 +529,7 @@ impl<S> Tree<S> {
         self.nodes.truncate(self.real);
         (self.moving, self.turning) = (false, false);
         self.shifting = false;
+        self.turners.clear();
         let base: Rc<Style> = Rc::default();
         let mut rules = Vec::new();
         for i in 0..self.real {
@@ -553,6 +557,9 @@ impl<S> Tree<S> {
                 start = Some(s).filter(|s| !Rc::ptr_eq(s, &target));
             }
             let shown = self.moved(id, &target, start, now, (up.0, &up.1));
+            if shown.is_some() {
+                self.turners.push((i, up.0, up.1.clone()));
+            }
             self.nodes[i].uid = match &shown {
                 Some(s) if s.color != target.color || s.visible != target.visible => {
                     self.next += 1;
@@ -579,6 +586,9 @@ impl<S> Tree<S> {
                 self.keep.entry(pid).or_default().seen = pass;
                 let shown = self.moved(pid, &target, None, now, (me.0, &me.1));
                 let at = self.nodes.len() as u32;
+                if shown.is_some() {
+                    self.turners.push((at as usize, me.0, me.1.clone()));
+                }
                 let mut n = Self::plain(pid, i as u32, None, 0);
                 n.uid = uid;
                 n.style = shown.unwrap_or(target);
@@ -598,6 +608,22 @@ impl<S> Tree<S> {
             }
             self.nodes[i].flow = flow;
         }
+    }
+
+    /// Moves on what moves forever, if nothing else has to change for it. Otherwise, everything needs its style anew.
+    pub fn turn(&mut self, now: f64) -> bool {
+        if self.moving || self.shifting {
+            return false;
+        }
+        let all = std::mem::take(&mut self.turners);
+        for (i, uid, up) in &all {
+            let id = self.nodes[*i].id;
+            let Some(target) = self.keep.get(&id).and_then(|k| k.target.clone()) else { return false };
+            let shown = self.moved(id, &target, None, now, (*uid, up));
+            self.nodes[*i].style = shown.unwrap_or(target);
+        }
+        self.turners = all;
+        !self.moving && !self.shifting
     }
 
     /// Carries out transitions and animations. Returns the style of the moment if it differs from the target.
@@ -648,8 +674,6 @@ impl<S> Tree<S> {
             let t = ((ms(r.start) - r.time.delay) / r.time.ms).clamp(0.0, 1.0);
             s.between(&r.from, &r.to, r.prop, r.time.ease.at(t));
             self.moving = true;
-            self.shifting |=
-                !matches!(r.prop, Prop::Background | Prop::Color | Prop::Opacity | Prop::Shadow | Prop::Visibility);
         }
         if let Some((a, began)) = keep.animation.clone()
             && let Some(frames) = self.sheet.frames.get(&*a.name).cloned()
@@ -685,7 +709,13 @@ impl<S> Tree<S> {
                 for p in MOVING {
                     if !from.same(&to, p) || !from.same(target, p) {
                         s.between(&from, &to, p, k);
-                        self.shifting |= matches!(p, Prop::Width | Prop::Height | Prop::Margin | Prop::Transform);
+                        // Whatever is turned or made larger still takes up the same room.
+                        let own = |s: &Style| !s.transform.iter().any(|m| matches!(m, Move::Translate(..)));
+                        self.shifting |= match p {
+                            Prop::Background | Prop::Opacity | Prop::Shadow => false,
+                            Prop::Transform => !own(&from) || !own(&to),
+                            _ => true,
+                        };
                     }
                 }
             }

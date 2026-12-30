@@ -4,9 +4,10 @@
 mod common;
 
 use common::Pc;
-use warble_core::api::{Linking, Notice, Opens, Safe, Showing};
+use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
+use warble_sync::log::FileKind;
 
 #[test]
 fn two_people_talk() {
@@ -96,10 +97,42 @@ fn link(old: &mut Pc, name: &str) -> Pc {
     });
     old.hear("the other device is there", |e| matches!(e, Event::Linking(Linking::Digits)).then_some(()));
     old.send(Cmd::LinkDigits(digits));
-    old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(_))).then_some(()));
+    let its = format!("{name}'s PC");
+    old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(n)) if *n == its).then_some(()));
     let id = old.id();
     new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == 2));
+    // Only a person's own devices know what each of them is called.
+    for p in [&mut new, old] {
+        p.until("each has its name", |p| {
+            let l = &p.me.as_ref().unwrap().devices;
+            l.iter().all(|d| d.name.ends_with("'s PC") && d.system == "Linux") && l.iter().any(|d| d.name == its)
+        });
+    }
     new
+}
+
+#[test]
+fn other_digits_link_nothing() {
+    common::log();
+    let mut old = Pc::person("Alice");
+    let mut new = Pc::new("Laptop");
+    new.until("nobody is here", |p| p.fresh);
+    old.send(Cmd::LinkOther);
+    let words = old.hear("a code", |e| match e {
+        Event::Linking(Linking::Code { words, .. }) => Some(words.join(" ")),
+        _ => None,
+    });
+    new.send(Cmd::LinkHere(words));
+    let digits = new.hear("six digits", |e| match e {
+        Event::Linking(Linking::Show(d)) => Some(d.clone()),
+        _ => None,
+    });
+    old.hear("the other device is there", |e| matches!(e, Event::Linking(Linking::Digits)).then_some(()));
+    let first = if digits.starts_with('1') { "2" } else { "1" };
+    old.send(Cmd::LinkDigits(format!("{first}{}", &digits[1..])));
+    old.hear("they aren't the ones", |e| matches!(e, Event::Linking(Linking::Wrong)).then_some(()));
+    new.hear("both say so", |e| matches!(e, Event::Linking(Linking::Unlike)).then_some(()));
+    assert_eq!(old.me.as_ref().unwrap().devices.len(), 1);
 }
 
 #[test]
@@ -144,10 +177,18 @@ fn a_second_device() {
     assert_eq!(alice.chats[&bob.id()].unread, 0);
 
     // One is taken off the list again.
+    let files = |p: &Pc| std::fs::read_dir(p.dir.join("files")).map_or(0, |d| d.flatten().count());
+    let notes = laptop.dir.join("notes.txt");
+    std::fs::write(&notes, "a few words").unwrap();
+    let notes = Attach { path: notes, name: "notes.txt".into(), kind: FileKind::Other };
+    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: vec![notes] });
+    laptop.reads(room, "for later");
+    assert_eq!(files(&laptop), 1);
     let gone = laptop.me.as_ref().unwrap().device;
     alice.send(Cmd::RemoveDevice(gone));
     alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
-    laptop.until("it is signed out", |p| p.fresh);
+    laptop.hear("it is signed out", |e| matches!(e, Event::TakenOff).then_some(()));
+    laptop.until("nothing of it stays there", |p| files(p) == 0);
     alice.say(room, "without the laptop");
     bob.reads(room, "without the laptop");
 }
@@ -446,6 +487,49 @@ fn a_block_outlives_a_new_recovery_code() {
     alice.until("he may write again", |p| !p.people[&new].blocked);
     let mut alice = alice.again();
     alice.until("that stays so", |p| p.people.get(&new).is_some_and(|b| b.online && !b.blocked));
+}
+
+/// The chat with someone goes on when they take a new identity, for both of them.
+#[test]
+fn a_chat_outlives_a_new_recovery_code() {
+    common::log();
+    for hers in [false, true] {
+        let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+        let room = alice.make_room("Lounge");
+        let link = alice.invite(room, false);
+        bob.join(&link);
+        let (a, old) = (alice.id(), bob.id());
+        alice.until("he is there", |p| p.people.get(&old).is_some_and(|b| b.name == "Bob" && b.online));
+        bob.until("she is there", |p| p.people.get(&a).is_some_and(|b| b.name == "Alice" && b.online));
+        // Either of them began the chat.
+        if hers {
+            alice.say(old, "hello")
+        } else {
+            bob.say(a, "hello")
+        }
+        alice.reads(old, "hello");
+        bob.reads(a, "hello");
+        let code = words(&mut bob);
+        bob.send(Cmd::NewIdentity(common::secret(&code)));
+        bob.hear("the new words", |e| matches!(e, Event::Words(_)).then_some(()));
+        // They are shown right away, which asks for them again.
+        bob.send(Cmd::Words);
+        bob.hear("the new words again", |e| matches!(e, Event::Words(_)).then_some(()));
+        let new = alice.hear("he is someone new", |e| match e {
+            Event::Renewed { old: o, new } if *o == old => Some(*new),
+            _ => None,
+        });
+        bob.until("he is that", |p| p.id() == new);
+        alice.until("the chat is with him now", |p| p.people.get(&new).is_some_and(|b| b.name == "Bob" && b.online));
+        alice.say(new, "still you?");
+        assert_eq!(bob.reads(a, "still you?").who, a);
+        bob.reads(a, "hello");
+        bob.say(a, "yes");
+        assert_eq!(alice.reads(new, "yes").who, new);
+        alice.reads(new, "hello");
+        bob.see();
+        assert!(!bob.chats.contains_key(&old) && !bob.chats.contains_key(&new), "nobody has a chat with themselves");
+    }
 }
 
 /// An old copy of the files is put back, for example with a disk image. The others know messages that this device doesn't

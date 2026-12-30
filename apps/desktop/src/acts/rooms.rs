@@ -102,7 +102,7 @@ impl App {
             return self.go(&id);
         }
         // After signing in with nothing but the recovery code, nobody knows yet what you are called.
-        let name = Some(self.name(ME)).filter(|n| *n != t!("Someone")).unwrap_or_default();
+        let name = self.own_name().unwrap_or_default();
         self.ask(c, Dlg::JoinAs { door, name, face: self.my_face.clone(), step: 0 });
     }
 
@@ -481,7 +481,7 @@ impl App {
     pub fn add_emoji(&mut self, room: &Id) {
         let Some(Dlg::NewEmoji { name, face, .. }) = &self.dlg else { return };
         let Portrait::Own(picture, path) = face else { return };
-        let e = Emoji { name: name.clone(), picture: picture.clone(), by: ME.into() };
+        let e = Emoji { name: name.clone(), picture: picture.clone() };
         let cmd = Cmd::AddEmoji { room: room.clone(), name: name.clone(), picture: path.clone() };
         self.shut();
         self.send(cmd);

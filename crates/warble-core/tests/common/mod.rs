@@ -21,7 +21,7 @@ pub struct Pc {
     pub name: String,
     pub core: Core,
     events: UnboundedReceiver<Event>,
-    dir: PathBuf,
+    pub dir: PathBuf,
     pub fresh: bool,
     pub stopped: bool,
     pub me: Option<MeView>,

@@ -228,6 +228,13 @@ fn picture(b: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Whether this is a single emoji and not some other text.
+fn is_emoji(s: &str) -> bool {
+    let shaped = s.contains(['\u{fe0f}', '\u{20e3}']);
+    let letter = |c: char| c.is_whitespace() || (c.is_alphanumeric() && u32::from(c) < 0x1_f000);
+    !s.is_ascii() && s.chars().count() <= 12 && (shaped || !s.contains(letter))
+}
+
 /// What the buttons of a question say.
 fn buttons(l: &[String]) -> Res<Vec<String>> {
     let l: Vec<String> = l.iter().take(25).map(|b| clean(b, 80)).collect();
@@ -467,8 +474,10 @@ impl Node {
             Action::React(a) => {
                 let of = hash(&a.message)?;
                 let (room, emoji) = (self.room_of(&hash(&a.room)?, &of)?, clean(&a.emoji, 32));
-                if emoji.is_empty() {
-                    return Err("the reaction has no emoji".into());
+                let own = emoji.strip_prefix(':').and_then(|e| e.strip_suffix(':'));
+                let own = own.is_some_and(|e| self.list(&room).is_some_and(|l| l.emoji.contains_key(e)));
+                if !own && !is_emoji(&emoji) {
+                    return Err("a reaction is one emoji".into());
                 }
                 self.say(&room, &What::React { of, emoji, on: a.on })?;
             }
@@ -496,7 +505,13 @@ impl Node {
                 self.show_sound();
             }
             Action::LeaveVoice(_) => self.leave_voice(),
-            Action::Decline(a) => self.pick_up(&hash(&a.person)?, false)?,
+            Action::Decline(a) => {
+                let who = hash(&a.person)?;
+                if !self.calls.rings_in(&who) {
+                    return Err("they aren't calling".into());
+                }
+                self.pick_up(&who, false)?;
+            }
             Action::StopPlaying(_) => {
                 let over = self.talks.sound.as_ref().map(Sound::quiet).unwrap_or_default();
                 over.into_iter().for_each(|n| self.done(Some(n), |_| ()));
@@ -509,7 +524,11 @@ impl Node {
             }
             Action::Watch(a) => {
                 // Bots get H.264, which every video library reads.
-                self.watch(&hash(&a.person)?, a.on.then(Want::default))?;
+                let who = hash(&a.person)?;
+                if a.on && !self.places.keys().any(|r| self.shows_in(r, &who)) {
+                    return Err("they aren't streaming".into());
+                }
+                self.watch(&who, a.on.then(Want::default))?;
                 self.show_sound();
             }
             Action::Status(a) => self.set_status(a.text, None)?,
@@ -607,6 +626,9 @@ impl Node {
         };
         if ask.title.is_empty() {
             return Err("the question has no title".into());
+        }
+        if ask.choices.is_empty() && ask.fields.is_empty() && !ask.voice && ask.stream.is_none() {
+            return Err("the question has nothing to answer it with".into());
         }
         let files = match a.picture {
             Some(p) => vec![attach(&self.program_dir()?, &p)?],
@@ -852,7 +874,7 @@ impl Node {
             return;
         }
         let commands = p.commands.clone();
-        let (at, late) = (op.link.at.ms, age > LATE);
+        let (at, late) = (op.link.at.ms.min(op.shows), age > LATE);
         let (here, by, id) = (self.chat_of(room).hex(), self.program_person(room, who), op.hash.hex());
         let person = |h: &Hash| member(h).map(|_| self.program_person(room, h));
         let e = match what {

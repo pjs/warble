@@ -62,6 +62,14 @@ impl Node {
     // ---- writing ----
 
     pub fn post(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
+        let done = self.post_it(chat, text, re, files);
+        if done.is_err() {
+            self.tell(Event::Unsaid(*chat));
+        }
+        done
+    }
+
+    fn post_it(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
         let room = match self.chat_room(chat) {
             Some(r) => r,
             None if self.doors.asking.contains_key(chat) => return self.say_more(chat, &text),
@@ -82,9 +90,13 @@ impl Node {
         if files.is_empty() {
             return self.send_message(&room, text, re, long.into_iter().collect()).map(|_| ());
         }
-        self.attach_files(files, move |n, mut list| {
-            list.extend(long);
-            n.send_message(&room, text, re, list).map(|_| ())
+        let chat = *chat;
+        self.try_files(files, move |n, list| {
+            let list = list.map(|l| l.into_iter().chain(long).collect());
+            if let Err(e) = list.and_then(|l| n.send_message(&room, text, re, l)) {
+                n.tell(Event::Unsaid(chat));
+                n.tell(Event::Refused(e.to_string()));
+            }
         });
         Ok(())
     }
@@ -216,20 +228,17 @@ impl Node {
 
     pub fn on_ops(&mut self, room: &Hash, new: &[Hash]) -> Res {
         let n = self.places[room].room.n;
-        let mut gone = false;
+        let mut gone = vec![];
         for h in new {
             let Some(op) = self.store.op(n, h)? else { continue };
             let Some(what) = &op.what else {
-                gone = true;
+                gone.push(*h);
                 continue;
             };
             let Some(who) = self.places[room].room.person_of(&op.link.by) else { continue };
             self.on_op(room, &who, &op, what)?;
         }
-        if gone {
-            self.sweep_files(room)?;
-        }
-        Ok(())
+        self.files_of_deleted(room, &gone)
     }
 
     fn on_op(&mut self, room: &Hash, who: &Hash, op: &Op, what: &What) -> Res {
@@ -535,7 +544,8 @@ impl Node {
             if (first..=last).contains(&e.time)
                 && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
-                v.msgs.push(MsgView { notice: Some(notice), ..blank(e.id, who, e.time) });
+                let time = e.time.min(self.now);
+                v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, e.time) });
             }
         }
         for (d, place) in p.room.clashes() {
@@ -580,6 +590,7 @@ impl Node {
         let n = p.room.n;
         let Some(who) = p.room.person_of(&op.link.by) else { return Ok(None) };
         let mut m = blank(op.hash, who, op.link.at.ms);
+        m.time = m.at.min(op.shows);
         let mut asked = None;
         match self.opened(room, op) {
             Some(What::Say { text, re, files, preview, ask }) => {
@@ -608,7 +619,7 @@ impl Node {
             for (name, (_, c, vals)) in
                 self.store.all::<(Moment, Option<u32>, Vec<Given>)>(&format!("answer {n} {} ", op.hash.hex()))?
             {
-                if let Some(w) = crate::own::hash(&name) {
+                if let Some(w) = name.rsplit(' ').next().and_then(crate::own::hash) {
                     put(w, c, vals);
                 }
             }
@@ -727,24 +738,26 @@ impl Node {
     }
 
     pub fn request_views(&self) -> Vec<RequestView> {
-        self.doors
-            .requests()
-            .map(|r| RequestView { who: r.who, name: clean(&r.name, 32), text: tidy(&r.text), at: r.at })
-            .collect()
+        let all = self.doors.requests();
+        let mut all: Vec<_> =
+            all.map(|r| RequestView { who: r.who, name: clean(&r.name, 32), text: tidy(&r.text), at: r.at }).collect();
+        all.sort_by_key(|r| std::cmp::Reverse(r.at));
+        all
     }
 }
 
-/// A line in the chat with nothing in it yet.
 /// The first link in a text, with whatever touches it.
 fn link(text: &str) -> Option<&str> {
     text.split_whitespace().find(|w| w.contains("://"))
 }
 
+/// A line in the chat with nothing in it yet.
 pub fn blank(id: Hash, who: Hash, at: i64) -> MsgView {
     MsgView {
         id,
         who,
         at,
+        time: at,
         text: String::new(),
         edited: false,
         re: None,

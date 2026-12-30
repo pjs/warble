@@ -34,6 +34,8 @@ struct Mine {
     /// Someone else has been in it.
     met: bool,
     watching: bool,
+    /// Since when nobody else has been in it any more.
+    alone: Option<Instant>,
     /// How often in a row this device's line was too weak for the call, up to `WEAK`. From there on one member sends
     /// everything to everyone, so it can't be told any more whether it got better.
     weak: u8,
@@ -165,7 +167,7 @@ impl Node {
         let now = clock();
         let first = there.is_none();
         self.calls.mine =
-            Some(Mine { room, call, side, since: now, began: now, first, met: !first, watching, weak: 0 });
+            Some(Mine { room, call, side, since: now, began: now, first, met: !first, watching, alone: None, weak: 0 });
         self.stop_ringing(&room);
         self.tell(Event::InCall(Some(self.chat_of(&room))));
         self.voice_news(&room);
@@ -207,7 +209,9 @@ impl Node {
         self.calls.shows = None;
         self.calls.watches.clear();
         if m.first && self.places.get(&m.room).is_some_and(crate::node::Place::is_direct) {
-            let ms = m.met.then(|| (clock() - m.began).clamp(0, i64::from(u32::MAX)) as u32);
+            // The time after the other one was lost is no part of the call.
+            let end = clock() - m.alone.map_or(0, |t| t.elapsed().as_millis() as i64);
+            let ms = m.met.then(|| (end - m.began).clamp(0, i64::from(u32::MAX)) as u32);
             let hung_up = wanted && !m.met;
             let what = if hung_up { What::HungUp } else { What::Call { ms } };
             let _ = self.say(&m.room, &what);
@@ -292,7 +296,7 @@ impl Node {
         Ok(())
     }
 
-    fn shows_in(&self, room: &Hash, who: &Hash) -> bool {
+    pub fn shows_in(&self, room: &Hash, who: &Hash) -> bool {
         self.talkers(room).iter().any(|(d, v)| v.shows.is_some() && self.known.get(d).is_some_and(|k| k.person == *who))
     }
 
@@ -896,6 +900,15 @@ impl Node {
         });
         if rung {
             self.leave_voice();
+        }
+        // Someone whose Warble crashed or whose computer went off says no goodbye. When they count as offline, a call
+        // between two is over. Until then they may come back into it.
+        if let Some(m) = &mut self.calls.mine {
+            let alone = m.met && m.call.who().len() < 2 && self.places[&m.room].is_direct();
+            m.alone = if alone { m.alone.or_else(|| Some(Instant::now())) } else { None };
+            if m.alone.is_some_and(|t| t.elapsed() > STALE) {
+                self.leave_voice();
+            }
         }
         let old: Vec<Hash> = self.calls.rings.iter().filter(|(_, r)| r.1.elapsed() > RING).map(|(w, _)| *w).collect();
         for who in old {

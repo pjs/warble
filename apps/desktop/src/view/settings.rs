@@ -665,7 +665,12 @@ fn voice(a: &App) -> El<App> {
     let hear = btn("", if test { t!("Stop") } else { t!("Hear yourself") }).css("min-width:112px");
     let live = test || a.voice.is_some() || a.call.is_some();
     let mic_test = div("li")
-        .kid(div("lt").kid(div("").kid(t!("Mic test"))).kid(meter(live, "margin-top:9px")))
+        .kid(
+            div("lt")
+                .kid(div("").kid(t!("Mic test")))
+                .kid(meter(live, "margin-top:9px"))
+                .kid(a.mic_silent().map(|s| div("ld").css("margin-top:8px").kid(s))),
+        )
         .kid(hear.click(|a, _| a.toggle_mic_test()));
     let modes = seg(
         &p.push,
@@ -1337,7 +1342,7 @@ pub fn room_settings(a: &App) -> El<App> {
                         .css("min-height:48px;padding:8px 0")
                         .kid(own_emoji(&e.name, &e.picture).css("width:26px;height:26px"))
                         .kid(div("lt").kid(div("mono").css("font-size:13px").kid(format!(":{}:", e.name))))
-                        .kid((ok || &*e.by == ME).then(|| {
+                        .kid(ok.then(|| {
                             ib("trash-2", t!("Delete {name}", name = e.name)).click(move |a, _| a.delete_emoji(&r, &n))
                         })),
                 )
@@ -1345,10 +1350,12 @@ pub fn room_settings(a: &App) -> El<App> {
             let none = r.emoji.is_empty().then(|| div("li t3").kid(t!("No emoji yet")));
             page(t!("Emoji"))
                 .group(rows.chain([none]).collect())
-                .kid(div("").css("margin-top:12px").kid(btn_i("", "plus", t!("Add emoji")).click(move |a, c| {
-                    let name = String::new();
-                    a.ask(c, Dlg::NewEmoji { room: i.clone(), name, face: Default::default() });
-                })))
+                .kid(ok.then(|| {
+                    div("").css("margin-top:12px").kid(btn_i("", "plus", t!("Add emoji")).click(move |a, c| {
+                        let name = String::new();
+                        a.ask(c, Dlg::NewEmoji { room: i.clone(), name, face: Default::default() });
+                    }))
+                }))
                 .show()
         }
         "voice" => {

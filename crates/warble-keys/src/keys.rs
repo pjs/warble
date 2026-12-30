@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+#[cfg(any(windows, test))]
+use std::time::Instant;
 
 use crate::combo::{Combo, Watch, is_modifier, window_tells};
 
@@ -48,6 +50,9 @@ pub(crate) struct Shared {
     alone: Mutex<Option<String>>,
     /// The shortcuts that are down, of those that the system or the helper follows itself.
     given: Mutex<BTreeSet<usize>>,
+    /// When each of them was last heard here, and not by the helper.
+    #[cfg(any(windows, test))]
+    heard: Mutex<std::collections::HashMap<usize, Instant>>,
     tell: Box<dyn Fn(Heard) + Send + Sync>,
 }
 
@@ -58,6 +63,8 @@ impl Shared {
             recording: AtomicBool::new(false),
             alone: Mutex::default(),
             given: Mutex::default(),
+            #[cfg(any(windows, test))]
+            heard: Mutex::default(),
             tell: Box::new(tell),
         }
     }
@@ -68,6 +75,10 @@ impl Shared {
 
     fn all(&self, l: Vec<(usize, bool)>) {
         for (i, down) in l {
+            #[cfg(any(windows, test))]
+            if down {
+                self.heard.lock().unwrap_or_else(PoisonError::into_inner).insert(i, Instant::now());
+            }
             self.tell(Heard::Key(i, down));
         }
     }
@@ -99,6 +110,14 @@ impl Shared {
     pub fn is_idle(&self) -> bool {
         self.given.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
             && self.watch.lock().unwrap_or_else(PoisonError::into_inner).is_idle()
+    }
+
+    /// Whether a shortcut that the helper reports was heard here as well.
+    #[cfg(any(windows, test))]
+    pub fn is_heard(&self, i: usize) -> bool {
+        let recent = |t: &Instant| t.elapsed() < Duration::from_secs(1);
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner).is_down(i)
+            || self.heard.lock().unwrap_or_else(PoisonError::into_inner).get(&i).is_some_and(recent)
     }
 
     /// The helper watches all of them, also those that do nothing right now.
@@ -462,8 +481,21 @@ mod win {
                         let mut own = instead.lock().unwrap_or_else(PoisonError::into_inner);
                         match what {
                             Said::Key(i, down) if own.is_none() => to.helped(i, down),
-                            // This one was heard here, too.
-                            Said::Key(..) => {}
+                            Said::Key(i, true) => {
+                                // Usually this one is heard here, too. Over a program that runs as administrator only
+                                // the helper hears it, so from here on it is the one that counts.
+                                if !(0..4).any(|_| {
+                                    let heard = to.is_heard(i);
+                                    if !heard {
+                                        std::thread::sleep(std::time::Duration::from_millis(5));
+                                    }
+                                    heard
+                                }) {
+                                    *own = None;
+                                    to.helped(i, true);
+                                }
+                            }
+                            Said::Key(_, false) => {}
                             // A key that is held is let go where it was pressed.
                             Said::StillHere if to.is_idle() => *own = None,
                             Said::StillHere => {}
@@ -553,10 +585,16 @@ mod tests {
             s.helped(i, true);
         }
         assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), [Heard::Key(1, true)]);
+        assert!(!s.is_heard(1), "only the helper heard it");
         // It stops counting while it is held, and still goes up.
         s.watch.lock().unwrap().set(vec![Combo::read(""), Combo::read("")]);
         s.helped(1, false);
         assert_eq!(*heard.lock().unwrap(), [Heard::Key(1, false)]);
+        s.watch.lock().unwrap().set(vec![Combo::read("F8")]);
+        s.key("F8", true);
+        assert!(s.is_heard(0));
+        s.key("F8", false);
+        assert!(s.is_heard(0), "the helper's word for it may come a little later");
     }
 
     #[test]

@@ -561,7 +561,11 @@ pub enum Notice {
 pub struct MsgView {
     pub id: Hash,
     pub who: Hash,
+    /// Where it belongs in the chat.
     pub at: i64,
+    /// The time to show. A clock that is ahead puts a message where it belongs after others, but nothing was written later
+    /// than it came.
+    pub time: i64,
     pub text: String,
     pub edited: bool,
     pub re: Option<Hash>,
@@ -712,6 +716,13 @@ pub enum Event {
     Person(Box<PersonView>),
     Room(Box<RoomView>),
     RoomGone(Hash),
+    /// What was to be said in a chat couldn't be. It goes back to where it was written.
+    Unsaid(Hash),
+    /// Someone reset their identity. The chat with them goes on under the new one.
+    Renewed {
+        old: Hash,
+        new: Hash,
+    },
     /// Who is in the call of a direct message.
     Direct {
         who: Hash,
@@ -819,6 +830,8 @@ pub enum Linking {
     Show(String),
     Done(String),
     Wrong,
+    /// Other digits were typed on the other device than this one shows.
+    Unlike,
     Failed,
 }
 

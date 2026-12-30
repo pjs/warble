@@ -9,7 +9,7 @@ use warble_ui::{El, Key, On};
 
 use super::art::{face, ic, ic_w, room_face, still};
 use super::dialogs::{Foot, copy, dialog, enter};
-use super::parts::{btn, btn_i, ib, pick, pick_named, seg, with_key};
+use super::parts::{btn, btn_i, ib, pick_named, seg, with_key};
 use super::setup::Step;
 use super::tags::{button, div, input, label, p as para, span};
 use crate::app::{App, Choose, Form, Item, Os};
@@ -106,7 +106,12 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     let bad = wrong(f, v);
     let s = set.clone();
     let control = match f.kind {
-        Kind::Pick => pick(v, &f.options, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id),
+        Kind::Pick => {
+            // What may be left out can also be taken back.
+            let none = (f.optional && f.start.is_empty()).then(|| (String::new(), t!("None")));
+            let all = none.into_iter().chain(f.options.iter().map(|o| (o.clone(), o.clone())));
+            pick_named(v, all.collect(), v, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
+        }
         Kind::Switch => {
             let l = vec![("yes".to_owned(), t!("Yes"), None), ("no".to_owned(), t!("No"), None)];
             seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v)).attr("id", id)

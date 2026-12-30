@@ -233,6 +233,8 @@ struct Pane<P> {
     cursor: Cursor,
     focused: bool,
     covered: bool,
+    /// It has no size, which is how a minimized window looks on Windows. Nothing says there that it is covered.
+    flat: bool,
     shown: bool,
     typing: bool,
     /// Where the system was told that the caret is, for the window of an input method.
@@ -255,6 +257,11 @@ struct Pane<P> {
 }
 
 impl<P> Pane<P> {
+    /// Whether what moves in it is worth drawing.
+    fn in_sight(&self) -> bool {
+        self.spec.visible && !self.covered && !self.flat
+    }
+
     fn draw_soon(&mut self) {
         self.waits.get_or_insert_with(Instant::now);
         self.window.request_redraw();
@@ -431,6 +438,9 @@ struct Runner<P: Program> {
     clipboard: Option<arboard::Clipboard>,
     start: Instant,
     due: Option<f64>,
+    /// When it last looked whether the windows are behind a game.
+    #[cfg(windows)]
+    peeked: f64,
     /// The window that had the keyboard before another one filled the screen.
     under: Option<String>,
     icon: Option<winit::window::Icon>,
@@ -466,6 +476,8 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         clipboard: None,
         start: Instant::now(),
         due: None,
+        #[cfg(windows)]
+        peeked: 0.0,
         under: None,
         icon,
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -547,6 +559,42 @@ fn mouse_at(w: &Window) -> Option<PhysicalPosition<f64>> {
         let known = ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p).as_bool();
         known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
     }
+}
+
+/// Whether a window of another program has the whole screen to itself that this window is on, as a game does. Windows
+/// doesn't tell a window that nobody can see it any more.
+#[cfg(windows)]
+fn is_behind(w: &Window) -> bool {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
+        GetWindowThreadProcessId, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    };
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return false };
+    let mut r = RECT::default();
+    let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..MONITORINFO::default() };
+    let mut program = 0;
+    // SAFETY: a window that is gone makes these fail, and everything they write to is ours.
+    unsafe {
+        let front = GetForegroundWindow();
+        GetWindowThreadProcessId(front, Some(&raw mut program));
+        let screen = MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST);
+        let ours = MonitorFromWindow(HWND(h.hwnd.get() as *mut std::ffi::c_void), MONITOR_DEFAULTTONEAREST);
+        // The desktop has the size of the screen as well, and so have some windows that one can see through.
+        if program == std::process::id()
+            || screen != ours
+            || front == GetShellWindow()
+            || GetWindowLongW(front, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
+            || GetWindowLongW(front, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) != 0
+            || GetWindowRect(front, &raw mut r).is_err()
+            || !GetMonitorInfoW(screen, &raw mut m).as_bool()
+        {
+            return false;
+        }
+    }
+    let s = m.rcMonitor;
+    r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom
 }
 
 /// Which edge of a window of this size a point is at. Everything is in pixels, and `k` is how many make up a point.
@@ -804,6 +852,7 @@ impl<P: Program> Runner<P> {
             cursor: Cursor::Default,
             focused: false,
             covered: false,
+            flat: false,
             shown: false,
             typing: false,
             caret: None,
@@ -1329,7 +1378,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
         let now = self.now();
         for p in self.panes.values_mut() {
-            if p.spec.visible && !p.covered && p.ui.due(now).is_some_and(|d| d <= now) {
+            if p.in_sight() && p.ui.due(now).is_some_and(|d| d <= now) {
                 p.draw_soon();
             }
         }
@@ -1343,7 +1392,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             }
             Signal::Paint => {
                 for p in self.panes.values_mut() {
-                    if p.spec.visible && !p.covered && p.scene.video {
+                    if p.in_sight() && p.scene.video {
                         p.draw_soon();
                     }
                 }
@@ -1390,6 +1439,8 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 }
             }
             WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                let size = p.window.inner_size();
+                p.flat = size.width == 0 || size.height == 0;
                 p.ui.dirty = true;
                 p.ui.stale = true;
                 p.rests = p.shown.then_some(self.start.elapsed().as_secs_f64() + 0.25);
@@ -1414,6 +1465,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::Focused(on) => {
                 p.focused = on;
                 p.ui.awake = on;
+                p.ui.still &= !on;
                 p.caret = None;
                 if !on {
                     self.input(&name, Event::Away);
@@ -1552,12 +1604,21 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             self.asks(&name);
         }
         let rests = self.settle(now);
+        #[cfg(windows)]
+        if now >= self.peeked + 1.0 && self.panes.values().any(|p| p.in_sight() && (p.ui.still || p.ui.goes_on())) {
+            self.peeked = now;
+            for p in self.panes.values_mut() {
+                p.ui.still = p.in_sight() && !p.spec.top && p.ui.goes_on() && is_behind(&p.window);
+            }
+        }
         let frames = self
             .panes
             .values()
-            .filter(|p| p.spec.visible && !p.covered)
+            .filter(|p| p.in_sight())
             .filter_map(|p| p.ui.due(now).map(|d| if d <= now { now + 0.004 } else { d }));
         let next = frames.chain(self.due).fold(f64::INFINITY, f64::min).min(rests);
+        #[cfg(windows)]
+        let next = if self.panes.values().any(|p| p.ui.still) { next.min(self.peeked + 1.0) } else { next };
         events.set_control_flow(if next.is_finite() {
             ControlFlow::WaitUntil(self.start + Duration::from_secs_f64(next.max(now)))
         } else {

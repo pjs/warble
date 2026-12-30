@@ -67,10 +67,15 @@ impl Keeps {
     }
 }
 
-/// The name and picture a person goes by everywhere.
 /// The note that someone has written their recovery code down.
 pub const CODE_SAVED: &str = "code saved";
 
+/// Where one's own devices note what they are called and what they run on. Nobody else hears of it.
+fn machine_name(d: &Hash) -> String {
+    format!("device/{}", d.hex())
+}
+
+/// The name and picture a person goes by everywhere.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Mine {
     pub name: String,
@@ -113,6 +118,22 @@ impl Node {
         self.after_keep(name)
     }
 
+    /// Tells this person's other devices what this one is called.
+    pub fn note_machine(&mut self) {
+        let ready = |p: &crate::node::Place| p.room.is_in() && p.rests.is_none_or(|t| t <= std::time::Instant::now());
+        if self.places.get(&self.account.own).is_some_and(ready) && self.account.bot.is_none() {
+            let m = (self.machine.name.clone(), self.machine.system.clone());
+            if let Err(e) = self.keep(&machine_name(&self.me.device), Some(&m)) {
+                tracing::debug!("the other devices don't hear what this one is called: {e}");
+            }
+        }
+    }
+
+    /// What one of this person's devices is called, and what it runs on.
+    pub fn machine_of(&self, d: &Hash) -> Option<(String, String)> {
+        self.keeps.get(&machine_name(d))
+    }
+
     /// Another device of this person noted something.
     pub fn take_keep(&mut self, name: &str, at: Moment, value: Option<Vec<u8>>) -> Res {
         if self.keeps.put(name, at, value) {
@@ -136,7 +157,7 @@ impl Node {
     fn after_keep(&mut self, name: &str) -> Res {
         let (kind, rest) = name.split_once('/').unwrap_or((name, ""));
         match kind {
-            CODE_SAVED => self.dirty.me = true,
+            CODE_SAVED | "device" => self.dirty.me = true,
             "me" => {
                 self.dirty.me = true;
                 self.dirty.everyone = true;

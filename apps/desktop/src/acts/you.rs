@@ -69,6 +69,10 @@ impl App {
         self.choose.push(Choose::Portrait(std::rc::Rc::new(then)));
     }
 
+    pub fn own_name(&self) -> Option<String> {
+        Some(self.name(ME)).filter(|n| !n.is_empty() && *n != t!("Someone"))
+    }
+
     pub fn greeting(&self) -> String {
         let name = self.name(ME);
         match crate::when::hour(self.clock) {
@@ -133,7 +137,14 @@ impl App {
         let on = self.mic_test.is_none();
         self.mic_test = on.then_some(0.0);
         self.mic_heard = false;
+        self.mic_since = self.now;
         self.send(Cmd::MicTest(on));
+    }
+
+    /// What to say when the test hears nothing for a while.
+    pub fn mic_silent(&self) -> Option<String> {
+        let silent = self.mic_test.is_some() && !self.mic_heard && self.now - self.mic_since > 5.0;
+        silent.then(|| t!("Nothing heard yet. Try another microphone, or check that yours isn’t muted."))
     }
 
     /// What the mic or the speakers are called. Without a choice, the system's own is used.

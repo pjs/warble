@@ -70,7 +70,7 @@ pub struct Ui<S> {
     /// Whether what is typed goes to this window.
     pub awake: bool,
     /// Whether the focused element shows its ring.
-    ring: bool,
+    pub ring: bool,
     hover: Vec<u64>,
     pub pointer: Option<Point>,
     pub mods: Mods,
@@ -89,6 +89,8 @@ pub struct Ui<S> {
     pub name: Rc<str>,
     /// The processor has to draw everything, as there is no graphics card.
     pub weak: bool,
+    /// Nobody can see it at the moment, so what moves on and on can stand still.
+    pub still: bool,
     turned: f64,
     /// When a moving picture shows its next frame.
     pub(crate) next: std::cell::Cell<f64>,
@@ -96,7 +98,7 @@ pub struct Ui<S> {
     pub carried: Option<String>,
     want_focus: Option<(String, bool)>,
     /// The windows and menus that are open inside this one, and what had the keyboard before each of them.
-    over_all: Vec<(u64, Option<(u64, bool)>)>,
+    over_all: Vec<(u64, (Vec<u64>, bool))>,
     /// Where lists stood that another screen took the place of.
     rests: Vec<(u64, u64, f32)>,
     /// What to scroll to, and whether it goes to the middle.
@@ -129,6 +131,7 @@ impl<S> Ui<S> {
             tip: None,
             name: "main".into(),
             weak: false,
+            still: false,
             turned: 0.0,
             next: std::cell::Cell::new(f64::INFINITY),
             carried: None,
@@ -162,8 +165,10 @@ impl<S> Ui<S> {
         if self.let_go(&held) {
             self.place();
         }
+        let open = self.take_back();
+        let was = (self.focus.and_then(|f| self.tree.index(f)), self.ring);
         self.wishes(now);
-        self.hand_over(now);
+        self.hand_over(open, was, now);
         // A button in a window that turned grey or went away under the keyboard leaves it to the window.
         if lost && self.focus.is_none() {
             let takes = |id: &u64| self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].takes_focus());
@@ -171,9 +176,9 @@ impl<S> Ui<S> {
         }
     }
 
-    /// A window or a menu that opens takes the keyboard, so that nothing is typed into what lies under it. When it
-    /// closes, what had the keyboard before gets it back.
-    fn hand_over(&mut self, now: f64) {
+    /// When a window or a menu closes, what had the keyboard before gets it back, or what that was in, because some
+    /// buttons only show while the mouse or the keyboard is there. Gives back the windows and menus that are open.
+    fn take_back(&mut self) -> Vec<(usize, u64)> {
         let nodes = &self.tree.nodes;
         let open: Vec<(usize, u64)> = (0..nodes.len())
             .filter(|&i| nodes[i].seen && nodes[i].takes_focus())
@@ -184,21 +189,35 @@ impl<S> Ui<S> {
             if open.iter().any(|(_, id)| *id == self.over_all[n].0) {
                 continue;
             }
-            let (_, back) = self.over_all.remove(n);
+            let (_, (back, ring)) = self.over_all.remove(n);
+            let takes = |id: &u64| {
+                self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].seen && self.tree.nodes[i].takes_focus())
+            };
             if self.focus.is_none()
-                && let Some((id, ring)) = back
-                && self.tree.index(id).is_some_and(|i| self.tree.nodes[i].takes_focus())
+                && let Some(id) = back.into_iter().find(takes)
             {
                 (self.focus, self.ring) = (Some(id), ring);
+                self.dirty = true;
             }
         }
+        open
+    }
+
+    /// A window or a menu that opens takes the keyboard, so that nothing is typed into what lies under it.
+    fn hand_over(&mut self, open: Vec<(usize, u64)>, (was, ring): (Option<usize>, bool), now: f64) {
         for (i, id) in open {
             if self.over_all.iter().any(|(o, _)| *o == id) {
                 continue;
             }
-            let was = self.focus.and_then(|f| self.tree.index(f));
-            self.over_all.push((id, was.map(|f| (self.tree.nodes[f].id, self.ring))));
-            if was.is_some_and(|f| self.is_in(f, i)) {
+            let mut back = vec![];
+            let mut at = was.map_or(NONE, |f| f as u32);
+            while at != NONE {
+                let n = &self.tree.nodes[at as usize];
+                back.extend(n.takes_focus().then_some(n.id));
+                at = n.parent;
+            }
+            self.over_all.push((id, (back, ring)));
+            if self.focus.and_then(|f| self.tree.index(f)).is_some_and(|f| self.is_in(f, i)) {
                 continue;
             }
             let first = (i..self.tree.nodes.len())
@@ -263,8 +282,10 @@ impl<S> Ui<S> {
     /// Brings the screen up to the present. Call before drawing.
     pub fn frame(&mut self, now: f64) {
         let gliding = self.glide();
-        if self.dirty || self.tree.moving || self.tree.turning || gliding {
+        if self.dirty || self.tree.moving || gliding || self.tree.turning && !self.tree.turn(now) {
             self.settle(now);
+        }
+        if self.tree.turning {
             self.turned = now;
         }
         self.watch_tip(now);
@@ -324,8 +345,15 @@ impl<S> Ui<S> {
         let caret = edit.filter(|_| self.awake).and_then(|e| e.blinks(now).1);
         // What turns for as long as it takes may turn for hours, and every frame of it is work.
         let turn = self.tree.turning.then_some(self.turned + if self.weak { 0.1 } else { 0.03 });
-        let next = tip.into_iter().chain(caret).chain(turn).fold(self.next.get(), f64::min);
+        let on = turn.into_iter().chain([self.next.get()]).filter(|_| !self.still);
+        let next = tip.into_iter().chain(caret).chain(on).fold(f64::INFINITY, f64::min);
         next.is_finite().then_some(next)
+    }
+
+    /// Whether something in it moves on and on.
+    #[cfg(windows)]
+    pub fn goes_on(&self) -> bool {
+        self.tree.turning || self.next.get().is_finite()
     }
 
     fn flags(&mut self) {
@@ -680,6 +708,11 @@ impl<S> Ui<S> {
 
     /// Scrolls until an element can be seen.
     pub(crate) fn reveal(&mut self, i: usize, middle: bool) {
+        self.bring(i, middle, 6.0);
+    }
+
+    /// Scrolls to an element, with some room between it and the edges.
+    fn bring(&mut self, i: usize, middle: bool, gap: f32) {
         let (r, mark) = (self.tree.nodes[i].rect, self.tree.nodes[i].id);
         let mut at = self.tree.nodes[i].parent;
         while at != NONE {
@@ -689,10 +722,10 @@ impl<S> Ui<S> {
                 if let Some(k) = self.tree.keep.get_mut(&id) {
                     let by = if middle {
                         r.center().y - view.center().y
-                    } else if r.y < view.y {
-                        r.y - view.y - 6.0
-                    } else if r.bottom() > view.bottom() {
-                        r.bottom() - view.bottom() + 6.0
+                    } else if r.y < view.y + (gap - 6.0) {
+                        r.y - view.y - gap
+                    } else if r.bottom() > view.bottom() - (gap - 6.0) {
+                        r.bottom() - view.bottom() + gap
                     } else {
                         0.0
                     };
@@ -1577,7 +1610,8 @@ impl<S> Ui<S> {
 
     fn roam_to(&mut self, i: usize, state: &mut S, now: f64) {
         self.set_focus(Some(self.tree.nodes[i].id), true, state, now);
-        self.reveal(i, false);
+        // Its buttons show above it.
+        self.bring(i, false, 24.0);
     }
 
     /// The entry of a long list that something is in.
@@ -1799,7 +1833,14 @@ impl<S> Ui<S> {
             (None, false) => 0,
             (None, true) => all.len() - 1,
         };
-        let i = all[next];
+        let mut i = all[next];
+        // On the way back into a long list, the entry as a whole comes before whatever is in it.
+        if back && let Some(m) = self.roamed(i) {
+            let new = mine.is_none_or(|w| self.tree.nodes[w].parent != self.tree.nodes[m].parent);
+            if new && self.tree.nodes[m].takes_focus() {
+                i = m;
+            }
+        }
         let id = self.tree.nodes[i].id;
         self.set_focus(Some(id), true, state, now);
         self.reveal(i, false);

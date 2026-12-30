@@ -87,6 +87,11 @@ impl Watch {
         self.down.is_empty()
     }
 
+    #[cfg(any(windows, test))]
+    pub fn is_down(&self, i: usize) -> bool {
+        self.down.contains(&i)
+    }
+
     /// Whether the shortcut with this number does anything.
     #[cfg(any(windows, test))]
     pub fn wants(&self, i: usize) -> bool {

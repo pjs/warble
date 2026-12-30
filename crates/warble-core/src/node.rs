@@ -60,6 +60,9 @@ impl Jobs {
     }
 }
 
+/// The time by this computer's clock when Warble last ran.
+const CLOCK: &str = "clock";
+
 /// How many messages are put on the screen at once.
 pub const PAGE: usize = 60;
 
@@ -86,6 +89,8 @@ pub struct Place {
     pub flooder: Option<Hash>,
     /// Who still has to be told what the room's name and picture of this person are.
     pub greeted: bool,
+    /// Until when it is left alone, after something of it couldn't be stored.
+    pub rests: Option<Instant>,
 }
 
 impl Place {
@@ -107,6 +112,7 @@ impl Place {
             flood: HashMap::new(),
             flooder: None,
             greeted: false,
+            rests: None,
         }
     }
 
@@ -121,14 +127,14 @@ impl Place {
     /// The other person of a direct message.
     pub fn with(&self, me: &Hash) -> Option<Hash> {
         let Kind::Direct(p) = &self.kind else { return None };
-        let id = p.id();
-        if id != *me {
-            return Some(id);
-        }
-        self.room.list().events.iter().find_map(|e| match &e.did {
+        // Both may go by a new identity since the chat began.
+        let l = self.room.list();
+        let made = l.events.iter().find_map(|e| match &e.did {
             warble_sync::members::Did::Made { by } => Some(*by),
             _ => None,
-        })
+        });
+        let me = l.now(me);
+        [Some(p.id()), made].into_iter().flatten().map(|w| l.now(&w)).find(|w| *w != me)
     }
 }
 
@@ -214,6 +220,12 @@ pub struct Node {
     pub unknown: HashMap<(Hash, Hash), (Instant, bool)>,
     /// Whether someone was told that the clock is wrong, and how sure that was.
     pub clock_told: Option<bool>,
+    /// What the clock said when it was looked at last, and when that was.
+    pub clock_was: (i64, Instant),
+    /// What the rooms have in memory may not be what is stored.
+    stale: Option<Instant>,
+    /// When they were last read again.
+    read: Option<Instant>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     pub end: Option<End>,
@@ -298,6 +310,10 @@ impl Node {
         store.set("port", &net.port())?;
         let (jobs, work) = mpsc::unbounded_channel();
         let now = clock();
+        if let Some(was) = store.get::<i64>(CLOCK)?.filter(|was| *was > now) {
+            store.keep_shown(was, now)?;
+        }
+        store.set(CLOCK, &now)?;
         let (mut places, mut closed) = (BTreeMap::new(), 0);
         for (n, id) in store.rooms()? {
             let cx = room::Cx { store: &store, me: &me, now };
@@ -376,6 +392,9 @@ impl Node {
             beat_due: Some(Instant::now()),
             unknown: HashMap::new(),
             clock_told: None,
+            clock_was: (self::clock(), Instant::now()),
+            stale: None,
+            read: None,
             next_show: None,
             end: None,
             new_key: false,
@@ -392,6 +411,7 @@ impl Node {
         // What changed right before this was closed may not be in the copy that friends hold.
         n.hold.due = true;
         n.load_doors()?;
+        n.sweep_files()?;
         n.bring_to_life();
         for id in n.places.keys() {
             n.dirty.rooms.insert(*id);
@@ -445,13 +465,16 @@ impl Node {
                 }
             }
         }
+        let _ = self.store.set(CLOCK, &self.now);
         voice.abort();
         streams.abort();
     }
 
     /// Does one thing, and everything that follows from it.
     fn step(&mut self, f: impl FnOnce(&mut Self) -> Res) {
-        self.now = self::clock() + self.shift;
+        if let Err(e) = self.look_at_clock() {
+            tracing::error!("the chats couldn't be put right after the clock was: {e}");
+        }
         match f(self) {
             Ok(()) => {}
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
@@ -473,6 +496,38 @@ impl Node {
         while let Some(s) = self.refused.pop_front() {
             self.tell(Event::Refused(s));
         }
+        if room::has_failed() {
+            // While a full disk refuses one message after the other, once a second is enough. What is stored meanwhile
+            // is put right as well.
+            let next = self.read.map_or_else(Instant::now, |t| t + Duration::from_secs(1));
+            self.stale.get_or_insert(next);
+        }
+        if self.stale.is_some_and(|t| t <= Instant::now()) {
+            self.read_again();
+        }
+    }
+
+    /// Something couldn't be stored, for example because the disk is full. Every room goes back to what is, or it would
+    /// go on as if it had the rest.
+    fn read_again(&mut self) {
+        warn!("something couldn't be stored, so the rooms are read again");
+        (self.stale, self.read) = (None, Some(Instant::now()));
+        for (id, p) in &mut self.places {
+            let cx = cx!(self);
+            match p.room.read_again(cx) {
+                Ok(()) => p.events = p.events.min(p.room.list().events.len()),
+                Err(e) => {
+                    warn!("a room can't be read again: {e}");
+                    self.stale = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+            p.rests = Some(Instant::now() + Duration::from_secs(5));
+            self.dirty.chats.insert(*id);
+            self.dirty.rooms.insert(*id);
+        }
+        self.dirty.peers = true;
+        // If this failed as well, it is tried again anyway.
+        room::has_failed();
     }
 
     async fn close(&mut self) {
@@ -499,7 +554,13 @@ impl Node {
     pub fn act(&mut self, room: &Hash, a: Act) -> Res<Hash> {
         let cx = cx!(self);
         let p = self.places.get_mut(room).ok_or("there is no such room")?;
-        Ok(p.room.act(cx, a)?)
+        let done = p.room.act(cx, a);
+        if done.is_err() {
+            // It may be shown as done already, so it is told again how the room really is.
+            self.sent_rooms.remove(room);
+            self.dirty.rooms.insert(*room);
+        }
+        Ok(done?)
     }
 
     pub fn say(&mut self, room: &Hash, what: &What) -> Res<Hash> {
@@ -507,8 +568,8 @@ impl Node {
         let p = self.places.get_mut(room).ok_or("there is no such chat")?;
         let h = p.room.say(cx, what)?;
         self.dirty.chats.insert(*room);
-        if matches!(what, What::Delete { .. }) {
-            self.sweep_files(room)?;
+        if let What::Delete { of } = what {
+            self.files_of_deleted(room, of)?;
         }
         Ok(h)
     }
@@ -894,7 +955,10 @@ impl Node {
         }
         let cx = cx!(self);
         for p in self.places.values_mut() {
-            p.room.tick(cx)?;
+            // One that couldn't store something doesn't try again and again.
+            if p.rests.is_none_or(|t| t <= Instant::now()) {
+                p.room.tick(cx)?;
+            }
         }
         if self.open.as_ref().is_some_and(|(_, until)| *until < Instant::now()) {
             self.open = None;
@@ -914,6 +978,9 @@ impl Node {
             self.bots_tick()?;
             self.doors_tick();
             self.look_at_host();
+        }
+        if self.ticks.is_multiple_of(1200) {
+            self.store.set(CLOCK, &self.now).unwrap_or_else(|e| warn!("the time isn't noted: {e}"));
         }
         Ok(())
     }

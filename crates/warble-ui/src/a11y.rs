@@ -280,6 +280,7 @@ impl<S> Ui<S> {
         }
         if let Some(v) = n.attr("aria-expanded") {
             t.set_expanded(v == "true");
+            t.add_action(if v == "true" { Action::Collapse } else { Action::Expand });
         }
         if let Some(v) = n.attr("aria-description") {
             t.set_description(v);
@@ -389,6 +390,13 @@ impl<S> Ui<S> {
                     self.set_focus(Some(id), true, state, now);
                 }
                 self.tell(i, On::Click, cx, state);
+            }
+            // What opens and closes does both with a click.
+            Action::Expand | Action::Collapse => {
+                let open = self.tree.nodes[i].attr("aria-expanded") == Some("true");
+                if open != (r.action == Action::Expand) {
+                    self.tell(i, On::Click, cx, state);
+                }
             }
             Action::ShowContextMenu => {
                 self.tell(i, On::Menu, cx, state);

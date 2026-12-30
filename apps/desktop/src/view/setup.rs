@@ -162,7 +162,7 @@ pub fn setup(a: &App) -> El<App> {
             } else if heard {
                 t!("Sounds good. Friends will hear you clearly.")
             } else {
-                t!("Let’s make sure your mic works.")
+                a.mic_silent().unwrap_or_else(|| t!("Let’s make sure your mic works."))
             };
             screen(
                 "mic",

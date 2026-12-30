@@ -396,3 +396,8 @@ pub fn shares_sound() -> bool {
 pub fn free_space(dir: &Path) -> u64 {
     fs4::available_space(dir).unwrap_or(0)
 }
+
+/// Whether so little is free that not even the database can be opened.
+pub fn is_full(dir: &Path) -> bool {
+    fs4::available_space(dir).is_ok_and(|n| n < 1 << 20)
+}
