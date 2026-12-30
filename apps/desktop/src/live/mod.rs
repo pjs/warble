@@ -32,7 +32,7 @@ use warble_core::{Core, Event};
 use warble_crypto::Hash;
 use warble_media::{Clip, Fail, Image};
 use warble_sync::log::{FileKind, FileRef};
-use warble_ui::window::{Due, Edges, Pasted, Place as At, Program, Spec, State, Waker};
+use warble_ui::window::{Due, Edges, Glass, Pasted, Place as At, Program, Spec, State, Waker};
 use warble_ui::{Color, Cx, El, Hole};
 use warble_voice::Voice;
 
@@ -40,7 +40,7 @@ use self::ids::Ids;
 use self::pictures::{Key, Pictures};
 use self::prefs::{Kept, Spot};
 use self::sound::Phone;
-use crate::app::{App, Net, Place, Update, View, act};
+use crate::app::{App, Net, Os, Place, Update, View, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door};
 use crate::model::{Id, Portrait};
@@ -547,6 +547,7 @@ impl Live {
                 maximized: main.is_some_and(|s| s.maximized),
                 visible: !a.hidden,
                 full: a.full.is_some() || a.tube.as_ref().is_some_and(|t| t.full),
+                glass: Some(if a.dark() { Glass::Dark } else { Glass::Light }),
                 hidden_from_capture: a.shows_secret(),
                 ..Spec::default()
             },
@@ -639,7 +640,8 @@ impl Program for App {
                 if let Some(s) = self.live.as_ref().and_then(|l| l.share.as_ref()) {
                     s.hold(self.shows_secret());
                 }
-                view::main(self)
+                // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read.
+                view::main(self).cls_if(self.os == Os::Mac && !self.prefs.contrast, "glass")
             }
             None => view::frame(self).kid(view::streams::window(self, s.maximized)),
             Some(("pop", u)) => view::frame(self).kid(view::streams::pop(self, &u.into())),

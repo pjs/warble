@@ -27,7 +27,19 @@ winit = "0.30"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSToolbar", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSAppearance",
+    "NSGraphics",
+    "NSResponder",
+    "NSToolbar",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer"] }
 
 # The same ones that winit uses, for bringing a window to the front.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]

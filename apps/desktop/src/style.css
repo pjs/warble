@@ -970,6 +970,10 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 }
 .lctl button:hover { background: color-mix(in srgb,var(--t1) 18%,transparent) }
 .os-mac .main, .os-mac .pan, .os-mac .body>.set, .os-mac .body>.setup { background: var(--bg) }
+.wb.glass, .glass .win { background: none }
+.glass .lead.bare { background: var(--bg) }
+.glass .side, .glass:not(.rail) .lead:not(.bare) { background: color-mix(in srgb,var(--side) 70%,transparent) }
+.glass.dark .side, .glass.dark:not(.rail) .lead:not(.bare) { background: color-mix(in srgb,var(--side) 95%,transparent) }
 /* ---- status text ---- */
 .nt { font-size: 12.5px; color: var(--t3); text-align: left; font-weight: 400; padding-left: 1px }
 .in.nte { color: var(--t3) }
