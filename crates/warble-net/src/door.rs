@@ -26,7 +26,7 @@ use warble_crypto::pair::Side;
 use crate::names::{self, Names, Pair};
 use crate::quiet::Quiet;
 use crate::relay::Pins;
-use crate::{DOOR, Error, LINK, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
+use crate::{DOOR, Error, LINK, Result, close, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
 
 /// How long the local network still has to answer once the internet had nothing to say.
 const NEARBY: Duration = Duration::from_secs(3);
@@ -88,8 +88,8 @@ impl Talk {
         let _ = self.send.finish();
         let _ = timeout(Duration::from_secs(5), self.send.stopped()).await;
         self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = self._own {
-            ep.close().await;
+        if let Some(ep) = &self._own {
+            close(ep).await;
         }
     }
 
@@ -227,7 +227,7 @@ impl Door {
     pub async fn close(self) {
         self.tasks.iter().for_each(JoinHandle::abort);
         near(|n| n.remove(&self.key));
-        self.endpoint.close().await;
+        close(&self.endpoint).await;
     }
 }
 
@@ -291,7 +291,7 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
         }
         other => other.map_err(|_| Error::TooSlow).flatten().map(drop),
     };
-    ep.close().await;
+    close(&ep).await;
     r
 }
 
@@ -354,7 +354,7 @@ pub(crate) async fn knock_as(
     match r.await {
         Ok(Ok(t)) => Ok(t),
         other => {
-            ep.close().await;
+            close(&ep).await;
             other.map_err(|_| Error::TooSlow)?
         }
     }

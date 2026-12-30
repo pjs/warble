@@ -512,7 +512,8 @@ impl Live {
 
     fn on_joining(&mut self, a: &mut App, j: Joining) {
         let info = self.join.as_ref().and_then(|j| j.info.clone());
-        let name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        // After a restart, only the core still knows what the room is called.
+        let name = info.as_ref().map(|i| &i.name).or(a.waiting.as_ref().map(|w| &w.room)).cloned().unwrap_or_default();
         let here = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. } | Dlg::Waiting { .. }));
         let failed = |a: &mut App, why: String| {
             a.waiting = None;
@@ -523,9 +524,9 @@ impl Live {
             (t.icon, t.until) = (Some("link"), None);
         };
         match j {
-            Joining::Looking => {
+            Joining::Looking(room) => {
                 a.waiting = Some(Waiting {
-                    room: name,
+                    room: if name.is_empty() { room } else { name },
                     art: Art::Letter,
                     names: vec![],
                     admin: false,

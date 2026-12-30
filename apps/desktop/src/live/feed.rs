@@ -768,7 +768,7 @@ fn device(d: &api::DeviceView, now: i64) -> Device {
     let away = now - d.seen;
     Device {
         id: d.id.hex().into(),
-        name: d.name.clone(),
+        name: if d.name.is_empty() { t!("New device") } else { d.name.clone() },
         system: d.system.clone(),
         icon: if small { "laptop" } else { "monitor" },
         seen: if d.here {

@@ -75,6 +75,12 @@ fn is_quantum_safe(c: &Connection) -> bool {
     data.and_then(|d| d.negotiated_key_exchange_group) == Some(NamedGroup::X25519MLKEM768)
 }
 
+/// Closes an endpoint. It waits until the others have heard of it, which takes minutes where a line is jammed, so it gives
+/// up after a moment. Whoever hasn't heard it by then notices that nothing comes any more.
+async fn close(ep: &iroh::Endpoint) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), ep.close()).await;
+}
+
 /// Whether a test left nothing but the DHT.
 fn only_dht() -> bool {
     #[cfg(feature = "pretend")]

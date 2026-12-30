@@ -716,7 +716,7 @@ impl Node {
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
-        self.tell(Event::Joining(Joining::Looking));
+        self.tell(Event::Joining(Joining::Looking(link.name.clone())));
         let task = tokio::spawn(async move {
             let mut wait = 3.0f32;
             loop {

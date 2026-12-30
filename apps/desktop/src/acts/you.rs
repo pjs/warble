@@ -74,8 +74,16 @@ impl App {
     }
 
     pub fn greeting(&self) -> String {
-        let name = self.name(ME);
-        match crate::when::hour(self.clock) {
+        let hour = crate::when::hour(self.clock);
+        // A device that was only just linked hears a bit later what you are called.
+        let Some(name) = self.own_name() else {
+            return match hour {
+                5..12 => t!("Good morning"),
+                12..18 => t!("Good afternoon"),
+                _ => t!("Good evening"),
+            };
+        };
+        match hour {
             5..12 => t!("Good morning, {name}", name = name),
             12..18 => t!("Good afternoon, {name}", name = name),
             _ => t!("Good evening, {name}", name = name),

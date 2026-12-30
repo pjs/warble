@@ -886,7 +886,7 @@ impl Net {
             t.abort();
         }
         self.set_peers(vec![]);
-        self.0.endpoint.close().await;
+        crate::close(&self.0.endpoint).await;
     }
 
     // ---- what runs by itself ----

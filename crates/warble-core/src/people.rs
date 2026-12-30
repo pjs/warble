@@ -198,6 +198,10 @@ impl Node {
             self.heard.values_mut().for_each(|h| h.clock = h.clock.filter(|_| by < 0).map(|c| c - by));
         }
         let was = std::mem::replace(&mut self.now, c + self.shift);
+        let ahead = self.now - was - i64::try_from(since.elapsed().as_millis()).unwrap_or(0);
+        if ahead > MOVED && self.store.undo_kept(ahead, self.now)? {
+            self.dirty.chats.extend(self.places.keys());
+        }
         if self.now < was - MOVED {
             self.next_show = None;
             self.dirty.chats.extend(self.places.keys());

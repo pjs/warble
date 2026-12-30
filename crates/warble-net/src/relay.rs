@@ -213,7 +213,7 @@ impl MemberRelay {
     }
 
     pub async fn stop(self) {
-        let _ = self.server.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), self.server.shutdown()).await;
     }
 }
 

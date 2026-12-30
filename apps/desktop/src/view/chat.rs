@@ -1170,11 +1170,8 @@ fn dock(a: &App, id: &Id) -> El<App> {
             (true, false) => {
                 t!("Your {pc}’s clock looks wrong. It’s {time} behind your friends’.", pc = pc, time = time)
             }
-            _ => t!(
-                "Friends can’t see your new messages yet, because your {pc}’s clock is {time} ahead.",
-                pc = pc,
-                time = time
-            ),
+            // With one or two others, nobody can say whose clock is wrong.
+            _ => t!("Friends can’t see your new messages yet, because your clocks are {time} apart.", time = time),
         };
         let fix = btn("s", t!("Use their time")).click(|a, _| {
             a.clock_off = None;
