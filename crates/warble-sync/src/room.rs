@@ -520,8 +520,10 @@ impl Room {
 
     /// What everyone here is called, for someone who comes in and can't read what was said before.
     pub fn names(&self) -> Vec<Signed<Named>> {
-        let here =
-            |p: &&Signed<Named>| self.person_of(&p.what.by).is_some_and(|w| self.list().members.contains_key(&w));
+        let l = self.list();
+        let here = |p: &&Signed<Named>| {
+            self.person_of(&p.what.by).is_some_and(|w| l.members.contains_key(&w) || l.waiting.contains_key(&w))
+        };
         self.profiles.values().filter(here).cloned().collect()
     }
 

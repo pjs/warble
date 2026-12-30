@@ -172,11 +172,15 @@ impl Live {
         was.ms = ms;
         was.verified = v.verified;
         was.fresh = v.fresh;
-        was.blocked = v.blocked;
+        let blocked = std::mem::replace(&mut was.blocked, v.blocked);
         was.hush = v.hush;
         was.volume = v.volume;
         was.asked = waits;
         was.bot = bot;
+        if blocked != v.blocked {
+            // Another device of yours did it.
+            a.unlist(&id, v.blocked);
+        }
         look_at_net(a);
         self.people.insert(v.id, v.clone());
         if own {
@@ -521,7 +525,9 @@ impl Live {
         let looked = self.said.look == self.ids.hash(id) && self.said.look.is_some();
         let far = a.far;
         let last = |l: &[Msg]| l.last().map(|m| m.id.clone());
-        let grew = !was.is_empty() && last(&was) != last(&msgs) && msgs.len() > was.len();
+        // It also gets longer when more of what was there all along is loaded.
+        let at_end = v.newest && !a.chat(id).is_some_and(|c| c.later);
+        let grew = at_end && !was.is_empty() && last(&was) != last(&msgs) && msgs.len() > was.len();
         if grew && load {
             if far > 0 {
                 a.far = 2;
@@ -534,12 +540,13 @@ impl Live {
         c.msgs = msgs;
         (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
         c.new = v.new.map(|h| h.hex().into());
-        c.more = v.more;
+        (c.more, c.later, c.asked) = (v.more, !v.newest, false);
         let late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
         c.late = late.filter(|(.., first)| c.jumped.as_ref() != Some(first));
         c.flood = v.flood.as_ref().map(|h| self.ids.person(h)).filter(|f| c.ignored.as_ref() != Some(f));
         c.old = v.old.as_ref().map(|h| self.ids.person(h));
         c.moved = v.moved;
+        a.arrive(id);
         self.views.chats.insert(id.clone(), v);
     }
 
@@ -736,7 +743,7 @@ fn device(d: &api::DeviceView, now: i64) -> Device {
         icon: if small { "laptop" } else { "monitor" },
         seen: if d.here {
             t!("this device")
-        } else if away < 120_000 {
+        } else if d.online {
             t!("Online now")
         } else {
             t!("Last seen {when}", when = when::ago(d.seen, now))

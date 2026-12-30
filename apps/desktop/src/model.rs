@@ -588,6 +588,10 @@ pub struct Chat {
     pub msgs: Vec<Msg>,
     /// Older ones are there, but not loaded.
     pub more: bool,
+    /// Newer ones are there, but not loaded.
+    pub later: bool,
+    /// More of them were asked for and haven't come yet.
+    pub asked: bool,
     /// The first message you had not read when you last looked.
     pub new: Option<Id>,
     /// Older messages that came in late: how many, from whom, and the first of them.

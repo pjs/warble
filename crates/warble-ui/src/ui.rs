@@ -429,8 +429,9 @@ impl<S> Ui<S> {
             shifted.push(i);
             if n.style.scrolls() {
                 let room = Self::room(n);
-                let (id, stick) = (n.id, n.stick);
+                let (id, stick, open) = (n.id, n.stick, n.open);
                 if let Some(k) = self.tree.keep.get_mut(&id) {
+                    k.at_end &= !open;
                     if stick && k.at_end {
                         k.scroll.1 = room.1;
                         k.goal = None;
@@ -551,6 +552,7 @@ impl<S> Ui<S> {
                 && (now - y).abs() > 0.5
             {
                 k.scroll.1 += now - y;
+                k.goal = k.goal.map(|g| g + now - y);
                 any = true;
             }
         }
@@ -622,6 +624,7 @@ impl<S> Ui<S> {
             let (id, room) = (n.id, Self::room(n).1);
             if let Some(k) = self.tree.keep.get_mut(&id) {
                 k.at_end = true;
+                k.goal = None;
                 k.scroll.1 = room;
             }
             self.dirty = true;
@@ -646,6 +649,7 @@ impl<S> Ui<S> {
                     } else {
                         0.0
                     };
+                    k.goal = None;
                     k.scroll.1 = (k.scroll.1 + by).clamp(0.0, room);
                     k.at_end = k.scroll.1 >= room - 2.0;
                 }

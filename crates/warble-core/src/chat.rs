@@ -13,7 +13,7 @@ use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::files::{SMALL, plain_name};
-use crate::node::{Node, Place};
+use crate::node::{Node, PAGE, Place};
 use crate::papers::Version;
 use crate::people::clean;
 use crate::{Res, account, files};
@@ -417,15 +417,9 @@ impl Node {
         let id = with.unwrap_or(*room);
         let mut v =
             ChatView { id, new: p.new, late: p.late.clone(), flood: p.flooder, newest: true, ..ChatView::default() };
-        let around = match p.around {
-            Some(h) => {
-                let room = self.room_of(&id, &h)?;
-                self.store.op(self.places[&room].room.n, &h)?.map(|o| (o.link.at, o.hash))
-            }
-            None => None,
-        };
+        let around = self.around(main)?;
         for r in &rooms {
-            self.collect(r, around, p.loaded, &mut v)?;
+            self.collect(r, around, p.loaded, p.after, &mut v)?;
         }
         if let Some(who) = with
             && !v.msgs.iter().any(|m| m.who == who && m.notice.is_none())
@@ -469,24 +463,47 @@ impl Node {
         Ok(l.members.iter().find(|(w, m)| !gone.contains(w) && m.devices.keys().any(old)).map(|(w, _)| *w))
     }
 
-    fn collect(&self, room: &Hash, around: Option<(Moment, Hash)>, most: usize, v: &mut ChatView) -> Res {
+    /// Where the message is that the chat was opened at.
+    fn around(&self, room: &Hash) -> Res<Option<(Moment, Hash)>> {
+        let Some(h) = self.places.get(room).and_then(|p| p.around) else { return Ok(None) };
+        let room = self.room_of(&self.chat_of(room), &h)?;
+        Ok(self.store.op(self.places[&room].room.n, &h)?.map(|o| (o.link.at, o.hash)))
+    }
+
+    /// Once the newest messages are on the screen again, the chat goes on from its end, so that new ones show.
+    pub fn reach_end(&mut self, room: &Hash) -> Res {
+        let at = self.around(room)?;
+        let Some(p) = self.places.get(room) else { return Ok(()) };
+        let mut all = PAGE;
+        if let Some(at) = at {
+            for r in self.directs_beside(room) {
+                let n = self.places[&r].room.n;
+                let later = self.store.after(n, at, self.now, p.after)?.len();
+                if later == p.after {
+                    return Ok(());
+                }
+                all = all.max(later + self.store.before(n, at, self.now, p.loaded)?.len());
+            }
+        }
+        let p = self.places.get_mut(room).expect("it was there a moment ago");
+        (p.around, p.loaded) = (None, all);
+        Ok(())
+    }
+
+    fn collect(&self, room: &Hash, around: Option<(Moment, Hash)>, most: usize, after: usize, v: &mut ChatView) -> Res {
         let p = &self.places[room];
         let n = p.room.n;
         let end = (Moment { ms: i64::MAX, tick: u32::MAX }, Hash([255; 48]));
-        let mut ops;
+        let mut ops = self.store.before(n, around.unwrap_or(end), self.now, most)?;
+        let more = ops.len() == most;
+        v.more |= more;
+        ops.reverse();
         if let Some(at) = around {
-            ops = self.store.before(n, at, self.now, most)?;
-            v.more |= ops.len() == most;
-            ops.reverse();
-            let later = self.store.after(n, at, self.now, most)?;
-            v.newest &= later.len() < most;
+            let later = self.store.after(n, at, self.now, after)?;
+            v.newest &= later.len() < after;
             ops.extend(later);
-        } else {
-            ops = self.store.before(n, end, self.now, most)?;
-            v.more |= ops.len() == most;
-            ops.reverse();
         }
-        let first = if ops.len() >= most { ops.first().map_or(0, |o| o.link.at.ms) } else { i64::MIN };
+        let first = if more { ops.first().map_or(0, |o| o.link.at.ms) } else { i64::MIN };
         let last = if v.newest { i64::MAX } else { ops.last().map_or(i64::MAX, |o| o.link.at.ms) };
         for op in &ops {
             if !self.is_hidden(room, op)

@@ -161,7 +161,10 @@ fn asking_to_come_in() {
     common::log();
     let mut alice = Pc::person("Alice");
     let mut bob = Pc::person("Bob");
+    let mut carol = Pc::person("Carol");
     let room = alice.make_room("Lounge");
+    let first = alice.invite(room, false);
+    carol.join(&first);
     alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
     alice.until("it is set", |p| p.rooms[&room].settings.approve);
     let link = alice.invite(room, false);
@@ -171,6 +174,10 @@ fn asking_to_come_in() {
     let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
     bob.send(Cmd::Join { link: link.clone() });
     alice.until("he asks", asks);
+    // Everyone who may decide about him sees who he is.
+    for p in [&mut alice, &mut carol] {
+        p.until("he has a name", |p| p.people.get(&b).is_some_and(|b| b.name == "Bob"));
+    }
     bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting)).then_some(()));
     bob.send(Cmd::StopJoining);
     alice.until("he changed his mind", |p| !asks(p));
@@ -386,4 +393,49 @@ fn leaving_and_coming_back() {
     // What he said before is there again, and he didn't need a new key for that.
     bob.reads(room, "one");
     assert_eq!(bob.me.as_ref().unwrap().device, device);
+}
+
+/// A chat that was opened at an early message has a way back to the newest ones, and goes on from there.
+#[test]
+fn from_an_early_message_to_the_newest() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lounge");
+    for i in 1..=200 {
+        alice.say(room, &format!("message {i}"));
+    }
+    alice.reads(room, "message 200");
+    for _ in 0..3 {
+        alice.send(Cmd::Older(room));
+    }
+    let early = alice.reads(room, "message 25").id;
+    let all = |p: &Pc| -> Vec<String> {
+        p.chats[&room].msgs.iter().filter(|m| m.notice.is_none()).map(|m| m.text.clone()).collect()
+    };
+    alice.send(Cmd::Newest(room));
+    alice.until("only the newest are shown", |p| all(p).first().is_some_and(|t| t == "message 141"));
+    // The ones around it are shown, however many were before.
+    alice.send(Cmd::Around { chat: room, msg: early });
+    alice.until("it is there", |p| p.msg(room, "message 25").is_some());
+    assert_eq!((all(&alice).len(), alice.chats[&room].newest), (84, false));
+    alice.send(Cmd::Newer(room));
+    alice.until("the next ones come", |p| p.msg(room, "message 144").is_some());
+    assert!(!alice.chats[&room].newest);
+    alice.send(Cmd::Newer(room));
+    alice.until("the newest come", |p| p.chats[&room].newest);
+    assert_eq!(all(&alice).len(), 200);
+    // From here on, new ones show as always.
+    for i in 201..=300 {
+        alice.send(Cmd::Draft { chat: room, text: String::new(), re: None });
+        alice.say(room, &format!("message {i}"));
+    }
+    alice.reads(room, "message 300");
+    alice.send(Cmd::Around { chat: room, msg: early });
+    alice.until("it is there again", |p| p.msg(room, "message 25").is_some());
+    alice.send(Cmd::Newest(room));
+    alice.until("the newest are back", |p| p.chats[&room].newest && p.msg(room, "message 300").is_some());
+    // Close to the end, both are on the screen together.
+    let late = alice.reads(room, "message 280").id;
+    alice.send(Cmd::Around { chat: room, msg: late });
+    alice.until("it goes on to the end", |p| p.chats[&room].newest && p.msg(room, "message 220").is_some());
 }

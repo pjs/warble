@@ -122,6 +122,7 @@ impl Node {
         let gone: Vec<Hash> =
             self.sent_people.iter().filter(|(w, v)| v.online != self.is_online(w)).map(|(w, _)| *w).collect();
         self.dirty.people.extend(gone);
+        self.dirty.me |= self.own_near() != self.sent_near;
         if let Some((_, Some(until))) = self.status()
             && until <= clock()
         {
@@ -324,11 +325,17 @@ impl Node {
                 cards.extend(m.devices.iter().map(|(d, c)| (*d, c.clone())));
             }
         }
+        let near = self.own_near();
         let devices = cards.iter().map(|(d, c)| DeviceView {
             id: *d,
             name: c.name.clone(),
             system: c.system.clone(),
-            seen: if *d == self.me.device || self.is_near(d) { clock() } else { self.device_seen(d).unwrap_or(c.made) },
+            online: near.contains(d) || *d == self.me.device,
+            seen: if near.contains(d) || *d == self.me.device {
+                clock()
+            } else {
+                self.device_seen(d).unwrap_or(c.made)
+            },
             here: *d == self.me.device,
         });
         let status = self.status();
@@ -344,6 +351,12 @@ impl Node {
             holds: self.keeps.get("holds"),
             bot: self.account.bot,
         }
+    }
+
+    /// Which other devices of this person are there right now.
+    pub fn own_near(&self) -> BTreeSet<Hash> {
+        let own = self.known.iter().filter(|(d, k)| k.person == self.me.id && **d != self.me.device);
+        own.map(|(d, _)| *d).filter(|d| self.is_near(d)).collect()
     }
 
     fn device_seen(&self, d: &Hash) -> Option<i64> {

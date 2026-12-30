@@ -21,7 +21,7 @@ use warble_crypto::pair::{self, Linking as Pairing, Side};
 use warble_crypto::{Hash, pack, random, seal, unpack};
 use warble_net::{Door, Here, Net, Talk};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
-use warble_sync::log::{Contact, Named, Profile, What};
+use warble_sync::log::{Contact, Moment, Named, Profile, What};
 use warble_sync::members::{Act, Icon, InviteCard, Joining as Newcomer, Kind, SignedChange, joining, taking_back};
 use warble_sync::room::Room;
 use warble_sync::store::{OpKind, Store};
@@ -32,6 +32,7 @@ use crate::links::{DmLink, RoomLink, answer_print};
 use crate::node::{Jobs, Node, clock, cx};
 use crate::own::Mine;
 use crate::people::clean;
+use crate::wire::Wire;
 use crate::{Config, Fail, Res, files};
 
 /// An invite works for a week.
@@ -100,6 +101,8 @@ struct Asks {
     here: Here,
     /// They don't want to come in any more: since when, and signed.
     not: Option<(i64, Signature)>,
+    /// What they are called, for whoever decides about them.
+    name: Option<Box<Signed<Named>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -823,7 +826,18 @@ impl Node {
             self.net.hint(&device, a.here.clone());
             return Ok(Reply::In(self.welcome(&k.room)));
         }
-        Ok(if list.waiting.contains_key(&who) { Reply::Waits } else { Reply::No(State::Off) })
+        if !list.waiting.contains_key(&who) {
+            return Ok(Reply::No(State::Off));
+        }
+        if let Some(name) = a.name.as_deref().filter(|n| n.what.by == device) {
+            // The others have to know who waits before they can know what they are called.
+            self.pump();
+            self.take_names(&k.room, vec![name.clone()])?;
+            for d in self.linked_in(&k.room) {
+                self.send(&d, &Wire::Names(k.room, vec![name.clone()]));
+            }
+        }
+        Ok(Reply::Waits)
     }
 
     /// The peers are needed before the current step is over.
@@ -1395,6 +1409,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
             }),
             here: n.here(),
             not: not.then(|| (made, n.me.key.sign(Use::Join, &taking_back(&room, &n.me.id, made)))),
+            name: n.profile(&n.me.id, None).map(|profile| {
+                let at = Moment { ms: made, tick: 0 };
+                Box::new(Signed::new(&n.me.key, Use::Name, Named { room, by: n.me.device, at, profile }))
+            }),
         }
     });
     let asks = asks.await?;

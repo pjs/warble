@@ -266,6 +266,8 @@ pub enum Cmd {
         re: Option<Hash>,
     },
     Older(Hash),
+    /// The next ones, while the newest are not on the screen.
+    Newer(Hash),
     Around {
         chat: Hash,
         msg: Hash,
@@ -600,6 +602,7 @@ pub struct DeviceView {
     pub id: Hash,
     pub name: String,
     pub system: String,
+    pub online: bool,
     pub seen: i64,
     pub here: bool,
 }

@@ -63,6 +63,7 @@ impl Feed {
         self.tape.lock().expect("nobody panics here")
     }
 
+    #[cfg(feature = "devices")]
     pub(crate) fn waking(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
         self.wake = Some(Box::new(wake));
         self

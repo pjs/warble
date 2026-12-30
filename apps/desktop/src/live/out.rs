@@ -334,6 +334,8 @@ impl Live {
                 self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::React { chat, msg, emoji, yes });
             }
             Cmd::Older(chat) => self.on(h(&chat), Do::Older),
+            Cmd::Newer(chat) => self.on(h(&chat), Do::Newer),
+            Cmd::Newest(chat) => self.on(h(&chat), Do::Newest),
             Cmd::Around { chat, msg } => self.on(h(&chat).zip(h(&msg)), |(chat, msg)| Do::Around { chat, msg }),
             Cmd::Search { text, chat } => {
                 if text.trim().is_empty() {

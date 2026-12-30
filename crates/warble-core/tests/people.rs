@@ -369,4 +369,10 @@ fn two_copies_at_once() {
         p.reads(room, "to both of you");
         assert!(!p.rest.iter().any(|e| matches!(e, Event::TakenOff)));
     }
+
+    // The list of devices tells which of them are on.
+    let other = |p: &Pc, on: bool| p.me.as_ref().is_some_and(|m| m.devices.iter().any(|d| !d.here && d.online == on));
+    a.until("the other one is on", |p| other(p, true));
+    b.off();
+    a.until("the other one is off", |p| other(p, false));
 }

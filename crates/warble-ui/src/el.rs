@@ -213,6 +213,8 @@ pub struct El<S> {
     pub inert: bool,
     /// Stays scrolled to the end while it is there.
     pub stick: bool,
+    /// More comes after its end, so that is no place to stay at.
+    pub open: bool,
     /// The size a drawing has unless the sheet says otherwise.
     pub size: Option<(f32, f32)>,
     pub anchor: Option<Anchor>,
@@ -278,6 +280,7 @@ impl<S> El<S> {
             disabled: false,
             inert: false,
             stick: false,
+            open: false,
             size: None,
             anchor: None,
         }
@@ -372,6 +375,11 @@ impl<S> El<S> {
 
     pub fn stick(mut self) -> Self {
         self.stick = true;
+        self
+    }
+
+    pub fn open_if(mut self, yes: bool) -> Self {
+        self.open = yes;
         self
     }
 

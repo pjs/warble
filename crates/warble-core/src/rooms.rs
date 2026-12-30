@@ -15,7 +15,7 @@ use warble_sync::room::Room;
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
-use crate::node::{End, Node, clock, cx};
+use crate::node::{End, Node, PAGE, clock, cx};
 use crate::people::clean;
 use crate::wire::Want;
 use crate::{Fail, Res, files};
@@ -209,7 +209,16 @@ impl Node {
                 if let Some(id) = self.chat_room(&chat)
                     && let Some(p) = self.places.get_mut(&id)
                 {
-                    p.loaded += 60;
+                    p.loaded += PAGE;
+                    self.dirty.chats.insert(id);
+                }
+            }
+            Cmd::Newer(chat) => {
+                if let Some(id) = self.chat_room(&chat)
+                    && let Some(p) = self.places.get_mut(&id)
+                {
+                    p.after += PAGE;
+                    self.reach_end(&id)?;
                     self.dirty.chats.insert(id);
                 }
             }
@@ -217,7 +226,8 @@ impl Node {
                 if let Some(id) = self.chat_room(&chat)
                     && let Some(p) = self.places.get_mut(&id)
                 {
-                    p.around = Some(msg);
+                    (p.around, p.loaded, p.after) = (Some(msg), PAGE, PAGE);
+                    self.reach_end(&id)?;
                     self.dirty.chats.insert(id);
                 }
             }
@@ -225,7 +235,7 @@ impl Node {
                 if let Some(id) = self.chat_room(&chat)
                     && let Some(p) = self.places.get_mut(&id)
                 {
-                    (p.around, p.loaded) = (None, 60);
+                    (p.around, p.loaded) = (None, PAGE);
                     self.dirty.chats.insert(id);
                 }
             }

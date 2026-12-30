@@ -848,6 +848,12 @@ fn last_came<'a>(msgs: &'a [Msg], who: &Id) -> Option<&'a Id> {
     msgs.iter().rfind(came).map(|m| &m.id)
 }
 
+/// Whether you came after someone else, and so have nothing earlier to share.
+fn came_later(msgs: &[Msg], than: &Msg) -> bool {
+    let me = |m: &Msg| matches!(&m.notice, Some(Notice::Joined { who, open: false, .. }) if &**who == ME);
+    msgs.iter().any(|m| me(m) && m.at > than.at)
+}
+
 fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
     let lk = |l: String| button("lk").kid(l);
     let name = |u: &Id| a.name_in(u, chat);
@@ -870,7 +876,7 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
                 )
             } else if &**who != ME
                 && a.room(chat).is_some_and(|r| r.history && r.out.is_none() && r.role(who).is_some())
-                && a.chat(chat).is_some_and(|c| last_came(&c.msgs, who) == Some(&m.id))
+                && a.chat(chat).is_some_and(|c| last_came(&c.msgs, who) == Some(&m.id) && !came_later(&c.msgs, m))
             {
                 let (c, u, id) = (chat.clone(), who.clone(), m.id.clone());
                 Some(lk(t!("Share earlier messages")).click(move |a, cx| {
@@ -1087,9 +1093,13 @@ pub fn chat(a: &App) -> El<App> {
         .key(format!("msgs {id}"))
         .attr("id", "messages")
         .stick()
+        .open_if(a.chat(&id).is_some_and(|c| c.later))
         .on(On::Scroll, move |a, c| {
             if c.scroll.x < 400.0 {
                 a.older(&c2);
+            }
+            if c.scroll.y < 400.0 {
+                a.newer(&c2);
             }
         })
         .on(On::End, |a, c| a.far = if c.scroll.y > warble_ui::ui::NEAR { a.far.max(1) } else { 0 })
@@ -1114,16 +1124,17 @@ fn dock(a: &App, id: &Id) -> El<App> {
     };
     let one = |t: String| vec![Kid::Text(t.into())];
     let mut e = div("dock").key("dock");
-    if a.far > 0 {
-        let new = a.far == 2;
+    if a.far > 0 || conv.is_some_and(|c| c.later) {
+        let (new, here) = (a.far == 2, id.clone());
         let b = button("latest")
             .key("latest")
             .cls_if(new, "new")
             .label(t!("Jump to the newest message"))
             .kid(new.then(|| t!("New message")))
             .kid(ic("arrow-down", 16.0))
-            .click(|a, c| {
+            .click(move |a, c| {
                 a.far = 0;
+                a.newest(&here);
                 c.ask(Ask::ScrollEnd("messages".into()));
             });
         e = e.kid(if new { b } else { b.tip(t!("Newest message")) });

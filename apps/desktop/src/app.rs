@@ -22,6 +22,9 @@ use crate::os::NoCamera;
 use crate::t;
 use crate::view::setup::{Filled, Step};
 
+/// How many messages of a chat are drawn at first.
+pub const SHOWN: usize = 120;
+
 /// The version this is.
 /// Warble Dev adds the number of its build.
 pub const VERSION: &str = match option_env!("WARBLE_VERSION") {
@@ -590,6 +593,8 @@ pub struct App {
     pub dlg: Option<Dlg>,
     /// The message you are changing, and its text.
     pub edit: Option<(Id, String)>,
+    /// Where a chat goes once that is loaded: to one message, or to its end.
+    pub seek: Option<(Id, Option<Id>)>,
     /// A message that was jumped to, and until when it is lit.
     pub hit: Option<(Id, f64)>,
     /// The message under the pointer or the keyboard.
@@ -797,13 +802,14 @@ impl Default for App {
             asks: Vec::new(),
             dlg: None,
             edit: None,
+            seek: None,
             hit: None,
             hover: None,
             playing: HashMap::new(),
             tube: None,
             clock: 0,
             clock_off: None,
-            shown: 120,
+            shown: SHOWN,
             far: 0,
             files_over: false,
             sel: false,
@@ -1148,7 +1154,11 @@ impl App {
         if self.one || *id != self.cur {
             self.panel = !self.one && self.panel && self.watch.iter().any(|u| !self.popped(u));
         }
+        if *id != self.cur {
+            (self.shown, self.seek) = (SHOWN, None);
+        }
         self.cur = id.clone();
+        self.newest(id);
         self.wide = false;
         self.menu = None;
         self.edit = None;
@@ -1300,12 +1310,18 @@ impl App {
 
     pub fn leave(&mut self) {
         self.without(ME);
+        self.hush_all();
         self.voice = None;
         self.call = None;
         self.share = None;
         self.slow = false;
         self.talking_muted = false;
         self.cut_off.clear();
+    }
+
+    /// Nobody talks as far as you know. Only a call you are in can tell.
+    pub fn hush_all(&mut self) {
+        self.people.values_mut().for_each(|p| p.talk = false);
     }
 
     pub fn toggle_mute(&mut self) {
@@ -1392,27 +1408,34 @@ impl App {
         let p = self.edit(who);
         p.blocked = true;
         let name = p.name.clone();
-        self.listed.insert(who.clone(), self.dms.contains(who));
-        self.dms.retain(|u| u != who);
-        self.requests.retain(|u| u != who);
-        self.unwatch(who);
+        self.unlist(who, true);
         self.menu = None;
         self.send(Cmd::Block { who: who.clone(), yes: true });
-        if self.cur == dm(who) || &*self.cur == "req" && self.requests.is_empty() {
-            self.go(&self.home());
-        }
         let u = who.clone();
         self.toast(t!("{name} is blocked", name = name)).button =
             Some((t!("Undo"), act(move |a, _| a.unblock(&u, true))));
+    }
+
+    /// Takes someone's chat out of the sidebar, or brings it back.
+    pub fn unlist(&mut self, who: &Id, yes: bool) {
+        if yes {
+            self.listed.insert(who.clone(), self.dms.contains(who));
+            self.dms.retain(|u| u != who);
+            self.requests.retain(|u| u != who);
+            self.unwatch(who);
+            if self.cur == dm(who) || &*self.cur == "req" && self.requests.is_empty() {
+                self.go(&self.home());
+            }
+        } else if self.listed.remove(who) == Some(true) && !self.dms.contains(who) {
+            self.dms.push(who.clone());
+        }
     }
 
     pub fn unblock(&mut self, who: &Id, quiet: bool) {
         let p = self.edit(who);
         p.blocked = false;
         let name = p.name.clone();
-        if self.listed.remove(who) == Some(true) && !self.dms.contains(who) {
-            self.dms.push(who.clone());
-        }
+        self.unlist(who, false);
         self.menu = None;
         self.send(Cmd::Block { who: who.clone(), yes: false });
         if !quiet {

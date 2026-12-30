@@ -240,6 +240,8 @@ struct Pane<P> {
     untold: bool,
     /// When it has come to rest after it was moved or resized.
     rests: Option<f64>,
+    /// The display scale has changed since.
+    rescaled: bool,
     /// Since when it waits to be drawn.
     waits: Option<Instant>,
     #[cfg(target_os = "macos")]
@@ -385,6 +387,9 @@ fn to_front(w: &Window, token: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// How near to an edge of the screen a floating window has to be, and how far from it that it ends up.
 const NEAR: f32 = 56.0;
 const GAP: f32 = 16.0;
+
+/// How much of the screen the system may need for itself, such as for the taskbar.
+const BAR: f32 = 48.0;
 
 /// How long a window may wait to be drawn before it goes ahead of the others.
 const LATE: Duration = Duration::from_millis(80);
@@ -585,9 +590,21 @@ impl<P: Program> Runner<P> {
     }
 
     fn attributes(&self, spec: &Spec, events: &ActiveEventLoop) -> WindowAttributes {
+        // The size may be from a larger screen, or from before the display scale changed.
+        let mut size = spec.size;
+        let on = |m: &winit::monitor::MonitorHandle| {
+            let (k, p, s) = (m.scale_factor() as f32, m.position(), m.size());
+            let (l, t) = (p.x as f32 / k, p.y as f32 / k);
+            matches!(spec.place, Place::At(x, y)
+                if x + 80.0 < l + s.width as f32 / k && x + size.0 > l + 80.0 && y >= t - 1.0 && y < t + s.height as f32 / k)
+        };
+        if let Some(m) = events.available_monitors().find(on).or_else(|| events.primary_monitor()) {
+            let s: LogicalSize<f32> = m.size().to_logical(m.scale_factor());
+            size = (size.0.min(s.width).max(spec.min.0), size.1.min(s.height - BAR).max(spec.min.1));
+        }
         let mut a = Window::default_attributes()
             .with_title(&spec.title)
-            .with_inner_size(LogicalSize::new(spec.size.0, spec.size.1))
+            .with_inner_size(LogicalSize::new(size.0, size.1))
             .with_min_inner_size(LogicalSize::new(spec.min.0, spec.min.1))
             .with_maximized(spec.maximized)
             .with_active(spec.active)
@@ -739,6 +756,7 @@ impl<P: Program> Runner<P> {
             caret: None,
             untold: true,
             rests: None,
+            rescaled: false,
             waits: None,
             #[cfg(target_os = "macos")]
             blur,
@@ -829,6 +847,26 @@ impl<P: Program> Runner<P> {
             let size: LogicalSize<f32> = p.window.inner_size().to_logical(k);
             // Windows moves a minimized window far away and makes it tiny.
             let there = size.width > 0.0 && size.height > 0.0 && p.window.is_minimized() != Some(true);
+            let free = there && !p.window.is_maximized() && p.window.fullscreen().is_none();
+            if std::mem::take(&mut p.rescaled)
+                && free
+                && let Some(m) = p.window.current_monitor()
+                && let Ok(at) = p.window.outer_position()
+            {
+                let at: LogicalPosition<f32> = at.to_logical(k);
+                let (o, s): (LogicalPosition<f32>, LogicalSize<f32>) =
+                    (m.position().to_logical(k), m.size().to_logical(k));
+                let (w, h) = (size.width.min(s.width), size.height.min(s.height - BAR));
+                if (w, h) != (size.width, size.height) {
+                    let _ = p.window.request_inner_size(LogicalSize::new(w, h));
+                    let to = |at: f32, from: f32, room: f32| at.min(from + room).max(from);
+                    let (x, y) = (to(at.x, o.x, s.width - w), to(at.y, o.y, s.height - BAR - h));
+                    p.window.set_outer_position(LogicalPosition::new(x, y));
+                    p.rests = Some(now + 0.25);
+                    next = next.min(now + 0.25);
+                    continue;
+                }
+            }
             if there && !p.spec.full && p.window.fullscreen().is_none() {
                 let at = p.window.outer_position().map_or((0.0, 0.0), |a| a.to_logical::<f32>(k).into());
                 self.program.moved(name, at, (size.width, size.height), p.window.is_maximized());
@@ -1260,7 +1298,13 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.rests = p.shown.then_some(self.start.elapsed().as_secs_f64() + 0.25);
                 self.draw(&name);
             }
-            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) => self.refresh(),
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // Everything just got larger or smaller, the window as well, and it may not fit the screen any more.
+                p.rescaled = true;
+                p.rests = p.shown.then_some(self.start.elapsed().as_secs_f64() + 0.25);
+                self.refresh();
+            }
+            WindowEvent::ThemeChanged(_) => self.refresh(),
             WindowEvent::Occluded(c) => {
                 p.covered = c;
                 p.draw_soon();

@@ -260,7 +260,8 @@ impl Node {
         if let Some(Want { level, plays }) = how {
             let here = self.calls.room().filter(|r| self.shows_in(r, who));
             let room = here.or_else(|| self.places.keys().find(|r| self.shows_in(r, who)).copied());
-            let room = room.ok_or("they show nothing right now")?;
+            // The stream may have ended while this was on its way.
+            let Some(room) = room else { return Ok(()) };
             if !self.calls.is_in(&room) {
                 self.enter_voice(&room, String::new(), true)?;
             }
@@ -411,8 +412,15 @@ impl Node {
             }
             (Some(v), None) if direct => {
                 let new = clock() - v.since < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
+                // Another device of this person is in it already, because it called or answered.
+                let there = self.places[room].beats.iter().any(|(d, (b, t))| {
+                    b.voice.is_some()
+                        && t.elapsed() < STALE
+                        && self.known.get(d).is_some_and(|k| k.person == self.me.id)
+                });
                 if let Some(w) = who
                     && new
+                    && !there
                     && !self.is_blocked(&w)
                     && !v.watching
                     && !self.calls.rings.contains_key(&w)

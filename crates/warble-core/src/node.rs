@@ -60,6 +60,9 @@ impl Jobs {
     }
 }
 
+/// How many messages are put on the screen at once.
+pub const PAGE: usize = 60;
+
 /// A room, a direct message or the group of this person's own devices.
 pub struct Place {
     pub room: Room,
@@ -67,8 +70,9 @@ pub struct Place {
     pub beats: HashMap<Hash, (Beat, Instant)>,
     /// Whom each device in voice only reaches through a public relay.
     pub far: HashMap<Hash, (Vec<Hash>, Instant)>,
-    /// How many messages are on the screen, and around which one if not the newest.
+    /// How many messages are on the screen: the newest ones, or those before the one in `around`, and `after` it.
     pub loaded: usize,
+    pub after: usize,
     pub around: Option<Hash>,
     /// The first message that was new when someone last looked.
     pub new: Option<Hash>,
@@ -91,7 +95,8 @@ impl Place {
             kind,
             beats: HashMap::new(),
             far: HashMap::new(),
-            loaded: 60,
+            loaded: PAGE,
+            after: PAGE,
             around: None,
             new: None,
             late: None,
@@ -188,6 +193,8 @@ pub struct Node {
     pub sent_rooms: HashMap<Hash, RoomView>,
     pub sent_direct: HashMap<Hash, Vec<Talker>>,
     pub sent_online: Option<bool>,
+    /// The other devices of this person that were there at the last look.
+    pub sent_near: BTreeSet<Hash>,
     pub files: Files,
     pub calls: Calls,
     pub doors: Doors,
@@ -344,6 +351,7 @@ impl Node {
             sent_rooms: HashMap::new(),
             sent_direct: HashMap::new(),
             sent_online: None,
+            sent_near: BTreeSet::new(),
             calls: Calls::default(),
             doors: Doors::default(),
             ladder: Ladder::default(),
@@ -525,7 +533,7 @@ impl Node {
     }
 
     /// Hands out what the rooms want to send, and looks at what happened in them.
-    fn pump(&mut self) {
+    pub fn pump(&mut self) {
         loop {
             let mut any = false;
             for id in self.places.keys().copied().collect::<Vec<_>>() {
@@ -684,9 +692,8 @@ impl Node {
             }
             Wire::Start(changes) => self.on_start(d, changes)?,
             Wire::Names(room, names) => {
-                let ours =
-                    self.known.get(d).is_some_and(|k| k.person == self.me.id || self.account.bot == Some(k.person));
-                if ours && self.places.contains_key(&room) {
+                // They are signed, so it doesn't matter who hands them on.
+                if self.relevant(&room, d) {
                     self.take_names(&room, names)?;
                 }
             }
@@ -915,6 +922,7 @@ impl Node {
         }
         (self.dirty.peers, self.dirty.doors) = (d.peers, false);
         if d.me {
+            self.sent_near = self.own_near();
             let v = self.me_view();
             self.tell(Event::Me(Box::new(v)));
         }

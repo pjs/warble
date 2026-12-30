@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -212,14 +212,23 @@ fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool,
 
 const OP: &str = "SELECT hash, link, body, shows, seen, reached FROM op";
 
+/// SQLCipher gets itself ready with the first database. Another one that is opened meanwhile would find it half ready
+/// and fail, so the first one is opened alone.
+fn wake() {
+    static AWAKE: Once = Once::new();
+    AWAKE.call_once(|| drop(Connection::open_in_memory()));
+}
+
 impl Store {
     /// Opens the database, or makes a new one.
     pub fn open(path: &Path, key: &[u8; 32]) -> Result<Self> {
+        wake();
         Self::ready(Connection::open(path)?, key)
     }
 
     /// One that lives in memory only, for tests.
     pub fn in_memory() -> Result<Self> {
+        wake();
         Self::ready(Connection::open_in_memory()?, &[0; 32])
     }
 

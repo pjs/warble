@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::boards;
 use super::screen;
 
@@ -440,4 +443,81 @@ fn a_closed_window_is_not_shared() {
     s.app.share = None;
     s.app.start_share();
     assert!(s.app.share.is_none() && s.app.dlg.is_some());
+}
+
+/// Only a call you are in tells who talks, so nobody does any more once you have left it.
+#[test]
+fn nobody_goes_on_talking_after_you_left() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    assert!(s.app.people.values().any(|p| p.talk));
+    s.app.leave();
+    assert!(!s.app.people.values().any(|p| p.talk) && !s.app.talking(crate::model::ME));
+}
+
+/// A chat that was opened at an early message stays where it is while the next ones are loaded, and finds its end again.
+#[test]
+fn an_early_message_and_the_way_back() {
+    use crate::cmd::Cmd;
+    let mut s = screen("main", (1000.0, 600.0), false).unwrap();
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let id = s.app.cur.clone();
+    let made = |a: &super::App, r: std::ops::Range<usize>| -> Vec<crate::model::Msg> {
+        let one = |i: usize| crate::model::Msg { id: format!("n{i}").into(), text: format!("number {i}"), ..a.mine() };
+        r.map(one).collect()
+    };
+    let grant = |s: &mut super::Screen| {
+        // What was asked for meanwhile waits for the new picture.
+        s.stage.ui.stale = true;
+        for ask in std::mem::take(&mut s.app.asks) {
+            s.stage.ui.grant(ask, &mut s.app, 0.0);
+        }
+        s.show();
+    };
+    let put = |s: &mut super::Screen, r: std::ops::Range<usize>, later: bool| {
+        let msgs = made(&s.app, r);
+        let c = s.app.chat_mut(&id);
+        (c.msgs, c.more, c.later, c.asked) = (msgs, true, later, false);
+        s.app.arrive(&id);
+        grant(s);
+    };
+    let at = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect(what)].rect;
+    let inside = |s: &super::Screen, what: &str| {
+        let (l, m) = (at(s, "[id=messages]"), at(s, what));
+        m.y >= l.y - 1.0 && m.bottom() <= l.bottom() + 1.0
+    };
+    let wheel = |s: &mut super::Screen, by: f32| {
+        assert!(s.stage.point(&mut s.app, "[id=messages]"));
+        s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, by), false));
+        s.show();
+    };
+    put(&mut s, 900..1000, false);
+    assert!(inside(&s, "[id=m-n999]"));
+
+    sent.borrow_mut().clear();
+    s.app.jump(&mut warble_ui::Cx::default(), &id, &"n25".into());
+    assert!(matches!(&sent.borrow()[..], [Cmd::Around { .. }]));
+    put(&mut s, 0..240, true);
+    assert!(inside(&s, "[id=m-n25]"), "it goes to the message itself");
+    assert!(s.app.hit.is_some());
+
+    // The end of what is loaded isn't the end of the chat.
+    sent.borrow_mut().clear();
+    wheel(&mut s, 50_000.0);
+    assert!(matches!(&sent.borrow()[..], [Cmd::Newer(_)]));
+    assert!(inside(&s, "[id=m-n239]"));
+    let was = at(&s, "[id=m-n239]").y;
+    put(&mut s, 0..300, true);
+    assert!((at(&s, "[id=m-n239]").y - was).abs() < 1.0, "nothing moves under the eyes");
+
+    // The button leads to the newest message.
+    sent.borrow_mut().clear();
+    assert!(s.click(".latest"));
+    assert!(matches!(&sent.borrow()[..], [Cmd::Newest(_)]));
+    put(&mut s, 900..1000, false);
+    assert!(inside(&s, "[id=m-n999]"));
+    assert!(s.stage.find(".latest").is_none());
+    put(&mut s, 900..1001, false);
+    assert!(inside(&s, "[id=m-n1000]"), "it follows along again");
 }

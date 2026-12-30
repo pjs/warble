@@ -240,6 +240,7 @@ impl Live {
             let was = self.said.voice.is_some() || self.said.call.is_some();
             let new_call = self.said.call != call;
             self.said.asked_at = a.now;
+            a.hush_all();
             match (&a.voice, &call) {
                 (Some(v), _) => {
                     if let Some(room) = self.ids.hash(&v.room) {
