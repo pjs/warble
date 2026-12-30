@@ -26,7 +26,7 @@ use warble_crypto::{Hash, media, pack, seal, unpack};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, body_hash, read_body, sign, write_body};
-use crate::members::{Act, Kind, List, Members, Role, SignedChange};
+use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, Role, SignedChange};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 
 /// This device.
@@ -226,6 +226,8 @@ pub enum Out {
 struct Peer {
     /// Their last hello.
     hello: Option<Hello>,
+    /// When to ask for the changes that they know and this device doesn't.
+    lacking: Option<i64>,
     /// What they were asked for, and when.
     asked: HashMap<Hash, i64>,
     /// What they were asked for in vain: they sent it, but it doesn't count here. Asking again would never end.
@@ -663,6 +665,7 @@ impl Room {
 
     /// Changes the member list or the settings.
     pub fn act(&mut self, cx: Cx, act: Act) -> Result<Hash> {
+        self.tidy(cx)?;
         if !self.members.would_count(&cx.me.device, &act, cx.now) {
             return Err(RoomError::NotAllowed("the room would not accept this change"));
         }
@@ -676,7 +679,21 @@ impl Room {
         let c = self.members.change(&cx.me.key, cx.me.device, epoch, now, act);
         let id = c.id();
         self.take_changes(cx, vec![c], None)?;
-        Ok(id)
+        if self.members.has(&id) { Ok(id) } else { Err(RoomError::NotAllowed("the room did not accept this change")) }
+    }
+
+    /// Nothing can come after more changes than [`HEADS`] at once. If there are more loose ends than that, this ties them
+    /// together first, by saying once more what this device can speak.
+    fn tidy(&mut self, cx: Cx) -> Result<()> {
+        while self.members.heads().len() > HEADS && self.is_member(cx.me) && !self.has_moved() {
+            let epoch = self.epoch().unwrap_or(Hash::ZERO);
+            let what = Act::Formats(FORMATS.to_vec());
+            let c = self.members.change(&cx.me.key, cx.me.device, epoch, cx.now, what);
+            if !self.take_changes(cx, vec![c], None)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The last thing accepted from each device of some people, for a removal.
@@ -838,7 +855,14 @@ impl Room {
 
     /// Another device of this room proved itself on a link.
     pub fn link_up(&mut self, cx: Cx, device: Hash) {
-        let p = Peer { hello: None, asked: HashMap::new(), vain: HashMap::new(), notes: false, behind: None };
+        let p = Peer {
+            hello: None,
+            lacking: None,
+            asked: HashMap::new(),
+            vain: HashMap::new(),
+            notes: false,
+            behind: None,
+        };
         self.peers.insert(device, p);
         self.hello(cx, Some(device));
         self.hello_due.get_or_insert(cx.now + 1000);
@@ -907,7 +931,9 @@ impl Room {
         }
         match m {
             Msg::Hello(h) => return self.on_hello(cx, from, h),
-            Msg::Changes(c) => return self.take_changes(cx, c, Some(from)).map(|_| ()),
+            Msg::Changes(c) if self.members.may_bring(&from, &c) => {
+                return self.take_changes(cx, c, Some(from)).map(|_| ());
+            }
             _ => {}
         }
         // Whoever isn't on the list gets no further than this, and nothing they send is read.
@@ -996,7 +1022,15 @@ impl Room {
         for part in missing {
             self.send(from, Msg::Changes(part));
         }
+        let knows_more = h.heads.iter().any(|x| !self.members.has(x));
         let Some(p) = self.peers.get_mut(&from) else { return Ok(()) };
+        // What they have and this device doesn't is on its way from whoever brought it. If it doesn't come, this device
+        // asks for it, once.
+        if !knows_more {
+            p.lacking = None;
+        } else if p.hello.as_ref().is_none_or(|old| old.heads != h.heads) {
+            p.lacking = Some(cx.now + 2000);
+        }
         p.hello = Some(h);
         if same { self.on_agreed(cx, from) } else { Ok(()) }
     }
@@ -1176,6 +1210,13 @@ impl Room {
             self.hello_due = None;
             self.hello(cx, None);
         }
+        for d in self.peers.keys().copied().collect::<Vec<_>>() {
+            let Some(p) = self.peers.get_mut(&d).filter(|p| p.lacking.is_some_and(|t| t <= now)) else { continue };
+            p.lacking = None;
+            if p.hello.as_ref().is_some_and(|h| h.heads.iter().any(|x| !self.members.has(x))) {
+                self.hello(cx, Some(d));
+            }
+        }
         if self.is_in() && self.is_member(cx.me) && !self.has_moved() {
             match self.due() {
                 None => self.due = None,
@@ -1228,6 +1269,7 @@ impl Room {
     }
 
     fn commit(&mut self, cx: Cx) -> Result<()> {
+        self.tidy(cx)?;
         let (add, remove) = self.due().unwrap_or_default();
         let list = self.list().clone();
         let devices = |d: &Hash| self.members.device(d).map(|c| c.key.clone());
@@ -1314,7 +1356,7 @@ impl Room {
     }
 
     fn on_commit(&mut self, cx: Cx, from: Hash, c: Commit) -> Result<()> {
-        if self.line.contains(&c.to) || c.heads.len() > 64 {
+        if self.line.contains(&c.to) || c.heads.len() > HEADS {
             return Ok(());
         }
         if !c.heads.iter().all(|h| self.members.has(h)) {
@@ -1481,7 +1523,7 @@ impl Room {
     }
 
     fn on_welcome(&mut self, cx: Cx, line: Line, bytes: Vec<u8>) -> Result<()> {
-        if self.wish.is_none() || line.len() > LINE || line.iter().any(|(_, heads)| heads.len() > 64) {
+        if self.wish.is_none() || line.len() > LINE || line.iter().any(|(_, heads)| heads.len() > HEADS) {
             return Ok(());
         }
         let Some((epoch, heads)) = line.first().cloned() else { return Ok(()) };

@@ -68,6 +68,8 @@ pub struct Calls {
     seen: VecDeque<Hash>,
     /// The large call that this device passes on for the others.
     host: Option<Hash>,
+    /// Who passed the voices on at the last look, for the log.
+    through: Option<Hash>,
     /// Whom this device only reaches through a public relay, as it last told each room. The others aren't in here.
     far: HashMap<Hash, Vec<Hash>>,
     beats: u32,
@@ -815,6 +817,12 @@ impl Node {
         }
         let Some(own) = self.my_voice(&m.room) else { return };
         let host = self.host_for(m);
+        if host != self.calls.through {
+            tracing::info!(
+                "voices go {}",
+                host.map_or("straight to everyone".into(), |h| format!("through {}", h.short()))
+            );
+        }
         let sizes = self.calls.shows.as_ref().map_or(1, |s| s.layers.len()).clamp(1, crate::media::LEVELS) as u8;
         let mut routes = vec![];
         for (d, v) in self.talkers(&m.room) {
@@ -836,6 +844,7 @@ impl Node {
             });
         }
         self.hub.set_routes(routes, sizes);
+        self.calls.through = host;
     }
 
     /// The member who sends everything to everyone in this device's call, if there is one and it is another.

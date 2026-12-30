@@ -12,7 +12,7 @@ use warble_crypto::mls::MemberKey;
 use warble_crypto::{Hash, random};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, What};
-use warble_sync::members::{Act, InviteCard, Joining, Kind, Role, Setting, joining, resetting};
+use warble_sync::members::{Act, Change, InviteCard, Joining, Kind, Role, Setting, SignedChange, joining, resetting};
 use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Room, To};
 use warble_sync::store::Store;
 
@@ -1094,4 +1094,48 @@ fn a_newcomer_does_not_wait_for_a_link_that_just_came_up() {
         w.run(3000);
         assert!(w.pcs[2].room.as_ref().unwrap().is_in(), "after {ms} ms");
     }
+}
+
+/// Someone who was removed and still has a link can't fill the room's list, or keep the others from changing it.
+#[test]
+fn nobody_who_was_removed_stops_a_room() {
+    let mut w = World::room(&["Ana", "Ben", "Xen"]);
+    w.run(2000);
+    let heads = w.pcs[0].room.as_ref().unwrap().members().heads();
+    let size = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().members().len();
+    let junk = |w: &World, n: i64| -> Vec<SignedChange> {
+        let (me, room) = (&w.pcs[2].me, w.pcs[0].room.as_ref().unwrap().id);
+        let one = |i| {
+            let act = Act::Formats(vec![1]);
+            let (after, time) = (heads.clone(), w.now + i);
+            Change { room, by: me.device, after, epoch: Hash::ZERO, time, salt: random(), act }
+        };
+        (0..n).map(|i| SignedChange::new(&me.key, one(i))).collect()
+    };
+    let d = w.pcs[2].me.device;
+    // While they are still in the room, nothing holds them back.
+    for part in junk(&w, 150).chunks(50) {
+        let part = part.to_vec();
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(part))).unwrap();
+    }
+    w.run(5000);
+    assert!(size(&w, 1) > 150, "{} {}", size(&w, 0), size(&w, 1));
+    w.remove(0, 2);
+    w.run(3000);
+    assert!(w.role(0, 2).is_none());
+    let before = size(&w, 0);
+    for one in junk(&w, 100) {
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(vec![one]))).unwrap();
+    }
+    w.run(3000);
+    assert!(size(&w, 0) - before < 70, "{} more", size(&w, 0) - before);
+    w.act(0, Act::Set(Setting::Name("new".into())));
+    w.run(5000);
+    for p in &w.pcs[..2] {
+        assert_eq!(p.room.as_ref().unwrap().list().settings.name, "new", "{}", p.name);
+    }
+    w.agree(&[0, 1]);
+    w.say(0, "still here");
+    w.run(2000);
+    w.agree(&[0, 1]);
 }
