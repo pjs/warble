@@ -105,6 +105,8 @@ struct Asks {
     not: Option<(i64, Signature)>,
     /// What they are called, for whoever decides about them.
     name: Option<Box<Signed<Named>>>,
+    /// By their device, over this very connection.
+    proof: Signature,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1289,6 +1291,8 @@ async fn serve_invite(mut t: Talk, jobs: &Jobs, id: [u8; 16]) -> Res {
         return Ok(());
     }
     let asks: Arc<Asks> = Arc::new(hear(&mut t, SMALL, Duration::from_secs(60)).await?);
+    // Everyone who was ever in the room has the cards of its members, and what they signed to come in.
+    pair::check(&asks.joining.device.what.key, &exporter, Side::Caller, &asks.proof)?;
     let mut first = true;
     loop {
         let a = asks.clone();
@@ -1487,7 +1491,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
             _ => Err("nobody answered".into()),
         };
     };
-    let (secret, room) = (l.secret, l.room);
+    let (secret, room, exporter) = (l.secret, l.room, t.exporter);
     let asks = jobs.ask(move |n| {
         let made = clock();
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
@@ -1509,6 +1513,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                 let at = Moment { ms: made, tick: 0 };
                 Box::new(Signed::new(&n.me.key, Use::Name, Named { room, by: n.me.device, at, profile }))
             }),
+            proof: pair::prove(&n.me.key, &exporter, Side::Caller),
         }
     });
     let asks = asks.await?;
@@ -1821,4 +1826,87 @@ async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::Unbo
     }
     t.end().await;
     Ok(Found::Bot(Box::new(a), Box::new(secrets), Box::new(g)))
+}
+
+#[cfg(test)]
+mod tests {
+    use warble_crypto::hybrid::Key;
+
+    use super::*;
+
+    struct Someone {
+        person: Person,
+        card: Signed<DeviceCard>,
+        key: Key,
+    }
+
+    fn someone() -> Someone {
+        let master = Master::new();
+        let a = Account::new(master.person(), &Secrets::of(&master, false).key(), vec![], clock());
+        Someone { key: a.me().unwrap().key, person: a.person, card: a.card }
+    }
+
+    /// Asks to come in as `who`, with a proof by `key`.
+    async fn ask(l: &RoomLink, who: &Someone, key: &Key) -> Res<Reply> {
+        let id = RoomLink::id(&l.secret);
+        let mut t = warble_net::knock_early(l.doors[0], false, TURN).await?;
+        say(&mut t, &Knock::Invite(id)).await?;
+        let Greeting::Room { .. } = hear(&mut t, SMALL, TURN).await? else { return Err("no room".into()) };
+        let made = clock();
+        let what = joining(&l.room, &id, &who.person.id(), &who.card.what.id(), made);
+        let joining = Newcomer {
+            person: who.person.clone(),
+            device: who.card.clone(),
+            invite: id,
+            made,
+            ticket: RoomLink::key(&l.secret).sign(Use::Join, &what),
+            consent: who.key.sign(Use::Join, &what),
+        };
+        let proof = pair::prove(key, &t.exporter, Side::Caller);
+        let asks = Asks { joining: Box::new(joining), here: Here::default(), not: None, name: None, proof };
+        say(&mut t, &asks).await?;
+        hear(&mut t, BIG, TURN).await
+    }
+
+    #[test]
+    fn nobody_comes_in_as_someone_else() {
+        let dir = std::env::temp_dir().join(format!("warble-pose-{}", hex(&random::<8>())));
+        let (core, mut events) = crate::Core::start(Config {
+            bots: dir.join("bots"),
+            dir: dir.clone(),
+            key: [7; 32],
+            machine: crate::Machine { name: "PC".into(), system: "Linux".into() },
+            outside: false,
+            crowd: crate::CROWD,
+            port: 0,
+            beside: false,
+            program: None,
+        })
+        .unwrap();
+        let (bob, carol) = (someone(), someone());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            core.send(Cmd::Finish { name: "Alice".into(), face: Pick::Letter });
+            let mut asked = false;
+            let link = loop {
+                match tokio::time::timeout(Duration::from_secs(30), events.recv()).await.unwrap().unwrap() {
+                    Event::Me(_) if !asked => {
+                        core.send(Cmd::MakeRoom { name: "Lounge".into(), icon: Pick::Letter });
+                        asked = true;
+                    }
+                    Event::Room(r) if r.ready && r.invites.is_empty() => {
+                        core.send(Cmd::Invite { room: r.id, history: false });
+                    }
+                    Event::InviteLink { link, .. } => break RoomLink::read(&link).unwrap(),
+                    _ => {}
+                }
+            };
+            assert!(matches!(ask(&link, &bob, &bob.key).await, Ok(Reply::In(_))));
+            // He is a member by now, and gets the same again. Whoever only has his card gets nothing.
+            assert!(matches!(ask(&link, &bob, &bob.key).await, Ok(Reply::In(_))));
+            assert!(ask(&link, &bob, &carol.key).await.is_err());
+        });
+        core.send(Cmd::Stop);
+        while !matches!(events.blocking_recv(), Some(Event::Stopped) | None) {}
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
