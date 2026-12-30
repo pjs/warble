@@ -34,8 +34,8 @@ pub const VERSION: u16 = 1;
 const LINK: &[u8] = b"warble/1";
 const DOOR: &[u8] = b"warble/door/1";
 
-/// The most one message may take.
-pub const MESSAGE: usize = 8 << 20;
+/// The most one message may take. The longest one is a whole list of members with all its changes, for a new device.
+pub const MESSAGE: usize = 32 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -1212,6 +1212,10 @@ impl App {
         }
         if *id != self.cur {
             (self.shown, self.seek) = (SHOWN, None);
+            // Whoever comes back to the chat that is left here wants to see its end, not where a jump had led.
+            if self.chat(&self.cur).is_some_and(|c| c.later) {
+                self.send(Cmd::Newest(self.cur.clone()));
+            }
         }
         self.cur = id.clone();
         self.newest(id);

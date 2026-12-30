@@ -747,6 +747,57 @@ fn an_early_message_and_the_way_back() {
     assert!(s.stage.find(".latest").is_none());
     put(&mut s, 900..1001, false);
     assert!(inside(&s, "[id=m-n1000]"), "it follows along again");
+
+    // Whoever goes elsewhere after a jump finds the end of the chat when they come back.
+    s.app.jump(&mut warble_ui::Cx::default(), &id, &"n25".into());
+    put(&mut s, 0..240, true);
+    sent.borrow_mut().clear();
+    s.app.go(&"build".into());
+    assert!(sent.borrow().iter().any(|c| matches!(c, Cmd::Newest(chat) if *chat == id)));
+    grant(&mut s);
+    put(&mut s, 900..1001, false);
+    sent.borrow_mut().clear();
+    s.app.go(&id);
+    grant(&mut s);
+    assert!(inside(&s, "[id=m-n1000]"));
+    assert!(!sent.borrow().iter().any(|c| matches!(c, Cmd::Newest(_))));
+}
+
+/// Names can have more than one word, and what comes after a name isn't part of it.
+#[test]
+fn names_after_an_at() {
+    use crate::view::chat::{Offer, offer};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let id = s.app.cur.clone();
+    let who: Vec<crate::model::Id> =
+        s.app.room(&id).unwrap().members.iter().map(|m| m.0.clone()).filter(|u| &**u != crate::model::ME).collect();
+    for (u, name) in who.iter().zip(["Ada", "Ada Lovelace", "Jean-Luc", "O'Neil"]) {
+        s.app.people.get_mut(u).unwrap().name = name.into();
+    }
+    let mut offered = |text: &str| -> Vec<String> {
+        s.app.chat_mut(&id).draft = text.into();
+        s.app.caret = text.len();
+        match offer(&s.app, &id) {
+            Offer::People(at, l) => {
+                assert_eq!(&text[at..=at], "@");
+                l.iter().map(|u| s.app.name(u)).collect()
+            }
+            _ => vec![],
+        }
+    };
+    assert_eq!(offered("hi @ad"), ["Ada", "Ada Lovelace"]);
+    assert_eq!(offered("@Jean-l"), ["Jean-Luc"]);
+    assert_eq!(offered("@o'n"), ["O'Neil"]);
+    for none in ["@Ada ", "@Ada lov", "@Jean-Luc is", "me@ad", "@ ", "@nobody"] {
+        assert!(offered(none).is_empty(), "{none}");
+    }
+    s.app.people.get_mut(&who[0]).unwrap().name = "Bea".into();
+    let mut offered = |text: &str| {
+        s.app.chat_mut(&id).draft = text.into();
+        s.app.caret = text.len();
+        matches!(offer(&s.app, &id), Offer::People(_, l) if l.len() == 1 && l[0] == who[1])
+    };
+    assert!(offered("@Ada ") && offered("@ada lov") && !offered("@Ada Lovelace "));
 }
 
 /// Leaving the end of a chat changes the screen around it at once, before anything has moved.
