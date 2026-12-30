@@ -62,6 +62,50 @@ fn a_message_request() {
 }
 
 #[test]
+fn what_a_request_said_keeps_its_time_and_place() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    alice.send(Cmd::MyLink);
+    let link = alice.hear("her link", |e| match e {
+        Event::DmLink(l) => Some(l.clone()),
+        _ => None,
+    });
+    bob.send(Cmd::Knock { link, text: "hello from Bob".into() });
+    bob.say(alice.id(), "it is about the trip");
+    let first = bob.reads(alice.id(), "hello from Bob").at;
+    let second = bob.reads(alice.id(), "it is about the trip").at;
+    alice.until("both came", |p| p.requests.iter().any(|r| r.text == "hello from Bob\n\nit is about the trip"));
+    let known = alice.id();
+    // Still there after a restart, before anything has been answered.
+    let mut bob = bob.again();
+    bob.until("he waits for her", |p| p.people.get(&known).is_some_and(|a| a.asked && a.name == "Alice"));
+    assert_eq!(bob.reads(known, "hello from Bob").at, first);
+    assert_eq!(bob.reads(known, "it is about the trip").at, second);
+    // She answers before he hears that she has accepted.
+    let (name, dir) = bob.off();
+    alice.send(Cmd::Request { who: alice.requests[0].who, yes: true });
+    let who = alice.requests[0].who;
+    alice.say(who, "welcome");
+    alice.reads(who, "welcome");
+    let mut bob = Pc::at(&name, dir);
+    for (p, chat) in [(&mut bob, known), (&mut alice, who)] {
+        p.until("all of it is there", |p| {
+            p.msg(chat, "hello from Bob").is_some()
+                && p.msg(chat, "it is about the trip").is_some()
+                && p.msg(chat, "welcome").is_some()
+        });
+        let all: Vec<_> = p.chats[&chat].msgs.iter().map(|m| (m.text.as_str(), m.at)).collect();
+        assert_eq!(all[..2], [("hello from Bob", first), ("it is about the trip", second)], "{all:?}");
+        assert_eq!(all[2].0, "welcome", "{all:?}");
+    }
+    // She has read it all before.
+    assert_eq!(alice.chats[&who].unread, 0);
+    bob.say(known, "hello from Bob");
+    alice.until("a new message is new", |p| p.chats[&who].unread == 1);
+}
+
+#[test]
 fn a_direct_message_from_a_room() {
     common::log();
     let mut alice = Pc::person("Alice");

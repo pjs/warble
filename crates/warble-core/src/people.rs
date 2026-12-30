@@ -280,6 +280,7 @@ impl Node {
             let l = p.room.list();
             out.extend(l.members.keys().chain(l.waiting.keys()).chain(l.gone.keys()));
         }
+        out.extend(self.doors.asking.keys());
         out.insert(self.me.id);
         out
     }

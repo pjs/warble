@@ -269,7 +269,11 @@ impl Node {
                 // What another device of yours has read before this one was linked isn't new here either.
                 let read =
                     || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
-                if op.link.at.ms < since && !new || op.link.at.ms < self.me.card.what.made && read() {
+                let before = op.link.at.ms < since;
+                // Of what was said before a direct message was here, only the message request has been read, which let it begin.
+                let old =
+                    if self.places[room].is_direct() { before && self.was_asked(room, text)? } else { before && !new };
+                if old || op.link.at.ms < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows <= self.now && !self.is_blocked(who) {
                     let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
@@ -322,6 +326,12 @@ impl Node {
         }
         self.for_program(room, who, op, what);
         Ok(())
+    }
+
+    /// Whether this was in the message request that a direct message began with.
+    fn was_asked(&self, room: &Hash, text: &str) -> Res<bool> {
+        let first: Option<(i64, String)> = self.store.get(&format!("first {}", room.hex()))?;
+        Ok(first.is_some_and(|(_, all)| format!("\n\n{all}\n\n").contains(&format!("\n\n{text}\n\n"))))
     }
 
     fn is_quiet(&self, bot: &Hash) -> bool {
@@ -431,7 +441,7 @@ impl Node {
     // ---- showing ----
 
     pub fn chat_view(&self, room: &Hash) -> Res<Option<ChatView>> {
-        let Some(p) = self.places.get(room) else { return Ok(None) };
+        let Some(p) = self.places.get(room) else { return Ok(self.asking_view(room)) };
         if p.kind == Kind::Own {
             return Ok(None);
         }

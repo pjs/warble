@@ -373,7 +373,6 @@ impl Live {
                 p.name = r.name;
                 color.clone_into(&mut p.color);
             }
-            p.on = true;
             p.detail = t!("Until you accept");
             let id: Id = format!("request {u}").into();
             let m = Msg { id, who: u.clone(), at: r.at, text: r.text, ..Msg::default() };
@@ -505,7 +504,6 @@ impl Live {
                 color.clone_into(&mut p.color);
             }
             p.asked = true;
-            p.on = true;
         }
         a.shut();
         a.dm(&u);
