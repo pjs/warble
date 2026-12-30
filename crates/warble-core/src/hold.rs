@@ -740,7 +740,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     cards.dedup_by_key(|c| c.id());
     store.set("lost cards", &cards)?;
     note_old(store, was.address)?;
-    for name in ["port", "relay port", "copy number"] {
+    for name in ["port", "relay port", "copy number", crate::own::FORMER] {
         store.unset(name)?;
     }
     account::keep(store, &Kept::lock(&b.secrets, None)?)?;

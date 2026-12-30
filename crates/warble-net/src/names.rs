@@ -255,6 +255,13 @@ impl Names {
         }))
     }
 
+    /// Uses the way into the DHT that this device already has, if it does.
+    pub fn share(&self, other: &Self) {
+        if let Some(d) = other.0.dht.get() {
+            let _ = self.0.dht.set(d.clone());
+        }
+    }
+
     fn now(&self) -> Duration {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         #[cfg(test)]

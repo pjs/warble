@@ -437,6 +437,7 @@ impl Node {
                 self.act(&id, Act::Device(Box::new(card.clone())))?;
             }
         }
+        self.note_former()?;
         (self.account.address, self.account.card) = (secret, card);
         self.account.save(&self.store)?;
         self.again_soon();
@@ -488,6 +489,7 @@ impl Node {
             self.store.set(&format!("copied {k}"), &v)?;
         }
         self.store.set("me again", &mine)?;
+        self.store.unset(crate::own::FORMER)?;
         self.store.set("begin again", &true)?;
         if let Some(p) = self.places.remove(&old_own) {
             self.store.drop_room(p.room.n)?;
@@ -516,6 +518,8 @@ impl Node {
         // First of all the new key is kept. From here on the old one may go, also from this person's own list.
         self.store.together(|| {
             account.save(&self.store)?;
+            // Under the old address the others would look for the old key, too.
+            self.store.unset(crate::own::FORMER)?;
             Ok::<_, Fail>(self.store.set("begin again", &true)?)
         })?;
         self.new_key = true;

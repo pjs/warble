@@ -131,8 +131,8 @@ async fn endpoint(
         .relay_mode(RelayMode::Custom(map));
     let filter = if direct { AddrFilter::unfiltered() } else { AddrFilter::relay_only() };
     if w.dns {
-        b = b.address_lookup(PkarrPublisher::n0_dns()).address_lookup(DnsAddressLookup::n0_dns());
-        b = b.addr_filter(filter.clone());
+        b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(w.pins.nobodys()));
+        b = b.address_lookup(DnsAddressLookup::n0_dns());
     }
     b = if direct {
         b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port))).map_err(failed)?
@@ -201,28 +201,44 @@ pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Resul
     knock(door, &crate::Here::default(), &w, true, wait).await
 }
 
-/// Calls a device through a relay and nothing else, and lets `f` go on with the connection until it ends.
+/// Where to call a device.
+pub(crate) enum To {
+    /// Through this relay and nothing else, so that they don't learn an IP address.
+    Relay(RelayUrl),
+    /// Wherever they were, and wherever they can be found, also with an old address key of this device.
+    Anywhere { at: crate::Here, names: Names, dns: bool },
+}
+
+/// Calls a device under another key than this one's own, and lets `f` go on with the connection until it ends.
 pub(crate) async fn call<F: Future<Output = Result<()>>>(
     key: [u8; 32],
     who: [u8; 32],
-    relay: RelayUrl,
+    to: To,
     pins: Pins,
     f: impl FnOnce(Connection) -> F,
 ) -> Result<()> {
     let id = PublicKey::from_bytes(&who).map_err(|_| Error::Nonsense)?;
-    let ep = Endpoint::builder(presets::Empty)
+    let mut b = Endpoint::builder(presets::Empty)
         .crypto_provider(crate::provider())
         .secret_key(SecretKey::from_bytes(&key))
         .transport_config(crate::net::transport())
-        .ca_tls_config(pins.trust())
-        .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay.clone()])))
-        .clear_ip_transports()
-        .bind()
-        .await
-        .map_err(failed)?;
+        .ca_tls_config(pins.trust());
+    let at = match to {
+        To::Relay(r) => {
+            b = b.clear_ip_transports().relay_mode(RelayMode::Custom(RelayMap::from_iter([r.clone()])));
+            vec![TransportAddr::Relay(r)]
+        }
+        To::Anywhere { at, names, dns } => {
+            b = b.relay_mode(RelayMode::Custom(RelayMap::empty())).address_lookup(names);
+            if dns {
+                b = b.address_lookup(DnsAddressLookup::n0_dns());
+            }
+            at.transports(true)
+        }
+    };
+    let ep = b.bind().await.map_err(failed)?;
     let r = timeout(Duration::from_secs(20), async {
-        let conn =
-            ep.connect(EndpointAddr::from_parts(id, [TransportAddr::Relay(relay)]), LINK).await.map_err(failed)?;
+        let conn = ep.connect(EndpointAddr::from_parts(id, at), LINK).await.map_err(failed)?;
         f(conn.clone()).await?;
         Ok(conn)
     });

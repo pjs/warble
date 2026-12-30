@@ -295,9 +295,11 @@ pub fn secret(s: &str) -> Zeroizing<String> {
     Zeroizing::new(s.to_owned())
 }
 
-/// Shows what the cores write to their logs, if asked for with `WARBLE_LOG`.
+/// Shows what the cores write to their logs, if asked for with `WARBLE_LOG`. On GitHub it is always there for a test that
+/// failed, since some only do so once in a long while.
 pub fn log() {
-    if let Ok(f) = std::env::var("WARBLE_LOG") {
+    let usual = || std::env::var("CI").map(|_| "warble_core=debug,warble_net=debug".into());
+    if let Ok(f) = std::env::var("WARBLE_LOG").or_else(|_| usual()) {
         let _ = tracing_subscriber::fmt().with_env_filter(f).with_test_writer().try_init();
     }
 }

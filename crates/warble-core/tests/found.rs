@@ -31,6 +31,16 @@ fn found_in_the_dht() {
     let id = alice.id();
     carol.until("she sees her", |p| p.people.get(&id).is_some_and(|p| p.online));
 
+    // Alice changes the address of her PC while Bob is away, and he moves, too.
+    let b = bob.off();
+    alice.send(Cmd::NewAddress);
+    let a = alice.off();
+    let mut alice = Pc::moved(&a.0, a.1);
+    alice.until("she has the room", |p| p.rooms.contains_key(&lounge));
+    alice.say(lounge, "I have a new address");
+    let mut bob = Pc::moved(&b.0, b.1);
+    bob.within(60, "he hears of it", |p| p.msg(lounge, "I have a new address").is_some());
+
     // Alice loses her PC. Bob has a copy of what she needs, also of what came right before she closed Warble the last
     // time, but he doesn't know Carol.
     alice.send(Cmd::Words);

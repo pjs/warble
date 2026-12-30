@@ -286,7 +286,7 @@ impl Node {
             self.beat_soon();
         }
         if let Some(r) = &self.ladder.relay {
-            r.allow(self.known.values().map(|k| k.card.address));
+            r.allow(self.known.values().filter(|k| !k.shut).map(|k| k.card.address));
         }
     }
 
