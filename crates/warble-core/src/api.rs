@@ -718,7 +718,10 @@ pub enum Event {
     Room(Box<RoomView>),
     RoomGone(Hash),
     /// What was to be said in a chat couldn't be. It goes back to where it was written.
-    Unsaid(Hash),
+    Unsaid {
+        chat: Hash,
+        text: String,
+    },
     /// Someone reset their identity. The chat with them goes on under the new one.
     Renewed {
         old: Hash,

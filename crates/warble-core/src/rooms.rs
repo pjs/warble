@@ -204,7 +204,12 @@ impl Node {
                 self.say(&room, &What::Preview { of: msg, preview })?;
             }
             Cmd::Look(chat) => self.look(chat)?,
-            Cmd::Draft { chat, text, re } => self.store.set_draft(&chat, &text, re.as_ref())?,
+            Cmd::Draft { chat, text, re } => {
+                // It is still in the box. With every letter comes another one, so nobody has to hear of each that fails.
+                if let Err(e) = self.store.set_draft(&chat, &text, re.as_ref()) {
+                    tracing::warn!("what is in the message box isn't kept: {e}");
+                }
+            }
             Cmd::Older(chat) => {
                 if let Some(id) = self.chat_room(&chat)
                     && let Some(p) = self.places.get_mut(&id)

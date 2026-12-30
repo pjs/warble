@@ -576,12 +576,20 @@ impl Default for Msg {
 }
 
 /// Something you have put in the message box and not sent yet.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub name: String,
     pub size: u64,
     pub path: std::path::PathBuf,
     pub picture: Option<Picture>,
+}
+
+/// What was in a message box.
+#[derive(Clone, Debug, Default)]
+pub struct Unsent {
+    pub draft: String,
+    pub files: Vec<Pending>,
+    pub reply: Option<Id>,
 }
 
 /// A conversation.
@@ -618,6 +626,17 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// Puts something that couldn't be said back into the message box, before what was typed since.
+    pub fn take_back(&mut self, was: Unsent) {
+        if self.draft.is_empty() {
+            self.draft = was.draft;
+        } else if !was.draft.is_empty() {
+            self.draft = format!("{}\n{}", was.draft, self.draft);
+        }
+        self.files.splice(..0, was.files);
+        self.reply = self.reply.take().or(was.reply);
+    }
+
     pub fn has_words(&self) -> bool {
         self.msgs.iter().any(|m| m.notice.is_none())
     }
