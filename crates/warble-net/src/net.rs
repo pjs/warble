@@ -338,6 +338,13 @@ impl Link {
         }
     }
 
+    /// How long to wait before looking again. When nothing came the last time, whoever is still there answers within
+    /// moments, and in a call it matters to find out soon if they aren't.
+    fn next_look(&self) -> Duration {
+        let l = self.lately();
+        if l.quiet == 0 || l.is_silent() { LOOK } else { self.rtt().clamp(LOOK / 3, LOOK) }
+    }
+
     /// Looks at how the link does, and in a call whether it still does anything. Returns whether there is something to
     /// tell about it.
     fn look(&self, watchful: bool) -> bool {
@@ -346,7 +353,8 @@ impl Link {
         let mut l = self.lately();
         let was = l.is_silent();
         let nothing = l.look([c.udp_tx.bytes, c.sent_packets, c.lost_packets, c.udp_rx.datagrams], rtt);
-        l.quiet = if nothing && watchful { l.quiet + 1 } else { 0 };
+        // A link that was found dead stays that way until something comes, also when the call is over.
+        l.quiet = if nothing && (watchful || was) { l.quiet.saturating_add(1) } else { 0 };
         let news = l.is_silent() != was || rtt.abs_diff(l.told) > Duration::from_millis(20).max(l.told / 4);
         if news {
             l.told = rtt;
@@ -924,9 +932,8 @@ impl Net {
             }
         };
         let ways = async {
-            let mut clock = tokio::time::interval(LOOK);
             loop {
-                clock.tick().await;
+                tokio::time::sleep(link.next_look()).await;
                 #[cfg(feature = "pretend")]
                 if crate::pretend::is_cut(&me.device, &device) {
                     return;

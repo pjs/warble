@@ -493,3 +493,66 @@ fn a_call() {
     let about = |e: &Event| matches!(e, Event::Missed { .. } | Event::Ringing { on: true, .. });
     assert!(!bob.rest.iter().any(about), "she is blocked");
 }
+
+/// Waits until every one of them has the keys of the same call, and says how long that took.
+#[track_caller]
+fn together(ears: &[Arc<Ear>]) -> Duration {
+    let start = Instant::now();
+    loop {
+        let sizes: Vec<usize> = ears.iter().map(|e| e.call.lock().unwrap().len()).collect();
+        if sizes.iter().all(|n| *n == ears.len()) {
+            return start.elapsed();
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{sizes:?} are in their calls");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Everyone presses the button at the same moment, so each of them starts a call. Right after one of them lost the power,
+/// the others still take them for being in voice, and what they come to is a call without anyone in it.
+#[test]
+fn everyone_at_once() {
+    common::log();
+    let mut all: Vec<Pc> = ["Alice", "Bob", "Carol", "Dave", "Eve", "Finn"].map(Pc::person).into();
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids: Vec<Hash> = all.iter().map(Pc::id).collect();
+    for p in &mut all {
+        p.until("everyone is there", |p| ids.iter().all(|w| p.people.get(w).is_some_and(|w| w.online)));
+    }
+    for round in 0..3 {
+        let ears: Vec<Arc<Ear>> = all.iter().map(ear).collect();
+        all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+        let took = together(&ears);
+        // It takes well under a second on a computer that has nothing else to do.
+        assert!(took < Duration::from_secs(7), "round {round} took {took:?}");
+        let dead = all.pop().unwrap();
+        all.iter().for_each(|p| set_cut(device(&dead), device(p), true));
+        all.iter().for_each(|p| p.send(Cmd::LeaveVoice));
+        drop(dead);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Two are in voice when one computer after the other goes off. Someone who isn't in the call sees that, too.
+#[test]
+fn nobody_is_left_behind_in_voice() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol", "Dave"].map(Pc::person);
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids = all.each_ref().map(Pc::id);
+    let on = all.each_ref().map(device);
+    all[..2].iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[..2]));
+    for (off, left) in [(1, &ids[..1]), (0, &ids[..0])] {
+        (0..4).filter(|i| *i != off).for_each(|i| set_cut(on[off], on[i], true));
+        all[2..].iter_mut().for_each(|p| in_voice(p, room, "", left));
+    }
+}
