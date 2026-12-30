@@ -6,7 +6,7 @@
 //! It runs beside Warble and talks to it over its standard input and output, one line of JSON at a time. It never gets
 //! the bot's key. `bots/protocol.json` describes every message, and `messages.rs` is made from it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,6 +47,8 @@ pub use run::{FILE, Program, Toml, read_toml};
 
 /// Something a person does that waited for the bot this long has passed.
 const LATE: i64 = 3 * 60_000;
+/// Something this young has been written while the bot was there.
+const JUST_NOW: i64 = 10_000;
 
 /// How often a machine without a program looks for one.
 const LOOK: Duration = Duration::from_secs(5);
@@ -83,6 +85,8 @@ pub struct Talks {
     typed: i64,
     /// What was said while the program started. Only then does it say which commands it has.
     early: Vec<(Hash, Hash, Op, What)>,
+    /// What it heard last. A bot that is let back into a room gets the room's messages again.
+    heard: VecDeque<Hash>,
     /// It was said that there are too many programs to choose from.
     unsure: bool,
     looked: Option<Instant>,
@@ -91,6 +95,7 @@ pub struct Talks {
 fn text(e: Fail) -> String {
     match e {
         Fail::Locked => "Warble is locked".into(),
+        Fail::Version => "They use another version of Warble".into(),
         Fail::Said(s) => s,
     }
 }
@@ -225,6 +230,22 @@ fn picture(b: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Whether this is a single emoji and not some other text.
+fn is_emoji(s: &str) -> bool {
+    let shaped = s.contains(['\u{fe0f}', '\u{20e3}']);
+    let letter = |c: char| c.is_whitespace() || (c.is_alphanumeric() && u32::from(c) < 0x1_f000);
+    !s.is_ascii() && s.chars().count() <= 12 && (shaped || !s.contains(letter))
+}
+
+/// What the buttons of a question say.
+fn buttons(l: &[String]) -> Res<Vec<String>> {
+    let l: Vec<String> = l.iter().take(25).map(|b| clean(b, 80)).collect();
+    if l.iter().any(String::is_empty) {
+        return Err("a button of the question has no words".into());
+    }
+    Ok(l)
+}
+
 /// A file of the bot, with what it is.
 fn attach(dir: &Path, path: &str) -> Res<Attach> {
     use std::io::Read;
@@ -247,7 +268,8 @@ impl Node {
         }
         let Some(dir) = self.find_program() else { return };
         let jobs = self.jobs.clone();
-        self.talks = Talks { turn: self.talks.turn + 1, ..Talks::default() };
+        let heard = std::mem::take(&mut self.talks.heard);
+        self.talks = Talks { turn: self.talks.turn + 1, heard, ..Talks::default() };
         let turn = self.talks.turn;
         let tell = Arc::new(move |news: News| {
             jobs.run(move |n| {
@@ -276,6 +298,12 @@ impl Node {
         }
         let all = std::fs::read_dir(&self.bots_dir).into_iter().flatten().flatten().map(|e| e.path());
         let mut all: Vec<PathBuf> = all.filter(|d| is(d)).collect();
+        let folder = self.bots_dir.display().to_string();
+        if all.is_empty() && !self.talks.unsure {
+            self.talks.unsure = true;
+            let name = self.mine().name;
+            self.log_bot(&format!("There is no bot program in {folder}, so {name} only keeps its rooms going."));
+        }
         if all.len() < 2 {
             return all.pop();
         }
@@ -283,7 +311,6 @@ impl Node {
         let own = all.iter().find(|d| d.file_name().is_some_and(|n| crate::bots::slug(&n.to_string_lossy()) == name));
         if own.is_none() && !self.talks.unsure {
             self.talks.unsure = true;
-            let folder = self.bots_dir.display().to_string();
             self.log_bot(&format!("There are several bots in {folder}. Name the folder of this one {name}."));
         }
         own.cloned()
@@ -374,6 +401,9 @@ impl Node {
     fn program_news(&mut self, news: News) {
         match news {
             News::Line(s) => self.log_bot(&s),
+            // The program may be waiting for an answer.
+            News::Unread(n, why) if n.is_some() => self.done(n, |d| d.error = Some(why)),
+            News::Unread(..) => {}
             News::Ended(how) => {
                 let Some(p) = &mut self.bots.program else { return };
                 let line = p.ended(&how);
@@ -436,15 +466,23 @@ impl Node {
                 self.done(n, |d| d.id = Some(who.hex()));
                 return Ok(());
             }
-            Action::Edit(a) => self.edit(&hash(&a.room)?, &hash(&a.message)?, a.text)?,
+            Action::Edit(a) => {
+                self.own_message(&a.room, &a.message)?;
+                self.edit(&hash(&a.room)?, &hash(&a.message)?, a.text)?;
+            }
             Action::Delete(a) => {
-                let room = self.room_of(&hash(&a.room)?, &hash(&a.message)?)?;
+                let room = self.own_message(&a.room, &a.message)?;
                 self.say(&room, &What::Delete { of: vec![hash(&a.message)?] })?;
             }
             Action::React(a) => {
                 let of = hash(&a.message)?;
-                let room = self.room_of(&hash(&a.room)?, &of)?;
-                self.say(&room, &What::React { of, emoji: clean(&a.emoji, 32), on: a.on })?;
+                let (room, emoji) = (self.room_of(&hash(&a.room)?, &of)?, clean(&a.emoji, 32));
+                let own = emoji.strip_prefix(':').and_then(|e| e.strip_suffix(':'));
+                let own = own.is_some_and(|e| self.list(&room).is_some_and(|l| l.emoji.contains_key(e)));
+                if !own && !is_emoji(&emoji) {
+                    return Err("a reaction is one emoji".into());
+                }
+                self.say(&room, &What::React { of, emoji, on: a.on })?;
             }
             Action::Change(a) => self.program_changes(a)?,
             Action::Close(a) => {
@@ -470,7 +508,13 @@ impl Node {
                 self.show_sound();
             }
             Action::LeaveVoice(_) => self.leave_voice(),
-            Action::Decline(a) => self.pick_up(&hash(&a.person)?, false)?,
+            Action::Decline(a) => {
+                let who = hash(&a.person)?;
+                if !self.calls.rings_in(&who) {
+                    return Err("they aren't calling".into());
+                }
+                self.pick_up(&who, false)?;
+            }
             Action::StopPlaying(_) => {
                 let over = self.talks.sound.as_ref().map(Sound::quiet).unwrap_or_default();
                 over.into_iter().for_each(|n| self.done(Some(n), |_| ()));
@@ -483,7 +527,11 @@ impl Node {
             }
             Action::Watch(a) => {
                 // Bots get H.264, which every video library reads.
-                self.watch(&hash(&a.person)?, a.on.then(Want::default))?;
+                let who = hash(&a.person)?;
+                if a.on && !self.places.keys().any(|r| self.shows_in(r, &who)) {
+                    return Err("they aren't streaming".into());
+                }
+                self.watch(&who, a.on.then(Want::default))?;
                 self.show_sound();
             }
             Action::Status(a) => self.set_status(a.text, None)?,
@@ -515,6 +563,18 @@ impl Node {
         self.show_sound();
         self.tell_commands();
         self.report();
+    }
+
+    /// Where a message of this bot is. Nobody would take a change to someone else's.
+    fn own_message(&self, chat: &str, msg: &str) -> Res<Hash> {
+        let msg = hash(msg)?;
+        let room = self.room_of(&hash(chat)?, &msg)?;
+        let r = &self.places[&room].room;
+        let op = self.store.op(r.n, &msg)?.ok_or("there is no such message")?;
+        if r.person_of(&op.link.by).is_some_and(|w| w != self.me.id) {
+            return Err("the bot can only change its own messages".into());
+        }
+        Ok(room)
     }
 
     /// The room behind the id of a chat, as the program knows it.
@@ -559,7 +619,7 @@ impl Node {
         let ask = Ask {
             title: clean(&a.title, 200),
             text: crate::chat::tidy(&a.text).chars().take(2000).collect(),
-            choices: a.buttons.iter().take(25).map(|b| clean(b, 80)).collect(),
+            choices: buttons(&a.buttons)?,
             fields: run::fields(&a.fields).map_err(|e| Fail::Said(format!("the question {e}")))?,
             only: a.to.iter().map(|p| hash(p)).collect::<Res<_>>()?,
             open: a.open,
@@ -569,6 +629,9 @@ impl Node {
         };
         if ask.title.is_empty() {
             return Err("the question has no title".into());
+        }
+        if ask.choices.is_empty() && ask.fields.is_empty() && !ask.voice && ask.stream.is_none() {
+            return Err("the question has nothing to answer it with".into());
         }
         let files = match a.picture {
             Some(p) => vec![attach(&self.program_dir()?, &p)?],
@@ -624,7 +687,7 @@ impl Node {
         let ask = Ask {
             title: clean(&a.title, 200),
             text: crate::chat::tidy(&a.text).chars().take(2000).collect(),
-            choices: a.buttons.iter().take(25).map(|b| clean(b, 80)).collect(),
+            choices: buttons(&a.buttons)?,
             fields: run::fields(&a.fields).map_err(|e| Fail::Said(format!("the question {e}")))?,
             open: a.open,
             voice: a.voice,
@@ -806,11 +869,21 @@ impl Node {
         if self.places[room].kind == Kind::Own || member(who).is_some_and(|m| m.bot.is_some()) && !p.toml.hears_bots {
             return;
         }
-        if member(&self.me.id).is_none_or(|m| op.link.at.ms < m.joined) {
+        // What was said before it came in isn't for it. The clock of whoever let it in may be ahead, though, and what is
+        // only just written comes after that in any case.
+        let age = self.age(op);
+        if member(&self.me.id).is_none_or(|m| op.link.at.ms < m.joined && age > JUST_NOW) {
             return;
         }
+        if self.talks.heard.contains(&op.hash) {
+            return;
+        }
+        self.talks.heard.push_back(op.hash);
+        if self.talks.heard.len() > 500 {
+            self.talks.heard.pop_front();
+        }
         let commands = p.commands.clone();
-        let (at, late) = (op.link.at.ms, self.now - op.link.at.ms > LATE);
+        let (at, late) = (op.link.at.ms.min(op.shows), age > LATE);
         let (here, by, id) = (self.chat_of(room).hex(), self.program_person(room, who), op.hash.hex());
         let person = |h: &Hash| member(h).map(|_| self.program_person(room, h));
         let e = match what {

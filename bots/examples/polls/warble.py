@@ -523,7 +523,7 @@ class StreamEndedEvent(Event):
 
 @dataclass
 class CallEvent(Event):
-    """Someone calls the bot. Pick up by joining voice in their chat, or `decline`."""
+    """Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`."""
 
     #: The chat with them.
     room: Room
@@ -672,7 +672,7 @@ class Actions:
         return self._do("watch", None, person=person, on=on)
 
     def status(self, text):
-        """Sets the note below the bot's name."""
+        """Sets the note on the bot's card."""
         return self._do("status", None, text=text)
 
     def log(self, text):
@@ -719,6 +719,7 @@ class Bot(Actions):
         self.owner = None
         #: It runs in a pretend room, for a test.
         self.test = False
+        self._failed = False
         #: The rooms the bot is in and its chats with single people, by their ids.
         self.rooms = {}
         self._commands = {}
@@ -822,6 +823,9 @@ class Bot(Actions):
                 continue
             if e is None:
                 self._save()
+                # A test ends well only if everything in it did.
+                if self.test and self._failed:
+                    sys.exit(1)
                 return
             self._happens(e)
 
@@ -887,6 +891,7 @@ class Bot(Actions):
             return True
         except Exception:
             traceback.print_exc()
+            self._failed = True
             return False
 
     def _save(self):

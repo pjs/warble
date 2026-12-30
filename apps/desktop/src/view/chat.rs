@@ -606,6 +606,8 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
             .attr("id", format!("m-{}", m.id))
             .label(format!("{}, {}: {}", name(&m.who), when::short(m.at), format::line(m)))
             .attr("data-hold", "")
+            .attr("tabindex", "0")
+            .attr("data-roam", "")
             .cls_if(first, "first")
             .cls_if(to_me, "men")
             .cls_if(a.hit.as_ref().is_some_and(|(h, _)| *h == m.id), "hit")
@@ -718,7 +720,7 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
     let one = |e: &str, l: String, show: El<App>, css: &str| {
         let (to, e2) = (to.clone(), e.to_owned());
         show.key(e.to_owned())
-            .label(l.clone())
+            .label(emoji::spoken(e))
             .tip(format!(":{l}:"))
             .css(css)
             .attr("data-keep-focus", "")
@@ -808,14 +810,14 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
 // ---- notices ----
 
 /// Why someone at the door is there: a friend's invite, or coming back after being removed.
-pub fn asks(a: &App, k: &crate::model::Knock) -> String {
+pub fn asks(a: &App, k: &crate::model::Knock, room: &str) -> String {
     match &k.back {
         Some((by, when)) if &**by == ME => t!("wants to come back. You removed them {when}.", when = when),
         Some((by, when)) => {
-            t!("wants to come back. {name} removed them {when}.", name = a.name(by), when = when)
+            t!("wants to come back. {name} removed them {when}.", name = a.name_in(by, room), when = when)
         }
         None if &*k.by == ME => t!("wants to join with your invite."),
-        None => t!("wants to join with {name}’s invite.", name = a.name(&k.by)),
+        None => t!("wants to join with {name}’s invite.", name = a.name_in(&k.by, room)),
     }
 }
 
@@ -848,6 +850,12 @@ fn last_came<'a>(msgs: &'a [Msg], who: &Id) -> Option<&'a Id> {
     msgs.iter().rfind(came).map(|m| &m.id)
 }
 
+/// Whether you came after someone else, and so have nothing earlier to share.
+fn came_later(msgs: &[Msg], than: &Msg) -> bool {
+    let me = |m: &Msg| matches!(&m.notice, Some(Notice::Joined { who, open: false, .. }) if &**who == ME);
+    msgs.iter().any(|m| me(m) && m.at > than.at)
+}
+
 fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
     let lk = |l: String| button("lk").kid(l);
     let name = |u: &Id| a.name_in(u, chat);
@@ -870,7 +878,7 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
                 )
             } else if &**who != ME
                 && a.room(chat).is_some_and(|r| r.history && r.out.is_none() && r.role(who).is_some())
-                && a.chat(chat).is_some_and(|c| last_came(&c.msgs, who) == Some(&m.id))
+                && a.chat(chat).is_some_and(|c| last_came(&c.msgs, who) == Some(&m.id) && !came_later(&c.msgs, m))
             {
                 let (c, u, id) = (chat.clone(), who.clone(), m.id.clone());
                 Some(lk(t!("Share earlier messages")).click(move |a, cx| {
@@ -886,6 +894,9 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
         }
         Notice::DeviceAdded { who } => ("laptop", bold(&t!("{who} added a device."), &[("who", name(who))]), None),
         Notice::DeviceGone { who } => ("laptop", bold(&t!("{who} removed a device."), &[("who", name(who))]), None),
+        Notice::Reset { who } if &**who == ME => {
+            ("shield-alert", vec![Kid::Text(t!("You reset your identity.").into())], None)
+        }
         Notice::Reset { who } => {
             let u = who.clone();
             (
@@ -937,6 +948,12 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             None,
         ),
         Notice::Called { who } => ("phone", bold(&t!("You called {who}."), &[("who", name(who))]), None),
+        Notice::TurnedDown { who } => {
+            let u = who.clone();
+            let more =
+                (a.call.is_none() && a.up(who)).then(|| lk(t!("Call back")).click(move |a, c| a.ask_call(c, &u)));
+            ("phone-missed", bold(&t!("You declined a call from {who}."), &[("who", name(who))]), more)
+        }
         Notice::Missed { who, out } => {
             let words = if *out {
                 bold(&t!("{who} didn’t answer."), &[("who", name(who))])
@@ -1087,12 +1104,16 @@ pub fn chat(a: &App) -> El<App> {
         .key(format!("msgs {id}"))
         .attr("id", "messages")
         .stick()
+        .open_if(a.chat(&id).is_some_and(|c| c.later))
         .on(On::Scroll, move |a, c| {
-            a.far = if c.scroll.y > 140.0 { a.far.max(1) } else { 0 };
             if c.scroll.x < 400.0 {
                 a.older(&c2);
             }
+            if c.scroll.y < 400.0 {
+                a.newer(&c2);
+            }
         })
+        .on(On::End, |a, c| a.far = if c.scroll.y > warble_ui::ui::NEAR { a.far.max(1) } else { 0 })
         .kid(
             div("in3")
                 .role("log")
@@ -1114,16 +1135,17 @@ fn dock(a: &App, id: &Id) -> El<App> {
     };
     let one = |t: String| vec![Kid::Text(t.into())];
     let mut e = div("dock").key("dock");
-    if a.far > 0 {
-        let new = a.far == 2;
+    if a.far > 0 || conv.is_some_and(|c| c.later) {
+        let (new, here) = (a.far == 2, id.clone());
         let b = button("latest")
             .key("latest")
             .cls_if(new, "new")
             .label(t!("Jump to the newest message"))
             .kid(new.then(|| t!("New message")))
             .kid(ic("arrow-down", 16.0))
-            .click(|a, c| {
+            .click(move |a, c| {
                 a.far = 0;
+                a.newest(&here);
                 c.ask(Ask::ScrollEnd("messages".into()));
             });
         e = e.kid(if new { b } else { b.tip(t!("Newest message")) });
@@ -1157,8 +1179,8 @@ fn dock(a: &App, id: &Id) -> El<App> {
     match knocks {
         [] => {}
         [k] => {
-            let mut words = vec![Kid::El(Element::new("b", "").kid(a.name(&k.who)))];
-            words.push(Kid::Text(format!(" {}", asks(a, k)).into()));
+            let mut words = vec![Kid::El(Element::new("b", "").kid(a.name_in(&k.who, id)))];
+            words.push(Kid::Text(format!(" {}", asks(a, k, id)).into()));
             let (r1, u1, r2, u2) = (id.clone(), k.who.clone(), id.clone(), k.who.clone());
             e = e.kid(
                 bar(false, "user-plus", words)
@@ -1168,7 +1190,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
             );
         }
         many => {
-            let names: Vec<String> = many.iter().map(|k| a.name(&k.who)).collect();
+            let names: Vec<String> = many.iter().map(|k| a.name_in(&k.who, id)).collect();
             let r = id.clone();
             e = e.kid(
                 bar(false, "user-plus", bold(&t!("{who} are waiting to join."), &[("who", who(&names))]))
@@ -1486,6 +1508,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
     let hint = t!("Message {name}", name = name);
     let field = textarea("", v, hint.clone())
         .attr("id", "composer")
+        .attr("aria-activedescendant", "picked")
         .label(hint)
         .field(|f| f.ink = marks)
         .menu(move |a, c| box_menu(a, c, "composer", &v2))
@@ -1562,10 +1585,10 @@ fn choice(icon: &'static str, label: String) -> El<App> {
 }
 
 pub fn home(a: &App) -> El<App> {
-    let name = a.name(ME);
     let (title, text) = if a.back {
         (
-            t!("Welcome back, {name}", name = name),
+            // With only the recovery code, the name comes later, from a room or another device.
+            a.own_name().map_or_else(|| t!("Welcome back"), |n| t!("Welcome back, {name}", name = n)),
             t!(
                 "Your rooms still know you. Ask a friend in each one for an invite, and you’ll be the same member as before."
             ),
@@ -1602,6 +1625,17 @@ fn stranger(a: &App, u: &Id, size: f32) -> El<App> {
     )
 }
 
+/// Says so if a stranger goes by the name of someone you know.
+fn namesake(a: &App, u: &Id) -> Option<String> {
+    a.namesake(u).map(|(who, n)| {
+        if &*who == ME {
+            t!("They go by the same name as you.")
+        } else {
+            t!("You already know {name}. This may be someone else.", name = n)
+        }
+    })
+}
+
 /// One request opens straight away. Several open as a list, and clicking one shows everything they wrote.
 pub fn requests(a: &App) -> El<App> {
     let open = match a.requests.as_slice() {
@@ -1635,7 +1669,8 @@ pub fn requests(a: &App) -> El<App> {
                                         .kid(Element::new("b", "").kid(a.name(v)))
                                         .kid(Element::new("time", "").kid(a.said(m.at))),
                                 )
-                                .kid(div("rqx").kid(m.text)),
+                                .kid(div("rqx").kid(m.text))
+                                .kid(namesake(a, v).map(|t| div("rqk").kid(t))),
                         )
                         .kid(btn("s g", t!("Delete")).click(move |a, _| a.refuse(&u2)))
                         .kid(btn("s", t!("Accept")).click(move |a, _| a.accept(&u3)))
@@ -1659,7 +1694,8 @@ pub fn requests(a: &App) -> El<App> {
                             )
                             .kid(para("t2").kid(t!(
                                 "They have your link. You share no rooms. Until you accept, they can only send plain text."
-                            ))),
+                            )))
+                            .kid(namesake(a, &u).map(|t| para("rqk").kid(t))),
                     )
                     .kids(sent(&u).into_iter().enumerate().map(|(i, m)| {
                         Element::new("article", if i > 0 { "m" } else { "m first" })

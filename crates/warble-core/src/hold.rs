@@ -127,6 +127,7 @@ impl Node {
         let ring = self.ring()?;
         let me = self.me.id;
         let mut cards: HashMap<Hash, (DeviceCard, Here)> = HashMap::new();
+        cards.insert(self.me.device, (self.me.card.what.clone(), self.here()));
         let mut rooms = vec![];
         for (id, p) in &self.places {
             if p.kind == warble_sync::members::Kind::Own || !p.room.is_member(&self.me) {
@@ -291,11 +292,19 @@ impl Node {
 
     /// Tells everyone in a direct message which bot holds them while this person is away.
     pub fn tell_holder(&mut self) -> Res {
-        let value = self.keeps.get::<Hash>("holds").map(|b| pack(&b));
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            if self.places[&id].is_direct() && self.places[&id].room.is_member(&self.me) {
-                self.say(&id, &What::Keep { name: "holds".into(), value: value.clone() })?;
-            }
+            self.tell_holder_to(&id)?;
+        }
+        Ok(())
+    }
+
+    /// The same for one direct message, which may be new.
+    pub fn tell_holder_to(&mut self, room: &Hash) -> Res {
+        let value = self.keeps.get::<Hash>("holds").map(|b| pack(&b));
+        let p = &self.places[room];
+        if p.is_direct() && p.room.is_member(&self.me) && (value.is_some() || self.holder(room, &self.me.id).is_some())
+        {
+            self.say(room, &What::Keep { name: "holds".into(), value })?;
         }
         Ok(())
     }
@@ -429,11 +438,14 @@ impl Node {
     }
 
     pub fn export(&mut self, path: PathBuf, history: bool, pass: Option<Zeroizing<String>>) -> Res {
-        let mut s = self.secrets()?;
-        if s.master.is_some() && pass.is_none() {
-            return Err("save the recovery code first, because only it opens the backup".into());
+        let s = self.secrets()?;
+        // The backup doesn't hold the code, so nobody would have it once this device is gone.
+        if s.master.is_some() {
+            return Err("save the recovery code first".into());
         }
-        s.master = None;
+        if pass.is_none() && !self.is_code_saved() {
+            return Err("nobody has the recovery code, so the backup needs a passphrase".into());
+        }
         let key: [u8; 32] = random();
         let lock = match &pass {
             Some(p) => Lock::Passphrase(vault::lock(p, FILE, &key, Cost::STANDARD)?),
@@ -443,6 +455,7 @@ impl Node {
         let other = Store::open(&temp, &key)?;
         self.store.copy_to(&other)?;
         other.set("backup", &Backup { secrets: s, person: self.me.person.clone() })?;
+        other.set(&format!("at {}", self.me.device.hex()), &self.here())?;
         other.unset("kept")?;
         if !history {
             other.forget_history()?;
@@ -501,7 +514,7 @@ impl Node {
                     }
                 } else if !left(&id) && self.store.take_room(old, n, &id)? {
                     rooms.push(id);
-                    cards.extend(others(old, &was.me()?, n, id)?);
+                    cards.extend(devices(old, &was.me()?, n, id)?);
                 }
             }
             Ok(())
@@ -626,17 +639,18 @@ impl Drop for Opened {
 
 /// Comes back from a backup file, with the recovery code or the passphrase.
 pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
-    take_over(c, store, Opened::new(&c.dir, path, secret)?.store())
+    take_over(store, Opened::new(&c.dir, path, secret)?.store())
 }
 
-/// The devices of others in the rooms of a database, which know the way back into them.
-fn others(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
+/// The devices in the rooms of a database, which know the way back into them. The person's own count, too: what is lost
+/// may still be online, and since then friends may have moved to devices that only it knows.
+fn devices(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
     let r = Room::open(Cx { store, me, now: clock() }, n, id)?;
-    Ok(r.list().devices().filter(|(_, c)| c.person != me.id).map(|(_, c)| c.clone()).collect())
+    Ok(r.list().devices().map(|(_, c)| c.clone()).collect())
 }
 
 /// Goes on with someone's old database as a new device.
-fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
+fn take_over(store: &Store, old: &Store) -> Res {
     let b: Backup = old.get("backup")?.ok_or("that is not a backup of Warble")?;
     let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
     old.copy_to(store)?;
@@ -646,7 +660,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     let rooms = store.rooms()?;
     let mut cards: Vec<DeviceCard> = vec![];
     let mut lost = vec![];
-    let mut a = Account::new(b.person, &b.secrets.key(), was.copy, &c.machine, clock());
+    let mut a = Account::new(b.person, &b.secrets.key(), was.copy, clock());
     let me = a.me()?;
     for (n, id) in rooms {
         if id == was.own {
@@ -658,7 +672,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
             store.drop_room(n)?;
             continue;
         }
-        if let Ok(l) = others(store, &me, n, id) {
+        if let Ok(l) = devices(store, &me, n, id) {
             cards.extend(l);
             lost.push(id);
         }
@@ -666,6 +680,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     a.own = Node::start_own(store, &me, clock())?;
     store.set("begin again", &true)?;
     store.set("lost rooms", &lost)?;
+    cards.sort_by_key(|c| (c.id(), std::cmp::Reverse(c.version)));
     cards.dedup_by_key(|c| c.id());
     store.set("lost cards", &cards)?;
     for name in ["port", "relay port", "copy number"] {

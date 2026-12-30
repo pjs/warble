@@ -44,6 +44,8 @@ pub struct Key(pub String, pub Size);
 enum Slot {
     /// It is being opened.
     Asked,
+    /// Its file came while it was being opened, which may have been too early.
+    Again,
     There {
         of: Picture,
         first: Picture,
@@ -152,7 +154,7 @@ impl Pictures {
                 *used = self.turn;
                 Some(Some(if still { first.clone() } else { of.clone() }))
             }
-            Slot::Asked | Slot::Bad => Some(None),
+            Slot::Asked | Slot::Again | Slot::Bad => Some(None),
         }
     }
 
@@ -164,8 +166,8 @@ impl Pictures {
         let wake = self.wake.clone();
         self.run(move |o| {
             let r = match open() {
-                Some(s) => o.look(&*s, k.1.fit(), huge),
-                None => Err(Fail::Broken),
+                Some(s) => o.look(&*s, k.1.fit(), huge).map_err(Some),
+                None => Err(None),
             };
             wake.wake(Wake::Picture(k, r));
         });
@@ -203,8 +205,20 @@ impl Pictures {
         None
     }
 
-    /// The helper is done with one. Says whether there is something new to show.
-    pub fn done(&mut self, k: Key, r: Result<Vec<Image>, Fail>) -> bool {
+    /// A file has come. What didn't open before may do so now.
+    pub fn came(&mut self, id: &[u8; 32]) {
+        for size in [Size::Small, Size::Chat, Size::Full] {
+            let k = Key(hex(id).to_string(), size);
+            match self.all.get_mut(&k) {
+                Some(s @ Slot::Asked) => *s = Slot::Again,
+                Some(Slot::Bad) => drop(self.all.remove(&k)),
+                _ => {}
+            }
+        }
+    }
+
+    /// The helper is done with one, or its file isn't here. Says whether there is something new to show.
+    pub fn done(&mut self, k: Key, r: Result<Vec<Image>, Option<Fail>>) -> bool {
         self.turn += 1;
         let slot = match r.map(shown) {
             Ok(Some(of)) => {
@@ -215,8 +229,10 @@ impl Pictures {
                 Slot::There { bytes: weight(&of), of, first, used: self.turn }
             }
             Ok(None) => Slot::Bad,
-            Err(e) => {
-                log::debug!("a picture doesn't open: {e:?}");
+            // It is asked for anew once the file is here.
+            Err(None) => return matches!(self.all.remove(&k), Some(Slot::Again)),
+            Err(Some(e)) => {
+                log::debug!("a picture doesn't open: {e:?}, {:?}", k.1);
                 Slot::Bad
             }
         };
@@ -250,8 +266,20 @@ impl Pictures {
         self.all.retain(|k, _| !gone.contains(k));
     }
 
-    /// Looks at a file on this computer that someone wants to send.
-    pub fn probe(o: &Opener, p: &Path) -> What {
-        Plain::open(p).ok().and_then(|s| o.ask(&s).ok()).unwrap_or_default()
+    /// Looks at a file on this computer that someone wants to send. Gives nothing when the helper doesn't run.
+    pub fn probe(o: &Opener, p: &Path) -> Option<What> {
+        let Ok(s) = Plain::open(p) else { return Some(What::default()) };
+        let r = o.ask(&s).or_else(|e| {
+            if e != Fail::Gone {
+                return Err(e);
+            }
+            // It may have been stopped while the computer was busy, and what goes out as a plain file stays one.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            o.ask(&s)
+        });
+        match r {
+            Err(Fail::Gone) => None,
+            r => Some(r.unwrap_or_default()),
+        }
     }
 }

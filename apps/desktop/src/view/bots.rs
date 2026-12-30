@@ -9,7 +9,8 @@ use warble_ui::{El, Key, On};
 
 use super::art::{face, ic, ic_w, room_face, still};
 use super::dialogs::{Foot, copy, dialog, enter};
-use super::parts::{btn, btn_i, ib, pick, pick_named, seg, with_key};
+use super::parts::{btn, btn_i, ib, pick_named, seg, with_key};
+use super::setup::Step;
 use super::tags::{button, div, input, label, p as para, span};
 use crate::app::{App, Choose, Form, Item, Os};
 use crate::cmd::Cmd;
@@ -105,7 +106,12 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     let bad = wrong(f, v);
     let s = set.clone();
     let control = match f.kind {
-        Kind::Pick => pick(v, &f.options, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id),
+        Kind::Pick => {
+            // What may be left out can also be taken back.
+            let none = (f.optional && f.start.is_empty()).then(|| (String::new(), t!("None")));
+            let all = none.into_iter().chain(f.options.iter().map(|o| (o.clone(), o.clone())));
+            pick_named(v, all.collect(), v, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
+        }
         Kind::Switch => {
             let l = vec![("yes".to_owned(), t!("Yes"), None), ("no".to_owned(), t!("No"), None)];
             seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v)).attr("id", id)
@@ -254,6 +260,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     let (icon, about) = match &q.closed {
         Some(why) => ("lock", why.clone()),
         None if q.only => ("eye-off", t!("Only you see this. Your answer goes to {name}’s bot.", name = own)),
+        None if !q.open => ("eye-off", t!("Your answer goes to {name}’s bot. Nobody else sees it.", name = own)),
         None => ("eye", t!("Everyone here sees the answers.")),
     };
     let voice = q.voice.clone().filter(|_| !shut).map(|r| {
@@ -675,19 +682,32 @@ pub fn log(a: &App, id: &Id) -> El<App> {
     let lines = bot(a, id).map(|b| b.log.as_slice()).unwrap_or_default();
     let all = lines.iter().map(|(w, t)| format!("{w}  {t}")).collect::<Vec<_>>().join("\n");
     dialog(t!("{name}’s log", name = a.name(id)), 560.0)
-        .kid(div("box mono sc blog").attr("tabindex", "0").attr("id", "log").kids(lines.iter().enumerate().map(
-            |(i, (when, what))| {
+        .kid(div("box mono sc blog").attr("tabindex", "0").attr("id", "log").stick().kids(
+            lines.iter().enumerate().map(|(i, (when, what))| {
                 div("row")
                     .key(i.to_string())
                     .css("gap:16px;align-items:flex-start")
                     .kid(span("t3").css("flex:none;width:62px").kid(when.clone()))
                     .kid(span("f1").kid(what.clone()))
-            },
-        )))
+            }),
+        ))
         .foot(span("f1"))
         .foot(copy(all, t!("Copy"), ""))
         .foot(btn("p", t!("Done")).click(|a, _| a.shut()))
         .show()
+}
+
+/// This computer signs the bot out and is nobody's again.
+pub fn stop_being(a: &App) -> El<App> {
+    let name = a.filled.running.as_ref().map(|(id, _)| a.name(id)).unwrap_or_default();
+    let pc = a.os.pc();
+    let d = dialog(t!("Stop running {name} here?", name = name), 440.0)
+        .sub(t!("It goes offline. To run it on this {pc} again, you need a new code from your own {pc}.", pc = pc));
+    Foot::new().danger().ok(d, t!("Stop it"), |a, c| {
+        a.shut();
+        a.send(Cmd::StopBeingBot);
+        a.setup_step(c, Step::Back);
+    })
 }
 
 pub fn gone(a: &App, id: &Id) -> El<App> {
@@ -721,7 +741,14 @@ pub fn gone(a: &App, id: &Id) -> El<App> {
 /// Makes this computer run a bot, for a spare one that stays on.
 pub fn run_as(a: &App) -> El<App> {
     let pc = a.os.pc();
-    if !a.code_saved {
+    if !a.code_here && !a.code_saved && a.devices.len() < 2 {
+        let d = dialog(t!("You couldn’t get back in"), 440.0).sub(t!(
+            "Nobody has your recovery code, and this {pc} is your only device. Link another one first.",
+            pc = pc
+        ));
+        return d.foot(span("f1")).foot(btn("p", t!("Close")).click(|a, _| a.shut())).show();
+    }
+    if a.code_here {
         let d = dialog(t!("Save your recovery code first"), 440.0).sub(t!(
             "Turning this {pc} into a bot deletes your identity from it. The code is how you get back in.",
             pc = pc

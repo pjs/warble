@@ -55,8 +55,7 @@ jobs:
         include:
           - { name: Windows, os: windows-2025, channel: windows-x64, python: python }
           - { name: Windows on ARM, os: windows-11-arm, channel: windows-arm64, python: python }
-          # Any Mac can build for both kinds. Those with Intel's chips are the ones that GitHub has free.
-          - { name: macOS, os: macos-26-intel, channel: macos, python: python3 }
+          - { name: macOS, os: macos-26, channel: macos, python: python3 }
           - { name: Linux, os: ubuntu-24.04, channel: linux-x64, python: python3 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
@@ -72,8 +71,6 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - run: .github/setup.sh
-      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
-        if: runner.os == 'macOS'
       - name: Get vpk, and see that it runs
         run: |
           dotnet tool install --global vpk --version 1.2.161

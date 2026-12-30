@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
-use warble_crypto::hybrid::Use;
+use warble_crypto::hybrid::{Signature, Use};
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::{Hash, random};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
 use warble_sync::log::{Profile, What};
-use warble_sync::members::{Act, Icon, Kind};
+use warble_sync::members::{Act, Icon, Kind, belonging};
 use warble_sync::store::{Op, Store};
 
 use crate::account::{self, Account, Kept, Secrets};
@@ -208,6 +208,11 @@ fn record_name(p: &Hash) -> String {
     format!("bot/{}", p.hex())
 }
 
+/// Where the word of a bot is kept that it belongs to this person.
+fn yes_name(p: &Hash) -> String {
+    format!("bot yes/{}", p.hex())
+}
+
 /// The name of a folder that goes with a bot's name.
 pub fn slug(name: &str) -> String {
     let s: String = name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
@@ -344,7 +349,8 @@ impl Node {
             Some((_, _, Err(e))) => return Err(Fail::Said(e.clone())),
             None => return Err("there is no such bot".into()),
         };
-        let r = self.make_bot(id, if name.is_empty() { id } else { &name })?;
+        let (r, yes) = self.make_bot(id, if name.is_empty() { id } else { &name })?;
+        self.keep(&yes_name(&r.person.id()), Some(&yes))?;
         self.keep(&record_name(&r.person.id()), Some(&r))?;
         self.dirty.peers = true;
         Ok(r)
@@ -358,7 +364,8 @@ impl Node {
         Some(Profile { name: r.name, face: toml.map_or(Icon::Letter, Toml::face), nick: false })
     }
 
-    fn make_bot(&self, id: &str, name: &str) -> Res<Record> {
+    /// A new bot, and its word that it belongs to this person.
+    fn make_bot(&self, id: &str, name: &str) -> Res<(Record, Signature)> {
         let secrets = self.secrets()?;
         let (dir, key) = self.bot_place(id)?;
         std::fs::create_dir_all(crate::files::folder(&dir))?;
@@ -366,11 +373,12 @@ impl Node {
         let master = Master::new();
         let own = Secrets::of(&master, false);
         let person = master.person();
-        let mut a = Account::new(person.clone(), &own.key(), master.copy().public(), &self.machine, clock());
+        let mut a = Account::new(person.clone(), &own.key(), master.copy().public(), clock());
         a.own = Self::start_own(&store, &a.me()?, clock())?;
         a.bot = Some(self.me.id);
         let card = BotCard { owner: self.me.id, bot: person.id(), made: clock() };
         let card = Signed::new(&secrets.key(), Use::Bot, card);
+        let yes = own.key().sign(Use::Machine, &belonging(&self.me.id, &person.id()));
         store.set("bot card", &(self.me.person.clone(), card.clone()))?;
         store.set("me again", &Mine { name: name.to_owned(), face: Icon::Letter })?;
         store.set(&format!("owner {}", self.me.device.hex()), &self.me.card)?;
@@ -378,7 +386,8 @@ impl Node {
         account::keep(&store, &Kept::lock(&own, None)?)?;
         a.save(&store)?;
         let folder = Some((self.me.device, id.to_owned()));
-        Ok(Record { person, card, device: a.card.clone(), name: name.to_owned(), folder, machine: String::new() })
+        let (name, machine) = (name.to_owned(), String::new());
+        Ok((Record { person, card, device: a.card.clone(), name, folder, machine }, yes))
     }
 
     /// Where a bot of this app keeps its things, and the key of its database.
@@ -508,10 +517,12 @@ impl Node {
         if kept_out && !self.runs(room, &self.me.id) {
             return Err("an admin removed this bot, so only an admin can let it back in".into());
         }
+        let yes = self.keeps.get::<Signature>(&yes_name(&r.person.id()));
         let act = Act::Bot {
             person: Box::new(r.person.clone()),
             card: Box::new(r.card.clone()),
             device: Box::new(r.device.clone()),
+            yes: Box::new(yes.ok_or("this bot is from an early version, so remove it and set it up again")?),
         };
         self.act(room, act).map(|_| ())
     }
@@ -542,6 +553,7 @@ impl Node {
                 self.keep::<Hash>("holds", None)?;
             }
             self.keep::<Record>(&record_name(&p), None)?;
+            self.keep::<Signature>(&yes_name(&p), None)?;
         }
         self.store.unset(&format!("bot on {id}"))?;
         self.store.unset(&format!("bot key {id}"))?;
@@ -563,16 +575,20 @@ impl Node {
         machine: &str,
         person: Person,
         device: Signed<DeviceCard>,
+        yes: &Signature,
         rooms: &[Hash],
     ) -> Res<Signed<BotCard>> {
         let secrets = self.secrets()?;
-        if !check_device(&person, &device) {
+        let bot = person.id();
+        if !check_device(&person, &device)
+            || person.identity.check(Use::Machine, &belonging(&self.me.id, &bot), yes).is_err()
+        {
             return Err("it doesn't check out".into());
         }
-        let bot = person.id();
         let card = Signed::new(&secrets.key(), Use::Bot, BotCard { owner: self.me.id, bot, made: clock() });
         let machine = clean(machine, 60);
         let r = Record { person, card: card.clone(), device, name: name.to_owned(), folder: None, machine };
+        self.keep(&yes_name(&bot), Some(yes))?;
         self.keep(&record_name(&bot), Some(&r))?;
         for room in rooms {
             if let Err(e) = self.add_bot(&r, room) {
@@ -762,7 +778,9 @@ impl Node {
     }
 
     fn device_name(&self, d: &Hash) -> Option<String> {
-        self.known.get(d).map(|k| clean(&k.card.name, 60))
+        let name =
+            self.machine_of(d).map(|m| clean(&m.0, 60)).or_else(|| Some(clean(&self.known.get(d)?.card.name, 60)));
+        name.filter(|n| !n.is_empty())
     }
 
     pub fn bots_tick(&mut self) -> Res {
@@ -886,8 +904,9 @@ impl Node {
         if !warble_crypto::codes::LinkSecret::is_code(code) {
             return Err("this isn't a code for a bot".into());
         }
-        if self.own_devices() < 2 && self.kept.safe() == crate::api::Safe::Unsaved {
-            return Err("save the recovery code first, because this is the only device you have".into());
+        // The code would be gone together with this device, or nobody could come back without it.
+        if self.kept.safe() == crate::api::Safe::Unsaved || self.own_devices() < 2 && !self.is_code_saved() {
+            return Err("save the recovery code first".into());
         }
         self.secrets()?;
         let me = self.me.device;

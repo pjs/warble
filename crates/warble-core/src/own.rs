@@ -11,7 +11,7 @@ use warble_crypto::hybrid::Use;
 use warble_crypto::{Hash, pack, unpack};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, Profile, What};
-use warble_sync::members::{Act, Did, Icon, Kind};
+use warble_sync::members::{Act, Icon, Kind};
 use warble_sync::room::Room;
 use warble_sync::store::OpKind;
 
@@ -29,6 +29,11 @@ impl Keeps {
 
     pub fn has(&self, name: &str) -> bool {
         self.0.get(name).is_some_and(|(_, v)| v.is_some())
+    }
+
+    /// Whether anything was ever noted under this name, even if it was taken back.
+    pub fn was_set(&self, name: &str) -> bool {
+        self.0.contains_key(name)
     }
 
     /// Everything under names that start like this, with the rest of the name.
@@ -49,6 +54,14 @@ impl Keeps {
     pub fn snapshot(&self) -> Vec<(String, Moment, Option<Vec<u8>>)> {
         self.0.iter().map(|(k, (t, v))| (k.clone(), *t, v.clone())).collect()
     }
+}
+
+/// The note that someone has written their recovery code down.
+pub const CODE_SAVED: &str = "code saved";
+
+/// Where one's own devices note what they are called and what they run on. Nobody else hears of it.
+fn machine_name(d: &Hash) -> String {
+    format!("device/{}", d.hex())
 }
 
 /// The name and picture a person goes by everywhere.
@@ -94,6 +107,22 @@ impl Node {
         self.after_keep(name)
     }
 
+    /// Tells this person's other devices what this one is called.
+    pub fn note_machine(&mut self) {
+        let ready = |p: &crate::node::Place| p.room.is_in() && p.rests.is_none_or(|t| t <= std::time::Instant::now());
+        if self.places.get(&self.account.own).is_some_and(ready) && self.account.bot.is_none() {
+            let m = (self.machine.name.clone(), self.machine.system.clone());
+            if let Err(e) = self.keep(&machine_name(&self.me.device), Some(&m)) {
+                tracing::debug!("the other devices don't hear what this one is called: {e}");
+            }
+        }
+    }
+
+    /// What one of this person's devices is called, and what it runs on.
+    pub fn machine_of(&self, d: &Hash) -> Option<(String, String)> {
+        self.keeps.get(&machine_name(d))
+    }
+
     /// Another device of this person noted something.
     pub fn take_keep(&mut self, name: &str, at: Moment, value: Option<Vec<u8>>) -> Res {
         if self.keeps.put(name, at, value) {
@@ -117,6 +146,7 @@ impl Node {
     fn after_keep(&mut self, name: &str) -> Res {
         let (kind, rest) = name.split_once('/').unwrap_or((name, ""));
         match kind {
+            CODE_SAVED | "device" => self.dirty.me = true,
             "me" => {
                 self.dirty.me = true;
                 self.dirty.everyone = true;
@@ -135,6 +165,9 @@ impl Node {
                 self.dirty.everyone = true;
                 self.dirty.requests = true;
                 self.dirty.chats.extend(self.places.keys());
+                if let Some(who) = hash(rest) {
+                    self.hub.hush(&who, self.is_blocked(&who) || self.is_hushed(&who));
+                }
             }
             "verified" | "name" => self.dirty.everyone = true,
             "tell" => self.dirty.rooms.extend(hash(rest)),
@@ -167,7 +200,7 @@ impl Node {
             Pick::Letter => Icon::Letter,
             Pick::Preset(n) => Icon::Preset(n),
             Pick::Same => old,
-            Pick::Data(b) => Icon::File(files::seal_bytes(&self.dir, &b, "picture.png")?),
+            Pick::Data(b) => Icon::File(files::seal_picture(&self.dir, &b, "picture.png")?),
         })
     }
 
@@ -228,7 +261,7 @@ impl Node {
 
     /// Makes the list of a room agree with this person's own list of devices.
     pub fn bring_devices(&mut self, id: &Hash) {
-        let (Some(own), Some(list)) = (self.list(&self.account.own), self.list(id)) else { return };
+        let Some(list) = self.list(id) else { return };
         let there = list.members.get(&self.me.id).map(|m| &m.devices);
         let Some(there) = there.filter(|d| d.contains_key(&self.me.device) && !self.new_key) else { return };
         for mut c in self.own_cards() {
@@ -239,8 +272,7 @@ impl Node {
             if let Some((_, at)) = list.last.get(&d).filter(|(_, at)| *at >= c.what.made) {
                 // It went when this person left or was removed, and an old card doesn't bring it back, because anyone could
                 // show one. A device that was taken off by itself stays off.
-                let off = list.events.iter().any(|e| matches!(e.did, Did::DeviceGone { device, .. } if device == d));
-                let Some(s) = self.secrets().ok().filter(|_| !off) else { continue };
+                let Some(s) = self.secrets().ok().filter(|_| !list.off.contains_key(&d)) else { continue };
                 c = Signed::new(&s.key(), Use::Device, DeviceCard { made: self.now.max(at + 1), ..c.what });
             }
             if let Err(e) = self.act(id, Act::Device(Box::new(c))) {
@@ -248,27 +280,71 @@ impl Node {
             }
         }
         // One that was taken off while nobody here knew of it.
-        for d in there.keys().filter(|d| own.last.contains_key(*d) && own.device(d).is_none()) {
-            let Ok(s) = self.secrets() else { return };
-            let card = DeviceGone { person: self.me.id, device: *d, made: self.now };
-            let _ = self.act(id, Act::DeviceGone { card: Signed::new(&s.key(), Use::Device, card), last: None });
+        for d in there.keys() {
+            let Some((card, moved)) = self.off_in(&self.account.own, d).map(|(c, m)| (c.clone(), m)) else { continue };
+            // Its own word that it goes on with a new key only counts from itself, unless the card says so.
+            let card = match self.secrets() {
+                _ if !moved || card.what.made < 0 => card,
+                Ok(s) => Signed::new(&s.key(), Use::Device, DeviceGone { made: -self.now, ..card.what }),
+                Err(_) => continue,
+            };
+            let _ = self.act(id, Act::DeviceGone { card, last: None });
         }
+    }
+
+    /// The card that took one of this person's devices off in a room, and whether it only goes on with a new key.
+    fn off_in(&self, room: &Hash, device: &Hash) -> Option<(&Signed<DeviceGone>, bool)> {
+        let r = &self.places.get(room)?.room;
+        let off = r.list().off.get(device)?;
+        let card = r.members().gone_card(&off.change)?;
+        (card.what.person == self.me.id).then_some((card, off.moved))
+    }
+
+    /// The same, if it was really taken away.
+    fn removed_in(&self, room: &Hash, device: &Hash) -> Option<&Signed<DeviceGone>> {
+        self.off_in(room, device).filter(|o| !o.1).map(|o| o.0)
+    }
+
+    /// Whether this person removed a device of theirs, as far as this device knows.
+    pub fn is_off(&self, device: &Hash) -> bool {
+        self.places.keys().any(|id| self.removed_in(id, device).is_some())
+    }
+
+    /// Takes one of this person's devices off the list of a room, or makes sure that it never gets on it.
+    pub fn take_off(&mut self, room: &Hash, card: Signed<DeviceGone>) -> Res {
+        let done = self.removed_in(room, &card.what.device).is_some();
+        let Some(p) = self.places.get(room).filter(|_| !done) else { return Ok(()) };
+        let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == card.what.device);
+        self.act(room, Act::DeviceGone { card, last }).map(|_| ())
+    }
+
+    /// A device that this person removed in one room is removed everywhere, and first of all from their own list. After a
+    /// recovery the new device has a list of its own that never had the lost one on it, so the rooms have to tell. Says
+    /// whether it was this device, which is signed out then.
+    pub fn heed_removals(&mut self, room: &Hash) -> Res<bool> {
+        let Some(p) = self.places.get(room) else { return Ok(false) };
+        let off: Vec<Hash> = p.room.list().off.keys().copied().collect();
+        let own = self.account.own;
+        for d in off {
+            let Some(card) = self.removed_in(room, &d).cloned() else { continue };
+            if d == self.me.device {
+                self.tell(Event::TakenOff);
+                self.signed_out()?;
+                return Ok(true);
+            }
+            if *room != own {
+                self.take_off(&own, card)?;
+            }
+        }
+        Ok(false)
     }
 
     /// Whether this device's own key took itself off the list of a room. This device didn't, or it would have another key
     /// by now, so another copy of its files has gone on with a new one: a clone, or what an old disk image replaced.
     pub fn is_retired(&self, room: &Hash) -> bool {
-        let Some(p) = self.places.get(room) else { return false };
         let me = self.me.device;
-        let list = p.room.list();
-        let gone = |d: &Did| matches!(d, Did::DeviceGone { device, .. } if *device == me);
-        list.device(&me).is_none()
-            && list.members.contains_key(&self.me.id)
-            && list
-                .events
-                .iter()
-                .rfind(|e| gone(&e.did))
-                .is_some_and(|e| p.room.members().get(&e.id).is_some_and(|c| c.change.by == me))
+        let there = self.list(room).is_some_and(|l| l.device(&me).is_none() && l.members.contains_key(&self.me.id));
+        there && self.off_in(room, &me).is_some_and(|o| o.1)
     }
 
     /// Takes a room off this device, with everything in it.
@@ -308,6 +384,12 @@ impl Node {
         self.account.own = *new;
         self.account.save(&self.store)?;
         self.drop_place(&old)?;
+        // The other group may not know yet which devices were removed.
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            if self.heed_removals(&id)? {
+                return Ok(());
+            }
+        }
         self.dirty.me = true;
         Ok(())
     }

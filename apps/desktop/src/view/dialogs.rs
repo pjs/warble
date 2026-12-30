@@ -26,7 +26,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Search(s) => super::search::search(a, s),
         Dlg::New { join, name, icon, link } => new(a, *join, name, icon, link),
         Dlg::JoinAs { door, name, face, step } => join_as(a, door, name, face, *step),
-        Dlg::Waiting { room, names, admin, long } => waiting(room, names, *admin, *long),
+        Dlg::Waiting { room, names, admin } => waiting(a, room, names, *admin),
         Dlg::Invite { room, history, all, fresh } => invite(a, room, *history, *all, *fresh),
         Dlg::Side { room, side: of, name } => side(a, room, of.as_ref(), name),
         Dlg::Switch(to) => switch(a, Some(to), None),
@@ -69,6 +69,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::BotLog { id } => bots::log(a, id),
         Dlg::BotGone { id } => bots::gone(a, id),
         Dlg::RunAs => bots::run_as(a),
+        Dlg::StopBeingBot => bots::stop_being(a),
     };
     Some(e.key(d.name()))
 }
@@ -121,10 +122,12 @@ impl Foot {
 
     pub fn ok(self, d: Dialog, label: String, f: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
         let skip = self.skip.unwrap_or_else(|| act(|a, _| a.shut()));
-        let ok = btn(self.class, label).attr("id", "ok").disabled(self.off).click(f);
+        // They have names of their own, so that neither takes over the colors of something that was in its place before.
+        let ok = btn(self.class, label).key("ok").attr("id", "ok").disabled(self.off).click(f);
         // Enter says yes, but never to something that can't be undone.
         let ok = if self.class == "p" && !self.off { ok.attr("data-first", "1") } else { ok };
-        d.foot(self.left).foot(span("f1")).foot(btn("g", self.no).click(move |a, c| skip(a, c))).foot(ok).show()
+        let no = btn("g", self.no).key("no").click(move |a, c| skip(a, c));
+        d.foot(self.left).foot(span("f1").key("rest")).foot(no).foot(ok).show()
     }
 }
 
@@ -337,7 +340,9 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         )
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
     if step == 1 {
+        let strange = a.waiting.as_ref().is_some_and(|w| w.strange);
         return d
+            .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
             .foot(span("spin"))
             .foot(span("t2 f1").kid(t!("Looking for someone in the room")))
             .foot(btn("g", t!("Cancel")).click(|a, _| {
@@ -349,7 +354,14 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
     Foot::new().off(name.trim().is_empty()).ok(d, t!("Join room"), |a, _| a.join_room())
 }
 
-fn waiting(room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
+/// It goes on looking all the same, because they may update while it does.
+fn other_version() -> String {
+    t!("Someone is there, but their version of Warble doesn’t fit yours. Update Warble on both computers.")
+}
+
+fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
+    let long = a.waiting.as_ref().and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
+    let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
     let title = if !admin {
         t!("Waiting for a member to let you in")
     } else if names.is_empty() {
@@ -358,7 +370,13 @@ fn waiting(room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
         t!("Waiting for {names} to let you in", names = either(names))
     };
     dialog(room, 420.0)
-        .sub(if admin { t!("An admin has to let you in.") } else { t!("Nobody from this room is online yet.") })
+        .sub(if admin {
+            t!("An admin has to let you in.")
+        } else if strange {
+            other_version()
+        } else {
+            t!("Nobody from this room is online yet.")
+        })
         .icon(door_face(room))
         .kid(
             div("box row").css("padding:14px 16px;gap:14px;margin-top:6px").kid(span("spin")).kid(
@@ -789,10 +807,14 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
 fn block(a: &App, u: &Id) -> El<App> {
     let n = a.name(u);
     let who = u.clone();
-    let d = dialog(t!("Block {name}?", name = n), 440.0).sub(t!(
-        "You won’t see or hear {name} anywhere, and they can’t message you. They aren’t told. In rooms you share they can still see and hear you.",
+    let mut text = t!(
+        "You won’t see or hear {name} anywhere, or get their messages, unless you unblock them. They aren’t told. In rooms you share they can still see and hear you.",
         name = n
-    ));
+    );
+    if a.people.values().any(|p| p.bot.as_ref().is_some_and(|b| b.owner == *u)) {
+        text = format!("{text} {}", t!("Their bots are blocked, too."));
+    }
+    let d = dialog(t!("Block {name}?", name = n), 440.0).sub(text);
     Foot::new().danger().ok(d, t!("Block"), move |a, _| {
         a.shut();
         a.block(&who);
@@ -817,6 +839,22 @@ fn delete_message(a: &App, chat: &Id, msg: &Id) -> El<App> {
     })
 }
 
+/// The next picture of the chat, or the one before.
+fn beside(a: &App, back: bool) -> Option<(Id, usize)> {
+    let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return None };
+    let all = a.chat(chat)?.msgs.iter().flat_map(|m| m.files.iter().enumerate().map(move |(i, f)| (&m.id, i, f)));
+    let shown = all.filter(|(.., f)| matches!(f, Att::Picture(f) if f.picture.is_some()));
+    let all: Vec<(&Id, usize)> = shown.map(|(m, i, _)| (m, i)).collect();
+    let now = all.iter().position(|(m, i)| *m == msg && i == at)?;
+    let to = if back { now.checked_sub(1)? } else { now + 1 };
+    all.get(to).map(|(m, i)| ((*m).clone(), *i))
+}
+
+fn turn_image(a: &mut App, back: bool) {
+    let Some(to) = beside(a, back) else { return };
+    dlg!(a, Dlg::Image { msg, at, .. } => (*msg, *at) = to);
+}
+
 fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
     let Some(m) = a.chat(chat).and_then(|c| c.msg(msg)) else { return div("") };
     let Some(Att::Picture(f)) = m.files.get(at) else { return div("") };
@@ -827,14 +865,38 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
     let width = (a.size.0 * 0.86).min(1080.0).min((a.size.1 - 140.0) * ratio);
     // The line above it has room for its words, however narrow the picture is.
     let whole = width.max((a.size.0 * 0.86).min(420.0));
+    // At the edges of the window, where they stay however wide the pictures are.
+    let aside = 14.0 - (a.size.0 - whole) / 2.0;
+    let turn = |back: bool| {
+        let (icon, what) =
+            if back { ("chevron-left", t!("Previous picture")) } else { ("chevron-right", t!("Next picture")) };
+        let none = beside(a, back).is_none();
+        button("vb turn")
+            .css(format!("{}:{aside}px", if back { "left" } else { "right" }))
+            .disabled(none)
+            .label(what.clone())
+            .tip(what)
+            .kid(ic(icon, 22.0))
+            .click(move |a, _| turn_image(a, back))
+    };
+    let more = beside(a, true).is_some() || beside(a, false).is_some();
     div("scrim").css("background:rgba(12,12,11,.88);padding:0").on(On::Down, |a, _| a.shut()).kid(
         div("")
             .role("dialog")
             .label(f.name.clone())
             .attr("id", "dialog")
             .attr("tabindex", "-1")
-            .css(format!("width:{whole}px;color:#fff;outline:none"))
+            .css(format!("position:relative;width:{whole}px;color:#fff;outline:none"))
             .on(On::Down, |_, _| {})
+            .on(On::Key, |a, c| {
+                let back = match c.key() {
+                    Some(Key::Left) => true,
+                    Some(Key::Right) => false,
+                    _ => return,
+                };
+                c.take();
+                turn_image(a, back);
+            })
             .kid(
                 div("row")
                     .css("gap:10px;padding-bottom:12px")
@@ -861,7 +923,8 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
                          border-radius:var(--r3);overflow:hidden"
                     ))
                     .kid(f.picture.as_ref().map(|p| still(p, "scene"))),
-            ),
+            )
+            .kids(more.then(|| [turn(true), turn(false)]).into_iter().flatten()),
     )
 }
 
@@ -905,13 +968,20 @@ fn talk_commands() -> El<App> {
 /// Windows hides the keyboard from ordinary apps while a game runs as administrator. Warble itself never runs that way.
 fn talk_helper(a: &App, game: Option<&str>) -> El<App> {
     let title = match game {
-        Some(g) => t!("{game} hides your talk key", game = g),
+        Some(g) if a.prefs.push => t!("{game} hides your talk key", game = g),
+        Some(g) => t!("{game} hides your shortcuts", game = g),
         None => t!("Set up the talk key helper"),
     };
     if !a.admin {
-        let text = t!(
-            "This game runs as administrator, so Windows keeps your keys from Warble. Only an administrator’s account can get around that, and yours isn’t one. In games like this, let Warble listen for your voice instead."
-        );
+        let text = if a.prefs.push {
+            t!(
+                "This game runs as administrator, so Windows keeps your keys from Warble. Only an administrator’s account can get around that, and yours isn’t one. In games like this, let Warble listen for your voice instead."
+            )
+        } else {
+            t!(
+                "Windows keeps your keys from Warble there, because this game runs as administrator. Only an administrator’s account can get around that, and yours isn’t one."
+            )
+        };
         return dialog(title, 440.0).sub(text).foot(btn("p", t!("OK")).attr("id", "ok").click(|a, _| a.shut())).show();
     }
     let text = if game.is_some() {
@@ -968,13 +1038,15 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
         |a, k| dlg!(a, Dlg::Share { kind, at, .. } => { *kind = k; *at = 0; }),
     );
     let cards = list.iter().enumerate().map(|(i, s)| {
-        let on = i == at;
+        let on = i == at && !s.gone;
         let ring = if on { "inset 0 0 0 2px var(--t1)" } else { "inset 0 0 0 1px transparent" };
         button("")
             .key(s.id.clone())
             .role("radio")
             .attr("aria-checked", on.to_string())
             .css(format!("border-radius:var(--r3);padding:5px;box-shadow:{ring}"))
+            .css_if(s.gone, "opacity:.4")
+            .disabled(s.gone)
             .kid(
                 div("")
                     .css("aspect-ratio:16/9;border-radius:8px;overflow:hidden;position:relative;box-shadow:0 0 0 1px var(--line);background:#0e0e0d")
@@ -988,7 +1060,7 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
                     }),
             )
             .kid(div("el b5").css("padding:7px 4px 0").kid(s.title.clone()))
-            .kid(div("xs t3").css("padding:0 4px 4px").kid(s.about.clone()))
+            .kid(div("xs t3").css("padding:0 4px 4px").kid(if s.gone { t!("Closed") } else { s.about.clone() }))
             .click(move |a, c| {
                 dlg!(a, Dlg::Share { at, .. } => *at = i);
                 if c.clicks > 1 {
@@ -1029,7 +1101,7 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
         .foot(span("f1"))
         .foot(how)
         .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
-        .foot(btn("p", t!("Share")).disabled(at >= list.len()).click(|a, _| a.start_share()))
+        .foot(btn("p", t!("Share")).disabled(list.get(at).is_none_or(|s| s.gone)).click(|a, _| a.start_share()))
         .show()
 }
 
@@ -1582,7 +1654,8 @@ fn address() -> El<App> {
 }
 
 fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
-    let first = pass.is_none() && !a.code_saved;
+    let first = a.code_here && !a.code_saved;
+    let lost = !a.code_here && !a.code_saved;
     let weak = pass.is_some_and(|p| p.chars().count() < LONG);
     let opts = div("opts")
         .kid(
@@ -1596,16 +1669,19 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
                     dlg!(a, Dlg::Export { history, .. } => *history = on);
                 })),
         )
-        .kid(div("li").kid(div("lt").kid(div("").kid(t!("Unlock it with")))).kid(seg(
-            &pass.is_some(),
-            vec![(false, t!("Recovery code"), None), (true, t!("Passphrase"), None)],
-            t!("Unlock it with"),
-            |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(String::new)),
-        )));
+        .kid((!lost).then(|| {
+            div("li").kid(div("lt").kid(div("").kid(t!("Unlock it with")))).kid(seg(
+                &pass.is_some(),
+                vec![(false, t!("Recovery code"), None), (true, t!("Passphrase"), None)],
+                t!("Unlock it with"),
+                |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(String::new)),
+            ))
+        }));
     let d =
         dialog(t!("Export a backup"), 460.0).sub(t!("An encrypted file of your identity, rooms and people.")).kid(opts);
-    // A code nobody has written down can't open anything, so saving it comes first. Afterwards this comes back.
-    let d = if let Some(p) = pass {
+    // The backup doesn't hold the code, and one that nobody has written down can't open anything. So saving it comes first,
+    // and afterwards this comes back.
+    let d = if let Some(p) = pass.filter(|_| !first) {
         let hint = if p.is_empty() {
             t!("Four or more random words work well.")
         } else if weak {
@@ -1642,13 +1718,13 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
         )
     } else {
         d.kid(para("hint").key("code").kid(if first {
-            t!("You haven’t saved your recovery code yet. Save it first, or you won’t be able to open this file.")
+            t!("You haven’t saved your recovery code yet. Save it first, because the backup doesn’t contain it.")
         } else {
             t!("You’ll need your 24 words to open this file.")
         }))
     };
     let label = if first { t!("Save recovery code") } else { t!("Save file") };
-    Foot::new().off(weak).ok(d, label, move |a, c| {
+    Foot::new().off(weak && !first).ok(d, label, move |a, c| {
         if first {
             let back = a.dlg.clone();
             return a.ask(c, Dlg::recovery(back));
@@ -1694,7 +1770,8 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
             ))
             .kid(bad.then(|| div("hint badt").css("margin-top:6px").kid(t!("That doesn’t open this file.")))),
     );
-    Foot::new().off(pass.trim().is_empty()).ok(d, t!("Open backup"), |a, _| a.import())
+    let d = if a.opening { d.foot(span("spin")) } else { d };
+    Foot::new().off(pass.trim().is_empty() || a.opening).ok(d, t!("Open backup"), |a, _| a.import())
 }
 
 fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
@@ -1749,7 +1826,9 @@ fn old(a: &App, room: &Id) -> El<App> {
 }
 
 fn quit(a: &App) -> El<App> {
-    let text = if a.voice.is_some() || a.call.is_some() {
+    let text = if let (crate::app::View::Setup, Some((bot, _))) = (a.view, &a.filled.running) {
+        t!("{name} is offline until you open it again.", name = a.name(bot))
+    } else if a.voice.is_some() || a.call.is_some() {
         t!("You’ll leave voice, and friends can’t reach you until you open it again.")
     } else {
         t!("Friends can’t reach you until you open it again.")

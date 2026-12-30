@@ -42,6 +42,9 @@ pub enum On {
     /// The element has another size than before.
     Size,
     Scroll,
+    /// A list gets close to its end, or away from it, for whatever reason. It is also told where it starts out.
+    /// [`Cx::scroll`] says how far it is.
+    End,
     Focus,
     Blur,
     /// Something that is dragged is over the element, or is let go there. It is named by [`Cx::text`].
@@ -210,6 +213,8 @@ pub struct El<S> {
     pub inert: bool,
     /// Stays scrolled to the end while it is there.
     pub stick: bool,
+    /// More comes after its end, so that is no place to stay at.
+    pub open: bool,
     /// The size a drawing has unless the sheet says otherwise.
     pub size: Option<(f32, f32)>,
     pub anchor: Option<Anchor>,
@@ -275,6 +280,7 @@ impl<S> El<S> {
             disabled: false,
             inert: false,
             stick: false,
+            open: false,
             size: None,
             anchor: None,
         }
@@ -369,6 +375,11 @@ impl<S> El<S> {
 
     pub fn stick(mut self) -> Self {
         self.stick = true;
+        self
+    }
+
+    pub fn open_if(mut self, yes: bool) -> Self {
+        self.open = yes;
         self
     }
 

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -158,7 +158,7 @@ impl Chain {
             if *a == 0 {
                 return None;
             }
-            hi = a - 1;
+            hi = hi.min(a - 1);
         }
         (hi >= self.floor).then_some((self.floor, hi))
     }
@@ -212,14 +212,23 @@ fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool,
 
 const OP: &str = "SELECT hash, link, body, shows, seen, reached FROM op";
 
+/// SQLCipher gets itself ready with the first database. Another one that is opened meanwhile would find it half ready
+/// and fail, so the first one is opened alone.
+fn wake() {
+    static AWAKE: Once = Once::new();
+    AWAKE.call_once(|| drop(Connection::open_in_memory()));
+}
+
 impl Store {
     /// Opens the database, or makes a new one.
     pub fn open(path: &Path, key: &[u8; 32]) -> Result<Self> {
+        wake();
         Self::ready(Connection::open(path)?, key)
     }
 
     /// One that lives in memory only, for tests.
     pub fn in_memory() -> Result<Self> {
+        wake();
         Self::ready(Connection::open_in_memory()?, &[0; 32])
     }
 
@@ -246,6 +255,8 @@ impl Store {
             1 => {}
             _ => return Err(StoreError::Damaged),
         }
+        // It is asked all the time when the next message may show, and with years of them that has to be quick.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
         Ok(Self { db })
     }
 
@@ -320,6 +331,23 @@ impl Store {
         Ok(here.is_none())
     }
 
+    /// Gives back the room on the disk that isn't needed any more.
+    pub fn shrink(&self) -> Result<()> {
+        Ok(self.db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?)
+    }
+
+    /// Loses an operation without a trace. Tests use this.
+    pub fn lose(&self, room: i64, h: &Hash) -> Result<()> {
+        self.db.execute("DELETE FROM op WHERE room = ? AND hash = ?", params![room, &h.0[..]])?;
+        Ok(())
+    }
+
+    /// Keeps the database from growing, which is what a full disk does to it. Tests use this.
+    pub fn set_full(&self, full: bool) -> Result<()> {
+        let most: i64 = if full { 1 } else { 0xffff_fffe };
+        Ok(self.db.query_row(&format!("PRAGMA max_page_count = {most}"), [], |_| Ok(()))?)
+    }
+
     /// Notes that no file is here, for a database that came without them.
     pub fn set_files_away(&self) -> Result<()> {
         self.db.execute("UPDATE file SET here = 0", [])?;
@@ -335,9 +363,11 @@ impl Store {
             return f();
         }
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(StoreError::from)?;
-        let r = f();
-        let end = if r.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        self.db.execute_batch(end).map_err(StoreError::from)?;
+        let r = f().and_then(|t| Ok(self.db.execute_batch("COMMIT").map(|()| t).map_err(StoreError::from)?));
+        // The database takes everything back by itself after some failures, but not after all of them.
+        if r.is_err() && !self.db.is_autocommit() {
+            self.db.execute_batch("ROLLBACK").map_err(StoreError::from)?;
+        }
         r
     }
 
@@ -374,7 +404,7 @@ impl Store {
         let mut out = vec![];
         for r in rows {
             let (n, v) = r?;
-            out.push((n[prefix.len()..].to_owned(), unpack(&v)?));
+            out.push((n, unpack(&v)?));
         }
         Ok(out)
     }
@@ -415,15 +445,25 @@ impl Store {
     // ---- who is in a room, and its keys ----
 
     pub fn save_change(&self, room: i64, c: &SignedChange) -> Result<()> {
-        let mut q = self.db.prepare_cached("INSERT OR IGNORE INTO change VALUES (?, ?, ?)")?;
+        // One that couldn't be read here may come again from the others.
+        let mut q = self.db.prepare_cached("REPLACE INTO change VALUES (?, ?, ?)")?;
         q.execute(params![room, &c.id().0[..], pack(c)])?;
         Ok(())
     }
 
-    pub fn changes(&self, room: i64) -> Result<Vec<SignedChange>> {
+    /// The changes of a room, and how many more there are that this version can't read. One of those doesn't take the room
+    /// away: the others still have it, and it stays here for a version that can.
+    pub fn changes(&self, room: i64) -> Result<(Vec<SignedChange>, usize)> {
         let mut q = self.db.prepare_cached("SELECT data FROM change WHERE room = ? ORDER BY rowid")?;
         let rows = q.query_map([room], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|r| Ok(unpack(&r?)?)).collect()
+        let (mut all, mut other) = (vec![], 0);
+        for r in rows {
+            match unpack(&r?) {
+                Ok(c) => all.push(c),
+                Err(_) => other += 1,
+            }
+        }
+        Ok((all, other))
     }
 
     pub fn save_group(&self, room: i64, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
@@ -528,6 +568,36 @@ impl Store {
         rows.map(|r| r.map_err(StoreError::from).and_then(|(d, c)| Ok((d, unpack(&c)?)))).collect()
     }
 
+    /// The chains as they really are here, if any claims more or less than that. A write that failed can have left one
+    /// that does, and then nobody would ever be asked for what is missing.
+    pub fn mended(&self, room: i64, chains: &HashMap<Hash, Chain>) -> Result<Vec<(Hash, Chain)>> {
+        let mut q =
+            self.db.prepare_cached("SELECT device, count(DISTINCT place) FROM op WHERE room = ? GROUP BY device")?;
+        let rows = q.query_map([room], |r| Ok((hash(r, 0)?, r.get::<_, i64>(1)?)))?;
+        let here: HashMap<Hash, i64> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut out = vec![];
+        for (d, c) in chains {
+            let claimed: u64 = c.parts.iter().map(|(a, b)| b - a + 1).sum();
+            if here.get(d).copied().unwrap_or(0) as u64 == claimed {
+                continue;
+            }
+            let mut new = Chain { parts: vec![], ..c.clone() };
+            let mut q =
+                self.db.prepare_cached("SELECT DISTINCT place FROM op WHERE room = ? AND device = ? ORDER BY place")?;
+            for p in q.query_map(params![room, &d.0[..]], |r| r.get::<_, u64>(0))? {
+                let p = p?;
+                new.add(p, p);
+            }
+            if new.end() != c.end() {
+                let top = new.end().map(|e| self.at_place(room, d, e)).transpose()?.flatten();
+                (new.top, new.at) = top.map_or((None, Moment::default()), |(h, l)| (Some(h), l.at));
+                new.sig = None;
+            }
+            out.push((*d, new));
+        }
+        Ok(out)
+    }
+
     /// Saves an operation. Gives back whether it is new here.
     pub fn save_op(&self, room: i64, item: &Item, shows: i64, seen: bool, reached: bool) -> Result<bool> {
         let (l, h) = (&item.link, item.link.hash());
@@ -627,6 +697,24 @@ impl Store {
     pub fn next_show(&self, now: i64) -> Result<Option<i64>> {
         let mut q = self.db.prepare_cached("SELECT min(shows) FROM op WHERE shows > ?")?;
         Ok(q.query_row([now], |r| r.get(0))?)
+    }
+
+    /// What was shown by a moment goes on showing, although the clock was set back since.
+    pub fn keep_shown(&self, was: i64, now: i64) -> Result<()> {
+        self.db.execute("UPDATE op SET shows = ?2 WHERE shows > ?2 AND shows <= ?1", params![was, now])?;
+        Ok(())
+    }
+
+    /// Shows what waits only because this computer's clock was ahead when it came. What was sent faster than anyone types
+    /// goes on waiting, unless `all` of it may show, and so does what is dated later than `ahead`. That never holds for
+    /// what this device said itself.
+    pub fn show_now(&self, room: i64, me: &Hash, now: i64, ahead: i64, all: bool) -> Result<()> {
+        let mut q = self.db.prepare_cached(
+            "UPDATE op SET shows = ?2 WHERE shows > ?2 AND room = ?1
+             AND (device = ?3 OR ms <= ?4 AND (?5 OR shows <= ms + 60000))",
+        )?;
+        q.execute(params![room, now, &me.0[..], ahead, all])?;
+        Ok(())
     }
 
     pub fn set_seen(&self, room: i64, hashes: &[Hash]) -> Result<()> {
@@ -755,10 +843,11 @@ impl Store {
     }
 
     /// The newest message of a room.
-    pub fn newest(&self, room: i64) -> Result<Moment> {
-        let mut q =
-            self.db.prepare_cached("SELECT ms, tick FROM op WHERE room = ? ORDER BY ms DESC, tick DESC LIMIT 1")?;
-        let m = q.query_row([room], |r| Ok(Moment { ms: r.get(0)?, tick: r.get(1)? })).optional()?;
+    pub fn newest(&self, room: i64, most: i64) -> Result<Moment> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT ms, tick FROM op WHERE room = ? AND ms <= ? ORDER BY ms DESC, tick DESC LIMIT 1")?;
+        let m = q.query_row([room, most], |r| Ok(Moment { ms: r.get(0)?, tick: r.get(1)? })).optional()?;
         Ok(m.unwrap_or_default())
     }
 
@@ -901,6 +990,21 @@ mod tests {
         assert_eq!(s.unseen(r, 5).unwrap().len(), 2);
         s.drop_room(r).unwrap();
         assert!(s.rooms().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nothing_shown_is_hidden_again() {
+        const DAY: i64 = 86_400_000;
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        for (n, at) in [1, 6, 8].iter().enumerate() {
+            assert!(s.save_op(r, &item(n as u64, at * DAY, &What::text("hi")), at * DAY, false, false).unwrap());
+        }
+        let shown = |now: i64| s.unseen(r, now).unwrap().len();
+        assert_eq!((shown(7 * DAY), shown(4 * DAY)), (2, 1));
+        // On the seventh day the clock is set back by three. What is from the eighth still waits for it.
+        s.keep_shown(7 * DAY, 4 * DAY).unwrap();
+        assert_eq!((shown(4 * DAY), shown(7 * DAY), shown(8 * DAY)), (2, 2, 3));
     }
 
     #[test]

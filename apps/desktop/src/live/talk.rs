@@ -22,6 +22,7 @@ use crate::app::{App, Net, dm};
 use crate::dialog::Dlg;
 use crate::model::{Att, Id, ME, Play, Shareable, Source, Tube};
 use crate::t;
+use crate::view::streams::At;
 
 /// How often the rings around faces are looked at, in seconds.
 const BEAT: f64 = 1.0 / 15.0;
@@ -46,6 +47,11 @@ pub struct Coming {
     news: Vec<warble_screen::News>,
 }
 
+/// The smallest size that still has enough lines for a picture this tall, also where a point is one and a half pixels.
+fn fitting(sizes: &[u32], tall: f32) -> u8 {
+    sizes.iter().rposition(|s| *s as f32 >= tall * 1.5).unwrap_or(0) as u8
+}
+
 fn name_of(q: &str) -> Quality {
     match q {
         "Smooth" => Quality::Smooth,
@@ -58,15 +64,21 @@ fn name_of(q: &str) -> Quality {
 /// How long the list of what can be shared stands before it is made anew.
 const LOOK: f64 = 2.5;
 
-/// Keeps what was listed before where it was, and picks the same thing again. Something else never takes the place of
-/// what was picked: once that has closed, nothing is.
-fn in_place(old: &[Shareable], new: &mut [Shareable], dlg: Option<&mut Dlg>) {
-    new.sort_by_key(|n| old.iter().position(|o| o.id == n.id).unwrap_or(usize::MAX));
-    let Some(Dlg::Share { kind, at, .. }) = dlg else { return };
-    let of = |l: &[Shareable]| l.iter().filter(|s| s.kind == *kind).map(|s| s.id.clone()).collect::<Vec<_>>();
-    if let Some(id) = of(old).get(*at) {
-        *at = of(new).iter().position(|n| n == id).unwrap_or(usize::MAX);
+/// Keeps everything where it was while someone picks from the list, or a click could share another window than the one
+/// that was there a moment ago. What has closed leaves its place empty, and can't be picked any more.
+fn in_place(old: &[Shareable], new: Vec<Shareable>, dlg: Option<&mut Dlg>) -> Vec<Shareable> {
+    let Some(Dlg::Share { kind, at, .. }) = dlg else { return new };
+    let mut new: Vec<Option<Shareable>> = new.into_iter().map(Some).collect();
+    let mut out: Vec<Shareable> = Vec::with_capacity(new.len());
+    for o in old {
+        let still = new.iter_mut().find(|n| n.as_ref().is_some_and(|n| n.id == o.id && n.kind == o.kind));
+        out.push(still.and_then(Option::take).unwrap_or_else(|| Shareable { gone: true, ..o.clone() }));
     }
+    out.extend(new.into_iter().flatten());
+    if out.iter().filter(|s| s.kind == *kind).nth(*at).is_some_and(|s| s.gone) {
+        *at = usize::MAX;
+    }
+    out
 }
 
 impl Live {
@@ -148,22 +160,30 @@ impl Live {
                     if now.is_empty() {
                         a.no_device(mic);
                     } else {
-                        a.unplugged(&was, mic);
+                        a.unplugged(&was, &now, mic);
                     }
                 }
             }
-            News::Back { .. } => a.toasts.retain(|t| t.icon != Some("headphone-off")),
+            News::Back { mic, .. } => {
+                a.instead[usize::from(mic)].clear();
+                a.toasts.retain(|t| t.icon != Some("headphone-off"));
+            }
             News::Blocked(yes) => {
+                if !yes && matches!(a.dlg, Some(crate::dialog::Dlg::MicBlocked)) {
+                    a.shut();
+                }
                 if std::mem::replace(&mut a.mic_blocked, yes) && !yes {
                     a.toast(t!("Your mic works again")).icon = Some("mic");
                 }
             }
-            News::TalksMuted => {
-                let warn = a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
-                if warn && !a.talking_muted {
+            News::Fails(true) if a.voice.is_some() || a.call.is_some() => a.no_device(true),
+            News::Fails(_) => a.toasts.retain(|t| t.icon != Some("headphone-off")),
+            News::TalksMuted(yes) => {
+                a.talking_muted = yes && a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
+                // Once is enough until they are muted anew.
+                if a.talking_muted && !std::mem::replace(&mut self.warned, true) {
                     self.play(Sound::Muted);
                 }
-                a.talking_muted = warn;
             }
         }
     }
@@ -234,6 +254,7 @@ impl Live {
             let was = self.said.voice.is_some() || self.said.call.is_some();
             let new_call = self.said.call != call;
             self.said.asked_at = a.now;
+            a.hush_all();
             match (&a.voice, &call) {
                 (Some(v), _) => {
                     if let Some(room) = self.ids.hash(&v.room) {
@@ -347,21 +368,14 @@ impl Live {
             let at = sizes.iter().position(|s| *s <= l).unwrap_or(usize::from(last));
             return (at as u8).min(last);
         }
+        if a.full.as_ref() == Some(u) {
+            return 0;
+        }
         let popped = a.pops.iter().any(|(p, _)| p == u);
-        let big = a.full.as_ref() == Some(u) || a.large.as_ref() == Some(u) || a.wide && a.watch.len() < 3;
-        let focus = a.grid.as_ref().and_then(|g| g.focus.as_ref());
-        let level = if big || focus == Some(u) {
-            0
-        } else if popped {
-            1
-        } else {
-            match a.watch.len() {
-                0..=2 => 0,
-                3..=6 => 1,
-                _ => 2,
-            }
-        };
-        level.min(last)
+        let places = [(At::Pop, popped), (At::Window, a.grid.is_some()), (At::Panel, a.panel && !popped)];
+        let tall = |(at, there): (At, bool)| there.then(|| a.tiles.get(&(u.clone(), at)).copied()).flatten();
+        let Some(tall) = places.into_iter().filter_map(tall).reduce(f32::max) else { return 0 };
+        fitting(&sizes, tall).min(last)
     }
 
     /// The numbers of lines a stream comes in, the most first.
@@ -447,7 +461,9 @@ impl Live {
             return false;
         }
         self.beat = a.now + BEAT;
-        let mut changed = false;
+        self.warned &= a.mute;
+        let lasted = a.call.as_ref().and_then(|c| c.since).map(|since| (a.now - since) as i64);
+        let mut changed = std::mem::replace(&mut self.lasted, lasted) != lasted;
         let mut jumps = vec![];
         for (k, c) in &self.clips {
             if let Some(p) = a.playing.get_mut(k) {
@@ -471,9 +487,12 @@ impl Live {
         let (Some(voice), Some(phone)) = (&self.voice, &self.phone) else { return changed };
         let level = voice.level();
         if a.mic_test.is_some() {
-            a.mic_heard |= level > 0.25;
+            // Some microphones crackle when they start.
+            a.mic_heard |= level > 0.25 && a.now - a.mic_since > 0.4;
             changed |= a.mic_test.is_some_and(|l| (l - level).abs() > 0.01);
             a.mic_test = Some(level);
+            let silent = a.mic_silent().is_some();
+            changed |= std::mem::replace(&mut self.silent, silent) != silent;
         }
         a.mic_level = level;
         if a.voice.is_none() && a.call.is_none() {
@@ -546,7 +565,7 @@ impl Live {
             }
             let was: Vec<crate::model::Source> = a.sources.iter().map(|s| s.kind).collect();
             let mut screens = 0;
-            let mut new: Vec<Shareable> = l
+            let new: Vec<Shareable> = l
                 .into_iter()
                 .map(|f| {
                     screens += usize::from(f.kind == warble_screen::Kind::Screen);
@@ -570,11 +589,11 @@ impl Live {
                             p.read(&s).ok()?;
                             Some(warble_ui::Picture::pixels(p.width, p.height, p.rgba().ok()?))
                         }),
+                        gone: false,
                     }
                 })
                 .collect();
-            in_place(&a.sources, &mut new, a.dlg.as_mut());
-            a.sources = new;
+            a.sources = in_place(&a.sources, new, a.dlg.as_mut());
             // The first list opens where there is something to pick.
             if was.is_empty()
                 && let Some(Dlg::Share { kind, .. }) = &mut a.dlg
@@ -690,6 +709,17 @@ impl Live {
                 }
                 let Some(s) = &mut self.showing else { return };
                 s.small = small;
+                let s = s.clone();
+                if !s.layers.is_empty() {
+                    self.send(Do::Show(Some(s)));
+                }
+            }
+            warble_screen::News::Window => {
+                if let Some(s) = &mut a.share {
+                    s.stream.title = t!("Window");
+                }
+                let Some(s) = &mut self.showing else { return };
+                s.title = t!("Window");
                 let s = s.clone();
                 if !s.layers.is_empty() {
                     self.send(Do::Show(Some(s)));
@@ -815,6 +845,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_pictures_come_in_small_sizes() {
+        let sizes = [1080, 720, 360];
+        assert_eq!([210.0, 248.0, 480.0, 700.0, 1400.0].map(|h| fitting(&sizes, h)), [2, 1, 1, 0, 0]);
+        assert_eq!(fitting(&[720], 100.0), 0);
+        assert_eq!(fitting(&[], 100.0), 0);
+    }
+
+    #[test]
     fn what_was_picked_stays_picked() {
         let list = |ids: &[&str]| -> Vec<Shareable> {
             let one = |id: &&str| Shareable {
@@ -823,19 +861,25 @@ mod tests {
                 about: String::new(),
                 title: (*id).into(),
                 still: None,
+                gone: false,
             };
             ids.iter().map(one).collect()
         };
         let mut dlg = Dlg::Share { kind: Source::Window, at: 1, sound: false, quality: 0 };
-        let mut after = |old: &[&str], new: &[&str]| {
-            let mut new = list(new);
-            in_place(&list(old), &mut new, Some(&mut dlg));
+        let mut now = list(&["a", "b"]);
+        let mut after = |new: &[&str]| {
+            now = in_place(&now, list(new), Some(&mut dlg));
             let Dlg::Share { at, .. } = &dlg else { unreachable!() };
-            (new.iter().map(|s| s.id.clone()).collect::<Vec<_>>().join(" "), new.get(*at).map(|s| s.id.clone()))
+            let show = |s: &Shareable| if s.gone { format!("({})", s.id) } else { s.id.clone() };
+            (now.iter().map(show).collect::<Vec<_>>().join(" "), now.get(*at).map(show))
         };
-        assert_eq!(after(&["a", "b"], &["c", "b", "a"]), ("a b c".into(), Some("b".into())));
-        assert_eq!(after(&["a", "b", "c"], &["b", "d", "c"]), ("b c d".into(), Some("b".into())));
-        assert_eq!(after(&["b", "c", "d"], &["d", "c"]), ("c d".into(), None));
-        assert_eq!(after(&["c", "d"], &["d", "c", "e"]), ("c d e".into(), None));
+        assert_eq!(after(&["c", "b", "a"]), ("a b c".into(), Some("b".into())));
+        // Nothing moves up when something before it closes.
+        assert_eq!(after(&["b", "d", "c"]), ("(a) b c d".into(), Some("b".into())));
+        // Nothing else is picked when what was picked closes.
+        assert_eq!(after(&["d", "c"]), ("(a) (b) c d".into(), None));
+        assert_eq!(after(&["d", "c", "e", "a"]), ("a (b) c d e".into(), None));
+        // The next time, the list starts anew.
+        assert!(in_place(&now, list(&["e", "d"]), None).iter().map(|s| &*s.id).eq(["e", "d"]));
     }
 }

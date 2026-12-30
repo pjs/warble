@@ -60,6 +60,12 @@ impl Jobs {
     }
 }
 
+/// The time by this computer's clock when Warble last ran.
+const CLOCK: &str = "clock";
+
+/// How many messages are put on the screen at once.
+pub const PAGE: usize = 60;
+
 /// A room, a direct message or the group of this person's own devices.
 pub struct Place {
     pub room: Room,
@@ -67,9 +73,12 @@ pub struct Place {
     pub beats: HashMap<Hash, (Beat, Instant)>,
     /// Whom each device in voice only reaches through a public relay.
     pub far: HashMap<Hash, (Vec<Hash>, Instant)>,
-    /// How many messages are on the screen, and around which one if not the newest.
+    /// How many messages are on the screen: the newest ones, or those before the one in `around`, and `after` it.
     pub loaded: usize,
+    pub after: usize,
     pub around: Option<Hash>,
+    /// Something new has come after what is on the screen.
+    pub came: bool,
     /// The first message that was new when someone last looked.
     pub new: Option<Hash>,
     pub late: Option<(u32, Vec<Hash>, Hash)>,
@@ -80,6 +89,8 @@ pub struct Place {
     pub flooder: Option<Hash>,
     /// Who still has to be told what the room's name and picture of this person are.
     pub greeted: bool,
+    /// Until when it is left alone, after something of it couldn't be stored.
+    pub rests: Option<Instant>,
 }
 
 impl Place {
@@ -91,14 +102,17 @@ impl Place {
             kind,
             beats: HashMap::new(),
             far: HashMap::new(),
-            loaded: 60,
+            loaded: PAGE,
+            after: PAGE,
             around: None,
+            came: false,
             new: None,
             late: None,
             events,
             flood: HashMap::new(),
             flooder: None,
             greeted: false,
+            rests: None,
         }
     }
 
@@ -113,14 +127,14 @@ impl Place {
     /// The other person of a direct message.
     pub fn with(&self, me: &Hash) -> Option<Hash> {
         let Kind::Direct(p) = &self.kind else { return None };
-        let id = p.id();
-        if id != *me {
-            return Some(id);
-        }
-        self.room.list().events.iter().find_map(|e| match &e.did {
+        // Both may go by a new identity since the chat began.
+        let l = self.room.list();
+        let made = l.events.iter().find_map(|e| match &e.did {
             warble_sync::members::Did::Made { by } => Some(*by),
             _ => None,
-        })
+        });
+        let me = l.now(me);
+        [Some(p.id()), made].into_iter().flatten().map(|w| l.now(&w)).find(|w| *w != me)
     }
 }
 
@@ -188,6 +202,8 @@ pub struct Node {
     pub sent_rooms: HashMap<Hash, RoomView>,
     pub sent_direct: HashMap<Hash, Vec<Talker>>,
     pub sent_online: Option<bool>,
+    /// The other devices of this person that were there at the last look.
+    pub sent_near: BTreeSet<Hash>,
     pub files: Files,
     pub calls: Calls,
     pub doors: Doors,
@@ -201,6 +217,12 @@ pub struct Node {
     pub unknown: HashMap<(Hash, Hash), (Instant, bool)>,
     /// Whether someone was told that the clock is wrong, and how sure that was.
     pub clock_told: Option<bool>,
+    /// What the clock said when it was looked at last, and when that was.
+    pub clock_was: (i64, Instant),
+    /// What the rooms have in memory may not be what is stored.
+    stale: Option<Instant>,
+    /// When they were last read again.
+    read: Option<Instant>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     pub end: Option<End>,
@@ -230,7 +252,7 @@ pub async fn run(
             }
             Err(e) => {
                 warn!("the account can't be read: {e}");
-                let _ = out.send(Event::Refused(e.to_string()));
+                let _ = out.send(Event::CantStart);
                 break;
             }
         }
@@ -246,7 +268,7 @@ pub async fn run(
             }
             Err(e) => {
                 warn!("the core couldn't start: {e}");
-                let _ = out.send(Event::Refused(e.to_string()));
+                let _ = out.send(Event::CantStart);
                 break;
             }
         }
@@ -285,14 +307,24 @@ impl Node {
         store.set("port", &net.port())?;
         let (jobs, work) = mpsc::unbounded_channel();
         let now = clock();
-        let mut places = BTreeMap::new();
+        if let Some(was) = store.get::<i64>(CLOCK)?.filter(|was| *was > now) {
+            store.keep_shown(was, now)?;
+        }
+        store.set(CLOCK, &now)?;
+        let (mut places, mut closed) = (BTreeMap::new(), 0);
         for (n, id) in store.rooms()? {
             let cx = room::Cx { store: &store, me: &me, now };
             match Room::open(cx, n, id) {
                 Ok(r) => {
+                    if r.unread() > 0 {
+                        warn!("{} entries of a room are from another version, so they don't count", r.unread());
+                    }
                     places.insert(id, Place::new(r));
                 }
-                Err(e) => warn!("a room can't be opened: {e}"),
+                Err(e) => {
+                    closed += 1;
+                    warn!("a room can't be opened: {e}");
+                }
             }
         }
         let kept = kept(&store)?;
@@ -344,6 +376,7 @@ impl Node {
             sent_rooms: HashMap::new(),
             sent_direct: HashMap::new(),
             sent_online: None,
+            sent_near: BTreeSet::new(),
             calls: Calls::default(),
             doors: Doors::default(),
             ladder: Ladder::default(),
@@ -356,14 +389,24 @@ impl Node {
             beat_due: Some(Instant::now()),
             unknown: HashMap::new(),
             clock_told: None,
+            clock_was: (self::clock(), Instant::now()),
+            stale: None,
+            read: None,
             next_show: None,
             end: None,
             new_key: false,
             ticks: 0,
             refused: VecDeque::new(),
         };
+        if closed > 0 {
+            n.tell(Event::CantOpen(closed));
+        }
         n.load_keeps()?;
+        for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
+            n.hub.hush(&who, true);
+        }
         n.load_doors()?;
+        n.sweep_files()?;
         n.bring_to_life();
         for id in n.places.keys() {
             n.dirty.rooms.insert(*id);
@@ -398,8 +441,8 @@ impl Node {
         self.step(|_| Ok(()));
         self.flush();
         while self.end.is_none() {
+            // Whichever is ready gets its turn, so that a flood of one kind never holds up the others.
             tokio::select! {
-                biased;
                 e = inc.events.recv() => match e {
                     Some(e) => self.step(|n| n.on_net(e)),
                     None => break,
@@ -417,16 +460,20 @@ impl Node {
                 }
             }
         }
+        let _ = self.store.set(CLOCK, &self.now);
         voice.abort();
         streams.abort();
     }
 
     /// Does one thing, and everything that follows from it.
     fn step(&mut self, f: impl FnOnce(&mut Self) -> Res) {
-        self.now = self::clock() + self.shift;
+        if let Err(e) = self.look_at_clock() {
+            tracing::error!("the chats couldn't be put right after the clock was: {e}");
+        }
         match f(self) {
             Ok(()) => {}
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
+            Err(Fail::Version) => tracing::warn!("they use another version"),
             Err(Fail::Said(s)) => {
                 debug!("refused: {s}");
                 self.refused.push_back(s);
@@ -444,6 +491,38 @@ impl Node {
         while let Some(s) = self.refused.pop_front() {
             self.tell(Event::Refused(s));
         }
+        if room::has_failed() {
+            // While a full disk refuses one message after the other, once a second is enough. What is stored meanwhile
+            // is put right as well.
+            let next = self.read.map_or_else(Instant::now, |t| t + Duration::from_secs(1));
+            self.stale.get_or_insert(next);
+        }
+        if self.stale.is_some_and(|t| t <= Instant::now()) {
+            self.read_again();
+        }
+    }
+
+    /// Something couldn't be stored, for example because the disk is full. Every room goes back to what is, or it would
+    /// go on as if it had the rest.
+    fn read_again(&mut self) {
+        warn!("something couldn't be stored, so the rooms are read again");
+        (self.stale, self.read) = (None, Some(Instant::now()));
+        for (id, p) in &mut self.places {
+            let cx = cx!(self);
+            match p.room.read_again(cx) {
+                Ok(()) => p.events = p.events.min(p.room.list().events.len()),
+                Err(e) => {
+                    warn!("a room can't be read again: {e}");
+                    self.stale = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+            p.rests = Some(Instant::now() + Duration::from_secs(5));
+            self.dirty.chats.insert(*id);
+            self.dirty.rooms.insert(*id);
+        }
+        self.dirty.peers = true;
+        // If this failed as well, it is tried again anyway.
+        room::has_failed();
     }
 
     async fn close(&mut self) {
@@ -470,7 +549,13 @@ impl Node {
     pub fn act(&mut self, room: &Hash, a: Act) -> Res<Hash> {
         let cx = cx!(self);
         let p = self.places.get_mut(room).ok_or("there is no such room")?;
-        Ok(p.room.act(cx, a)?)
+        let done = p.room.act(cx, a);
+        if done.is_err() {
+            // It may be shown as done already, so it is told again how the room really is.
+            self.sent_rooms.remove(room);
+            self.dirty.rooms.insert(*room);
+        }
+        Ok(done?)
     }
 
     pub fn say(&mut self, room: &Hash, what: &What) -> Res<Hash> {
@@ -478,8 +563,8 @@ impl Node {
         let p = self.places.get_mut(room).ok_or("there is no such chat")?;
         let h = p.room.say(cx, what)?;
         self.dirty.chats.insert(*room);
-        if matches!(what, What::Delete { .. }) {
-            self.sweep_files(room)?;
+        if let What::Delete { of } = what {
+            self.files_of_deleted(room, of)?;
         }
         Ok(h)
     }
@@ -525,7 +610,7 @@ impl Node {
     }
 
     /// Hands out what the rooms want to send, and looks at what happened in them.
-    fn pump(&mut self) {
+    pub fn pump(&mut self) {
         loop {
             let mut any = false;
             for id in self.places.keys().copied().collect::<Vec<_>>() {
@@ -626,16 +711,20 @@ impl Node {
                 self.on_link_for_bots(&d);
                 self.on_way();
             }
-            E::Down(d) => {
+            E::Down(d, left) => {
                 let cx = cx!(self);
                 for p in self.places.values_mut() {
                     p.room.link_down(cx, &d);
                 }
                 self.hub.linked(&d, false);
                 if let Some(h) = self.heard.get_mut(&d) {
-                    h.lost = !h.bye;
+                    // What it said about that in a room may have been for keys that this device doesn't have yet.
+                    h.bye |= left;
+                    h.lost = (!h.bye).then(Instant::now);
                 }
                 self.files_lost(&d);
+                let voice = |p: &Place| p.beats.get(&d).is_some_and(|(b, _)| b.voice.is_some());
+                self.dirty.rooms.extend(self.places.iter().filter(|(_, p)| voice(p)).map(|(r, _)| *r));
                 self.dirty_person_of(&d);
                 self.on_way();
             }
@@ -646,6 +735,7 @@ impl Node {
             }
             E::Asked(d, what, r) => self.on_asked(&d, &what, r),
             E::Way(d, _) => {
+                self.say_seen(&d);
                 self.dirty_person_of(&d);
                 self.on_way();
             }
@@ -684,9 +774,8 @@ impl Node {
             }
             Wire::Start(changes) => self.on_start(d, changes)?,
             Wire::Names(room, names) => {
-                let ours =
-                    self.known.get(d).is_some_and(|k| k.person == self.me.id || self.account.bot == Some(k.person));
-                if ours && self.places.contains_key(&room) {
+                // They are signed, so it doesn't matter who hands them on.
+                if self.relevant(&room, d) {
                     self.take_names(&room, names)?;
                 }
             }
@@ -808,11 +897,14 @@ impl Node {
             }
             _ => false,
         };
-        if !(own || direct && !self.is_blocked(&from)) {
+        if !(own || direct && !self.is_blocked(&from)) || self.is_off(d) {
             return Ok(());
         }
         let r = Room::enter(cx!(self), changes)?;
         let id = self.add_place(r);
+        if self.heed_removals(&id)? {
+            return Ok(());
+        }
         if !self.places[&id].room.is_member(&self.me) {
             let card = self.me.card.clone();
             let _ = self.act(&id, Act::Device(Box::new(card)));
@@ -821,6 +913,7 @@ impl Node {
         if direct {
             self.keep_dm(&from)?;
             self.after_direct(&id, &from)?;
+            self.tell_holder_to(&id)?;
         } else if from == self.me.id && self.places[&id].kind == Kind::Own {
             self.join_own(&id)?;
         }
@@ -853,7 +946,10 @@ impl Node {
         }
         let cx = cx!(self);
         for p in self.places.values_mut() {
-            p.room.tick(cx)?;
+            // One that couldn't store something doesn't try again and again.
+            if p.rests.is_none_or(|t| t <= Instant::now()) {
+                p.room.tick(cx)?;
+            }
         }
         if self.open.as_ref().is_some_and(|(_, until)| *until < Instant::now()) {
             self.open = None;
@@ -873,6 +969,9 @@ impl Node {
             self.bots_tick()?;
             self.doors_tick();
             self.look_at_host();
+        }
+        if self.ticks.is_multiple_of(1200) {
+            self.store.set(CLOCK, &self.now).unwrap_or_else(|e| warn!("the time isn't noted: {e}"));
         }
         Ok(())
     }
@@ -915,6 +1014,7 @@ impl Node {
         }
         (self.dirty.peers, self.dirty.doors) = (d.peers, false);
         if d.me {
+            self.sent_near = self.own_near();
             let v = self.me_view();
             self.tell(Event::Me(Box::new(v)));
         }

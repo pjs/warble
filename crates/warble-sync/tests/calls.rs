@@ -16,10 +16,14 @@ use warble_sync::room::Me;
 
 struct World {
     now: i64,
+    /// How far the clock of each one is off.
+    off: Vec<i64>,
     pcs: Vec<Me>,
     list: List,
     calls: Vec<Option<Call>>,
     cut: BTreeSet<(usize, usize)>,
+    /// How much longer everything takes from and to each one.
+    slow: Vec<i64>,
     wire: Vec<(i64, usize, usize, Hash, CallMsg)>,
 }
 
@@ -57,11 +61,20 @@ impl World {
             };
             list.members.insert(p.id, m);
         }
-        Self { now: 1000, pcs, list, calls: (0..n).map(|_| None).collect(), cut: BTreeSet::new(), wire: vec![] }
+        Self {
+            now: 1000,
+            off: vec![0; n],
+            pcs,
+            list,
+            calls: (0..n).map(|_| None).collect(),
+            cut: BTreeSet::new(),
+            slow: vec![0; n],
+            wire: vec![],
+        }
     }
 
     fn cx(&self, i: usize) -> CallCx<'_> {
-        CallCx { me: &self.pcs[i], list: &self.list, now: self.now }
+        CallCx { me: &self.pcs[i], list: &self.list, now: self.now + self.off[i] }
     }
 
     fn start(&mut self, i: usize) {
@@ -70,7 +83,19 @@ impl World {
 
     fn join(&mut self, i: usize, by: usize) {
         let id = self.calls[by].as_ref().unwrap().id;
-        self.calls[i] = Some(Call::join(self.cx(i), id).unwrap());
+        let wait = 1000 + 2 * (self.slow[i] + self.slow.iter().max().unwrap());
+        self.calls[i] = Some(Call::join(self.cx(i), id, wait).unwrap());
+    }
+
+    /// Says goodbye.
+    fn leave(&mut self, i: usize) {
+        let mut c = self.calls[i].take().unwrap();
+        c.leave(self.cx(i));
+        for m in c.take().into_iter().filter_map(|o| if let CallOut::Send(_, m) = o { Some(m) } else { None }) {
+            for j in (0..self.pcs.len()).filter(|j| *j != i) {
+                self.wire.push((self.now + 20 + self.slow[i] + self.slow[j], i, j, c.id, m.clone()));
+            }
+        }
     }
 
     fn run(&mut self, ms: i64) {
@@ -95,12 +120,17 @@ impl World {
                 let Some(mut c) = self.calls[i].take() else { continue };
                 c.tick(self.cx(i)).unwrap();
                 for o in c.take() {
-                    let CallOut::Send(to, m) = o else { continue };
+                    let (to, m) = match o {
+                        CallOut::Send(to, m) => (to, m),
+                        CallOut::Pass(m) => (None, m),
+                        _ => continue,
+                    };
                     for j in (0..self.pcs.len()).filter(|j| *j != i) {
                         let there = |j: usize| !self.cut.contains(&(i.min(j), i.max(j)));
                         let direct = to.and_then(|d| (0..self.pcs.len()).find(|k| self.pcs[*k].device == d));
                         if direct.is_none_or(|k| k == j || !there(k)) {
-                            self.wire.push((self.now + 20, i, j, c.id, m.clone()));
+                            let at = self.now + 20 + self.slow[i] + self.slow[j];
+                            self.wire.push((at, i, j, c.id, m.clone()));
                         }
                     }
                 }
@@ -109,14 +139,55 @@ impl World {
         }
     }
 
-    fn agree(&self, who: &[usize]) {
+    /// What is wrong if not everyone has the same keys and sees the same people.
+    fn apart(&self, who: &[usize]) -> Option<String> {
         let all: BTreeSet<Hash> = who.iter().map(|i| self.pcs[*i].device).collect();
-        let key = |i: usize| self.calls[i].as_ref().unwrap().media().unwrap().1;
-        for &i in who {
+        let key = |i: usize| self.calls[i].as_ref().unwrap().media().map(|m| m.1.key);
+        who.iter().find_map(|&i| {
             let c = self.calls[i].as_ref().unwrap();
-            assert_eq!(c.who().iter().copied().collect::<BTreeSet<_>>(), all, "{i} sees someone else");
-            assert_eq!(key(i).key, key(who[0]).key, "{i} has another key");
+            if c.who().iter().copied().collect::<BTreeSet<_>>() != all {
+                Some(format!("{i} sees someone else"))
+            } else if key(i).is_none() || key(i) != key(who[0]) {
+                Some(format!("{i} has another key"))
+            } else {
+                None
+            }
+        })
+    }
+
+    #[track_caller]
+    fn agree(&self, who: &[usize]) {
+        assert_eq!(self.apart(who), None);
+    }
+
+    /// How long it takes until they agree and nothing changes any more. A question that was asked twice changes the keys
+    /// once more.
+    #[track_caller]
+    fn time_to_settle(&mut self, who: &[usize], about: &str) -> i64 {
+        let (start, mut fine) = (self.now, 0);
+        while fine < 100 {
+            self.run(20);
+            let apart = self.apart(who);
+            fine = if apart.is_none() { fine + 1 } else { 0 };
+            assert!(self.now - start < 20_000, "{apart:?} at {start} with {:?}: {about}", self.slow);
         }
+        self.now - start - 2000
+    }
+
+    /// How long it takes until they agree, and stay that way.
+    #[track_caller]
+    fn time_to_agree(&mut self, who: &[usize]) -> i64 {
+        let start = self.now;
+        while let Some(e) = self.apart(who) {
+            assert!(self.now - start < 20_000, "{e} after 20 seconds");
+            self.run(20);
+        }
+        let took = self.now - start;
+        for _ in 0..50 {
+            self.run(200);
+            self.agree(who);
+        }
+        took
     }
 }
 
@@ -142,6 +213,20 @@ fn people_come_and_go() {
     w.run(2000);
     w.agree(&[1, 2, 3]);
     assert_ne!(old.key, w.calls[1].as_ref().unwrap().media().unwrap().1.key);
+}
+
+#[test]
+fn clocks_may_differ() {
+    let mut w = World::new(3);
+    w.off = vec![60_000, -90_000, 0];
+    w.start(0);
+    w.run(100);
+    w.join(1, 0);
+    w.run(500);
+    w.agree(&[0, 1]);
+    w.join(2, 0);
+    w.run(500);
+    w.agree(&[0, 1, 2]);
 }
 
 #[test]
@@ -201,5 +286,205 @@ fn strangers_stay_out() {
     w.join(2, 0);
     w.run(3000);
     w.agree(&[0, 1]);
-    assert!(!w.calls[2].as_ref().unwrap().is_in());
+    // They may open a call of their own under the same name, but nobody has its keys.
+    let key = |i: usize| w.calls[i].as_ref().unwrap().media().map(|m| m.1.key);
+    assert!(key(0).is_some() && key(0) != key(2));
+}
+
+/// The call seems to go on, but whoever was in it has just lost the network.
+#[test]
+fn nobody_lets_them_in() {
+    let mut w = World::new(4);
+    w.start(0);
+    w.join(1, 0);
+    w.run(500);
+    w.agree(&[0, 1]);
+    for a in [0, 1] {
+        for b in [2, 3] {
+            w.cut.insert((a, b));
+        }
+    }
+    (2..4).for_each(|i| w.join(i, 0));
+    w.run(900);
+    assert!(!w.calls[2].as_ref().unwrap().is_in(), "they may still answer");
+    w.run(1600);
+    w.agree(&[2, 3]);
+    w.cut.clear();
+    w.run(10_000);
+    w.agree(&[0, 1, 2, 3]);
+}
+
+/// The line to whoever came first is so slow that the next one lets people in too, at the same moment.
+#[test]
+fn two_change_the_keys_at_once() {
+    for (slow, apart) in [(1100, 0), (1100, 300), (1500, 0), (1500, 700), (2000, 300), (2600, 1300)] {
+        let mut w = World::new(5);
+        w.start(0);
+        w.join(1, 0);
+        w.join(2, 0);
+        w.run(1000);
+        w.agree(&[0, 1, 2]);
+        w.slow[0] = slow;
+        w.run(3000);
+        w.join(3, 0);
+        w.run(apart);
+        w.join(4, 0);
+        let took = w.time_to_agree(&[0, 1, 2, 3, 4]);
+        println!("{slow} {apart}: {took}");
+        // There and back once, and not much more.
+        assert!(took <= 2 * slow + apart + 400, "with {slow} and {apart} it took {took}");
+    }
+}
+
+/// The answer to a question comes when the next one has been asked already.
+#[test]
+fn a_late_welcome_counts() {
+    for slow in [1800, 2900] {
+        let mut w = World::new(2);
+        w.slow[0] = slow;
+        w.start(0);
+        w.run(100);
+        w.join(1, 0);
+        let start = w.now;
+        while w.apart(&[0, 1]).is_some() {
+            w.run(20);
+            assert!(w.now - start <= 2 * slow + 200, "with {slow} it took too long");
+        }
+        // It had asked more than once, so the keys change a few times more.
+        w.run(4 * slow);
+        for _ in 0..50 {
+            w.run(200);
+            w.agree(&[0, 1]);
+        }
+    }
+}
+
+/// Everyone comes at some moment, over lines of any speed, and they all end up in the same call.
+#[test]
+fn any_moment_and_any_line() {
+    for _ in 0..std::env::var("WARBLE_RUNS").map_or(5, |n| n.parse().unwrap()) {
+        let mut w = World::new(6);
+        let any = |to: i64| i64::from(u32::from_be_bytes(random())) % to;
+        w.slow = (0..6).map(|_| if any(3) == 0 { any(1500) } else { any(100) }).collect();
+        w.start(0);
+        let mut waits: Vec<i64> = (1..6).map(|_| any(4000)).collect();
+        waits.sort_unstable();
+        for (i, t) in waits.iter().enumerate() {
+            w.run(t - i.checked_sub(1).map_or(0, |b| waits[b]));
+            w.join(i + 1, 0);
+        }
+        let about = format!("{waits:?}");
+        println!("took {} with {:?} and {about}", w.time_to_settle(&[0, 1, 2, 3, 4, 5], &about), w.slow);
+    }
+}
+
+/// Someone's program was killed, and the others still take them for being in a call. Whoever asks to come into it finds
+/// each other instead of waiting for an answer.
+#[test]
+fn a_call_that_nobody_is_in() {
+    for n in 1..=6 {
+        let mut w = World::new(7);
+        w.start(6);
+        for i in 0..n {
+            w.join(i, 6);
+        }
+        w.calls[6] = None;
+        let all: Vec<usize> = (0..n).collect();
+        let took = w.time_to_agree(&all);
+        assert!(took < 2500, "{n} of them took {took} ms");
+    }
+    // They needn't come at the same moment.
+    let mut w = World::new(5);
+    w.start(4);
+    for i in 0..4 {
+        w.join(i, 4);
+        w.calls[4] = None;
+        if i < 3 {
+            w.run(700);
+            w.calls[4] = Some(Call::start(w.cx(4)).unwrap());
+            w.calls[4].as_mut().unwrap().id = w.calls[0].as_ref().unwrap().id;
+        }
+    }
+    let took = w.time_to_agree(&[0, 1, 2, 3]);
+    assert!(took < 2500, "it took {took} ms");
+}
+
+/// People come, go and come back at any moment, over lines of any speed.
+#[test]
+fn they_come_and_go_at_any_moment() {
+    for _ in 0..std::env::var("WARBLE_RUNS").map_or(5, |n| n.parse().unwrap()) {
+        let mut w = World::new(6);
+        let any = |to: i64| i64::from(u32::from_be_bytes(random())) % to;
+        w.slow = (0..6).map(|_| if any(3) == 0 { any(1500) } else { any(60) }).collect();
+        w.start(0);
+        w.run(100);
+        let mut log = vec![];
+        for _ in 0..14 {
+            let i = 1 + any(5) as usize;
+            match &w.calls[i] {
+                None => {
+                    log.push(format!("{i} comes at {}", w.now));
+                    w.join(i, 0);
+                }
+                Some(_) if any(2) == 0 => {
+                    log.push(format!("{i} goes at {}", w.now));
+                    w.leave(i);
+                }
+                Some(_) => {}
+            }
+            w.run(any(1500));
+        }
+        let who: Vec<usize> = (0..6).filter(|i| w.calls[*i].is_some()).collect();
+        let about = format!("{log:?}");
+        println!("took {} with {:?}: {about}", w.time_to_settle(&who, &about), w.slow);
+    }
+}
+
+/// Someone's second question is answered in the same change that takes others out.
+#[test]
+fn a_second_answer_while_others_leave() {
+    for at in (3000..5000).step_by(300) {
+        let mut w = World::new(5);
+        w.start(0);
+        (2..5).for_each(|i| w.join(i, 0));
+        w.run(1000);
+        w.agree(&[0, 2, 3, 4]);
+        w.slow[1] = 1800;
+        let id = w.calls[0].as_ref().unwrap().id;
+        // How long the line is, it doesn't know.
+        w.calls[1] = Some(Call::join(w.cx(1), id, 1000).unwrap());
+        w.run(at);
+        w.leave(3);
+        w.leave(4);
+        let took = w.time_to_settle(&[0, 1, 2], "");
+        assert!(took < 8000, "it took {took} ms after {at}");
+    }
+}
+
+/// Someone comes and goes again, and a newcomer hears of the second before the first, because the one who tells of the
+/// first has a slow line.
+#[test]
+fn a_goodbye_overtakes_the_question() {
+    let mut w = World::new(6);
+    w.slow = vec![1156, 1327, 35, 55, 51, 37];
+    w.start(0);
+    let events = [
+        (1100, 3, true),
+        (1380, 2, true),
+        (1580, 3, false),
+        (2220, 5, true),
+        (3720, 3, true),
+        (3940, 1, true),
+        (5120, 3, false),
+        (6460, 5, false),
+        (6620, 5, true),
+        (7220, 5, false),
+        (7420, 4, true),
+    ];
+    for (at, i, comes) in events {
+        w.run(at - w.now);
+        if comes { w.join(i, 0) } else { w.leave(i) }
+    }
+    let took = w.time_to_settle(&[0, 1, 2, 4], "");
+    assert!(took < 6000, "it took {took} ms");
 }

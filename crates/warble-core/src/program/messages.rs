@@ -333,7 +333,7 @@ pub struct StreamEndedEvent {
     pub person: Person,
 }
 
-/// Someone calls the bot. Pick up by joining voice in their chat, or `decline`.
+/// Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct CallEvent {
     /// The chat with them.
@@ -643,7 +643,7 @@ pub struct Watch {
     pub on: bool,
 }
 
-/// Sets the note below the bot's name.
+/// Sets the note on the bot's card.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Status {
     /// The note, or nothing.

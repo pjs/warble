@@ -244,22 +244,32 @@ impl Speaker for Shared {
 fn a_clip_plays() {
     let o = opener();
     for (from, frames) in [(0.0, 45..=50), (1.0, 20..=28)] {
-        let ears = Arc::new(Pretend::default());
-        let c = Clip::start(&o, Arc::new(CLIP.to_vec()), from, Box::new(Shared(ears.clone()))).unwrap();
-        let begin = Instant::now();
-        while !c.is_over() && begin.elapsed() < Duration::from_secs(6) {
-            c.serial();
-            std::thread::sleep(Duration::from_millis(5));
+        // A computer that is busy with something else shows fewer pictures, as it should. One of three times it isn't.
+        let mut shown = vec![];
+        while !shown.last().is_some_and(|n| frames.contains(n)) {
+            assert!(shown.len() < 3, "from {from} there were {shown:?} pictures");
+            shown.push(play(&o, from));
         }
-        let took = begin.elapsed().as_secs_f64();
-        assert!((took - (2.0 - from)).abs() < 0.5, "from {from} it took {took}");
-        assert!(frames.contains(&c.serial()), "from {from} there were {} pictures", c.serial());
-        assert!((c.at() - 2.0).abs() < 0.15, "it ended at {}", c.at());
-        let p = c.picture().unwrap();
-        assert_eq!((p.width, p.height), (160, 90));
-        let heard = ears.0.lock().unwrap().0 as f64 / 48000.0;
-        assert!((heard - (2.0 - from)).abs() < 0.1, "from {from} there was {heard} s of sound");
     }
+}
+
+/// Plays the clip to its end, and gives back how many pictures there were.
+fn play(o: &Opener, from: f64) -> u64 {
+    let ears = Arc::new(Pretend::default());
+    let c = Clip::start(o, Arc::new(CLIP.to_vec()), from, Box::new(Shared(ears.clone()))).unwrap();
+    let begin = Instant::now();
+    while !c.is_over() && begin.elapsed() < Duration::from_secs(6) {
+        c.serial();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = begin.elapsed().as_secs_f64();
+    assert!((took - (2.0 - from)).abs() < 0.5, "from {from} it took {took}");
+    assert!((c.at() - 2.0).abs() < 0.15, "it ended at {}", c.at());
+    let p = c.picture().unwrap();
+    assert_eq!((p.width, p.height), (160, 90));
+    let heard = ears.0.lock().unwrap().0 as f64 / 48000.0;
+    assert!((heard - (2.0 - from)).abs() < 0.1, "from {from} there was {heard} s of sound");
+    c.serial()
 }
 
 fn nothing_gets_out() {

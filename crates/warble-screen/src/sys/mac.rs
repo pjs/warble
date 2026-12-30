@@ -164,16 +164,7 @@ pub fn list() -> Res<Vec<Found>> {
     Ok(all)
 }
 
-/// Whether this system has a class. Older ones don't have all of them.
-fn has(name: &std::ffi::CStr) -> bool {
-    objc2::runtime::AnyClass::get(name).is_some()
-}
-
 fn still(id: &str, size: (u32, u32)) -> Option<Shot> {
-    // It came with macOS 14.
-    if !has(c"SCScreenshotManager") {
-        return None;
-    }
     let (tx, rx) = mpsc::channel();
     let id = id.to_string();
     let to = fit(size, STILL);

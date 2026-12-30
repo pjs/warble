@@ -27,7 +27,7 @@ impl Keys {
                     News::Given(keys.into_iter().map(|(i, k)| (name(i), k)).collect(), opens)
                 }
                 Heard::Hidden(game) => News::Hidden(game),
-                Heard::Helper(yes) => News::Helper(yes),
+                Heard::Helper(h) => News::Helper(h),
             };
             tell(&wake, n);
         }))
@@ -37,12 +37,13 @@ impl Keys {
         let get = |p: &Prefs, name: &str| {
             let k = p.keys.iter().find(|k| k.0 == name).map(|k| k.1.clone()).unwrap_or_default();
             // Without it, nobody waits for the talk key.
-            let idle = name == EVERYWHERE[0] && !p.push;
-            if idle || by_desktop() && Combo::read(&k).is_mouse() { String::new() } else { k }
+            let on = name != EVERYWHERE[0] || p.push;
+            (if by_desktop() && Combo::read(&k).is_mouse() { String::new() } else { k }, on)
         };
         let want = EVERYWHERE.map(|n| get(p, n));
         let usual = EVERYWHERE.map(|n| get(&Prefs::default(), n));
-        self.0.set(&want, p.push || want != usual);
+        let chosen = want.iter().zip(&usual).any(|(w, u)| w.1 && w.0 != u.0);
+        self.0.set(&want, p.push || chosen);
     }
 
     pub fn busy(&mut self, in_voice: bool) {
@@ -68,5 +69,9 @@ impl Keys {
 
     pub fn remove_helper(&mut self) {
         self.0.remove_helper();
+    }
+
+    pub fn helper_changed(&mut self) {
+        self.0.helper_changed();
     }
 }

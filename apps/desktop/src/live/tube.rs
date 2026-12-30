@@ -87,6 +87,16 @@ impl Live {
             News::Ready => t.ready = true,
             News::Full(on) => t.full = on,
             News::Focus(on) => self.tube_types = on,
+            News::Shortcut(k, shift) => {
+                self.leave_tube();
+                a.asks.push(warble_ui::Ask::Press(warble_ui::Press {
+                    key: warble_ui::Key::Char(k.to_string()),
+                    plain: Some(k),
+                    mods: warble_ui::Mods { ctrl: true, shift, ..Default::default() },
+                    repeat: false,
+                    text: None,
+                }));
+            }
             News::Open(link) => a.asks.push(warble_ui::Ask::Open(link)),
             News::Gone => {
                 a.tube = None;

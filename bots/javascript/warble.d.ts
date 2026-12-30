@@ -338,7 +338,7 @@ export interface StreamEndedEvent {
   person: Person;
 }
 
-/** Someone calls the bot. Pick up by joining voice in their chat, or `decline`. */
+/** Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`. */
 export interface CallEvent {
   /** The chat with them. */
   room: Room;
@@ -448,7 +448,7 @@ export declare class Actions {
   /** Starts or stops the `video` events of someone's stream. */
   watch(person: string | Person, on?: boolean): Promise<void>;
 
-  /** Sets the note below the bot's name. */
+  /** Sets the note on the bot's card. */
   status(text: string): Promise<void>;
 
   /** Writes a line to the bot's log, which its owner can read. */

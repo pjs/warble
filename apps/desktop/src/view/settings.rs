@@ -3,6 +3,7 @@
 
 //! The settings of the app and of a room.
 
+use warble_keys::Help;
 use warble_ui::{Cx, El, IntoKid, Key, On};
 
 use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
@@ -12,10 +13,10 @@ use super::dialogs::{copy, enter, invites, portraits};
 use super::parts::{btn, btn_i, caps, ib, ib_s, pick, seg, slide, sw, with_key};
 use super::people::open_person;
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
-use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View};
+use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View, commit};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
-use crate::model::{Id, ME, Notify, Role};
+use crate::model::{Id, ME, Notify, Person, Role};
 use crate::{t, when};
 
 const HOME: &str = "https://github.com/pjs/warble";
@@ -280,7 +281,11 @@ fn profile(a: &App) -> El<App> {
                 .kid(room_face(a, id, 24.0))
                 .kid(div("lt").kid(div("el").kid(r.name.clone())))
                 .kid(span("t3").kid(if r.nick.is_empty() { name.clone() } else { r.nick.clone() }))
-                .kid(btn("s g", t!("Change")).click(move |a, c| a.ask_nick(c, &i))),
+                .kid(
+                    btn("s g", t!("Change"))
+                        .label(t!("Change your name in {name}", name = r.name))
+                        .click(move |a, c| a.ask_nick(c, &i)),
+                ),
         )
     });
     page(t!("Profile"))
@@ -426,6 +431,8 @@ fn my_bots(a: &App) -> El<App> {
 fn recovery(a: &App) -> El<App> {
     let code = if a.code_saved {
         span("chip o").kid(ic("check", 14.0)).kid(t!("Saved"))
+    } else if !a.code_here {
+        span("chip w").kid(t!("Not saved"))
     } else {
         btn("p", t!("Save it now")).click(|a, c| a.ask(c, Dlg::recovery(None)))
     };
@@ -434,6 +441,10 @@ fn recovery(a: &App) -> El<App> {
             t!("Recovery code"),
             Some(if a.code_saved {
                 t!("Only you have it. Warble can’t show it again.")
+            } else if !a.code_here && a.devices.len() > 1 {
+                t!("You haven’t written it down yet. Only the device you started with can show it, so do it there.")
+            } else if !a.code_here {
+                t!("Nobody wrote it down before the device that knew it was gone. Export a backup, because without the code nothing else brings you back.")
             } else {
                 t!("24 words that get you back in if you lose this {pc}. You haven’t saved yours yet.", pc = a.os.pc())
             }),
@@ -444,7 +455,10 @@ fn recovery(a: &App) -> El<App> {
             line(
                 t!("Export a backup"),
                 Some(t!("An encrypted file of your identity and rooms. You can include message history.")),
-                btn("", t!("Export")).click(|a, c| a.ask(c, Dlg::export())),
+                btn("", t!("Export")).click(|a, c| {
+                    let lost = !a.code_saved && !a.code_here;
+                    a.ask(c, Dlg::Export { history: true, pass: lost.then(String::new), see: false });
+                }),
             ),
             line(
                 t!("Import a backup"),
@@ -462,7 +476,9 @@ fn recovery(a: &App) -> El<App> {
 }
 
 fn blocked(a: &App) -> El<App> {
-    let mut l: Vec<&Id> = a.people.iter().filter(|(_, p)| p.blocked).map(|(u, _)| u).collect();
+    // The bots of someone who is blocked go with them.
+    let along = |p: &Person| p.bot.as_ref().is_some_and(|b| a.person(&b.owner).blocked);
+    let mut l: Vec<&Id> = a.people.iter().filter(|(_, p)| p.blocked && !along(p)).map(|(u, _)| u).collect();
     l.sort_by_key(|u| a.name(u));
     let p = page(t!("Blocked people"));
     if l.is_empty() {
@@ -477,7 +493,11 @@ fn blocked(a: &App) -> El<App> {
                     div("li")
                         .key(u.clone())
                         .kid(face(a, u, 28.0))
-                        .kid(div("lt").kid(div("").kid(a.name(u))))
+                        .kid(
+                            div("lt")
+                                .kid(div("").kid(a.name(u)))
+                                .kid(a.is_bot(u).then(|| div("ld").kid(bots::owner(a, u)))),
+                        )
                         .kid(btn("", t!("Unblock")).click(move |a, _| a.unblock(&who, false))),
                 )
             })
@@ -645,7 +665,12 @@ fn voice(a: &App) -> El<App> {
     let hear = btn("", if test { t!("Stop") } else { t!("Hear yourself") }).css("min-width:112px");
     let live = test || a.voice.is_some() || a.call.is_some();
     let mic_test = div("li")
-        .kid(div("lt").kid(div("").kid(t!("Mic test"))).kid(meter(live, "margin-top:9px")))
+        .kid(
+            div("lt")
+                .kid(div("").kid(t!("Mic test")))
+                .kid(meter(live, "margin-top:9px"))
+                .kid(a.mic_silent().map(|s| div("ld").css("margin-top:8px").kid(s))),
+        )
         .kid(hear.click(|a, _| a.toggle_mic_test()));
     let modes = seg(
         &p.push,
@@ -1048,21 +1073,26 @@ fn keys(a: &App) -> El<App> {
     if a.os == Os::Windows {
         any.push(line(
             t!("In games that run as administrator"),
-            Some(if !a.admin && !a.helper {
-                t!("Windows blocks shortcuts there. Only an administrator’s account can have the helper that fixes that.")
-            } else if a.helper {
-                t!("The helper watches only the shortcuts above.")
-            } else {
-                t!("Windows blocks shortcuts there. A small helper fixes that.")
+            Some(match a.helper {
+                Help::Asking => t!("Windows is asking you about the helper now."),
+                Help::There => t!("The helper watches only the shortcuts above."),
+                Help::Old => t!("The helper still has your earlier shortcuts, so it’s off until you update it."),
+                Help::No if a.admin => t!("Windows blocks shortcuts there. A small helper fixes that."),
+                Help::No => t!(
+                    "Windows blocks shortcuts there. Only an administrator’s account can have the helper that fixes that."
+                ),
             }),
-            if !a.admin && !a.helper {
-                None
-            } else if a.helper {
-                Some(btn("", t!("Remove helper")).click(|a, _| {
+            match a.helper {
+                Help::Asking => None,
+                Help::There => Some(btn("", t!("Remove helper")).click(|a, _| {
                     a.send(Cmd::RemoveTalkHelper);
-                }))
-            } else {
-                Some(btn("", t!("Set up")).click(|a, c| a.ask(c, Dlg::TalkHelper { game: None })))
+                })),
+                Help::Old => Some(btn("", t!("Update helper")).click(|a, _| {
+                    a.send(Cmd::InstallTalkHelper);
+                })),
+                Help::No => a
+                    .admin
+                    .then(|| btn("", t!("Set up")).click(|a, c| a.ask(c, Dlg::TalkHelper { game: None }))),
             },
         ));
     }
@@ -1192,9 +1222,9 @@ fn connection(a: &App) -> El<App> {
 
 fn about(a: &App) -> El<App> {
     let from = if a.update.own {
-        t!("Version {version} beta", version = VERSION)
+        t!("Version {version} beta", version = VERSION) + &commit()
     } else {
-        t!("Version {version} beta, from GitHub", version = VERSION)
+        t!("Version {version} beta, from GitHub", version = VERSION) + &commit()
     };
     page(t!("About"))
         .kid(
@@ -1207,7 +1237,7 @@ fn about(a: &App) -> El<App> {
                         .kid(div("t2").kid(from)),
                 )
                 .kid(span("f1"))
-                .kid(copy(format!("Warble {VERSION} beta, GitHub, {}", a.system), t!("Copy details"), "")),
+                .kid(copy(format!("Warble {VERSION} beta{}, GitHub, {}", commit(), a.system), t!("Copy details"), "")),
         )
         .group(vec![
             line(
@@ -1312,7 +1342,7 @@ pub fn room_settings(a: &App) -> El<App> {
                         .css("min-height:48px;padding:8px 0")
                         .kid(own_emoji(&e.name, &e.picture).css("width:26px;height:26px"))
                         .kid(div("lt").kid(div("mono").css("font-size:13px").kid(format!(":{}:", e.name))))
-                        .kid((ok || &*e.by == ME).then(|| {
+                        .kid(ok.then(|| {
                             ib("trash-2", t!("Delete {name}", name = e.name)).click(move |a, _| a.delete_emoji(&r, &n))
                         })),
                 )
@@ -1320,10 +1350,12 @@ pub fn room_settings(a: &App) -> El<App> {
             let none = r.emoji.is_empty().then(|| div("li t3").kid(t!("No emoji yet")));
             page(t!("Emoji"))
                 .group(rows.chain([none]).collect())
-                .kid(div("").css("margin-top:12px").kid(btn_i("", "plus", t!("Add emoji")).click(move |a, c| {
-                    let name = String::new();
-                    a.ask(c, Dlg::NewEmoji { room: i.clone(), name, face: Default::default() });
-                })))
+                .kid(ok.then(|| {
+                    div("").css("margin-top:12px").kid(btn_i("", "plus", t!("Add emoji")).click(move |a, c| {
+                        let name = String::new();
+                        a.ask(c, Dlg::NewEmoji { room: i.clone(), name, face: Default::default() });
+                    }))
+                }))
                 .show()
         }
         "voice" => {
@@ -1508,7 +1540,7 @@ fn members(a: &App, id: &Id) -> El<App> {
                 .key(k.who.clone())
                 .css("min-height:54px;padding:8px 0")
                 .kid(face(a, &k.who, 30.0))
-                .kid(div("lt").kid(div("").kid(a.name(&k.who))).kid(div("ld").kid(large(&asks(a, k)))))
+                .kid(div("lt").kid(div("").kid(a.name_in(&k.who, id))).kid(div("ld").kid(large(&asks(a, k, id)))))
                 .kid(btn("s g", t!("Don’t let in")).click(move |a, _| a.keep_out(&r1, &u1)))
                 .kid(btn("s", t!("Let in")).click(move |a, _| a.let_in(&r2, &u2)))
         });

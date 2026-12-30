@@ -192,7 +192,7 @@ fn fill(o: Out) -> @location(0) vec4f {
             color *= (1.0 - soft(o.at, rect, max(o.radii - s, vec4f(0.0)), o.extra.z)) * cover(o.at, o.rect, o.radii);
         }
         case MASK: {
-            color *= mask;
+            color *= mask + mask * (1.0 - mask) * o.extra.x;
         }
         case COLOR: {
             color = picture * o.color.a;

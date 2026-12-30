@@ -9,22 +9,54 @@ use warble_core::api::{self, Event, Joining, Linking};
 use warble_core::bots::Tell;
 use warble_core::{Cmd as Do, Core};
 use warble_crypto::Hash;
+use warble_keys::Help;
 use warble_sync::log::FileKind;
 use warble_ui::Ask;
 use warble_voice::Sound;
 
 use super::{Join, Live, door};
+
 use crate::app::{App, ClockOff, Net, View, Waiting, act, dm};
+use crate::cmd::Picked;
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};
 use crate::os::{self, Note};
 use crate::view::setup::Step;
 use crate::{dlg, t, when};
 
-/// What a refused thing is called on the screen.
+/// Says on the screen why something didn't work. The core's own words are for the log.
 fn plain(why: &str) -> String {
-    let mut c = why.trim().trim_end_matches('.').chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    let has = |l: &[&str]| l.iter().any(|w| why.contains(w));
+    let (full, shut) =
+        if cfg!(windows) { ("(os error 112)", "(os error 5)") } else { ("(os error 28)", "(os error 13)") };
+    if has(&["enough free space", "disk is full", full]) {
+        t!("There isn’t enough free space on this disk")
+    } else if has(&[shut]) {
+        t!("Warble isn’t allowed to use that file or folder")
+    } else if has(&["the file changed while"]) {
+        t!("The file changed while Warble was reading it")
+    } else if has(&["an admin removed this bot"]) {
+        t!("An admin removed this bot, so only an admin can let it back in")
+    } else if has(&["you share no room with them"]) {
+        t!("You don’t share a room with them any more")
+    } else if has(&["this bot is from an early version"]) {
+        t!("This bot is from an early version. Remove it and set it up again.")
+    } else {
+        t!("That didn’t work")
+    }
+}
+
+/// Why a bot doesn't run. What its own files are to blame for is told as it comes, in the words of whatever read them.
+fn trouble(why: &str) -> String {
+    if why == "its folder is gone" {
+        t!("Its folder is gone.")
+    } else if why.starts_with("It crashed and") {
+        t!("It crashed and is starting again. Its log says why.")
+    } else if let Some(n) = why.strip_prefix("It crashed ").and_then(|w| w.split(' ').next()) {
+        t!("It crashed {n} times in a row. Its log says why.", n = n)
+    } else {
+        why.to_owned()
+    }
 }
 
 impl Live {
@@ -32,17 +64,23 @@ impl Live {
         match e {
             Event::Fresh => self.fresh(a),
             Event::TakenOff => self.said.taken_off = true,
+            Event::CantOpen(_) => {
+                let until = Some(a.now + 20.0);
+                let pc = a.os.pc();
+                let note = a.toast(t!("Some of your rooms and chats can’t be opened"));
+                note.more = t!("They come from another version of Warble, and are still on this {pc}.", pc = pc);
+                (note.bad, note.until) = (true, until);
+            }
             Event::Me(v) => {
                 self.on_me(a, &v);
                 self.system.look_nearby();
                 self.said.note = (a.me.note.clone(), a.me.clear.clone());
-                if v.bot.is_none() {
-                    self.follow_login(a);
-                }
+                self.follow_login(a);
             }
             Event::Person(v) => self.on_person(a, &v),
             Event::Room(v) => self.on_room(a, &v),
             Event::RoomGone(h) => self.on_room_gone(a, &h),
+            Event::Renewed { old, new } => self.on_renewed(a, &old, &new),
             Event::Direct { who, voice } => self.on_direct(a, &who, voice),
             Event::Online(yes) => {
                 if !yes && a.net != Net::Off && (a.voice.is_some() || a.call.is_some()) {
@@ -61,6 +99,7 @@ impl Live {
             }
             Event::Unlocked(yes) => a.wishes.push(act(move |a, c| a.unlocked(c, yes))),
             Event::NeedsLock => {
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 // The lock closed again in the meantime, so it asks once more and then does the same.
                 self.refused = self.last.take();
                 if let Some(again) = self.refused.take() {
@@ -93,14 +132,25 @@ impl Live {
             }
             Event::DmInfo(r) => self.on_dm_info(a, r),
             Event::Joining(j) => self.on_joining(a, j),
-            Event::InviteLink { room, link, .. } => {
-                let id = self.ids.chat(&room);
-                let at = self.invites.iter().position(|(r, _)| *r == id);
-                let history = at.is_some_and(|i| self.invites.remove(i).1);
-                a.invite_links.insert((id, history), link);
+            Event::InviteLink { room, link, history, .. } => {
+                let key = (self.ids.chat(&room), history);
+                self.invites.remove(&key);
+                a.invite_links.insert(key, link);
             }
             Event::DmLink(l) => a.my_link = l,
-            Event::Sent { chat, msg, text } => self.show_link(a, chat, msg, &text),
+            Event::Sent { chat, msg, text } => {
+                self.said.posts.remove(&self.ids.chat(&chat));
+                self.show_link(a, chat, msg, &text);
+            }
+            Event::Unsaid(chat) => {
+                let chat = self.ids.chat(&chat);
+                if let Some((draft, files, reply)) = self.said.posts.remove(&chat) {
+                    let c = a.chat_mut(&chat);
+                    if c.draft.is_empty() && c.files.is_empty() {
+                        (c.draft, c.files, c.reply) = (draft, files, reply);
+                    }
+                }
+            }
             Event::Told(t) => self.on_told(a, &t),
             Event::Found { text, chat, hits } => {
                 let asked = match &a.dlg {
@@ -163,9 +213,19 @@ impl Live {
             }
             Event::Notice(text) => self.system.notice(text, false),
             Event::Weighed(n) => a.history_size = n,
-            Event::Exported(true) => a.toast(t!("Backup saved")).icon = Some("circle-check"),
-            Event::Exported(false) => a.toast(t!("The backup couldn’t be saved")).icon = Some("circle-alert"),
-            Event::Restored(r) => self.on_restored(a, r),
+            Event::Exported(yes) => {
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
+                let (text, icon) = if yes {
+                    (t!("Backup saved"), "circle-check")
+                } else {
+                    (t!("The backup couldn’t be saved"), "circle-alert")
+                };
+                a.toast(text).icon = Some(icon);
+            }
+            Event::Restored(r) => {
+                a.opening = false;
+                self.on_restored(a, r);
+            }
             Event::RelayWorks(yes) => {
                 a.testing = false;
                 if yes {
@@ -179,8 +239,14 @@ impl Live {
             }
             Event::Bots(t) => self.on_bots(a, t),
             Event::Offered(yes) => a.offered(yes),
+            Event::CantStart => {
+                let note = a.toast(t!("Warble couldn’t open what is saved here"));
+                note.more = t!("Nothing was deleted. Restart Warble to try again.");
+                (note.bad, note.until) = (true, None);
+            }
             Event::Refused(why) => {
                 self.renewing = false;
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 log::warn!("refused: {why}");
                 a.toast(plain(&why)).icon = Some("circle-alert");
             }
@@ -238,6 +304,7 @@ impl Live {
     fn on_room_gone(&mut self, a: &mut App, h: &Hash) {
         let id = self.ids.chat(h);
         self.ids.rooms.remove(h);
+        self.count_rooms(a);
         self.views.rooms.remove(h);
         self.views.chats.remove(&id);
         self.said.drafts.remove(&id);
@@ -251,6 +318,28 @@ impl Live {
         }
         if a.cur == id || a.room_set == id && a.view == View::Room {
             a.go(&a.home());
+        }
+    }
+
+    /// The chat with someone goes on under their new identity, also if it is open.
+    fn on_renewed(&mut self, a: &mut App, old: &Hash, new: &Hash) {
+        let (was, now) = (self.ids.person(old), self.ids.person(new));
+        let (from, to) = (crate::app::dm(&was), crate::app::dm(&now));
+        if let Some(d) = self.said.drafts.remove(&from) {
+            self.said.drafts.insert(to.clone(), d);
+        }
+        if let Some(c) = a.chats.remove(&from) {
+            a.chats.insert(to.clone(), c);
+        }
+        if let Some(v) = self.views.chats.remove(&from) {
+            self.views.chats.insert(to.clone(), v);
+        }
+        a.dms.retain(|u| *u != now);
+        for u in a.dms.iter_mut().filter(|u| **u == was) {
+            u.clone_from(&now);
+        }
+        if a.cur == from {
+            a.cur = to;
         }
     }
 
@@ -314,9 +403,11 @@ impl Live {
                     a.step = Step::Words;
                 }
             }
-            Linking::Failed if setup => {
+            Linking::Failed | Linking::Unlike if setup => {
                 a.filled.asking = false;
-                a.filled.wrong = Some(if a.step == Step::Words {
+                a.filled.wrong = Some(if matches!(l, Linking::Unlike) {
+                    t!("Those digits don’t match. Get a new code and try again.")
+                } else if a.step == Step::Words {
                     t!("Your other device can’t be found. Check the words, or get a new code there.")
                 } else {
                     t!("Your other device can’t be reached. Get a new code and try again.")
@@ -329,7 +420,7 @@ impl Live {
                 }
             }
             Linking::Wrong => dlg!(a, Dlg::LinkDevice { step, .. } => *step = 2),
-            Linking::Failed => {
+            Linking::Failed | Linking::Unlike => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
                     a.shut();
                     a.toast(t!("The other device went away")).icon = Some("circle-alert");
@@ -405,7 +496,6 @@ impl Live {
     fn on_joining(&mut self, a: &mut App, j: Joining) {
         let info = self.join.as_ref().and_then(|j| j.info.clone());
         let name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
-        let by = info.as_ref().map(|i| i.by.clone()).filter(|b| !b.is_empty());
         let here = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. } | Dlg::Waiting { .. }));
         let failed = |a: &mut App, why: String| {
             a.waiting = None;
@@ -417,11 +507,29 @@ impl Live {
         };
         match j {
             Joining::Looking => {
-                a.waiting = Some(Waiting { room: name, art: Art::Letter, names: vec![], admin: false, long: false });
+                a.waiting = Some(Waiting {
+                    room: name,
+                    art: Art::Letter,
+                    names: vec![],
+                    admin: false,
+                    since: None,
+                    strange: false,
+                });
             }
-            Joining::Waiting => {
-                let names: Vec<String> = by.into_iter().collect();
-                a.waiting = Some(Waiting { room: name.clone(), art: Art::Letter, names, admin: true, long: false });
+            Joining::Strange => {
+                if let Some(w) = &mut a.waiting {
+                    w.strange = true;
+                }
+            }
+            Joining::Waiting { names, since } => {
+                a.waiting = Some(Waiting {
+                    room: name.clone(),
+                    art: Art::Letter,
+                    names,
+                    admin: true,
+                    since: Some(since),
+                    strange: false,
+                });
                 if here {
                     a.wishes.push(act(App::ask_waiting));
                 }
@@ -439,7 +547,9 @@ impl Live {
                     t.icon = Some("circle-check");
                     t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
                 }
-                if let Some((name, face)) = self.join.take().and_then(|j| j.nick) {
+                // The name for this room alone is set already.
+                let nick = self.join.take().and_then(|j| j.nick).filter(|(_, f)| !matches!(f, Picked::Same));
+                if let Some((name, face)) = nick {
                     self.away(
                         {
                             let opener = self.pictures.opener.clone();
@@ -524,7 +634,7 @@ impl Live {
         self.system.note(Note {
             id: format!("knock {room}"),
             title: r.name.clone(),
-            text: t!("{name} would like to join", name = a.name(who)),
+            text: t!("{name} would like to join", name = a.name_in(who, room)),
             chat: Some(room.clone()),
             msg: None,
             face: a.person(who).art.clone(),
@@ -640,7 +750,7 @@ impl Live {
                         host: b.host,
                         rooms: b.rooms.iter().map(|r| self.ids.chat(r)).collect(),
                         fresh: b.fresh,
-                        broken: b.broken,
+                        broken: b.broken.as_deref().map(trouble),
                         log: b.log.into_iter().map(|(at, text)| (when::clock(at), text)).collect(),
                         id,
                     });
@@ -662,7 +772,7 @@ impl Live {
                     self.send(Do::Bots(warble_core::bots::Do::Allow(false)));
                 }
             }
-            Tell::Waiting => a.filled.asking = true,
+            Tell::Waiting => (a.filled.asking, a.filled.found) = (true, true),
             Tell::Suggest { bot, command, param, text, options } => {
                 let bot = self.ids.person(&bot);
                 let Some(f) = a.form.as_mut().filter(|f| f.bot == bot && f.command.name == command) else { return };
@@ -783,14 +893,25 @@ impl Live {
                     a.ask(c, Dlg::TalkHelper { game: game.clone() });
                 }
             })),
-            os::News::Helper(yes) => {
-                // The first word about it says how things are. After that, someone has set it up or removed it.
-                let was = std::mem::replace(&mut a.helper, yes);
-                if std::mem::replace(&mut self.helper_known, true) && was != yes {
-                    if yes {
-                        a.toast(t!("Your shortcuts work in every game now")).icon = Some("circle-check");
-                    } else {
-                        a.toast(t!("Helper removed"));
+            os::News::Helper(is) => {
+                let asked = std::mem::replace(&mut a.helper, is) == Help::Asking;
+                if is != Help::Asking {
+                    self.system.helper_changed();
+                    let was = self.helper_was.replace(is);
+                    match (was, is) {
+                        // The first word about it says how things are. After that, someone has done something.
+                        (None, _) if !asked => {}
+                        (None | Some(Help::No | Help::Old), Help::There) => {
+                            a.toast(t!("Your shortcuts work in every game now")).icon = Some("circle-check");
+                        }
+                        (Some(Help::There | Help::Old), Help::No) => {
+                            a.toast(t!("Helper removed"));
+                        }
+                        (_, Help::No | Help::Old) if asked => {
+                            let t = a.toast(t!("Windows didn’t get a yes, so nothing has changed"));
+                            (t.icon, t.bad) = (Some("circle-alert"), true);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -868,10 +989,6 @@ impl Live {
             if let Some(x) = a.people.get_mut(&u).filter(|_| p.seen > 0) {
                 x.seen = when::ago(p.seen, a.clock);
             }
-        }
-        if let Some(w) = &mut a.waiting {
-            // The clock of the wait isn't kept, so a day is counted from the start of the app.
-            w.long |= a.now > 86_400.0;
         }
     }
 }

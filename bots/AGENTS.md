@@ -38,6 +38,8 @@ warble bot restart                    Starts the bot again.
 warble bot new "Dice" --rust          Makes a new bot, in Python unless told otherwise (--javascript, --rust).
 ```
 
+`check` and `test` end with exit code 1 if something went wrong, also in one of the bot's own functions.
+
 They work on the folder they are run in, or on the one given with `--in`.
 
 If `warble` isn't found, use the full path of the program.
@@ -153,6 +155,8 @@ Every action is a struct of the same name for `bot.act(…)`. `bot` can be clone
   bot, which doesn't stop it.
 - Text can have `**bold**`, `*italic*`, `` `code` ``, code blocks, `> quotes` and links. `@Name` mentions someone.
   Everything after 4,000 characters goes along as a file.
+- A room shows at most ten messages in ten seconds from everyone who writes, and from a bot as well. What comes faster
+  isn't lost but shows later, so put what belongs together into one message and edit it when something changes.
 - What people fill in has been checked already: numbers are within their limits and nothing that is needed is missing. A
   field without a default that is optional can be empty: `None`, `null`, or missing.
 - A time is the number of milliseconds since 1970, in UTC.
@@ -312,7 +316,7 @@ Functions for `bot.on` get one of these.
 | `room` | room | Where. |
 | `person` | Person | Who. |
 
-**`call`** Someone calls the bot. Pick up by joining voice in their chat, or `decline`.
+**`call`** Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
@@ -469,7 +473,7 @@ Those with a `room` belong to a room, as in `room.say`. The others belong to `bo
 | `person` | text | Whose. |
 | `on` | yes or no, `yes` by default | Whether to watch. |
 
-**`status`** Sets the note below the bot's name.
+**`status`** Sets the note on the bot's card.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
@@ -552,8 +556,8 @@ What events and actions are made of.
 ### Icons
 
 `app-window`, `arrow-down`, `arrow-left`, `arrow-right`, `arrow-up`, `arrow-up-down`, `at-sign`, `audio-lines`, `ban`,
-`bell`, `bell-off`, `bold`, `bot`, `calendar-check`, `camera`, `chart-column`, `check`, `chevron-down`, `chevron-right`,
-`chevron-up`, `circle`, `circle-alert`, `circle-check`, `clock`, `code`, `copy`, `corner-down-left`,
+`bell`, `bell-off`, `bold`, `bot`, `calendar-check`, `camera`, `chart-column`, `check`, `chevron-down`, `chevron-left`,
+`chevron-right`, `chevron-up`, `circle`, `circle-alert`, `circle-check`, `clock`, `code`, `copy`, `corner-down-left`,
 `corner-down-right`, `crown`, `dices`, `download`, `ellipsis`, `eraser`, `external-link`, `eye`, `eye-off`, `file`,
 `file-archive`, `file-text`, `fingerprint`, `flame`, `folder-open`, `gamepad-2`, `globe`, `grip`, `hammer`, `hand`,
 `hard-drive`, `hash`, `headphone-off`, `headphones`, `history`, `house`, `image`, `image-plus`, `info`, `italic`,

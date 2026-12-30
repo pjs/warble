@@ -173,7 +173,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
         _ => t!("Direct message"),
     };
     let from = |id: &Id, m: &Msg| {
-        let name = a.name(&m.who);
+        let name = a.name_in(&m.who, id);
         if one.is_some() || a.with(id).is_some() {
             name
         } else {
@@ -187,8 +187,8 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             .take(if one.is_some() || !all { 50 } else { 6 })
             .map(|(id, m)| Hit {
                 key: format!("{id} {}", m.id),
-                face: super::art::face(a, &m.who, 28.0),
-                title: vec![a.name(&m.who).into_kid()],
+                face: super::art::face_in(a, &m.who, id, 28.0),
+                title: vec![a.name_in(&m.who, id).into_kid()],
                 bot: None,
                 into: None,
                 text: Some((mark(&format::plain(&m.text), &want), place(id, m), time(a, m.at))),
@@ -401,6 +401,7 @@ pub fn search(a: &App, s: &Search) -> El<App> {
     let (len, one) = (s.text.len(), s.one.clone());
     let field = input("", s.text.clone(), hint.clone())
         .attr("id", "first")
+        .attr("aria-activedescendant", "picked")
         .label(match &s.one {
             Some(o) => t!("{what} in {name}", what = hint, name = called(a, o)),
             None => hint,
@@ -492,10 +493,12 @@ pub fn search(a: &App, s: &Search) -> El<App> {
             i += 1;
             let (into, go) = (h.into.clone(), h.on);
             let e = button("mi")
+                .role("option")
                 .key(h.key)
                 .cls_if(h.text.is_some(), "kmsg")
                 .cls_if(on, "hov")
                 .attr_if(on, "id", "picked")
+                .attr("aria-selected", on.to_string())
                 .kid(h.face)
                 .on(On::Move, move |a, _| dlg!(a, Dlg::Search(s) => s.at = this))
                 .click(move |a, c| run(a, c, into.as_ref(), &go));
@@ -550,7 +553,7 @@ pub fn search(a: &App, s: &Search) -> El<App> {
             .attr("id", "dialog")
             .kid(div("kq").kid(inside).kid(field).kid(ib("x", t!("Close")).click(|a, _| a.shut())))
             .kid(tabs)
-            .kid(div("ls sc").attr("id", "found").kids(list).kid(none))
+            .kid(div("ls sc").attr("id", "found").role("listbox").label(t!("Results")).kids(list).kid(none))
             .kid(foot)
             .on(On::Down, |_, _| {}),
     )

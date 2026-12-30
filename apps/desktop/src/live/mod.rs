@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use raw_window_handle::RawWindowHandle;
 use warble_core::api::{self, ChatView, PersonView, RoomView, Talker};
@@ -32,7 +33,7 @@ use warble_core::{Core, Event};
 use warble_crypto::Hash;
 use warble_media::{Clip, Fail, Image};
 use warble_sync::log::{FileKind, FileRef};
-use warble_ui::window::{Due, Edges, Pasted, Place as At, Program, Spec, State, Waker};
+use warble_ui::window::{Due, Edges, Glass, Pasted, Place as At, Program, Spec, State, Waker};
 use warble_ui::{Color, Cx, El, Hole};
 use warble_voice::Voice;
 
@@ -40,10 +41,10 @@ use self::ids::Ids;
 use self::pictures::{Key, Pictures};
 use self::prefs::{Kept, Spot};
 use self::sound::Phone;
-use crate::app::{App, Net, Place, Update, View, act};
+use crate::app::{App, Net, Os, Place, Update, View, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door};
-use crate::model::{Id, Portrait};
+use crate::model::{Id, Pending, Portrait};
 use crate::os::{self, System};
 use crate::start::Tries;
 use crate::{t, view, when};
@@ -58,7 +59,8 @@ type Picking = Box<dyn FnOnce(&mut Live, &mut App, os::Chosen)>;
 pub enum Wake {
     Core(Event),
     /// The helper has opened a picture, or couldn't.
-    Picture(Key, Result<Vec<Image>, Fail>),
+    /// Without a reason why it failed, its file isn't here.
+    Picture(Key, Result<Vec<Image>, Option<Fail>>),
     Sound(warble_voice::News),
     /// The stream from this computer.
     /// The number says which of the streams it is about.
@@ -86,6 +88,8 @@ struct Views {
 struct Said {
     look: Option<Hash>,
     drafts: HashMap<Id, (String, Option<Id>)>,
+    /// What was last sent in each chat, until it really is.
+    posts: HashMap<Id, (String, Vec<Pending>, Option<Id>)>,
     voice: Option<Place>,
     call: Option<Id>,
     /// The call that was asked for is there.
@@ -139,8 +143,8 @@ pub struct Live {
     full: Option<[u8; 32]>,
     /// The links of people who have no way to you yet.
     strangers: HashMap<Id, String>,
-    /// The rooms and kinds that invites were asked for, in turn.
-    invites: Vec<(Id, bool)>,
+    /// The rooms and kinds that invites were asked for, and when.
+    invites: HashMap<(Id, bool), Instant>,
     join: Option<Join>,
     /// A link that Warble was opened with. It waits until there is someone to open it for.
     link: Option<String>,
@@ -164,6 +168,12 @@ pub struct Live {
     /// Files to open or show once they are here.
     opening: HashMap<[u8; 32], (Id, FileRef, out::Then)>,
     beat: f64,
+    /// They were told once that they talk while they are muted.
+    warned: bool,
+    /// Whether the test of the microphone said that nothing is heard.
+    silent: bool,
+    /// How many whole seconds of a call its clock shows.
+    lasted: Option<i64>,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
     sources_at: f64,
     /// Until when the start waits for the chat that was open last.
@@ -190,8 +200,8 @@ pub struct Live {
     tube_types: bool,
     /// The identity is being reset, and new words are to come.
     renewing: bool,
-    /// Whether the talk key helper is there has been said once.
-    helper_known: bool,
+    /// How it was with the talk key helper before Windows asked about it, once that is known.
+    helper_was: Option<warble_keys::Help>,
     spelling: spelling::Spelling,
 }
 
@@ -206,6 +216,7 @@ impl App {
             }
         });
         let opener = warble_media::Opener::new(exe, vec![warble_media::HELPER.into()]);
+        forget_pasted(&dir);
         let mut pictures = Pictures::new(core.dir().to_owned(), opener, wake.clone());
         pictures.off = no_pictures;
         let todo = Rc::new(RefCell::new(vec![]));
@@ -257,7 +268,7 @@ impl App {
             saved,
             full: None,
             strangers: HashMap::new(),
-            invites: vec![],
+            invites: HashMap::new(),
             join: None,
             link: None,
             reading: String::new(),
@@ -273,6 +284,9 @@ impl App {
             probed: HashMap::new(),
             opening: HashMap::new(),
             beat: 0.0,
+            warned: false,
+            silent: false,
+            lasted: None,
             sources_at: f64::INFINITY,
             lands: None,
             health: talk::Health::default(),
@@ -289,7 +303,7 @@ impl App {
             tube: None,
             tube_types: false,
             renewing: false,
-            helper_known: false,
+            helper_was: None,
             spelling: spelling::Spelling::default(),
             core,
         };
@@ -487,8 +501,9 @@ impl Live {
         match w {
             Wake::Core(e) => self.heard(a, e),
             Wake::Picture(k, r) => {
-                self.pictures.done(k.clone(), r);
-                self.fresh_picture(a, &k);
+                if self.pictures.done(k.clone(), r) {
+                    self.fresh_picture(a, &k);
+                }
             }
             Wake::Sound(n) => self.on_sound(a, n),
             Wake::Share(no, n) => self.on_share(a, no, n),
@@ -500,7 +515,7 @@ impl Live {
     }
 
     /// Puts a picture that has just been opened wherever it belongs.
-    fn fresh_picture(&mut self, a: &mut App, k: &Key) {
+    pub fn fresh_picture(&mut self, a: &mut App, k: &Key) {
         if k.1 == pictures::Size::Small {
             let has = |i: &warble_sync::members::Icon| matches!(i, warble_sync::members::Icon::File(f) if *ids::hex(&f.id) == *k.0);
             let who: Vec<PersonView> = self.people.values().filter(|p| has(&p.face)).cloned().collect();
@@ -539,6 +554,7 @@ impl Live {
         let place = |s: Option<Spot>| own(s).map_or(At::Any, |s| At::At(s.x, s.y));
         let size = |s: Option<Spot>, usual: (f32, f32)| own(s).map_or(usual, |s| (s.w, s.h));
         let main = spot("main");
+        let full = a.full.is_some() || a.tube.as_ref().is_some_and(|t| t.full);
         let mut out = vec![(
             "main".to_owned(),
             Spec {
@@ -546,21 +562,23 @@ impl Live {
                 place: place(main),
                 maximized: main.is_some_and(|s| s.maximized),
                 visible: !a.hidden,
-                full: a.full.is_some() || a.tube.as_ref().is_some_and(|t| t.full),
+                full,
+                glass: Some(if a.dark() { Glass::Dark } else { Glass::Light }),
                 hidden_from_capture: a.shows_secret(),
                 ..Spec::default()
             },
         )];
         if let Some(g) = a.grid.as_ref().filter(|g| !g.hidden) {
             let s = spot("streams");
-            let title = a.room(&g.room).map_or_else(|| "Warble".to_owned(), |r| r.name.clone());
+            let title = a.title_of(&g.room).unwrap_or_else(|| "Warble".to_owned());
             let spec = Spec {
                 title,
                 size: size(s, (960.0, 600.0)),
                 min: (360.0, 260.0),
                 place: place(s),
                 maximized: s.is_some_and(|s| s.maximized),
-                top: g.top,
+                // It would lie over whatever fills the screen.
+                top: g.top && !full,
                 ..Spec::default()
             };
             out.push(("streams".to_owned(), spec));
@@ -571,13 +589,14 @@ impl Live {
             // The first time, they line up below each other in the corner.
             let corner = At::Corner(16.0, 92.0 + i as f32 * 262.0);
             let spec = Spec {
-                title: format!("{} · Warble", a.name(u)),
+                title: format!("{} · Warble", a.name_here(u)),
                 size: size(s, (440.0, 248.0)),
                 min: (300.0, 169.0),
                 place: own(s).map_or(corner, |s| At::At(s.x, s.y)),
                 edges: Edges::Bare,
                 top: true,
                 through: p.through,
+                visible: a.full.as_ref() != Some(u),
                 active: false,
                 clear: true,
                 hidden_from_capture: true,
@@ -639,10 +658,15 @@ impl Program for App {
                 if let Some(s) = self.live.as_ref().and_then(|l| l.share.as_ref()) {
                     s.hold(self.shows_secret());
                 }
-                view::main(self)
+                // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read. In
+                // full screen there is only black behind it.
+                let glass = self.os == Os::Mac && !self.prefs.contrast && !s.full;
+                view::main(self).cls_if(glass, "glass")
             }
-            None => view::frame(self).kid(view::streams::window(self, s.maximized)),
-            Some(("pop", u)) => view::frame(self).kid(view::streams::pop(self, &u.into())),
+            None => view::frame(self).kid(view::streams::window(self, s.maximized)).kid(view::menus(self, window)),
+            Some(("pop", u)) => {
+                view::frame(self).kid(view::streams::pop(self, &u.into())).kid(view::menus(self, window))
+            }
             Some((_, u)) => view::frame(self).kid(view::streams::pass_through(&u.into())),
         }
     }
@@ -667,7 +691,9 @@ impl Program for App {
                     self.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
                     return;
                 }
-                if !self.prefs.background || self.view == View::Setup {
+                // A bot goes on in the background, and says so.
+                let bot = self.view == View::Setup && self.step == view::setup::Step::Running;
+                if !bot && (!self.prefs.background || self.view == View::Setup) {
                     self.leave();
                     self.quit = true;
                     return;
@@ -713,7 +739,7 @@ impl Program for App {
     fn focused(&mut self, window: &str, on: bool) {
         live!(self, l => {
             if on { l.focused.insert(window.to_owned()) } else { l.focused.remove(window) };
-            if on && self.view != View::Setup {
+            if on && (self.view != View::Setup || self.step == view::setup::Step::Running) {
                 l.follow_login(self);
             }
         });
@@ -769,6 +795,7 @@ impl App {
                 t.done();
             }
             l.core.close();
+            forget_pasted(&l.dir);
             drop(l.system);
             os::forget_opened();
         }
@@ -782,5 +809,10 @@ fn door(link: &str, i: &api::InviteInfo) -> Door {
 
 /// Files that were pasted wait here until they are sent.
 fn pasted_dir(dir: &Path) -> PathBuf {
-    dir.join("pasted")
+    dir.join(warble_core::PASTED)
+}
+
+/// Whatever was pasted and never sent. The message boxes don't keep files either when Warble closes.
+fn forget_pasted(dir: &Path) {
+    let _ = std::fs::remove_dir_all(pasted_dir(dir));
 }

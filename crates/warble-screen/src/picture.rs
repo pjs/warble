@@ -3,6 +3,7 @@
 
 //! Pictures on their way from the screen to the encoder: four bytes a pixel, then brightness and colour apart.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -162,6 +163,8 @@ pub struct Slot {
     now: Mutex<Held>,
     new: Condvar,
     small: Mutex<Option<Small>>,
+    /// It turned out to be a window, where the desktop lets someone pick and only then says what it is.
+    window: AtomicBool,
 }
 
 /// Says whether the window that is captured is minimized. The system gives no pictures of it then.
@@ -227,6 +230,15 @@ impl Slot {
     #[cfg_attr(target_os = "macos", expect(dead_code, reason = "ScreenCaptureKit goes on with a minimized window"))]
     pub(crate) fn tell_small(&self, by: impl Fn() -> bool + Send + 'static) {
         *self.small.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(by));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "capture"))]
+    pub(crate) fn tell_window(&self) {
+        self.window.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_window(&self) -> bool {
+        self.window.load(Ordering::Relaxed)
     }
 
     pub(crate) fn is_small(&self) -> bool {

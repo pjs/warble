@@ -237,7 +237,8 @@ impl Dialog {
 pub fn menu(a: &App, m: &Menu) -> El<App> {
     let room = match m.at {
         Anchor::Above { of, .. } => of.y,
-        _ => a.size.1,
+        _ if &*m.win == "main" => a.size.1,
+        _ => m.room,
     } - 14.0;
     let role = if matches!(m.what, Popup::Items(_)) { "menu" } else { "dialog" };
     let mut e = div("menu")
@@ -265,11 +266,16 @@ pub fn menu(a: &App, m: &Menu) -> El<App> {
 }
 
 /// Arrow keys walk through a menu.
-fn menu_keys(_: &mut App, c: &mut warble_ui::Cx) {
+fn menu_keys(a: &mut App, c: &mut warble_ui::Cx) {
     use warble_ui::Key;
     let by = match c.key() {
         Some(Key::Down) => 1,
         Some(Key::Up) => -1,
+        Some(Key::Escape) => {
+            a.menu = None;
+            c.take();
+            return;
+        }
         _ => return,
     };
     c.ask(warble_ui::Ask::Step(by));
@@ -279,6 +285,8 @@ fn menu_keys(_: &mut App, c: &mut warble_ui::Cx) {
 /// The lines of a menu. `depth` tells a submenu from the menu it belongs to.
 fn items(a: &App, list: &[Item], open: &[(usize, warble_ui::Rect)], depth: usize) -> Vec<El<App>> {
     let mut out = Vec::new();
+    // In a list to pick from, the keyboard starts at what is picked.
+    let pick = depth == 0 && list.iter().all(|x| x.check.is_some() || matches!(x.line, Line::Separator));
     for (i, x) in list.iter().enumerate() {
         let e = match x.line {
             Line::Separator => div("msep"),
@@ -321,16 +329,34 @@ fn items(a: &App, list: &[Item], open: &[(usize, warble_ui::Rect)], depth: usize
                         }
                     });
                 let b = if let Some(c) = x.check { b.attr("aria-checked", c.to_string()) } else { b };
-                let b = if more { b.attr("aria-expanded", there.is_some().to_string()) } else { b };
+                let b = if pick && x.check == Some(true) { b.attr("data-first", "") } else { b };
+                let b = if depth > 0 && i == 0 { b.attr("data-first", "") } else { b };
+                let b = if more {
+                    b.attr("aria-expanded", there.is_some().to_string()).on(On::Key, move |a, c| {
+                        if c.key() == Some(&warble_ui::Key::Right) {
+                            unfold(a, depth, Some((i, c.around)));
+                            c.take();
+                        }
+                    })
+                } else {
+                    b
+                };
                 let sub = there.filter(|_| more).map(|r| {
                     // It opens beside its row, moved just enough to stay inside the window.
                     let of = warble_ui::Rect::new(r.x, r.y - 5.0, r.w, r.h);
-                    div("menu").role("menu").anchor(Anchor::Beside { of, gap: 3.0, middle: false }).kids(items(
-                        a,
-                        &x.sub,
-                        open,
-                        depth + 1,
-                    ))
+                    div("menu")
+                        .role("menu")
+                        .label(x.label.clone())
+                        .attr("tabindex", "-1")
+                        .css("outline:none")
+                        .anchor(Anchor::Beside { of, gap: 3.0, middle: false })
+                        .kids(items(a, &x.sub, open, depth + 1))
+                        .on(On::Key, move |a, c| {
+                            if c.key() == Some(&warble_ui::Key::Left) {
+                                unfold(a, depth, None);
+                                c.take();
+                            }
+                        })
                 });
                 div("").css("position:relative").kid(b).kid(sub).on(On::Enter, move |a, c| {
                     unfold(a, depth, more.then_some((i, c.rect)));

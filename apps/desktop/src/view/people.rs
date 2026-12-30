@@ -177,10 +177,9 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
             format!("{}. {}", b.about, t!("Type / to see its commands."))
         };
         e = e.kid((!text.is_empty()).then(|| div("ntf").kid(text)));
-    } else {
-        let n = a.note_of(u);
-        e = e.kid((!n.is_empty()).then(|| div("ntf").kid(n)));
     }
+    let n = a.note_of(u);
+    e = e.kid((!n.is_empty()).then(|| div("ntf").kid(n)));
 
     let remove = |danger: &'static str| {
         let (u, r) = (u.clone(), room.cloned().unwrap_or_default());
@@ -435,9 +434,10 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     )
 }
 
-/// How you reach someone who is online, and how long it takes.
+/// How you reach someone who is online or in a call with you, and how long it takes.
 pub fn reached(p: &Person) -> String {
     match p.ms {
+        _ if p.how.is_empty() && !p.on => t!("Reconnecting"),
         _ if p.how.is_empty() => t!("Online"),
         0 => p.how.clone(),
         ms => t!("{how}, {ms} ms", how = p.how, ms = ms),
@@ -461,6 +461,8 @@ pub fn connections(a: &App) -> El<App> {
             t!("You can’t hear each other")
         } else if p.how == t!("Direct") {
             format!("{}, {}", p.how, p.detail)
+        } else if p.how.is_empty() && !p.on {
+            t!("Reconnecting")
         } else {
             p.how.clone()
         };

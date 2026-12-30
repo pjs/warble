@@ -195,7 +195,9 @@ pub fn open_dir() -> PathBuf {
     super::data_dir().join("opened")
 }
 
+/// Takes away what was written only for others to read: opened files, and the faces next to notifications.
 pub fn forget_opened() {
+    let _ = std::fs::remove_dir_all(super::notes::faces());
     // Windows may refuse to delete what can't be written to.
     #[cfg(windows)]
     for d in std::fs::read_dir(open_dir()).into_iter().flatten().flatten() {

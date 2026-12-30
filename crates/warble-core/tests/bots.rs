@@ -151,7 +151,9 @@ fn a_bot_beside_its_owner() {
     use_it(&bob, room, bot, "test chat", vec![]);
     bob.until("a direct message", |p| says(p, bot, "Only you and me: True"));
 
-    // Out of the room and in again, it goes on where it was.
+    // Out of the room and in again, it goes on where it was, and does nothing twice.
+    use_it(&bob, room, bot, "echo", vec![("Text", text("only"))]);
+    bob.reads(room, "only only");
     alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![] }));
     bob.until("it is out of the room", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -169,11 +171,57 @@ fn a_bot_beside_its_owner() {
     alice.hear("it starts again", |e| list(e, |b| b.log.iter().any(|(_, l)| l.contains("files changed"))));
     use_it(&bob, room, bot, "test count", vec![]);
     bob.until("two", |p| says(p, bot, "2"));
+    assert_eq!(bob.chats[&room].msgs.iter().filter(|m| m.text == "only only").count(), 1);
 
     // And it goes.
     alice.send(Cmd::Bots(Do::Remove(b.id)));
     bob.until("it is out of the room", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
     assert!(dir.join("data").is_dir());
+}
+
+/// A program that asks for something nobody can read hears that it didn't work. It would wait forever otherwise.
+#[test]
+fn a_bot_that_makes_mistakes() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = r#"
+from warble import Bot, Error
+
+bot = Bot()
+
+@bot.command("try", "Does everything wrong")
+def wrong(c):
+    n = 0
+    for do in (
+        lambda: c.reply(42),
+        lambda: c.react(""),
+        lambda: c.react("well done"),
+        lambda: c.room.ask("Well?", buttons=["Yes", ""]),
+        lambda: c.room.ask("Well?"),
+        lambda: bot.decline(c.by),
+        lambda: bot.watch(c.by),
+    ):
+        try:
+            do()
+        except Error:
+            n += 1
+    c.react("\U0001f44d")
+    c.react("\u2764\ufe0f")
+    c.reply(f"{n} mistakes")
+
+bot.run()
+"#;
+    write(alice.core.dir(), "Clumsy", code);
+    alice.send(Cmd::Bots(Do::List));
+    let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Clumsy"));
+    alice.send(Cmd::Bots(Do::Start { id: b.id, rooms: vec![room] }));
+    let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
+    alice.until("its command", |p| {
+        p.people.get(&bot).is_some_and(|p| p.bot.as_ref().is_some_and(|b| b.commands.len() == 1))
+    });
+    use_it(&alice, room, bot, "try", vec![]);
+    alice.reads(room, "7 mistakes");
 }
 
 /// A bot that can't stay up isn't shown as if it were fine.
@@ -195,6 +243,12 @@ fn a_bot_on_another_machine() {
     common::log();
     let mut alice = Pc::person("Alice");
     let room = alice.make_room("Lab");
+    let link = alice.invite(room, false);
+    let mut bob = Pc::person("Bob");
+    bob.join(&link);
+    let gone = bob.id();
+    alice.until("he said his name", |p| p.people.get(&gone).is_some_and(|x| x.name == "Bob"));
+    drop(bob);
     alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
     let code = alice.hear("a code", |e| match e {
         Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
@@ -215,6 +269,7 @@ fn a_bot_on_another_machine() {
     alice.send(Cmd::Bots(Do::Allow(true)));
     tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Helper"));
     let bot = tower.id();
+    tower.until("it also knows who isn't here", |p| p.people.get(&gone).is_some_and(|x| x.name == "Bob"));
     alice.until("it is online with its commands", |p| {
         p.people.get(&bot).is_some_and(|p| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 6))
     });
@@ -365,4 +420,47 @@ fn bots_in_voice() {
     let m = alice.reads(room, "I hear Singer");
     assert_eq!(Some(m.who), listener.person);
     alice.until("the singer goes", |p| p.rooms[&room].voice.iter().map(|(_, l)| l.len()).sum::<usize>() == 2);
+}
+
+/// A bot holds what is said to its owner while they are away, also where the other one began to write.
+#[test]
+fn a_bot_holds_messages() {
+    common::log();
+    let mut hana = Pc::person("Hana");
+    let room = hana.make_room("Lab");
+    let link = hana.invite(room, false);
+    let mut finn = Pc::person("Finn");
+    finn.join(&link);
+    hana.send(Cmd::Bots(Do::Code { name: "Keeper".into(), rooms: vec![room] }));
+    let code = hana.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    let mut tower = Pc::new("Tower");
+    tower.until("nobody is here", |p| p.fresh);
+    tower.send(Cmd::RunBot(code));
+    hana.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    hana.send(Cmd::Bots(Do::Allow(true)));
+    tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Keeper"));
+    let (bot, her) = (tower.id(), hana.id());
+    finn.until("the bot is online", |p| p.people.get(&bot).is_some_and(|b| b.online));
+    hana.send(Cmd::HoldMessages(Some(bot)));
+    hana.until("it is chosen", |p| p.me.as_ref().is_some_and(|m| m.holds == Some(bot)));
+    finn.say(her, "hello");
+    hana.reads(finn.id(), "hello");
+    finn.until("she knows of it", |p| p.msg(her, "hello").is_some_and(|m| m.wait.is_none()));
+    let (name, dir) = hana.off();
+    finn.until("she is gone", |p| !p.people[&her].online);
+    finn.say(her, "are you there?");
+    finn.within(60, "the bot has it", |p| p.msg(her, "are you there?").is_some_and(|m| m.held.is_some()));
+    let him = finn.id();
+    drop(finn);
+    let mut hana = Pc::at(&name, dir);
+    hana.within(60, "it comes from the bot", |p| {
+        p.chats.get(&him).is_some_and(|c| c.msgs.iter().any(|m| m.text == "are you there?"))
+    });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (_, dir) = tower.off();
+    let store = warble_sync::store::Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    assert!(store.all::<()>("bag ").is_ok_and(|b| b.is_empty()), "the bot keeps nothing that has arrived");
 }

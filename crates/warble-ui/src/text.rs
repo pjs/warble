@@ -271,6 +271,19 @@ impl Fallback for Others {
     }
 }
 
+/// Lets the letters of one of our fonts be fitted to whole rows of pixels. That only happens for fonts without
+/// instructions of their own. Ours have a few in `prep`, but they do nothing except stop it, so the table is emptied.
+fn fitted(font: &[u8]) -> Vec<u8> {
+    let mut font = font.to_vec();
+    let count = font.get(4..6).map_or(0, |n| usize::from(u16::from_be_bytes([n[0], n[1]])));
+    if let Some(table) =
+        font.get_mut(12..).and_then(|t| t.chunks_exact_mut(16).take(count).find(|t| t.starts_with(b"prep")))
+    {
+        table[12..].fill(0);
+    }
+    font
+}
+
 /// The fonts, and every paragraph on screen.
 pub struct Text {
     fonts: FontSystem,
@@ -296,7 +309,7 @@ impl Text {
         ];
         let mut db = fontdb::Database::new();
         for f in own {
-            db.load_font_source(fontdb::Source::Binary(Arc::new(f)));
+            db.load_font_source(fontdb::Source::Binary(Arc::new(fitted(f))));
         }
         if system {
             db.load_system_fonts();
@@ -559,7 +572,9 @@ impl Text {
 
     /// Draws one glyph. The position decides which quarter of a pixel it is drawn for.
     pub fn key(g: &Glyph, scale: f32, x: f32, y: f32) -> (CacheKey, i32, i32) {
-        CacheKey::new(g.font, g.id, g.size * scale, (x, y.round()), g.weight, g.flags)
+        // Screens this fine show the letters as they were drawn.
+        let flags = if scale >= 2.0 { g.flags | CacheKeyFlags::DISABLE_HINTING } else { g.flags };
+        CacheKey::new(g.font, g.id, g.size * scale, (x, y.round()), g.weight, flags)
     }
 
     pub fn bitmap(&mut self, key: CacheKey) -> Option<Bitmap> {
@@ -625,6 +640,29 @@ mod tests {
             let (line, x) = l.caret(at);
             assert_eq!(line, usize::from(at > 10), "at {at}");
             assert_eq!(l.hit(x + 0.1, l.lines[line].top + 1.0), at);
+        }
+    }
+
+    /// How dark the top and the bottom row of an "x" are, next to its darkest one.
+    fn ends(family: Family, size: f32, scale: f32) -> (f32, f32) {
+        let mut t = Text::new(false);
+        let l = t.layout(&[Run { face: Face { family, size, ..face() }, ..run("x") }], Fit::default());
+        let b = t.bitmap(Text::key(&l.lines[0].glyphs[0], scale, 0.0, 0.0).0).unwrap();
+        let rows: Vec<f32> =
+            b.data.chunks(b.width as usize).map(|r| r.iter().map(|v| f32::from(*v)).sum::<f32>()).collect();
+        let most = rows.iter().copied().fold(0.0, f32::max);
+        (rows[0] / most, rows[rows.len() - 1] / most)
+    }
+
+    #[test]
+    fn letters_fill_whole_rows() {
+        for family in [Family::Sans, Family::Mono] {
+            for size in [12.0, 12.5, 13.0, 13.5, 14.0] {
+                for scale in [1.0, 1.25, 1.5] {
+                    let (top, bottom) = ends(family, size, scale);
+                    assert!(top > 0.6 && bottom > 0.6, "{family:?} {size} at {scale}: {top} {bottom}");
+                }
+            }
         }
     }
 

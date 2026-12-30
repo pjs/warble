@@ -355,6 +355,7 @@ impl Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::members::Icon;
 
     #[test]
     fn bodies_come_back() {
@@ -364,6 +365,64 @@ mod tests {
         assert_ne!(body_hash(&b), body_hash(&write_body(&w)), "the same words never have the same hash");
         assert_eq!(read_body(&b[..20]), None);
         assert_eq!(read_body(&[]), None);
+    }
+
+    /// Messages stay in people's databases, so what was written once has to stay readable. If this test fails, leave the
+    /// old form as it is, and add a new kind at the end.
+    #[test]
+    fn what_is_stored_keeps_its_form() {
+        let h = Hash([7; 48]);
+        let one = || "a".to_owned();
+        let clip = FileKind::Clip { w: 1, h: 2, ms: 3, still: vec![4] };
+        let file = |kind| FileRef { id: [1; 32], key: [2; 32], size: 3, name: one(), kind };
+        let field = |kind| Field { kind, options: vec![one()], optional: true, suggests: true, ..Field::default() };
+        let kinds = [FieldKind::Text, FieldKind::Number { min: 1, max: 2 }, FieldKind::Pick, FieldKind::Switch];
+        let ask = Ask {
+            title: one(),
+            text: one(),
+            picture: Some(file(clip.clone())),
+            choices: vec![one()],
+            fields: kinds.into_iter().chain([FieldKind::Person, FieldKind::File, FieldKind::When]).map(field).collect(),
+            only: vec![h],
+            open: true,
+            closed: Some(one()),
+            won: Some(1),
+            voice: true,
+            stream: Some(h),
+        };
+        let preview = Preview { url: one(), site: one(), title: one(), text: one(), still: vec![1], ms: 1 };
+        let files = [FileKind::Other, FileKind::Picture { w: 1, h: 2 }, FileKind::Sound { ms: 1 }, clip].map(file);
+        let given = vec![Given::Text(one()), Given::Person(h), Given::File(file(FileKind::Other)), Given::Time(5)];
+        let contact = Contact { device: h, address: [1; 32] };
+        let all = [
+            What::Say {
+                text: one(),
+                re: Some(h),
+                files: files.to_vec(),
+                preview: Some(Box::new(preview.clone())),
+                ask: Some(Box::new(ask.clone())),
+            },
+            What::Edit { of: h, text: one() },
+            What::EditAsk { of: h, ask: Box::new(ask) },
+            What::Preview { of: h, preview: Some(Box::new(preview)) },
+            What::Delete { of: vec![h] },
+            What::React { of: h, emoji: one(), on: true },
+            What::Call { ms: Some(1) },
+            What::Answer { of: h, choice: Some(1), values: given.clone() },
+            What::Command { bot: h, name: one(), values: vec![(one(), given[0].clone())] },
+            What::Sealed { to: vec![(h, vec![1])], body: vec![1] },
+            What::Keep { name: one(), value: Some(vec![1]) },
+            What::InviteKeys { id: [1; 16], answer: vec![1], contacts: vec![contact.clone()] },
+            What::Spares(vec![contact]),
+            What::HungUp,
+        ];
+        let icons = [Icon::Letter, Icon::Preset(one()), Icon::File(file(FileKind::Other))];
+        let named = icons.map(|face| {
+            let profile = Profile { name: one(), face, nick: true };
+            Named { room: h, by: h, at: Moment { ms: 1, tick: 2 }, profile }
+        });
+        let link = Link { room: h, by: h, place: 1, prev: h, epoch: h, at: Moment { ms: 1, tick: 2 }, body: h };
+        assert_eq!(Hash::of("form", &[&pack(&all), &pack(&named), &pack(&link)]).short(), "0b1eb079");
     }
 
     #[test]

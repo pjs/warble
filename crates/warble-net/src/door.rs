@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -27,6 +27,9 @@ const NEARBY: Duration = Duration::from_secs(3);
 
 /// How long someone who knocks waits for the DHT before they try without it.
 const DHT: Duration = Duration::from_secs(3);
+
+/// What a connection closes with when one side doesn't understand the other.
+const STRANGE: u32 = 3;
 
 /// A conversation with someone at a door. Whatever is said is up to the caller, who has to have it proven over
 /// [`Talk::exporter`].
@@ -53,12 +56,25 @@ impl Talk {
     }
 
     pub async fn say(&mut self, b: &[u8]) -> Result<()> {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_strange() && matches!(self.side, Side::Caller) {
+            return write_frame(&mut self.send, &[b, b"more"].concat()).await;
+        }
         write_frame(&mut self.send, b).await
     }
 
     /// The next thing they say. People may have to think, so the caller sets how long to wait.
     pub async fn hear(&mut self, most: usize, wait: Duration) -> Result<Vec<u8>> {
-        timeout(wait, read_frame(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)?
+        let r = timeout(wait, read_frame(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)?;
+        r.map_err(|e| match self.conn.close_reason() {
+            Some(ConnectionError::ApplicationClosed(c)) if c.error_code == STRANGE.into() => Error::Version,
+            _ => e,
+        })
+    }
+
+    /// Ends it because what they said makes no sense to this version. This has to stay the same in all versions.
+    pub fn refuse(&self) {
+        self.conn.close(STRANGE.into(), b"version");
     }
 
     /// Ends it once the other side has everything.
@@ -93,8 +109,8 @@ fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
     f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
 }
 
-/// The endpoint, and what lets it into the DHT.
-async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
+/// The endpoint, and what lets it into the DHT. Others find it there only if it is `shown`, which nobody who knocks needs.
+async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, shown: bool) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
     let map = RelayMap::empty();
     for r in &w.relays {
         map.insert(r.url.clone(), r.clone());
@@ -107,16 +123,18 @@ async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<(E
         .relay_mode(RelayMode::Custom(map));
     let filter = if direct { AddrFilter::unfiltered() } else { AddrFilter::relay_only() };
     if w.dns {
-        b = b.address_lookup(PkarrPublisher::n0_dns()).address_lookup(DnsAddressLookup::n0_dns());
-        b = b.addr_filter(filter.clone());
+        b = b.address_lookup(DnsAddressLookup::n0_dns()).addr_filter(filter.clone());
+        if shown {
+            b = b.address_lookup(PkarrPublisher::n0_dns());
+        }
     }
     b = if direct {
-        b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port))).map_err(failed)?
+        b.bind_addr(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(failed)?
     } else {
         b.clear_ip_transports()
     };
     let ep = b.bind().await.map_err(failed)?;
-    let dht = w.dht.then(|| crate::join_dht(&ep, filter));
+    let dht = w.dht.then(|| crate::join_dht(&ep, filter, shown));
     Ok((ep, dht))
 }
 
@@ -130,7 +148,7 @@ pub struct Door {
 
 impl Door {
     pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
-        let (endpoint, _) = endpoint(secret, w, direct, 0).await?;
+        let (endpoint, _) = endpoint(secret, w, direct, true).await?;
         let key = *endpoint.id().as_bytes();
         if !w.dht {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
@@ -176,7 +194,7 @@ pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Resul
 
 /// Knocks at a door, with a key that is used only this once.
 pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bool, wait: Duration) -> Result<Talk> {
-    let (ep, dht) = endpoint(warble_crypto::random(), w, direct, 0).await?;
+    let (ep, dht) = endpoint(warble_crypto::random(), w, direct, false).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
     let at = if w.dht { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));

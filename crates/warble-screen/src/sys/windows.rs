@@ -56,6 +56,20 @@ fn hwnd(w: &Window) -> HWND {
     HWND(w.as_raw_hwnd())
 }
 
+/// The program behind a window. The windows of store apps belong to a program of Windows, and the app draws in another one
+/// inside of it.
+fn program_of(w: &Window) -> Option<u32> {
+    let own = w.process_id().ok()?;
+    let mut inner = 0;
+    // SAFETY: both only look at the windows.
+    unsafe {
+        if let Ok(i) = wm::FindWindowExW(Some(hwnd(w)), None, windows::core::w!("Windows.UI.Core.CoreWindow"), None) {
+            wm::GetWindowThreadProcessId(i, Some(&raw mut inner));
+        }
+    }
+    Some(if inner == 0 { own } else { inner })
+}
+
 /// Where the program of a window is.
 fn path_of(pid: u32) -> Option<String> {
     let mut b = [0u16; 1024];
@@ -86,7 +100,7 @@ pub fn list() -> Res<Vec<Found>> {
     let mut all = vec![];
     let own = std::process::id();
     for w in Window::enumerate().map_err(say("windows"))? {
-        let (Ok(title), Ok(pid)) = (w.title(), w.process_id()) else { continue };
+        let (Ok(title), Some(pid)) = (w.title(), program_of(&w)) else { continue };
         let (Ok(width), Ok(height)) = (w.width(), w.height()) else { continue };
         // SAFETY: it only looks at the window.
         let small = unsafe { wm::IsIconic(hwnd(&w)) }.as_bool();
@@ -94,7 +108,9 @@ pub fn list() -> Res<Vec<Found>> {
             continue;
         }
         let path = path_of(pid).unwrap_or_default();
-        let app = path.rsplit('\\').next().unwrap_or_default().trim_end_matches(".exe").to_string();
+        let app = path.rsplit('\\').next().unwrap_or_default().trim_end_matches(".exe");
+        // The settings of Windows are such an app, and nobody knows them by the name of their program.
+        let app = if app == "SystemSettings" { String::new() } else { app.to_string() };
         if app == "TextInputHost" || app == "explorer" && title == "Program Manager" {
             continue;
         }
@@ -367,7 +383,7 @@ pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
     let own = std::process::id();
     let (video, pid, only) = if kind == "w" {
         let w = Window::from_raw_hwnd(n as *mut c_void);
-        let pid = w.process_id().map_err(say("the window"))?;
+        let pid = program_of(&w).ok_or("the window is gone")?;
         // SAFETY: it only looks where the window is.
         let m = unsafe { gdi::MonitorFromWindow(hwnd(&w), gdi::MONITOR_DEFAULTTONEAREST) };
         // SAFETY: it only looks at the window, and one that is gone counts as not minimized.

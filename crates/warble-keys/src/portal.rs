@@ -106,6 +106,7 @@ impl Portal {
             };
             if let Err(e) = rt.block_on(serve(&shared, orders, &counts)) {
                 log::info!("this desktop gives apps no shortcuts: {e}");
+                shared.let_go();
                 shared.tell(Heard::Nothing);
             }
         };
@@ -173,6 +174,7 @@ async fn serve(
                     }
                 };
                 if let Some(s) = session.take() {
+                    shared.let_go();
                     let _ = ashpd::desktop::Session::close(&s).await;
                 }
                 // Controllers don't go through the desktop, and it takes no buttons of the mouse.
