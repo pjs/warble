@@ -876,6 +876,13 @@ impl Node {
                     add(d, c.person, c, false);
                 }
             }
+            // Someone who was let in while the room decided otherwise has to wait after all. A link that is there stays
+            // until they had time to hear that. They get no new one: anyone who was removed can make up someone who waits.
+            for (who, w) in &list.waiting {
+                for (d, c) in w.member.devices.iter().filter(|(d, _)| self.net.link(d).is_some()) {
+                    add(d, *who, c, false);
+                }
+            }
         }
         for c in self.doors.met.values().chain(&self.bot_cards()) {
             add(&c.id(), c.person, c, !self.is_blocked(&c.person));

@@ -646,6 +646,39 @@ fn everyone_down_the_line_hears_why_they_are_out() {
     }
 }
 
+/// Bob lets Carl in while Ana, elsewhere, turns on that newcomers wait, or fills the room.
+#[test]
+fn a_newcomer_hears_that_the_room_decided_otherwise() {
+    for full in [false, true] {
+        let mut w = World::room(&["Ana", "Bob"]);
+        for name in ["Carl", "Dave"] {
+            w.pcs.push(Pc::new(name));
+        }
+        w.groups(&[&[0], &[1]]);
+        if full {
+            w.act(0, Act::Set(Setting::Limit(3)));
+            w.join(3, 0);
+        } else {
+            w.act(0, Act::Set(Setting::Approve(true)));
+        }
+        w.run(2000);
+        w.join(2, 1);
+        w.run(15_000);
+        // What Ana does after that has nothing to do with it.
+        w.act(0, Act::Set(Setting::Name("Later".into())));
+        w.run(2000);
+        let has = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().is_member(&w.pcs[i].me);
+        let name = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().list().settings.name.clone();
+        assert!(has(&w, 2));
+        w.connect(0, 1);
+        w.run(15_000);
+        assert_eq!(w.role(1, 2), None);
+        assert_eq!(name(&w, 1), "Later");
+        assert!(!has(&w, 2), "he hears that he isn't in, full: {full}");
+        assert_ne!(name(&w, 2), "Later");
+    }
+}
+
 #[test]
 fn a_removed_member_cannot_use_a_split() {
     let mut w = World::room(&["Carol", "Bob", "Mallory", "Dave"]);

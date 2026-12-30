@@ -617,6 +617,29 @@ fn from_an_early_message_to_the_newest() {
     alice.until("it goes on to the end", |p| p.chats[&room].newest && p.msg(room, "message 220").is_some());
 }
 
+/// Alice turns on that newcomers wait while Bob is away, and Bob lets Carol in while Alice is.
+#[test]
+fn a_newcomer_hears_that_they_have_to_wait() {
+    common::log();
+    let (mut alice, mut bob, mut carol) = (Pc::person("Alice"), Pc::person("Bob"), Pc::person("Carol"));
+    let room = alice.make_room("Den");
+    bob.join(&alice.invite(room, false));
+    let (bobs, bob_dir) = bob.off();
+    alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
+    alice.until("it is on", |p| p.rooms[&room].settings.approve);
+    let (alices, alice_dir) = alice.off();
+    let mut bob = Pc::at(&bobs, bob_dir);
+    bob.until("he is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    carol.join(&bob.invite(room, false));
+    let id = carol.id();
+    let inside = move |p: &Pc| p.rooms[&room].members.iter().any(|m| m.0 == id);
+    assert!(inside(&carol));
+    let mut alice = Pc::at(&alices, alice_dir);
+    bob.until("Bob hears it", |p| p.rooms[&room].settings.approve && !inside(p));
+    alice.until("Carol waits", |p| p.rooms.get(&room).is_some_and(|r| r.waiting.len() == 1));
+    carol.until("she hears it", |p| !inside(p));
+}
+
 /// What developers see of a folder without any network.
 #[test]
 fn a_look_into_a_folder() {

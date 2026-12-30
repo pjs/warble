@@ -1035,7 +1035,7 @@ impl Members {
         };
         let all: Vec<_> = self.changes.values().filter_map(|e| joins(&e.signed)).collect();
         let came = |d: &Hash| all.iter().find(|(h, .., who)| who == d && self.list_at(&[*h]).device(d).is_some());
-        let Some(first) = came(device) else { return Reach::Nothing };
+        let Some(first @ (id, by, ..)) = came(device) else { return Reach::Nothing };
         // Whoever is out can still sign that they let someone in, and name the latest changes there. That explains nothing,
         // and must not open those changes to anyone.
         let counts =
@@ -1051,7 +1051,51 @@ impl Members {
                 todo.extend(came(by));
             }
         }
-        Reach::Until(self.before(&why))
+        let set = self.before(&why);
+        let out = |set: &HashSet<Hash>| self.at(Some(set)).device(device).is_none();
+        if l.device(by).is_none() || out(&set) {
+            return Reach::Until(set);
+        }
+        // Only members let them in, so it was a setting or a place in a full room, decided elsewhere at the same time. As
+        // much of that as it takes is theirs to know, the oldest first.
+        let later = self.after(id);
+        let decides = |c: &Act| matches!(c, Act::Set(Setting::Approve(_) | Setting::Limit(_)) | Act::Join(_));
+        let mut same: Vec<_> = self
+            .changes
+            .iter()
+            .filter(|(h, e)| !e.idle && !set.contains(*h) && !later.contains(*h) && decides(&e.signed.change.act))
+            .filter(|(h, e)| counts(h, &e.signed.change.by))
+            .map(|(h, e)| (e.depth, *h))
+            .collect();
+        same.sort();
+        let with = |n: usize| {
+            let heads: Vec<Hash> = why.iter().copied().chain(same[..n].iter().map(|(_, h)| *h)).collect();
+            self.before(&heads)
+        };
+        // Working out a list takes a while in a big room, so this halves what is left each time.
+        let (mut few, mut enough) = (0, same.len());
+        while enough - few > 1 {
+            let half = usize::midpoint(few, enough);
+            if out(&with(half)) { enough = half } else { few = half }
+        }
+        Reach::Until(with(enough))
+    }
+
+    /// Everything that was done by someone who knew of this change.
+    fn after(&self, id: &Hash) -> HashSet<Hash> {
+        let mut next: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        for (h, e) in &self.changes {
+            for a in &e.signed.change.after {
+                next.entry(*a).or_default().push(*h);
+            }
+        }
+        let (mut seen, mut todo) = (HashSet::new(), vec![*id]);
+        while let Some(h) = todo.pop() {
+            if seen.insert(h) {
+                todo.extend(next.get(&h).into_iter().flatten());
+            }
+        }
+        seen
     }
 
     /// What a device lacks that has these heads, as far as it may have it.
