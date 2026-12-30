@@ -13,11 +13,11 @@ use warble_sync::members::{Icon, Role as CoreRole};
 use super::Live;
 use super::ids::{Ids, hex};
 use super::pictures::Size;
-use crate::app::{App, Call, Net, Place};
+use crate::app::{App, Call, Net, Place, View};
 use crate::dialog::Dlg;
 use crate::model::{
     Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
-    Notify, Param, Question, Role, Room, Stream, Wait,
+    Notify, Param, Portrait, Question, Role, Room, Stream, Wait,
 };
 use crate::view::art::{icon_named, preset_picture};
 use crate::view::bots::said;
@@ -77,7 +77,7 @@ fn left(until: i64, now: i64) -> String {
         0 => t!("Less than an hour left"),
         1 => t!("1 hour left"),
         2..=47 => t!("{n} hours left", n = hours),
-        _ => t!("{n} days left", n = hours / 24),
+        _ => t!("{n} days left", n = (hours + 12) / 24),
     }
 }
 
@@ -86,6 +86,35 @@ pub fn quality(q: &str) -> String {
     match q.split_once('p') {
         Some((lines, fps)) if fps.parse::<u32>().is_ok() => t!("{lines}p, {fps} fps", lines = lines, fps = fps),
         _ => q.to_owned(),
+    }
+}
+
+/// Works out whether it is this computer that can't reach the others in voice.
+fn look_at_net(a: &mut App) {
+    if a.net == Net::Off {
+        return;
+    }
+    let others: Vec<&Id> = match a.voice.as_ref().and_then(|v| Some((a.room(&v.room)?, &v.side))) {
+        Some((r, side)) => r.channel(side).iter().filter(|u| &***u != ME).collect(),
+        None => vec![],
+    };
+    // One who is gone may have a problem. When all of them are gone, it is more likely yours. After a while they aren't in
+    // the list any more, but that changes nothing until someone can be reached again.
+    let away = [String::new(), t!("Reconnecting"), t!("This device")];
+    let reached = || a.people.iter().any(|(u, p)| &**u != ME && p.on && !away.contains(&p.how));
+    let still = a.net == Net::Reconnecting && a.voice.is_some() && (!others.is_empty() || !reached());
+    let gone = others.iter().all(|u| a.person(u).lost) && (others.len() > 1 || still);
+    a.net = if gone { Net::Reconnecting } else { Net::Ok };
+}
+
+/// Your own picture, the way it is picked.
+fn portrait(face: &Icon, art: &Art) -> Portrait {
+    match face {
+        Icon::Letter => Portrait::Letter,
+        Icon::Preset(n) => {
+            crate::view::art::FACES.iter().find(|f| *f == n).map_or(Portrait::Letter, |f| Portrait::Preset(f))
+        }
+        _ => Portrait::Kept(art.clone()),
     }
 }
 
@@ -114,6 +143,7 @@ impl Live {
                 let name = a.name(&self.ids.person(&who));
                 (t!("Through {name}", name = name), t!("Forwarded by a member"), ms)
             }
+            Reach::Lost => (t!("Reconnecting"), String::new(), 0),
             Reach::Not => (String::new(), String::new(), 0),
         };
         let here = self.beside.contains(&v.id);
@@ -147,6 +177,7 @@ impl Live {
         was.volume = v.volume;
         was.asked = waits;
         was.bot = bot;
+        look_at_net(a);
         self.people.insert(v.id, v.clone());
         if own {
             a.me.note.clone_from(&v.status);
@@ -161,22 +192,16 @@ impl Live {
         let first = self.ids.me.is_none();
         self.ids.me = Some(v.id);
         let art = self.icon(&v.face);
-        a.my_face = match (&v.face, &art) {
-            (Icon::Letter, _) => crate::model::Portrait::Letter,
-            (Icon::Preset(n), _) => crate::view::art::FACES
-                .iter()
-                .find(|f| *f == n)
-                .map_or(crate::model::Portrait::Letter, |f| crate::model::Portrait::Preset(f)),
-            _ => crate::model::Portrait::Kept(art.clone()),
-        };
+        a.my_face = portrait(&v.face, &art);
         let me = a.edit(ME);
         me.name.clone_from(&v.name);
         (me.art, me.on) = (art, true);
         color(&v.id).clone_into(&mut me.color);
         a.me.note.clone_from(&v.status);
         a.me.clear = match v.until {
-            Some(t) if !v.status.is_empty() => t!("Until {time}", time = when::clock(t)),
-            _ => String::new(),
+            _ if v.status.is_empty() => String::new(),
+            Some(t) => t!("Until {time}", time = when::clock(t)),
+            None => t!("Never"),
         };
         a.code_saved = v.safe != api::Safe::Unsaved;
         a.locked = v.safe == api::Safe::Passphrase;
@@ -216,19 +241,23 @@ impl Live {
 
     pub fn on_room(&mut self, a: &mut App, v: &RoomView) {
         let new = self.ids.rooms.insert(v.id);
+        // The room itself takes the place of the line that waits for it.
+        if v.out.is_none() && self.join.as_ref().and_then(|j| j.info.as_ref()).is_some_and(|i| i.room == v.id) {
+            a.waiting = None;
+        }
         let id = self.ids.chat(&v.id);
         let s = &v.settings;
         let art = self.icon(&s.icon);
         let mut nicks = vec![];
-        let mut nick = String::new();
+        let (mut nick, mut own) = (String::new(), None);
         for (who, name, face) in &v.nicks {
             let who = self.ids.person(who);
+            let art = if matches!(face, Icon::Letter) { None } else { Some(self.icon(face)) };
             if &*who == ME {
                 nick.clone_from(name);
-            } else {
-                let art = if matches!(face, Icon::Letter) { None } else { Some(self.icon(face)) };
-                nicks.push((who, name.clone(), art));
+                own = art.as_ref().map(|art| portrait(face, art));
             }
+            nicks.push((who, name.clone(), art));
         }
         let emoji = v
             .emoji
@@ -253,6 +282,7 @@ impl Live {
             art,
             members: v.members.iter().map(|(u, r)| (self.ids.person(u), role(*r))).collect(),
             nick,
+            face: own,
             nicks,
             notify: match v.tell {
                 Tell::All => Notify::All,
@@ -285,16 +315,23 @@ impl Live {
         // The link may have been turned off, here or by someone else.
         let mine: Vec<bool> = v.invites.iter().filter(|i| Some(i.by) == self.ids.me).map(|i| i.history).collect();
         a.invite_links.retain(|(r, history), _| *r != id || mine.contains(history));
-        match a.room_mut(&id) {
-            Some(r) => *r = room,
+        let asks: Vec<Id> = room.knocks.iter().map(|k| k.who.clone()).collect();
+        let was = a.room_mut(&id).map(|r| std::mem::replace(r, room.clone()));
+        match was {
+            Some(was) => {
+                for who in asks.iter().filter(|u| !was.knocks.iter().any(|k| k.who == **u)) {
+                    self.tell_knock(a, &id, who);
+                }
+            }
             None => a.rooms.push((id.clone(), room)),
+        }
+        // There is nothing left to set in a room that you are out of.
+        if v.out.is_some() && a.view == View::Room && a.room_set == id {
+            a.go(&id);
         }
         self.sort_rooms(a);
         self.views.rooms.insert(v.id, v.clone());
         a.chat_mut(&id);
-        if new && a.cur.as_ref() == "home" && a.view == crate::app::View::App && a.rooms.len() == 1 {
-            a.go(&id);
-        }
         if self.goto == Some(v.id) {
             self.goto = None;
             a.shut();
@@ -302,12 +339,30 @@ impl Live {
         }
         if new && self.making && v.members.len() == 1 {
             self.making = false;
-            a.go(&id);
             let invite = Dlg::Invite { room: id.clone(), history: false, all: false, fresh: true };
             a.wants(&invite);
             a.dlg = Some(invite);
+            a.go(&id);
         }
         self.streams(a);
+    }
+
+    /// Opens the chat that was open last, or the first room if that one is gone. The core tells of them one by one, so
+    /// it may take a moment.
+    pub fn land(&mut self, a: &mut App) -> bool {
+        if a.view != crate::app::View::App || &*a.cur != "home" || a.rooms.is_empty() {
+            self.lands = None;
+            return false;
+        }
+        let by = *self.lands.get_or_insert(a.now + 0.5);
+        let last: Id = self.kept.last.as_str().into();
+        let inside = a.room(&last).is_some_and(|r| r.out.is_none());
+        if inside || a.with(&last).is_some_and(|u| a.dms.contains(&u)) {
+            a.go(&last);
+        } else if last.is_empty() || a.now >= by {
+            a.go(&a.home());
+        }
+        &*a.cur != "home"
     }
 
     /// Rooms keep the order they were made or joined in.
@@ -362,6 +417,8 @@ impl Live {
             l.dedup();
             l
         };
+        let cut = a.net == Net::Reconnecting;
+        let shaky: Vec<Id> = a.watch.iter().filter(|u| cut || a.person(u).lost).cloned().collect();
         for (id, p) in &mut a.people {
             if &**id == ME {
                 continue;
@@ -392,16 +449,11 @@ impl Live {
         if let (Some(s), Some(me)) = (&mut a.share, self.ids.me) {
             s.stream.watched_by = watched(&me);
         }
-        if a.net != Net::Off {
-            let others: Vec<&Id> = match a.voice.as_ref().and_then(|v| Some((a.room(&v.room)?, &v.side))) {
-                Some((r, side)) => r.channel(side).iter().filter(|u| &***u != ME).collect(),
-                None => vec![],
-            };
-            // One who is gone may have a problem. When all of them are gone, it is more likely yours.
-            let gone = others.len() > 1 && others.iter().all(|u| a.person(u).lost);
-            a.net = if gone { Net::Reconnecting } else { Net::Ok };
-        }
+        look_at_net(a);
+        let now = a.now;
+        a.cut_off.extend(shaky.into_iter().filter(|u| a.stream(u).is_none()).map(|u| (u, now)).collect::<Vec<_>>());
         a.tidy();
+        a.watch_again();
     }
 
     // ---- calls ----
@@ -482,8 +534,10 @@ impl Live {
         c.msgs = msgs;
         (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
         c.new = v.new.map(|h| h.hex().into());
-        c.late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
-        c.flood = v.flood.as_ref().map(|h| self.ids.person(h));
+        c.more = v.more;
+        let late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
+        c.late = late.filter(|(.., first)| c.jumped.as_ref() != Some(first));
+        c.flood = v.flood.as_ref().map(|h| self.ids.person(h)).filter(|f| c.ignored.as_ref() != Some(f));
         c.old = v.old.as_ref().map(|h| self.ids.person(h));
         c.moved = v.moved;
         self.views.chats.insert(id.clone(), v);
@@ -540,7 +594,7 @@ impl Live {
             text: match &m.command {
                 Some((name, values)) => {
                     let values: Vec<_> = values.iter().map(|(n, v)| (n.clone(), self.filled(v))).collect();
-                    a.command_text(name, &values)
+                    a.command_text(chat, name, &values)
                 }
                 None => m.text.clone(),
             },
@@ -613,7 +667,7 @@ impl Live {
                     Filled::Person(p) => p.to_string(),
                     // The file itself went out, and may be gone by now.
                     Filled::File(_) => String::new(),
-                    v => said(a, &v),
+                    v => said(a, chat, &v),
                 })
                 .collect(),
             _ => fields.iter().map(|f| f.start.clone()).collect(),
@@ -625,7 +679,7 @@ impl Live {
             picture: picture.and_then(|f| self.pictures.file(f, Size::Chat, true)),
             choices,
             draft,
-            sent: mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, &self.filled(v))).collect()),
+            sent: mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, chat, &self.filled(v))).collect()),
             fields,
             only: !q.only.is_empty(),
             closed: q.closed.clone(),
@@ -715,6 +769,8 @@ fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
         api::Notice::TwoWays { who } => Notice::TwoWays { who: p(who) },
         api::Notice::Call { who, ms: Some(ms) } => Notice::Call { who: other(who), length: f64::from(*ms) / 1000.0 },
         api::Notice::Call { who, ms: None } => Notice::Missed { who: other(who), out: Some(who) == ids.me.as_ref() },
+        api::Notice::HungUp { who } if Some(who) == ids.me.as_ref() => Notice::Called { who: other(who) },
+        api::Notice::HungUp { who } => Notice::Missed { who: other(who), out: false },
     }
 }
 
@@ -731,6 +787,51 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_is_gone() {
+        let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
+        let a = &mut s.app;
+        let owls = a.voice.clone().unwrap().room;
+        let all: Vec<Id> = a.room(&owls).unwrap().channel("").iter().filter(|u| &***u != ME).cloned().collect();
+        assert!(all.len() > 1);
+        a.net = Net::Ok;
+        a.edit(&all[0]).lost = true;
+        look_at_net(a);
+        assert!(a.net == Net::Ok, "it is only one of them");
+        for (u, p) in &mut a.people {
+            (p.lost, p.how) = (all.contains(u), t!("Reconnecting"));
+        }
+        look_at_net(a);
+        assert!(a.net == Net::Reconnecting);
+        // They drop out of the list one after the other.
+        for n in (0..all.len()).rev() {
+            a.room_mut(&owls).unwrap().voice[0].1.retain(|u| &**u == ME || all[..n].contains(u));
+            look_at_net(a);
+            assert!(a.net == Net::Reconnecting, "{n} left");
+        }
+        a.edit(&all[0]).how = t!("Direct");
+        look_at_net(a);
+        assert!(a.net == Net::Ok, "someone can be reached again");
+    }
+
+    #[test]
+    fn streams_open_again_after_a_cut() {
+        let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
+        let a = &mut s.app;
+        let bob: Id = "bob".into();
+        a.watch(&bob);
+        let stream = a.edit(&bob).stream.take();
+        assert!(stream.is_some());
+        a.cut_off.push((bob.clone(), a.now));
+        a.tidy();
+        a.watch_again();
+        assert!(!a.watch.contains(&bob));
+        a.panel = false;
+        a.edit(&bob).stream = stream;
+        a.watch_again();
+        assert!(a.watch.contains(&bob) && a.panel && a.cut_off.is_empty());
+    }
+
+    #[test]
     fn a_call_is_with_the_other_person() {
         let (me, bob) = (Hash([1; 48]), Hash([2; 48]));
         let ids = Ids { me: Some(me), ..Ids::default() };
@@ -739,6 +840,12 @@ mod tests {
             assert!(matches!(n(Some(1000)), Notice::Call { who, .. } if who == ids.person(&bob)));
             let Notice::Missed { who: named, out } = n(None) else { panic!("nobody answered") };
             assert_eq!((named, out), (ids.person(&bob), who == me));
+            // Whoever hangs up doesn't read that the other one didn't answer.
+            match notice(&ids, &api::Notice::HungUp { who }, Some(ids.person(&bob))) {
+                Notice::Called { who: named } => assert_eq!((named, who), (ids.person(&bob), me)),
+                Notice::Missed { who: named, out } => assert_eq!((named, who, out), (ids.person(&bob), bob, false)),
+                _ => panic!("it is about a call"),
+            }
         }
     }
 }

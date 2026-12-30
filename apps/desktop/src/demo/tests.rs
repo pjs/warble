@@ -113,3 +113,246 @@ fn closing_the_window_in_voice_asks_first() {
     s.app.close("main");
     assert!(s.app.quit);
 }
+
+/// On Wayland the desktop has the last word about the shortcuts, and says so.
+#[test]
+fn a_desktop_that_gives_out_shortcuts() {
+    use warble_ui::{Key, Mods, Press};
+
+    use crate::app::DeskKeys;
+    let mut s = screen("sptt", SIZE, false).unwrap();
+    s.app.prefs.push = true;
+    s.app.toasts.clear();
+    assert_eq!(s.app.key("Push to talk"), "Mouse 4");
+    s.app.desk_keys = Some(DeskKeys::default());
+    assert_eq!(s.app.key("Push to talk"), "", "it takes no buttons of the mouse");
+    s.app.capture = Some("Push to talk");
+    s.app.captured("F8");
+    assert_eq!((s.app.key("Push to talk"), s.app.by_desk("Push to talk")), ("F8", None));
+    for _ in 0..2 {
+        s.app.given_keys(vec![("Push to talk", String::new()), ("Mute", "Press <Control><Shift>m".into())], true);
+    }
+    assert_eq!(s.app.toasts.len(), 1, "it is said once");
+    assert!(s.app.by_desk("Push to talk").is_some() && s.app.by_desk("Mute").is_none());
+    s.app.given_keys(vec![("Push to talk", "F9".into())], true);
+    assert!(s.app.by_desk("Push to talk").unwrap().contains("F9"));
+    // It said no, so the key works at least while Warble is in front.
+    s.app.given_keys(vec![("Mute", String::new())], true);
+    let mods = Mods { ctrl: !cfg!(target_os = "macos"), meta: cfg!(target_os = "macos"), shift: true, alt: false };
+    let mute = Press { key: Key::Char("m".into()), plain: Some('m'), mods, repeat: false, text: None };
+    let was = s.app.mute;
+    s.key(mute.clone());
+    assert_ne!(s.app.mute, was);
+    s.app.given_keys(vec![("Mute", "Ctrl+Shift+M".into())], true);
+    s.key(mute.clone());
+    assert_ne!(s.app.mute, was);
+    s.app.settings("keys");
+    s.show();
+}
+
+/// While the system still asks what to share, nothing is shared.
+#[test]
+fn a_stream_counts_once_it_is_on() {
+    let mut s = screen("sharing", SIZE, false).unwrap();
+    assert!(s.app.streams());
+    s.app.share.as_mut().unwrap().asking = true;
+    s.show();
+    assert!(!s.app.streams() && s.app.share.is_some());
+}
+
+/// Settings don't head a list that has nothing in it.
+#[test]
+fn no_heading_without_a_list() {
+    let mut s = screen("snotif", SIZE, false).unwrap();
+    let heads = |s: &super::Screen| s.stage.ui.tree.nodes.iter().filter(|n| n.tag == "h3").count();
+    let with = heads(&s);
+    s.app.rooms.clear();
+    s.show();
+    assert!(heads(&s) < with);
+}
+
+/// A list of devices is as wide as their names, which often differ only at the end.
+#[test]
+fn a_list_shows_whole_names() {
+    let mut s = screen("mic", SIZE, false).unwrap();
+    s.app.mics = vec!["CABLE Output (VB-Audio Virtual Cable)".into(), "CABLE Output (VB-Audio Virtual Cable B)".into()];
+    s.show();
+    let wide = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect(what)].rect.w;
+    assert!(s.click("[aria-haspopup=menu]"));
+    let long = wide(&s, "[id=menu]");
+    s.app.mics.truncate(1);
+    s.app.mics[0].truncate(5);
+    s.app.menu = None;
+    s.show();
+    assert!(s.click("[aria-haspopup=menu]"));
+    assert!(long > wide(&s, "[id=menu]") + 60.0, "{long}");
+}
+
+/// What was marked while writing looks the same once it is sent.
+#[test]
+fn marks_stay_after_sending() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let chat = s.app.cur.clone();
+    s.app.chat_mut(&chat).msgs.push(super::say(
+        "marks",
+        "alice",
+        super::at(0, 23, 0),
+        "*slanted* ~~gone, and **bold**~~",
+    ));
+    s.show();
+    let looks = |t: &str| {
+        let n = s.stage.ui.tree.nodes.iter().find(|n| n.text.as_deref() == Some(t));
+        let st = &n.unwrap_or_else(|| panic!("{t}")).style;
+        (st.italic, st.strike)
+    };
+    assert_eq!((looks("slanted"), looks("gone, and "), looks("bold")), ((true, false), (false, true), (false, true)));
+}
+
+/// A link is part of the text around it. It goes over as many lines as it needs, and only its own words open it.
+#[test]
+fn a_long_link_wraps() {
+    let mut s = screen("main", (480.0, 480.0), false).unwrap();
+    let chat = s.app.cur.clone();
+    let link = format!("https://a.example/{}", "long/".repeat(40));
+    let text = format!("Look at this: {link} and tell me");
+    s.app.chat_mut(&chat).msgs.push(super::say("link", "alice", super::at(0, 23, 0), &text));
+    s.show();
+    let ui = &s.stage.ui;
+    let i = s.stage.find(".url").expect("the link");
+    let n = &ui.tree.nodes[i];
+    assert!(n.rect.right() <= 480.0 && n.rect.h > 60.0, "{:?}", n.rect);
+    let at = |x: f32, y: f32| ui.at(warble_ui::Point::new(x, y));
+    assert_eq!(at(n.rect.x + 40.0, n.rect.center().y), Some(i));
+    assert_ne!(at(n.rect.x + 4.0, n.rect.y + 6.0), Some(i), "the words before it are not the link");
+}
+
+#[test]
+fn what_opens_takes_the_keyboard() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let has = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        let n = &ui.tree.nodes[ui.tree.index(ui.focus?)?];
+        n.attr("id").or(n.attr("aria-label")).map(str::to_owned)
+    };
+    assert!(s.click("[id=composer]"));
+    assert!(s.click("[aria-label=Emoji]"));
+    assert_eq!(has(&s).as_deref(), Some("find-emoji"));
+    let draft = |s: &super::Screen| s.app.chat(&s.app.cur).unwrap().draft.clone();
+    s.stage.event(&mut s.app, warble_ui::Event::Text("tada".into()));
+    s.show();
+    assert_eq!(draft(&s), "");
+    s.app.menu = None;
+    s.show();
+    assert_eq!(has(&s).as_deref(), Some("Emoji"), "it goes back to where it was");
+    // Making a room opens its invite, and nothing is typed behind that.
+    let room = s.app.cur.clone();
+    s.app.dlg = Some(crate::dialog::Dlg::Invite { room: room.clone(), history: false, all: false, fresh: true });
+    s.app.go(&room);
+    s.show();
+    assert_eq!(has(&s).as_deref(), Some("dialog"));
+}
+
+/// Whoever uses no mouse gets to every menu, too.
+#[test]
+fn menus_open_with_the_keyboard() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key, shift: bool| {
+        let mods = Mods { shift, ..Mods::default() };
+        Press { key, plain: None, mods, repeat: false, text: None }
+    };
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    for key in [press(Key::F(10), true), press(Key::Menu, false)] {
+        let i = s.stage.find("[data-room=owls]").unwrap();
+        s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
+        s.key(key);
+        assert!(s.app.menu.is_some());
+        s.key(press(Key::Escape, false));
+        assert!(s.app.menu.is_none());
+    }
+    s.key(press(Key::F(10), false));
+    assert!(s.app.menu.is_none());
+}
+
+/// Enter takes what is suggested, and sends the command after that.
+#[test]
+fn a_command_is_sent_after_a_suggestion() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("botfill", SIZE, false).unwrap();
+    let first = |s: &super::Screen| crate::view::bots::suggestions(s.app.form.as_ref().unwrap()).first().cloned();
+    let want = first(&s).expect("there is something to pick");
+    assert!(s.stage.ui.focus_on("form 0", false, 0.0));
+    s.key(press(Key::Enter));
+    assert_eq!((s.app.form.as_ref().unwrap().values[0].clone(), first(&s)), (want, None));
+    s.key(press(Key::Enter));
+    assert!(s.app.form.is_none());
+    // Esc puts the suggestions away first.
+    let mut s = screen("botfill", SIZE, false).unwrap();
+    assert!(s.stage.ui.focus_on("form 0", false, 0.0));
+    s.key(press(Key::Escape));
+    assert!(s.app.form.is_some() && first(&s).is_none());
+    s.key(press(Key::Escape));
+    assert!(s.app.form.is_none());
+}
+
+#[test]
+fn enter_answers_a_question() {
+    use warble_ui::{Key, Mods, Press};
+
+    use crate::model::Att;
+    let mut s = screen("botyou", SIZE, false).unwrap();
+    let sent = |s: &super::Screen| match &s.app.chats["owls"].msgs.last().unwrap().files[0] {
+        Att::Ask(q) => q.sent.clone(),
+        _ => None,
+    };
+    assert!(s.stage.ui.focus_on("q bq 0 1", false, 0.0));
+    assert_eq!(sent(&s), None);
+    s.key(Press { key: Key::Enter, plain: None, mods: Mods::default(), repeat: false, text: None });
+    assert_eq!(sent(&s), Some(vec!["Hollow Crown".into(), String::new()]));
+}
+
+#[test]
+fn a_screen_reader_hears_all_of_it() {
+    let s = screen("main", SIZE, false).unwrap();
+    let all = s.stage.ui.told("Warble", 1.0);
+    let is = |x: &str| all.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|l| l.contains(x)));
+    for x in ["Bob, 11:02: gg all. same time tomorrow?", "Yesterday", "Frank joined with Alice’s invite.", "👍 3"] {
+        assert!(is(x), "{x}");
+    }
+    // What happened is one thing to say, with the time, but without what can be done about it.
+    let mut s = screen("remove", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0);
+    let last = all.nodes.iter().rfind(|(_, n)| format!("{:?}", n.role()) == "Article").unwrap();
+    assert_eq!(last.1.label(), Some("Walter joined with Frank’s invite. Now"));
+    let mut mute = vec![];
+    for name in boards::ALL {
+        let s = screen(name, SIZE, false).unwrap();
+        for (_, n) in s.stage.ui.told("Warble", 1.0).nodes {
+            let kind = format!("{:?}", n.role());
+            let named = ["Button", "Switch", "Slider", "TextInput", "Dialog", "MenuItem", "RadioButton", "Tab"];
+            if named.contains(&kind.as_str()) && n.label().is_none_or(str::is_empty) {
+                mute.push(format!("{name}: {kind} {:?}", n.bounds()));
+            }
+        }
+    }
+    assert!(mute.is_empty(), "{mute:#?}");
+}
+
+#[test]
+fn copied_text_is_whole() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let own = s.app.room("owls").unwrap().emoji[0].name.clone();
+    let text = format!("look :{own}: at https://example.com/a now");
+    s.app.chat_mut("owls").msgs.last_mut().unwrap().text.clone_from(&text);
+    s.show();
+    let words = s.stage.find("look ").unwrap();
+    let nodes = &s.stage.ui.tree.nodes;
+    let at = nodes[nodes[words].parent as usize].rect;
+    s.stage.event(&mut s.app, warble_ui::Event::Move(warble_ui::Point::new(at.x + 5.0, at.y + 8.0)));
+    s.stage.event(&mut s.app, warble_ui::Event::Down(warble_ui::Button::Left, 3));
+    s.stage.event(&mut s.app, warble_ui::Event::Up(warble_ui::Button::Left));
+    assert_eq!(s.stage.ui.picked().as_deref(), Some(text.as_str()));
+}

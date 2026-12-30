@@ -11,7 +11,7 @@ mod you;
 
 use warble_ui::Cx;
 
-use crate::app::{Act, App, Os, act};
+use crate::app::{Act, App, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Scan};
 use crate::links;
@@ -60,7 +60,7 @@ impl App {
                 self.send(Cmd::SafetyNumber(who.clone()));
             }
             Dlg::Scan(_) => {
-                self.camera_blocked = false;
+                self.no_camera = None;
                 self.send(Cmd::Camera(true));
             }
             Dlg::Recovery { step: 0, .. } => {
@@ -80,8 +80,8 @@ impl App {
     /// never ask.
     pub fn lock(&mut self, c: &mut Cx, why: String, then: impl Fn(&mut Self, &mut Cx) + 'static) {
         let then = act(then);
-        // Windows and macOS have a prompt of their own. On Linux it is the passphrase you chose.
-        if self.os == Os::Linux && self.locked {
+        // Windows and macOS have a prompt of their own. Without that it is the passphrase you chose.
+        if self.locked {
             let back = self.dlg.take().map(Box::new);
             c.focus("first");
             self.dlg = Some(Dlg::Lock { why, pass: String::new(), bad: false, then, back });
@@ -171,7 +171,7 @@ impl App {
             Scan::Device => {
                 if text.split_whitespace().count() == 12 {
                     self.shut();
-                    self.send(Cmd::LinkHere(text.to_owned()));
+                    self.link_here(text.to_owned());
                 }
             }
         }

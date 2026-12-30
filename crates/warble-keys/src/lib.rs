@@ -22,6 +22,12 @@ pub mod raw;
 mod x11;
 
 pub use combo::{Combo, Watch};
+
+/// Whether the desktop gives out the shortcuts itself, as on Wayland. It takes keys of the keyboard only.
+pub fn by_desktop() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty())
+}
+
 #[cfg(feature = "app")]
 pub use keys::{Heard, Keys};
 #[cfg(all(feature = "app", windows))]

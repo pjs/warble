@@ -42,7 +42,7 @@ pub struct Filled {
     pub name: String,
     pub words: Vec<String>,
     pub bot: String,
-    /// Waits for you to approve the bot on your own computer.
+    /// Looks for your other device, or waits for you to approve the bot there.
     pub asking: bool,
     pub digits: String,
     pub backup: Option<(std::path::PathBuf, u64, String)>,
@@ -83,6 +83,16 @@ fn foot(at: usize, back: Step, label: String, off: bool, on: impl Fn(&mut App, &
 
 fn back(to: Step) -> El<App> {
     btn("g", t!("Back")).css("margin-left:-12px").click(go(to))
+}
+
+/// Something takes a while, and can be stopped.
+fn waiting(what: String) -> El<App> {
+    div("row").kid(span("f1")).kid(span("spin")).kid(span("t2 sm").role("status").kid(what)).kid(
+        btn("g", t!("Cancel")).click(|a, _| {
+            a.filled.asking = false;
+            a.send(Cmd::StopLinking);
+        }),
+    )
 }
 
 fn row(title: String, about: Option<String>, end: impl IntoKid<App>) -> El<App> {
@@ -200,6 +210,14 @@ pub fn setup(a: &App) -> El<App> {
                     div("grp").kid(row(l1.clone(), None, sw(a.prefs.login, l1, |a, v| a.set(|p| p.login = v)))).kid(
                         row(l2.clone(), Some(quit), sw(a.prefs.background, l2, |a, v| a.set(|p| p.background = v))),
                     ),
+                    // Windows asks as soon as the network is in use, and it doesn't say why.
+                    if a.os == Os::Windows {
+                        para("t3 sm").css("margin-top:12px").kid(t!(
+                            "Windows may ask about its firewall next. If you allow it, friends connect to you faster."
+                        ))
+                    } else {
+                        div("").css("display:none")
+                    },
                     foot(3, Step::Mic, t!("Finish"), false, |a, _| a.finish_setup()),
                 ],
             )
@@ -248,6 +266,11 @@ pub fn setup(a: &App) -> El<App> {
                     .kid(btn("s", t!("Choose file")).click(|a, _| a.pick_backup())),
             };
             let off = !full(&f.words) || f.backup.is_none();
+            let open = |a: &mut App| {
+                let Some((path, ..)) = a.filled.backup.clone() else { return };
+                let words = a.filled.words.join(" ");
+                a.send(Cmd::Restore { path, secret: words });
+            };
             screen(
                 "backup",
                 true,
@@ -255,20 +278,33 @@ pub fn setup(a: &App) -> El<App> {
                     title(t!("Open your backup")),
                     under(t!("Enter the recovery code you had when you made it."), 22.0),
                     file,
-                    word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)),
-                    wrong(a),
-                    div("row").css("margin-top:28px").kid(back(Step::Back)).kid(span("f1")).kid(
-                        btn("p", t!("Open backup")).disabled(off).click(|a, _| {
-                            let Some((path, ..)) = a.filled.backup.clone() else { return };
-                            let words = a.filled.words.join(" ");
-                            a.send(Cmd::Restore { path, secret: words });
-                        }),
+                    enter(
+                        word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)),
+                        move |a, _| {
+                            if !off {
+                                open(a);
+                            }
+                        },
                     ),
+                    wrong(a),
+                    div("row")
+                        .css("margin-top:28px")
+                        .kid(back(Step::Back))
+                        .kid(span("f1"))
+                        .kid(btn("p", t!("Open backup")).disabled(off).click(move |a, _| open(a))),
                 ],
             )
         }
         Step::Words | Step::Code => {
             let link = a.step == Step::Words;
+            let on = move |a: &mut App| {
+                let words = a.filled.words.join(" ");
+                if link {
+                    a.link_here(words)
+                } else {
+                    a.send(Cmd::Recover(words))
+                };
+            };
             let camera = link.then(|| {
                 btn_i("s g", "camera", t!("Scan the QR code instead"))
                     .css("margin-top:8px")
@@ -287,16 +323,28 @@ pub fn setup(a: &App) -> El<App> {
                         },
                         22.0,
                     ),
-                    div("")
-                        .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)))
-                        .kid(camera),
-                    wrong(a),
-                    div("row").css("margin-top:28px").kid(back(Step::Back)).kid(span("f1")).kid(
-                        btn("p", t!("Continue")).disabled(!full(&f.words)).click(move |a, _| {
-                            let words = a.filled.words.join(" ");
-                            a.send(if link { Cmd::LinkHere(words) } else { Cmd::Recover(words) });
-                        }),
+                    enter(
+                        div("")
+                            .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| {
+                                f(&mut a.filled.words)
+                            }))
+                            .kid(camera),
+                        move |a, _| {
+                            if full(&a.filled.words) && !a.filled.asking {
+                                on(a);
+                            }
+                        },
                     ),
+                    wrong(a),
+                    if f.asking {
+                        waiting(t!("Looking for your other device")).css("margin-top:28px;gap:8px")
+                    } else {
+                        div("row")
+                            .css("margin-top:28px")
+                            .kid(back(Step::Back))
+                            .kid(span("f1"))
+                            .kid(btn("p", t!("Continue")).disabled(!full(&f.words)).click(move |a, _| on(a)))
+                    },
                 ],
             )
         }
@@ -330,13 +378,10 @@ pub fn setup(a: &App) -> El<App> {
                     a.filled.bot =
                         letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-");
                 });
-            let mut foot = div("row").css("margin-top:30px;gap:8px");
-            foot = if f.asking {
-                foot.kid(span("f1"))
-                    .kid(span("spin"))
-                    .kid(span("t2 sm").kid(t!("Approve this on your own {pc}", pc = pc)))
+            let foot = if f.asking {
+                waiting(t!("Approve this on your own {pc}", pc = pc)).css("margin-top:30px;gap:8px")
             } else {
-                foot.kid(back(Step::Back)).kid(span("f1")).kid(
+                div("row").css("margin-top:30px;gap:8px").kid(back(Step::Back)).kid(span("f1")).kid(
                     btn("p", t!("Connect")).disabled(f.bot.len() < 14).click(|a, _| {
                         a.filled.asking = true;
                         a.filled.wrong = None;

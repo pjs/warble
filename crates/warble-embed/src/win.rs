@@ -218,18 +218,12 @@ fn engine(me: &Rc<Inner>, env: &ICoreWebView2Environment, c: ICoreWebView2Contro
         s.SetIsGeneralAutofillEnabled(false)?;
         let black = COREWEBVIEW2_COLOR { A: 255, R: 0, G: 0, B: 0 };
         c.cast::<ICoreWebView2Controller2>()?.SetDefaultBackgroundColor(black)?;
+        c.SetIsVisible(false)?;
         rules(me, env, &view)?;
         watch(me, &c, &view)?;
         *me.engine.borrow_mut() = Some((c, view.clone()));
         me.settle();
-        let get = env.cast::<ICoreWebView2Environment2>()?.CreateWebResourceRequest(
-            &HSTRING::from(address),
-            w!("GET"),
-            None::<&IStream>,
-            w!(""),
-        )?;
-        get.Headers()?.SetHeader(w!("Referer"), &HSTRING::from(APP))?;
-        view.cast::<ICoreWebView2_2>()?.NavigateWithWebResourceRequest(&get)
+        view.Navigate(&HSTRING::from(address))
     }
 }
 
@@ -260,9 +254,14 @@ fn rules(me: &Rc<Inner>, env: &ICoreWebView2Environment, view: &ICoreWebView2) -
             &WebResourceRequestedEventHandler::create(Box::new(move |_, a| {
                 let Some(a) = a else { return Ok(()) };
                 let r = a.Request()?;
-                if !is_public(&text(|t| r.Uri(t))) {
+                let to = text(|t| r.Uri(t));
+                if !is_public(&to) {
                     let no = env.CreateWebResourceResponse(None::<&IStream>, 403, w!("No"), w!(""))?;
-                    a.SetResponse(&no)?;
+                    return a.SetResponse(&no);
+                }
+                if is_player(&to) {
+                    // The engine drops this one from the request that Warble starts with.
+                    r.Headers()?.SetHeader(w!("Referer"), &HSTRING::from(APP))?;
                 }
                 Ok(())
             })),
@@ -394,6 +393,8 @@ impl Inner {
             let _ = SetWindowRgn(self.host, Some(shape(p)), true);
             let _ = SetWindowPos(self.host, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if let Some((c, _)) = &*self.engine.borrow() {
+                // It was made in a window that didn't show yet, and doesn't notice by itself that it does now.
+                let _ = c.SetIsVisible(true);
                 let _ = c.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
                 let _ = c.NotifyParentWindowPositionChanged();
             }

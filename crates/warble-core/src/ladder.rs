@@ -143,7 +143,7 @@ impl Node {
         let Some(p) = self.places.get(room) else { return vec![] };
         let set = &p.room.list().settings.relay;
         let mut out = vec![];
-        if !set.is_empty() {
+        if warble_net::is_address(set) {
             out.push(RelaySpec { url: set.clone(), cert: None });
         }
         out.extend(p.beats.values().flat_map(|(b, _)| b.relays.iter().cloned()));

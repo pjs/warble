@@ -3,6 +3,7 @@
 
 //! Keeps the microphone and the speakers running while they are needed, and carries on when one of them goes away.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
@@ -49,9 +50,11 @@ pub enum News {
         mics: Vec<String>,
         speakers: Vec<String>,
     },
-    /// The device someone picked is gone, and this one is used for now. The microphone comes first.
+    /// A device that was picked or in use is gone, and another one is used for now. The microphone comes first. Without
+    /// a name, there is none.
     Unplugged {
         mic: bool,
+        was: String,
         now: String,
     },
     /// It is back in use.
@@ -77,6 +80,10 @@ enum Msg {
     Broken {
         mic: bool,
         denied: bool,
+    },
+    /// What a device of the system's choice plays goes to another one now.
+    Moved {
+        mic: bool,
     },
 }
 
@@ -111,7 +118,8 @@ pub struct Voice {
 }
 
 impl Voice {
-    pub fn start(set: Settings) -> std::io::Result<(Self, mpsc::Receiver<News>)> {
+    /// `keep` is a file for how loud other apps were, while they are turned down.
+    pub fn start(set: Settings, keep: Option<PathBuf>) -> std::io::Result<(Self, mpsc::Receiver<News>)> {
         let (to, todo) = mpsc::channel();
         let (news, out) = mpsc::channel();
         let s = Arc::new(Shared {
@@ -132,7 +140,7 @@ impl Voice {
         // Some systems only let the thread that opened a device close it, so one thread does both.
         std::thread::Builder::new()
             .name("warble-sound".into())
-            .spawn(move || Keeper::new(shared, set, back).run(&todo))?;
+            .spawn(move || Keeper::new(shared, set, back, keep).run(&todo))?;
         Ok((Self { to, s }, out))
     }
 
@@ -233,13 +241,56 @@ struct Keeper {
     needed: Instant,
     rings: Vec<(Sound, Instant)>,
     blocked: bool,
-    /// The devices that are in use instead of those that were picked.
-    instead: [Option<String>; 2],
+    used: [Used; 2],
+    /// The system moved on to another microphone or other speakers by itself.
+    moved: [bool; 2],
     others: Others,
 }
 
+/// The microphone or the speakers that are in use.
+#[derive(Default)]
+struct Used {
+    now: String,
+    /// The one that should be in use, and what is used instead.
+    gone: Option<(String, String)>,
+    /// How often in a row there was none at all.
+    none: u8,
+}
+
+impl Used {
+    /// Notes which device is in use, and tells if it isn't the right one. That is the one that was picked, or without a
+    /// choice the one that was in use before, unless it is still there.
+    fn note(&mut self, mic: bool, want: &str, all: &[String], now: &str) -> Option<News> {
+        self.none = if now.is_empty() { self.none.saturating_add(1) } else { 0 };
+        if self.none == 1 {
+            // For a moment there may be none while one takes over from another.
+            return None;
+        }
+        let is_missed = |d: &String| !d.is_empty() && *d != now && !all.contains(d);
+        let was = if want.is_empty() {
+            let last = self.gone.as_ref().map_or(&self.now, |(was, _)| was);
+            Some(last).filter(|d| is_missed(d)).cloned()
+        } else {
+            (want != now).then(|| want.to_owned())
+        };
+        let was = was.or_else(|| now.is_empty().then(String::new));
+        if !now.is_empty() {
+            now.clone_into(&mut self.now);
+        }
+        let gone = was.map(|was| (was, now.to_owned()));
+        if self.gone == gone {
+            return None;
+        }
+        self.gone = gone;
+        Some(match self.gone.clone() {
+            Some((was, now)) => News::Unplugged { mic, was, now },
+            None => News::Back { mic, now: now.to_owned() },
+        })
+    }
+}
+
 impl Keeper {
-    fn new(s: Arc<Shared>, set: Settings, back: mpsc::Sender<Msg>) -> Self {
+    fn new(s: Arc<Shared>, set: Settings, back: mpsc::Sender<Msg>, keep: Option<PathBuf>) -> Self {
         Self {
             s,
             set,
@@ -256,8 +307,9 @@ impl Keeper {
             needed: Instant::now(),
             rings: vec![],
             blocked: false,
-            instead: [None, None],
-            others: Others::default(),
+            used: Default::default(),
+            moved: [false; 2],
+            others: Others::new(keep),
         }
     }
 
@@ -283,15 +335,19 @@ impl Keeper {
         match m {
             Msg::Set(set) => {
                 if set.mic != self.set.mic {
-                    (self.mic, self.instead[0]) = (None, None);
+                    (self.mic, self.used[0]) = (None, Used::default());
                 }
                 if set.speakers != self.set.speakers {
-                    (self.speakers, self.instead[1]) = (None, None);
+                    (self.speakers, self.used[1]) = (None, Used::default());
                 }
                 self.set = set;
                 self.retry = None;
             }
             Msg::Call(yes, mic) => {
+                if yes && !self.in_call {
+                    // Without any device, every call says so.
+                    self.used.iter_mut().filter(|u| u.none > 0).for_each(|u| *u = Used::default());
+                }
                 (self.in_call, self.hears) = (yes, yes && mic);
                 self.retry = None;
             }
@@ -307,6 +363,7 @@ impl Keeper {
             }
             Msg::Stop(s) => self.rings.retain(|(r, _)| *r != s),
             Msg::Look => self.looked = None,
+            Msg::Moved { mic } => (self.moved[usize::from(!mic)], self.looked) = (true, None),
             Msg::Broken { mic, denied } => {
                 if mic {
                     self.mic = None;
@@ -380,25 +437,25 @@ impl Keeper {
             self.names = names;
         }
         // Whatever was picked goes back to work as soon as it is there again.
-        if self.instead[0].is_some() && self.names.0.contains(&self.set.mic) {
+        if self.used[0].gone.is_some() && self.names.0.contains(&self.set.mic) {
             self.mic = None;
         }
-        if self.instead[1].is_some() && self.names.1.contains(&self.set.speakers) {
+        if self.used[1].gone.is_some() && self.names.1.contains(&self.set.speakers) {
             self.speakers = None;
+        }
+        for (i, mic) in [true, false].into_iter().enumerate() {
+            if std::mem::take(&mut self.moved[i])
+                && let Some(d) = card::find(&self.host, "", mic)
+            {
+                self.note(mic, &card::name(&d));
+            }
         }
     }
 
-    /// Notes which device is in use, and tells if it isn't the one that was picked.
-    fn note(&mut self, mic: bool, now: String) {
-        let want = if mic { &self.set.mic } else { &self.set.speakers };
-        let i = usize::from(!mic);
-        if want.is_empty() || *want == now {
-            if self.instead[i].take().is_some() {
-                self.tell(News::Back { mic, now });
-            }
-        } else if self.instead[i].as_ref() != Some(&now) {
-            self.instead[i] = Some(now.clone());
-            self.tell(News::Unplugged { mic, now });
+    fn note(&mut self, mic: bool, now: &str) {
+        let (want, all) = if mic { (&self.set.mic, &self.names.0) } else { (&self.set.speakers, &self.names.1) };
+        if let Some(n) = self.used[usize::from(!mic)].note(mic, want, all, now) {
+            self.tell(n);
         }
     }
 
@@ -411,6 +468,9 @@ impl Keeper {
                 cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged
             ) {
                 tracing::trace!("sound card: {e}");
+                if e.kind() == cpal::ErrorKind::DeviceChanged {
+                    let _ = back.send(Msg::Moved { mic });
+                }
                 return;
             }
             tracing::debug!("the sound card stopped: {e}");
@@ -420,6 +480,7 @@ impl Keeper {
 
     fn open_mic(&mut self) {
         let Some(d) = card::find(&self.host, &self.set.mic, true) else {
+            self.note(true, "");
             self.retry = Some(Instant::now() + Duration::from_secs(2));
             return;
         };
@@ -430,7 +491,7 @@ impl Keeper {
         match card::listen(&d, move |unit| ear.hear(unit), self.trouble(true)) {
             Ok(l) => {
                 self.set_blocked(false);
-                self.note(true, l.name.clone());
+                self.note(true, &l.name);
                 self.mic = Some(l);
             }
             Err(e) => {
@@ -443,6 +504,7 @@ impl Keeper {
 
     fn open_speakers(&mut self) {
         let Some(d) = card::find(&self.host, &self.set.speakers, false) else {
+            self.note(false, "");
             self.retry = Some(Instant::now() + Duration::from_secs(2));
             return;
         };
@@ -458,7 +520,7 @@ impl Keeper {
         };
         match card::play(&d, mix, self.trouble(false)) {
             Ok(p) => {
-                self.note(false, p.name.clone());
+                self.note(false, &p.name);
                 self.speakers = Some(p);
             }
             Err(e) => {
@@ -622,8 +684,38 @@ mod tests {
     }
 
     #[test]
+    fn says_what_is_used_instead() {
+        let all = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let gone = |was: &str, now: &str| Some(News::Unplugged { mic: true, was: was.into(), now: now.into() });
+        let back = |now: &str| Some(News::Back { mic: true, now: now.into() });
+        let both = all(&["Headset", "Laptop"]);
+
+        // Someone picked the headset.
+        let mut u = Used::default();
+        assert_eq!(u.note(true, "Headset", &both, "Headset"), None);
+        assert_eq!(u.note(true, "Headset", &both[1..], "Laptop"), gone("Headset", "Laptop"));
+        assert_eq!(u.note(true, "Headset", &both[1..], "Laptop"), None);
+        assert_eq!(u.note(true, "Headset", &both, "Headset"), back("Headset"));
+
+        // Nobody picked anything, so the system does.
+        let mut u = Used::default();
+        assert_eq!(u.note(true, "", &both, "Laptop"), None);
+        assert_eq!(u.note(true, "", &both, "Headset"), None, "the system's settings were changed");
+        assert_eq!(u.note(true, "", &both[1..], "Laptop"), gone("Headset", "Laptop"));
+        assert_eq!(u.note(true, "", &both, "Headset"), back("Headset"));
+
+        // There is no other one.
+        assert_eq!(u.note(true, "", &[], ""), None, "it may only take a moment");
+        assert_eq!(u.note(true, "", &[], ""), gone("Headset", ""));
+        assert_eq!(u.note(true, "", &[], ""), None);
+        assert_eq!(u.note(true, "", &both[..1], "Headset"), back("Headset"));
+        let mut u = Used::default();
+        assert_eq!((u.note(true, "", &[], ""), u.note(true, "", &[], "")), (None, gone("", "")));
+    }
+
+    #[test]
     fn a_voice_gets_through() {
-        let (v, _news) = Voice::start(Settings { sounds: false, ..Settings::default() }).unwrap();
+        let (v, _news) = Voice::start(Settings { sounds: false, ..Settings::default() }, None).unwrap();
         let clean = Cleanup { noise: false, echo: false, gain: false, push: true, ..Cleanup::default() };
         v.set(Settings { clean, sounds: false, ..Settings::default() });
         let wire = Arc::new(Wire(Mixer::default()));
@@ -654,7 +746,7 @@ mod tests {
     #[test]
     #[ignore = "needs a sound card"]
     fn real_devices() {
-        let (v, news) = Voice::start(Settings::default()).unwrap();
+        let (v, news) = Voice::start(Settings::default(), None).unwrap();
         v.test(true);
         std::thread::sleep(Duration::from_secs(2));
         println!("{:?}", news.try_iter().collect::<Vec<_>>());

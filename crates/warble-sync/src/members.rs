@@ -137,6 +137,11 @@ pub fn joining(room: &Hash, invite: &[u8; 16], person: &Hash, device: &Hash, mad
     pack(&(room, invite, person, device, made))
 }
 
+/// What someone signs who doesn't want to come in any more.
+pub fn taking_back(room: &Hash, person: &Hash, made: i64) -> Vec<u8> {
+    pack(&(room, person, made, "taken back"))
+}
+
 /// What the recovery key signs to hand a room over.
 pub fn handing(room: &Hash, epoch: &Hash, from: &Hash, to: &Hash) -> Vec<u8> {
     pack(&(room, epoch, from, to))
@@ -221,6 +226,14 @@ pub enum Act {
     Formats(Vec<u16>),
     /// Moves the room to a newer format. Whoever can't speak it has to update before they can go on here.
     Format(u16),
+    /// Someone who waits doesn't want to come in any more. They are no member, so one of the members passes it on.
+    TakeBack {
+        who: Hash,
+        device: Hash,
+        made: i64,
+        /// By the device that asked.
+        sig: Signature,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -282,6 +295,8 @@ pub struct Member {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Waiting {
     pub member: Member,
+    /// When they asked, by their own clock.
+    pub asked: i64,
     /// They were removed before, by whom, and when.
     pub back: Option<(Hash, i64)>,
 }
@@ -717,6 +732,10 @@ impl Members {
                 let said = handing(&c.room, &c.epoch, &by, to);
                 good(p.recovery.check(Use::Handover, &said, sig).is_ok())?;
             }
+            Act::TakeBack { who, device, made, sig } => {
+                let d = self.devices.get(device).filter(|d| d.what.person == *who).ok_or(Bad::Early)?;
+                good(d.what.key.check(Use::Join, &taking_back(&c.room, who, *made), sig).is_ok())?;
+            }
             Act::Bot { person, card, device } => {
                 let owner = self.people.get(&card.what.owner).ok_or(Bad::Early)?;
                 good(card.what.bot == person.id() && card.check(&owner.identity, Use::Bot).is_ok())?;
@@ -1068,7 +1087,7 @@ impl Members {
             };
             let back = l.gone.get(&who).filter(|g| g.by != who).map(|g| (g.by, g.at));
             if !owner && (shaky || l.settings.approve || back.is_some()) {
-                l.waiting.insert(who, Waiting { member, back });
+                l.waiting.insert(who, Waiting { member, asked: j.made, back });
                 return Ok(Some(Did::Waits { who, by }));
             }
             l.gone.remove(&who);
@@ -1111,6 +1130,12 @@ impl Members {
                 l.members.insert(*who, m);
                 Ok(Some(Did::Joined { who: *who, by, history: open }))
             }
+            Act::TakeBack { who, made, .. } => {
+                // One that is older than what they asked for last says nothing about it.
+                l.waiting.get(who).filter(|w| w.asked <= *made).ok_or("nobody is waiting")?;
+                l.waiting.remove(who);
+                Ok(Some(Did::TurnedAway { who: *who, by: *who }))
+            }
             Act::Remove { who, last, since } => {
                 let mut out: Vec<Hash> = vec![];
                 for w in who {
@@ -1129,7 +1154,9 @@ impl Members {
                 out.sort();
                 out.dedup();
                 for w in &out {
-                    self.take_out(l, w, h, me, c.time, last);
+                    // A bot that only goes along with its owner comes back the same way.
+                    let owner = l.members[w].bot.as_ref().map(|b| b.owner).filter(|o| out.contains(o));
+                    self.take_out(l, w, h, owner.unwrap_or(me), c.time, last);
                     if let Some(s) = since.filter(|_| runs) {
                         l.cleared.push((*w, s, c.time));
                     }
@@ -1472,6 +1499,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn whoever_waits_can_change_their_mind() {
+        let (o, a, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        act(&mut m, &o, 1, Act::Set(Setting::Approve(true)));
+        let r = m.room();
+        let i = invite(&mut m, &o, 5, false);
+        assert!(act(&mut m, &o, 10, a.joining(r, &i, 10)));
+        let back = |by: &Pal, made: i64| {
+            let sig = by.key.sign(Use::Join, &taking_back(&r, &a.id(), made));
+            Act::TakeBack { who: a.id(), device: a.dev(), made, sig }
+        };
+        assert!(!act(&mut m, &o, 11, back(&x, 11)), "only they can say so");
+        assert!(act(&mut m, &o, 12, back(&a, 12)));
+        assert!(m.list().waiting.is_empty() && !m.list().members.contains_key(&a.id()));
+        assert!(!act(&mut m, &o, 13, Act::LetIn { who: a.id(), yes: true }));
+        // They ask again, and what they took back before doesn't count for that.
+        assert!(act(&mut m, &o, 20, a.joining(r, &i, 20)));
+        assert!(!act(&mut m, &o, 21, back(&a, 12)));
+        assert!(act(&mut m, &o, 22, Act::LetIn { who: a.id(), yes: true }));
+    }
+
+    #[test]
     fn history_never_reaches_further_than_the_giver_sees() {
         let (o, a, b) = (Pal::new(), Pal::new(), Pal::new());
         let mut m = room(&o);
@@ -1611,9 +1660,21 @@ pub(crate) mod tests {
         assert!(!act(&mut m, &o, 35, Act::Role { who: bot.id(), role: Role::Admin }));
         act(&mut m, &o, 36, Act::Role { who: a.id(), role: Role::Member });
         assert!(act(&mut m, &o, 40, Act::Remove { who: vec![bot.id()], last: vec![], since: None }));
-        assert!(!act(&mut m, &a, 50, add), "an admin took it out, so an admin lets it back in");
+        assert!(!act(&mut m, &a, 50, add.clone()), "an admin took it out, so an admin lets it back in");
         assert!(act(&mut m, &a, 60, Act::Leave));
         assert_eq!(m.list().members.len(), 1);
+        // One that had to go because its owner did comes back with them.
+        bring(&mut m, &o, &a, 70);
+        act(&mut m, &o, 75, Act::Role { who: a.id(), role: Role::Admin });
+        assert!(act(&mut m, &a, 80, add.clone()));
+        act(&mut m, &o, 85, Act::Role { who: a.id(), role: Role::Member });
+        assert!(act(&mut m, &o, 90, Act::Remove { who: vec![a.id()], last: vec![], since: None }));
+        assert_eq!(m.list().members.len(), 1);
+        let i = invite(&mut m, &o, 100, false);
+        let r = m.room();
+        act(&mut m, &o, 100, a.joining(r, &i, 100));
+        assert!(act(&mut m, &o, 105, Act::LetIn { who: a.id(), yes: true }));
+        assert!(act(&mut m, &a, 110, add));
     }
 
     #[test]

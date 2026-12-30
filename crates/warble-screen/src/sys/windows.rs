@@ -34,11 +34,11 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use crate::find::{Found, Kind, STILL, What, fills_screens, is_game_path};
-use crate::picture::Slot;
+use crate::picture::{Slot, Took};
 use crate::share::Hear;
 use crate::{Res, Shot, say};
 
-pub use super::media::encoder;
+pub use super::media::{encoder, has_media_foundation};
 
 pub fn system_picks() -> bool {
     false
@@ -106,7 +106,10 @@ pub fn list() -> Res<Vec<Found>> {
             title,
             app,
             size,
-            still: still(Some(hwnd(&w)), (0, 0), size),
+            still: match still(Some(hwnd(&w)), (0, 0), size) {
+                Some(s) if !is_black(&s) => Some(s),
+                _ => seen(w).filter(|s| !is_black(s)),
+            },
         });
     }
     for m in Monitor::enumerate().map_err(say("screens"))? {
@@ -181,6 +184,23 @@ fn still(window: Option<HWND>, at: (i32, i32), (width, height): (u32, u32)) -> O
     };
     let s = Shot { width, height, stride: width * 4, red_first: false, data };
     ok.then(|| s.small(STILL.0, STILL.1)).flatten()
+}
+
+/// Some windows give the graphics card all of their work, and only black when they are asked to draw themselves. Those of
+/// programs that run as administrator don't even get the question. The capture itself sees them all.
+fn seen(w: Window) -> Option<Shot> {
+    let slot = Arc::new(Slot::default());
+    let watching = watch(w, None, false, &slot).ok()?;
+    let got = slot.take(Duration::from_millis(800));
+    drop(watching);
+    match got {
+        Took::Shot(s) => s.small(STILL.0, STILL.1),
+        _ => None,
+    }
+}
+
+fn is_black(s: &Shot) -> bool {
+    s.data.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c < 8))
 }
 
 struct Grab {

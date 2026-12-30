@@ -32,6 +32,23 @@ pub fn write(p: &Press) -> Option<String> {
     Some(out + &key)
 }
 
+/// Whether a desktop means the same shortcut, which it writes in its own way, such as `Press <Control><Shift>m`.
+pub fn same(mine: &str, theirs: &str) -> bool {
+    let parts = |s: &str| {
+        let mut l: Vec<String> = s
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|p| match p.to_lowercase().as_str() {
+                "control" | "primary" => "ctrl".into(),
+                p => p.to_owned(),
+            })
+            .filter(|p| !p.is_empty() && p != "press")
+            .collect();
+        l.sort();
+        l
+    };
+    parts(mine) == parts(theirs)
+}
+
 #[cfg(test)]
 mod tests {
     use warble_ui::Mods;
@@ -47,5 +64,14 @@ mod tests {
         assert!(p.is("Ctrl+Shift+M"));
         let p = Press { key: Key::Other, plain: None, mods, repeat: false, text: None };
         assert_eq!(write(&p), None);
+    }
+
+    #[test]
+    fn knows_what_desktops_mean() {
+        for theirs in ["Ctrl+Shift+M", "Press <Control><Shift>m", "<Primary><Shift>M", "Shift+Ctrl+M"] {
+            assert!(same("Ctrl+Shift+M", theirs), "{theirs}");
+        }
+        assert!(same("Page Up", "Page_Up") && same("F8", "Press F8"));
+        assert!(!same("F8", "F9") && !same("M", "Ctrl+M") && !same("", "F8"));
     }
 }

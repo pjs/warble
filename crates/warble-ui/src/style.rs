@@ -739,7 +739,8 @@ impl Style {
                     self.shrink = plain.get(1).copied().unwrap_or(1.0);
                     self.basis = match v.get(2) {
                         Some(t) => length(t, em).unwrap_or(Len::ZERO),
-                        None => Len::ZERO,
+                        // Not just nothing: where the box around it fits what is in it, this counts what is in here.
+                        None => Len::Pct(0.0),
                     };
                 }
             }

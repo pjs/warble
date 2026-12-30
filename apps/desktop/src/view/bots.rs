@@ -79,10 +79,10 @@ pub fn fill(f: &Param, v: &str) -> Filled {
 }
 
 /// How a value reads in a message.
-pub fn said(a: &App, v: &Filled) -> String {
+pub fn said(a: &App, chat: &str, v: &Filled) -> String {
     match v {
         Filled::Text(s) => s.clone(),
-        Filled::Person(p) => a.name(p),
+        Filled::Person(p) => a.name_in(p, chat),
         Filled::File(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         Filled::Time(t) => when::moment(*t, when::now()),
     }
@@ -94,7 +94,7 @@ fn people(a: &App, chat: &str) -> Vec<(String, String)> {
         Some(u) => vec![ME.into(), u],
         None => a.room(chat).map(|r| r.members.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default(),
     };
-    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name(&u))).collect();
+    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name_in(&u, chat))).collect();
     all.sort_by_key(|x| x.1.to_lowercase());
     all
 }
@@ -105,18 +105,19 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     let bad = wrong(f, v);
     let s = set.clone();
     let control = match f.kind {
-        Kind::Pick => pick(v, &f.options, &f.name, move |a, v| s(a, v.to_owned())),
+        Kind::Pick => pick(v, &f.options, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id),
         Kind::Switch => {
             let l = vec![("yes".to_owned(), t!("Yes"), None), ("no".to_owned(), t!("No"), None)];
-            seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v))
+            seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v)).attr("id", id)
         }
         Kind::Person => {
             let hint = if f.hint.is_empty() { t!("Choose") } else { f.hint.clone() };
-            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned()))
+            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
         }
         Kind::File => {
             let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().into_owned());
             button("pick")
+                .attr("id", id)
                 .kid(span("el").kid(name.unwrap_or_else(|| t!("Choose file"))))
                 .kid(ic("paperclip", 14.0))
                 .click(move |a, _| {
@@ -147,6 +148,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     };
     div("bf")
         .cls_if(matches!(f.kind, Kind::Number { .. }), "nm")
+        .cls_if(matches!(f.kind, Kind::When), "wh")
         .kid(label("lab").kid(f.name.clone()).kid(f.optional.then(|| span("t3").kid(format!(", {}", t!("optional"))))))
         .kid(control)
         .kid(limits)
@@ -164,11 +166,9 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     let own = a.person(&m.who).bot.as_ref().map(|b| a.name(&b.owner)).unwrap_or_default();
     let shut = q.closed.is_some();
     let at = (chat.clone(), m.id.clone());
-    let mut b = div("bqb").kid(
-        div("")
-            .kid(div("b6").kid(q.title.clone()))
-            .kid((!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(q.text.clone()))),
-    );
+    let mut b = div("bqb").kid(div("").kid(div("b6").kid(q.title.clone())).kid(
+        (!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(super::chat::text(a, &q.text, false, chat))),
+    ));
     if !q.choices.is_empty() {
         b = b.kid(div("col").css("gap:6px").kids(q.choices.iter().enumerate().map(|(i, o)| {
             let on = o.who.iter().any(|u| &**u == ME);
@@ -219,7 +219,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
             filled(&q.fields, &q.draft)
         };
         let (c, m) = at.clone();
-        let send = btn("s p", t!("Send answer")).disabled(!ready || shut).click(move |a, _| {
+        let send = Rc::new(move |a: &mut App| {
             let mut values = Vec::new();
             change(a, &c, &m, n, |q| {
                 if q.draft.is_empty() {
@@ -227,11 +227,20 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
                 }
                 values = q.fields.iter().zip(&q.draft).map(|(f, v)| fill(f, v)).collect();
             });
-            let sent = values.iter().map(|v| said(a, v)).collect();
+            let sent = values.iter().map(|v| said(a, &c, v)).collect();
             change(a, &c, &m, n, |q| q.sent = Some(sent));
             a.send(Cmd::Answer { chat: c.clone(), msg: m.clone(), values });
         });
-        b = b.kid(div("col").css("gap:12px").kids(fields).kid(div("row").kid(span("f1")).kid(send)));
+        let go = send.clone();
+        let done = btn("s p", t!("Send answer")).disabled(!ready || shut).click(move |a, _| go(a));
+        let all = div("col").css("gap:12px").kids(fields).kid(div("row").kid(span("f1")).kid(done));
+        b = b.kid(all.on(On::Key, move |a, c| {
+            if c.typing && ready && !shut && c.key() == Some(&Key::Enter) {
+                send(a);
+            } else {
+                c.pass();
+            }
+        }));
     }
     if let Some(s) = &q.sent {
         let (c, m) = at.clone();
@@ -271,7 +280,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
 
 /// What a command's field offers while someone types in it.
 pub fn suggestions(f: &Form) -> Vec<String> {
-    let Some(i) = f.focus else { return Vec::new() };
+    let Some(i) = f.focus.filter(|_| !f.done) else { return Vec::new() };
     let (Some(p), Some(v)) = (f.command.params.get(i), f.values.get(i)) else { return Vec::new() };
     if p.kind == Kind::Pick {
         return Vec::new();
@@ -299,7 +308,7 @@ fn take(a: &mut App, x: &str) {
         if let Some(i) = f.focus {
             x.clone_into(&mut f.values[i]);
         }
-        f.hi = 0;
+        (f.hi, f.done) = (0, true);
     }
 }
 
@@ -336,7 +345,7 @@ pub fn form(a: &App) -> El<App> {
         let e = field(a, &f.chat, p, &f.values[i], format!("form {i}"), move |a, v| {
             let Some(f) = &mut a.form else { return };
             f.values[i].clone_from(&v);
-            f.hi = 0;
+            (f.hi, f.done) = (0, false);
             let p = &f.command.params[i];
             let what = p.suggests.then(|| Cmd::Typing {
                 chat: f.chat.clone(),
@@ -350,8 +359,8 @@ pub fn form(a: &App) -> El<App> {
             }
         });
         div("").css("display:contents").key(p.name.clone()).kid(e).on(On::Focus, move |a, c| {
-            if let Some(f) = &mut a.form {
-                f.focus = Some(i);
+            if let Some(f) = a.form.as_mut().filter(|f| f.focus != Some(i)) {
+                (f.focus, f.done) = (Some(i), false);
             }
             c.pass();
         })
@@ -393,7 +402,13 @@ pub fn form(a: &App) -> El<App> {
                 Some(Key::Down) if n > 0 => turn(a, 1),
                 Some(Key::Up) if n > 0 => turn(a, n - 1),
                 Some(Key::Enter) if n > 0 => take(a, &list[hi % n]),
-                Some(Key::Enter) => run(a, c),
+                // On a button, it presses that.
+                Some(Key::Enter) if c.typing => run(a, c),
+                Some(Key::Escape) if n > 0 => {
+                    if let Some(f) = &mut a.form {
+                        f.done = true;
+                    }
+                }
                 Some(Key::Escape) => quit(a, c),
                 _ => return,
             }
@@ -445,6 +460,9 @@ fn rooms_of(d: &mut Option<Dlg>) -> Option<&mut Vec<Id>> {
 /// The rooms a bot may be in.
 fn room_list(a: &App, picked: &[Id]) -> El<App> {
     let all = a.rooms.iter().filter(|(_, r)| r.out.is_none());
+    if all.clone().next().is_none() {
+        return para("t2").kid(t!("You aren’t in a room yet."));
+    }
     div("lbt").kid(span("lab").kid(t!("Rooms"))).kid(div("sc bqr").kids(all.map(|(id, r)| {
         let on = picked.contains(id);
         let i = id.clone();
@@ -616,9 +634,7 @@ pub fn turn_on(a: &App, id: &Id, picked: &[Id]) -> El<App> {
         a.lock(c, t!("Warble wants to turn on {name}.", name = a.name(&i)), move |a, _| {
             let rooms = rooms_of(&mut a.dlg).cloned().unwrap_or_default();
             a.shut();
-            a.bot_rooms(&i, rooms);
-            a.set_bot(&i, true);
-            a.toast(t!("{name} is online", name = a.name(&i))).icon = Some("circle-check");
+            a.start_bot(&i, rooms);
         });
     })
 }
@@ -692,8 +708,12 @@ pub fn gone(a: &App, id: &Id) -> El<App> {
         a.lock(c, t!("Warble wants to remove {name}.", name = a.name(&i)), move |a, _| {
             let name = a.name(&i);
             a.shut();
+            let here = a.bots.iter().any(|b| b.id == i && b.host.is_empty());
             a.remove_bot(&i);
-            a.toast(t!("{name} removed", name = name));
+            let t = a.toast(t!("{name} removed", name = name));
+            if here {
+                t.more = t!("Its folder is still in your bots folder.");
+            }
         });
     })
 }

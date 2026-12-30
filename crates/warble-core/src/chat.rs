@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use warble_crypto::file::new_key;
 use warble_crypto::{Hash, pack, seal, unpack};
 use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
-use warble_sync::members::{Bot, Did, Kind};
+use warble_sync::members::{Bot, Did, Invite, Kind, Member};
 use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
@@ -25,7 +25,14 @@ const SOON: i64 = 2000;
 pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
     let hidden = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    text.chars().filter(|c| ok(c) && !hidden(*c)).collect()
+    // No language needs more than a few accents on one letter. A pile of them runs over the messages around it.
+    let accent = |c: char| matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
+    let mut pile = 0;
+    let mut fits = |c: char| {
+        pile = if accent(c) { pile + 1 } else { 0 };
+        pile <= 4
+    };
+    text.chars().filter(|c| ok(c) && !hidden(*c) && fits(*c)).collect()
 }
 
 /// Whether a text names someone, as in `@Alice`.
@@ -120,10 +127,22 @@ impl Node {
     }
 
     /// Answers a bot's question. Unless everyone may see the answers, only the bot can open it.
-    pub fn answer(&mut self, room: &Hash, msg: &Hash, choice: Option<u32>, values: Vec<Given>) -> Res {
+    pub fn answer(&mut self, room: &Hash, msg: &Hash, mut choice: Option<u32>, mut values: Vec<Given>) -> Res {
         let op = self.store.op(self.places[room].room.n, msg)?.ok_or("there is no such message")?;
         let what = self.opened(room, &op);
         let Some(What::Say { ask: Some(ask), .. }) = what else { return Err("nothing was asked there".into()) };
+        // An answer takes the place of the one before. With both buttons and fields, people answer one after the other,
+        // so the other half goes along.
+        let now = self.msg_view(room, &op)?.and_then(|m| m.ask);
+        if let Some(v) = now.filter(|v| !v.ask.choices.is_empty() && !v.ask.fields.is_empty())
+            && let Some((_, picked, given)) = v.answers.into_iter().find(|(w, ..)| *w == self.me.id)
+        {
+            if !values.is_empty() {
+                choice = picked;
+            } else if given.len() == v.ask.fields.len() {
+                values = given;
+            }
+        }
         let answer = What::Answer { of: *msg, choice, values };
         let h = if ask.open && ask.only.is_empty() {
             self.say(room, &answer)?
@@ -222,12 +241,19 @@ impl Node {
                 self.note_files(room, &op.hash, who, what)?;
                 self.note_flood(room, who, op);
                 if own || op.seen {
+                    if !op.seen {
+                        // Another device of yours wrote it.
+                        self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                    }
                     self.for_program(room, who, op, what);
                     return Ok(());
                 }
                 // Someone who is let in with history hasn't missed what was said before they came.
                 let since = self.list(room).and_then(|l| l.members.get(&self.me.id).map(|m| m.joined)).unwrap_or(0);
-                if op.link.at.ms < since {
+                // What another device of yours has read before this one was linked isn't new here either.
+                let read =
+                    || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
+                if op.link.at.ms < since || op.link.at.ms < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows <= self.now && !self.is_blocked(who) {
                     let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
@@ -248,7 +274,7 @@ impl Node {
             What::Command { bot, .. } => {
                 self.note_files(room, &op.hash, who, what)?;
                 // It is there to be seen, but only the bot has to do something about it.
-                if !own && !op.seen && *bot != self.me.id {
+                if !op.seen && (own || *bot != self.me.id) {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 }
             }
@@ -261,7 +287,7 @@ impl Node {
                 self.take_keep(name, op.link.at, value.clone())?;
             }
             What::InviteKeys { id, answer, contacts } => self.note_invite(room, id, answer, contacts)?,
-            What::Call { ms: None } if !own && self.places[room].is_direct() => {
+            What::Call { ms: None } | What::HungUp if !own && self.places[room].is_direct() => {
                 self.tell(Event::Missed { who: *who, out: false });
             }
             _ => {}
@@ -469,7 +495,7 @@ impl Node {
         }
         for e in &p.room.list().events {
             if (first..=last).contains(&e.time)
-                && let Some((who, notice)) = self.notice(p, &e.did)
+                && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
                 v.msgs.push(MsgView { notice: Some(notice), ..blank(e.id, who, e.time) });
             }
@@ -487,7 +513,7 @@ impl Node {
     }
 
     /// The line in the chat for a change of the member list, if it has one.
-    fn notice(&self, p: &Place, did: &Did) -> Option<(Hash, Notice)> {
+    fn notice(&self, p: &Place, change: &Hash, did: &Did) -> Option<(Hash, Notice)> {
         let l = p.room.list();
         Some(match did {
             Did::Made { by } if p.is_room() => (*by, Notice::Made { by: *by }),
@@ -499,8 +525,8 @@ impl Node {
             Did::DeviceAdded { who, .. } if p.is_room() => (*who, Notice::DeviceAdded { who: *who }),
             Did::DeviceGone { who, .. } => (*who, Notice::DeviceGone { who: *who }),
             Did::Removed { who, by, since } => {
-                let links =
-                    l.invites.values().any(|i| i.by == self.me.id && i.off.is_some() && i.card.until > self.now);
+                let ended = |i: &&Invite| i.off == Some(*change) && i.card.until > self.now;
+                let links = l.invites.values().filter(ended).any(|i| i.by == self.me.id);
                 (*by, Notice::Removed { who: who.clone(), by: *by, cleared: since.is_some(), links })
             }
             Did::Left { who } => (*who, Notice::Left { who: *who }),
@@ -527,6 +553,7 @@ impl Node {
             }
             Some(What::Command { name, values, .. }) => m.command = Some((clean(&name, 100), values)),
             Some(What::Call { ms }) => m.notice = Some(Notice::Call { who, ms }),
+            Some(What::HungUp) => m.notice = Some(Notice::HungUp { who }),
             _ => return Ok(None),
         }
         let mut answers: Vec<(Hash, Option<u32>, Vec<Given>)> = vec![];
@@ -538,7 +565,7 @@ impl Node {
             for (name, (_, c, vals)) in
                 self.store.all::<(Moment, Option<u32>, Vec<Given>)>(&format!("answer {n} {} ", op.hash.hex()))?
             {
-                if let Some(w) = name.rsplit_once(' ').and_then(|(_, h)| crate::own::hash(h)) {
+                if let Some(w) = crate::own::hash(&name) {
                     put(w, c, vals);
                 }
             }
@@ -612,8 +639,9 @@ impl Node {
         }
         let list = p.room.list();
         let own = |b: &Option<Bot>| b.as_ref().is_some_and(|b| b.owner == self.me.id);
-        if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && !own(&m.bot)) {
-            // Nobody else is in the room yet, so there is nobody to wait for.
+        let for_them = |m: &Member| !own(&m.bot) && m.from <= op.link.at.ms;
+        if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && for_them(m)) {
+            // Nobody else was in the room yet, and whoever came later doesn't get what was said before.
             return None;
         }
         if self.is_cut_off() {
@@ -705,5 +733,6 @@ mod tests {
     #[test]
     fn text_is_tidied() {
         assert_eq!(tidy("a\u{202e}b\nc\u{7}"), "ab\nc");
+        assert_eq!(tidy(&format!("a{}b", "\u{301}".repeat(30))), format!("a{}b", "\u{301}".repeat(4)));
     }
 }

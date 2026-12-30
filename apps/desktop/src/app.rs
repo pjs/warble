@@ -18,6 +18,7 @@ use crate::model::{
     Art, Chat, Command, Device, Id, Invite, ME, Msg, MyBot, Notify, Person, Play, Portrait, Role, Room, Shareable,
     Stream, Tube,
 };
+use crate::os::NoCamera;
 use crate::t;
 use crate::view::setup::{Filled, Step};
 
@@ -118,6 +119,8 @@ pub struct Call {
 #[derive(Clone)]
 pub struct Share {
     pub stream: Stream,
+    /// It hasn't begun yet. The system may still ask what to share, or whether it may be shared at all.
+    pub asking: bool,
 }
 
 /// A stream in a window of its own that stays on top.
@@ -169,6 +172,8 @@ pub struct Form {
     pub focus: Option<usize>,
     /// The suggestion that is picked.
     pub hi: usize,
+    /// One was taken, or none is wanted, so there are none until something else is typed.
+    pub done: bool,
 }
 
 /// What Warble keeps on the disk.
@@ -377,6 +382,15 @@ pub struct Toast {
     pub button: Option<(String, Act)>,
 }
 
+/// The shortcuts that a desktop gives out itself, as on Wayland.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeskKeys {
+    /// What the desktop calls the key of each one that it was asked for. That is nothing if it has none.
+    pub keys: Vec<(&'static str, String)>,
+    /// It can show them, to change them there.
+    pub opens: bool,
+}
+
 /// What the app remembers about how it should look and behave.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -529,6 +543,10 @@ pub struct App {
     /// Your internet can't keep up.
     pub slow: bool,
     pub share: Option<Share>,
+    /// What the desktop gave along for bringing the main window to the front.
+    pub token: Option<String>,
+    /// The stream that takes its place as soon as the system has let you pick something else.
+    pub next_share: Option<Stream>,
     /// Shows your own stream.
     pub mirror: bool,
     /// The sound of whoever talks, in five bands.
@@ -548,6 +566,8 @@ pub struct App {
     pub panel: bool,
     pub wide: bool,
     pub watch: Vec<Id>,
+    /// Streams that ended because a connection did, and when. They open again once they are back.
+    pub cut_off: Vec<(Id, f64)>,
     /// Shows a crossed-out screen only after the pointer has left once.
     pub just: HashSet<Id>,
     pub drop: Option<(Id, Id)>,
@@ -618,15 +638,22 @@ pub struct App {
     pub no_stream_sound: bool,
     /// This desktop gives apps no shortcuts, so Warble's own commands stand in.
     pub talk_commands: bool,
+    /// The desktop gives out the shortcuts that work everywhere.
+    pub desk_keys: Option<DeskKeys>,
     pub my_link: String,
     pub camera: Option<Arc<dyn Video>>,
-    pub camera_blocked: bool,
+    /// Why the camera shows nothing.
+    pub no_camera: Option<NoCamera>,
     /// Who is calling.
     pub ringing: Option<Id>,
     /// Your 24 words, only while they are on the screen.
     pub seed: Vec<String>,
     /// The words are locked on this computer.
     pub locked: bool,
+    /// The system has no lock of its own for them that works here, so it takes a passphrase.
+    pub no_lock: bool,
+    /// The system was asked to lock them and didn't.
+    pub lock_failed: bool,
     /// What another device has to type to link.
     pub link_words: Vec<String>,
     pub link_minutes: u32,
@@ -686,6 +713,8 @@ pub struct App {
     pub typed: Option<Typed>,
     /// The field for a relay of your own is open.
     pub own_relay: bool,
+    /// Whether a relay that was typed is being tried.
+    pub testing: bool,
     /// What this computer runs, such as `Windows 11`.
     pub system: String,
     pub usage: Usage,
@@ -735,6 +764,8 @@ impl Default for App {
             talking_muted: false,
             slow: false,
             share: None,
+            token: None,
+            next_share: None,
             mirror: false,
             bands: [0.0; 5],
             view: View::App,
@@ -748,6 +779,7 @@ impl Default for App {
             folded_at: -1.0,
             panel: false,
             wide: false,
+            cut_off: Vec::new(),
             watch: Vec::new(),
             just: HashSet::new(),
             drop: None,
@@ -793,12 +825,15 @@ impl Default for App {
             sources: Vec::new(),
             no_stream_sound: false,
             talk_commands: false,
+            desk_keys: None,
             my_link: String::new(),
             camera: None,
-            camera_blocked: false,
+            no_camera: None,
             ringing: None,
             seed: Vec::new(),
             locked: false,
+            no_lock: false,
+            lock_failed: false,
             link_words: Vec::new(),
             link_minutes: 10,
             devices: Vec::new(),
@@ -837,6 +872,7 @@ impl Default for App {
             my_face: Portrait::Letter,
             typed: None,
             own_relay: false,
+            testing: false,
             system: String::new(),
             usage: Usage::default(),
             usage_by: 0,
@@ -878,9 +914,18 @@ impl App {
     pub fn name_in(&self, who: &str, room: &str) -> String {
         match self.room(room) {
             Some(r) if who == ME && !r.nick.is_empty() => r.nick.clone(),
-            Some(r) => r.nicks.iter().find(|n| &*n.0 == who).map_or_else(|| self.name(who), |n| n.1.clone()),
+            Some(r) => {
+                let nick = r.nicks.iter().find(|n| &*n.0 == who && !n.1.is_empty());
+                nick.map_or_else(|| self.name(who), |n| n.1.clone())
+            }
             None => self.name(who),
         }
+    }
+
+    /// When someone who isn't here now was last here.
+    pub fn last_seen(&self, who: &str) -> String {
+        let p = self.person(who);
+        if p.seen.is_empty() { t!("Offline") } else { t!("Last seen {when}", when = p.seen) }
     }
 
     /// Someone's picture in a room.
@@ -1000,11 +1045,21 @@ impl App {
         self.voice.as_ref().is_some_and(|v| &*v.room == room && &*v.side == side)
     }
 
+    /// Whether your own stream is on.
+    pub fn streams(&self) -> bool {
+        self.share.as_ref().is_some_and(|s| !s.asking)
+    }
+
     /// Whether the main window shows something that nobody who watches this screen may see. The window is hidden from
     /// captures for that long where the system can do that, and Warble's own stream stands still.
     pub fn shows_secret(&self) -> bool {
         self.dlg.as_ref().is_some_and(Dlg::is_secret)
             || self.view == View::Setup && matches!(self.step, Step::Words | Step::Code | Step::Backup)
+    }
+
+    /// Whether the system can lock the identity by itself: with Windows Hello, or with Touch ID.
+    pub fn has_lock(&self) -> bool {
+        self.os != Os::Linux && !self.no_lock
     }
 
     pub fn dark(&self) -> bool {
@@ -1216,11 +1271,15 @@ impl App {
         if self.voice.as_ref().is_none_or(|v| v.room != *room) {
             self.share = None;
         }
+        let new = self.voice.is_none();
         self.put(&ME.into(), room, side);
         self.voice = Some(Place { room: room.clone(), side: side.clone() });
         self.call = None;
         self.folds.insert(room.clone(), true);
         self.talking_muted = false;
+        if new {
+            self.check_talk_key();
+        }
     }
 
     pub fn move_to(&mut self, who: &Id, room: &Id, side: &Id) {
@@ -1238,6 +1297,7 @@ impl App {
         self.share = None;
         self.slow = false;
         self.talking_muted = false;
+        self.cut_off.clear();
     }
 
     pub fn toggle_mute(&mut self) {

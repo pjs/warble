@@ -24,7 +24,7 @@ const DAY: i64 = 86_400_000;
 
 /// Someone counts as online for this long after the last sign of them.
 const AROUND: Duration = Duration::from_secs(70);
-const BEAT: Duration = Duration::from_secs(30);
+pub const BEAT: Duration = Duration::from_secs(30);
 
 /// What this device knows of another one since it started.
 #[derive(Default)]
@@ -40,6 +40,8 @@ pub struct Heard {
     pub clock: Option<i64>,
     /// The link is new, so every room starts over with it.
     pub again: bool,
+    /// The link ended without a goodbye.
+    pub lost: bool,
     pub status: String,
     pub score: u32,
     pub version: Version,
@@ -48,7 +50,7 @@ pub struct Heard {
 impl Node {
     pub fn on_heard(&mut self, d: &Hash) {
         let h = self.heard.entry(*d).or_default();
-        (h.last, h.bye, h.again) = (Some(Instant::now()), false, true);
+        (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, false);
     }
 
     // ---- beats ----
@@ -58,6 +60,8 @@ impl Node {
         self.beat_due = Some(Instant::now() + BEAT);
         let status = self.status().map(|(t, _)| t).unwrap_or_default();
         let news = self.calls.news.take();
+        let score = self.host_score();
+        self.calls.told = score;
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let beat = Beat {
                 time: clock(),
@@ -67,7 +71,7 @@ impl Node {
                 open: self.ladder.open,
                 relays: self.relay_specs(),
                 host: self.hosting(&id),
-                score: self.host_score(),
+                score,
                 version: VERSION,
                 notice: self.papers.notice(),
             };
@@ -114,19 +118,10 @@ impl Node {
     }
 
     pub fn people_tick(&mut self) -> Res {
-        // Whoever hasn't been heard from drops off, and when they were last around is noted.
-        let mut gone = vec![];
-        for (who, v) in &self.sent_people {
-            if v.online != self.is_online(who) {
-                gone.push(*who);
-            }
-        }
-        for who in gone {
-            if !self.is_online(&who) {
-                self.store.set(&format!("seen {}", who.hex()), &clock())?;
-            }
-            self.dirty.people.insert(who);
-        }
+        // Whoever hasn't been heard from drops off.
+        let gone: Vec<Hash> =
+            self.sent_people.iter().filter(|(w, v)| v.online != self.is_online(w)).map(|(w, _)| *w).collect();
+        self.dirty.people.extend(gone);
         if let Some((_, Some(until))) = self.status()
             && until <= clock()
         {
@@ -198,7 +193,7 @@ impl Node {
     /// What someone is called, in a room or everywhere.
     pub fn profile(&self, who: &Hash, room: Option<&Hash>) -> Option<Profile> {
         if let Some(p) = room.and_then(|r| self.places.get(r)).and_then(|p| p.room.profile(who)) {
-            return Some(p.clone());
+            return Some(p);
         }
         if *who == self.me.id {
             let m = self.mine();
@@ -255,8 +250,9 @@ impl Node {
         for (d, _) in self.known.iter().filter(|(_, k)| k.person == *who) {
             if let Some(l) = self.net.link(d) {
                 v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
-            } else if v.reach == Reach::Not && v.online {
-                v.reach = self.via(d).map_or(Reach::Not, |(who, ms)| Reach::Via(who, ms));
+            } else if matches!(v.reach, Reach::Not | Reach::Lost) && v.online {
+                let lost = if self.heard.get(d).is_some_and(|h| h.lost) { Reach::Lost } else { Reach::Not };
+                v.reach = self.via(d).map_or(lost, |(who, ms)| Reach::Via(who, ms));
             }
             if self.is_near(d)
                 && let Some(h) = self.heard.get(d)
@@ -294,8 +290,8 @@ impl Node {
         let name = plain(&room.profile(who)?.name);
         let joined = l.members.get(who)?.joined;
         l.members.iter().filter(|(w, m)| *w != who && m.joined < joined).find_map(|(w, _)| {
-            let n = &room.profile(w)?.name;
-            (!name.is_empty() && plain(n) == name).then(|| clean(n, 32))
+            let n = room.profile(w)?.name;
+            (!name.is_empty() && plain(&n) == name).then(|| clean(&n, 32))
         })
     }
 
@@ -399,6 +395,9 @@ impl Node {
         }
         self.dirty.doors = true;
         self.after_list_for_bots(id)?;
+        if !self.new_key && self.is_retired(id) {
+            self.needs_new_key()?;
+        }
         Ok(())
     }
 

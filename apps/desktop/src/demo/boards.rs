@@ -254,7 +254,8 @@ fn more(a: &mut App, chat: &str, l: Vec<Msg>) {
 }
 
 fn mine(a: &mut App) {
-    a.share = Some(Share { stream: stream("The Lantern Coast", "sea", "Auto", true, &["alice", "bob"]) });
+    let stream = stream("The Lantern Coast", "sea", "Auto", true, &["alice", "bob"]);
+    a.share = Some(Share { stream, asking: false });
 }
 
 fn members(a: &mut App, room: &str, who: &[&str]) {
@@ -406,7 +407,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             }
             a.edit("bob").stream = None;
             a.edit("erin").stream = None;
-            a.edit("frank").lost = true;
+            let frank = a.edit("frank");
+            (frank.lost, frank.how) = (true, String::new());
             then = Some(Click("[data-conn=1]"));
         }
         "slow" => {
@@ -736,7 +738,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             more(a, "owls", l);
         }
         "leaveown" => show(a, Dlg::LeaveOwn { room: owls }),
-        "hand" => show(a, Dlg::Hand { room: owls, who: None, words: None }),
+        "hand" => show(a, Dlg::Hand { room: owls, who: None, words: None, bad: false }),
         "leaveroom" => {
             open(a, "build");
             show(a, Dlg::leave(&"build".into()));
@@ -893,6 +895,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 values: vec!["Pap".into(), "60".into()],
                 focus: Some(0),
                 hi: 0,
+                done: false,
             });
         }
         "botplay" => {

@@ -141,7 +141,8 @@ pub trait Program: Sized + 'static {
     fn files_over(&mut self, window: &str, files: &[PathBuf]);
     fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>);
     fn pasted(&mut self, window: &str, what: Pasted);
-    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32));
+    /// A window is somewhere else, or as large as this. `maximized` says that it fills the screen for now.
+    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool);
     fn focused(&mut self, window: &str, on: bool);
     /// The colour behind everything, seen while a window grows.
     fn back(&self, window: &str) -> Color;
@@ -150,6 +151,10 @@ pub trait Program: Sized + 'static {
     fn holes(&mut self, _window: &str, _on: RawWindowHandle, _holes: &[Hole], _scale: f32) {}
     /// The mouse went down in a window, and not in one of its holes.
     fn pressed(&mut self, _window: &str) {}
+    /// What the desktop gave along for bringing this window to the front. It works once.
+    fn token(&mut self, _window: &str) -> Option<String> {
+        None
+    }
     /// Makes everything larger or smaller.
     fn zoom(&self) -> f32 {
         1.0
@@ -198,6 +203,7 @@ struct Pane<P> {
     spec: Spec,
     scene: Scene,
     clicks: (Instant, Point, u8, Button),
+    finger: Option<crate::touch::Finger>,
     /// Where the mouse went down on something that moves the window, or pulls at this edge of it.
     pull: Option<(Point, Option<ResizeDirection>)>,
     /// The edge of the window under the mouse, and whether a button went down anywhere else and is still down.
@@ -211,9 +217,11 @@ struct Pane<P> {
     covered: bool,
     shown: bool,
     typing: bool,
+    /// Where the system was told that the caret is, for the window of an input method.
+    caret: Option<[f32; 4]>,
     /// The window's list of what is on it is behind.
     untold: bool,
-    /// When a window that floats has come to rest.
+    /// When it has come to rest after it was moved or resized.
     rests: Option<f64>,
     /// Since when it waits to be drawn.
     waits: Option<Instant>,
@@ -239,6 +247,49 @@ fn tall_bar(w: &Window) {
         n.setToolbar(Some(&NSToolbar::new(main)));
         n.setToolbarStyle(NSWindowToolbarStyle::Unified);
     }
+}
+
+/// On Wayland a window comes to the front only with a token, which the desktop gives to whatever the person clicked.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn to_front(w: &Window, token: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use wayland_backend::client::{Backend, ObjectId};
+    use wayland_client::globals::{GlobalListContents, registry_queue_init};
+    use wayland_client::protocol::{wl_registry::WlRegistry, wl_surface::WlSurface};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+    struct Nothing;
+    impl Dispatch<WlRegistry, GlobalListContents> for Nothing {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: <WlRegistry as Proxy>::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    wayland_client::delegate_noop!(Nothing: ignore XdgActivationV1);
+
+    let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(s)) =
+        (w.display_handle()?.as_raw(), w.window_handle()?.as_raw())
+    else {
+        return Ok(());
+    };
+    // SAFETY: both belong to the window, which is borrowed until this is over.
+    let (all, surface) = unsafe {
+        let all = Connection::from_backend(Backend::from_foreign_display(d.display.as_ptr().cast()));
+        (all, ObjectId::from_ptr(WlSurface::interface(), s.surface.as_ptr().cast())?)
+    };
+    let surface = WlSurface::from_id(&all, surface)?;
+    let (globals, queue) = registry_queue_init::<Nothing>(&all)?;
+    let activation: XdgActivationV1 = globals.bind(&queue.handle(), 1..=1, ())?;
+    activation.activate(token.to_owned(), &surface);
+    activation.destroy();
+    all.flush()?;
+    Ok(())
 }
 
 /// How near to an edge of the screen a floating window has to be, and how far from it that it ends up.
@@ -336,6 +387,25 @@ fn cursor(c: Cursor) -> CursorIcon {
         Cursor::NeswResize => CursorIcon::NeswResize,
         Cursor::Grab => CursorIcon::Grab,
         Cursor::NotAllowed => CursorIcon::NotAllowed,
+    }
+}
+
+/// Where the mouse was when it did what Windows is just telling of, in the pixels of the window. A program can put it
+/// somewhere and click at once, as those that control a computer from afar do. Windows then tells of the click before it
+/// tells of the way there.
+#[cfg(windows)]
+fn mouse_at(w: &Window) -> Option<PhysicalPosition<f64>> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetMessagePos;
+    let RawWindowHandle::Win32(h) = w.window_handle().ok()?.as_raw() else { return None };
+    // SAFETY: the window is open, and the point is only written to.
+    unsafe {
+        let at = GetMessagePos();
+        // Two signed halves, because a screen can lie to the left of the first one.
+        let mut p = POINT { x: i32::from(at as u16 as i16), y: i32::from((at >> 16) as u16 as i16) };
+        let known = ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p).as_bool();
+        known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
     }
 }
 
@@ -501,7 +571,16 @@ impl<P: Program> Runner<P> {
     }
 
     fn open(&mut self, name: &str, spec: Spec, events: &ActiveEventLoop) -> Result<(), String> {
-        let window = events.create_window(self.attributes(&spec, events)).map_err(|e| e.to_string())?;
+        let look = self.attributes(&spec, events);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let look = match self.program.token(name) {
+            Some(t) if spec.active => {
+                use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+                look.with_activation_token(winit::window::ActivationToken::from_raw(t))
+            }
+            _ => look,
+        };
+        let window = events.create_window(look).map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
         if spec.edges == Edges::Own {
             tall_bar(&window);
@@ -555,6 +634,7 @@ impl<P: Program> Runner<P> {
             spec,
             scene: Scene::new(1.0),
             clicks: (Instant::now(), Point::default(), 0, Button::Middle),
+            finger: None,
             pull: None,
             edge: None,
             down: false,
@@ -565,6 +645,7 @@ impl<P: Program> Runner<P> {
             covered: false,
             shown: false,
             typing: false,
+            caret: None,
             untold: true,
             rests: None,
             waits: None,
@@ -583,7 +664,18 @@ impl<P: Program> Runner<P> {
             return;
         }
         let want = self.program.windows();
-        self.panes.retain(|name, _| want.iter().any(|(n, _)| n == name));
+        // Wayland can't hide a window. It is closed instead, and opened again when it should be seen.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let want = {
+            let wayland = winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(events);
+            want.into_iter().filter(|(_, spec)| spec.visible || !wayland).collect::<Vec<_>>()
+        };
+        for (name, p) in self.panes.extract_if(|name, _| !want.iter().any(|(n, _)| n == name)) {
+            // Nothing more is heard of a window that is gone.
+            if p.focused {
+                self.program.focused(&name, false);
+            }
+        }
         for (name, spec) in want {
             let Some(p) = self.panes.get_mut(&name) else {
                 if let Err(e) = self.open(&name, spec, events) {
@@ -624,10 +716,12 @@ impl<P: Program> Runner<P> {
         }
     }
 
-    /// Tidies up floating windows that were just moved or resized. Returns when to look again.
+    /// Remembers where windows that were just moved or resized are now, and tidies up the floating ones. While a window
+    /// is still on its way, it may say things that don't belong together, like the place of a large one that isn't
+    /// large yet. Returns when to look again.
     fn settle(&mut self, now: f64) -> f64 {
         let mut next = f64::INFINITY;
-        for p in self.panes.values_mut() {
+        for (name, p) in &mut self.panes {
             let Some(at) = p.rests else { continue };
             if at > now {
                 next = next.min(at);
@@ -636,6 +730,15 @@ impl<P: Program> Runner<P> {
             p.rests = None;
             let k = p.window.scale_factor();
             let size: LogicalSize<f32> = p.window.inner_size().to_logical(k);
+            // Windows moves a minimized window far away and makes it tiny.
+            let there = size.width > 0.0 && size.height > 0.0 && p.window.is_minimized() != Some(true);
+            if there && !p.spec.full && p.window.fullscreen().is_none() {
+                let at = p.window.outer_position().map_or((0.0, 0.0), |a| a.to_logical::<f32>(k).into());
+                self.program.moved(name, at, (size.width, size.height), p.window.is_maximized());
+            }
+            if !p.spec.floats || !there {
+                continue;
+            }
             let h = (size.width * 9.0 / 16.0).round();
             if (size.height - h).abs() > 1.0 {
                 let _ = p.window.request_inner_size(LogicalSize::new(size.width, h));
@@ -758,13 +861,15 @@ impl<P: Program> Runner<P> {
         let caret = p.ui.caret();
         if caret.is_some() != p.typing {
             p.typing = caret.is_some();
+            p.caret = None;
             p.window.set_ime_allowed(p.typing);
         }
-        if let Some(c) = caret {
-            p.window.set_ime_cursor_area(
-                LogicalPosition::new(c.x * zoom, c.y * zoom),
-                LogicalSize::new(c.w.max(1.0) * zoom, c.h * zoom),
-            );
+        // It is only said when it changes. On Wayland every time is answered, and the answer asks for a new picture.
+        if let Some(c) = caret.map(|c| [c.x * zoom, c.y * zoom, c.w.max(1.0) * zoom, c.h * zoom])
+            && p.caret != Some(c)
+        {
+            p.caret = Some(c);
+            p.window.set_ime_cursor_area(LogicalPosition::new(c[0], c[1]), LogicalSize::new(c[2], c[3]));
         }
         if p.ui.cursor != p.cursor {
             p.cursor = p.ui.cursor;
@@ -788,14 +893,15 @@ impl<P: Program> Runner<P> {
         self.clipboard.as_mut()
     }
 
-    /// Hands the window to the system, which moves it with the mouse. On Linux that has to wait until the mouse moves:
-    /// after a quick click the button is up again before the desktop hears of it, and the window would stay on the mouse.
+    /// Hands the window to the system, which moves it with the mouse. Except on a Mac, that has to wait until the mouse
+    /// moves: after a quick click the button is up again before the system hears of it. The window would stay on the mouse,
+    /// and the next click would only let go of it.
     fn pull(&mut self, name: &str, to: Option<Point>) {
         let now = self.now();
         let Some(p) = self.panes.get_mut(name) else { return };
         let Some((from, edge)) = p.pull else { return };
         let far = to.is_some_and(|to| (to.x - from.x).hypot(to.y - from.y) >= 3.0);
-        if cfg!(all(unix, not(target_os = "macos"))) && !far {
+        if !cfg!(target_os = "macos") && !far {
             return;
         }
         p.pull = None;
@@ -827,6 +933,12 @@ impl<P: Program> Runner<P> {
                     Ask::Front => {
                         p.window.set_minimized(false);
                         p.window.focus_window();
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        if let Some(t) = self.program.token(name)
+                            && let Err(e) = to_front(&p.window, &t)
+                        {
+                            log::info!("the window stays where it is: {e}");
+                        }
                     }
                     Ask::Maximize => p.window.set_maximized(!p.window.is_maximized()),
                     Ask::Close => self.program.close(name),
@@ -837,6 +949,13 @@ impl<P: Program> Runner<P> {
                     Ask::Copy(t) => {
                         if let Some(c) = self.clipboard()
                             && let Err(e) = c.set_text(t)
+                        {
+                            log::warn!("copying failed: {e}");
+                        }
+                    }
+                    Ask::CopySecret(t) => {
+                        if let Some(c) = self.clipboard()
+                            && let Err(e) = copy_secret(c, t)
                         {
                             log::warn!("copying failed: {e}");
                         }
@@ -909,9 +1028,45 @@ impl<P: Program> Runner<P> {
         }
     }
 
+    /// The mouse is somewhere else in a window, in its pixels.
+    fn moved(&mut self, name: &str, to: PhysicalPosition<f64>) {
+        let zoom = self.program.zoom();
+        let Some(p) = self.panes.get_mut(name) else { return };
+        let at = to.to_logical::<f32>(p.window.scale_factor() * f64::from(zoom));
+        let at = Point::new(at.x, at.y);
+        // A Mac has edges to pull at outside of the window. Elsewhere they go with the system's bar, which Warble's
+        // windows don't have.
+        let pulls = !cfg!(target_os = "macos")
+            && p.spec.edges == Edges::Own
+            && !p.down
+            && !p.window.is_maximized()
+            && p.window.fullscreen().is_none();
+        let edge = pulls.then(|| edge_at(to, p.window.inner_size(), p.window.scale_factor())).flatten();
+        if edge != p.edge {
+            p.edge = edge;
+            p.window.set_cursor(edge.map_or_else(|| cursor(p.cursor), CursorIcon::from));
+        }
+        self.pull(name, Some(at));
+        self.input(name, if edge.is_some() { Event::Leave } else { Event::Move(at) });
+    }
+
     fn named(&self, id: WindowId) -> Option<String> {
         self.panes.iter().find(|(_, p)| p.window.id() == id).map(|(n, _)| n.clone())
     }
+}
+
+/// Tells the system's own history, its clipboard in the cloud and other programs that keep one to leave this out.
+fn copy_secret(c: &mut arboard::Clipboard, text: String) -> Result<(), arboard::Error> {
+    #[cfg(target_os = "macos")]
+    use arboard::SetExtApple as _;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    use arboard::SetExtLinux as _;
+    #[cfg(windows)]
+    use arboard::SetExtWindows as _;
+    let to = c.set().exclude_from_history();
+    #[cfg(windows)]
+    let to = to.exclude_from_cloud().exclude_from_monitoring();
+    to.text(text)
 }
 
 /// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message.
@@ -924,7 +1079,11 @@ pub fn open_link(url: &str) {
     #[cfg(target_os = "macos")]
     let run = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let run = std::process::Command::new("xdg-open").arg(url).spawn();
+    let run = {
+        let mut c = std::process::Command::new("xdg-open");
+        // What Warble itself was started with is of no use to the browser.
+        c.arg(url).env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID").spawn()
+    };
     match run {
         // Someone has to wait for it, or it stays behind as a zombie.
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
@@ -1003,13 +1162,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
                 p.ui.dirty = true;
                 p.ui.stale = true;
-                let k = p.window.scale_factor();
-                p.rests = (p.spec.floats && p.shown).then_some(self.start.elapsed().as_secs_f64() + 0.25);
-                let (w, h) = p.window.inner_size().to_logical::<f32>(k).into();
-                let at = p.window.outer_position().map(|a| a.to_logical::<f32>(k));
-                if !p.window.is_maximized() && !p.spec.full && p.shown {
-                    self.program.moved(&name, at.map_or((0.0, 0.0), Into::into), (w, h));
-                }
+                p.rests = p.shown.then_some(self.start.elapsed().as_secs_f64() + 0.25);
                 self.draw(&name);
             }
             WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) => self.refresh(),
@@ -1018,41 +1171,46 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.draw_soon();
             }
             WindowEvent::CloseRequested => {
+                self.settle(f64::INFINITY);
                 self.program.close(&name);
                 self.refresh();
             }
             WindowEvent::Focused(on) => {
                 p.focused = on;
                 p.ui.awake = on;
+                p.caret = None;
                 if !on {
                     self.input(&name, Event::Away);
                 }
                 self.program.focused(&name, on);
                 self.refresh();
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                let at = position.to_logical::<f32>(scale);
-                let at = Point::new(at.x, at.y);
-                // A Mac has edges to pull at outside of the window. Elsewhere they go with the system's bar, which Warble's
-                // windows don't have.
-                let pulls = !cfg!(target_os = "macos")
-                    && p.spec.edges == Edges::Own
-                    && !p.down
-                    && !p.window.is_maximized()
-                    && p.window.fullscreen().is_none();
-                let edge = pulls.then(|| edge_at(position, p.window.inner_size(), p.window.scale_factor())).flatten();
-                if edge != p.edge {
-                    p.edge = edge;
-                    p.window.set_cursor(edge.map_or_else(|| cursor(p.cursor), CursorIcon::from));
+            WindowEvent::CursorMoved { position, .. } => self.moved(&name, position),
+            // Windows doesn't tell where the mouse is if it comes back to the very place where it was seen last.
+            #[cfg(windows)]
+            WindowEvent::CursorEntered { .. } => {
+                if let Some(at) = mouse_at(&p.window) {
+                    self.moved(&name, at);
                 }
-                self.pull(&name, Some(at));
-                if edge.is_some() {
-                    return self.input(&name, Event::Leave);
-                }
-                self.input(&name, Event::Move(at));
             }
             WindowEvent::CursorLeft { .. } => self.input(&name, Event::Leave),
+            WindowEvent::Touch(t) => {
+                let at = t.location.to_logical::<f32>(scale);
+                let at = Point::new(at.x, at.y);
+                let now = self.start.elapsed().as_secs_f64();
+                for e in crate::touch::touch(&mut p.finger, (t.id, t.phase), at, now, |at| p.ui.goes_along(at)) {
+                    self.input(&name, e);
+                }
+                if let Some(p) = self.panes.get_mut(&name) {
+                    p.pull = None;
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
+                #[cfg(windows)]
+                if let Some(at) = mouse_at(&p.window) {
+                    self.moved(&name, at);
+                }
+                let Some(p) = self.panes.get_mut(&name) else { return };
                 let b = match button {
                     MouseButton::Left => Button::Left,
                     MouseButton::Right => Button::Right,
@@ -1110,6 +1268,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 let press = Press { key: key(&event.logical_key), plain, mods, repeat: event.repeat, text };
                 self.input(&name, Event::Press(press));
             }
+            WindowEvent::Ime(Ime::Enabled) => p.caret = None,
             WindowEvent::Ime(Ime::Commit(t)) => self.input(&name, Event::Text(t)),
             WindowEvent::Ime(Ime::Preedit(t, _)) => self.input(&name, Event::Pending(t)),
             WindowEvent::HoveredFile(f) => {

@@ -47,6 +47,11 @@ pub enum Do {
         id: String,
         on: bool,
     },
+    /// Turns one on for the first time, in these rooms.
+    Start {
+        id: String,
+        rooms: Vec<Hash>,
+    },
     Rooms {
         id: String,
         rooms: Vec<Hash>,
@@ -97,6 +102,8 @@ pub enum Tell {
     },
     /// This machine waits for the owner to say yes.
     Waiting,
+    /// It was turned on for the first time, and that worked.
+    Started(String),
     Suggest {
         bot: Hash,
         command: String,
@@ -179,6 +186,8 @@ pub struct Bots {
     pub program: Option<Program>,
     shown: Vec<MyBot>,
     renewed: Option<i64>,
+    /// When to tell the rooms again which commands this bot knows, the last one first.
+    tell: Vec<Instant>,
 }
 
 impl Bots {
@@ -191,6 +200,9 @@ impl Bots {
         self.hosted
     }
 }
+
+/// How long a bot waits until it tells everyone again what it can do, for those who heard it from nobody.
+const TELL: Duration = Duration::from_secs(600);
 
 fn record_name(p: &Hash) -> String {
     format!("bot/{}", p.hex())
@@ -242,6 +254,16 @@ impl Node {
     }
 
     pub fn bot_command(&mut self, d: Do) -> Res {
+        let r = self.do_for_bots(d);
+        if r.is_err() {
+            // The app may already show what didn't work out.
+            self.bots.shown.clear();
+        }
+        self.show_bots();
+        r
+    }
+
+    fn do_for_bots(&mut self, d: Do) -> Res {
         match d {
             Do::List => self.look_for_bots(),
             Do::New { name, language } => {
@@ -250,6 +272,13 @@ impl Node {
                 self.tell(Event::Bots(Tell::Made { name, folder }));
             }
             Do::On { id, on } => self.turn_bot(&id, on)?,
+            Do::Start { id, rooms } => {
+                // What it says about itself may have changed since the last look.
+                self.look_for_bots();
+                self.set_bot_rooms(&id, &rooms)?;
+                self.turn_bot(&id, true)?;
+                self.tell(Event::Bots(Tell::Started(id)));
+            }
             Do::Rooms { id, rooms } => self.set_bot_rooms(&id, &rooms)?,
             Do::Name { id, name } => {
                 let name = clean(&name, 32);
@@ -285,7 +314,6 @@ impl Node {
                 }
             }
         }
-        self.show_bots();
         Ok(())
     }
 
@@ -476,6 +504,10 @@ impl Node {
     }
 
     fn add_bot(&mut self, r: &Record, room: &Hash) -> Res {
+        let kept_out = self.list(room).is_some_and(|l| l.gone.get(&r.person.id()).is_some_and(|g| g.by != self.me.id));
+        if kept_out && !self.runs(room, &self.me.id) {
+            return Err("an admin removed this bot, so only an admin can let it back in".into());
+        }
         let act = Act::Bot {
             person: Box::new(r.person.clone()),
             card: Box::new(r.card.clone()),
@@ -735,6 +767,13 @@ impl Node {
 
     pub fn bots_tick(&mut self) -> Res {
         if self.account.bot.is_some() {
+            if self.bots.tell.last().is_some_and(|t| *t <= Instant::now()) {
+                self.bots.tell.pop();
+                if self.bots.tell.is_empty() {
+                    self.bots.tell.push(Instant::now() + TELL);
+                }
+                self.say_commands();
+            }
             self.renew_keys()?;
             return self.program_tick();
         }
@@ -774,6 +813,7 @@ impl Node {
     // ---- what a bot hears ----
 
     pub fn after_list_for_bots(&mut self, room: &Hash) -> Res {
+        self.follow_bots(room)?;
         self.set_near();
         if self.account.bot.is_some() {
             self.tell_commands();
@@ -788,6 +828,25 @@ impl Node {
         Ok(())
     }
 
+    /// A bot goes on with a new key after an old copy of its files was put back. Its owner knows it by that one from then on.
+    fn follow_bots(&mut self, room: &Hash) -> Res {
+        let Some(list) = self.list(room) else { return Ok(()) };
+        for mut r in self.records() {
+            let Some(m) = list.members.get(&r.person.id()) else { continue };
+            let newer = m.devices.iter().find(|(d, c)| **d != r.device.what.id() && c.made > r.device.what.made);
+            let card = newer.and_then(|(d, _)| self.places[room].room.members().card(d).cloned());
+            if let Some(card) = card {
+                if self.bots.beside.remove(&r.device.what.id()) {
+                    self.bots.beside.insert(card.what.id());
+                }
+                r.device = card;
+                self.keep(&record_name(&r.person.id()), Some(&r))?;
+                self.dirty.peers = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Something was said or done in a room, for the program behind this bot.
     pub fn for_program(&mut self, room: &Hash, who: &Hash, op: &Op, what: &What) {
         if self.account.bot.is_some() && *who != self.me.id {
@@ -795,8 +854,14 @@ impl Node {
         }
     }
 
-    /// Tells every room which commands this bot knows.
+    /// Tells every room which commands this bot knows. Whoever has just come doesn't always have the room's keys yet, and
+    /// what is said live is never said again by others, so it tells them a few times.
     pub fn tell_commands(&mut self) {
+        self.bots.tell = [20, 5, 1].map(|s| Instant::now() + Duration::from_secs(s)).to_vec();
+        self.say_commands();
+    }
+
+    fn say_commands(&mut self) {
         let Some(p) = &self.bots.program else { return };
         let s = Signal::Commands { about: p.toml.description.clone(), list: p.commands.clone() };
         for id in self.places.keys().copied().collect::<Vec<_>>() {

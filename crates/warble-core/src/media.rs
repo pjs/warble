@@ -210,15 +210,66 @@ impl Frame {
 
 /// How well sounds arrive from one other device.
 struct Ear {
-    first: u32,
-    top: u32,
+    /// The unit that comes after the newest packet, and whether silence follows it.
+    next: u32,
+    quiet: bool,
     got: u32,
+    lost: u32,
     since: Instant,
     /// The best level the way carries, and how long things have been good.
     level: u8,
     good: u32,
     /// Who hands the packets over.
     by: Hash,
+}
+
+impl Ear {
+    fn new(by: Hash) -> Self {
+        Self { next: 0, quiet: true, got: 0, lost: 0, since: Instant::now(), level: 0, good: 0, by }
+    }
+
+    /// Counts a packet that holds this many units, and those that are missing before it. The numbers run on while
+    /// someone is silent, so not every gap is a loss.
+    fn take(&mut self, seq: u32, long: u32, last: bool) {
+        self.got += 1;
+        if seq < self.next && self.next - seq < 100 {
+            // It was taken for lost.
+            self.lost = self.lost.saturating_sub(1);
+            return;
+        }
+        let gap = seq.saturating_sub(self.next) / long;
+        if !self.quiet && gap <= 30 {
+            self.lost += gap;
+        }
+        (self.next, self.quiet) = (seq.saturating_add(long), last);
+    }
+
+    /// Which level the way can carry, once there is enough to tell.
+    fn judge(&mut self, slow: bool, now: Instant) -> Option<u8> {
+        let all = self.got + self.lost;
+        if now - self.since < Duration::from_secs(2) || all < 50 {
+            return None;
+        }
+        let lost = self.lost as f32 / all as f32;
+        let want = if lost > 0.12 || slow {
+            2
+        } else if lost > 0.015 {
+            1
+        } else {
+            0
+        };
+        // It gets worse at once and better only after a while.
+        if want >= self.level {
+            (self.level, self.good) = (want, 0);
+        } else {
+            self.good += 1;
+            if self.good >= 5 {
+                (self.level, self.good) = (self.level - 1, 0);
+            }
+        }
+        (self.got, self.lost, self.since) = (0, 0, now);
+        Some(self.level)
+    }
 }
 
 /// One device that watches this one.
@@ -236,8 +287,31 @@ struct Watcher {
     trouble: Instant,
 }
 
+impl Watcher {
+    /// Notes whether a picture could go out, and picks the size of the next ones. Returns whether they have to start
+    /// with one that stands by itself.
+    fn after(&mut self, fine: bool, sizes: u8) -> bool {
+        self.late = !fine;
+        if fine {
+            self.lost = false;
+            // After a while without trouble, a better picture is tried again.
+            let again = self.level > self.most && self.trouble.elapsed() > Duration::from_secs(12);
+            if again {
+                (self.level, self.lost, self.trouble) = (self.level - 1, true, Instant::now());
+            }
+            return again;
+        }
+        // It is too much for them. The next smaller size may fit.
+        if !self.lost && self.trouble.elapsed() > Duration::from_secs(2) && self.level + 1 < sizes {
+            self.level += 1;
+        }
+        (self.lost, self.trouble) = (true, Instant::now());
+        true
+    }
+}
+
 /// Whether it takes most of the ways, and not only one, that have trouble.
-fn mostly(all: usize, bad: usize) -> bool {
+pub fn mostly(all: usize, bad: usize) -> bool {
     all > 1 && bad * 3 >= all * 2
 }
 
@@ -300,6 +374,8 @@ struct State {
     volumes: HashMap<Hash, u32>,
     hushed: HashSet<Hash>,
     people: HashMap<Hash, Hash>,
+    /// The way to most others is a bad one.
+    poor: bool,
 }
 
 impl State {
@@ -501,6 +577,23 @@ impl Hub {
         out
     }
 
+    pub fn set_poor(&self, yes: bool) {
+        self.state().poor = yes;
+    }
+
+    /// Voices arrive badly from some devices, or well. Says whether this device's own line is to blame, and not that of
+    /// a single one who hands all of them over.
+    pub fn is_own_line(&self, voices: &[(Hash, bool)]) -> bool {
+        let s = self.state();
+        let by = |d: &Hash| s.call.as_ref().and_then(|c| c.ears.get(d)).map_or(*d, |e| e.by);
+        let mut ways: HashMap<Hash, (usize, usize)> = HashMap::new();
+        for (d, bad) in voices {
+            let w = ways.entry(by(d)).or_default();
+            *w = (w.0 + 1, w.1 + usize::from(*bad));
+        }
+        s.poor || mostly(ways.len(), ways.values().filter(|(n, bad)| bad * 2 > *n).count())
+    }
+
     /// Whether this device's line is too weak to send its voice or its stream to everyone in the call. One of them with
     /// trouble may have a weak line themselves, but not most of them.
     pub fn is_weak(&self) -> bool {
@@ -623,6 +716,7 @@ impl Hub {
         let all = c.watchers.values().filter(|w| ready(w));
         let host = all.into_iter().find_map(|w| if let Path::Host(h) = w.path { Some(h) } else { None });
         let too = host.is_some_and(|h| c.watchers.get(&h).is_some_and(ready));
+        let sizes = c.sizes;
         let mut sent = None;
         for (d, w) in &mut c.watchers {
             if !ready(w) || Some(*d) == host {
@@ -637,25 +731,14 @@ impl Hub {
             if hosted {
                 sent = Some(fine);
             }
-            w.late = !fine;
-            if fine {
-                w.lost = false;
-                // After a while without trouble, a better picture is tried again.
-                if w.level > w.most && w.trouble.elapsed() > Duration::from_secs(12) {
-                    (w.level, w.lost, w.trouble) = (w.level - 1, true, Instant::now());
-                    c.keys_wanted[usize::from(w.level)] = true;
-                }
-            } else {
-                // It is too much for them. The next smaller size may fit.
-                if !w.lost && w.trouble.elapsed() > Duration::from_secs(2) && w.level + 1 < c.sizes {
-                    w.level += 1;
-                }
-                (w.lost, w.trouble) = (true, Instant::now());
+            if w.after(fine, sizes) {
                 c.keys_wanted[usize::from(w.level)] = true;
             }
         }
-        if let Some(w) = host.filter(|_| too).and_then(|h| c.watchers.get_mut(&h)) {
-            w.lost = sent != Some(true);
+        if let (Some(w), Some(fine)) = (host.filter(|_| too).and_then(|h| c.watchers.get_mut(&h)), sent)
+            && w.after(fine, sizes)
+        {
+            c.keys_wanted[usize::from(w.level)] = true;
         }
     }
 
@@ -731,7 +814,7 @@ impl Hub {
             return;
         }
         if kind == Kind::Voice {
-            self.judge(net, by, from, level, seq);
+            self.judge(net, by, from, level, seq, warble_voice::jitter::ends(data));
         }
         if let Some(k) = self.sink() {
             k.sound(&from, kind, level, seq, data);
@@ -739,44 +822,16 @@ impl Hub {
     }
 
     /// Works out how well someone's voice arrives, and tells them which level the way can carry.
-    fn judge(&self, net: &Net, by: Hash, from: Hash, level: u8, seq: u32) {
+    fn judge(&self, net: &Net, by: Hash, from: Hash, level: u8, seq: u32, last: bool) {
         let mut s = self.state();
         let Some(me) = s.me else { return };
         let Some(c) = &mut s.call else { return };
-        let now = Instant::now();
-        let new = || Ear { first: seq, top: seq, got: 0, since: now, level: 0, good: 0, by };
-        let e = c.ears.entry(from).or_insert_with(new);
-        (e.top, e.got, e.by) = (e.top.max(seq), e.got + 1, by);
-        // Two seconds are enough to tell, and a start after silence begins anew.
-        if seq > e.top.saturating_add(500) || seq < e.first {
-            *e = new();
-            return;
-        }
-        if now - e.since < Duration::from_secs(2) {
-            return;
-        }
-        let step = if level == 2 { 2 } else { 1 };
-        let sent = ((e.top - e.first) / step + 1).max(1);
-        let lost = 1.0 - (e.got as f32 / sent as f32).min(1.0);
+        let e = c.ears.entry(from).or_insert_with(|| Ear::new(by));
+        e.by = by;
+        e.take(seq, if level == 2 { 2 } else { 1 }, last);
         let slow = net.link(&by).is_some_and(|l| l.delay() > Duration::from_millis(120));
-        let want = if lost > 0.12 || slow {
-            2
-        } else if lost > 0.015 {
-            1
-        } else {
-            0
-        };
-        // It gets worse at once and better only after a while.
-        if want >= e.level {
-            (e.level, e.good) = (want, 0);
-        } else {
-            e.good += 1;
-            if e.good >= 5 {
-                (e.level, e.good) = (e.level - 1, 0);
-            }
-        }
-        (e.first, e.top, e.got, e.since) = (seq + 1, seq + 1, 0, now);
-        let wish = [&[WISH][..], &tag(&me), &[e.level]].concat();
+        let Some(level) = e.judge(slow, Instant::now()) else { return };
+        let wish = [&[WISH][..], &tag(&me), &[level]].concat();
         let route = c.routes.iter().find(|r| r.to == from).map(|r| r.path.clone());
         drop(s);
         self.answer(net, &from, route.as_ref(), wish);
@@ -832,7 +887,7 @@ impl Hub {
                             let _ = s.finish();
                             Ok::<_, warble_net::Error>(())
                         };
-                        let _ = tokio::time::timeout(Duration::from_millis(500), r).await;
+                        let _ = tokio::time::timeout(patience(a.key, 500), r).await;
                     });
                 }
             }
@@ -869,6 +924,12 @@ fn fits(came: &[Option<Instant>; LEVELS], want: u8) -> u8 {
     let live = |l: &u8| came[usize::from(*l)].is_some_and(|t| t.elapsed() < Duration::from_secs(1));
     let want = want.min(LEVELS as u8 - 1);
     (want..LEVELS as u8).find(live).or_else(|| (0..want).rev().find(live)).unwrap_or(want)
+}
+
+/// How long a picture may take. One that stands by itself is worth more time: on a line that loses a lot, a picture every
+/// now and then is better than none at all.
+fn patience(key: bool, ms: u64) -> Duration {
+    Duration::from_millis(if key { 1500 } else { ms })
 }
 
 /// Streams go after voice and before chat.
@@ -956,11 +1017,9 @@ async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::R
             Ok::<_, warble_net::Error>(())
         };
         // A picture that takes this long would only show the past.
-        let _ = tokio::time::timeout(Duration::from_millis(400), send).await;
+        let _ = tokio::time::timeout(patience(key, 400), send).await;
         // Once the line fills up, it is better to send less than to make the voices wait.
-        while l.delay() > Duration::from_millis(80) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        l.room().await;
     }
 }
 
@@ -976,6 +1035,38 @@ mod tests {
         assert_eq!(read_head(&b[..5]), None);
         let f = Frame { level: 2, seq: 9, key: true, codec: 1, size: (1920, 1080), at: 5, data: vec![1, 2, 3] };
         assert_eq!(Frame::read(&f.write()), Some(f));
+    }
+
+    #[test]
+    fn silence_is_no_loss() {
+        let later = Instant::now() + Duration::from_secs(5);
+        let mut e = Ear::new(Hash([1; 48]));
+        // Three sentences with pauses between them.
+        for (from, to) in [(1000, 1040), (1060, 1100), (1900, 1950)] {
+            (from..=to).for_each(|n| e.take(n, 1, n == to));
+        }
+        assert_eq!((e.got, e.lost), (133, 0));
+        assert_eq!(e.judge(false, later), Some(0));
+        assert_eq!(e.judge(false, later), None, "there is nothing new");
+        // Every fifth one gets lost, and two come in the wrong order.
+        for n in (2000..2100).filter(|n| n % 5 != 3) {
+            e.take(
+                if n == 2020 {
+                    2021
+                } else if n == 2021 {
+                    2020
+                } else {
+                    n
+                },
+                1,
+                false,
+            );
+        }
+        assert!((18..=20).contains(&e.lost), "{}", e.lost);
+        assert_eq!(e.judge(false, later + Duration::from_secs(3)), Some(2));
+        // Light packets hold two units.
+        (0..100).for_each(|n| e.take(2100 + n * 2, 2, false));
+        assert_eq!(e.lost, 0);
     }
 
     #[test]

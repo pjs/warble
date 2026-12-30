@@ -69,8 +69,20 @@ fn a_bot_beside_its_owner() {
     alice.send(Cmd::Bots(Do::List));
     let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Helper"));
     assert!(!b.on && b.rooms.is_empty() && b.fresh);
-    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![room] }));
-    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
+    // A mistake in its description is told once, and nothing starts.
+    let start = || Cmd::Bots(Do::Start { id: b.id.clone(), rooms: vec![room] });
+    let toml = std::fs::read_to_string(dir.join("bot.toml")).unwrap();
+    std::fs::write(dir.join("bot.toml"), format!("surprise = 3\n{toml}")).unwrap();
+    alice.send(start());
+    alice.hear("the list says why it can't start", |e| list(e, |b| b.broken.is_some() && !b.on));
+    alice.hear("it is told", |e| matches!(e, Event::Refused(_)).then_some(()));
+    std::fs::write(dir.join("bot.toml"), toml).unwrap();
+    alice.send(start());
+    alice.hear("it starts", |e| match e {
+        Event::Bots(Tell::Started(id)) => (*id == b.id).then_some(()),
+        Event::Refused(why) => panic!("{why}"),
+        _ => None,
+    });
     let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
     bob.until("he sees its commands", |p| {
         let ready =
@@ -115,11 +127,22 @@ fn a_bot_beside_its_owner() {
     let q = bob.chats[&room].msgs.iter().find(open).unwrap().id;
     bob.send(Cmd::Answer { chat: room, msg: q, choice: None, values: vec![text("Because")] });
     bob.reads(room, "Bob wrote Because");
+    bob.until("it shows what he answered", |p| {
+        let m = p.chats[&room].msgs.iter().find(|m| m.id == q).unwrap();
+        m.ask
+            .as_ref()
+            .unwrap()
+            .answers
+            .iter()
+            .any(|(w, c, v)| *w == p.id() && c.is_none() && *v == [Given::Text("Because".into())])
+    });
     bob.send(Cmd::Answer { chat: room, msg: q, choice: Some(1), values: vec![] });
     bob.until("it closes", |p| {
         let m = p.chats[&room].msgs.iter().find(|m| m.id == q).unwrap();
         let a = m.ask.as_ref().unwrap();
-        a.ask.closed.as_deref() == Some("Done") && a.ask.won == Some(1)
+        // What he wrote before goes along.
+        let both = a.answers.iter().any(|(w, c, v)| *w == p.id() && *c == Some(1) && v.len() == 1);
+        a.ask.closed.as_deref() == Some("Done") && a.ask.won == Some(1) && both
     });
     alice.see();
     assert!(!alice.chats[&room].msgs.iter().any(|m| m.id == q), "the question was only for Bob");
@@ -127,6 +150,16 @@ fn a_bot_beside_its_owner() {
     // A chat with only the bot.
     use_it(&bob, room, bot, "test chat", vec![]);
     bob.until("a direct message", |p| says(p, bot, "Only you and me: True"));
+
+    // Out of the room and in again, it goes on where it was.
+    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![] }));
+    bob.until("it is out of the room", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![room] }));
+    bob.until("it is back", |p| p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    use_it(&bob, room, bot, "echo", vec![("Text", text("back"))]);
+    bob.reads(room, "back back");
 
     // It starts again when its files are saved, and remembers what it kept.
     use_it(&bob, room, bot, "test count", vec![]);
@@ -205,6 +238,24 @@ fn a_bot_on_another_machine() {
     alice.within(60, "it is online again", |p| p.people[&bot].online);
     use_it(&alice, room, bot, "test count", vec![]);
     alice.reads(room, "2");
+
+    // Someone puts an old copy of its files back. It goes on with a new key, and its owner still finds it.
+    let device = tower.me.as_ref().unwrap().device;
+    let (name, dir) = tower.off();
+    let old = common::folder("old copy");
+    common::copy(&dir, &old);
+    let mut tower = Pc::at(&name, dir);
+    alice.within(60, "it is online after the copy", |p| p.people[&bot].online);
+    use_it(&alice, room, bot, "test count", vec![]);
+    alice.reads(room, "3");
+    tower.until("it is back", |p| p.me.is_some());
+    drop(tower);
+    let mut tower = Pc::at(&name, old);
+    tower.within(60, "it has a new key", |p| p.me.as_ref().is_some_and(|m| m.id == bot && m.device != device));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    alice.within(60, "it is online with the new key", |p| p.people[&bot].online);
+    use_it(&alice, room, bot, "echo", vec![("Text", text("new key")), ("Times", text("1"))]);
+    alice.reads(room, "new key");
 
     alice.send(Cmd::Bots(Do::Remove(b.id)));
     tower.until("nobody is here any more", |p| p.fresh);

@@ -99,7 +99,7 @@ impl App {
         if self.step == Step::Mic && to != Step::Mic && self.mic_test.is_some() {
             self.toggle_mic_test();
         }
-        if self.step == Step::Digits && to != Step::Digits {
+        if std::mem::take(&mut self.filled.asking) || self.step == Step::Digits && to != Step::Digits {
             self.send(Cmd::StopLinking);
         }
         self.filled.wrong = None;
@@ -107,6 +107,13 @@ impl App {
         if matches!(to, Step::Name | Step::Words | Step::Code | Step::Bot) {
             c.focus("first");
         }
+    }
+
+    /// Signs in with the words that another device shows.
+    pub fn link_here(&mut self, words: String) -> bool {
+        self.filled.asking = true;
+        self.filled.wrong = None;
+        self.send(Cmd::LinkHere(words))
     }
 
     pub fn finish_setup(&mut self) {
@@ -165,7 +172,16 @@ impl App {
         crate::codes::passphrase(5)
     }
 
+    /// Locks the identity with a passphrase, or else with what the system has for that. The system may ask first, and
+    /// it can say no.
     pub fn lock_identity(&mut self, pass: Option<String>) {
+        self.lock_failed = false;
+        if pass.is_none() {
+            if !self.send(Cmd::SeedLocked) {
+                self.done_recovery();
+            }
+            return;
+        }
         self.locked = true;
         self.send(Cmd::SeedSaved(pass));
         self.done_recovery();
@@ -176,7 +192,7 @@ impl App {
         self.done_recovery();
     }
 
-    fn done_recovery(&mut self) {
+    pub fn done_recovery(&mut self) {
         self.code_saved = true;
         self.seed.clear();
         let back = match self.dlg.take() {
@@ -222,9 +238,11 @@ impl App {
 
     pub fn reset_identity(&mut self, _: &mut Cx) {
         let Some(Dlg::Reset { words }) = &self.dlg else { return };
-        let words = words.join(" ");
-        self.shut();
-        self.send(Cmd::NewIdentity(words));
+        // It stays until it worked, so nobody types all the words again because one of them was wrong.
+        let cmd = Cmd::NewIdentity(words.join(" "));
+        if !self.send(cmd) {
+            self.shut();
+        }
     }
 
     // ---- backups ----
@@ -314,6 +332,19 @@ impl App {
             return;
         }
         self.set_bot(id, on);
+    }
+
+    /// Turns a bot on for the first time.
+    pub fn start_bot(&mut self, id: &Id, rooms: Vec<Id>) {
+        if !self.send(Cmd::Bot { id: id.clone(), what: BotSet::Start(rooms.clone()) }) {
+            self.bot_rooms(id, rooms);
+            self.set_bot(id, true);
+            self.started(id);
+        }
+    }
+
+    pub fn started(&mut self, id: &Id) {
+        self.toast(t!("{name} is online", name = self.name(id))).icon = Some("circle-check");
     }
 
     pub fn set_bot(&mut self, id: &Id, on: bool) {

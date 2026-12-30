@@ -280,7 +280,9 @@ pub struct Room {
     pub members: Vec<(Id, Role)>,
     /// Your name in this room, if it is a different one.
     pub nick: String,
-    /// The names and pictures others go by only here.
+    /// Your picture in this room, if it is a different one.
+    pub face: Option<Portrait>,
+    /// The names and pictures people go by only here. Without a name, it is their usual one.
     pub nicks: Vec<(Id, String, Option<Art>)>,
     pub notify: Notify,
     /// Who is in voice: the room itself first, with no name, then its side rooms.
@@ -312,6 +314,7 @@ impl Default for Room {
             art: Art::Letter,
             members: Vec::new(),
             nick: String::new(),
+            face: None,
             nicks: Vec::new(),
             notify: Notify::Mentions,
             voice: vec![("".into(), Vec::new())],
@@ -387,10 +390,14 @@ pub struct File {
     pub length: Option<f64>,
 }
 
-/// A clip that is playing in the chat.
+/// A clip or a sound that is playing in the chat.
 #[derive(Clone, Default)]
 pub struct Play {
+    pub chat: Id,
     pub at: f64,
+    pub paused: bool,
+    /// Where to go on, as soon as the slider has rested there since then.
+    pub jump: Option<(f64, f64)>,
     pub video: Option<Arc<dyn Video>>,
 }
 
@@ -512,6 +519,10 @@ pub enum Notice {
         who: Id,
         out: bool,
     },
+    /// You called someone, and hung up before they answered.
+    Called {
+        who: Id,
+    },
     /// The start of the room.
     Made {
         by: Id,
@@ -573,6 +584,8 @@ pub struct Chat {
     /// Messages that name you.
     pub at: u32,
     pub msgs: Vec<Msg>,
+    /// Older ones are there, but not loaded.
+    pub more: bool,
     /// The first message you had not read when you last looked.
     pub new: Option<Id>,
     /// Older messages that came in late: how many, from whom, and the first of them.
@@ -581,8 +594,12 @@ pub struct Chat {
     pub draft: String,
     pub files: Vec<Pending>,
     pub reply: Option<Id>,
+    /// You jumped to the late messages that begin with this one, so they aren't offered again.
+    pub jumped: Option<Id>,
     /// Someone has been flooding this room.
     pub flood: Option<Id>,
+    /// You know about this one, and don't mind.
+    pub ignored: Option<Id>,
     /// Who still runs a Warble that is too old for this room.
     pub old: Option<Id>,
     /// It needs a newer Warble than this one.

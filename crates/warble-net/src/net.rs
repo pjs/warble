@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -130,7 +130,62 @@ struct Inner {
     run: u64,
     out: mpsc::UnboundedSender<Vec<u8>>,
     began: Instant,
-    best: AtomicU64,
+    lately: Mutex<Lately>,
+}
+
+/// How often a link looks at itself.
+const LOOK: Duration = Duration::from_millis(700);
+/// How many calm looks in a row it takes to believe that a longer way is there to stay.
+const CALM: u32 = 14;
+/// A link that gave no answer for this many looks in a row carries nothing.
+const DEAD: u32 = 4;
+
+/// How a link has been doing in the last few seconds.
+struct Lately {
+    /// The shortest time to the other device and back.
+    best: Duration,
+    /// The shortest one since only little goes over the link, and how many looks that has been.
+    calm: (Duration, u32),
+    /// What the counters said at the last look: bytes sent, packets sent, packets lost, and what came in.
+    seen: [u64; 4],
+    /// Packets sent and lost, where the older ones count less and less.
+    packets: [f32; 2],
+    /// For how many looks in a row nothing has come in.
+    quiet: u32,
+    told: Duration,
+}
+
+impl Lately {
+    fn new() -> Self {
+        let best = Duration::MAX;
+        Self { best, calm: (best, 0), seen: [0; 4], packets: [0.0; 2], quiet: 0, told: Duration::ZERO }
+    }
+
+    /// Takes in what the counters say now. Returns whether nothing came in since the last look.
+    fn look(&mut self, seen: [u64; 4], rtt: Duration) -> bool {
+        let [bytes, sent, lost, came] = std::array::from_fn(|i| seen[i].saturating_sub(self.seen[i]));
+        self.seen = seen;
+        for (all, new) in self.packets.iter_mut().zip([sent, lost]) {
+            *all = *all * 0.9 + new as f32;
+        }
+        self.best = self.best.min(rtt);
+        // While this device sends a lot, a longer way may be its own doing. Otherwise the way has changed.
+        self.calm =
+            if bytes < 24_000 && came > 0 { (self.calm.0.min(rtt), self.calm.1 + 1) } else { (Duration::MAX, 0) };
+        if self.calm.1 >= CALM {
+            (self.best, self.calm) = (self.calm.0, (Duration::MAX, 0));
+        }
+        came == 0
+    }
+
+    fn is_silent(&self) -> bool {
+        self.quiet >= DEAD
+    }
+
+    fn loss(&self) -> f32 {
+        let [sent, lost] = self.packets;
+        if sent < 50.0 { 0.0 } else { lost / sent }
+    }
 }
 
 /// A link to a device that proved who it is.
@@ -214,14 +269,73 @@ impl Link {
         let paths = self.0.conn.paths();
         let all = || paths.iter();
         let rtt = all().find(|p| p.is_selected()).or_else(|| all().next()).map_or(Duration::ZERO, |p| p.rtt());
-        self.0.best.fetch_min((rtt.as_micros() as u64).max(1), Ordering::Relaxed);
+        #[cfg(feature = "pretend")]
+        let rtt = rtt + crate::pretend::delay(&self.0.own, &self.0.device);
         rtt
     }
 
-    /// How much longer packets take now than at best, because something fills the line.
+    fn lately(&self) -> MutexGuard<'_, Lately> {
+        self.0.lately.lock().expect("nobody panics here")
+    }
+
+    /// How much longer packets take now than usual, because something fills the line.
     pub fn delay(&self) -> Duration {
         let now = self.rtt();
-        now.saturating_sub(Duration::from_micros(self.0.best.load(Ordering::Relaxed)))
+        let mut l = self.lately();
+        l.best = l.best.min(now);
+        now - l.best
+    }
+
+    /// The part of the packets that got lost in the last few seconds.
+    pub fn loss(&self) -> f32 {
+        self.lately().loss()
+    }
+
+    /// Whether nothing has come back for a while during a call. It may still come to life again.
+    pub fn is_silent(&self) -> bool {
+        self.lately().is_silent()
+    }
+
+    /// Waits until the line has room for something big, but never for long.
+    pub async fn room(&self) {
+        let until = Instant::now() + Duration::from_millis(500);
+        let mut n = 0;
+        while self.delay() > Duration::from_millis(80) {
+            if Instant::now() > until {
+                // It was given time to drain, so what takes so long isn't what this device sent. The way got longer.
+                let now = self.rtt();
+                self.lately().best = now;
+                return;
+            }
+            // How long it takes only shows on what is sent.
+            if n % 3 == 0 {
+                self.packet(Bytes::new());
+            }
+            n += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Looks at how the link does, and in a call whether it still does anything. Returns whether there is something to
+    /// tell about it.
+    fn look(&self, watchful: bool) -> bool {
+        let rtt = self.rtt();
+        let c = self.0.conn.stats();
+        let mut l = self.lately();
+        let was = l.is_silent();
+        let nothing = l.look([c.udp_tx.bytes, c.sent_packets, c.lost_packets, c.udp_rx.datagrams], rtt);
+        l.quiet = if nothing && watchful { l.quiet + 1 } else { 0 };
+        let news = l.is_silent() != was || rtt.abs_diff(l.told) > Duration::from_millis(20).max(l.told / 4);
+        if news {
+            l.told = rtt;
+        }
+        let ask = l.quiet > 0;
+        drop(l);
+        if ask {
+            // Whoever is still there answers this.
+            self.packet(Bytes::new());
+        }
+        news
     }
 
     /// The address this device sees the other one at, if there is a straight way.
@@ -286,6 +400,7 @@ struct Shared {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Keeps the router's port open.
     router: Mutex<Option<JoinHandle<()>>>,
+    watchful: AtomicBool,
 }
 
 /// What comes in, sorted by how much it hurries.
@@ -362,6 +477,7 @@ impl Net {
         let known = watch::Sender::new(vec![]);
         let shared = Shared {
             endpoint,
+            watchful: AtomicBool::new(false),
             router: Mutex::default(),
             address: *secret.public().as_bytes(),
             key: o.key,
@@ -471,7 +587,7 @@ impl Net {
             if public { crate::relay::public() } else { HashMap::new() };
         for s in specs {
             self.0.pins.add(s);
-            if let Ok(u) = s.url.parse::<RelayUrl>() {
+            if let Some(u) = crate::relay::address(&s.url) {
                 want.insert(u.clone(), Arc::new(RelayConfig::new(u, None)));
             }
         }
@@ -500,7 +616,7 @@ impl Net {
     fn ways(&self, specs: &[RelaySpec], public: bool) -> Ways {
         specs.iter().for_each(|s| self.0.pins.add(s));
         let mut relays: Vec<_> = if public { crate::relay::public().into_values().collect() } else { vec![] };
-        let own = specs.iter().filter_map(|s| s.url.parse::<RelayUrl>().ok());
+        let own = specs.iter().filter_map(|s| crate::relay::address(&s.url));
         relays.extend(own.map(|u| Arc::new(RelayConfig::new(u, None))));
         Ways { relays, pins: self.0.pins.clone(), dht: self.0.outside, dns: self.0.outside && public }
     }
@@ -588,6 +704,8 @@ impl Net {
         write_frame(&mut send, &pack(&hello)).await?;
         let theirs: Hello = unpack(&read_frame(&mut recv, 64 << 10).await?).map_err(|_| Error::Nonsense)?;
         let peer = self.state().peers.get(conn.remote_id().as_bytes()).cloned();
+        #[cfg(feature = "pretend")]
+        let peer = peer.filter(|p| !crate::pretend::is_cut(&self.0.device, &p.device));
         let Some(peer) = peer.filter(|p| p.device == theirs.device) else {
             conn.close(2u32.into(), b"unknown");
             return Err(Error::Stranger);
@@ -609,7 +727,7 @@ impl Net {
             run: theirs.run,
             out,
             began: Instant::now(),
-            best: AtomicU64::new(u64::MAX),
+            lately: Mutex::new(Lately::new()),
         }));
         let old = {
             let mut s = self.state();
@@ -673,14 +791,21 @@ impl Net {
             }
         };
         let ways = async {
-            let mut clock = tokio::time::interval(Duration::from_millis(700));
+            let mut clock = tokio::time::interval(LOOK);
             loop {
                 clock.tick().await;
-                let _ = link.rtt();
-                if let Some(w) = way(&conn)
-                    && std::mem::replace(&mut *link.0.way.lock().expect("nobody panics here"), w) != w
+                #[cfg(feature = "pretend")]
+                if crate::pretend::is_cut(&me.device, &device) {
+                    return;
+                }
+                let mut news = link.look(me.watchful.load(Ordering::Relaxed));
+                let new = way(&conn);
                 {
-                    let _ = me.events.send(Event::Way(device, w)).await;
+                    let mut w = link.0.way.lock().expect("nobody panics here");
+                    news |= new.is_some_and(|n| std::mem::replace(&mut *w, n) != n);
+                }
+                if news {
+                    let _ = me.events.send(Event::Way(device, link.way())).await;
                 }
             }
         };
@@ -723,6 +848,11 @@ impl Net {
                 return;
             }
         }
+    }
+
+    /// In a call, a link that breaks has to be noticed within seconds. At other times that isn't worth the traffic.
+    pub fn watch_closely(&self, yes: bool) {
+        self.0.watchful.store(yes, Ordering::Relaxed);
     }
 
     /// Whether the router is asked to let others in. The port closes by itself some time after nobody asks any more.
@@ -787,5 +917,38 @@ async fn write(mut s: SendStream, mut queue: mpsc::UnboundedReceiver<Vec<u8>>) {
         if write_frame(&mut s, &b).await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_longer_way_becomes_the_usual_one() {
+        let ms = Duration::from_millis;
+        let mut l = Lately::new();
+        let mut c = [0; 4];
+        let mut look = |l: &mut Lately, bytes: u64, lost: u64, came: u64, rtt: u64| {
+            c = [c[0] + bytes, c[1] + 40, c[2] + lost, c[3] + came];
+            l.look(c, ms(rtt))
+        };
+        (0..20).for_each(|_| assert!(!look(&mut l, 5000, 0, 30, 20)));
+        assert_eq!((l.best, l.loss()), (ms(20), 0.0));
+        // With a stream on it, it may be the stream that fills the line.
+        (0..50).for_each(|_| _ = look(&mut l, 500_000, 0, 30, 220));
+        assert_eq!(l.best, ms(20));
+        // With only a voice on it, it is not.
+        (0..CALM - 1).for_each(|_| _ = look(&mut l, 5000, 0, 30, 220));
+        assert_eq!(l.best, ms(20));
+        look(&mut l, 5000, 0, 30, 230);
+        assert_eq!(l.best, ms(220));
+        // It gets shorter at once.
+        look(&mut l, 5000, 0, 30, 25);
+        assert_eq!(l.best, ms(25));
+        // One in ten packets gets lost, and at last nothing comes any more.
+        (0..30).for_each(|_| _ = look(&mut l, 5000, 4, 30, 25));
+        assert!((0.08..0.11).contains(&l.loss()), "{}", l.loss());
+        assert!(look(&mut l, 5000, 4, 0, 25));
     }
 }

@@ -4,7 +4,7 @@
 //! Between the calls of the core and the sound card and the screens.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use warble_core::media::{Frame, Hub, Kind as Sort, Sink};
@@ -154,16 +154,25 @@ impl Sink for Phone {
 }
 
 /// What someone shares goes out this way.
-pub struct Out(pub Arc<Hub>);
+pub struct Out {
+    pub hub: Arc<Hub>,
+    /// It waits until the stream before it has ended.
+    pub on: Arc<AtomicBool>,
+}
 
 impl warble_screen::Line for Out {
     fn watched(&self) -> [Asked; 3] {
-        self.0.watched().map(|w| Asked { on: w.on, key: w.key, plays: w.plays })
+        if !self.on.load(Relaxed) {
+            return Default::default();
+        }
+        self.hub.watched().map(|w| Asked { on: w.on, key: w.key, plays: w.plays })
     }
 
     fn send(&self, p: Packet) {
         let Packet { level, seq, key, codec, size, at, data } = p;
-        self.0.send_video(&Frame { level, seq, key, codec, size, at, data });
+        if self.on.load(Relaxed) {
+            self.hub.send_video(&Frame { level, seq, key, codec, size, at, data });
+        }
     }
 }
 

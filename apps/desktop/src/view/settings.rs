@@ -155,6 +155,10 @@ impl Page {
 
     fn group(mut self, rows: Vec<Option<El<App>>>) -> Self {
         let head = self.title.take().map(|t| h3("").kid(t));
+        // Without rooms, for example, there is nothing to head.
+        if rows.iter().all(Option::is_none) {
+            return self;
+        }
         self.inner = self.inner.kid(head).kid(div("grp").kids(rows));
         self
     }
@@ -332,7 +336,9 @@ fn my_bots(a: &App) -> El<App> {
     let rows = a.bots.iter().map(|b| {
         let n = a.name(&b.id);
         let keeps = a.person(&b.id).bot.as_ref().is_some_and(|x| x.keeps);
-        let about = if b.fresh {
+        let about = if let Some(why) = b.broken.as_ref().filter(|_| b.fresh) {
+            t!("Can’t start: {why}", why = why)
+        } else if b.fresh {
             t!("New. Turn it on to pick its rooms.")
         } else if let Some(why) = &b.broken {
             t!("Stopped: {why}", why = why)
@@ -635,9 +641,12 @@ fn voice(a: &App) -> El<App> {
                 Element::new("i", "").css(format!("width:{level}%;animation:none;transition:width 60ms linear"))
             }))
         };
+    // It keeps its width, so that a second click in the same place stops it again.
+    let hear = btn("", if test { t!("Stop") } else { t!("Hear yourself") }).css("min-width:112px");
+    let live = test || a.voice.is_some() || a.call.is_some();
     let mic_test = div("li")
-        .kid(div("lt").kid(div("").kid(t!("Mic test"))).kid(meter(test, "margin-top:9px")))
-        .kid(btn("", if test { t!("Stop") } else { t!("Hear yourself") }).click(|a, _| a.toggle_mic_test()));
+        .kid(div("lt").kid(div("").kid(t!("Mic test"))).kid(meter(live, "margin-top:9px")))
+        .kid(hear.click(|a, _| a.toggle_mic_test()));
     let modes = seg(
         &p.push,
         vec![(false, t!("Voice activation"), None), (true, t!("Push to talk"), None)],
@@ -648,7 +657,11 @@ fn voice(a: &App) -> El<App> {
     if p.push {
         talking.push(line(
             t!("Hold to talk"),
-            a.talk_commands.then(|| t!("Set in your desktop’s keyboard settings.")),
+            if a.talk_commands {
+                Some(t!("Set in your desktop’s keyboard settings."))
+            } else {
+                a.by_desk("Push to talk")
+            },
             if a.talk_commands {
                 btn("", t!("Show commands")).click(|a, c| a.ask(c, Dlg::TalkCommands))
             } else {
@@ -751,7 +764,7 @@ fn voice(a: &App) -> El<App> {
 }
 
 /// What a shortcut is called in your language.
-fn key_name(k: &str) -> String {
+pub fn key_name(k: &str) -> String {
     match k {
         "Push to talk" => t!("Push to talk"),
         "Talk to the room" => t!("Talk to the room"),
@@ -861,7 +874,7 @@ fn notifications(a: &App) -> El<App> {
         .group(vec![
             line(
                 title.clone(),
-                Some(t!("You can choose differently for each room below.")),
+                (!a.rooms.is_empty()).then(|| t!("You can choose differently for each room below.")),
                 notify_pick(p.notify, &title, false, |a, n| a.set(|p| p.notify = n)),
             ),
             switch(p.quiet_in_games, t!("Stay quiet in full-screen games"), Some(t!("Calls still ring.")), |p, v| {
@@ -1023,7 +1036,14 @@ fn space(a: &App, pg: Page) -> Page {
 
 /// Only the keys you need in the middle of a game work everywhere. The rest would take shortcuts away from other apps.
 fn keys(a: &App) -> El<App> {
-    let one = |k: &'static str| line(key_name(k), None, capture(a, k));
+    let one = |k: &'static str| {
+        let again = (a.desk_gave(k) == Some("")).then(|| {
+            btn("s g", t!("Ask again")).click(|a, _| {
+                a.send(Cmd::AskKeys);
+            })
+        });
+        line(key_name(k), a.by_desk(k), again)?.kid(capture(a, k)).into()
+    };
     let mut any: Vec<_> = ["Push to talk", "Talk to the room", "Mute", "Deafen"].map(one).into_iter().collect();
     if a.os == Os::Windows {
         any.push(line(
@@ -1057,7 +1077,20 @@ fn keys(a: &App) -> El<App> {
     ];
     let mut here: Vec<_> = ["Share screen", "Leave voice"].map(one).into_iter().collect();
     here.extend(fixed.map(|(l, k)| line(l, None, caps(a, k)).map(|e| e.css("min-height:46px;padding:8px 0"))));
-    let mut hint = t!("Click a shortcut, then press a key, mouse button or controller button.");
+    if a.desk_keys.as_ref().is_some_and(|d| d.opens) {
+        any.push(line(
+            t!("Your desktop’s own list"),
+            Some(t!("Your desktop gives out these shortcuts and can change them.")),
+            btn("", t!("Open")).click(|a, _| {
+                a.send(Cmd::OpenDeskKeys);
+            }),
+        ));
+    }
+    let mut hint = if a.desk_keys.is_some() {
+        t!("Click a shortcut, then press a key or controller button. Your desktop takes no mouse buttons.")
+    } else {
+        t!("Click a shortcut, then press a key, mouse button or controller button.")
+    };
     match a.os {
         Os::Mac => hint += &format!(" {}", t!("The first time, macOS asks you to allow it.")),
         Os::Linux => hint += &format!(" {}", t!("Your desktop may ask you to allow it.")),
@@ -1089,9 +1122,12 @@ fn connection(a: &App) -> El<App> {
             "arrow-up-down"
         } else if x.how == t!("Relay") {
             "server"
+        } else if x.how == t!("Reconnecting") {
+            "wifi-off"
         } else {
             "users"
         };
+        let ms = (x.ms > 0).then(|| t!("{n} ms", n = x.ms));
         let tone = if x.ms > 80 { "var(--warnt)" } else { "var(--t3)" };
         Some(
             div("li")
@@ -1100,7 +1136,7 @@ fn connection(a: &App) -> El<App> {
                 .kid(face(a, u, 26.0))
                 .kid(div("lt").kid(div("").kid(a.name(u))))
                 .kid(span("row t2").css("gap:8px;width:190px").kid(ic(icon, 16.0)).kid(x.how.clone()))
-                .kid(span("num").css(format!("width:56px;text-align:right;color:{tone}")).kid(t!("{n} ms", n = x.ms))),
+                .kid(span("num").css(format!("width:56px;text-align:right;color:{tone}")).kid(ms)),
         )
     });
     let rows: Vec<_> = rows.collect();
@@ -1306,7 +1342,11 @@ pub fn room_settings(a: &App) -> El<App> {
                             })
                             .disabled(!ok),
                         )
-                        .kid(span("num t2").css("width:64px;text-align:right").kid(t!("{n} kbps", n = r.rate))),
+                        .kid(
+                            span("num t2")
+                                .css("width:72px;text-align:right;white-space:nowrap")
+                                .kid(t!("{n} kbps", n = r.rate)),
+                        ),
                 )])
                 .show()
         }
@@ -1321,7 +1361,12 @@ pub fn room_settings(a: &App) -> El<App> {
                             .attr("id", "relay")
                             .disabled(!ok),
                     )
-                    .kid(btn("", t!("Test")).disabled(empty).click(|a, _| a.test_relay()))
+                    .kid(
+                        btn("", if a.testing { t!("Testing") } else { t!("Test") })
+                            .css("min-width:72px")
+                            .disabled(empty || a.testing)
+                            .click(|a, _| a.test_relay()),
+                    )
             });
             let title = t!("Use your own relay");
             page(t!("Connection"))
@@ -1386,7 +1431,7 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
             t!("Hand over the room"),
             Some(t!("Pick a new owner. You’ll need your recovery code.")),
             btn("", t!("Hand over"))
-                .click(move |a, c| a.ask(c, Dlg::Hand { room: i6.clone(), who: None, words: None })),
+                .click(move |a, c| a.ask(c, Dlg::Hand { room: i6.clone(), who: None, words: None, bad: false })),
         )
     });
     page(t!("General"))
@@ -1414,7 +1459,7 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
                 t!("Leave this room"),
                 None,
                 btn("dt", t!("Leave")).click(move |a, c| {
-                    a.ask(c, if own { Dlg::LeaveOwn { room: i7.clone() } } else { Dlg::leave(&i7) });
+                    a.ask_leave(c, &i7);
                 }),
             ),
         ])
@@ -1481,7 +1526,7 @@ fn members(a: &App, id: &Id) -> El<App> {
             Some(_) if !a.up(u) => Some(t!("Turned off")),
             Some(b) if b.keeps => Some(t!("Keeps this room going")),
             Some(b) => Some(b.about.clone()),
-            None if !a.up(u) => Some(t!("Last seen {when}", when = p.seen)),
+            None if !a.up(u) => Some(a.last_seen(u)),
             None => (!note.is_empty()).then_some(note),
         };
         let (u1, r1) = (u.clone(), id.clone());

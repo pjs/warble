@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use warble_core::api::{self, Attach, Have, Opens, Pick, Put, Tell};
 use warble_core::{Cmd as Do, bots};
-use warble_media::{Opener, What};
+use warble_media::{Opener, STILL, What};
 use warble_sync::log::{FileKind, FileRef, Given};
 use warble_sync::members::Role as CoreRole;
 use warble_ui::{Ask, Cx};
@@ -53,6 +53,26 @@ fn kind(w: What) -> FileKind {
         What::Picture { width, height, .. } => FileKind::Picture { w: width, h: height },
         What::Sound { ms } => FileKind::Sound { ms },
         What::Clip { width, height, ms, still } => FileKind::Clip { w: width, h: height, ms, still },
+    }
+}
+
+/// The small picture that goes along with a clip.
+fn still_of(k: &FileKind) -> &[u8] {
+    if let FileKind::Clip { still, .. } = k { still } else { &[] }
+}
+
+/// The stills of several clips share the room that a message has for them.
+fn lighten(o: &Opener, kinds: &mut [FileKind]) {
+    if kinds.iter().map(|k| still_of(k).len()).sum::<usize>() <= STILL {
+        return;
+    }
+    let each = STILL / kinds.iter().filter(|k| !still_of(k).is_empty()).count();
+    for k in kinds {
+        if let FileKind::Clip { still, .. } = k
+            && still.len() > each
+        {
+            *still = o.still(&*still, 640, each).unwrap_or_default();
+        }
     }
 }
 
@@ -115,6 +135,8 @@ impl Live {
             Cmd::AddWord(w) => self.add_word(w),
             Cmd::InstallTalkHelper => self.system.install_helper(),
             Cmd::RemoveTalkHelper => self.system.remove_helper(),
+            Cmd::OpenDeskKeys => self.system.open_keys(),
+            Cmd::AskKeys => self.system.ask_keys(),
             Cmd::Hide => {
                 if !self.kept.said_hidden {
                     self.kept.said_hidden = true;
@@ -127,17 +149,20 @@ impl Live {
             Cmd::Finish { name, face } => self.with_pick(face, |face| Do::Finish { name, face }),
             Cmd::Name(n) => self.send(Do::Name(n)),
             Cmd::Face(p) => self.with_pick(p, Do::Face),
-            Cmd::Seed => self.send(Do::Words),
-            Cmd::SeedSaved(pass) => match pass {
-                Some(p) => self.send(Do::WordsSaved(Some(Opens::Passphrase(hide(p))))),
-                None if a.os == crate::app::Os::Linux => self.send(Do::WordsSaved(None)),
-                None => {
-                    // The system keeps a key of its own for it, and only gives it out to you.
-                    self.system.make_lock(|l, key| {
-                        l.send(Do::WordsSaved(key.map(Opens::System)));
-                    });
+            Cmd::Seed => {
+                self.system.find_lock();
+                self.send(Do::Words);
+            }
+            Cmd::SeedSaved(pass) => self.send(Do::WordsSaved(pass.map(|p| Opens::Passphrase(hide(p))))),
+            // The system keeps a key of its own for it, and only gives it out to you.
+            Cmd::SeedLocked => self.system.make_lock(|l, a, key| {
+                if let Some(key) = key {
+                    l.send(Do::WordsSaved(Some(Opens::System(key))));
+                    a.done_recovery();
+                } else {
+                    a.lock_failed = true;
                 }
-            },
+            }),
             Cmd::Unlock(what) => {
                 if self.safe == api::Safe::Passphrase {
                     self.send(Do::Unlock(Opens::Passphrase(hide(what))));
@@ -162,7 +187,10 @@ impl Live {
             Cmd::KeepDevice(d) => self.on(h(&d), Do::KeepDevice),
             Cmd::RemoveDevice(d) => self.on(h(&d), Do::RemoveDevice),
             Cmd::NewAddress => self.send(Do::NewAddress),
-            Cmd::NewIdentity(w) => self.send(Do::NewIdentity(hide(w))),
+            Cmd::NewIdentity(w) => {
+                self.renewing = true;
+                self.send(Do::NewIdentity(hide(w)));
+            }
             Cmd::Export { path, history, pass } => {
                 self.send(Do::Export { path, history, pass: pass.map(hide) });
             }
@@ -384,7 +412,7 @@ impl Live {
             }
             Cmd::Camera(on) => {
                 self.camera = on.then(|| os::Camera::start(self.wake.clone()));
-                a.camera_blocked = false;
+                a.no_camera = None;
                 a.camera = self.camera.as_ref().map(os::Camera::video);
             }
 
@@ -421,6 +449,7 @@ impl Live {
                 let Some(id) = self.bots.get(&id).cloned() else { return };
                 self.send(Do::Bots(match what {
                     BotSet::On(on) => bots::Do::On { id, on },
+                    BotSet::Start(r) => bots::Do::Start { id, rooms: ids.hashes(&r) },
                     BotSet::Rooms(r) => bots::Do::Rooms { id, rooms: ids.hashes(&r) },
                     BotSet::Name(name) => bots::Do::Name { id, name },
                     BotSet::Remove => bots::Do::Remove(id),
@@ -466,15 +495,22 @@ impl Live {
         }
         let Some(h) = self.ids.hash(chat) else { return };
         self.said.drafts.insert(chat.clone(), (String::new(), None));
-        let known = files.iter().all(|f| self.probed.contains_key(f));
-        let of = |p: &PathBuf, kind: FileKind| Attach { path: p.clone(), name: name_of(p), kind };
-        if known {
-            let files = files.iter().map(|f| of(f, self.probed.remove(f).unwrap_or_default())).collect();
+        let known: Vec<Option<FileKind>> = files.iter().map(|f| self.probed.remove(f)).collect();
+        if known.iter().all(|k| k.as_ref().is_some_and(|k| still_of(k).is_empty())) {
+            let kinds = files.into_iter().zip(known.into_iter().flatten());
+            let files = kinds.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect();
             return self.send(Do::Say { chat: h, text, re, files });
         }
         let (opener, core) = (self.pictures.opener.clone(), self.core.clone());
         self.away(
-            move || files.iter().map(|f| of(f, kind(Pictures::probe(&opener, f)))).collect::<Vec<_>>(),
+            move || {
+                let kinds = known.into_iter().zip(&files);
+                let mut kinds: Vec<_> =
+                    kinds.map(|(k, f)| k.unwrap_or_else(|| kind(Pictures::probe(&opener, f)))).collect();
+                lighten(&opener, &mut kinds);
+                let all = files.into_iter().zip(kinds);
+                all.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect::<Vec<_>>()
+            },
             move |_, _, files| core.send(Do::Say { chat: h, text, re, files }),
         );
     }
@@ -569,7 +605,7 @@ impl Live {
     /// Files are kept sealed. Whatever another program should see has to be written out first.
     fn take_out(&mut self, a: &mut App, f: &FileRef, then: &Then, chat: &Id) {
         if let Then::Play(msg, at) = then {
-            a.playing.insert((msg.clone(), *at), crate::model::Play::default());
+            a.playing.insert((msg.clone(), *at), crate::model::Play { chat: chat.clone(), ..Default::default() });
             return self.play_clip(a, chat, msg, *at, true);
         }
         let open = *then == Then::Open;
@@ -584,6 +620,12 @@ impl Live {
                 std::fs::create_dir_all(&to)?;
                 let p =
                     warble_core::open_file_to(&dir, &f, &os::free_name(&to, &f.name)).map_err(std::io::Error::other)?;
+                if open {
+                    // It goes away with Warble, and so would anything that is changed in it.
+                    let mut may = std::fs::metadata(&p)?.permissions();
+                    may.set_readonly(true);
+                    std::fs::set_permissions(&p, may)?;
+                }
                 Ok::<_, std::io::Error>((f.id, p))
             },
             move |l, a, r| match r {
@@ -699,7 +741,10 @@ fn picked_backup(a: &mut App, c: Chosen) {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or_else(String::new, |d| when::short(d.as_millis() as i64));
-    let locked = warble_core::asks_for_passphrase(&path);
+    let Some(locked) = warble_core::asks_for_passphrase(&path) else {
+        a.toast(t!("That file is no Warble backup")).icon = Some("circle-alert");
+        return;
+    };
     if a.view == crate::app::View::Setup && !locked {
         a.filled.backup = Some((path, m.len(), saved));
         a.filled.wrong = None;

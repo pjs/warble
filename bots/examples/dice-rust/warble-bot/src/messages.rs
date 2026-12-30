@@ -486,7 +486,8 @@ pub struct React {
     pub on: bool,
 }
 
-/// Posts a question that people answer with buttons or fields.
+/// Posts a question that people answer with buttons or fields. With both, each answer holds the button and the fields
+/// as they are by then.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Ask {
     /// Where.

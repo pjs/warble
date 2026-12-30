@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION, USER_AGENT};
-use warble_media::Opener;
+use warble_media::{Opener, STILL};
 use warble_sync::log::Preview;
 
 /// How much of a page is read. The part that matters comes first.
@@ -156,7 +156,7 @@ fn body(r: Response, most: u64) -> Vec<u8> {
 
 /// Everything there is to know about a link, or nothing when the page says nothing.
 pub fn fetch(link: &str, opener: &Opener) -> Option<Preview> {
-    look(&Web::new()?, link, &|b| opener.shrink(&b, SIDE).ok())
+    look(&Web::new()?, link, &|b| opener.still(&b, SIDE, STILL).ok())
 }
 
 fn look(web: &Web, link: &str, shrink: &dyn Fn(Vec<u8>) -> Option<Vec<u8>>) -> Option<Preview> {

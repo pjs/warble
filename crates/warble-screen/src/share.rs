@@ -139,8 +139,9 @@ pub fn plans(q: Quality, game: bool, from: (u32, u32), fast: bool) -> Vec<Plan> 
 /// The number that a size goes by, such as 1080.
 pub fn lines(size: (u32, u32)) -> u32 {
     let (long, short) = (size.0.max(size.1), size.0.min(size.1));
-    // A very wide screen is called by the size it was made to fit.
-    short.max(long * 9 / 16)
+    // A film or a very wide screen is called by the size it was made to fit. A window has any size at all.
+    let full = long * 9 / 16;
+    if short < full && [360, 480, 540, 720, 1080, 1440, 2160].contains(&full) { full } else { short }
 }
 
 struct Set {
@@ -658,6 +659,7 @@ mod tests {
         assert_eq!(of(Quality::Source, true, (2560, 1440))[0], ((2560, 1440), 60));
         assert_eq!(of(Quality::Auto, false, (900, 500)), [((900, 500), 30)]);
         assert_eq!(lines((1920, 804)), 1080);
+        assert_eq!(lines((1430, 748)), 748);
         assert_eq!(lines((1920, 1080)), 1080);
         let top = plans(Quality::Auto, true, (1920, 1080), false)[0].kbps;
         assert!((7000..10_000).contains(&top), "{top}");

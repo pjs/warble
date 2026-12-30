@@ -63,6 +63,9 @@ pub enum Wire {
     },
     /// Something for the bots page, between a person's own device and their bot elsewhere.
     Bot(crate::bots::Far),
+    /// What everyone in a room is called, for a device that has just been let in by another one of its person, and for a
+    /// bot of theirs.
+    Names(Hash, Vec<warble_sync::cards::Signed<warble_sync::log::Named>>),
 }
 
 /// To everyone in a room, unsaved.

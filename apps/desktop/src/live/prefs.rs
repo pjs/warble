@@ -28,6 +28,8 @@ pub struct Kept {
     pub prefs: Prefs,
     /// The rooms, in the order they are listed.
     pub order: Vec<String>,
+    /// The chat that was open last.
+    pub last: String,
     /// The windows by name.
     pub spots: BTreeMap<String, Spot>,
     pub often: Vec<String>,

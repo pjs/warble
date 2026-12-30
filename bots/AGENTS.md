@@ -381,7 +381,7 @@ Those with a `room` belong to a room, as in `room.say`. The others belong to `bo
 | `emoji` | text | With what. |
 | `on` | yes or no, `yes` by default | False takes it back. |
 
-**`ask`** Posts a question that people answer with buttons or fields. Gives its id.
+**`ask`** Posts a question that people answer with buttons or fields. With both, each answer holds the button and the fields as they are by then. Gives its id.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
@@ -556,15 +556,15 @@ What events and actions are made of.
 `chevron-up`, `circle`, `circle-alert`, `circle-check`, `clock`, `code`, `copy`, `corner-down-left`,
 `corner-down-right`, `crown`, `dices`, `download`, `ellipsis`, `eraser`, `external-link`, `eye`, `eye-off`, `file`,
 `file-archive`, `file-text`, `fingerprint`, `flame`, `folder-open`, `gamepad-2`, `globe`, `grip`, `hammer`, `hand`,
-`hard-drive`, `hash`, `headphone-off`, `headphones`, `history`, `house`, `image`, `info`, `italic`, `key-round`,
-`keyboard`, `laptop`, `layout-grid`, `link`, `lock`, `log-in`, `log-out`, `maximize`, `maximize-2`, `message-circle`,
-`message-square`, `message-square-plus`, `mic`, `mic-off`, `minimize`, `minimize-2`, `minus`, `monitor`, `monitor-off`,
-`monitor-play`, `monitor-up`, `monitor-x`, `moon`, `moon-star`, `mouse-pointer-click`, `move-right`, `music`, `network`,
-`palette`, `panel-left`, `paperclip`, `pause`, `pencil`, `phone`, `phone-incoming`, `phone-missed`, `phone-off`,
-`picture-in-picture-2`, `pin`, `play`, `plus`, `power`, `qr-code`, `quote`, `refresh-cw`, `reply`, `scan-face`,
-`scroll-text`, `search`, `server`, `settings`, `shield`, `shield-alert`, `shield-check`, `signal`, `sliders-horizontal`,
-`smartphone`, `smile`, `sparkles`, `square`, `square-code`, `strikethrough`, `sun`, `terminal`, `text-cursor`,
-`trash-2`, `triangle-alert`, `type`, `undo-2`, `upload`, `user`, `user-minus`, `user-plus`, `user-x`, `users`,
-`volume-1`, `volume-2`, `volume-x`, `waves`, `wifi`, `wifi-off`, `x`
+`hard-drive`, `hash`, `headphone-off`, `headphones`, `history`, `house`, `image`, `image-plus`, `info`, `italic`,
+`key-round`, `keyboard`, `laptop`, `layout-grid`, `link`, `lock`, `log-in`, `log-out`, `maximize`, `maximize-2`,
+`message-circle`, `message-square`, `message-square-plus`, `mic`, `mic-off`, `minimize`, `minimize-2`, `minus`,
+`monitor`, `monitor-off`, `monitor-play`, `monitor-up`, `monitor-x`, `moon`, `moon-star`, `mouse-pointer-click`,
+`move-right`, `music`, `network`, `palette`, `panel-left`, `paperclip`, `pause`, `pencil`, `phone`, `phone-incoming`,
+`phone-missed`, `phone-off`, `picture-in-picture-2`, `pin`, `play`, `plus`, `power`, `qr-code`, `quote`, `refresh-cw`,
+`reply`, `scan-face`, `scroll-text`, `search`, `server`, `settings`, `shield`, `shield-alert`, `shield-check`, `signal`,
+`sliders-horizontal`, `smartphone`, `smile`, `sparkles`, `square`, `square-code`, `strikethrough`, `sun`, `terminal`,
+`text-cursor`, `trash-2`, `triangle-alert`, `type`, `undo-2`, `upload`, `user`, `user-minus`, `user-plus`, `user-x`,
+`users`, `volume-1`, `volume-2`, `volume-x`, `waves`, `wifi`, `wifi-off`, `x`
 
 <!-- end of the generated part -->

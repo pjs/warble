@@ -7,9 +7,11 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use warble_crypto::hybrid::Use;
 use warble_crypto::{Hash, pack, unpack};
+use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, Profile, What};
-use warble_sync::members::{Act, Icon, Kind};
+use warble_sync::members::{Act, Did, Icon, Kind};
 use warble_sync::room::Room;
 use warble_sync::store::OpKind;
 
@@ -206,23 +208,67 @@ impl Node {
         let Some(list) = self.list(&own) else { return Ok(()) };
         let Some(m) = list.members.get(&self.me.id) else { return Ok(()) };
         if !m.devices.contains_key(&self.me.device) {
+            // It goes on with a new key, or it isn't on the list yet.
+            if self.new_key || !list.last.contains_key(&self.me.device) {
+                return Ok(());
+            }
+            if self.is_retired(&own) {
+                return self.needs_new_key();
+            }
             // Another device removed this one.
+            self.tell(Event::TakenOff);
             return self.signed_out();
         }
-        let cards: Vec<_> =
-            m.devices.keys().filter_map(|d| self.places[&own].room.members().card(d).cloned()).collect();
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let l = self.places[&id].room.list().clone();
-            let Some(there) = l.members.get(&self.me.id) else { continue };
-            for c in &cards {
-                let old = there.devices.get(&c.what.id());
-                if old.is_none_or(|o| o.version < c.what.version) {
-                    let _ = self.act(&id, Act::Device(Box::new(c.clone())));
-                }
-            }
+            self.bring_devices(&id);
         }
         self.dirty.me = true;
         Ok(())
+    }
+
+    /// Makes the list of a room agree with this person's own list of devices.
+    pub fn bring_devices(&mut self, id: &Hash) {
+        let (Some(own), Some(list)) = (self.list(&self.account.own), self.list(id)) else { return };
+        let there = list.members.get(&self.me.id).map(|m| &m.devices);
+        let Some(there) = there.filter(|d| d.contains_key(&self.me.device) && !self.new_key) else { return };
+        for mut c in self.own_cards() {
+            let d = c.what.id();
+            if there.get(&d).is_some_and(|o| o.version >= c.what.version) {
+                continue;
+            }
+            if let Some((_, at)) = list.last.get(&d).filter(|(_, at)| *at >= c.what.made) {
+                // It went when this person left or was removed, and an old card doesn't bring it back, because anyone could
+                // show one. A device that was taken off by itself stays off.
+                let off = list.events.iter().any(|e| matches!(e.did, Did::DeviceGone { device, .. } if device == d));
+                let Some(s) = self.secrets().ok().filter(|_| !off) else { continue };
+                c = Signed::new(&s.key(), Use::Device, DeviceCard { made: self.now.max(at + 1), ..c.what });
+            }
+            if let Err(e) = self.act(id, Act::Device(Box::new(c))) {
+                tracing::debug!("another device of this person can't be added: {e}");
+            }
+        }
+        // One that was taken off while nobody here knew of it.
+        for d in there.keys().filter(|d| own.last.contains_key(*d) && own.device(d).is_none()) {
+            let Ok(s) = self.secrets() else { return };
+            let card = DeviceGone { person: self.me.id, device: *d, made: self.now };
+            let _ = self.act(id, Act::DeviceGone { card: Signed::new(&s.key(), Use::Device, card), last: None });
+        }
+    }
+
+    /// Whether this device's own key took itself off the list of a room. This device didn't, or it would have another key
+    /// by now, so another copy of its files has gone on with a new one: a clone, or what an old disk image replaced.
+    pub fn is_retired(&self, room: &Hash) -> bool {
+        let Some(p) = self.places.get(room) else { return false };
+        let me = self.me.device;
+        let list = p.room.list();
+        let gone = |d: &Did| matches!(d, Did::DeviceGone { device, .. } if *device == me);
+        list.device(&me).is_none()
+            && list.members.contains_key(&self.me.id)
+            && list
+                .events
+                .iter()
+                .rfind(|e| gone(&e.did))
+                .is_some_and(|e| p.room.members().get(&e.id).is_some_and(|c| c.change.by == me))
     }
 
     /// Takes a room off this device, with everything in it.
@@ -230,7 +276,7 @@ impl Node {
         if let Some(p) = self.places.remove(id) {
             let who = p.with(&self.me.id);
             self.drop_files_of(p.room.n)?;
-            self.store.drop_room(p.room.n)?;
+            p.room.forget(cx!(self))?;
             self.sent_rooms.remove(id);
             self.tell(Event::RoomGone(who.unwrap_or(*id)));
             self.dirty.peers = true;

@@ -10,6 +10,8 @@ mod game;
 mod keys;
 mod lock;
 mod login;
+#[cfg(target_os = "linux")]
+mod look;
 #[cfg(target_os = "macos")]
 mod nearby;
 mod notes;
@@ -53,17 +55,30 @@ pub const ICON: &[u8] = if DEV {
     include_bytes!("../../assets/app/warble-256.png")
 };
 
+/// Why there is no picture from a camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCamera {
+    Missing,
+    /// The system doesn't allow it, or something else has it.
+    Blocked,
+}
+
 /// What the system has to say.
 pub enum News {
     /// One of the shortcuts that work everywhere went down or up.
     Key(&'static str, bool),
     Open,
+    /// What the desktop gave along for bringing the window to the front. It comes before whatever does that.
+    #[cfg(target_os = "linux")]
+    Token(String),
     Mute,
     Deafen,
     StopSharing,
     Leave,
     Settings,
     Quit,
+    /// To end without a question, because a command or the system says so.
+    End,
     /// A notification was clicked, about this message.
     Chat(Id, Option<String>),
     /// The button of one, to answer that message.
@@ -81,6 +96,8 @@ pub enum News {
     Helper(bool),
     /// This desktop gives apps no shortcuts.
     NoKeys,
+    /// What the desktop calls the keys of the shortcuts that it was asked for, and whether it can show them.
+    Given(Vec<(&'static str, String)>, bool),
     /// What was pressed for a shortcut that is being recorded.
     Pressed(String),
     /// Warble's talk command was run: on, off, or the other way around.
@@ -88,8 +105,11 @@ pub enum News {
     /// The system lets Warble look for friends on the local network, or not. Only a Mac asks before that.
     #[cfg(target_os = "macos")]
     Nearby(bool),
-    /// There is no camera, or it isn't allowed.
-    NoCamera,
+    /// The desktop is set to dark, or not. Elsewhere, the windows know that themselves.
+    #[cfg(target_os = "linux")]
+    Dark(bool),
+    /// The camera shows nothing, and why.
+    NoCamera(NoCamera),
     /// What a code in front of the camera says.
     Scanned(String),
     Update(Update),
@@ -118,6 +138,8 @@ impl System {
     pub fn start(wake: Waker<Wake>, dir: &Path) -> Self {
         #[cfg(target_os = "macos")]
         opened::listen(wake.clone());
+        #[cfg(target_os = "linux")]
+        look::watch(wake.clone());
         Self {
             tray: tray::Tray::start(wake.clone()),
             keys: keys::Keys::start(wake.clone()),
@@ -180,6 +202,14 @@ impl System {
         self.notes.show(n);
     }
 
+    /// A chat was read, so what it said outside the window is no news any more.
+    pub fn read(&mut self, chat: &str) {
+        let missed = format!("missed {}", chat.trim_start_matches('@'));
+        for id in [chat.to_owned(), missed, format!("knock {chat}")] {
+            self.notes.close(id);
+        }
+    }
+
     /// Shows a call outside the window, or takes it away again.
     pub fn call(&mut self, a: &App, who: &Id, on: bool) {
         if on {
@@ -202,12 +232,21 @@ impl System {
 
     // ---- the lock ----
 
+    /// Finds out whether the system can lock something away. That can change while Warble runs.
+    pub fn find_lock(&self) {
+        let wake = self.wake.clone();
+        let _ = std::thread::Builder::new().name("lock".into()).spawn(move || {
+            let works = lock::works();
+            wake.wake(Wake::Do(Box::new(move |_, a| a.no_lock = !works)));
+        });
+    }
+
     /// Makes a key that the system only gives out to the person at this computer.
-    pub fn make_lock(&self, then: impl FnOnce(&mut Live, Option<Zeroizing<[u8; 32]>>) + Send + 'static) {
+    pub fn make_lock(&self, then: impl FnOnce(&mut Live, &mut App, Option<Zeroizing<[u8; 32]>>) + Send + 'static) {
         let wake = self.wake.clone();
         let _ = std::thread::Builder::new().name("lock".into()).spawn(move || {
             let key = lock::make().map_err(|e| log::warn!("the system has no lock for the identity: {e}")).ok();
-            wake.wake(Wake::Do(Box::new(move |l, _| then(l, key))));
+            wake.wake(Wake::Do(Box::new(move |l, a| then(l, a, key))));
         });
     }
 
@@ -218,6 +257,16 @@ impl System {
             let key = lock::open(&why).map_err(|e| log::info!("the lock stays closed: {e}")).ok();
             tell(&wake, News::Unlocked(key));
         });
+    }
+
+    /// Asks the desktop for the shortcuts again.
+    pub fn ask_keys(&mut self) {
+        self.keys.ask_again();
+    }
+
+    /// Lets the desktop show the shortcuts that it gave out.
+    pub fn open_keys(&mut self) {
+        self.keys.open_desktop();
     }
 
     // ---- the talk key helper ----
@@ -327,6 +376,10 @@ pub fn is_admin() -> bool {
 }
 
 /// Whether the sound of what is shared can go along without the voices of the call.
+pub fn desk_keys() -> Option<crate::app::DeskKeys> {
+    warble_keys::by_desktop().then(Default::default)
+}
+
 pub fn shares_sound() -> bool {
     warble_screen::find::shares_sound()
 }

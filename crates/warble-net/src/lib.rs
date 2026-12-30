@@ -16,7 +16,7 @@ mod relay;
 pub use door::{Door, Talk, knock_early};
 pub use net::{Event, Here, Incoming, Link, Net, Options, Peer, Request, Way, is_private};
 pub use place::Place;
-pub use relay::{MemberRelay, RelaySpec};
+pub use relay::{MemberRelay, RelaySpec, is_address};
 
 use std::sync::Arc;
 
@@ -120,19 +120,27 @@ pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
     *iroh::SecretKey::from_bytes(secret).public().as_bytes()
 }
 
-/// For tests, where all devices are on one computer: links that look as if they went over a public relay.
+/// For tests, where all devices are on one computer: links that look as if they went over a public relay, that take
+/// longer, or that are cut.
 #[cfg(feature = "pretend")]
 pub mod pretend {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use warble_crypto::Hash;
 
     static FAR: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
+    static CUT: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
+    static DELAY: Mutex<BTreeMap<[Hash; 2], Duration>> = Mutex::new(BTreeMap::new());
 
-    pub fn set_far(a: Hash, b: Hash, yes: bool) {
-        let mut all = FAR.lock().expect("nobody panics here");
-        for pair in [[a, b], [b, a]] {
+    fn both(a: Hash, b: Hash) -> [[Hash; 2]; 2] {
+        [[a, b], [b, a]]
+    }
+
+    fn set(all: &Mutex<BTreeSet<[Hash; 2]>>, a: Hash, b: Hash, yes: bool) {
+        let mut all = all.lock().expect("nobody panics here");
+        for pair in both(a, b) {
             if yes {
                 all.insert(pair)
             } else {
@@ -141,8 +149,30 @@ pub mod pretend {
         }
     }
 
+    pub fn set_far(a: Hash, b: Hash, yes: bool) {
+        set(&FAR, a, b, yes);
+    }
+
+    /// The link between them ends, and no new one comes about.
+    pub fn set_cut(a: Hash, b: Hash, yes: bool) {
+        set(&CUT, a, b, yes);
+    }
+
+    /// How much longer it seems to take between them.
+    pub fn set_delay(a: Hash, b: Hash, much: Duration) {
+        DELAY.lock().expect("nobody panics here").extend(both(a, b).map(|p| (p, much)));
+    }
+
     pub(crate) fn is_far(a: &Hash, b: &Hash) -> bool {
         FAR.lock().expect("nobody panics here").contains(&[*a, *b])
+    }
+
+    pub(crate) fn is_cut(a: &Hash, b: &Hash) -> bool {
+        CUT.lock().expect("nobody panics here").contains(&[*a, *b])
+    }
+
+    pub(crate) fn delay(a: &Hash, b: &Hash) -> Duration {
+        DELAY.lock().expect("nobody panics here").get(&[*a, *b]).copied().unwrap_or_default()
     }
 }
 

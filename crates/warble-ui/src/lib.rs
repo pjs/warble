@@ -20,6 +20,7 @@ pub mod stage;
 pub mod style;
 pub mod svg;
 pub mod text;
+pub mod touch;
 pub mod tree;
 pub mod ui;
 pub mod window;

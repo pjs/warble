@@ -168,13 +168,22 @@ impl App {
                 None => {}
             }
         }
-        let form = Form { chat, bot: bot.clone(), command: x.clone(), values: values.clone(), focus: None, hi: 0 };
+        let typed =
+            x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
+        let form = Form {
+            chat,
+            bot: bot.clone(),
+            command: x.clone(),
+            values: values.clone(),
+            focus: typed,
+            hi: 0,
+            done: false,
+        };
         if x.params.is_empty() {
             self.run_command(&form);
         } else {
-            let typed =
-                x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
-            c.focus(typed.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
+            let first = typed.or_else(|| values.iter().position(String::is_empty));
+            c.focus(first.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
             // Typing replaces what the bot suggests.
             if let Some(i) = typed.filter(|i| values[*i] == x.params[*i].start && !values[*i].is_empty()) {
                 c.ask(Ask::Select(format!("form {i}"), 0..values[i].len()));
@@ -192,7 +201,7 @@ impl App {
         let same = |p: &Param, v: &str| v.trim().is_empty() || (p.optional && p.start == v);
         let all = f.command.params.iter().zip(&f.values).filter(|(p, v)| !same(p, v));
         let values: Vec<(String, Filled)> = all.map(|(p, v)| (p.name.clone(), fill(p, v))).collect();
-        let text = self.command_text(&f.command.name, &values);
+        let text = self.command_text(&f.chat, &f.command.name, &values);
         let cmd = Cmd::Command { chat: f.chat.clone(), bot: f.bot.clone(), name: f.command.name.clone(), values };
         if !self.send(cmd) {
             self.pretend(&f.chat, Msg { text, ..self.mine() });
@@ -200,9 +209,9 @@ impl App {
     }
 
     /// How a command reads in the chat.
-    pub fn command_text(&self, name: &str, values: &[(String, Filled)]) -> String {
+    pub fn command_text(&self, chat: &str, name: &str, values: &[(String, Filled)]) -> String {
         let one = |(name, v): &(String, Filled)| {
-            let s = said(self, v);
+            let s = said(self, chat, v);
             if s.parse::<i64>().is_ok() { format!("{} {s}", name.to_lowercase()) } else { s }
         };
         let words = values.iter().map(one).collect::<Vec<_>>().join(", ");
@@ -261,6 +270,7 @@ impl App {
                 return self.pick_command(c, bot, x, Some(first).filter(|f| !f.is_empty()));
             }
         }
+        let text = emoji::fill(&text, &self.own_emoji(&id));
         let files = conv.files.iter().map(|f| f.path.clone()).collect();
         if !self.send(Cmd::Post { chat: id.clone(), text: text.clone(), re: conv.reply.clone(), files }) {
             let files = conv
@@ -319,9 +329,15 @@ impl App {
         c.ask(Ask::Select("edit".into(), end..end));
     }
 
+    /// What a room calls its own emoji.
+    fn own_emoji(&self, chat: &str) -> Vec<String> {
+        self.room(chat).map(|r| r.emoji.iter().map(|e| e.name.clone()).collect()).unwrap_or_default()
+    }
+
     pub fn save_edit(&mut self, c: &mut Cx) {
         let Some((msg, text)) = self.edit.take() else { return };
-        let (chat, text) = (self.cur.clone(), text.trim().to_owned());
+        let chat = self.cur.clone();
+        let text = emoji::fill(text.trim(), &self.own_emoji(&chat));
         c.focus("composer");
         if text.is_empty() {
             return self.ask(c, Dlg::DeleteMessage { chat, msg });
@@ -478,16 +494,26 @@ impl App {
         self.send(Cmd::ShowFile { chat: chat.clone(), msg: msg.clone(), at });
     }
 
-    /// Starts or stops a clip in the chat.
+    /// Starts a clip or a sound in the chat, or lets it wait where it is. A site's own player closes instead.
     pub fn play(&mut self, chat: &Id, msg: &Id, at: usize, on: bool) {
         let key = (msg.clone(), at);
         if on {
-            self.playing.entry(key).or_default();
-        } else {
+            let p = self.playing.entry(key).or_default();
+            (p.chat, p.paused) = (chat.clone(), false);
+        } else if self.tube.take_if(|t| t.key == key).is_some() {
             self.playing.remove(&key);
-            self.tube.take_if(|t| t.key == key);
+        } else if let Some(p) = self.playing.get_mut(&key) {
+            p.paused = true;
         }
         self.send(Cmd::Play { chat: chat.clone(), msg: msg.clone(), at, on });
+    }
+
+    /// Goes on somewhere else in what is playing.
+    pub fn seek(&mut self, msg: &Id, at: usize, to: f64) {
+        let now = self.now;
+        if let Some(p) = self.playing.get_mut(&(msg.clone(), at)) {
+            (p.at, p.jump) = (to, Some((to, now)));
+        }
     }
 
     // ---- requests from people who have your link ----

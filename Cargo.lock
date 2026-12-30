@@ -9687,6 +9687,7 @@ dependencies = [
  "warble-ui",
  "warble-update",
  "warble-voice",
+ "widestring",
  "windows",
  "windows-version",
  "winresource",
@@ -9853,6 +9854,7 @@ dependencies = [
  "block2 0.6.2",
  "dispatch2",
  "fast_image_resize",
+ "futures-util",
  "libc",
  "objc2 0.6.5",
  "objc2-core-audio-types",
@@ -9919,7 +9921,11 @@ dependencies = [
  "taffy",
  "unicode-script",
  "unicode-segmentation",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
+ "windows",
  "winit",
 ]
 

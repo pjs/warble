@@ -45,7 +45,12 @@ impl App {
             video: None,
             still: s.still,
         };
-        self.share = Some(Share { stream });
+        if self.core.is_some() && self.streams() {
+            // What is shared now goes on until then, so that nothing is lost when you change your mind.
+            self.next_share = Some(stream);
+        } else {
+            self.share = Some(Share { stream, asking: self.core.is_some() });
+        }
     }
 
     pub fn set_share(&mut self, f: impl FnOnce(&mut Stream)) {
@@ -56,6 +61,7 @@ impl App {
     }
 
     pub fn stop_share(&mut self) {
+        self.next_share = None;
         if self.share.take().is_some() {
             self.send(Cmd::StopShare);
         }
@@ -199,10 +205,20 @@ impl App {
 
     /// The button in the top bar.
     pub fn toggle_streams(&mut self) {
+        let alone = !self.panel && !self.mirror && self.streams() && !self.others_stream();
         match &mut self.grid {
             Some(g) if g.hidden => g.hidden = false,
             Some(_) => self.streams_back(),
+            None if alone => self.show_self(),
             None => self.toggle_panel(),
+        }
+    }
+
+    /// Whether someone else shares something where you are looking.
+    fn others_stream(&self) -> bool {
+        match self.with(&self.cur) {
+            Some(u) => self.stream(&u).is_some(),
+            None => self.live(&self.cur).iter().any(|u| &**u != ME),
         }
     }
 
@@ -264,6 +280,20 @@ impl App {
         if self.panel && !crate::view::streams::any(self) {
             self.panel = false;
             self.wide = false;
+        }
+    }
+
+    /// Opens the streams again that a lost connection had closed. After a few minutes nobody expects that any more.
+    pub fn watch_again(&mut self) {
+        let now = self.now;
+        self.cut_off.retain(|(_, t)| now - t < 180.0);
+        let here: Vec<Id> =
+            self.cut_off.iter().filter(|(u, _)| self.stream(u).is_some()).map(|(u, _)| u.clone()).collect();
+        self.cut_off.retain(|(u, _)| !here.contains(u));
+        for u in here {
+            let menu = self.menu.take();
+            self.watch(&u);
+            self.menu = menu;
         }
     }
 

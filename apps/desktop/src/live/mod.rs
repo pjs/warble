@@ -61,7 +61,8 @@ pub enum Wake {
     Picture(Key, Result<Vec<Image>, Fail>),
     Sound(warble_voice::News),
     /// The stream from this computer.
-    Share(warble_screen::News),
+    /// The number says which of the streams it is about.
+    Share(u64, warble_screen::News),
     System(os::News),
     Spelled(Vec<warble_spell::Checked>),
     Tube(warble_embed::News),
@@ -90,6 +91,8 @@ struct Said {
     /// The call that was asked for is there.
     in_call: Option<Hash>,
     asked_at: f64,
+    /// Another device of yours signed this one out.
+    taken_off: bool,
     mute: (bool, bool),
     watch: HashMap<Hash, (u8, u8)>,
     note: (String, String),
@@ -151,6 +154,10 @@ pub struct Live {
     used: Vec<api::FileUse>,
     share: Option<warble_screen::Share>,
     showing: Option<api::Showing>,
+    /// Which stream `share` is.
+    shared: u64,
+    /// The one that is to take its place, once the person has picked something.
+    coming: Option<talk::Coming>,
     clips: HashMap<(Id, usize), Arc<Clip>>,
     /// What the files in the message boxes are.
     probed: HashMap<PathBuf, FileKind>,
@@ -159,6 +166,8 @@ pub struct Live {
     beat: f64,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
     sources_at: f64,
+    /// Until when the start waits for the chat that was open last.
+    lands: Option<f64>,
     health: talk::Health,
     camera: Option<os::Camera>,
     /// What happens with the file that is being chosen, and how many times that was asked.
@@ -179,6 +188,10 @@ pub struct Live {
     tube: Option<tube::Playing>,
     /// The player has the keyboard.
     tube_types: bool,
+    /// The identity is being reset, and new words are to come.
+    renewing: bool,
+    /// Whether the talk key helper is there has been said once.
+    helper_known: bool,
     spelling: spelling::Spelling,
 }
 
@@ -208,6 +221,7 @@ impl App {
             admin: os::is_admin(),
             talk_commands: kept.talk_commands,
             no_stream_sound: !os::shares_sound(),
+            desk_keys: os::desk_keys(),
             update: Update { own: !os::update::can(), ..Update::default() },
             clock: when::now(),
             hidden: quiet && system.can_hide(),
@@ -253,11 +267,14 @@ impl App {
             used: vec![],
             share: None,
             showing: None,
+            shared: 0,
+            coming: None,
             clips: HashMap::new(),
             probed: HashMap::new(),
             opening: HashMap::new(),
             beat: 0.0,
             sources_at: f64::INFINITY,
+            lands: None,
             health: talk::Health::default(),
             camera: None,
             picking: None,
@@ -271,6 +288,8 @@ impl App {
             focused: HashSet::new(),
             tube: None,
             tube_types: false,
+            renewing: false,
+            helper_known: false,
             spelling: spelling::Spelling::default(),
             core,
         };
@@ -437,6 +456,11 @@ impl Live {
             self.each_minute(a);
             changed = true;
         }
+        changed |= self.land(a);
+        if a.view == View::App && *a.cur != *self.kept.last && (a.room(&a.cur).is_some() || a.with(&a.cur).is_some()) {
+            self.kept.last = a.cur.to_string();
+            self.kept.dirty = true;
+        }
         let seen = (a.rail && !a.narrow, a.panel_width, a.mirror);
         if seen != (self.kept.rail, self.kept.panel, self.kept.mirror) || a.often != self.kept.often {
             self.kept.dirty = true;
@@ -454,6 +478,7 @@ impl Live {
             if self.kept.dirty { self.keep_at } else { f64::INFINITY },
             self.next_beat(a),
             self.sources_at,
+            self.lands.unwrap_or(f64::INFINITY),
         ];
         Due { next: soon.into_iter().reduce(f64::min), changed }
     }
@@ -466,7 +491,7 @@ impl Live {
                 self.fresh_picture(a, &k);
             }
             Wake::Sound(n) => self.on_sound(a, n),
-            Wake::Share(n) => self.on_share(a, n),
+            Wake::Share(no, n) => self.on_share(a, no, n),
             Wake::System(n) => self.on_system(a, n),
             Wake::Tube(n) => self.on_tube(a, n),
             Wake::Spelled(w) => a.spelled.extend(w.into_iter().map(|w| (w.word, w.wrong))),
@@ -509,8 +534,10 @@ impl Live {
 
     fn windows(&self, a: &App) -> Vec<(String, Spec)> {
         let spot = |n: &str| self.kept.spots.get(n).copied().filter(|_| a.prefs.remember_windows || n == "main");
-        let place = |s: Option<Spot>| s.map_or(At::Any, |s| At::At(s.x, s.y));
-        let size = |s: Option<Spot>, usual: (f32, f32)| s.map_or(usual, |s| (s.w, s.h));
+        // A window that has only ever filled the screen has no place and size of its own.
+        let own = |s: Option<Spot>| s.filter(|s| s.w >= 200.0 && s.h >= 100.0);
+        let place = |s: Option<Spot>| own(s).map_or(At::Any, |s| At::At(s.x, s.y));
+        let size = |s: Option<Spot>, usual: (f32, f32)| own(s).map_or(usual, |s| (s.w, s.h));
         let main = spot("main");
         let mut out = vec![(
             "main".to_owned(),
@@ -547,7 +574,7 @@ impl Live {
                 title: format!("{} · Warble", a.name(u)),
                 size: size(s, (440.0, 248.0)),
                 min: (300.0, 169.0),
-                place: s.map_or(corner, |s| At::At(s.x, s.y)),
+                place: own(s).map_or(corner, |s| At::At(s.x, s.y)),
                 edges: Edges::Bare,
                 top: true,
                 through: p.through,
@@ -600,7 +627,10 @@ impl Program for App {
     }
 
     fn view(&mut self, window: &str, s: State) -> El<Self> {
-        self.dark_system = s.dark;
+        // On Linux the windows don't know it, and the desktop tells it by itself.
+        if !cfg!(target_os = "linux") {
+            self.dark_system = s.dark;
+        }
         match window.split_once(' ') {
             None if window == "main" => {
                 self.maximized = s.maximized;
@@ -671,15 +701,11 @@ impl Program for App {
         });
     }
 
-    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32)) {
-        let maximized = window == "main" && self.maximized;
+    fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool) {
         live!(self, l => {
             let s = l.kept.spots.entry(window.to_owned()).or_default();
-            if maximized {
-                s.maximized = true;
-            } else {
-                *s = Spot { x: at.0, y: at.1, w: size.0, h: size.1, maximized: false };
-            }
+            // Where it goes when it no longer fills the screen stays as it was.
+            *s = if maximized { Spot { maximized, ..*s } } else { Spot { x: at.0, y: at.1, w: size.0, h: size.1, maximized } };
             l.kept.dirty = true;
         });
     }
@@ -716,7 +742,14 @@ impl Program for App {
         if self.prefs.large { 1.15 } else { 1.0 }
     }
 
+    fn token(&mut self, window: &str) -> Option<String> {
+        self.token.take_if(|_| window == "main")
+    }
+
     fn done(&self) -> bool {
+        if self.quit && self.live.is_some() {
+            os::one::ending();
+        }
         self.quit
     }
 }

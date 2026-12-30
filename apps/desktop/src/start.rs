@@ -206,6 +206,11 @@ pub fn run(args: &[String]) -> i32 {
         Want::Open { quiet, link } => (quiet, link),
     };
     os::update::hooks();
+    // Started by the system, it may stand in one of the system's own folders, and that is where windows for choosing
+    // files would open. A folder that something stands in also can't be replaced on Windows.
+    if let Some(home) = std::env::home_dir() {
+        let _ = std::env::set_current_dir(home);
+    }
     if let Err(e) = std::fs::create_dir_all(&dir) {
         say(&t!("Warble can’t use its folder {folder}: {error}", folder = dir.display(), error = e));
         return 1;
@@ -215,7 +220,14 @@ pub fn run(args: &[String]) -> i32 {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    let Some(one) = os::one::start(&dir, &link) else { return 0 };
+    let one = match os::one::start(&dir, &link) {
+        os::one::Start::First(o) => o,
+        os::one::Start::Second => return 0,
+        os::one::Start::Stuck => {
+            say(&t!("Warble is running already, but it doesn’t answer. Close it, or restart this computer."));
+            return 1;
+        }
+    };
     Notebook::open(&dir);
     log::info!("{} {} on {}", os::NAME, crate::app::VERSION, os::name());
     if os::update::at_start(&dir, args) {
@@ -254,14 +266,17 @@ pub fn run(args: &[String]) -> i32 {
     let about = warble_ui::window::About { id: os::APP_ID, name: os::SCHEME, icon };
     let to_end = core.clone();
     let done = warble_ui::window::run(crate::sheet(), about, move |wake| {
-        if let Some(o) = one {
-            o.listen(wake.clone());
-        }
+        one.listen(wake.clone());
+        #[cfg(unix)]
+        os::one::end_in_order(wake.clone());
         if !link.is_empty() {
             os::tell(&wake, os::News::Link(link));
         }
         let system = System::start(wake.clone(), &dir);
-        App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake)
+        let mut a =
+            App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake);
+        a.token = os::one::token().filter(|_| !quiet);
+        a
     });
     match done {
         Ok(app) => {

@@ -7,7 +7,7 @@ use warble_ui::{Ask, El, On};
 
 use super::art::{Look, face_with, faces, ic, ic_w, room_face, wave};
 use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, pressed, who, window_buttons, with_key};
-use super::people::{bot_tag, note, open_person, room_items};
+use super::people::{bot_tag, note, open_person, reached, room_items};
 use super::tags::{Element, button, div, header, i as italic, main, nav, span};
 use super::{chat, settings, setup, streams};
 use crate::app::{App, Item, Net, Open, Os, Popup, Theme, VERSION, View, dm};
@@ -93,10 +93,7 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
         .kid(bot_tag(a, u, true))
         .kid(note(a, u, true))
         .kid(talk.then(|| speaking(a)))
-        .kid(
-            (me && a.share.is_some())
-                .then(|| span("").css("margin-right:2px;display:grid").kid(ic("monitor-up", 14.0))),
-        )
+        .kid((me && a.streams()).then(|| span("").css("margin-right:2px;display:grid").kid(ic("monitor-up", 14.0))))
         .kid(stream.map(|_| span("").css("width:18px;flex:none")));
     let row =
         div("rw keep").key(u.clone()).css("position:relative").kid(row).kid(stream.and_then(|_| watch_button(a, u)));
@@ -303,7 +300,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
         let answered = c.since.is_some();
         let p = a.person(&c.with);
         let id = dm(&c.with);
-        let sub = if answered { format!("{}, {} ms", p.how, p.ms) } else { t!("Calling") };
+        let sub = if answered { reached(p) } else { t!("Calling") };
         return Some(
             div("vcard")
                 .kid(
@@ -370,7 +367,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
                     .kid(conn),
             )
             .kid(share_button(a))
-            .kid(with_key(a, hang_up(t!("Leave voice"), t!("Leave")), "Ctrl+Shift+L"))
+            .kid(with_key(a, hang_up(t!("Leave voice"), t!("Leave")), a.key("Leave voice")))
             .kid(mic_row(a)),
     )
 }
@@ -402,7 +399,7 @@ pub fn share_button(a: &App) -> El<App> {
                 a.items(c, items, Open { up: true, ..Open::default() });
             })
         }
-        None => with_key(a, ib("monitor-up", t!("Share screen")), "Ctrl+Shift+S").click(|a, c| a.open_share(c)),
+        None => with_key(a, ib("monitor-up", t!("Share screen")), a.key("Share screen")).click(|a, c| a.open_share(c)),
     }
 }
 
@@ -499,7 +496,7 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
             let items = device_items(a, true);
             a.items(c, items, Open::default());
         });
-    let mic = if bad { mic } else { with_key(a, mic, "Ctrl+Shift+M") };
+    let mic = if bad { mic } else { with_key(a, mic, a.key("Mute")) };
     let ear =
         ib(if a.deaf { "headphone-off" } else { "headphones" }, if a.deaf { t!("Undeafen") } else { t!("Deafen") })
             .cls_if(a.deaf, "off")
@@ -509,7 +506,7 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
                 let items = device_items(a, false);
                 a.items(c, items, Open::default());
             });
-    let ear = with_key(a, ear, "Ctrl+Shift+D");
+    let ear = with_key(a, ear, a.key("Deafen"));
     let gear = with_key(a, ib("settings", t!("Settings")), "Ctrl+,")
         .cls_if(a.view == View::Settings, "on")
         .click(|a, _| if a.view == View::Settings { a.view = View::App } else { a.settings("profile") });
@@ -883,7 +880,7 @@ fn head(a: &App) -> Vec<El<App>> {
         return vec![title(a, &id), span("f1")];
     }
     let mine = a.voice.as_ref().is_some_and(|v| v.room == id);
-    let shown = a.live(&id).len() + usize::from(a.share.is_some() && mine);
+    let shown = a.live(&id).len() + usize::from(a.streams() && mine);
     let n = r.members.len();
     let sides: Vec<Id> = r.sides().cloned().collect();
     let (i1, i2) = (id.clone(), id.clone());
@@ -936,15 +933,15 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
             Some(at) => span("num").kid(lasted(a.now - at)),
             None => span("").kid(t!("Calling")),
         }),
-        None if !p.on => Some(span("").kid(t!("Last seen {when}", when = p.seen))),
+        None if !p.on => Some(span("").kid(a.last_seen(u))),
         None => Some(a.note_of(u)).filter(|n| !n.is_empty()).map(|n| span("").kid(n)),
     };
     out.extend(say.map(|s| span("t3 sm el").css("padding-left:3px").kid(s)));
     out.push(span("f1"));
     if p.on && p.bot.is_none() && !p.asked && a.net != Net::Off {
         if call.is_some() {
-            if a.share.is_some() || p.stream.is_some() {
-                out.push(live(a, usize::from(a.share.is_some()) + usize::from(p.stream.is_some())));
+            if a.streams() || p.stream.is_some() {
+                out.push(live(a, usize::from(a.streams()) + usize::from(p.stream.is_some())));
             }
         } else {
             let who = u.clone();
@@ -1023,8 +1020,9 @@ pub fn shell(a: &App) -> El<App> {
         let over = a.narrow && !a.rail;
         body = body.kid(side(a)).kid(over.then(|| div("cover").key("cover").on(On::Down, |a, _| a.rail = true)));
         body = match a.view {
-            View::Settings => body.kid(settings::settings(a).key("settings")),
-            View::Room => body.kid(settings::room_settings(a).key("room settings")),
+            // Each page scrolls by itself, so none opens where another one was left.
+            View::Settings => body.kid(settings::settings(a).key(format!("settings {}", a.tab))),
+            View::Room => body.kid(settings::room_settings(a).key(format!("room {} {}", a.room_set, a.room_tab))),
             _ => {
                 let streams = a.panel && (a.one || (a.wide && !a.watch.is_empty()));
                 let inside = match &*a.cur {

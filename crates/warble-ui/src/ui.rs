@@ -87,6 +87,8 @@ pub struct Ui<S> {
     /// Text dragged along with the pointer.
     pub carried: Option<String>,
     want_focus: Option<(String, bool)>,
+    /// The windows and menus that are open inside this one, and what had the keyboard before each of them.
+    over_all: Vec<(u64, Option<(u64, bool)>)>,
     /// What to scroll to, and whether it goes to the middle.
     want_scroll: Option<(String, bool)>,
     want_select: Option<(String, std::ops::Range<usize>)>,
@@ -118,6 +120,7 @@ impl<S> Ui<S> {
             next: std::cell::Cell::new(f64::INFINITY),
             carried: None,
             want_focus: None,
+            over_all: Vec::new(),
             want_scroll: None,
             want_select: None,
             want_then: Vec::new(),
@@ -144,6 +147,59 @@ impl<S> Ui<S> {
             self.place();
         }
         self.wishes(now);
+        self.hand_over(now);
+    }
+
+    /// A window or a menu that opens takes the keyboard, so that nothing is typed into what lies under it. When it
+    /// closes, what had the keyboard before gets it back.
+    fn hand_over(&mut self, now: f64) {
+        let nodes = &self.tree.nodes;
+        let open: Vec<(usize, u64)> = (0..nodes.len())
+            .filter(|&i| nodes[i].seen && nodes[i].takes_focus())
+            .filter(|&i| matches!(nodes[i].attr("role"), Some("dialog" | "menu")))
+            .map(|i| (i, nodes[i].id))
+            .collect();
+        for n in (0..self.over_all.len()).rev() {
+            if open.iter().any(|(_, id)| *id == self.over_all[n].0) {
+                continue;
+            }
+            let (_, back) = self.over_all.remove(n);
+            if self.focus.is_none()
+                && let Some((id, ring)) = back
+                && self.tree.index(id).is_some_and(|i| self.tree.nodes[i].takes_focus())
+            {
+                (self.focus, self.ring) = (Some(id), ring);
+            }
+        }
+        for (i, id) in open {
+            if self.over_all.iter().any(|(o, _)| *o == id) {
+                continue;
+            }
+            let was = self.focus.and_then(|f| self.tree.index(f));
+            self.over_all.push((id, was.map(|f| (self.tree.nodes[f].id, self.ring))));
+            if was.is_some_and(|f| self.is_in(f, i)) {
+                continue;
+            }
+            let first = (i..self.tree.nodes.len())
+                .find(|&n| self.tree.nodes[n].attr("data-first").is_some() && self.is_in(n, i));
+            let to = &self.tree.nodes[first.unwrap_or(i)];
+            (self.focus, self.ring) = (Some(to.id), false);
+            if let Some(e) = self.tree.keep.get_mut(&to.id).and_then(|k| k.edit.as_mut()) {
+                e.touched = now;
+            }
+        }
+    }
+
+    /// Whether one element is another one, or in it.
+    fn is_in(&self, what: usize, of: usize) -> bool {
+        let mut at = what as u32;
+        while at != NONE {
+            if at as usize == of {
+                return true;
+            }
+            at = self.tree.nodes[at as usize].parent;
+        }
+        false
     }
 
     /// The label of whatever the pointer rests on.
@@ -513,6 +569,10 @@ impl<S> Ui<S> {
             self.want_focus = Some((id.to_owned(), all));
             return false;
         };
+        // What only holds others together hands it on to the first of them.
+        let nodes = &self.tree.nodes;
+        let first = || (i + 1..nodes.len()).find(|n| nodes[*n].takes_focus() && self.is_in(*n, i));
+        let i = if nodes[i].takes_focus() { i } else { first().unwrap_or(i) };
         let id = self.tree.nodes[i].id;
         self.focus = Some(id);
         self.ring = false;
@@ -633,6 +693,19 @@ impl<S> Ui<S> {
         out
     }
 
+    /// Whether something under a point goes along with whatever pulls at it, such as a slider.
+    pub fn goes_along(&self, p: Point) -> bool {
+        let mut at = self.at(p).map_or(NONE, |i| i as u32);
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            if matches!(n.body, Body::Slider { .. }) || n.handler(On::Drag).is_some() {
+                return true;
+            }
+            at = n.parent;
+        }
+        false
+    }
+
     /// The topmost element under a point.
     pub fn at(&self, p: Point) -> Option<usize> {
         if self.tree.nodes.is_empty() {
@@ -674,7 +747,9 @@ impl<S> Ui<S> {
                 }
             }
         }
-        (n.seen && n.rect.has(p) && clip.has(p)).then_some(i)
+        // The box around a link that goes over two lines also holds words that aren't part of it.
+        let inline = n.style.display == crate::style::Display::Inline;
+        (n.seen && !inline && n.rect.has(p) && clip.has(p)).then_some(i)
     }
 
     fn path(&self, i: Option<usize>) -> Vec<u64> {
@@ -867,6 +942,8 @@ impl<S> Ui<S> {
                 self.with_edit(now, |e, _| e.pending.clear());
                 self.type_text(&t, state, now);
             }
+            // On Wayland, one comes after every picture, and mostly there is nothing in it.
+            Event::Pending(t) if self.pending() == Some(&*t) => {}
             Event::Pending(t) => {
                 self.with_edit(now, |e, _| e.pending = t);
                 self.stale = true;
@@ -1155,8 +1232,11 @@ impl<S> Ui<S> {
         self.ring = ring;
         self.dirty = true;
         if was != id {
-            self.tell_id(was, On::Blur, self.cx(now), state);
-            self.tell_id(id, On::Focus, self.cx(now), state);
+            for (id, what) in [(was, On::Blur), (id, On::Focus)] {
+                if let Some(i) = id.and_then(|id| self.tree.index(id)) {
+                    self.tell(i, what, self.cx(now), state);
+                }
+            }
         }
     }
 
@@ -1165,6 +1245,12 @@ impl<S> Ui<S> {
     fn field(&self) -> Option<usize> {
         let i = self.tree.index(self.focus?)?;
         self.tree.nodes[i].is_field().then_some(i)
+    }
+
+    /// What an input method has begun to write in the field that has the keyboard.
+    fn pending(&self) -> Option<&str> {
+        let n = &self.tree.nodes[self.field()?];
+        Some(&self.tree.keep.get(&n.id)?.edit.as_ref()?.pending)
     }
 
     /// Whether the keyboard goes into a text field, and where its caret is.
@@ -1289,12 +1375,28 @@ impl<S> Ui<S> {
         let picks = self.picks();
         let mut out = String::new();
         for (i, p, r) in picks {
-            let para = &self.tree.nodes[i].paras[p];
-            let whole: String = para.runs.iter().map(|r| if r.space.is_some() { "\u{a0}" } else { &*r.text }).collect();
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(whole.get(r).unwrap_or_default());
+            let mut at = 0;
+            for run in self.tree.nodes[i].paras[p].runs.iter() {
+                let Some((_, h, _)) = run.space else {
+                    let (from, to) = (r.start.max(at), r.end.min(at + run.text.len()));
+                    out.push_str(run.text.get(from.saturating_sub(at)..to.saturating_sub(at)).unwrap_or_default());
+                    at += run.text.len();
+                    continue;
+                };
+                // A box among the words, such as a small picture, goes by its name. One without a height is only room
+                // around something.
+                if h > 0.0 && r.start <= at && r.end > at {
+                    let n = &self.tree.nodes[run.node as usize];
+                    match n.attr("data-copy") {
+                        Some(t) => out.push_str(t),
+                        None => self.words(run.node as usize, true, &mut out),
+                    }
+                }
+                at += '\u{a0}'.len_utf8();
+            }
         }
         let out = out.replace('\u{a0}', " ");
         (!out.trim().is_empty()).then_some(out)
@@ -1341,7 +1443,8 @@ impl<S> Ui<S> {
                     self.tell(i, On::Click, cx, state);
                 }
             }
-            Key::Menu => {
+            // Many keyboards have no key for menus.
+            k if *k == Key::Menu || *k == Key::F(10) && p.mods.shift => {
                 if let Some(i) = self.focus.and_then(|f| self.tree.index(f)) {
                     let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
                     self.tell(i, On::Menu, cx, state);
@@ -1355,10 +1458,33 @@ impl<S> Ui<S> {
                     let cx = Cx { value: (value + by).clamp(min, max), keyboard: true, ..self.cx(now) };
                     self.ring = true;
                     self.tell(i, On::Input, cx, state);
+                } else {
+                    self.turn(matches!(p.key, Key::Left | Key::Up), state, now);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Picks the choice before or after the one that has the keyboard.
+    fn turn(&mut self, back: bool, state: &mut S, now: f64) {
+        let nodes = &self.tree.nodes;
+        let is = |i: usize, role| nodes[i].attr("role") == Some(role);
+        let Some(i) = self.focus.and_then(|f| self.tree.index(f)).filter(|&i| is(i, "radio")) else { return };
+        let mut group = i;
+        while !is(group, "radiogroup") {
+            match nodes[group].parent {
+                NONE => return,
+                up => group = up as usize,
+            }
+        }
+        let fine = |n: &usize| is(*n, "radio") && nodes[*n].takes_focus() && self.is_in(*n, group);
+        let all: Vec<usize> = (group..nodes.len()).filter(fine).collect();
+        let Some(at) = all.iter().position(|n| *n == i) else { return };
+        let to = all[(at + if back { all.len() - 1 } else { 1 }) % all.len()];
+        let cx = Cx { keyboard: true, pointer: nodes[to].rect.center(), ..self.cx(now) };
+        self.set_focus(Some(nodes[to].id), true, state, now);
+        self.tell(to, On::Click, cx, state);
     }
 
     fn edit_key(&mut self, p: &Press, state: &mut S, now: f64) -> bool {

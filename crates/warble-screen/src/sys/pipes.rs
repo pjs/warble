@@ -12,13 +12,14 @@ use std::sync::{Arc, mpsc};
 
 use pipewire as pw;
 use pw::spa;
+use spa::buffer::meta::{MetaVideoCrop, Metadata as _};
 use spa::param::ParamType;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use spa::param::format_utils::parse_format;
 use spa::param::video::{VideoFormat, VideoInfoRaw};
 use spa::pod::serialize::PodSerializer;
-use spa::pod::{Object, Pod, Value};
+use spa::pod::{Object, Pod, Property, Value};
 use spa::utils::{Direction, Fraction, Rectangle, SpaTypes};
 
 use crate::picture::Slot;
@@ -86,6 +87,14 @@ pub fn watch(remote: OwnedFd, node: u32, slot: Arc<Slot>) -> Res<Running> {
         };
         let stream = pw::stream::StreamRc::new(core.clone(), "Warble", props).map_err(say("PipeWire"))?;
         let ended = slot.clone();
+        let crop = pod(Object {
+            type_: SpaTypes::ObjectParamMeta.as_raw(),
+            id: ParamType::Meta.as_raw(),
+            properties: vec![
+                Property::new(spa::sys::SPA_PARAM_META_type, Value::Id(spa::utils::Id(MetaVideoCrop::META_TYPE))),
+                Property::new(spa::sys::SPA_PARAM_META_size, Value::Int(size_of::<MetaVideoCrop>() as i32)),
+            ],
+        })?;
         let listener = stream
             .add_local_listener_with_user_data(VideoInfoRaw::default())
             .state_changed(move |_, _, _, now| {
@@ -95,11 +104,16 @@ pub fn watch(remote: OwnedFd, node: u32, slot: Arc<Slot>) -> Res<Running> {
                     ended.end("closed");
                 }
             })
-            .param_changed(|_, info, id, param| {
+            .param_changed(move |stream, info, id, param| {
                 if let Some(p) = param.filter(|_| id == ParamType::Format.as_raw())
                     && matches!(parse_format(p), Ok((MediaType::Video, MediaSubtype::Raw)))
                 {
                     let _ = info.parse(p);
+                    if let Some(p) = Pod::from_bytes(&crop)
+                        && let Err(e) = stream.update_params(&mut [p])
+                    {
+                        tracing::debug!("the desktop won't say which part is the window: {e}");
+                    }
                 }
             })
             .process(move |stream, info| {
@@ -110,6 +124,13 @@ pub fn watch(remote: OwnedFd, node: u32, slot: Arc<Slot>) -> Res<Running> {
                 }
                 let Some(mut b) = newest else { return };
                 let (w, h) = (info.size().width, info.size().height);
+                // A window comes in a picture that can be as large as the screen, together with where in it the window is.
+                let part = b.find_meta::<MetaVideoCrop>().map(MetaVideoCrop::meta_region).filter(|r| r.is_valid());
+                let part = part.map_or((0, 0, w, h), |r| {
+                    let (at, size) = (r.position(), r.size());
+                    let (x, y) = (at.x.max(0) as u32, at.y.max(0) as u32);
+                    (x, y, size.width.min(w.saturating_sub(x)), size.height.min(h.saturating_sub(y)))
+                });
                 let red_first = matches!(info.format(), VideoFormat::RGBx | VideoFormat::RGBA);
                 let Some(d) = b.datas_mut().first_mut() else { return };
                 let (offset, size, stride) = (d.chunk().offset(), d.chunk().size(), d.chunk().stride());
@@ -119,10 +140,22 @@ pub fn watch(remote: OwnedFd, node: u32, slot: Arc<Slot>) -> Res<Running> {
                 }
                 let Some(data) = d.data() else { return };
                 let Some(data) = data.get(offset as usize..(offset + stride * h) as usize) else { return };
+                let (x, y, wide, high) = part;
+                if wide == 0 || high == 0 {
+                    return;
+                }
                 slot.put(|s| {
-                    (s.width, s.height, s.stride, s.red_first) = (w, h, stride, red_first);
+                    s.red_first = red_first;
                     s.data.clear();
-                    s.data.extend_from_slice(data);
+                    if part == (0, 0, w, h) {
+                        (s.width, s.height, s.stride) = (w, h, stride);
+                        s.data.extend_from_slice(data);
+                    } else {
+                        (s.width, s.height, s.stride) = (wide, high, wide * 4);
+                        for line in data.chunks_exact(stride as usize).skip(y as usize).take(high as usize) {
+                            s.data.extend_from_slice(&line[x as usize * 4..(x + wide) as usize * 4]);
+                        }
+                    }
                 });
             })
             .register()
@@ -215,16 +248,41 @@ fn same_game(a: u32, b: u32) -> bool {
     steam_game(a).is_some_and(|x| steam_game(b) == Some(x))
 }
 
-#[derive(Default)]
+/// A program that is connected to PipeWire.
+struct Client {
+    /// Which process it is, and what it calls itself. That takes a moment to find out.
+    is: Option<(Option<u32>, String)>,
+    _watch: Option<(pw::client::ClientListener, pw::client::Client)>,
+}
+
+/// Something that plays.
+struct Node {
+    client: Option<u32>,
+    pid: Option<u32>,
+    name: String,
+}
+
 struct Graph {
-    /// Those whose sound is taken.
-    nodes: HashMap<u32, ()>,
+    from: From,
+    nodes: HashMap<u32, Node>,
     /// Outputs: which node each belongs to, and which side it is.
     outs: HashMap<u32, (u32, String)>,
     /// Our own two inputs.
     ins: HashMap<u32, (u32, String)>,
     links: HashMap<(u32, u32), pw::link::Link>,
-    clients: HashMap<u32, (Option<u32>, String)>,
+    clients: HashMap<u32, Client>,
+}
+
+/// Which process it is. A program that uses the older PulseAudio isn't connected itself, but through a server that comes
+/// with PipeWire. Only what the program says about itself is right then. In a sandbox it is the other way around.
+fn process(p: &spa::utils::dict::DictRef) -> Option<u32> {
+    let number = |k: &str| p.get(k).and_then(|v| v.parse::<u32>().ok());
+    let says = number("application.process.id");
+    let is = number("pipewire.sec.pid").filter(|pid| {
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        says.is_none() || !name.trim().is_empty() && !name.contains("pulse")
+    });
+    is.or(says)
 }
 
 /// Sends the sound of some programs on, while they still play it themselves.
@@ -243,7 +301,7 @@ pub fn listen(from: From, mut hear: Hear) -> Res<Running> {
             *pw::keys::NODE_ALWAYS_PROCESS => "true",
         };
         let stream = pw::stream::StreamRc::new(core.clone(), "Warble", props).map_err(say("PipeWire"))?;
-        let graph = Rc::new(RefCell::new(Graph::default()));
+        let graph = Rc::new(RefCell::new(Graph::new(from)));
         let mut pcm: Vec<f32> = vec![];
         let (g, c) = (graph.clone(), core.clone());
         let sound = stream
@@ -279,26 +337,37 @@ pub fn listen(from: From, mut hear: Hear) -> Res<Running> {
         stream.connect(Direction::Input, None, flags, &mut params).map_err(say("PipeWire"))?;
 
         let (g, s, c) = (graph.clone(), stream.clone(), core.clone());
-        let gone = graph.clone();
+        let (gone, all) = (graph.clone(), registry.clone());
         let look = registry
             .add_listener_local()
             .global(move |o| {
                 let Some(p) = o.props else { return };
+                let me = Rc::downgrade(&g);
                 let g = &mut *g.borrow_mut();
                 let number = |k: &str| p.get(k).and_then(|v| v.parse::<u32>().ok());
                 let name = p.get("application.name").unwrap_or_default().to_string();
                 match o.type_ {
                     pw::types::ObjectType::Client => {
-                        let pid = number("application.process.id").or_else(|| number("pipewire.sec.pid"));
-                        g.clients.insert(o.id, (pid, name));
+                        // Only the answer to this holds everything that a program says about itself.
+                        let (id, s, c) = (o.id, s.clone(), c.clone());
+                        let told = move |i: &pw::client::ClientInfoRef| {
+                            let (Some(g), Some(p)) = (me.upgrade(), i.props()) else { return };
+                            let g = &mut *g.borrow_mut();
+                            if let Some(one) = g.clients.get_mut(&id) {
+                                one.is = Some((process(p), p.get("application.name").unwrap_or_default().to_string()));
+                                g.connect(s.node_id(), &c);
+                            }
+                        };
+                        let watch = all.bind::<pw::client::Client, _>(o);
+                        let watch = watch.map(|w| (w.add_listener_local().info(told).register(), w));
+                        let watch = watch.map_err(|e| tracing::debug!("a program in PipeWire: {e}")).ok();
+                        // Without an answer to wait for, this has to do.
+                        let is = watch.is_none().then(|| (process(p), name));
+                        g.clients.insert(o.id, Client { is, _watch: watch });
                     }
                     pw::types::ObjectType::Node if p.get("media.class") == Some("Stream/Output/Audio") => {
-                        let client = number("client.id").and_then(|c| g.clients.get(&c).cloned());
-                        let (pid, app) = client.unwrap_or_default();
-                        let pid = number("application.process.id").or(pid);
-                        if from.takes(pid, if name.is_empty() { &app } else { &name }) {
-                            g.nodes.insert(o.id, ());
-                        }
+                        let (client, pid) = (number("client.id"), number("application.process.id"));
+                        g.nodes.insert(o.id, Node { client, pid, name });
                     }
                     pw::types::ObjectType::Port => {
                         let Some(node) = number("node.id") else { return };
@@ -327,9 +396,26 @@ pub fn listen(from: From, mut hear: Hear) -> Res<Running> {
 }
 
 impl Graph {
+    fn new(from: From) -> Self {
+        let (nodes, outs, ins) = Default::default();
+        Self { from, nodes, outs, ins, links: HashMap::new(), clients: HashMap::new() }
+    }
+
+    /// Whether the sound of a node is to go along. While it isn't known whose it is, it doesn't.
+    fn takes(&self, node: u32) -> bool {
+        let Some(n) = self.nodes.get(&node) else { return false };
+        match n.client.and_then(|c| self.clients.get(&c)) {
+            Some(Client { is: None, .. }) => false,
+            Some(Client { is: Some((pid, app)), .. }) => {
+                self.from.takes(n.pid.or(*pid), if n.name.is_empty() { app } else { &n.name })
+            }
+            None => self.from.takes(n.pid, &n.name),
+        }
+    }
+
     fn connect(&mut self, own: u32, core: &pw::core::CoreRc) {
         for (out, (node, side)) in &self.outs {
-            if !self.nodes.contains_key(node) {
+            if !self.takes(*node) {
                 continue;
             }
             for (into, (to, ear)) in &self.ins {

@@ -12,7 +12,7 @@ use warble_core::api::{Notice, Showing};
 use warble_core::media::{Frame, Kind, Sink};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
-use warble_net::pretend::set_far;
+use warble_net::pretend::{set_cut, set_delay, set_far};
 
 /// Remembers what was heard.
 #[derive(Default)]
@@ -275,6 +275,113 @@ fn a_stream_that_the_host_passes_on() {
     far_from(&mut all, room, [(host + 1) % 3, host, (host + 2) % 3]);
 }
 
+/// Packets suddenly take longer, and it stays like that. That alone says nothing about how much fits through.
+#[test]
+fn a_way_that_gets_longer() {
+    let (mut all, room) = three_with_streams(Pc::person);
+    let (a, e) = (all[0].id(), ear(&all[2]));
+    let layers = vec![(960, 540, 30, 1500)];
+    all[0].send(Cmd::Show(Some(Showing { title: "Editor".into(), layers, ..Showing::default() })));
+    all[2].until("she sees that something is shown", |p| {
+        p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == a && t.shows.is_some())
+    });
+    all[2].send(Cmd::Watch { who: a, level: 0, plays: 0, on: true });
+    all[0].until("someone watches", |p| p.core.media().watched()[0].on);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(show(&all[0], 0, &[&e])[0] > 25);
+    set_delay(device(&all[0]), device(&all[2]), Duration::from_millis(300));
+    let seen = show(&all[0], 30, &[&e]);
+    assert!(seen[0] > 0, "it waits for room, but not for long");
+    let seen = show(&all[0], 60, &[&e]);
+    assert!(seen[0] > 25, "{seen:?} of 30");
+}
+
+/// Someone is gone for long enough that the others change the keys, and comes back without having noticed.
+#[test]
+fn a_cut() {
+    let (mut all, room) = three_with_streams(Pc::person);
+    let ids = all.each_ref().map(Pc::id);
+    let ears = all.each_ref().map(ear);
+    let [a, b, c] = all.each_ref().map(device);
+    [a, b].iter().for_each(|d| set_cut(*d, c, true));
+    all[..2].iter_mut().for_each(|p| in_voice(p, room, "", &ids[..2]));
+    in_voice(&mut all[2], room, "", &ids[2..]);
+    [a, b].iter().for_each(|d| set_cut(*d, c, false));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    std::thread::sleep(Duration::from_secs(1));
+    let heard = speak(&all[2], Kind::Voice, &[&ears[0], &ears[1]]);
+    assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
+    let heard = speak(&all[0], Kind::Voice, &[&ears[1], &ears[2]]);
+    assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
+}
+
+/// Waits until exactly one of them passes the call on, and says which one.
+fn host(all: &[Pc; 3], what: &str, ok: &dyn Fn(usize) -> bool) -> usize {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let hosts: Vec<usize> = (0..3).filter(|i| all[*i].core.media().is_host()).collect();
+        if hosts.len() == 1 && ok(hosts[0]) {
+            return hosts[0];
+        }
+        assert!(Instant::now() < until, "{what}: {hosts:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One good way out of two isn't enough if someone else has two.
+#[test]
+fn a_host_that_gets_through_to_fewer() {
+    let (all, _) = three_with_streams(Pc::person_in_crowd);
+    let first = host(&all, "one of them hosts", &|_| true);
+    let [x, y] = [1, 2].map(|n| (first + n) % 3);
+    set_delay(device(&all[first]), device(&all[x]), Duration::from_millis(300));
+    host(&all, "the one with two good ways hosts", &|h| h == y);
+    std::thread::sleep(Duration::from_secs(3));
+    host(&all, "it stays like that", &|h| h == y);
+    let ears = all.each_ref().map(ear);
+    let heard = speak(&all[x], Kind::Voice, &[&ears[first], &ears[y]]);
+    assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
+}
+
+/// Whoever passes everything on gets a poor line, so someone else takes over.
+#[test]
+fn a_host_with_a_poor_line() {
+    let (all, _) = three_with_streams(Pc::person_in_crowd);
+    let first = host(&all, "one of them hosts", &|_| true);
+    let [x, y] = [1, 2].map(|n| (first + n) % 3);
+    let ears = all.each_ref().map(ear);
+    for i in [x, y] {
+        set_delay(device(&all[first]), device(&all[i]), Duration::from_millis(300));
+    }
+    host(&all, "someone else hosts", &|h| h != first);
+    std::thread::sleep(Duration::from_secs(1));
+    let heard = speak(&all[x], Kind::Voice, &[&ears[first], &ears[y]]);
+    assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
+}
+
+/// Someone calls without ever having written, so the chat between the two begins with the call.
+#[test]
+fn a_first_call() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let link = alice.invite(room, true);
+    bob.join(&link);
+    let (a, b) = (alice.id(), bob.id());
+    alice.until("he is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    alice.send(Cmd::Call(b));
+    let start = std::time::Instant::now();
+    bob.hear("it rings", |e| matches!(e, Event::Ringing { who, on: true } if *who == a).then_some(()));
+    assert!(start.elapsed() < Duration::from_secs(5), "it took {:?}", start.elapsed());
+    bob.send(Cmd::PickUp { who: a, yes: true });
+    bob.hear("he is in", |e| matches!(e, Event::InCall(Some(_))).then_some(()));
+    let (ea, eb) = (ear(&alice), ear(&bob));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(speak(&alice, Kind::Voice, &[&eb])[0] > 90);
+    assert!(speak(&bob, Kind::Voice, &[&ea])[0] > 90);
+}
+
 #[test]
 fn a_call() {
     common::log();
@@ -312,6 +419,19 @@ fn a_call() {
     bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
     bob.send(Cmd::PickUp { who: a, yes: false });
     alice.hear("he doesn't want to", |e| matches!(e, Event::Missed { out: true, .. }).then_some(()));
+
+    // This time she hangs up again before he can answer.
+    alice.send(Cmd::Call(b));
+    bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+    alice.send(Cmd::LeaveVoice);
+    bob.hear("it was a missed call", |e| matches!(e, Event::Missed { out: false, .. }).then_some(()));
+    for p in [&mut alice, &mut bob] {
+        let other = if p.id() == a { b } else { a };
+        p.until("the chat says so", |p| {
+            let hung_up = |n: &Notice| matches!(n, Notice::HungUp { who } if *who == a);
+            p.chats[&other].msgs.iter().any(|m| m.notice.as_ref().is_some_and(hung_up))
+        });
+    }
 
     // And this time she is blocked while it rings.
     alice.send(Cmd::Call(b));

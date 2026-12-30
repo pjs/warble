@@ -4,7 +4,7 @@
 mod common;
 
 use common::Pc;
-use warble_core::api::{Attach, Have, Notice, Opens, Pick, RoomSet, Safe};
+use warble_core::api::{Attach, Have, Joining, Notice, Opens, Pick, RoomSet, Safe};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_sync::log::FileKind;
@@ -49,6 +49,41 @@ fn what_people_do_with_messages() {
         _ => None,
     });
     assert_eq!(n, 1);
+}
+
+#[test]
+fn what_nobody_gets_waits_for_nobody() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    alice.say(room, "just me");
+    alice.reads(room, "just me");
+    let link = alice.invite(room, false);
+    bob.join(&link);
+    // Long enough for a message to say what it waits for.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    alice.see();
+    assert_eq!(alice.reads(room, "just me").wait, None);
+    assert!(bob.msg(room, "just me").is_none());
+}
+
+#[test]
+fn asking_for_an_invite_again_makes_no_other() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lounge");
+    let secret = |l: &str| warble_core::links::RoomLink::read(l).map(|l| l.secret).unwrap();
+    let first = secret(&alice.invite(room, false));
+    assert_eq!(secret(&alice.invite(room, false)), first);
+    assert_ne!(secret(&alice.invite(room, true)), first);
+    let mut alice = alice.again();
+    assert_eq!(secret(&alice.invite(room, false)), first);
+    alice.until("two invites", |p| p.rooms[&room].invites.len() == 2);
+    let old: Vec<_> = alice.rooms[&room].invites.iter().filter(|i| !i.history).map(|i| i.id).collect();
+    alice.send(Cmd::TurnOff { room, invite: old[0] });
+    alice.until("it is off", |p| p.rooms[&room].invites.len() == 1);
+    assert_ne!(secret(&alice.invite(room, false)), first);
 }
 
 #[test]
@@ -132,8 +167,15 @@ fn asking_to_come_in() {
     let link = alice.invite(room, false);
     alice.say(room, "from before");
     alice.reads(room, "from before");
+    let b = bob.id();
+    let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
+    bob.send(Cmd::Join { link: link.clone() });
+    alice.until("he asks", asks);
+    bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting)).then_some(()));
+    bob.send(Cmd::StopJoining);
+    alice.until("he changed his mind", |p| !asks(p));
     bob.send(Cmd::Join { link });
-    alice.until("he asks", |p| p.rooms[&room].waiting.iter().any(|w| w.0 == bob.id()));
+    alice.until("he asks again", asks);
     bob.see();
     assert!(bob.rooms.get(&room).is_none_or(|r| !r.ready), "nobody let him in yet");
     alice.send(Cmd::LetIn { room, who: bob.id(), yes: true });
@@ -187,7 +229,10 @@ fn the_owner_goes() {
         Event::Words(w) => Some(w.join(" ")),
         _ => None,
     });
+    alice.send(Cmd::HandOver { room, who: bob.id(), words: common::secret(&words.replacen(' ', " not ", 1)) });
+    alice.hear("the words are wrong", |e| matches!(e, Event::Offered(false)).then_some(()));
     alice.send(Cmd::HandOver { room, who: bob.id(), words: common::secret(&words) });
+    alice.hear("they are right", |e| matches!(e, Event::Offered(true)).then_some(()));
     bob.until("it is offered", |p| p.rooms[&room].offer.is_some());
     bob.send(Cmd::TakeOver { room, yes: true });
     let b = bob.id();
@@ -320,4 +365,25 @@ fn what_the_chat_says_about_the_room() {
             n.len() == 3 && came(&n[2])
         });
     }
+}
+
+#[test]
+fn leaving_and_coming_back() {
+    let (mut alice, mut bob, room) = two(true);
+    bob.say(room, "one");
+    bob.say(room, "two");
+    alice.reads(room, "two");
+    let device = bob.me.as_ref().unwrap().device;
+    bob.send(Cmd::LeaveRoom { room, delete: true });
+    alice.until("he is gone", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bob.id()));
+    bob.until("the room is gone", |p| !p.rooms.contains_key(&room));
+    let link = alice.invite(room, true);
+    bob.join(&link);
+    bob.say(room, "three");
+    alice.reads(room, "three");
+    alice.say(room, "four");
+    bob.reads(room, "four");
+    // What he said before is there again, and he didn't need a new key for that.
+    bob.reads(room, "one");
+    assert_eq!(bob.me.as_ref().unwrap().device, device);
 }

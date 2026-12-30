@@ -89,7 +89,7 @@ fn pipe(user: &str) -> String {
 }
 
 /// The id Windows gave this user.
-fn user() -> Result<String, Error> {
+pub fn user() -> Result<String, Error> {
     // SAFETY: the buffer is as large as the system asked for, and both the token and the string are given back.
     unsafe {
         let mut token = HANDLE::default();

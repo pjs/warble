@@ -18,7 +18,7 @@ use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
 use crate::node::{End, Node, clock, cx};
 use crate::people::clean;
 use crate::wire::Want;
-use crate::{Res, files};
+use crate::{Fail, Res, files};
 
 /// How long the identity keys stay open once the lock was opened. It covers the thing that asked for it, no more.
 const OPEN: Duration = Duration::from_secs(60);
@@ -96,8 +96,8 @@ impl Node {
                 self.act(&room, Act::Set(s))?;
             }
             Cmd::Nick { room, name, face } => {
-                let old = self.places.get(&room).and_then(|p| p.room.profile(&self.me.id).cloned());
-                let old = old.filter(|p| p.nick).map_or(Icon::Letter, |p| p.face);
+                let old = self.places.get(&room).and_then(|p| p.room.nick(&self.me.id));
+                let old = old.map_or(Icon::Letter, |p| p.face.clone());
                 let face = self.icon(face, old)?;
                 if let Icon::File(f) = &face {
                     self.own_file(f)?;
@@ -113,13 +113,14 @@ impl Node {
                 self.act(&room, Act::Role { who, role })?;
             }
             Cmd::HandOver { room, who, words } => {
-                let m = Master::from_words(&words)?;
-                if m.person().id() != self.me.id {
-                    return Err("these are the words of someone else".into());
-                }
+                let Some(m) = Master::from_words(&words).ok().filter(|m| m.person().id() == self.me.id) else {
+                    self.tell(Event::Offered(false));
+                    return Ok(());
+                };
                 let epoch = self.places.get(&room).and_then(|p| p.room.epoch()).unwrap_or(Hash::ZERO);
                 let sig = m.recovery().sign(Use::Handover, &handing(&room, &epoch, &self.me.id, &who));
                 self.act(&room, Act::HandOver { to: who, sig: Box::new(sig) })?;
+                self.tell(Event::Offered(true));
             }
             Cmd::TakeOver { room, yes } => {
                 let offer = self.list(&room).and_then(|l| l.offer).ok_or("nobody offers this room")?;
@@ -249,7 +250,7 @@ impl Node {
             }
 
             Cmd::Voice { room, side } => self.join_voice(&room, side)?,
-            Cmd::LeaveVoice => self.leave_voice(),
+            Cmd::LeaveVoice => self.hang_up(),
             Cmd::Mute { mic, sound } => self.mute(mic, sound),
             Cmd::HearRoom(yes) => self.hear_room(yes),
             Cmd::OpenPort(yes) => self.net.open_port(yes),
@@ -347,7 +348,7 @@ impl Node {
         let mut members: Vec<(Hash, Role)> = l.members.iter().map(|(w, m)| (*w, m.role)).collect();
         members.sort_by_key(|(w, r)| (std::cmp::Reverse(*r), self.name_of(w).to_lowercase()));
         let nicks = l.members.keys().filter_map(|w| {
-            let n = p.room.profile(w).filter(|p| p.nick)?;
+            let n = p.room.nick(w)?;
             Some((*w, clean(&n.name, 32), n.face.clone()))
         });
         let waiting = l.waiting.iter().map(|(w, x)| (*w, x.member.by, x.member.joined, x.back));
@@ -359,7 +360,8 @@ impl Node {
             members,
             nicks: nicks.collect(),
             tell: self.tells(id),
-            voice: self.voice_view(id),
+            // From outside, nobody can tell who is talking.
+            voice: if inside { self.voice_view(id) } else { vec![] },
             waiting: if self.runs(id, &self.me.id) { waiting.collect() } else { vec![] },
             out: if inside { None } else { Some(l.gone.get(&self.me.id).map_or(self.me.id, |g| g.by)) },
             offer: l.offer.filter(|(_, _, to)| *to == self.me.id).map(|(_, from, _)| from),
@@ -391,18 +393,24 @@ impl Node {
     }
 
     pub fn remove_device(&mut self, d: &Hash) -> Res {
+        if *d == self.me.device {
+            return Err("this is the device you are using".into());
+        }
         let s = self.secrets()?;
         let card = DeviceGone { person: self.me.id, device: *d, made: self.now };
         let card = Signed::new(&s.key(), Use::Device, card);
-        for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let p = &self.places[&id];
+        // This person's own list comes first, because it decides about all others.
+        let own = self.account.own;
+        let mut done = Ok(());
+        for id in std::iter::once(own).chain(self.places.keys().copied().filter(|x| *x != own)).collect::<Vec<_>>() {
+            let Some(p) = self.places.get(&id) else { continue };
             if p.room.list().members.get(&self.me.id).is_some_and(|m| m.devices.contains_key(d)) {
                 let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == *d);
-                self.act(&id, Act::DeviceGone { card: card.clone(), last })?;
+                done = done.and(self.act(&id, Act::DeviceGone { card: card.clone(), last }).map(|_| ()));
             }
         }
         self.dirty.me = true;
-        Ok(())
+        done
     }
 
     fn new_address(&mut self) -> Res {
@@ -478,7 +486,7 @@ impl Node {
 
     /// After an old disk image came back, or two messages claim one place, this device goes on with a new key.
     pub fn needs_new_key(&mut self) -> Res {
-        if self.account.bot.is_some() {
+        if self.new_key {
             return Ok(());
         }
         let Ok(s) = self.secrets() else {
@@ -489,15 +497,19 @@ impl Node {
         let old = self.me.device;
         let mut account =
             Account::new(self.me.person.clone(), &s.key(), self.account.copy.clone(), &self.machine, self.now);
-        account.own = self.account.own;
+        (account.own, account.bot) = (self.account.own, self.account.bot);
         let gone = Signed::new(&s.key(), Use::Device, DeviceGone { person: self.me.id, device: old, made: self.now });
+        // First of all the new key is kept. From here on the old one may go, also from this person's own list.
+        self.store.together(|| {
+            account.save(&self.store)?;
+            Ok::<_, Fail>(self.store.set("begin again", &true)?)
+        })?;
+        self.new_key = true;
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let last = self.places[&id].room.last_of(&[self.me.id]).into_iter().find(|l| l.device == old);
             let _ = self.act(&id, Act::Device(Box::new(account.card.clone())));
-            let _ = self.act(&id, Act::DeviceGone { card: gone.clone(), last });
+            // Others may have more from the old key than this device does, and all of that still counts.
+            let _ = self.act(&id, Act::DeviceGone { card: gone.clone(), last: None });
         }
-        account.save(&self.store)?;
-        self.store.set("begin again", &true)?;
         self.again_soon();
         Ok(())
     }
@@ -538,6 +550,9 @@ impl Node {
                     tracing::debug!("this device can't be added: {e}");
                 }
             }
+        }
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            self.bring_devices(&id);
         }
         if let Ok(Some(m)) = self.store.get::<crate::own::Mine>("me again") {
             let _ = self.keep("me", Some(&m));

@@ -25,6 +25,10 @@ pub enum Cmd {
     AddWord(String),
     InstallTalkHelper,
     RemoveTalkHelper,
+    /// Lets the desktop show the shortcuts that it gave out.
+    OpenDeskKeys,
+    /// Asks the desktop for the shortcuts again, after it gave none.
+    AskKeys,
     /// Hides the window and keeps running.
     Hide,
 
@@ -37,8 +41,11 @@ pub enum Cmd {
     Face(Picked),
     /// Asks for the 24 words.
     Seed,
-    /// The words were written down. The passphrase locks them on this computer, where the system has no lock of its own.
+    /// The words were written down. The passphrase locks the identity on this computer, where the system has no lock of
+    /// its own.
     SeedSaved(Option<String>),
+    /// The same, with the system's own lock.
+    SeedLocked,
     Unlock(String),
     Recover(String),
     /// Signs in with the words that another device shows.
@@ -347,6 +354,8 @@ pub enum RoomSet {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BotSet {
     On(bool),
+    /// Turns it on for the first time, in these rooms.
+    Start(Vec<Id>),
     Rooms(Vec<Id>),
     Name(String),
     Remove,

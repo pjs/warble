@@ -19,6 +19,8 @@ pub use find::{Found, Kind, What};
 pub use picture::{Picture, Shot};
 pub use play::Player;
 pub use share::{Asked, Line, Look, News, Packet, Quality, Share, Shown};
+#[cfg(all(windows, feature = "capture"))]
+pub use sys::has_media_foundation;
 
 /// What can go wrong, in words for the log.
 pub type Res<T> = Result<T, String>;

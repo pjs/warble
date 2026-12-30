@@ -24,6 +24,11 @@ pub fn wrap(level: Level, end: bool) -> u8 {
     (u8::from(end) * END) | ((level as u8) << 1)
 }
 
+/// Whether a packet says that silence follows.
+pub fn ends(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|b| b & END != 0)
+}
+
 struct Packet {
     data: Vec<u8>,
     units: u32,

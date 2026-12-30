@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use warble_core::Cmd as Do;
 use warble_core::api::Showing;
@@ -33,6 +34,16 @@ pub struct Health {
     next: f64,
     bad: u32,
     good: u32,
+    /// It was said that it is this end.
+    said: bool,
+}
+
+/// A stream that the system is still asking about.
+pub struct Coming {
+    no: u64,
+    showing: Showing,
+    /// What it told before it was known to be on.
+    news: Vec<warble_screen::News>,
 }
 
 fn name_of(q: &str) -> Quality {
@@ -62,7 +73,8 @@ impl Live {
     // ---- the sound card ----
 
     pub fn start_sound(&mut self) {
-        let (voice, news) = match Voice::start(Settings::default()) {
+        let (voice, news) = match Voice::start(Settings::default(), Some(crate::os::data_dir().join("turned-down.txt")))
+        {
             Ok(v) => v,
             Err(e) => return log::error!("there is no sound: {e}"),
         };
@@ -127,18 +139,25 @@ impl Live {
         use warble_voice::News;
         match n {
             News::Devices { mics, speakers } => (a.mics, a.speakers) = (mics, speakers),
-            News::Unplugged { mic, now } => {
+            News::Unplugged { mic, was, now } => {
                 let list = if mic { &mut a.mics } else { &mut a.speakers };
                 if let Some(i) = list.iter().position(|d| *d == now) {
                     list.swap(0, i);
                 }
                 if a.voice.is_some() || a.call.is_some() {
-                    let gone = if mic { a.prefs.mic.clone() } else { a.prefs.speakers.clone() };
-                    a.unplugged(&gone, mic);
+                    if now.is_empty() {
+                        a.no_device(mic);
+                    } else {
+                        a.unplugged(&was, mic);
+                    }
                 }
             }
             News::Back { .. } => a.toasts.retain(|t| t.icon != Some("headphone-off")),
-            News::Blocked(yes) => a.mic_blocked = yes,
+            News::Blocked(yes) => {
+                if std::mem::replace(&mut a.mic_blocked, yes) && !yes {
+                    a.toast(t!("Your mic works again")).icon = Some("mic");
+                }
+            }
             News::TalksMuted => {
                 let warn = a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
                 if warn && !a.talking_muted {
@@ -392,6 +411,9 @@ impl Live {
         let look = (front && a.dlg.is_none()).then_some(&a.cur).and_then(|c| self.ids.hash(c));
         if look != self.said.look {
             self.said.look = look;
+            if look.is_some() {
+                self.system.read(&a.cur);
+            }
             self.send(Do::Look(look));
         }
         for (id, c) in &a.chats {
@@ -411,7 +433,8 @@ impl Live {
     // ---- who talks ----
 
     pub fn next_beat(&self, a: &App) -> f64 {
-        if a.voice.is_some() || a.call.is_some() || a.mic_test.is_some() || !self.clips.is_empty() {
+        let plays = |p: &Play| !p.paused || p.jump.is_some_and(|(_, since)| since.is_finite());
+        if a.voice.is_some() || a.call.is_some() || a.mic_test.is_some() || a.playing.values().any(plays) {
             self.beat
         } else {
             f64::INFINITY
@@ -425,12 +448,25 @@ impl Live {
         }
         self.beat = a.now + BEAT;
         let mut changed = false;
+        let mut jumps = vec![];
         for (k, c) in &self.clips {
             if let Some(p) = a.playing.get_mut(k) {
+                if let Some((to, since)) = p.jump {
+                    // The slider has to rest for a moment, because every jump starts anew.
+                    if a.now - since > 0.15 {
+                        p.jump = Some((to, f64::INFINITY));
+                        c.pause(true);
+                        jumps.push((k.clone(), p.chat.clone(), to));
+                    }
+                    continue;
+                }
                 let at = c.at();
                 changed |= (at * 4.0) as i64 != (p.at * 4.0) as i64;
                 p.at = at;
             }
+        }
+        for ((msg, at), chat, to) in jumps {
+            self.start_clip(a, &chat, &msg, at, to);
         }
         let (Some(voice), Some(phone)) = (&self.voice, &self.phone) else { return changed };
         let level = voice.level();
@@ -467,16 +503,25 @@ impl Live {
         if a.now >= self.health.next {
             self.health.next = a.now + 4.0;
             let all: Vec<_> = voice.mixer().health().into_iter().filter(|(_, h)| h.came + h.lost > 60).collect();
-            let bad = all.iter().filter(|(_, h)| f64::from(h.lost) > f64::from(h.came + h.lost) * 0.12).count();
-            // Only when most of them arrive badly is it this end that can't keep up.
-            if !all.is_empty() && bad * 2 > all.len() {
+            let poor = |h: &warble_voice::jitter::Health| f64::from(h.lost) > f64::from(h.came + h.lost) * 0.12;
+            let all: Vec<(Hash, bool)> = all.into_iter().map(|(d, h)| (Hash(d), poor(&h))).collect();
+            // One of them alone may have a poor line themselves.
+            if !all.is_empty() && all.iter().filter(|(_, bad)| *bad).count() * 2 > all.len() {
                 (self.health.bad, self.health.good) = (self.health.bad + 1, 0);
             } else {
                 (self.health.bad, self.health.good) = (0, self.health.good + 1);
             }
-            if self.health.bad == 3 && !a.slow {
-                a.struggling();
-                changed = true;
+            if self.health.bad >= 3 {
+                changed |= !a.slow;
+                a.slow = true;
+                if !self.health.said && self.core.media().is_own_line(&all) {
+                    self.health.said = true;
+                    a.struggling();
+                    changed = true;
+                }
+            }
+            if self.health.good >= 5 {
+                self.health.said = false;
             }
             if self.health.good >= 5 && a.slow {
                 a.slow = false;
@@ -542,7 +587,6 @@ impl Live {
     }
 
     pub fn start_share(&mut self, a: &App, id: String, sound: bool, quality: &str) {
-        self.share = None;
         let of = a.sources.iter().find(|s| s.id == id);
         let kind = match of.map(|s| s.kind) {
             Some(Source::Game) => warble_screen::Kind::Game,
@@ -550,15 +594,18 @@ impl Live {
             _ => warble_screen::Kind::Window,
         };
         let (title, game) = of.map_or((String::new(), false), |s| (s.title.clone(), s.kind == Source::Game));
-        self.showing = Some(Showing { title, game, sound, ..Showing::default() });
         let Some(phone) = self.phone.clone() else { return };
-        let (hub, quality) = (self.core.media().clone(), name_of(quality));
-        let cursor = a.prefs.stream_cursor;
+        let no = self.coming.as_ref().map_or(self.shared, |c| c.no) + 1;
+        let showing = Showing { title, game, sound, ..Showing::default() };
+        self.coming = Some(Coming { no, showing, news: vec![] });
+        let on = Arc::new(AtomicBool::new(false));
+        let out = Arc::new(Out { hub: self.core.media().clone(), on: on.clone() });
+        let (quality, cursor) = (name_of(quality), a.prefs.stream_cursor);
         let (news, heard) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
         let _ = std::thread::Builder::new().name("share news".into()).spawn(move || {
             for n in heard {
-                wake.wake(Wake::Share(n));
+                wake.wake(Wake::Share(no, n));
             }
         });
         // The system may ask for permission, or let the person pick, so this can take a while.
@@ -568,20 +615,34 @@ impl Live {
                     return Err(None);
                 }
                 let w = warble_screen::What { id: &id, kind, quality, sound, cursor };
-                Share::start(w, Arc::new(Out(hub)), phone, news).map_err(|e| Some(e.to_string()))
+                Share::start(w, out, phone, news).map_err(|e| Some(e.to_string()))
             },
-            |l, a, r| match r {
-                Ok(s) if a.share.is_some() => {
-                    s.hold(a.shows_secret());
-                    l.share = Some(s);
-                }
-                Ok(_) => {}
-                Err(why) => {
-                    if let Some(w) = why {
-                        log::warn!("the screen can't be shared: {w}");
+            move |l, a, r| {
+                // Something else was picked since then.
+                let Some(c) = l.coming.take_if(|c| c.no == no) else { return };
+                match r {
+                    Ok(s) => {
+                        if let Some(stream) = a.next_share.take() {
+                            a.share = Some(crate::app::Share { stream, asking: false });
+                        }
+                        let Some(of) = &mut a.share else { return };
+                        of.asking = false;
+                        s.hold(a.shows_secret());
+                        // The one before ends first, so that the two never go out together.
+                        l.share = None;
+                        (l.share, l.shared, l.showing) = (Some(s), no, Some(c.showing));
+                        on.store(true, Relaxed);
+                        c.news.into_iter().for_each(|n| l.on_share(a, no, n));
                     }
-                    l.showing = None;
-                    a.wishes.push(crate::app::act(App::screen_refused));
+                    Err(why) => {
+                        if let Some(w) = why {
+                            log::warn!("the screen can't be shared: {w}");
+                        }
+                        // What was shared before still is.
+                        if a.next_share.take().is_none() {
+                            a.wishes.push(crate::app::act(App::screen_refused));
+                        }
+                    }
                 }
             },
         );
@@ -607,7 +668,13 @@ impl Live {
         }
     }
 
-    pub fn on_share(&mut self, a: &mut App, n: warble_screen::News) {
+    pub fn on_share(&mut self, a: &mut App, no: u64, n: warble_screen::News) {
+        if let Some(c) = self.coming.as_mut().filter(|c| c.no == no) {
+            return c.news.push(n);
+        }
+        if no != self.shared {
+            return;
+        }
         match n {
             warble_screen::News::Sizes(l) => {
                 let Some(s) = &mut self.showing else { return };
@@ -630,7 +697,9 @@ impl Live {
             }
             warble_screen::News::Ended(why) => {
                 log::info!("the share ended: {why}");
-                if a.share.is_some() {
+                if let Some(stream) = a.next_share.take() {
+                    a.share = Some(crate::app::Share { stream, asking: true });
+                } else if a.share.is_some() {
                     a.stop_share();
                     a.toast(t!("Your screen isn’t shared any more")).icon = Some("monitor-x");
                 }
@@ -643,10 +712,16 @@ impl Live {
 
     pub fn play_clip(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize, on: bool) {
         let key = (msg.clone(), at);
-        self.clips.remove(&key);
-        if !on {
-            return;
+        if let Some(c) = self.clips.get(&key) {
+            return c.pause(!on);
         }
+        if on {
+            self.start_clip(a, chat, msg, at, 0.0);
+        }
+    }
+
+    fn start_clip(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize, from: f64) {
+        let key = (msg.clone(), at);
         let Some((_, f, have)) = self.file_ref(chat, msg, at) else {
             a.playing.remove(&key);
             // A link with a video plays in its site's own player.
@@ -663,7 +738,7 @@ impl Live {
             move || {
                 let r = warble_core::Reader::open(&dir, &f).map_err(|e| log::warn!("a clip is gone: {e}")).ok()?;
                 let of = Arc::new(super::pictures::Sealed(r));
-                let c = Clip::start(&opener, of, 0.0, Box::new(Loud(voice.feed())));
+                let c = Clip::start(&opener, of, from, Box::new(Loud(voice.feed())));
                 let c = Arc::new(c.map_err(|e| log::warn!("a clip can't be played: {e:?}")).ok()?);
                 let weak = Arc::downgrade(&c);
                 let _ = std::thread::Builder::new().name("clip".into()).spawn(move || {
@@ -685,8 +760,11 @@ impl Live {
                     a.toast(t!("This file can’t be played")).icon = Some("circle-alert");
                     return;
                 };
-                if a.playing.contains_key(&key) {
-                    a.playing.insert(key.clone(), Play { at: 0.0, video: Some(Arc::new(Film(c.clone()))) });
+                if let Some(p) = a.playing.get_mut(&key) {
+                    c.pause(p.paused);
+                    // The slider may have moved again since then.
+                    p.jump.take_if(|(_, since)| since.is_infinite());
+                    p.video = Some(Arc::new(Film(c.clone())));
                     l.clips.insert(key, c);
                 }
             },

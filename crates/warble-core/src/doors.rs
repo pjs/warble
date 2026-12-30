@@ -22,7 +22,7 @@ use warble_crypto::{Hash, pack, random, seal, unpack};
 use warble_net::{Door, Here, Net, Talk};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
 use warble_sync::log::{Contact, Named, Profile, What};
-use warble_sync::members::{Act, Icon, InviteCard, Joining as Newcomer, Kind, SignedChange, joining};
+use warble_sync::members::{Act, Icon, InviteCard, Joining as Newcomer, Kind, SignedChange, joining, taking_back};
 use warble_sync::room::Room;
 use warble_sync::store::{OpKind, Store};
 
@@ -35,9 +35,12 @@ use crate::people::clean;
 use crate::{Config, Fail, Res, files};
 
 /// An invite works for a week.
-const WEEK: i64 = 7 * 86_400_000;
+const WEEK: i64 = 7 * DAY;
+const DAY: i64 = 86_400_000;
 /// A code for a new device works for five minutes.
 const CODE: i64 = 5 * 60_000;
+/// How long a new device looks for the one that shows the words.
+const FIND: Duration = Duration::from_secs(45);
 /// How many message requests wait at once.
 const REQUESTS: usize = 50;
 /// How many spare contacts each device leaves in a room.
@@ -95,6 +98,8 @@ struct Asks {
     /// Signed for the invite, or only the device if its person is in the room already.
     joining: Box<Newcomer>,
     here: Here,
+    /// They don't want to come in any more: since when, and signed.
+    not: Option<(i64, Signature)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,6 +265,10 @@ pub struct Doors {
     opening: HashSet<[u8; 32]>,
     code: Option<Code>,
     joining: Option<(RoomLink, AbortHandle)>,
+    /// The room has the request and hasn't answered yet.
+    waits: bool,
+    /// The rooms that still have to hear that someone doesn't wait any more.
+    taking_back: HashMap<Hash, AbortHandle>,
     talks: JoinSet<()>,
     writing: HashMap<Hash, AbortHandle>,
     back: Option<Instant>,
@@ -514,7 +523,25 @@ impl Node {
         Ok(())
     }
 
+    /// The last invite of this kind that was made here, if it is less than a day old and still works.
+    fn last_invite(&self, room: &Hash, history: bool) -> Option<RoomLink> {
+        let l = self.store.get::<RoomLink>(&made(room, history)).ok()??;
+        let list = self.list(room)?;
+        let i = list.invites.get(&RoomLink::id(&l.secret))?;
+        let fresh = l.until > clock() + WEEK - DAY;
+        (fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
+    }
+
+    /// Makes an invite. Whoever asks again a little later gets the same one.
     pub fn invite(&mut self, room: &Hash, history: bool) -> Res {
+        if let Some(l) = self.last_invite(room, history)
+            && let Some(address) = l.doors.first().copied()
+        {
+            self.store.set(&format!("link {}", hex(&address)), &l)?;
+            self.refresh_doors();
+            self.door_is_open(&address);
+            return Ok(());
+        }
         let p = self.places.get(room).ok_or("there is no such room")?;
         let secret: [u8; 32] = random();
         let answer: [u8; 32] = random();
@@ -552,6 +579,7 @@ impl Node {
             doors: contacts.iter().map(|c| c.address).collect(),
         };
         self.store.set(&format!("link {}", hex(&contacts[0].address)), &link)?;
+        self.store.set(&made(room, history), &link)?;
         self.refresh_doors();
         Ok(())
     }
@@ -612,14 +640,45 @@ impl Node {
 
     pub fn stop_joining(&mut self) {
         let _ = self.store.unset("joining");
-        if let Some((_, t)) = self.doors.joining.take() {
+        if let Some((link, t)) = self.doors.joining.take() {
             t.abort();
+            if std::mem::take(&mut self.doors.waits) {
+                self.say_no_more(link);
+            }
         }
+    }
+
+    /// Tells the room that this person doesn't wait any more, or someone would let them in after all.
+    fn say_no_more(&mut self, link: RoomLink) {
+        let (net, jobs, room) = (self.net.clone(), self.jobs.clone(), link.room);
+        let public = self.outside;
+        let task = tokio::spawn(async move {
+            let mut wait = 3.0f32;
+            while link.until > clock() {
+                match go_in(&net, &jobs, &link, public, true).await {
+                    Ok(Some(Joining::In(room))) => {
+                        // Someone was faster.
+                        jobs.run(move |n| n.tell(Event::Joining(Joining::In(room))));
+                        return;
+                    }
+                    Ok(Some(_)) => return,
+                    Ok(None) => {}
+                    Err(e) => debug!("nobody heard it yet: {e}"),
+                }
+                tokio::time::sleep(Duration::from_secs_f32(wait)).await;
+                wait = (wait * 1.5).min(300.0);
+            }
+        });
+        self.doors.taking_back.insert(room, task.abort_handle());
     }
 
     fn go_in(&mut self, link: RoomLink) {
         let (net, jobs, l) = (self.net.clone(), self.jobs.clone(), link.clone());
         let public = self.outside;
+        self.doors.waits = false;
+        if let Some(t) = self.doors.taking_back.remove(&link.room) {
+            t.abort();
+        }
         self.tell(Event::Joining(Joining::Looking));
         let task = tokio::spawn(async move {
             let mut wait = 3.0f32;
@@ -628,7 +687,7 @@ impl Node {
                     jobs.run(|n| n.joined(Joining::Expired));
                     return;
                 }
-                match go_in(&net, &jobs, &l, public).await {
+                match go_in(&net, &jobs, &l, public, false).await {
                     Ok(Some(end)) => {
                         jobs.run(move |n| n.joined(end));
                         return;
@@ -647,6 +706,17 @@ impl Node {
         self.doors.joining = None;
         let _ = self.store.unset("joining");
         self.tell(Event::Joining(end));
+    }
+
+    /// What everyone in a room is called, from someone who was there before.
+    pub fn take_names(&mut self, room: &Hash, names: Vec<Signed<Named>>) -> Res {
+        let cx = cx!(self);
+        let names = self.places.get_mut(room).ok_or("there is no such chat")?.room.take_names(cx, names)?;
+        for (who, p) in names {
+            self.want_icon(&p.face, &who, room)?;
+            self.dirty.people.insert(who);
+        }
+        Ok(())
     }
 
     /// Takes in the room that a door led to.
@@ -668,17 +738,10 @@ impl Node {
             }
             self.add_place(r);
         }
-        let cx = cx!(self);
-        let names = self.places.get_mut(room).ok_or("there is no such chat")?.room.take_names(cx, w.names)?;
-        for (who, p) in names {
-            self.want_icon(&p.face, &who, room)?;
-            self.dirty.people.insert(who);
-        }
+        self.take_names(room, w.names)?;
         self.keep::<bool>(&format!("left/{}", room.hex()), None)?;
         self.keep(&format!("room/{}", room.hex()), Some(&true))?;
-        for c in self.own_cards() {
-            let _ = self.act(room, Act::Device(Box::new(c)));
-        }
+        self.bring_devices(room);
         self.refresh_now();
         for (d, here) in w.near {
             self.net.hint(&d, here);
@@ -739,6 +802,11 @@ impl Node {
             if !m.devices.contains_key(&device) {
                 self.act(&k.room, Act::Device(Box::new(a.joining.device.clone())))?;
             }
+        } else if let Some((made, sig)) = &a.not {
+            if list.waiting.contains_key(&who) {
+                self.act(&k.room, Act::TakeBack { who, device, made: *made, sig: sig.clone() })?;
+            }
+            return Ok(Reply::No(State::Off));
         } else if first
             && !list.waiting.contains_key(&who)
             && let Err(e) = self.act(&k.room, Act::Join(a.joining.clone()))
@@ -1095,6 +1163,11 @@ impl Node {
     }
 }
 
+/// Where the last invite of each kind is kept.
+fn made(room: &Hash, history: bool) -> String {
+    format!("made {} {history}", hex(&room.0))
+}
+
 fn hex(b: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(b)
 }
@@ -1245,7 +1318,9 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
 // ---- talks, seen from outside ----
 
 /// Tries every door of an invite. Gives how it ended, or nothing if it has to be tried again.
-async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool) -> Res<Option<Joining>> {
+///
+/// With `not`, it says that this person doesn't want to come in any more.
+async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) -> Res<Option<Joining>> {
     let id = RoomLink::id(&l.secret);
     let mut tries = JoinSet::new();
     for (i, door) in l.doors.iter().copied().enumerate() {
@@ -1319,6 +1394,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool) -> Res<Option
                 consent: n.me.key.sign(Use::Join, &what),
             }),
             here: n.here(),
+            not: not.then(|| (made, n.me.key.sign(Use::Join, &taking_back(&room, &n.me.id, made)))),
         }
     });
     let asks = asks.await?;
@@ -1338,7 +1414,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool) -> Res<Option
                 }));
             }
             Reply::Waits => {
-                jobs.run(|n| n.tell(Event::Joining(Joining::Waiting)));
+                jobs.run(|n| {
+                    n.doors.waits = true;
+                    n.tell(Event::Joining(Joining::Waiting));
+                });
                 wait = Duration::from_secs(86_400);
             }
             Reply::No(s) => return Ok(Some(no(s))),
@@ -1451,11 +1530,17 @@ pub async fn hall(
                 Ok(false)
             }
             Some(Cmd::LinkHere(words)) => {
-                linking = Some(tokio::spawn(link_here(c.machine.clone(), c.outside, words, out.clone())));
+                let new = tokio::spawn(link_here(c.machine.clone(), c.outside, words, out.clone()));
+                if let Some(old) = linking.replace(new) {
+                    old.abort();
+                }
                 Ok(false)
             }
             Some(Cmd::RunBot(code)) => {
-                linking = Some(tokio::spawn(run_bot(c.machine.clone(), c.outside, code, out.clone())));
+                let new = tokio::spawn(run_bot(c.machine.clone(), c.outside, code, out.clone()));
+                if let Some(old) = linking.replace(new) {
+                    old.abort();
+                }
                 Ok(false)
             }
             Some(Cmd::StopLinking) => {
@@ -1544,9 +1629,9 @@ impl Found {
     }
 }
 
-async fn meet_at(secret: &LinkSecret, outside: bool) -> Res<Talk> {
+async fn meet_at(secret: &LinkSecret, outside: bool, patience: Duration) -> Res<Talk> {
     let door = warble_net::address_of(&secret.address());
-    let until = Instant::now() + Duration::from_millis(CODE as u64);
+    let until = Instant::now() + patience;
     loop {
         match warble_net::knock_early(door, outside, TURN).await {
             Ok(mut t) => {
@@ -1564,7 +1649,8 @@ async fn meet_at(secret: &LinkSecret, outside: bool) -> Res<Talk> {
 
 async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
     let secret = LinkSecret::from_words(&words)?;
-    let mut t = meet_at(&secret, outside).await?;
+    // The other device shows the words already, so it is there, or they are wrong.
+    let mut t = meet_at(&secret, outside, FIND).await?;
     let (digits, key) = pair_up(&mut t, secret.key()).await?;
     let _ = out.send(Event::Linking(Linking::Show(digits)));
     let b = t.hear(BIG, Duration::from_millis(CODE as u64)).await?;
@@ -1581,7 +1667,7 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
 
 async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
     let secret = LinkSecret::from_code(&code)?;
-    let mut t = meet_at(&secret, outside).await?;
+    let mut t = meet_at(&secret, outside, Duration::from_millis(CODE as u64)).await?;
     let (_, key) = pair_up(&mut t, secret.key()).await?;
     let _ = out.send(Event::Bots(crate::bots::Tell::Waiting));
     let master = Master::new();

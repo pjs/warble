@@ -31,6 +31,7 @@ impl Live {
     pub fn heard(&mut self, a: &mut App, e: Event) {
         match e {
             Event::Fresh => self.fresh(a),
+            Event::TakenOff => self.said.taken_off = true,
             Event::Me(v) => {
                 self.on_me(a, &v);
                 self.system.look_nearby();
@@ -51,7 +52,13 @@ impl Live {
             }
             Event::Chat(v) => self.on_chat(a, *v),
             Event::Requests(l) => self.on_requests(a, l),
-            Event::Words(w) => a.seed = w.into_iter().map(str::to_owned).collect(),
+            Event::Words(w) => {
+                a.seed = w.into_iter().map(str::to_owned).collect();
+                if std::mem::take(&mut self.renewing) {
+                    a.toast(t!("Your identity was reset")).icon = Some("shield-check");
+                    a.wishes.push(act(|a, c| a.ask(c, Dlg::recovery(None))));
+                }
+            }
             Event::Unlocked(yes) => a.wishes.push(act(move |a, c| a.unlocked(c, yes))),
             Event::NeedsLock => {
                 // The lock closed again in the meantime, so it asks once more and then does the same.
@@ -160,6 +167,7 @@ impl Live {
             Event::Exported(false) => a.toast(t!("The backup couldn’t be saved")).icon = Some("circle-alert"),
             Event::Restored(r) => self.on_restored(a, r),
             Event::RelayWorks(yes) => {
+                a.testing = false;
                 if yes {
                     a.toast(t!("Your relay works")).icon = Some("circle-check");
                 } else {
@@ -170,7 +178,9 @@ impl Live {
                 a.safety.insert(self.ids.person(&who), number);
             }
             Event::Bots(t) => self.on_bots(a, t),
+            Event::Offered(yes) => a.offered(yes),
             Event::Refused(why) => {
+                self.renewing = false;
                 log::warn!("refused: {why}");
                 a.toast(plain(&why)).icon = Some("circle-alert");
             }
@@ -188,6 +198,7 @@ impl Live {
         self.people.clear();
         self.strangers.clear();
         self.kept.order.clear();
+        self.kept.last.clear();
         let step = a.step;
         *a = App {
             os: a.os,
@@ -203,6 +214,7 @@ impl Live {
             speakers: std::mem::take(&mut a.speakers),
             talk_commands: a.talk_commands,
             no_stream_sound: a.no_stream_sound,
+            desk_keys: a.desk_keys.clone(),
             spelled: std::mem::take(&mut a.spelled),
             helper: a.helper,
             admin: a.admin,
@@ -215,6 +227,11 @@ impl Live {
         };
         if left {
             a.step = Step::Start;
+        }
+        if std::mem::take(&mut self.said.taken_off) {
+            let t = a.toast(t!("This {pc} was signed out", pc = a.os.pc()));
+            (t.icon, t.until) = (Some("log-out"), None);
+            t.more = t!("Another of your devices removed it.");
         }
     }
 
@@ -272,9 +289,11 @@ impl Live {
                     a.asks.push(Ask::Focus("first".into(), false));
                 }
             }
+            // It may have been stopped just now.
+            Linking::Show(_) if !a.filled.asking => {}
             Linking::Show(d) => {
                 a.filled.digits = d;
-                a.filled.wrong = None;
+                a.filled.asking = false;
                 a.step = Step::Digits;
             }
             Linking::Done(name) => {
@@ -297,9 +316,16 @@ impl Live {
             }
             Linking::Failed if setup => {
                 a.filled.asking = false;
-                a.filled.wrong = Some(t!("Your other device can’t be reached. Get a new code and try again."));
+                a.filled.wrong = Some(if a.step == Step::Words {
+                    t!("Your other device can’t be found. Check the words, or get a new code there.")
+                } else {
+                    t!("Your other device can’t be reached. Get a new code and try again.")
+                });
                 if a.step == Step::Digits {
                     a.step = Step::Words;
+                }
+                if a.step == Step::Words {
+                    a.asks.push(Ask::Focus("first".into(), true));
                 }
             }
             Linking::Wrong => dlg!(a, Dlg::LinkDevice { step, .. } => *step = 2),
@@ -354,13 +380,10 @@ impl Live {
     fn on_dm_info(&mut self, a: &mut App, r: Result<api::DmInfo, &'static str>) {
         let i = match r {
             Ok(i) => i,
+            Err("own") => return a.bad_invite(t!("That’s your own link. Send it to someone else.")),
             Err(_) => return a.bad_invite(t!("That link doesn’t work any more.")),
         };
         let u = self.ids.person(&i.who);
-        if &*u == ME {
-            a.toast(t!("That’s your own link"));
-            return;
-        }
         if i.known {
             self.send(Do::Direct(i.who));
         } else {
@@ -405,7 +428,17 @@ impl Live {
             }
             Joining::In(room) => {
                 a.waiting = None;
-                self.goto = Some(room);
+                let id = self.ids.chat(&room);
+                // After a restart only the room itself knows what it is called.
+                let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
+                if here {
+                    self.goto = Some(room);
+                } else if !self.making && !name.is_empty() {
+                    // Whoever let you in took a while, and you are doing something else by now.
+                    let t = a.toast(t!("You’re in {room} now", room = name));
+                    t.icon = Some("circle-check");
+                    t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
+                }
                 if let Some((name, face)) = self.join.take().and_then(|j| j.nick) {
                     self.away(
                         {
@@ -426,7 +459,7 @@ impl Live {
                 if here {
                     a.shut();
                 }
-                if self.ids.rooms.contains(&room) {
+                if here && self.ids.rooms.contains(&room) {
                     self.goto = None;
                     a.go(&self.ids.chat(&room));
                 }
@@ -454,7 +487,7 @@ impl Live {
         if front && a.cur == chat && a.view == View::App {
             return;
         }
-        if a.prefs.quiet_in_games && !front && os::is_game_in_front() {
+        if self.is_quiet(a) {
             return;
         }
         if a.prefs.notify_sound {
@@ -473,7 +506,36 @@ impl Live {
         self.system.note(Note { id: chat.to_string(), title, text, chat: Some(chat), msg: Some(t.msg.hex()), face });
     }
 
+    /// Whether something is in front that nobody wants to be called away from.
+    fn is_quiet(&self, a: &App) -> bool {
+        a.prefs.quiet_in_games && (a.hidden || !self.in_front()) && os::is_game_in_front()
+    }
+
+    /// Someone waits until you let them into a room.
+    pub fn tell_knock(&mut self, a: &App, room: &Id, who: &Id) {
+        let front = self.in_front() && !a.hidden;
+        let Some(r) = a.room(room).filter(|r| !front && r.notify != Notify::Nothing) else { return };
+        if self.is_quiet(a) {
+            return;
+        }
+        if a.prefs.notify_sound {
+            self.play(Sound::Message);
+        }
+        self.system.note(Note {
+            id: format!("knock {room}"),
+            title: r.name.clone(),
+            text: t!("{name} would like to join", name = a.name(who)),
+            chat: Some(room.clone()),
+            msg: None,
+            face: a.person(who).art.clone(),
+        });
+    }
+
     pub fn tell_missed(&mut self, a: &App, u: &Id) {
+        // Whoever looks at the chat sees it there.
+        if a.cur == dm(u) && a.view == View::App && !a.hidden && self.in_front() {
+            return;
+        }
         self.system.note(Note {
             id: format!("missed {u}"),
             title: a.name(u),
@@ -585,6 +647,11 @@ impl Live {
                 }
             }
             Tell::Made { .. } => {}
+            Tell::Started(folder) => {
+                if let Some((id, _)) = self.bots.iter().find(|(_, f)| **f == folder) {
+                    a.started(&id.clone());
+                }
+            }
             Tell::Code { code, .. } => dlg!(a, Dlg::NewBot(b) => b.code = code),
             Tell::Asks { machine } => {
                 let (host, about) = machine.split_once('\n').unwrap_or((&machine, ""));
@@ -622,6 +689,8 @@ impl Live {
         match n {
             os::News::Key(name, down) => self.on_key(a, name, down),
             os::News::Open => self.show_main(a),
+            #[cfg(target_os = "linux")]
+            os::News::Token(t) => a.token = Some(t),
             os::News::Mute => a.toggle_mute(),
             os::News::Deafen => a.toggle_deaf(),
             os::News::StopSharing => a.stop_share(),
@@ -639,6 +708,10 @@ impl Live {
                 }
                 self.show_main(a);
                 a.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
+            }
+            os::News::End => {
+                a.leave();
+                a.quit = true;
             }
             os::News::Leave => a.leave(),
             os::News::Chat(id, msg) => {
@@ -672,12 +745,13 @@ impl Live {
                 }
             }
             os::News::NoKeys => a.talk_commands = true,
+            os::News::Given(keys, opens) => a.given_keys(keys, opens),
             os::News::Talk(on) => {
                 let on = on.unwrap_or(!self.commanded);
                 self.commanded = on;
                 self.on_key(a, "Push to talk", on);
             }
-            os::News::NoCamera => a.camera_blocked = true,
+            os::News::NoCamera(why) => a.no_camera = Some(why),
             os::News::Scanned(text) => a.wishes.push(act(move |a, c| a.scanned(c, &text))),
             os::News::Link(l) => {
                 self.show_main(a);
@@ -709,7 +783,19 @@ impl Live {
                     a.ask(c, Dlg::TalkHelper { game: game.clone() });
                 }
             })),
-            os::News::Helper(yes) => a.helper = yes,
+            os::News::Helper(yes) => {
+                // The first word about it says how things are. After that, someone has set it up or removed it.
+                let was = std::mem::replace(&mut a.helper, yes);
+                if std::mem::replace(&mut self.helper_known, true) && was != yes {
+                    if yes {
+                        a.toast(t!("Your shortcuts work in every game now")).icon = Some("circle-check");
+                    } else {
+                        a.toast(t!("Helper removed"));
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            os::News::Dark(yes) => a.dark_system = yes,
             #[cfg(target_os = "macos")]
             os::News::Nearby(yes) => a.lan_blocked = !yes,
             os::News::Notice(new) => {

@@ -35,8 +35,23 @@ pub(crate) struct Pins(Arc<RwLock<HashSet<Pin>>>);
 
 type Pin = (String, [u8; 32]);
 
+/// The address of a relay, as people write it: `relay.example.org` is enough.
+pub(crate) fn address(text: &str) -> Option<iroh::RelayUrl> {
+    let text = text.trim();
+    let full = if text.contains("://") { text.to_owned() } else { format!("https://{text}") };
+    let u: iroh::RelayUrl = full.parse().ok()?;
+    let host = u.host_str()?;
+    let plain = |c: char| c.is_alphanumeric() || "-._[]:".contains(c);
+    (matches!(u.scheme(), "https" | "http") && !host.is_empty() && host.chars().all(plain)).then_some(u)
+}
+
+/// Whether a text can be the address of a relay.
+pub fn is_address(text: &str) -> bool {
+    address(text).is_some()
+}
+
 fn host(url: &str) -> Option<String> {
-    let u: iroh::RelayUrl = url.parse().ok()?;
+    let u = address(url)?;
     Some(u.host_str()?.trim_matches(['[', ']']).to_owned())
 }
 
@@ -193,4 +208,25 @@ pub(crate) fn is_public(u: &iroh::RelayUrl) -> bool {
 pub(crate) fn public() -> HashMap<iroh::RelayUrl, Arc<iroh::RelayConfig>> {
     let map = iroh::RelayMode::Default.relay_map();
     map.relays::<Vec<_>>().into_iter().map(|r| (r.url.clone(), r)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_as_people_write_them() {
+        for good in [
+            "relay.example.org",
+            " https://relay.example.org/ ",
+            "relay.example.org:8443",
+            "https://[2001:db8::1]:7843/",
+        ] {
+            let u = address(good).unwrap_or_else(|| panic!("{good}"));
+            assert_eq!(u.scheme(), "https");
+        }
+        for bad in ["", "not an address!", "ftp://relay.example.org", "https://", "a b"] {
+            assert!(!is_address(bad), "{bad}");
+        }
+    }
 }

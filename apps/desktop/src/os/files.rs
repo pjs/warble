@@ -196,6 +196,18 @@ pub fn open_dir() -> PathBuf {
 }
 
 pub fn forget_opened() {
+    // Windows may refuse to delete what can't be written to.
+    #[cfg(windows)]
+    for d in std::fs::read_dir(open_dir()).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+            if let Ok(m) = f.metadata() {
+                let mut may = m.permissions();
+                #[expect(clippy::permissions_set_readonly_false, reason = "on Windows that is only one mark")]
+                may.set_readonly(false);
+                let _ = std::fs::set_permissions(f.path(), may);
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(open_dir());
 }
 

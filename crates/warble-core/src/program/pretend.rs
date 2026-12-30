@@ -3,7 +3,7 @@
 
 //! A pretend room, where a bot can be tried without a network and without bothering anyone.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +33,8 @@ struct Question {
     title: String,
     buttons: Vec<String>,
     fields: Vec<Field>,
+    /// What each person answered so far.
+    answers: BTreeMap<String, (Option<i64>, BTreeMap<String, serde_json::Value>)>,
     closed: bool,
 }
 
@@ -350,13 +352,16 @@ impl Pretend {
         Ok(())
     }
 
-    fn answer(
-        &mut self,
-        who: &m::Person,
-        button: Option<i64>,
-        values: std::collections::BTreeMap<String, serde_json::Value>,
-    ) {
-        let Some(q) = self.asked.last() else { return };
+    fn answer(&mut self, who: &m::Person, button: Option<i64>, values: BTreeMap<String, serde_json::Value>) {
+        let Some(q) = self.asked.last_mut() else { return };
+        // The buttons and the fields are answered one after the other.
+        let a = q.answers.entry(who.id.clone()).or_default();
+        if button.is_some() || q.fields.is_empty() {
+            a.0 = button;
+        } else {
+            a.1 = values;
+        }
+        let (button, values) = a.clone();
         let e = m::AnswerEvent { room: q.room.clone(), question: q.id.clone(), by: who.clone(), button, values };
         self.program.hear(&Event::Answer(e));
     }
@@ -504,6 +509,7 @@ impl Pretend {
                     title: a.title,
                     buttons: a.buttons,
                     fields,
+                    answers: BTreeMap::new(),
                     closed: false,
                 };
                 self.asked.push(q);
