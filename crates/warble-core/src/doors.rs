@@ -50,6 +50,8 @@ const REQUESTS: usize = 50;
 const SPARES: usize = 3;
 /// The most anyone says before they are let in.
 const SMALL: usize = 256 << 10;
+/// How many names are kept for people whose coming isn't known yet.
+const EARLY: usize = 32;
 const BIG: usize = 32 << 20;
 const TURN: Duration = Duration::from_secs(15);
 
@@ -747,15 +749,38 @@ impl Node {
         self.tell(Event::Joining(end));
     }
 
-    /// What everyone in a room is called, from someone who was there before.
-    pub fn take_names(&mut self, room: &Hash, names: Vec<Signed<Named>>) -> Res {
+    /// Notes what people in a room are called, and tells those who have no link to the device it came from.
+    pub fn take_names(&mut self, room: &Hash, names: Vec<Signed<Named>>, from: Option<&Hash>) -> Res {
         let cx = cx!(self);
-        let names = self.places.get_mut(room).ok_or("there is no such chat")?.room.take_names(cx, names)?;
-        for (who, p) in names {
-            self.want_icon(&p.face, &who, room)?;
-            self.dirty.people.insert(who);
+        let p = self.places.get_mut(room).ok_or("there is no such chat")?;
+        // The change that lets someone in can still be on its way.
+        let (names, early): (Vec<_>, Vec<_>) = names.into_iter().partition(|n| p.room.person_of(&n.what.by).is_some());
+        p.early.extend(early.into_iter().filter(|n| pack(n).len() <= SMALL).take(EARLY - p.early.len()));
+        let new = p.room.take_names(cx, names)?;
+        if new.is_empty() {
+            return Ok(());
+        }
+        let others = from.map(|d| p.room.beyond(d)).unwrap_or_default();
+        for (who, n) in &new {
+            self.want_icon(&n.what.profile.face, who, room)?;
+            self.dirty.people.insert(*who);
+        }
+        let names: Vec<_> = new.into_iter().map(|(_, n)| n).collect();
+        for d in others {
+            self.send(&d, &Wire::Names(*room, names.clone()));
         }
         Ok(())
+    }
+
+    /// Tells a device that has just been linked what those are called who came while it was away, and haven't been able
+    /// to say it themselves.
+    pub fn tell_names(&self, d: &Hash) {
+        for (id, p) in &self.places {
+            let news = if p.room.list().device(d).is_some() { p.room.news(&self.me) } else { vec![] };
+            if !news.is_empty() {
+                self.send(d, &Wire::Names(*id, news));
+            }
+        }
     }
 
     /// Takes in the room that a door led to.
@@ -777,7 +802,7 @@ impl Node {
             }
             self.add_place(r);
         }
-        self.take_names(room, w.names)?;
+        self.take_names(room, w.names, None)?;
         self.keep::<bool>(&format!("left/{}", room.hex()), None)?;
         self.keep(&format!("room/{}", room.hex()), Some(&true))?;
         self.bring_devices(room);
@@ -876,11 +901,7 @@ impl Node {
         let Some(name) = a.name.as_deref().filter(|n| n.what.by == *device) else { return Ok(()) };
         // The others have to know who came before they can know what they are called.
         self.pump();
-        self.take_names(room, vec![name.clone()])?;
-        for d in self.linked_in(room) {
-            self.send(&d, &Wire::Names(*room, vec![name.clone()]));
-        }
-        Ok(())
+        self.take_names(room, vec![name.clone()], Some(device))
     }
 
     /// What some of those are called who may let others in, the ones who are online first.
