@@ -1024,7 +1024,8 @@ impl Net {
         tasks.push(task);
     }
 
-    /// Both sides prove who they are.
+    /// Both sides prove who they are. The one who was called says nothing before it knows who calls, or someone who was
+    /// removed would hear from it, and might take the link for one that stands.
     async fn greet(&self, conn: Connection, side: Side, call: Call) -> Result<()> {
         if !is_quantum_safe(&conn) {
             conn.close(1u32.into(), b"key exchange");
@@ -1038,7 +1039,9 @@ impl Net {
         let _ = send.set_priority(MESSAGES);
         let sig = pair::prove(&self.0.key, &exporter, side);
         let hello = Hello { version: VERSION, device: self.0.device, run: self.0.run, sig };
-        write_frame(&mut send, &pack(&hello)).await?;
+        if side == Side::Caller {
+            write_frame(&mut send, &pack(&hello)).await?;
+        }
         let theirs: Hello = unpack(&read_frame(&mut recv, 64 << 10).await?).map_err(|_| Error::Nonsense)?;
         let peer = {
             let (s, id) = (self.state(), conn.remote_id());
@@ -1055,6 +1058,9 @@ impl Net {
         if theirs.version == 0 || pair::check(&peer.key, &exporter, side.other(), &theirs.sig).is_err() {
             conn.close(2u32.into(), b"unknown");
             return Err(Error::Stranger);
+        }
+        if side == Side::Answerer {
+            write_frame(&mut send, &pack(&hello)).await?;
         }
         let unasked = side == Side::Answerer && {
             let s = self.state();
@@ -1419,6 +1425,27 @@ mod tests {
         a.next(|e| matches!(e, Event::Knock(_)).then_some(())).await;
         a.net.set_peers(vec![]);
         assert!(timeout(Duration::from_secs(3), come(Some(old))).await.is_err(), "they were removed in the meantime");
+    }
+
+    /// Whoever calls hears nothing until they have said who they are, and strangers never do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strangers_hear_nothing() {
+        let (a, x) = (dev().await, dev().await);
+        let to = PublicKey::from_bytes(&a.peer.address).unwrap();
+        let to = EndpointAddr::from_parts(to, [TransportAddr::Ip(([127, 0, 0, 1], a.net.port()).into())]);
+        let conn = x.net.0.endpoint.connect(to, LINK).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let sig = pair::prove(&x.net.0.key, &exporter(&conn).unwrap(), Side::Caller);
+        let hello = pack(&Hello { version: VERSION, device: x.peer.device, run: 1, sig });
+        // The first byte is enough to open the stream.
+        let whole = [&(hello.len() as u32).to_be_bytes()[..], &hello].concat();
+        send.write_all(&whole[..1]).await.unwrap();
+        let mut b = [0; 1];
+        assert!(timeout(Duration::from_secs(1), recv.read(&mut b)).await.is_err(), "nothing comes yet");
+        send.write_all(&whole[1..]).await.unwrap();
+        assert!(timeout(Duration::from_secs(5), recv.read(&mut b)).await.unwrap().is_err(), "it was closed");
+        let why = conn.closed().await;
+        assert!(matches!(why, ConnectionError::ApplicationClosed(c) if c.reason == b"unknown"[..]));
     }
 
     /// A device that calls while this one doesn't know where it is has found the way in by itself.
