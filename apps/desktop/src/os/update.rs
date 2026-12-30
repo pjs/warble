@@ -129,7 +129,7 @@ fn open(dir: &Path) -> Res<Book> {
     Book::open(dir, if DEV { Channel::Dev } else { Channel::Stable }, VERSION, when::now())
 }
 
-/// How the files for this kind of computer are named. One build is for every Mac.
+/// How the files for this kind of computer are named. Every Mac that it runs on has the same kind.
 fn kind() -> String {
     let os = std::env::consts::OS;
     if os == "macos" {

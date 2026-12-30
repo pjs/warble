@@ -287,7 +287,7 @@ def steps(look, phone, serif, bold, plain):
         end = y + 20 if phone else max(end, y)
     if phone:
         end -= 20
-    return written(NARROW if phone else WIDE, end + 4, behind(look, phone) + body, bold, plain)
+    return written(NARROW if phone else WIDE, end + 4, body, bold, plain)
 
 
 def features(look, phone, pair, bold, plain):
@@ -301,12 +301,43 @@ def features(look, phone, pair, bold, plain):
         more, y = plain.write(words, x, y + 2, 14 if phone else 15, 19 if phone else 22, (wide - gap) / 2, look["page_text"])
         body += text + more
         end = max(end, y)
-    return written(wide, end + 4, behind(look, phone) + body, bold, plain)
+    return written(wide, end + 4, body, bold, plain)
 
 
-def behind(look, phone):
-    """GitHub may show the wrong one of a phone's pictures to those who chose their own look, and it stays readable."""
-    return f'<rect width="100%" height="100%" fill="{look["page"]}"/>' if phone else ""
+def both(light, dark):
+    """One picture for both looks, which picks its own. GitHub can't choose by size and look at the same time."""
+    sets = []
+
+    def one(a, b):
+        l, d = a.group(), b.group()
+        if l == d:
+            return l
+        pairs = list(zip(re.findall(r' (fill|stroke)="([^"]*)"', l), re.findall(r' (fill|stroke)="([^"]*)"', d)))
+        new = tuple((what, x, y) for (what, x), (_, y) in pairs if x != y)
+        if new not in sets:
+            sets.append(new)
+        for what, x, _ in new:
+            l = l.replace(f' {what}="{x}"', "")
+        name = f"c{sets.index(new)}"
+        if ' class="' in l:
+            return l.replace(' class="', f' class="{name} ', 1)
+        tag = re.match(r"<\w+", l).group()
+        return f'{tag} class="{name}"{l[len(tag):]}'
+
+    tags = zip(re.finditer(r"<[^>]*>", light), re.finditer(r"<[^>]*>", dark), strict=True)
+    out, at = "", 0
+    for a, b in tags:
+        out += light[at : a.start()] + one(a, b)
+        at = a.end()
+    out += light[at:]
+
+    def rules(which):
+        return "".join(
+            f".c{i}{{{';'.join(f'{x[0]}:{x[which]}' for x in one)}}}" for i, one in enumerate(sets)
+        )
+
+    style = f"<style>{rules(1)}@media(prefers-color-scheme:dark){{{rules(2)}}}</style>"
+    return out.replace("<defs>", style + "<defs>", 1)
 
 
 def badge(name, value):
@@ -343,16 +374,20 @@ def main():
     serif = Letters("s", "WarbleSerif.ttf", wght=500)
     plain, bold = Letters("p", "HankenGrotesk.ttf", wght=400), Letters("b", "HankenGrotesk.ttf", wght=600)
     files = badges()
+    drawn = {
+        "steps": lambda look, phone: steps(look, phone, serif, bold, plain),
+        "ways": lambda look, phone: ways(look, phone, bold, plain),
+    }
+    for name, pair in FEATURES.items():
+        drawn[name] = lambda look, phone, pair=pair: features(look, phone, pair, bold, plain)
     for end, look in LOOKS.items():
         files[f"title{end}.svg"] = title(look, serif)
-        for name, needs in [("Windows", "11 or later"), ("macOS", "15 or later"), ("Linux", "AppImage or .deb")]:
+        for name, needs in [("Windows", "11 or later"), ("macOS", "15 or later, M1 or newer"), ("Linux", "AppImage or .deb")]:
             files[f"{name.lower()}{end}.svg"] = button(look, name, needs, bold, plain)
-        for phone in [False, True]:
-            to = ("-phone" if phone else "") + end
-            files[f"steps{to}.svg"] = steps(look, phone, serif, bold, plain)
-            files[f"ways{to}.svg"] = ways(look, phone, bold, plain)
-            for name, pair in FEATURES.items():
-                files[f"{name}{to}.svg"] = features(look, phone, pair, bold, plain)
+        for name, make in drawn.items():
+            files[f"{name}{end}.svg"] = make(look, False)
+    for name, make in drawn.items():
+        files[f"{name}-phone.svg"] = both(*(make(look, True) for look in LOOKS.values()))
     for name, text in files.items():
         (HERE / name).write_text(text)
 

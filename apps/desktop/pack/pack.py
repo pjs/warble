@@ -120,14 +120,12 @@ def windows(work, out):
 
 
 def macos(work, out):
-    targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+    target = "aarch64-apple-darwin"
     app = work / f"{TITLE}.app"
     programs, resources = app / "Contents/MacOS", app / "Contents/Resources"
     programs.mkdir(parents=True)
-    papers(resources, "warble", *targets)
-    built = [cargo(t, "-p", "warble", "--bin", "warble") / "warble" for t in targets]
-    # One download for both kinds of Mac.
-    run("lipo", "-create", *built, "-output", programs / "Warble")
+    papers(resources, "warble", target)
+    shutil.copy(cargo(target, "-p", "warble", "--bin", "warble") / "warble", programs / "Warble")
     shutil.copy(ICONS / ("dev/warble.icns" if DEV else "warble.icns"), resources / "Warble.icns")
     about = {
         "CFBundleIdentifier": ID,
@@ -143,7 +141,6 @@ def macos(work, out):
         "LSApplicationCategoryType": "public.app-category.social-networking",
         "LSMinimumSystemVersion": "15.0",
         "NSHighResolutionCapable": True,
-        "NSSupportsAutomaticGraphicsSwitching": True,
         "NSHumanReadableCopyright": "Copyright (C) The Warble Contributors",
         "NSMicrophoneUsageDescription": "Your friends hear you through it when you join voice.",
         "NSAudioCaptureUsageDescription": "Your friends hear the sound of what you share.",
@@ -154,7 +151,7 @@ def macos(work, out):
     }
     with open(app / "Contents/Info.plist", "wb") as f:
         plistlib.dump(about, f)
-    # A signature that names nobody. Macs with Apple's chips don't start a program without one.
+    # A signature that names nobody. Macs don't start a program without one.
     vpk("osx", app, out, "macos", "--mainExe", "Warble", "--noInst", "--signAppIdentity", "-", "--signEntitlements",
         HERE / "warble.entitlements")
     disk = work / "disk"
@@ -167,7 +164,7 @@ def macos(work, out):
     (disk / "Applications").symlink_to("/Applications")
     # It fills a disk that it can't let go of while macOS still looks through the new files on it.
     again(10, "hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-format", "ULMO", "-ov",
-          out / f"{FILE}-macos-universal.dmg")
+          out / f"{FILE}-macos-arm64.dmg")
 
 
 def desktop_file(command):
