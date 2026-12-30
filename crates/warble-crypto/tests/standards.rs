@@ -117,13 +117,13 @@ fn slh_dsa_does_what_nist_expects() {
 fn slh_dsa_gets_along_with_another_implementation() {
     let seed: [u8; 96] = core::array::from_fn(|i| i as u8);
     let ours = SigningKey::<Sha2_256s>::slh_keygen_internal(&seed[..32], &seed[32..64], &seed[64..]);
-    let theirs = other::PrivateKey::try_from_bytes(&ours.to_vec().try_into().unwrap()).unwrap();
+    let theirs = other::PrivateKey::try_from_bytes(ours.to_vec().try_into().unwrap()).unwrap();
     let (message, context) = (b"a message", b"a context");
     let a = ours.try_sign_with_context(message, context, None).unwrap().to_vec();
     let b = theirs.try_sign(message, context, false).unwrap();
     assert_eq!(a, b, "without a random part both have to come to the same");
     let public: &VerifyingKey<Sha2_256s> = ours.as_ref();
-    let theirs = other::PublicKey::try_from_bytes(&public.to_vec().try_into().unwrap()).unwrap();
+    let theirs = other::PublicKey::try_from_bytes(public.to_vec().try_into().unwrap()).unwrap();
     let random = [9; 32];
     let c = ours.try_sign_with_context(message, context, Some(&random)).unwrap().to_vec();
     assert_ne!(a, c);

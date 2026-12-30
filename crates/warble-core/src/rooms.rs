@@ -438,6 +438,7 @@ impl Node {
                 self.act(&id, Act::Device(Box::new(card.clone())))?;
             }
         }
+        self.note_former()?;
         (self.account.address, self.account.card) = (secret, card);
         self.account.save(&self.store)?;
         self.again_soon();
@@ -483,8 +484,8 @@ impl Node {
         account::keep(&self.store, &self.kept)?;
         let mut carry: Vec<(String, (Moment, Option<Vec<u8>>))> = vec![];
         for (k, at, v) in self.keeps.snapshot() {
-            // The old link names the old identity, and the new code isn't saved yet.
-            if k != "link" && k != CODE_SAVED && !k.starts_with("read/") {
+            // The old link names the old identity, and the new code isn't saved yet. The old one opens nothing any more.
+            if k != "link" && k != CODE_SAVED && !k.starts_with("read/") && !k.starts_with("trail/") {
                 carry.push((k, (at, v)));
             }
         }
@@ -492,6 +493,7 @@ impl Node {
             self.store.set(&format!("copied {k}"), &v)?;
         }
         self.store.set("me again", &mine)?;
+        self.store.unset(crate::own::FORMER)?;
         self.store.set("begin again", &true)?;
         if let Some(p) = self.places.remove(&old_own) {
             self.store.drop_room(p.room.n)?;
@@ -519,6 +521,8 @@ impl Node {
         // First of all the new key is kept. From here on the old one may go, also from this person's own list.
         self.store.together(|| {
             account.save(&self.store)?;
+            // Under the old address the others would look for the old key, too.
+            self.store.unset(crate::own::FORMER)?;
             Ok::<_, Fail>(self.store.set("begin again", &true)?)
         })?;
         self.new_key = true;

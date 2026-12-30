@@ -4,7 +4,7 @@
 //! What a person's own devices keep in common: their name, rooms, direct messages, blocks and read marks. It lives in a
 //! small group of just those devices, and the newest value of each name counts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::Use;
@@ -18,6 +18,17 @@ use warble_sync::store::OpKind;
 use crate::api::{Event, Pick, Tell};
 use crate::node::{Node, cx};
 use crate::{Res, files};
+
+/// Who may know only an address that this device had before.
+pub const FORMER: &str = "former addresses";
+
+#[derive(Serialize, Deserialize)]
+struct Former {
+    /// The secret half of the address key.
+    secret: [u8; 32],
+    at: i64,
+    who: Vec<Hash>,
+}
 
 #[derive(Default)]
 pub struct Keeps(BTreeMap<String, (Moment, Option<Vec<u8>>)>);
@@ -311,6 +322,48 @@ impl Node {
     /// The same, if it was really taken away.
     fn removed_in(&self, room: &Hash, device: &Hash) -> Option<&Signed<DeviceGone>> {
         self.off_in(room, device).filter(|o| !o.1).map(|o| o.0)
+    }
+
+    /// Whoever is away while this device changes its address knows only the old one. This device keeps that until each of
+    /// them has heard of the new one, and calls them with it.
+    pub fn note_former(&mut self) -> Res {
+        let mut all = self.formers();
+        let who = self.known.iter().filter(|(_, k)| k.dial).map(|(d, _)| *d).collect();
+        all.push(Former { secret: self.account.address, at: self.now, who });
+        Ok(self.store.set(FORMER, &all)?)
+    }
+
+    fn formers(&self) -> Vec<Former> {
+        self.store.get(FORMER).ok().flatten().unwrap_or_default()
+    }
+
+    /// The devices that may not know the address of this one, each with the secret half of the one that they do know.
+    pub fn former(&self) -> HashMap<Hash, [u8; 32]> {
+        let mut out = HashMap::new();
+        // Someone who was away through more than one change knows the first of them.
+        for f in self.formers().into_iter().filter(|f| self.now - f.at < 30 * 86_400_000) {
+            for d in f.who {
+                out.entry(d).or_insert(f.secret);
+            }
+        }
+        out
+    }
+
+    /// A device has let this one in under its new address, so it knows that.
+    pub fn knows_address(&mut self, device: &Hash) -> Res {
+        let mut all = self.formers();
+        if !all.iter().any(|f| f.who.contains(device)) {
+            return Ok(());
+        }
+        all.iter_mut().for_each(|f| f.who.retain(|d| d != device));
+        all.retain(|f| !f.who.is_empty() && self.now - f.at < 30 * 86_400_000);
+        if all.is_empty() {
+            self.store.unset(FORMER)?
+        } else {
+            self.store.set(FORMER, &all)?
+        }
+        self.net.set_former(&self.former());
+        Ok(())
     }
 
     /// Whether this person removed a device of theirs, as far as this device knows.

@@ -287,6 +287,38 @@ fn asking_to_come_in() {
     bob.reads(room, "from before");
 }
 
+/// An invite with the history works only once, so it is off as soon as someone has asked with it.
+#[test]
+fn whoever_waits_gets_in_with_an_invite_that_is_off() {
+    common::log();
+    let [mut alice, bob] = ["Alice", "Bob"].map(Pc::person);
+    let room = alice.make_room("Lounge");
+    alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
+    alice.until("it is set", |p| p.rooms[&room].settings.approve);
+    let link = alice.invite(room, true);
+    let b = bob.id();
+    let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
+    let waits = |p: &mut Pc| p.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting { .. })).then_some(()));
+    bob.send(Cmd::Join { link: link.clone(), name: None });
+    alice.until("he asks", asks);
+    let mut bob = bob.again();
+    waits(&mut bob);
+    bob.send(Cmd::StopJoining);
+    alice.until("he changed his mind", |p| !asks(p));
+
+    // Now that he doesn't wait any more, the invite is off for him, too. He asks with a new one, and is let in while he
+    // is away.
+    bob.send(Cmd::Join { link: link.clone(), name: None });
+    bob.hear("it is off", |e| matches!(e, Event::Joining(Joining::Off)).then_some(()));
+    let link = alice.invite(room, true);
+    bob.send(Cmd::Join { link, name: None });
+    alice.until("he asks again", asks);
+    let b = bob.off();
+    alice.send(Cmd::LetIn { room, who: alice.rooms[&room].waiting[0].0, yes: true });
+    let mut bob = Pc::at(&b.0, b.1);
+    bob.until("he is in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+}
+
 #[test]
 fn taking_someone_out() {
     let (mut alice, mut bob, room) = two(true);

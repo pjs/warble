@@ -873,6 +873,7 @@ impl Node {
         // only just written comes after that in any case.
         let age = self.age(op);
         if member(&self.me.id).is_none_or(|m| op.link.at.ms < m.joined && age > JUST_NOW) {
+            tracing::debug!("something from before the bot came in isn't for it, {age} ms old");
             return;
         }
         if self.talks.heard.contains(&op.hash) {

@@ -45,9 +45,13 @@ fn read(s: &ResolvedService) -> (String, Vec<SocketAddr>) {
 /// Speaks on the local network for as long as this exists.
 struct Voice(ServiceDaemon);
 
+fn daemon() -> Option<ServiceDaemon> {
+    if crate::only_dht() { None } else { ServiceDaemon::new().ok() }
+}
+
 impl Voice {
     fn new() -> Option<Self> {
-        ServiceDaemon::new().ok().map(Self)
+        daemon().map(Self)
     }
 }
 
@@ -152,7 +156,7 @@ pub(crate) async fn run(
     mut known: watch::Receiver<Vec<[u8; 32]>>,
     found: mpsc::Sender<([u8; 32], Vec<SocketAddr>)>,
 ) {
-    let Ok(daemon) = ServiceDaemon::new() else { return };
+    let Some(daemon) = daemon() else { return };
     let Ok(events) = daemon.browse(SERVICE) else { return };
     let mut day = 0;
     let mut ours: Vec<String> = vec![];
@@ -202,7 +206,8 @@ pub(crate) async fn run(
 
 /// Clocks differ and a day ends at some point, so the names of the days before and after count too.
 fn table(known: &[[u8; 32]], day: u64) -> HashMap<String, [u8; 32]> {
-    let days = day.saturating_sub(1)..=day + 1;
+    // Clocks can be wrong by days, and here it costs nothing to look at all of them.
+    let days = day.saturating_sub(crate::names::DAYS)..=day + crate::names::DAYS;
     days.flat_map(|d| known.iter().map(move |k| (name(k, d)[..16].to_owned(), *k))).collect()
 }
 
@@ -234,7 +239,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!((port(&one).await, port(&two).await), (None, Some(4002)));
         // It has been open for days.
-        let old = doors().show(&three, 4004, today() - 3).unwrap();
+        let old = doors().show(&three, 4004, today() - 2 * crate::names::DAYS).unwrap();
         assert_eq!(port(&three).await, None);
         doors().rename(today());
         assert_eq!((port(&three).await, port(&two).await), (Some(4004), Some(4002)));

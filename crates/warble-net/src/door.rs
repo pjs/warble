@@ -11,21 +11,22 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
 use iroh::{
-    Endpoint, EndpointAddr, NetReportConfig, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr,
-    Watcher,
+    Endpoint, EndpointAddr, NetReportConfig, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr, Watcher,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
+use crate::names::{self, Names, Pair};
 use crate::quiet::Quiet;
 use crate::relay::Pins;
-use crate::{DOOR, Error, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
+use crate::{DOOR, Error, LINK, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
 
 /// How long the local network still has to answer once the internet had nothing to say.
 const NEARBY: Duration = Duration::from_secs(3);
@@ -103,7 +104,8 @@ impl Talk {
 pub(crate) struct Ways {
     pub relays: Vec<Arc<RelayConfig>>,
     pub pins: Pins,
-    pub dht: bool,
+    /// None if nothing is looked for outside.
+    pub dht: Option<names::Way>,
     pub dns: bool,
 }
 
@@ -121,8 +123,15 @@ fn once() -> NetReportConfig {
     c
 }
 
-/// The endpoint, and what lets it into the DHT. Others find it there only if it is `shown`, which nobody who knocks needs.
-async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, shown: bool) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
+/// The endpoint, and what lets it into the DHT with the names it uses there. n0's directory names it only if it is
+/// `shown`, which nobody who knocks needs.
+async fn endpoint(
+    key: [u8; 32],
+    w: &Ways,
+    direct: bool,
+    shown: bool,
+    names: Names,
+) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
     let map = RelayMap::empty();
     for r in &w.relays {
         map.insert(r.url.clone(), r.clone());
@@ -133,11 +142,10 @@ async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, shown: bool) -> Result<
         .alpns(vec![DOOR.to_vec()])
         .ca_tls_config(w.pins.trust())
         .relay_mode(RelayMode::Custom(map));
-    let filter = if direct { AddrFilter::unfiltered() } else { AddrFilter::relay_only() };
     if w.dns {
-        b = b.address_lookup(DnsAddressLookup::n0_dns()).addr_filter(filter.clone());
+        b = b.address_lookup(DnsAddressLookup::n0_dns());
         if shown {
-            b = b.address_lookup(PkarrPublisher::n0_dns());
+            b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(w.pins.nobodys()));
         }
     }
     let quiet =
@@ -154,7 +162,7 @@ async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, shown: bool) -> Result<
     if let Some(q) = quiet {
         q.watch(&ep);
     }
-    let dht = w.dht.then(|| crate::join_dht(&ep, filter, shown));
+    let dht = w.dht.clone().map(|d| tokio::spawn(d.join(ep.clone(), names)));
     Ok((ep, dht))
 }
 
@@ -162,21 +170,34 @@ async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, shown: bool) -> Result<
 pub struct Door {
     pub key: [u8; 32],
     endpoint: Endpoint,
-    task: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
     _near: Option<lan::Shown>,
 }
 
 impl Door {
     pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
-        let (endpoint, _) = endpoint(secret, w, direct, true).await?;
+        let names = Names::door(secret, direct);
+        // A record in the DHT goes out from the IP address of this device, and whoever has the link can work out which
+        // nodes will hold it. So a door that shows none is found through n0's directory instead, which holds only relays
+        // that are nobody's.
+        let mut w = w.clone();
+        let hides = !direct && w.dns;
+        if hides {
+            w.relays.retain(|r| w.pins.is_nobodys(&r.url));
+        }
+        let (endpoint, dht) = endpoint(secret, &w, direct, true, names.clone()).await?;
         let key = *endpoint.id().as_bytes();
-        if !w.dht {
+        let mut tasks: Vec<_> = dht.into_iter().collect();
+        if w.dht.is_none() {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
         }
+        if w.dht.is_some() && !hides {
+            tasks.push(tokio::spawn(names.publish(move || vec![key])));
+        }
         let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
-        let near = port.filter(|_| direct && w.dht).and_then(|p| lan::show(&key, p));
+        let near = port.filter(|_| direct && w.dht.is_some()).and_then(|p| lan::show(&key, p));
         let ep = endpoint.clone();
-        let task = tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             while let Some(i) = ep.accept().await {
                 let to = to.clone();
                 tokio::spawn(async move {
@@ -189,8 +210,8 @@ impl Door {
                     }
                 });
             }
-        });
-        Ok(Self { key, endpoint, task, _near: near })
+        }));
+        Ok(Self { key, endpoint, tasks, _near: near })
     }
 
     /// Where it can be found right now.
@@ -204,7 +225,7 @@ impl Door {
     }
 
     pub async fn close(self) {
-        self.task.abort();
+        self.tasks.iter().for_each(JoinHandle::abort);
         near(|n| n.remove(&self.key));
         self.endpoint.close().await;
     }
@@ -213,15 +234,89 @@ impl Door {
 /// Knocks at a door that has no address but its key, before anyone is signed in on this device.
 pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Result<Talk> {
     let relays = if outside { crate::relay::public().into_values().collect() } else { vec![] };
-    let w = Ways { relays, pins: Pins::default(), dht: outside, dns: outside };
+    let w = Ways {
+        relays,
+        pins: Pins::default(),
+        dht: outside.then(names::Way::default),
+        dns: outside && !crate::only_dht(),
+    };
     knock(door, &crate::Here::default(), &w, true, wait).await
+}
+
+/// Where to call a device.
+pub(crate) enum To {
+    /// Through this relay and nothing else, so that they don't learn an IP address.
+    Relay(RelayUrl),
+    /// Wherever they were, and wherever they can be found, also with an old address key of this device.
+    Anywhere { at: crate::Here, names: Names, dns: bool },
+}
+
+/// Calls a device under another key than this one's own, and lets `f` go on with the connection until it ends.
+pub(crate) async fn call<F: Future<Output = Result<()>>>(
+    key: [u8; 32],
+    who: [u8; 32],
+    to: To,
+    pins: Pins,
+    f: impl FnOnce(Connection) -> F,
+) -> Result<()> {
+    let id = PublicKey::from_bytes(&who).map_err(|_| Error::Nonsense)?;
+    let mut b = Endpoint::builder(presets::Empty)
+        .crypto_provider(crate::provider())
+        .secret_key(SecretKey::from_bytes(&key))
+        .transport_config(crate::net::transport())
+        .ca_tls_config(pins.trust());
+    let at = match to {
+        To::Relay(r) => {
+            b = b.clear_ip_transports().relay_mode(RelayMode::Custom(RelayMap::from_iter([r.clone()])));
+            vec![TransportAddr::Relay(r)]
+        }
+        To::Anywhere { at, names, dns } => {
+            b = b.relay_mode(RelayMode::Custom(RelayMap::empty())).address_lookup(names);
+            if dns {
+                b = b.address_lookup(DnsAddressLookup::n0_dns());
+            }
+            at.transports(true)
+        }
+    };
+    let ep = b.bind().await.map_err(failed)?;
+    let r = timeout(Duration::from_secs(20), async {
+        let conn = ep.connect(EndpointAddr::from_parts(id, at), LINK).await.map_err(failed)?;
+        f(conn.clone()).await?;
+        Ok(conn)
+    });
+    let r = match r.await {
+        Ok(Ok(conn)) => {
+            conn.closed().await;
+            Ok(())
+        }
+        other => other.map_err(|_| Error::TooSlow).flatten().map(drop),
+    };
+    ep.close().await;
+    r
 }
 
 /// Knocks at a door, with a key that is used only this once.
 pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bool, wait: Duration) -> Result<Talk> {
-    let (ep, dht) = endpoint(warble_crypto::random(), w, direct, false).await?;
+    knock_as(None, door, at, w, direct, wait).await
+}
+
+/// The same, or in the name of an old device whose address key is still there.
+pub(crate) async fn knock_as(
+    old: Option<[u8; 32]>,
+    door: [u8; 32],
+    at: &crate::Here,
+    w: &Ways,
+    direct: bool,
+    wait: Duration,
+) -> Result<Talk> {
+    let pair = old.and_then(|o| Some((o, Pair::new(&o, &door)?)));
+    let key = pair.map_or_else(warble_crypto::random, |(o, p)| p.caller(&crate::address_of(&o)));
+    // A member leaves no record in the DHT that everyone could find, so whoever looks for one needs the address key of the
+    // old device that it was left for.
+    let names = pair.map_or_else(|| Names::door(key, false), |(o, _)| Names::new(o));
+    let (ep, dht) = endpoint(key, w, direct, false, names).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
-    let at = if w.dht { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
+    let at = if w.dht.is_some() { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));
     let r = timeout(wait, async {
         let far = async {
@@ -230,7 +325,7 @@ pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bo
             }
             ep.connect(addr, DOOR).await
         };
-        let lan = direct && w.dht;
+        let lan = direct && w.dht.is_some();
         let near = async {
             if let Some(at) = lan::find(&door).await
                 && let Ok(c) =
