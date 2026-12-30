@@ -113,7 +113,8 @@ def windows(work, out):
     built = cargo(target, "-p", "warble-keys", "--no-default-features", static=True)
     shutil.copy(built / "warble-keys.exe", folder)
     icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
-    # 22000 is the first Windows 11. The installer says so on an older one.
+    # 22000 is the first Windows 11. The installer says so on an older one. Warble is made for 25H2 and later, but
+    # nothing in it needs that, so it doesn't stop on 24H2.
     vpk("win", folder, out, f"windows-{arch}", "--runtime", f"win10.0.22000-{arch}", "--mainExe", "Warble.exe",
         "--icon", icon, "--aumid", ID, "--shortcuts", "StartMenuRoot", "--noPortable")
     (out / f"{ID}-windows-{arch}-Setup.exe").replace(out / f"{FILE}-windows-{arch}-setup.exe")
@@ -139,7 +140,7 @@ def macos(work, out):
         "CFBundleVersion": VERSION.replace("-dev", ""),
         "CFBundleURLTypes": [{"CFBundleURLName": ID, "CFBundleURLSchemes": [SHORT]}],
         "LSApplicationCategoryType": "public.app-category.social-networking",
-        "LSMinimumSystemVersion": "15.0",
+        "LSMinimumSystemVersion": "26.0",
         "NSHighResolutionCapable": True,
         "NSHumanReadableCopyright": "Copyright (C) The Warble Contributors",
         "NSMicrophoneUsageDescription": "Your friends hear you through it when you join voice.",

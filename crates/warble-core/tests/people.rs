@@ -193,7 +193,7 @@ fn coming_back_with_two_devices() {
         alice.until("he is out", |p| p.rooms[&room].members.len() == 1);
         std::thread::sleep(std::time::Duration::from_secs(1));
         let l = alice.invite(room, true);
-        bob.send(Cmd::Join { link: l });
+        bob.send(Cmd::Join { link: l, name: None });
         // Someone who was removed has to be let in.
         if by == "Alice" {
             alice.until("he asks", |p| !p.rooms[&room].waiting.is_empty());
@@ -238,7 +238,7 @@ fn coming_back_with_the_words() {
     back.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == id));
     // Nobody online knows where the new PC is, so someone has to give it a way in.
     let l = bob.invite(room, true);
-    back.send(Cmd::Join { link: l });
+    back.send(Cmd::Join { link: l, name: None });
     back.until("the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     back.reads(room, "an old message");
     back.say(room, "new PC, same me");

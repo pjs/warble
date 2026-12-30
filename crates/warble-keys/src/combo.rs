@@ -75,6 +75,12 @@ impl Watch {
         self.down.drain().map(|i| (i, false)).collect()
     }
 
+    /// Whether the shortcut with this number does anything.
+    #[cfg(any(windows, test))]
+    pub fn wants(&self, i: usize) -> bool {
+        self.want.get(i).is_some_and(Combo::is_set)
+    }
+
     fn holds(&self, what: &str) -> bool {
         [what, &format!("Left {what}"), &format!("Right {what}")].iter().any(|k| self.held.contains(*k))
     }

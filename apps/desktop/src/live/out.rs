@@ -4,6 +4,7 @@
 //! What the screens ask for, handed on to the core or the system.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use warble_core::api::{self, Attach, Have, Opens, Pick, Put, Tell};
 use warble_core::{Cmd as Do, bots};
@@ -213,10 +214,11 @@ impl Live {
             Cmd::Join { link, name, face } => {
                 let other = name != a.name(crate::model::ME);
                 let info = self.join.take().filter(|j| j.link == link).and_then(|j| j.info);
+                let there = other.then(|| name.clone());
                 let nick = (other || !matches!(face, Picked::Same) && a.my_face.picked() != face)
                     .then(|| (if other { name } else { String::new() }, face));
                 self.join = Some(Join { link: link.clone(), nick, info });
-                self.send(Do::Join { link });
+                self.send(Do::Join { link, name: there });
             }
             Cmd::StopJoining => {
                 self.join = None;
@@ -266,11 +268,11 @@ impl Live {
             }
             Cmd::TakeOver { room, yes } => self.on(h(&room), |room| Do::TakeOver { room, yes }),
             Cmd::Invite { room, history } => {
-                if a.invite_links.contains_key(&(room.clone(), history)) {
-                    return;
-                }
-                if !self.invites.contains(&(room.clone(), history)) {
-                    self.invites.push((room.clone(), history));
+                let key = (room.clone(), history);
+                // One that got no answer doesn't stand in the way of the next one.
+                let asked = self.invites.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+                if !asked && !a.invite_links.contains_key(&key) {
+                    self.invites.insert(key, Instant::now());
                     self.on(h(&room), |room| Do::Invite { room, history });
                 }
             }

@@ -103,7 +103,12 @@ pub struct Keep {
     runs: Vec<Running>,
     animation: Option<(Rc<Animation>, f64)>,
     pub scroll: (f32, f32),
+    /// How far it was scrolled when the boxes were put in their places.
+    pub placed: f32,
     pub goal: Option<f32>,
+    /// What it was scrolled to the middle for. That stays in its place while things around it change their size, until
+    /// someone scrolls on.
+    pub mark: Option<u64>,
     pub at_end: bool,
     pub inner: (f32, f32),
     /// The size its handler was last told.

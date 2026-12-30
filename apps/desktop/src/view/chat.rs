@@ -718,7 +718,7 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
     let one = |e: &str, l: String, show: El<App>, css: &str| {
         let (to, e2) = (to.clone(), e.to_owned());
         show.key(e.to_owned())
-            .label(l.clone())
+            .label(emoji::spoken(e))
             .tip(format!(":{l}:"))
             .css(css)
             .attr("data-keep-focus", "")
@@ -1497,6 +1497,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
     let hint = t!("Message {name}", name = name);
     let field = textarea("", v, hint.clone())
         .attr("id", "composer")
+        .attr("aria-activedescendant", "picked")
         .label(hint)
         .field(|f| f.ink = marks)
         .menu(move |a, c| box_menu(a, c, "composer", &v2))

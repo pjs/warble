@@ -43,12 +43,14 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use crate::combo::{Combo, Watch};
 use crate::raw::Listener;
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-const FOLDER: &str = "Warble Talk Key";
+/// The nightly builds have a helper of their own, because each one watches the shortcuts of one app.
+const DEV: bool = matches!(option_env!("WARBLE_CHANNEL"), Some(c) if c.eq_ignore_ascii_case("dev"));
+const FOLDER: &str = if DEV { "Warble Dev Talk Key" } else { "Warble Talk Key" };
 const PROGRAM: &str = "warble-keys.exe";
 const LIST: &str = "shortcuts.txt";
-const TASK: &str = "Warble talk key";
+const TASK: &str = if DEV { "Warble Dev talk key" } else { "Warble talk key" };
 /// Doesn't open a console window.
 const NO_WINDOW: u32 = 0x0800_0000;
 /// Sent every second, so that each side notices when the other one is gone.
@@ -85,7 +87,7 @@ fn write(c: &Combo) -> String {
 
 /// The pipe of whoever is signed in here.
 fn pipe(user: &str) -> String {
-    format!(r"\\.\pipe\warble-keys-{user}")
+    format!(r"\\.\pipe\warble-{}keys-{user}", if DEV { "dev-" } else { "" })
 }
 
 /// The id Windows gave this user.

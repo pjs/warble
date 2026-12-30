@@ -277,6 +277,58 @@ fn menus_open_with_the_keyboard() {
     assert!(s.app.menu.is_none());
 }
 
+/// A list opens at what is picked, and Home and End go to both ends of it and of choices next to each other.
+#[test]
+fn lists_start_at_what_is_picked() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("svoice", SIZE, false).unwrap();
+    s.app.mics = ["One", "Two", "Three", "Four"].map(String::from).to_vec();
+    s.app.prefs.mic = "Three".into();
+    s.show();
+    fn spoken(ui: &warble_ui::Ui<super::App>, i: usize) -> String {
+        let mut out = String::new();
+        ui.words(i, true, &mut out);
+        out.trim().to_owned()
+    }
+    let on = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        let i =
+            ui.focus.and_then(|f| ui.tree.nodes.iter().position(|n| n.id == f)).expect("something has the keyboard");
+        spoken(ui, i)
+    };
+    let named = |s: &super::Screen, start: &str| {
+        let ui = &s.stage.ui;
+        (0..ui.tree.nodes.len()).find(|&i| ui.tree.nodes[i].takes_focus() && spoken(ui, i).starts_with(start)).unwrap()
+    };
+    let i = named(&s, "Microphone, ");
+    s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
+    s.key(press(Key::Enter));
+    assert_eq!(on(&s), "Three");
+    for (key, there) in
+        [(Key::Up, "Two"), (Key::End, "Four"), (Key::Down, "One"), (Key::End, "Four"), (Key::Home, "One")]
+    {
+        s.key(press(key));
+        assert_eq!(on(&s), there);
+    }
+    s.key(press(Key::Enter));
+    assert_eq!((s.app.prefs.mic.as_str(), s.app.menu.is_none()), ("One", true));
+
+    let mut s = screen("slook", SIZE, false).unwrap();
+    let ui = &s.stage.ui;
+    let group = ui.tree.nodes.iter().position(|n| n.attr("role") == Some("radiogroup")).unwrap();
+    let all: Vec<u64> =
+        ui.tree.nodes[group..].iter().filter(|n| n.attr("role") == Some("radio")).map(|n| n.id).collect();
+    let all = &all[..3];
+    s.stage.ui.focus = Some(all[1]);
+    for (key, there) in [(Key::End, 2), (Key::Home, 0), (Key::Left, 2)] {
+        s.key(press(key));
+        assert_eq!(s.stage.ui.focus, Some(all[there]));
+        let i = s.stage.ui.tree.nodes.iter().position(|n| n.id == all[there]).unwrap();
+        assert_eq!(s.stage.ui.tree.nodes[i].attr("aria-checked"), Some("true"));
+    }
+}
+
 /// Enter takes what is suggested, and sends the command after that.
 #[test]
 fn a_command_is_sent_after_a_suggestion() {
@@ -323,6 +375,24 @@ fn a_screen_reader_hears_all_of_it() {
     for x in ["Bob, 11:02: gg all. same time tomorrow?", "Yesterday", "Frank joined with Alice’s invite.", "👍 3"] {
         assert!(is(x), "{x}");
     }
+    // The list on the left says which chat is open, who is there and where something is new.
+    let told = |f: &dyn Fn(&str) -> bool| all.nodes.iter().any(|(_, n)| n.label().is_some_and(f));
+    assert!(told(&|l| l.ends_with(" Online")) && told(&|l| l.ends_with(" New messages")));
+    assert!(all.nodes.iter().any(|(_, n)| n.aria_current().is_some()));
+    // The arrow keys move through what was found, while the focus stays in the field.
+    let mut s = screen("search", SIZE, false).unwrap();
+    s.stage.ui.focus_on("first", false, 0.0);
+    let mut heard = vec![];
+    for _ in 0..2 {
+        let all = s.stage.ui.told("Warble", 1.0);
+        let node = |id| all.nodes.iter().find(|(i, _)| *i == id).map(|(_, n)| n).unwrap();
+        let hit = node(node(all.focus).active_descendant().expect("one is picked"));
+        assert_eq!(hit.is_selected(), Some(true));
+        heard.push(hit.label().unwrap().to_owned());
+        let mods = warble_ui::Mods::default();
+        s.key(warble_ui::Press { key: warble_ui::Key::Down, plain: None, mods, repeat: false, text: None });
+    }
+    assert_ne!(heard[0], heard[1]);
     // What happened is one thing to say, with the time, but without what can be done about it.
     let mut s = screen("remove", SIZE, false).unwrap();
     s.app.dlg = None;
@@ -520,4 +590,45 @@ fn an_early_message_and_the_way_back() {
     assert!(s.stage.find(".latest").is_none());
     put(&mut s, 900..1001, false);
     assert!(inside(&s, "[id=m-n1000]"), "it follows along again");
+}
+
+/// Leaving the end of a chat changes the screen around it at once, before anything has moved.
+#[test]
+fn a_jump_from_the_end_gets_there() {
+    use warble_ui::Ask;
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    let id = s.app.cur.clone();
+    let one = s.app.chat(&id).unwrap().msgs.iter().find(|m| m.notice.is_none() && m.files.is_empty()).unwrap().clone();
+    let msg = |n: usize| crate::model::Msg { id: format!("n{n}").into(), re: None, reactions: vec![], ..one.clone() };
+    s.app.chat_mut(&id).msgs = (0..100).map(msg).collect();
+    s.stage.ui.grant(Ask::ScrollEnd("messages".into()), &mut s.app, 0.0);
+    s.show();
+    let view = s.view;
+    s.stage.ui.stale = true;
+    s.stage.ui.grant(Ask::ScrollTo("m-n40".into()), &mut s.app, 1.0);
+    for _ in 0..2 {
+        s.stage.ui.show(view(&s.app), 1.0);
+        s.app.far = 1;
+    }
+    let there = |s: &super::Screen| {
+        let rect = |what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect(what)].rect;
+        let (l, m) = (rect("[id=messages]"), rect("[id=m-n40]"));
+        assert!((l.center().y - m.center().y).abs() < 20.0, "{l:?} {m:?}");
+    };
+    s.stage.ui.frame(2.0);
+    there(&s);
+    // It also stays there when everything around it gets longer, as when pictures arrive.
+    for (from, to) in [(0, 20), (20, 40), (41, 60)] {
+        for m in &mut s.app.chat_mut(&id).msgs[from..to] {
+            m.text = "one line\n".repeat(30);
+        }
+        s.show();
+        there(&s);
+    }
+    // Whoever scrolls on is free again.
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 900.0), false));
+    s.show();
+    assert!(s.stage.ui.tree.nodes[s.stage.find("[id=m-n40]").unwrap()].rect.y < 0.0);
 }

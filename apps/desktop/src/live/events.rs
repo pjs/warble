@@ -9,12 +9,15 @@ use warble_core::api::{self, Event, Joining, Linking};
 use warble_core::bots::Tell;
 use warble_core::{Cmd as Do, Core};
 use warble_crypto::Hash;
+use warble_keys::Help;
 use warble_sync::log::FileKind;
 use warble_ui::Ask;
 use warble_voice::Sound;
 
 use super::{Join, Live, door};
+
 use crate::app::{App, ClockOff, Net, View, Waiting, act, dm};
+use crate::cmd::Picked;
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};
 use crate::os::{self, Note};
@@ -93,11 +96,10 @@ impl Live {
             }
             Event::DmInfo(r) => self.on_dm_info(a, r),
             Event::Joining(j) => self.on_joining(a, j),
-            Event::InviteLink { room, link, .. } => {
-                let id = self.ids.chat(&room);
-                let at = self.invites.iter().position(|(r, _)| *r == id);
-                let history = at.is_some_and(|i| self.invites.remove(i).1);
-                a.invite_links.insert((id, history), link);
+            Event::InviteLink { room, link, history, .. } => {
+                let key = (self.ids.chat(&room), history);
+                self.invites.remove(&key);
+                a.invite_links.insert(key, link);
             }
             Event::DmLink(l) => a.my_link = l,
             Event::Sent { chat, msg, text } => self.show_link(a, chat, msg, &text),
@@ -439,7 +441,9 @@ impl Live {
                     t.icon = Some("circle-check");
                     t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
                 }
-                if let Some((name, face)) = self.join.take().and_then(|j| j.nick) {
+                // The name for this room alone is set already.
+                let nick = self.join.take().and_then(|j| j.nick).filter(|(_, f)| !matches!(f, Picked::Same));
+                if let Some((name, face)) = nick {
                     self.away(
                         {
                             let opener = self.pictures.opener.clone();
@@ -783,14 +787,25 @@ impl Live {
                     a.ask(c, Dlg::TalkHelper { game: game.clone() });
                 }
             })),
-            os::News::Helper(yes) => {
-                // The first word about it says how things are. After that, someone has set it up or removed it.
-                let was = std::mem::replace(&mut a.helper, yes);
-                if std::mem::replace(&mut self.helper_known, true) && was != yes {
-                    if yes {
-                        a.toast(t!("Your shortcuts work in every game now")).icon = Some("circle-check");
-                    } else {
-                        a.toast(t!("Helper removed"));
+            os::News::Helper(is) => {
+                let asked = std::mem::replace(&mut a.helper, is) == Help::Asking;
+                if is != Help::Asking {
+                    self.system.helper_changed();
+                    let was = self.helper_was.replace(is);
+                    match (was, is) {
+                        // The first word about it says how things are. After that, someone has done something.
+                        (None, _) if !asked => {}
+                        (None | Some(Help::No | Help::Old), Help::There) => {
+                            a.toast(t!("Your shortcuts work in every game now")).icon = Some("circle-check");
+                        }
+                        (Some(Help::There | Help::Old), Help::No) => {
+                            a.toast(t!("Helper removed"));
+                        }
+                        (_, Help::No | Help::Old) if asked => {
+                            let t = a.toast(t!("Windows didn’t get a yes, so nothing has changed"));
+                            (t.icon, t.bad) = (Some("circle-alert"), true);
+                        }
+                        _ => {}
                     }
                 }
             }

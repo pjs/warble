@@ -74,7 +74,7 @@ impl Node {
                 self.tell(Event::Joining(crate::api::Joining::In(id)));
             }
             Cmd::ReadInvite(text) => self.read_invite(&text),
-            Cmd::Join { link } => self.join(&link)?,
+            Cmd::Join { link, name } => self.join(&link, name)?,
             Cmd::StopJoining => self.stop_joining(),
             Cmd::LeaveRoom { room, delete } => self.leave_room(&room, delete)?,
             Cmd::DeleteRoom(room) => {
@@ -357,7 +357,7 @@ impl Node {
         let inside = l.members.contains_key(&self.me.id);
         let mut members: Vec<(Hash, Role)> = l.members.iter().map(|(w, m)| (*w, m.role)).collect();
         members.sort_by_key(|(w, r)| (std::cmp::Reverse(*r), self.name_of(w).to_lowercase()));
-        let nicks = l.members.keys().filter_map(|w| {
+        let nicks = l.members.keys().chain(l.waiting.keys()).filter_map(|w| {
             let n = p.room.nick(w)?;
             Some((*w, clean(&n.name, 32), n.face.clone()))
         });

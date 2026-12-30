@@ -524,16 +524,16 @@ impl Live {
             .collect();
         let looked = self.said.look == self.ids.hash(id) && self.said.look.is_some();
         let far = a.far;
-        let last = |l: &[Msg]| l.last().map(|m| m.id.clone());
-        // It also gets longer when more of what was there all along is loaded.
+        // It also gets longer when more of what was there all along is loaded, and what is at the top may go meanwhile.
         let at_end = v.newest && !a.chat(id).is_some_and(|c| c.later);
-        let grew = at_end && !was.is_empty() && last(&was) != last(&msgs) && msgs.len() > was.len();
-        if grew && load {
+        let old = was.last().and_then(|l| msgs.iter().rposition(|m| m.id == l.id));
+        let new = old.filter(|_| at_end).map_or(0, |i| msgs.len() - 1 - i);
+        if new > 0 && load {
             if far > 0 {
                 a.far = 2;
             }
             if a.wide {
-                a.missed += (msgs.len() - was.len()) as u32;
+                a.missed += new as u32;
             }
         }
         let c = a.chat_mut(id);

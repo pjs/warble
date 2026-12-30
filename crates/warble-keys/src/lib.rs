@@ -29,6 +29,6 @@ pub fn by_desktop() -> bool {
 }
 
 #[cfg(feature = "app")]
-pub use keys::{Heard, Keys};
+pub use keys::{Heard, Help, Keys};
 #[cfg(all(feature = "app", windows))]
 pub use raw::is_admin;

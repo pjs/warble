@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use raw_window_handle::RawWindowHandle;
 use warble_core::api::{self, ChatView, PersonView, RoomView, Talker};
@@ -139,8 +140,8 @@ pub struct Live {
     full: Option<[u8; 32]>,
     /// The links of people who have no way to you yet.
     strangers: HashMap<Id, String>,
-    /// The rooms and kinds that invites were asked for, in turn.
-    invites: Vec<(Id, bool)>,
+    /// The rooms and kinds that invites were asked for, and when.
+    invites: HashMap<(Id, bool), Instant>,
     join: Option<Join>,
     /// A link that Warble was opened with. It waits until there is someone to open it for.
     link: Option<String>,
@@ -192,8 +193,8 @@ pub struct Live {
     tube_types: bool,
     /// The identity is being reset, and new words are to come.
     renewing: bool,
-    /// Whether the talk key helper is there has been said once.
-    helper_known: bool,
+    /// How it was with the talk key helper before Windows asked about it, once that is known.
+    helper_was: Option<warble_keys::Help>,
     spelling: spelling::Spelling,
 }
 
@@ -259,7 +260,7 @@ impl App {
             saved,
             full: None,
             strangers: HashMap::new(),
-            invites: vec![],
+            invites: HashMap::new(),
             join: None,
             link: None,
             reading: String::new(),
@@ -292,7 +293,7 @@ impl App {
             tube: None,
             tube_types: false,
             renewing: false,
-            helper_known: false,
+            helper_was: None,
             spelling: spelling::Spelling::default(),
             core,
         };

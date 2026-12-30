@@ -382,7 +382,7 @@ def main():
         drawn[name] = lambda look, phone, pair=pair: features(look, phone, pair, bold, plain)
     for end, look in LOOKS.items():
         files[f"title{end}.svg"] = title(look, serif)
-        for name, needs in [("Windows", "11 or later"), ("macOS", "15 or later, M1 or newer"), ("Linux", "AppImage or .deb")]:
+        for name, needs in [("Windows", "11 25H2 or later"), ("macOS", "26 or later, M1 or newer"), ("Linux", "AppImage or .deb")]:
             files[f"{name.lower()}{end}.svg"] = button(look, name, needs, bold, plain)
         for name, make in drawn.items():
             files[f"{name}{end}.svg"] = make(look, False)

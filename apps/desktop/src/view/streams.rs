@@ -81,8 +81,8 @@ pub fn picture(s: &Stream, whole: bool, label: String) -> El<App> {
 }
 
 /// Where a stream is shown decides which buttons it carries.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum At {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum At {
     Panel,
     Window,
     Pop,
@@ -129,9 +129,11 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
         });
     }
     let text = t!("{name} is sharing {title}", name = a.name_here(u), title = s.title);
+    let who = u.clone();
     Some(
         div("vid")
             .cls_if(show, "show")
+            .on(On::Size, move |a, c| _ = a.tiles.insert((who.clone(), at), c.rect.h))
             .kid(picture(s, true, text))
             .kid(match (s.far, s.small) {
                 (true, _) => {
@@ -204,12 +206,14 @@ fn watch_card(a: &App, u: &Id) -> Option<El<App>> {
 }
 
 /// The small picture of a stream while another one is large.
-fn small(a: &App, u: &Id, on: impl Fn(&mut App) + 'static) -> Option<El<App>> {
+fn small(a: &App, u: &Id, at: At, on: impl Fn(&mut App) + 'static) -> Option<El<App>> {
     let s = info(a, u)?;
     let l = if &**u == ME { t!("Focus your stream") } else { t!("Focus {name}", name = a.name_here(u)) };
+    let who = u.clone();
     Some(
         button("")
             .key(format!("small {u}"))
+            .on(On::Size, move |a, c| _ = a.tiles.insert((who.clone(), at), c.rect.h))
             .label(l)
             .kid(picture(s, false, String::new()))
             .kid(
@@ -442,7 +446,7 @@ pub fn panel(a: &App) -> El<App> {
         if big.is_some() || !cards.is_empty() {
             let others = all.iter().filter(|u| big.as_ref().is_some_and(|b| b != *u)).filter_map(|u| {
                 let u2 = u.clone();
-                small(a, u, move |a| a.large = Some(u2.clone()))
+                small(a, u, At::Panel, move |a| a.large = Some(u2.clone()))
             });
             e = e.kid(div("thumbs").key("thumbs").kids(others.collect::<Vec<_>>()).kids(cards));
         }
@@ -502,7 +506,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
         .kid(vb("mouse-pointer-click", t!("Let clicks pass through")).click(move |a, _| a.pop(&u2).through = true))
         .kid(vb("undo-2", t!("Back to Warble")).click(move |a, _| a.pop_in(&u3)))
         .kid(vb("x", t!("Close")).click(move |a, _| a.unwatch(&u4)));
-    let Some(e) = tile(a, u, At::Pop, false, Some(top)) else { return div("") };
+    let Some(e) = tile(a, u, At::Pop, a.menu.is_some(), Some(top)) else { return div("") };
     let u5 = u.clone();
     frame(e.css("aspect-ratio:auto").on(On::Down, |_, c| c.ask(Ask::MoveWindow)).click(move |a, c| {
         if c.clicks == 2 {
@@ -609,7 +613,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
         let others: Vec<El<App>> = all
             .iter()
             .filter(|u| focus.as_ref().is_some_and(|f| f != *u))
-            .filter_map(|u| small(a, u, look(Some(u.clone()))))
+            .filter_map(|u| small(a, u, At::Window, look(Some(u.clone()))))
             .collect();
         let cards: Vec<El<App>> = rest.iter().filter_map(|u| watch_card(a, u)).collect();
         e = e.kid(div("thumbs").key("thumbs").kids(others).kids(cards));
@@ -644,7 +648,7 @@ pub fn full(a: &App) -> Option<El<App>> {
         .kid(span("").css("opacity:.75").kid(s.title.clone()))
         .kid(span("f1"))
         .kid(vb("x", t!("Exit full screen")).click(|a, _| a.full = None));
-    let e = tile(a, u, At::Full, false, Some(top))?.click(|a, c| {
+    let e = tile(a, u, At::Full, a.menu.is_some(), Some(top))?.click(|a, c| {
         if c.clicks == 2 {
             a.full = None;
         }

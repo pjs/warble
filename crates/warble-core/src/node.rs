@@ -406,8 +406,8 @@ impl Node {
         self.step(|_| Ok(()));
         self.flush();
         while self.end.is_none() {
+            // Whichever is ready gets its turn, so that a flood of one kind never holds up the others.
             tokio::select! {
-                biased;
                 e = inc.events.recv() => match e {
                     Some(e) => self.step(|n| n.on_net(e)),
                     None => break,

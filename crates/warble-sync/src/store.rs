@@ -158,7 +158,7 @@ impl Chain {
             if *a == 0 {
                 return None;
             }
-            hi = a - 1;
+            hi = hi.min(a - 1);
         }
         (hi >= self.floor).then_some((self.floor, hi))
     }
