@@ -990,6 +990,7 @@ impl Node {
             self.bots_tick()?;
             self.doors_tick();
             self.look_at_host();
+            self.store.forget(Duration::from_secs(10))?;
         }
         if self.ticks.is_multiple_of(1200) {
             self.store.set(CLOCK, &self.now).unwrap_or_else(|e| warn!("the time isn't noted: {e}"));

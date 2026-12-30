@@ -350,7 +350,8 @@ impl Room {
         let mut room = Self::enter(cx, vec![first])?;
         let print = room.members.list().fingerprint();
         let mut group = Group::create(&me.member, &room.id.0, Some(&print))?;
-        cx.store.save_group(room.n, &group.changes())?;
+        cx.store.save_group(room.n, &group.changes()?)?;
+        group.saved();
         room.line = vec![group.epoch()];
         room.save_epoch(cx, group.epoch(), None, None)?;
         room.group = Some(group);
@@ -806,8 +807,12 @@ impl Room {
         let hash = item.link.hash();
         // It is on disk before it goes anywhere, so a crash never loses a place in the chain.
         cx.store.together(|| self.keep(cx, &item, Some(&sig), cx.now, true, false))?;
-        if self.may_send() && !self.peers.is_empty() {
-            self.send_live(cx, &Live::Op { item, sig })?;
+        if self.may_send()
+            && !self.peers.is_empty()
+            && let Err(e) = self.send_live(cx, &Live::Op { item, sig })
+        {
+            // It is said already. The others get it when they next hear what this device has.
+            tracing::warn!("a message goes out later: {e}");
         }
         Ok(hash)
     }
@@ -846,10 +851,27 @@ impl Room {
     fn send_live(&mut self, cx: Cx, live: &Live) -> Result<()> {
         let Some(g) = &mut self.group else { return Ok(()) };
         let bytes = g.seal(&cx.me.member, b"", &pack(live))?;
-        cx.store.save_group(self.n, &g.changes())?;
-        let m = Msg::Live { epoch: g.epoch(), by: cx.me.device, bytes };
+        let epoch = g.epoch();
+        self.keep_group(cx, |_| Ok(()))?;
+        let m = Msg::Live { epoch, by: cx.me.device, bytes };
         self.flood(&m, None, cx.me.device);
         Ok(())
+    }
+
+    /// Stores what changed in the keys, together with what belongs to it. Unless all of it can be stored, the keys rest
+    /// until the room was [read again](Room::read_again).
+    fn keep_group(&mut self, cx: Cx, also: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
+        let Some(g) = &mut self.group else { return Ok(()) };
+        let changes = g.changes()?;
+        let kept = cx.store.together(|| {
+            cx.store.save_group(self.n, &changes)?;
+            also(self)
+        });
+        match (&kept, &mut self.group) {
+            (Ok(()), Some(g)) => g.saved(),
+            _ => FAILED.set(true),
+        }
+        kept
     }
 
     /// Passes something on to everyone who won't get it from whoever sent it.
@@ -1348,11 +1370,7 @@ impl Room {
         let (to, heads) = (g.epoch(), self.members.heads());
         let role = list.role(&cx.me.id);
         self.before = Some(Before { state, epoch: from, role, commit: Hash::of("warble commit", &[&made.commit]) });
-        cx.store.together(|| -> Result<()> {
-            let g = self.group.as_mut().expect("it was here a moment ago");
-            cx.store.save_group(self.n, &g.changes())?;
-            self.save_epoch(cx, to, Some(from), Some(made.commit.clone()))
-        })?;
+        self.keep_group(cx, |r| r.save_epoch(cx, to, Some(from), Some(made.commit.clone())))?;
         let c = Commit { from, to, heads, at: cx.now, bytes: made.commit };
         self.flood(&Msg::Commits(vec![c]), None, cx.me.device);
         self.entered(cx, to);
@@ -1482,12 +1500,10 @@ impl Room {
         let role = list.role(&members.device(&ch.by).map_or(Hash::ZERO, |d| d.person));
         let bytes = Some(c.bytes.clone());
         self.before = Some(Before { state, epoch, role, commit: Hash::of("warble commit", &[&c.bytes]) });
-        cx.store.together(|| -> Result<()> {
-            let g = self.group.as_mut().expect("it was here a moment ago");
-            cx.store.save_group(self.n, &g.changes())?;
+        self.keep_group(cx, |r| {
             let e =
                 Epoch { name: c.to, prev: Some(c.from), at: c.at.min(cx.now), heads: c.heads.clone(), commit: bytes };
-            Ok(cx.store.save_epoch(self.n, &e)?)
+            Ok(cx.store.save_epoch(r.n, &e)?)
         })?;
         for d in &ch.adds {
             self.packages.remove(d);
@@ -1499,6 +1515,9 @@ impl Room {
 
     /// Two devices changed the keys at the same moment. Everyone picks the same one.
     fn race(&mut self, cx: Cx, from: Hash, c: Commit) -> Result<()> {
+        if let Some(g) = &self.group {
+            g.sure()?;
+        }
         let Some(b) = self.before.take() else { return Ok(()) };
         let list = self.members.list_at(&c.heads);
         let members = &self.members;
@@ -1608,7 +1627,7 @@ impl Room {
         }
         cx.store.together(|| -> Result<()> {
             cx.store.clear_group(self.n)?;
-            cx.store.save_group(self.n, &g.changes())?;
+            cx.store.save_group(self.n, &g.changes()?)?;
             for (i, (name, heads)) in line.iter().enumerate().rev() {
                 let prev = line.get(i + 1).map(|(e, _)| *e);
                 let e = Epoch { name: *name, prev, at: cx.now, heads: heads.clone(), commit: None };
@@ -1616,6 +1635,7 @@ impl Room {
             }
             Ok(())
         })?;
+        g.saved();
         self.group = Some(g);
         self.before = None;
         self.lost = false;
@@ -1763,7 +1783,7 @@ impl Room {
         }
         let Some(g) = &mut self.group else { return Ok(false) };
         let Ok(m) = g.open(bytes) else { return Ok(false) };
-        cx.store.save_group(self.n, &g.changes())?;
+        self.keep_group(cx, |_| Ok(()))?;
         if self.list().device(&m.from).is_none() {
             return Ok(false);
         }
@@ -2004,7 +2024,8 @@ impl Room {
         if self.list().devices().all(|(d, _)| *d == cx.me.device) && self.is_member(cx.me) {
             let print = self.list().fingerprint();
             let mut g = Group::create(&cx.me.member, &self.id.0, Some(&print))?;
-            cx.store.save_group(self.n, &g.changes())?;
+            cx.store.save_group(self.n, &g.changes()?)?;
+            g.saved();
             self.save_epoch(cx, g.epoch(), None, None)?;
             let epoch = g.epoch();
             self.group = Some(g);

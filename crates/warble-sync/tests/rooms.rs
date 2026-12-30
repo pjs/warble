@@ -1059,6 +1059,37 @@ fn what_came_while_the_disk_was_full_comes_back() {
     assert_eq!(w.texts(1), w.texts(0));
 }
 
+/// A change of the keys can't be stored, but what comes right after it could be. On the disk, that would be keys which
+/// go with nothing.
+#[test]
+fn keys_that_could_not_be_stored_rest() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    w.say(0, "before");
+    w.run(3000);
+    room::has_failed();
+    let epoch = w.with(1, |r, _| r.epoch());
+    w.pcs[1].store.set_full(true).unwrap();
+    assert!(w.with(1, |r, cx| r.renew(cx)).is_err() && room::has_failed());
+    assert_ne!(w.with(1, |r, _| r.epoch()), epoch, "it stopped before it changed anything");
+    w.pcs[1].store.set_full(false).unwrap();
+    let saved = |w: &World| w.pcs[1].store.group(w.pcs[1].room.as_ref().unwrap().n).unwrap();
+    let was = saved(&w);
+    w.say(1, "too early");
+    w.now += 20;
+    let ana = w.pcs[0].me.device;
+    w.say(0, "hello");
+    while let Some((_, _, to, m)) = w.wire.pop_front() {
+        let _ = w.with(to, |r, cx| r.receive(cx, ana, m));
+    }
+    assert!(saved(&w) == was, "half of the new keys were stored");
+    w.with(1, |r, cx| r.read_again(cx)).unwrap();
+    assert_eq!(w.with(1, |r, _| r.epoch()), epoch);
+    w.run(40_000);
+    w.say(1, "I was full");
+    w.run(3000);
+    w.agree_on(&[0, 1], &["before", "too early", "hello", "I was full"]);
+}
+
 /// An older version could store a chain that claims messages which never were.
 #[test]
 fn a_chain_that_claims_too_much_is_mended() {

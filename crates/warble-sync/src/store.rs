@@ -3,9 +3,11 @@
 
 //! The database. Everything Warble remembers is in one file, encrypted with SQLCipher under a key that the system keeps.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,7 @@ use warble_crypto::{Hash, pack, unpack};
 
 use crate::log::{Item, Link, Moment, What, read_body};
 use crate::members::SignedChange;
+use crate::pieces;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -198,6 +201,8 @@ pub struct Stored {
 
 pub struct Store {
     db: Connection,
+    /// When the keys of a room changed last, while the old ones can still be on the disk.
+    keys: Cell<Option<Instant>>,
 }
 
 fn hash(row: &Row, i: usize) -> rusqlite::Result<Hash> {
@@ -259,7 +264,7 @@ impl Store {
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
-        Ok(Self { db })
+        Ok(Self { db, keys: Cell::new(None) })
     }
 
     /// Copies everything into another, empty database.
@@ -336,6 +341,16 @@ impl Store {
     /// Gives back the room on the disk that isn't needed any more.
     pub fn shrink(&self) -> Result<()> {
         Ok(self.db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?)
+    }
+
+    /// Clears away the keys that were used, once no new ones came for this long. The database writes changes into a
+    /// second file first, where what is gone stays until much more was written.
+    pub fn forget(&self, quiet: Duration) -> Result<()> {
+        if self.keys.get().is_some_and(|t| t.elapsed() >= quiet) {
+            self.keys.set(None);
+            self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(())
     }
 
     /// Loses an operation without a trace. Tests use this.
@@ -469,15 +484,13 @@ impl Store {
     }
 
     pub fn save_group(&self, room: i64, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
-        for (k, v) in changes {
-            match v {
-                Some(v) => self.db.prepare_cached("REPLACE INTO mls VALUES (?, ?, ?)")?.execute(params![room, k, v])?,
-                None => {
-                    self.db.prepare_cached("DELETE FROM mls WHERE room = ? AND name = ?")?.execute(params![room, k])?
-                }
-            };
-        }
-        Ok(())
+        self.keys.set(Some(Instant::now()));
+        self.together(|| {
+            for (name, value) in changes {
+                pieces::save(&self.db, room, name, value.as_deref())?;
+            }
+            Ok(())
+        })
     }
 
     pub fn clear_group(&self, room: i64) -> Result<()> {
@@ -486,8 +499,7 @@ impl Store {
     }
 
     pub fn group(&self, room: i64) -> Result<State> {
-        let mut q = self.db.prepare_cached("SELECT name, value FROM mls WHERE room = ?")?;
-        Ok(q.query_map([room], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        Ok(pieces::load(&self.db, room)?)
     }
 
     pub fn save_epoch(&self, room: i64, e: &Epoch) -> Result<()> {
