@@ -144,8 +144,8 @@ pub struct Known {
     pub person: Hash,
     pub card: DeviceCard,
     pub dial: bool,
-    /// All they share with this person is a chat in which they are blocked. They don't get a link, so to them it looks as
-    /// if this person were never online.
+    /// They are blocked, and share no room with this person. They don't get a link, so to them it looks as if this person
+    /// were never online.
     pub shut: bool,
 }
 
@@ -844,10 +844,9 @@ impl Node {
     /// Works out which devices to keep links to.
     pub fn refresh_peers(&mut self) {
         let mut all: HashMap<Hash, Known> = HashMap::new();
-        let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool, shut: bool| {
-            let k = all.entry(*d).or_insert_with(|| Known { person, card: card.clone(), dial: false, shut: true });
+        let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool| {
+            let k = all.entry(*d).or_insert_with(|| Known { person, card: card.clone(), dial: false, shut: false });
             k.dial |= dial;
-            k.shut &= shut;
             if card.version > k.card.version {
                 k.card = card.clone();
             }
@@ -855,11 +854,10 @@ impl Node {
         for p in self.places.values() {
             let list = p.room.list();
             let inside = list.members.contains_key(&self.me.id);
-            let other = p.with(&self.me.id);
-            let blocked = other.is_some_and(|w| self.is_blocked(&w));
+            let blocked = p.with(&self.me.id).is_some_and(|w| self.is_blocked(&w));
             for (who, m) in &list.members {
                 for (d, c) in &m.devices {
-                    add(d, *who, c, inside && !blocked, blocked && Some(*who) == other);
+                    add(d, *who, c, inside && !blocked);
                 }
             }
             // Someone who was removed still hears that they were, but nobody looks for them.
@@ -867,15 +865,19 @@ impl Node {
                 if self.now - at < 30 * 86_400_000
                     && let Some(c) = p.room.members().device(d)
                 {
-                    add(d, c.person, c, false, blocked);
+                    add(d, c.person, c, false);
                 }
             }
         }
         for c in self.doors.met.values().chain(&self.bot_cards()) {
-            let blocked = self.is_blocked(&c.person);
-            add(&c.id(), c.person, c, !blocked, blocked);
+            add(&c.id(), c.person, c, !self.is_blocked(&c.person));
         }
         all.remove(&self.me.device);
+        // A link says more than that someone was removed. Whoever still has a chat with this person would hear there that
+        // they are online, and where their relay and their other devices are.
+        for k in all.values_mut().filter(|k| !k.dial) {
+            k.shut = self.is_blocked(&k.person);
+        }
         let peers = all.iter().filter(|(_, k)| !k.shut).map(|(d, k)| Peer {
             device: *d,
             key: k.card.key.clone(),
