@@ -62,6 +62,26 @@ struct Record {
     cards: Vec<(DeviceCard, Here)>,
 }
 
+/// The address key of one of a person's devices, sealed to their recovery code. What others leave in the DHT for that
+/// device can only be found with it, so without it a new device that takes its place would have to know where they are.
+#[derive(Serialize, Deserialize)]
+struct Trail {
+    address: [u8; 32],
+    sealed: Vec<u8>,
+}
+
+const TRAIL: &[u8] = b"warble trail";
+/// What the devices whose place this one takes were found by.
+const OLD: &str = "old addresses";
+
+fn note_old(store: &Store, secret: [u8; 32]) -> Res {
+    let mut all: Vec<[u8; 32]> = store.get(OLD)?.unwrap_or_default();
+    all.retain(|a| *a != secret);
+    all.insert(0, secret);
+    all.truncate(8);
+    Ok(store.set(OLD, &all)?)
+}
+
 /// Direct messages for someone who is away.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeldBag {
@@ -123,7 +143,34 @@ impl Node {
         self.keep("ring", Some(&random::<32>()))
     }
 
+    /// The address keys of the devices that this one takes the place of.
+    pub fn old_addresses(&self) -> Vec<[u8; 32]> {
+        self.store.get(OLD).ok().flatten().unwrap_or_default()
+    }
+
+    /// Everything is found again.
+    pub fn forget_old_addresses(&self) -> Res {
+        Ok(self.store.unset(OLD)?)
+    }
+
+    fn leave_trail(&mut self) -> Res {
+        let address = warble_net::address_of(&self.account.address);
+        let name = format!("trail/{}", self.me.device.hex());
+        if self.keeps.get::<Trail>(&name).is_none_or(|t| t.address != address) {
+            let sealed = seal::seal_to(&self.account.copy, TRAIL, &self.account.address)?;
+            self.keep(&name, Some(&Trail { address, sealed }))?;
+        }
+        let own: Vec<String> = self.own_cards().iter().map(|c| c.what.id().hex()).collect();
+        let gone: Vec<String> =
+            self.keeps.all("trail/").filter(|(d, _)| !own.iter().any(|o| o == d)).map(|(d, _)| d.to_owned()).collect();
+        for d in gone {
+            self.keep::<Trail>(&format!("trail/{d}"), None)?;
+        }
+        Ok(())
+    }
+
     fn write_copy(&mut self) -> Res {
+        self.leave_trail()?;
         let ring = self.ring()?;
         let me = self.me.id;
         let mut cards: HashMap<Hash, (DeviceCard, Here)> = HashMap::new();
@@ -248,10 +295,18 @@ impl Node {
         let ring = self.keeps.get::<[u8; 32]>("ring");
         let r = open(ring.and_then(|r| seal::open(&r, &me.0, &c.sealed.ring).ok()));
         let words = waits.and_then(|s| <[u8; 64]>::try_from(s).ok()).map(seal::Box::from_seed);
-        let r = r.or_else(|| open(words.and_then(|b| b.open(&me.0, &c.sealed.copy).ok())));
+        let r = r.or_else(|| open(words.as_ref().and_then(|b| b.open(&me.0, &c.sealed.copy).ok())));
         let Some(r) = r else { return Ok(()) };
         self.store.set("copy taken", &c.number)?;
         self.store.unset("copy seed")?;
+        for (name, _, v) in &r.keeps {
+            if let (true, Some(b), Some(v)) = (name.starts_with("trail/"), &words, v)
+                && let Ok(t) = unpack::<Trail>(v)
+                && let Some(secret) = b.open(TRAIL, &t.sealed).ok().and_then(|s| s.try_into().ok())
+            {
+                note_old(&self.store, secret)?;
+            }
+        }
         self.take_copied(r.keeps)?;
         self.lost(&r.rooms, r.cards)
     }
@@ -526,6 +581,7 @@ impl Node {
             there.push((c, at));
         }
         self.lost(&rooms, there)?;
+        note_old(&self.store, was.address)?;
         self.store.set("begin again in", &rooms)?;
         // The rooms are read from the database anew before anything else is written to it.
         self.end = Some(End::Again);
@@ -683,7 +739,8 @@ fn take_over(store: &Store, old: &Store) -> Res {
     cards.sort_by_key(|c| (c.id(), std::cmp::Reverse(c.version)));
     cards.dedup_by_key(|c| c.id());
     store.set("lost cards", &cards)?;
-    for name in ["port", "relay port", "copy number"] {
+    note_old(store, was.address)?;
+    for name in ["port", "relay port", "copy number", crate::own::FORMER] {
         store.unset(name)?;
     }
     account::keep(store, &Kept::lock(&b.secrets, None)?)?;

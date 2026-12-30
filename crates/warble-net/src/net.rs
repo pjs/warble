@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
-use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, presets};
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
+use iroh::endpoint::{
+    ConnectError, ConnectWithOptsError, Connection, ConnectionError, IncomingAddr, QuicTransportConfig, RecvStream,
+    SendStream, presets,
+};
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::debug;
@@ -25,7 +28,8 @@ use warble_crypto::hybrid::{Key, Public, Signature};
 use warble_crypto::pair::{self, Side};
 use warble_crypto::{Hash, pack, unpack};
 
-use crate::door::{self, Door, Talk, Ways};
+use crate::door::{self, Door, Talk, To, Ways};
+use crate::names::{self, Names, Pair};
 use crate::relay::{Pins, RelaySpec};
 use crate::{
     DOOR, Error, LINK, MESSAGE, Result, VERSION, exporter, failed, is_quantum_safe, lan, read_frame, write_frame,
@@ -127,12 +131,23 @@ struct Inner {
     way: Mutex<Way>,
     conn: Connection,
     dialer: [u8; 32],
+    call: Call,
     /// The other device started it, and nothing that went out before can have opened the way for it.
     unasked: bool,
     run: u64,
     out: mpsc::UnboundedSender<Vec<u8>>,
     began: Instant,
     lately: Mutex<Lately>,
+}
+
+/// Under which key this device made or took a call.
+#[derive(Clone, Copy, PartialEq)]
+enum Call {
+    Usual,
+    /// Someone who was removed was called back, in a way that doesn't show them an IP address.
+    Back,
+    /// Someone was called who may know only an old address key of this device.
+    Former,
 }
 
 /// What a device says when it closes a link on purpose.
@@ -147,6 +162,17 @@ const LOOK: Duration = Duration::from_millis(700);
 const CALM: u32 = 14;
 /// A link that gave no answer for this many looks in a row carries nothing.
 const DEAD: u32 = 4;
+
+/// How long a link to someone who was removed lasts.
+const FAREWELL: Duration = Duration::from_secs(60);
+/// If that ended early, they may come again for this long. After that they have heard it.
+const HEARD: Duration = Duration::from_secs(3 * 60);
+/// When someone who still comes hears it once more.
+const REMIND: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long to leave someone alone who was called back.
+const CALL_BACK: Duration = Duration::from_secs(60);
+/// How many devices are called under an old address key at once.
+const FORMER: usize = 4;
 
 /// How a link has been doing in the last few seconds.
 struct Lately {
@@ -237,6 +263,11 @@ impl Link {
     /// both dial at once, and then each router lets the other one in only because its own device has just called there.
     pub fn is_unasked(&self) -> bool {
         self.0.unasked
+    }
+
+    /// Whether they were called under an old address key and may not know the new one yet.
+    pub fn is_former(&self) -> bool {
+        self.0.call == Call::Former
     }
 
     pub fn age(&self) -> Duration {
@@ -407,6 +438,14 @@ pub(crate) fn junk(b: &[u8]) {
 #[derive(Default)]
 struct State {
     peers: HashMap<[u8; 32], Peer>,
+    /// The keys that the devices to look for use at the front door when they come back under another one.
+    callers: HashMap<[u8; 32], [u8; 32]>,
+    /// When someone who was removed was last called back.
+    called: HashMap<[u8; 32], Instant>,
+    /// Since when someone who was removed hears it, and whether they had all the time for it.
+    told: HashMap<[u8; 32], (Instant, bool)>,
+    /// The devices that may know only an old address key of this one, and what finds them with it.
+    former: HashMap<[u8; 32], ([u8; 32], Names)>,
     dials: HashMap<[u8; 32], (JoinHandle<()>, Arc<Notify>)>,
     links: HashMap<Hash, Link>,
     hints: HashMap<[u8; 32], Here>,
@@ -429,6 +468,14 @@ struct Outer {
     told: BTreeSet<SocketAddr>,
 }
 
+impl State {
+    /// Whether someone was removed and knows it. If they saw every time that this device is online, they would learn
+    /// when that is.
+    fn has_heard(&self, address: &[u8; 32]) -> bool {
+        self.told.get(address).is_some_and(|(t, all)| t.elapsed() < REMIND && (*all || t.elapsed() >= HEARD))
+    }
+}
+
 impl Outer {
     fn want(&self, linked: impl Fn(&Hash) -> bool) -> BTreeSet<SocketAddr> {
         let live = self.seen.iter().any(|(d, _)| linked(d));
@@ -448,6 +495,9 @@ struct Shared {
     key: Key,
     device: Hash,
     address: [u8; 32],
+    secret: [u8; 32],
+    names: Names,
+    dht: names::Way,
     run: u64,
     pins: Pins,
     outside: bool,
@@ -462,6 +512,8 @@ struct Shared {
     watchful: AtomicBool,
     /// Something about the addresses behind the router changed.
     moved: Notify,
+    /// Holds back those who are called under an old address key.
+    turns: Semaphore,
 }
 
 /// What comes in, sorted by how much it hurries.
@@ -475,7 +527,7 @@ pub struct Incoming {
 #[derive(Clone)]
 pub struct Net(Arc<Shared>);
 
-fn transport() -> QuicTransportConfig {
+pub(crate) fn transport() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         // Someone whose connection dies shows as reconnecting, and drops off after about 10 seconds.
         .max_idle_timeout(Some(Duration::from_secs(12).try_into().expect("this is a valid time")))
@@ -517,9 +569,9 @@ impl Net {
                     .bind_addr_with_opts(six, iroh::endpoint::BindOpts::default().set_is_required(false))
                     .map_err(failed)?;
             }
-            if o.outside {
-                // n0 never learns an IP address from the record there. It holds only a relay, and only while there is one.
-                b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(AddrFilter::relay_only()));
+            if o.outside && !crate::only_dht() {
+                // Nobody learns an IP address from the record there. It holds only a relay, and never one of a member.
+                b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(pins.nobodys()));
                 b = b.address_lookup(DnsAddressLookup::n0_dns());
             }
             Ok(b)
@@ -541,6 +593,9 @@ impl Net {
             watchful: AtomicBool::new(false),
             router: Mutex::default(),
             address: *secret.public().as_bytes(),
+            secret: o.address,
+            names: Names::new(o.address),
+            dht: names::Way::default(),
             key: o.key,
             device: o.device,
             run: u64::from_be_bytes(warble_crypto::random()),
@@ -553,6 +608,7 @@ impl Net {
             known,
             tasks: Mutex::default(),
             moved: Notify::new(),
+            turns: Semaphore::new(FORMER),
         };
         let net = Self(Arc::new(shared));
         let mut tasks = vec![
@@ -562,8 +618,11 @@ impl Net {
         ];
         if o.outside {
             tasks.push(tokio::spawn(net.clone().look_around()));
-            // Only those who know the address key can look it up, and only members do.
-            tasks.push(crate::join_dht(&net.0.endpoint, AddrFilter::unfiltered(), true));
+            tasks.push(tokio::spawn(net.0.dht.clone().join(net.0.endpoint.clone(), net.0.names.clone())));
+            let shared = Arc::downgrade(&net.0);
+            tasks.push(tokio::spawn(
+                net.0.names.clone().publish(move || shared.upgrade().map_or(vec![], |s| Self(s).unlinked())),
+            ));
         }
         *net.0.tasks.lock().expect("nobody panics here") = tasks;
         Ok((net, Incoming { events: r1, packets: r2, streams: r3 }))
@@ -591,6 +650,12 @@ impl Net {
         self.state().links.values().cloned().collect()
     }
 
+    /// The devices this one looks for and has no link to. They are who needs to find it.
+    fn unlinked(&self) -> Vec<[u8; 32]> {
+        let s = self.state();
+        s.peers.values().filter(|p| p.dial && !s.links.contains_key(&p.device)).map(|p| p.address).collect()
+    }
+
     /// Says which devices to keep links to. Links to any others are closed.
     pub fn set_peers(&self, peers: Vec<Peer>) {
         let mut s = self.state();
@@ -614,12 +679,53 @@ impl Net {
                 s.dials.insert(*a, (task, wake));
             }
         }
+        // Whoever was let back in gets a link that isn't held back in any way.
+        for (a, p) in new.iter().filter(|(_, p)| p.dial) {
+            if s.peers.get(a).is_some_and(|o| !o.dial)
+                && let Some(l) = s.links.get(&p.device).filter(|l| l.0.call == Call::Back)
+            {
+                l.close();
+            }
+        }
+        // Someone with a new address key usually still is where they were.
+        let st = &mut *s;
+        for (a, p) in new.iter().filter(|(a, _)| !st.peers.contains_key(*a)) {
+            let old = st.peers.values().find(|o| o.device == p.device && o.address != *a).map(|o| o.address);
+            if let Some(h) = old.and_then(|o| st.hints.get(&o).cloned()) {
+                st.hints.entry(*a).or_insert(h);
+            }
+        }
+        s.told.retain(|a, _| new.get(a).is_some_and(|p| !p.dial));
         let known = new.keys().copied().collect();
         s.dialed.retain(|a, _| new.contains_key(a));
         s.back.retain(|a, _| new.contains_key(a));
+        let mut callers = std::mem::take(&mut s.callers);
+        callers.retain(|a, _| new.get(a).is_some_and(|p| p.dial));
+        for a in new.values().filter(|p| p.dial).map(|p| p.address) {
+            if let std::collections::hash_map::Entry::Vacant(e) = callers.entry(a)
+                && let Some(p) = Pair::new(&self.0.secret, &a)
+            {
+                e.insert(crate::address_of(&p.caller(&a)));
+            }
+        }
+        s.callers = callers;
         s.peers = new;
         drop(s);
+        self.0.names.wake();
         self.0.known.send_replace(known);
+    }
+
+    /// Which devices may know only an old address key of this one, each with the secret half of that key. While they
+    /// don't answer to the new one, they are called under the old one, too. Nothing is left in the DHT for that key.
+    pub fn set_former(&self, all: &HashMap<Hash, [u8; 32]>) {
+        let mut s = self.state();
+        let mut names: HashMap<_, _> = s.former.values().cloned().collect();
+        let of = |p: &Peer| Some((p.address, *all.get(&p.device)?));
+        let want: Vec<_> = s.peers.values().filter_map(of).collect();
+        s.former = want
+            .into_iter()
+            .map(|(a, old)| (a, (old, names.entry(old).or_insert_with(|| Names::new(old)).clone())))
+            .collect();
     }
 
     /// The addresses that this device has for itself, without those that only others see.
@@ -710,6 +816,7 @@ impl Net {
         for (_, wake) in self.state().dials.values() {
             wake.notify_one();
         }
+        self.0.names.wake();
     }
 
     /// Which relays to wait at. None of them learns what crosses it, only who waits there.
@@ -747,12 +854,30 @@ impl Net {
         door::knock(door, at, &self.ways(&at.relays, public), direct, wait).await
     }
 
+    /// Knocks at the front door of a member who doesn't know this device yet. If the address key of an old device that
+    /// they do know is still there, it helps to find them and to be let through a relay.
+    pub async fn knock_again(
+        &self,
+        member: [u8; 32],
+        at: &Here,
+        public: bool,
+        old: Option<[u8; 32]>,
+        wait: Duration,
+    ) -> Result<Talk> {
+        door::knock_as(old, member, at, &self.ways(&at.relays, public), true, wait).await
+    }
+
     fn ways(&self, specs: &[RelaySpec], public: bool) -> Ways {
         specs.iter().for_each(|s| self.0.pins.add(s));
         let mut relays: Vec<_> = if public { crate::relay::public().into_values().collect() } else { vec![] };
         let own = specs.iter().filter_map(|s| crate::relay::address(&s.url));
         relays.extend(own.map(|u| Arc::new(RelayConfig::new(u, None))));
-        Ways { relays, pins: self.0.pins.clone(), dht: self.0.outside, dns: self.0.outside && public }
+        Ways {
+            relays,
+            pins: self.0.pins.clone(),
+            dht: self.0.outside.then(|| self.0.dht.clone()),
+            dns: self.0.outside && public && !crate::only_dht(),
+        }
     }
 
     pub async fn stop(&self) {
@@ -768,6 +893,16 @@ impl Net {
 
     async fn accept(self) {
         while let Some(i) = self.0.endpoint.accept().await {
+            // Once a connection stands, iroh tells the other side this device's IP addresses, before anything here can
+            // look at who it is. A relay has already checked that, so it is known before.
+            if let IncomingAddr::Relay { endpoint_id, url } = i.remote_addr()
+                && !self.may_call(endpoint_id.as_bytes())
+            {
+                debug!("someone called through a relay whom this device doesn't look for");
+                i.ignore();
+                self.call_back(*endpoint_id.as_bytes(), &url);
+                continue;
+            }
             let net = self.clone();
             tokio::spawn(async move {
                 let r = async {
@@ -777,7 +912,7 @@ impl Net {
                         let _ = net.0.events.send(Event::Knock(talk)).await;
                         return Ok(());
                     }
-                    net.greet(conn, Side::Answerer).await
+                    net.greet(conn, Side::Answerer, Call::Usual).await
                 };
                 match timeout(Duration::from_secs(20), r).await {
                     Ok(Ok(())) => {}
@@ -786,6 +921,38 @@ impl Net {
                 }
             });
         }
+    }
+
+    /// Whether someone at a relay is a device that this one looks for, too.
+    fn may_call(&self, who: &[u8; 32]) -> bool {
+        let s = self.state();
+        s.peers.get(who).is_some_and(|p| p.dial) || s.callers.values().any(|c| c == who)
+    }
+
+    /// Someone who was removed doesn't get in through a relay, but they still hear that they are out. For that this device
+    /// calls them, over an endpoint that has nothing but the relay and so can't show an IP address.
+    fn call_back(&self, address: [u8; 32], relay: &RelayUrl) {
+        let mut s = self.state();
+        let Some(peer) = s.peers.get(&address).cloned() else { return };
+        let lately = s.called.get(&address).is_some_and(|t| t.elapsed() < CALL_BACK);
+        let not_now = lately || s.has_heard(&address) || s.links.contains_key(&peer.device);
+        let (Some(pair), false) = (Pair::new(&self.0.secret, &address), not_now) else {
+            return;
+        };
+        s.called.insert(address, Instant::now());
+        drop(s);
+        let (net, relay) = (self.clone(), relay.clone());
+        let task = tokio::spawn(async move {
+            let key = pair.caller(&net.0.address);
+            let pins = net.0.pins.clone();
+            let r = door::call(key, address, To::Relay(relay), pins, |c| async move {
+                net.greet(c, Side::Caller, Call::Back).await
+            });
+            if let Err(e) = r.await {
+                debug!("they couldn't be called back: {e}");
+            }
+        });
+        self.keep(task);
     }
 
     async fn keep_linked(self, peer: Peer, wake: Arc<Notify>) {
@@ -805,17 +972,29 @@ impl Net {
             }
             let at = self.state().hints.get(&peer.address).cloned().unwrap_or_default();
             let addr = EndpointAddr::from_parts(id, at.transports(true));
-            self.state().dialed.insert(peer.address, Instant::now());
+            let last = self.state().dialed.insert(peer.address, Instant::now());
+            let mut nowhere = false;
             let r = timeout(Duration::from_secs(20), async {
-                let conn = self.0.endpoint.connect(addr, LINK).await.map_err(failed)?;
-                self.greet(conn, Side::Caller).await
+                let conn = self.0.endpoint.connect(addr, LINK).await.map_err(|e| {
+                    nowhere = is_nowhere(&e);
+                    failed(e)
+                })?;
+                self.greet(conn, Side::Caller, Call::Usual).await
             });
             let r = r.await;
-            self.state().dialed.insert(peer.address, Instant::now());
+            // Without any address nothing went out, so no router let anything in because of it.
+            let now = if nowhere { last } else { Some(Instant::now()) };
+            match now {
+                Some(t) => self.state().dialed.insert(peer.address, t),
+                None => self.state().dialed.remove(&peer.address),
+            };
             match r {
                 Ok(Ok(())) => continue,
                 Ok(Err(e)) => debug!("no link yet: {e}"),
                 Err(_) => debug!("no link yet: it took too long"),
+            }
+            if self.link(&peer.device).is_none() && self.call_as_before(peer.address).await {
+                continue;
             }
             wait = (wait * 1.7).clamp(1.0, 120.0);
             if timeout(Duration::from_secs_f32(wait), wake.notified()).await.is_ok() {
@@ -824,8 +1003,40 @@ impl Net {
         }
     }
 
-    /// Both sides prove who they are.
-    async fn greet(&self, conn: Connection, side: Side) -> Result<()> {
+    /// Calls someone who may have been away since this device got a new address key. They know only the old one, and the
+    /// key that belongs to the two for such a case. Gives whether they are linked now, and hear about the new one.
+    async fn call_as_before(&self, address: [u8; 32]) -> bool {
+        let Some((old, names)) = self.state().former.get(&address).cloned() else { return false };
+        let Some(pair) = Pair::new(&old, &address) else { return false };
+        let Ok(_turn) = self.0.turns.acquire().await else { return false };
+        names.share(&self.0.names);
+        let at = self.state().hints.get(&address).cloned().unwrap_or_default();
+        let to = To::Anywhere { at, names, dns: self.0.outside && !crate::only_dht() };
+        let (net, (done, is_done)) = (self.clone(), oneshot::channel::<()>());
+        self.keep(tokio::spawn(async move {
+            let (key, pins) = (pair.caller(&crate::address_of(&old)), net.0.pins.clone());
+            let r = door::call(key, address, to, pins, |c| async move {
+                net.greet(c, Side::Caller, Call::Former).await?;
+                let _ = done.send(());
+                Ok(())
+            });
+            if let Err(e) = r.await {
+                debug!("they couldn't be called under the old key: {e}");
+            }
+        }));
+        is_done.await.is_ok()
+    }
+
+    /// Keeps a task for as long as this device has links.
+    fn keep(&self, task: JoinHandle<()>) {
+        let mut tasks = self.0.tasks.lock().expect("nobody panics here");
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
+    }
+
+    /// Both sides prove who they are. The one who was called says nothing before it knows who calls, or someone who was
+    /// removed would hear from it, and might take the link for one that stands.
+    async fn greet(&self, conn: Connection, side: Side, call: Call) -> Result<()> {
         if !is_quantum_safe(&conn) {
             conn.close(1u32.into(), b"key exchange");
             return Err(Error::Stranger);
@@ -838,9 +1049,16 @@ impl Net {
         let _ = send.set_priority(MESSAGES);
         let sig = pair::prove(&self.0.key, &exporter, side);
         let hello = Hello { version: VERSION, device: self.0.device, run: self.0.run, sig };
-        write_frame(&mut send, &pack(&hello)).await?;
+        if side == Side::Caller {
+            write_frame(&mut send, &pack(&hello)).await?;
+        }
         let theirs: Hello = unpack(&read_frame(&mut recv, 64 << 10).await?).map_err(|_| Error::Nonsense)?;
-        let peer = self.state().peers.get(conn.remote_id().as_bytes()).cloned();
+        let peer = {
+            let (s, id) = (self.state(), conn.remote_id());
+            // A device that calls back does so under another key.
+            let real = s.callers.iter().find(|(_, c)| *c == id.as_bytes()).map(|(a, _)| a);
+            s.peers.get(real.unwrap_or(id.as_bytes())).filter(|p| !s.has_heard(&p.address)).cloned()
+        };
         #[cfg(feature = "pretend")]
         let peer = peer.filter(|p| !crate::pretend::is_cut(&self.0.device, &p.device));
         let Some(peer) = peer.filter(|p| p.device == theirs.device) else {
@@ -850,6 +1068,9 @@ impl Net {
         if theirs.version == 0 || pair::check(&peer.key, &exporter, side.other(), &theirs.sig).is_err() {
             conn.close(2u32.into(), b"unknown");
             return Err(Error::Stranger);
+        }
+        if side == Side::Answerer {
+            write_frame(&mut send, &pack(&hello)).await?;
         }
         let unasked = side == Side::Answerer && {
             let s = self.state();
@@ -864,6 +1085,7 @@ impl Net {
             way: Mutex::new(way(&conn).unwrap_or_default()),
             conn,
             dialer,
+            call,
             unasked,
             run: theirs.run,
             out,
@@ -883,6 +1105,12 @@ impl Net {
                 return Ok(());
             }
             s.links.insert(peer.device, link.clone());
+            if s.peers.get(&peer.address).is_some_and(|p| !p.dial) {
+                let t = s.told.entry(peer.address).or_insert((Instant::now(), false));
+                if t.0.elapsed() >= REMIND {
+                    *t = (Instant::now(), false);
+                }
+            }
             old
         };
         if let Some(o) = old {
@@ -932,8 +1160,21 @@ impl Net {
             }
         };
         let ways = async {
+            let mut out: Option<Instant> = None;
             loop {
                 tokio::time::sleep(link.next_look()).await;
+                // Someone who was removed only has to hear that. As long as the link stands, iroh tells them of every new
+                // IP address.
+                let wanted = self.state().peers.values().any(|p| p.device == device && p.dial);
+                out = if wanted { None } else { out.or(Some(Instant::now())) };
+                if out.is_some_and(|t| t.elapsed() > FAREWELL) {
+                    let mut s = self.state();
+                    let a = s.peers.values().find(|p| p.device == device).map(|p| p.address);
+                    if let Some(a) = a {
+                        s.told.entry(a).or_insert((Instant::now(), true)).1 = true;
+                    }
+                    return;
+                }
                 #[cfg(feature = "pretend")]
                 if crate::pretend::is_cut(&me.device, &device) {
                     return;
@@ -968,6 +1209,7 @@ impl Net {
             ours
         };
         if was {
+            self.0.names.wake();
             let _ = me.events.send(Event::Down(device, left)).await;
         }
     }
@@ -1035,6 +1277,11 @@ impl Net {
     }
 }
 
+/// Whether a call failed because nobody knows where the other device is.
+fn is_nowhere(e: &ConnectError) -> bool {
+    matches!(e, ConnectError::Connect { source: ConnectWithOptsError::NoAddress { .. }, .. })
+}
+
 fn way(c: &Connection) -> Option<Way> {
     let paths = c.paths();
     let p = paths.iter().find(|p| p.is_selected())?;
@@ -1084,5 +1331,169 @@ mod tests {
         (0..30).for_each(|_| _ = look(&mut l, 5000, 4, 30, 25));
         assert!((0.08..0.11).contains(&l.loss()), "{}", l.loss());
         assert!(look(&mut l, 5000, 4, 0, 25));
+    }
+
+    struct Dev {
+        net: Net,
+        inc: Incoming,
+        peer: Peer,
+    }
+
+    async fn dev() -> Dev {
+        let secret: [u8; 32] = warble_crypto::random();
+        let key = Key::from_seed(&warble_crypto::hybrid::Seed::new());
+        let device = Hash(warble_crypto::random());
+        let peer = Peer { device, key: key.public().clone(), address: crate::address_of(&secret), dial: true };
+        let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
+        Dev { net, inc, peer }
+    }
+
+    impl Dev {
+        async fn next<T>(&mut self, mut f: impl FnMut(Event) -> Option<T>) -> T {
+            let r = timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(t) = f(self.inc.events.recv().await.expect("it is running")) {
+                        return t;
+                    }
+                }
+            });
+            r.await.expect("it comes in time")
+        }
+
+        async fn link(&mut self) -> Link {
+            self.next(|e| if let Event::Up(l) = e { Some(l) } else { None }).await
+        }
+    }
+
+    /// Whoever was removed can't learn where a device is by calling it through a relay. They still hear that they are out,
+    /// over a link that shows them nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_shows_no_address_to_someone_removed() {
+        let (mut a, mut x) = (dev().await, dev().await);
+        let caller = Pair::new(&a.net.0.secret, &x.peer.address).unwrap().caller(&a.peer.address);
+        let relay = crate::MemberRelay::start(0).await.unwrap();
+        relay.allow([a.peer.address, x.peer.address, crate::address_of(&caller)]);
+        let specs = relay.specs([[127, 0, 0, 1].into()]);
+        a.net.wait_at(&specs, false).await;
+        a.net.set_peers(vec![Peer { dial: false, ..x.peer.clone() }]);
+        x.net.set_peers(vec![a.peer.clone()]);
+        x.net.hint(&a.peer.device, Here { direct: vec![], relays: specs.clone() });
+        let (la, lx) = (a.link().await, x.link().await);
+        assert_eq!((la.device(), lx.device()), (x.peer.device, a.peer.device));
+        assert!(!la.is_unasked(), "A called back");
+        la.send(b"you are out".to_vec());
+        let got = x.next(|e| if let Event::Message(_, m) = e { Some(m) } else { None }).await;
+        assert_eq!(got, b"you are out");
+        for _ in 0..20 {
+            assert_eq!((lx.seen_at(), lx.way()), (None, Way::Relay));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Once they had the time to hear it, they don't see any more when this device is there.
+        a.net.state().told.get_mut(&x.peer.address).unwrap().1 = true;
+        la.close();
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(a.net.links().is_empty());
+        }
+        // Someone who belongs again gets a straight way.
+        a.net.set_peers(vec![x.peer.clone()]);
+        let straight = async {
+            loop {
+                let l = x.link().await;
+                for _ in 0..30 {
+                    if l.seen_at().is_some() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        timeout(Duration::from_secs(20), straight).await.expect("a straight way");
+    }
+
+    /// Someone comes back on a new device that nobody knows. Only with the address key of the old one are they let in
+    /// through a relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_device_in_place_of_an_old_one() {
+        let (mut a, new) = (dev().await, dev().await);
+        let old: [u8; 32] = warble_crypto::random();
+        let known =
+            Peer { device: Hash(warble_crypto::random()), address: crate::address_of(&old), ..new.peer.clone() };
+        let caller = Pair::new(&old, &a.peer.address).unwrap().caller(&known.address);
+        let relay = crate::MemberRelay::start(0).await.unwrap();
+        relay.allow([a.peer.address, crate::address_of(&caller)]);
+        let specs = relay.specs([[127, 0, 0, 1].into()]);
+        a.net.wait_at(&specs, false).await;
+        a.net.set_peers(vec![known]);
+        let at = Here { direct: vec![], relays: specs };
+        let wait = Duration::from_secs(10);
+        let to = a.peer.address;
+        let come = |old| new.net.knock_again(to, &at, false, old, wait);
+        let mut t = come(Some(old)).await.expect("they are let in");
+        t.say(b"it's me again").await.unwrap();
+        a.next(|e| matches!(e, Event::Knock(_)).then_some(())).await;
+        a.net.set_peers(vec![]);
+        assert!(timeout(Duration::from_secs(3), come(Some(old))).await.is_err(), "they were removed in the meantime");
+    }
+
+    /// Whoever calls hears nothing until they have said who they are, and strangers never do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strangers_hear_nothing() {
+        let (a, x) = (dev().await, dev().await);
+        let to = PublicKey::from_bytes(&a.peer.address).unwrap();
+        let to = EndpointAddr::from_parts(to, [TransportAddr::Ip(([127, 0, 0, 1], a.net.port()).into())]);
+        let conn = x.net.0.endpoint.connect(to, LINK).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let sig = pair::prove(&x.net.0.key, &exporter(&conn).unwrap(), Side::Caller);
+        let hello = pack(&Hello { version: VERSION, device: x.peer.device, run: 1, sig });
+        // The first byte is enough to open the stream.
+        let whole = [&(hello.len() as u32).to_be_bytes()[..], &hello].concat();
+        send.write_all(&whole[..1]).await.unwrap();
+        let mut b = [0; 1];
+        assert!(timeout(Duration::from_secs(1), recv.read(&mut b)).await.is_err(), "nothing comes yet");
+        send.write_all(&whole[1..]).await.unwrap();
+        assert!(timeout(Duration::from_secs(5), recv.read(&mut b)).await.unwrap().is_err(), "it was closed");
+        let why = conn.closed().await;
+        assert!(matches!(why, ConnectionError::ApplicationClosed(c) if c.reason == b"unknown"[..]));
+    }
+
+    /// A device that calls while this one doesn't know where it is has found the way in by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_from_somewhere_unknown() {
+        let (mut a, b) = (dev().await, dev().await);
+        a.net.set_peers(vec![b.peer.clone()]);
+        // By then A has tried, and has seen that there is no address.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(a.net.state().dialed.is_empty());
+        b.net.set_peers(vec![a.peer.clone()]);
+        let port = a.net.port();
+        b.net.hint(&a.peer.device, Here { direct: vec![([127, 0, 0, 1], port).into()], relays: vec![] });
+        assert!(a.link().await.is_unasked());
+    }
+
+    /// Someone who was away knows only the old address key of a device. It finds them, and gets in as itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_address_key() {
+        let (mut a, mut b) = (dev().await, dev().await);
+        let old: [u8; 32] = warble_crypto::random();
+        b.net.set_peers(vec![Peer { address: crate::address_of(&old), ..a.peer.clone() }]);
+        let relay = crate::MemberRelay::start(0).await.unwrap();
+        let caller = Pair::new(&old, &b.peer.address).unwrap().caller(&crate::address_of(&old));
+        relay.allow([b.peer.address, crate::address_of(&caller)]);
+        let specs = relay.specs([[127, 0, 0, 1].into()]);
+        b.net.wait_at(&specs, false).await;
+        a.net.set_peers(vec![b.peer.clone()]);
+        a.net.hint(&b.peer.device, Here { direct: vec![], relays: specs });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(a.net.links().is_empty() && b.net.links().is_empty());
+        a.net.set_former(&HashMap::from([(b.peer.device, old)]));
+        let (la, lb) = (a.link().await, b.link().await);
+        assert!(la.is_former() && la.device() == b.peer.device && lb.device() == a.peer.device);
+        // Once they have heard of the new one, they use that.
+        a.net.set_former(&HashMap::new());
+        b.net.set_peers(vec![a.peer.clone()]);
+        relay.allow([a.peer.address, b.peer.address]);
+        let (la, lb) = (a.link().await, b.link().await);
+        assert!(!la.is_former() && la.device() == b.peer.device && lb.device() == a.peer.device);
     }
 }

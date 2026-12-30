@@ -107,6 +107,8 @@ struct Asks {
     not: Option<(i64, Signature)>,
     /// What they are called, for whoever decides about them.
     name: Option<Box<Signed<Named>>>,
+    /// By their device, over this very connection.
+    proof: Signature,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -265,8 +267,9 @@ struct Code {
     used: bool,
 }
 
-/// The relay in the settings of a room, and whether the public ones may be used.
-type Relays = (String, bool);
+/// What a door goes by: the relay in the settings of its room, whether the public ones may be used, and whether it may
+/// show where this device is.
+type Rules = (String, bool, bool);
 
 #[derive(Default)]
 pub struct Doors {
@@ -278,8 +281,8 @@ pub struct Doors {
     /// The device needs a new key as soon as the identity lock is open.
     pub new_key_due: bool,
     letters: BTreeMap<Hash, Letter>,
-    /// The last part is what the room said about relays when the door was opened.
-    open: HashMap<[u8; 32], (For, Door, Relays)>,
+    /// The last part is what counted when the door was opened.
+    open: HashMap<[u8; 32], (For, Door, Rules)>,
     opening: HashSet<[u8; 32]>,
     code: Option<Code>,
     joining: Option<(RoomLink, AbortHandle)>,
@@ -375,9 +378,15 @@ impl Node {
                 }
                 continue;
             };
+            // An invite that was turned off shows nobody's address, or whoever was removed could still look it up. Its door
+            // only says that it is off, and stays shut if it can't do that without showing where a member is.
+            let (set, public, _) = self.rules(Some(k.room), false);
+            if i.off.is_some() && !public && !warble_net::is_address(&set) {
+                continue;
+            }
             for c in k.contacts.iter().filter(|c| c.device == self.me.device) {
                 if let Some(secret) = self.store.get::<[u8; 32]>(&format!("spare {}", hex(&c.address)))? {
-                    // Only the inviter's own door shows where it is. A code that was turned off shows nothing.
+                    // Only the inviter's own door shows where it is.
                     let direct = i.by == self.me.id && i.off.is_none();
                     want.insert(c.address, (For::Invite, secret, Some(k.room), direct));
                 }
@@ -393,8 +402,8 @@ impl Node {
             want.insert(warble_net::address_of(&secret), (For::Code, secret, None, true));
         }
         for a in self.doors.open.keys().copied().collect::<Vec<_>>() {
-            // One whose room changed what it says about relays is opened again.
-            let stays = want.get(&a).is_some_and(|(_, _, room, _)| self.doors.open[&a].2 == self.relay_rules(*room));
+            // One for which something else counts by now is opened again.
+            let stays = want.get(&a).is_some_and(|(_, _, room, d)| self.doors.open[&a].2 == self.rules(*room, *d));
             if !stays && let Some((_, d, _)) = self.doors.open.remove(&a) {
                 tokio::spawn(d.close());
             }
@@ -407,13 +416,13 @@ impl Node {
         Ok(())
     }
 
-    fn relay_rules(&self, room: Option<Hash>) -> Relays {
+    fn rules(&self, room: Option<Hash>, direct: bool) -> Rules {
         let set = |r: Hash| self.list(&r).map(|l| l.settings.relay.clone()).unwrap_or_default();
-        room.map_or((String::new(), self.outside), |r| (set(r), self.may_use_public(&r)))
+        room.map_or((String::new(), self.outside, direct), |r| (set(r), self.may_use_public(&r), direct))
     }
 
     fn open_door(&self, address: [u8; 32], what: For, secret: [u8; 32], room: Option<Hash>, direct: bool) {
-        let rules = self.relay_rules(room);
+        let rules = self.rules(room, direct);
         let (relays, public) = (room.map_or(vec![], |r| self.relays_for_strangers(&r)), rules.1);
         let (net, jobs) = (self.net.clone(), self.jobs.clone());
         tokio::spawn(async move {
@@ -437,6 +446,8 @@ impl Node {
                 match r {
                     Ok(d) => {
                         n.doors.open.insert(address, (what, d, rules));
+                        // It may have been turned off in the meantime.
+                        n.refresh_doors();
                         n.door_is_open(&address);
                     }
                     Err(e) => warn!("a door couldn't be opened: {e}"),
@@ -664,6 +675,7 @@ impl Node {
 
     pub fn stop_joining(&mut self) {
         let _ = self.store.unset("joining");
+        let _ = self.store.unset("joining waits");
         if let Some((link, t)) = self.doors.joining.take() {
             t.abort();
             if std::mem::take(&mut self.doors.waits) {
@@ -699,7 +711,7 @@ impl Node {
     fn go_in(&mut self, link: RoomLink) {
         let (net, jobs, l) = (self.net.clone(), self.jobs.clone(), link.clone());
         let public = self.outside;
-        self.doors.waits = false;
+        self.doors.waits = self.store.get("joining waits").ok().flatten().unwrap_or_default();
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
@@ -745,6 +757,7 @@ impl Node {
         self.doors.joining = None;
         let _ = self.store.unset("joining");
         let _ = self.store.unset("joining since");
+        let _ = self.store.unset("joining waits");
         let _ = self.store.unset("joining as");
         self.tell(Event::Joining(end));
     }
@@ -1115,17 +1128,23 @@ impl Node {
         }
         self.doors.back = Some(Instant::now());
         let cards: Vec<DeviceCard> = self.store.get("lost cards").ok().flatten().unwrap_or_default();
+        let old = self.old_addresses();
         for c in cards {
             let (d, me) = (c.id(), self.me.device);
             if d == me || self.net.link(&d).is_some() {
                 continue;
             }
             let here = self.store.get::<Here>(&format!("at {}", d.hex())).ok().flatten().unwrap_or_default();
-            let (net, jobs, rooms) = (self.net.clone(), self.jobs.clone(), rooms.clone());
+            let (net, jobs, rooms, old) = (self.net.clone(), self.jobs.clone(), rooms.clone(), old.clone());
             let public = self.outside;
             self.doors.talks.spawn(async move {
-                if let Err(e) = come_back(&net, &jobs, c.address, here, rooms, public).await {
-                    debug!("no way back over one device: {e}");
+                // Nobody can say which of the old devices this member knows. Without any, only a direct way works.
+                let none = old.is_empty().then_some(None);
+                for old in old.into_iter().map(Some).chain(none) {
+                    match come_back(&net, &jobs, c.address, here.clone(), rooms.clone(), public, old).await {
+                        Ok(()) => return,
+                        Err(e) => debug!("no way back over one device: {e}"),
+                    }
                 }
             });
         }
@@ -1161,6 +1180,9 @@ impl Node {
                 self.enter(&id, w)?;
                 lost.retain(|r| *r != id);
             }
+        }
+        if lost.is_empty() {
+            self.forget_old_addresses()?;
         }
         Ok(self.store.set("lost rooms", &lost)?)
     }
@@ -1282,13 +1304,16 @@ async fn serve(mut t: Talk, what: Option<For>, jobs: &Jobs) -> Res {
 async fn serve_invite(mut t: Talk, jobs: &Jobs, id: [u8; 16]) -> Res {
     let exporter = t.exporter;
     let g = jobs.ask(move |n| n.greeting(&id, &exporter)).await?;
-    let good = matches!(g, Greeting::Room { state: State::Good | State::Full, .. });
+    // Someone who waits already may still ask once the invite is off.
+    let good = matches!(g, Greeting::Room { state: State::Good | State::Full | State::Off, .. });
     say(&mut t, &g).await?;
     if !good {
         t.end().await;
         return Ok(());
     }
     let asks: Arc<Asks> = Arc::new(hear(&mut t, SMALL, Duration::from_secs(60)).await?);
+    // Everyone who was ever in the room has the cards of its members, and what they signed to come in.
+    pair::check(&asks.joining.device.what.key, &exporter, Side::Caller, &asks.proof)?;
     let mut first = true;
     loop {
         let a = asks.clone();
@@ -1416,6 +1441,8 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
 /// With `not`, it says that this person doesn't want to come in any more.
 async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) -> Res<Option<Joining>> {
     let id = RoomLink::id(&l.secret);
+    // The room knows them already, so it doesn't matter any more whether the invite still counts.
+    let known = not || jobs.ask(|n| n.doors.waits).await?;
     let mut tries = JoinSet::new();
     for (i, door) in l.doors.iter().copied().enumerate() {
         let (net, answer) = (net.clone(), l.answer);
@@ -1446,6 +1473,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                 good.get_or_insert(t);
                 // Someone who says that the link was turned off outweighs someone who says welcome.
                 until.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1200));
+            }
+            Ok(Ok(Some((t, State::Off)))) if known => {
+                good.get_or_insert(t);
+                break;
             }
             Ok(Ok(Some((t, s)))) => {
                 if s == State::Full {
@@ -1481,7 +1512,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
             _ => Err("nobody answered".into()),
         };
     };
-    let (secret, room) = (l.secret, l.room);
+    let (secret, room, exporter) = (l.secret, l.room, t.exporter);
     let asks = jobs.ask(move |n| {
         let made = clock();
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
@@ -1503,6 +1534,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                 let at = Moment { ms: made, tick: 0 };
                 Box::new(Signed::new(&n.me.key, Use::Name, Named { room, by: n.me.device, at, profile }))
             }),
+            proof: pair::prove(&n.me.key, &exporter, Side::Caller),
         }
     });
     let asks = asks.await?;
@@ -1525,6 +1557,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                 let names = names.iter().take(3).map(|n| clean(n, 32)).filter(|n| !n.is_empty()).collect();
                 jobs.run(move |n| {
                     n.doors.waits = true;
+                    let _ = n.store.set("joining waits", &true);
                     let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
                     n.tell(Event::Joining(Joining::Waiting { names, since }));
                 });
@@ -1571,8 +1604,16 @@ async fn knock_on(net: &Net, jobs: &Jobs, l: &DmLink, public: bool) -> Res<bool>
     }
 }
 
-async fn come_back(net: &Net, jobs: &Jobs, door: [u8; 32], here: Here, rooms: Vec<Hash>, public: bool) -> Res {
-    let mut t = net.knock(door, &here, public, true, TURN).await?;
+async fn come_back(
+    net: &Net,
+    jobs: &Jobs,
+    member: [u8; 32],
+    here: Here,
+    rooms: Vec<Hash>,
+    public: bool,
+    old: Option<[u8; 32]>,
+) -> Res {
+    let mut t = net.knock_again(member, &here, public, old, TURN).await?;
     let exporter = t.exporter;
     let b = jobs.ask(move |n| Back {
         person: n.me.person.clone(),
@@ -1806,4 +1847,87 @@ async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::Unbo
     }
     t.end().await;
     Ok(Found::Bot(Box::new(a), Box::new(secrets), Box::new(g)))
+}
+
+#[cfg(test)]
+mod tests {
+    use warble_crypto::hybrid::Key;
+
+    use super::*;
+
+    struct Someone {
+        person: Person,
+        card: Signed<DeviceCard>,
+        key: Key,
+    }
+
+    fn someone() -> Someone {
+        let master = Master::new();
+        let a = Account::new(master.person(), &Secrets::of(&master, false).key(), vec![], clock());
+        Someone { key: a.me().unwrap().key, person: a.person, card: a.card }
+    }
+
+    /// Asks to come in as `who`, with a proof by `key`.
+    async fn ask(l: &RoomLink, who: &Someone, key: &Key) -> Res<Reply> {
+        let id = RoomLink::id(&l.secret);
+        let mut t = warble_net::knock_early(l.doors[0], false, TURN).await?;
+        say(&mut t, &Knock::Invite(id)).await?;
+        let Greeting::Room { .. } = hear(&mut t, SMALL, TURN).await? else { return Err("no room".into()) };
+        let made = clock();
+        let what = joining(&l.room, &id, &who.person.id(), &who.card.what.id(), made);
+        let joining = Newcomer {
+            person: who.person.clone(),
+            device: who.card.clone(),
+            invite: id,
+            made,
+            ticket: RoomLink::key(&l.secret).sign(Use::Join, &what),
+            consent: who.key.sign(Use::Join, &what),
+        };
+        let proof = pair::prove(key, &t.exporter, Side::Caller);
+        let asks = Asks { joining: Box::new(joining), here: Here::default(), not: None, name: None, proof };
+        say(&mut t, &asks).await?;
+        hear(&mut t, BIG, TURN).await
+    }
+
+    #[test]
+    fn nobody_comes_in_as_someone_else() {
+        let dir = std::env::temp_dir().join(format!("warble-pose-{}", hex(&random::<8>())));
+        let (core, mut events) = crate::Core::start(Config {
+            bots: dir.join("bots"),
+            dir: dir.clone(),
+            key: [7; 32],
+            machine: crate::Machine { name: "PC".into(), system: "Linux".into() },
+            outside: false,
+            crowd: crate::CROWD,
+            port: 0,
+            beside: false,
+            program: None,
+        })
+        .unwrap();
+        let (bob, carol) = (someone(), someone());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            core.send(Cmd::Finish { name: "Alice".into(), face: Pick::Letter });
+            let mut asked = false;
+            let link = loop {
+                match tokio::time::timeout(Duration::from_secs(30), events.recv()).await.unwrap().unwrap() {
+                    Event::Me(_) if !asked => {
+                        core.send(Cmd::MakeRoom { name: "Lounge".into(), icon: Pick::Letter });
+                        asked = true;
+                    }
+                    Event::Room(r) if r.ready && r.invites.is_empty() => {
+                        core.send(Cmd::Invite { room: r.id, history: false });
+                    }
+                    Event::InviteLink { link, .. } => break RoomLink::read(&link).unwrap(),
+                    _ => {}
+                }
+            };
+            assert!(matches!(ask(&link, &bob, &bob.key).await, Ok(Reply::In(_))));
+            // He is a member by now, and gets the same again. Whoever only has his card gets nothing.
+            assert!(matches!(ask(&link, &bob, &bob.key).await, Ok(Reply::In(_))));
+            assert!(ask(&link, &bob, &carol.key).await.is_err());
+        });
+        core.send(Cmd::Stop);
+        while !matches!(events.blocking_recv(), Some(Event::Stopped) | None) {}
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

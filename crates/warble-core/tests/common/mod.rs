@@ -106,6 +106,12 @@ impl Pc {
         Self::with(name, Config { outside: true, ..config(folder(name), name) }).set_up()
     }
 
+    /// The same, back at another port, where nobody has seen them yet.
+    pub fn moved(name: &str, dir: PathBuf) -> Self {
+        let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        Self::with(name, Config { outside: true, port, ..config(dir, name) })
+    }
+
     fn set_up(mut self) -> Self {
         self.until("nobody is here", |p| p.fresh);
         self.send(Cmd::Finish { name: self.name.clone(), face: Pick::Letter });
@@ -293,9 +299,11 @@ pub fn secret(s: &str) -> Zeroizing<String> {
     Zeroizing::new(s.to_owned())
 }
 
-/// Shows what the cores write to their logs, if asked for with `WARBLE_LOG`.
+/// Shows what the cores write to their logs, if asked for with `WARBLE_LOG`. On GitHub it is always there for a test that
+/// failed, since some only do so once in a long while.
 pub fn log() {
-    if let Ok(f) = std::env::var("WARBLE_LOG") {
+    let usual = || std::env::var("CI").map(|_| "warble_core=debug,warble_net=debug".into());
+    if let Ok(f) = std::env::var("WARBLE_LOG").or_else(|_| usual()) {
         let _ = tracing_subscriber::fmt().with_env_filter(f).with_test_writer().try_init();
     }
 }

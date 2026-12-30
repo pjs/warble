@@ -662,3 +662,76 @@ fn two_copies_at_once() {
     b.off();
     a.until("the other one is off", |p| other(p, false));
 }
+
+/// Someone changes the address of their device while a friend is away and nobody else is there who could tell them.
+#[test]
+fn a_new_address_while_a_friend_is_away() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    bob.join(&alice.invite(room, true));
+    bob.until("he sees her", |p| p.people.get(&alice.id()).is_some_and(|a| a.online));
+    let (name, dir) = bob.off();
+    // Twice, because he only knows the first one.
+    for _ in 0..2 {
+        alice.send(Cmd::NewAddress);
+        alice = alice.again();
+    }
+    alice.say(room, "I have a new address");
+    let mut bob = Pc::at(&name, dir);
+    bob.reads(room, "I have a new address");
+    bob.say(room, "found you");
+    alice.reads(room, "found you");
+    // From now on he knows the new one.
+    let mut bob = bob.again();
+    bob.until("he sees her again", |p| p.people.get(&alice.id()).is_some_and(|a| a.online));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let mut alice = alice.again();
+    alice.until("she sees him", |p| p.people.get(&bob.id()).is_some_and(|b| b.online));
+}
+
+/// Someone who is blocked and shares no room sees this person offline, all the time.
+#[test]
+fn blocked_people_see_nobody() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let (a, b) = (alice.id(), bob.id());
+    alice.send(Cmd::MyLink);
+    let link = alice.hear("her link", |e| match e {
+        Event::DmLink(l) => Some(l.clone()),
+        _ => None,
+    });
+    bob.send(Cmd::Knock { link, text: "hi".into() });
+    alice.until("the request comes", |p| !p.requests.is_empty());
+    alice.send(Cmd::Request { who: b, yes: true });
+    alice.reads(b, "hi");
+    bob.until("he sees her", |p| p.people.get(&a).is_some_and(|a| a.online));
+    alice.send(Cmd::Block { who: b, yes: true });
+    bob.until("she is gone", |p| p.people.get(&a).is_some_and(|a| !a.online));
+    stays_offline(&mut bob, a);
+    bob.say(a, "are you there?");
+    alice.send(Cmd::Block { who: b, yes: false });
+    alice.reads(b, "are you there?");
+
+    // They have a room, too. Once he is removed from it, he sees her no more often than before.
+    let room = alice.make_room("Lounge");
+    let link = alice.invite(room, false);
+    bob.join(&link);
+    alice.until("he is in", |p| p.rooms[&room].members.len() == 2);
+    alice.send(Cmd::Block { who: b, yes: true });
+    alice.send(Cmd::Remove { room, who: vec![b], since: None });
+    bob.until("she is gone again", |p| !p.people[&a].online);
+    let _alice = alice.again();
+    stays_offline(&mut bob, a);
+}
+
+fn stays_offline(p: &mut Pc, who: warble_crypto::Hash) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < end {
+        p.see();
+        assert!(!p.people[&who].online, "they see them");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
