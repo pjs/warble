@@ -11,6 +11,7 @@ mod door;
 mod lan;
 mod net;
 mod place;
+mod quiet;
 mod relay;
 
 pub use door::{Door, Talk, knock_early};

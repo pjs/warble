@@ -12,13 +12,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
+use iroh::dns::DnsResolver;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr};
+use iroh::{
+    Endpoint, EndpointAddr, NetReportConfig, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr,
+    Watcher,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
+use crate::quiet::Quiet;
 use crate::relay::Pins;
 use crate::{DOOR, Error, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
 
@@ -109,6 +114,13 @@ fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
     f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
 }
 
+/// What a door has to know about the network: which relay is near, and nothing else.
+fn once() -> NetReportConfig {
+    let mut c = NetReportConfig::default();
+    c.captive_portal_check = false;
+    c
+}
+
 /// The endpoint, and what lets it into the DHT. Others find it there only if it is `shown`, which nobody who knocks needs.
 async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, shown: bool) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
     let map = RelayMap::empty();
@@ -128,12 +140,20 @@ async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, shown: bool) -> Result<
             b = b.address_lookup(PkarrPublisher::n0_dns());
         }
     }
+    let quiet =
+        (shown && !direct).then(|| Quiet::new(w.relays.iter().filter_map(|r| r.url.host_str().map(str::to_owned))));
+    if let Some(q) = &quiet {
+        b = b.dns_resolver(DnsResolver::custom(q.clone())).net_report_config(once());
+    }
     b = if direct {
         b.bind_addr(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(failed)?
     } else {
         b.clear_ip_transports()
     };
     let ep = b.bind().await.map_err(failed)?;
+    if let Some(q) = quiet {
+        q.watch(&ep);
+    }
     let dht = w.dht.then(|| crate::join_dht(&ep, filter, shown));
     Ok((ep, dht))
 }
@@ -176,6 +196,11 @@ impl Door {
     /// Where it can be found right now.
     pub fn at(&self) -> crate::Here {
         crate::Here::of(&self.endpoint.addr())
+    }
+
+    /// Whether a relay has let it in, so that others can come to it there.
+    pub fn is_at_relay(&self) -> bool {
+        self.endpoint.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected)
     }
 
     pub async fn close(self) {
