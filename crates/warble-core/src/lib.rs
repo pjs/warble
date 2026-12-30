@@ -13,6 +13,7 @@ mod calls;
 mod chat;
 mod doors;
 mod files;
+mod hidden;
 mod hold;
 mod ladder;
 pub mod links;

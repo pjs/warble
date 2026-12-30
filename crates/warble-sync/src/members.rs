@@ -397,6 +397,14 @@ pub struct Event {
     pub did: Did,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Off {
+    /// The change that says so.
+    pub change: Hash,
+    /// It goes on with a new key, so another copy of its files may do the same.
+    pub moved: bool,
+}
+
 /// The member list, as the changes so far make it.
 #[derive(Clone, Debug, Default)]
 pub struct List {
@@ -411,8 +419,8 @@ pub struct List {
     pub emoji: BTreeMap<String, (FileRef, Hash)>,
     /// Where the chains of removed devices end (the first place that doesn't count), and since when.
     pub last: BTreeMap<Hash, (u64, i64)>,
-    /// The devices that their own person took off, and the change that says so. They never come back.
-    pub off: BTreeMap<Hash, Hash>,
+    /// The devices that their own person took off. They never come back.
+    pub off: BTreeMap<Hash, Off>,
     /// Whose messages were cleared, from when to when.
     pub cleared: Vec<(Hash, i64, i64)>,
     /// Identities that were replaced, and by which.
@@ -1021,18 +1029,20 @@ impl Members {
             Act::DeviceGone { card, last } => {
                 let g = &card.what;
                 let m = l.members.get_mut(&g.person).ok_or("nobody with that name is here")?;
+                let off = Off { change: *h, moved: g.made < 0 || c.by == g.device };
+                let at = g.made.saturating_abs().max(c.time);
                 if m.devices.remove(&g.device).is_some() {
                     let place = last.as_ref().filter(|x| x.device == g.device).map_or(u64::MAX, |x| x.place + 1);
-                    l.last.insert(g.device, (place, g.made.max(c.time)));
-                    l.off.insert(g.device, *h);
+                    l.last.insert(g.device, (place, at));
+                    l.off.insert(g.device, off);
                     return Ok(Some(Did::DeviceGone { who: g.person, device: g.device }));
                 }
                 // It isn't here, and now it can't come either. That it was removed counts more than that it moved on.
-                if l.off.get(&g.device).and_then(|h| self.gone_card(h)).is_some_and(|c| g.moved || !c.what.moved) {
+                if l.off.get(&g.device).is_some_and(|o| off.moved || !o.moved) {
                     return Err("the device was removed");
                 }
-                l.last.entry(g.device).or_insert((0, g.made.max(c.time)));
-                l.off.insert(g.device, *h);
+                l.last.entry(g.device).or_insert((0, at));
+                l.off.insert(g.device, off);
                 return Ok(None);
             }
             Act::Reset { reset, device } => {
@@ -1331,6 +1341,7 @@ pub(crate) mod tests {
     use warble_crypto::identity::Master;
 
     use super::*;
+    use crate::log::FileKind;
 
     /// Someone with one device, for tests.
     pub(crate) struct Pal {
@@ -1606,7 +1617,7 @@ pub(crate) mod tests {
         assert_eq!(m.add(c), Err(Bad::Forged));
 
         let off = |d: &Pal, moved| {
-            let gone = DeviceGone { person: a.id(), device: d.dev(), made: 30, moved };
+            let gone = DeviceGone { person: a.id(), device: d.dev(), made: if moved { -30 } else { 30 } };
             Act::DeviceGone { card: Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, gone), last: None }
         };
         assert!(act(&mut m, &phone, 30, off(&a, false)));
@@ -1634,6 +1645,70 @@ pub(crate) mod tests {
             assert_eq!(l.members[&a.id()].devices.len(), 1);
             assert!(l.off.contains_key(&old.dev()) && l.off.contains_key(&a.dev()));
         }
+    }
+
+    /// Before cards said so themselves, a device that went on with a new key was the one that took itself off.
+    #[test]
+    fn a_device_that_took_itself_off_has_moved() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let new = Pal::device(&a.master, &a.person);
+        assert!(act(&mut m, &a, 20, Act::Device(Box::new(new.card.clone()))));
+        let gone = DeviceGone { person: a.id(), device: a.dev(), made: 20 };
+        let card = Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, gone);
+        assert!(act(&mut m, &a, 20, Act::DeviceGone { card, last: None }));
+        assert!(m.list().off[&a.dev()].moved);
+    }
+
+    /// What is written here can be in anyone's database, and has to stay readable forever. If this test fails, a room of
+    /// theirs would lose its members or not open any more. Leave the old form as it is, and add a new kind at the end.
+    #[test]
+    fn what_is_stored_keeps_its_form() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        let h = Hash([7; 48]);
+        let key = Key::from_seed(&a.master.identity());
+        let i = invite(&mut m, &o, 10, false);
+        let sig = o.master.recovery().sign(Use::Reset, b"x");
+        let last = Last { device: h, place: 1, hash: h };
+        let file = FileRef { id: [1; 32], key: [2; 32], size: 3, name: "a".into(), kind: FileKind::default() };
+        let gone = DeviceGone { person: h, device: h, made: 5 };
+        let bot = BotCard { owner: h, bot: h, made: 5 };
+        let card =
+            InviteCard { id: [1; 16], key: vec![1; 32], answer: vec![1; 32], until: 5, history: true, once: true };
+        let (person, device) = (Box::new(a.person.clone()), Box::new(a.card.clone()));
+        let reset = Box::new(Reset { old: h, new: a.person.clone(), sig: sig.clone() });
+        let all = [
+            Act::Make { kind: Kind::Direct(Box::new(a.person.clone())), by: a.person.clone(), device: a.card.clone() },
+            a.joining(m.room(), &i, 5),
+            Act::LetIn { who: h, yes: true },
+            Act::Device(device.clone()),
+            Act::DeviceGone { card: Signed::new(&key, Use::Device, gone), last: Some(last.clone()) },
+            Act::Remove { who: vec![h], last: vec![last], since: Some(5) },
+            Act::Leave,
+            Act::Role { who: h, role: Role::Admin },
+            Act::HandOver { to: h, sig: Box::new(sig) },
+            Act::TakeOver { offer: h, yes: true },
+            Act::Reset { reset, device: device.clone() },
+            Act::Set(Setting::Icon(Icon::File(file.clone()))),
+            Act::Invite(card),
+            Act::TurnOff([1; 16]),
+            Act::Unlock { who: h, from: 5 },
+            Act::Bot { person, card: Box::new(Signed::new(&key, Use::Bot, bot)), device },
+            Act::Emoji { name: "a".into(), file },
+            Act::NoEmoji("a".into()),
+            Act::Formats(vec![1]),
+            Act::Format(1),
+            Act::TakeBack { who: h, device: h, made: 5, sig: key.sign(Use::Join, b"x") },
+        ];
+        let form: Vec<usize> = all.iter().map(|a| pack(a).len()).collect();
+        let want =
+            [18411, 22333, 51, 7512, 4926, 153, 1, 51, 34571, 51, 47531, 73, 87, 17, 51, 17786, 73, 3, 3, 2, 4826];
+        assert_eq!(form, want);
+        assert!(all.iter().enumerate().all(|(i, a)| usize::from(pack(a)[0]) == i), "new kinds go to the end");
+        let change = Change { room: h, by: h, after: vec![h], epoch: h, time: 5, salt: [1; 16], act: Act::Leave };
+        assert_eq!(pack(&SignedChange::new(&key, change)).len(), 4942);
     }
 
     #[test]

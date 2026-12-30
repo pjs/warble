@@ -295,14 +295,20 @@ impl Node {
         store.set("port", &net.port())?;
         let (jobs, work) = mpsc::unbounded_channel();
         let now = clock();
-        let mut places = BTreeMap::new();
+        let (mut places, mut closed) = (BTreeMap::new(), 0);
         for (n, id) in store.rooms()? {
             let cx = room::Cx { store: &store, me: &me, now };
             match Room::open(cx, n, id) {
                 Ok(r) => {
+                    if r.unread() > 0 {
+                        warn!("{} entries of a room are from another version, so they don't count", r.unread());
+                    }
                     places.insert(id, Place::new(r));
                 }
-                Err(e) => warn!("a room can't be opened: {e}"),
+                Err(e) => {
+                    closed += 1;
+                    warn!("a room can't be opened: {e}");
+                }
             }
         }
         let kept = kept(&store)?;
@@ -373,6 +379,9 @@ impl Node {
             ticks: 0,
             refused: VecDeque::new(),
         };
+        if closed > 0 {
+            n.tell(Event::CantOpen(closed));
+        }
         n.load_keeps()?;
         n.load_doors()?;
         n.bring_to_life();

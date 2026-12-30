@@ -129,10 +129,15 @@ fn png(face: &Art) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
+/// Where the pictures next to notifications are written, because the system wants a file. It is emptied at every start.
+pub fn faces() -> std::path::PathBuf {
+    super::data_dir().join("faces")
+}
+
 /// Writes a picture where the system can read it.
 #[cfg(not(target_os = "macos"))]
 fn face_file(png: &[u8]) -> Option<std::path::PathBuf> {
-    let dir = super::data_dir().join("faces");
+    let dir = faces();
     let to = dir.join(format!("{}.png", warble_crypto::Hash::of("warble face", &[png]).short()));
     if !to.exists() {
         std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&to, png)).ok()?;

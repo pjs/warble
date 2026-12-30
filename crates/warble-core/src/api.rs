@@ -702,6 +702,8 @@ pub enum Event {
     Fresh,
     /// Another device of this person signed this one out. [`Event::Fresh`] comes next.
     TakenOff,
+    /// So many rooms and chats are stored here that this version can't open. They stay where they are.
+    CantOpen(usize),
     Me(Box<MeView>),
     Person(Box<PersonView>),
     Room(Box<RoomView>),

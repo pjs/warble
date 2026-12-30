@@ -1629,7 +1629,7 @@ pub async fn hall(
 fn finish(c: &Config, store: &Store, name: String, face: Pick) -> Res {
     let m = Master::new();
     let face = match face {
-        Pick::Data(b) => Icon::File(files::seal_bytes(&c.dir, &b, "picture.png")?),
+        Pick::Data(b) => Icon::File(files::seal_picture(&c.dir, &b, "picture.png")?),
         Pick::Preset(p) => Icon::Preset(p),
         _ => Icon::Letter,
     };

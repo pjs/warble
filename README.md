@@ -107,6 +107,8 @@ it. The [FAQ](#faq) explains how. Some things still show:
 - A bot can read any room it’s added to, and so can whoever runs it.
 - Friends keep what you sent them. Removing someone stops new messages, not old ones.
 
+Pictures and videos go out without the place and time they were taken, or anything else the camera wrote into the file.
+
 The [privacy page](https://pjs.github.io/warble/privacy/) lists everything that leaves your PC.
 
 ## FAQ

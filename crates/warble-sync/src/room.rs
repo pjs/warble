@@ -293,6 +293,8 @@ pub struct Room {
     /// Devices beside this one that go offline with it, so what they have doesn't count as passed on.
     pub near: HashSet<Hash>,
     was_in: bool,
+    /// So many of the stored changes come from another version.
+    unread: usize,
     out: Vec<Out>,
 }
 
@@ -348,7 +350,8 @@ impl Room {
     /// Opens a room from the database.
     pub fn open(cx: Cx, n: i64, id: Hash) -> Result<Self> {
         let mut members = Members::default();
-        members.add_all(cx.store.changes(n)?);
+        let (changes, unread) = cx.store.changes(n)?;
+        members.add_all(changes);
         if members.room() != id {
             return Err(StoreError::Damaged.into());
         }
@@ -356,6 +359,7 @@ impl Room {
         // A group that can't be read isn't lost: any member can welcome this device again.
         let group = if state.is_empty() { None } else { Group::load(&id.0, state).ok() };
         let mut r = Self::with(cx, n, members, group);
+        r.unread = unread;
         r.chains = cx.store.chains(n)?;
         r.newest = cx.store.newest(n)?;
         if let Some(g) = &r.group {
@@ -409,8 +413,14 @@ impl Room {
             profiles: HashMap::new(),
             near: HashSet::new(),
             was_in: false,
+            unread: 0,
             out: vec![],
         }
+    }
+
+    /// How many changes of the list are stored that this version can't read.
+    pub fn unread(&self) -> usize {
+        self.unread
     }
 
     /// Where this copy stands, in one line, for tests and logs. It names nobody.

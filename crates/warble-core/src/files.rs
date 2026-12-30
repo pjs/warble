@@ -21,6 +21,7 @@ use warble_sync::members::{Icon, Kind};
 use warble_sync::store::Store;
 
 use crate::api::{Attach, Event, FileUse, Have, Put};
+use crate::hidden;
 use crate::node::{Node, clock};
 use crate::{Fail, Res};
 
@@ -152,6 +153,11 @@ impl<R: Read> Read for Counted<R> {
 
 pub fn seal_bytes(dir: &Path, b: &[u8], name: &str) -> Res<FileRef> {
     seal_from(dir, b, b.len() as u64, name, FileKind::default())
+}
+
+/// The same for a picture, without what its file hides.
+pub fn seal_picture(dir: &Path, b: &[u8], name: &str) -> Res<FileRef> {
+    seal_bytes(dir, &hidden::bytes_without(b), name)
 }
 
 /// Reads a file that is here into memory.
@@ -844,6 +850,7 @@ impl Node {
 fn attach(dir: &Path, a: Attach) -> Res<FileRef> {
     let f = std::fs::File::open(&a.path)?;
     let size = f.metadata()?.len();
+    let (f, size) = hidden::without(f, size)?;
     seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind)
 }
 

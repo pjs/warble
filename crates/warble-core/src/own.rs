@@ -171,7 +171,7 @@ impl Node {
             Pick::Letter => Icon::Letter,
             Pick::Preset(n) => Icon::Preset(n),
             Pick::Same => old,
-            Pick::Data(b) => Icon::File(files::seal_bytes(&self.dir, &b, "picture.png")?),
+            Pick::Data(b) => Icon::File(files::seal_picture(&self.dir, &b, "picture.png")?),
         })
     }
 
@@ -252,27 +252,38 @@ impl Node {
         }
         // One that was taken off while nobody here knew of it.
         for d in there.keys() {
-            if let Some(card) = self.off_in(&self.account.own, d).cloned() {
-                let _ = self.act(id, Act::DeviceGone { card, last: None });
-            }
+            let Some((card, moved)) = self.off_in(&self.account.own, d).map(|(c, m)| (c.clone(), m)) else { continue };
+            // Its own word that it goes on with a new key only counts from itself, unless the card says so.
+            let card = match self.secrets() {
+                _ if !moved || card.what.made < 0 => card,
+                Ok(s) => Signed::new(&s.key(), Use::Device, DeviceGone { made: -self.now, ..card.what }),
+                Err(_) => continue,
+            };
+            let _ = self.act(id, Act::DeviceGone { card, last: None });
         }
     }
 
-    /// The card that took one of this person's devices off in a room.
-    fn off_in(&self, room: &Hash, device: &Hash) -> Option<&Signed<DeviceGone>> {
+    /// The card that took one of this person's devices off in a room, and whether it only goes on with a new key.
+    fn off_in(&self, room: &Hash, device: &Hash) -> Option<(&Signed<DeviceGone>, bool)> {
         let r = &self.places.get(room)?.room;
-        let card = r.members().gone_card(r.list().off.get(device)?)?;
-        (card.what.person == self.me.id).then_some(card)
+        let off = r.list().off.get(device)?;
+        let card = r.members().gone_card(&off.change)?;
+        (card.what.person == self.me.id).then_some((card, off.moved))
+    }
+
+    /// The same, if it was really taken away.
+    fn removed_in(&self, room: &Hash, device: &Hash) -> Option<&Signed<DeviceGone>> {
+        self.off_in(room, device).filter(|o| !o.1).map(|o| o.0)
     }
 
     /// Whether this person removed a device of theirs, as far as this device knows.
     pub fn is_off(&self, device: &Hash) -> bool {
-        self.places.keys().any(|id| self.off_in(id, device).is_some_and(|c| !c.what.moved))
+        self.places.keys().any(|id| self.removed_in(id, device).is_some())
     }
 
     /// Takes one of this person's devices off the list of a room, or makes sure that it never gets on it.
     pub fn take_off(&mut self, room: &Hash, card: Signed<DeviceGone>) -> Res {
-        let done = self.off_in(room, &card.what.device).is_some_and(|c| !c.what.moved);
+        let done = self.removed_in(room, &card.what.device).is_some();
         let Some(p) = self.places.get(room).filter(|_| !done) else { return Ok(()) };
         let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == card.what.device);
         self.act(room, Act::DeviceGone { card, last }).map(|_| ())
@@ -286,7 +297,7 @@ impl Node {
         let off: Vec<Hash> = p.room.list().off.keys().copied().collect();
         let own = self.account.own;
         for d in off {
-            let Some(card) = self.off_in(room, &d).filter(|c| !c.what.moved).cloned() else { continue };
+            let Some(card) = self.removed_in(room, &d).cloned() else { continue };
             if d == self.me.device {
                 self.tell(Event::TakenOff);
                 self.signed_out()?;
@@ -304,7 +315,7 @@ impl Node {
     pub fn is_retired(&self, room: &Hash) -> bool {
         let me = self.me.device;
         let there = self.list(room).is_some_and(|l| l.device(&me).is_none() && l.members.contains_key(&self.me.id));
-        there && self.off_in(room, &me).is_some_and(|c| c.what.moved)
+        there && self.off_in(room, &me).is_some_and(|o| o.1)
     }
 
     /// Takes a room off this device, with everything in it.

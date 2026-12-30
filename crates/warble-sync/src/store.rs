@@ -429,10 +429,19 @@ impl Store {
         Ok(())
     }
 
-    pub fn changes(&self, room: i64) -> Result<Vec<SignedChange>> {
+    /// The changes of a room, and how many more there are that this version can't read. One of those doesn't take the room
+    /// away: the others still have it, and it stays here for a version that can.
+    pub fn changes(&self, room: i64) -> Result<(Vec<SignedChange>, usize)> {
         let mut q = self.db.prepare_cached("SELECT data FROM change WHERE room = ? ORDER BY rowid")?;
         let rows = q.query_map([room], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|r| Ok(unpack(&r?)?)).collect()
+        let (mut all, mut other) = (vec![], 0);
+        for r in rows {
+            match unpack(&r?) {
+                Ok(c) => all.push(c),
+                Err(_) => other += 1,
+            }
+        }
+        Ok((all, other))
     }
 
     pub fn save_group(&self, room: i64, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {

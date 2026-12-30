@@ -35,6 +35,12 @@ impl Live {
         match e {
             Event::Fresh => self.fresh(a),
             Event::TakenOff => self.said.taken_off = true,
+            Event::CantOpen(_) => {
+                let until = Some(a.now + 20.0);
+                let note = a.toast(t!("Some of your rooms and chats can’t be opened"));
+                note.more = t!("They come from another version of Warble, and are still on this PC.");
+                (note.bad, note.until) = (true, until);
+            }
             Event::Me(v) => {
                 self.on_me(a, &v);
                 self.system.look_nearby();

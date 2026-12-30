@@ -145,7 +145,7 @@ impl Node {
                 self.act(&room, Act::Unlock { who, from })?;
             }
             Cmd::AddEmoji { room, name, png } => {
-                let file = files::seal_bytes(&self.dir, &png, &format!("{name}.png"))?;
+                let file = files::seal_picture(&self.dir, &png, &format!("{name}.png"))?;
                 self.own_file(&file)?;
                 self.act(&room, Act::Emoji { name: clean(&name, 32), file })?;
             }
@@ -410,7 +410,7 @@ impl Node {
             return Err("this is the device you are using".into());
         }
         let s = self.secrets()?;
-        let card = DeviceGone { person: self.me.id, device: *d, made: self.now, moved: false };
+        let card = DeviceGone { person: self.me.id, device: *d, made: self.now };
         let card = Signed::new(&s.key(), Use::Device, card);
         // This person's own list comes first, because it decides about all others. After a recovery the lost device was
         // never on it, and hears from it that it is out.
@@ -512,7 +512,7 @@ impl Node {
         let mut account =
             Account::new(self.me.person.clone(), &s.key(), self.account.copy.clone(), &self.machine, self.now);
         (account.own, account.bot) = (self.account.own, self.account.bot);
-        let gone = DeviceGone { person: self.me.id, device: old, made: self.now, moved: true };
+        let gone = DeviceGone { person: self.me.id, device: old, made: -self.now };
         let gone = Signed::new(&s.key(), Use::Device, gone);
         // First of all the new key is kept. From here on the old one may go, also from this person's own list.
         self.store.together(|| {
