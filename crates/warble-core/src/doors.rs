@@ -263,8 +263,9 @@ struct Code {
     used: bool,
 }
 
-/// The relay in the settings of a room, and whether the public ones may be used.
-type Relays = (String, bool);
+/// What a door goes by: the relay in the settings of its room, whether the public ones may be used, and whether it may
+/// show where this device is.
+type Rules = (String, bool, bool);
 
 #[derive(Default)]
 pub struct Doors {
@@ -276,8 +277,8 @@ pub struct Doors {
     /// The device needs a new key as soon as the identity lock is open.
     pub new_key_due: bool,
     letters: BTreeMap<Hash, Letter>,
-    /// The last part is what the room said about relays when the door was opened.
-    open: HashMap<[u8; 32], (For, Door, Relays)>,
+    /// The last part is what counted when the door was opened.
+    open: HashMap<[u8; 32], (For, Door, Rules)>,
     opening: HashSet<[u8; 32]>,
     code: Option<Code>,
     joining: Option<(RoomLink, AbortHandle)>,
@@ -373,9 +374,15 @@ impl Node {
                 }
                 continue;
             };
+            // An invite that was turned off shows nobody's address, or whoever was removed could still look it up. Its door
+            // only says that it is off, and stays shut if it can't do that without showing where a member is.
+            let (set, public, _) = self.rules(Some(k.room), false);
+            if i.off.is_some() && !public && !warble_net::is_address(&set) {
+                continue;
+            }
             for c in k.contacts.iter().filter(|c| c.device == self.me.device) {
                 if let Some(secret) = self.store.get::<[u8; 32]>(&format!("spare {}", hex(&c.address)))? {
-                    // Only the inviter's own door shows where it is. A code that was turned off shows nothing.
+                    // Only the inviter's own door shows where it is.
                     let direct = i.by == self.me.id && i.off.is_none();
                     want.insert(c.address, (For::Invite, secret, Some(k.room), direct));
                 }
@@ -391,8 +398,8 @@ impl Node {
             want.insert(warble_net::address_of(&secret), (For::Code, secret, None, true));
         }
         for a in self.doors.open.keys().copied().collect::<Vec<_>>() {
-            // One whose room changed what it says about relays is opened again.
-            let stays = want.get(&a).is_some_and(|(_, _, room, _)| self.doors.open[&a].2 == self.relay_rules(*room));
+            // One for which something else counts by now is opened again.
+            let stays = want.get(&a).is_some_and(|(_, _, room, d)| self.doors.open[&a].2 == self.rules(*room, *d));
             if !stays && let Some((_, d, _)) = self.doors.open.remove(&a) {
                 tokio::spawn(d.close());
             }
@@ -405,13 +412,13 @@ impl Node {
         Ok(())
     }
 
-    fn relay_rules(&self, room: Option<Hash>) -> Relays {
+    fn rules(&self, room: Option<Hash>, direct: bool) -> Rules {
         let set = |r: Hash| self.list(&r).map(|l| l.settings.relay.clone()).unwrap_or_default();
-        room.map_or((String::new(), self.outside), |r| (set(r), self.may_use_public(&r)))
+        room.map_or((String::new(), self.outside, direct), |r| (set(r), self.may_use_public(&r), direct))
     }
 
     fn open_door(&self, address: [u8; 32], what: For, secret: [u8; 32], room: Option<Hash>, direct: bool) {
-        let rules = self.relay_rules(room);
+        let rules = self.rules(room, direct);
         let (relays, public) = (room.map_or(vec![], |r| self.relays_for_strangers(&r)), rules.1);
         let (net, jobs) = (self.net.clone(), self.jobs.clone());
         tokio::spawn(async move {
@@ -435,6 +442,8 @@ impl Node {
                 match r {
                     Ok(d) => {
                         n.doors.open.insert(address, (what, d, rules));
+                        // It may have been turned off in the meantime.
+                        n.refresh_doors();
                         n.door_is_open(&address);
                     }
                     Err(e) => warn!("a door couldn't be opened: {e}"),
