@@ -25,6 +25,10 @@ const SETTLED: i64 = 5000;
 const RING: Duration = Duration::from_secs(30);
 /// Someone who only looks at a beat once in a while counts as gone after this long.
 const STALE: Duration = Duration::from_secs(65);
+/// Not everyone tells the same thing at the same moment.
+const MOMENT: Duration = Duration::from_secs(3);
+/// Whoever comes into voice tells it once more when they are inside. After this long they aren't on the way any more.
+const ON_THE_WAY: Duration = Duration::from_secs(15);
 
 struct Mine {
     room: Hash,
@@ -230,8 +234,13 @@ impl Node {
     fn is_lost(&self, d: &Hash) -> bool {
         match self.net.link(d) {
             Some(l) => l.is_silent(),
-            // What it says may still come over others.
-            None => self.heard.get(d).is_some_and(|h| h.bye || h.lost.is_some_and(|t| h.last.is_none_or(|l| l < t))),
+            // What it says may still come over others, but not for long if none of them has a link to it either.
+            None => self.heard.get(d).is_some_and(|h| {
+                let nobody = || !self.places.values().any(|p| p.room.between(d).next().is_some());
+                h.bye
+                    || h.lost.is_some_and(|t| h.last.is_none_or(|l| l < t))
+                    || h.last.is_none_or(|l| l.elapsed() > MOMENT) && nobody()
+            }),
         }
     }
 
@@ -690,17 +699,19 @@ impl Node {
         let Some(p) = self.places.get(room) else { return HashSet::new() };
         let own = self.calls.mine.as_ref().filter(|m| m.call.is_in()).map(|m| m.call.id);
         let mut calls: HashMap<Hash, Vec<(Instant, u32, Hash)>> = HashMap::new();
+        let mut out = HashSet::new();
         for (d, (b, t)) in &p.beats {
-            if let Some(v) = b.voice.as_ref().filter(|v| v.size > 0 && Some(v.call) != own) {
+            let Some(v) = b.voice.as_ref().filter(|v| Some(v.call) != own) else { continue };
+            if v.size > 0 {
                 calls.entry(v.call).or_default().push((*t, v.size, *d));
+            } else if t.elapsed() > ON_THE_WAY || t.elapsed() > MOMENT && self.is_lost(d) {
+                out.insert(*d);
             }
         }
-        let mut out = HashSet::new();
         for mut all in calls.into_values() {
             all.sort_unstable_by(|a, b| b.cmp(a));
             let (last, size, _) = all[0];
-            // They don't all tell it at the same moment.
-            let old = |t: &Instant| last.duration_since(*t) > Duration::from_secs(3);
+            let old = |t: &Instant| last.duration_since(*t) > MOMENT;
             out.extend(all.iter().skip(size as usize).filter(|(t, ..)| old(t)).map(|(.., d)| *d));
             // Nobody is left who could tell it.
             if all.iter().all(|(.., d)| out.contains(d) || self.is_lost(d)) {

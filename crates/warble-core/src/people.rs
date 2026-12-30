@@ -146,7 +146,8 @@ impl Node {
         for (id, p) in &mut self.places {
             let n = p.beats.len();
             p.beats.retain(|_, (_, t)| t.elapsed() < AROUND);
-            if p.beats.len() != n {
+            // Whoever seems to be in voice may turn out to be gone without a word from anyone.
+            if p.beats.len() != n || p.beats.values().any(|(b, _)| b.voice.is_some()) {
                 self.dirty.rooms.insert(*id);
             }
             p.far.retain(|_, (_, t)| t.elapsed() < AROUND);
