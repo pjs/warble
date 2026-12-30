@@ -83,6 +83,8 @@ const TURN: i64 = 1000;
 const AGAIN: i64 = 3000;
 /// Two may change the keys at once. This long afterwards it still counts which of the two changes everyone takes.
 const UNDO: i64 = 5000;
+/// What someone sent longer ago than this doesn't come any more.
+const LATE: i64 = 30_000;
 /// Nobody is inside any more when this long nothing came from someone who was.
 const LEFT: i64 = 3 * BEAT;
 /// Those who find nobody inside don't all open the call at once. If two do, they find each other soon.
@@ -134,6 +136,9 @@ pub struct Call {
     /// When each one asked the question that they came in with, by their own clock.
     asked: HashMap<Hash, i64>,
     gone: HashSet<Hash>,
+    /// Who said goodbye lately: when, by their own clock, and when that came. A question from before may still be on its
+    /// way.
+    left: HashMap<Hash, (i64, i64)>,
     due: Option<i64>,
     beat: i64,
     /// Who in the same call has been in another epoch, and since when.
@@ -164,6 +169,7 @@ impl Call {
             asks: HashMap::new(),
             asked: HashMap::new(),
             gone: HashSet::new(),
+            left: HashMap::new(),
             due: None,
             beat: now,
             apart: HashMap::new(),
@@ -296,7 +302,8 @@ impl Call {
                 if into.is_some_and(|e| !self.epochs.contains(&e)) {
                     return Ok(());
                 }
-                let newer = self.asks.get(&by).is_none_or(|a| time > a.time);
+                let newer = self.asks.get(&by).is_none_or(|a| time > a.time)
+                    && self.left.get(&by).is_none_or(|(t, _)| time >= *t);
                 if by != cx.me.device && newer && cx.list.device(&by).is_some() {
                     self.asks.insert(by, Ask { time, came: cx.now, package });
                     self.gone.remove(&by);
@@ -361,6 +368,10 @@ impl Call {
                     self.due.get_or_insert(cx.now);
                 }
                 self.asks.remove(&by);
+                // They may have left more than once, and this may be the earlier time.
+                if cx.list.device(&by).is_some() && self.left.get(&by).is_none_or(|(t, _)| time > *t) {
+                    self.left.insert(by, (time, cx.now));
+                }
                 // If it asks again, it isn't because the answer is still on its way.
                 self.asked.remove(&by);
             }
@@ -510,6 +521,8 @@ impl Call {
     pub fn tick(&mut self, cx: CallCx) -> Result<()> {
         self.tickets.retain(|(_, t)| cx.now - t < SILENT);
         self.before.retain(|b| cx.now - b.at < UNDO);
+        // Their clock may be set back, so this doesn't count for long.
+        self.left.retain(|_, (_, came)| cx.now - *came < LATE);
         if self.group.is_none() {
             // Nobody who could let it in is there any more, or none of them gets through. It goes on alone, so that others
             // can come in here. Those who are in the same call by another way find each other as after any other split.
@@ -548,7 +561,7 @@ impl Call {
             *d != me && (self.gone.contains(d) || silent || cx.list.device(d).is_none())
         };
         let remove: Vec<Hash> = self.order.iter().filter(|d| dead(d)).copied().collect();
-        self.asks.retain(|d, a| cx.list.device(d).is_some() && cx.now - a.came < 30_000);
+        self.asks.retain(|d, a| cx.list.device(d).is_some() && cx.now - a.came < LATE);
         // Whoever asks again right after they came in may just not have had the answer yet.
         let again = |d: &Hash, a: &Ask| {
             let soon = self.asked.get(d).is_some_and(|t| a.time - t < SILENT);

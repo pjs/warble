@@ -225,6 +225,10 @@ impl Pc {
         for (id, r) in &self.rooms {
             let ready = if r.ready { "" } else { ", no keys" };
             eprintln!("room {id:?} {:?}{ready}: {} members, out {:?}", r.settings.name, r.members.len(), r.out);
+            for (side, all) in &r.voice {
+                let who: Vec<_> = all.iter().map(|t| (t.who, t.quiet, t.watching)).collect();
+                eprintln!("    in voice {side:?}: {who:?}");
+            }
         }
         for p in self.people.values() {
             eprintln!("person {:?} {:?} online {} {:?} asked {}", p.id, p.name, p.online, p.reach, p.asked);

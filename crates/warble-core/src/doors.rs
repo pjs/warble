@@ -415,24 +415,19 @@ impl Node {
         let (relays, public) = (room.map_or(vec![], |r| self.relays_for_strangers(&r)), rules.1);
         let (net, jobs) = (self.net.clone(), self.jobs.clone());
         tokio::spawn(async move {
-            let none = relays.is_empty() && !public;
-            let mut r = net.open_door(secret, &relays, public, direct || none).await;
+            // Where a room allows no relay, the door has to say where it is, or nobody could come. Whoever makes a link is
+            // told so. It never does that because a relay can't be reached: the network may only not be up yet.
+            let hides = !direct && (public || !relays.is_empty());
+            let r = net.open_door(secret, &relays, public, !hides).await;
             if let Ok(d) = &r
-                && !direct
-                && !none
+                && hides
             {
-                // If no relay can be reached, the door has to say where it is, or nobody could come.
+                // A link that names the relay is found sooner.
                 for _ in 0..20 {
                     if !d.at().relays.is_empty() {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                if d.at().relays.is_empty()
-                    && let Ok(d) = r
-                {
-                    d.close().await;
-                    r = net.open_door(secret, &relays, public, true).await;
                 }
             }
             jobs.run(move |n| {

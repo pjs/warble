@@ -460,3 +460,31 @@ fn a_second_answer_while_others_leave() {
         assert!(took < 8000, "it took {took} ms after {at}");
     }
 }
+
+/// Someone comes and goes again, and a newcomer hears of the second before the first, because the one who tells of the
+/// first has a slow line.
+#[test]
+fn a_goodbye_overtakes_the_question() {
+    let mut w = World::new(6);
+    w.slow = vec![1156, 1327, 35, 55, 51, 37];
+    w.start(0);
+    let events = [
+        (1100, 3, true),
+        (1380, 2, true),
+        (1580, 3, false),
+        (2220, 5, true),
+        (3720, 3, true),
+        (3940, 1, true),
+        (5120, 3, false),
+        (6460, 5, false),
+        (6620, 5, true),
+        (7220, 5, false),
+        (7420, 4, true),
+    ];
+    for (at, i, comes) in events {
+        w.run(at - w.now);
+        if comes { w.join(i, 0) } else { w.leave(i) }
+    }
+    let took = w.time_to_settle(&[0, 1, 2, 4], "");
+    assert!(took < 6000, "it took {took} ms");
+}
