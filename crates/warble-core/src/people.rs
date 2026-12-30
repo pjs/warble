@@ -88,6 +88,14 @@ impl Node {
         self.signal(room, &Signal::Beat(beat), signed);
     }
 
+    /// Whoever has just come into a room learns at once that this device is in voice there, or calls them.
+    pub fn beat_for_new(&mut self, room: &Hash) {
+        if self.calls.is_in(room) {
+            let soon = Instant::now() + Duration::from_millis(300);
+            self.beat_due = Some(self.beat_due.map_or(soon, |t| t.min(soon)));
+        }
+    }
+
     pub fn beat_soon(&mut self) {
         self.beat_due = Some(Instant::now());
     }
@@ -207,6 +215,7 @@ impl Node {
             self.dirty.chats.extend(self.places.keys());
             self.store.keep_shown(was, self.now)?;
             for id in self.places.keys().copied().collect::<Vec<_>>() {
+                self.wake(&id)?;
                 let p = self.places.get_mut(&id).expect("it was there a moment ago");
                 p.room.clock_went_back(cx!(self))?;
             }
@@ -486,6 +495,7 @@ impl Node {
                 Did::Reset { old, new } => self.pass_reset_on(id, old, new)?,
                 Did::Removed { who, .. } => self.after_removal(id, who)?,
                 Did::Unlocked { who, .. } if *who == self.me.id => {
+                    self.wake(id)?;
                     let cx = cx!(self);
                     self.places.get_mut(id).expect("it was here a moment ago").room.look_back(cx)?;
                 }

@@ -822,7 +822,7 @@ impl Node {
             self.store.set("renewed", &clock())?;
             let cx = cx!(self);
             for p in self.places.values_mut() {
-                p.room.renew(cx)?;
+                p.room.renew(cx).unwrap_or_else(|e| tracing::warn!("a room keeps its old keys for now: {e}"));
             }
         }
         Ok(())

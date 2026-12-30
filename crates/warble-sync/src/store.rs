@@ -347,8 +347,12 @@ impl Store {
     /// second file first, where what is gone stays until much more was written.
     pub fn forget(&self, quiet: Duration) -> Result<()> {
         if self.keys.get().is_some_and(|t| t.elapsed() >= quiet) {
-            self.keys.set(None);
-            self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            // If this fails, it is tried again after the same time.
+            self.keys.set(Some(Instant::now()));
+            let busy: i64 = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy == 0 {
+                self.keys.set(None);
+            }
         }
         Ok(())
     }
@@ -494,6 +498,7 @@ impl Store {
     }
 
     pub fn clear_group(&self, room: i64) -> Result<()> {
+        self.keys.set(Some(Instant::now()));
         self.db.execute("DELETE FROM mls WHERE room = ?", [room])?;
         Ok(())
     }

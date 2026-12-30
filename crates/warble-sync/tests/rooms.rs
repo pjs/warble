@@ -13,7 +13,7 @@ use warble_crypto::{Hash, random};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, What};
 use warble_sync::members::{Act, Change, InviteCard, Joining, Kind, Role, Setting, SignedChange, joining, resetting};
-use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Room, To};
+use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Room, RoomError, To};
 use warble_sync::store::Store;
 
 const START: i64 = 1_800_000_000_000;
@@ -1060,7 +1060,7 @@ fn what_came_while_the_disk_was_full_comes_back() {
 }
 
 /// A change of the keys can't be stored, but what comes right after it could be. On the disk, that would be keys which
-/// go with nothing.
+/// go with nothing, so nothing is written until the room was read again.
 #[test]
 fn keys_that_could_not_be_stored_rest() {
     let mut w = World::room(&["Ana", "Ben"]);
@@ -1074,7 +1074,7 @@ fn keys_that_could_not_be_stored_rest() {
     w.pcs[1].store.set_full(false).unwrap();
     let saved = |w: &World| w.pcs[1].store.group(w.pcs[1].room.as_ref().unwrap().n).unwrap();
     let was = saved(&w);
-    w.say(1, "too early");
+    assert!(matches!(w.with(1, |r, cx| r.say(cx, &What::text("too early"))), Err(RoomError::Rests)));
     w.now += 20;
     let ana = w.pcs[0].me.device;
     w.say(0, "hello");
@@ -1087,7 +1087,132 @@ fn keys_that_could_not_be_stored_rest() {
     w.run(40_000);
     w.say(1, "I was full");
     w.run(3000);
-    w.agree_on(&[0, 1], &["before", "too early", "hello", "I was full"]);
+    w.agree_on(&[0, 1], &["before", "hello", "I was full"]);
+}
+
+/// Ben can't store what Ana says. If he took it for stored, he would tell Cy that he has it and then never ask again.
+#[test]
+fn nobody_hears_of_what_could_not_be_stored() {
+    let mut w = World::room(&["Ana", "Ben", "Cy"]);
+    w.run(3000);
+    w.cut(0, 2);
+    w.cut(1, 2);
+    w.run(3000);
+    room::has_failed();
+    w.pcs[1].store.set_full(true).unwrap();
+    w.say(0, &"word ".repeat(4000));
+    w.now += 20;
+    let ana = w.pcs[0].me.device;
+    while let Some((_, _, to, m)) = w.wire.pop_front() {
+        let _ = w.with(to, |r, cx| r.receive(cx, ana, m));
+    }
+    assert!(room::has_failed() && w.pcs[1].room.as_ref().unwrap().rests());
+    w.pcs[1].store.set_full(false).unwrap();
+    w.connect(1, 2);
+    w.run(900);
+    assert_eq!(w.texts(2).len(), 0);
+    w.with(1, |r, cx| r.read_again(cx)).unwrap();
+    w.run(40_000);
+    assert_eq!((w.texts(1).len(), w.texts(2).len()), (1, 1));
+}
+
+/// A room whose keys are gone begins again, or stays as it was until there is space on the disk for that.
+#[test]
+fn a_room_begins_again_or_not_at_all() {
+    let mut w = World::room(&["Ana"]);
+    let n = w.pcs[0].room.as_ref().unwrap().n;
+    // As after a backup came back.
+    w.pcs[0].store.clear_group(n).unwrap();
+    w.pcs[0].store.shrink().unwrap();
+    w.with(0, |r, cx| r.read_again(cx)).unwrap();
+    w.pcs[0].store.set_full(true).unwrap();
+    assert!(w.with(0, |r, cx| r.begin_again(cx)).is_err());
+    w.pcs[0].store.set_full(false).unwrap();
+    assert!(!w.with(0, |r, _| r.is_in()) && w.pcs[0].store.group(n).unwrap().is_empty());
+    w.with(0, |r, cx| r.read_again(cx).and_then(|()| r.begin_again(cx))).unwrap();
+    assert!(w.with(0, |r, _| r.is_in()) && !w.pcs[0].store.group(n).unwrap().is_empty());
+}
+
+/// Ben, Cy and Di lack the same of what Ana said, and ask each other for it before they ask her.
+#[test]
+fn whoever_lacks_it_too_says_so() {
+    let mut w = World::room(&["Ana", "Ben", "Cy", "Di"]);
+    w.run(3000);
+    w.slow = 3;
+    for n in 0..8 {
+        w.say(0, &format!("m{n}"));
+        if n != 1 {
+            w.wire.retain(|(_, from, ..)| *from != 0);
+        }
+        w.run(100);
+    }
+    w.run(10_000);
+    assert_eq!((1..4).map(|i| w.texts(i).len()).collect::<Vec<_>>(), [8, 8, 8]);
+}
+
+/// Disks fill up and get space again at any moment, while people talk and change their keys.
+#[test]
+fn disks_come_and_go() {
+    for seed in 0..3u64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut dice = move |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % m
+        };
+        let mut w = World::room(&["Ana", "Ben", "Cy", "Di"]);
+        w.slow = seed as usize;
+        room::has_failed();
+        // When each disk has space again, and when each room is to be read again.
+        let (mut full, mut due) = ([None; 4], [None; 4]);
+        let (end, mut fails) = (w.now + 20_000, 0);
+        while w.now < end + 60_000 {
+            let calm = w.now >= end;
+            for i in 0..4 {
+                if full[i].is_some_and(|t| t <= w.now || calm) {
+                    full[i] = None;
+                    w.pcs[i].store.set_full(false).unwrap();
+                } else if !calm && full[i].is_none() && dice(150) == 0 {
+                    full[i] = Some(w.now + 20 + dice(2500) as i64);
+                    w.pcs[i].store.set_full(true).unwrap();
+                }
+            }
+            let mut look = |w: &World, i: usize| {
+                if room::has_failed() {
+                    fails += 1;
+                    due[i].get_or_insert(w.now + 1000);
+                }
+            };
+            while w.wire.front().is_some_and(|m| m.0 <= w.now) {
+                let (_, from, to, m) = w.wire.pop_front().unwrap();
+                let d = w.pcs[from].me.device;
+                let _ = w.with(to, |r, cx| r.receive(cx, d, m));
+                look(&w, to);
+            }
+            for i in 0..4 {
+                let _ = w.with(i, |r, cx| r.tick(cx));
+                if !calm && dice(40) == 0 {
+                    let text = format!("{} {}", w.now, "word ".repeat(dice(30) as usize));
+                    let _ = w.with(i, |r, cx| r.say(cx, &What::text(&text)));
+                }
+                if !calm && dice(120) == 0 {
+                    let _ = w.with(i, |r, cx| r.renew(cx));
+                }
+                look(&w, i);
+            }
+            for (i, d) in due.iter_mut().enumerate() {
+                if d.is_some_and(|t| t <= w.now) {
+                    *d = w.with(i, |r, cx| r.read_again(cx)).is_err().then_some(w.now + 1000);
+                    room::has_failed();
+                }
+            }
+            w.now += 20;
+        }
+        assert!(fails > 20, "{fails}");
+        w.agree(&[0, 1, 2, 3]);
+        assert!((1..4).all(|i| w.texts(i) == w.texts(0)), "seed {seed}");
+    }
 }
 
 /// An older version could store a chain that claims messages which never were.
