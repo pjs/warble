@@ -671,6 +671,7 @@ impl Node {
 
     pub fn stop_joining(&mut self) {
         let _ = self.store.unset("joining");
+        let _ = self.store.unset("joining waits");
         if let Some((link, t)) = self.doors.joining.take() {
             t.abort();
             if std::mem::take(&mut self.doors.waits) {
@@ -706,7 +707,7 @@ impl Node {
     fn go_in(&mut self, link: RoomLink) {
         let (net, jobs, l) = (self.net.clone(), self.jobs.clone(), link.clone());
         let public = self.outside;
-        self.doors.waits = false;
+        self.doors.waits = self.store.get("joining waits").ok().flatten().unwrap_or_default();
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
@@ -752,6 +753,7 @@ impl Node {
         self.doors.joining = None;
         let _ = self.store.unset("joining");
         let _ = self.store.unset("joining since");
+        let _ = self.store.unset("joining waits");
         let _ = self.store.unset("joining as");
         self.tell(Event::Joining(end));
     }
@@ -1279,7 +1281,8 @@ async fn serve(mut t: Talk, what: Option<For>, jobs: &Jobs) -> Res {
 async fn serve_invite(mut t: Talk, jobs: &Jobs, id: [u8; 16]) -> Res {
     let exporter = t.exporter;
     let g = jobs.ask(move |n| n.greeting(&id, &exporter)).await?;
-    let good = matches!(g, Greeting::Room { state: State::Good | State::Full, .. });
+    // Someone who waits already may still ask once the invite is off.
+    let good = matches!(g, Greeting::Room { state: State::Good | State::Full | State::Off, .. });
     say(&mut t, &g).await?;
     if !good {
         t.end().await;
@@ -1413,6 +1416,8 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
 /// With `not`, it says that this person doesn't want to come in any more.
 async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) -> Res<Option<Joining>> {
     let id = RoomLink::id(&l.secret);
+    // The room knows them already, so it doesn't matter any more whether the invite still counts.
+    let known = not || jobs.ask(|n| n.doors.waits).await?;
     let mut tries = JoinSet::new();
     for (i, door) in l.doors.iter().copied().enumerate() {
         let (net, answer) = (net.clone(), l.answer);
@@ -1443,6 +1448,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                 good.get_or_insert(t);
                 // Someone who says that the link was turned off outweighs someone who says welcome.
                 until.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1200));
+            }
+            Ok(Ok(Some((t, State::Off)))) if known => {
+                good.get_or_insert(t);
+                break;
             }
             Ok(Ok(Some((t, s)))) => {
                 if s == State::Full {
@@ -1522,6 +1531,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                 let names = names.iter().take(3).map(|n| clean(n, 32)).filter(|n| !n.is_empty()).collect();
                 jobs.run(move |n| {
                     n.doors.waits = true;
+                    let _ = n.store.set("joining waits", &true);
                     let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
                     n.tell(Event::Joining(Joining::Waiting { names, since }));
                 });
