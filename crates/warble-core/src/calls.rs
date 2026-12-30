@@ -491,6 +491,7 @@ impl Node {
                 && later(&from, b.time - v.since, &self.me.device, clock() - m.since)
             {
                 self.calls.mine.as_mut().expect("checked above").first = false;
+                self.tell(Event::InCallOn(from));
                 self.leave_voice();
             }
             if b.voice.is_some() {

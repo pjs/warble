@@ -155,6 +155,10 @@ impl Live {
 
             // ---- who you are ----
             Cmd::Finish { name, face } => self.with_pick(face, |face| Do::Finish { name, face }),
+            Cmd::Settled => {
+                (self.kept.linked, self.kept.dirty) = (false, true);
+                self.follow_login(a);
+            }
             Cmd::Name(n) => self.send(Do::Name(n)),
             Cmd::Face(p) => self.with_pick(p, Do::Face),
             Cmd::Seed => {

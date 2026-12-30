@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -41,29 +42,100 @@ fn read(s: &ResolvedService) -> (String, Vec<SocketAddr>) {
     (n, s.get_addresses().iter().map(|ip| SocketAddr::new(ip.to_ip_addr(), s.get_port())).collect())
 }
 
-/// Something that is on the local network for as long as this exists.
-pub(crate) struct Shown(ServiceDaemon);
-
-impl Drop for Shown {
-    fn drop(&mut self) {
-        let _ = self.0.shutdown();
-    }
-}
+/// Speaks on the local network for as long as this exists.
+struct Voice(ServiceDaemon);
 
 fn daemon() -> Option<ServiceDaemon> {
     if crate::only_dht() { None } else { ServiceDaemon::new().ok() }
 }
 
+impl Voice {
+    fn new() -> Option<Self> {
+        daemon().map(Self)
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+/// The doors of this program. They share a voice, because each one costs a thread and sockets of its own.
+static DOORS: Mutex<Doors> = Mutex::new(Doors { by: None, open: vec![], count: 0 });
+
+struct Doors {
+    /// There while a door is open.
+    by: Option<Voice>,
+    open: Vec<Open>,
+    count: u64,
+}
+
+struct Open {
+    number: u64,
+    door: [u8; 32],
+    port: u16,
+    name: String,
+}
+
+impl Doors {
+    fn show(&mut self, door: &[u8; 32], port: u16, day: u64) -> Option<Shown> {
+        if self.by.is_none() {
+            self.by = Voice::new();
+        }
+        let name = announce(&self.by.as_ref()?.0, door, port, day)?;
+        self.count += 1;
+        self.open.push(Open { number: self.count, door: *door, port, name });
+        Some(Shown(self.count))
+    }
+
+    /// A door that opens again does so before the old one is closed, and both go by the same name.
+    fn hide(&mut self, number: u64) {
+        let Some(i) = self.open.iter().position(|o| o.number == number) else { return };
+        let old = self.open.remove(i);
+        if let Some(by) = self.by.as_ref().filter(|_| self.open.iter().all(|o| o.name != old.name)) {
+            let _ = by.0.unregister(&old.name);
+        }
+        if self.open.is_empty() {
+            self.by = None;
+        }
+    }
+
+    /// Gives all of them the names of a new day.
+    fn rename(&mut self, day: u64) {
+        let Some(by) = &self.by else { return };
+        for o in &mut self.open {
+            if o.name.starts_with(&name(&o.door, day)[..16]) {
+                continue;
+            }
+            if let Some(new) = announce(&by.0, &o.door, o.port, day) {
+                let _ = by.0.unregister(&std::mem::replace(&mut o.name, new));
+            }
+        }
+    }
+}
+
+fn doors() -> MutexGuard<'static, Doors> {
+    DOORS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A door is on the local network for as long as this exists.
+pub(crate) struct Shown(u64);
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        doors().hide(self.0);
+    }
+}
+
 /// Announces a door, so that a code also works between two devices at home while the internet is down.
 pub(crate) fn show(door: &[u8; 32], port: u16) -> Option<Shown> {
-    let shown = Shown(daemon()?);
-    announce(&shown.0, door, port, today())?;
-    Some(shown)
+    doors().show(door, port, today())
 }
 
 /// Waits until a door is found.
 pub(crate) async fn find(door: &[u8; 32]) -> Option<Vec<SocketAddr>> {
-    let asking = Shown(daemon()?);
+    let asking = Voice::new()?;
     let events = asking.0.browse(SERVICE).ok()?;
     let names = table(&[*door], today());
     while let Ok(e) = events.recv_async().await {
@@ -101,6 +173,7 @@ pub(crate) async fn run(
                         let _ = daemon.unregister(&old);
                     }
                     ours.extend(announce(&daemon, &me, port, day));
+                    doors().rename(day);
                     names = table(&known.borrow_and_update(), day);
                 }
             }
@@ -136,4 +209,41 @@ fn table(known: &[[u8; 32]], day: u64) -> HashMap<String, [u8; 32]> {
     // Clocks can be wrong by days, and here it costs nothing to look at all of them.
     let days = day.saturating_sub(crate::names::DAYS)..=day + crate::names::DAYS;
     days.flat_map(|d| known.iter().map(move |k| (name(k, d)[..16].to_owned(), *k))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn port(door: &[u8; 32]) -> Option<u16> {
+        let at = tokio::time::timeout(Duration::from_secs(6), find(door)).await;
+        at.ok().flatten().and_then(|at| at.first().map(SocketAddr::port))
+    }
+
+    /// All of it in one test, because the doors of a program share what speaks for them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn doors_share_a_voice() {
+        let (one, two, three) = ([1; 32], [2; 32], [3; 32]);
+        let Some(first) = show(&one, 4001) else { return };
+        let second = show(&two, 4002).unwrap();
+        // Some computers that only build have no network that carries this.
+        let Some(p) = port(&one).await else { return };
+        assert_eq!(p, 4001);
+        assert_eq!(port(&two).await, Some(4002));
+        // It opens again before the old one is closed.
+        let again = show(&one, 4003).unwrap();
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(port(&one).await, Some(4003));
+        drop(again);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!((port(&one).await, port(&two).await), (None, Some(4002)));
+        // It has been open for days.
+        let old = doors().show(&three, 4004, today() - 2 * crate::names::DAYS).unwrap();
+        assert_eq!(port(&three).await, None);
+        doors().rename(today());
+        assert_eq!((port(&three).await, port(&two).await), (Some(4004), Some(4002)));
+        drop((second, old));
+        assert!(doors().by.is_none());
+    }
 }

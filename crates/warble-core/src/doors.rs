@@ -312,6 +312,7 @@ impl Node {
             let who = a.link.who;
             self.doors.asking.insert(who, a);
             self.write_on(&who);
+            self.dirty.chats.insert(who);
         }
         for (_, k) in self.store.all::<Signed<DeviceCard>>("met ")? {
             self.doors.met.insert(k.what.id(), k.what);
@@ -715,7 +716,7 @@ impl Node {
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
-        self.tell(Event::Joining(Joining::Looking));
+        self.tell(Event::Joining(Joining::Looking(link.name.clone())));
         let task = tokio::spawn(async move {
             let mut wait = 3.0f32;
             loop {
@@ -1019,7 +1020,7 @@ impl Node {
         self.store.set(&format!("asking {}", who.hex()), a)?;
         self.write_on(who);
         self.dirty.people.insert(*who);
-        self.show_asking(who);
+        self.dirty.chats.insert(*who);
         Ok(())
     }
 
@@ -1045,27 +1046,29 @@ impl Node {
         }
     }
 
-    /// Shows the chat with someone who hasn't answered yet.
-    pub fn show_asking(&self, who: &Hash) {
-        let Some(a) = self.doors.asking.get(who) else { return };
+    /// The chat with someone who hasn't answered yet.
+    pub fn asking_view(&self, who: &Hash) -> Option<crate::api::ChatView> {
+        let a = self.doors.asking.get(who)?;
         let me = self.me.id;
         let msgs = a.texts.iter().enumerate().map(|(i, (at, text))| crate::api::MsgView {
             text: text.clone(),
             wait: (i + 1 == a.texts.len()).then_some(crate::api::Wait::Person(*who)),
             ..crate::chat::blank(Hash::of("warble unsent", &[&who.0, &at.to_be_bytes()]), me, *at)
         });
-        let v =
-            crate::api::ChatView { id: *who, msgs: msgs.collect(), newest: true, ..crate::api::ChatView::default() };
-        self.tell(Event::Chat(Box::new(v)));
+        Some(crate::api::ChatView { id: *who, msgs: msgs.collect(), newest: true, ..crate::api::ChatView::default() })
     }
 
     /// They said yes, and a chat has begun.
     pub fn after_direct(&mut self, room: &Hash, who: &Hash) -> Res {
         let Some(a) = self.doors.asking.remove(who) else { return Ok(()) };
         self.store.unset(&format!("asking {}", who.hex()))?;
-        for (_, text) in a.texts {
-            self.say(room, &What::text(text))?;
+        // They keep the time they were written at, and stand before whatever the other one has said since.
+        let cx = cx!(self);
+        let p = self.places.get_mut(room).ok_or("there is no such chat")?;
+        for (at, text) in a.texts {
+            p.room.say_late(cx, &What::text(text), at)?;
         }
+        self.dirty.chats.insert(*room);
         self.dirty.people.insert(*who);
         Ok(())
     }

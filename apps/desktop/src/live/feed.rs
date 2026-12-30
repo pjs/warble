@@ -242,9 +242,12 @@ impl Live {
             a.filled.asking = false;
         } else if first && a.view == crate::app::View::Setup {
             if a.step == crate::view::setup::Step::Digits {
-                let hello =
-                    if v.name.is_empty() { t!("Welcome back") } else { t!("Welcome back, {name}", name = v.name) };
-                a.toast(hello).icon = Some("circle-check");
+                (self.kept.linked, self.kept.dirty) = (true, true);
+            }
+            if self.kept.linked {
+                a.step = crate::view::setup::Step::Reach;
+                a.filled = crate::view::setup::Filled { linked: true, ..Default::default() };
+                return;
             }
             a.view = crate::app::View::App;
             a.cur = "home".into();
@@ -765,7 +768,7 @@ fn device(d: &api::DeviceView, now: i64) -> Device {
     let away = now - d.seen;
     Device {
         id: d.id.hex().into(),
-        name: d.name.clone(),
+        name: if d.name.is_empty() { t!("New device") } else { d.name.clone() },
         system: d.system.clone(),
         icon: if small { "laptop" } else { "monitor" },
         seen: if d.here {

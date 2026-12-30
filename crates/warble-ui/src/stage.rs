@@ -131,5 +131,5 @@ impl<S> Stage<S> {
 
 /// A graphics card without a window.
 pub fn gpu() -> Result<Gpu, String> {
-    Gpu::open(wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()), None)
+    Gpu::open(wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()), None, false)
 }

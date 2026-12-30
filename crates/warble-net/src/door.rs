@@ -12,16 +12,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
+use iroh::dns::DnsResolver;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use iroh::{
+    Endpoint, EndpointAddr, NetReportConfig, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr, Watcher,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
 use crate::names::{self, Names, Pair};
+use crate::quiet::Quiet;
 use crate::relay::Pins;
-use crate::{DOOR, Error, LINK, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
+use crate::{DOOR, Error, LINK, Result, close, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
 
 /// How long the local network still has to answer once the internet had nothing to say.
 const NEARBY: Duration = Duration::from_secs(3);
@@ -83,8 +88,8 @@ impl Talk {
         let _ = self.send.finish();
         let _ = timeout(Duration::from_secs(5), self.send.stopped()).await;
         self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = self._own {
-            ep.close().await;
+        if let Some(ep) = &self._own {
+            close(ep).await;
         }
     }
 
@@ -109,6 +114,13 @@ static NEAR: Mutex<Option<HashMap<[u8; 32], crate::Here>>> = Mutex::new(None);
 
 fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
     f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
+}
+
+/// What a door has to know about the network: which relay is near, and nothing else.
+fn once() -> NetReportConfig {
+    let mut c = NetReportConfig::default();
+    c.captive_portal_check = false;
+    c
 }
 
 /// The endpoint, and what lets it into the DHT with the names it uses there. n0's directory names it only if it is
@@ -136,12 +148,20 @@ async fn endpoint(
             b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(w.pins.nobodys()));
         }
     }
+    let quiet =
+        (shown && !direct).then(|| Quiet::new(w.relays.iter().filter_map(|r| r.url.host_str().map(str::to_owned))));
+    if let Some(q) = &quiet {
+        b = b.dns_resolver(DnsResolver::custom(q.clone())).net_report_config(once());
+    }
     b = if direct {
         b.bind_addr(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(failed)?
     } else {
         b.clear_ip_transports()
     };
     let ep = b.bind().await.map_err(failed)?;
+    if let Some(q) = quiet {
+        q.watch(&ep);
+    }
     let dht = w.dht.clone().map(|d| tokio::spawn(d.join(ep.clone(), names)));
     Ok((ep, dht))
 }
@@ -199,10 +219,15 @@ impl Door {
         crate::Here::of(&self.endpoint.addr())
     }
 
+    /// Whether a relay has let it in, so that others can come to it there.
+    pub fn is_at_relay(&self) -> bool {
+        self.endpoint.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected)
+    }
+
     pub async fn close(self) {
         self.tasks.iter().for_each(JoinHandle::abort);
         near(|n| n.remove(&self.key));
-        self.endpoint.close().await;
+        close(&self.endpoint).await;
     }
 }
 
@@ -266,7 +291,7 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
         }
         other => other.map_err(|_| Error::TooSlow).flatten().map(drop),
     };
-    ep.close().await;
+    close(&ep).await;
     r
 }
 
@@ -329,7 +354,7 @@ pub(crate) async fn knock_as(
     match r.await {
         Ok(Ok(t)) => Ok(t),
         other => {
-            ep.close().await;
+            close(&ep).await;
             other.map_err(|_| Error::TooSlow)?
         }
     }

@@ -162,6 +162,7 @@ pub struct Dirty {
     pub everyone: bool,
     pub people: BTreeSet<Hash>,
     pub rooms: BTreeSet<Hash>,
+    /// Rooms, and people who haven't answered a message request yet.
     pub chats: BTreeSet<Hash>,
     pub requests: bool,
     pub files: bool,

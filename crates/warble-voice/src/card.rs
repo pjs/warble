@@ -223,7 +223,7 @@ pub fn play(
             let filled = (all - tx.slots()) / ch;
             let one = BIT * c.sample_rate as usize / RATE as usize;
             if filled >= asked.load(Ordering::Relaxed) + one / 2 {
-                std::thread::park_timeout(Duration::from_millis(3));
+                std::thread::park_timeout(Duration::from_millis(20));
                 continue;
             }
             mix(&mut bit);

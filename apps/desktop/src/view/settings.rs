@@ -304,7 +304,8 @@ fn profile(a: &App) -> El<App> {
 fn devices(a: &App) -> El<App> {
     let rows = a.devices.iter().map(|d| {
         let (i1, i2) = (d.id.clone(), d.id.clone());
-        let mut about = format!("{}, {}", d.system, d.seen);
+        // A device that was only just linked hasn't said what it runs on.
+        let mut about = if d.system.is_empty() { d.seen.clone() } else { format!("{}, {}", d.system, d.seen) };
         if d.old {
             about += &format!(". {}", t!("Is it still yours?"));
         }

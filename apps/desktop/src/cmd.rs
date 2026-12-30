@@ -37,6 +37,8 @@ pub enum Cmd {
         name: String,
         face: Picked,
     },
+    /// A device that was linked to others knows now whether it starts with the computer.
+    Settled,
     Name(String),
     Face(Picked),
     /// Asks for the 24 words.

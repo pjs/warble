@@ -52,6 +52,8 @@ pub struct Filled {
     pub wrong: Option<String>,
     /// The bot that runs here: its id, and how many rooms it is in.
     pub running: Option<(crate::model::Id, usize)>,
+    /// This device was linked to your others. All that is left is whether it starts with the computer.
+    pub linked: bool,
 }
 
 fn go(step: Step) -> impl Fn(&mut App, &mut Cx) {
@@ -213,14 +215,19 @@ pub fn setup(a: &App) -> El<App> {
                         row(l2.clone(), Some(quit), sw(a.prefs.background, l2, |a, v| a.set(|p| p.background = v))),
                     ),
                     // Windows asks as soon as the network is in use, and it doesn't say why.
-                    if a.os == Os::Windows {
+                    if a.os == Os::Windows && !f.linked {
                         para("t3 sm").css("margin-top:12px").kid(t!(
                             "Windows may ask about its firewall next. If you allow it, friends connect to you faster."
                         ))
                     } else {
                         div("").css("display:none")
                     },
-                    foot(3, Step::Mic, t!("Finish"), false, |a, _| a.finish_setup()),
+                    if f.linked {
+                        let finish = btn("p", t!("Finish")).click(|a, _| a.finish_linked());
+                        div("row").css("margin-top:34px").kid(span("f1")).kid(finish)
+                    } else {
+                        foot(3, Step::Mic, t!("Finish"), false, |a, _| a.finish_setup())
+                    },
                 ],
             )
         }

@@ -192,6 +192,7 @@ impl Live {
                 if want.is_none() || want == Some(h) {
                     self.said.in_call = Some(h);
                 }
+                self.forget_other_call(a);
             }
             Event::InCall(None) => {
                 // While a new call is on its way, this is still about the one before.
@@ -201,6 +202,18 @@ impl Live {
                     }
                     self.gone_from_call(a);
                 }
+            }
+            Event::InCallOn(d) => {
+                let id = d.hex();
+                let text = match a.devices.iter().find(|x| *x.id == *id) {
+                    Some(x) => t!("You’re now in voice on {device}", device = x.name),
+                    None => t!("You’re now in voice on another device"),
+                };
+                // Whoever is at the other device sees it once they are back at this one.
+                self.forget_other_call(a);
+                let t = a.toast(text);
+                (t.icon, t.until) = (Some("volume-2"), None);
+                self.said.call_on = Some(t.id);
             }
             Event::Missed { who, out } => self.on_missed(a, &who, out),
             Event::ClockOff { ms, sure } => {
@@ -254,9 +267,15 @@ impl Live {
         }
     }
 
+    fn forget_other_call(&mut self, a: &mut App) {
+        if let Some(id) = self.said.call_on.take() {
+            a.untoast(id);
+        }
+    }
+
     /// Nobody is signed in here, or nobody any more.
     fn fresh(&mut self, a: &mut App) {
-        let left = a.view == View::App;
+        let left = std::mem::take(&mut self.kept.linked) || a.view == View::App;
         self.ids = super::Ids::default();
         self.views = super::Views::default();
         self.said.voice = None;
@@ -354,7 +373,6 @@ impl Live {
                 p.name = r.name;
                 color.clone_into(&mut p.color);
             }
-            p.on = true;
             p.detail = t!("Until you accept");
             let id: Id = format!("request {u}").into();
             let m = Msg { id, who: u.clone(), at: r.at, text: r.text, ..Msg::default() };
@@ -486,7 +504,6 @@ impl Live {
                 color.clone_into(&mut p.color);
             }
             p.asked = true;
-            p.on = true;
         }
         a.shut();
         a.dm(&u);
@@ -495,7 +512,8 @@ impl Live {
 
     fn on_joining(&mut self, a: &mut App, j: Joining) {
         let info = self.join.as_ref().and_then(|j| j.info.clone());
-        let name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        // After a restart, only the core still knows what the room is called.
+        let name = info.as_ref().map(|i| &i.name).or(a.waiting.as_ref().map(|w| &w.room)).cloned().unwrap_or_default();
         let here = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. } | Dlg::Waiting { .. }));
         let failed = |a: &mut App, why: String| {
             a.waiting = None;
@@ -506,9 +524,9 @@ impl Live {
             (t.icon, t.until) = (Some("link"), None);
         };
         match j {
-            Joining::Looking => {
+            Joining::Looking(room) => {
                 a.waiting = Some(Waiting {
-                    room: name,
+                    room: if name.is_empty() { room } else { name },
                     art: Art::Letter,
                     names: vec![],
                     admin: false,

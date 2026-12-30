@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::keyboard::{Key as Code, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -211,10 +211,18 @@ impl<W> From<accesskit_winit::Event> for Signal<W> {
     }
 }
 
+/// What a window is drawn to.
+struct Surface {
+    on: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+}
+
 struct Pane<P> {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    /// There is none while the graphics card is gone.
+    surface: Option<Surface>,
+    /// How often in a row it couldn't be drawn to.
+    refused: u8,
     ui: Ui<P>,
     reader: accesskit_winit::Adapter,
     spec: Spec,
@@ -431,8 +439,15 @@ struct Runner<P: Program> {
     program: P,
     sheet: Rc<Sheet>,
     text: Rc<RefCell<Text>>,
+    display: Option<OwnedDisplayHandle>,
     instance: Option<wgpu::Instance>,
     gpu: Option<Gpu>,
+    /// When the graphics card was lost in the last two minutes, and when to open one again.
+    losses: Vec<Instant>,
+    again: Option<f64>,
+    /// There was a card, so it isn't normal that the processor draws. How long to wait before looking for it again.
+    strong: bool,
+    patience: f64,
     panes: HashMap<String, Pane<P>>,
     proxy: EventLoopProxy<Signal<P::Wake>>,
     clipboard: Option<arboard::Clipboard>,
@@ -469,8 +484,13 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         program: make(Waker(proxy.clone())),
         sheet,
         text: Rc::new(RefCell::new(Text::new(true))),
+        display: None,
         instance: None,
         gpu: None,
+        losses: Vec::new(),
+        again: None,
+        strong: false,
+        patience: 30.0,
         panes: HashMap::new(),
         proxy,
         clipboard: None,
@@ -489,6 +509,12 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         None => Ok(runner.program),
         Some(e) => Err(e),
     }
+}
+
+fn instance(display: OwnedDisplayHandle) -> wgpu::Instance {
+    let mut d = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+    d.backends = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+    wgpu::Instance::new(d.with_env())
 }
 
 fn cursor(c: Cursor) -> CursorIcon {
@@ -770,39 +796,21 @@ impl<P: Program> Runner<P> {
         a
     }
 
-    fn open(&mut self, name: &str, spec: Spec, events: &ActiveEventLoop) -> Result<(), String> {
-        let look = self.attributes(&spec, events);
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let look = match self.program.token(name) {
-            Some(t) if spec.active => {
-                use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
-                look.with_activation_token(winit::window::ActivationToken::from_raw(t))
-            }
-            _ => look,
-        };
-        let window = events.create_window(look).map_err(|e| e.to_string())?;
-        #[cfg(windows)]
-        if spec.hidden_from_capture {
-            veil(&window, true);
+    /// What a window is drawn to. Opens the graphics card if none is open.
+    fn surface(&mut self, window: &Arc<Window>, spec: &Spec) -> Result<Surface, String> {
+        if self.gpu.as_ref().is_some_and(Gpu::is_lost) {
+            self.lose();
         }
-        #[cfg(target_os = "macos")]
-        if spec.edges == Edges::Own {
-            tall_bar(&window);
-        }
-        #[cfg(target_os = "macos")]
-        let blur = spec.glass.and_then(|g| Blur::new(&window, g));
-        let window = Arc::new(window);
-        let instance = self.instance.get_or_insert_with(|| {
-            let mut d = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
-            d.backends = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
-            wgpu::Instance::new(d.with_env())
-        });
-        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+        let display = self.display.clone().ok_or("there is no display")?;
+        let instance = self.instance.get_or_insert_with(|| instance(display));
+        let on = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         if self.gpu.is_none() {
-            self.gpu = Some(Gpu::open(instance.clone(), Some(&surface))?);
+            // Whatever goes wrong with the card again and again, the processor can still draw.
+            self.gpu = Some(Gpu::open(instance.clone(), Some(&on), self.losses.len() > 2)?);
         }
         let Some(gpu) = &self.gpu else { return Err("the graphics card is gone".into()) };
-        let caps = surface.get_capabilities(&gpu.adapter);
+        self.strong |= !gpu.is_weak();
+        let caps = on.get_capabilities(&gpu.adapter);
         // Colours are mixed the way a browser mixes them, so the surface must not convert anything.
         let format = caps
             .formats
@@ -826,17 +834,115 @@ impl<P: Program> Runner<P> {
             alpha_mode: alpha.unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: if plain == format { vec![] } else { vec![plain] },
         };
-        surface.configure(&gpu.device, &config);
+        on.configure(&gpu.device, &config);
+        Ok(Surface { on, config })
+    }
+
+    /// The graphics card is gone. Nothing that was made with it works any more, so it is let go of, and one is opened anew
+    /// soon. If that happens several times in a row, it waits longer each time.
+    fn lose(&mut self) {
+        // What a window was drawn to holds on to it, so all of that has to go first.
+        self.panes.values_mut().for_each(|p| p.surface = None);
+        (self.gpu, self.instance) = (None, None);
+        self.losses.retain(|t| t.elapsed() < Duration::from_secs(120));
+        self.losses.push(Instant::now());
+        let wait = match self.losses.len() {
+            1 => 0.0,
+            n => (0.25 * 2f64.powi(n as i32 - 2)).min(10.0),
+        };
+        self.again = Some(self.now() + wait);
+    }
+
+    /// Gives the windows something to be drawn to again.
+    fn reopen(&mut self) {
+        self.again = None;
+        let is_dark = |p: &Pane<P>| p.surface.is_none();
+        if !self.panes.values().any(is_dark) {
+            // The processor has been drawing since the card was lost. While a driver is replaced, there is no card.
+            if !self.display.clone().is_some_and(|d| Gpu::is_there(&instance(d))) {
+                self.look_later();
+                return;
+            }
+            self.panes.values_mut().for_each(|p| p.surface = None);
+            (self.gpu, self.instance) = (None, None);
+        }
+        let dark: Vec<String> = self.panes.iter().filter(|(_, p)| is_dark(p)).map(|(n, _)| n.clone()).collect();
+        for name in dark {
+            let Some((window, spec)) = self.panes.get(&name).map(|p| (p.window.clone(), p.spec.clone())) else {
+                continue;
+            };
+            match self.surface(&window, &spec) {
+                Ok(s) => {
+                    let weak = self.gpu.as_ref().is_some_and(Gpu::is_weak);
+                    if let Some(p) = self.panes.get_mut(&name) {
+                        p.surface = Some(s);
+                        p.ui.weak = weak;
+                        p.draw_soon();
+                    }
+                }
+                Err(e) => {
+                    log::warn!("a window can't be drawn to yet: {e}");
+                    self.lose();
+                    return;
+                }
+            }
+        }
+        if self.strong && self.gpu.as_ref().is_some_and(Gpu::is_weak) {
+            self.look_later();
+        }
+    }
+
+    /// Looks for the graphics card again after a while, and after a longer one each time.
+    fn look_later(&mut self) {
+        self.again = Some(self.now() + self.patience);
+        self.patience = (self.patience * 2.0).min(3600.0);
+    }
+
+    fn open(&mut self, name: &str, spec: Spec, events: &ActiveEventLoop) -> Result<(), String> {
+        let look = self.attributes(&spec, events);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let look = match self.program.token(name) {
+            Some(t) if spec.active => {
+                use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+                look.with_activation_token(winit::window::ActivationToken::from_raw(t))
+            }
+            _ => look,
+        };
+        let window = events.create_window(look).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if spec.hidden_from_capture {
+            veil(&window, true);
+        }
+        #[cfg(target_os = "macos")]
+        if spec.edges == Edges::Own {
+            tall_bar(&window);
+        }
+        #[cfg(target_os = "macos")]
+        let blur = spec.glass.and_then(|g| Blur::new(&window, g));
+        let window = Arc::new(window);
+        if self.display.is_none() {
+            self.display = Some(events.owned_display_handle());
+        }
+        let had = self.gpu.is_some() || !self.losses.is_empty();
+        let surface = match self.surface(&window, &spec) {
+            Ok(s) => Some(s),
+            Err(e) if had => {
+                log::warn!("a new window can't be drawn to yet: {e}");
+                self.lose();
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let reader = accesskit_winit::Adapter::with_event_loop_proxy(events, &window, self.proxy.clone());
         if spec.through {
             let _ = window.set_cursor_hittest(false);
         }
         let mut ui = Ui::new(self.sheet.clone(), self.text.clone());
         ui.name = name.into();
-        ui.weak = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        ui.weak = self.gpu.as_ref().is_some_and(Gpu::is_weak);
         let pane = Pane {
             surface,
-            config,
+            refused: 0,
             ui,
             reader,
             spec,
@@ -1075,6 +1181,10 @@ impl<P: Program> Runner<P> {
         if let Some(p) = self.panes.get_mut(name) {
             p.waits = None;
         }
+        if self.gpu.as_ref().is_some_and(Gpu::is_lost) {
+            self.lose();
+            return;
+        }
         let Some((px, scale)) = self.look(name, now) else { return };
         let all = self.program.windows();
         let Some(p) = self.panes.get_mut(name) else { return };
@@ -1086,31 +1196,37 @@ impl<P: Program> Runner<P> {
         p.ui.frame(now);
         #[cfg(target_os = "macos")]
         hide_bar_when_full(&p.window);
-        let Some(gpu) = &mut self.gpu else { return };
-        if (p.config.width, p.config.height) != (px.width, px.height) {
-            (p.config.width, p.config.height) = (px.width, px.height);
-            p.surface.configure(&gpu.device, &p.config);
+        let (Some(gpu), Some(Surface { on, config })) = (&mut self.gpu, &mut p.surface) else { return };
+        if (config.width, config.height) != (px.width, px.height) {
+            (config.width, config.height) = (px.width, px.height);
+            on.configure(&gpu.device, config);
         }
         p.scene = Scene::new(scale);
         let holes = p.ui.draw(&mut p.scene, now);
         use wgpu::CurrentSurfaceTexture as Got;
-        let frame = match p.surface.get_current_texture() {
+        let frame = match on.get_current_texture() {
             Got::Success(f) | Got::Suboptimal(f) => f,
-            Got::Outdated | Got::Validation => {
-                p.surface.configure(&gpu.device, &p.config);
+            Got::Outdated => {
+                on.configure(&gpu.device, config);
                 p.draw_soon();
                 return;
             }
-            Got::Lost => {
-                if let Ok(s) = gpu.instance.create_surface(p.window.clone()) {
-                    s.configure(&gpu.device, &p.config);
-                    p.surface = s;
+            Got::Timeout | Got::Occluded => return,
+            bad @ (Got::Lost | Got::Validation) => {
+                p.refused += 1;
+                if p.refused > 3 || gpu.is_lost() {
+                    self.lose();
+                } else if matches!(bad, Got::Lost) {
+                    p.surface = None;
+                    self.again = Some(now);
+                } else {
+                    on.configure(&gpu.device, config);
                     p.draw_soon();
                 }
                 return;
             }
-            Got::Timeout | Got::Occluded => return,
         };
+        p.refused = 0;
         let back = if p.spec.sees_through() { Color::CLEAR } else { self.program.back(name) };
         gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back);
         p.window.pre_present_notify();
@@ -1596,6 +1712,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             self.refresh();
         }
         self.sync(events);
+        if self.again.is_some_and(|t| t <= now) {
+            self.reopen();
+        }
         let first = self.program.windows().first().map(|(n, _)| n.clone());
         if let Some(name) = first.filter(|_| !c.asks.is_empty())
             && let Some(p) = self.panes.get_mut(&name)
@@ -1616,7 +1735,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             .values()
             .filter(|p| p.in_sight())
             .filter_map(|p| p.ui.due(now).map(|d| if d <= now { now + 0.004 } else { d }));
-        let next = frames.chain(self.due).fold(f64::INFINITY, f64::min).min(rests);
+        let next = frames.chain(self.due).chain(self.again).fold(f64::INFINITY, f64::min).min(rests);
         #[cfg(windows)]
         let next = if self.panes.values().any(|p| p.ui.still) { next.min(self.peeked + 1.0) } else { next };
         events.set_control_flow(if next.is_finite() {

@@ -12,6 +12,7 @@ mod lan;
 mod names;
 mod net;
 mod place;
+mod quiet;
 mod relay;
 
 pub use door::{Door, Talk, knock_early};
@@ -31,8 +32,8 @@ pub const VERSION: u16 = 1;
 const LINK: &[u8] = b"warble/1";
 const DOOR: &[u8] = b"warble/door/1";
 
-/// The most one message may take.
-pub const MESSAGE: usize = 8 << 20;
+/// The most one message may take. The longest one is a whole list of members with all its changes, for a new device.
+pub const MESSAGE: usize = 32 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -72,6 +73,12 @@ fn provider() -> Arc<CryptoProvider> {
 fn is_quantum_safe(c: &Connection) -> bool {
     let data = c.handshake_data().and_then(|d| d.downcast::<noq::crypto::rustls::HandshakeData>().ok());
     data.and_then(|d| d.negotiated_key_exchange_group) == Some(NamedGroup::X25519MLKEM768)
+}
+
+/// Closes an endpoint. It waits until the others have heard of it, which takes minutes where a line is jammed, so it gives
+/// up after a moment. Whoever hasn't heard it by then notices that nothing comes any more.
+async fn close(ep: &iroh::Endpoint) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), ep.close()).await;
 }
 
 /// Whether a test left nothing but the DHT.
@@ -129,10 +136,12 @@ pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
 pub mod pretend {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
     use warble_crypto::Hash;
+
+    use crate::RelaySpec;
 
     static FAR: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
     static CUT: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
@@ -188,6 +197,29 @@ pub mod pretend {
 
     pub(crate) fn is_strange() -> bool {
         STRANGE.load(Ordering::Relaxed)
+    }
+
+    static SLOW: AtomicU32 = AtomicU32::new(0);
+
+    static PUBLIC: Mutex<Option<RelaySpec>> = Mutex::new(None);
+
+    /// The only public relay that there is.
+    pub fn set_public(r: RelaySpec) {
+        *PUBLIC.lock().expect("nobody panics here") = Some(r);
+    }
+
+    pub(crate) fn public() -> Option<RelaySpec> {
+        PUBLIC.lock().expect("nobody panics here").clone()
+    }
+
+    /// Relays that start from now on are open to everyone, but take only this many bytes each second from a device.
+    /// Whoever starts from now on has no way around them.
+    pub fn set_slow(bytes: u32) {
+        SLOW.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn slow() -> Option<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(SLOW.load(Ordering::Relaxed))
     }
 
     /// How much longer it seems to take between them.

@@ -261,12 +261,20 @@ fn clip(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
         _ => e,
     };
     let length = f.length.unwrap_or_default();
-    match play {
+    let e = match play {
         Some(p) => e.kid(playing(p, length, chat, m, n)),
         None => e
             .kid(play_button(t!("Play {name}", name = f.name), turn(chat, m, n, true)))
             .kid(f.length.map(|l| span("dur num").kid(when::length(l)))),
-    }
+    };
+    let (c, id) = (chat.clone(), m.id.clone());
+    e.kid(
+        button("vb save")
+            .label(t!("Save {name}", name = f.name))
+            .tip(t!("Save as"))
+            .click(move |a, _| a.save_file(&c, &id, n))
+            .kid(ic("download", 16.0)),
+    )
 }
 
 fn link(a: &App, m: &Msg, chat: &Id, n: usize, l: &Link) -> El<App> {
@@ -1162,11 +1170,8 @@ fn dock(a: &App, id: &Id) -> El<App> {
             (true, false) => {
                 t!("Your {pc}’s clock looks wrong. It’s {time} behind your friends’.", pc = pc, time = time)
             }
-            _ => t!(
-                "Friends can’t see your new messages yet, because your {pc}’s clock is {time} ahead.",
-                pc = pc,
-                time = time
-            ),
+            // With one or two others, nobody can say whose clock is wrong.
+            _ => t!("Friends can’t see your new messages yet, because your clocks are {time} apart.", time = time),
         };
         let fix = btn("s", t!("Use their time")).click(|a, _| {
             a.clock_off = None;
@@ -1309,12 +1314,15 @@ pub enum Offer {
     None(String),
 }
 
-/// The word before the caret that starts with this letter.
+/// What stands between this letter and the caret, if a word begins with it.
+fn after(text: &str, letter: char) -> Option<(usize, &str)> {
+    let (before, rest) = text.rsplit_once(letter)?;
+    before.chars().next_back().is_none_or(char::is_whitespace).then_some((before.len(), rest))
+}
+
+/// The same, if it is still that word.
 fn word(text: &str, letter: char) -> Option<(usize, &str)> {
-    let at = text.rfind(letter)?;
-    let rest = &text[at + letter.len_utf8()..];
-    let clear = text[..at].chars().next_back().is_none_or(char::is_whitespace);
-    (clear && rest.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some((at, rest))
+    after(text, letter).filter(|(_, rest)| rest.chars().all(|c| c.is_alphanumeric() || c == '_'))
 }
 
 pub fn offer(a: &App, id: &Id) -> Offer {
@@ -1323,16 +1331,23 @@ pub fn offer(a: &App, id: &Id) -> Offer {
         return Offer::Nothing;
     }
     let text = c.draft.get(..a.caret).unwrap_or(&c.draft);
-    if let (Some((at, w)), Some(r)) = (word(text, '@'), a.room(id)) {
+    if let (Some((at, w)), Some(r)) = (after(text, '@'), a.room(id)) {
         let w = w.to_lowercase();
-        let l: Vec<Id> = r
-            .members
-            .iter()
-            .map(|(u, _)| u.clone())
-            .filter(|u| &**u != ME && a.name_in(u, id).to_lowercase().starts_with(&w))
-            .collect();
-        if !l.is_empty() {
-            return Offer::People(at, l);
+        // Names can have more than one word. Once a whole one is there, what follows is the rest of the message.
+        let whole = |u: &Id| {
+            let is = |n: String| w.strip_prefix(&n.to_lowercase()).is_some_and(|more| more.starts_with(' '));
+            is(a.name_in(u, id)) || is(a.name(u))
+        };
+        if !r.members.iter().any(|(u, _)| whole(u)) {
+            let l: Vec<Id> = r
+                .members
+                .iter()
+                .map(|(u, _)| u.clone())
+                .filter(|u| &**u != ME && a.name_in(u, id).to_lowercase().starts_with(&w))
+                .collect();
+            if !l.is_empty() {
+                return Offer::People(at, l);
+            }
         }
     }
     if let Some((at, w)) = word(text, ':').filter(|(_, w)| w.chars().count() >= 2) {
