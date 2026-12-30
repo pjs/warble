@@ -27,10 +27,10 @@ const WINDOW: usize = 2;
 const LAGS: usize = 20;
 /// No microphone is quieter than this, as a power.
 const HISS: f32 = 1e-8;
-/// Nothing at all. The microphone is off, or something shuts it between words.
+/// The microphone sends nothing at all, because it is off or something shuts it between words. That is like nothing else.
 const OFF: f32 = 1e-9;
 /// What is quieter than this from the speakers says nothing.
-const LOUD: f32 = 1e-4;
+const LOUD: f32 = 1e-6;
 
 /// How loud something is without its low part. Small speakers don't play that, and rooms hum with it.
 #[derive(Default)]
@@ -137,9 +137,6 @@ impl Echo {
         let steady: [f32; LAGS] =
             std::array::from_fn(|i| self.played.range(i..i + 3).copied().fold(f32::MAX, f32::min));
         self.top = steady[0].max(self.top * 0.9998);
-        if heard < OFF {
-            return;
-        }
         if self.played.iter().all(|p| *p <= self.top * 0.001) {
             // It may get louder around here, but only slowly, so that a voice doesn't count.
             self.hiss = Some(self.hiss.map_or(heard, |h| heard.min(h * 1.001)).max(HISS));
@@ -185,6 +182,11 @@ const LONG: f32 = 0.998;
 const REST: f32 = 8.0;
 /// How alike the two are when it is clearly there, where 1 is the same.
 const CLEAR: f32 = 0.25;
+/// How many steps lie between two times that count, a sixth of a second.
+const GAP: u32 = 8;
+/// It has to count three times within a second and a half, or this share of all steps.
+const TIMES: f32 = 2.6;
+const SHARE: f32 = 0.04;
 /// How far above chance something is that is certainly there, and that might be.
 const SURE: f32 = 6.5;
 const MAYBE: f32 = 5.5;
@@ -193,8 +195,9 @@ const MAYBE: f32 = 5.5;
 struct Found {
     /// How alike the two were at each place, one after the other summed up, for the short and the long time.
     sums: [[Complex32; PLACES]; 2],
-    /// How often it was clearly there.
+    /// How often it was clearly there, and at which step the last time. One tone that both hold by chance counts once.
     hits: [f32; PLACES],
+    last: [u32; PLACES],
     /// How much went into it, and what chance alone would make of that.
     count: [f32; 2],
     chance: [f32; 2],
@@ -214,6 +217,7 @@ struct Alike {
     /// How loud each frequency is that the microphone hears, and when nobody talks.
     now: [f32; BINS],
     hiss: Option<[f32; BINS]>,
+    steps: u32,
     found: Vec<Found>,
 }
 
@@ -229,8 +233,13 @@ fn smooth(x: &[Complex32; BINS]) -> [f32; BINS] {
 impl Alike {
     fn new() -> Self {
         let window = (0..FRAME).map(|i| 0.5 - 0.5 * (TAU * i as f32 / FRAME as f32).cos()).collect();
-        let nothing =
-            || Found { sums: [[Complex32::ZERO; PLACES]; 2], hits: [0.0; PLACES], count: [0.0; 2], chance: [0.0; 2] };
+        let nothing = || Found {
+            sums: [[Complex32::ZERO; PLACES]; 2],
+            hits: [0.0; PLACES],
+            last: [0; PLACES],
+            count: [0.0; 2],
+            chance: [0.0; 2],
+        };
         let mut plan = FftPlanner::new();
         Self {
             played: VecDeque::from([0.0; AHEAD]),
@@ -242,6 +251,7 @@ impl Alike {
             top: 0.0,
             now: [0.0; BINS],
             hiss: None,
+            steps: GAP,
             found: (0..STEPS).map(|_| nothing()).collect(),
         }
     }
@@ -279,6 +289,7 @@ impl Alike {
     }
 
     fn step(&mut self) {
+        self.steps += 1;
         let (mut x, loud) = self.spectrum(&self.played);
         self.top = loud.max(self.top * 0.9995);
         let p = smooth(&x);
@@ -300,7 +311,7 @@ impl Alike {
             *y /= (p + *h * REST).sqrt();
         }
         for (f, (x, loud)) in self.found.iter_mut().zip(&self.past) {
-            if *loud < (self.top * 0.01).max(1e-6) {
+            if *loud < (self.top * 0.01).max(LOUD) {
                 continue;
             }
             let mut c = [Complex32::ZERO; BACK];
@@ -314,8 +325,11 @@ impl Alike {
             }
             for (i, h) in f.hits.iter_mut().enumerate() {
                 let (s, c) = (f.sums[0][i], at(i));
-                let hit = c.re * s.re + c.im * s.im > CLEAR * s.norm();
+                let hit = c.re * s.re + c.im * s.im > CLEAR * s.norm() && self.steps - f.last[i] >= GAP;
                 *h = *h * SHORT + f32::from(hit);
+                if hit {
+                    f.last[i] = self.steps;
+                }
             }
         }
     }
@@ -329,10 +343,8 @@ impl Alike {
     /// It comes back, and louder than the hiss.
     fn is_there(&self) -> bool {
         self.found.iter().any(|f| {
-            f.hits
-                .iter()
-                .enumerate()
-                .any(|(i, h)| *h >= (f.count[0] * 0.1).max(5.0) && f.sums[0][i].norm_sqr() > f.chance[0] * SURE * SURE)
+            let (times, least) = ((f.count[0] * SHARE).max(TIMES), f.chance[0] * SURE * SURE);
+            f.hits.iter().zip(&f.sums[0]).any(|(h, s)| *h >= times && s.norm_sqr() > least)
         })
     }
 
@@ -352,7 +364,6 @@ pub mod tests {
     use std::ops::Range;
 
     use super::*;
-    use crate::codec::UNIT;
 
     /// Something with the ups and downs of a voice: syllables, stops between them, and pauses to breathe.
     pub fn talk(seed: u32, units: usize) -> Vec<f32> {

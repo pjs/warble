@@ -360,12 +360,14 @@ mod tests {
         // Someone else begins to talk, and then both do.
         let set = Cleanup { noise: false, gain: false, push: true, ..Cleanup::default() };
         let (mut m, mut plain) = (Mic::new(set), Mic::new(Cleanup { echo: false, ..set }));
-        let (far, near) = (talk(7, 3000), talk(99, 3000));
+        let (far, near, hiss) = (talk(7, 3000), talk(99, 3000), noise(3000 * UNIT, 0.0005));
         let (mut all, mut lost) = (0, 0);
         for (i, (f, n)) in far.chunks(UNIT).zip(near.chunks(UNIT)).enumerate() {
-            let quiet = [0.0; UNIT];
-            m.hears_speakers(if i < 100 { &quiet } else { f });
-            let mut own = if i < 500 { quiet.to_vec() } else { n.to_vec() };
+            m.hears_speakers(if i < 100 { &[0.0; UNIT] } else { f });
+            let mut own = hiss[i * UNIT..(i + 1) * UNIT].to_vec();
+            if i >= 500 {
+                own.iter_mut().zip(n).for_each(|(o, n)| *o += n);
+            }
             let mut same = own.clone();
             m.run(&mut own, true);
             plain.run(&mut same, true);
