@@ -349,7 +349,8 @@ impl Node {
         for f in files {
             let known = self.store.file(&f.id)?.is_some();
             self.store.save_file(f, who, n, self.now)?;
-            if known || *who == self.me.id {
+            // What this device sent itself is known here. Everything else is fetched, also from another one of this person.
+            if known {
                 continue;
             }
             let bot = self.account.bot.is_some();
