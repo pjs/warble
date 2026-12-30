@@ -6,7 +6,7 @@
 //! It runs beside Warble and talks to it over its standard input and output, one line of JSON at a time. It never gets
 //! the bot's key. `bots/protocol.json` describes every message, and `messages.rs` is made from it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,6 +85,8 @@ pub struct Talks {
     typed: i64,
     /// What was said while the program started. Only then does it say which commands it has.
     early: Vec<(Hash, Hash, Op, What)>,
+    /// What it heard last. A bot that is let back into a room gets the room's messages again.
+    heard: VecDeque<Hash>,
     /// It was said that there are too many programs to choose from.
     unsure: bool,
     looked: Option<Instant>,
@@ -266,7 +268,8 @@ impl Node {
         }
         let Some(dir) = self.find_program() else { return };
         let jobs = self.jobs.clone();
-        self.talks = Talks { turn: self.talks.turn + 1, ..Talks::default() };
+        let heard = std::mem::take(&mut self.talks.heard);
+        self.talks = Talks { turn: self.talks.turn + 1, heard, ..Talks::default() };
         let turn = self.talks.turn;
         let tell = Arc::new(move |news: News| {
             jobs.run(move |n| {
@@ -872,6 +875,13 @@ impl Node {
         if member(&self.me.id).is_none_or(|m| op.link.at.ms < m.joined && age > JUST_NOW) {
             tracing::debug!("something from before the bot came in isn't for it, {age} ms old");
             return;
+        }
+        if self.talks.heard.contains(&op.hash) {
+            return;
+        }
+        self.talks.heard.push_back(op.hash);
+        if self.talks.heard.len() > 500 {
+            self.talks.heard.pop_front();
         }
         let commands = p.commands.clone();
         let (at, late) = (op.link.at.ms.min(op.shows), age > LATE);

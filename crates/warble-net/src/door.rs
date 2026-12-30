@@ -111,12 +111,13 @@ fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
     f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
 }
 
-/// The endpoint, and what lets it into the DHT with the names it uses there.
+/// The endpoint, and what lets it into the DHT with the names it uses there. n0's directory names it only if it is
+/// `shown`, which nobody who knocks needs.
 async fn endpoint(
     key: [u8; 32],
     w: &Ways,
     direct: bool,
-    port: u16,
+    shown: bool,
     names: Names,
 ) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
     let map = RelayMap::empty();
@@ -130,11 +131,13 @@ async fn endpoint(
         .ca_tls_config(w.pins.trust())
         .relay_mode(RelayMode::Custom(map));
     if w.dns {
-        b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(w.pins.nobodys()));
         b = b.address_lookup(DnsAddressLookup::n0_dns());
+        if shown {
+            b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(w.pins.nobodys()));
+        }
     }
     b = if direct {
-        b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port))).map_err(failed)?
+        b.bind_addr(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(failed)?
     } else {
         b.clear_ip_transports()
     };
@@ -162,7 +165,7 @@ impl Door {
         if hides {
             w.relays.retain(|r| w.pins.is_nobodys(&r.url));
         }
-        let (endpoint, dht) = endpoint(secret, &w, direct, 0, names.clone()).await?;
+        let (endpoint, dht) = endpoint(secret, &w, direct, true, names.clone()).await?;
         let key = *endpoint.id().as_bytes();
         let mut tasks: Vec<_> = dht.into_iter().collect();
         if w.dht.is_none() {
@@ -286,7 +289,7 @@ pub(crate) async fn knock_as(
     // A member leaves no record in the DHT that everyone could find, so whoever looks for one needs the address key of the
     // old device that it was left for.
     let names = pair.map_or_else(|| Names::door(key, false), |(o, _)| Names::new(o));
-    let (ep, dht) = endpoint(key, w, direct, 0, names).await?;
+    let (ep, dht) = endpoint(key, w, direct, false, names).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
     let at = if w.dht.is_some() { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));

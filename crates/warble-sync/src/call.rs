@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::Public;
-use warble_crypto::mls::{Group, Ticket, package_device};
+use warble_crypto::mls::{Group, State, Ticket, package_device};
 use warble_crypto::{Hash, Result, media, pack, random};
 
 use crate::members::List;
@@ -75,8 +75,11 @@ const SILENT: i64 = 10_000;
 const QUIET: i64 = 3000;
 const BEAT: i64 = 1500;
 const TURN: i64 = 1000;
+/// Two may change the keys at once. This long afterwards it still counts which of the two changes everyone takes.
+const UNDO: i64 = 5000;
 
 /// Someone who wants to come into a call.
+#[derive(Clone)]
 struct Ask {
     /// When they asked, by their own clock, which may be wrong. It only tells which of their questions is the last one.
     time: i64,
@@ -84,22 +87,43 @@ struct Ask {
     package: Vec<u8>,
 }
 
+/// How things were before the keys changed.
+struct Before {
+    state: State,
+    order: Vec<Hash>,
+    asks: HashMap<Hash, Ask>,
+    /// Who made the change that was taken.
+    by: Hash,
+    /// The number of the epoch that the change led to.
+    count: u64,
+    at: i64,
+}
+
 pub struct Call {
     /// A random name. If two start at once, the lower one wins.
     pub id: Hash,
     group: Option<Group>,
-    ticket: Option<(Ticket, i64)>,
+    /// What this device asked with the last few times, the newest at the end. A welcome may be late, or a better one may
+    /// follow, so they are kept for a while.
+    tickets: VecDeque<(Ticket, i64)>,
+    /// Who let this device in, and when it had asked for that.
+    by: Option<(Hash, i64)>,
+    before: VecDeque<Before>,
     /// Since when it asks to come in.
     asks_since: Option<i64>,
     /// Who is in it, the one who came first at the front.
     order: Vec<Hash>,
     heard: HashMap<Hash, i64>,
     asks: HashMap<Hash, Ask>,
+    /// When each one asked the question that they came in with, by their own clock.
+    asked: HashMap<Hash, i64>,
     gone: HashSet<Hash>,
     due: Option<i64>,
     beat: i64,
     /// Who in the same call has been in another epoch, and since when.
     apart: HashMap<Hash, i64>,
+    /// Until then this device doesn't go over to the others.
+    stay: i64,
     /// The names of the last few epochs.
     epochs: VecDeque<Hash>,
     seen: VecDeque<Hash>,
@@ -111,15 +135,19 @@ impl Call {
         Self {
             id,
             group: None,
-            ticket: None,
+            tickets: VecDeque::new(),
+            by: None,
+            before: VecDeque::new(),
             asks_since: None,
             order: vec![],
             heard: HashMap::new(),
             asks: HashMap::new(),
+            asked: HashMap::new(),
             gone: HashSet::new(),
             due: None,
             beat: now,
             apart: HashMap::new(),
+            stay: i64::MIN,
             epochs: VecDeque::new(),
             seen: VecDeque::new(),
             out: vec![],
@@ -146,7 +174,10 @@ impl Call {
     fn ask(&mut self, cx: CallCx, into: Option<Hash>) -> Result<()> {
         let t = Ticket::new(&cx.me.member)?;
         let m = CallMsg::Ask { by: cx.me.device, time: cx.now, into, package: t.package().to_vec() };
-        self.ticket = Some((t, cx.now));
+        self.tickets.push_back((t, cx.now));
+        if self.tickets.len() > 3 {
+            self.tickets.pop_front();
+        }
         self.asks_since.get_or_insert(cx.now);
         self.send(None, m);
         Ok(())
@@ -238,12 +269,16 @@ impl Call {
                     self.on_welcome(cx, order, &bytes);
                 }
             }
-            CallMsg::Here { by, count, epoch, size, .. } => {
+            CallMsg::Here { by, time, count, epoch, size } => {
                 if self.order.contains(&by) {
                     self.heard.insert(by, cx.now);
                 }
                 let Some(g) = &self.group else { return Ok(()) };
                 if epoch == g.epoch() || by == cx.me.device {
+                    // It is in, so it has the answer to all that it asked before.
+                    if self.asks.get(&by).is_some_and(|a| a.time < time) {
+                        self.asks.remove(&by);
+                    }
                     self.apart.remove(&by);
                     return Ok(());
                 }
@@ -251,7 +286,7 @@ impl Call {
                 let since = *self.apart.entry(by).or_insert(cx.now);
                 let theirs = (std::cmp::Reverse(size), std::cmp::Reverse(count), epoch);
                 let mine = (std::cmp::Reverse(self.order.len() as u32), std::cmp::Reverse(g.count()), g.epoch());
-                if cx.now - since > 2000 && theirs < mine {
+                if cx.now - since > 2000 && cx.now > self.stay && theirs < mine {
                     self.apart.clear();
                     self.group = None;
                     self.order = vec![];
@@ -259,7 +294,12 @@ impl Call {
                     self.out.push(CallOut::Who);
                 }
             }
-            CallMsg::Bye { by, .. } => {
+            CallMsg::Bye { by, time } => {
+                // It may have come back since, and the goodbye took a longer way.
+                let last = self.asks.get(&by).map(|a| a.time).max(self.asked.get(&by).copied());
+                if last.is_some_and(|t| t > time) {
+                    return Ok(());
+                }
                 if self.order.contains(&by) {
                     self.gone.insert(by);
                     self.due.get_or_insert(cx.now);
@@ -272,32 +312,94 @@ impl Call {
 
     fn on_commit(&mut self, cx: CallCx, count: u64, order: Vec<Hash>, bytes: &[u8]) -> Result<()> {
         let Some(g) = &mut self.group else { return Ok(()) };
-        if count != g.count() + 1 {
-            return Ok(());
-        }
-        let list = cx.list;
+        let (me, list) = (cx.me.device, cx.list);
         let keys = |d: &Hash| -> Option<Public> { list.device(d).map(|c| c.key.clone()) };
-        // Only devices of this room come in, and nobody is thrown out who is still here and belongs.
-        let Ok(staged) = g.read_commit(bytes, &keys) else { return Ok(()) };
-        if staged.change.fingerprint.is_some() || staged.change.removes.contains(&cx.me.device) {
+        if count == g.count() + 1 {
+            let state = g.state();
+            // Only devices of this room come in, and nobody is thrown out who is still here and belongs.
+            let Ok(staged) = g.read_commit(bytes, &keys) else { return Ok(()) };
+            let c = &staged.change;
+            if c.fingerprint.is_some() {
+                return Ok(());
+            }
+            if c.removes.contains(&me) {
+                if c.adds.contains(&me) {
+                    // It asked twice, and comes in anew with the next welcome.
+                    self.by = None;
+                    return Ok(());
+                }
+                // The others took it out because they heard nothing from it for a while.
+                (self.group, self.order) = (None, vec![]);
+                self.out.push(CallOut::Who);
+                return self.ask(cx, None);
+            }
+            let by = c.by;
+            g.apply(staged)?;
+            self.note(cx, state, by, count);
+            self.now_in(cx, order);
             return Ok(());
         }
+        // Someone changed the keys at the same moment as someone else. Everyone takes the change of whoever came first.
+        let Some(i) = self.before.iter().position(|b| b.count == count) else { return Ok(()) };
+        let b = &self.before[i];
+        let Ok(mut g) = Group::load(&self.id.0, b.state.clone()) else { return Ok(()) };
+        let Ok(staged) = g.read_commit(bytes, &keys) else { return Ok(()) };
+        let c = &staged.change;
+        if c.fingerprint.is_some() || c.removes.contains(&me) {
+            return Ok(());
+        }
+        if !is_before(&b.order, &c.by, &b.by) {
+            // The others are about to come over, so this device doesn't go to them.
+            self.stay = cx.now + UNDO;
+            return Ok(());
+        }
+        let (by, asks) = (c.by, b.asks.clone());
         g.apply(staged)?;
+        self.before.truncate(i + 1);
+        self.before[i].by = by;
+        self.group = Some(g);
+        // Whoever came in with the other change still has to.
+        for (d, a) in asks {
+            self.asks.entry(d).or_insert(a);
+        }
         self.now_in(cx, order);
+        // The others hear at once which one it is.
+        self.beat = cx.now - BEAT;
         Ok(())
     }
 
+    /// Remembers how things were, in case someone else changed the keys at the same moment.
+    fn note(&mut self, cx: CallCx, state: State, by: Hash, count: u64) {
+        let (order, asks) = (self.order.clone(), self.asks.clone());
+        self.before.push_back(Before { state, order, asks, by, count, at: cx.now });
+        if self.before.len() > 3 {
+            self.before.pop_front();
+        }
+    }
+
     fn on_welcome(&mut self, cx: CallCx, order: Vec<Hash>, bytes: &[u8]) {
-        let Some((ticket, _)) = self.ticket.take() else { return };
         let list = cx.list;
         let keys = |d: &Hash| -> Option<Public> { list.device(d).map(|c| c.key.clone()) };
-        if let Ok(g) = Group::join(&self.id.0, ticket, bytes, &keys, |_, print| match print {
-            None => Ok(()),
-            Some(_) => Err(warble_crypto::Error::Refused("this is not a call")),
-        }) {
-            self.group = Some(g);
-            self.now_in(cx, order);
+        let joined = self.tickets.iter().rev().find_map(|(t, at)| {
+            let check = |_: &[Hash], print: Option<Hash>| match print {
+                None => Ok(()),
+                Some(_) => Err(warble_crypto::Error::Refused("this is not a call")),
+            };
+            Some((Group::join(&self.id.0, t.clone(), bytes, &keys, check).ok()?, *at))
+        });
+        let Some((g, asked)) = joined else { return };
+        let Some(by) = g.let_in() else { return };
+        // Two may have let it in at the same moment, or the same one did it again after going back.
+        if let (Some(old), Some((was, then))) = (&self.group, &self.by) {
+            let later = g.count() > old.count() && (asked > *then || by == *was);
+            if !later && !is_before(&self.order, &by, was) {
+                return;
+            }
         }
+        self.group = Some(g);
+        self.by = Some((by, asked));
+        self.before.clear();
+        self.now_in(cx, order);
     }
 
     /// The keys changed: notes who is in it now.
@@ -310,11 +412,14 @@ impl Call {
         new.dedup();
         new.extend(inside.iter().filter(|d| !new.contains(d)).copied().collect::<Vec<_>>());
         for d in &new {
-            self.asks.remove(d);
+            if let Some(a) = self.asks.remove(d) {
+                self.asked.insert(*d, a.time);
+            }
             self.heard.entry(*d).or_insert(cx.now);
         }
         self.heard.retain(|d, _| new.contains(d));
         self.gone.retain(|d| new.contains(d));
+        self.asked.retain(|d, _| new.contains(d));
         self.apart.clear();
         self.epochs.push_front(g.epoch());
         self.epochs.truncate(8);
@@ -327,16 +432,18 @@ impl Call {
     }
 
     pub fn tick(&mut self, cx: CallCx) -> Result<()> {
+        self.tickets.retain(|(_, t)| cx.now - t < SILENT);
+        self.before.retain(|b| cx.now - b.at < UNDO);
         if self.group.is_none() {
             // Nobody who could let it in is there any more, or none of them gets through. It goes on alone, so that others
             // can come in here. Those who are in the same call by another way find each other as after any other split.
             if self.asks_since.is_some_and(|t| cx.now - t > SILENT) {
                 self.group = Some(Group::create(&cx.me.member, &self.id.0, None)?);
-                self.ticket = None;
+                self.tickets.clear();
                 self.now_in(cx, vec![cx.me.device]);
                 return Ok(());
             }
-            if self.ticket.as_ref().is_none_or(|(_, t)| cx.now - t > 3000) {
+            if self.tickets.back().is_none_or(|(_, t)| cx.now - t > 3000) {
                 self.ask(cx, None)?;
             }
             return Ok(());
@@ -354,7 +461,12 @@ impl Call {
         };
         let remove: Vec<Hash> = self.order.iter().filter(|d| dead(d)).copied().collect();
         self.asks.retain(|d, a| cx.list.device(d).is_some() && cx.now - a.came < 30_000);
-        if remove.is_empty() && self.asks.is_empty() {
+        // Whoever asks again right after they came in may just not have had the answer yet.
+        let again = |d: &Hash, a: &Ask| {
+            let soon = self.asked.get(d).is_some_and(|t| a.time - t < SILENT);
+            self.order.contains(d) && soon && cx.now - a.came < 2000
+        };
+        if remove.is_empty() && self.asks.iter().all(|(d, a)| again(d, a)) {
             self.due = None;
             return Ok(());
         }
@@ -370,8 +482,11 @@ impl Call {
     fn change(&mut self, cx: CallCx, mut remove: Vec<Hash>) -> Result<()> {
         let list = cx.list;
         let keys = |d: &Hash| -> Option<Public> { list.device(d).map(|c| c.key.clone()) };
+        let Some(state) = self.group.as_ref().map(Group::state) else { return Ok(()) };
+        self.note(cx, state, cx.me.device, 0);
         let mut add = vec![];
-        for (d, Ask { package: p, .. }) in std::mem::take(&mut self.asks) {
+        for (d, Ask { package: p, time, .. }) in std::mem::take(&mut self.asks) {
+            self.asked.insert(d, time);
             if matches!(package_device(&p, &keys), Ok(x) if x == d) {
                 // One who lost their keys comes in anew.
                 if self.order.contains(&d) && !remove.contains(&d) {
@@ -385,6 +500,9 @@ impl Call {
         let made = g.change(&cx.me.member, &packages, &remove, None)?;
         g.keep()?;
         let count = g.count();
+        if let Some(b) = self.before.back_mut() {
+            b.count = count;
+        }
         let mut order: Vec<Hash> = self.order.iter().filter(|d| !remove.contains(d)).copied().collect();
         order.extend(add.iter().map(|(d, _)| *d));
         self.send(None, CallMsg::Commit { count, order: order.clone(), bytes: made.commit });
@@ -400,4 +518,10 @@ impl Call {
         self.now_in(cx, order);
         Ok(())
     }
+}
+
+/// Whether `a` came into the call before `b`.
+fn is_before(order: &[Hash], a: &Hash, b: &Hash) -> bool {
+    let place = |d: &Hash| order.iter().position(|o| o == d).unwrap_or(usize::MAX);
+    place(a) < place(b)
 }

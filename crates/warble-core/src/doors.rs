@@ -412,7 +412,7 @@ impl Node {
 
     fn open_door(&self, address: [u8; 32], what: For, secret: [u8; 32], room: Option<Hash>, direct: bool) {
         let rules = self.relay_rules(room);
-        let (relays, public) = (room.map_or(vec![], |r| self.relays_of(&r)), rules.1);
+        let (relays, public) = (room.map_or(vec![], |r| self.relays_for_strangers(&r)), rules.1);
         let (net, jobs) = (self.net.clone(), self.jobs.clone());
         tokio::spawn(async move {
             let none = relays.is_empty() && !public;
@@ -616,7 +616,7 @@ impl Node {
                 let name = format!("link {}", hex(address));
                 let Ok(Some(mut l)) = self.store.get::<RoomLink>(&name) else { return };
                 let _ = self.store.unset(&name);
-                here.relays.extend(self.relays_of(&l.room));
+                here.relays.extend(self.relays_for_strangers(&l.room));
                 here.relays.truncate(3);
                 here.direct.truncate(6);
                 let shows_ip = !here.direct.is_empty();

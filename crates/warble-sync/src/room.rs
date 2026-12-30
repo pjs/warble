@@ -266,6 +266,8 @@ const RACE: i64 = 10_000;
 const TURN: i64 = 10_000;
 /// How long to gather changes before making a commit.
 const GATHER: i64 = 200;
+/// How long until the others are told again that someone waits for the keys.
+const REMIND: i64 = 2000;
 /// Where the names are kept that came along when this device came in.
 const NAMES: &str = "names";
 /// The size of a piece of history, about.
@@ -309,6 +311,8 @@ pub struct Room {
     early: Vec<(Hash, Commit)>,
     early_welcome: Option<(Line, Vec<u8>)>,
     due: Option<i64>,
+    /// When the others were told last that someone waits for the keys.
+    reminded: i64,
     hello_due: Option<i64>,
     have_due: Option<i64>,
     seen: HashSet<Hash>,
@@ -455,6 +459,7 @@ impl Room {
             early: vec![],
             early_welcome: None,
             due: None,
+            reminded: 0,
             hello_due: None,
             have_due: None,
             seen: HashSet::new(),
@@ -612,9 +617,16 @@ impl Room {
         p.what.room == self.id && key.is_some_and(|k| p.check(k, Use::Name).is_ok())
     }
 
+    /// The moment for something said now. It comes after everything seen so far, and is late enough for whoever came last.
+    fn next_moment(&self, now: i64) -> Moment {
+        let from = self.list().members.values().map(|m| m.from).filter(|f| *f <= now + AHEAD).max();
+        let newest = self.newest.max(Moment { ms: from.unwrap_or(0), tick: 0 });
+        Moment::next(now, newest.min(Moment { ms: now + AHEAD, tick: 0 }))
+    }
+
     /// Tells the room what this person is called.
     pub fn introduce(&mut self, cx: Cx, profile: Profile) -> Result<Hash> {
-        let at = Moment::next(cx.now, self.newest.min(Moment { ms: cx.now + AHEAD, tick: 0 }));
+        let at = self.next_moment(cx.now);
         let p = Named { room: self.id, by: cx.me.device, at, profile };
         self.say(cx, &What::Profile(Box::new(Signed::new(&cx.me.key, Use::Name, p))))
     }
@@ -655,7 +667,13 @@ impl Room {
             return Err(RoomError::NotAllowed("the room would not accept this change"));
         }
         let epoch = self.epoch().unwrap_or(Hash::ZERO);
-        let c = self.members.change(&cx.me.key, cx.me.device, epoch, cx.now, act);
+        // What newcomers may see starts when they are let in. While someone's clock is ahead, everything here is dated
+        // after what they said, so that moment has to be as well.
+        let now = match &act {
+            Act::Join(_) | Act::LetIn { .. } => cx.now.max(self.newest.ms.min(cx.now + AHEAD) + 1),
+            _ => cx.now,
+        };
+        let c = self.members.change(&cx.me.key, cx.me.device, epoch, now, act);
         let id = c.id();
         self.take_changes(cx, vec![c], None)?;
         Ok(id)
@@ -698,7 +716,7 @@ impl Room {
         }
         let end = self.own_end(&me);
         let place = end.map_or(0, |(e, _)| e + 1);
-        let at = Moment::next(cx.now, self.newest.min(Moment { ms: cx.now + AHEAD, tick: 0 }));
+        let at = self.next_moment(cx.now);
         let link = Link {
             room: self.id,
             by: me,
@@ -973,10 +991,10 @@ impl Room {
 
     fn on_hello(&mut self, cx: Cx, from: Hash, h: Hello) -> Result<()> {
         // What they lack, as far as their heads tell.
-        let missing = self.members.missing(&h.heads);
+        let missing = self.members.pieces(&h.heads, 50);
         let same = missing.is_empty() && h.heads.iter().all(|x| self.members.has(x));
-        for part in missing.chunks(50) {
-            self.send(from, Msg::Changes(part.to_vec()));
+        for part in missing {
+            self.send(from, Msg::Changes(part));
         }
         let Some(p) = self.peers.get_mut(&from) else { return Ok(()) };
         p.hello = Some(h);
@@ -1133,8 +1151,8 @@ impl Room {
         (!add.is_empty() || !remove.is_empty() || stale).then_some((add, remove))
     }
 
-    /// How many devices come before this one when it is about who makes the next commit.
-    fn turn(&self, cx: Cx) -> Option<i64> {
+    /// The devices that come before this one when it is about who makes the next commit.
+    fn ahead(&self, cx: Cx) -> Option<Vec<Hash>> {
         let (list, g) = (self.list(), self.group.as_ref()?);
         let places: HashMap<Hash, u32> = g.members().into_iter().map(|(i, d)| (d, i)).collect();
         let mine = g.epoch();
@@ -1148,7 +1166,7 @@ impl Room {
             let here = p.hello.as_ref().is_some_and(|h| h.line.first() == Some(&mine));
             here && rank(d).is_some_and(|r| r < me)
         });
-        Some(ahead.count() as i64)
+        Some(ahead.map(|(d, _)| *d).collect())
     }
 
     /// Does what has become due. Call it a few times a second, or when [`Room::next`] says so.
@@ -1161,10 +1179,18 @@ impl Room {
         if self.is_in() && self.is_member(cx.me) && !self.has_moved() {
             match self.due() {
                 None => self.due = None,
-                Some(_) => {
+                Some((add, _)) => {
                     let since = *self.due.get_or_insert(now + GATHER);
-                    if self.turn(cx).is_some_and(|n| now >= since + n * TURN) {
-                        self.commit(cx)?;
+                    if let Some(ahead) = self.ahead(cx).filter(|_| now >= since) {
+                        if now >= since + ahead.len() as i64 * TURN {
+                            self.commit(cx)?;
+                        } else if now >= since + 500 && now >= self.reminded + REMIND {
+                            // They may not know yet that someone waits.
+                            self.reminded = now;
+                            for (to, d) in ahead.iter().flat_map(|to| add.iter().map(move |d| (*to, d))) {
+                                self.send(to, Msg::Package(Box::new(self.packages[d].clone())));
+                            }
+                        }
                     }
                 }
             }

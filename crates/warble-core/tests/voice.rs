@@ -17,6 +17,8 @@ use warble_net::pretend::{set_cut, set_delay, set_far};
 /// Remembers what was heard.
 #[derive(Default)]
 struct Ear {
+    /// Who has the keys of the call.
+    call: Mutex<Vec<Hash>>,
     sounds: Mutex<BTreeMap<(Hash, u8), Vec<(u32, Vec<u8>)>>>,
     frames: Mutex<Vec<Frame>>,
 }
@@ -30,7 +32,9 @@ impl Sink for Ear {
         self.frames.lock().unwrap().push(f);
     }
 
-    fn call(&self, _: &[Hash]) {}
+    fn call(&self, who: &[Hash]) {
+        *self.call.lock().unwrap() = who.to_vec();
+    }
 }
 
 fn ear(p: &Pc) -> Arc<Ear> {
@@ -70,6 +74,22 @@ fn in_voice(p: &mut Pc, room: Hash, side: &str, who: &[Hash]) {
         let here: Vec<Hash> = v.iter().filter(|(s, _)| s == side).flat_map(|(_, t)| t.iter().map(|t| t.who)).collect();
         who.iter().all(|w| here.contains(w)) && here.len() == who.len()
     });
+}
+
+/// Waits until everyone is in the same call and one of them hosts it, and until that has been so for a while. Each of
+/// them starts a call of their own when they all come at once, and it takes a moment until those are one.
+#[track_caller]
+fn settled(all: &[Pc], ears: &[Arc<Ear>]) {
+    let (start, mut since) = (Instant::now(), Instant::now());
+    while since.elapsed() < Duration::from_secs(3) {
+        let hosts = all.iter().filter(|p| p.core.media().is_host()).count();
+        let sizes: Vec<usize> = ears.iter().map(|e| e.call.lock().unwrap().len()).collect();
+        if hosts != 1 || sizes.iter().any(|n| *n != all.len()) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{hosts} host, and {sizes:?} are in their calls");
+            since = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -145,12 +165,7 @@ fn a_crowd() {
     let ears = all.each_ref().map(ear);
     all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
     all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
-    let until = Instant::now() + Duration::from_secs(20);
-    while all.iter().filter(|p| p.core.media().is_host()).count() != 1 {
-        assert!(Instant::now() < until, "nobody hosts, or several do");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    std::thread::sleep(Duration::from_secs(3));
+    settled(&all, &ears);
     // Whoever hosts, the test needs to know who the others are.
     let host = all.iter().position(|p| p.core.media().is_host()).unwrap();
     let [x, y, z] = [1, 2, 3].map(|n| (host + n) % 4);

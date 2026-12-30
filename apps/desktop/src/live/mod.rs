@@ -170,6 +170,8 @@ pub struct Live {
     beat: f64,
     /// They were told once that they talk while they are muted.
     warned: bool,
+    /// Whether the test of the microphone said that nothing is heard.
+    silent: bool,
     /// How many whole seconds of a call its clock shows.
     lasted: Option<i64>,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
@@ -283,6 +285,7 @@ impl App {
             opening: HashMap::new(),
             beat: 0.0,
             warned: false,
+            silent: false,
             lasted: None,
             sources_at: f64::INFINITY,
             lands: None,

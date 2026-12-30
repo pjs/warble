@@ -99,6 +99,8 @@ pub struct Ui<S> {
     want_focus: Option<(String, bool)>,
     /// The windows and menus that are open inside this one, and what had the keyboard before each of them.
     over_all: Vec<(u64, (Vec<u64>, bool))>,
+    /// The text field that the mouse took the keyboard from.
+    wrote: Option<u64>,
     /// Where lists stood that another screen took the place of.
     rests: Vec<(u64, u64, f32)>,
     /// What to scroll to, and whether it goes to the middle.
@@ -137,6 +139,7 @@ impl<S> Ui<S> {
             carried: None,
             want_focus: None,
             over_all: Vec::new(),
+            wrote: None,
             rests: Vec::new(),
             want_scroll: None,
             want_select: None,
@@ -209,7 +212,11 @@ impl<S> Ui<S> {
             if self.over_all.iter().any(|(o, _)| *o == id) {
                 continue;
             }
-            let mut back = vec![];
+            // Someone who was writing and clicked on a button goes on writing afterwards.
+            let under = self.over_all.last().and_then(|(o, _)| self.tree.index(*o));
+            let wrote = self.wrote.and_then(|w| self.tree.index(w)).filter(|_| was.is_some() && !ring);
+            let wrote = wrote.filter(|w| under.is_none_or(|u| self.is_in(*w, u)));
+            let mut back: Vec<u64> = wrote.map(|w| self.tree.nodes[w].id).into_iter().collect();
             let mut at = was.map_or(NONE, |f| f as u32);
             while at != NONE {
                 let n = &self.tree.nodes[at as usize];
@@ -1338,6 +1345,13 @@ impl<S> Ui<S> {
         self.ring = ring;
         self.dirty = true;
         if was != id {
+            let is_field =
+                |id: Option<u64>| id.and_then(|id| self.tree.index(id)).is_some_and(|i| self.tree.nodes[i].is_field());
+            if ring || is_field(id) {
+                self.wrote = None;
+            } else if is_field(was) {
+                self.wrote = was;
+            }
             for (id, what) in [(was, On::Blur), (id, On::Focus)] {
                 if let Some(i) = id.and_then(|id| self.tree.index(id)) {
                     self.tell(i, what, self.cx(now), state);

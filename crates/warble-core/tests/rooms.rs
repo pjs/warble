@@ -533,3 +533,19 @@ fn from_an_early_message_to_the_newest() {
     alice.send(Cmd::Around { chat: room, msg: late });
     alice.until("it goes on to the end", |p| p.chats[&room].newest && p.msg(room, "message 220").is_some());
 }
+
+/// What developers see of a folder without any network.
+#[test]
+fn a_look_into_a_folder() {
+    let (mut a, mut b) = (Pc::person("Ada"), Pc::person("Ben"));
+    let room = a.make_room("Den");
+    b.join(&a.invite(room, false));
+    a.say(room, "hello");
+    b.reads(room, "hello");
+    let (_, dir) = b.off();
+    let theirs = warble_core::look::changes(&a.off().1, &[7; 32]).unwrap();
+    let seen = warble_core::look::look(&dir, &[7; 32], Some(&theirs)).unwrap();
+    for s in ["Den", "Ada: owner", "Ben: member", "in it", " 0 can't be read", "they agree", "2 members"] {
+        assert!(seen.contains(s), "{s} is missing in {seen}");
+    }
+}

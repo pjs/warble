@@ -437,7 +437,7 @@ impl Hub {
 
     /// The keys of a call: this device's own place in it, and who has the others.
     pub fn set_call(&self, id: Hash, place: u32, base: Base, at: HashMap<u32, Hash>) {
-        self.keys.lock().expect("nobody panics here").rekey(base.clone(), Instant::now());
+        self.keys.lock().expect("nobody panics here").rekey(base.clone(), at.clone(), Instant::now());
         let mut s = self.state();
         let who: Vec<Hash> = at.values().copied().collect();
         match &mut s.call {
@@ -805,8 +805,7 @@ impl Hub {
 
     fn open(&self, sealed: &[u8]) -> Option<(Hash, Vec<u8>)> {
         let o = self.keys.lock().expect("nobody panics here").open(sealed, Instant::now()).ok()?;
-        let s = self.state();
-        Some((*s.call.as_ref()?.at.get(&o.from)?, o.frame))
+        Some((o.from, o.frame))
     }
 
     fn sound(&self, net: &Net, by: Hash, sealed: &[u8]) {

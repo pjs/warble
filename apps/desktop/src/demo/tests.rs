@@ -246,7 +246,17 @@ fn what_opens_takes_the_keyboard() {
     assert_eq!(draft(&s), "");
     s.app.menu = None;
     s.show();
-    assert_eq!(has(&s).as_deref(), Some("Emoji"), "it goes back to where it was");
+    assert_eq!(has(&s).as_deref(), Some("composer"), "whoever was writing goes on with that");
+    // A window that opens from another one goes back to that one.
+    let room = s.app.cur.clone();
+    assert!(s.click("[aria-label=Emoji]"));
+    s.app.menu = None;
+    s.app.dlg = Some(crate::dialog::Dlg::Invite { room, history: false, all: false, fresh: false });
+    s.show();
+    assert_eq!(has(&s).as_deref(), Some("dialog"));
+    s.app.dlg = None;
+    s.show();
+    assert_eq!(has(&s).as_deref(), Some("composer"));
     // Making a room opens its invite, and nothing is typed behind that.
     let room = s.app.cur.clone();
     s.app.dlg = Some(crate::dialog::Dlg::Invite { room: room.clone(), history: false, all: false, fresh: true });
