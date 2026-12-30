@@ -791,6 +791,30 @@ fn a_clock_that_is_ahead_shows_newcomers_nothing_old() {
     }
 }
 
+/// Someone whose clock was days off for a while still has a past for those who weren't there.
+#[test]
+fn a_clock_that_was_wrong_keeps_nobody_from_the_past() {
+    const HOUR: i64 = 3_600_000;
+    let mut w = World::room(&["Rhea", "Sol", "Tess"]);
+    w.groups(&[&[0, 1]]);
+    for (off, text) in [(0, "one"), (48, "two"), (0, "three"), (-72, "four"), (48, "five"), (0, "six")] {
+        w.pcs[1].off = off * HOUR;
+        w.say(1, text);
+        w.run(60_000);
+    }
+    w.connect(2, 0);
+    w.run(3000);
+    // What is dated for the day after tomorrow waits until tomorrow, for everyone.
+    for i in [0, 2] {
+        assert_eq!(w.texts(i), ["four", "one", "three", "six"]);
+    }
+    w.now += 48 * HOUR;
+    w.run(1000);
+    for i in [0, 2] {
+        assert_eq!(w.texts(i), ["four", "one", "three", "six", "two", "five"]);
+    }
+}
+
 /// What someone said until they were removed goes with them, even if their clock was ahead.
 #[test]
 fn a_removal_clears_what_is_dated_ahead() {

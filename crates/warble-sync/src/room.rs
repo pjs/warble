@@ -2061,7 +2061,8 @@ impl Room {
         Ok(())
     }
 
-    /// Whether a stretch holds together, and something vouches for its end.
+    /// Whether a stretch holds together, and something vouches for its end. The times in it may go back, because a clock
+    /// that was wrong may have been put right in between.
     fn sound(&self, cx: Cx, key: &Public, s: &Stretch) -> Result<bool> {
         let mut prev: Option<(&Link, Hash)> = None;
         for i in &s.items {
@@ -2070,7 +2071,7 @@ impl Room {
                 return Ok(false);
             }
             if let Some((p, h)) = &prev
-                && (l.prev != *h || l.place != p.place + 1 || l.at < p.at)
+                && (l.prev != *h || l.place != p.place + 1)
             {
                 return Ok(false);
             }
