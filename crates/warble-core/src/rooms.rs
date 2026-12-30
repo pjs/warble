@@ -430,7 +430,8 @@ impl Node {
         let secret: [u8; 32] = warble_crypto::random();
         let mut card = self.me.card.what.clone();
         (card.address, card.version) = (warble_net::address_of(&secret), card.version + 1);
-        card.system.clone_from(&self.machine.system);
+        // One from an earlier version may still say what the computer is called.
+        (card.name, card.system) = (String::new(), String::new());
         let card = Signed::new(&s.key(), Use::Device, card);
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             if self.places[&id].room.is_member(&self.me) {
@@ -460,15 +461,16 @@ impl Node {
         }
         let new = Master::new();
         let (person, secrets) = (new.person(), Secrets::of(&new, true));
-        let mut account = Account::new(person.clone(), &secrets.key(), new.copy().public(), &self.machine, self.now);
-        let sig = old.recovery().sign(Use::Reset, &resetting(&self.me.id, &person.id()));
+        let mut account = Account::new(person.clone(), &secrets.key(), new.copy().public(), self.now);
+        let said = resetting(&self.me.id, &person.id());
+        let (sig, yes) = (old.recovery().sign(Use::Reset, &said), Box::new(secrets.key().sign(Use::Reset, &said)));
         let reset = Reset { old: self.me.id, new: person, sig };
         let mine = self.mine();
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let p = &self.places[&id];
             if p.kind != Kind::Own && p.room.list().members.contains_key(&self.me.id) {
-                let act = Act::Reset { reset: Box::new(reset.clone()), device: Box::new(account.card.clone()) };
-                self.act(&id, act)?;
+                let (reset, device) = (Box::new(reset.clone()), Box::new(account.card.clone()));
+                self.act(&id, Act::Reset { reset, device, yes: yes.clone() })?;
             }
         }
         // The devices' own group starts over, too, because a thief may still be in the old one.
@@ -476,7 +478,9 @@ impl Node {
         account.own = Self::start_own(&self.store, &me, self.now)?;
         let old_own = std::mem::replace(&mut self.account.own, account.own);
         account.save(&self.store)?;
-        account::keep(&self.store, &Kept::lock(&secrets, None)?)?;
+        // The new words are asked for at once.
+        (self.kept, self.open) = (Kept::lock(&secrets, None)?, None);
+        account::keep(&self.store, &self.kept)?;
         let mut carry: Vec<(String, (Moment, Option<Vec<u8>>))> = vec![];
         for (k, at, v) in self.keeps.snapshot() {
             // The old link names the old identity, and the new code isn't saved yet.
@@ -508,8 +512,7 @@ impl Node {
             return Ok(());
         };
         let old = self.me.device;
-        let mut account =
-            Account::new(self.me.person.clone(), &s.key(), self.account.copy.clone(), &self.machine, self.now);
+        let mut account = Account::new(self.me.person.clone(), &s.key(), self.account.copy.clone(), self.now);
         (account.own, account.bot) = (self.account.own, self.account.bot);
         let gone = DeviceGone { person: self.me.id, device: old, made: -self.now };
         let gone = Signed::new(&s.key(), Use::Device, gone);
@@ -540,6 +543,13 @@ impl Node {
             }
         }
         self.end = Some(End::Again);
+        // Without the keys nobody can read the files any more, but they needn't lie around either.
+        for f in self.store.files()? {
+            self.forget_file(&f.file.id)?;
+        }
+        if let Err(e) = self.store.shrink() {
+            tracing::warn!("the database stays as large as it was: {e}");
+        }
         Ok(())
     }
 

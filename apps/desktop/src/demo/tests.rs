@@ -263,6 +263,17 @@ fn a_stranger_with_a_familiar_name() {
     s.app.people.get_mut("eve").unwrap().name = "B0b".into();
     s.show();
     assert!(s.stage.find(".rqk").is_some());
+    // The name that someone goes by in a room is the one you know, and yours is familiar too.
+    let before = s.app.rooms[0].1.nicks.len();
+    s.app.rooms[0].1.nicks.push(("carol".into(), "Caz from work".into(), None));
+    s.app.people.get_mut("eve").unwrap().name = "Caz from w0rk".into();
+    s.show();
+    assert!(s.stage.find(".rqk").is_some());
+    s.app.rooms[0].1.nicks.truncate(before);
+    let mine = s.app.name(crate::model::ME);
+    s.app.people.get_mut("eve").unwrap().name = mine;
+    s.show();
+    assert!(s.stage.find(".rqk").is_some());
     // Another stranger isn't someone you know.
     s.app.people.get_mut("eve").unwrap().name = "Mallory".into();
     s.app.requests.push("mallory".into());
@@ -312,6 +323,57 @@ fn messages_can_be_reached_with_the_keyboard() {
     assert_eq!(at(&s), None);
 }
 
+/// Whatever opens over the chat gives the keyboard back to where it was opened from, also if that only shows while the
+/// keyboard or the mouse is there.
+#[test]
+fn closing_goes_back_to_where_it_was() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let on = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        ui.focus.and_then(|f| ui.tree.index(f)).map(|i| {
+            let n = &ui.tree.nodes[i];
+            n.attr("id").or(n.attr("aria-label")).unwrap_or("something else").to_owned()
+        })
+    };
+    for keys in [false, true] {
+        let mut s = screen("main", SIZE, false).unwrap();
+        s.app.menu = None;
+        s.show();
+        for button in [".img", "[aria-label=Invite]"] {
+            let i = s.stage.find(button).expect(button);
+            let id = s.stage.ui.tree.nodes[i].id;
+            if keys {
+                s.stage.ui.focus = Some(id);
+                s.stage.ui.ring = true;
+                s.key(press(Key::Enter));
+            } else {
+                assert!(s.click(button));
+            }
+            assert!(s.app.dlg.is_some() && s.stage.ui.focus != Some(id), "{button}");
+            s.key(press(Key::Escape));
+            assert!(s.app.dlg.is_none());
+            assert_eq!((s.stage.ui.focus, s.stage.ui.ring), (Some(id), keys), "{button}, {:?}", on(&s));
+        }
+        // A question that a menu leads to goes back to what the menu was for.
+        let (chat, m) = (s.app.cur.clone(), "m-mine".to_owned());
+        s.app.chat_mut(&chat).msgs.push(super::say("mine", crate::model::ME, super::at(0, 23, 0), "Oops"));
+        s.show();
+        let i = s.stage.find(&format!("[id={m}]")).unwrap();
+        s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
+        s.stage.ui.ring = true;
+        s.key(press(Key::Enter));
+        s.key(press(Key::Escape));
+        assert_eq!((on(&s).as_ref(), s.stage.ui.ring), (Some(&m), true));
+        s.key(press(Key::Enter));
+        s.key(press(Key::End));
+        s.key(press(Key::Enter));
+        assert!(s.app.menu.is_none() && s.app.dlg.is_some());
+        s.key(press(Key::Escape));
+        assert_eq!((on(&s).as_ref(), s.stage.ui.ring), (Some(&m), true));
+    }
+}
+
 /// Whoever uses no mouse gets to every menu, too.
 #[test]
 fn menus_open_with_the_keyboard() {
@@ -332,6 +394,30 @@ fn menus_open_with_the_keyboard() {
     }
     s.key(press(Key::F(10), false));
     assert!(s.app.menu.is_none());
+    // A menu inside a menu opens to the right, and going left leads back.
+    let i = s.stage.find("[data-room=owls]").unwrap();
+    s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
+    s.key(press(Key::Menu, false));
+    let opens = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        let n = &ui.tree.nodes[ui.tree.index(ui.focus.unwrap()).unwrap()];
+        n.attr("aria-expanded").map(str::to_owned)
+    };
+    let mut left = 20;
+    while opens(&s).is_none() {
+        s.key(press(Key::Down, false));
+        left -= 1;
+        assert!(left > 0, "no menu in the menu");
+    }
+    let from = s.stage.ui.focus;
+    s.key(press(Key::Right, false));
+    assert_eq!((opens(&s), s.app.menu.as_ref().unwrap().sub.len()), (None, 1));
+    let first = s.stage.ui.focus;
+    s.key(press(Key::Down, false));
+    assert!(s.stage.ui.focus != first && s.app.menu.is_some());
+    s.key(press(Key::Left, false));
+    assert_eq!((s.stage.ui.focus, s.stage.ui.ring), (from, true));
+    assert!(s.app.menu.as_ref().unwrap().sub.is_empty());
 }
 
 /// A list opens at what is picked, and Home and End go to both ends of it and of choices next to each other.

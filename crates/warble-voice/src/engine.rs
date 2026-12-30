@@ -66,8 +66,8 @@ pub enum News {
     Blocked(bool),
     /// There is a microphone, but it can't be opened, or can again.
     Fails(bool),
-    /// They talk, but nobody hears it.
-    TalksMuted,
+    /// They talk, but nobody hears it, or they have stopped.
+    TalksMuted(bool),
 }
 
 enum Msg {
@@ -249,6 +249,8 @@ struct Keeper {
     blocked: bool,
     /// How often in a row the microphone couldn't be opened.
     failed: u8,
+    /// How often the others were told that it is quiet since there was a microphone.
+    quiet: u8,
     used: [Used; 2],
     /// It is the device itself and not the system's stand-in, so it doesn't follow when the system picks another one.
     fixed: [bool; 2],
@@ -321,6 +323,7 @@ impl Keeper {
             rings: vec![],
             blocked: false,
             failed: 0,
+            quiet: 2,
             fixed: [false; 2],
             used: Default::default(),
             moved: [false; 2],
@@ -440,8 +443,12 @@ impl Keeper {
             self.mic = None;
             self.set_failing(false);
         }
-        if self.mic.is_none() {
-            // Nothing else says that it is quiet now, least of all a microphone that was pulled out.
+        if self.mic.is_some() {
+            self.quiet = 0;
+        } else if self.quiet < 2 {
+            // Nothing else says that it is quiet now, least of all a microphone that was pulled out. The second time is
+            // for a sound that was still on its way.
+            self.quiet += 1;
             self.s.level.store(0, Ordering::Relaxed);
             self.s.open.store(false, Ordering::Relaxed);
         }
@@ -631,8 +638,7 @@ struct Ear {
     /// Counts all units, also those nobody hears, so that the others know how long a pause was.
     unit: u32,
     loop_back: Option<Feed>,
-    muted_for: u32,
-    told: Option<Instant>,
+    wasted: Wasted,
 }
 
 impl Ear {
@@ -649,8 +655,7 @@ impl Ear {
             to_room: false,
             unit: 0,
             loop_back: None,
-            muted_for: 0,
-            told: None,
+            wasted: Wasted::default(),
         }
     }
 
@@ -674,7 +679,9 @@ impl Ear {
 
         let line = self.s.line();
         let muted = on(&self.s.mute);
-        self.warn(muted && line.is_some() && !set.push && self.mic.speech);
+        if let Some(yes) = self.wasted.hear(muted && line.is_some() && !set.push, self.mic.speech) {
+            let _ = self.s.news.send(News::TalksMuted(yes));
+        }
         let open = gate != Gate::Shut && !muted && line.is_some();
         self.s.open.store(open, Ordering::Relaxed);
         let Some(line) = line else { return };
@@ -718,15 +725,34 @@ impl Ear {
         let both: Vec<f32> = if ch == 2 { pcm.to_vec() } else { pcm.iter().flat_map(|s| [*s, *s]).collect() };
         f.push(&both);
     }
+}
 
-    /// Says so when someone has talked for a while without being heard.
-    fn warn(&mut self, wasted: bool) {
-        self.muted_for = if wasted { self.muted_for + 1 } else { self.muted_for.saturating_sub(1) };
-        if self.muted_for > 60 && self.told.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
-            self.told = Some(Instant::now());
-            self.muted_for = 0;
-            let _ = self.s.news.send(News::TalksMuted);
+/// Notices when someone talks for a while without being heard.
+#[derive(Default)]
+struct Wasted {
+    talked: u32,
+    quiet: u32,
+    told: bool,
+}
+
+impl Wasted {
+    /// How much speech it takes, and how long it has to be quiet after that, in pieces of 10 ms.
+    const TALK: u32 = 60;
+    const REST: u32 = 150;
+
+    /// Takes the next 10 ms. Says when it begins and when it is over.
+    fn hear(&mut self, muted: bool, speech: bool) -> Option<bool> {
+        if muted && speech {
+            (self.talked, self.quiet) = (self.talked + 1, 0);
+        } else {
+            (self.talked, self.quiet) = (self.talked.saturating_sub(1), self.quiet.saturating_add(1));
         }
+        let told = if self.told { muted && self.quiet < Self::REST } else { self.talked > Self::TALK };
+        if told != self.told {
+            (self.talked, self.told) = (0, told);
+            return Some(told);
+        }
+        None
     }
 }
 
@@ -754,6 +780,21 @@ mod tests {
     use super::*;
     use crate::codec::Level;
     use crate::codec::tests::{hum, power};
+
+    #[test]
+    fn the_reminder_of_being_muted_ends() {
+        let mut w = Wasted::default();
+        let mut run =
+            |n: u32, muted: bool, speech: bool| -> Vec<bool> { (0..n).filter_map(|_| w.hear(muted, speech)).collect() };
+        assert!(run(40, true, true).is_empty(), "a cough is nothing");
+        assert_eq!(run(40, true, true), [true]);
+        // A break between two sentences isn't the end.
+        assert!(run(100, true, false).is_empty() && run(300, true, true).is_empty());
+        assert_eq!(run(1000, true, false), [false]);
+        assert_eq!(run(100, true, true), [true]);
+        assert_eq!(run(1, false, true), [false], "they are heard again");
+        assert!(run(1000, false, true).is_empty());
+    }
 
     /// Hands everything that is sent straight to a second mixer.
     struct Wire(Mixer);

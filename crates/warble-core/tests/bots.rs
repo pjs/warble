@@ -190,11 +190,21 @@ bot = Bot()
 @bot.command("try", "Does everything wrong")
 def wrong(c):
     n = 0
-    for do in (lambda: c.reply(42), lambda: c.react(""), lambda: c.room.ask("Well?", buttons=["Yes", ""])):
+    for do in (
+        lambda: c.reply(42),
+        lambda: c.react(""),
+        lambda: c.react("well done"),
+        lambda: c.room.ask("Well?", buttons=["Yes", ""]),
+        lambda: c.room.ask("Well?"),
+        lambda: bot.decline(c.by),
+        lambda: bot.watch(c.by),
+    ):
         try:
             do()
         except Error:
             n += 1
+    c.react("\U0001f44d")
+    c.react("\u2764\ufe0f")
     c.reply(f"{n} mistakes")
 
 bot.run()
@@ -208,7 +218,7 @@ bot.run()
         p.people.get(&bot).is_some_and(|p| p.bot.as_ref().is_some_and(|b| b.commands.len() == 1))
     });
     use_it(&alice, room, bot, "try", vec![]);
-    alice.reads(room, "3 mistakes");
+    alice.reads(room, "7 mistakes");
 }
 
 /// A bot that can't stay up isn't shown as if it were fine.
@@ -446,4 +456,8 @@ fn a_bot_holds_messages() {
     hana.within(60, "it comes from the bot", |p| {
         p.chats.get(&him).is_some_and(|c| c.msgs.iter().any(|m| m.text == "are you there?"))
     });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (_, dir) = tower.off();
+    let store = warble_sync::store::Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    assert!(store.all::<()>("bag ").is_ok_and(|b| b.is_empty()), "the bot keeps nothing that has arrived");
 }

@@ -78,6 +78,7 @@ impl Live {
             Event::Person(v) => self.on_person(a, &v),
             Event::Room(v) => self.on_room(a, &v),
             Event::RoomGone(h) => self.on_room_gone(a, &h),
+            Event::Renewed { old, new } => self.on_renewed(a, &old, &new),
             Event::Direct { who, voice } => self.on_direct(a, &who, voice),
             Event::Online(yes) => {
                 if !yes && a.net != Net::Off && (a.voice.is_some() || a.call.is_some()) {
@@ -135,7 +136,19 @@ impl Live {
                 a.invite_links.insert(key, link);
             }
             Event::DmLink(l) => a.my_link = l,
-            Event::Sent { chat, msg, text } => self.show_link(a, chat, msg, &text),
+            Event::Sent { chat, msg, text } => {
+                self.said.posts.remove(&self.ids.chat(&chat));
+                self.show_link(a, chat, msg, &text);
+            }
+            Event::Unsaid(chat) => {
+                let chat = self.ids.chat(&chat);
+                if let Some((draft, files, reply)) = self.said.posts.remove(&chat) {
+                    let c = a.chat_mut(&chat);
+                    if c.draft.is_empty() && c.files.is_empty() {
+                        (c.draft, c.files, c.reply) = (draft, files, reply);
+                    }
+                }
+            }
             Event::Told(t) => self.on_told(a, &t),
             Event::Found { text, chat, hits } => {
                 let asked = match &a.dlg {
@@ -306,6 +319,28 @@ impl Live {
         }
     }
 
+    /// The chat with someone goes on under their new identity, also if it is open.
+    fn on_renewed(&mut self, a: &mut App, old: &Hash, new: &Hash) {
+        let (was, now) = (self.ids.person(old), self.ids.person(new));
+        let (from, to) = (crate::app::dm(&was), crate::app::dm(&now));
+        if let Some(d) = self.said.drafts.remove(&from) {
+            self.said.drafts.insert(to.clone(), d);
+        }
+        if let Some(c) = a.chats.remove(&from) {
+            a.chats.insert(to.clone(), c);
+        }
+        if let Some(v) = self.views.chats.remove(&from) {
+            self.views.chats.insert(to.clone(), v);
+        }
+        a.dms.retain(|u| *u != now);
+        for u in a.dms.iter_mut().filter(|u| **u == was) {
+            u.clone_from(&now);
+        }
+        if a.cur == from {
+            a.cur = to;
+        }
+    }
+
     fn on_requests(&mut self, a: &mut App, l: Vec<api::RequestView>) {
         a.requests = l.iter().map(|r| self.ids.person(&r.who)).collect();
         a.dms.retain(|u| !a.requests.contains(u));
@@ -366,9 +401,11 @@ impl Live {
                     a.step = Step::Words;
                 }
             }
-            Linking::Failed if setup => {
+            Linking::Failed | Linking::Unlike if setup => {
                 a.filled.asking = false;
-                a.filled.wrong = Some(if a.step == Step::Words {
+                a.filled.wrong = Some(if matches!(l, Linking::Unlike) {
+                    t!("Those digits don’t match. Get a new code and try again.")
+                } else if a.step == Step::Words {
                     t!("Your other device can’t be found. Check the words, or get a new code there.")
                 } else {
                     t!("Your other device can’t be reached. Get a new code and try again.")
@@ -381,7 +418,7 @@ impl Live {
                 }
             }
             Linking::Wrong => dlg!(a, Dlg::LinkDevice { step, .. } => *step = 2),
-            Linking::Failed => {
+            Linking::Failed | Linking::Unlike => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
                     a.shut();
                     a.toast(t!("The other device went away")).icon = Some("circle-alert");

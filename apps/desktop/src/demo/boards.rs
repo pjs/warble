@@ -145,6 +145,7 @@ pub const ALL: &[&str] = &[
     "showdigits",
     "lock",
     "svoice",
+    "smicquiet",
     "sptt",
     "sshare",
     "skeys",
@@ -785,6 +786,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "slook" => settings(a, "look"),
         "svoice" => settings(a, "voice"),
+        "smicquiet" => {
+            settings(a, "voice");
+            (a.mic_test, a.mic_since) = (Some(0.02), a.now - 6.0);
+        }
         "sptt" => {
             settings(a, "voice");
             a.prefs.push = true;

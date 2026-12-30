@@ -22,7 +22,9 @@ use warble_crypto::{Hash, pack, random, seal, unpack};
 use warble_net::{Door, Here, Net, Talk};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
 use warble_sync::log::{Contact, Moment, Named, Profile, What};
-use warble_sync::members::{Act, Icon, InviteCard, Joining as Newcomer, Kind, SignedChange, joining, taking_back};
+use warble_sync::members::{
+    Act, Icon, InviteCard, Joining as Newcomer, Kind, SignedChange, belonging, joining, taking_back,
+};
 use warble_sync::room::Room;
 use warble_sync::store::{OpKind, Store};
 
@@ -186,6 +188,8 @@ struct BotAsks {
     machine: String,
     person: Person,
     card: Signed<DeviceCard>,
+    /// The bot belongs to whoever answers.
+    yes: Signature,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1204,18 +1208,18 @@ impl Node {
         Ok(Bundle { secrets, person, copy, own: self.welcome(&self.account.own) })
     }
 
-    fn device_came(&mut self, card: Signed<DeviceCard>, here: Here) -> Res {
+    fn device_came(&mut self, card: Signed<DeviceCard>, here: Here, name: &str) -> Res {
         if !check_device(&self.me.person, &card) {
             return Err("it doesn't check out".into());
         }
-        let (d, name) = (card.what.id(), card.what.name.clone());
+        let d = card.what.id();
         let own = self.account.own;
         self.act(&own, Act::Device(Box::new(card)))?;
         self.doors.code = None;
         self.dirty.doors = true;
         self.refresh_now();
         self.net.hint(&d, here);
-        self.tell(Event::Linking(Linking::Done(clean(&name, 60))));
+        self.tell(Event::Linking(Linking::Done(clean(name, 60))));
         Ok(())
     }
 
@@ -1225,7 +1229,7 @@ impl Node {
         if !check_device(&a.person, &a.card) {
             return Err("it doesn't check out".into());
         }
-        let card = self.new_bot(&name, &a.machine, a.person.clone(), a.card.clone(), &rooms)?;
+        let card = self.new_bot(&name, &a.machine, a.person.clone(), a.card.clone(), &a.yes, &rooms)?;
         let rooms = rooms.iter().filter(|r| self.places.contains_key(r)).map(|r| self.welcome(r)).collect();
         Ok(BotGets { name, owner: self.me.person.clone(), card, rooms, devices: vec![self.myself()] })
     }
@@ -1339,6 +1343,7 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
     let (secret, bot) = jobs.ask(Node::use_code).await??;
     let (digits, key) = pair_up(&mut t, secret).await?;
     if bot.is_some() {
+        say(&mut t, &jobs.ask(|n| n.me.id).await?).await?;
         let a: BotAsks = hear(&mut t, SMALL, TURN).await?;
         let (to, from) = oneshot::channel();
         let machine = clean(&a.machine, 60);
@@ -1368,17 +1373,22 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
     };
     if typed.as_deref() != Some(digits.as_str()) {
         let wrong = typed.is_some();
+        if wrong {
+            // The new device shows the digits, so it should say as well that these aren't the ones.
+            t.say(&[]).await?;
+        }
         jobs.run(move |n| {
             n.stop_linking();
             n.tell(Event::Linking(if wrong { Linking::Wrong } else { Linking::Failed }));
         });
+        t.end().await;
         return Err("the digits were wrong".into());
     }
     let b = jobs.ask(|n| n.bundle()).await??;
     t.say(&seal::seal(&key, b"warble link", &pack(&b))).await?;
     let c = t.hear(SMALL, TURN).await?;
-    let (card, here): (Signed<DeviceCard>, Here) = unpack(&seal::open(&key, b"warble card", &c)?)?;
-    jobs.ask(move |n| n.device_came(card, here)).await??;
+    let (card, here, name): (Signed<DeviceCard>, Here, String) = unpack(&seal::open(&key, b"warble card", &c)?)?;
+    jobs.ask(move |n| n.device_came(card, here, &name)).await??;
     t.end().await;
     Ok(())
 }
@@ -1585,7 +1595,8 @@ pub async fn hall(
                 let r = r.unwrap_or_else(|_| Err("it was stopped".into())).and_then(|f| f.settle(store));
                 if let Err(e) = r {
                     debug!("linking failed: {e}");
-                    let _ = out.send(Event::Linking(Linking::Failed));
+                    let unlike = matches!(&e, Fail::Said(s) if s == UNLIKE);
+                    let _ = out.send(Event::Linking(if unlike { Linking::Unlike } else { Linking::Failed }));
                     continue;
                 }
                 return true;
@@ -1596,7 +1607,7 @@ pub async fn hall(
             None | Some(Cmd::Stop) => return false,
             Some(Cmd::Finish { name, face }) => finish(c, store, name, face).map(|()| true),
             Some(Cmd::Recover(words)) => {
-                let r = recover(c, store, &words);
+                let r = recover(store, &words);
                 let _ = out.send(Event::Restored(r.as_ref().copied().map_err(|_| "words")));
                 r.map(|()| true)
             }
@@ -1651,20 +1662,20 @@ fn finish(c: &Config, store: &Store, name: String, face: Pick) -> Res {
         _ => Icon::Letter,
     };
     store.set("me again", &Mine { name: clean(&name, 32), face })?;
-    settle_in(c, store, m.person(), &Secrets::of(&m, true), m.copy().public())
+    settle_in(store, m.person(), &Secrets::of(&m, true), m.copy().public())
 }
 
-fn recover(c: &Config, store: &Store, words: &str) -> Res {
+fn recover(store: &Store, words: &str) -> Res {
     let m = Master::from_words(words)?;
-    settle_in(c, store, m.person(), &Secrets::of(&m, false), m.copy().public())?;
+    settle_in(store, m.person(), &Secrets::of(&m, false), m.copy().public())?;
     store.set("code used", &true)?;
     // A friend may hold the rest. The key for it stays only until then.
     Ok(store.set("copy seed", &m.copy_seed().to_vec())?)
 }
 
 /// Makes this device one of a person's, with a new group for their devices.
-pub fn settle_in(c: &Config, store: &Store, person: Person, s: &Secrets, copy: Vec<u8>) -> Res {
-    let mut a = Account::new(person, &s.key(), copy, &c.machine, clock());
+pub fn settle_in(store: &Store, person: Person, s: &Secrets, copy: Vec<u8>) -> Res {
+    let mut a = Account::new(person, &s.key(), copy, clock());
     a.own = Node::start_own(store, &a.me()?, clock())?;
     account::keep(store, &Kept::lock(s, None)?)?;
     a.save(store)
@@ -1733,6 +1744,9 @@ async fn meet_at(secret: &LinkSecret, outside: bool, patience: Duration) -> Res<
     }
 }
 
+/// The digits that were typed on the other device weren't the ones this one showed.
+const UNLIKE: &str = "the digits didn't match";
+
 async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
     let secret = LinkSecret::from_words(&words)?;
     // The other device shows the words already, so it is there, or they are wrong.
@@ -1740,12 +1754,15 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
     let (digits, key) = pair_up(&mut t, secret.key()).await?;
     let _ = out.send(Event::Linking(Linking::Show(digits)));
     let b = t.hear(BIG, Duration::from_millis(CODE as u64)).await?;
+    if b.is_empty() {
+        return Err(UNLIKE.into());
+    }
     let b: Bundle = unpack(&seal::open(&key, b"warble link", &b)?)?;
     if b.secrets.key().public() != &b.person.identity {
         return Err("it doesn't check out".into());
     }
-    let a = Account::new(b.person, &b.secrets.key(), b.copy, &m, clock());
-    let card = (a.card.clone(), Here::default());
+    let a = Account::new(b.person, &b.secrets.key(), b.copy, clock());
+    let card = (a.card.clone(), Here::default(), m.name);
     t.say(&seal::seal(&key, b"warble card", &pack(&card))).await?;
     t.end().await;
     Ok(Found::Device(Box::new(a), Box::new(b.secrets), b.own))
@@ -1758,12 +1775,15 @@ async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::Unbo
     let _ = out.send(Event::Bots(crate::bots::Tell::Waiting));
     let master = Master::new();
     let secrets = Secrets::of(&master, false);
-    let a = Account::new(master.person(), &secrets.key(), master.copy().public(), &m, clock());
-    say(&mut t, &BotAsks { machine: m.name, person: a.person.clone(), card: a.card.clone() }).await?;
+    let a = Account::new(master.person(), &secrets.key(), master.copy().public(), clock());
+    let owner: Hash = hear(&mut t, 1024, TURN).await?;
+    let yes = secrets.key().sign(Use::Machine, &belonging(&owner, &a.person.id()));
+    say(&mut t, &BotAsks { machine: m.name, person: a.person.clone(), card: a.card.clone(), yes }).await?;
     let g = t.hear(BIG, Duration::from_secs(1800)).await?;
     let g: BotGets = unpack(&seal::open(&key, b"warble bot", &g)?)?;
     let sound = g.card.what.bot == a.person.id()
-        && g.card.what.owner == g.owner.id()
+        && g.card.what.owner == owner
+        && g.owner.id() == owner
         && g.card.check(&g.owner.identity, Use::Bot).is_ok();
     if !sound {
         return Err("it doesn't check out".into());

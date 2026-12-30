@@ -13,7 +13,7 @@ use warble_crypto::{Hash, random};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, What};
 use warble_sync::members::{Act, InviteCard, Joining, Kind, Role, Setting, joining, resetting};
-use warble_sync::room::{Cx, Event, Me, Msg, Out, Room, To};
+use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Room, To};
 use warble_sync::store::Store;
 
 const START: i64 = 1_800_000_000_000;
@@ -25,6 +25,8 @@ struct Pc {
     store: Store,
     room: Option<Room>,
     events: Vec<Event>,
+    /// How far its clock is ahead.
+    off: i64,
 }
 
 fn device(master: &Master, person: &Person) -> Me {
@@ -49,13 +51,21 @@ impl Pc {
         let master = Master::new();
         let person = master.person();
         let me = device(&master, &person);
-        Self { name, me, master, store: Store::in_memory().unwrap(), room: None, events: vec![] }
+        Self { name, me, master, store: Store::in_memory().unwrap(), room: None, events: vec![], off: 0 }
     }
 
     /// Another PC of the same person.
     fn other(&self, name: &'static str) -> Self {
         let me = device(&self.master, &self.me.person);
-        Self { name, me, master: self.master.clone(), store: Store::in_memory().unwrap(), room: None, events: vec![] }
+        Self {
+            name,
+            me,
+            master: self.master.clone(),
+            store: Store::in_memory().unwrap(),
+            room: None,
+            events: vec![],
+            off: 0,
+        }
     }
 }
 
@@ -87,7 +97,7 @@ impl World {
 
     fn with<T>(&mut self, i: usize, f: impl FnOnce(&mut Room, Cx) -> T) -> T {
         let p = &mut self.pcs[i];
-        let cx = Cx { store: &p.store, me: &p.me, now: self.now };
+        let cx = Cx { store: &p.store, me: &p.me, now: self.now + p.off };
         let r = f(p.room.as_mut().unwrap(), cx);
         self.gather(i);
         r
@@ -229,7 +239,8 @@ impl World {
 
     fn texts(&self, i: usize) -> Vec<String> {
         let p = &self.pcs[i];
-        let all = p.store.after(p.room.as_ref().unwrap().n, (Moment::default(), Hash::ZERO), self.now, 100_000);
+        let now = self.now + p.off;
+        let all = p.store.after(p.room.as_ref().unwrap().n, (Moment::default(), Hash::ZERO), now, 100_000);
         let text = |o: warble_sync::store::Op| match o.what {
             Some(What::Say { text, .. }) => Some(text),
             _ => None,
@@ -544,7 +555,8 @@ fn a_stolen_pc_is_shut_out_by_a_reset() {
     let (old, id) = (w.id(0), new.me.id);
     let sig = w.pcs[0].master.recovery().sign(Use::Reset, &resetting(&old, &id));
     let reset = warble_sync::members::Reset { old, new: new.me.person.clone(), sig };
-    let act = Act::Reset { reset: Box::new(reset), device: Box::new(new.me.card.clone()) };
+    let yes = Box::new(Key::from_seed(&new.master.identity()).sign(Use::Reset, &resetting(&old, &id)));
+    let act = Act::Reset { reset: Box::new(reset), device: Box::new(new.me.card.clone()), yes };
     w.pcs.push(new);
     w.learn(2, 1);
     w.with(2, |r, cx| r.act(cx, act)).unwrap();
@@ -694,6 +706,74 @@ fn a_chain_that_goes_two_ways_stops() {
 }
 
 /// History comes in pieces, the newest first. The older ones may not queue up behind it as if they had just been typed.
+/// A clock that is ahead for a while neither hides what came in the meantime nor goes on dating messages.
+#[test]
+fn a_clock_that_was_ahead_hides_nothing() {
+    const HOUR: i64 = 3_600_000;
+    let mut w = World::room(&["Kit", "Lou"]);
+    w.say(0, "one");
+    w.run(1000);
+    w.pcs[1].off = 3 * HOUR;
+    w.say(1, "two");
+    w.run(1000);
+    w.say(0, "three");
+    w.run(1000);
+    w.agree_on(&[0, 1], &["one", "two", "three"]);
+    w.pcs[1].off = 48 * HOUR;
+    w.say(0, "four");
+    w.run(1000);
+    w.say(1, "in two days");
+    w.run(1000);
+    assert_eq!(w.texts(0), ["one", "two", "three", "four"]);
+    assert_eq!(w.texts(1), ["one", "two", "three", "four", "in two days"]);
+
+    // The clock is right again. What Lou said for the day after tomorrow stays on their own screen.
+    w.pcs[1].off = 0;
+    w.with(1, |r, cx| r.clock_went_back(cx)).unwrap();
+    assert_eq!(w.texts(1), ["one", "two", "three", "four", "in two days"]);
+    w.say(0, "five");
+    w.run(1000);
+    w.say(1, "six");
+    w.run(1000);
+    assert_eq!(w.texts(0), ["one", "two", "three", "four", "five", "six"]);
+    assert_eq!(w.texts(1), ["one", "two", "three", "four", "five", "six", "in two days"]);
+    for p in &w.pcs {
+        let all = p.store.after(p.room.as_ref().unwrap().n, (Moment::default(), Hash::ZERO), w.now, 100).unwrap();
+        assert!(all.iter().all(|o| o.shows <= w.now && o.link.at.ms < w.now + 3 * HOUR || o.shows < o.link.at.ms));
+    }
+
+    // The same if Warble was closed when it was put right.
+    w.pcs[1].off = 5 * HOUR;
+    w.say(1, "seven");
+    w.run(1000);
+    w.say(0, "eight");
+    w.run(1000);
+    let p = &mut w.pcs[1];
+    p.off = 0;
+    let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    assert_eq!(w.texts(1)[6..], ["seven", "eight", "in two days"]);
+}
+
+/// What someone said until they were removed goes with them, even if their clock was ahead.
+#[test]
+fn a_removal_clears_what_is_dated_ahead() {
+    let mut w = World::room(&["Carol", "Bob", "Mallory"]);
+    w.say(0, "hello");
+    w.run(1000);
+    let since = w.now;
+    w.pcs[2].off = 20 * 3_600_000;
+    w.say(2, "junk");
+    w.say(2, "more junk");
+    w.run(2000);
+    assert_eq!(w.texts(1).len(), 3);
+    let who = vec![w.id(2)];
+    let last = w.pcs[0].room.as_ref().unwrap().last_of(&who);
+    w.act(0, Act::Remove { who, last, since: Some(since) });
+    w.run(2000);
+    w.agree_on(&[0, 1], &["hello"]);
+}
+
 #[test]
 fn a_long_history_shows_at_once() {
     let mut w = World::room(&["Carol", "Bob"]);
@@ -880,4 +960,72 @@ fn staggered_schedules_end_up_the_same_3() {
 #[test]
 fn staggered_schedules_end_up_the_same_4() {
     schedules(3);
+}
+
+/// What comes while the disk is full isn't stored, and has to be asked for again once there is room.
+#[test]
+fn what_came_while_the_disk_was_full_comes_back() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    w.say(0, "before");
+    w.run(3000);
+    room::has_failed();
+    w.pcs[1].store.set_full(true).unwrap();
+    // Each is larger than a page, so none of them fits.
+    let long: Vec<String> = (0..4).map(|n| format!("{n} {}", "word ".repeat(4000))).collect();
+    let mut failed = 0;
+    for (n, text) in long.iter().enumerate() {
+        w.say(0, text);
+        w.now += 20;
+        while let Some((_, from, to, m)) = w.wire.pop_front() {
+            let d = w.pcs[from].me.device;
+            if w.with(to, |r, cx| r.receive(cx, d, m)).is_err() {
+                failed += 1;
+                assert!(room::has_failed());
+                if n % 2 == 0 {
+                    w.with(to, |r, cx| r.read_again(cx)).unwrap();
+                }
+            }
+        }
+        assert!(w.with(1, |r, cx| r.say(cx, &What::text("mine ".repeat(4000)))).is_err() && room::has_failed());
+        w.with(1, |r, cx| r.read_again(cx)).unwrap();
+    }
+    assert!(failed >= 4, "{failed}");
+    assert_eq!(w.texts(1), ["before"]);
+    w.pcs[1].store.set_full(false).unwrap();
+    w.say(0, "after");
+    w.say(1, "I was full");
+    w.run(40_000);
+    assert_eq!(w.texts(0).len(), 7);
+    assert_eq!(w.texts(1), w.texts(0));
+}
+
+/// An older version could store a chain that claims messages which never were.
+#[test]
+fn a_chain_that_claims_too_much_is_mended() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    let said: Vec<Hash> = (0..6)
+        .map(|n| {
+            let h = w.say(0, &format!("message {n}"));
+            w.run(100);
+            h
+        })
+        .collect();
+    w.run(1000);
+    let ana = w.pcs[0].me.device;
+    for lost in [&said[2..4], &said[4..]] {
+        let p = &mut w.pcs[1];
+        let r = p.room.as_mut().unwrap();
+        lost.iter().for_each(|h| p.store.lose(r.n, h).unwrap());
+        assert_eq!(p.store.mended(r.n, &p.store.chains(r.n).unwrap()).unwrap().len(), 1);
+        r.read_again(Cx { store: &p.store, me: &p.me, now: w.now }).unwrap();
+        assert_eq!(p.store.mended(r.n, &p.store.chains(r.n).unwrap()).unwrap().len(), 0);
+        assert_eq!(w.texts(1).len(), 4);
+        w.run(40_000);
+        assert_eq!(
+            w.texts(1),
+            w.texts(0),
+            "{:?}",
+            w.pcs[1].store.chains(w.pcs[1].room.as_ref().unwrap().n).unwrap()[&ana]
+        );
+    }
 }

@@ -157,6 +157,46 @@ fn files_go_around() {
 }
 
 #[test]
+fn deleted_files_leave_the_disk() {
+    fn size(d: &std::path::Path) -> u64 {
+        std::fs::read_dir(d).map_or(0, |all| {
+            all.flatten()
+                .map(|f| if f.path().is_dir() { size(&f.path()) } else { f.metadata().map_or(0, |m| m.len()) })
+                .sum()
+        })
+    }
+    let (alice, mut bob, room) = two(true);
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = ["one", "two"].map(|n| {
+        let path = dir.join(n).with_extension("txt");
+        std::fs::write(&path, n.repeat(2_000_000)).unwrap();
+        (n, Attach { path, name: format!("{n}.txt"), kind: FileKind::Other })
+    });
+    for (text, file) in files {
+        alice.send(Cmd::Say { chat: room, text: text.into(), re: None, files: vec![file] });
+        bob.until("it is here", |p| p.msg(room, text).is_some_and(|m| m.files[0].1 == Have::Here));
+    }
+    let both = |a: &Pc, b: &Pc| (size(&a.dir) / 1_000_000, size(&b.dir) / 1_000_000);
+    assert!(both(&alice, &bob).0 >= 12 && both(&alice, &bob).1 >= 12);
+    let msg = |p: &Pc, text: &str| p.msg(room, text).map(|m| m.id);
+    alice.send(Cmd::Delete { chat: room, msg: msg(&bob, "one").unwrap() });
+    bob.until("it is gone", |p| msg(p, "one").is_none());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let left = both(&alice, &bob);
+    assert!((6..12).contains(&left.0) && (6..12).contains(&left.1), "{left:?} MB are left");
+    // The same after a new start.
+    let (alice, mut bob) = (alice.again(), bob.again());
+    bob.until("it is still here", |p| p.msg(room, "two").is_some_and(|m| m.files[0].1 == Have::Here));
+    alice.send(Cmd::Delete { chat: room, msg: msg(&bob, "two").unwrap() });
+    bob.within(60, "it is gone", |p| msg(p, "two").is_none());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let left = both(&alice, &bob);
+    assert!(left.0 < 6 && left.1 < 6, "{left:?} MB are left");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn asking_to_come_in() {
     common::log();
     let mut alice = Pc::person("Alice");
@@ -398,8 +438,15 @@ fn leaving_and_coming_back() {
     bob.send(Cmd::LeaveRoom { room, delete: true });
     alice.until("he is gone", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bob.id()));
     bob.until("the room is gone", |p| !p.rooms.contains_key(&room));
+    // What can't be said goes back to where it was written.
+    let unsaid = |e: &Event| matches!(e, Event::Unsaid(c) if *c == room).then_some(());
+    bob.say(room, "too late");
+    bob.hear("it isn't said", unsaid);
     let link = alice.invite(room, true);
     bob.join(&link);
+    let gone = Attach { path: bob.dir.join("nothing here"), name: "it.txt".into(), kind: FileKind::Other };
+    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: vec![gone] });
+    bob.hear("nor is a file that isn't there", unsaid);
     bob.say(room, "three");
     alice.reads(room, "three");
     alice.say(room, "four");

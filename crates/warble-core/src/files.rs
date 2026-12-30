@@ -104,6 +104,11 @@ fn unsent_name(id: &FileId) -> String {
     format!("unsent {}", HEXLOWER.encode(id))
 }
 
+/// What a message brought along is kept under this name.
+fn brought_name(room: i64, message: &Hash) -> String {
+    format!("files {room} {}", message.hex())
+}
+
 fn id_of(hex: &str) -> Option<FileId> {
     HEXLOWER.decode(hex.as_bytes()).ok()?.try_into().ok()
 }
@@ -286,9 +291,17 @@ impl Files {
         let wants = store.all::<Want>("want ")?;
         let unsent = store.all::<i64>("unsent ")?;
         let id = |n: &str| n.split_once(' ').and_then(|(_, h)| id_of(h));
+        let mut missing = HashMap::new();
+        for (name, w) in wants {
+            let file = id(&name).map(|i| store.file(&i)).transpose()?.flatten();
+            match file.filter(|f| !f.here) {
+                Some(f) => _ = missing.insert(f.file.id, w),
+                None => store.unset(&name)?,
+            }
+        }
         Ok(Self {
             waiting: HashSet::new(),
-            wants: wants.into_iter().filter_map(|(n, w)| Some((id(&n)?, w))).collect(),
+            wants: missing,
             coming: HashMap::new(),
             without: HashMap::new(),
             saves: HashMap::new(),
@@ -347,7 +360,7 @@ impl Node {
                 self.want(f, who, room, false)?;
             }
         }
-        self.store.set(&format!("files {n} {}", message.hex()), &ids)?;
+        self.store.set(&brought_name(n, message), &ids)?;
         Ok(())
     }
 
@@ -360,15 +373,49 @@ impl Node {
     }
 
     /// The files of messages that were deleted go too, from this device and for good.
-    pub fn sweep_files(&mut self, room: &Hash) -> Res {
+    pub fn files_of_deleted(&mut self, room: &Hash, gone: &[Hash]) -> Res {
         let Some(n) = self.places.get(room).map(|p| p.room.n) else { return Ok(()) };
-        for (name, ids) in self.store.all::<Vec<FileId>>(&format!("files {n} "))? {
-            let Some(h) = name.rsplit_once(' ').and_then(|(_, h)| crate::own::hash(h)) else { continue };
-            if self.store.op(n, &h)?.is_some_and(|o| o.what.is_none()) {
-                for id in ids {
-                    self.forget_file(&id)?;
-                }
-                self.store.unset(&name)?;
+        let mut ids = vec![];
+        for h in gone {
+            let name = brought_name(n, h);
+            let Some(more) = self.store.get::<Vec<FileId>>(&name)? else { continue };
+            let Some(op) = self.store.op(n, h)?.filter(|o| o.what.is_none()) else { continue };
+            let who = self.places[room].room.person_of(&op.link.by);
+            ids.extend(more.into_iter().map(|id| (id, who)));
+            self.store.unset(&name)?;
+        }
+        self.forget_unused(ids)
+    }
+
+    /// Finds what was left behind by messages and rooms that are gone.
+    pub fn sweep_files(&mut self) -> Res {
+        let rooms: HashMap<i64, Hash> = self.places.iter().map(|(id, p)| (p.room.n, *id)).collect();
+        let mut gone: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        for (name, _) in self.store.all::<Vec<FileId>>("files ")? {
+            let mut parts = name.split(' ').skip(1);
+            let room = parts.next().and_then(|n| rooms.get(&n.parse().ok()?));
+            match (room, parts.next().and_then(crate::own::hash)) {
+                (Some(r), Some(h)) => gone.entry(*r).or_default().push(h),
+                _ => self.store.unset(&name)?,
+            }
+        }
+        for (room, all) in gone {
+            self.files_of_deleted(&room, &all)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets files, each with who brought it along. Another message may have the same one, and nobody gets rid of what
+    /// someone else sent by sending it too and deleting that.
+    fn forget_unused(&mut self, ids: Vec<(FileId, Option<Hash>)>) -> Res {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let used: HashSet<FileId> =
+            self.store.all::<Vec<FileId>>("files ")?.into_iter().flat_map(|(_, ids)| ids).collect();
+        for (id, who) in ids {
+            if !used.contains(&id) && self.store.file(&id)?.is_some_and(|f| Some(f.by) == who) {
+                self.forget_file(&id)?;
             }
         }
         Ok(())
@@ -387,7 +434,7 @@ impl Node {
         Ok(())
     }
 
-    fn forget_file(&mut self, id: &FileId) -> Res {
+    pub fn forget_file(&mut self, id: &FileId) -> Res {
         self.stop_file(id);
         self.unwant(id)?;
         self.sent_file(id)?;
@@ -753,7 +800,7 @@ impl Node {
             }
         }
         let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
-        self.store.set(&format!("files {n} {}", message.hex()), &ids)?;
+        self.store.set(&brought_name(n, message), &ids)?;
         self.dirty.files = true;
         Ok(())
     }

@@ -14,6 +14,7 @@
 //!    same winning half, and the other half is welcomed back into it.
 //! 3. The messages. Each asks for the places of every chain it lacks, newest first.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -50,7 +51,7 @@ pub struct Cx<'a> {
 #[derive(Debug, thiserror::Error)]
 pub enum RoomError {
     #[error(transparent)]
-    Store(#[from] StoreError),
+    Store(StoreError),
     #[error(transparent)]
     Crypto(#[from] warble_crypto::Error),
     #[error("not allowed: {0}")]
@@ -58,6 +59,25 @@ pub enum RoomError {
 }
 
 pub type Result<T> = std::result::Result<T, RoomError>;
+
+thread_local! {
+    static FAILED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the database failed a room on this thread since this was asked last. What the room has in memory may be ahead
+/// of what is stored then, so it has to be [read again](Room::read_again).
+pub fn has_failed() -> bool {
+    FAILED.replace(false)
+}
+
+impl From<StoreError> for RoomError {
+    fn from(e: StoreError) -> Self {
+        if matches!(e, StoreError::Db(_)) {
+            FAILED.set(true);
+        }
+        Self::Store(e)
+    }
+}
 
 /// A commit, and the epochs it leads from and to.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,6 +274,11 @@ const LINE: usize = 200;
 /// A message from further ahead than this waits until its day comes.
 pub const AHEAD: i64 = 86_400_000;
 
+/// Whether something was said before its device was removed at that time, whatever the clock of the device made of it.
+fn is_before(list: &List, l: &Link, removed: i64) -> bool {
+    list.last.get(&l.by).is_some_and(|(end, at)| *at == removed && l.place < *end)
+}
+
 pub struct Room {
     pub id: Hash,
     /// Its number in the database.
@@ -361,7 +386,12 @@ impl Room {
         let mut r = Self::with(cx, n, members, group);
         r.unread = unread;
         r.chains = cx.store.chains(n)?;
-        r.newest = cx.store.newest(n)?;
+        for (d, c) in cx.store.mended(n, &r.chains)? {
+            // On a full disk it is found again the next time.
+            let _ = cx.store.save_chain(n, &d, &c);
+            r.chains.insert(d, c);
+        }
+        r.trust_clock(cx, false)?;
         if let Some(g) = &r.group {
             r.line = cx.store.line(n, &g.epoch(), LINE)?;
         }
@@ -379,6 +409,26 @@ impl Room {
         }
         r.was_in = r.is_member(cx.me);
         Ok(r)
+    }
+
+    /// Goes back to what is stored, after something couldn't be. The others are asked for the rest once there was time
+    /// to make room on the disk.
+    pub fn read_again(&mut self, cx: Cx) -> Result<()> {
+        let mut r = Self::open(cx, self.n, self.id)?;
+        std::mem::swap(&mut r.peers, &mut self.peers);
+        for p in r.peers.values_mut() {
+            p.asked.clear();
+            p.vain.clear();
+        }
+        std::mem::swap(&mut r.near, &mut self.near);
+        std::mem::swap(&mut r.out, &mut self.out);
+        std::mem::swap(&mut r.paces, &mut self.paces);
+        std::mem::swap(&mut r.seen, &mut self.seen);
+        std::mem::swap(&mut r.seen_order, &mut self.seen_order);
+        r.entered = self.entered;
+        (r.hello_due, r.have_due) = (Some(cx.now + 3000), Some(cx.now + 5000));
+        *self = r;
+        Ok(())
     }
 
     fn with(cx: Cx, n: i64, members: Members, group: Option<Group>) -> Self {
@@ -985,9 +1035,11 @@ impl Room {
     fn clear(&mut self, cx: Cx, was: &List, now: &List) -> Result<()> {
         let mut gone = vec![];
         for (who, from, to) in now.cleared.iter().filter(|c| !was.cleared.contains(c)) {
-            for op in cx.store.said_by(self.n, &self.devices_ever(who), *from, *to)? {
-                cx.store.bury(self.n, &op.hash)?;
-                gone.push(op.hash);
+            for op in cx.store.said_by(self.n, &self.devices_ever(who), *from, i64::MAX)? {
+                if op.link.at.ms <= *to || is_before(now, &op.link, *to) {
+                    cx.store.bury(self.n, &op.hash)?;
+                    gone.push(op.hash);
+                }
             }
         }
         if !gone.is_empty() {
@@ -1959,8 +2011,8 @@ impl Room {
                 new.push(hash);
                 break;
             }
-            let cleared =
-                between || list.cleared.iter().any(|(p, a, b)| Some(*p) == who && (*a..=*b).contains(&l.at.ms));
+            let is_in = |a: i64, b: i64| (a..=b).contains(&l.at.ms) || l.at.ms > b && is_before(&list, l, b);
+            let cleared = between || list.cleared.iter().any(|(p, a, b)| Some(*p) == who && is_in(*a, *b));
             let mut i = i.clone();
             if cleared || (i.body.is_some() && cx.store.is_dead(self.n, &hash)?) {
                 i.body = None;
@@ -2060,6 +2112,19 @@ impl Room {
             self.profiles.insert((who, p.what.profile.nick), p);
             self.event(Event::List);
         }
+    }
+
+    /// The clock of this computer was ahead and has been put right. What came in the meantime shows now, and what is said
+    /// from here on isn't dated after the time that was wrong.
+    pub fn clock_went_back(&mut self, cx: Cx) -> Result<()> {
+        self.paces.clear();
+        self.trust_clock(cx, true)
+    }
+
+    fn trust_clock(&mut self, cx: Cx, all: bool) -> Result<()> {
+        cx.store.show_now(self.n, &cx.me.device, cx.now, cx.now + AHEAD, all)?;
+        self.newest = cx.store.newest(self.n, cx.now + AHEAD)?;
+        Ok(())
     }
 
     /// Something from the database, if it may show already.

@@ -58,7 +58,7 @@ fn emoji(name: &str) -> Emoji {
         "blackcat" => preset_picture("cat").unwrap_or_else(|| scene("sea")),
         _ => preset_picture("shroom").unwrap_or_else(|| scene("sea")),
     };
-    Emoji { name: name.into(), picture, by: "alice".into() }
+    Emoji { name: name.into(), picture }
 }
 
 struct Who(&'static str, &'static str, &'static str, &'static str, u32, &'static str);

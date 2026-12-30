@@ -52,7 +52,7 @@ pub enum Use {
     Record,
     /// Someone signs a message request.
     Request,
-    /// A bot's machine asks its owner.
+    /// A bot says whose it is.
     Machine,
     /// A device asks for a fresh welcome into a group.
     Package,

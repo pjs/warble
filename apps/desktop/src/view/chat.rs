@@ -894,6 +894,9 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
         }
         Notice::DeviceAdded { who } => ("laptop", bold(&t!("{who} added a device."), &[("who", name(who))]), None),
         Notice::DeviceGone { who } => ("laptop", bold(&t!("{who} removed a device."), &[("who", name(who))]), None),
+        Notice::Reset { who } if &**who == ME => {
+            ("shield-alert", vec![Kid::Text(t!("You reset your identity.").into())], None)
+        }
         Notice::Reset { who } => {
             let u = who.clone();
             (
@@ -1582,10 +1585,10 @@ fn choice(icon: &'static str, label: String) -> El<App> {
 }
 
 pub fn home(a: &App) -> El<App> {
-    let name = a.name(ME);
     let (title, text) = if a.back {
         (
-            t!("Welcome back, {name}", name = name),
+            // With only the recovery code, the name comes later, from a room or another device.
+            a.own_name().map_or_else(|| t!("Welcome back"), |n| t!("Welcome back, {name}", name = n)),
             t!(
                 "Your rooms still know you. Ask a friend in each one for an invite, and you’ll be the same member as before."
             ),
@@ -1624,7 +1627,13 @@ fn stranger(a: &App, u: &Id, size: f32) -> El<App> {
 
 /// Says so if a stranger goes by the name of someone you know.
 fn namesake(a: &App, u: &Id) -> Option<String> {
-    a.namesake(u).map(|n| t!("You already know {name}. This may be someone else.", name = n))
+    a.namesake(u).map(|(who, n)| {
+        if &*who == ME {
+            t!("They go by the same name as you.")
+        } else {
+            t!("You already know {name}. This may be someone else.", name = n)
+        }
+    })
 }
 
 /// One request opens straight away. Several open as a list, and clicking one shows everything they wrote.

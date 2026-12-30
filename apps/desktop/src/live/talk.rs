@@ -169,18 +169,21 @@ impl Live {
                 a.toasts.retain(|t| t.icon != Some("headphone-off"));
             }
             News::Blocked(yes) => {
+                if !yes && matches!(a.dlg, Some(crate::dialog::Dlg::MicBlocked)) {
+                    a.shut();
+                }
                 if std::mem::replace(&mut a.mic_blocked, yes) && !yes {
                     a.toast(t!("Your mic works again")).icon = Some("mic");
                 }
             }
             News::Fails(true) if a.voice.is_some() || a.call.is_some() => a.no_device(true),
             News::Fails(_) => a.toasts.retain(|t| t.icon != Some("headphone-off")),
-            News::TalksMuted => {
-                let warn = a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
-                if warn && !a.talking_muted {
+            News::TalksMuted(yes) => {
+                a.talking_muted = yes && a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
+                // Once is enough until they are muted anew.
+                if a.talking_muted && !std::mem::replace(&mut self.warned, true) {
                     self.play(Sound::Muted);
                 }
-                a.talking_muted = warn;
             }
         }
     }
@@ -458,6 +461,7 @@ impl Live {
             return false;
         }
         self.beat = a.now + BEAT;
+        self.warned &= a.mute;
         let lasted = a.call.as_ref().and_then(|c| c.since).map(|since| (a.now - since) as i64);
         let mut changed = std::mem::replace(&mut self.lasted, lasted) != lasted;
         let mut jumps = vec![];

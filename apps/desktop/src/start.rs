@@ -265,7 +265,14 @@ pub fn run(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(e) => {
             log::error!("the core doesn't start: {e}");
-            say(&t!("Warble can’t open its data: {error}", error = e));
+            // Whoever opens Warble again while this is on the screen starts it anew.
+            drop(one);
+            let why = if os::is_full(&dir) {
+                t!("There isn’t enough free space on this disk").to_string()
+            } else {
+                e.to_string()
+            };
+            say(&t!("Warble can’t open its data: {error}", error = why));
             return 1;
         }
     };

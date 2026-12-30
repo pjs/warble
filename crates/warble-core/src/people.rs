@@ -16,7 +16,7 @@ use warble_sync::store::Op;
 
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
-use crate::node::{Node, clock, cx};
+use crate::node::{Node, Place, clock, cx};
 use crate::own::CODE_SAVED;
 use crate::papers::{VERSION, Version};
 use crate::wire::{Beat, Signal};
@@ -26,6 +26,8 @@ const DAY: i64 = 86_400_000;
 
 /// Someone counts as online for this long after the last sign of them.
 const AROUND: Duration = Duration::from_secs(70);
+/// A clock that is off by less than this wasn't set, but only ran a little slower or faster.
+const MOVED: i64 = 2000;
 pub const BEAT: Duration = Duration::from_secs(30);
 
 /// What this device knows of another one since it started.
@@ -120,6 +122,7 @@ impl Node {
     }
 
     pub fn people_tick(&mut self) -> Res {
+        self.note_machine();
         // Whoever hasn't been heard from drops off.
         let gone: Vec<Hash> =
             self.sent_people.iter().filter(|(w, v)| v.online != self.is_online(w)).map(|(w, _)| *w).collect();
@@ -154,7 +157,6 @@ impl Node {
 
     // ---- the clock ----
 
-    /// Compares this PC's clock with the friends', one of each person.
     /// How many milliseconds ago something was written. The clock of whoever wrote it may be off, and once their device
     /// was heard from, it is known by how much.
     pub fn age(&self, op: &Op) -> i64 {
@@ -162,6 +164,30 @@ impl Node {
         off.map_or(self.now, |off| clock() + off) - op.link.at.ms
     }
 
+    /// Looks whether this computer's clock was set to another time since the last look.
+    pub fn look_at_clock(&mut self) -> Res {
+        let c = clock();
+        let (was, since) = std::mem::replace(&mut self.clock_was, (c, Instant::now()));
+        let by = c - was - i64::try_from(since.elapsed().as_millis()).unwrap_or(0);
+        if by.abs() > MOVED {
+            // What is known of the friends' clocks is how far they are from this one. A computer that was asleep looks
+            // the same as one whose clock was set ahead, so then they have to be heard from again.
+            self.heard.values_mut().for_each(|h| h.clock = h.clock.filter(|_| by < 0).map(|c| c - by));
+        }
+        let was = std::mem::replace(&mut self.now, c + self.shift);
+        if self.now < was - MOVED {
+            self.next_show = None;
+            self.dirty.chats.extend(self.places.keys());
+            self.store.keep_shown(was, self.now)?;
+            for id in self.places.keys().copied().collect::<Vec<_>>() {
+                let p = self.places.get_mut(&id).expect("it was there a moment ago");
+                p.room.clock_went_back(cx!(self))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compares this PC's clock with the friends', one of each person.
     fn check_clock(&mut self) {
         let mut each: HashMap<Hash, i64> = HashMap::new();
         for (d, h) in &self.heard {
@@ -210,7 +236,12 @@ impl Node {
             return Some(Profile { name: m.name, face: m.face, nick: false });
         }
         let known = self.places.values().find_map(|p| p.room.own_profile(who));
-        known.cloned().or_else(|| self.doors.names.get(who).cloned()).or_else(|| self.bot_profile(who))
+        let known = known.cloned().or_else(|| self.doors.names.get(who).cloned()).or_else(|| self.bot_profile(who));
+        // Someone who just reset their identity is called what they were called before, until they say otherwise.
+        known.or_else(|| {
+            let was = |p: &Place| p.room.list().resets.iter().find(|(_, new)| *new == who).map(|(old, _)| *old);
+            self.profile(&self.places.values().find_map(was)?, None)
+        })
     }
 
     pub fn name_of(&self, who: &Hash) -> String {
@@ -335,18 +366,23 @@ impl Node {
             }
         }
         let near = self.own_near();
-        let devices = cards.iter().map(|(d, c)| DeviceView {
-            id: *d,
-            name: c.name.clone(),
-            // The card only knows what it was when it was signed.
-            system: if *d == self.me.device { self.machine.system.clone() } else { c.system.clone() },
-            online: near.contains(d) || *d == self.me.device,
-            seen: if near.contains(d) || *d == self.me.device {
-                clock()
-            } else {
-                self.device_seen(d).unwrap_or(c.made)
-            },
-            here: *d == self.me.device,
+        let devices = cards.iter().map(|(d, c)| {
+            let here = (*d == self.me.device).then(|| (self.machine.name.clone(), self.machine.system.clone()));
+            // Cards from earlier versions say it themselves.
+            let (name, system) =
+                here.or_else(|| self.machine_of(d)).unwrap_or_else(|| (c.name.clone(), c.system.clone()));
+            DeviceView {
+                id: *d,
+                name: clean(&name, 60),
+                system: clean(&system, 60),
+                online: near.contains(d) || *d == self.me.device,
+                seen: if near.contains(d) || *d == self.me.device {
+                    clock()
+                } else {
+                    self.device_seen(d).unwrap_or(c.made)
+                },
+                here: *d == self.me.device,
+            }
         });
         let status = self.status();
         MeView {
@@ -437,6 +473,15 @@ impl Node {
 
     fn pass_reset_on(&mut self, from: &Hash, old: &Hash, new: &Hash) -> Res {
         self.treat_alike(old, new)?;
+        if self.places[from].is_direct() && *old != self.me.id {
+            // The chat with them goes on, and so does what was being written there.
+            if let Some((_, text, re)) = self.store.drafts()?.into_iter().find(|(c, ..)| c == old) {
+                self.store.set_draft(new, &text, re.as_ref())?;
+                self.store.set_draft(old, "", None)?;
+            }
+            self.tell(Event::Renewed { old: *old, new: *new });
+            self.dirty.chats.insert(*from);
+        }
         let Some(change) = self.places[from].room.members().reset_of(old).cloned() else { return Ok(()) };
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let l = self.places[&id].room.list();

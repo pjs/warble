@@ -52,7 +52,7 @@ fn param(f: &Field) -> Param {
         FieldKind::When => Kind::When,
     };
     let start = match (kind, f.start.as_str()) {
-        (Kind::Pick, "") => f.options.first().cloned().unwrap_or_default(),
+        (Kind::Pick, "") if !f.optional => f.options.first().cloned().unwrap_or_default(),
         (_, s) => s.to_owned(),
     };
     Param {
@@ -284,9 +284,9 @@ impl Live {
         let emoji = v
             .emoji
             .iter()
-            .filter_map(|(name, f, by)| {
+            .filter_map(|(name, f, _)| {
                 let picture = self.pictures.file(f, Size::Small, a.prefs.calm)?;
-                Some(Emoji { name: name.clone(), picture, by: self.ids.person(by) })
+                Some(Emoji { name: name.clone(), picture })
             })
             .collect();
         let knocks = v
@@ -618,7 +618,7 @@ impl Live {
             got: old.is_some_and(|o| o.got || o.wait.is_some() && wait.is_none()),
             id,
             who: self.ids.person(&m.who),
-            at: m.at,
+            at: m.time,
             text: match &m.command {
                 Some((name, values)) => {
                     let values: Vec<_> = values.iter().map(|(n, v)| (n.clone(), self.filled(v))).collect();

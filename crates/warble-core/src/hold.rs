@@ -639,7 +639,7 @@ impl Drop for Opened {
 
 /// Comes back from a backup file, with the recovery code or the passphrase.
 pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
-    take_over(c, store, Opened::new(&c.dir, path, secret)?.store())
+    take_over(store, Opened::new(&c.dir, path, secret)?.store())
 }
 
 /// The devices in the rooms of a database, which know the way back into them. The person's own count, too: what is lost
@@ -650,7 +650,7 @@ fn devices(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
 }
 
 /// Goes on with someone's old database as a new device.
-fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
+fn take_over(store: &Store, old: &Store) -> Res {
     let b: Backup = old.get("backup")?.ok_or("that is not a backup of Warble")?;
     let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
     old.copy_to(store)?;
@@ -660,7 +660,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     let rooms = store.rooms()?;
     let mut cards: Vec<DeviceCard> = vec![];
     let mut lost = vec![];
-    let mut a = Account::new(b.person, &b.secrets.key(), was.copy, &c.machine, clock());
+    let mut a = Account::new(b.person, &b.secrets.key(), was.copy, clock());
     let me = a.me()?;
     for (n, id) in rooms {
         if id == was.own {

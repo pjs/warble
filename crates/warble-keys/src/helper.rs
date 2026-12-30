@@ -394,6 +394,8 @@ fn run() -> Result<(), Error> {
             let _ = tx.send((i as u8) << 1 | u8::from(on));
         }
     })?;
+    // From now on nothing is missed, so Warble doesn't have to listen any more.
+    let _ = pipe.write_all(&[STILL_HERE]);
     loop {
         let b = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(b) => b,

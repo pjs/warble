@@ -843,7 +843,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .fullv { position: absolute; inset: 0; z-index: 45; background: #000 }
 .fullv .vid { border-radius: 0; height: 100%; aspect-ratio: auto }
 /* settings */
-.set { flex: 1; min-width: 0; min-height: 0; scrollbar-gutter: stable }
+.set { flex: 1; min-width: 0; min-height: 0; scrollbar-gutter: stable; container: set/inline-size }
 .set .pg { padding: 36px 32px 72px }
 .grp { border-radius: var(--r3); box-shadow: inset 0 0 0 1px var(--line); background: var(--raise) }
 .dark .grp { background: #2c2c2a }
@@ -1306,6 +1306,11 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .set h3 { font: 400 13px/18px var(--sans); color: var(--t3); margin: 34px 0 0 }
 .set .grp, .dark .set .grp { background: none; box-shadow: none; border-radius: 0 }
 .set .li { padding: 13px 0 }
+/* The smallest window with large text: what doesn't fit next to its name goes below it. */
+@container set (max-width:380px) {
+    .li { flex-wrap: wrap; gap: 8px 16px }
+    .li .lt { min-width: 88px }
+}
 .dark .set .grp .btn, .dark .set .grp .pick { background: var(--raise) }
 .dark .set .grp .btn.p { background: var(--prim) }
 .dark .set .grp .btn.g { background: none }

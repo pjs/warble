@@ -694,6 +694,8 @@ pub struct App {
     pub mic_test: Option<f32>,
     /// The test has heard you.
     pub mic_heard: bool,
+    /// When the test began.
+    pub mic_since: f64,
     /// The sidebar was folded or unfolded by hand, so what is in it slides in.
     pub slid: bool,
     /// How wide the chat is.
@@ -878,6 +880,7 @@ impl Default for App {
             mic_level: 0.0,
             mic_test: None,
             mic_heard: false,
+            mic_since: 0.0,
             slid: false,
             chat_width: 0.0,
             pops: Vec::new(),
@@ -945,12 +948,17 @@ impl App {
         self.person(who).name.clone()
     }
 
-    /// Someone you know already whose name a stranger's could be mistaken for.
-    pub fn namesake(&self, stranger: &Id) -> Option<String> {
+    /// Someone you know already whose name a stranger's could be mistaken for, everywhere or in a room, or you yourself.
+    pub fn namesake(&self, stranger: &Id) -> Option<(Id, String)> {
         let name = warble_core::plain(&self.name(stranger));
-        let known = |u: &Id| &**u != ME && u != stranger && !self.requests.contains(u);
-        let mut all = self.people.iter().filter(|(u, p)| known(u) && warble_core::plain(&p.name) == name);
-        all.next().filter(|_| !name.is_empty()).map(|(_, p)| p.name.clone())
+        let nicks = self.rooms.iter().flat_map(|(_, r)| {
+            let mine = std::iter::once((Id::from(ME), &r.nick));
+            r.nicks.iter().map(|(u, n, _)| (u.clone(), n)).chain(mine)
+        });
+        let all = self.people.iter().map(|(u, p)| (u.clone(), &p.name)).chain(nicks);
+        let mut all = all.filter(|(u, _)| u != stranger && !self.requests.contains(u));
+        let found = all.find(|(_, n)| !name.is_empty() && warble_core::plain(n) == name);
+        found.map(|(u, n)| (u, n.clone()))
     }
 
     /// Someone's name in a room, where they may have a different one.

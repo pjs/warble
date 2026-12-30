@@ -509,6 +509,9 @@ impl Live {
         }
         let Some(h) = self.ids.hash(chat) else { return };
         self.said.drafts.insert(chat.clone(), (String::new(), None));
+        if let Some(c) = a.chat(chat) {
+            self.said.posts.insert(chat.clone(), (c.draft.clone(), c.files.clone(), c.reply.clone()));
+        }
         let known: Vec<Option<FileKind>> = files.iter().map(|f| self.probed.remove(f)).collect();
         if known.iter().all(|k| k.as_ref().is_some_and(|k| still_of(k).is_empty())) {
             let kinds = files.into_iter().zip(known.into_iter().flatten());
@@ -546,6 +549,7 @@ impl Live {
     /// Puts files into the message box, with a small picture of those that have one.
     pub fn add_files(&mut self, files: Vec<PathBuf>) {
         let opener = self.pictures.opener.clone();
+        let folders = files.iter().any(|f| f.is_dir());
         self.away(
             move || {
                 let mut out = vec![];
@@ -566,9 +570,12 @@ impl Live {
                 }
                 out
             },
-            |l, a, files| {
+            move |l, a, files| {
                 let mut all = vec![];
                 let mut plain = false;
+                if folders {
+                    a.toast(t!("Folders can’t be sent, only files"));
+                }
                 for (p, k) in files {
                     match k {
                         Some(k) => _ = l.probed.insert(p.path.clone(), k),
