@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
-use iroh::endpoint::{Connection, ConnectionError, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, presets};
+use iroh::endpoint::{
+    ConnectError, ConnectWithOptsError, Connection, ConnectionError, IncomingAddr, QuicTransportConfig, RecvStream,
+    SendStream, presets,
+};
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
 };
@@ -959,13 +962,22 @@ impl Net {
             }
             let at = self.state().hints.get(&peer.address).cloned().unwrap_or_default();
             let addr = EndpointAddr::from_parts(id, at.transports(true));
-            self.state().dialed.insert(peer.address, Instant::now());
+            let last = self.state().dialed.insert(peer.address, Instant::now());
+            let mut nowhere = false;
             let r = timeout(Duration::from_secs(20), async {
-                let conn = self.0.endpoint.connect(addr, LINK).await.map_err(failed)?;
+                let conn = self.0.endpoint.connect(addr, LINK).await.map_err(|e| {
+                    nowhere = is_nowhere(&e);
+                    failed(e)
+                })?;
                 self.greet(conn, Side::Caller, Call::Usual).await
             });
             let r = r.await;
-            self.state().dialed.insert(peer.address, Instant::now());
+            // Without any address nothing went out, so no router let anything in because of it.
+            let now = if nowhere { last } else { Some(Instant::now()) };
+            match now {
+                Some(t) => self.state().dialed.insert(peer.address, t),
+                None => self.state().dialed.remove(&peer.address),
+            };
             match r {
                 Ok(Ok(())) => continue,
                 Ok(Err(e)) => debug!("no link yet: {e}"),
@@ -1250,6 +1262,11 @@ impl Net {
     }
 }
 
+/// Whether a call failed because nobody knows where the other device is.
+fn is_nowhere(e: &ConnectError) -> bool {
+    matches!(e, ConnectError::Connect { source: ConnectWithOptsError::NoAddress { .. }, .. })
+}
+
 fn way(c: &Connection) -> Option<Way> {
     let paths = c.paths();
     let p = paths.iter().find(|p| p.is_selected())?;
@@ -1402,6 +1419,20 @@ mod tests {
         a.next(|e| matches!(e, Event::Knock(_)).then_some(())).await;
         a.net.set_peers(vec![]);
         assert!(timeout(Duration::from_secs(3), come(Some(old))).await.is_err(), "they were removed in the meantime");
+    }
+
+    /// A device that calls while this one doesn't know where it is has found the way in by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_from_somewhere_unknown() {
+        let (mut a, b) = (dev().await, dev().await);
+        a.net.set_peers(vec![b.peer.clone()]);
+        // By then A has tried, and has seen that there is no address.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(a.net.state().dialed.is_empty());
+        b.net.set_peers(vec![a.peer.clone()]);
+        let port = a.net.port();
+        b.net.hint(&a.peer.device, Here { direct: vec![([127, 0, 0, 1], port).into()], relays: vec![] });
+        assert!(a.link().await.is_unasked());
     }
 
     /// Someone who was away knows only the old address key of a device. It finds them, and gets in as itself.
