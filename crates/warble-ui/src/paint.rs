@@ -33,7 +33,8 @@ pub struct Shape {
     pub radii: [f32; 4],
     pub color: [f32; 4],
     pub color2: [f32; 4],
-    /// Gradient: direction, start and end. Shadow: offset, blur and spread. Ring: widths of the four sides.
+    /// Gradient: direction, start and end. Shadow: offset, blur and spread. Ring: widths of the four sides. Letter: how
+    /// much heavier its edges get.
     pub extra: [f32; 4],
     pub uv: [f32; 4],
     pub clip: [f32; 4],
@@ -277,6 +278,7 @@ impl Painter<'_> {
         let (key, px, py) = Text::key(g, k, (x + g.x) * k, (baseline + g.y) * k);
         let mut s = self.base([px as f32, py as f32, 0.0, 0.0], [0.0; 4], kind::MASK);
         s.color = color.array();
+        s.extra[0] = if cfg!(windows) { heavier(color) } else { 0.0 };
         let at = self.scene.shapes.len() as u32;
         self.scene.sprites.push((at, Sprite::Glyph(key)));
         self.scene.push(s, Source::Atlas);
@@ -312,10 +314,30 @@ impl Painter<'_> {
     }
 }
 
+/// How much heavier the edges of a letter get, from 0 to 1. Bright letters look thin when they are mixed with a dark
+/// background as they are. Browsers and other apps on Windows make up for it, those on other systems hardly do.
+fn heavier(c: Color) -> f32 {
+    let bright = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+    0.7 * ((bright - 0.5) / 0.4).clamp(0.0, 1.0)
+}
+
 /// The part of a picture that shows in a box of another shape. Beyond 0 and 1 there is nothing.
 fn fit(rect: [f32; 4], w: f32, h: f32, cover: bool) -> [f32; 4] {
     let (rw, rh) = (rect[2] / w.max(1.0), rect[3] / h.max(1.0));
     let k = if cover { rw.max(rh) } else { rw.min(rh) };
     let (u, v) = (rect[2] / (w * k), rect[3] / (h * k));
     [(1.0 - u) / 2.0, (1.0 - v) / 2.0, u, v]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bright_letters_get_heavier() {
+        let k = |hex| heavier(Color::from_hex(hex).unwrap());
+        assert_eq!([k("1f1e1b"), k("73716a")], [0.0; 2]);
+        assert!(k("a8a59b") > 0.0 && k("a8a59b") < k("c0bdb3") && k("c0bdb3") < k("f3f1ea"));
+        assert!(k("ffffff") <= 1.0);
+    }
 }
