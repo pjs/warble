@@ -63,7 +63,7 @@ def bare(d, shape):
 
 
 class Program:
-    def __init__(self, command, data):
+    def __init__(self, command, data, test=False):
         self.p = subprocess.Popen(
             command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8"
         )
@@ -73,7 +73,7 @@ class Program:
         threading.Thread(target=self.read, daemon=True).start()
         threading.Thread(target=self.read_log, daemon=True).start()
         self.send(
-            {"type": "hello", "version": 1, "me": PEOPLE["me"], "owner": PEOPLE["bob"], "data": data, "test": False}
+            {"type": "hello", "version": 1, "me": PEOPLE["me"], "owner": PEOPLE["bob"], "data": data, "test": test}
         )
 
     def read(self):
@@ -125,6 +125,15 @@ def run(name):
         if code:
             failed += 1
             print(f"{name}: it ended with {code}")
+        # In a test, a mistake in one of its functions shows in how it ends.
+        p = Program(RUN[name], data, test=True)
+        assert p.hears(60)["type"] == "ready"
+        p.begin()
+        for step in next(c["steps"] for c in CASES if c["name"] == "goes on after a mistake"):
+            p = do(p, step, name, data)
+        code = p.end()
+        print(f"{name}: a mistake shows at the end of a test" + ("" if code == 1 else f" FAILED: it ended with {code}"))
+        failed += code != 1
     return failed
 
 

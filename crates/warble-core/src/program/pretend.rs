@@ -116,8 +116,8 @@ pub async fn test(dir: &Path, steps: impl Iterator<Item = String>) -> bool {
             p.bad = true;
         }
     }
-    let ok = !p.bad;
-    p.program.stop().await;
+    // The bot tells by how it ends whether something went wrong in one of its functions.
+    let ok = p.program.stop().await && !p.bad;
     let _ = std::fs::remove_dir_all(data);
     ok
 }

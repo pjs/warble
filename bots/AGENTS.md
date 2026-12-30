@@ -38,6 +38,8 @@ warble bot restart                    Starts the bot again.
 warble bot new "Dice" --rust          Makes a new bot, in Python unless told otherwise (--javascript, --rust).
 ```
 
+`check` and `test` end with exit code 1 if something went wrong, also in one of the bot's own functions.
+
 They work on the folder they are run in, or on the one given with `--in`.
 
 If `warble` isn't found, use the full path of the program.

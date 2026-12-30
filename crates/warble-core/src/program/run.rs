@@ -255,7 +255,8 @@ struct Running {
     counts: Arc<AtomicBool>,
     /// Dropping it asks the program to stop.
     stop: Option<oneshot::Sender<()>>,
-    over: tokio::task::JoinHandle<()>,
+    /// It ended, and whether that went well.
+    over: tokio::task::JoinHandle<bool>,
 }
 
 /// The program of one bot.
@@ -427,19 +428,21 @@ impl Program {
         self.launch();
     }
 
-    pub async fn stop(mut self) {
-        if let Some(r) = self.running.take() {
-            end(r).await;
+    /// Gives whether the program had nothing to complain about in the end.
+    pub async fn stop(mut self) -> bool {
+        match self.running.take() {
+            Some(r) => end(r).await,
+            None => true,
         }
     }
 }
 
 /// Asks the program to end, and waits for it.
-async fn end(mut r: Running) {
+async fn end(mut r: Running) -> bool {
     r.counts.store(false, Ordering::Relaxed);
     r.pipe.line(write(&Event::Stop(StopEvent {})));
     r.stop.take();
-    let _ = r.over.await;
+    r.over.await.unwrap_or(false)
 }
 
 /// A number that changes when a file of the bot does, apart from those it saved itself.
@@ -530,10 +533,12 @@ fn spawn(dir: &Path, t: &Toml, tell: Tell, counts: Arc<AtomicBool>) -> Result<Ru
                     Ok(s) => s.code().map_or_else(|| "The program crashed.".into(), |c| format!("The program crashed with code {c}.")),
                     Err(e) => format!("The program is gone: {e}."),
                 }));
+                false
             }
             _ = stopped => {
-                let _ = tokio::time::timeout(GRACE, child.wait()).await;
+                let s = tokio::time::timeout(GRACE, child.wait()).await;
                 kill(&mut child, id).await;
+                !matches!(s, Ok(Ok(s)) if s.code().is_some_and(|c| c != 0))
             }
         }
     });

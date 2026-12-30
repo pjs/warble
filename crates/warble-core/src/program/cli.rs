@@ -20,7 +20,8 @@ Makes and tries bots. A bot is turned on in Warble, under Settings, Bots.
                                --javascript or --rust.
   warble bot check             Looks for mistakes in bot.toml and starts the program once.
   warble bot test [step]...    Runs the bot in a pretend room. Each step is something someone does there, such as
-                               \"/roll 2d6\" or \"hello\". Without steps, it reads them line by line.
+                               \"/roll 2d6\" or \"hello\". Without steps, it reads them line by line. It ends with
+                               exit code 1 if something went wrong.
   warble bot logs              Shows the end of the bot's log.
   warble bot restart           Starts the bot again if it is on.
 
