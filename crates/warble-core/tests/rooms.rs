@@ -178,7 +178,7 @@ fn asking_to_come_in() {
     for p in [&mut alice, &mut carol] {
         p.until("he has a name", |p| p.rooms[&room].nicks.iter().any(|n| n.0 == b && n.1 == "Bobby Lounge"));
     }
-    bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting)).then_some(()));
+    bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting(who)) if who == &["Alice"]).then_some(()));
     bob.send(Cmd::StopJoining);
     alice.until("he changed his mind", |p| !asks(p));
     bob.send(Cmd::Join { link, name: None });
@@ -200,6 +200,10 @@ fn taking_someone_out() {
     let mut carol = Pc::person("Carol");
     let link = bob.invite(room, true);
     carol.join(&link);
+    carol.send(Cmd::Nick { room, name: "Caz".into(), face: Pick::Same });
+    let (c, b) = (carol.id(), bob.id());
+    let named = |p: &Pc| p.rooms[&room].nicks.iter().any(|(w, n, _)| *w == c && n == "Caz");
+    alice.until("she has a name here", named);
     carol.say(room, "spam");
     alice.reads(room, "spam");
     bob.reads(room, "spam");
@@ -208,7 +212,7 @@ fn taking_someone_out() {
     bob.send(Cmd::Remove { room, who: vec![carol.id()], since: Some(0) });
     alice.until("she is out", |p| p.rooms[&room].members.len() == 2);
     alice.until("what she said is gone", |p| p.msg(room, "spam").is_none());
-    let (c, b) = (carol.id(), bob.id());
+    assert!(named(&alice), "she keeps her name in what is about her");
     alice.until("it says so", |p| {
         let say = |n: &Notice| matches!(n, Notice::Removed { who, by, .. } if *who == [c] && *by == b);
         p.chats[&room].msgs.iter().any(|m| m.notice.as_ref().is_some_and(say))
@@ -396,6 +400,29 @@ fn leaving_and_coming_back() {
 }
 
 /// A chat that was opened at an early message has a way back to the newest ones, and goes on from there.
+/// Someone who reads what was said long ago still gets to know that there is something new.
+#[test]
+fn new_ones_while_reading_early_ones() {
+    let (mut alice, bob, room) = two(true);
+    for i in 1..=150 {
+        alice.say(room, &format!("message {i}"));
+    }
+    alice.reads(room, "message 150");
+    alice.send(Cmd::Look(Some(room)));
+    alice.send(Cmd::Older(room));
+    alice.send(Cmd::Older(room));
+    let early = alice.reads(room, "message 5").id;
+    alice.send(Cmd::Around { chat: room, msg: early });
+    alice.until("it is there", |p| !p.chats[&room].newest);
+    assert!(!alice.chats[&room].came);
+    bob.say(room, "are you there?");
+    alice.until("something new came", |p| p.chats[&room].came);
+    assert!(alice.msg(room, "are you there?").is_none());
+    alice.send(Cmd::Newest(room));
+    alice.reads(room, "are you there?");
+    assert!(!alice.chats[&room].came);
+}
+
 #[test]
 fn from_an_early_message_to_the_newest() {
     common::log();
@@ -423,7 +450,8 @@ fn from_an_early_message_to_the_newest() {
     assert!(!alice.chats[&room].newest);
     alice.send(Cmd::Newer(room));
     alice.until("the newest come", |p| p.chats[&room].newest);
-    assert_eq!(all(&alice).len(), 200);
+    let said: Vec<String> = (1..=200).map(|i| format!("message {i}")).collect();
+    assert_eq!(all(&alice), said, "also those of the same millisecond are in order");
     // From here on, new ones show as always.
     for i in 201..=300 {
         alice.send(Cmd::Draft { chat: room, text: String::new(), re: None });

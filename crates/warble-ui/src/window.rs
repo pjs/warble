@@ -244,6 +244,9 @@ struct Pane<P> {
     rescaled: bool,
     /// The size it was given because the screen has no room for more, and the one it had.
     shrunk: Option<((f32, f32), (f32, f32))>,
+    /// When a window comes into sight that is already open.
+    #[cfg(windows)]
+    veiled: Option<f64>,
     /// Since when it waits to be drawn.
     waits: Option<Instant>,
     #[cfg(target_os = "macos")]
@@ -487,6 +490,24 @@ fn cursor(c: Cursor) -> CursorIcon {
     }
 }
 
+/// Keeps a window out of sight although it is open. Windows takes a moment to leave a new one out of what others capture,
+/// and shows it on its way to its place.
+#[cfg(windows)]
+fn veil(w: &Window, on: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    let on = windows::core::BOOL::from(on);
+    // SAFETY: the window is open, and the value lives until the call returns.
+    let r = unsafe {
+        let to = HWND(h.hwnd.get() as *mut std::ffi::c_void);
+        DwmSetWindowAttribute(to, DWMWA_CLOAK, (&raw const on).cast(), size_of_val(&on) as u32)
+    };
+    if let Err(e) = r {
+        log::warn!("a window can't be kept out of sight: {e}");
+    }
+}
+
 /// Where the mouse was when it did what Windows is just telling of, in the pixels of the window. A program can put it
 /// somewhere and click at once, as those that control a computer from afar do. Windows then tells of the click before it
 /// tells of the way there.
@@ -690,6 +711,10 @@ impl<P: Program> Runner<P> {
             _ => look,
         };
         let window = events.create_window(look).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if spec.hidden_from_capture {
+            veil(&window, true);
+        }
         #[cfg(target_os = "macos")]
         if spec.edges == Edges::Own {
             tall_bar(&window);
@@ -736,10 +761,13 @@ impl<P: Program> Runner<P> {
         if spec.through {
             let _ = window.set_cursor_hittest(false);
         }
+        let mut ui = Ui::new(self.sheet.clone(), self.text.clone());
+        ui.name = name.into();
+        ui.weak = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         let pane = Pane {
             surface,
             config,
-            ui: Ui::new(self.sheet.clone(), self.text.clone()),
+            ui,
             reader,
             spec,
             scene: Scene::new(1.0),
@@ -760,6 +788,8 @@ impl<P: Program> Runner<P> {
             rests: None,
             rescaled: false,
             shrunk: None,
+            #[cfg(windows)]
+            veiled: None,
             waits: None,
             #[cfg(target_os = "macos")]
             blur,
@@ -839,6 +869,15 @@ impl<P: Program> Runner<P> {
     /// large yet. Returns when to look again.
     fn settle(&mut self, now: f64) -> f64 {
         let mut next = f64::INFINITY;
+        #[cfg(windows)]
+        for p in self.panes.values_mut() {
+            if p.veiled.is_some_and(|at| at <= now) {
+                p.veiled = None;
+                veil(&p.window, false);
+                p.draw_soon();
+            }
+            next = next.min(p.veiled.unwrap_or(f64::INFINITY));
+        }
         for (name, p) in &mut self.panes {
             let Some(at) = p.rests else { continue };
             if at > now {
@@ -991,6 +1030,11 @@ impl<P: Program> Runner<P> {
         gpu.queue.present(frame);
         if !p.shown {
             p.shown = true;
+            #[cfg(windows)]
+            if p.spec.hidden_from_capture {
+                p.window.set_content_protected(true);
+                p.veiled = Some(now + 0.1);
+            }
             p.window.set_visible(true);
             if p.spec.active {
                 p.window.focus_window();

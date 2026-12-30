@@ -101,7 +101,11 @@ fn pick(cursor: bool, slot: Arc<Slot>) -> Res<Picked> {
                         .set_persist_mode(PersistMode::DoNot);
                     p.select_sources(&session, what).await?;
                     let got = p.start(&session, None, Default::default()).await?.response()?;
-                    let node = got.streams().first().map(|s| s.pipe_wire_node_id());
+                    let first = got.streams().first();
+                    if first.and_then(|s| s.source_type()) == Some(SourceType::WINDOW) {
+                        slot.tell_window();
+                    }
+                    let node = first.map(|s| s.pipe_wire_node_id());
                     let remote = p.open_pipe_wire_remote(&session, Default::default()).await?;
                     Ok::<_, ashpd::Error>((session, node, remote))
                 };

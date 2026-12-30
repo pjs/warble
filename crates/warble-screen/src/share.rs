@@ -105,6 +105,8 @@ pub enum News {
     Sizes(Vec<(u32, u32, u32, u32)>),
     /// The window was minimized, or it is back. While it is minimized, the last picture stays.
     Small(bool),
+    /// What was picked in the desktop's own list is a window.
+    Window,
     /// The window was closed, or it can't be captured any more.
     Ended(String),
 }
@@ -213,6 +215,7 @@ impl Share {
             calm: Instant::now(),
             next_look: Instant::now(),
             small: (false, Instant::now()),
+            window: false,
         };
         let end = stop.clone();
         let thread = std::thread::Builder::new()
@@ -320,6 +323,8 @@ struct Work {
     next_look: Instant,
     /// Whether the window is minimized, and when that is looked at again.
     small: (bool, Instant),
+    /// Whether it was told that it is a window.
+    window: bool,
 }
 
 /// A still picture gets a little better with every frame, for this long.
@@ -374,7 +379,7 @@ impl Work {
         None
     }
 
-    /// Tells when the window was minimized or came back.
+    /// Tells what became known about the window, and when it was minimized or came back.
     fn see_small(&mut self, now: Instant) {
         if now < self.small.1 {
             return;
@@ -384,6 +389,9 @@ impl Work {
             let _ = self.news.send(News::Small(small));
         }
         self.small = (small, now + Duration::from_millis(500));
+        if self.slot.is_window() && !std::mem::replace(&mut self.window, true) {
+            let _ = self.news.send(News::Window);
+        }
     }
 
     fn is_held(&self) -> bool {

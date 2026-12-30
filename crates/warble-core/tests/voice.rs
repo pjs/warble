@@ -399,6 +399,7 @@ fn a_call() {
         bob.send(Cmd::Request { who: a, yes: true });
     }
     bob.reads(a, "got a minute?");
+    let unread = bob.chats[&a].unread;
     let (ea, eb) = (ear(&alice), ear(&bob));
     alice.send(Cmd::Call(b));
     bob.hear("it rings", |e| matches!(e, Event::Ringing { who, on: true } if *who == a).then_some(()));
@@ -413,6 +414,7 @@ fn a_call() {
         let call = |n: &Notice| matches!(n, Notice::Call { who, ms: Some(ms) } if *who == a && *ms > 3000);
         p.chats[&a].msgs.iter().any(|m| m.notice.as_ref().is_some_and(call))
     });
+    assert_eq!(bob.chats[&a].unread, unread, "he was in it");
 
     // This time nobody answers.
     alice.send(Cmd::Call(b));
@@ -420,8 +422,9 @@ fn a_call() {
     bob.send(Cmd::PickUp { who: a, yes: false });
     alice.hear("he doesn't want to", |e| matches!(e, Event::Missed { out: true, .. }).then_some(()));
     // He knows about it, so nothing tells him that he missed a call.
-    let declined = |n: &Notice| matches!(n, Notice::Call { ms: None, .. });
+    let declined = |n: &Notice| matches!(n, Notice::TurnedDown { who } if *who == a);
     bob.until("the chat says so", |p| p.chats[&a].msgs.iter().any(|m| m.notice.as_ref().is_some_and(declined)));
+    assert_eq!(bob.chats[&a].unread, unread, "there is nothing new in it for him");
     assert!(!bob.rest.iter().any(|e| matches!(e, Event::Missed { .. })), "he turned it down himself");
 
     // This time she hangs up again before he can answer.

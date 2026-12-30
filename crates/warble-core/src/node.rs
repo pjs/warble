@@ -74,6 +74,8 @@ pub struct Place {
     pub loaded: usize,
     pub after: usize,
     pub around: Option<Hash>,
+    /// Something new has come after what is on the screen.
+    pub came: bool,
     /// The first message that was new when someone last looked.
     pub new: Option<Hash>,
     pub late: Option<(u32, Vec<Hash>, Hash)>,
@@ -98,6 +100,7 @@ impl Place {
             loaded: PAGE,
             after: PAGE,
             around: None,
+            came: false,
             new: None,
             late: None,
             events,

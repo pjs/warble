@@ -108,7 +108,8 @@ struct Asks {
 #[derive(Serialize, Deserialize)]
 enum Reply {
     In(Welcome),
-    Waits,
+    /// They have to wait for one of these to let them in.
+    Waits(Vec<String>),
     No(State),
 }
 
@@ -855,7 +856,17 @@ impl Node {
                 self.send(&d, &Wire::Names(k.room, vec![name.clone()]));
             }
         }
-        Ok(Reply::Waits)
+        Ok(Reply::Waits(self.who_lets_in(&k.room)))
+    }
+
+    /// What some of those are called who may let others in, the ones who are online first.
+    fn who_lets_in(&self, room: &Hash) -> Vec<String> {
+        let Some(l) = self.list(room) else { return vec![] };
+        let mut all: Vec<_> = l.members.iter().filter(|(w, _)| self.runs(room, w)).map(|(w, m)| (*w, m.role)).collect();
+        all.sort_by_key(|(w, role)| (*w != self.me.id && !self.is_online(w), std::cmp::Reverse(*role), *w));
+        let name = |w: &Hash| self.profile(w, Some(room)).map(|p| clean(&p.name, 32)).filter(|n| !n.is_empty());
+        // Three are enough to say that there are others, too.
+        all.iter().filter_map(|(w, _)| name(w)).take(3).collect()
     }
 
     /// The peers are needed before the current step is over.
@@ -1237,10 +1248,10 @@ async fn serve_invite(mut t: Talk, jobs: &Jobs, id: [u8; 16]) -> Res {
     loop {
         let a = asks.clone();
         let r = jobs.ask(move |n| n.let_in(&id, &a, first)).await??;
-        if first || !matches!(r, Reply::Waits) {
+        if first || !matches!(r, Reply::Waits(_)) {
             say(&mut t, &r).await?;
         }
-        if !matches!(r, Reply::Waits) {
+        if !matches!(r, Reply::Waits(_)) {
             t.end().await;
             return Ok(());
         }
@@ -1452,10 +1463,11 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                     }
                 }));
             }
-            Reply::Waits => {
-                jobs.run(|n| {
+            Reply::Waits(names) => {
+                let names = names.iter().take(3).map(|n| clean(n, 32)).filter(|n| !n.is_empty()).collect();
+                jobs.run(move |n| {
                     n.doors.waits = true;
-                    n.tell(Event::Joining(Joining::Waiting));
+                    n.tell(Event::Joining(Joining::Waiting(names)));
                 });
                 wait = Duration::from_secs(86_400);
             }
@@ -1649,7 +1661,8 @@ impl Found {
                 a.bot = Some(g.owner.id());
                 for w in g.rooms {
                     let cx = warble_sync::room::Cx { store, me: &me, now: clock() };
-                    Room::enter(cx, w.changes)?;
+                    let mut r = Room::enter(cx, w.changes)?;
+                    r.take_names(cx, w.names)?;
                     for (d, h) in w.near {
                         store.set(&format!("at {}", d.hex()), &h)?;
                     }

@@ -649,8 +649,10 @@ impl Program for App {
                 let glass = self.os == Os::Mac && !self.prefs.contrast && !s.full;
                 view::main(self).cls_if(glass, "glass")
             }
-            None => view::frame(self).kid(view::streams::window(self, s.maximized)),
-            Some(("pop", u)) => view::frame(self).kid(view::streams::pop(self, &u.into())),
+            None => view::frame(self).kid(view::streams::window(self, s.maximized)).kid(view::menus(self, window)),
+            Some(("pop", u)) => {
+                view::frame(self).kid(view::streams::pop(self, &u.into())).kid(view::menus(self, window))
+            }
             Some((_, u)) => view::frame(self).kid(view::streams::pass_through(&u.into())),
         }
     }

@@ -28,9 +28,10 @@ use windows::Win32::UI::Input::{
     RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostThreadMessageW,
-    RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, MSG,
+    PostThreadMessageW, RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WNDCLASSW,
+    WS_CAPTION,
 };
 use windows::core::{Result, w};
 
@@ -260,7 +261,7 @@ impl Drop for Peek {
     }
 }
 
-/// Whether a window fills its screen.
+/// Whether a window fills its screen the way games do. One with a title bar can lie over all of it by chance.
 fn is_full(w: HWND) -> bool {
     let (mut r, mut m) =
         (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
@@ -268,6 +269,7 @@ fn is_full(w: HWND) -> bool {
     let ok = unsafe {
         GetWindowRect(w, &mut r).is_ok()
             && GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut m).as_bool()
+            && GetWindowLongPtrW(w, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0
     };
     let s = m.rcMonitor;
     ok && r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom

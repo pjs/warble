@@ -195,6 +195,12 @@ fn a_bot_on_another_machine() {
     common::log();
     let mut alice = Pc::person("Alice");
     let room = alice.make_room("Lab");
+    let link = alice.invite(room, false);
+    let mut bob = Pc::person("Bob");
+    bob.join(&link);
+    let gone = bob.id();
+    alice.until("he said his name", |p| p.people.get(&gone).is_some_and(|x| x.name == "Bob"));
+    drop(bob);
     alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
     let code = alice.hear("a code", |e| match e {
         Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
@@ -215,6 +221,7 @@ fn a_bot_on_another_machine() {
     alice.send(Cmd::Bots(Do::Allow(true)));
     tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Helper"));
     let bot = tower.id();
+    tower.until("it also knows who isn't here", |p| p.people.get(&gone).is_some_and(|x| x.name == "Bob"));
     alice.until("it is online with its commands", |p| {
         p.people.get(&bot).is_some_and(|p| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 6))
     });

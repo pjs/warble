@@ -126,6 +126,8 @@ pub enum News {
     Full(bool),
     /// The keyboard goes to the player, or comes back.
     Focus(bool),
+    /// This letter or digit was pressed there together with Ctrl, and with Shift if it says so.
+    Shortcut(char, bool),
     /// Someone clicked something that belongs in the browser.
     Open(String),
     /// It couldn't start, or it broke.

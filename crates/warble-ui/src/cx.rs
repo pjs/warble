@@ -4,6 +4,7 @@
 //! What a handler gets to know about the event it handles, and what it can ask of the window.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use crate::css::{Atom, atom};
 use crate::geom::{Point, Rect};
@@ -119,6 +120,8 @@ pub enum Ask {
     Paste,
     /// Types text into the focused field.
     Type(String),
+    /// A key that was pressed in something else inside of the window, such as a web page.
+    Press(Press),
     ScrollTo(String),
     /// Scrolls only as far as it takes to see this element.
     Show(String),
@@ -147,6 +150,8 @@ pub struct Cx {
     pub id: u64,
     /// That element and everything around it, by class.
     pub boxes: Vec<(Vec<Atom>, Rect)>,
+    /// The name of the window it is in, and how large that is.
+    pub win: Rc<str>,
     pub window: Point,
     pub pointer: Point,
     /// Where the pointer went down, during a drag.

@@ -237,7 +237,8 @@ impl Dialog {
 pub fn menu(a: &App, m: &Menu) -> El<App> {
     let room = match m.at {
         Anchor::Above { of, .. } => of.y,
-        _ => a.size.1,
+        _ if &*m.win == "main" => a.size.1,
+        _ => m.room,
     } - 14.0;
     let role = if matches!(m.what, Popup::Items(_)) { "menu" } else { "dialog" };
     let mut e = div("menu")
@@ -265,11 +266,16 @@ pub fn menu(a: &App, m: &Menu) -> El<App> {
 }
 
 /// Arrow keys walk through a menu.
-fn menu_keys(_: &mut App, c: &mut warble_ui::Cx) {
+fn menu_keys(a: &mut App, c: &mut warble_ui::Cx) {
     use warble_ui::Key;
     let by = match c.key() {
         Some(Key::Down) => 1,
         Some(Key::Up) => -1,
+        Some(Key::Escape) => {
+            a.menu = None;
+            c.take();
+            return;
+        }
         _ => return,
     };
     c.ask(warble_ui::Ask::Step(by));

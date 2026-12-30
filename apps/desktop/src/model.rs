@@ -521,6 +521,10 @@ pub enum Notice {
         who: Id,
         out: bool,
     },
+    /// Someone called you, and you turned it down.
+    TurnedDown {
+        who: Id,
+    },
     /// You called someone, and hung up before they answered.
     Called {
         who: Id,

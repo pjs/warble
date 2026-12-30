@@ -407,7 +407,6 @@ impl Live {
     fn on_joining(&mut self, a: &mut App, j: Joining) {
         let info = self.join.as_ref().and_then(|j| j.info.clone());
         let name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
-        let by = info.as_ref().map(|i| i.by.clone()).filter(|b| !b.is_empty());
         let here = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. } | Dlg::Waiting { .. }));
         let failed = |a: &mut App, why: String| {
             a.waiting = None;
@@ -421,8 +420,7 @@ impl Live {
             Joining::Looking => {
                 a.waiting = Some(Waiting { room: name, art: Art::Letter, names: vec![], admin: false, long: false });
             }
-            Joining::Waiting => {
-                let names: Vec<String> = by.into_iter().collect();
+            Joining::Waiting(names) => {
                 a.waiting = Some(Waiting { room: name.clone(), art: Art::Letter, names, admin: true, long: false });
                 if here {
                     a.wishes.push(act(App::ask_waiting));
@@ -528,7 +526,7 @@ impl Live {
         self.system.note(Note {
             id: format!("knock {room}"),
             title: r.name.clone(),
-            text: t!("{name} would like to join", name = a.name(who)),
+            text: t!("{name} would like to join", name = a.name_in(who, room)),
             chat: Some(room.clone()),
             msg: None,
             face: a.person(who).art.clone(),

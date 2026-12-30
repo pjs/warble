@@ -104,7 +104,14 @@ fn look_at_net(a: &mut App) {
     let reached = || a.people.iter().any(|(u, p)| &**u != ME && p.on && !away.contains(&p.how));
     let still = a.net == Net::Reconnecting && a.voice.is_some() && (!others.is_empty() || !reached());
     let gone = others.iter().all(|u| a.person(u).lost) && (others.len() > 1 || still);
+    let missing = match others[..] {
+        [one] => a.person(one).lost.then(|| one.clone()),
+        // They aren't in the list any more after a while, but nothing is good again before someone can be reached.
+        [] if a.voice.is_some() && !reached() => a.missing.take(),
+        _ => None,
+    };
     a.net = if gone { Net::Reconnecting } else { Net::Ok };
+    a.missing = missing;
 }
 
 /// Your own picture, the way it is picked.
@@ -536,6 +543,9 @@ impl Live {
                 a.missed += new as u32;
             }
         }
+        if v.came && load {
+            a.far = 2;
+        }
         let c = a.chat_mut(id);
         c.msgs = msgs;
         (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
@@ -778,6 +788,7 @@ fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
         api::Notice::Call { who, ms: None } => Notice::Missed { who: other(who), out: Some(who) == ids.me.as_ref() },
         api::Notice::HungUp { who } if Some(who) == ids.me.as_ref() => Notice::Called { who: other(who) },
         api::Notice::HungUp { who } => Notice::Missed { who: other(who), out: false },
+        api::Notice::TurnedDown { who } => Notice::TurnedDown { who: other(who) },
     }
 }
 
@@ -818,6 +829,19 @@ mod tests {
         a.edit(&all[0]).how = t!("Direct");
         look_at_net(a);
         assert!(a.net == Net::Ok, "someone can be reached again");
+        // With only one other, nobody knows whose fault it is, also once they are gone from the list.
+        for p in a.people.values_mut() {
+            (p.lost, p.how) = (true, t!("Reconnecting"));
+        }
+        a.room_mut(&owls).unwrap().voice[0].1.push(all[0].clone());
+        look_at_net(a);
+        assert!(a.net == Net::Ok && a.missing.as_ref() == Some(&all[0]));
+        a.room_mut(&owls).unwrap().voice[0].1.retain(|u| &**u == ME);
+        look_at_net(a);
+        assert_eq!(a.missing.as_ref(), Some(&all[0]));
+        a.edit(&all[1]).how = t!("Direct");
+        look_at_net(a);
+        assert_eq!(a.missing, None);
     }
 
     #[test]

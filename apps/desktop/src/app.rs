@@ -335,6 +335,9 @@ pub enum Popup {
 
 #[derive(Clone)]
 pub struct Menu {
+    /// The window it opens in, and how high that was.
+    pub win: Rc<str>,
+    pub room: f32,
     pub at: Anchor,
     pub width: Option<f32>,
     pub label: String,
@@ -546,6 +549,8 @@ pub struct App {
     pub talking_muted: bool,
     /// Your internet can't keep up.
     pub slow: bool,
+    /// The only other one in voice, once they are out of reach.
+    pub missing: Option<Id>,
     pub share: Option<Share>,
     /// What the desktop gave along for bringing the main window to the front.
     pub token: Option<String>,
@@ -687,6 +692,8 @@ pub struct App {
     pub large: Option<Id>,
     /// Messages that came in while streams cover the chat.
     pub missed: u32,
+    /// How streams were laid out before the last click on one: `wide`, `large` and what the streams window showed.
+    pub unclicked: Option<(bool, Option<Id>, Option<Id>)>,
     pub panel_width: f32,
     /// How wide the panel was when its edge was grabbed.
     pub grabbed: f32,
@@ -771,6 +778,7 @@ impl Default for App {
             lan_blocked: false,
             talking_muted: false,
             slow: false,
+            missing: None,
             share: None,
             token: None,
             next_share: None,
@@ -860,6 +868,7 @@ impl Default for App {
             full: None,
             large: None,
             missed: 0,
+            unclicked: None,
             panel_width: 404.0,
             grabbed: 0.0,
             sizes: HashMap::new(),
@@ -944,9 +953,15 @@ impl App {
         there.and_then(|n| n.2.as_ref()).unwrap_or(&self.person(who).art)
     }
 
-    /// The name of someone in the same voice as you.
+    /// The name of someone in voice, in the room they are there in.
     pub fn name_here(&self, who: &str) -> String {
-        self.name_in(who, self.voice_room())
+        self.name_in(who, self.room_here(who))
+    }
+
+    /// The room that someone is in voice in, or else yours. Streams can be watched from outside.
+    pub fn room_here(&self, who: &str) -> &str {
+        let there = self.rooms.iter().find(|(_, r)| r.voice.iter().any(|(_, l)| l.iter().any(|u| &**u == who)));
+        there.map_or(self.voice_room(), |(id, _)| id)
     }
 
     /// The room you are in voice in, or nothing.
@@ -1115,7 +1130,9 @@ impl App {
             Anchor::Below { of, gap: 6.0, end: o.right }
         };
         self.menus += 1;
-        self.menu = Some(Menu { at, width: o.width, label, what, sub: Vec::new(), serial: self.menus });
+        let main = cx.win.is_empty() || &*cx.win == "main";
+        let (win, serial) = (if main { "main".into() } else { cx.win.clone() }, self.menus);
+        self.menu = Some(Menu { win, room: cx.window.y, at, width: o.width, label, what, sub: Vec::new(), serial });
         self.note.clone_from(&self.me.note);
     }
 
@@ -1154,7 +1171,10 @@ impl App {
         if self.room(&self.cur).is_some() {
             self.folds.entry(self.cur.clone()).or_insert(true);
         }
-        self.view = View::App;
+        if std::mem::replace(&mut self.view, View::App) != View::App {
+            // Coming back from the settings leads to where the chat was. Whoever opens a chat wants to see what is new.
+            self.asks.push(Ask::ScrollEnd("messages".into()));
+        }
         if self.one || *id != self.cur {
             self.panel = !self.one && self.panel && self.watch.iter().any(|u| !self.popped(u));
         }

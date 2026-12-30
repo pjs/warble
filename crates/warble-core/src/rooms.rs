@@ -226,7 +226,7 @@ impl Node {
                 if let Some(id) = self.chat_room(&chat)
                     && let Some(p) = self.places.get_mut(&id)
                 {
-                    (p.around, p.loaded, p.after) = (Some(msg), PAGE, PAGE);
+                    (p.around, p.loaded, p.after, p.came) = (Some(msg), PAGE, PAGE, false);
                     self.reach_end(&id)?;
                     self.dirty.chats.insert(id);
                 }
@@ -357,7 +357,8 @@ impl Node {
         let inside = l.members.contains_key(&self.me.id);
         let mut members: Vec<(Hash, Role)> = l.members.iter().map(|(w, m)| (*w, m.role)).collect();
         members.sort_by_key(|(w, r)| (std::cmp::Reverse(*r), self.name_of(w).to_lowercase()));
-        let nicks = l.members.keys().chain(l.waiting.keys()).filter_map(|w| {
+        // What those who are gone wrote still goes by the name they had here.
+        let nicks = l.members.keys().chain(l.waiting.keys()).chain(l.gone.keys()).filter_map(|w| {
             let n = p.room.nick(w)?;
             Some((*w, clean(&n.name, 32), n.face.clone()))
         });
@@ -428,6 +429,7 @@ impl Node {
         let secret: [u8; 32] = warble_crypto::random();
         let mut card = self.me.card.what.clone();
         (card.address, card.version) = (warble_net::address_of(&secret), card.version + 1);
+        card.system.clone_from(&self.machine.system);
         let card = Signed::new(&s.key(), Use::Device, card);
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             if self.places[&id].room.is_member(&self.me) {

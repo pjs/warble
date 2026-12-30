@@ -551,6 +551,10 @@ pub enum Notice {
     HungUp {
         who: Hash,
     },
+    /// They called, and this person didn't want to talk.
+    TurnedDown {
+        who: Hash,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -597,6 +601,8 @@ pub struct ChatView {
     pub more: bool,
     /// The newest message is in the list.
     pub newest: bool,
+    /// It isn't, and something new has come since then.
+    pub came: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -663,11 +669,11 @@ pub struct DmInfo {
 }
 
 /// How far joining a room has come.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Joining {
     Looking,
-    /// An admin has to let them in.
-    Waiting,
+    /// One of these has to let them in.
+    Waiting(Vec<String>),
     In(Hash),
     Off,
     Expired,

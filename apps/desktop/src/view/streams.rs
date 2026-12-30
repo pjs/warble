@@ -91,7 +91,7 @@ pub enum At {
 
 pub fn label(a: &App, u: &Id, s: &Stream) -> El<App> {
     span("vlab hide")
-        .kid(face_with(a, u, Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() }))
+        .kid(face_with(a, u, Look { size: 18.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() }))
         .kid(span("el").kid(name(a, u)))
         .kid(span("el").css("opacity:.75").kid(s.title.clone()))
 }
@@ -162,9 +162,20 @@ fn clicks(e: El<App>, u: &Id, click: Option<impl Fn(&mut App) + 'static>) -> El<
     let u = u.clone();
     e.click(move |a, c| {
         if c.clicks == 2 {
+            // The first click was only a part of this one, so leaving full screen leads to where things were before it.
+            if let Some((wide, large, focus)) = a.unclicked.take() {
+                (a.wide, a.large) = (wide, large);
+                if let Some(g) = &mut a.grid {
+                    g.focus = focus;
+                }
+            }
             a.full = Some(u.clone());
-        } else if let Some(f) = &click {
-            f(a);
+        } else {
+            let now = (a.wide, a.large.clone(), a.grid.as_ref().and_then(|g| g.focus.clone()));
+            a.unclicked = click.is_some().then_some(now);
+            if let Some(f) = &click {
+                f(a);
+            }
         }
     })
 }
@@ -191,7 +202,7 @@ fn card(a: &App, u: &Id, go: String, icon: &'static str, on: impl Fn(&mut App, &
                     .kid(face_with(
                         a,
                         u,
-                        Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() },
+                        Look { size: 18.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() },
                     ))
                     .kid(span("nmx").kid(name(a, u)))
                     .kid(span("el").css("opacity:.75").kid(s.title.clone())),
@@ -221,7 +232,7 @@ fn small(a: &App, u: &Id, at: At, on: impl Fn(&mut App) + 'static) -> Option<El<
                     .kid(face_with(
                         a,
                         u,
-                        Look { size: 16.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() },
+                        Look { size: 16.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() },
                     ))
                     .kid(span("el xs").kid(name(a, u))),
             )
@@ -349,7 +360,7 @@ pub fn panel(a: &App) -> El<App> {
                 .click(move |a, _| a.unwatch(&u2))
         };
         let look =
-            Look { size: 24.0, behind: Some("var(--bg)"), room: a.voice_room(), talk: a.talking(u), ..Look::default() };
+            Look { size: 24.0, behind: Some("var(--bg)"), room: a.room_here(u), talk: a.talking(u), ..Look::default() };
         Some(
             div("").key(format!("one {u}")).css("min-width:0").kid(picture).kid(
                 div("row")
@@ -495,7 +506,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
             .css("width:56px"),
     );
     let top = div("ov tp")
-        .kid(face_with(a, u, Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() }))
+        .kid(face_with(a, u, Look { size: 18.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() }))
         .kid(
             span("el sm b5 f1")
                 .kid(a.name_here(u))
@@ -643,7 +654,7 @@ pub fn full(a: &App) -> Option<El<App>> {
     let s = info(a, u)?;
     let top = div("ov tp")
         .css("padding:14px 16px 40px")
-        .kid(face_in(a, u, a.voice_room(), 24.0))
+        .kid(face_in(a, u, a.room_here(u), 24.0))
         .kid(span("b6").kid(name(a, u)))
         .kid(span("").css("opacity:.75").kid(s.title.clone()))
         .kid(span("f1"))

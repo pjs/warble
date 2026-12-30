@@ -53,6 +53,11 @@ pub fn behind(room: &Hash) -> String {
     format!("behind {}", room.hex())
 }
 
+/// A call that this person didn't want is nothing they missed.
+fn turned_down(call: &Hash) -> String {
+    format!("turned down {}", call.hex())
+}
+
 impl Node {
     // ---- writing ----
 
@@ -267,6 +272,10 @@ impl Node {
                     if self.looking == Some(*room) {
                         self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                         self.read_mark(room)?;
+                        let main = self.directs_beside(room).first().copied().unwrap_or(*room);
+                        if let Some(p) = self.places.get_mut(&main) {
+                            p.came = p.around.is_some();
+                        }
                     }
                 }
             }
@@ -287,8 +296,13 @@ impl Node {
                 self.take_keep(name, op.link.at, value.clone())?;
             }
             What::InviteKeys { id, answer, contacts } => self.note_invite(room, id, answer, contacts)?,
+            // Whoever was in the call knows of it.
+            What::Call { ms: Some(_) } if !own => self.store.set_seen(self.places[room].room.n, &[op.hash])?,
             What::Call { ms: None } | What::HungUp if !own && self.places[room].is_direct() => {
-                if !self.calls.was_turned_down(room) && !self.is_blocked(who) {
+                if self.calls.was_turned_down(room) {
+                    self.store.set(&turned_down(&op.hash), &true)?;
+                    self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                } else if !self.is_blocked(who) {
                     self.tell(Event::Missed { who: *who, out: false });
                 }
             }
@@ -427,7 +441,9 @@ impl Node {
         {
             v.msgs.push(MsgView { text: tidy(&text), ..blank(Hash::of("warble first", &[&main.0]), who, at) });
         }
-        v.msgs.sort_by_key(|m| (m.at, m.id));
+        v.came = p.came && !v.newest;
+        // What came in the same millisecond is in order already, and stays that way.
+        v.msgs.sort_by_key(|m| m.at);
         for r in &rooms {
             let new = self.store.unseen(self.places[r].room.n, self.now)?;
             for o in new.iter().filter(|o| !self.is_hidden(r, o)) {
@@ -571,6 +587,11 @@ impl Node {
                 asked = ask;
             }
             Some(What::Command { name, values, .. }) => m.command = Some((clean(&name, 100), values)),
+            Some(What::Call { ms: None } | What::HungUp)
+                if self.store.get(&turned_down(&op.hash))?.unwrap_or(false) =>
+            {
+                m.notice = Some(Notice::TurnedDown { who });
+            }
             Some(What::Call { ms }) => m.notice = Some(Notice::Call { who, ms }),
             Some(What::HungUp) => m.notice = Some(Notice::HungUp { who }),
             _ => return Ok(None),

@@ -1524,7 +1524,7 @@ fn members(a: &App, id: &Id) -> El<App> {
                 .key(k.who.clone())
                 .css("min-height:54px;padding:8px 0")
                 .kid(face(a, &k.who, 30.0))
-                .kid(div("lt").kid(div("").kid(a.name(&k.who))).kid(div("ld").kid(large(&asks(a, k)))))
+                .kid(div("lt").kid(div("").kid(a.name_in(&k.who, id))).kid(div("ld").kid(large(&asks(a, k, id)))))
                 .kid(btn("s g", t!("Don’t let in")).click(move |a, _| a.keep_out(&r1, &u1)))
                 .kid(btn("s", t!("Let in")).click(move |a, _| a.let_in(&r2, &u2)))
         });

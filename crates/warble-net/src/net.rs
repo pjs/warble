@@ -133,6 +133,8 @@ struct Inner {
     lately: Mutex<Lately>,
 }
 
+/// Messages are small, and without some of them a call falls apart, so nothing that goes on a stream comes before them.
+const MESSAGES: i32 = 30;
 /// How often a link looks at itself.
 const LOOK: Duration = Duration::from_millis(700);
 /// How many calm looks in a row it takes to believe that a longer way is there to stay.
@@ -248,12 +250,25 @@ impl Link {
         self.0.conn.max_datagram_size().unwrap_or(1100)
     }
 
-    /// Opens a stream that starts with a few bytes about what it is. The higher the priority, the sooner it goes.
-    pub async fn stream(&self, about: &[u8], priority: i32) -> Result<SendStream> {
-        let mut s = self.0.conn.open_uni().await.map_err(failed)?;
-        let _ = s.set_priority(priority);
-        write_frame(&mut s, about).await?;
-        Ok(s)
+    /// Sends something that is worth nothing later, on a stream that starts with a few bytes about what it is. Returns
+    /// whether the other device has all of it. Once the time is up, what hasn't gone out yet never does, so it can't
+    /// pile up on a line that is too slow for it.
+    pub async fn fleeting(&self, about: &[u8], what: &[u8], priority: i32, time: Duration) -> bool {
+        let until = tokio::time::Instant::now() + time;
+        let Ok(Ok(mut s)) = tokio::time::timeout_at(until, self.0.conn.open_uni()).await else { return false };
+        // What began first is to be there first.
+        let _ = (s.set_priority(priority), s.set_incremental(false));
+        let all = async {
+            write_frame(&mut s, about).await?;
+            s.write_all(what).await.map_err(failed)?;
+            s.finish().map_err(failed)?;
+            Ok::<_, Error>(matches!(s.stopped().await, Ok(None)))
+        };
+        let there = matches!(tokio::time::timeout_at(until, all).await, Ok(Ok(true)));
+        if !there {
+            let _ = s.reset(4u32.into());
+        }
+        there
     }
 
     /// Asks for something.
@@ -698,7 +713,7 @@ impl Net {
             Side::Caller => conn.open_bi().await.map_err(failed)?,
             Side::Answerer => conn.accept_bi().await.map_err(failed)?,
         };
-        let _ = send.set_priority(10);
+        let _ = send.set_priority(MESSAGES);
         let sig = pair::prove(&self.0.key, &exporter, side);
         let hello = Hello { version: VERSION, device: self.0.device, run: self.0.run, sig };
         write_frame(&mut send, &pack(&hello)).await?;

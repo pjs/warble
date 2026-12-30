@@ -85,6 +85,11 @@ pub struct Ui<S> {
     over: Option<u64>,
     rest: Option<(u64, f64)>,
     pub tip: Option<u64>,
+    /// The window it is in.
+    pub name: Rc<str>,
+    /// The processor has to draw everything, as there is no graphics card.
+    pub weak: bool,
+    turned: f64,
     /// When a moving picture shows its next frame.
     pub(crate) next: std::cell::Cell<f64>,
     /// Text dragged along with the pointer.
@@ -92,6 +97,8 @@ pub struct Ui<S> {
     want_focus: Option<(String, bool)>,
     /// The windows and menus that are open inside this one, and what had the keyboard before each of them.
     over_all: Vec<(u64, Option<(u64, bool)>)>,
+    /// Where lists stood that another screen took the place of.
+    rests: Vec<(u64, u64, f32)>,
     /// What to scroll to, and whether it goes to the middle.
     want_scroll: Option<(String, bool)>,
     want_select: Option<(String, std::ops::Range<usize>)>,
@@ -120,10 +127,14 @@ impl<S> Ui<S> {
             over: None,
             rest: None,
             tip: None,
+            name: "main".into(),
+            weak: false,
+            turned: 0.0,
             next: std::cell::Cell::new(f64::INFINITY),
             carried: None,
             want_focus: None,
             over_all: Vec::new(),
+            rests: Vec::new(),
             want_scroll: None,
             want_select: None,
             want_then: Vec::new(),
@@ -132,7 +143,7 @@ impl<S> Ui<S> {
 
     /// Shows a new screen.
     pub fn show(&mut self, root: El<S>, now: f64) {
-        let held = self.hold_scroll();
+        let mut held = self.hold_scroll();
         let opener = root.attrs.iter().find(|(n, _)| *n == "data-opener").and_then(|(_, v)| v.parse().ok());
         let root = self.with_tip(root);
         self.tree.build(root);
@@ -140,6 +151,7 @@ impl<S> Ui<S> {
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
             self.tree.nodes[i].attrs.push(("data-open", crate::css::atom("data-open"), String::new()));
         }
+        self.come_back(&mut held);
         self.stale = false;
         self.dirty = true;
         if self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus())) {
@@ -245,8 +257,9 @@ impl<S> Ui<S> {
     /// Brings the screen up to the present. Call before drawing.
     pub fn frame(&mut self, now: f64) {
         let gliding = self.glide();
-        if self.dirty || self.tree.moving || gliding {
+        if self.dirty || self.tree.moving || self.tree.turning || gliding {
             self.settle(now);
+            self.turned = now;
         }
         self.watch_tip(now);
         if gliding {
@@ -303,7 +316,9 @@ impl<S> Ui<S> {
         let tip = self.rest.filter(|_| self.tip.is_none()).map(|(_, since)| since + 0.38);
         let edit = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref());
         let caret = edit.filter(|_| self.awake).and_then(|e| e.blinks(now).1);
-        let next = tip.into_iter().chain(caret).fold(self.next.get(), f64::min);
+        // What turns for as long as it takes may turn for hours, and every frame of it is work.
+        let turn = self.tree.turning.then_some(self.turned + if self.weak { 0.1 } else { 0.03 });
+        let next = tip.into_iter().chain(caret).chain(turn).fold(self.next.get(), f64::min);
         next.is_finite().then_some(next)
     }
 
@@ -553,6 +568,21 @@ impl<S> Ui<S> {
             }
         }
         out
+    }
+
+    /// Where a list stood when another screen took its place is where it is again after that, unless another list like it
+    /// was shown meanwhile.
+    fn come_back(&mut self, held: &mut Vec<(u64, u64, f32)>) {
+        if !self.tree.nodes.iter().any(|n| n.stick) {
+            self.rests.append(held);
+            return;
+        }
+        for (list, kid, y) in std::mem::take(&mut self.rests) {
+            if let Some(k) = self.tree.keep.get_mut(&list) {
+                k.at_end = false;
+                held.push((list, kid, y));
+            }
+        }
     }
 
     fn let_go(&mut self, held: &[(u64, u64, f32)]) -> bool {
@@ -856,6 +886,7 @@ impl<S> Ui<S> {
 
     pub(crate) fn cx(&self, now: f64) -> Cx {
         Cx {
+            win: self.name.clone(),
             window: Point::new(self.size.0, self.size.1),
             pointer: self.pointer.unwrap_or_default(),
             mods: self.mods,
@@ -947,6 +978,7 @@ impl<S> Ui<S> {
             Ask::Select(id, range) => self.want_select = Some((id, range)),
             Ask::Step(by) => self.step(by),
             Ask::Type(t) => self.type_text(&t, state, now),
+            Ask::Press(p) => self.event(Event::Press(p), state, now),
             Ask::ScrollTo(id) => {
                 self.scroll_to(&id, true);
             }

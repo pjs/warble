@@ -66,11 +66,18 @@ async fn two_devices_talk() {
     }
     lb.packet(Bytes::from_static(b"voice"));
     assert_eq!(a.inc.packets.recv().await.unwrap().1, "voice");
-    let mut s = lb.stream(b"about", 20).await.unwrap();
-    s.write_all(b"picture").await.unwrap();
-    s.finish().unwrap();
+    let come = async {
+        let (_, about, mut r) = a.inc.streams.recv().await.unwrap();
+        (about, r.read_to_end(100).await.unwrap())
+    };
+    let (there, got) = tokio::join!(lb.fleeting(b"about", b"picture", 20, Duration::from_secs(10)), come);
+    assert_eq!((there, got), (true, (b"about".to_vec(), b"picture".to_vec())));
+    // Nobody takes this one in, and it doesn't wait for that longer than it is worth something.
+    let much = vec![0; 100_000_000];
+    assert!(!lb.fleeting(b"late", &much, 20, Duration::from_millis(200)).await);
     let (_, about, mut r) = a.inc.streams.recv().await.unwrap();
-    assert_eq!((about, r.read_to_end(100).await.unwrap()), (b"about".to_vec(), b"picture".to_vec()));
+    assert_eq!(about, b"late");
+    assert!(r.read_to_end(much.len()).await.is_err(), "the rest of it never comes");
     let mut q = la.ask(b"file?", 0).await.unwrap();
     let mut there = b.next("question", |e| if let Event::Asked(_, w, r) = e { Some((w, r)) } else { None }).await;
     assert_eq!(there.0, b"file?");

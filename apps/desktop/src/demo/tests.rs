@@ -483,6 +483,10 @@ fn the_way_down_goes_away() {
     s.show();
     s.app.go(&first);
     s.show();
+    for ask in std::mem::take(&mut s.app.asks) {
+        s.stage.ui.grant(ask, &mut s.app, s.stage.now);
+    }
+    s.show();
     assert_eq!(s.app.far, 0);
 }
 
@@ -626,9 +630,100 @@ fn a_jump_from_the_end_gets_there() {
         s.show();
         there(&s);
     }
+    // The settings take the place of the chat for a while.
+    s.app.settings("profile");
+    s.app.asks.clear();
+    s.show();
+    assert!(s.stage.find("[id=messages]").is_none());
+    s.app.view = crate::app::View::App;
+    s.show();
+    there(&s);
     // Whoever scrolls on is free again.
     assert!(s.stage.point(&mut s.app, "[id=messages]"));
     s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 900.0), false));
     s.show();
     assert!(s.stage.ui.tree.nodes[s.stage.find("[id=m-n40]").unwrap()].rect.y < 0.0);
+}
+
+/// The qualities of a stream in a window of its own are in that window, however small it is.
+#[test]
+fn a_menu_opens_where_its_button_is() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("popped", (440.0, 248.0), false).unwrap();
+    s.stage.ui.name = "pop bob".into();
+    assert!(s.click("[aria-label=Quality]"));
+    assert_eq!(s.app.menu.as_ref().map(|m| &*m.win), Some("pop bob"));
+    assert!(crate::view::menus(&s.app, "main").is_none());
+    let i = s.stage.find("[id=menu]").unwrap();
+    let r = s.stage.ui.tree.nodes[i].rect;
+    assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 440.0 && r.y + r.h <= 248.0, "{r:?}");
+    s.key(Press { key: Key::Escape, plain: None, mods: Mods::default(), repeat: false, text: None });
+    assert!(s.app.menu.is_none());
+}
+
+/// The arrow keys go from one picture of a chat to the next.
+#[test]
+fn pictures_in_a_row() {
+    use crate::dialog::Dlg;
+    use crate::model::Att;
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("image", SIZE, false).unwrap();
+    let press = |s: &mut super::Screen, key| {
+        s.key(Press { key, plain: None, mods: Mods::default(), repeat: false, text: None });
+        let Some(Dlg::Image { msg, at, .. }) = &s.app.dlg else { panic!("it was closed") };
+        (msg.clone(), *at)
+    };
+    let mut more = s.app.chat("owls").unwrap().msg("o9").unwrap().clone();
+    more.files.push(more.files[0].clone());
+    more.id = "o99".into();
+    s.app.chat_mut("owls").msgs.push(more);
+    s.show();
+    let c = s.app.chat("owls").unwrap();
+    let all: Vec<_> = c
+        .msgs
+        .iter()
+        .flat_map(|m| (0..m.files.len()).map(move |i| (m, i)))
+        .filter(|(m, i)| matches!(&m.files[*i], Att::Picture(f) if f.picture.is_some()))
+        .map(|(m, i)| (m.id.clone(), i))
+        .collect();
+    assert!(all.len() > 1);
+    for _ in 0..all.len() {
+        press(&mut s, Key::Left);
+    }
+    assert_eq!(press(&mut s, Key::Left), all[0]);
+    for x in &all[1..] {
+        assert_eq!(press(&mut s, Key::Right), *x);
+    }
+    assert_eq!(press(&mut s, Key::Right), *all.last().unwrap(), "it stays at the last one");
+}
+
+/// What turns while something loads takes few frames, and nothing else may keep the screen busy.
+#[test]
+fn a_wheel_turns_quietly() {
+    let mut s = screen("waitadm", SIZE, false).unwrap();
+    s.show();
+    let now = s.stage.now;
+    let next = s.stage.ui.due(now).unwrap() - now;
+    assert!((0.02..0.05).contains(&next), "{next}");
+    s.stage.ui.weak = true;
+    assert!(s.stage.ui.due(now).unwrap() - now > 0.05);
+}
+
+/// Leaving full screen leads to where the stream was before the double click, though its first click already did something.
+#[test]
+fn a_double_click_is_not_a_click_first() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let two: Vec<_> = ["bob", "erin"].map(Into::into).into();
+    (s.app.watch, s.app.panel) = (two, true);
+    s.app.set_wide(true);
+    s.show();
+    assert!(s.stage.point(&mut s.app, ".vid"));
+    for n in 1..=2 {
+        for e in [warble_ui::Event::Down(warble_ui::Button::Left, n), warble_ui::Event::Up(warble_ui::Button::Left)] {
+            s.stage.event(&mut s.app, e);
+        }
+        assert_eq!(s.app.large.is_some(), n == 1);
+        // It doesn't have to be drawn in between.
+    }
+    assert!(s.app.full.is_some() && s.app.wide);
 }

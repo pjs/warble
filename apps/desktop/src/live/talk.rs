@@ -702,6 +702,17 @@ impl Live {
                     self.send(Do::Show(Some(s)));
                 }
             }
+            warble_screen::News::Window => {
+                if let Some(s) = &mut a.share {
+                    s.stream.title = t!("Window");
+                }
+                let Some(s) = &mut self.showing else { return };
+                s.title = t!("Window");
+                let s = s.clone();
+                if !s.layers.is_empty() {
+                    self.send(Do::Show(Some(s)));
+                }
+            }
             warble_screen::News::Ended(why) => {
                 log::info!("the share ended: {why}");
                 if let Some(stream) = a.next_share.take() {

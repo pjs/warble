@@ -328,7 +328,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
     let v = a.voice.as_ref()?;
     let room = a.room(&v.room)?;
     let rec = a.net != Net::Ok;
-    let lost = room.channel(&v.side).iter().find(|u| a.person(u).lost);
+    let lost = room.channel(&v.side).iter().find(|u| a.person(u).lost).or(a.missing.as_ref());
     let bad = if rec {
         None
     } else if let Some(u) = lost {

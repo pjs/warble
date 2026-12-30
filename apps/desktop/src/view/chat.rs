@@ -808,14 +808,14 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
 // ---- notices ----
 
 /// Why someone at the door is there: a friend's invite, or coming back after being removed.
-pub fn asks(a: &App, k: &crate::model::Knock) -> String {
+pub fn asks(a: &App, k: &crate::model::Knock, room: &str) -> String {
     match &k.back {
         Some((by, when)) if &**by == ME => t!("wants to come back. You removed them {when}.", when = when),
         Some((by, when)) => {
-            t!("wants to come back. {name} removed them {when}.", name = a.name(by), when = when)
+            t!("wants to come back. {name} removed them {when}.", name = a.name_in(by, room), when = when)
         }
         None if &*k.by == ME => t!("wants to join with your invite."),
-        None => t!("wants to join with {name}’s invite.", name = a.name(&k.by)),
+        None => t!("wants to join with {name}’s invite.", name = a.name_in(&k.by, room)),
     }
 }
 
@@ -943,6 +943,12 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             None,
         ),
         Notice::Called { who } => ("phone", bold(&t!("You called {who}."), &[("who", name(who))]), None),
+        Notice::TurnedDown { who } => {
+            let u = who.clone();
+            let more =
+                (a.call.is_none() && a.up(who)).then(|| lk(t!("Call back")).click(move |a, c| a.ask_call(c, &u)));
+            ("phone-missed", bold(&t!("You declined a call from {who}."), &[("who", name(who))]), more)
+        }
         Notice::Missed { who, out } => {
             let words = if *out {
                 bold(&t!("{who} didn’t answer."), &[("who", name(who))])
@@ -1168,8 +1174,8 @@ fn dock(a: &App, id: &Id) -> El<App> {
     match knocks {
         [] => {}
         [k] => {
-            let mut words = vec![Kid::El(Element::new("b", "").kid(a.name(&k.who)))];
-            words.push(Kid::Text(format!(" {}", asks(a, k)).into()));
+            let mut words = vec![Kid::El(Element::new("b", "").kid(a.name_in(&k.who, id)))];
+            words.push(Kid::Text(format!(" {}", asks(a, k, id)).into()));
             let (r1, u1, r2, u2) = (id.clone(), k.who.clone(), id.clone(), k.who.clone());
             e = e.kid(
                 bar(false, "user-plus", words)
@@ -1179,7 +1185,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
             );
         }
         many => {
-            let names: Vec<String> = many.iter().map(|k| a.name(&k.who)).collect();
+            let names: Vec<String> = many.iter().map(|k| a.name_in(&k.who, id)).collect();
             let r = id.clone();
             e = e.kid(
                 bar(false, "user-plus", bold(&t!("{who} are waiting to join."), &[("who", who(&names))]))

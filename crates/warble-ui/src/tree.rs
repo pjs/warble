@@ -132,6 +132,8 @@ pub struct Tree<S> {
     pass: u32,
     /// Something is moving, so another frame is due.
     pub moving: bool,
+    /// Something small moves on and on, like a wheel that turns while something loads.
+    pub turning: bool,
     /// Something is moving that changes where things go.
     pub shifting: bool,
 }
@@ -147,6 +149,7 @@ impl<S> Tree<S> {
             next: 1,
             pass: 0,
             moving: false,
+            turning: false,
             shifting: false,
         }
     }
@@ -521,7 +524,7 @@ impl<S> Tree<S> {
     /// Gives every element its style. Returns nothing, but notes whether something is moving.
     pub fn style(&mut self, now: f64, view: (f32, f32)) {
         self.nodes.truncate(self.real);
-        self.moving = false;
+        (self.moving, self.turning) = (false, false);
         self.shifting = false;
         let base: Rc<Style> = Rc::default();
         let mut rules = Vec::new();
@@ -656,7 +659,11 @@ impl<S> Tree<S> {
             let over = !a.forever && turn >= 1.0;
             let waiting = gone < 0.0;
             if !over && !(waiting && !a.fill) {
-                self.moving = true;
+                if a.forever {
+                    self.turning = true;
+                } else {
+                    self.moving = true;
+                }
                 let mut t = if a.forever { turn.fract() } else { turn.min(1.0) };
                 if a.alternate && turn as u32 % 2 == 1 {
                     t = 1.0 - t;

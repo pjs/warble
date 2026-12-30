@@ -821,6 +821,25 @@ fn delete_message(a: &App, chat: &Id, msg: &Id) -> El<App> {
     })
 }
 
+/// Goes on to the next picture of a chat, or back to the one before.
+fn turn_image(a: &mut App, back: bool) {
+    let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return };
+    let Some(c) = a.chat(chat) else { return };
+    let all: Vec<(&Id, usize)> = c
+        .msgs
+        .iter()
+        .flat_map(|m| m.files.iter().enumerate().map(move |(i, f)| (&m.id, i, f)))
+        .filter(|(.., f)| matches!(f, Att::Picture(f) if f.picture.is_some()))
+        .map(|(m, i, _)| (m, i))
+        .collect();
+    let Some(now) = all.iter().position(|(m, i)| *m == msg && i == at) else { return };
+    let to = if back { now.checked_sub(1) } else { Some(now + 1) };
+    let Some((m, i)) = to.and_then(|to| all.get(to)).map(|(m, i)| ((*m).clone(), *i)) else { return };
+    if let Some(Dlg::Image { msg, at, .. }) = &mut a.dlg {
+        (*msg, *at) = (m, i);
+    }
+}
+
 fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
     let Some(m) = a.chat(chat).and_then(|c| c.msg(msg)) else { return div("") };
     let Some(Att::Picture(f)) = m.files.get(at) else { return div("") };
@@ -839,6 +858,15 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
             .attr("tabindex", "-1")
             .css(format!("width:{whole}px;color:#fff;outline:none"))
             .on(On::Down, |_, _| {})
+            .on(On::Key, |a, c| {
+                let back = match c.key() {
+                    Some(Key::Left) => true,
+                    Some(Key::Right) => false,
+                    _ => return,
+                };
+                c.take();
+                turn_image(a, back);
+            })
             .kid(
                 div("row")
                     .css("gap:10px;padding-bottom:12px")
@@ -909,13 +937,20 @@ fn talk_commands() -> El<App> {
 /// Windows hides the keyboard from ordinary apps while a game runs as administrator. Warble itself never runs that way.
 fn talk_helper(a: &App, game: Option<&str>) -> El<App> {
     let title = match game {
-        Some(g) => t!("{game} hides your talk key", game = g),
+        Some(g) if a.prefs.push => t!("{game} hides your talk key", game = g),
+        Some(g) => t!("{game} hides your shortcuts", game = g),
         None => t!("Set up the talk key helper"),
     };
     if !a.admin {
-        let text = t!(
-            "This game runs as administrator, so Windows keeps your keys from Warble. Only an administrator’s account can get around that, and yours isn’t one. In games like this, let Warble listen for your voice instead."
-        );
+        let text = if a.prefs.push {
+            t!(
+                "This game runs as administrator, so Windows keeps your keys from Warble. Only an administrator’s account can get around that, and yours isn’t one. In games like this, let Warble listen for your voice instead."
+            )
+        } else {
+            t!(
+                "Windows keeps your keys from Warble there, because this game runs as administrator. Only an administrator’s account can get around that, and yours isn’t one."
+            )
+        };
         return dialog(title, 440.0).sub(text).foot(btn("p", t!("OK")).attr("id", "ok").click(|a, _| a.shut())).show();
     }
     let text = if game.is_some() {

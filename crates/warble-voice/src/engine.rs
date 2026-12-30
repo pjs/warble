@@ -401,7 +401,8 @@ impl Keeper {
         if active || self.in_call || self.s.mixer.has_clips() || !self.rings.is_empty() {
             self.needed = Instant::now();
         }
-        if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(if active { 3 } else { 30 })) {
+        let often = active || self.in_call;
+        if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(if often { 3 } else { 30 })) {
             self.look();
         }
         self.s.mixer.set(self.set.volume, self.s.deaf.load(Ordering::Relaxed));
@@ -438,6 +439,17 @@ impl Keeper {
             names = card::all(&self.host);
         }
         if names != self.names {
+            // Windows says nothing to those who use a device that was switched off, and there is only silence.
+            let is_gone = |now: &str, old: &[String], new: &[String]| {
+                let has = |l: &[String]| l.iter().any(|d| d == now);
+                has(old) && !has(new)
+            };
+            if self.mic.as_ref().is_some_and(|m| is_gone(&m.name, &self.names.0, &names.0)) {
+                (self.mic, self.retry) = (None, None);
+            }
+            if self.speakers.as_ref().is_some_and(|p| is_gone(&p.name, &self.names.1, &names.1)) {
+                (self.speakers, self.retry) = (None, None);
+            }
             self.tell(News::Devices { mics: names.0.clone(), speakers: names.1.clone() });
             self.names = names;
         }

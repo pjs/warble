@@ -673,7 +673,10 @@ pub fn screen(name: &str, size: (f32, f32), dark: bool) -> Option<Screen> {
     let app = if dark { boards::dark(app) } else { app };
     let view: fn(&App) -> warble_ui::El<App> = match name {
         "grid" | "focus" => |a| crate::view::frame(a).kid(crate::view::streams::window(a, false)),
-        "popped" => |a| crate::view::frame(a).kid(crate::view::streams::pop(a, &"bob".into())),
+        "popped" => |a| {
+            let menu = crate::view::menus(a, "pop bob");
+            crate::view::frame(a).kid(crate::view::streams::pop(a, &"bob".into())).kid(menu)
+        },
         "full" => |a| crate::view::frame(a).kid(crate::view::streams::full(a)),
         _ => crate::view::main,
     };

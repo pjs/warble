@@ -329,7 +329,8 @@ impl Node {
         let devices = cards.iter().map(|(d, c)| DeviceView {
             id: *d,
             name: c.name.clone(),
-            system: c.system.clone(),
+            // The card only knows what it was when it was signed.
+            system: if *d == self.me.device { self.machine.system.clone() } else { c.system.clone() },
             online: near.contains(d) || *d == self.me.device,
             seen: if near.contains(d) || *d == self.me.device {
                 clock()
