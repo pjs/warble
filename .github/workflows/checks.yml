@@ -74,7 +74,7 @@ jobs:
           - { name: Linux, os: ubuntu-24.04 }
           - { name: Windows, os: windows-2025 }
           - { name: Windows on ARM, os: windows-11-arm }
-          - { name: macOS, os: macos-15 }
+          - { name: macOS, os: macos-26 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:

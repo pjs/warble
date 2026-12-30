@@ -17,9 +17,9 @@
 
 <!-- GitHub underlines any space inside a link, so these stay on one line each. -->
 <p align="center">
-<a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/windows-dark.svg"><img src=".github/pictures/windows.svg" alt="Download for Windows, 11 or later" width="216"></picture></a><!--
---><a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/macos-dark.svg"><img src=".github/pictures/macos.svg" alt="Download for macOS, 15 or later, on an M1 or newer" width="216"></picture></a><!--
---><a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/linux-dark.svg"><img src=".github/pictures/linux.svg" alt="Download for Linux, AppImage or .deb" width="216"></picture></a><br>
+<a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/windows-dark.svg"><img src=".github/pictures/windows.svg" alt="Download for Windows, 11 25H2 or later" width="216"></picture></a><!--
+--><a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/macos-dark.svg"><img src=".github/pictures/macos.svg" alt="Download for macOS, 26 or later, on an M1 or newer" width="216"></picture></a><!--
+--><a href="https://github.com/pjs/warble/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/pictures/linux-dark.svg"><img src=".github/pictures/linux.svg" alt="Download for Linux on Intel or AMD, AppImage or .deb" width="216"></picture></a><br>
 <small><a href="#faq">Why your PC may warn you the first time</a></small>
 </p>
 
@@ -119,8 +119,8 @@ Warble isn’t signed by Microsoft or Apple, so your system checks with you the 
 - **Windows:** on the blue SmartScreen window, choose **More info**, then **Run anyway**. Smart App Control blocks it
   completely on some PCs.
 - **macOS:** open Warble once, then go to **System Settings**, **Privacy & Security** and choose **Open Anyway**.
-- **Linux:** allow the AppImage to run, or install the `.deb`. Warble needs Ubuntu 24.04, Debian 13, or another
-  system from 2024 or later.
+- **Linux:** allow the AppImage to run, or install the `.deb`. Warble needs an Intel or AMD processor, and Ubuntu 24.04,
+  Debian 13, or another system from 2024 or later.
 
 Each [release](https://github.com/pjs/warble/releases/latest) shows how to check that your download was built from this code.
 

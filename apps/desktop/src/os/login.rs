@@ -18,12 +18,15 @@ fn is_trial() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+pub use sys::release;
+
+#[cfg(target_os = "windows")]
 mod sys {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
     };
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::{HSTRING, PCWSTR, w};
 
     use super::{QUIET, exe};
     use crate::os::{NAME, SCHEME};
@@ -41,6 +44,26 @@ mod sys {
         if r != ERROR_SUCCESS {
             log::warn!("the registry can't be written: {r:?}");
         }
+    }
+
+    /// The half year that this Windows is from, such as `25H2`.
+    pub fn release() -> String {
+        let mut v = [0u16; 16];
+        let mut size = size_of_val(&v) as u32;
+        // SAFETY: the buffer lives until the call returns, and the size counts its bytes.
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+                w!("DisplayVersion"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(v.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        let end = v.iter().position(|c| *c == 0).unwrap_or(v.len());
+        if r == ERROR_SUCCESS { String::from_utf16_lossy(&v[..end]) } else { String::new() }
     }
 
     pub fn is_on() -> bool {

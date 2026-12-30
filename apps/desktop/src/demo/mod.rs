@@ -512,7 +512,7 @@ fn you(a: &mut App) {
     };
     a.devices = vec![
         device("d1", "Desk PC", "Windows 11", "monitor", "this device"),
-        device("d2", "Travel laptop", "macOS 15", "laptop", "Online now"),
+        device("d2", "Travel laptop", "macOS 26", "laptop", "Online now"),
         device("d3", "Old laptop", "Linux", "laptop", "Last seen 94 days ago"),
     ];
     a.my_face = Portrait::Preset("peak");

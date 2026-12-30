@@ -330,13 +330,13 @@ pub fn bots_folder(k: &Kept) -> PathBuf {
     k.bots.clone().unwrap_or_else(|| warble_core::bots::usual_folder(&home()))
 }
 
-/// What this system is called, such as `Windows 11`.
+/// What this system is called, such as `Windows 11 25H2`.
 pub fn name() -> String {
     #[cfg(target_os = "windows")]
     {
         // Windows 11 still calls itself 10 in most places. The build tells them apart.
         let v = windows_version::OsVersion::current();
-        if v.build >= 22000 { "Windows 11".into() } else { "Windows 10".into() }
+        format!("{} {}", if v.build >= 22000 { "Windows 11" } else { "Windows 10" }, login::release()).trim().into()
     }
     #[cfg(target_os = "macos")]
     {

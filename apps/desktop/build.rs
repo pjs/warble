@@ -43,19 +43,9 @@ fn languages() {
 
 fn swift() {
     let out = std::env::var("OUT_DIR").expect("cargo sets it");
-    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        _ => "x86_64",
-    };
     let done = std::process::Command::new("xcrun")
         .args(["swiftc", "-O", "-parse-as-library", "-emit-library", "-static", "-module-name", "WarbleLock"])
-        .args([
-            "-target",
-            &format!("{arch}-apple-macos13.0"),
-            "-o",
-            &format!("{out}/libwarble_lock.a"),
-            "mac/lock.swift",
-        ])
+        .args(["-target", "arm64-apple-macos26.0", "-o", &format!("{out}/libwarble_lock.a"), "mac/lock.swift"])
         .status()
         .expect("Xcode's command line tools are needed");
     assert!(done.success(), "mac/lock.swift doesn't build");
