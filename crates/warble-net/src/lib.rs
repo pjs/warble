@@ -136,10 +136,12 @@ pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
 pub mod pretend {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
     use warble_crypto::Hash;
+
+    use crate::RelaySpec;
 
     static FAR: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
     static CUT: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
@@ -195,6 +197,29 @@ pub mod pretend {
 
     pub(crate) fn is_strange() -> bool {
         STRANGE.load(Ordering::Relaxed)
+    }
+
+    static SLOW: AtomicU32 = AtomicU32::new(0);
+
+    static PUBLIC: Mutex<Option<RelaySpec>> = Mutex::new(None);
+
+    /// The only public relay that there is.
+    pub fn set_public(r: RelaySpec) {
+        *PUBLIC.lock().expect("nobody panics here") = Some(r);
+    }
+
+    pub(crate) fn public() -> Option<RelaySpec> {
+        PUBLIC.lock().expect("nobody panics here").clone()
+    }
+
+    /// Relays that start from now on are open to everyone, but take only this many bytes each second from a device.
+    /// Whoever starts from now on has no way around them.
+    pub fn set_slow(bytes: u32) {
+        SLOW.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn slow() -> Option<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(SLOW.load(Ordering::Relaxed))
     }
 
     /// How much longer it seems to take between them.

@@ -340,6 +340,8 @@ struct InCall {
     routes: Vec<Route>,
     /// The level each listener gets of this device's voice.
     levels: HashMap<Hash, u8>,
+    /// When this device last saw that only little fits through to someone.
+    narrow: HashMap<Hash, Instant>,
     sounds: HashMap<Kind, Sender>,
     video: Option<Sender>,
     base: Base,
@@ -461,6 +463,7 @@ impl Hub {
                     at,
                     routes: vec![],
                     levels: HashMap::new(),
+                    narrow: HashMap::new(),
                     sounds: HashMap::new(),
                     video: None,
                     base,
@@ -571,17 +574,27 @@ impl Hub {
 
     /// Which levels of a kind of sound someone needs right now.
     pub fn wanted(&self, kind: Kind) -> [bool; LEVELS] {
-        let s = self.state();
+        let mut s = self.state();
         let mut out = [false; LEVELS];
-        let Some(c) = &s.call else { return out };
-        for r in c.routes.iter().filter(|r| r.hears(kind)) {
-            out[usize::from(c.level_for(r))] = true;
+        let net = s.net.clone();
+        let Some(c) = &mut s.call else { return out };
+        let to: Vec<Route> = c.routes.iter().filter(|r| r.hears(kind)).cloned().collect();
+        for r in &to {
+            out[usize::from(c.level_to(net.as_ref(), r))] = true;
         }
         out
     }
 
     pub fn set_poor(&self, yes: bool) {
         self.state().poor = yes;
+    }
+
+    /// Whose voices come much too late, because the way to them is jammed. None of it may be lost.
+    pub fn late(&self) -> Vec<Hash> {
+        let s = self.state();
+        let (Some(net), Some(c)) = (&s.net, &s.call) else { return vec![] };
+        let late = |r: &&Route| net.link(r.next()).is_some_and(|l| l.is_jammed());
+        c.routes.iter().filter(|r| r.voice).filter(late).map(|r| r.to).collect()
     }
 
     /// Voices arrive badly from some devices, or well. Says whether this device's own line is to blame, and not that of
@@ -606,8 +619,10 @@ impl Hub {
         let (mut n, mut bad) = (0, 0);
         for r in all {
             n += 1;
-            let slow = || s.net.as_ref()?.link(&r.to).map(|l| l.delay() > Duration::from_millis(120));
-            bad += usize::from(c.level_for(r) > 0 || slow() == Some(true));
+            let link = s.net.as_ref().and_then(|n| n.link(&r.to));
+            let far = link.as_ref().is_some_and(Link::is_public);
+            // Over a public relay everyone asks for less, which says nothing about this line.
+            bad += usize::from(!far && c.level_for(r) > 0 || link.is_some_and(|l| is_slow(&l)));
         }
         mostly(n, bad) || too_much(c.watchers.values())
     }
@@ -617,7 +632,8 @@ impl Hub {
         let mut s = self.state();
         let Some(net) = s.net.clone() else { return };
         let Some(c) = &mut s.call else { return };
-        let to: Vec<Route> = c.routes.iter().filter(|r| r.hears(kind) && c.level_for(r) == level).cloned().collect();
+        let mut to: Vec<Route> = c.routes.iter().filter(|r| r.hears(kind)).cloned().collect();
+        to.retain(|r| c.level_to(Some(&net), r) == level);
         if to.is_empty() {
             return;
         }
@@ -640,11 +656,7 @@ impl Hub {
                 // It keeps a copy of what it sends on.
                 continue;
             }
-            let next = match &r.path {
-                Path::Direct => r.to,
-                Path::Via(d) | Path::Host(d) => *d,
-            };
-            let Some(link) = net.link(&next).filter(|l| may_carry(l, kind)) else { continue };
+            let Some(link) = net.link(r.next()).filter(|l| may_carry(l, kind)) else { continue };
             let sealed = if link.is_relayed() { &mut padded } else { &mut plain };
             if sealed.is_none() {
                 let pad = if link.is_relayed() { pad } else { 0 };
@@ -665,7 +677,7 @@ impl Hub {
                     [&[FAN_OUT][..], &c.tag, &[level, kind as u8, u8::from(too)], b].concat()
                 }
             };
-            link.packet(p.into());
+            link.sound(p.into());
         }
     }
 
@@ -762,7 +774,8 @@ impl Hub {
                 // Only between devices that this one has a link to and knows.
                 let next = net.links().into_iter().find(|l| tag(&l.device()) == to && l.device() != from);
                 if let Some(l) = next.filter(|l| how == PASS_ON || may_carry(l, Kind::Sound)) {
-                    l.packet(b.slice(9..));
+                    let b = b.slice(9..);
+                    if b.first() == Some(&FOR_YOU) { l.sound(b) } else { l.packet(b) }
                 }
             }
             Some(&FAN_OUT) if b.len() > 12 => {
@@ -775,7 +788,7 @@ impl Hub {
                 }
                 let p: Bytes = [&[FOR_YOU][..], rest].concat().into();
                 for l in to.iter().filter_map(|d| net.link(d)).filter(|l| may_carry(l, k)) {
-                    l.packet(p.clone());
+                    l.sound(p.clone());
                 }
             }
             Some(&WISH) if b.len() == 10 => {
@@ -834,8 +847,8 @@ impl Hub {
         let Some(c) = &mut s.call else { return };
         let e = c.ears.entry(from).or_insert_with(|| Ear::new(by));
         e.by = by;
-        e.take(seq, if level == 2 { 2 } else { 1 }, last);
-        let slow = net.link(&by).is_some_and(|l| l.delay() > Duration::from_millis(120));
+        e.take(seq, warble_voice::codec::LEVELS[usize::from(level)].units() as u32, last);
+        let slow = net.link(&by).is_some_and(|l| is_narrow(&l));
         let Some(level) = e.judge(slow, Instant::now()) else { return };
         let wish = [&[WISH][..], &tag(&me), &[level]].concat();
         let route = c.routes.iter().find(|r| r.to == from).map(|r| r.path.clone());
@@ -940,7 +953,25 @@ fn may_carry(l: &Link, kind: Kind) -> bool {
     !matches!(kind, Kind::Sound | Kind::Video) || !l.is_public()
 }
 
+/// Whether only little fits through. A public relay gives each device a small share, and what is over that waits.
+fn is_narrow(l: &Link) -> bool {
+    l.is_public() || is_slow(l)
+}
+
+/// Whether something fills the line, so that everything takes much longer than usual.
+fn is_slow(l: &Link) -> bool {
+    l.delay() > Duration::from_millis(120)
+}
+
 impl Route {
+    /// The device that packets to them go to first.
+    fn next(&self) -> &Hash {
+        match &self.path {
+            Path::Direct => &self.to,
+            Path::Via(d) | Path::Host(d) => d,
+        }
+    }
+
     fn hears(&self, kind: Kind) -> bool {
         match kind {
             Kind::Voice => self.voice,
@@ -954,6 +985,18 @@ impl InCall {
     /// The level that the way to someone can carry. Whoever hosts picks it for each of them from all that are sent.
     fn level_for(&self, r: &Route) -> u8 {
         self.levels.get(&r.to).copied().unwrap_or(0)
+    }
+
+    /// The level that someone gets: the one they asked for, or the smallest if this device sees by itself that the way
+    /// can't carry more. Where the line is full, their wish comes much too late.
+    fn level_to(&mut self, net: Option<&Net>, r: &Route) -> u8 {
+        let next = *r.next();
+        let now = Instant::now();
+        if net.and_then(|n| n.link(&next)).is_some_and(|l| is_narrow(&l)) {
+            self.narrow.insert(next, now);
+        }
+        let narrow = self.narrow.get(&next).is_some_and(|t| now - *t < Duration::from_secs(5));
+        if narrow { LEVELS as u8 - 1 } else { self.level_for(r) }
     }
 }
 

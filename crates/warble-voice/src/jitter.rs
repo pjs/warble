@@ -17,6 +17,8 @@ const END: u8 = 1;
 const SAMPLES: usize = 400;
 /// Nobody waits longer than this for a late packet, in milliseconds.
 const MOST: f64 = 250.0;
+/// How long nothing may be missing until it isn't expected any more, in milliseconds.
+const CLEAN: f64 = 20_000.0;
 const STEREO: usize = 2;
 
 /// Puts the byte in front that every packet starts with.
@@ -59,6 +61,9 @@ pub struct Incoming {
     empty: u32,
     ended: bool,
     level: Level,
+    /// The unit after the newest one that came, and when one was last skipped before it.
+    newest: u32,
+    skipped: f64,
     health: Health,
     loud: f32,
 }
@@ -76,6 +81,8 @@ impl Incoming {
             empty: 0,
             ended: true,
             level: Level::Full,
+            newest: 0,
+            skipped: f64::NEG_INFINITY,
             health: Health::default(),
             loud: 0.0,
         })
@@ -95,6 +102,7 @@ impl Incoming {
             self.transit.clear();
             self.early.clear();
             self.next = None;
+            self.newest = 0;
         }
         if self.next.is_some_and(|n| seq < n) {
             return;
@@ -104,11 +112,15 @@ impl Incoming {
             1 => Level::Protected,
             _ => Level::Light,
         };
+        if self.next.is_some() && seq > self.newest {
+            self.skipped = now;
+        }
+        self.newest = self.newest.max(seq + units as u32);
         self.transit.push_back(late);
         if self.transit.len() > SAMPLES {
             self.transit.pop_front();
         }
-        self.measure();
+        self.measure(now);
         self.health.came += units as u32;
         let p = Packet { data: data.to_vec(), units: units as u32, end: head & END != 0 };
         self.early.insert(seq, p);
@@ -117,16 +129,18 @@ impl Incoming {
         }
     }
 
-    fn measure(&mut self) {
+    fn measure(&mut self, now: f64) {
         let mut all: Vec<f64> = self.transit.iter().copied().collect();
         all.sort_by(f64::total_cmp);
         self.base = all[0];
         let slow = all[(all.len() - 1) * 97 / 100];
-        // Repair data comes with the packets after, so there has to be time for one of those.
+        // Repair data comes with the packets after, so there has to be time for one of those. The small ones also go over
+        // relays, where nothing gets lost and there is nothing to wait for.
         let repair = match self.level {
             Level::Full => 0.0,
             Level::Protected => 10.0,
-            Level::Light => 20.0,
+            Level::Light if now - self.skipped > CLEAN => 0.0,
+            Level::Light => 40.0,
         };
         self.wait = (slow - self.base + repair).clamp(2.0, MOST);
     }
@@ -367,6 +381,9 @@ mod tests {
         assert!(r.delay <= 30.0 + 10.0 + 5.0, "{} ms", r.delay);
         let whole = r.heard.len() as f64 / 960.0;
         assert!((whole - 1000.0).abs() <= 1.0, "{whole} units");
+        // The small packets don't wait for repair data while nothing is lost.
+        let r = call(Level::Light, 0.0, 0.0);
+        assert!(r.delay <= 30.0 + 40.0 + 5.0, "{} ms", r.delay);
     }
 
     #[test]
@@ -400,7 +417,8 @@ mod tests {
         for level in crate::codec::LEVELS {
             let r = call(level, 40.0, 0.0);
             assert!(r.lost < 40, "{level:?} lost {}", r.lost);
-            assert!(r.delay < 30.0 + 40.0 + 35.0, "{level:?} {} ms", r.delay);
+            let packet = level.units() as f64 * 10.0;
+            assert!(r.delay < 30.0 + 40.0 + packet + 15.0, "{level:?} {} ms", r.delay);
             assert!((0.5..1.4).contains(&(power(&r.heard) / power(&hum(1000, 2)))));
         }
     }

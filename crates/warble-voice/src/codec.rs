@@ -26,7 +26,8 @@ pub enum Level {
     Full = 0,
     /// With data to repair what gets lost.
     Protected = 1,
-    /// Small, with the same repair data, for weak links.
+    /// Small, with the same repair data, for weak links. What is around a packet weighs as much as what is in it, so these
+    /// hold more at once.
     Light = 2,
 }
 
@@ -35,7 +36,7 @@ pub const LEVELS: [Level; 3] = [Level::Full, Level::Protected, Level::Light];
 impl Level {
     /// How many units one packet holds.
     pub fn units(self) -> usize {
-        if self == Self::Light { 2 } else { 1 }
+        if self == Self::Light { 4 } else { 1 }
     }
 }
 
