@@ -279,6 +279,8 @@ fn menu_keys(_: &mut App, c: &mut warble_ui::Cx) {
 /// The lines of a menu. `depth` tells a submenu from the menu it belongs to.
 fn items(a: &App, list: &[Item], open: &[(usize, warble_ui::Rect)], depth: usize) -> Vec<El<App>> {
     let mut out = Vec::new();
+    // In a list to pick from, the keyboard starts at what is picked.
+    let pick = depth == 0 && list.iter().all(|x| x.check.is_some() || matches!(x.line, Line::Separator));
     for (i, x) in list.iter().enumerate() {
         let e = match x.line {
             Line::Separator => div("msep"),
@@ -321,6 +323,7 @@ fn items(a: &App, list: &[Item], open: &[(usize, warble_ui::Rect)], depth: usize
                         }
                     });
                 let b = if let Some(c) = x.check { b.attr("aria-checked", c.to_string()) } else { b };
+                let b = if pick && x.check == Some(true) { b.attr("data-first", "") } else { b };
                 let b = if more { b.attr("aria-expanded", there.is_some().to_string()) } else { b };
                 let sub = there.filter(|_| more).map(|r| {
                     // It opens beside its row, moved just enough to stay inside the window.

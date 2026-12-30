@@ -656,6 +656,90 @@ fn a_chain_that_goes_two_ways_stops() {
     }
 }
 
+/// History comes in pieces, the newest first. The older ones may not queue up behind it as if they had just been typed.
+#[test]
+fn a_long_history_shows_at_once() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    w.pcs.push(Pc::new("Alice"));
+    w.act(0, Act::Set(Setting::History(true)));
+    let long = "x".repeat(4000);
+    let said: Vec<String> = (0..300).map(|n| format!("{n} {long}")).collect();
+    for t in &said {
+        w.say(0, t);
+        w.now += 1100;
+    }
+    w.run(1000);
+    let i = w.invite(0, true);
+    w.join_with(2, 0, &i);
+    w.connect(2, 1);
+    w.run(5000);
+    let got: Vec<String> = w.texts(2).iter().map(|t| t[..4].trim_end_matches(['x', ' ']).to_owned()).collect();
+    let all: Vec<String> = (0..300).map(|n| n.to_string()).collect();
+    assert_eq!(got, all);
+}
+
+/// Whoever is removed may say something before they hear of it. If the same device comes back later, that is a piece of its
+/// chain that never counts, and nobody may ask for it over and over.
+#[test]
+fn what_was_said_after_a_removal_is_not_asked_for_forever() {
+    let mut w = World::room(&["Carol", "Bob", "Dice"]);
+    w.say(2, "before");
+    w.run(12_000);
+    w.groups(&[&[0, 1]]);
+    w.remove(0, 2);
+    w.run(1000);
+    w.say(2, "too late");
+    w.say(2, "really");
+    w.run(12_000);
+    w.join(2, 0);
+    w.act(0, Act::LetIn { who: w.id(2), yes: true });
+    w.groups(&[&[0, 1, 2]]);
+    w.run(12_000);
+    let sent = w.sent;
+    w.run(5000);
+    assert!(w.sent - sent < 60, "{} messages in 5 seconds in which nobody says anything", w.sent - sent);
+    w.say(2, "back again");
+    w.run(1000);
+    w.agree(&[0, 1, 2]);
+    for i in [0, 1] {
+        assert_eq!(w.texts(i), ["before", "back again"], "{}", w.pcs[i].name);
+    }
+    let sent = w.sent;
+    w.run(5000);
+    assert!(w.sent - sent < 60, "{} messages in 5 seconds after that", w.sent - sent);
+}
+
+/// The same for whoever is linked to the removed device and doesn't take what it said after that, and for a chain that went
+/// two ways.
+#[test]
+fn what_does_not_count_is_not_asked_for_forever() {
+    let mut w = World::room(&["Carol", "Mallory", "Alice"]);
+    w.run(12_000);
+    w.say(1, "one");
+    w.run(500);
+    let copy = Store::in_memory().unwrap();
+    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.groups(&[&[0, 1]]);
+    w.say(1, "yes");
+    w.say(1, "yes yes");
+    w.run(500);
+    w.groups(&[]);
+    let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
+    let p = &mut w.pcs[1];
+    p.store = copy;
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    w.groups(&[&[1, 2]]);
+    for t in ["no", "no no", "never"] {
+        w.say(1, t);
+    }
+    w.run(500);
+    w.groups(&[&[0, 1, 2]]);
+    w.run(12_000);
+    let sent = w.sent;
+    w.run(5000);
+    assert!(w.sent - sent < 60, "{} messages in 5 seconds in which nobody says anything", w.sent - sent);
+}
+
 /// A random schedule: six people who meet in changing groups, talk, change roles and remove someone. It always ends with
 /// everyone together, and everyone who is left then has the same room.
 fn schedule(seed: u64) {

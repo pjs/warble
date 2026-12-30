@@ -107,7 +107,7 @@ impl Out {
 
 impl<S> Ui<S> {
     /// The words of an element, if need be without those on buttons.
-    pub(crate) fn words(&self, i: usize, buttons: bool, out: &mut String) {
+    pub fn words(&self, i: usize, buttons: bool, out: &mut String) {
         let n = &self.tree.nodes[i];
         if n.attr("aria-hidden").is_some() {
             return;
@@ -272,6 +272,10 @@ impl<S> Ui<S> {
         }
         if let Some(v) = n.attr("aria-current") {
             t.set_aria_current(if v == "page" { AriaCurrent::Page } else { AriaCurrent::True });
+        }
+        // The focus stays in a text field while the arrow keys go through the list under it.
+        if let Some(i) = n.attr("aria-activedescendant").and_then(|id| self.by_name(id)) {
+            t.set_active_descendant(NodeId(self.tree.nodes[i].id));
         }
         if let Some(v) = n.attr("aria-expanded") {
             t.set_expanded(v == "true");

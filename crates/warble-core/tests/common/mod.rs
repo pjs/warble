@@ -248,7 +248,7 @@ impl Pc {
     }
 
     pub fn join(&mut self, link: &str) -> Hash {
-        self.send(Cmd::Join { link: link.into() });
+        self.send(Cmd::Join { link: link.into(), name: None });
         let id = self.hear("they are in", |e| match e {
             Event::Joining(Joining::In(id)) => Some(*id),
             _ => None,

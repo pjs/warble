@@ -186,9 +186,14 @@ impl<S> Ui<S> {
             let first = (i..self.tree.nodes.len())
                 .find(|&n| self.tree.nodes[n].attr("data-first").is_some() && self.is_in(n, i));
             let to = &self.tree.nodes[first.unwrap_or(i)];
-            (self.focus, self.ring) = (Some(to.id), false);
+            // Whoever opened a list with the keyboard sees where in it they are.
+            let menu = first.is_some() && self.tree.nodes[i].attr("role") == Some("menu");
+            (self.focus, self.ring) = (Some(to.id), self.ring && menu);
             if let Some(e) = self.tree.keep.get_mut(&to.id).and_then(|k| k.edit.as_mut()) {
                 e.touched = now;
+            }
+            if menu && let Some(n) = first {
+                self.reveal(n, false);
             }
         }
     }
@@ -437,6 +442,7 @@ impl<S> Ui<S> {
                         k.goal = None;
                     }
                     k.scroll = (k.scroll.0.clamp(0.0, room.0), k.scroll.1.clamp(0.0, room.1));
+                    k.placed = k.scroll.1;
                 }
             }
         }
@@ -523,7 +529,12 @@ impl<S> Ui<S> {
     fn hold_scroll(&self) -> Vec<(u64, u64, f32)> {
         let mut out = Vec::new();
         for n in self.tree.nodes.iter().filter(|n| n.stick && n.seen) {
-            if self.tree.keep.get(&n.id).is_some_and(|k| k.at_end) {
+            let Some(k) = self.tree.keep.get(&n.id).filter(|k| !k.at_end) else { continue };
+            // The boxes may still stand where they were before the last bit of scrolling.
+            let since = k.scroll.1 - k.placed;
+            if let Some(m) = k.mark.and_then(|m| self.tree.index(m)) {
+                let m = &self.tree.nodes[m];
+                out.push((n.id, m.id, m.rect.y - since));
                 continue;
             }
             let mut todo: Vec<u32> = n.kids.iter().rev().copied().collect();
@@ -531,8 +542,8 @@ impl<S> Ui<S> {
             while let Some(k) = todo.pop() {
                 let kid = &self.tree.nodes[k as usize];
                 if kid.attr("data-hold").is_some() {
-                    if kid.rect.bottom() > n.rect.y + 60.0 {
-                        out.push((n.id, kid.id, kid.rect.y));
+                    if kid.rect.bottom() - since > n.rect.y + 60.0 {
+                        out.push((n.id, kid.id, kid.rect.y - since));
                         break;
                     }
                 } else if depth < 3 {
@@ -583,7 +594,7 @@ impl<S> Ui<S> {
     }
 
     /// What has this name. If a dialog and the page under it use the same one, the dialog's counts.
-    fn by_name(&self, id: &str) -> Option<usize> {
+    pub(crate) fn by_name(&self, id: &str) -> Option<usize> {
         self.tree.nodes.iter().rposition(|n| n.attr("id") == Some(id))
     }
 
@@ -624,7 +635,7 @@ impl<S> Ui<S> {
             let (id, room) = (n.id, Self::room(n).1);
             if let Some(k) = self.tree.keep.get_mut(&id) {
                 k.at_end = true;
-                k.goal = None;
+                (k.goal, k.mark) = (None, None);
                 k.scroll.1 = room;
             }
             self.dirty = true;
@@ -633,7 +644,7 @@ impl<S> Ui<S> {
 
     /// Scrolls until an element can be seen.
     pub(crate) fn reveal(&mut self, i: usize, middle: bool) {
-        let r = self.tree.nodes[i].rect;
+        let (r, mark) = (self.tree.nodes[i].rect, self.tree.nodes[i].id);
         let mut at = self.tree.nodes[i].parent;
         while at != NONE {
             let n = &self.tree.nodes[at as usize];
@@ -649,7 +660,7 @@ impl<S> Ui<S> {
                     } else {
                         0.0
                     };
-                    k.goal = None;
+                    (k.goal, k.mark) = (None, middle.then_some(mark));
                     k.scroll.1 = (k.scroll.1 + by).clamp(0.0, room);
                     k.at_end = k.scroll.1 >= room - 2.0;
                 }
@@ -1013,7 +1024,7 @@ impl<S> Ui<S> {
                 if let Some(k) = self.tree.keep.get_mut(&list) {
                     k.scroll.1 = ((p.y - view.y - grab) / (view.h - bar - 4.0).max(1.0) * room).clamp(0.0, room);
                     k.at_end = k.scroll.1 >= room - 2.0;
-                    k.goal = None;
+                    (k.goal, k.mark) = (None, None);
                 }
                 self.dirty = true;
                 self.scrolled(i, state, now);
@@ -1206,6 +1217,7 @@ impl<S> Ui<S> {
                     k.scroll.0 = (k.scroll.0 + d).clamp(0.0, rx);
                 } else {
                     let to = (k.goal.unwrap_or(k.scroll.1) + by.y).clamp(0.0, ry);
+                    k.mark = None;
                     if glide {
                         k.goal = Some(to);
                     } else {
@@ -1485,26 +1497,39 @@ impl<S> Ui<S> {
                     self.turn(matches!(p.key, Key::Left | Key::Up), state, now);
                 }
             }
+            Key::Home | Key::End if !main && !p.mods.alt => self.far(p.key == Key::Home, state, now),
             _ => {}
         }
     }
 
     /// Picks the choice before or after the one that has the keyboard.
     fn turn(&mut self, back: bool, state: &mut S, now: f64) {
+        let Some(i) = self.focus.and_then(|f| self.tree.index(f)) else { return };
+        let all = self.choices(i);
+        let Some(at) = all.iter().position(|n| *n == i) else { return };
+        self.choose(all[(at + if back { all.len() - 1 } else { 1 }) % all.len()], state, now);
+    }
+
+    /// The choices next to each other that this one belongs to.
+    fn choices(&self, i: usize) -> Vec<usize> {
         let nodes = &self.tree.nodes;
         let is = |i: usize, role| nodes[i].attr("role") == Some(role);
-        let Some(i) = self.focus.and_then(|f| self.tree.index(f)).filter(|&i| is(i, "radio")) else { return };
+        if !is(i, "radio") {
+            return vec![];
+        }
         let mut group = i;
         while !is(group, "radiogroup") {
             match nodes[group].parent {
-                NONE => return,
+                NONE => return vec![],
                 up => group = up as usize,
             }
         }
         let fine = |n: &usize| is(*n, "radio") && nodes[*n].takes_focus() && self.is_in(*n, group);
-        let all: Vec<usize> = (group..nodes.len()).filter(fine).collect();
-        let Some(at) = all.iter().position(|n| *n == i) else { return };
-        let to = all[(at + if back { all.len() - 1 } else { 1 }) % all.len()];
+        (group..nodes.len()).filter(fine).collect()
+    }
+
+    fn choose(&mut self, to: usize, state: &mut S, now: f64) {
+        let nodes = &self.tree.nodes;
         let cx = Cx { keyboard: true, pointer: nodes[to].rect.center(), ..self.cx(now) };
         self.set_focus(Some(nodes[to].id), true, state, now);
         self.tell(to, On::Click, cx, state);
@@ -1587,34 +1612,58 @@ impl<S> Ui<S> {
         true
     }
 
+    /// The buttons of the menu that is open.
+    fn in_menu(&self) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        let Some(menu) = nodes.iter().rposition(|n| n.seen && n.attr("role") == Some("menu")) else { return vec![] };
+        let fine = |&i: &usize| nodes[i].tag == "button" && nodes[i].takes_focus() && self.is_in(i, menu);
+        (menu..nodes.len()).filter(fine).collect()
+    }
+
     /// Moves the focus this many buttons on in the menu that is open.
     pub fn step(&mut self, by: i32) {
-        let nodes = &self.tree.nodes;
-        let Some(menu) = nodes.iter().rposition(|n| n.seen && n.attr("role") == Some("menu")) else { return };
-        let inside = |mut i: usize| loop {
-            if i == menu {
-                return true;
-            }
-            match nodes[i].parent {
-                NONE => return false,
-                p => i = p as usize,
-            }
-        };
-        let all: Vec<usize> =
-            (0..nodes.len()).filter(|&i| nodes[i].tag == "button" && nodes[i].takes_focus() && inside(i)).collect();
-        if all.is_empty() {
-            return;
-        }
-        let now = self.focus.and_then(|f| all.iter().position(|&i| nodes[i].id == f));
+        let all = self.in_menu();
+        let now = self.focus.and_then(|f| all.iter().position(|&i| self.tree.nodes[i].id == f));
         let next = match now {
             Some(n) => (n as i32 + by).rem_euclid(all.len() as i32) as usize,
-            None if by < 0 => all.len() - 1,
+            None if by < 0 => all.len().saturating_sub(1),
             None => 0,
         };
-        self.focus = Some(nodes[all[next]].id);
+        if let Some(i) = all.get(next) {
+            self.step_to(*i);
+        }
+    }
+
+    fn step_to(&mut self, i: usize) {
+        self.focus = Some(self.tree.nodes[i].id);
         self.ring = true;
         self.dirty = true;
-        self.reveal(all[next], false);
+        self.reveal(i, false);
+    }
+
+    /// Goes to the first or the last one of a menu, of the choices next to each other, or of what a slider has.
+    fn far(&mut self, back: bool, state: &mut S, now: f64) {
+        let at = self.focus.and_then(|f| self.tree.index(f));
+        if let Some(i) = at
+            && let Body::Slider { min, max, .. } = self.tree.nodes[i].body
+        {
+            let cx = Cx { value: if back { min } else { max }, keyboard: true, ..self.cx(now) };
+            self.ring = true;
+            self.tell(i, On::Input, cx, state);
+            return;
+        }
+        let all = self.in_menu();
+        if let Some(i) = if back { all.first() } else { all.last() } {
+            self.step_to(*i);
+            return;
+        }
+        let Some(i) = at else { return };
+        let all = self.choices(i);
+        if let Some(to) = if back { all.first() } else { all.last() }
+            && *to != i
+        {
+            self.choose(*to, state, now);
+        }
     }
 
     /// Moves the focus to the next element that can take it, staying inside a window or a menu that is open.

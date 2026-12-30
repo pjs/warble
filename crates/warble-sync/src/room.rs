@@ -208,6 +208,8 @@ struct Peer {
     hello: Option<Hello>,
     /// What they were asked for, and when.
     asked: HashMap<Hash, i64>,
+    /// What they were asked for in vain: they sent it, but it doesn't count here. Asking again would never end.
+    vain: HashMap<Hash, (u64, u64)>,
     notes: bool,
     behind: Option<i64>,
 }
@@ -752,7 +754,7 @@ impl Room {
 
     /// Another device of this room proved itself on a link.
     pub fn link_up(&mut self, cx: Cx, device: Hash) {
-        let p = Peer { hello: None, asked: HashMap::new(), notes: false, behind: None };
+        let p = Peer { hello: None, asked: HashMap::new(), vain: HashMap::new(), notes: false, behind: None };
         self.peers.insert(device, p);
         self.hello(cx, Some(device));
         self.hello_due.get_or_insert(cx.now + 1000);
@@ -925,6 +927,8 @@ impl Room {
         cx.store.together(|| new.iter().try_for_each(|c| cx.store.save_change(self.n, c)))?;
         let now = self.list().clone();
         self.clear(cx, &was, &now)?;
+        // Something else may count now.
+        self.peers.values_mut().for_each(|p| p.vain.clear());
         self.due.get_or_insert(cx.now + GATHER);
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             // Whoever is linked to the sender gets it from there.
@@ -1592,9 +1596,20 @@ impl Room {
         Ok(true)
     }
 
+    /// The newest stretch of a chain that is missing here up to `top` and would count.
+    fn gap(&mut self, device: Hash, mut top: u64) -> Option<(u64, u64)> {
+        if self.list().device(&device).is_none()
+            && let Some((end, _)) = self.list().last.get(&device)
+        {
+            top = top.min(end.checked_sub(1)?);
+        }
+        let c = self.chains.entry(device).or_default();
+        c.gap(c.clash.map_or(top, |p| p.min(top)))
+    }
+
     /// Asks for what is missing in a chain.
     fn fill(&mut self, cx: Cx, from: Hash, device: Hash, top: u64) -> Result<()> {
-        let Some(gap) = self.chains.entry(device).or_default().gap(top) else { return Ok(()) };
+        let Some(gap) = self.gap(device, top) else { return Ok(()) };
         self.want(cx, from, vec![(device, gap.0, gap.1)])
     }
 
@@ -1602,7 +1617,9 @@ impl Room {
         // One device at a time is asked for the same chain, unless it takes too long.
         let busy =
             |d: &Hash| self.peers.iter().any(|(p, x)| *p != from && x.asked.get(d).is_some_and(|t| cx.now - t < 5000));
-        let list: Vec<_> = list.into_iter().filter(|(d, ..)| !busy(d)).collect();
+        let vain =
+            |(d, lo, hi): &(Hash, u64, u64)| self.peers.get(&from).is_some_and(|p| p.vain.get(d) == Some(&(*lo, *hi)));
+        let list: Vec<_> = list.into_iter().filter(|l| !busy(&l.0) && !vain(l)).collect();
         if list.is_empty() {
             return Ok(());
         }
@@ -1626,12 +1643,11 @@ impl Room {
                         self.reached(cx, from, place)?;
                     }
                     let c = self.chains.entry(device).or_default();
-                    if c.clash.is_some_and(|p| place > p) {
-                        continue;
-                    }
-                    let end = c.end();
-                    if let Some((lo, hi)) = c.gap(place) {
+                    let (end, clash) = (c.end(), c.clash.is_some());
+                    if let Some((lo, hi)) = self.gap(device, place) {
                         want.push((device, lo, hi));
+                    } else if clash {
+                        continue;
                     } else if cx.store.at_place(self.n, &device, place)?.is_some_and(|(h, _)| h != hash) {
                         // The same place, but something else stands there. Ask for theirs with its signature.
                         want.push((device, place, place));
@@ -1747,11 +1763,25 @@ impl Room {
         }
         let (first, last) = (s.items[0].link.place, s.items[s.items.len() - 1].link.place);
         let top = self.chains.get(&s.device).and_then(Chain::end).unwrap_or(0).max(last);
+        let parts = |r: &Self| r.chains.get(&s.device).map(|c| c.parts.clone()).unwrap_or_default();
+        let had = parts(self);
         if !cx.store.together(|| self.fit(cx, &s.items, s.sig.as_ref(), false))? {
             return Ok(());
         }
         if s.floor {
             self.set_floor(cx, s.device, first)?;
+        }
+        if parts(self) == had {
+            // Nothing in it was new here. If it is still missing, it doesn't count.
+            return match self.gap(s.device, top) {
+                Some(g) if first <= g.1 && last >= g.0 => {
+                    if let Some(p) = self.peers.get_mut(&from) {
+                        p.vain.insert(s.device, g);
+                    }
+                    Ok(())
+                }
+                _ => self.fill(cx, from, s.device, top),
+            };
         }
         let end = self.chains.get(&s.device).and_then(Chain::end).unwrap_or(0);
         self.send(from, Msg::Got { device: s.device, place: end });
@@ -1822,7 +1852,10 @@ impl Room {
         }
         self.have_due = Some(cx.now);
         // What is still on its way was gathered under the old rule.
-        self.peers.values_mut().for_each(|p| p.asked.clear());
+        for p in self.peers.values_mut() {
+            p.asked.clear();
+            p.vain.clear();
+        }
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             self.hello(cx, Some(d));
         }
@@ -1871,16 +1904,24 @@ impl Room {
             }
             return Ok(false);
         }
+        // What fills a hole shows no later than what comes after it, which has been here before.
+        let last = items[items.len() - 1].link.place;
+        let after = self.chains.get(&device).and_then(|c| c.parts.iter().map(|p| p.0).find(|a| *a > last));
+        let after = match after {
+            Some(p) => cx.store.at_place(self.n, &device, p)?.and_then(|(h, _)| cx.store.op(self.n, &h).transpose()),
+            None => None,
+        };
+        let mut filling = after.transpose()?.map(|o| (Pace::default(), o.shows));
         for i in items {
             let l = &i.link;
+            let mut between = false;
             // Nothing counts that came after a device was removed, unless it was let back in.
             if let Some((end, _)) = list.last.get(&device)
                 && l.place >= *end
             {
-                let back = list.owner_of(&device).and_then(|p| list.members.get(p));
-                if back.is_none_or(|m| l.at.ms < m.joined) {
-                    break;
-                }
+                let Some(back) = list.owner_of(&device).and_then(|p| list.members.get(p)) else { break };
+                // What it said in between is only a link of its chain, so that what comes after it can follow.
+                between = l.at.ms < back.joined;
             }
             let c = self.chains.entry(device).or_default();
             if c.clash.is_some_and(|p| l.place > p) {
@@ -1899,7 +1940,8 @@ impl Room {
                 new.push(hash);
                 break;
             }
-            let cleared = list.cleared.iter().any(|(p, a, b)| Some(*p) == who && (*a..=*b).contains(&l.at.ms));
+            let cleared =
+                between || list.cleared.iter().any(|(p, a, b)| Some(*p) == who && (*a..=*b).contains(&l.at.ms));
             let mut i = i.clone();
             if cleared || (i.body.is_some() && cx.store.is_dead(self.n, &hash)?) {
                 i.body = None;
@@ -1910,6 +1952,8 @@ impl Room {
                 l.at.ms
             } else if l.at.ms > cx.now + AHEAD {
                 l.at.ms - AHEAD
+            } else if let Some((pace, latest)) = &mut filling {
+                pace.show(l.at.ms.min(cx.now)).min(*latest)
             } else {
                 self.paces.entry(device).or_default().show(l.at.ms.min(cx.now))
             };

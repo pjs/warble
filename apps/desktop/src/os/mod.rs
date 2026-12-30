@@ -32,6 +32,7 @@ pub use files::{
 pub use game::is_game_in_front;
 pub use login::links;
 pub use notes::Note;
+use warble_keys::Help;
 use warble_ui::window::Waker;
 use zeroize::Zeroizing;
 
@@ -92,8 +93,8 @@ pub enum News {
     Unlocked(Option<Zeroizing<[u8; 32]>>),
     /// A game hides the talk key.
     Hidden(Option<String>),
-    /// The helper that sees the talk key in such games is there, or gone.
-    Helper(bool),
+    /// Something has changed about the helper that sees the talk key in such games.
+    Helper(Help),
     /// This desktop gives apps no shortcuts.
     NoKeys,
     /// What the desktop calls the keys of the shortcuts that it was asked for, and whether it can show them.
@@ -277,6 +278,10 @@ impl System {
 
     pub fn remove_helper(&mut self) {
         self.keys.remove_helper();
+    }
+
+    pub fn helper_changed(&mut self) {
+        self.keys.helper_changed();
     }
 
     // ---- updates ----

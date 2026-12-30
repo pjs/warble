@@ -401,6 +401,7 @@ pub fn search(a: &App, s: &Search) -> El<App> {
     let (len, one) = (s.text.len(), s.one.clone());
     let field = input("", s.text.clone(), hint.clone())
         .attr("id", "first")
+        .attr("aria-activedescendant", "picked")
         .label(match &s.one {
             Some(o) => t!("{what} in {name}", what = hint, name = called(a, o)),
             None => hint,
@@ -496,6 +497,7 @@ pub fn search(a: &App, s: &Search) -> El<App> {
                 .cls_if(h.text.is_some(), "kmsg")
                 .cls_if(on, "hov")
                 .attr_if(on, "id", "picked")
+                .attr("aria-selected", on.to_string())
                 .kid(h.face)
                 .on(On::Move, move |a, _| dlg!(a, Dlg::Search(s) => s.at = this))
                 .click(move |a, c| run(a, c, into.as_ref(), &go));

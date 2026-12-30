@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use warble_keys::Help;
 use warble_ui::el::{Handler, Video};
 use warble_ui::{Anchor, Ask, Cx, Rect};
 
@@ -690,6 +691,8 @@ pub struct App {
     /// How wide the panel was when its edge was grabbed.
     pub grabbed: f32,
     pub sizes: HashMap<&'static str, (f32, f32)>,
+    /// How tall each stream is shown, wherever it was shown last.
+    pub tiles: HashMap<(Id, crate::view::streams::At), f32>,
     pub grid: Option<Grid>,
     pub drop_stream: Option<Id>,
     pub watch_quality: HashMap<Id, String>,
@@ -708,8 +711,8 @@ pub struct App {
     pub step: Step,
     /// The words that were looked up. For a wrong one, it says what may have been meant.
     pub spelled: HashMap<String, Option<Vec<String>>>,
-    /// The helper that sees the talk key in games that run as administrator is there.
-    pub helper: bool,
+    /// The helper that sees the talk key in games that run as administrator.
+    pub helper: Help,
     /// This account can have programs that run as administrator, which the helper has to be.
     pub admin: bool,
     /// The picture you picked for yourself.
@@ -860,6 +863,7 @@ impl Default for App {
             panel_width: 404.0,
             grabbed: 0.0,
             sizes: HashMap::new(),
+            tiles: HashMap::new(),
             grid: None,
             drop_stream: None,
             watch_quality: HashMap::new(),
@@ -873,7 +877,7 @@ impl Default for App {
             filled: Filled::default(),
             step: Step::Start,
             spelled: HashMap::new(),
-            helper: false,
+            helper: Help::No,
             admin: true,
             my_face: Portrait::Letter,
             typed: None,

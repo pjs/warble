@@ -530,9 +530,13 @@ impl Node {
     fn last_invite(&self, room: &Hash, history: bool) -> Option<RoomLink> {
         let l = self.store.get::<RoomLink>(&made(room, history)).ok()??;
         let list = self.list(room)?;
-        let i = list.invites.get(&RoomLink::id(&l.secret))?;
+        let id = RoomLink::id(&l.secret);
+        let i = list.invites.get(&id)?;
         let fresh = l.until > clock() + WEEK - DAY;
-        (fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
+        // This device may have gone by another name back then, and that one's door stays shut.
+        let k = self.store.get::<Keys>(&format!("invite {}", hex(&id))).ok()??;
+        let mine = k.contacts.first().is_some_and(|c| c.device == self.me.device);
+        (mine && fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
     }
 
     /// Makes an invite. Whoever asks again a little later gets the same one.
@@ -601,7 +605,9 @@ impl Node {
                 here.direct.truncate(6);
                 let shows_ip = !here.direct.is_empty();
                 (l.here, l.name) = (here, clean(&l.name, 48));
-                self.tell(Event::InviteLink { room: l.room, link: l.write(), shows_ip });
+                let card = self.list(&l.room).and_then(|x| Some(x.invites.get(&RoomLink::id(&l.secret))?.card.clone()));
+                let history = card.is_some_and(|c| c.history);
+                self.tell(Event::InviteLink { room: l.room, link: l.write(), history, shows_ip });
             }
             For::Person => {
                 let _ = self.my_link();
@@ -629,7 +635,7 @@ impl Node {
         }));
     }
 
-    pub fn join(&mut self, text: &str) -> Res {
+    pub fn join(&mut self, text: &str, name: Option<String>) -> Res {
         let link = RoomLink::read(text).ok_or("that is not an invite link")?;
         if self.places.get(&link.room).is_some_and(|p| p.room.is_member(&self.me)) {
             self.tell(Event::Joining(Joining::In(link.room)));
@@ -637,6 +643,7 @@ impl Node {
         }
         self.stop_joining();
         self.store.set("joining", &link.write())?;
+        self.store.set("joining as", &name.map(|n| clean(&n, 32)).filter(|n| !n.is_empty()))?;
         self.go_in(link);
         Ok(())
     }
@@ -705,9 +712,20 @@ impl Node {
         self.doors.joining = Some((link, task.abort_handle()));
     }
 
+    /// The name that whoever joins right now wants to have in that room.
+    fn joining_as(&self) -> Option<String> {
+        self.store.get::<Option<String>>("joining as").ok().flatten().flatten()
+    }
+
     fn joined(&mut self, end: Joining) {
+        if let (Joining::In(room), Some(name)) = (&end, self.joining_as())
+            && let Err(e) = self.go_by(room, Profile { name, face: Icon::Letter, nick: true })
+        {
+            debug!("the name for this room wasn't taken: {e}");
+        }
         self.doors.joining = None;
         let _ = self.store.unset("joining");
+        let _ = self.store.unset("joining as");
         self.tell(Event::Joining(end));
     }
 
@@ -1409,7 +1427,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
             }),
             here: n.here(),
             not: not.then(|| (made, n.me.key.sign(Use::Join, &taking_back(&room, &n.me.id, made)))),
-            name: n.profile(&n.me.id, None).map(|profile| {
+            name: n.profile(&n.me.id, None).map(|mut profile| {
+                if let Some(name) = n.joining_as() {
+                    (profile.name, profile.nick) = (name, true);
+                }
                 let at = Moment { ms: made, tick: 0 };
                 Box::new(Signed::new(&n.me.key, Use::Name, Named { room, by: n.me.device, at, profile }))
             }),

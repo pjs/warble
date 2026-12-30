@@ -123,6 +123,8 @@ pub enum Cmd {
     ReadInvite(String),
     Join {
         link: String,
+        /// What to be called there, if it is something else than everywhere.
+        name: Option<String>,
     },
     StopJoining,
     LeaveRoom {
@@ -715,6 +717,8 @@ pub enum Event {
     InviteLink {
         room: Hash,
         link: String,
+        /// Whether it opens what was said before, too.
+        history: bool,
         shows_ip: bool,
     },
     DmLink(String),

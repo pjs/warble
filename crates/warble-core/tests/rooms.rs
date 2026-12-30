@@ -172,16 +172,16 @@ fn asking_to_come_in() {
     alice.reads(room, "from before");
     let b = bob.id();
     let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
-    bob.send(Cmd::Join { link: link.clone() });
+    bob.send(Cmd::Join { link: link.clone(), name: Some("Bobby Lounge".into()) });
     alice.until("he asks", asks);
-    // Everyone who may decide about him sees who he is.
+    // Everyone who may decide about him sees who he is, by the name that he wants to have here.
     for p in [&mut alice, &mut carol] {
-        p.until("he has a name", |p| p.people.get(&b).is_some_and(|b| b.name == "Bob"));
+        p.until("he has a name", |p| p.rooms[&room].nicks.iter().any(|n| n.0 == b && n.1 == "Bobby Lounge"));
     }
     bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting)).then_some(()));
     bob.send(Cmd::StopJoining);
     alice.until("he changed his mind", |p| !asks(p));
-    bob.send(Cmd::Join { link });
+    bob.send(Cmd::Join { link, name: None });
     alice.until("he asks again", asks);
     bob.see();
     assert!(bob.rooms.get(&room).is_none_or(|r| !r.ready), "nobody let him in yet");
@@ -219,7 +219,7 @@ fn taking_someone_out() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     carol.see();
     assert!(carol.msg(room, "just the two of us").is_none());
-    carol.send(Cmd::Join { link });
+    carol.send(Cmd::Join { link, name: None });
     std::thread::sleep(std::time::Duration::from_secs(3));
     alice.see();
     assert_eq!(alice.rooms[&room].members.len(), 2, "her link doesn't work any more");

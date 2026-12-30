@@ -3,6 +3,7 @@
 
 //! The settings of the app and of a room.
 
+use warble_keys::Help;
 use warble_ui::{Cx, El, IntoKid, Key, On};
 
 use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
@@ -280,7 +281,11 @@ fn profile(a: &App) -> El<App> {
                 .kid(room_face(a, id, 24.0))
                 .kid(div("lt").kid(div("el").kid(r.name.clone())))
                 .kid(span("t3").kid(if r.nick.is_empty() { name.clone() } else { r.nick.clone() }))
-                .kid(btn("s g", t!("Change")).click(move |a, c| a.ask_nick(c, &i))),
+                .kid(
+                    btn("s g", t!("Change"))
+                        .label(t!("Change your name in {name}", name = r.name))
+                        .click(move |a, c| a.ask_nick(c, &i)),
+                ),
         )
     });
     page(t!("Profile"))
@@ -1054,21 +1059,26 @@ fn keys(a: &App) -> El<App> {
     if a.os == Os::Windows {
         any.push(line(
             t!("In games that run as administrator"),
-            Some(if !a.admin && !a.helper {
-                t!("Windows blocks shortcuts there. Only an administrator’s account can have the helper that fixes that.")
-            } else if a.helper {
-                t!("The helper watches only the shortcuts above.")
-            } else {
-                t!("Windows blocks shortcuts there. A small helper fixes that.")
+            Some(match a.helper {
+                Help::Asking => t!("Windows is asking you about the helper now."),
+                Help::There => t!("The helper watches only the shortcuts above."),
+                Help::Old => t!("The helper still has your earlier shortcuts, so it’s off until you update it."),
+                Help::No if a.admin => t!("Windows blocks shortcuts there. A small helper fixes that."),
+                Help::No => t!(
+                    "Windows blocks shortcuts there. Only an administrator’s account can have the helper that fixes that."
+                ),
             }),
-            if !a.admin && !a.helper {
-                None
-            } else if a.helper {
-                Some(btn("", t!("Remove helper")).click(|a, _| {
+            match a.helper {
+                Help::Asking => None,
+                Help::There => Some(btn("", t!("Remove helper")).click(|a, _| {
                     a.send(Cmd::RemoveTalkHelper);
-                }))
-            } else {
-                Some(btn("", t!("Set up")).click(|a, c| a.ask(c, Dlg::TalkHelper { game: None })))
+                })),
+                Help::Old => Some(btn("", t!("Update helper")).click(|a, _| {
+                    a.send(Cmd::InstallTalkHelper);
+                })),
+                Help::No => a
+                    .admin
+                    .then(|| btn("", t!("Set up")).click(|a, c| a.ask(c, Dlg::TalkHelper { game: None }))),
             },
         ));
     }

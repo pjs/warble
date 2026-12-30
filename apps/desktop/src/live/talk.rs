@@ -22,6 +22,7 @@ use crate::app::{App, Net, dm};
 use crate::dialog::Dlg;
 use crate::model::{Att, Id, ME, Play, Shareable, Source, Tube};
 use crate::t;
+use crate::view::streams::At;
 
 /// How often the rings around faces are looked at, in seconds.
 const BEAT: f64 = 1.0 / 15.0;
@@ -44,6 +45,11 @@ pub struct Coming {
     showing: Showing,
     /// What it told before it was known to be on.
     news: Vec<warble_screen::News>,
+}
+
+/// The smallest size that still has enough lines for a picture this tall, also where a point is one and a half pixels.
+fn fitting(sizes: &[u32], tall: f32) -> u8 {
+    sizes.iter().rposition(|s| *s as f32 >= tall * 1.5).unwrap_or(0) as u8
 }
 
 fn name_of(q: &str) -> Quality {
@@ -354,21 +360,14 @@ impl Live {
             let at = sizes.iter().position(|s| *s <= l).unwrap_or(usize::from(last));
             return (at as u8).min(last);
         }
+        if a.full.as_ref() == Some(u) {
+            return 0;
+        }
         let popped = a.pops.iter().any(|(p, _)| p == u);
-        let big = a.full.as_ref() == Some(u) || a.large.as_ref() == Some(u) || a.wide && a.watch.len() < 3;
-        let focus = a.grid.as_ref().and_then(|g| g.focus.as_ref());
-        let level = if big || focus == Some(u) {
-            0
-        } else if popped {
-            1
-        } else {
-            match a.watch.len() {
-                0..=2 => 0,
-                3..=6 => 1,
-                _ => 2,
-            }
-        };
-        level.min(last)
+        let places = [(At::Pop, popped), (At::Window, a.grid.is_some()), (At::Panel, a.panel && !popped)];
+        let tall = |(at, there): (At, bool)| there.then(|| a.tiles.get(&(u.clone(), at)).copied()).flatten();
+        let Some(tall) = places.into_iter().filter_map(tall).reduce(f32::max) else { return 0 };
+        fitting(&sizes, tall).min(last)
     }
 
     /// The numbers of lines a stream comes in, the most first.
@@ -821,6 +820,14 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_pictures_come_in_small_sizes() {
+        let sizes = [1080, 720, 360];
+        assert_eq!([210.0, 248.0, 480.0, 700.0, 1400.0].map(|h| fitting(&sizes, h)), [2, 1, 1, 0, 0]);
+        assert_eq!(fitting(&[720], 100.0), 0);
+        assert_eq!(fitting(&[], 100.0), 0);
+    }
 
     #[test]
     fn what_was_picked_stays_picked() {

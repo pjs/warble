@@ -242,6 +242,8 @@ struct Pane<P> {
     rests: Option<f64>,
     /// The display scale has changed since.
     rescaled: bool,
+    /// The size it was given because the screen has no room for more, and the one it had.
+    shrunk: Option<((f32, f32), (f32, f32))>,
     /// Since when it waits to be drawn.
     waits: Option<Instant>,
     #[cfg(target_os = "macos")]
@@ -757,6 +759,7 @@ impl<P: Program> Runner<P> {
             untold: true,
             rests: None,
             rescaled: false,
+            shrunk: None,
             waits: None,
             #[cfg(target_os = "macos")]
             blur,
@@ -856,8 +859,15 @@ impl<P: Program> Runner<P> {
                 let at: LogicalPosition<f32> = at.to_logical(k);
                 let (o, s): (LogicalPosition<f32>, LogicalSize<f32>) =
                     (m.position().to_logical(k), m.size().to_logical(k));
-                let (w, h) = (size.width.min(s.width), size.height.min(s.height - BAR));
-                if (w, h) != (size.width, size.height) {
+                // One that was made smaller for the last scale gets its size back, unless someone has changed it since.
+                let near = |a: f32, b: f32| (a - b).abs() < 3.0;
+                let (is, was) = p.shrunk.take().unwrap_or_default();
+                let full = if near(is.0, size.width) && near(is.1, size.height) { was } else { size.into() };
+                let (w, h) = (full.0.min(s.width), full.1.min(s.height - BAR));
+                if (w, h) != full {
+                    p.shrunk = Some(((w, h), full));
+                }
+                if !near(w, size.width) || !near(h, size.height) {
                     let _ = p.window.request_inner_size(LogicalSize::new(w, h));
                     let to = |at: f32, from: f32, room: f32| at.min(from + room).max(from);
                     let (x, y) = (to(at.x, o.x, s.width - w), to(at.y, o.y, s.height - BAR - h));
