@@ -154,13 +154,22 @@ pub struct Door {
 impl Door {
     pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
         let names = Names::door(secret, direct);
-        let (endpoint, dht) = endpoint(secret, w, direct, 0, names.clone()).await?;
+        // A record in the DHT goes out from the IP address of this device, and whoever has the link can work out which
+        // nodes will hold it. So a door that shows none is found through n0's directory instead, which holds only relays
+        // that are nobody's.
+        let mut w = w.clone();
+        let hides = !direct && w.dns;
+        if hides {
+            w.relays.retain(|r| w.pins.is_nobodys(&r.url));
+        }
+        let (endpoint, dht) = endpoint(secret, &w, direct, 0, names.clone()).await?;
         let key = *endpoint.id().as_bytes();
         let mut tasks: Vec<_> = dht.into_iter().collect();
-        if w.dht.is_some() {
-            tasks.push(tokio::spawn(names.publish(move || vec![key])));
-        } else {
+        if w.dht.is_none() {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
+        }
+        if w.dht.is_some() && !hides {
+            tasks.push(tokio::spawn(names.publish(move || vec![key])));
         }
         let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
         let near = port.filter(|_| direct && w.dht.is_some()).and_then(|p| lan::show(&key, p));

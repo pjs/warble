@@ -75,7 +75,7 @@ impl Pins {
         })
     }
 
-    fn is_nobodys(&self, relay: &iroh::RelayUrl) -> bool {
+    pub fn is_nobodys(&self, relay: &iroh::RelayUrl) -> bool {
         let Some(h) = host(relay.as_str()) else { return false };
         let is_ip = h.parse::<std::net::IpAddr>().is_ok();
         !is_ip && !self.0.read().expect("nobody panics here").iter().any(|(p, _)| *p == h)

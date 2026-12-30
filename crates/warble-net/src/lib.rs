@@ -84,8 +84,9 @@ fn only_dht() -> bool {
 
 /// How to get into the DHT.
 fn dht() -> n0_mainline::DhtBuilder {
-    #[allow(unused_mut)]
     let mut b = n0_mainline::Dht::builder();
+    // Any free port. By itself it takes one that is known for BitTorrent, which some networks block.
+    b.port(0);
     #[cfg(feature = "pretend")]
     if let Some(nodes) = pretend::dht() {
         b.bootstrap(&nodes);
