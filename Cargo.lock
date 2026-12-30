@@ -9885,6 +9885,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "thiserror 2.0.27",
+ "tracing",
  "warble-crypto",
  "zeroize",
 ]

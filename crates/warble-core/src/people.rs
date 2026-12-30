@@ -45,7 +45,7 @@ pub struct Heard {
     /// The link is new, so every room starts over with it.
     pub again: bool,
     /// The link ended without a goodbye.
-    pub lost: bool,
+    pub lost: Option<Instant>,
     pub status: String,
     pub score: u32,
     pub version: Version,
@@ -54,7 +54,7 @@ pub struct Heard {
 impl Node {
     pub fn on_heard(&mut self, d: &Hash) {
         let h = self.heard.entry(*d).or_default();
-        (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, false);
+        (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, None);
     }
 
     // ---- beats ----
@@ -62,34 +62,42 @@ impl Node {
     /// Tells every room that this device is here, and what it does.
     pub fn beat(&mut self) {
         self.beat_due = Some(Instant::now() + BEAT);
-        let status = self.status().map(|(t, _)| t).unwrap_or_default();
-        let news = self.calls.news.take();
-        let score = self.host_score();
-        self.calls.told = score;
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let beat = Beat {
-                time: clock(),
-                bye: false,
-                status: status.clone(),
-                voice: self.my_voice(&id),
-                open: self.ladder.open,
-                relays: self.relay_specs(),
-                host: self.hosting(&id),
-                score,
-                version: VERSION,
-                notice: self.papers.notice(),
-            };
-            // Who is in voice is told at once and signed. The rest only shares the room's key.
-            self.signal(&id, &Signal::Beat(beat), news == Some(id));
+            self.beat_in(&id, false);
             self.tell_far(&id);
         }
+    }
+
+    /// Tells one room. One that is signed says for certain who it is from, but it is a lot of work for everyone.
+    pub fn beat_in(&mut self, room: &Hash, signed: bool) {
+        self.calls.told = self.host_score();
+        let beat = Beat {
+            time: clock(),
+            bye: false,
+            status: self.status().map(|(t, _)| t).unwrap_or_default(),
+            voice: self.my_voice(room),
+            open: self.ladder.open,
+            relays: self.relay_specs(),
+            host: self.hosting(room),
+            score: self.calls.told,
+            version: VERSION,
+            notice: self.papers.notice(),
+        };
+        self.signal(room, &Signal::Beat(beat), signed);
     }
 
     pub fn beat_soon(&mut self) {
         self.beat_due = Some(Instant::now());
     }
 
-    pub fn on_beat(&mut self, room: &Hash, from: Hash, b: Beat) -> Res {
+    pub fn on_beat(&mut self, room: &Hash, from: Hash, b: Beat, signed: bool) -> Res {
+        // Beats may take different ways, and one that was overtaken says what is no longer so. How long that can take has
+        // a limit, because their clock may have been set back. A signature counts in any case, because the time in a beat
+        // without one can be made up by any member.
+        let late = |(o, t): &(Beat, Instant)| (1..10_000).contains(&(o.time - b.time)) && t.elapsed() < AROUND;
+        if !signed && self.places.get(room).and_then(|p| p.beats.get(&from)).is_some_and(late) {
+            return Ok(());
+        }
         let who = self.known.get(&from).map(|k| k.person);
         let now = clock();
         let h = self.heard.entry(from).or_default();
@@ -292,7 +300,7 @@ impl Node {
             if let Some(l) = self.net.link(d) {
                 v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
             } else if matches!(v.reach, Reach::Not | Reach::Lost) && v.online {
-                let lost = if self.heard.get(d).is_some_and(|h| h.lost) { Reach::Lost } else { Reach::Not };
+                let lost = if self.heard.get(d).is_some_and(|h| h.lost.is_some()) { Reach::Lost } else { Reach::Not };
                 v.reach = self.via(d).map_or(lost, |(who, ms)| Reach::Via(who, ms));
             }
             if self.is_near(d)
@@ -522,7 +530,7 @@ impl Node {
         match s {
             Signal::Beat(b) => {
                 // A device in voice says so with its name on it. Later updates only repeat it.
-                self.on_beat(room, from, b)
+                self.on_beat(room, from, b, signed)
             }
             Signal::Commands { about, list } if signed => self.on_commands(&who, about, list),
             Signal::Move { who: whom, side } if signed => self.on_moved(room, &who, &whom, side),

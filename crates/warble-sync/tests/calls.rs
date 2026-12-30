@@ -83,7 +83,19 @@ impl World {
 
     fn join(&mut self, i: usize, by: usize) {
         let id = self.calls[by].as_ref().unwrap().id;
-        self.calls[i] = Some(Call::join(self.cx(i), id).unwrap());
+        let wait = 1000 + 2 * (self.slow[i] + self.slow.iter().max().unwrap());
+        self.calls[i] = Some(Call::join(self.cx(i), id, wait).unwrap());
+    }
+
+    /// Says goodbye.
+    fn leave(&mut self, i: usize) {
+        let mut c = self.calls[i].take().unwrap();
+        c.leave(self.cx(i));
+        for m in c.take().into_iter().filter_map(|o| if let CallOut::Send(_, m) = o { Some(m) } else { None }) {
+            for j in (0..self.pcs.len()).filter(|j| *j != i) {
+                self.wire.push((self.now + 20 + self.slow[i] + self.slow[j], i, j, c.id, m.clone()));
+            }
+        }
     }
 
     fn run(&mut self, ms: i64) {
@@ -108,7 +120,11 @@ impl World {
                 let Some(mut c) = self.calls[i].take() else { continue };
                 c.tick(self.cx(i)).unwrap();
                 for o in c.take() {
-                    let CallOut::Send(to, m) = o else { continue };
+                    let (to, m) = match o {
+                        CallOut::Send(to, m) => (to, m),
+                        CallOut::Pass(m) => (None, m),
+                        _ => continue,
+                    };
                     for j in (0..self.pcs.len()).filter(|j| *j != i) {
                         let there = |j: usize| !self.cut.contains(&(i.min(j), i.max(j)));
                         let direct = to.and_then(|d| (0..self.pcs.len()).find(|k| self.pcs[*k].device == d));
@@ -142,6 +158,20 @@ impl World {
     #[track_caller]
     fn agree(&self, who: &[usize]) {
         assert_eq!(self.apart(who), None);
+    }
+
+    /// How long it takes until they agree and nothing changes any more. A question that was asked twice changes the keys
+    /// once more.
+    #[track_caller]
+    fn time_to_settle(&mut self, who: &[usize], about: &str) -> i64 {
+        let (start, mut fine) = (self.now, 0);
+        while fine < 100 {
+            self.run(20);
+            let apart = self.apart(who);
+            fine = if apart.is_none() { fine + 1 } else { 0 };
+            assert!(self.now - start < 20_000, "{apart:?} at {start} with {:?}: {about}", self.slow);
+        }
+        self.now - start - 2000
     }
 
     /// How long it takes until they agree, and stay that way.
@@ -256,7 +286,9 @@ fn strangers_stay_out() {
     w.join(2, 0);
     w.run(3000);
     w.agree(&[0, 1]);
-    assert!(!w.calls[2].as_ref().unwrap().is_in());
+    // They may open a call of their own under the same name, but nobody has its keys.
+    let key = |i: usize| w.calls[i].as_ref().unwrap().media().map(|m| m.1.key);
+    assert!(key(0).is_some() && key(0) != key(2));
 }
 
 /// The call seems to go on, but whoever was in it has just lost the network.
@@ -273,9 +305,9 @@ fn nobody_lets_them_in() {
         }
     }
     (2..4).for_each(|i| w.join(i, 0));
-    w.run(9000);
+    w.run(900);
     assert!(!w.calls[2].as_ref().unwrap().is_in(), "they may still answer");
-    w.run(8000);
+    w.run(1600);
     w.agree(&[2, 3]);
     w.cut.clear();
     w.run(10_000);
@@ -341,14 +373,90 @@ fn any_moment_and_any_line() {
             w.run(t - i.checked_sub(1).map_or(0, |b| waits[b]));
             w.join(i + 1, 0);
         }
-        let start = w.now;
-        // A question that was asked twice changes the keys once more, so this only counts when it stays that way.
-        let mut fine = 0;
-        while fine < 100 {
-            w.run(20);
-            fine = if w.apart(&[0, 1, 2, 3, 4, 5]).is_none() { fine + 1 } else { 0 };
-            assert!(w.now - start < 60_000, "{:?} with {:?} and {waits:?}", w.apart(&[0, 1, 2, 3, 4, 5]), w.slow);
+        let about = format!("{waits:?}");
+        println!("took {} with {:?} and {about}", w.time_to_settle(&[0, 1, 2, 3, 4, 5], &about), w.slow);
+    }
+}
+
+/// Someone's program was killed, and the others still take them for being in a call. Whoever asks to come into it finds
+/// each other instead of waiting for an answer.
+#[test]
+fn a_call_that_nobody_is_in() {
+    for n in 1..=6 {
+        let mut w = World::new(7);
+        w.start(6);
+        for i in 0..n {
+            w.join(i, 6);
         }
-        println!("took {} with {:?} and {waits:?}", w.now - start - 2000, w.slow);
+        w.calls[6] = None;
+        let all: Vec<usize> = (0..n).collect();
+        let took = w.time_to_agree(&all);
+        assert!(took < 2500, "{n} of them took {took} ms");
+    }
+    // They needn't come at the same moment.
+    let mut w = World::new(5);
+    w.start(4);
+    for i in 0..4 {
+        w.join(i, 4);
+        w.calls[4] = None;
+        if i < 3 {
+            w.run(700);
+            w.calls[4] = Some(Call::start(w.cx(4)).unwrap());
+            w.calls[4].as_mut().unwrap().id = w.calls[0].as_ref().unwrap().id;
+        }
+    }
+    let took = w.time_to_agree(&[0, 1, 2, 3]);
+    assert!(took < 2500, "it took {took} ms");
+}
+
+/// People come, go and come back at any moment, over lines of any speed.
+#[test]
+fn they_come_and_go_at_any_moment() {
+    for _ in 0..std::env::var("WARBLE_RUNS").map_or(5, |n| n.parse().unwrap()) {
+        let mut w = World::new(6);
+        let any = |to: i64| i64::from(u32::from_be_bytes(random())) % to;
+        w.slow = (0..6).map(|_| if any(3) == 0 { any(1500) } else { any(60) }).collect();
+        w.start(0);
+        w.run(100);
+        let mut log = vec![];
+        for _ in 0..14 {
+            let i = 1 + any(5) as usize;
+            match &w.calls[i] {
+                None => {
+                    log.push(format!("{i} comes at {}", w.now));
+                    w.join(i, 0);
+                }
+                Some(_) if any(2) == 0 => {
+                    log.push(format!("{i} goes at {}", w.now));
+                    w.leave(i);
+                }
+                Some(_) => {}
+            }
+            w.run(any(1500));
+        }
+        let who: Vec<usize> = (0..6).filter(|i| w.calls[*i].is_some()).collect();
+        let about = format!("{log:?}");
+        println!("took {} with {:?}: {about}", w.time_to_settle(&who, &about), w.slow);
+    }
+}
+
+/// Someone's second question is answered in the same change that takes others out.
+#[test]
+fn a_second_answer_while_others_leave() {
+    for at in (3000..5000).step_by(300) {
+        let mut w = World::new(5);
+        w.start(0);
+        (2..5).for_each(|i| w.join(i, 0));
+        w.run(1000);
+        w.agree(&[0, 2, 3, 4]);
+        w.slow[1] = 1800;
+        let id = w.calls[0].as_ref().unwrap().id;
+        // How long the line is, it doesn't know.
+        w.calls[1] = Some(Call::join(w.cx(1), id, 1000).unwrap());
+        w.run(at);
+        w.leave(3);
+        w.leave(4);
+        let took = w.time_to_settle(&[0, 1, 2], "");
+        assert!(took < 8000, "it took {took} ms after {at}");
     }
 }

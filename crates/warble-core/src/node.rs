@@ -728,9 +728,11 @@ impl Node {
                 if let Some(h) = self.heard.get_mut(&d) {
                     // What it said about that in a room may have been for keys that this device doesn't have yet.
                     h.bye |= left;
-                    h.lost = !h.bye;
+                    h.lost = (!h.bye).then(Instant::now);
                 }
                 self.files_lost(&d);
+                let voice = |p: &Place| p.beats.get(&d).is_some_and(|(b, _)| b.voice.is_some());
+                self.dirty.rooms.extend(self.places.iter().filter(|(_, p)| voice(p)).map(|(r, _)| *r));
                 self.dirty_person_of(&d);
                 self.on_way();
             }

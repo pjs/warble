@@ -14,6 +14,7 @@ publish.workspace = true
 rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl", "fallible_uint"] }
 serde = { version = "1", features = ["derive", "rc"] }
 thiserror = "2"
+tracing = "0.1"
 warble-crypto = { path = "../warble-crypto" }
 zeroize = "1.8"
 
