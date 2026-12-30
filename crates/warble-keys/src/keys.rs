@@ -3,6 +3,7 @@
 
 //! The part that is the same on every system.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -45,10 +46,22 @@ pub(crate) struct Shared {
     recording: AtomicBool,
     /// A lone modifier counts when it goes up with nothing else pressed meanwhile.
     alone: Mutex<Option<String>>,
+    /// The shortcuts that are down, of those that the system or the helper follows itself.
+    given: Mutex<BTreeSet<usize>>,
     tell: Box<dyn Fn(Heard) + Send + Sync>,
 }
 
 impl Shared {
+    fn new(tell: impl Fn(Heard) + Send + Sync + 'static) -> Self {
+        Self {
+            watch: Mutex::default(),
+            recording: AtomicBool::new(false),
+            alone: Mutex::default(),
+            given: Mutex::default(),
+            tell: Box::new(tell),
+        }
+    }
+
     pub fn tell(&self, h: Heard) {
         (self.tell)(h);
     }
@@ -71,13 +84,21 @@ impl Shared {
 
     /// The system knows the shortcuts and says which one it was.
     pub fn shortcut(&self, i: usize, down: bool) {
+        let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        if down {
+            given.insert(i)
+        } else {
+            given.remove(&i)
+        };
+        drop(given);
         self.tell(Heard::Key(i, down));
     }
 
     /// The helper watches all of them, also those that do nothing right now.
     #[cfg(any(windows, test))]
     pub fn helped(&self, i: usize, down: bool) {
-        if self.watch.lock().unwrap_or_else(PoisonError::into_inner).wants(i) {
+        // Letting go always counts, or someone could be heard without knowing it.
+        if !down || self.watch.lock().unwrap_or_else(PoisonError::into_inner).wants(i) {
             self.shortcut(i, down);
         }
     }
@@ -98,9 +119,19 @@ impl Shared {
         }
     }
 
+    /// Nobody will say any more when what is down now goes up, so it does at once.
     pub fn let_go(&self) {
-        let l = self.watch.lock().unwrap_or_else(PoisonError::into_inner).let_go();
+        let mut l = self.watch.lock().unwrap_or_else(PoisonError::into_inner).let_go();
+        let given = std::mem::take(&mut *self.given.lock().unwrap_or_else(PoisonError::into_inner));
+        l.extend(given.into_iter().map(|i| (i, false)));
         self.all(l);
+    }
+
+    /// The keys that finish the shortcuts which are down.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn down(&self) -> Vec<Combo> {
+        let given = self.given.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner).down(&given)
     }
 }
 
@@ -153,12 +184,7 @@ pub struct Keys {
 impl Keys {
     /// Has to be called on the thread of the windows.
     pub fn start(tell: impl Fn(Heard) + Send + Sync + 'static) -> Self {
-        let shared = Arc::new(Shared {
-            watch: Mutex::default(),
-            recording: AtomicBool::new(false),
-            alone: Mutex::default(),
-            tell: Box::new(tell),
-        });
+        let shared = Arc::new(Shared::new(tell));
         Self { sys: Sys::start(&shared), shared, plan: Plan::default(), controller: None }
     }
 
@@ -189,9 +215,9 @@ impl Keys {
         if p == self.plan {
             return;
         }
-        if p.want != self.plan.want || p.on != self.plan.on {
-            let l = self.shared.watch.lock().unwrap_or_else(PoisonError::into_inner).set(p.want.clone());
-            self.shared.all(l);
+        if p.want != self.plan.want || p.on != self.plan.on || p.record != self.plan.record {
+            self.shared.let_go();
+            self.shared.watch.lock().unwrap_or_else(PoisonError::into_inner).set(p.want.clone());
         }
         self.shared.recording.store(p.record, Ordering::Relaxed);
         self.sys.plan(&self.shared, &p);
@@ -482,12 +508,8 @@ mod tests {
     fn records_what_a_window_misses() {
         let heard = Arc::new(Mutex::new(vec![]));
         let to = heard.clone();
-        let s = Shared {
-            watch: Mutex::default(),
-            recording: AtomicBool::new(true),
-            alone: Mutex::default(),
-            tell: Box::new(move |h| to.lock().unwrap().push(h)),
-        };
+        let s = Shared::new(move |h| to.lock().unwrap().push(h));
+        s.recording.store(true, Ordering::Relaxed);
         for (k, d) in [("Left Ctrl", true), ("M", true), ("M", false), ("Left Ctrl", false)] {
             s.key(k, d);
         }
@@ -503,16 +525,30 @@ mod tests {
     fn the_helper_may_know_more_than_counts() {
         let heard = Arc::new(Mutex::new(vec![]));
         let to = heard.clone();
-        let s = Shared {
-            watch: Mutex::default(),
-            recording: AtomicBool::new(false),
-            alone: Mutex::default(),
-            tell: Box::new(move |h| to.lock().unwrap().push(h)),
-        };
+        let s = Shared::new(move |h| to.lock().unwrap().push(h));
         s.watch.lock().unwrap().set(vec![Combo::read(""), Combo::read("Ctrl+M")]);
         for i in 0..3 {
             s.helped(i, true);
         }
-        assert_eq!(*heard.lock().unwrap(), [Heard::Key(1, true)]);
+        assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), [Heard::Key(1, true)]);
+        // It stops counting while it is held, and still goes up.
+        s.watch.lock().unwrap().set(vec![Combo::read(""), Combo::read("")]);
+        s.helped(1, false);
+        assert_eq!(*heard.lock().unwrap(), [Heard::Key(1, false)]);
+    }
+
+    #[test]
+    fn nothing_stays_down() {
+        let heard = Arc::new(Mutex::new(vec![]));
+        let to = heard.clone();
+        let s = Shared::new(move |h| to.lock().unwrap().push(h));
+        s.watch.lock().unwrap().set(vec![Combo::read("Mouse 4"), Combo::read("Ctrl+M")]);
+        s.key("Mouse 4", true);
+        s.shortcut(1, true);
+        assert_eq!(s.down(), [Combo::read("Mouse 4"), Combo::read("Ctrl+M")]);
+        heard.lock().unwrap().clear();
+        s.let_go();
+        assert_eq!(*heard.lock().unwrap(), [Heard::Key(0, false), Heard::Key(1, false)]);
+        assert!(s.down().is_empty());
     }
 }

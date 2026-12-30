@@ -31,6 +31,11 @@ ICONS = HERE.parent / "assets/app"
 DEV = os.environ.get("WARBLE_CHANNEL", "").lower() == "dev"
 CARGO = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
 VERSION = os.environ.get("WARBLE_VERSION") or re.search(r'^version = "(.+)"', CARGO, re.M)[1]
+if DEV and "WARBLE_COMMIT" not in os.environ:
+    # The nightly builds say what they were made from.
+    commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    if commit.returncode == 0:
+        os.environ["WARBLE_COMMIT"] = commit.stdout.strip()
 ID = "io.github.pjs.warble" + (".dev" if DEV else "")
 TITLE = "Warble Dev" if DEV else "Warble"
 # The name of its links, its icons and its command.

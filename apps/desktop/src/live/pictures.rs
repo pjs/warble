@@ -250,8 +250,20 @@ impl Pictures {
         self.all.retain(|k, _| !gone.contains(k));
     }
 
-    /// Looks at a file on this computer that someone wants to send.
-    pub fn probe(o: &Opener, p: &Path) -> What {
-        Plain::open(p).ok().and_then(|s| o.ask(&s).ok()).unwrap_or_default()
+    /// Looks at a file on this computer that someone wants to send. Gives nothing when the helper doesn't run.
+    pub fn probe(o: &Opener, p: &Path) -> Option<What> {
+        let Ok(s) = Plain::open(p) else { return Some(What::default()) };
+        let r = o.ask(&s).or_else(|e| {
+            if e != Fail::Gone {
+                return Err(e);
+            }
+            // It may have been stopped while the computer was busy, and what goes out as a plain file stays one.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            o.ask(&s)
+        });
+        match r {
+            Err(Fail::Gone) => None,
+            r => Some(r.unwrap_or_default()),
+        }
     }
 }

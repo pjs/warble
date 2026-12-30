@@ -222,11 +222,15 @@ impl System {
 
     /// The first time the window closes, Warble says that it is still there.
     pub fn say_hidden(&mut self, in_voice: bool) {
-        let from = match crate::app::Os::here() {
-            crate::app::Os::Mac => t!("from the menu bar"),
-            _ => t!("from the tray menu"),
+        let still = if self.can_hide() {
+            let from = match crate::app::Os::here() {
+                crate::app::Os::Mac => t!("from the menu bar"),
+                _ => t!("from the tray menu"),
+            };
+            t!("Closing the window keeps your rooms reachable. Quit {from}.", from = from)
+        } else {
+            t!("Your rooms stay reachable. Open Warble again to see it or to quit.")
         };
-        let still = t!("Closing the window keeps your rooms reachable. Quit {from}.", from = from);
         let text = if in_voice { format!("{} {still}", t!("You’re still in voice.")) } else { still };
         self.notes.show(Note { title: t!("Warble is still running"), text, ..Note::default() });
     }

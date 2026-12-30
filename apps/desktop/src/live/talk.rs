@@ -160,11 +160,14 @@ impl Live {
                     if now.is_empty() {
                         a.no_device(mic);
                     } else {
-                        a.unplugged(&was, mic);
+                        a.unplugged(&was, &now, mic);
                     }
                 }
             }
-            News::Back { .. } => a.toasts.retain(|t| t.icon != Some("headphone-off")),
+            News::Back { mic, .. } => {
+                a.instead[usize::from(mic)].clear();
+                a.toasts.retain(|t| t.icon != Some("headphone-off"));
+            }
             News::Blocked(yes) => {
                 if std::mem::replace(&mut a.mic_blocked, yes) && !yes {
                     a.toast(t!("Your mic works again")).icon = Some("mic");

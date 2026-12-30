@@ -68,6 +68,13 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// The shortcuts that are down, together with those that the system says are.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn down(&self, given: &std::collections::BTreeSet<usize>) -> Vec<Combo> {
+        let all: std::collections::BTreeSet<usize> = self.down.iter().chain(given).copied().collect();
+        all.into_iter().filter_map(|i| self.want.get(i).cloned()).collect()
+    }
+
     /// What to watch from now on. What was down goes up.
     pub fn set(&mut self, want: Vec<Combo>) -> Vec<(usize, bool)> {
         self.want = want;

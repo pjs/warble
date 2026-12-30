@@ -203,3 +203,26 @@ fn strangers_stay_out() {
     w.agree(&[0, 1]);
     assert!(!w.calls[2].as_ref().unwrap().is_in());
 }
+
+/// The call seems to go on, but whoever was in it has just lost the network.
+#[test]
+fn nobody_lets_them_in() {
+    let mut w = World::new(4);
+    w.start(0);
+    w.join(1, 0);
+    w.run(500);
+    w.agree(&[0, 1]);
+    for a in [0, 1] {
+        for b in [2, 3] {
+            w.cut.insert((a, b));
+        }
+    }
+    (2..4).for_each(|i| w.join(i, 0));
+    w.run(9000);
+    assert!(!w.calls[2].as_ref().unwrap().is_in(), "they may still answer");
+    w.run(8000);
+    w.agree(&[2, 3]);
+    w.cut.clear();
+    w.run(10_000);
+    w.agree(&[0, 1, 2, 3]);
+}

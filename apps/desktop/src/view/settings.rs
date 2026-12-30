@@ -13,7 +13,7 @@ use super::dialogs::{copy, enter, invites, portraits};
 use super::parts::{btn, btn_i, caps, ib, ib_s, pick, seg, slide, sw, with_key};
 use super::people::open_person;
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
-use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View};
+use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View, commit};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::model::{Id, ME, Notify, Person, Role};
@@ -431,6 +431,8 @@ fn my_bots(a: &App) -> El<App> {
 fn recovery(a: &App) -> El<App> {
     let code = if a.code_saved {
         span("chip o").kid(ic("check", 14.0)).kid(t!("Saved"))
+    } else if !a.code_here {
+        span("chip w").kid(t!("Not saved"))
     } else {
         btn("p", t!("Save it now")).click(|a, c| a.ask(c, Dlg::recovery(None)))
     };
@@ -439,6 +441,10 @@ fn recovery(a: &App) -> El<App> {
             t!("Recovery code"),
             Some(if a.code_saved {
                 t!("Only you have it. Warble can’t show it again.")
+            } else if !a.code_here && a.devices.len() > 1 {
+                t!("You haven’t written it down yet. Only the device you started with can show it, so do it there.")
+            } else if !a.code_here {
+                t!("Nobody wrote it down before the device that knew it was gone. Export a backup, because without the code nothing else brings you back.")
             } else {
                 t!("24 words that get you back in if you lose this {pc}. You haven’t saved yours yet.", pc = a.os.pc())
             }),
@@ -449,7 +455,10 @@ fn recovery(a: &App) -> El<App> {
             line(
                 t!("Export a backup"),
                 Some(t!("An encrypted file of your identity and rooms. You can include message history.")),
-                btn("", t!("Export")).click(|a, c| a.ask(c, Dlg::export())),
+                btn("", t!("Export")).click(|a, c| {
+                    let lost = !a.code_saved && !a.code_here;
+                    a.ask(c, Dlg::Export { history: true, pass: lost.then(String::new), see: false });
+                }),
             ),
             line(
                 t!("Import a backup"),
@@ -1208,9 +1217,9 @@ fn connection(a: &App) -> El<App> {
 
 fn about(a: &App) -> El<App> {
     let from = if a.update.own {
-        t!("Version {version} beta", version = VERSION)
+        t!("Version {version} beta", version = VERSION) + &commit()
     } else {
-        t!("Version {version} beta, from GitHub", version = VERSION)
+        t!("Version {version} beta, from GitHub", version = VERSION) + &commit()
     };
     page(t!("About"))
         .kid(
@@ -1223,7 +1232,7 @@ fn about(a: &App) -> El<App> {
                         .kid(div("t2").kid(from)),
                 )
                 .kid(span("f1"))
-                .kid(copy(format!("Warble {VERSION} beta, GitHub, {}", a.system), t!("Copy details"), "")),
+                .kid(copy(format!("Warble {VERSION} beta{}, GitHub, {}", commit(), a.system), t!("Copy details"), "")),
         )
         .group(vec![
             line(

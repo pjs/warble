@@ -16,6 +16,7 @@ use warble_sync::room::Room;
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
 use crate::node::{End, Node, PAGE, clock, cx};
+use crate::own::CODE_SAVED;
 use crate::people::clean;
 use crate::wire::Want;
 use crate::{Fail, Res, files};
@@ -398,6 +399,7 @@ impl Node {
         let s = Secrets { identity: s.identity.clone(), backup: s.backup, master: None };
         self.kept = Kept::lock(&s, with)?;
         account::keep(&self.store, &self.kept)?;
+        self.keep(CODE_SAVED, Some(&true))?;
         self.open = None;
         self.dirty.me = true;
         Ok(())
@@ -408,16 +410,16 @@ impl Node {
             return Err("this is the device you are using".into());
         }
         let s = self.secrets()?;
-        let card = DeviceGone { person: self.me.id, device: *d, made: self.now };
+        let card = DeviceGone { person: self.me.id, device: *d, made: self.now, moved: false };
         let card = Signed::new(&s.key(), Use::Device, card);
-        // This person's own list comes first, because it decides about all others.
+        // This person's own list comes first, because it decides about all others. After a recovery the lost device was
+        // never on it, and hears from it that it is out.
         let own = self.account.own;
-        let mut done = Ok(());
-        for id in std::iter::once(own).chain(self.places.keys().copied().filter(|x| *x != own)).collect::<Vec<_>>() {
-            let Some(p) = self.places.get(&id) else { continue };
-            if p.room.list().members.get(&self.me.id).is_some_and(|m| m.devices.contains_key(d)) {
-                let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == *d);
-                done = done.and(self.act(&id, Act::DeviceGone { card: card.clone(), last }).map(|_| ()));
+        let mut done = self.take_off(&own, card.clone());
+        for id in self.places.keys().copied().filter(|x| *x != own).collect::<Vec<_>>() {
+            let list = self.list(&id);
+            if list.is_some_and(|l| l.members.get(&self.me.id).is_some_and(|m| m.devices.contains_key(d))) {
+                done = done.and(self.take_off(&id, card.clone()));
             }
         }
         self.dirty.me = true;
@@ -478,8 +480,8 @@ impl Node {
         account::keep(&self.store, &Kept::lock(&secrets, None)?)?;
         let mut carry: Vec<(String, (Moment, Option<Vec<u8>>))> = vec![];
         for (k, at, v) in self.keeps.snapshot() {
-            // The old link names the old identity.
-            if k != "link" && !k.starts_with("read/") {
+            // The old link names the old identity, and the new code isn't saved yet.
+            if k != "link" && k != CODE_SAVED && !k.starts_with("read/") {
                 carry.push((k, (at, v)));
             }
         }
@@ -510,7 +512,8 @@ impl Node {
         let mut account =
             Account::new(self.me.person.clone(), &s.key(), self.account.copy.clone(), &self.machine, self.now);
         (account.own, account.bot) = (self.account.own, self.account.bot);
-        let gone = Signed::new(&s.key(), Use::Device, DeviceGone { person: self.me.id, device: old, made: self.now });
+        let gone = DeviceGone { person: self.me.id, device: old, made: self.now, moved: true };
+        let gone = Signed::new(&s.key(), Use::Device, gone);
         // First of all the new key is kept. From here on the old one may go, also from this person's own list.
         self.store.together(|| {
             account.save(&self.store)?;
@@ -553,6 +556,12 @@ impl Node {
         for name in ["begin again", "begin again in"] {
             let _ = self.store.unset(name);
         }
+        // This device may have heard that it was removed, but not have got around to it.
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            if self.heed_removals(&id).unwrap_or(false) {
+                return;
+            }
+        }
         // A device that is new here says so in each room its person is in.
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let l = self.places[&id].room.list().clone();
@@ -569,6 +578,11 @@ impl Node {
         if let Ok(Some(m)) = self.store.get::<crate::own::Mine>("me again") {
             let _ = self.keep("me", Some(&m));
             let _ = self.store.unset("me again");
+        }
+        // Whoever came back with the words has them.
+        if self.store.get("code used").ok().flatten() == Some(true) {
+            let _ = self.keep(CODE_SAVED, Some(&true));
+            let _ = self.store.unset("code used");
         }
         self.start_bots();
         self.start_program();

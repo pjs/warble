@@ -104,7 +104,9 @@ pub fn hooks() {
         // A package that is there may not have been checked, so nothing is installed without asking the book.
         let app = VelopackApp::build().set_auto_apply_on_startup(false);
         #[cfg(windows)]
-        let app = app.set_app_user_model_id(super::APP_ID);
+        let app = app
+            .set_app_user_model_id(super::APP_ID)
+            .on_before_uninstall_fast_callback(|_| super::login::before_uninstall());
         let mut app = app;
         app.run();
     }

@@ -886,8 +886,9 @@ impl Node {
         if !warble_crypto::codes::LinkSecret::is_code(code) {
             return Err("this isn't a code for a bot".into());
         }
-        if self.own_devices() < 2 && self.kept.safe() == crate::api::Safe::Unsaved {
-            return Err("save the recovery code first, because this is the only device you have".into());
+        // The code would be gone together with this device, or nobody could come back without it.
+        if self.kept.safe() == crate::api::Safe::Unsaved || self.own_devices() < 2 && !self.is_code_saved() {
+            return Err("save the recovery code first".into());
         }
         self.secrets()?;
         let me = self.me.device;

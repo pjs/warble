@@ -59,6 +59,8 @@ pub struct Calls {
     rings: HashMap<Hash, (Hash, Instant)>,
     /// Calls that this person turned down or let ring.
     refused: HashSet<Hash>,
+    /// The call that this device left last.
+    left: Option<Hash>,
     /// The chats where this person has just turned a call down, here or on another device.
     turned_down: HashMap<Hash, Instant>,
     seen: VecDeque<Hash>,
@@ -136,6 +138,9 @@ impl Node {
         let side = clean(&side, 32);
         if let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == room) {
             m.side = side;
+            if m.watching && !watching {
+                m.since = clock();
+            }
             m.watching = watching;
             self.voice_news(&room);
             return Ok(());
@@ -163,9 +168,11 @@ impl Node {
 
     /// The call that is going on in a room, the larger one if there are two.
     fn best_call(&self, room: &Hash) -> Option<Hash> {
-        let all =
-            self.places.get(room)?.beats.iter().filter(|(d, (_, t))| **d != self.me.device && t.elapsed() < STALE);
-        let all = all.filter_map(|(_, (b, _))| b.voice.as_ref());
+        let p = self.places.get(room)?;
+        let all = p.beats.iter().filter(|(d, (_, t))| **d != self.me.device && t.elapsed() < STALE);
+        // When one of two hangs up, the call is over for both, even if the other one hasn't said so yet.
+        let over = self.calls.left.filter(|_| p.is_direct());
+        let all = all.filter_map(|(_, (b, _))| b.voice.as_ref()).filter(|v| Some(v.call) != over);
         all.map(|v| (std::cmp::Reverse(v.size), v.call)).min().map(|(_, id)| id)
     }
 
@@ -180,6 +187,7 @@ impl Node {
 
     fn end_call(&mut self, wanted: bool) {
         let Some(mut m) = self.calls.mine.take() else { return };
+        self.calls.left = Some(m.call.id);
         if let Some(list) = self.list(&m.room) {
             m.call.leave(call_cx!(self, list));
             let room = m.room;
@@ -380,9 +388,11 @@ impl Node {
     pub fn on_voice_beat(&mut self, room: &Hash, from: Hash, b: &Beat) -> Res {
         self.set_routes();
         let who = self.known.get(&from).map(|k| k.person);
-        // This person is in voice on one device at a time.
+        // This person is in voice on one device at a time. Another one may show a stream meanwhile.
         if who == Some(self.me.id) {
             if let (Some(v), Some(m)) = (&b.voice, &self.calls.mine)
+                && !v.watching
+                && !m.watching
                 && v.since > m.since
             {
                 self.calls.mine.as_mut().expect("checked above").first = false;
@@ -571,8 +581,15 @@ impl Node {
             };
             let side = clean(&v.side, 32);
             match out.iter_mut().find(|(s, _)| *s == side) {
-                Some((_, l)) if l.iter().any(|x| x.who == who) => {}
-                Some((_, l)) => l.push(t),
+                Some((_, l)) => match l.iter_mut().find(|x| x.who == who) {
+                    // The device they talk on says more than one that only shows a stream.
+                    Some(x) if x.watching && !t.watching => {
+                        let more = std::mem::replace(x, t);
+                        x.watches.extend(more.watches);
+                    }
+                    Some(x) => x.watches.extend(t.watches),
+                    None => l.push(t),
+                },
                 None => out.push((side, vec![t])),
             }
         }

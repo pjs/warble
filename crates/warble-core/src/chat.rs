@@ -272,10 +272,11 @@ impl Node {
                     if self.looking == Some(*room) {
                         self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                         self.read_mark(room)?;
-                        let main = self.directs_beside(room).first().copied().unwrap_or(*room);
-                        if let Some(p) = self.places.get_mut(&main) {
-                            p.came = p.around.is_some();
-                        }
+                    }
+                    // Also while something else is in front of the chat, which is still at the same place afterwards.
+                    let main = self.directs_beside(room).first().copied().unwrap_or(*room);
+                    if let Some(p) = self.places.get_mut(&main) {
+                        p.came = p.around.is_some();
                     }
                 }
             }

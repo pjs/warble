@@ -57,6 +57,12 @@ fn kind(w: What) -> FileKind {
     }
 }
 
+/// Whether a file is a picture or a video, going by its name.
+fn looks(name: &str) -> bool {
+    let end = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase());
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "webm", "mov", "mkv"].contains(&&*end)
+}
+
 /// The small picture that goes along with a clip.
 fn still_of(k: &FileKind) -> &[u8] {
     if let FileKind::Clip { still, .. } = k { still } else { &[] }
@@ -193,10 +199,13 @@ impl Live {
                 self.send(Do::NewIdentity(hide(w)));
             }
             Cmd::Export { path, history, pass } => {
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
+                let t = a.toast(t!("Making the backup"));
+                (t.icon, t.until) = (Some("hard-drive"), None);
                 self.send(Do::Export { path, history, pass: pass.map(hide) });
             }
             Cmd::Restore { path, secret } => {
-                self.said.file = true;
+                (self.said.file, a.opening) = (true, true);
                 self.send(Do::Restore { path, secret: hide(secret) });
             }
             Cmd::Weigh => self.send(Do::Weigh),
@@ -509,8 +518,9 @@ impl Live {
         self.away(
             move || {
                 let kinds = known.into_iter().zip(&files);
-                let mut kinds: Vec<_> =
-                    kinds.map(|(k, f)| k.unwrap_or_else(|| kind(Pictures::probe(&opener, f)))).collect();
+                let mut kinds: Vec<_> = kinds
+                    .map(|(k, f)| k.unwrap_or_else(|| kind(Pictures::probe(&opener, f).unwrap_or_default())))
+                    .collect();
                 lighten(&opener, &mut kinds);
                 let all = files.into_iter().zip(kinds);
                 all.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect::<Vec<_>>()
@@ -540,8 +550,8 @@ impl Live {
                 let mut out = vec![];
                 for path in files.into_iter().filter(|f| f.is_file()).take(50) {
                     let size = path.metadata().map_or(0, |m| m.len());
-                    let k = kind(Pictures::probe(&opener, &path));
-                    let picture = match &k {
+                    let k = Pictures::probe(&opener, &path).map(kind);
+                    let picture = match k.as_ref().unwrap_or(&FileKind::Other) {
                         FileKind::Picture { .. } => {
                             let f = Plain::open(&path).ok();
                             f.and_then(|f| opener.look(&f, (480, 480), true).ok()).and_then(super::pictures::shown)
@@ -557,9 +567,17 @@ impl Live {
             },
             |l, a, files| {
                 let mut all = vec![];
+                let mut plain = false;
                 for (p, k) in files {
-                    l.probed.insert(p.path.clone(), k);
+                    match k {
+                        Some(k) => _ = l.probed.insert(p.path.clone(), k),
+                        // It is looked at again when it is sent.
+                        None => plain |= looks(&p.name),
+                    }
                     all.push(p);
+                }
+                if plain {
+                    a.toast(t!("Pictures and videos can’t be opened right now, so they may go out as plain files"));
                 }
                 a.attach(all);
                 a.asks.push(Ask::Focus("composer".into(), false));

@@ -487,7 +487,7 @@ fn a_second_device_and_its_removal() {
     w.agree_on(&[0, 1, 2], &["from the PC"]);
     w.say(2, "from the laptop");
     w.run(500);
-    let gone = DeviceGone { person: w.id(1), device: w.pcs[1].me.device, made: w.now };
+    let gone = DeviceGone { person: w.id(1), device: w.pcs[1].me.device, made: w.now, moved: false };
     let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Device, gone);
     let last = w.pcs[2].room.as_ref().unwrap().last_of(&[w.id(1)]).into_iter().find(|l| l.device == w.pcs[1].me.device);
     w.act(2, Act::DeviceGone { card, last });

@@ -79,7 +79,8 @@ impl Toml {
 }
 
 pub fn read_toml(dir: &Path) -> Result<Toml, String> {
-    let s = std::fs::read_to_string(dir.join(FILE)).map_err(|e| format!("bot.toml can't be read: {e}"))?;
+    let s = std::fs::read_to_string(dir.join(FILE))
+        .map_err(|e| format!("{} can't be read: {e}", dir.join(FILE).display()))?;
     parse_toml(&s)
 }
 

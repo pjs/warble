@@ -395,7 +395,9 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "deaf" => a.deaf = true,
         "micbad" => a.mic_blocked = true,
         "unplug" => {
-            a.unplugged("Headset (Arctis Nova)", true);
+            a.instead[0] = a.speakers.iter().find(|s| *s != "Headset (Arctis Nova)").cloned().unwrap_or_default();
+            let mic = a.device_name(true);
+            a.unplugged("Headset (Arctis Nova)", &mic, true);
         }
         "recon" => a.net = Net::Reconnecting,
         "nopath" => {
@@ -673,6 +675,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 names,
                 admin: name == "waitadm",
                 long: name == "waitlong",
+                strange: false,
             });
             a.ask_waiting(c);
         }
@@ -841,7 +844,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "export" => {
             settings(a, "recovery");
-            show(a, Dlg::export());
+            show(a, Dlg::Export { history: true, pass: None, see: false });
         }
         "import" => {
             settings(a, "recovery");

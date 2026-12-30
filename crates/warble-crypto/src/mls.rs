@@ -287,8 +287,10 @@ impl Group {
         Self::wrap(provider, group)
     }
 
-    /// Joins with a welcome. `check` sees who is in the group and the fingerprint, and says whether to go in.
+    /// Joins the group called `id` with a welcome. `check` sees who is in the group and the fingerprint, and says whether
+    /// to go in.
     pub fn join(
+        id: &[u8],
         ticket: Ticket,
         welcome: &[u8],
         devices: &dyn Devices,
@@ -310,6 +312,9 @@ impl Group {
             .map_err(failed)?;
         if staged.group_context().ciphersuite() != SUITE {
             return Err(Error::Refused("another cipher suite"));
+        }
+        if staged.group_context().group_id().as_slice() != id {
+            return Err(Error::Refused("another group"));
         }
         let members = staged
             .members()
@@ -627,7 +632,7 @@ mod tests {
         assert_eq!(package_device(t.package(), devices), Ok(new.id));
         let made = from.change(&by.key, &[t.package().to_vec()], &[], Some(&print)).unwrap();
         from.keep().unwrap();
-        let g = Group::join(t, &made.welcome.unwrap(), devices, |who, f| {
+        let g = Group::join(b"room", t, &made.welcome.unwrap(), devices, |who, f| {
             assert!(who.contains(&new.id) && who.contains(&by.id));
             assert_eq!(f, Some(print));
             Ok(())
@@ -786,7 +791,7 @@ mod tests {
         let r = gb.read_commit(&made.commit, &known);
         assert_eq!(r.err(), Some(Error::Refused("a device that is not on the list")));
         ga.drop_change().unwrap();
-        let r = Group::join(t, &made.welcome.unwrap(), &known, |_, _| Ok(()));
+        let r = Group::join(b"room", t, &made.welcome.unwrap(), &known, |_, _| Ok(()));
         assert!(r.is_err());
 
         // A proposal sent on its own isn't a commit, and one is never picked up from the side.
@@ -836,5 +841,16 @@ mod tests {
         assert_eq!(package_device(t.package(), &devices), Err(Error::Forged));
         assert_eq!(package_claim(t.package()), Ok(a.id));
         assert!(package_device(&b.key.credential, &devices).is_err());
+    }
+
+    /// A welcome only leads into the group that was asked for.
+    #[test]
+    fn a_welcome_to_another_group_is_refused() {
+        let ([a, b], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"other", Some(&list(1))).unwrap();
+        let t = Ticket::new(&b.key).unwrap();
+        let made = ga.change(&a.key, &[t.package().to_vec()], &[], Some(&list(2))).unwrap();
+        let r = Group::join(b"room", t, &made.welcome.unwrap(), &devices, |_, _| Ok(()));
+        assert_eq!(r.err(), Some(Error::Refused("another group")));
     }
 }

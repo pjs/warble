@@ -246,6 +246,7 @@ pub enum Dlg {
         id: Id,
     },
     RunAs,
+    StopBeingBot,
 }
 
 impl Dlg {
@@ -283,10 +284,6 @@ impl Dlg {
 
     pub fn link() -> Self {
         Self::LinkDevice { step: 0, words: false, digits: String::new() }
-    }
-
-    pub fn export() -> Self {
-        Self::Export { history: true, pass: None, see: false }
     }
 
     /// The names of the ways a stream can look.
@@ -383,6 +380,7 @@ impl Dlg {
             Self::BotLog { .. } => "bot-log",
             Self::BotGone { .. } => "bot-gone",
             Self::RunAs => "run-as",
+            Self::StopBeingBot => "stop-bot",
         }
     }
 }

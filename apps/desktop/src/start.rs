@@ -98,6 +98,14 @@ impl Notebook {
         if log::set_boxed_logger(Box::new(Self { file: Mutex::new(file), loud })).is_ok() {
             log::set_max_level(if loud { log::LevelFilter::Debug } else { log::LevelFilter::Info });
         }
+        // Without this, a part that stopped by mistake would leave no trace. The words of a panic may hold what someone
+        // wrote, so only the place in the code counts.
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+            log::error!("the thread {} stopped at {at}", std::thread::current().name().unwrap_or("without a name"));
+            before(info);
+        }));
     }
 }
 
@@ -190,7 +198,7 @@ pub fn run(args: &[String]) -> i32 {
     let dir = os::data_dir();
     let (quiet, link) = match read(args) {
         Want::Version => {
-            println!("{} {}", os::NAME, crate::app::VERSION);
+            println!("{} {}{}", os::NAME, crate::app::VERSION, crate::app::commit());
             return 0;
         }
         Want::Help => {
@@ -200,7 +208,8 @@ pub fn run(args: &[String]) -> i32 {
         Want::Talk(what) => return i32::from(!os::one::hand_over(&dir, &format!("talk {what}"))),
         Want::Quit => return i32::from(!os::one::hand_over(&dir, "quit")),
         Want::Bot(args) => {
-            let places = cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir] };
+            let places =
+                cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir], called: "warble bot" };
             return cli::run(args, &places);
         }
         Want::Open { quiet, link } => (quiet, link),
@@ -229,7 +238,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     Notebook::open(&dir);
-    log::info!("{} {} on {}", os::NAME, crate::app::VERSION, os::name());
+    log::info!("{} {}{} on {}", os::NAME, crate::app::VERSION, crate::app::commit(), os::name());
     if os::update::at_start(&dir, args) {
         log::info!("an update is being installed");
         return 0;

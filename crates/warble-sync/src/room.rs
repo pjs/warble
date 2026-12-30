@@ -1397,7 +1397,7 @@ impl Room {
         let list = self.members.list_at(&heads);
         let members = &self.members;
         let devices = |d: &Hash| members.device(d).map(|c| c.key.clone());
-        let joined = Group::join(wish.ticket, &bytes, &devices, |who, print| {
+        let joined = Group::join(&self.id.0, wish.ticket, &bytes, &devices, |who, print| {
             let allowed = list_devices(&list);
             if who.iter().all(|d| allowed.contains(d)) && print == Some(list.fingerprint()) {
                 Ok(())

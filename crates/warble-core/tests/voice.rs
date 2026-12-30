@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::Pc;
-use warble_core::api::{Notice, Showing};
+use warble_core::api::{Notice, Reach, Showing};
 use warble_core::media::{Frame, Kind, Sink};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
@@ -63,6 +63,7 @@ fn speak(from: &Pc, kind: Kind, to: &[&Arc<Ear>]) -> Vec<usize> {
     to.iter().map(good).collect()
 }
 
+#[track_caller]
 fn in_voice(p: &mut Pc, room: Hash, side: &str, who: &[Hash]) {
     p.until("they are in voice", |p| {
         let v = &p.rooms[&room].voice;
@@ -315,6 +316,27 @@ fn a_cut() {
     assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
 }
 
+/// She sees that they are in voice, but loses them before they can let her into the call.
+#[test]
+fn a_cut_on_the_way_in() {
+    let mut all = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids = all.each_ref().map(Pc::id);
+    let [a, b, c] = all.each_ref().map(device);
+    all[..2].iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[..2]));
+    [a, b].iter().for_each(|d| set_cut(*d, c, true));
+    all[2].until("she lost them", |p| ids[..2].iter().all(|w| !matches!(p.people[w].reach, Reach::Linked(..))));
+    all[2].send(Cmd::Voice { room, side: String::new() });
+    in_voice(&mut all[2], room, "", &ids[2..]);
+    [a, b].iter().for_each(|d| set_cut(*d, c, false));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+}
+
 /// Waits until exactly one of them passes the call on, and says which one.
 fn host(all: &[Pc; 3], what: &str, ok: &dyn Fn(usize) -> bool) -> usize {
     let until = Instant::now() + Duration::from_secs(20);
@@ -409,6 +431,8 @@ fn a_call() {
     assert!(speak(&alice, Kind::Voice, &[&eb])[0] > 90);
     assert!(speak(&bob, Kind::Voice, &[&ea])[0] > 90);
     alice.send(Cmd::LeaveVoice);
+    // She calls again at once, before he can say that he is out of it, too.
+    alice.send(Cmd::Call(b));
     bob.hear("it is over", |e| matches!(e, Event::InCall(None)).then_some(()));
     bob.until("the chat says how long it took", |p| {
         let call = |n: &Notice| matches!(n, Notice::Call { who, ms: Some(ms) } if *who == a && *ms > 3000);
@@ -417,7 +441,6 @@ fn a_call() {
     assert_eq!(bob.chats[&a].unread, unread, "he was in it");
 
     // This time nobody answers.
-    alice.send(Cmd::Call(b));
     bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
     bob.send(Cmd::PickUp { who: a, yes: false });
     alice.hear("he doesn't want to", |e| matches!(e, Event::Missed { out: true, .. }).then_some(()));

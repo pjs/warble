@@ -576,7 +576,7 @@ impl Live {
             // The first time, they line up below each other in the corner.
             let corner = At::Corner(16.0, 92.0 + i as f32 * 262.0);
             let spec = Spec {
-                title: format!("{} · Warble", a.name(u)),
+                title: format!("{} · Warble", a.name_here(u)),
                 size: size(s, (440.0, 248.0)),
                 min: (300.0, 169.0),
                 place: own(s).map_or(corner, |s| At::At(s.x, s.y)),
@@ -677,7 +677,9 @@ impl Program for App {
                     self.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
                     return;
                 }
-                if !self.prefs.background || self.view == View::Setup {
+                // A bot goes on in the background, and says so.
+                let bot = self.view == View::Setup && self.step == view::setup::Step::Running;
+                if !bot && (!self.prefs.background || self.view == View::Setup) {
                     self.leave();
                     self.quit = true;
                     return;
@@ -723,7 +725,7 @@ impl Program for App {
     fn focused(&mut self, window: &str, on: bool) {
         live!(self, l => {
             if on { l.focused.insert(window.to_owned()) } else { l.focused.remove(window) };
-            if on && self.view != View::Setup {
+            if on && (self.view != View::Setup || self.step == view::setup::Step::Running) {
                 l.follow_login(self);
             }
         });

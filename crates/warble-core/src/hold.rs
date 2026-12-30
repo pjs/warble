@@ -291,11 +291,19 @@ impl Node {
 
     /// Tells everyone in a direct message which bot holds them while this person is away.
     pub fn tell_holder(&mut self) -> Res {
-        let value = self.keeps.get::<Hash>("holds").map(|b| pack(&b));
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            if self.places[&id].is_direct() && self.places[&id].room.is_member(&self.me) {
-                self.say(&id, &What::Keep { name: "holds".into(), value: value.clone() })?;
-            }
+            self.tell_holder_to(&id)?;
+        }
+        Ok(())
+    }
+
+    /// The same for one direct message, which may be new.
+    pub fn tell_holder_to(&mut self, room: &Hash) -> Res {
+        let value = self.keeps.get::<Hash>("holds").map(|b| pack(&b));
+        let p = &self.places[room];
+        if p.is_direct() && p.room.is_member(&self.me) && (value.is_some() || self.holder(room, &self.me.id).is_some())
+        {
+            self.say(room, &What::Keep { name: "holds".into(), value })?;
         }
         Ok(())
     }
@@ -429,11 +437,14 @@ impl Node {
     }
 
     pub fn export(&mut self, path: PathBuf, history: bool, pass: Option<Zeroizing<String>>) -> Res {
-        let mut s = self.secrets()?;
-        if s.master.is_some() && pass.is_none() {
-            return Err("save the recovery code first, because only it opens the backup".into());
+        let s = self.secrets()?;
+        // The backup doesn't hold the code, so nobody would have it once this device is gone.
+        if s.master.is_some() {
+            return Err("save the recovery code first".into());
         }
-        s.master = None;
+        if pass.is_none() && !self.is_code_saved() {
+            return Err("nobody has the recovery code, so the backup needs a passphrase".into());
+        }
         let key: [u8; 32] = random();
         let lock = match &pass {
             Some(p) => Lock::Passphrase(vault::lock(p, FILE, &key, Cost::STANDARD)?),

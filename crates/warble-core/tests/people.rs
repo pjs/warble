@@ -4,8 +4,9 @@
 mod common;
 
 use common::Pc;
-use warble_core::api::{Linking, Opens, Safe};
+use warble_core::api::{Linking, Notice, Opens, Safe, Showing};
 use warble_core::{Cmd, Event};
+use warble_crypto::Hash;
 
 #[test]
 fn two_people_talk() {
@@ -167,8 +168,52 @@ fn a_second_device_knows_the_names() {
     let mut laptop = link(&mut bob, "Laptop");
     laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     laptop.until("it knows her too", knows);
+    // Only the first one can show his recovery code, and the laptop doesn't claim that he has it.
+    let me = |p: &Pc| p.me.as_ref().map(|m| (m.safe == Safe::Unsaved, m.code_saved));
+    assert_eq!((me(&bob), me(&laptop)), (Some((true, false)), Some((false, false))));
+    bob.send(Cmd::WordsSaved(None));
+    laptop.until("it knows that he has it now", |p| me(p) == Some((false, true)));
     let mut laptop = laptop.again();
     laptop.until("it still does", knows);
+}
+
+/// A device that only shows a stream isn't in the way of the one that someone talks on.
+#[test]
+fn watching_on_one_device_and_talking_on_another() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, false);
+    bob.join(&l);
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    let (a, b) = (alice.id(), bob.id());
+    alice.send(Cmd::Voice { room, side: String::new() });
+    alice.send(Cmd::Show(Some(Showing { layers: vec![(960, 540, 30, 1500)], ..Showing::default() })));
+    laptop.until("it sees the stream", |p| {
+        p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == a && t.shows.is_some())
+    });
+    laptop.send(Cmd::Watch { who: a, level: 0, plays: 0, on: true });
+    alice.until("someone watches", |p| p.core.media().watched()[0].on);
+    bob.send(Cmd::Voice { room, side: String::new() });
+    let talks = |p: &Pc| {
+        let all = &p.rooms[&room].voice;
+        all.iter().flat_map(|(_, t)| t).any(|t| t.who == b && !t.watching && t.watches.contains(&a))
+    };
+    for p in [&mut alice, &mut bob, &mut laptop] {
+        p.until("he talks and watches", talks);
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    for p in [&mut alice, &mut bob, &mut laptop] {
+        p.see();
+        assert!(talks(p), "{} sees that it stays like that", p.name);
+    }
+    assert!(alice.core.media().watched()[0].on);
+    // On the other hand, he talks on one of them at a time.
+    laptop.send(Cmd::Voice { room, side: String::new() });
+    bob.hear("he isn't in voice here any more", |e| matches!(e, Event::InCall(None)).then_some(()));
+    alice.until("he is there once", |p| p.rooms[&room].voice.iter().flat_map(|(_, t)| t).count() == 2);
 }
 
 /// Whoever was removed and comes back brings their other devices along.
@@ -244,6 +289,95 @@ fn coming_back_with_the_words() {
     back.say(room, "new PC, same me");
     let m = bob.reads(room, "new PC, same me");
     assert_eq!(m.who, id);
+}
+
+/// A lost PC comes back after its person went on with the recovery code on a new one and took it off the list. The new
+/// device has a list of its own that never had the lost one on it.
+#[test]
+fn a_lost_device_stays_out() {
+    common::log();
+    let (mut lost, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let room = lost.make_room("Lounge");
+    let l = lost.invite(room, true);
+    bob.join(&l);
+    let (words, id, device) = (words(&mut lost), lost.id(), lost.me.as_ref().unwrap().device);
+    let (name, dir) = lost.off();
+
+    let mut new = come_back(&words, id, room, &mut bob);
+    new.until("both are there", |p| p.me.as_ref().unwrap().devices.len() == 2);
+    new.send(Cmd::RemoveDevice(device));
+    new.until("only the new one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    let later = new.make_room("Made later");
+    let mut lost = Pc::at(&name, dir);
+    lost.until("it is signed out", |p| p.fresh);
+    assert!(!lost.rooms.contains_key(&later));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    new.say(room, "still me");
+    bob.reads(room, "still me");
+    assert_eq!(new.me.as_ref().unwrap().devices.len(), 1);
+}
+
+/// The same, but the lost PC first meets another device of the same person that hasn't heard of any of this.
+#[test]
+fn a_lost_device_beside_one_that_does_not_know() {
+    common::log();
+    let (mut lost, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let room = lost.make_room("Lounge");
+    let l = lost.invite(room, true);
+    bob.join(&l);
+    let mut laptop = link(&mut lost, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    laptop.say(room, "from the laptop");
+    lost.reads(room, "from the laptop");
+    let (words, id, device) = (words(&mut lost), lost.id(), lost.me.as_ref().unwrap().device);
+    let (lost, laptop) = (lost.off(), laptop.off());
+
+    let mut new = come_back(&words, id, room, &mut bob);
+    new.until("all three are there", |p| p.me.as_ref().unwrap().devices.len() == 3);
+    new.send(Cmd::RemoveDevice(device));
+    new.until("the lost one is off", |p| p.me.as_ref().unwrap().devices.len() == 2);
+    let gone = |n: &Notice| matches!(n, Notice::DeviceGone { .. });
+    bob.until("he knows, too", |p| p.chats[&room].msgs.iter().any(|m| m.notice.as_ref().is_some_and(gone)));
+    let (new, bob) = (new.off(), bob.off());
+
+    let (mut lost, mut laptop) = (Pc::at(&lost.0, lost.1), Pc::at(&laptop.0, laptop.1));
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    laptop.say(room, "nobody else is here");
+    lost.reads(room, "nobody else is here");
+
+    let mut bob = Pc::at(&bob.0, bob.1);
+    let mut new = Pc::at(&new.0, new.1);
+    lost.until("it is signed out", |p| p.fresh);
+    let all = |p: &Pc| p.me.as_ref().is_some_and(|m| m.devices.len() == 2 && m.devices.iter().all(|d| d.id != device));
+    laptop.until("the lost one is off", all);
+    new.until("the two know each other", all);
+    let later = new.make_room("Made later");
+    laptop.until("it has the new room", |p| p.rooms.get(&later).is_some_and(|r| r.ready));
+    laptop.say(room, "both are left");
+    bob.reads(room, "both are left");
+    new.reads(room, "both are left");
+    assert!(all(&new) && all(&laptop));
+}
+
+fn words(p: &mut Pc) -> String {
+    p.send(Cmd::Words);
+    let words = p.hear("24 words", |e| match e {
+        Event::Words(w) => Some(w.join(" ")),
+        _ => None,
+    });
+    p.send(Cmd::WordsSaved(None));
+    words
+}
+
+/// Someone signs in on a new PC with nothing but the recovery code.
+fn come_back(words: &str, id: Hash, room: Hash, friend: &mut Pc) -> Pc {
+    let mut new = Pc::new("New PC");
+    new.until("nobody is here", |p| p.fresh);
+    new.send(Cmd::Recover(common::secret(words)));
+    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id));
+    new.send(Cmd::Join { link: friend.invite(room, true), name: None });
+    new.until("the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    new
 }
 
 /// An old copy of the files is put back, for example with a disk image. The others know messages that this device doesn't

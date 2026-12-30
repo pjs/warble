@@ -202,7 +202,11 @@ async fn say<T: Serialize>(t: &mut Talk, x: &T) -> Res {
 }
 
 async fn hear<T: DeserializeOwned>(t: &mut Talk, most: usize, wait: Duration) -> Res<T> {
-    Ok(unpack(&t.hear(most, wait).await?)?)
+    let b = t.hear(most, wait).await?;
+    unpack(&b).map_err(|_| {
+        t.refuse();
+        Fail::Version
+    })
 }
 
 #[cfg(fuzzing)]
@@ -704,7 +708,12 @@ impl Node {
                         return;
                     }
                     Ok(None) => wait = 3.0,
-                    Err(e) => debug!("nobody let us in yet: {e}"),
+                    Err(e) => {
+                        debug!("nobody let us in yet: {e}");
+                        if matches!(e, Fail::Version) {
+                            jobs.run(|n| n.tell(Event::Joining(Joining::Strange)));
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs_f32(wait)).await;
                 wait = (wait * 1.5).min(60.0);
@@ -1383,7 +1392,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
             Ok(Some((t, state)))
         });
     }
-    let (mut good, mut state, mut fake, mut until) = (None, None, false, None);
+    let (mut good, mut state, mut fake, mut strange, mut until) = (None, None, false, false, None);
     loop {
         let next = match until {
             None => tries.join_next().await,
@@ -1408,7 +1417,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                 until.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1200));
             }
             Ok(Ok(None)) => fake = true,
-            Ok(Err(e)) => debug!("a door didn't open: {e}"),
+            Ok(Err(e)) => {
+                debug!("a door didn't open: {e}");
+                strange |= matches!(e, Fail::Version);
+            }
             Err(_) => {}
         }
     }
@@ -1421,7 +1433,11 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
         return Ok(state.map(no));
     }
     let Some(mut t) = good else {
-        return if fake { Ok(Some(Joining::Fake)) } else { Err("nobody answered".into()) };
+        return match (fake, strange) {
+            (true, _) => Ok(Some(Joining::Fake)),
+            (_, true) => Err(Fail::Version),
+            _ => Err("nobody answered".into()),
+        };
     };
     let (secret, room) = (l.secret, l.room);
     let asks = jobs.ask(move |n| {
@@ -1624,6 +1640,7 @@ fn finish(c: &Config, store: &Store, name: String, face: Pick) -> Res {
 fn recover(c: &Config, store: &Store, words: &str) -> Res {
     let m = Master::from_words(words)?;
     settle_in(c, store, m.person(), &Secrets::of(&m, false), m.copy().public())?;
+    store.set("code used", &true)?;
     // A friend may hold the rest. The key for it stays only until then.
     Ok(store.set("copy seed", &m.copy_seed().to_vec())?)
 }

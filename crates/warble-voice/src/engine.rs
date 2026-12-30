@@ -439,12 +439,14 @@ impl Keeper {
             names = card::all(&self.host);
         }
         if names != self.names {
+            tracing::debug!("there are {} microphones and {} speakers now", names.0.len(), names.1.len());
             // Windows says nothing to those who use a device that was switched off, and there is only silence.
             let is_gone = |now: &str, old: &[String], new: &[String]| {
                 let has = |l: &[String]| l.iter().any(|d| d == now);
                 has(old) && !has(new)
             };
             if self.mic.as_ref().is_some_and(|m| is_gone(&m.name, &self.names.0, &names.0)) {
+                tracing::debug!("the microphone in use is gone");
                 (self.mic, self.retry) = (None, None);
             }
             if self.speakers.as_ref().is_some_and(|p| is_gone(&p.name, &self.names.1, &names.1)) {
@@ -472,6 +474,12 @@ impl Keeper {
     fn note(&mut self, mic: bool, now: &str) {
         let (want, all) = if mic { (&self.set.mic, &self.names.0) } else { (&self.set.speakers, &self.names.1) };
         if let Some(n) = self.used[usize::from(!mic)].note(mic, want, all, now) {
+            let what = if mic { "microphone" } else { "speakers" };
+            match &n {
+                News::Unplugged { now, .. } if now.is_empty() => tracing::info!("there is no {what} left"),
+                News::Unplugged { .. } => tracing::info!("another {what} has to do for the one that is gone"),
+                _ => tracing::info!("the {what} is back"),
+            }
             self.tell(n);
         }
     }
@@ -507,6 +515,7 @@ impl Keeper {
         let mut ear = Ear::new(self.s.clone(), rx);
         match card::listen(&d, move |unit| ear.hear(unit), self.trouble(true)) {
             Ok(l) => {
+                tracing::debug!("the microphone listens");
                 self.set_blocked(false);
                 self.note(true, &l.name);
                 self.mic = Some(l);

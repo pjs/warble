@@ -291,7 +291,7 @@ fn a_backup_file() {
         _ => None,
     }));
     back.send(Cmd::Restore { path: file.clone(), secret: common::secret(&words) });
-    back.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == id));
+    back.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.code_saved));
     back.reads(room, "keep this");
     back.until("she is back in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     back.say(room, "from the new PC");
@@ -316,7 +316,14 @@ fn a_backup_file_while_signed_in() {
         _ => None,
     });
     let file = std::env::temp_dir().join(format!("warble-backup-{:x}", common::rand()));
-    alice.send(Cmd::Export { path: file.clone(), history: true, pass: Some(common::secret("a long enough one")) });
+    let export = || Cmd::Export { path: file.clone(), history: true, pass: Some(common::secret("a long enough one")) };
+    // The file doesn't hold the words, so nobody would have them once this PC is gone.
+    alice.send(export());
+    alice.hear("she has to save the words first", |e| matches!(e, Event::Refused(_)).then_some(()));
+    assert!(!alice.me.as_ref().unwrap().code_saved);
+    alice.send(Cmd::WordsSaved(None));
+    alice.until("they are saved", |p| p.me.as_ref().unwrap().code_saved);
+    alice.send(export());
     alice.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
     let open = |s: &str| Cmd::Restore { path: file.clone(), secret: common::secret(s) };
 
@@ -342,6 +349,7 @@ fn a_backup_file_while_signed_in() {
     back.until("nobody is here", |p| p.fresh);
     back.send(Cmd::Recover(common::secret(&words)));
     back.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == id));
+    back.until("she has the words, or she wouldn't be here", |p| p.me.as_ref().unwrap().code_saved);
     assert!(back.rooms.is_empty());
     back.send(open("a long enough one"));
     back.until("she is back in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
@@ -421,6 +429,15 @@ fn new_ones_while_reading_early_ones() {
     alice.send(Cmd::Newest(room));
     alice.reads(room, "are you there?");
     assert!(!alice.chats[&room].came);
+
+    // The same while another window is in front of it.
+    alice.send(Cmd::Around { chat: room, msg: early });
+    alice.until("it is there again", |p| !p.chats[&room].newest);
+    alice.send(Cmd::Look(None));
+    bob.say(room, "hello?");
+    alice.until("he wrote", |p| p.chats[&room].unread > 0);
+    alice.send(Cmd::Look(Some(room)));
+    alice.until("she sees that there is something new", |p| p.chats[&room].came);
 }
 
 #[test]

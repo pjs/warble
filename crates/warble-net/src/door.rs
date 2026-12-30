@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -27,6 +27,9 @@ const NEARBY: Duration = Duration::from_secs(3);
 
 /// How long someone who knocks waits for the DHT before they try without it.
 const DHT: Duration = Duration::from_secs(3);
+
+/// What a connection closes with when one side doesn't understand the other.
+const STRANGE: u32 = 3;
 
 /// A conversation with someone at a door. Whatever is said is up to the caller, who has to have it proven over
 /// [`Talk::exporter`].
@@ -53,12 +56,25 @@ impl Talk {
     }
 
     pub async fn say(&mut self, b: &[u8]) -> Result<()> {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_strange() && matches!(self.side, Side::Caller) {
+            return write_frame(&mut self.send, &[b, b"more"].concat()).await;
+        }
         write_frame(&mut self.send, b).await
     }
 
     /// The next thing they say. People may have to think, so the caller sets how long to wait.
     pub async fn hear(&mut self, most: usize, wait: Duration) -> Result<Vec<u8>> {
-        timeout(wait, read_frame(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)?
+        let r = timeout(wait, read_frame(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)?;
+        r.map_err(|e| match self.conn.close_reason() {
+            Some(ConnectionError::ApplicationClosed(c)) if c.error_code == STRANGE.into() => Error::Version,
+            _ => e,
+        })
+    }
+
+    /// Ends it because what they said makes no sense to this version. This has to stay the same in all versions.
+    pub fn refuse(&self) {
+        self.conn.close(STRANGE.into(), b"version");
     }
 
     /// Ends it once the other side has everything.

@@ -44,6 +44,8 @@ pub struct Filled {
     pub bot: String,
     /// Looks for your other device, or waits for you to approve the bot there.
     pub asking: bool,
+    /// It found the one that the bot's code is from, so now you have to approve it there.
+    pub found: bool,
     pub digits: String,
     pub backup: Option<(std::path::PathBuf, u64, String)>,
     /// Why it did not work.
@@ -265,7 +267,7 @@ pub fn setup(a: &App) -> El<App> {
                     .kid(div("f1 t2").kid(t!("Pick the .wbk file you saved")))
                     .kid(btn("s", t!("Choose file")).click(|a, _| a.pick_backup())),
             };
-            let off = !full(&f.words) || f.backup.is_none();
+            let off = !full(&f.words) || f.backup.is_none() || a.opening;
             let open = |a: &mut App| {
                 let Some((path, ..)) = a.filled.backup.clone() else { return };
                 let words = a.filled.words.join(" ");
@@ -276,7 +278,12 @@ pub fn setup(a: &App) -> El<App> {
                 true,
                 vec![
                     title(t!("Open your backup")),
-                    under(t!("Enter the recovery code you had when you made it."), 22.0),
+                    under(
+                        t!(
+                            "Enter the recovery code you had when you made it. If you chose a passphrase, pick the file and Warble asks for it."
+                        ),
+                        22.0,
+                    ),
                     file,
                     enter(
                         word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)),
@@ -291,6 +298,7 @@ pub fn setup(a: &App) -> El<App> {
                         .css("margin-top:28px")
                         .kid(back(Step::Back))
                         .kid(span("f1"))
+                        .kid(a.opening.then(|| span("spin").css("margin-right:12px")))
                         .kid(btn("p", t!("Open backup")).disabled(off).click(move |a, _| open(a))),
                 ],
             )
@@ -379,11 +387,16 @@ pub fn setup(a: &App) -> El<App> {
                         letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-");
                 });
             let foot = if f.asking {
-                waiting(t!("Approve this on your own {pc}", pc = pc)).css("margin-top:30px;gap:8px")
+                let what = if f.found {
+                    t!("Approve this on your own {pc}", pc = pc)
+                } else {
+                    t!("Looking for your own {pc}", pc = pc)
+                };
+                waiting(what).css("margin-top:30px;gap:8px")
             } else {
                 div("row").css("margin-top:30px;gap:8px").kid(back(Step::Back)).kid(span("f1")).kid(
                     btn("p", t!("Connect")).disabled(f.bot.len() < 14).click(|a, _| {
-                        a.filled.asking = true;
+                        (a.filled.asking, a.filled.found) = (true, false);
                         a.filled.wrong = None;
                         a.send(Cmd::RunBot(a.filled.bot.clone()));
                     }),
@@ -399,7 +412,14 @@ pub fn setup(a: &App) -> El<App> {
                         24.0,
                     ),
                     div("").kid(label("lab").kid(t!("Code"))).kid(field),
-                    wrong(a),
+                    // Nobody answers to a mistyped code, and looking for it takes as long as it takes.
+                    if f.asking && !f.found {
+                        let words =
+                            t!("Check that this is the code on your own {pc}, and leave it open there.", pc = pc);
+                        div("hint").css("margin-top:10px").kid(words)
+                    } else {
+                        wrong(a)
+                    },
                     foot,
                 ],
             )
@@ -430,8 +450,7 @@ pub fn setup(a: &App) -> El<App> {
                     div("row")
                         .css("margin-top:30px;gap:8px")
                         .kid(btn("g", t!("Use this {pc} myself", pc = pc)).css("margin-left:-12px").click(|a, c| {
-                            a.send(Cmd::StopBeingBot);
-                            a.setup_step(c, Step::Back);
+                            a.ask(c, Dlg::StopBeingBot);
                         }))
                         .kid(span("f1"))
                         .kid(btn("", t!("Show log")).click(move |a, c| a.ask(c, Dlg::BotLog { id: log.clone() }))),

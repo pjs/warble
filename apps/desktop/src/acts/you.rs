@@ -193,7 +193,7 @@ impl App {
     }
 
     pub fn done_recovery(&mut self) {
-        self.code_saved = true;
+        (self.code_saved, self.code_here) = (true, false);
         self.seed.clear();
         let back = match self.dlg.take() {
             Some(Dlg::Recovery { back, .. }) => back,
@@ -259,7 +259,7 @@ impl App {
 
     pub fn import(&mut self) {
         let Some(Dlg::Import { path, pass, .. }) = &self.dlg else { return };
-        if pass.trim().is_empty() {
+        if pass.trim().is_empty() || self.opening {
             return;
         }
         let cmd = Cmd::Restore { path: path.clone(), secret: pass.trim().to_owned() };

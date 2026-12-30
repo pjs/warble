@@ -636,6 +636,9 @@ pub struct MeView {
     pub status: String,
     pub until: Option<i64>,
     pub safe: Safe,
+    /// Somebody has written the recovery code down, on this device or another one. If not, and this isn't the device that
+    /// still holds it, nobody here can say what it is.
+    pub code_saved: bool,
     pub devices: Vec<DeviceView>,
     pub holds: Option<Hash>,
     /// Whether this PC is signed in as a bot, and whose.
@@ -672,6 +675,8 @@ pub struct DmInfo {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Joining {
     Looking,
+    /// Someone is there, but their Warble and this one don't understand each other. It goes on looking.
+    Strange,
     /// One of these has to let them in.
     Waiting(Vec<String>),
     In(Hash),

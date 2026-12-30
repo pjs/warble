@@ -46,6 +46,8 @@ pub enum Error {
     Nonsense,
     #[error("the other side couldn't prove who it is")]
     Stranger,
+    #[error("the other side uses a version of Warble that doesn't fit this one")]
+    Version,
     #[error("it took too long")]
     TooSlow,
     #[error(transparent)]
@@ -126,6 +128,7 @@ pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
 pub mod pretend {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use warble_crypto::Hash;
@@ -156,6 +159,17 @@ pub mod pretend {
     /// The link between them ends, and no new one comes about.
     pub fn set_cut(a: Hash, b: Hash, yes: bool) {
         set(&CUT, a, b, yes);
+    }
+
+    static STRANGE: AtomicBool = AtomicBool::new(false);
+
+    /// Whoever comes to a door says things that this version doesn't understand.
+    pub fn set_strange(yes: bool) {
+        STRANGE.store(yes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_strange() -> bool {
+        STRANGE.load(Ordering::Relaxed)
     }
 
     /// How much longer it seems to take between them.

@@ -16,6 +16,7 @@ use warble_sync::room::Room;
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
 use crate::node::{Node, clock, cx};
+use crate::own::CODE_SAVED;
 use crate::papers::{VERSION, Version};
 use crate::wire::{Beat, Signal};
 
@@ -348,10 +349,16 @@ impl Node {
             until: status.as_ref().and_then(|s| s.1),
             status: status.map(|s| s.0).unwrap_or_default(),
             safe: if self.account.bot.is_some() { Safe::Open } else { self.kept.safe() },
+            code_saved: self.is_code_saved(),
             devices: devices.collect(),
             holds: self.keeps.get("holds"),
             bot: self.account.bot,
         }
+    }
+
+    /// Whether this person has their recovery code on paper. The device that made it notes that for the others.
+    pub fn is_code_saved(&self) -> bool {
+        self.account.bot.is_some() || self.kept.safe() != Safe::Unsaved && self.keeps.get(CODE_SAVED).unwrap_or(false)
     }
 
     /// Which other devices of this person are there right now.
@@ -384,10 +391,15 @@ impl Node {
     }
 
     pub fn on_list(&mut self, id: &Hash) -> Res {
+        if self.heed_removals(id)? {
+            return Ok(());
+        }
         if *id == self.account.own {
             self.after_own_list()?;
         }
         let Some(p) = self.places.get_mut(id) else { return Ok(()) };
+        // This person's devices are shown from all rooms together.
+        self.dirty.me = true;
         let list = p.room.list().clone();
         let from = std::mem::replace(&mut p.events, list.events.len()).min(list.events.len());
         let direct = p.is_direct();
@@ -476,9 +488,7 @@ impl Node {
         }
         self.keep_dm(who)?;
         self.spread_profile(Some(&id))?;
-        if self.keeps.get::<Hash>("holds").is_some() {
-            self.tell_holder()?;
-        }
+        self.tell_holder_to(&id)?;
         Ok(id)
     }
 

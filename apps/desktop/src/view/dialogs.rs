@@ -26,7 +26,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Search(s) => super::search::search(a, s),
         Dlg::New { join, name, icon, link } => new(a, *join, name, icon, link),
         Dlg::JoinAs { door, name, face, step } => join_as(a, door, name, face, *step),
-        Dlg::Waiting { room, names, admin, long } => waiting(room, names, *admin, *long),
+        Dlg::Waiting { room, names, admin, long } => waiting(a, room, names, *admin, *long),
         Dlg::Invite { room, history, all, fresh } => invite(a, room, *history, *all, *fresh),
         Dlg::Side { room, side: of, name } => side(a, room, of.as_ref(), name),
         Dlg::Switch(to) => switch(a, Some(to), None),
@@ -69,6 +69,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::BotLog { id } => bots::log(a, id),
         Dlg::BotGone { id } => bots::gone(a, id),
         Dlg::RunAs => bots::run_as(a),
+        Dlg::StopBeingBot => bots::stop_being(a),
     };
     Some(e.key(d.name()))
 }
@@ -337,7 +338,9 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         )
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
     if step == 1 {
+        let strange = a.waiting.as_ref().is_some_and(|w| w.strange);
         return d
+            .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
             .foot(span("spin"))
             .foot(span("t2 f1").kid(t!("Looking for someone in the room")))
             .foot(btn("g", t!("Cancel")).click(|a, _| {
@@ -349,7 +352,13 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
     Foot::new().off(name.trim().is_empty()).ok(d, t!("Join room"), |a, _| a.join_room())
 }
 
-fn waiting(room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
+/// It goes on looking all the same, because they may update while it does.
+fn other_version() -> String {
+    t!("Someone is there, but their version of Warble doesn’t fit yours. Update Warble on both PCs.")
+}
+
+fn waiting(a: &App, room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
+    let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
     let title = if !admin {
         t!("Waiting for a member to let you in")
     } else if names.is_empty() {
@@ -358,7 +367,13 @@ fn waiting(room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
         t!("Waiting for {names} to let you in", names = either(names))
     };
     dialog(room, 420.0)
-        .sub(if admin { t!("An admin has to let you in.") } else { t!("Nobody from this room is online yet.") })
+        .sub(if admin {
+            t!("An admin has to let you in.")
+        } else if strange {
+            other_version()
+        } else {
+            t!("Nobody from this room is online yet.")
+        })
         .icon(door_face(room))
         .kid(
             div("box row").css("padding:14px 16px;gap:14px;margin-top:6px").kid(span("spin")).kid(
@@ -821,23 +836,20 @@ fn delete_message(a: &App, chat: &Id, msg: &Id) -> El<App> {
     })
 }
 
-/// Goes on to the next picture of a chat, or back to the one before.
+/// The next picture of the chat, or the one before.
+fn beside(a: &App, back: bool) -> Option<(Id, usize)> {
+    let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return None };
+    let all = a.chat(chat)?.msgs.iter().flat_map(|m| m.files.iter().enumerate().map(move |(i, f)| (&m.id, i, f)));
+    let shown = all.filter(|(.., f)| matches!(f, Att::Picture(f) if f.picture.is_some()));
+    let all: Vec<(&Id, usize)> = shown.map(|(m, i, _)| (m, i)).collect();
+    let now = all.iter().position(|(m, i)| *m == msg && i == at)?;
+    let to = if back { now.checked_sub(1)? } else { now + 1 };
+    all.get(to).map(|(m, i)| ((*m).clone(), *i))
+}
+
 fn turn_image(a: &mut App, back: bool) {
-    let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return };
-    let Some(c) = a.chat(chat) else { return };
-    let all: Vec<(&Id, usize)> = c
-        .msgs
-        .iter()
-        .flat_map(|m| m.files.iter().enumerate().map(move |(i, f)| (&m.id, i, f)))
-        .filter(|(.., f)| matches!(f, Att::Picture(f) if f.picture.is_some()))
-        .map(|(m, i, _)| (m, i))
-        .collect();
-    let Some(now) = all.iter().position(|(m, i)| *m == msg && i == at) else { return };
-    let to = if back { now.checked_sub(1) } else { Some(now + 1) };
-    let Some((m, i)) = to.and_then(|to| all.get(to)).map(|(m, i)| ((*m).clone(), *i)) else { return };
-    if let Some(Dlg::Image { msg, at, .. }) = &mut a.dlg {
-        (*msg, *at) = (m, i);
-    }
+    let Some(to) = beside(a, back) else { return };
+    dlg!(a, Dlg::Image { msg, at, .. } => (*msg, *at) = to);
 }
 
 fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
@@ -845,6 +857,18 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
     let Some(Att::Picture(f)) = m.files.get(at) else { return div("") };
     let (c, id) = (chat.clone(), msg.clone());
     let (w, h) = f.shape.unwrap_or((1280, 720));
+    let turn = |back: bool| {
+        let (icon, what) =
+            if back { ("chevron-left", t!("Previous picture")) } else { ("chevron-right", t!("Next picture")) };
+        let none = beside(a, back).is_none();
+        button("vb")
+            .disabled(none)
+            .label(what.clone())
+            .tip(what)
+            .kid(ic(icon, 18.0))
+            .click(move |a, _| turn_image(a, back))
+    };
+    let more = beside(a, true).is_some() || beside(a, false).is_some();
     let ratio = w as f32 / h.max(1) as f32;
     // As large as fits, whichever side is the tight one.
     let width = (a.size.0 * 0.86).min(1080.0).min((a.size.1 - 140.0) * ratio);
@@ -877,6 +901,7 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
                             .kid(" ")
                             .kid(span("").css("opacity:.65").kid(when::size(f.size))),
                     )
+                    .kids(more.then(|| [turn(true), turn(false)]).into_iter().flatten())
                     .kid(
                         button("vb")
                             .label(t!("Save"))
@@ -1623,7 +1648,8 @@ fn address() -> El<App> {
 }
 
 fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
-    let first = pass.is_none() && !a.code_saved;
+    let first = a.code_here && !a.code_saved;
+    let lost = !a.code_here && !a.code_saved;
     let weak = pass.is_some_and(|p| p.chars().count() < LONG);
     let opts = div("opts")
         .kid(
@@ -1637,16 +1663,19 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
                     dlg!(a, Dlg::Export { history, .. } => *history = on);
                 })),
         )
-        .kid(div("li").kid(div("lt").kid(div("").kid(t!("Unlock it with")))).kid(seg(
-            &pass.is_some(),
-            vec![(false, t!("Recovery code"), None), (true, t!("Passphrase"), None)],
-            t!("Unlock it with"),
-            |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(String::new)),
-        )));
+        .kid((!lost).then(|| {
+            div("li").kid(div("lt").kid(div("").kid(t!("Unlock it with")))).kid(seg(
+                &pass.is_some(),
+                vec![(false, t!("Recovery code"), None), (true, t!("Passphrase"), None)],
+                t!("Unlock it with"),
+                |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(String::new)),
+            ))
+        }));
     let d =
         dialog(t!("Export a backup"), 460.0).sub(t!("An encrypted file of your identity, rooms and people.")).kid(opts);
-    // A code nobody has written down can't open anything, so saving it comes first. Afterwards this comes back.
-    let d = if let Some(p) = pass {
+    // The backup doesn't hold the code, and one that nobody has written down can't open anything. So saving it comes first,
+    // and afterwards this comes back.
+    let d = if let Some(p) = pass.filter(|_| !first) {
         let hint = if p.is_empty() {
             t!("Four or more random words work well.")
         } else if weak {
@@ -1683,13 +1712,13 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
         )
     } else {
         d.kid(para("hint").key("code").kid(if first {
-            t!("You haven’t saved your recovery code yet. Save it first, or you won’t be able to open this file.")
+            t!("You haven’t saved your recovery code yet. Save it first, because the backup doesn’t contain it.")
         } else {
             t!("You’ll need your 24 words to open this file.")
         }))
     };
     let label = if first { t!("Save recovery code") } else { t!("Save file") };
-    Foot::new().off(weak).ok(d, label, move |a, c| {
+    Foot::new().off(weak && !first).ok(d, label, move |a, c| {
         if first {
             let back = a.dlg.clone();
             return a.ask(c, Dlg::recovery(back));
@@ -1735,7 +1764,8 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
             ))
             .kid(bad.then(|| div("hint badt").css("margin-top:6px").kid(t!("That doesn’t open this file.")))),
     );
-    Foot::new().off(pass.trim().is_empty()).ok(d, t!("Open backup"), |a, _| a.import())
+    let d = if a.opening { d.foot(span("spin")) } else { d };
+    Foot::new().off(pass.trim().is_empty() || a.opening).ok(d, t!("Open backup"), |a, _| a.import())
 }
 
 fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
@@ -1790,7 +1820,9 @@ fn old(a: &App, room: &Id) -> El<App> {
 }
 
 fn quit(a: &App) -> El<App> {
-    let text = if a.voice.is_some() || a.call.is_some() {
+    let text = if let (crate::app::View::Setup, Some((bot, _))) = (a.view, &a.filled.running) {
+        t!("{name} is offline until you open it again.", name = a.name(bot))
+    } else if a.voice.is_some() || a.call.is_some() {
         t!("You’ll leave voice, and friends can’t reach you until you open it again.")
     } else {
         t!("Friends can’t reach you until you open it again.")

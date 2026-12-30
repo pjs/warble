@@ -54,6 +54,8 @@ pub struct DeviceGone {
     pub person: Hash,
     pub device: Hash,
     pub made: i64,
+    /// The device itself goes on with a new key, so another copy of its files may do the same.
+    pub moved: bool,
 }
 
 /// A person vouches for a bot. A bot has keys of its own, and never gets more than its owner has.

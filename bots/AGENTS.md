@@ -155,6 +155,8 @@ Every action is a struct of the same name for `bot.act(…)`. `bot` can be clone
   bot, which doesn't stop it.
 - Text can have `**bold**`, `*italic*`, `` `code` ``, code blocks, `> quotes` and links. `@Name` mentions someone.
   Everything after 4,000 characters goes along as a file.
+- A room shows at most ten messages in ten seconds from everyone who writes, and from a bot as well. What comes faster
+  isn't lost but shows later, so put what belongs together into one message and edit it when something changes.
 - What people fill in has been checked already: numbers are within their limits and nothing that is needed is missing. A
   field without a default that is optional can be empty: `None`, `null`, or missing.
 - A time is the number of milliseconds since 1970, in UTC.

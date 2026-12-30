@@ -33,6 +33,11 @@ pub const VERSION: &str = match option_env!("WARBLE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+/// Which commit Warble Dev was built from, in brackets. Nobody needs that for a release, which has a tag of its own.
+pub fn commit() -> String {
+    option_env!("WARBLE_COMMIT").filter(|_| crate::os::DEV).map(|c| format!(" ({c})")).unwrap_or_default()
+}
+
 pub type Act = Handler<App>;
 
 pub fn act(f: impl Fn(&mut App, &mut Cx) + 'static) -> Act {
@@ -156,6 +161,8 @@ pub struct Waiting {
     pub admin: bool,
     /// It has been a day.
     pub long: bool,
+    /// Someone is there, but with a version of Warble that doesn't fit this one.
+    pub strange: bool,
 }
 
 /// Where an emoji goes once it is picked.
@@ -593,6 +600,12 @@ pub struct App {
     pub update: Update,
     /// The recovery code has been saved.
     pub code_saved: bool,
+    /// This device still holds the code, so it can show it.
+    pub code_here: bool,
+    /// A backup is being opened, which takes a while.
+    pub opening: bool,
+    /// What is used instead of the speakers and the microphone that are gone.
+    pub instead: [String; 2],
     pub code_later: bool,
     pub asks: Vec<Ask>,
 
@@ -809,6 +822,9 @@ impl Default for App {
             note: String::new(),
             update: Update::default(),
             code_saved: false,
+            code_here: true,
+            opening: false,
+            instead: Default::default(),
             code_later: false,
             asks: Vec::new(),
             dlg: None,

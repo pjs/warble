@@ -143,6 +143,19 @@ PC passes the sound along to everyone.
 </details>
 
 <details>
+<summary><b>How do I remove Warble?</b></summary>
+
+Uninstall it like any other app. Your identity, messages and files stay on your PC in case you come back. To remove them
+too, delete this folder afterwards. There is no other copy, so save your recovery code first if you want to keep your
+identity.
+
+- **Windows:** `%LocalAppData%\Warble`
+- **macOS:** `~/Library/Application Support/Warble`
+- **Linux:** `~/.local/share/warble`
+
+</details>
+
+<details>
 <summary><b>How does the encryption work?</b></summary>
 
 Each room is an encrypted group, using a published standard called [MLS](https://www.rfc-editor.org/rfc/rfc9420.html). The

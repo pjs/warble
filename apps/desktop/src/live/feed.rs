@@ -214,7 +214,8 @@ impl Live {
             Some(t) => t!("Until {time}", time = when::clock(t)),
             None => t!("Never"),
         };
-        a.code_saved = v.safe != api::Safe::Unsaved;
+        a.code_saved = v.code_saved;
+        a.code_here = v.safe == api::Safe::Unsaved;
         a.locked = v.safe == api::Safe::Passphrase;
         self.safe = v.safe;
         a.holder = v.holds.as_ref().map(|h| self.ids.person(h));
@@ -250,8 +251,16 @@ impl Live {
 
     // ---- rooms ----
 
+    /// Where a bot runs, that is all there is to say about its rooms.
+    pub fn count_rooms(&self, a: &mut App) {
+        if let Some((_, n)) = &mut a.filled.running {
+            *n = self.ids.rooms.len();
+        }
+    }
+
     pub fn on_room(&mut self, a: &mut App, v: &RoomView) {
         let new = self.ids.rooms.insert(v.id);
+        self.count_rooms(a);
         // The room itself takes the place of the line that waits for it.
         if v.out.is_none() && self.join.as_ref().and_then(|j| j.info.as_ref()).is_some_and(|i| i.room == v.id) {
             a.waiting = None;

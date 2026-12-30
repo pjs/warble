@@ -438,6 +438,7 @@ impl Node {
         match f(self) {
             Ok(()) => {}
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
+            Err(Fail::Version) => tracing::warn!("they use another version"),
             Err(Fail::Said(s)) => {
                 debug!("refused: {s}");
                 self.refused.push_back(s);
@@ -818,11 +819,14 @@ impl Node {
             }
             _ => false,
         };
-        if !(own || direct && !self.is_blocked(&from)) {
+        if !(own || direct && !self.is_blocked(&from)) || self.is_off(d) {
             return Ok(());
         }
         let r = Room::enter(cx!(self), changes)?;
         let id = self.add_place(r);
+        if self.heed_removals(&id)? {
+            return Ok(());
+        }
         if !self.places[&id].room.is_member(&self.me) {
             let card = self.me.card.clone();
             let _ = self.act(&id, Act::Device(Box::new(card)));
@@ -831,6 +835,7 @@ impl Node {
         if direct {
             self.keep_dm(&from)?;
             self.after_direct(&id, &from)?;
+            self.tell_holder_to(&id)?;
         } else if from == self.me.id && self.places[&id].kind == Kind::Own {
             self.join_own(&id)?;
         }

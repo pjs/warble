@@ -373,3 +373,42 @@ fn bots_in_voice() {
     assert_eq!(Some(m.who), listener.person);
     alice.until("the singer goes", |p| p.rooms[&room].voice.iter().map(|(_, l)| l.len()).sum::<usize>() == 2);
 }
+
+/// A bot holds what is said to its owner while they are away, also where the other one began to write.
+#[test]
+fn a_bot_holds_messages() {
+    common::log();
+    let mut hana = Pc::person("Hana");
+    let room = hana.make_room("Lab");
+    let link = hana.invite(room, false);
+    let mut finn = Pc::person("Finn");
+    finn.join(&link);
+    hana.send(Cmd::Bots(Do::Code { name: "Keeper".into(), rooms: vec![room] }));
+    let code = hana.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    let mut tower = Pc::new("Tower");
+    tower.until("nobody is here", |p| p.fresh);
+    tower.send(Cmd::RunBot(code));
+    hana.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    hana.send(Cmd::Bots(Do::Allow(true)));
+    tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Keeper"));
+    let (bot, her) = (tower.id(), hana.id());
+    finn.until("the bot is online", |p| p.people.get(&bot).is_some_and(|b| b.online));
+    hana.send(Cmd::HoldMessages(Some(bot)));
+    hana.until("it is chosen", |p| p.me.as_ref().is_some_and(|m| m.holds == Some(bot)));
+    finn.say(her, "hello");
+    hana.reads(finn.id(), "hello");
+    finn.until("she knows of it", |p| p.msg(her, "hello").is_some_and(|m| m.wait.is_none()));
+    let (name, dir) = hana.off();
+    finn.until("she is gone", |p| !p.people[&her].online);
+    finn.say(her, "are you there?");
+    finn.within(60, "the bot has it", |p| p.msg(her, "are you there?").is_some_and(|m| m.held.is_some()));
+    let him = finn.id();
+    drop(finn);
+    let mut hana = Pc::at(&name, dir);
+    hana.within(60, "it comes from the bot", |p| {
+        p.chats.get(&him).is_some_and(|c| c.msgs.iter().any(|m| m.text == "are you there?"))
+    });
+}

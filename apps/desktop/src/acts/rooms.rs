@@ -561,16 +561,21 @@ impl App {
 
     /// The headset went away in the middle of a call. Warble carries on with what is left, and says so until it is
     /// dismissed.
-    pub fn unplugged(&mut self, what: &str, mic: bool) {
-        self.speakers.retain(|s| s != what);
-        let speakers = self.speakers.first().cloned().unwrap_or_default();
-        let text = if mic {
-            let mic = self.device_name(true);
-            t!("Using {speakers} and {mic}", speakers = speakers, mic = mic)
-        } else {
-            t!("Using {speakers}", speakers = speakers)
+    pub fn unplugged(&mut self, was: &str, now: &str, mic: bool) {
+        if !mic {
+            self.speakers.retain(|s| s != was);
+        }
+        now.clone_into(&mut self.instead[usize::from(mic)]);
+        // A headset takes both along, one right after the other.
+        let (title, text) = match self.instead.each_ref().map(|s| &**s) {
+            ["", mic] => (t!("Microphone unplugged"), t!("Using {speakers}", speakers = mic)),
+            [speakers, ""] => (t!("Speakers unplugged"), t!("Using {speakers}", speakers = speakers)),
+            [speakers, mic] => {
+                (t!("Headset unplugged"), t!("Using {speakers} and {mic}", speakers = speakers, mic = mic))
+            }
         };
-        let t = self.toast(t!("Headset unplugged"));
+        self.toasts.retain(|t| t.icon != Some("headphone-off"));
+        let t = self.toast(title);
         t.more = text;
         t.icon = Some("headphone-off");
         t.until = None;

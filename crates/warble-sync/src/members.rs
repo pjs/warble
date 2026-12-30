@@ -411,6 +411,8 @@ pub struct List {
     pub emoji: BTreeMap<String, (FileRef, Hash)>,
     /// Where the chains of removed devices end (the first place that doesn't count), and since when.
     pub last: BTreeMap<Hash, (u64, i64)>,
+    /// The devices that their own person took off, and the change that says so. They never come back.
+    pub off: BTreeMap<Hash, Hash>,
     /// Whose messages were cleared, from when to when.
     pub cleared: Vec<(Hash, i64, i64)>,
     /// Identities that were replaced, and by which.
@@ -545,6 +547,14 @@ impl Members {
 
     pub fn get(&self, id: &Hash) -> Option<&SignedChange> {
         self.changes.get(id).map(|e| &e.signed)
+    }
+
+    /// The card in a change that takes a device off.
+    pub fn gone_card(&self, change: &Hash) -> Option<&Signed<DeviceGone>> {
+        match &self.get(change)?.change.act {
+            Act::DeviceGone { card, .. } => Some(card),
+            _ => None,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -995,7 +1005,7 @@ impl Members {
                     *old = card.clone();
                     return Ok(None);
                 }
-                if l.last.get(&id).is_some_and(|(_, at)| *at >= card.made) {
+                if l.off.contains_key(&id) || l.last.get(&id).is_some_and(|(_, at)| *at >= card.made) {
                     return Err("the device was removed");
                 }
                 // A bot runs on one machine at a time, so a new one takes the place of the old.
@@ -1011,10 +1021,19 @@ impl Members {
             Act::DeviceGone { card, last } => {
                 let g = &card.what;
                 let m = l.members.get_mut(&g.person).ok_or("nobody with that name is here")?;
-                m.devices.remove(&g.device).ok_or("no such device")?;
-                let place = last.as_ref().filter(|x| x.device == g.device).map_or(u64::MAX, |x| x.place + 1);
-                l.last.insert(g.device, (place, g.made.max(c.time)));
-                return Ok(Some(Did::DeviceGone { who: g.person, device: g.device }));
+                if m.devices.remove(&g.device).is_some() {
+                    let place = last.as_ref().filter(|x| x.device == g.device).map_or(u64::MAX, |x| x.place + 1);
+                    l.last.insert(g.device, (place, g.made.max(c.time)));
+                    l.off.insert(g.device, *h);
+                    return Ok(Some(Did::DeviceGone { who: g.person, device: g.device }));
+                }
+                // It isn't here, and now it can't come either. That it was removed counts more than that it moved on.
+                if l.off.get(&g.device).and_then(|h| self.gone_card(h)).is_some_and(|c| g.moved || !c.what.moved) {
+                    return Err("the device was removed");
+                }
+                l.last.entry(g.device).or_insert((0, g.made.max(c.time)));
+                l.off.insert(g.device, *h);
+                return Ok(None);
             }
             Act::Reset { reset, device } => {
                 if l.resets.contains_key(&reset.old) {
@@ -1586,12 +1605,35 @@ pub(crate) mod tests {
         let c = phone.make(&m, 21, Act::Device(Box::new(forged)));
         assert_eq!(m.add(c), Err(Bad::Forged));
 
-        let gone = DeviceGone { person: a.id(), device: a.dev(), made: 30 };
-        let card = Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, gone);
-        assert!(act(&mut m, &phone, 30, Act::DeviceGone { card, last: None }));
+        let off = |d: &Pal, moved| {
+            let gone = DeviceGone { person: a.id(), device: d.dev(), made: 30, moved };
+            Act::DeviceGone { card: Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, gone), last: None }
+        };
+        assert!(act(&mut m, &phone, 30, off(&a, false)));
         assert!(!act(&mut m, &a, 40, Act::Leave), "the removed device has no say");
         assert!(!act(&mut m, &a, 40, Act::Device(Box::new(a.card.clone()))), "nor can it come back by itself");
+        let mut newer = a.card.what.clone();
+        newer.made = 50;
+        let newer = Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, newer);
+        assert!(!act(&mut m, &phone, 51, Act::Device(Box::new(newer))), "nor with a newer card");
         assert_eq!(m.list().members[&a.id()].devices.len(), 1);
+
+        // One that never was here can be kept out, too, and at the same time as it comes in by itself.
+        let old = Pal::device(&a.master, &a.person);
+        let mut n = m.clone();
+        let c = old.make(&n, 60, Act::Device(Box::new(old.card.clone())));
+        assert_eq!(n.add_all(vec![c]).len(), 1);
+        assert!(act(&mut m, &phone, 61, off(&old, true)));
+        assert!(act(&mut m, &phone, 62, off(&old, false)), "being removed counts more than having moved on");
+        assert!(!act(&mut m, &phone, 63, off(&old, true)) && !act(&mut m, &phone, 63, off(&old, false)));
+        assert_eq!(m.list().events.len(), 4, "nobody needs to know");
+        let c = old.make(&m, 64, Act::Device(Box::new(old.card.clone())));
+        assert!(m.add_all(vec![c]).is_empty() || m.list().device(&old.dev()).is_none());
+        merge(&mut m, &mut n);
+        for l in [m.list(), n.list()] {
+            assert_eq!(l.members[&a.id()].devices.len(), 1);
+            assert!(l.off.contains_key(&old.dev()) && l.off.contains_key(&a.dev()));
+        }
     }
 
     #[test]

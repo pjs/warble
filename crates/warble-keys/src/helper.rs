@@ -208,7 +208,7 @@ fn hear(end: &AtomicBool, mut tell: impl FnMut(usize, bool)) -> Result<(), Error
     let mut b = [0; 1];
     while !end.load(Ordering::Relaxed) {
         pipe.read_exact(&mut b)?;
-        if b[0] != STILL_HERE {
+        if b[0] != STILL_HERE && !end.load(Ordering::Relaxed) {
             tell(usize::from(b[0] >> 1), b[0] & 1 != 0);
         }
     }

@@ -41,7 +41,10 @@ fn main() {
         None => start(),
         Some("bot") => {
             let s = Settings::load();
-            cli::run(args[1..].to_vec(), &cli::Places { bots: s.bots, data: vec![s.data] })
+            cli::run(
+                args[1..].to_vec(),
+                &cli::Places { bots: s.bots, data: vec![s.data], called: "warble-headless bot" },
+            )
         }
         Some("--version" | "-V") => {
             println!("Warble {}", env!("CARGO_PKG_VERSION"));
@@ -201,7 +204,7 @@ impl Watch {
             }
             Event::Linking(Linking::Wrong) => return self.want("This isn't a code for a bot."),
             Event::Linking(Linking::Failed) => {
-                return self.want("This code has expired. Make a new one in Warble.");
+                return self.want("This code has expired, or it wasn't approved on your PC. Make a new one.");
             }
             Event::Bots(Tell::Waiting) => say("Waiting for you to approve this on your PC"),
             Event::Bots(Tell::Log(line)) => say(&line),

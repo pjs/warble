@@ -770,6 +770,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .vid:hover .ov, .vid:focus-within .ov, .vid.show .ov { opacity: 1 }
 .vb { border-radius: var(--r2); color: #fff; font: 500 12.5px/18px var(--sans) }
 .vb:hover, .vb.on { background: rgba(255,255,255,.2) }
+.vb:disabled { opacity: .38; background: none }
 .vid .sl { --sc: #fff; width: 76px; --fill2: rgba(255,255,255,.32) }
 .vlab {
     position: absolute;

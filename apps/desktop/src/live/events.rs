@@ -39,9 +39,7 @@ impl Live {
                 self.on_me(a, &v);
                 self.system.look_nearby();
                 self.said.note = (a.me.note.clone(), a.me.clear.clone());
-                if v.bot.is_none() {
-                    self.follow_login(a);
-                }
+                self.follow_login(a);
             }
             Event::Person(v) => self.on_person(a, &v),
             Event::Room(v) => self.on_room(a, &v),
@@ -64,6 +62,7 @@ impl Live {
             }
             Event::Unlocked(yes) => a.wishes.push(act(move |a, c| a.unlocked(c, yes))),
             Event::NeedsLock => {
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 // The lock closed again in the meantime, so it asks once more and then does the same.
                 self.refused = self.last.take();
                 if let Some(again) = self.refused.take() {
@@ -165,9 +164,19 @@ impl Live {
             }
             Event::Notice(text) => self.system.notice(text, false),
             Event::Weighed(n) => a.history_size = n,
-            Event::Exported(true) => a.toast(t!("Backup saved")).icon = Some("circle-check"),
-            Event::Exported(false) => a.toast(t!("The backup couldn’t be saved")).icon = Some("circle-alert"),
-            Event::Restored(r) => self.on_restored(a, r),
+            Event::Exported(yes) => {
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
+                let (text, icon) = if yes {
+                    (t!("Backup saved"), "circle-check")
+                } else {
+                    (t!("The backup couldn’t be saved"), "circle-alert")
+                };
+                a.toast(text).icon = Some(icon);
+            }
+            Event::Restored(r) => {
+                a.opening = false;
+                self.on_restored(a, r);
+            }
             Event::RelayWorks(yes) => {
                 a.testing = false;
                 if yes {
@@ -183,6 +192,7 @@ impl Live {
             Event::Offered(yes) => a.offered(yes),
             Event::Refused(why) => {
                 self.renewing = false;
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 log::warn!("refused: {why}");
                 a.toast(plain(&why)).icon = Some("circle-alert");
             }
@@ -240,6 +250,7 @@ impl Live {
     fn on_room_gone(&mut self, a: &mut App, h: &Hash) {
         let id = self.ids.chat(h);
         self.ids.rooms.remove(h);
+        self.count_rooms(a);
         self.views.rooms.remove(h);
         self.views.chats.remove(&id);
         self.said.drafts.remove(&id);
@@ -418,10 +429,29 @@ impl Live {
         };
         match j {
             Joining::Looking => {
-                a.waiting = Some(Waiting { room: name, art: Art::Letter, names: vec![], admin: false, long: false });
+                a.waiting = Some(Waiting {
+                    room: name,
+                    art: Art::Letter,
+                    names: vec![],
+                    admin: false,
+                    long: false,
+                    strange: false,
+                });
+            }
+            Joining::Strange => {
+                if let Some(w) = &mut a.waiting {
+                    w.strange = true;
+                }
             }
             Joining::Waiting(names) => {
-                a.waiting = Some(Waiting { room: name.clone(), art: Art::Letter, names, admin: true, long: false });
+                a.waiting = Some(Waiting {
+                    room: name.clone(),
+                    art: Art::Letter,
+                    names,
+                    admin: true,
+                    long: false,
+                    strange: false,
+                });
                 if here {
                     a.wishes.push(act(App::ask_waiting));
                 }
@@ -664,7 +694,7 @@ impl Live {
                     self.send(Do::Bots(warble_core::bots::Do::Allow(false)));
                 }
             }
-            Tell::Waiting => a.filled.asking = true,
+            Tell::Waiting => (a.filled.asking, a.filled.found) = (true, true),
             Tell::Suggest { bot, command, param, text, options } => {
                 let bot = self.ids.person(&bot);
                 let Some(f) = a.form.as_mut().filter(|f| f.bot == bot && f.command.name == command) else { return };

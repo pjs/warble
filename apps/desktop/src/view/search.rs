@@ -173,7 +173,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
         _ => t!("Direct message"),
     };
     let from = |id: &Id, m: &Msg| {
-        let name = a.name(&m.who);
+        let name = a.name_in(&m.who, id);
         if one.is_some() || a.with(id).is_some() {
             name
         } else {
@@ -493,6 +493,7 @@ pub fn search(a: &App, s: &Search) -> El<App> {
             i += 1;
             let (into, go) = (h.into.clone(), h.on);
             let e = button("mi")
+                .role("option")
                 .key(h.key)
                 .cls_if(h.text.is_some(), "kmsg")
                 .cls_if(on, "hov")
@@ -552,7 +553,7 @@ pub fn search(a: &App, s: &Search) -> El<App> {
             .attr("id", "dialog")
             .kid(div("kq").kid(inside).kid(field).kid(ib("x", t!("Close")).click(|a, _| a.shut())))
             .kid(tabs)
-            .kid(div("ls sc").attr("id", "found").kids(list).kid(none))
+            .kid(div("ls sc").attr("id", "found").role("listbox").label(t!("Results")).kids(list).kid(none))
             .kid(foot)
             .on(On::Down, |_, _| {}),
     )

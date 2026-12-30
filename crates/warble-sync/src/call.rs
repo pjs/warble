@@ -81,6 +81,8 @@ pub struct Call {
     pub id: Hash,
     group: Option<Group>,
     ticket: Option<(Ticket, i64)>,
+    /// Since when it asks to come in.
+    asks_since: Option<i64>,
     /// Who is in it, the one who came first at the front.
     order: Vec<Hash>,
     heard: HashMap<Hash, i64>,
@@ -102,6 +104,7 @@ impl Call {
             id,
             group: None,
             ticket: None,
+            asks_since: None,
             order: vec![],
             heard: HashMap::new(),
             asks: HashMap::new(),
@@ -136,6 +139,7 @@ impl Call {
         let t = Ticket::new(&cx.me.member)?;
         let m = CallMsg::Ask { by: cx.me.device, time: cx.now, into, package: t.package().to_vec() };
         self.ticket = Some((t, cx.now));
+        self.asks_since.get_or_insert(cx.now);
         self.send(None, m);
         Ok(())
     }
@@ -279,7 +283,7 @@ impl Call {
         let Some((ticket, _)) = self.ticket.take() else { return };
         let list = cx.list;
         let keys = |d: &Hash| -> Option<Public> { list.device(d).map(|c| c.key.clone()) };
-        if let Ok(g) = Group::join(ticket, bytes, &keys, |_, print| match print {
+        if let Ok(g) = Group::join(&self.id.0, ticket, bytes, &keys, |_, print| match print {
             None => Ok(()),
             Some(_) => Err(warble_crypto::Error::Refused("this is not a call")),
         }) {
@@ -291,6 +295,7 @@ impl Call {
     /// The keys changed: notes who is in it now.
     fn now_in(&mut self, cx: CallCx, order: Vec<Hash>) {
         let Some(g) = &self.group else { return };
+        self.asks_since = None;
         let inside: Vec<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
         // The order is only a matter of whose turn it is, so what the group itself says about who is in it counts.
         let mut new: Vec<Hash> = order.into_iter().filter(|d| inside.contains(d)).collect();
@@ -315,6 +320,14 @@ impl Call {
 
     pub fn tick(&mut self, cx: CallCx) -> Result<()> {
         if self.group.is_none() {
+            // Nobody who could let it in is there any more, or none of them gets through. It goes on alone, so that others
+            // can come in here. Those who are in the same call by another way find each other as after any other split.
+            if self.asks_since.is_some_and(|t| cx.now - t > SILENT) {
+                self.group = Some(Group::create(&cx.me.member, &self.id.0, None)?);
+                self.ticket = None;
+                self.now_in(cx, vec![cx.me.device]);
+                return Ok(());
+            }
             if self.ticket.as_ref().is_none_or(|(_, t)| cx.now - t > 3000) {
                 self.ask(cx, None)?;
             }

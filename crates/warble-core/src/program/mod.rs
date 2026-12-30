@@ -91,6 +91,7 @@ pub struct Talks {
 fn text(e: Fail) -> String {
     match e {
         Fail::Locked => "Warble is locked".into(),
+        Fail::Version => "They use another version of Warble".into(),
         Fail::Said(s) => s,
     }
 }
@@ -276,6 +277,12 @@ impl Node {
         }
         let all = std::fs::read_dir(&self.bots_dir).into_iter().flatten().flatten().map(|e| e.path());
         let mut all: Vec<PathBuf> = all.filter(|d| is(d)).collect();
+        let folder = self.bots_dir.display().to_string();
+        if all.is_empty() && !self.talks.unsure {
+            self.talks.unsure = true;
+            let name = self.mine().name;
+            self.log_bot(&format!("There is no bot program in {folder}, so {name} only keeps its rooms going."));
+        }
         if all.len() < 2 {
             return all.pop();
         }
@@ -283,7 +290,6 @@ impl Node {
         let own = all.iter().find(|d| d.file_name().is_some_and(|n| crate::bots::slug(&n.to_string_lossy()) == name));
         if own.is_none() && !self.talks.unsure {
             self.talks.unsure = true;
-            let folder = self.bots_dir.display().to_string();
             self.log_bot(&format!("There are several bots in {folder}. Name the folder of this one {name}."));
         }
         own.cloned()
