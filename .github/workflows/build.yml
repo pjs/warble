@@ -2,7 +2,7 @@
 # Copyright (C) The Warble Contributors
 
 # Builds everything that a release is made of, and the list of it. Nothing here knows a key: signing happens elsewhere,
-# after this is done. A pull request that changes how Warble is packed tries it too.
+# after this is done. A pull request that changes how Warble is packed, or a library it uses, tries it too.
 name: Build
 
 on:
@@ -20,12 +20,15 @@ on:
         type: string
   pull_request:
     paths:
+      - .cargo/**
       - .github/release.py
       - .github/setup.sh
       - .github/workflows/build.yml
+      - Cargo.lock
       - apps/desktop/build.rs
       - apps/desktop/pack/**
       - docker/**
+      - vendor/**
 
 permissions:
   contents: read
@@ -52,8 +55,7 @@ jobs:
         include:
           - { name: Windows, os: windows-2025, channel: windows-x64, python: python }
           - { name: Windows on ARM, os: windows-11-arm, channel: windows-arm64, python: python }
-          # Any Mac can build for both kinds. Those with Intel's chips are the ones that GitHub has free.
-          - { name: macOS, os: macos-26-intel, channel: macos, python: python3 }
+          - { name: macOS, os: macos-26, channel: macos, python: python3 }
           - { name: Linux, os: ubuntu-24.04, channel: linux-x64, python: python3 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
