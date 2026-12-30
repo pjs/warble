@@ -56,8 +56,9 @@ use std::sync::{Arc, Mutex};
 
 pub use account::Machine;
 pub use api::{Cmd, Event};
-pub use files::{Reader, open_file, open_file_to};
+pub use files::{PASTED, Reader, open_file, open_file_to};
 pub use hold::asks_for_passphrase;
+pub use people::plain;
 use tokio::sync::mpsc;
 use warble_sync::room::RoomError;
 use warble_sync::store::{Store, StoreError};

@@ -213,6 +213,8 @@ pub struct Asked {
 #[derive(Debug)]
 pub enum News {
     Did(Box<Asked>),
+    /// It asked for something nobody can read: the number, if there is one, and why.
+    Unread(Option<i64>, String),
     /// Something for the log.
     Line(String),
     /// It ended, and how.
@@ -577,6 +579,8 @@ async fn read(mut from: impl tokio::io::AsyncBufRead + Unpin, tell: Tell, speaks
                 Err(e) => {
                     let start: String = s.chars().take(200).collect();
                     tell(News::Line(format!("Warble doesn't understand this: {start} ({e})")));
+                    let n = serde_json::from_str::<serde_json::Value>(s).ok().and_then(|v| v.get("n")?.as_i64());
+                    tell(News::Unread(n, format!("Warble doesn't understand it: {e}")));
                 }
             }
         } else if !s.is_empty() {

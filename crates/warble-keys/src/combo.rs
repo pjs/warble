@@ -82,6 +82,11 @@ impl Watch {
         self.down.drain().map(|i| (i, false)).collect()
     }
 
+    #[cfg(any(windows, test))]
+    pub fn is_idle(&self) -> bool {
+        self.down.is_empty()
+    }
+
     /// Whether the shortcut with this number does anything.
     #[cfg(any(windows, test))]
     pub fn wants(&self, i: usize) -> bool {

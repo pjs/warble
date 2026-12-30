@@ -16,6 +16,8 @@ use warble_sync::room::Me;
 
 struct World {
     now: i64,
+    /// How far the clock of each one is off.
+    off: Vec<i64>,
     pcs: Vec<Me>,
     list: List,
     calls: Vec<Option<Call>>,
@@ -57,11 +59,19 @@ impl World {
             };
             list.members.insert(p.id, m);
         }
-        Self { now: 1000, pcs, list, calls: (0..n).map(|_| None).collect(), cut: BTreeSet::new(), wire: vec![] }
+        Self {
+            now: 1000,
+            off: vec![0; n],
+            pcs,
+            list,
+            calls: (0..n).map(|_| None).collect(),
+            cut: BTreeSet::new(),
+            wire: vec![],
+        }
     }
 
     fn cx(&self, i: usize) -> CallCx<'_> {
-        CallCx { me: &self.pcs[i], list: &self.list, now: self.now }
+        CallCx { me: &self.pcs[i], list: &self.list, now: self.now + self.off[i] }
     }
 
     fn start(&mut self, i: usize) {
@@ -142,6 +152,20 @@ fn people_come_and_go() {
     w.run(2000);
     w.agree(&[1, 2, 3]);
     assert_ne!(old.key, w.calls[1].as_ref().unwrap().media().unwrap().1.key);
+}
+
+#[test]
+fn clocks_may_differ() {
+    let mut w = World::new(3);
+    w.off = vec![60_000, -90_000, 0];
+    w.start(0);
+    w.run(100);
+    w.join(1, 0);
+    w.run(500);
+    w.agree(&[0, 1]);
+    w.join(2, 0);
+    w.run(500);
+    w.agree(&[0, 1, 2]);
 }
 
 #[test]

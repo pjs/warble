@@ -132,6 +132,8 @@ pub enum Ask {
     Close,
     /// Brings the window to the front.
     Front,
+    /// Brings another window to the front.
+    Raise(String),
     MoveWindow,
     ResizeWindow(Edge),
     /// Opens a link in the browser.

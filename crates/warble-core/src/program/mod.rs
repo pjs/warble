@@ -47,6 +47,8 @@ pub use run::{FILE, Program, Toml, read_toml};
 
 /// Something a person does that waited for the bot this long has passed.
 const LATE: i64 = 3 * 60_000;
+/// Something this young has been written while the bot was there.
+const JUST_NOW: i64 = 10_000;
 
 /// How often a machine without a program looks for one.
 const LOOK: Duration = Duration::from_secs(5);
@@ -226,6 +228,15 @@ fn picture(b: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// What the buttons of a question say.
+fn buttons(l: &[String]) -> Res<Vec<String>> {
+    let l: Vec<String> = l.iter().take(25).map(|b| clean(b, 80)).collect();
+    if l.iter().any(String::is_empty) {
+        return Err("a button of the question has no words".into());
+    }
+    Ok(l)
+}
+
 /// A file of the bot, with what it is.
 fn attach(dir: &Path, path: &str) -> Res<Attach> {
     use std::io::Read;
@@ -380,6 +391,9 @@ impl Node {
     fn program_news(&mut self, news: News) {
         match news {
             News::Line(s) => self.log_bot(&s),
+            // The program may be waiting for an answer.
+            News::Unread(n, why) if n.is_some() => self.done(n, |d| d.error = Some(why)),
+            News::Unread(..) => {}
             News::Ended(how) => {
                 let Some(p) = &mut self.bots.program else { return };
                 let line = p.ended(&how);
@@ -442,15 +456,21 @@ impl Node {
                 self.done(n, |d| d.id = Some(who.hex()));
                 return Ok(());
             }
-            Action::Edit(a) => self.edit(&hash(&a.room)?, &hash(&a.message)?, a.text)?,
+            Action::Edit(a) => {
+                self.own_message(&a.room, &a.message)?;
+                self.edit(&hash(&a.room)?, &hash(&a.message)?, a.text)?;
+            }
             Action::Delete(a) => {
-                let room = self.room_of(&hash(&a.room)?, &hash(&a.message)?)?;
+                let room = self.own_message(&a.room, &a.message)?;
                 self.say(&room, &What::Delete { of: vec![hash(&a.message)?] })?;
             }
             Action::React(a) => {
                 let of = hash(&a.message)?;
-                let room = self.room_of(&hash(&a.room)?, &of)?;
-                self.say(&room, &What::React { of, emoji: clean(&a.emoji, 32), on: a.on })?;
+                let (room, emoji) = (self.room_of(&hash(&a.room)?, &of)?, clean(&a.emoji, 32));
+                if emoji.is_empty() {
+                    return Err("the reaction has no emoji".into());
+                }
+                self.say(&room, &What::React { of, emoji, on: a.on })?;
             }
             Action::Change(a) => self.program_changes(a)?,
             Action::Close(a) => {
@@ -523,6 +543,18 @@ impl Node {
         self.report();
     }
 
+    /// Where a message of this bot is. Nobody would take a change to someone else's.
+    fn own_message(&self, chat: &str, msg: &str) -> Res<Hash> {
+        let msg = hash(msg)?;
+        let room = self.room_of(&hash(chat)?, &msg)?;
+        let r = &self.places[&room].room;
+        let op = self.store.op(r.n, &msg)?.ok_or("there is no such message")?;
+        if r.person_of(&op.link.by).is_some_and(|w| w != self.me.id) {
+            return Err("the bot can only change its own messages".into());
+        }
+        Ok(room)
+    }
+
     /// The room behind the id of a chat, as the program knows it.
     fn room_named(&self, id: &str) -> Res<Hash> {
         Ok(self.chat_room(&hash(id)?).ok_or("the bot isn't in that room")?)
@@ -565,7 +597,7 @@ impl Node {
         let ask = Ask {
             title: clean(&a.title, 200),
             text: crate::chat::tidy(&a.text).chars().take(2000).collect(),
-            choices: a.buttons.iter().take(25).map(|b| clean(b, 80)).collect(),
+            choices: buttons(&a.buttons)?,
             fields: run::fields(&a.fields).map_err(|e| Fail::Said(format!("the question {e}")))?,
             only: a.to.iter().map(|p| hash(p)).collect::<Res<_>>()?,
             open: a.open,
@@ -630,7 +662,7 @@ impl Node {
         let ask = Ask {
             title: clean(&a.title, 200),
             text: crate::chat::tidy(&a.text).chars().take(2000).collect(),
-            choices: a.buttons.iter().take(25).map(|b| clean(b, 80)).collect(),
+            choices: buttons(&a.buttons)?,
             fields: run::fields(&a.fields).map_err(|e| Fail::Said(format!("the question {e}")))?,
             open: a.open,
             voice: a.voice,
@@ -812,11 +844,14 @@ impl Node {
         if self.places[room].kind == Kind::Own || member(who).is_some_and(|m| m.bot.is_some()) && !p.toml.hears_bots {
             return;
         }
-        if member(&self.me.id).is_none_or(|m| op.link.at.ms < m.joined) {
+        // What was said before it came in isn't for it. The clock of whoever let it in may be ahead, though, and what is
+        // only just written comes after that in any case.
+        let age = self.age(op);
+        if member(&self.me.id).is_none_or(|m| op.link.at.ms < m.joined && age > JUST_NOW) {
             return;
         }
         let commands = p.commands.clone();
-        let (at, late) = (op.link.at.ms, self.now - op.link.at.ms > LATE);
+        let (at, late) = (op.link.at.ms, age > LATE);
         let (here, by, id) = (self.chat_of(room).hex(), self.program_person(room, who), op.hash.hex());
         let person = |h: &Hash| member(h).map(|_| self.program_person(room, h));
         let e = match what {

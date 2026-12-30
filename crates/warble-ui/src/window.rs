@@ -229,6 +229,7 @@ struct Pane<P> {
     /// Whether there were holes in it last time.
     holes: bool,
     files: Vec<PathBuf>,
+    dropped: Vec<PathBuf>,
     cursor: Cursor,
     focused: bool,
     covered: bool,
@@ -430,6 +431,8 @@ struct Runner<P: Program> {
     clipboard: Option<arboard::Clipboard>,
     start: Instant,
     due: Option<f64>,
+    /// The window that had the keyboard before another one filled the screen.
+    under: Option<String>,
     icon: Option<winit::window::Icon>,
     /// What the desktop knows the windows by.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -463,6 +466,7 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         clipboard: None,
         start: Instant::now(),
         due: None,
+        under: None,
         icon,
         #[cfg(all(unix, not(target_os = "macos")))]
         names: (about.id, about.name),
@@ -505,6 +509,24 @@ fn veil(w: &Window, on: bool) {
     };
     if let Err(e) = r {
         log::warn!("a window can't be kept out of sight: {e}");
+    }
+}
+
+/// Puts a window in front of the others and gives it the keyboard.
+fn to_top(w: &Window) {
+    w.focus_window();
+    // One that has the keyboard already still lies behind another one that has just stopped to stay above everything.
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+        let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+        let of = HWND(h.hwnd.get() as *mut std::ffi::c_void);
+        // SAFETY: the window is open.
+        let r = unsafe { SetWindowPos(of, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        if let Err(e) = r {
+            log::warn!("a window can't be put in front: {e}");
+        }
     }
 }
 
@@ -778,6 +800,7 @@ impl<P: Program> Runner<P> {
             down: false,
             holes: false,
             files: Vec::new(),
+            dropped: Vec::new(),
             cursor: Cursor::Default,
             focused: false,
             covered: false,
@@ -820,6 +843,9 @@ impl<P: Program> Runner<P> {
                 self.program.focused(&name, false);
             }
         }
+        let keyboard = self.panes.iter().find(|(_, p)| p.focused).map(|(n, _)| n.clone());
+        // The window that should be in front once all of them are what they should be.
+        let mut front = None;
         for (name, spec) in want {
             let Some(p) = self.panes.get_mut(&name) else {
                 if let Err(e) = self.open(&name, spec, events) {
@@ -845,6 +871,13 @@ impl<P: Program> Runner<P> {
             }
             if was.full != now.full {
                 w.set_fullscreen(now.full.then_some(Fullscreen::Borderless(None)));
+                // Whoever filled the screen from another window is back in that one afterwards.
+                if now.full {
+                    self.under = keyboard.clone().filter(|n| *n != name);
+                    front = Some(name);
+                } else {
+                    front = self.under.take().filter(|_| keyboard.as_ref() == Some(&name));
+                }
             }
             #[cfg(target_os = "macos")]
             if let (Some(p), Some(look)) = (&p.blur, now.glass.filter(|_| was.glass != now.glass)) {
@@ -856,11 +889,16 @@ impl<P: Program> Runner<P> {
             if was.visible != now.visible {
                 w.set_visible(now.visible);
                 if now.visible {
-                    w.set_minimized(false);
-                    w.focus_window();
+                    if now.active {
+                        w.set_minimized(false);
+                        w.focus_window();
+                    }
                     p.ui.stale = true;
                 }
             }
+        }
+        if let Some(p) = front.and_then(|n| self.panes.get(&n)) {
+            to_top(&p.window);
         }
     }
 
@@ -1125,6 +1163,11 @@ impl<P: Program> Runner<P> {
                             && let Err(e) = to_front(&p.window, &t)
                         {
                             log::info!("the window stays where it is: {e}");
+                        }
+                    }
+                    Ask::Raise(n) => {
+                        if let Some(p) = self.panes.get(&n) {
+                            to_top(&p.window);
                         }
                     }
                     Ask::Maximize => p.window.set_maximized(!p.window.is_maximized()),
@@ -1476,9 +1519,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 self.refresh();
             }
             WindowEvent::DroppedFile(f) => {
+                // They come one by one, and belong together in the order they come in.
                 p.files.clear();
-                self.program.files_dropped(&name, vec![f]);
-                self.refresh();
+                p.dropped.push(f);
             }
             _ => {}
         }
@@ -1487,6 +1530,13 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let now = self.now();
+        for (name, p) in &mut self.panes {
+            if !p.dropped.is_empty() {
+                self.program.files_dropped(name, std::mem::take(&mut p.dropped));
+                p.ui.stale = true;
+                p.draw_soon();
+            }
+        }
         let mut c = Cx { now, ..Cx::default() };
         let due = self.program.tick(&mut c);
         self.due = due.next;

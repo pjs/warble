@@ -253,12 +253,14 @@ impl Node {
                     self.for_program(room, who, op, what);
                     return Ok(());
                 }
-                // Someone who is let in with history hasn't missed what was said before they came.
+                // Someone who is let in with history hasn't missed what was said before they came. The clock of whoever let
+                // them in may be ahead, but what is only just written wasn't said before that.
+                let new = self.age(op) < 10_000;
                 let since = self.list(room).and_then(|l| l.members.get(&self.me.id).map(|m| m.joined)).unwrap_or(0);
                 // What another device of yours has read before this one was linked isn't new here either.
                 let read =
                     || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
-                if op.link.at.ms < since || op.link.at.ms < self.me.card.what.made && read() {
+                if op.link.at.ms < since && !new || op.link.at.ms < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows <= self.now && !self.is_blocked(who) {
                     let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
@@ -466,7 +468,7 @@ impl Node {
             (v.draft, v.reply) = (text, re);
         }
         v.old = self.too_old(room)?;
-        v.moved = rooms.iter().any(|r| self.places[r].room.list().has_moved());
+        v.moved = rooms.iter().any(|r| self.places[r].room.has_moved());
         Ok(Some(v))
     }
 

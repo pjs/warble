@@ -678,7 +678,11 @@ pub enum Joining {
     /// Someone is there, but their Warble and this one don't understand each other. It goes on looking.
     Strange,
     /// One of these has to let them in.
-    Waiting(Vec<String>),
+    Waiting {
+        names: Vec<String>,
+        /// When this person asked to come in.
+        since: i64,
+    },
     In(Hash),
     Off,
     Expired,
@@ -793,7 +797,9 @@ pub enum Event {
         number: String,
     },
     Bots(crate::bots::Tell),
-    /// Something was refused, and why.
+    /// What is stored here can't be opened at all, so nothing runs. Why is in the log.
+    CantStart,
+    /// Something was refused, and why. These words are for the log.
     Refused(String),
     /// Whether the words were the right ones to offer a room to someone else.
     Offered(bool),

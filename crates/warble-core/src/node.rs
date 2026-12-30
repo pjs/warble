@@ -240,7 +240,7 @@ pub async fn run(
             }
             Err(e) => {
                 warn!("the account can't be read: {e}");
-                let _ = out.send(Event::Refused(e.to_string()));
+                let _ = out.send(Event::CantStart);
                 break;
             }
         }
@@ -256,7 +256,7 @@ pub async fn run(
             }
             Err(e) => {
                 warn!("the core couldn't start: {e}");
-                let _ = out.send(Event::Refused(e.to_string()));
+                let _ = out.send(Event::CantStart);
                 break;
             }
         }
@@ -383,6 +383,9 @@ impl Node {
             n.tell(Event::CantOpen(closed));
         }
         n.load_keeps()?;
+        for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
+            n.hub.hush(&who, true);
+        }
         n.load_doors()?;
         n.bring_to_life();
         for id in n.places.keys() {
@@ -647,13 +650,15 @@ impl Node {
                 self.on_link_for_bots(&d);
                 self.on_way();
             }
-            E::Down(d) => {
+            E::Down(d, left) => {
                 let cx = cx!(self);
                 for p in self.places.values_mut() {
                     p.room.link_down(cx, &d);
                 }
                 self.hub.linked(&d, false);
                 if let Some(h) = self.heard.get_mut(&d) {
+                    // What it said about that in a room may have been for keys that this device doesn't have yet.
+                    h.bye |= left;
                     h.lost = !h.bye;
                 }
                 self.files_lost(&d);
@@ -667,6 +672,7 @@ impl Node {
             }
             E::Asked(d, what, r) => self.on_asked(&d, &what, r),
             E::Way(d, _) => {
+                self.say_seen(&d);
                 self.dirty_person_of(&d);
                 self.on_way();
             }

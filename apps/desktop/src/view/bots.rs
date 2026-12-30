@@ -255,6 +255,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     let (icon, about) = match &q.closed {
         Some(why) => ("lock", why.clone()),
         None if q.only => ("eye-off", t!("Only you see this. Your answer goes to {name}’s bot.", name = own)),
+        None if !q.open => ("eye-off", t!("Your answer goes to {name}’s bot. Nobody else sees it.", name = own)),
         None => ("eye", t!("Everyone here sees the answers.")),
     };
     let voice = q.voice.clone().filter(|_| !shut).map(|r| {

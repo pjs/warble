@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::codecs::{gif::GifDecoder, jpeg::JpegEncoder, png::PngDecoder, webp::WebPDecoder};
 use image::metadata::Orientation;
@@ -35,6 +35,10 @@ const MOVING: u64 = if cfg!(fuzzing) { SLOW } else { 120_000_000 };
 
 /// Pixels that all frames have together at their own size. Shown small, a tiny file could otherwise go on for minutes.
 const WORK: u64 = if cfg!(fuzzing) { SLOW } else { 600_000_000 };
+
+/// After this long, a moving picture has to do with the frames that are there. A helper that takes much longer is ended,
+/// and then a slow computer would show nothing at all.
+const LONG: Duration = Duration::from_secs(8);
 
 /// Looking for mistakes with junk data makes everything a hundred times slower.
 const SLOW: u64 = 10_000_000;
@@ -297,6 +301,7 @@ fn look(host: &Host, size: u64, fit: (u32, u32), most: u64) -> Res<()> {
         host.say(&Say::Image { width: i.width(), height: i.height(), ms, rgba: i.into_raw() }).map(|()| n)
     };
     let (mut sent, mut count, mut work) = (0, 0, 0);
+    let began = Instant::now();
     let mut held = None;
     for f in frames(&b, f, pixels).into_iter().flatten().map_while(Result::ok) {
         let (n, by) = f.delay().numer_denom_ms();
@@ -308,7 +313,7 @@ fn look(host: &Host, size: u64, fit: (u32, u32), most: u64) -> Res<()> {
             count += 1;
         }
         work += pixels;
-        if sent > MOVING || work > WORK {
+        if sent > MOVING || work > WORK || began.elapsed() > LONG {
             break;
         }
     }

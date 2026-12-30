@@ -101,7 +101,8 @@ impl App {
             self.shut();
             return self.go(&id);
         }
-        let name = self.name(ME);
+        // After signing in with nothing but the recovery code, nobody knows yet what you are called.
+        let name = Some(self.name(ME)).filter(|n| *n != t!("Someone")).unwrap_or_default();
         self.ask(c, Dlg::JoinAs { door, name, face: self.my_face.clone(), step: 0 });
     }
 
@@ -118,7 +119,7 @@ impl App {
     /// Shows who has to let you into the room you wait for.
     pub fn ask_waiting(&mut self, c: &mut Cx) {
         let Some(w) = self.waiting.clone() else { return };
-        self.ask(c, Dlg::Waiting { room: w.room, names: w.names, admin: w.admin, long: w.long });
+        self.ask(c, Dlg::Waiting { room: w.room, names: w.names, admin: w.admin });
     }
 
     // ---- invites ----

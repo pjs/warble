@@ -159,8 +159,8 @@ pub struct Waiting {
     /// Who can let you in.
     pub names: Vec<String>,
     pub admin: bool,
-    /// It has been a day.
-    pub long: bool,
+    /// When you asked to come in, once it is known.
+    pub since: Option<i64>,
     /// Someone is there, but with a version of Warble that doesn't fit this one.
     pub strange: bool,
 }
@@ -943,6 +943,14 @@ impl App {
 
     pub fn name(&self, who: &str) -> String {
         self.person(who).name.clone()
+    }
+
+    /// Someone you know already whose name a stranger's could be mistaken for.
+    pub fn namesake(&self, stranger: &Id) -> Option<String> {
+        let name = warble_core::plain(&self.name(stranger));
+        let known = |u: &Id| &**u != ME && u != stranger && !self.requests.contains(u);
+        let mut all = self.people.iter().filter(|(u, p)| known(u) && warble_core::plain(&p.name) == name);
+        all.next().filter(|_| !name.is_empty()).map(|(_, p)| p.name.clone())
     }
 
     /// Someone's name in a room, where they may have a different one.

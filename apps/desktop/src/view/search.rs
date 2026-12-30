@@ -187,8 +187,8 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             .take(if one.is_some() || !all { 50 } else { 6 })
             .map(|(id, m)| Hit {
                 key: format!("{id} {}", m.id),
-                face: super::art::face(a, &m.who, 28.0),
-                title: vec![a.name(&m.who).into_kid()],
+                face: super::art::face_in(a, &m.who, id, 28.0),
+                title: vec![a.name_in(&m.who, id).into_kid()],
                 bot: None,
                 into: None,
                 text: Some((mark(&format::plain(&m.text), &want), place(id, m), time(a, m.at))),

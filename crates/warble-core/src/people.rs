@@ -12,6 +12,7 @@ use warble_net::Here;
 use warble_sync::log::{Moment, Profile};
 use warble_sync::members::{Act, Did, Icon, Kind, Role};
 use warble_sync::room::Room;
+use warble_sync::store::Op;
 
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
@@ -154,6 +155,13 @@ impl Node {
     // ---- the clock ----
 
     /// Compares this PC's clock with the friends', one of each person.
+    /// How many milliseconds ago something was written. The clock of whoever wrote it may be off, and once their device
+    /// was heard from, it is known by how much.
+    pub fn age(&self, op: &Op) -> i64 {
+        let off = self.heard.get(&op.link.by).and_then(|h| h.clock);
+        off.map_or(self.now, |off| clock() + off) - op.link.at.ms
+    }
+
     fn check_clock(&mut self) {
         let mut each: HashMap<Hash, i64> = HashMap::new();
         for (d, h) in &self.heard {
@@ -232,7 +240,7 @@ impl Node {
         let p = self.profile(who, None);
         let mut v = PersonView {
             id: *who,
-            name: self.name_of(who),
+            name: p.as_ref().map(|p| clean(&p.name, 32)).unwrap_or_default(),
             face: p.map_or(Icon::Letter, |p| p.face),
             online: self.is_online(who),
             seen: self.store.get(&format!("seen {}", who.hex())).ok().flatten().unwrap_or(0),
@@ -406,7 +414,7 @@ impl Node {
         for e in &list.events[from..] {
             match &e.did {
                 // A reset counts everywhere this person is known, so it is passed on.
-                Did::Reset { old, new: _ } => self.pass_reset_on(id, old)?,
+                Did::Reset { old, new } => self.pass_reset_on(id, old, new)?,
                 Did::Removed { who, .. } => self.after_removal(id, who)?,
                 Did::Unlocked { who, .. } if *who == self.me.id => {
                     let cx = cx!(self);
@@ -427,7 +435,8 @@ impl Node {
         Ok(())
     }
 
-    fn pass_reset_on(&mut self, from: &Hash, old: &Hash) -> Res {
+    fn pass_reset_on(&mut self, from: &Hash, old: &Hash, new: &Hash) -> Res {
+        self.treat_alike(old, new)?;
         let Some(change) = self.places[from].room.members().reset_of(old).cloned() else { return Ok(()) };
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let l = self.places[&id].room.list();
@@ -437,6 +446,30 @@ impl Node {
         }
         // They have to be checked again, because someone else may be behind it.
         self.keep::<bool>(&format!("verified/{}", old.hex()), None)
+    }
+
+    /// Someone with a new recovery code is still the same person, so whatever was set for them goes on. What was set for
+    /// the new one since then stays.
+    fn treat_alike(&mut self, old: &Hash, new: &Hash) -> Res {
+        let block = |w: &Hash| format!("block/{}", w.hex());
+        if self.keeps.get(&block(old)) == Some(true) && !self.keeps.was_set(&block(new)) {
+            self.keep(&block(new), Some(&true))?;
+        }
+        let name = |what: &str, w: &Hash| format!("{what} {}", w.hex());
+        if let Some(percent) = self.store.get::<u32>(&name("volume", old))?
+            && self.store.get::<u32>(&name("volume", new))?.is_none()
+        {
+            self.store.set(&name("volume", new), &percent)?;
+            self.hub.volume(new, percent);
+        }
+        if let Some(yes) = self.store.get::<bool>(&name("hush", old))?
+            && self.store.get::<bool>(&name("hush", new))?.is_none()
+        {
+            self.store.set(&name("hush", new), &yes)?;
+            self.hub.hush(new, yes || self.is_blocked(new));
+        }
+        self.dirty.people.insert(*new);
+        Ok(())
     }
 
     pub fn on_signal(&mut self, room: &Hash, from: Hash, s: Signal, signed: bool) -> Res {

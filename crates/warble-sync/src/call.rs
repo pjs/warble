@@ -76,6 +76,14 @@ const QUIET: i64 = 3000;
 const BEAT: i64 = 1500;
 const TURN: i64 = 1000;
 
+/// Someone who wants to come into a call.
+struct Ask {
+    /// When they asked, by their own clock, which may be wrong. It only tells which of their questions is the last one.
+    time: i64,
+    came: i64,
+    package: Vec<u8>,
+}
+
 pub struct Call {
     /// A random name. If two start at once, the lower one wins.
     pub id: Hash,
@@ -86,7 +94,7 @@ pub struct Call {
     /// Who is in it, the one who came first at the front.
     order: Vec<Hash>,
     heard: HashMap<Hash, i64>,
-    asks: HashMap<Hash, (i64, Vec<u8>)>,
+    asks: HashMap<Hash, Ask>,
     gone: HashSet<Hash>,
     due: Option<i64>,
     beat: i64,
@@ -216,9 +224,9 @@ impl Call {
                 if into.is_some_and(|e| !self.epochs.contains(&e)) {
                     return Ok(());
                 }
-                let newer = self.asks.get(&by).is_none_or(|(t, _)| time > *t);
+                let newer = self.asks.get(&by).is_none_or(|a| time > a.time);
                 if by != cx.me.device && newer && cx.list.device(&by).is_some() {
-                    self.asks.insert(by, (time, package));
+                    self.asks.insert(by, Ask { time, came: cx.now, package });
                     self.gone.remove(&by);
                     self.heard.insert(by, cx.now);
                     self.due.get_or_insert(cx.now);
@@ -345,7 +353,7 @@ impl Call {
             *d != me && (self.gone.contains(d) || silent || cx.list.device(d).is_none())
         };
         let remove: Vec<Hash> = self.order.iter().filter(|d| dead(d)).copied().collect();
-        self.asks.retain(|d, (t, _)| cx.list.device(d).is_some() && cx.now - *t < 30_000);
+        self.asks.retain(|d, a| cx.list.device(d).is_some() && cx.now - a.came < 30_000);
         if remove.is_empty() && self.asks.is_empty() {
             self.due = None;
             return Ok(());
@@ -363,7 +371,7 @@ impl Call {
         let list = cx.list;
         let keys = |d: &Hash| -> Option<Public> { list.device(d).map(|c| c.key.clone()) };
         let mut add = vec![];
-        for (d, (_, p)) in std::mem::take(&mut self.asks) {
+        for (d, Ask { package: p, .. }) in std::mem::take(&mut self.asks) {
             if matches!(package_device(&p, &keys), Ok(x) if x == d) {
                 // One who lost their keys comes in anew.
                 if self.order.contains(&d) && !remove.contains(&d) {

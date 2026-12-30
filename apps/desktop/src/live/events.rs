@@ -24,10 +24,37 @@ use crate::os::{self, Note};
 use crate::view::setup::Step;
 use crate::{dlg, t, when};
 
-/// What a refused thing is called on the screen.
+/// Says on the screen why something didn't work. The core's own words are for the log.
 fn plain(why: &str) -> String {
-    let mut c = why.trim().trim_end_matches('.').chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    let has = |l: &[&str]| l.iter().any(|w| why.contains(w));
+    let (full, shut) =
+        if cfg!(windows) { ("(os error 112)", "(os error 5)") } else { ("(os error 28)", "(os error 13)") };
+    if has(&["enough free space", "disk is full", full]) {
+        t!("There isn’t enough free space on this disk")
+    } else if has(&[shut]) {
+        t!("Warble isn’t allowed to use that file or folder")
+    } else if has(&["the file changed while"]) {
+        t!("The file changed while Warble was reading it")
+    } else if has(&["an admin removed this bot"]) {
+        t!("An admin removed this bot, so only an admin can let it back in")
+    } else if has(&["you share no room with them"]) {
+        t!("You don’t share a room with them any more")
+    } else {
+        t!("That didn’t work")
+    }
+}
+
+/// Why a bot doesn't run. What its own files are to blame for is told as it comes, in the words of whatever read them.
+fn trouble(why: &str) -> String {
+    if why == "its folder is gone" {
+        t!("Its folder is gone.")
+    } else if why.starts_with("It crashed and") {
+        t!("It crashed and is starting again. Its log says why.")
+    } else if let Some(n) = why.strip_prefix("It crashed ").and_then(|w| w.split(' ').next()) {
+        t!("It crashed {n} times in a row. Its log says why.", n = n)
+    } else {
+        why.to_owned()
+    }
 }
 
 impl Live {
@@ -37,8 +64,9 @@ impl Live {
             Event::TakenOff => self.said.taken_off = true,
             Event::CantOpen(_) => {
                 let until = Some(a.now + 20.0);
+                let pc = a.os.pc();
                 let note = a.toast(t!("Some of your rooms and chats can’t be opened"));
-                note.more = t!("They come from another version of Warble, and are still on this PC.");
+                note.more = t!("They come from another version of Warble, and are still on this {pc}.", pc = pc);
                 (note.bad, note.until) = (true, until);
             }
             Event::Me(v) => {
@@ -196,6 +224,11 @@ impl Live {
             }
             Event::Bots(t) => self.on_bots(a, t),
             Event::Offered(yes) => a.offered(yes),
+            Event::CantStart => {
+                let note = a.toast(t!("Warble couldn’t open what is saved here"));
+                note.more = t!("Nothing was deleted. Restart Warble to try again.");
+                (note.bad, note.until) = (true, None);
+            }
             Event::Refused(why) => {
                 self.renewing = false;
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
@@ -440,7 +473,7 @@ impl Live {
                     art: Art::Letter,
                     names: vec![],
                     admin: false,
-                    long: false,
+                    since: None,
                     strange: false,
                 });
             }
@@ -449,13 +482,13 @@ impl Live {
                     w.strange = true;
                 }
             }
-            Joining::Waiting(names) => {
+            Joining::Waiting { names, since } => {
                 a.waiting = Some(Waiting {
                     room: name.clone(),
                     art: Art::Letter,
                     names,
                     admin: true,
-                    long: false,
+                    since: Some(since),
                     strange: false,
                 });
                 if here {
@@ -678,7 +711,7 @@ impl Live {
                         host: b.host,
                         rooms: b.rooms.iter().map(|r| self.ids.chat(r)).collect(),
                         fresh: b.fresh,
-                        broken: b.broken,
+                        broken: b.broken.as_deref().map(trouble),
                         log: b.log.into_iter().map(|(at, text)| (when::clock(at), text)).collect(),
                         id,
                     });
@@ -917,10 +950,6 @@ impl Live {
             if let Some(x) = a.people.get_mut(&u).filter(|_| p.seen > 0) {
                 x.seen = when::ago(p.seen, a.clock);
             }
-        }
-        if let Some(w) = &mut a.waiting {
-            // The clock of the wait isn't kept, so a day is counted from the start of the app.
-            w.long |= a.now > 86_400.0;
         }
     }
 }

@@ -423,6 +423,12 @@ impl Room {
         self.unread
     }
 
+    /// Whether this version is too old for the room. A change that it can't read may be the one that put somebody out, so
+    /// nothing is sent then either.
+    pub fn has_moved(&self) -> bool {
+        self.unread > 0 || self.list().has_moved()
+    }
+
     /// Where this copy stands, in one line, for tests and logs. It names nobody.
     pub fn trace(&self) -> String {
         let line: Vec<_> = self.line.iter().take(4).map(Hash::short).collect();
@@ -619,7 +625,7 @@ impl Room {
     /// speaks a format that this version can't.
     fn may_send(&self) -> bool {
         let list = self.list();
-        !list.has_moved()
+        !self.has_moved()
             && self.is_in()
             && self.group.as_ref().is_some_and(|g| g.members().iter().all(|(_, d)| list.device(d).is_some()))
     }
@@ -629,7 +635,7 @@ impl Room {
         if !self.is_member(cx.me) {
             return Err(RoomError::NotAllowed("only members write here"));
         }
-        if self.list().has_moved() {
+        if self.has_moved() {
             return Err(RoomError::NotAllowed("the room needs a newer version of Warble"));
         }
         let body = write_body(what);
@@ -935,6 +941,9 @@ impl Room {
             return Ok(false);
         }
         cx.store.together(|| new.iter().try_for_each(|c| cx.store.save_change(self.n, c)))?;
+        if self.unread > 0 {
+            self.unread = cx.store.changes(self.n)?.1;
+        }
         let now = self.list().clone();
         self.clear(cx, &was, &now)?;
         // Something else may count now.
@@ -1097,7 +1106,7 @@ impl Room {
             self.hello_due = None;
             self.hello(cx, None);
         }
-        if self.is_in() && self.is_member(cx.me) && !self.list().has_moved() {
+        if self.is_in() && self.is_member(cx.me) && !self.has_moved() {
             match self.due() {
                 None => self.due = None,
                 Some(_) => {
@@ -1136,7 +1145,7 @@ impl Room {
 
     /// Gives the room new keys although nobody came or went. After this, keys that leaked before are worth nothing.
     pub fn renew(&mut self, cx: Cx) -> Result<()> {
-        let may = self.is_in() && self.is_member(cx.me) && !self.list().has_moved();
+        let may = self.is_in() && self.is_member(cx.me) && !self.has_moved();
         if may { self.commit(cx) } else { Ok(()) }
     }
 
@@ -1352,7 +1361,7 @@ impl Room {
     // ---- being welcomed ----
 
     fn ask_welcome(&mut self, cx: Cx, peer: Hash) -> Result<()> {
-        if !self.is_member(cx.me) || self.list().has_moved() {
+        if !self.is_member(cx.me) || self.has_moved() {
             return Ok(());
         }
         let fresh = match &self.wish {

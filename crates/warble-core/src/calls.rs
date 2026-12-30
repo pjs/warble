@@ -126,6 +126,12 @@ macro_rules! call_cx {
     };
 }
 
+/// Whether one device went into voice later than another one, from how many milliseconds ago each of them did. If it was
+/// at nearly the same time, their names decide, so that both come to the same answer.
+fn later(a: &Hash, a_ago: i64, b: &Hash, b_ago: i64) -> bool {
+    if (a_ago - b_ago).abs() < 2000 { a > b } else { a_ago < b_ago }
+}
+
 impl Node {
     // ---- coming and going ----
 
@@ -393,7 +399,7 @@ impl Node {
             if let (Some(v), Some(m)) = (&b.voice, &self.calls.mine)
                 && !v.watching
                 && !m.watching
-                && v.since > m.since
+                && later(&from, b.time - v.since, &self.me.device, clock() - m.since)
             {
                 self.calls.mine.as_mut().expect("checked above").first = false;
                 self.leave_voice();
@@ -421,7 +427,8 @@ impl Node {
                 }
             }
             (Some(v), None) if direct => {
-                let new = clock() - v.since < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
+                // How long they have been calling is told by their clock, which may not be right.
+                let new = b.time - v.since < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
                 // Another device of this person is in it already, because it called or answered.
                 let there = self.places[room].beats.iter().any(|(d, (b, t))| {
                     b.voice.is_some()
@@ -478,7 +485,9 @@ impl Node {
                     return Ok(());
                 }
                 self.calls.seen.push_back(h);
-                self.calls.seen.truncate(400);
+                if self.calls.seen.len() > 400 {
+                    self.calls.seen.pop_front();
+                }
                 if self.talkers(&room).iter().any(|(_, v)| v.call == call) {
                     self.send_call(&room, call, None, msg, Some(d));
                 }
@@ -542,20 +551,27 @@ impl Node {
 
     /// Every other device that says it is in voice in a room.
     fn voices(&self, room: &Hash) -> Vec<(Hash, InVoice)> {
+        self.voices_with_time(room).into_iter().map(|(d, v, _)| (d, v)).collect()
+    }
+
+    /// The same, with how many milliseconds ago each of them came in. Their clocks may differ from this one.
+    fn voices_with_time(&self, room: &Hash) -> Vec<(Hash, InVoice, i64)> {
         let Some(p) = self.places.get(room) else { return vec![] };
         let list = p.room.list();
         let there = |d: &Hash, t: &Instant| *d != self.me.device && t.elapsed() < STALE && list.device(d).is_some();
         let all = p.beats.iter().filter(|(d, (_, t))| there(d, t));
-        all.filter_map(|(d, (b, _))| Some((*d, b.voice.clone()?))).collect()
+        let ago = |b: &Beat, v: &InVoice, t: &Instant| b.time - v.since + t.elapsed().as_millis() as i64;
+        all.filter_map(|(d, (b, t))| b.voice.as_ref().map(|v| (*d, v.clone(), ago(b, v, t)))).collect()
     }
 
     /// Every other device in voice in a room.
     fn talkers(&self, room: &Hash) -> Vec<(Hash, InVoice)> {
-        let mut out = self.voices(room);
+        let mut out = self.voices_with_time(room);
         // For the call this device is in, only the keys say who is there.
         if let Some(m) = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.is_in()) {
-            out.retain(|(d, v)| v.call != m.call.id || m.call.who().contains(d) || clock() - v.since < 5000);
+            out.retain(|(d, v, ago)| v.call != m.call.id || m.call.who().contains(d) || *ago < 5000);
         }
+        let mut out: Vec<(Hash, InVoice)> = out.into_iter().map(|(d, v, _)| (d, v)).collect();
         out.sort_by_key(|(d, v)| (v.since, *d));
         out
     }
@@ -956,6 +972,14 @@ fn hears(listener: &InVoice, talker: &InVoice, who: &Hash) -> [bool; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_device_leaves_when_another_one_joins() {
+        let (a, b) = (Hash([1; 48]), Hash([2; 48]));
+        assert!(later(&a, 100, &b, 60_000) && !later(&b, 60_000, &a, 100));
+        // Both at once: they agree on who stays, also if each thinks that the other one was a little later.
+        assert!(!later(&a, 0, &b, 300) && later(&b, 0, &a, 300));
+    }
 
     #[test]
     fn streams_go_around_public_relays() {

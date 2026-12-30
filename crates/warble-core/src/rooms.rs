@@ -166,7 +166,6 @@ impl Node {
             Cmd::Request { who, yes } => self.answer_request(&who, yes)?,
             Cmd::Block { who, yes } => {
                 self.keep(&format!("block/{}", who.hex()), yes.then_some(&true))?;
-                self.hub.hush(&who, yes || self.is_hushed(&who));
                 if yes {
                     self.cut_off(&who);
                 }
@@ -300,7 +299,7 @@ impl Node {
         Ok(())
     }
 
-    fn is_hushed(&self, who: &Hash) -> bool {
+    pub fn is_hushed(&self, who: &Hash) -> bool {
         self.store.get(&format!("hush {}", who.hex())).ok().flatten().unwrap_or(false)
     }
 

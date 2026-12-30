@@ -449,6 +449,8 @@ pub struct Question {
     pub sent: Option<Vec<String>>,
     /// Nobody else sees the question.
     pub only: bool,
+    /// Everyone sees who answered what. Otherwise, only the bot does.
+    pub open: bool,
     /// Why it no longer takes answers.
     pub closed: Option<String>,
     pub won: Option<usize>,

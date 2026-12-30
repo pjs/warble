@@ -319,6 +319,43 @@ fn a_room_that_moved_on_stands_still() {
 }
 
 #[test]
+fn a_change_that_can_not_be_read_stops_the_room_until_it_comes_again() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo"]);
+    w.groups(&[&[0, 1]]);
+    w.remove(0, 2);
+    w.run(12_000);
+    let dir = std::env::temp_dir().join(format!("warble-unread-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.db");
+    let cleo = w.pcs[2].me.id;
+    let p = &mut w.pcs[1];
+    p.store.copy_to(&Store::open(&path, &[0; 32]).unwrap()).unwrap();
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "key", format!("x'{}'", "00".repeat(32))).unwrap();
+        let last = "UPDATE change SET data = x'ff' WHERE rowid = (SELECT max(rowid) FROM change)";
+        assert_eq!(db.execute(last, []).unwrap(), 1);
+    }
+    p.store = Store::open(&path, &[0; 32]).unwrap();
+    let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    w.groups(&[]);
+    assert!(w.with(1, |r, _| r.list().role(&cleo).is_some() && r.has_moved()), "it doesn't know who is out");
+    let epoch = w.with(1, |r, _| r.epoch());
+    assert!(w.with(1, |r, cx| r.say(cx, &What::text("secret"))).is_err());
+    w.run(40_000);
+    assert_eq!(w.with(1, |r, _| r.epoch()), epoch);
+    w.groups(&[&[0, 1]]);
+    w.run(3000);
+    assert!(w.with(1, |r, _| r.list().role(&cleo).is_none() && !r.has_moved()), "Ana still has it");
+    w.say(1, "again");
+    w.run(1000);
+    assert_eq!(w.texts(0), ["again"]);
+    drop(w);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn messages_reach_people_through_others() {
     let mut w = World::room(&["Carol", "Bob", "Alice", "Dave"]);
     // A chain: Carol - Bob - Alice - Dave.

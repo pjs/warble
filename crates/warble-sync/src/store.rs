@@ -424,7 +424,8 @@ impl Store {
     // ---- who is in a room, and its keys ----
 
     pub fn save_change(&self, room: i64, c: &SignedChange) -> Result<()> {
-        let mut q = self.db.prepare_cached("INSERT OR IGNORE INTO change VALUES (?, ?, ?)")?;
+        // One that couldn't be read here may come again from the others.
+        let mut q = self.db.prepare_cached("REPLACE INTO change VALUES (?, ?, ?)")?;
         q.execute(params![room, &c.id().0[..], pack(c)])?;
         Ok(())
     }

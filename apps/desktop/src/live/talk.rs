@@ -173,6 +173,8 @@ impl Live {
                     a.toast(t!("Your mic works again")).icon = Some("mic");
                 }
             }
+            News::Fails(true) if a.voice.is_some() || a.call.is_some() => a.no_device(true),
+            News::Fails(_) => a.toasts.retain(|t| t.icon != Some("headphone-off")),
             News::TalksMuted => {
                 let warn = a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
                 if warn && !a.talking_muted {

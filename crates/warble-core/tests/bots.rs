@@ -176,6 +176,41 @@ fn a_bot_beside_its_owner() {
     assert!(dir.join("data").is_dir());
 }
 
+/// A program that asks for something nobody can read hears that it didn't work. It would wait forever otherwise.
+#[test]
+fn a_bot_that_makes_mistakes() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = r#"
+from warble import Bot, Error
+
+bot = Bot()
+
+@bot.command("try", "Does everything wrong")
+def wrong(c):
+    n = 0
+    for do in (lambda: c.reply(42), lambda: c.react(""), lambda: c.room.ask("Well?", buttons=["Yes", ""])):
+        try:
+            do()
+        except Error:
+            n += 1
+    c.reply(f"{n} mistakes")
+
+bot.run()
+"#;
+    write(alice.core.dir(), "Clumsy", code);
+    alice.send(Cmd::Bots(Do::List));
+    let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Clumsy"));
+    alice.send(Cmd::Bots(Do::Start { id: b.id, rooms: vec![room] }));
+    let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
+    alice.until("its command", |p| {
+        p.people.get(&bot).is_some_and(|p| p.bot.as_ref().is_some_and(|b| b.commands.len() == 1))
+    });
+    use_it(&alice, room, bot, "try", vec![]);
+    alice.reads(room, "3 mistakes");
+}
+
 /// A bot that can't stay up isn't shown as if it were fine.
 #[test]
 fn a_bot_that_crashes() {

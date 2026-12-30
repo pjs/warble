@@ -512,8 +512,8 @@ fn you(a: &mut App) {
     };
     a.devices = vec![
         device("d1", "Desk PC", "Windows 11", "monitor", "this device"),
-        device("d2", "Travel laptop", "macOS 26", "laptop", "Online now"),
-        device("d3", "Old laptop", "Linux", "laptop", "Last seen 94 days ago"),
+        device("d2", "Travel laptop", "macOS 26", "laptop", "online now"),
+        device("d3", "Old laptop", "Linux", "laptop", "last seen 94 days ago"),
     ];
     a.my_face = Portrait::Preset("peak");
     a.seed = SEED.split(' ').map(str::to_owned).collect();
@@ -604,6 +604,7 @@ pub fn rush() -> Question {
             choice("Maybe", &["dave"]),
             choice("Can’t make it", &[]),
         ],
+        open: true,
         voice: Some("owls".into()),
         ..Question::default()
     }

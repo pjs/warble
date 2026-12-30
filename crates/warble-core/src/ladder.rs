@@ -4,7 +4,7 @@
 //! How the members of a room find each other: through whoever they both know first, and at a relay only when there is no
 //! other way.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use warble_crypto::{Hash, pack, random};
@@ -34,15 +34,7 @@ impl Node {
     /// The relay that this device runs for its rooms, for the others.
     pub fn relay_specs(&self) -> Vec<RelaySpec> {
         let Some(r) = &self.ladder.relay else { return vec![] };
-        let ips: BTreeSet<_> = self
-            .net
-            .here()
-            .direct
-            .iter()
-            .map(std::net::SocketAddr::ip)
-            .filter(|ip| !warble_net::is_private(*ip))
-            .collect();
-        r.specs(ips)
+        r.specs(self.net.own_ips().into_iter().filter(|ip| !warble_net::is_private(*ip)))
     }
 
     /// Tells the others where this device is.
@@ -65,7 +57,7 @@ impl Node {
     /// Tells a new link where everyone else is, and everyone else where it is.
     pub fn introduce(&mut self, d: &Hash) {
         if let Some(l) = self.net.link(d)
-            && l.came_in()
+            && l.is_unasked()
             && matches!(l.way(), Way::Direct | Way::DirectV6)
             && !self.ladder.open
         {
@@ -73,12 +65,21 @@ impl Node {
             self.beat_soon();
         }
         self.say_where(Some(d));
+        self.say_seen(d);
         for l in self.net.links() {
             let other = l.device();
             if other != *d && self.belong(d, &other) {
                 self.point_to(&other, d);
                 self.point_to(d, &other);
             }
+        }
+    }
+
+    /// Tells a device at which address this one sees it, as nothing else may do that.
+    pub fn say_seen(&self, d: &Hash) {
+        if let Some(a) = self.net.link(d).and_then(|l| l.seen_at()).filter(|a| !warble_net::is_private(a.ip())) {
+            let here = Here { direct: vec![a], relays: vec![] };
+            self.send(d, &Wire::Found { device: *d, here });
         }
     }
 
@@ -112,8 +113,10 @@ impl Node {
     }
 
     pub fn on_found(&mut self, from: &Hash, device: &Hash, here: Here) {
-        if *device != self.me.device && self.known.contains_key(device) && self.belong(from, device) {
-            self.net.hint(device, here);
+        if *device == self.me.device {
+            here.direct.first().into_iter().for_each(|a| self.net.seen_from(from, *a));
+        } else if self.known.contains_key(device) && self.belong(from, device) {
+            self.net.found(device, here);
         }
     }
 
@@ -203,7 +206,7 @@ impl Node {
         } else {
             self.ladder.alone = None;
         }
-        // Ten seconds, because the local network and the last known addresses are faster than any relay.
+        // A few seconds, because the local network and the last known addresses are faster than any relay.
         let alone = self.ladder.alone.is_some_and(|t| t.elapsed() > Duration::from_secs(4));
         let mut specs: Vec<RelaySpec> = vec![];
         let mut public = false;
@@ -252,7 +255,7 @@ impl Node {
 
     /// A device that can be reached from outside runs a relay for its rooms.
     fn run_relay(&mut self) {
-        let global = self.net.here().direct.iter().any(|a| !warble_net::is_private(a.ip()));
+        let global = self.net.own_ips().into_iter().any(|ip| !warble_net::is_private(ip));
         let bot_alone = self.account.bot.is_some() && !self.bots.hosted;
         let want = self.outside && self.helps.forward && global && (self.ladder.open || bot_alone);
         if want && self.ladder.relay.is_none() && !self.ladder.starting {

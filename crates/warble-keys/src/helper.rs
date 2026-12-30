@@ -151,29 +151,33 @@ pub fn ask_to_remove() -> Result<(), Error> {
     as_admin("remove")
 }
 
+/// What the helper tells.
+pub enum Said {
+    Key(usize, bool),
+    /// It has nothing to tell, and says so every second.
+    StillHere,
+}
+
 /// Hears from the helper until it is dropped.
 pub struct Line(Arc<AtomicBool>);
 
 impl Line {
     /// `lost` is called when the helper can't be reached.
-    pub fn start(
-        mut tell: impl FnMut(usize, bool) + Send + 'static,
-        lost: impl FnOnce() + Send + 'static,
-    ) -> Option<Self> {
+    pub fn start(mut tell: impl FnMut(Said) + Send + 'static, lost: impl FnOnce() + Send + 'static) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let end = stop.clone();
         let run = move || {
             let mut down = std::collections::BTreeSet::new();
-            let r = hear(&end, |i, on| {
-                if on {
-                    down.insert(i)
-                } else {
-                    down.remove(&i)
-                };
-                tell(i, on);
+            let r = hear(&end, |what| {
+                match what {
+                    Said::Key(i, true) => _ = down.insert(i),
+                    Said::Key(i, false) => _ = down.remove(&i),
+                    Said::StillHere => {}
+                }
+                tell(what);
             });
             for i in down {
-                tell(i, false);
+                tell(Said::Key(i, false));
             }
             if r.is_err() && !end.load(Ordering::Relaxed) {
                 lost();
@@ -190,27 +194,39 @@ impl Drop for Line {
     }
 }
 
-fn hear(end: &AtomicBool, mut tell: impl FnMut(usize, bool)) -> Result<(), Error> {
+fn hear(end: &AtomicBool, mut tell: impl FnMut(Said)) -> Result<(), Error> {
     let name = pipe(&user()?);
-    let run = Command::new("schtasks").args(["/run", "/tn", TASK]).creation_flags(NO_WINDOW).output()?;
-    if !run.status.success() {
-        return Err("Windows doesn't start it".into());
-    }
     let until = Instant::now() + Duration::from_secs(10);
+    let mut asked: Option<Instant> = None;
     let mut pipe = loop {
+        if end.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // One that ran for the last call notices only within a second that nobody listens any more. Until it is gone,
+        // Windows doesn't start another one.
+        if asked.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            let run = Command::new("schtasks").args(["/run", "/tn", TASK]).creation_flags(NO_WINDOW).output()?;
+            if !run.status.success() {
+                return Err("Windows doesn't start it".into());
+            }
+            asked = Some(Instant::now());
+        }
         match File::open(&name) {
             Ok(f) => break f,
             Err(e) if Instant::now() > until => return Err(e.into()),
-            Err(_) if end.load(Ordering::Relaxed) => return Ok(()),
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     };
     let mut b = [0; 1];
     while !end.load(Ordering::Relaxed) {
         pipe.read_exact(&mut b)?;
-        if b[0] != STILL_HERE && !end.load(Ordering::Relaxed) {
-            tell(usize::from(b[0] >> 1), b[0] & 1 != 0);
+        if end.load(Ordering::Relaxed) {
+            break;
         }
+        tell(match b[0] {
+            STILL_HERE => Said::StillHere,
+            b => Said::Key(usize::from(b >> 1), b & 1 != 0),
+        });
     }
     Ok(())
 }

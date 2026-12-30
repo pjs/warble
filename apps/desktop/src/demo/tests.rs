@@ -255,6 +255,63 @@ fn what_opens_takes_the_keyboard() {
     assert_eq!(has(&s).as_deref(), Some("dialog"));
 }
 
+#[test]
+fn a_stranger_with_a_familiar_name() {
+    let mut s = screen("request", SIZE, false).unwrap();
+    assert!(s.stage.find(".rqk").is_none());
+    // With a zero in it.
+    s.app.people.get_mut("eve").unwrap().name = "B0b".into();
+    s.show();
+    assert!(s.stage.find(".rqk").is_some());
+    // Another stranger isn't someone you know.
+    s.app.people.get_mut("eve").unwrap().name = "Mallory".into();
+    s.app.requests.push("mallory".into());
+    s.show();
+    assert!(s.stage.find(".rqk").is_none());
+}
+
+/// From the box to write in, the messages are one step back, and the arrows go from one to the next.
+#[test]
+fn messages_can_be_reached_with_the_keyboard() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key, shift: bool| {
+        let mods = Mods { shift, ..Mods::default() };
+        Press { key, plain: None, mods, repeat: false, text: None }
+    };
+    let at = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        let mut i = ui.tree.index(ui.focus?)?;
+        while ui.tree.nodes[i].attr("data-roam").is_none() {
+            i = usize::try_from(ui.tree.nodes[i].parent).ok().filter(|p| *p < ui.tree.nodes.len())?;
+        }
+        ui.tree.nodes[i].attr("id").map(str::to_owned)
+    };
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    assert!(s.click("[id=composer]"));
+    let mut left = 12;
+    while at(&s).is_none() {
+        s.key(press(Key::Tab, true));
+        left -= 1;
+        assert!(left > 0, "no message on the way back");
+    }
+    let last = s.app.chat(&s.app.cur).unwrap().msgs.iter().rev().find(|m| m.notice.is_none()).unwrap().id.clone();
+    assert_eq!(at(&s), Some(format!("m-{last}")));
+    s.key(press(Key::Up, false));
+    let before = at(&s).unwrap();
+    assert_ne!(before, format!("m-{last}"));
+    s.key(press(Key::Enter, false));
+    assert!(s.app.menu.is_some());
+    s.key(press(Key::Escape, false));
+    assert_eq!(at(&s).as_ref(), Some(&before));
+    s.key(press(Key::End, false));
+    assert_eq!(at(&s), Some(format!("m-{last}")));
+    // A click on a message leaves the keyboard where it is.
+    assert!(s.click("[id=composer]"));
+    assert!(s.click(&format!("[id=m-{last}] >> .txt")));
+    assert_eq!(at(&s), None);
+}
+
 /// Whoever uses no mouse gets to every menu, too.
 #[test]
 fn menus_open_with_the_keyboard() {
@@ -695,6 +752,19 @@ fn pictures_in_a_row() {
         assert_eq!(press(&mut s, Key::Right), *x);
     }
     assert_eq!(press(&mut s, Key::Right), *all.last().unwrap(), "it stays at the last one");
+    // The arrows at the edges do the same. They keep their place, and the one that turns grey leaves the keys alone.
+    let place = |s: &super::Screen, what: &str| {
+        let i = s.stage.find(&format!("[aria-label={what}]")).unwrap();
+        s.stage.ui.tree.nodes[i].rect
+    };
+    let was = (place(&s, "Previous picture"), place(&s, "Next picture"));
+    assert!(was.0.x < 20.0 && was.1.x + was.1.w > SIZE.0 - 20.0, "{was:?}");
+    for _ in 1..all.len() {
+        assert!(s.click("[aria-label=Previous picture]"));
+        assert_eq!((place(&s, "Previous picture"), place(&s, "Next picture")), was);
+    }
+    assert_eq!(press(&mut s, Key::Left), all[0]);
+    assert_eq!(press(&mut s, Key::Right), all[1], "the keys go on");
 }
 
 /// What turns while something loads takes few frames, and nothing else may keep the screen busy.

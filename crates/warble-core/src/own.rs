@@ -31,6 +31,11 @@ impl Keeps {
         self.0.get(name).is_some_and(|(_, v)| v.is_some())
     }
 
+    /// Whether anything was ever noted under this name, even if it was taken back.
+    pub fn was_set(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
     /// Everything under names that start like this, with the rest of the name.
     pub fn all<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a [u8])> {
         let from = self.0.range(prefix.to_owned()..);
@@ -139,6 +144,9 @@ impl Node {
                 self.dirty.everyone = true;
                 self.dirty.requests = true;
                 self.dirty.chats.extend(self.places.keys());
+                if let Some(who) = hash(rest) {
+                    self.hub.hush(&who, self.is_blocked(&who) || self.is_hushed(&who));
+                }
             }
             "verified" | "name" => self.dirty.everyone = true,
             "tell" => self.dirty.rooms.extend(hash(rest)),

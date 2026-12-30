@@ -316,7 +316,7 @@ Functions for `bot.on` get one of these.
 | `room` | room | Where. |
 | `person` | Person | Who. |
 
-**`call`** Someone calls the bot. Pick up by joining voice in their chat, or `decline`.
+**`call`** Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
@@ -473,7 +473,7 @@ Those with a `room` belong to a room, as in `room.say`. The others belong to `bo
 | `person` | text | Whose. |
 | `on` | yes or no, `yes` by default | Whether to watch. |
 
-**`status`** Sets the note below the bot's name.
+**`status`** Sets the note on the bot's card.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
@@ -556,8 +556,8 @@ What events and actions are made of.
 ### Icons
 
 `app-window`, `arrow-down`, `arrow-left`, `arrow-right`, `arrow-up`, `arrow-up-down`, `at-sign`, `audio-lines`, `ban`,
-`bell`, `bell-off`, `bold`, `bot`, `calendar-check`, `camera`, `chart-column`, `check`, `chevron-down`, `chevron-right`,
-`chevron-up`, `circle`, `circle-alert`, `circle-check`, `clock`, `code`, `copy`, `corner-down-left`,
+`bell`, `bell-off`, `bold`, `bot`, `calendar-check`, `camera`, `chart-column`, `check`, `chevron-down`, `chevron-left`,
+`chevron-right`, `chevron-up`, `circle`, `circle-alert`, `circle-check`, `clock`, `code`, `copy`, `corner-down-left`,
 `corner-down-right`, `crown`, `dices`, `download`, `ellipsis`, `eraser`, `external-link`, `eye`, `eye-off`, `file`,
 `file-archive`, `file-text`, `fingerprint`, `flame`, `folder-open`, `gamepad-2`, `globe`, `grip`, `hammer`, `hand`,
 `hard-drive`, `hash`, `headphone-off`, `headphones`, `history`, `house`, `image`, `image-plus`, `info`, `italic`,

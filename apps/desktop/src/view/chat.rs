@@ -606,6 +606,8 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
             .attr("id", format!("m-{}", m.id))
             .label(format!("{}, {}: {}", name(&m.who), when::short(m.at), format::line(m)))
             .attr("data-hold", "")
+            .attr("tabindex", "0")
+            .attr("data-roam", "")
             .cls_if(first, "first")
             .cls_if(to_me, "men")
             .cls_if(a.hit.as_ref().is_some_and(|(h, _)| *h == m.id), "hit")
@@ -1620,6 +1622,11 @@ fn stranger(a: &App, u: &Id, size: f32) -> El<App> {
     )
 }
 
+/// Says so if a stranger goes by the name of someone you know.
+fn namesake(a: &App, u: &Id) -> Option<String> {
+    a.namesake(u).map(|n| t!("You already know {name}. This may be someone else.", name = n))
+}
+
 /// One request opens straight away. Several open as a list, and clicking one shows everything they wrote.
 pub fn requests(a: &App) -> El<App> {
     let open = match a.requests.as_slice() {
@@ -1653,7 +1660,8 @@ pub fn requests(a: &App) -> El<App> {
                                         .kid(Element::new("b", "").kid(a.name(v)))
                                         .kid(Element::new("time", "").kid(a.said(m.at))),
                                 )
-                                .kid(div("rqx").kid(m.text)),
+                                .kid(div("rqx").kid(m.text))
+                                .kid(namesake(a, v).map(|t| div("rqk").kid(t))),
                         )
                         .kid(btn("s g", t!("Delete")).click(move |a, _| a.refuse(&u2)))
                         .kid(btn("s", t!("Accept")).click(move |a, _| a.accept(&u3)))
@@ -1677,7 +1685,8 @@ pub fn requests(a: &App) -> El<App> {
                             )
                             .kid(para("t2").kid(t!(
                                 "They have your link. You share no rooms. Until you accept, they can only send plain text."
-                            ))),
+                            )))
+                            .kid(namesake(a, &u).map(|t| para("rqk").kid(t))),
                     )
                     .kids(sent(&u).into_iter().enumerate().map(|(i, m)| {
                         Element::new("article", if i > 0 { "m" } else { "m first" })

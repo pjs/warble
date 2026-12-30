@@ -127,6 +127,7 @@ impl Node {
         let ring = self.ring()?;
         let me = self.me.id;
         let mut cards: HashMap<Hash, (DeviceCard, Here)> = HashMap::new();
+        cards.insert(self.me.device, (self.me.card.what.clone(), self.here()));
         let mut rooms = vec![];
         for (id, p) in &self.places {
             if p.kind == warble_sync::members::Kind::Own || !p.room.is_member(&self.me) {
@@ -454,6 +455,7 @@ impl Node {
         let other = Store::open(&temp, &key)?;
         self.store.copy_to(&other)?;
         other.set("backup", &Backup { secrets: s, person: self.me.person.clone() })?;
+        other.set(&format!("at {}", self.me.device.hex()), &self.here())?;
         other.unset("kept")?;
         if !history {
             other.forget_history()?;
@@ -512,7 +514,7 @@ impl Node {
                     }
                 } else if !left(&id) && self.store.take_room(old, n, &id)? {
                     rooms.push(id);
-                    cards.extend(others(old, &was.me()?, n, id)?);
+                    cards.extend(devices(old, &was.me()?, n, id)?);
                 }
             }
             Ok(())
@@ -640,10 +642,11 @@ pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
     take_over(c, store, Opened::new(&c.dir, path, secret)?.store())
 }
 
-/// The devices of others in the rooms of a database, which know the way back into them.
-fn others(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
+/// The devices in the rooms of a database, which know the way back into them. The person's own count, too: what is lost
+/// may still be online, and since then friends may have moved to devices that only it knows.
+fn devices(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
     let r = Room::open(Cx { store, me, now: clock() }, n, id)?;
-    Ok(r.list().devices().filter(|(_, c)| c.person != me.id).map(|(_, c)| c.clone()).collect())
+    Ok(r.list().devices().map(|(_, c)| c.clone()).collect())
 }
 
 /// Goes on with someone's old database as a new device.
@@ -669,7 +672,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
             store.drop_room(n)?;
             continue;
         }
-        if let Ok(l) = others(store, &me, n, id) {
+        if let Ok(l) = devices(store, &me, n, id) {
             cards.extend(l);
             lost.push(id);
         }
@@ -677,6 +680,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     a.own = Node::start_own(store, &me, clock())?;
     store.set("begin again", &true)?;
     store.set("lost rooms", &lost)?;
+    cards.sort_by_key(|c| (c.id(), std::cmp::Reverse(c.version)));
     cards.dedup_by_key(|c| c.id());
     store.set("lost cards", &cards)?;
     for name in ["port", "relay port", "copy number"] {

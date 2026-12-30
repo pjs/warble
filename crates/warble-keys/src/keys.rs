@@ -94,6 +94,13 @@ impl Shared {
         self.tell(Heard::Key(i, down));
     }
 
+    /// Whether no shortcut is down.
+    #[cfg(any(windows, test))]
+    pub fn is_idle(&self) -> bool {
+        self.given.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+            && self.watch.lock().unwrap_or_else(PoisonError::into_inner).is_idle()
+    }
+
     /// The helper watches all of them, also those that do nothing right now.
     #[cfg(any(windows, test))]
     pub fn helped(&self, i: usize, down: bool) {
@@ -378,13 +385,13 @@ mod linux {
 #[cfg(windows)]
 mod win {
     use super::{Arc, AtomicBool, Combo, Heard, Help, Mutex, Ordering, Plan, PoisonError, Shared};
-    use crate::helper::{self, Line};
+    use crate::helper::{self, Line, Said};
     use crate::raw::{Listener, Peek};
 
     #[derive(Default)]
     pub struct Sys {
         listener: Option<Listener>,
-        /// Listens in place of a helper that doesn't answer.
+        /// Listens until the helper answers, and in place of one that doesn't.
         instead: Arc<Mutex<Option<Listener>>>,
         peek: Option<Peek>,
         line: Option<Line>,
@@ -446,14 +453,29 @@ mod win {
                 self.line = None;
                 *self.instead.lock().unwrap_or_else(PoisonError::into_inner) = None;
             } else if self.line.is_none() {
-                let (to, again, instead) = (shared.clone(), shared.clone(), self.instead.clone());
                 let need = (p.keyboard(), p.mouse());
+                *self.instead.lock().unwrap_or_else(PoisonError::into_inner) = listen(shared, need);
+                let (to, again) = (shared.clone(), shared.clone());
+                let (instead, back) = (self.instead.clone(), self.instead.clone());
                 self.line = Line::start(
-                    move |i, down| to.helped(i, down),
+                    move |what| {
+                        let mut own = instead.lock().unwrap_or_else(PoisonError::into_inner);
+                        match what {
+                            Said::Key(i, down) if own.is_none() => to.helped(i, down),
+                            // This one was heard here, too.
+                            Said::Key(..) => {}
+                            // A key that is held is let go where it was pressed.
+                            Said::StillHere if to.is_idle() => *own = None,
+                            Said::StillHere => {}
+                        }
+                    },
                     move || {
                         // Better the keys of every other game than none at all.
                         log::warn!("the talk key helper doesn't answer");
-                        *instead.lock().unwrap_or_else(PoisonError::into_inner) = listen(&again, need);
+                        let mut own = back.lock().unwrap_or_else(PoisonError::into_inner);
+                        if own.is_none() {
+                            *own = listen(&again, need);
+                        }
                     },
                 );
             }
@@ -546,9 +568,10 @@ mod tests {
         s.key("Mouse 4", true);
         s.shortcut(1, true);
         assert_eq!(s.down(), [Combo::read("Mouse 4"), Combo::read("Ctrl+M")]);
+        assert!(!s.is_idle());
         heard.lock().unwrap().clear();
         s.let_go();
         assert_eq!(*heard.lock().unwrap(), [Heard::Key(0, false), Heard::Key(1, false)]);
-        assert!(s.down().is_empty());
+        assert!(s.down().is_empty() && s.is_idle());
     }
 }

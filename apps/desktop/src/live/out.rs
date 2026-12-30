@@ -14,7 +14,8 @@ use warble_sync::members::Role as CoreRole;
 use warble_ui::{Ask, Cx};
 use zeroize::Zeroizing;
 
-use super::pictures::{Pictures, Plain, Size};
+use super::ids::hex;
+use super::pictures::{Key, Pictures, Plain, Size};
 use super::{Join, Live, pasted_dir};
 use crate::app::{App, Choose};
 use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
@@ -591,9 +592,10 @@ impl Live {
         self.away(
             move || {
                 let img = image::RgbaImage::from_raw(width, height, rgba)?;
+                // A name with the time in it would tell the others in which part of the world this is.
+                let dir = dir.join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random())));
                 std::fs::create_dir_all(&dir).ok()?;
-                let name = format!("{}.png", when::file_name(when::now()));
-                let path = dir.join(name);
+                let path = dir.join("picture.png");
                 img.save_with_format(&path, image::ImageFormat::Png).ok()?;
                 Some(path)
             },
@@ -674,6 +676,8 @@ impl Live {
 
     /// A file that was asked for has come, or was saved.
     pub fn on_file(&mut self, a: &mut App, id: [u8; 32], saved: Option<PathBuf>) {
+        self.pictures.came(&id);
+        self.fresh_picture(a, &Key(hex(&id).to_string(), Size::Small));
         if let Some(p) = saved {
             self.remember_saved(a, id, p);
             a.toast(t!("Saved")).icon = Some("circle-check");

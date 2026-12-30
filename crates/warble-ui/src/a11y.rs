@@ -57,7 +57,8 @@ fn role<S>(n: &Node<S>) -> Role {
         ("article", _) => Role::Article,
         ("header", _) => Role::Header,
         ("h1" | "h2" | "h3", _) => Role::Heading,
-        ("p", _) => Role::Paragraph,
+        // As a paragraph, it would be silent on Linux.
+        ("p", _) => Role::Label,
         (_, Body::Slider { .. }) => Role::Slider,
         (_, Body::Field(f)) if f.secret => Role::PasswordInput,
         (_, Body::Field(f)) if f.multiline => Role::MultilineTextInput,
@@ -238,7 +239,7 @@ impl<S> Ui<S> {
                 | Role::Tab
                 | Role::ListBoxOption
                 | Role::Heading
-                | Role::Paragraph
+                | Role::Label
                 | Role::Article
         );
         let label = n.attr("aria-label").map(str::to_owned).or_else(|| {
@@ -250,7 +251,7 @@ impl<S> Ui<S> {
         });
         let label = label.filter(|l| !l.is_empty()).or_else(|| n.attr("data-tip").map(str::to_owned));
         if let Some(l) = label {
-            if role == Role::Paragraph { t.set_value(l) } else { t.set_label(l) }
+            if role == Role::Label { t.set_value(l) } else { t.set_label(l) }
         }
         if n.has(flag::DISABLED) {
             t.set_disabled();

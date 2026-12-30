@@ -97,6 +97,9 @@ fn want_name(id: &FileId) -> String {
     format!("want {}", HEXLOWER.encode(id))
 }
 
+/// Pictures that were pasted wait here, each in a folder of its own, until they are sent.
+pub const PASTED: &str = "pasted";
+
 fn unsent_name(id: &FileId) -> String {
     format!("unsent {}", HEXLOWER.encode(id))
 }
@@ -851,7 +854,13 @@ fn attach(dir: &Path, a: Attach) -> Res<FileRef> {
     let f = std::fs::File::open(&a.path)?;
     let size = f.metadata()?.len();
     let (f, size) = hidden::without(f, size)?;
-    seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind)
+    let done = seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind)?;
+    // Only Warble has this one, and from here on it is kept encrypted.
+    if a.path.starts_with(dir.join(PASTED)) {
+        let _ = std::fs::remove_file(&a.path);
+        a.path.parent().into_iter().for_each(|p| _ = std::fs::remove_dir(p));
+    }
+    Ok(done)
 }
 
 enum Came {

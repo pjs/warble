@@ -627,6 +627,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "newdm" => show(a, Dlg::new_dm()),
         "mylink" => show(a, Dlg::MyLink { ask: false }),
         "request" => open(a, "req"),
+        "requestname" => {
+            open(a, "req");
+            a.people.get_mut("eve").expect("she asks").name = "B0b".into();
+        }
         "requests" | "requestone" => {
             open(a, "req");
             a.requests = ids(&["wendy", "eve", "mallory"]);
@@ -674,7 +678,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 art: Art::Letter,
                 names,
                 admin: name == "waitadm",
-                long: name == "waitlong",
+                since: (name == "waitlong").then_some(a.clock - 90_000_000),
                 strange: false,
             });
             a.ask_waiting(c);

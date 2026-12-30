@@ -259,6 +259,9 @@ struct Code {
     used: bool,
 }
 
+/// The relay in the settings of a room, and whether the public ones may be used.
+type Relays = (String, bool);
+
 #[derive(Default)]
 pub struct Doors {
     /// Devices of people who were just let in, until a room says that they belong.
@@ -269,7 +272,8 @@ pub struct Doors {
     /// The device needs a new key as soon as the identity lock is open.
     pub new_key_due: bool,
     letters: BTreeMap<Hash, Letter>,
-    open: HashMap<[u8; 32], (For, Door)>,
+    /// The last part is what the room said about relays when the door was opened.
+    open: HashMap<[u8; 32], (For, Door, Relays)>,
     opening: HashSet<[u8; 32]>,
     code: Option<Code>,
     joining: Option<(RoomLink, AbortHandle)>,
@@ -383,9 +387,9 @@ impl Node {
             want.insert(warble_net::address_of(&secret), (For::Code, secret, None, true));
         }
         for a in self.doors.open.keys().copied().collect::<Vec<_>>() {
-            if !want.contains_key(&a)
-                && let Some((_, d)) = self.doors.open.remove(&a)
-            {
+            // One whose room changed what it says about relays is opened again.
+            let stays = want.get(&a).is_some_and(|(_, _, room, _)| self.doors.open[&a].2 == self.relay_rules(*room));
+            if !stays && let Some((_, d, _)) = self.doors.open.remove(&a) {
                 tokio::spawn(d.close());
             }
         }
@@ -397,11 +401,14 @@ impl Node {
         Ok(())
     }
 
+    fn relay_rules(&self, room: Option<Hash>) -> Relays {
+        let set = |r: Hash| self.list(&r).map(|l| l.settings.relay.clone()).unwrap_or_default();
+        room.map_or((String::new(), self.outside), |r| (set(r), self.may_use_public(&r)))
+    }
+
     fn open_door(&self, address: [u8; 32], what: For, secret: [u8; 32], room: Option<Hash>, direct: bool) {
-        let (relays, public) = match room {
-            Some(r) => (self.relays_of(&r), self.may_use_public(&r)),
-            None => (vec![], self.outside),
-        };
+        let rules = self.relay_rules(room);
+        let (relays, public) = (room.map_or(vec![], |r| self.relays_of(&r)), rules.1);
         let (net, jobs) = (self.net.clone(), self.jobs.clone());
         tokio::spawn(async move {
             let none = relays.is_empty() && !public;
@@ -428,7 +435,7 @@ impl Node {
                 n.doors.opening.remove(&address);
                 match r {
                     Ok(d) => {
-                        n.doors.open.insert(address, (what, d));
+                        n.doors.open.insert(address, (what, d, rules));
                         n.door_is_open(&address);
                     }
                     Err(e) => warn!("a door couldn't be opened: {e}"),
@@ -444,7 +451,7 @@ impl Node {
         }
         self.doors.writing.drain().for_each(|(_, t)| t.abort());
         let mut all = JoinSet::new();
-        for (_, (_, d)) in self.doors.open.drain() {
+        for (_, (_, d, _)) in self.doors.open.drain() {
             all.spawn(d.close());
         }
         while all.join_next().await.is_some() {}
@@ -598,7 +605,7 @@ impl Node {
 
     /// A door opened. If someone waits for the link that leads to it, here it is.
     fn door_is_open(&mut self, address: &[u8; 32]) {
-        let Some((what, door)) = self.doors.open.get(address) else { return };
+        let Some((what, door, _)) = self.doors.open.get(address) else { return };
         let mut here = door.at();
         match what {
             For::Invite => {
@@ -648,6 +655,7 @@ impl Node {
         }
         self.stop_joining();
         self.store.set("joining", &link.write())?;
+        self.store.set("joining since", &clock())?;
         self.store.set("joining as", &name.map(|n| clean(&n, 32)).filter(|n| !n.is_empty()))?;
         self.go_in(link);
         Ok(())
@@ -735,6 +743,7 @@ impl Node {
         }
         self.doors.joining = None;
         let _ = self.store.unset("joining");
+        let _ = self.store.unset("joining since");
         let _ = self.store.unset("joining as");
         self.tell(Event::Joining(end));
     }
@@ -775,7 +784,7 @@ impl Node {
         self.bring_devices(room);
         self.refresh_now();
         for (d, here) in w.near {
-            self.net.hint(&d, here);
+            self.net.found(&d, here);
         }
         Ok(())
     }
@@ -851,21 +860,28 @@ impl Node {
         let list = self.list(&k.room).ok_or("there is no such room")?;
         if list.members.contains_key(&who) {
             self.refresh_now();
-            self.net.hint(&device, a.here.clone());
+            // They may be gone again before they could say it in the room.
+            self.name_at_door(&k.room, a, &device)?;
+            self.net.found(&device, a.here.clone());
             return Ok(Reply::In(self.welcome(&k.room)));
         }
         if !list.waiting.contains_key(&who) {
             return Ok(Reply::No(State::Off));
         }
-        if let Some(name) = a.name.as_deref().filter(|n| n.what.by == device) {
-            // The others have to know who waits before they can know what they are called.
-            self.pump();
-            self.take_names(&k.room, vec![name.clone()])?;
-            for d in self.linked_in(&k.room) {
-                self.send(&d, &Wire::Names(k.room, vec![name.clone()]));
-            }
-        }
+        self.name_at_door(&k.room, a, &device)?;
         Ok(Reply::Waits(self.who_lets_in(&k.room)))
+    }
+
+    /// Notes what someone at the door is called, and tells the others.
+    fn name_at_door(&mut self, room: &Hash, a: &Asks, device: &Hash) -> Res {
+        let Some(name) = a.name.as_deref().filter(|n| n.what.by == *device) else { return Ok(()) };
+        // The others have to know who came before they can know what they are called.
+        self.pump();
+        self.take_names(room, vec![name.clone()])?;
+        for d in self.linked_in(room) {
+            self.send(&d, &Wire::Names(*room, vec![name.clone()]));
+        }
+        Ok(())
     }
 
     /// What some of those are called who may let others in, the ones who are online first.
@@ -890,7 +906,7 @@ impl Node {
         if self.doors.talks.len() > 100 {
             return;
         }
-        let what = self.doors.open.get(&t.door).map(|(w, _)| *w);
+        let what = self.doors.open.get(&t.door).map(|(w, ..)| *w);
         let front = t.door == warble_net::address_of(&self.account.address);
         if what.is_none() && !front {
             return;
@@ -912,7 +928,7 @@ impl Node {
             return Ok(());
         };
         let door = warble_net::address_of(&secret);
-        let Some((_, d)) = self.doors.open.get(&door) else {
+        let Some((_, d, _)) = self.doors.open.get(&door) else {
             self.dirty.doors = true;
             return Ok(());
         };
@@ -1113,7 +1129,7 @@ impl Node {
             }
         }
         self.refresh_now();
-        self.net.hint(&d, b.here.clone());
+        self.net.found(&d, b.here.clone());
         Ok(out)
     }
 
@@ -1483,7 +1499,8 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
                 let names = names.iter().take(3).map(|n| clean(n, 32)).filter(|n| !n.is_empty()).collect();
                 jobs.run(move |n| {
                     n.doors.waits = true;
-                    n.tell(Event::Joining(Joining::Waiting(names)));
+                    let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
+                    n.tell(Event::Joining(Joining::Waiting { names, since }));
                 });
                 wait = Duration::from_secs(86_400);
             }

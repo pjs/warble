@@ -167,14 +167,15 @@ impl App {
 
     pub fn pop_in(&mut self, who: &Id) {
         self.pops.retain(|(u, _)| u != who);
-        match &mut self.grid {
-            Some(g) => {
-                if !g.order.contains(who) {
-                    g.order.push(who.clone());
-                }
+        if let Some(g) = &mut self.grid {
+            g.hidden = false;
+            if !g.order.contains(who) {
+                g.order.push(who.clone());
             }
-            None => self.panel = true,
+            self.asks.push(warble_ui::Ask::Raise("streams".into()));
+            return;
         }
+        self.panel = true;
         self.view = crate::app::View::App;
         self.asks.push(warble_ui::Ask::Front);
     }

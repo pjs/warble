@@ -154,7 +154,8 @@ impl<S> Ui<S> {
         self.come_back(&mut held);
         self.stale = false;
         self.dirty = true;
-        if self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus())) {
+        let lost = self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus()));
+        if lost {
             self.focus = None;
         }
         self.settle(now);
@@ -163,6 +164,11 @@ impl<S> Ui<S> {
         }
         self.wishes(now);
         self.hand_over(now);
+        // A button in a window that turned grey or went away under the keyboard leaves it to the window.
+        if lost && self.focus.is_none() {
+            let takes = |id: &u64| self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].takes_focus());
+            self.focus = self.over_all.iter().rev().map(|(id, _)| *id).find(takes);
+        }
     }
 
     /// A window or a menu that opens takes the keyboard, so that nothing is typed into what lies under it. When it
@@ -1131,7 +1137,7 @@ impl<S> Ui<S> {
         let mut focus = None;
         while at != NONE {
             let n = &self.tree.nodes[at as usize];
-            if button == Button::Left && focus.is_none() && n.takes_focus() {
+            if button == Button::Left && focus.is_none() && n.takes_focus() && n.attr("data-roam").is_none() {
                 focus = Some(at as usize);
             }
             if button == Button::Left
@@ -1508,6 +1514,13 @@ impl<S> Ui<S> {
                     self.ring = true;
                     let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
                     self.tell(i, On::Click, cx, state);
+                } else if p.key == Key::Enter
+                    && !p.repeat
+                    && let Some(i) = self.focus.and_then(|f| self.tree.index(f))
+                    && self.tree.nodes[i].attr("data-roam").is_some()
+                {
+                    let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
+                    self.tell(i, On::Menu, cx, state);
                 }
             }
             // Many keyboards have no key for menus.
@@ -1538,8 +1551,45 @@ impl<S> Ui<S> {
     fn turn(&mut self, back: bool, state: &mut S, now: f64) {
         let Some(i) = self.focus.and_then(|f| self.tree.index(f)) else { return };
         let all = self.choices(i);
-        let Some(at) = all.iter().position(|n| *n == i) else { return };
-        self.choose(all[(at + if back { all.len() - 1 } else { 1 }) % all.len()], state, now);
+        if let Some(at) = all.iter().position(|n| *n == i) {
+            self.choose(all[(at + if back { all.len() - 1 } else { 1 }) % all.len()], state, now);
+            return;
+        }
+        let Some(i) = self.roamed(i) else { return };
+        let all = self.roams(i);
+        let at = all.iter().position(|n| *n == i);
+        let to = at.and_then(|at| if back { at.checked_sub(1) } else { Some(at + 1) });
+        if let Some(to) = to.and_then(|to| all.get(to)) {
+            self.roam_to(*to, state, now);
+        }
+    }
+
+    /// The entries of the long list that this one belongs to, such as the messages of a chat. Tab stops at one of them,
+    /// and the arrow keys go from one to the next.
+    fn roams(&self, i: usize) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        if nodes[i].attr("data-roam").is_none() || nodes[i].parent == NONE {
+            return vec![];
+        }
+        let kids = nodes[nodes[i].parent as usize].kids.iter().map(|k| *k as usize);
+        kids.filter(|k| nodes[*k].attr("data-roam").is_some() && nodes[*k].seen).collect()
+    }
+
+    fn roam_to(&mut self, i: usize, state: &mut S, now: f64) {
+        self.set_focus(Some(self.tree.nodes[i].id), true, state, now);
+        self.reveal(i, false);
+    }
+
+    /// The entry of a long list that something is in.
+    fn roamed(&self, i: usize) -> Option<usize> {
+        let mut at = i as u32;
+        while at != NONE {
+            if self.tree.nodes[at as usize].attr("data-roam").is_some() {
+                return Some(at as usize);
+            }
+            at = self.tree.nodes[at as usize].parent;
+        }
+        None
     }
 
     /// The choices next to each other that this one belongs to.
@@ -1691,10 +1741,15 @@ impl<S> Ui<S> {
         }
         let Some(i) = at else { return };
         let all = self.choices(i);
-        if let Some(to) = if back { all.first() } else { all.last() }
-            && *to != i
-        {
-            self.choose(*to, state, now);
+        if let Some(to) = if back { all.first() } else { all.last() } {
+            if *to != i {
+                self.choose(*to, state, now);
+            }
+            return;
+        }
+        let all = self.roamed(i).map(|i| self.roams(i)).unwrap_or_default();
+        if let Some(to) = if back { all.first() } else { all.last() } {
+            self.roam_to(*to, state, now);
         }
     }
 
@@ -1713,10 +1768,20 @@ impl<S> Ui<S> {
             }
             false
         };
+        // Of a long list, it is the entry that has the focus, or the last one.
+        let mine = self.focus.and_then(|f| self.tree.index(f)).and_then(|i| self.roamed(i));
+        let stops = |i: usize| {
+            nodes[i].attr("data-roam").is_none()
+                || match mine.filter(|m| nodes[*m].parent == nodes[i].parent) {
+                    Some(m) => m == i,
+                    None => self.roams(i).last() == Some(&i),
+                }
+        };
         let all: Vec<usize> = (0..nodes.len())
             .filter(|i| {
                 let n = &nodes[*i];
                 n.takes_focus()
+                    && stops(*i)
                     && n.seen
                     && n.style.visible
                     && n.rect.w > 0.0

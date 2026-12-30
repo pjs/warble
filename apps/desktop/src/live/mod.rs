@@ -59,7 +59,8 @@ type Picking = Box<dyn FnOnce(&mut Live, &mut App, os::Chosen)>;
 pub enum Wake {
     Core(Event),
     /// The helper has opened a picture, or couldn't.
-    Picture(Key, Result<Vec<Image>, Fail>),
+    /// Without a reason why it failed, its file isn't here.
+    Picture(Key, Result<Vec<Image>, Option<Fail>>),
     Sound(warble_voice::News),
     /// The stream from this computer.
     /// The number says which of the streams it is about.
@@ -209,6 +210,7 @@ impl App {
             }
         });
         let opener = warble_media::Opener::new(exe, vec![warble_media::HELPER.into()]);
+        forget_pasted(&dir);
         let mut pictures = Pictures::new(core.dir().to_owned(), opener, wake.clone());
         pictures.off = no_pictures;
         let todo = Rc::new(RefCell::new(vec![]));
@@ -491,8 +493,9 @@ impl Live {
         match w {
             Wake::Core(e) => self.heard(a, e),
             Wake::Picture(k, r) => {
-                self.pictures.done(k.clone(), r);
-                self.fresh_picture(a, &k);
+                if self.pictures.done(k.clone(), r) {
+                    self.fresh_picture(a, &k);
+                }
             }
             Wake::Sound(n) => self.on_sound(a, n),
             Wake::Share(no, n) => self.on_share(a, no, n),
@@ -504,7 +507,7 @@ impl Live {
     }
 
     /// Puts a picture that has just been opened wherever it belongs.
-    fn fresh_picture(&mut self, a: &mut App, k: &Key) {
+    pub fn fresh_picture(&mut self, a: &mut App, k: &Key) {
         if k.1 == pictures::Size::Small {
             let has = |i: &warble_sync::members::Icon| matches!(i, warble_sync::members::Icon::File(f) if *ids::hex(&f.id) == *k.0);
             let who: Vec<PersonView> = self.people.values().filter(|p| has(&p.face)).cloned().collect();
@@ -543,6 +546,7 @@ impl Live {
         let place = |s: Option<Spot>| own(s).map_or(At::Any, |s| At::At(s.x, s.y));
         let size = |s: Option<Spot>, usual: (f32, f32)| own(s).map_or(usual, |s| (s.w, s.h));
         let main = spot("main");
+        let full = a.full.is_some() || a.tube.as_ref().is_some_and(|t| t.full);
         let mut out = vec![(
             "main".to_owned(),
             Spec {
@@ -550,7 +554,7 @@ impl Live {
                 place: place(main),
                 maximized: main.is_some_and(|s| s.maximized),
                 visible: !a.hidden,
-                full: a.full.is_some() || a.tube.as_ref().is_some_and(|t| t.full),
+                full,
                 glass: Some(if a.dark() { Glass::Dark } else { Glass::Light }),
                 hidden_from_capture: a.shows_secret(),
                 ..Spec::default()
@@ -565,7 +569,8 @@ impl Live {
                 min: (360.0, 260.0),
                 place: place(s),
                 maximized: s.is_some_and(|s| s.maximized),
-                top: g.top,
+                // It would lie over whatever fills the screen.
+                top: g.top && !full,
                 ..Spec::default()
             };
             out.push(("streams".to_owned(), spec));
@@ -583,6 +588,7 @@ impl Live {
                 edges: Edges::Bare,
                 top: true,
                 through: p.through,
+                visible: a.full.as_ref() != Some(u),
                 active: false,
                 clear: true,
                 hidden_from_capture: true,
@@ -781,6 +787,7 @@ impl App {
                 t.done();
             }
             l.core.close();
+            forget_pasted(&l.dir);
             drop(l.system);
             os::forget_opened();
         }
@@ -794,5 +801,10 @@ fn door(link: &str, i: &api::InviteInfo) -> Door {
 
 /// Files that were pasted wait here until they are sent.
 fn pasted_dir(dir: &Path) -> PathBuf {
-    dir.join("pasted")
+    dir.join(warble_core::PASTED)
+}
+
+/// Whatever was pasted and never sent. The message boxes don't keep files either when Warble closes.
+fn forget_pasted(dir: &Path) {
+    let _ = std::fs::remove_dir_all(pasted_dir(dir));
 }

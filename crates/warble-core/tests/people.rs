@@ -359,6 +359,50 @@ fn a_lost_device_beside_one_that_does_not_know() {
     assert!(all(&new) && all(&laptop));
 }
 
+/// The backup is older than the move of a friend to another PC, so neither the new device nor the friend can find each
+/// other. Only the lost PC knows both, and it is still online.
+#[test]
+fn a_lost_device_that_is_still_online() {
+    common::log();
+    let (mut lost, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let room = bob.make_room("Lounge");
+    lost.join(&bob.invite(room, true));
+    let (alice, him) = (lost.id(), bob.id());
+    lost.until("he is online", |p| p.people.get(&him).is_some_and(|b| b.online));
+    lost.send(Cmd::Direct(him));
+    lost.say(him, "before");
+    bob.until("it comes in", |p| p.msg(alice, "before").is_some() || !p.requests.is_empty());
+    if !bob.requests.is_empty() {
+        bob.send(Cmd::Request { who: alice, yes: true });
+    }
+    bob.reads(alice, "before");
+    let (_, device) = (words(&mut lost), lost.me.as_ref().unwrap().device);
+    let file = std::env::temp_dir().join(format!("warble-backup-{:x}", common::rand()));
+    lost.send(Cmd::Export { path: file.clone(), history: true, pass: Some(common::secret("a long enough one")) });
+    lost.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
+
+    let old = bob.me.as_ref().unwrap().device;
+    let mut moved = link(&mut bob, "His new PC");
+    moved.until("it has the chat", |p| p.msg(alice, "before").is_some());
+    moved.say(alice, "from the new PC");
+    lost.reads(him, "from the new PC");
+    drop(bob);
+    moved.send(Cmd::RemoveDevice(old));
+    moved.until("the old one is off", |p| p.me.as_ref().unwrap().devices.len() == 1);
+
+    let mut new = Pc::new("Her new PC");
+    new.until("nobody is here", |p| p.fresh);
+    new.send(Cmd::Restore { path: file.clone(), secret: common::secret("a long enough one") });
+    new.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == alice));
+    new.until("both are there", |p| p.me.as_ref().unwrap().devices.len() == 2);
+    new.send(Cmd::RemoveDevice(device));
+    lost.until("it is signed out", |p| p.fresh);
+    new.say(him, "found you");
+    moved.reads(alice, "found you");
+    new.until("only the new one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    let _ = std::fs::remove_file(file);
+}
+
 fn words(p: &mut Pc) -> String {
     p.send(Cmd::Words);
     let words = p.hear("24 words", |e| match e {
@@ -378,6 +422,30 @@ fn come_back(words: &str, id: Hash, room: Hash, friend: &mut Pc) -> Pc {
     new.send(Cmd::Join { link: friend.invite(room, true), name: None });
     new.until("the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     new
+}
+
+/// A new recovery code is no way around a block.
+#[test]
+fn a_block_outlives_a_new_recovery_code() {
+    common::log();
+    let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let room = alice.make_room("Lounge");
+    let link = alice.invite(room, false);
+    bob.join(&link);
+    let old = bob.id();
+    alice.until("he is there", |p| p.people.get(&old).is_some_and(|b| b.name == "Bob"));
+    alice.send(Cmd::Block { who: old, yes: true });
+    alice.send(Cmd::Volume { who: old, percent: 40 });
+    alice.until("he is blocked", |p| p.people[&old].blocked && p.people[&old].volume == 40);
+    let code = words(&mut bob);
+    bob.send(Cmd::NewIdentity(common::secret(&code)));
+    let bobs = |p: &Pc| p.people.iter().find(|(w, b)| **w != old && b.name == "Bob").map(|(w, b)| (*w, b.clone()));
+    alice.until("he still is", |p| bobs(p).is_some_and(|(_, b)| b.blocked && b.volume == 40));
+    let new = bobs(&alice).unwrap().0;
+    alice.send(Cmd::Block { who: new, yes: false });
+    alice.until("he may write again", |p| !p.people[&new].blocked);
+    let mut alice = alice.again();
+    alice.until("that stays so", |p| p.people.get(&new).is_some_and(|b| b.online && !b.blocked));
 }
 
 /// An old copy of the files is put back, for example with a disk image. The others know messages that this device doesn't

@@ -165,7 +165,7 @@ impl Live {
         let own = &*id == ME;
         let waits = v.asked && !own;
         let was = a.people.entry(id.clone()).or_default();
-        was.name.clone_from(&v.name);
+        was.name = named(&v.name);
         was.art = match (art, &v.bot) {
             (Art::Letter, Some(_)) if matches!(v.face, Icon::Letter) => Art::Icon("bot"),
             (art, _) => art,
@@ -205,7 +205,7 @@ impl Live {
         let art = self.icon(&v.face);
         a.my_face = portrait(&v.face, &art);
         let me = a.edit(ME);
-        me.name.clone_from(&v.name);
+        me.name = named(&v.name);
         (me.art, me.on) = (art, true);
         color(&v.id).clone_into(&mut me.color);
         a.me.note.clone_from(&v.status);
@@ -242,7 +242,9 @@ impl Live {
             a.filled.asking = false;
         } else if first && a.view == crate::app::View::Setup {
             if a.step == crate::view::setup::Step::Digits {
-                a.toast(t!("Welcome back, {name}", name = v.name)).icon = Some("circle-check");
+                let hello =
+                    if v.name.is_empty() { t!("Welcome back") } else { t!("Welcome back, {name}", name = v.name) };
+                a.toast(hello).icon = Some("circle-check");
             }
             a.view = crate::app::View::App;
             a.cur = "home".into();
@@ -708,6 +710,7 @@ impl Live {
             sent: mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, chat, &self.filled(v))).collect()),
             fields,
             only: !q.only.is_empty(),
+            open: q.open,
             closed: q.closed.clone(),
             won: q.won.map(|n| n as usize),
             voice: q.voice.then(|| chat.clone()),
@@ -749,6 +752,11 @@ impl Live {
     }
 }
 
+/// What someone is called whose name hasn't come yet.
+fn named(name: &str) -> String {
+    if name.is_empty() { t!("Someone") } else { name.to_owned() }
+}
+
 /// How long a device can be out of sight before Warble asks whether to remove it. It still has the keys to every room.
 const OLD: i64 = 90 * 86_400_000;
 
@@ -763,9 +771,9 @@ fn device(d: &api::DeviceView, now: i64) -> Device {
         seen: if d.here {
             t!("this device")
         } else if d.online {
-            t!("Online now")
+            t!("online now")
         } else {
-            t!("Last seen {when}", when = when::ago(d.seen, now))
+            t!("last seen {when}", when = when::ago(d.seen, now))
         },
         here: d.here,
         old: !d.here && away > OLD,

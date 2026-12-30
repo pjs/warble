@@ -387,6 +387,12 @@ impl Pretend {
     fn hear(&mut self, n: News) {
         match n {
             News::Line(s) => println!("  log: {s}"),
+            News::Unread(n, why) => {
+                self.bad = true;
+                if let Some(n) = n {
+                    self.program.hear(&Event::Done(m::DoneEvent { n, error: Some(why), ..Default::default() }));
+                }
+            }
             News::Ended(how) => {
                 println!("  {how}");
                 (self.bad, self.over) = (true, true);
@@ -481,6 +487,9 @@ impl Pretend {
             }
             Action::React(a) => {
                 let q = self.quote(&a.message)?;
+                if a.emoji.trim().is_empty() {
+                    return Err("the reaction has no emoji".into());
+                }
                 println!(
                     "{name} {} {q}",
                     if a.on { format!("reacts with {} to", a.emoji) } else { "takes a reaction back from".into() }
@@ -492,6 +501,7 @@ impl Pretend {
                 if a.title.trim().is_empty() {
                     return Err("the question has no title".into());
                 }
+                super::buttons(&a.buttons).map_err(super::text)?;
                 if let Some(p) = &a.picture {
                     attach(&self.program.dir, p).map_err(super::text)?;
                 }

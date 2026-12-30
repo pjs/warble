@@ -83,7 +83,6 @@ pub enum Dlg {
         room: String,
         names: Vec<String>,
         admin: bool,
-        long: bool,
     },
     Invite {
         room: Id,

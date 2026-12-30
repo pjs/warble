@@ -177,10 +177,9 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
             format!("{}. {}", b.about, t!("Type / to see its commands."))
         };
         e = e.kid((!text.is_empty()).then(|| div("ntf").kid(text)));
-    } else {
-        let n = a.note_of(u);
-        e = e.kid((!n.is_empty()).then(|| div("ntf").kid(n)));
     }
+    let n = a.note_of(u);
+    e = e.kid((!n.is_empty()).then(|| div("ntf").kid(n)));
 
     let remove = |danger: &'static str| {
         let (u, r) = (u.clone(), room.cloned().unwrap_or_default());

@@ -178,7 +178,9 @@ fn asking_to_come_in() {
     for p in [&mut alice, &mut carol] {
         p.until("he has a name", |p| p.rooms[&room].nicks.iter().any(|n| n.0 == b && n.1 == "Bobby Lounge"));
     }
-    bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting(who)) if who == &["Alice"]).then_some(()));
+    bob.hear("he waits", |e| {
+        matches!(e, Event::Joining(Joining::Waiting { names, .. }) if names == &["Alice"]).then_some(())
+    });
     bob.send(Cmd::StopJoining);
     alice.until("he changed his mind", |p| !asks(p));
     bob.send(Cmd::Join { link, name: None });

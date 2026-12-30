@@ -26,7 +26,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Search(s) => super::search::search(a, s),
         Dlg::New { join, name, icon, link } => new(a, *join, name, icon, link),
         Dlg::JoinAs { door, name, face, step } => join_as(a, door, name, face, *step),
-        Dlg::Waiting { room, names, admin, long } => waiting(a, room, names, *admin, *long),
+        Dlg::Waiting { room, names, admin } => waiting(a, room, names, *admin),
         Dlg::Invite { room, history, all, fresh } => invite(a, room, *history, *all, *fresh),
         Dlg::Side { room, side: of, name } => side(a, room, of.as_ref(), name),
         Dlg::Switch(to) => switch(a, Some(to), None),
@@ -122,10 +122,12 @@ impl Foot {
 
     pub fn ok(self, d: Dialog, label: String, f: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
         let skip = self.skip.unwrap_or_else(|| act(|a, _| a.shut()));
-        let ok = btn(self.class, label).attr("id", "ok").disabled(self.off).click(f);
+        // They have names of their own, so that neither takes over the colors of something that was in its place before.
+        let ok = btn(self.class, label).key("ok").attr("id", "ok").disabled(self.off).click(f);
         // Enter says yes, but never to something that can't be undone.
         let ok = if self.class == "p" && !self.off { ok.attr("data-first", "1") } else { ok };
-        d.foot(self.left).foot(span("f1")).foot(btn("g", self.no).click(move |a, c| skip(a, c))).foot(ok).show()
+        let no = btn("g", self.no).key("no").click(move |a, c| skip(a, c));
+        d.foot(self.left).foot(span("f1").key("rest")).foot(no).foot(ok).show()
     }
 }
 
@@ -354,10 +356,11 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
 
 /// It goes on looking all the same, because they may update while it does.
 fn other_version() -> String {
-    t!("Someone is there, but their version of Warble doesn’t fit yours. Update Warble on both PCs.")
+    t!("Someone is there, but their version of Warble doesn’t fit yours. Update Warble on both computers.")
 }
 
-fn waiting(a: &App, room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
+fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
+    let long = a.waiting.as_ref().and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
     let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
     let title = if !admin {
         t!("Waiting for a member to let you in")
@@ -857,30 +860,33 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
     let Some(Att::Picture(f)) = m.files.get(at) else { return div("") };
     let (c, id) = (chat.clone(), msg.clone());
     let (w, h) = f.shape.unwrap_or((1280, 720));
-    let turn = |back: bool| {
-        let (icon, what) =
-            if back { ("chevron-left", t!("Previous picture")) } else { ("chevron-right", t!("Next picture")) };
-        let none = beside(a, back).is_none();
-        button("vb")
-            .disabled(none)
-            .label(what.clone())
-            .tip(what)
-            .kid(ic(icon, 18.0))
-            .click(move |a, _| turn_image(a, back))
-    };
-    let more = beside(a, true).is_some() || beside(a, false).is_some();
     let ratio = w as f32 / h.max(1) as f32;
     // As large as fits, whichever side is the tight one.
     let width = (a.size.0 * 0.86).min(1080.0).min((a.size.1 - 140.0) * ratio);
     // The line above it has room for its words, however narrow the picture is.
     let whole = width.max((a.size.0 * 0.86).min(420.0));
+    // At the edges of the window, where they stay however wide the pictures are.
+    let aside = 14.0 - (a.size.0 - whole) / 2.0;
+    let turn = |back: bool| {
+        let (icon, what) =
+            if back { ("chevron-left", t!("Previous picture")) } else { ("chevron-right", t!("Next picture")) };
+        let none = beside(a, back).is_none();
+        button("vb turn")
+            .css(format!("{}:{aside}px", if back { "left" } else { "right" }))
+            .disabled(none)
+            .label(what.clone())
+            .tip(what)
+            .kid(ic(icon, 22.0))
+            .click(move |a, _| turn_image(a, back))
+    };
+    let more = beside(a, true).is_some() || beside(a, false).is_some();
     div("scrim").css("background:rgba(12,12,11,.88);padding:0").on(On::Down, |a, _| a.shut()).kid(
         div("")
             .role("dialog")
             .label(f.name.clone())
             .attr("id", "dialog")
             .attr("tabindex", "-1")
-            .css(format!("width:{whole}px;color:#fff;outline:none"))
+            .css(format!("position:relative;width:{whole}px;color:#fff;outline:none"))
             .on(On::Down, |_, _| {})
             .on(On::Key, |a, c| {
                 let back = match c.key() {
@@ -901,7 +907,6 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
                             .kid(" ")
                             .kid(span("").css("opacity:.65").kid(when::size(f.size))),
                     )
-                    .kids(more.then(|| [turn(true), turn(false)]).into_iter().flatten())
                     .kid(
                         button("vb")
                             .label(t!("Save"))
@@ -918,7 +923,8 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
                          border-radius:var(--r3);overflow:hidden"
                     ))
                     .kid(f.picture.as_ref().map(|p| still(p, "scene"))),
-            ),
+            )
+            .kids(more.then(|| [turn(true), turn(false)]).into_iter().flatten()),
     )
 }
 
