@@ -213,7 +213,7 @@ impl Node {
         self.keep("me", Some(&Mine { name: name.unwrap_or(old.name), face }))
     }
 
-    /// Tells the rooms what this person is called, if they don't know yet.
+    /// Tells the rooms what this person is called, if not everyone there knows it yet.
     pub fn spread_profile(&mut self, only: Option<&Hash>) -> Res {
         let mine = self.mine();
         if mine.name.is_empty() {
@@ -222,9 +222,17 @@ impl Node {
         let new = Profile { name: mine.name, face: mine.face, nick: false };
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let p = &self.places[&id];
-            let known = p.room.own_profile(&self.me.id) == Some(&new);
-            if !known && only.is_none_or(|o| *o == id) && p.kind != Kind::Own && p.room.is_member(&self.me) {
-                self.go_by(&id, new.clone())?;
+            if only.is_some_and(|o| *o != id) || p.kind == Kind::Own || !p.room.is_member(&self.me) {
+                continue;
+            }
+            // Only those who were there know what this device said at the door, so it says it to everyone once more.
+            let mut say = p.room.unsaid_by(&self.me.device);
+            say.retain(|x| x.nick || *x == new);
+            if say.iter().all(|x| x.nick) && p.room.own_profile(&self.me.id) != Some(&new) {
+                say.push(new.clone());
+            }
+            for x in say {
+                self.go_by(&id, x)?;
             }
         }
         Ok(())

@@ -120,6 +120,57 @@ fn newcomers_learn_the_names() {
     carol.until("she still knows", |p| named(p, &who, "Bob") && nick(p, &alice.id(), "Captain"));
 }
 
+/// A newcomer gives their name at the door. Whoever wasn't linked at that moment learns it, too.
+#[test]
+fn the_absent_learn_who_came() {
+    let (mut alice, bob, room) = two(false);
+    let link = alice.invite(room, false);
+    let who = bob.id();
+    let (name, home) = bob.off();
+    alice.until("he is gone", |p| !p.people[&who].online);
+    // Three come at the same moment, so nobody is linked to all others when they come in.
+    let mut new = ["Carol", "Dave", "Erin"].map(Pc::person);
+    for p in &new {
+        p.send(Cmd::Join { link: link.clone(), name: None });
+    }
+    let ids: Vec<_> = new.iter().map(Pc::id).collect();
+    let named = |p: &Pc, who: &Hash, name: &str| p.people.get(who).is_some_and(|x| x.name == name);
+    let all = |p: &Pc| ids.iter().zip(["Carol", "Dave", "Erin"]).all(|(w, n)| named(p, w, n));
+    for p in new.iter_mut().chain([&mut alice]) {
+        p.until("they know each other", all);
+    }
+    // Bob comes back when they have gone again.
+    for p in new {
+        let _ = std::fs::remove_dir_all(p.off().1);
+    }
+    alice.until("they are gone", |p| ids.iter().all(|w| !p.people[w].online));
+    let mut bob = Pc::at(&name, home);
+    bob.until("he knows them all", all);
+}
+
+/// Someone who waits can't say anything in the room yet, so the others hand their name on.
+#[test]
+fn the_absent_learn_who_waits() {
+    let (alice, mut bob, room) = two(false);
+    alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
+    alice.send(Cmd::SetRole { room, who: bob.id(), role: Role::Admin });
+    let b = bob.id();
+    bob.until("he may let others in", |p| {
+        p.rooms[&room].settings.approve && p.rooms[&room].members.contains(&(b, Role::Admin))
+    });
+    let link = bob.invite(room, false);
+    let (name, home) = alice.off();
+    let carol = Pc::person("Carol");
+    carol.send(Cmd::Join { link, name: Some("Caz".into()) });
+    let c = carol.id();
+    let asks = |p: &Pc| p.rooms.get(&room).is_some_and(|r| r.waiting.iter().any(|w| w.0 == c));
+    let named = |p: &Pc| p.rooms[&room].nicks.iter().any(|(w, n, _)| *w == c && n == "Caz");
+    bob.until("she asks", |p| asks(p) && named(p));
+    let _ = std::fs::remove_dir_all(carol.off().1);
+    let mut alice = Pc::at(&name, home);
+    alice.until("she sees who it is", |p| asks(p) && named(p));
+}
+
 #[test]
 fn files_go_around() {
     let (alice, mut bob, room) = two(true);

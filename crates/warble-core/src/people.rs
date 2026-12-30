@@ -23,6 +23,8 @@ use crate::wire::{Beat, Signal};
 
 /// In milliseconds.
 const DAY: i64 = 86_400_000;
+/// After this many seconds with a link, a room has told everything that is new.
+const SETTLED: u32 = 15;
 
 /// Someone counts as online for this long after the last sign of them.
 const AROUND: Duration = Duration::from_secs(70);
@@ -151,6 +153,18 @@ impl Node {
                 self.dirty.rooms.insert(*id);
             }
             p.far.retain(|_, (_, t)| t.elapsed() < AROUND);
+        }
+        // A name that was only given at a door is said in the room as well. Right after the start is too early: if the
+        // files here are an old copy, the others have to say so before anything new is written.
+        let mut settled = vec![];
+        for (id, p) in &mut self.places {
+            if p.linked < SETTLED && p.room.is_in() && p.room.has_links() {
+                p.linked += 1;
+                settled.extend((p.linked == SETTLED).then_some(*id));
+            }
+        }
+        for id in settled {
+            self.spread_profile(Some(&id))?;
         }
         Ok(())
     }
@@ -449,6 +463,11 @@ impl Node {
         }
         if *id == self.account.own {
             self.after_own_list()?;
+        }
+        let Some(p) = self.places.get_mut(id) else { return Ok(()) };
+        let early = std::mem::take(&mut p.early);
+        if !early.is_empty() {
+            self.take_names(id, early, None)?;
         }
         let Some(p) = self.places.get_mut(id) else { return Ok(()) };
         // This person's devices are shown from all rooms together.

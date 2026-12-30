@@ -321,6 +321,8 @@ pub struct Room {
     seen_order: VecDeque<Hash>,
     newest: Moment,
     profiles: HashMap<(Hash, bool), Signed<Named>>,
+    /// When people last said it in the room themselves. Whoever comes in gives their name at the door first.
+    said: HashMap<(Hash, bool), Moment>,
     /// Devices beside this one that go offline with it, so what they have doesn't count as passed on.
     pub near: HashSet<Hash>,
     was_in: bool,
@@ -407,7 +409,7 @@ impl Room {
         }
         for op in cx.store.of_kind(n, OpKind::Profile)? {
             if let Some(What::Profile(p)) = op.what {
-                r.note_profile(*p);
+                r.heard_name(&p);
             }
         }
         for p in cx.store.room_get::<Vec<Signed<Named>>>(n, NAMES)?.unwrap_or_default() {
@@ -468,6 +470,7 @@ impl Room {
             seen_order: VecDeque::new(),
             newest: Moment::default(),
             profiles: HashMap::new(),
+            said: HashMap::new(),
             near: HashSet::new(),
             was_in: false,
             unread: 0,
@@ -602,16 +605,49 @@ impl Room {
         self.profiles.values().filter(here).cloned().collect()
     }
 
-    /// Takes in what [`Self::names`] gave, and returns those that are right.
-    pub fn take_names(&mut self, cx: Cx, list: Vec<Signed<Named>>) -> Result<Vec<(Hash, Profile)>> {
-        let good: Vec<_> = list.into_iter().filter(|p| self.is_signed(p)).collect();
+    /// Takes in what [`Self::names`] gave, and returns those that are right and new here.
+    pub fn take_names(&mut self, cx: Cx, list: Vec<Signed<Named>>) -> Result<Vec<(Hash, Signed<Named>)>> {
         let mut out = vec![];
-        for p in good {
-            out.extend(self.person_of(&p.what.by).map(|w| (w, p.what.profile.clone())));
-            self.note_profile(p);
+        for p in list {
+            if self.is_signed(&p)
+                && let Some(who) = self.person_of(&p.what.by)
+                && self.note_profile(p.clone())
+            {
+                out.push((who, p));
+            }
         }
-        cx.store.room_set(self.n, NAMES, &self.profiles.values().collect::<Vec<_>>())?;
+        if !out.is_empty() {
+            cx.store.room_set(self.n, NAMES, &self.profiles.values().collect::<Vec<_>>())?;
+        }
         Ok(out)
+    }
+
+    /// The names that were only given at a door. Whoever wasn't linked at that moment doesn't know them.
+    fn unsaid(&self) -> impl Iterator<Item = (&Hash, &Signed<Named>)> {
+        let said = |k, at| self.said.get(k).is_some_and(|t| *t >= at);
+        self.profiles.iter().filter(move |(k, p)| !said(*k, p.what.at)).map(|((who, _), p)| (who, p))
+    }
+
+    /// The names that a device has given at a door and hasn't said in the room yet.
+    pub fn unsaid_by(&self, device: &Hash) -> Vec<Profile> {
+        self.unsaid().filter(|(_, p)| p.what.by == *device).map(|(_, p)| p.what.profile.clone()).collect()
+    }
+
+    /// What those are called who came while this device was here already, as far as they haven't said it in the room.
+    pub fn news(&self, me: &Me) -> Vec<Signed<Named>> {
+        let l = self.list();
+        let Some(my) = l.members.get(&me.id) else { return vec![] };
+        let since = my.joined.max(my.devices.get(&me.device).map_or(0, |d| d.made));
+        let new = |w: &Hash| l.waiting.contains_key(w) || l.members.get(w).is_some_and(|m| m.joined >= since);
+        self.unsaid().filter(|(w, _)| **w != me.id && new(w)).map(|(_, p)| p.clone()).collect()
+    }
+
+    /// Whom to hand something on that came from this device: every linked member who has no link to it.
+    pub fn beyond(&self, from: &Hash) -> Vec<Hash> {
+        let l = self.list();
+        let knows = |p: &Peer| p.hello.as_ref().is_some_and(|h| h.links.contains(from));
+        let lacks = |(d, p): &(&Hash, &Peer)| *d != from && l.device(d).is_some() && !knows(p);
+        self.peers.iter().filter(lacks).map(|(d, _)| *d).collect()
     }
 
     fn is_signed(&self, p: &Signed<Named>) -> bool {
@@ -640,6 +676,10 @@ impl Room {
 
     pub fn is_linked(&self, device: &Hash) -> bool {
         self.peers.contains_key(device)
+    }
+
+    pub fn has_links(&self) -> bool {
+        !self.peers.is_empty()
     }
 
     /// The devices this one has a link to that have a link to another one.
@@ -2142,7 +2182,7 @@ impl Room {
     fn carry_out(&mut self, cx: Cx, l: &Link, what: &What) -> Result<()> {
         let Some(who) = self.person_of(&l.by) else { return Ok(()) };
         match what {
-            What::Profile(p) if p.what.by == l.by && self.is_signed(p) => self.note_profile((**p).clone()),
+            What::Profile(p) if p.what.by == l.by && self.is_signed(p) => self.heard_name(p),
             What::Delete { of } => {
                 let runs = self.list().role(&who).is_some_and(|r| r >= Role::Admin) && !self.list().is_direct();
                 let mut gone = vec![];
@@ -2173,13 +2213,25 @@ impl Room {
         Ok(())
     }
 
-    fn note_profile(&mut self, p: Signed<Named>) {
-        let Some(who) = self.person_of(&p.what.by) else { return };
-        let old = self.profiles.get(&(who, p.what.profile.nick));
-        if old.is_none_or(|o| o.what.at < p.what.at) {
-            self.profiles.insert((who, p.what.profile.nick), p);
+    /// Says whether it is newer than what was known.
+    fn note_profile(&mut self, p: Signed<Named>) -> bool {
+        let Some(who) = self.person_of(&p.what.by) else { return false };
+        let key = (who, p.what.profile.nick);
+        let new = self.profiles.get(&key).is_none_or(|o| o.what.at < p.what.at);
+        if new {
+            self.profiles.insert(key, p);
             self.event(Event::List);
         }
+        new
+    }
+
+    /// Someone has said in the room what they are called.
+    fn heard_name(&mut self, p: &Signed<Named>) {
+        if let Some(who) = self.person_of(&p.what.by) {
+            let at = self.said.entry((who, p.what.profile.nick)).or_insert(p.what.at);
+            *at = p.what.at.max(*at);
+        }
+        self.note_profile(p.clone());
     }
 
     /// The clock of this computer was ahead and has been put right. What came in the meantime shows now, and what is said

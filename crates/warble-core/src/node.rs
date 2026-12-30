@@ -13,8 +13,8 @@ use tracing::{debug, warn};
 use warble_crypto::hybrid::Key;
 use warble_crypto::{Hash, pack, unpack};
 use warble_net::{Here, Net, Options, Peer};
-use warble_sync::cards::DeviceCard;
-use warble_sync::log::{Profile, What};
+use warble_sync::cards::{DeviceCard, Signed};
+use warble_sync::log::{Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, SignedChange};
 use warble_sync::room::{self, Me, Out, Room, To};
 use warble_sync::store::Store;
@@ -91,6 +91,10 @@ pub struct Place {
     pub greeted: bool,
     /// Until when it is left alone, after something of it couldn't be stored.
     pub rests: Option<Instant>,
+    /// What people are called whose coming isn't known yet.
+    pub early: Vec<Signed<Named>>,
+    /// For how many seconds there has been a link, until that is enough.
+    pub linked: u32,
 }
 
 impl Place {
@@ -113,6 +117,8 @@ impl Place {
             flooder: None,
             greeted: false,
             rests: None,
+            early: vec![],
+            linked: 0,
         }
     }
 
@@ -702,6 +708,7 @@ impl Node {
                 self.on_heard(&d);
                 self.attach(&d);
                 self.introduce(&d);
+                self.tell_names(&d);
                 self.beat_due = Some(Instant::now() + Duration::from_millis(150));
                 self.offer_copies(&d);
                 self.hand_over_held(&d)?;
@@ -776,7 +783,7 @@ impl Node {
             Wire::Names(room, names) => {
                 // They are signed, so it doesn't matter who hands them on.
                 if self.relevant(&room, d) {
-                    self.take_names(&room, names)?;
+                    self.take_names(&room, names, Some(d))?;
                 }
             }
             Wire::Here { here, open } => self.on_here(d, here, open),
