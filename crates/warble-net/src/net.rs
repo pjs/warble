@@ -29,7 +29,7 @@ use warble_crypto::pair::{self, Side};
 use warble_crypto::{Hash, pack, unpack};
 
 use crate::door::{self, Door, Talk, To, Ways};
-use crate::names::{Names, Pair};
+use crate::names::{self, Names, Pair};
 use crate::relay::{Pins, RelaySpec};
 use crate::{
     DOOR, Error, LINK, MESSAGE, Result, VERSION, exporter, failed, is_quantum_safe, lan, read_frame, write_frame,
@@ -489,6 +489,7 @@ struct Shared {
     address: [u8; 32],
     secret: [u8; 32],
     names: Names,
+    dht: names::Way,
     run: u64,
     pins: Pins,
     outside: bool,
@@ -586,6 +587,7 @@ impl Net {
             address: *secret.public().as_bytes(),
             secret: o.address,
             names: Names::new(o.address),
+            dht: names::Way::default(),
             key: o.key,
             device: o.device,
             run: u64::from_be_bytes(warble_crypto::random()),
@@ -608,7 +610,7 @@ impl Net {
         ];
         if o.outside {
             tasks.push(tokio::spawn(net.clone().look_around()));
-            tasks.push(tokio::spawn(crate::names::join(net.0.endpoint.clone(), net.0.names.clone())));
+            tasks.push(tokio::spawn(net.0.dht.clone().join(net.0.endpoint.clone(), net.0.names.clone())));
             let shared = Arc::downgrade(&net.0);
             tasks.push(tokio::spawn(
                 net.0.names.clone().publish(move || shared.upgrade().map_or(vec![], |s| Self(s).unlinked())),
@@ -865,7 +867,7 @@ impl Net {
         Ways {
             relays,
             pins: self.0.pins.clone(),
-            dht: self.0.outside,
+            dht: self.0.outside.then(|| self.0.dht.clone()),
             dns: self.0.outside && public && !crate::only_dht(),
         }
     }

@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use tokio::sync::mpsc;
@@ -99,7 +99,8 @@ impl Talk {
 pub(crate) struct Ways {
     pub relays: Vec<Arc<RelayConfig>>,
     pub pins: Pins,
-    pub dht: bool,
+    /// None if nothing is looked for outside.
+    pub dht: Option<names::Way>,
     pub dns: bool,
 }
 
@@ -110,14 +111,13 @@ fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
     f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
 }
 
-/// The endpoint, and what lets it into the DHT. A member leaves no record there that everyone could find, so whoever
-/// looks for one needs the address key of the `old` device that it was left for.
+/// The endpoint, and what lets it into the DHT with the names it uses there.
 async fn endpoint(
     key: [u8; 32],
     w: &Ways,
     direct: bool,
     port: u16,
-    old: Option<[u8; 32]>,
+    names: Names,
 ) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
     let map = RelayMap::empty();
     for r in &w.relays {
@@ -129,7 +129,6 @@ async fn endpoint(
         .alpns(vec![DOOR.to_vec()])
         .ca_tls_config(w.pins.trust())
         .relay_mode(RelayMode::Custom(map));
-    let filter = if direct { AddrFilter::unfiltered() } else { AddrFilter::relay_only() };
     if w.dns {
         b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(w.pins.nobodys()));
         b = b.address_lookup(DnsAddressLookup::n0_dns());
@@ -140,10 +139,7 @@ async fn endpoint(
         b.clear_ip_transports()
     };
     let ep = b.bind().await.map_err(failed)?;
-    let dht = w.dht.then(|| match old {
-        Some(o) => tokio::spawn(names::join(ep.clone(), Names::new(o))),
-        None => crate::join_dht(&ep, filter),
-    });
+    let dht = w.dht.clone().map(|d| tokio::spawn(d.join(ep.clone(), names)));
     Ok((ep, dht))
 }
 
@@ -151,21 +147,25 @@ async fn endpoint(
 pub struct Door {
     pub key: [u8; 32],
     endpoint: Endpoint,
-    task: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
     _near: Option<lan::Shown>,
 }
 
 impl Door {
     pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
-        let (endpoint, _) = endpoint(secret, w, direct, 0, None).await?;
+        let names = Names::door(secret, direct);
+        let (endpoint, dht) = endpoint(secret, w, direct, 0, names.clone()).await?;
         let key = *endpoint.id().as_bytes();
-        if !w.dht {
+        let mut tasks: Vec<_> = dht.into_iter().collect();
+        if w.dht.is_some() {
+            tasks.push(tokio::spawn(names.publish(move || vec![key])));
+        } else {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
         }
         let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
-        let near = port.filter(|_| direct && w.dht).and_then(|p| lan::show(&key, p));
+        let near = port.filter(|_| direct && w.dht.is_some()).and_then(|p| lan::show(&key, p));
         let ep = endpoint.clone();
-        let task = tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             while let Some(i) = ep.accept().await {
                 let to = to.clone();
                 tokio::spawn(async move {
@@ -178,8 +178,8 @@ impl Door {
                     }
                 });
             }
-        });
-        Ok(Self { key, endpoint, task, _near: near })
+        }));
+        Ok(Self { key, endpoint, tasks, _near: near })
     }
 
     /// Where it can be found right now.
@@ -188,7 +188,7 @@ impl Door {
     }
 
     pub async fn close(self) {
-        self.task.abort();
+        self.tasks.iter().for_each(JoinHandle::abort);
         near(|n| n.remove(&self.key));
         self.endpoint.close().await;
     }
@@ -197,7 +197,12 @@ impl Door {
 /// Knocks at a door that has no address but its key, before anyone is signed in on this device.
 pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Result<Talk> {
     let relays = if outside { crate::relay::public().into_values().collect() } else { vec![] };
-    let w = Ways { relays, pins: Pins::default(), dht: outside, dns: outside && !crate::only_dht() };
+    let w = Ways {
+        relays,
+        pins: Pins::default(),
+        dht: outside.then(names::Way::default),
+        dns: outside && !crate::only_dht(),
+    };
     knock(door, &crate::Here::default(), &w, true, wait).await
 }
 
@@ -269,9 +274,12 @@ pub(crate) async fn knock_as(
 ) -> Result<Talk> {
     let pair = old.and_then(|o| Some((o, Pair::new(&o, &door)?)));
     let key = pair.map_or_else(warble_crypto::random, |(o, p)| p.caller(&crate::address_of(&o)));
-    let (ep, dht) = endpoint(key, w, direct, 0, pair.map(|(o, _)| o)).await?;
+    // A member leaves no record in the DHT that everyone could find, so whoever looks for one needs the address key of the
+    // old device that it was left for.
+    let names = pair.map_or_else(|| Names::door(key, false), |(o, _)| Names::new(o));
+    let (ep, dht) = endpoint(key, w, direct, 0, names).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
-    let at = if w.dht { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
+    let at = if w.dht.is_some() { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));
     let r = timeout(wait, async {
         let far = async {
@@ -280,7 +288,7 @@ pub(crate) async fn knock_as(
             }
             ep.connect(addr, DOOR).await
         };
-        let lan = direct && w.dht;
+        let lan = direct && w.dht.is_some();
         let near = async {
             if let Some(at) = lan::find(&door).await
                 && let Ok(c) =

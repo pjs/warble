@@ -3657,24 +3657,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iroh-mainline-address-lookup"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4624139b4c3e5e9b5e9aa137e4e591b4462a450c77e64ef3f137230d3d787230"
-dependencies = [
- "derive_more",
- "iroh",
- "iroh-base",
- "iroh-dns",
- "n0-error",
- "n0-future",
- "n0-mainline",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "iroh-metrics"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9830,7 +9812,6 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "iroh",
- "iroh-mainline-address-lookup",
  "iroh-relay",
  "mdns-sd",
  "n0-mainline",

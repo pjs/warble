@@ -10,6 +10,9 @@
 //!
 //! Clocks can be wrong, so a device that isn't found under today's name is looked for under those of the days around it.
 //!
+//! A door is found the same way by whoever has its key, which is in the link or comes from the code. For everyone else,
+//! also for the nodes that hold its record, neither the name nor the record says anything about that key.
+//!
 //! A name is the address key times a number from the secret, as onion services do it. So only the device itself can sign
 //! for it, and nobody can tell which key it belongs to, or that two names belong to the same one.
 
@@ -27,7 +30,7 @@ use iroh::{Endpoint, EndpointId};
 use n0_mainline::errors::PutMutableError;
 use n0_mainline::{Dht, MutableItem};
 use sha2::Sha512;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use tokio::task::JoinSet;
 use tracing::debug;
 use warble_crypto::{derive, pack, seal, unpack};
@@ -78,6 +81,11 @@ impl Pair {
         let mut both = [mine.verifying_key().to_bytes(), *other];
         both.sort_unstable();
         Some(Self(derive(point.compress().as_bytes(), &both.concat(), "warble pair of devices")))
+    }
+
+    /// What everyone shares who knows the key of a door.
+    fn door(key: &[u8; 32]) -> Self {
+        Self(derive(key, b"", "warble door in the dht"))
     }
 
     fn blind(&self, whose: &[u8; 32], day: u64) -> Scalar {
@@ -139,21 +147,42 @@ impl Pair {
     }
 }
 
-/// Finds a way into the DHT. This looks up a few names first, which takes half a minute when no name server answers, and
-/// nothing at home may wait for that.
-pub(crate) async fn join(ep: Endpoint, names: Names) {
-    match tokio::task::spawn_blocking(|| crate::dht().build()).await {
-        Ok(Ok(dht)) => {
-            names.join(dht);
-            if let Ok(l) = ep.address_lookup() {
-                l.add(names);
+/// The way into the DHT. One is enough for this device and all its doors, and it ends with the last of them.
+#[derive(Clone, Default)]
+pub(crate) struct Way(Arc<OnceCell<Dht>>);
+
+impl Way {
+    /// Finds it. This looks up a few names first, which takes half a minute when no name server answers, and nothing at
+    /// home may wait for that.
+    pub async fn join(self, ep: Endpoint, names: Names) {
+        let new = || async {
+            match tokio::task::spawn_blocking(|| crate::dht().build()).await {
+                Ok(Ok(dht)) => Ok(dht),
+                e => Err(format!("{:?}", e.map(|r| r.err()))),
             }
+        };
+        match self.0.get_or_try_init(new).await {
+            Ok(dht) => {
+                names.join(dht.clone());
+                if let Ok(l) = ep.address_lookup() {
+                    l.add(names);
+                }
+            }
+            Err(e) => tracing::warn!("the DHT can't be used: {e}"),
         }
-        e => tracing::warn!("the DHT can't be used: {:?}", e.map(|r| r.err())),
     }
 }
 
+/// Whose names these are.
+enum For {
+    /// Those of a device, for others that it knows.
+    Device,
+    /// Those of a door, or of someone who looks for one. The record holds IP addresses only if it is `direct`.
+    Door { direct: bool },
+}
+
 struct Shared {
+    of: For,
     secret: [u8; 32],
     dht: OnceLock<Dht>,
     /// Where this device is, and how often that has changed.
@@ -244,7 +273,16 @@ async fn leave(dht: &Dht, pair: &Pair, secret: &[u8; 32], day: u64, seq: i64, he
 
 impl Names {
     pub fn new(secret: [u8; 32]) -> Self {
+        Self::with(For::Device, secret)
+    }
+
+    pub fn door(secret: [u8; 32], direct: bool) -> Self {
+        Self::with(For::Door { direct }, secret)
+    }
+
+    fn with(of: For, secret: [u8; 32]) -> Self {
         Self(Arc::new(Shared {
+            of,
             secret,
             dht: OnceLock::new(),
             here: Mutex::default(),
@@ -259,6 +297,13 @@ impl Names {
     pub fn share(&self, other: &Self) {
         if let Some(d) = other.0.dht.get() {
             let _ = self.0.dht.set(d.clone());
+        }
+    }
+
+    fn pair(&self, other: &[u8; 32]) -> Option<Pair> {
+        match self.0.of {
+            For::Device => Pair::new(&self.0.secret, other),
+            For::Door { .. } => Some(Pair::door(other)),
         }
     }
 
@@ -319,7 +364,7 @@ impl Names {
                         break;
                     }
                     left.insert(a, Left { at: now, change, done: true });
-                    let Some(pair) = Pair::new(&self.0.secret, &a) else { continue };
+                    let Some(pair) = self.pair(&a) else { continue };
                     busy.push(a);
                     let (dht, secret, here) = (dht.clone(), self.0.secret, here.clone());
                     let day = now.as_secs() / DAY;
@@ -344,10 +389,14 @@ impl Names {
     /// Everything the DHT has from a device for this one, as it comes in.
     fn look(&self, whose: [u8; 32]) -> Option<BoxStream<'static, (i64, Here)>> {
         let dht = self.0.dht.get()?.clone();
-        let pair = Pair::new(&self.0.secret, &whose)?;
+        let pair = self.pair(&whose)?;
         let now = self.now();
         let today = now.as_secs() / DAY;
-        let days = self.looks().entry(whose).or_default().days(now, Instant::now());
+        let days = match self.0.of {
+            For::Device => self.looks().entry(whose).or_default().days(now, Instant::now()),
+            // Nobody knocks for long, so there is no time to take turns.
+            For::Door { .. } => (today.saturating_sub(DAYS)..=today + DAYS).collect(),
+        };
         let all = days.into_iter().map(|day| {
             let (dht, me) = (dht.clone(), self.clone());
             // The same record comes from many nodes, and some have an older one. Another day has numbers of its own.
@@ -378,8 +427,9 @@ impl Names {
 
 impl AddressLookup for Names {
     fn publish(&self, data: &EndpointData) {
+        let shows = !matches!(self.0.of, For::Door { direct: false });
         let here = Here {
-            direct: data.ip_addrs().copied().collect(),
+            direct: data.ip_addrs().filter(|_| shows).copied().collect(),
             relays: data.relay_urls().map(|u| RelaySpec { url: u.to_string(), cert: None }).collect(),
         };
         self.publish_at(here);
@@ -400,6 +450,7 @@ impl AddressLookup for Names {
 
 #[cfg(test)]
 mod tests {
+    use iroh::TransportAddr;
     use n0_mainline::Testnet;
     use warble_crypto::random;
 
@@ -513,6 +564,30 @@ mod tests {
         assert!(sees(&nb, 2).await);
         assert_eq!(find(&nx, pa).await, Some(here(1)), "they only have what was there before");
         assert_eq!(find(&nb, px).await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn doors_in_the_dht() {
+        let net = Testnet::new(10).await.unwrap();
+        let join = |n: &Names| n.join(Dht::builder().bootstrap(&net.bootstrap).build().unwrap());
+        for (days, direct) in [(0, true), (3, true), (-3, false)] {
+            let (secret, visitor) = (random(), Names::door(random(), false));
+            let (key, door) = (crate::address_of(&secret), Names::door(secret, direct));
+            [&door, &visitor].into_iter().for_each(join);
+            door.0.ahead.store(days * DAY as i64, std::sync::atomic::Ordering::Relaxed);
+            let relay: TransportAddr = TransportAddr::Relay("https://relay.example.org".parse().unwrap());
+            let all = [TransportAddr::Ip(([192, 0, 2, 1], 7).into()), relay];
+            AddressLookup::publish(&door, &all.into_iter().collect());
+            let t = tokio::spawn(door.publish(move || vec![key]));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // The first look has to do.
+            let found = find(&visitor, key).await.expect("it is there");
+            assert_eq!((found.direct.len(), found.relays.len()), (usize::from(direct), 1), "{days} days");
+            // The key itself leads nowhere, so whoever holds the record can't come to the door.
+            let dht = visitor.0.dht.get().unwrap();
+            assert!(dht.get_mutable_most_recent(&key, None).await.unwrap().is_none());
+            t.abort();
+        }
     }
 
     /// Clocks are wrong by days, or are put right while Warble runs.
