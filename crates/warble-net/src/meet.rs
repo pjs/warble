@@ -37,7 +37,7 @@ use crate::names::{Names, Pair, put};
 /// How often a door looks for notes while someone may come at any moment, and for how long it goes on like that.
 const OFTEN: Duration = Duration::from_secs(4);
 const BUSY: Duration = Duration::from_secs(15 * 60);
-/// How often it looks at other times. Each look costs about 12 kB, so this is about 17 MB a day.
+/// How often it looks at other times. Each look costs about 13 kB, so this is about 19 MB a day.
 const SELDOM: Duration = Duration::from_secs(60);
 /// How long after a note the next one is left. Someone else may have replaced it in the meantime.
 const AGAIN: Duration = Duration::from_secs(3);
