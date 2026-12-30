@@ -23,7 +23,7 @@ futures-util = { version = "0.3", default-features = false }
 iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs", "fast-apple-datapath"] }
 iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-aws-lc-rs"] }
 mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
-n0-mainline = "0.7"
+n0-mainline = "0.8.1"
 netdev = "0.48"
 # Only for the type that says which key exchange a connection used.
 noq = { version = "1.7", default-features = false, features = ["rustls-aws-lc-rs"] }

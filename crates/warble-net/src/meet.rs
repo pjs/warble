@@ -37,8 +37,8 @@ use crate::names::{Names, Pair, put};
 /// How often a door looks for notes while someone may come at any moment, and for how long it goes on like that.
 const OFTEN: Duration = Duration::from_secs(4);
 const BUSY: Duration = Duration::from_secs(15 * 60);
-/// How often it looks at other times. Each look costs about as much as a small picture.
-const SELDOM: Duration = Duration::from_secs(120);
+/// How often it looks at other times. Each look costs about 12 kB, so this is about 17 MB a day.
+const SELDOM: Duration = Duration::from_secs(60);
 /// How long after a note the next one is left. Someone else may have replaced it in the meantime.
 const AGAIN: Duration = Duration::from_secs(3);
 /// How long a door calls someone. They leave another note if they are still there after that.
@@ -262,6 +262,7 @@ impl Lookout {
         let mut busy: HashSet<[u8; 32]> = HashSet::new();
         let mut calls: JoinSet<[u8; 32]> = JoinSet::new();
         loop {
+            let begun = Instant::now();
             if let Some(dht) = names.dht() {
                 let at = outer(&dht, port, asked).await;
                 if at != told {
@@ -309,7 +310,7 @@ impl Lookout {
             } else {
                 SELDOM
             };
-            let wait = tokio::time::sleep(wait);
+            let wait = tokio::time::sleep(wait.saturating_sub(begun.elapsed()));
             tokio::pin!(wait);
             loop {
                 tokio::select! {
