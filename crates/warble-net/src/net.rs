@@ -174,6 +174,9 @@ const CALL_BACK: Duration = Duration::from_secs(60);
 /// How many devices are called under an old address key at once.
 const FORMER: usize = 4;
 
+/// Packets that take this much longer than usual wait somewhere behind many others.
+const JAMMED: Duration = Duration::from_millis(400);
+
 /// How a link has been doing in the last few seconds.
 struct Lately {
     /// The shortest time to the other device and back.
@@ -187,12 +190,22 @@ struct Lately {
     /// For how many looks in a row nothing has come in.
     quiet: u32,
     told: Duration,
+    /// When a sound last went out.
+    sound: Instant,
 }
 
 impl Lately {
     fn new() -> Self {
         let best = Duration::MAX;
-        Self { best, calm: (best, 0), seen: [0; 4], packets: [0.0; 2], quiet: 0, told: Duration::ZERO }
+        Self {
+            best,
+            calm: (best, 0),
+            seen: [0; 4],
+            packets: [0.0; 2],
+            quiet: 0,
+            told: Duration::ZERO,
+            sound: Instant::now(),
+        }
     }
 
     /// Takes in what the counters say now. Returns whether nothing came in since the last look.
@@ -284,6 +297,18 @@ impl Link {
         let _ = self.0.conn.send_datagram(b);
     }
 
+    /// Sends a piece of sound. Where the line is jammed, only one now and then goes out, which shows when it is free again.
+    /// All of them would only keep it jammed, and be heard long after they were said.
+    pub fn sound(&self, b: Bytes) {
+        let jammed = self.is_jammed();
+        let last = std::mem::replace(&mut self.lately().sound, Instant::now());
+        if jammed && last.elapsed() < Duration::from_millis(100) {
+            self.lately().sound = last;
+            return;
+        }
+        self.packet(b);
+    }
+
     pub fn packet_size(&self) -> usize {
         self.0.conn.max_datagram_size().unwrap_or(1100)
     }
@@ -337,6 +362,11 @@ impl Link {
         let mut l = self.lately();
         l.best = l.best.min(now);
         now - l.best
+    }
+
+    /// Whether so much waits to be sent that nobody could talk over it.
+    pub fn is_jammed(&self) -> bool {
+        self.delay() > JAMMED
     }
 
     /// The part of the packets that got lost in the last few seconds.
@@ -552,6 +582,10 @@ pub fn is_private(ip: IpAddr) -> bool {
 impl Net {
     pub async fn start(o: Options) -> Result<(Self, Incoming)> {
         let pins = Pins::default();
+        #[cfg(feature = "pretend")]
+        if let Some(r) = crate::pretend::public() {
+            pins.add(&r);
+        }
         let secret = SecretKey::from_bytes(&o.address);
         let make = |port: u16| -> Result<iroh::endpoint::Builder> {
             let mut b = Endpoint::builder(presets::Empty)
@@ -573,6 +607,10 @@ impl Net {
                 // Nobody learns an IP address from the record there. It holds only a relay, and never one of a member.
                 b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(pins.nobodys()));
                 b = b.address_lookup(DnsAddressLookup::n0_dns());
+            }
+            #[cfg(feature = "pretend")]
+            if crate::pretend::slow().is_some() {
+                b = b.clear_ip_transports();
             }
             Ok(b)
         };
@@ -886,7 +924,7 @@ impl Net {
             t.abort();
         }
         self.set_peers(vec![]);
-        self.0.endpoint.close().await;
+        crate::close(&self.0.endpoint).await;
     }
 
     // ---- what runs by itself ----

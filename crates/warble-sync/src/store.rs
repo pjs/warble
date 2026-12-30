@@ -3,9 +3,11 @@
 
 //! The database. Everything Warble remembers is in one file, encrypted with SQLCipher under a key that the system keeps.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,7 @@ use warble_crypto::{Hash, pack, unpack};
 
 use crate::log::{Item, Link, Moment, What, read_body};
 use crate::members::SignedChange;
+use crate::pieces;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -198,6 +201,8 @@ pub struct Stored {
 
 pub struct Store {
     db: Connection,
+    /// When the keys of a room changed last, while the old ones can still be on the disk.
+    keys: Cell<Option<Instant>>,
 }
 
 fn hash(row: &Row, i: usize) -> rusqlite::Result<Hash> {
@@ -210,6 +215,8 @@ fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool,
     Ok((hash(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
 }
 
+/// From when to when the clock was set back.
+const SET_BACK: &str = "set back";
 const OP: &str = "SELECT hash, link, body, shows, seen, reached FROM op";
 
 /// SQLCipher gets itself ready with the first database. Another one that is opened meanwhile would find it half ready
@@ -257,7 +264,7 @@ impl Store {
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
-        Ok(Self { db })
+        Ok(Self { db, keys: Cell::new(None) })
     }
 
     /// Copies everything into another, empty database.
@@ -334,6 +341,20 @@ impl Store {
     /// Gives back the room on the disk that isn't needed any more.
     pub fn shrink(&self) -> Result<()> {
         Ok(self.db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?)
+    }
+
+    /// Clears away the keys that were used, once no new ones came for this long. The database writes changes into a
+    /// second file first, where what is gone stays until much more was written.
+    pub fn forget(&self, quiet: Duration) -> Result<()> {
+        if self.keys.get().is_some_and(|t| t.elapsed() >= quiet) {
+            // If this fails, it is tried again after the same time.
+            self.keys.set(Some(Instant::now()));
+            let busy: i64 = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy == 0 {
+                self.keys.set(None);
+            }
+        }
+        Ok(())
     }
 
     /// Loses an operation without a trace. Tests use this.
@@ -467,25 +488,23 @@ impl Store {
     }
 
     pub fn save_group(&self, room: i64, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
-        for (k, v) in changes {
-            match v {
-                Some(v) => self.db.prepare_cached("REPLACE INTO mls VALUES (?, ?, ?)")?.execute(params![room, k, v])?,
-                None => {
-                    self.db.prepare_cached("DELETE FROM mls WHERE room = ? AND name = ?")?.execute(params![room, k])?
-                }
-            };
-        }
-        Ok(())
+        self.keys.set(Some(Instant::now()));
+        self.together(|| {
+            for (name, value) in changes {
+                pieces::save(&self.db, room, name, value.as_deref())?;
+            }
+            Ok(())
+        })
     }
 
     pub fn clear_group(&self, room: i64) -> Result<()> {
+        self.keys.set(Some(Instant::now()));
         self.db.execute("DELETE FROM mls WHERE room = ?", [room])?;
         Ok(())
     }
 
     pub fn group(&self, room: i64) -> Result<State> {
-        let mut q = self.db.prepare_cached("SELECT name, value FROM mls WHERE room = ?")?;
-        Ok(q.query_map([room], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        Ok(pieces::load(&self.db, room)?)
     }
 
     pub fn save_epoch(&self, room: i64, e: &Epoch) -> Result<()> {
@@ -702,7 +721,23 @@ impl Store {
     /// What was shown by a moment goes on showing, although the clock was set back since.
     pub fn keep_shown(&self, was: i64, now: i64) -> Result<()> {
         self.db.execute("UPDATE op SET shows = ?2 WHERE shows > ?2 AND shows <= ?1", params![was, now])?;
-        Ok(())
+        // If it was set back by mistake, this is for the moment when it is put right.
+        let old: Option<(i64, i64)> = self.get(SET_BACK)?;
+        self.set(SET_BACK, &old.map_or((was, now), |(a, b)| (was.max(a), now.min(b))))
+    }
+
+    /// The clock was set ahead by this much and is now at `now`. If that undoes how it was set back before, then what came
+    /// or was kept in between didn't show as early as it says.
+    pub fn undo_kept(&self, by: i64, now: i64) -> Result<bool> {
+        let Some((was, from)) = self.get::<(i64, i64)>(SET_BACK)?.filter(|(was, _)| *was <= now) else {
+            return Ok(false);
+        };
+        let mut q = self.db.prepare_cached(
+            "UPDATE op SET shows = min(ms, shows + ?3) WHERE shows >= ?1 AND shows <= ?2 AND ms > shows",
+        )?;
+        q.execute(params![from, was.max(now - by), by])?;
+        self.unset(SET_BACK)?;
+        Ok(true)
     }
 
     /// Shows what waits only because this computer's clock was ahead when it came. What was sent faster than anyone types
@@ -1005,6 +1040,14 @@ mod tests {
         // On the seventh day the clock is set back by three. What is from the eighth still waits for it.
         s.keep_shown(7 * DAY, 4 * DAY).unwrap();
         assert_eq!((shown(4 * DAY), shown(7 * DAY), shown(8 * DAY)), (2, 2, 3));
+        // That was a mistake. Meanwhile something came, and then the clock is put right.
+        assert!(s.save_op(r, &item(3, 7 * DAY + 5, &What::text("hi")), 4 * DAY + 10, false, false).unwrap());
+        let shows = || s.unseen(r, i64::MAX).unwrap().iter().map(|o| o.shows).collect::<Vec<_>>();
+        assert_eq!(shows(), [DAY, 4 * DAY, 4 * DAY + 10, 8 * DAY]);
+        assert!(!s.undo_kept(DAY, 5 * DAY).unwrap());
+        assert!(s.undo_kept(3 * DAY, 7 * DAY + 20).unwrap());
+        assert_eq!(shows(), [DAY, 6 * DAY, 7 * DAY + 5, 8 * DAY]);
+        assert!(!s.undo_kept(3 * DAY, 7 * DAY + 20).unwrap());
     }
 
     #[test]

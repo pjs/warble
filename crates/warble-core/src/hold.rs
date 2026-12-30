@@ -419,6 +419,7 @@ impl Node {
             let k = account::inbox(&self.account.device).open(&b.room.0, k)?;
             let k: [u8; 32] = k.try_into().map_err(|_| Fail::from("it makes no sense"))?;
             let plain = seal::open(&k, &b.room.0, &b.body)?;
+            self.wake(&b.room)?;
             let cx = cx!(self);
             let Some(p) = self.places.get_mut(&b.room) else { return Ok(()) };
             let ops = p.room.take_parcel(cx, &plain)?;
@@ -582,6 +583,7 @@ impl Node {
         }
         self.lost(&rooms, there)?;
         note_old(&self.store, was.address)?;
+        rooms.extend(self.again.iter().filter(|r| !rooms.contains(r)).copied().collect::<Vec<_>>());
         self.store.set("begin again in", &rooms)?;
         // The rooms are read from the database anew before anything else is written to it.
         self.end = Some(End::Again);

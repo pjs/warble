@@ -936,7 +936,7 @@ impl App {
     // ---- looking things up ----
 
     pub fn person(&self, who: &str) -> &Person {
-        thread_local!(static NOBODY: &'static Person = Box::leak(Box::new(Person { name: "?".into(), ..Person::default() })));
+        thread_local!(static NOBODY: &'static Person = Box::leak(Box::new(Person { name: t!("Someone"), ..Person::default() })));
         self.people.get(who).unwrap_or_else(|| NOBODY.with(|n| *n))
     }
 
@@ -1192,6 +1192,15 @@ impl App {
         &mut self.toasts[last]
     }
 
+    /// Says why something didn't work. When the same is in the way of one thing after the other, that is said once.
+    pub fn didnt_work(&mut self, why: String) {
+        let until = Some(self.now + 4.2);
+        match self.toasts.iter_mut().find(|t| t.text == why) {
+            Some(t) => t.until = until,
+            None => self.toast(why).icon = Some("circle-alert"),
+        }
+    }
+
     pub fn untoast(&mut self, id: u32) {
         self.toasts.retain(|t| t.id != id);
     }
@@ -1212,6 +1221,10 @@ impl App {
         }
         if *id != self.cur {
             (self.shown, self.seek) = (SHOWN, None);
+            // Whoever comes back to the chat that is left here wants to see its end, not where a jump had led.
+            if self.chat(&self.cur).is_some_and(|c| c.later) {
+                self.send(Cmd::Newest(self.cur.clone()));
+            }
         }
         self.cur = id.clone();
         self.newest(id);

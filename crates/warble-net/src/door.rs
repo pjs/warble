@@ -12,22 +12,35 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
+use iroh::dns::DnsResolver;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use iroh::{
+    Endpoint, EndpointAddr, NetReportConfig, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr, Watcher,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
 use crate::names::{self, Names, Pair};
+use crate::quiet::Quiet;
 use crate::relay::Pins;
-use crate::{DOOR, Error, LINK, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
+use crate::{
+    DOOR, Error, LINK, Result, close, exporter, failed, is_quantum_safe, lan, read_rest, read_size, write_frame,
+};
 
 /// How long the local network still has to answer once the internet had nothing to say.
 const NEARBY: Duration = Duration::from_secs(3);
 
 /// How long someone who knocks waits for the DHT before they try without it.
 const DHT: Duration = Duration::from_secs(3);
+
+/// Everything about a room can be a lot for a busy relay. This many bytes a second are worth waiting for.
+const SLOWEST: usize = 4096;
+
+/// How long the way there and back may take besides.
+const SLACK: Duration = Duration::from_secs(10);
 
 /// What a connection closes with when one side doesn't understand the other.
 const STRANGE: u32 = 3;
@@ -42,6 +55,8 @@ pub struct Talk {
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
+    /// How many bytes were said on this side.
+    said: usize,
     /// Closes with the conversation.
     _own: Option<Endpoint>,
 }
@@ -53,10 +68,11 @@ impl Talk {
             return Err(Error::Stranger);
         }
         let (send, recv) = conn.accept_bi().await.map_err(failed)?;
-        Ok(Self { door, side: Side::Answerer, exporter: exporter(&conn)?, conn, send, recv, _own: None })
+        Ok(Self { door, side: Side::Answerer, exporter: exporter(&conn)?, conn, send, recv, said: 0, _own: None })
     }
 
     pub async fn say(&mut self, b: &[u8]) -> Result<()> {
+        self.said += b.len();
         #[cfg(feature = "pretend")]
         if crate::pretend::is_strange() && matches!(self.side, Side::Caller) {
             return write_frame(&mut self.send, &[b, b"more"].concat()).await;
@@ -64,10 +80,15 @@ impl Talk {
         write_frame(&mut self.send, b).await
     }
 
-    /// The next thing they say. People may have to think, so the caller sets how long to wait.
+    /// The next thing they say. People may have to think, so the caller sets how long to wait until it begins. How long it
+    /// may take from there depends on how much it is.
     pub async fn hear(&mut self, most: usize, wait: Duration) -> Result<Vec<u8>> {
-        let r = timeout(wait, read_frame(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)?;
-        r.map_err(|e| match self.conn.close_reason() {
+        let r = async {
+            let n = timeout(wait, read_size(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)??;
+            let long = SLACK + Duration::from_secs((n / SLOWEST) as u64);
+            timeout(long, read_rest(&mut self.recv, n)).await.map_err(|_| Error::TooSlow)?
+        };
+        r.await.map_err(|e| match self.conn.close_reason() {
             Some(ConnectionError::ApplicationClosed(c)) if c.error_code == STRANGE.into() => Error::Version,
             _ => e,
         })
@@ -78,13 +99,13 @@ impl Talk {
         self.conn.close(STRANGE.into(), b"version");
     }
 
-    /// Ends it once the other side has everything.
+    /// Ends it once the other side has everything. If they are gone, the connection ends by itself.
     pub async fn end(mut self) {
         let _ = self.send.finish();
-        let _ = timeout(Duration::from_secs(5), self.send.stopped()).await;
+        let _ = timeout(SLACK + Duration::from_secs((self.said / SLOWEST) as u64), self.send.stopped()).await;
         self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = self._own {
-            ep.close().await;
+        if let Some(ep) = &self._own {
+            close(ep).await;
         }
     }
 
@@ -109,6 +130,13 @@ static NEAR: Mutex<Option<HashMap<[u8; 32], crate::Here>>> = Mutex::new(None);
 
 fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
     f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
+}
+
+/// What a door has to know about the network: which relay is near, and nothing else.
+fn once() -> NetReportConfig {
+    let mut c = NetReportConfig::default();
+    c.captive_portal_check = false;
+    c
 }
 
 /// The endpoint, and what lets it into the DHT with the names it uses there. n0's directory names it only if it is
@@ -136,12 +164,20 @@ async fn endpoint(
             b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(w.pins.nobodys()));
         }
     }
+    let quiet =
+        (shown && !direct).then(|| Quiet::new(w.relays.iter().filter_map(|r| r.url.host_str().map(str::to_owned))));
+    if let Some(q) = &quiet {
+        b = b.dns_resolver(DnsResolver::custom(q.clone())).net_report_config(once());
+    }
     b = if direct {
         b.bind_addr(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(failed)?
     } else {
         b.clear_ip_transports()
     };
     let ep = b.bind().await.map_err(failed)?;
+    if let Some(q) = quiet {
+        q.watch(&ep);
+    }
     let dht = w.dht.clone().map(|d| tokio::spawn(d.join(ep.clone(), names)));
     Ok((ep, dht))
 }
@@ -199,10 +235,15 @@ impl Door {
         crate::Here::of(&self.endpoint.addr())
     }
 
+    /// Whether a relay has let it in, so that others can come to it there.
+    pub fn is_at_relay(&self) -> bool {
+        self.endpoint.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected)
+    }
+
     pub async fn close(self) {
         self.tasks.iter().for_each(JoinHandle::abort);
         near(|n| n.remove(&self.key));
-        self.endpoint.close().await;
+        close(&self.endpoint).await;
     }
 }
 
@@ -266,7 +307,7 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
         }
         other => other.map_err(|_| Error::TooSlow).flatten().map(drop),
     };
-    ep.close().await;
+    close(&ep).await;
     r
 }
 
@@ -291,7 +332,8 @@ pub(crate) async fn knock_as(
     let names = pair.map_or_else(|| Names::door(key, false), |(o, _)| Names::new(o));
     let (ep, dht) = endpoint(key, w, direct, false, names).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
-    let at = if w.dht.is_some() { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
+    let near_by = if w.dht.is_some() { None } else { near(|n| n.get(&door).cloned()) };
+    let at = near_by.filter(|h| !h.direct.is_empty()).unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));
     let r = timeout(wait, async {
         let far = async {
@@ -324,12 +366,12 @@ pub(crate) async fn knock_as(
         }
         let (send, recv) = conn.open_bi().await.map_err(failed)?;
         let exporter = exporter(&conn)?;
-        Ok(Talk { door, side: Side::Caller, exporter, conn, send, recv, _own: Some(ep.clone()) })
+        Ok(Talk { door, side: Side::Caller, exporter, conn, send, recv, said: 0, _own: Some(ep.clone()) })
     });
     match r.await {
         Ok(Ok(t)) => Ok(t),
         other => {
-            ep.close().await;
+            close(&ep).await;
             other.map_err(|_| Error::TooSlow)?
         }
     }

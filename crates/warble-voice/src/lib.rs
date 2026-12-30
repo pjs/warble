@@ -14,6 +14,8 @@ mod dsp;
 #[cfg(feature = "devices")]
 mod duck;
 #[cfg(feature = "devices")]
+mod echo;
+#[cfg(feature = "devices")]
 mod engine;
 pub mod jitter;
 #[cfg(feature = "devices")]

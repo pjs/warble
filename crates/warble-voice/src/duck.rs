@@ -5,9 +5,14 @@
 //!
 //! Windows and Linux remember how loud each app was and start it at that the next time. So an app that ends while it is
 //! turned down would stay quiet for good. What every app was at before is kept, also in a file, until the app has it back.
+//!
+//! Warble and Warble Dev can run side by side. If both turned others down, each would take what the other has left for
+//! what an app was at before, and in the end everything would be quiet. So only one at a time does it.
 
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// Something that plays.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +41,39 @@ struct Down {
     now: Vec<f32>,
 }
 
+/// Whose turn it is among all Warbles of this user. The system ends a turn when the app ends.
+struct Turn {
+    file: PathBuf,
+    held: Option<File>,
+    tried: Option<Instant>,
+}
+
+impl Turn {
+    /// Whether this one may turn others down or up.
+    fn take(&mut self) -> bool {
+        if self.held.is_some() {
+            return true;
+        }
+        if self.tried.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return false;
+        }
+        // Where files can't be locked, nobody is kept out.
+        let Ok(f) = File::options().create(true).truncate(false).write(true).open(&self.file) else { return true };
+        if matches!(f.try_lock(), Err(TryLockError::WouldBlock)) {
+            self.tried = Some(Instant::now());
+            return false;
+        }
+        (self.held, self.tried) = (Some(f), None);
+        true
+    }
+}
+
+/// The same place for every Warble of this user.
+fn shared() -> PathBuf {
+    let own = std::env::var_os("XDG_RUNTIME_DIR").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from);
+    own.filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir).join("warble-turns-others-down.lock")
+}
+
 pub struct Others {
     by: Option<f32>,
     /// What was turned down, by the name that the system has for it.
@@ -43,6 +81,7 @@ pub struct Others {
     /// The apps that aren't back at what they were.
     owed: BTreeMap<String, Down>,
     keep: Option<PathBuf>,
+    turn: Turn,
     system: Box<dyn System>,
 }
 
@@ -58,16 +97,25 @@ fn fit(at: &[f32], n: usize) -> Vec<f32> {
 impl Others {
     /// What is left to be turned up again is kept in this file.
     pub fn new(keep: Option<PathBuf>) -> Self {
-        Self::on(keep, Box::<sys::Sound>::default())
+        Self::on(keep, shared(), Box::<sys::Sound>::default())
     }
 
-    fn on(keep: Option<PathBuf>, system: Box<dyn System>) -> Self {
+    fn on(keep: Option<PathBuf>, turn: PathBuf, system: Box<dyn System>) -> Self {
         let text = keep.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
-        Self { by: None, down: vec![], owed: text.lines().filter_map(read).collect(), keep, system }
+        let turn = Turn { file: turn, held: None, tried: None };
+        Self { by: None, down: vec![], owed: text.lines().filter_map(read).collect(), keep, turn, system }
     }
 
     /// Takes this share off everyone else's loudness, or gives it back.
     pub fn duck(&mut self, by: Option<f32>) {
+        if by.is_none() && self.owed.is_empty() {
+            (self.by, self.turn.held) = (None, None);
+            return;
+        }
+        // Another one is at it. As long as it is, nothing is touched here.
+        if !self.turn.take() {
+            return;
+        }
         if by == self.by {
             match by {
                 None if !self.owed.is_empty() && self.system.is_new() => self.raise(),
@@ -133,6 +181,10 @@ impl Others {
         }
         if self.owed.is_empty() {
             self.system.rest();
+            // Another share may follow at once, and then it stays this one's turn.
+            if self.by.is_none() {
+                self.turn.held = None;
+            }
         }
     }
 
@@ -432,8 +484,51 @@ mod tests {
         }
     }
 
+    /// Each has a turn of its own here, so that the tests don't wait for each other.
     fn others(f: &Fake, keep: Option<PathBuf>) -> Others {
-        Others::on(keep, Box::new(f.clone()))
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Others::on(keep, lock(&n.to_string()), Box::new(f.clone()))
+    }
+
+    fn lock(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("warble-duck-{}-{name}.lock", std::process::id()))
+    }
+
+    #[test]
+    fn two_that_run_side_by_side() {
+        let f = Fake::default();
+        let turn = lock("both");
+        let mut all = [0, 1].map(|_| Others::on(None, turn.clone(), Box::new(f.clone())));
+        // Both of them hear the same people, one a moment later than the other.
+        for _ in 0..4 {
+            f.play("music");
+            let [a, b] = &mut all;
+            a.duck(Some(0.4));
+            b.duck(Some(0.4));
+            assert_eq!(f.at("music"), [0.6, 0.48], "only one of them does it");
+            // It ends and starts again while it is quiet, and the first one still owes it something.
+            f.end("music");
+            a.duck(None);
+            b.duck(None);
+            b.turn.tried = None;
+            f.play("music");
+            b.duck(Some(0.4));
+            assert_eq!(f.at("music"), [0.6, 0.48]);
+            a.duck(None);
+            assert_eq!(f.at("music"), [1.0, 0.8]);
+            // Now it is the other one's turn.
+            b.turn.tried = None;
+            b.duck(Some(0.5));
+            a.duck(Some(0.4));
+            assert_eq!(f.at("music"), [0.5, 0.4]);
+            b.duck(None);
+            a.duck(None);
+            assert_eq!(f.at("music"), [1.0, 0.8]);
+            f.end("music");
+            (all[0].turn.tried, all[1].turn.tried) = (None, None);
+        }
+        let _ = std::fs::remove_file(turn);
     }
 
     #[test]

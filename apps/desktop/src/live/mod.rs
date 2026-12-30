@@ -44,7 +44,7 @@ use self::sound::Phone;
 use crate::app::{App, Net, Os, Place, Update, View, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door};
-use crate::model::{Id, Pending, Portrait};
+use crate::model::{Id, Portrait, Unsent};
 use crate::os::{self, System};
 use crate::start::Tries;
 use crate::{t, view, when};
@@ -88,12 +88,14 @@ struct Views {
 struct Said {
     look: Option<Hash>,
     drafts: HashMap<Id, (String, Option<Id>)>,
-    /// What was last sent in each chat, until it really is.
-    posts: HashMap<Id, (String, Vec<Pending>, Option<Id>)>,
+    /// What was sent in each chat, until it really is: the text, and what was in the message box.
+    posts: HashMap<Id, Vec<(String, Unsent)>>,
     voice: Option<Place>,
     call: Option<Id>,
     /// The call that was asked for is there.
     in_call: Option<Hash>,
+    /// The note that says which device you are in voice on now.
+    call_on: Option<u32>,
     asked_at: f64,
     /// Another device of yours signed this one out.
     taken_off: bool,
@@ -379,6 +381,9 @@ impl Live {
 
     /// Starts with the computer or not, as the switch says, unless that was changed outside Warble.
     fn follow_login(&mut self, a: &mut App) {
+        if self.kept.linked {
+            return;
+        }
         let was = self.kept.starts;
         if self.system.stay(a.prefs.login, &mut self.kept.starts) {
             a.prefs.login = false;
@@ -558,6 +563,7 @@ impl Live {
         let mut out = vec![(
             "main".to_owned(),
             Spec {
+                title: os::NAME.into(),
                 size: size(main, (1200.0, 800.0)),
                 place: place(main),
                 maximized: main.is_some_and(|s| s.maximized),
@@ -570,7 +576,7 @@ impl Live {
         )];
         if let Some(g) = a.grid.as_ref().filter(|g| !g.hidden) {
             let s = spot("streams");
-            let title = a.title_of(&g.room).unwrap_or_else(|| "Warble".to_owned());
+            let title = a.title_of(&g.room).unwrap_or_else(|| os::NAME.to_owned());
             let spec = Spec {
                 title,
                 size: size(s, (960.0, 600.0)),
@@ -589,7 +595,7 @@ impl Live {
             // The first time, they line up below each other in the corner.
             let corner = At::Corner(16.0, 92.0 + i as f32 * 262.0);
             let spec = Spec {
-                title: format!("{} · Warble", a.name_here(u)),
+                title: format!("{} · {}", a.name_here(u), os::NAME),
                 size: size(s, (440.0, 248.0)),
                 min: (300.0, 169.0),
                 place: own(s).map_or(corner, |s| At::At(s.x, s.y)),
@@ -606,7 +612,7 @@ impl Live {
             if p.through {
                 let at = s.map_or(At::Corner(196.0, 100.0 + i as f32 * 262.0), |s| At::At(s.x + 8.0, s.y + 8.0));
                 let back = Spec {
-                    title: "Warble".into(),
+                    title: os::NAME.into(),
                     size: (252.0, 40.0),
                     min: (80.0, 30.0),
                     place: at,

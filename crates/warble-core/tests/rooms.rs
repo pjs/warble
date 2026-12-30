@@ -522,7 +522,7 @@ fn leaving_and_coming_back() {
     alice.until("he is gone", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bob.id()));
     bob.until("the room is gone", |p| !p.rooms.contains_key(&room));
     // What can't be said goes back to where it was written.
-    let unsaid = |e: &Event| matches!(e, Event::Unsaid(c) if *c == room).then_some(());
+    let unsaid = |e: &Event| matches!(e, Event::Unsaid { chat, .. } if *chat == room).then_some(());
     bob.say(room, "too late");
     bob.hear("it isn't said", unsaid);
     let link = alice.invite(room, true);

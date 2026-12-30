@@ -49,6 +49,8 @@ pub struct Kept {
     pub said_hidden: bool,
     /// Warble has put itself among the programs that start with the computer.
     pub starts: bool,
+    /// It was linked to other devices, and nobody has said yet whether it starts with the computer.
+    pub linked: bool,
     /// The room and side room to go back to after an update, and when that was.
     pub rejoin: Option<(String, String, i64)>,
     pub talk_commands: bool,

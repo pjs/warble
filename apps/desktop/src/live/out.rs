@@ -20,7 +20,7 @@ use super::{Join, Live, pasted_dir};
 use crate::app::{App, Choose};
 use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
 use crate::dialog::Dlg;
-use crate::model::{Filled, Id, Notify, Pending, Portrait, Role};
+use crate::model::{Filled, Id, Notify, Pending, Portrait, Role, Unsent};
 use crate::os::{self, Chosen, Want};
 use crate::{t, when};
 
@@ -155,6 +155,10 @@ impl Live {
 
             // ---- who you are ----
             Cmd::Finish { name, face } => self.with_pick(face, |face| Do::Finish { name, face }),
+            Cmd::Settled => {
+                (self.kept.linked, self.kept.dirty) = (false, true);
+                self.follow_login(a);
+            }
             Cmd::Name(n) => self.send(Do::Name(n)),
             Cmd::Face(p) => self.with_pick(p, Do::Face),
             Cmd::Seed => {
@@ -333,7 +337,9 @@ impl Live {
             Cmd::HoldMessages(u) => self.send(Do::HoldMessages(u.and_then(|u| h(&u)))),
 
             // ---- messages ----
-            Cmd::Post { chat, text, re, files } => self.post(a, &chat, text, re.and_then(|r| h(&r)), files),
+            Cmd::Post { chat, text, re, files, was } => {
+                self.post(a, &chat, text, re.and_then(|r| h(&r)), files, was);
+            }
             Cmd::Edit { chat, msg, text, new_link } => {
                 let Some((chat, msg)) = h(&chat).zip(h(&msg)) else { return };
                 self.send(Do::Edit { chat, msg, text: text.clone() });
@@ -492,7 +498,15 @@ impl Live {
 
     // ---- sending ----
 
-    fn post(&mut self, a: &mut App, chat: &Id, text: String, re: Option<warble_crypto::Hash>, files: Vec<PathBuf>) {
+    fn post(
+        &mut self,
+        a: &mut App,
+        chat: &Id,
+        text: String,
+        re: Option<warble_crypto::Hash>,
+        files: Vec<PathBuf>,
+        was: Unsent,
+    ) {
         if let Some(u) = a.with(chat)
             && let Some(link) = self.strangers.remove(&u)
         {
@@ -509,8 +523,10 @@ impl Live {
         }
         let Some(h) = self.ids.hash(chat) else { return };
         self.said.drafts.insert(chat.clone(), (String::new(), None));
-        if let Some(c) = a.chat(chat) {
-            self.said.posts.insert(chat.clone(), (c.draft.clone(), c.files.clone(), c.reply.clone()));
+        let posts = self.said.posts.entry(chat.clone()).or_default();
+        posts.push((text.clone(), was));
+        if posts.len() > 20 {
+            posts.remove(0);
         }
         let known: Vec<Option<FileKind>> = files.iter().map(|f| self.probed.remove(f)).collect();
         if known.iter().all(|k| k.as_ref().is_some_and(|k| still_of(k).is_empty())) {

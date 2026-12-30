@@ -192,7 +192,6 @@ async fn someone_knocks() {
     let relay = MemberRelay::start(0).await.unwrap();
     let secret: [u8; 32] = random();
     let specs = relay.specs([[127, 0, 0, 1].into()]);
-    // The one who knocks uses a key nobody knows, so this relay is open to it here.
     let direct = a.net.open_door(secret, &[], false, true).await.unwrap();
     let ask = |n: Net, key, at| async move { n.knock(key, &at, false, true, Duration::from_secs(10)).await };
     let port = loop {
@@ -213,6 +212,19 @@ async fn someone_knocks() {
     direct.close().await;
     // A door that shows no address can be found only through a relay.
     let hidden = a.net.open_door(secret, &specs, false, false).await.unwrap();
+    assert!(hidden.at().direct.is_empty());
+    // This one belongs to a member, so it lets in nobody who isn't on its list.
+    let is_in = async |most: u64| {
+        let t = async {
+            while !hidden.is_at_relay() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(Duration::from_secs(most), t).await.is_ok()
+    };
+    assert!(!is_in(3).await);
+    relay.allow([hidden.key]);
+    assert!(is_in(20).await);
     assert!(hidden.at().direct.is_empty());
     hidden.close().await;
 }

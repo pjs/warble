@@ -520,6 +520,75 @@ fn enter_answers_a_question() {
     assert_eq!(sent(&s), Some(vec!["Hollow Crown".into(), String::new()]));
 }
 
+/// A linked device asks once whether it starts with the computer. It is signed in already, so there is no way back.
+#[test]
+fn a_linked_device_asks_about_its_start() {
+    let mut s = screen("linkstay", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let has = |s: &mut super::Screen, x: &str| {
+        let all = s.stage.ui.told("Warble", 1.0);
+        all.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|l| l == x))
+    };
+    assert!(has(&mut s, "Start Warble when you sign in") && has(&mut s, "Finish") && !has(&mut s, "Back"));
+    s.app.finish_linked();
+    s.show();
+    assert!(matches!(&sent.borrow()[..], [crate::cmd::Cmd::Settled]));
+    assert!(s.app.view == crate::app::View::App && !has(&mut s, "Finish"));
+}
+
+/// What can't be said goes back into the message box, and the reason is given once.
+#[test]
+fn what_cant_be_said_comes_back() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let id = s.app.cur.clone();
+    let draft = |s: &super::Screen| s.app.chat(&id).unwrap().draft.clone();
+    let mut was = vec![];
+    for text in ["  first :) ", "second"] {
+        s.app.chat_mut(&id).draft = text.into();
+        s.app.chat_mut(&id).reply = Some("m1".into());
+        assert!(s.click("[id=composer]"));
+        s.key(Press { key: Key::Enter, plain: None, mods: Mods::default(), repeat: false, text: None });
+        assert_eq!(draft(&s), "");
+        let Some(crate::cmd::Cmd::Post { was: w, .. }) = sent.borrow_mut().pop() else { panic!("it wasn't sent") };
+        was.push(w);
+    }
+    for w in was.into_iter().rev() {
+        s.app.chat_mut(&id).take_back(w);
+    }
+    assert_eq!(draft(&s), "  first :) \nsecond");
+    assert_eq!(s.app.chat(&id).unwrap().reply.as_deref(), Some("m1"));
+    let before = s.app.toasts.len();
+    for _ in 0..3 {
+        s.app.didnt_work("There isn’t enough free space on this disk".into());
+    }
+    assert_eq!(s.app.toasts.len(), before + 1);
+}
+
+/// A question can't be answered any more once you are out of the room, or the bot is.
+#[test]
+fn nobody_answers_a_bot_that_is_gone() {
+    let id: crate::model::Id = "owls".into();
+    for out in [Some(false), Some(true), None] {
+        let mut s = screen("botyou", SIZE, false).unwrap();
+        match out {
+            Some(true) => s.app.room_mut(&id).unwrap().out = Some("judy".into()),
+            Some(false) => s.app.people.get_mut("planner").unwrap().bot = None,
+            None => {}
+        }
+        s.show();
+        let all = s.stage.ui.told("Warble", 1.0);
+        let is = |x: &str| all.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|l| l.contains(x)));
+        assert_eq!(is("Your answer goes to"), out.is_none(), "{out:?}");
+        assert_eq!(is("Closed"), out.is_some(), "{out:?}");
+    }
+}
+
 #[test]
 fn a_screen_reader_hears_all_of_it() {
     let s = screen("main", SIZE, false).unwrap();
@@ -747,6 +816,57 @@ fn an_early_message_and_the_way_back() {
     assert!(s.stage.find(".latest").is_none());
     put(&mut s, 900..1001, false);
     assert!(inside(&s, "[id=m-n1000]"), "it follows along again");
+
+    // Whoever goes elsewhere after a jump finds the end of the chat when they come back.
+    s.app.jump(&mut warble_ui::Cx::default(), &id, &"n25".into());
+    put(&mut s, 0..240, true);
+    sent.borrow_mut().clear();
+    s.app.go(&"build".into());
+    assert!(sent.borrow().iter().any(|c| matches!(c, Cmd::Newest(chat) if *chat == id)));
+    grant(&mut s);
+    put(&mut s, 900..1001, false);
+    sent.borrow_mut().clear();
+    s.app.go(&id);
+    grant(&mut s);
+    assert!(inside(&s, "[id=m-n1000]"));
+    assert!(!sent.borrow().iter().any(|c| matches!(c, Cmd::Newest(_))));
+}
+
+/// Names can have more than one word, and what comes after a name isn't part of it.
+#[test]
+fn names_after_an_at() {
+    use crate::view::chat::{Offer, offer};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let id = s.app.cur.clone();
+    let who: Vec<crate::model::Id> =
+        s.app.room(&id).unwrap().members.iter().map(|m| m.0.clone()).filter(|u| &**u != crate::model::ME).collect();
+    for (u, name) in who.iter().zip(["Ada", "Ada Lovelace", "Jean-Luc", "O'Neil"]) {
+        s.app.people.get_mut(u).unwrap().name = name.into();
+    }
+    let mut offered = |text: &str| -> Vec<String> {
+        s.app.chat_mut(&id).draft = text.into();
+        s.app.caret = text.len();
+        match offer(&s.app, &id) {
+            Offer::People(at, l) => {
+                assert_eq!(&text[at..=at], "@");
+                l.iter().map(|u| s.app.name(u)).collect()
+            }
+            _ => vec![],
+        }
+    };
+    assert_eq!(offered("hi @ad"), ["Ada", "Ada Lovelace"]);
+    assert_eq!(offered("@Jean-l"), ["Jean-Luc"]);
+    assert_eq!(offered("@o'n"), ["O'Neil"]);
+    for none in ["@Ada ", "@Ada lov", "@Jean-Luc is", "me@ad", "@ ", "@nobody"] {
+        assert!(offered(none).is_empty(), "{none}");
+    }
+    s.app.people.get_mut(&who[0]).unwrap().name = "Bea".into();
+    let mut offered = |text: &str| {
+        s.app.chat_mut(&id).draft = text.into();
+        s.app.caret = text.len();
+        matches!(offer(&s.app, &id), Offer::People(_, l) if l.len() == 1 && l[0] == who[1])
+    };
+    assert!(offered("@Ada ") && offered("@ada lov") && !offered("@Ada Lovelace "));
 }
 
 /// Leaving the end of a chat changes the screen around it at once, before anything has moved.

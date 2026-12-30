@@ -174,7 +174,11 @@ impl Core {
         let thread = std::thread::Builder::new().name("warble-core".into()).spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
             match rt {
-                Ok(rt) => rt.block_on(node::run(c, store, todo, out, hub, shelf)),
+                Ok(rt) => {
+                    rt.block_on(node::run(c, store, todo, out, hub, shelf));
+                    // Whatever still waits for something in the background isn't waited for.
+                    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                }
                 Err(e) => tracing::error!("the core couldn't start: {e}"),
             }
         })?;

@@ -491,6 +491,7 @@ impl Node {
                 && later(&from, b.time - v.since, &self.me.device, clock() - m.since)
             {
                 self.calls.mine.as_mut().expect("checked above").first = false;
+                self.tell(Event::InCallOn(from));
                 self.leave_voice();
             }
             if b.voice.is_some() {
@@ -557,11 +558,12 @@ impl Node {
         }
         match self.calls.mine.as_mut().filter(|m| m.room == room && m.call.id == call) {
             Some(m) => {
-                if let Err(e) = m.call.receive(call_cx!(self, list), msg) {
+                if let Err(e) = m.call.receive(call_cx!(self, list), d, msg) {
                     tracing::debug!("something about a call made no sense: {e}");
                 }
                 self.drain_call(Some(d))?;
             }
+            None if matches!(msg, CallMsg::Has(_) | CallMsg::Want(_)) => {}
             None => {
                 // Whoever isn't in the call passes it on, for those in it who have no link to each other.
                 let h = Hash::of("warble call pass", &[&pack(&msg)]);
@@ -649,7 +651,8 @@ impl Node {
     }
 
     /// Passes something about a call on to those in it who have no link to whoever it came from. A link may also have died
-    /// without anyone knowing yet, so two of those in the call pass it on to everyone.
+    /// without anyone knowing yet, so two of those in the call pass it on to everyone. If it is big, they only say that
+    /// they have it.
     fn pass_on(&self, room: &Hash, call: Hash, msg: CallMsg, from: &Hash) {
         let Some(p) = self.places.get(room) else { return };
         let inside = self.inside(room, &call);
@@ -657,10 +660,13 @@ impl Node {
         let me = &self.me.device;
         let is_in = self.calls.mine.as_ref().is_some_and(|m| m.call.id == call);
         let spare = is_in && theirs.iter().filter(|d| **d < me && inside.contains(**d)).count() < 2;
+        let short = msg.is_big().then(|| Wire::Call { room: *room, call, msg: CallMsg::Has(msg.name()) });
         let w = Wire::Call { room: *room, call, msg };
         for d in self.linked_in(room).iter().filter(|d| inside.contains(d) && *d != from) {
-            if spare || !theirs.contains(d) {
+            if !theirs.contains(d) {
                 self.send(d, &w);
+            } else if spare {
+                self.send(d, short.as_ref().unwrap_or(&w));
             }
         }
     }
@@ -1086,6 +1092,8 @@ impl Node {
         {
             let cx = call_cx!(self, list);
             if let Some(m) = &mut self.calls.mine {
+                let late = self.net.links().into_iter().map(|l| (l.device(), l.delay().as_millis() as i64));
+                m.call.set_late(late.filter(|(_, ms)| *ms > 300).collect());
                 m.call.tick(cx)?;
             }
             self.drain_call(None)?;

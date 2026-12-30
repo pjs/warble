@@ -156,17 +156,11 @@ impl Node {
         out
     }
 
-    /// The relays for someone who isn't in the room yet. One that a member runs shows where they are, so it only counts if
-    /// the room allows no other.
+    /// The relays for someone who isn't in the room yet, besides the public ones. Those that members run let in nobody but
+    /// members.
     pub fn relays_for_strangers(&self, room: &Hash) -> Vec<RelaySpec> {
         let set = self.list(room).map(|l| l.settings.relay.clone()).unwrap_or_default();
-        if warble_net::is_address(&set) {
-            vec![RelaySpec { url: set, cert: None }]
-        } else if self.may_use_public(room) {
-            vec![]
-        } else {
-            self.relays_of(room)
-        }
+        if warble_net::is_address(&set) { vec![RelaySpec { url: set, cert: None }] } else { vec![] }
     }
 
     /// Tries a relay that someone typed in the settings of a room.
@@ -176,7 +170,7 @@ impl Node {
             let mut works = false;
             if let Ok(door) = net.open_door(random(), &[RelaySpec { url, cert: None }], false, false).await {
                 for _ in 0..40 {
-                    works = !door.at().relays.is_empty();
+                    works = door.is_at_relay();
                     if works {
                         break;
                     }

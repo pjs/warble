@@ -678,7 +678,8 @@ pub struct DmInfo {
 /// How far joining a room has come.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Joining {
-    Looking,
+    /// The doors to a room of this name are being tried.
+    Looking(String),
     /// Someone is there, but their Warble and this one don't understand each other. It goes on looking.
     Strange,
     /// One of these has to let them in.
@@ -717,7 +718,10 @@ pub enum Event {
     Room(Box<RoomView>),
     RoomGone(Hash),
     /// What was to be said in a chat couldn't be. It goes back to where it was written.
-    Unsaid(Hash),
+    Unsaid {
+        chat: Hash,
+        text: String,
+    },
     /// Someone reset their identity. The chat with them goes on under the new one.
     Renewed {
         old: Hash,
@@ -779,6 +783,8 @@ pub enum Event {
     },
     /// This device joined or left voice.
     InCall(Option<Hash>),
+    /// This person joined voice with another of their devices, so this one leaves it.
+    InCallOn(Hash),
     Missed {
         who: Hash,
         out: bool,

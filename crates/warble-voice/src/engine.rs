@@ -105,6 +105,8 @@ struct Shared {
     test: AtomicBool,
     level: AtomicU32,
     open: AtomicBool,
+    /// Counts how often other speakers began to play.
+    moves: AtomicU32,
     /// Something the speakers have to run for.
     news: mpsc::Sender<News>,
 }
@@ -138,6 +140,7 @@ impl Voice {
             test: AtomicBool::new(false),
             level: AtomicU32::new(0),
             open: AtomicBool::new(false),
+            moves: AtomicU32::new(0),
             news,
         });
         let (shared, back) = (s.clone(), to.clone());
@@ -257,6 +260,8 @@ struct Keeper {
     /// The system moved on to another microphone or other speakers by itself.
     moved: [bool; 2],
     others: Others,
+    /// The last speakers that played.
+    played_on: String,
 }
 
 /// A microphone that can't be opened this often in a row is worth a word.
@@ -328,6 +333,7 @@ impl Keeper {
             used: Default::default(),
             moved: [false; 2],
             others: Others::new(keep),
+            played_on: String::new(),
         }
     }
 
@@ -603,6 +609,10 @@ impl Keeper {
         match got {
             Ok(p) => {
                 self.note(false, &p.name);
+                if p.name != self.played_on {
+                    p.name.clone_into(&mut self.played_on);
+                    self.s.moves.fetch_add(1, Ordering::Relaxed);
+                }
                 self.speakers = Some(p);
             }
             Err(e) => {
@@ -637,6 +647,8 @@ struct Ear {
     to_room: bool,
     /// Counts all units, also those nobody hears, so that the others know how long a pause was.
     unit: u32,
+    /// How often other speakers had begun to play when it last looked.
+    moves: u32,
     loop_back: Option<Feed>,
     wasted: Wasted,
 }
@@ -654,6 +666,7 @@ impl Ear {
             room: sender(Kind::Room),
             to_room: false,
             unit: 0,
+            moves: 0,
             loop_back: None,
             wasted: Wasted::default(),
         }
@@ -662,6 +675,10 @@ impl Ear {
     fn hear(&mut self, unit: &mut [f32]) {
         let set = *self.s.clean.lock().expect("nobody panics here");
         self.mic.set(set);
+        let moves = self.s.moves.load(Ordering::Relaxed);
+        if moves != std::mem::replace(&mut self.moves, moves) {
+            self.mic.has_new_speakers();
+        }
         while self.speakers.slots() >= UNIT {
             let mut heard = [0.0; UNIT];
             heard.iter_mut().for_each(|h| *h = self.speakers.pop().unwrap_or(0.0));

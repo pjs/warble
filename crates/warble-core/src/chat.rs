@@ -62,9 +62,10 @@ impl Node {
     // ---- writing ----
 
     pub fn post(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
+        let was = text.clone();
         let done = self.post_it(chat, text, re, files);
         if done.is_err() {
-            self.tell(Event::Unsaid(*chat));
+            self.tell(Event::Unsaid { chat: *chat, text: was });
         }
         done
     }
@@ -75,6 +76,7 @@ impl Node {
             None if self.doors.asking.contains_key(chat) => return self.say_more(chat, &text),
             None => self.direct(chat)?,
         };
+        let was = text.clone();
         let mut text = tidy(text.trim_end()).trim_start_matches('\n').to_owned();
         if text.is_empty() && files.is_empty() {
             return Ok(());
@@ -94,7 +96,7 @@ impl Node {
         self.try_files(files, move |n, list| {
             let list = list.map(|l| l.into_iter().chain(long).collect());
             if let Err(e) = list.and_then(|l| n.send_message(&room, text, re, l)) {
-                n.tell(Event::Unsaid(chat));
+                n.tell(Event::Unsaid { chat, text: was });
                 n.tell(Event::Refused(e.to_string()));
             }
         });
@@ -269,7 +271,11 @@ impl Node {
                 // What another device of yours has read before this one was linked isn't new here either.
                 let read =
                     || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
-                if op.link.at.ms < since && !new || op.link.at.ms < self.me.card.what.made && read() {
+                let before = op.link.at.ms < since;
+                // Of what was said before a direct message was here, only the message request has been read, which let it begin.
+                let old =
+                    if self.places[room].is_direct() { before && self.was_asked(room, text)? } else { before && !new };
+                if old || op.link.at.ms < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows <= self.now && !self.is_blocked(who) {
                     let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
@@ -322,6 +328,12 @@ impl Node {
         }
         self.for_program(room, who, op, what);
         Ok(())
+    }
+
+    /// Whether this was in the message request that a direct message began with.
+    fn was_asked(&self, room: &Hash, text: &str) -> Res<bool> {
+        let first: Option<(i64, String)> = self.store.get(&format!("first {}", room.hex()))?;
+        Ok(first.is_some_and(|(_, all)| format!("\n\n{all}\n\n").contains(&format!("\n\n{text}\n\n"))))
     }
 
     fn is_quiet(&self, bot: &Hash) -> bool {
@@ -431,7 +443,7 @@ impl Node {
     // ---- showing ----
 
     pub fn chat_view(&self, room: &Hash) -> Res<Option<ChatView>> {
-        let Some(p) = self.places.get(room) else { return Ok(None) };
+        let Some(p) = self.places.get(room) else { return Ok(self.asking_view(room)) };
         if p.kind == Kind::Own {
             return Ok(None);
         }

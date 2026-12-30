@@ -523,7 +523,11 @@ impl Live {
             self.health.next = a.now + 4.0;
             let all: Vec<_> = voice.mixer().health().into_iter().filter(|(_, h)| h.came + h.lost > 60).collect();
             let poor = |h: &warble_voice::jitter::Health| f64::from(h.lost) > f64::from(h.came + h.lost) * 0.12;
-            let all: Vec<(Hash, bool)> = all.into_iter().map(|(d, h)| (Hash(d), poor(&h))).collect();
+            let mut all: Vec<(Hash, bool)> = all.into_iter().map(|(d, h)| (Hash(d), poor(&h))).collect();
+            for d in self.core.media().late() {
+                all.retain(|(o, _)| *o != d);
+                all.push((d, true));
+            }
             // One of them alone may have a poor line themselves.
             if !all.is_empty() && all.iter().filter(|(_, bad)| *bad).count() * 2 > all.len() {
                 (self.health.bad, self.health.good) = (self.health.bad + 1, 0);

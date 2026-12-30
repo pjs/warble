@@ -50,6 +50,21 @@ pub enum CallMsg {
         by: Hash,
         time: i64,
     },
+    /// The sender has a message about this call that is known by this name, and gives it to whoever didn't get it.
+    Has(Hash),
+    /// Asks for one of those.
+    Want(Hash),
+}
+
+impl CallMsg {
+    pub fn name(&self) -> Hash {
+        Hash::of("warble call", &[&pack(self)])
+    }
+
+    /// Whether it is so big that nobody should get it twice. What changes the keys takes tens of kilobytes.
+    pub fn is_big(&self) -> bool {
+        matches!(self, Self::Ask { .. } | Self::Commit { .. } | Self::Welcome { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +102,12 @@ const UNDO: i64 = 5000;
 const LATE: i64 = 30_000;
 /// Nobody is inside any more when this long nothing came from someone who was.
 const LEFT: i64 = 3 * BEAT;
+/// A message that someone else has is asked for when it hasn't come by itself for this long.
+const MISSING: i64 = 700;
+/// How many of the big messages are kept for others.
+const KEPT: usize = 12;
+/// A line can be late by more than this, but then it takes others who go on without it.
+const LATEST: i64 = 20_000;
 /// Those who find nobody inside don't all open the call at once. If two do, they find each other soon.
 const NEXT: i64 = 300;
 
@@ -148,6 +169,12 @@ pub struct Call {
     /// The names of the last few epochs.
     epochs: VecDeque<Hash>,
     seen: VecDeque<Hash>,
+    /// The last big messages, for those who didn't get them.
+    kept: VecDeque<(Hash, CallMsg)>,
+    /// What others have and this device doesn't: when it asks for that, and whom.
+    offered: HashMap<Hash, (i64, Vec<Hash>)>,
+    /// How much longer than usual everything takes to a device, in milliseconds.
+    late: HashMap<Hash, i64>,
     out: Vec<CallOut>,
 }
 
@@ -176,6 +203,9 @@ impl Call {
             stay: i64::MIN,
             epochs: VecDeque::new(),
             seen: VecDeque::new(),
+            kept: VecDeque::new(),
+            offered: HashMap::new(),
+            late: HashMap::new(),
             out: vec![],
         }
     }
@@ -202,7 +232,18 @@ impl Call {
     }
 
     fn again(&self) -> i64 {
-        AGAIN.max(2 * self.wait)
+        AGAIN.max(2 * self.wait) + 3 * self.lag()
+    }
+
+    /// Says to which devices everything takes longer than usual, because the line there is full. Nobody is taken out or
+    /// asked again too soon then, since every change of the keys would fill it even more.
+    pub fn set_late(&mut self, late: HashMap<Hash, i64>) {
+        self.late = late;
+    }
+
+    /// How much longer everything takes at most.
+    fn lag(&self) -> i64 {
+        self.late.values().copied().max().unwrap_or(0).min(LATEST)
     }
 
     fn ask(&mut self, cx: CallCx, into: Option<Hash>) -> Result<()> {
@@ -276,10 +317,17 @@ impl Call {
 
     /// Whether this is the first time this came by.
     fn mark(&mut self, m: &CallMsg) -> bool {
-        let h = Hash::of("warble call", &[&pack(m)]);
+        let h = m.name();
         if self.seen.contains(&h) {
             return false;
         }
+        if m.is_big() {
+            self.kept.push_back((h, m.clone()));
+            if self.kept.len() > KEPT {
+                self.kept.pop_front();
+            }
+        }
+        self.offered.remove(&h);
         self.seen.push_back(h);
         if self.seen.len() > 500 {
             self.seen.pop_front();
@@ -289,7 +337,21 @@ impl Call {
 
     /// Takes something about this call from a device of the room. What goes to everyone is passed on once, for those
     /// who have no direct link.
-    pub fn receive(&mut self, cx: CallCx, m: CallMsg) -> Result<()> {
+    pub fn receive(&mut self, cx: CallCx, from: &Hash, m: CallMsg) -> Result<()> {
+        match m {
+            CallMsg::Has(h) if self.seen.contains(&h) || self.offered.len() > 100 => return Ok(()),
+            CallMsg::Has(h) => {
+                let due = cx.now + MISSING + self.lag();
+                self.offered.entry(h).or_insert((due, vec![])).1.push(*from);
+                return Ok(());
+            }
+            CallMsg::Want(h) => {
+                let have = self.kept.iter().find(|(k, _)| *k == h);
+                self.out.extend(have.map(|(_, m)| CallOut::Send(Some(*from), m.clone())));
+                return Ok(());
+            }
+            _ => {}
+        }
         if !self.mark(&m) {
             return Ok(());
         }
@@ -344,7 +406,7 @@ impl Call {
                 // They are in another epoch of the same call. For a moment that is normal, but not for someone who is alone
                 // in theirs because the answer to their question took too long.
                 let since = *self.apart.entry(by).or_insert(cx.now);
-                let wait = if self.order.len() > 1 { 2000 } else { 0 };
+                let wait = if self.order.len() > 1 { 2000 + 2 * self.lag() } else { 0 };
                 let theirs = (std::cmp::Reverse(size), std::cmp::Reverse(count), epoch);
                 let mine = (std::cmp::Reverse(self.order.len() as u32), std::cmp::Reverse(g.count()), g.epoch());
                 if cx.now - since >= wait && cx.now > self.stay && theirs < mine {
@@ -375,6 +437,7 @@ impl Call {
                 // If it asks again, it isn't because the answer is still on its way.
                 self.asked.remove(&by);
             }
+            CallMsg::Has(_) | CallMsg::Want(_) => {}
         }
         Ok(())
     }
@@ -520,7 +583,9 @@ impl Call {
 
     pub fn tick(&mut self, cx: CallCx) -> Result<()> {
         self.tickets.retain(|(_, t)| cx.now - t < SILENT);
-        self.before.retain(|b| cx.now - b.at < UNDO);
+        let lag = self.lag();
+        self.before.retain(|b| cx.now - b.at < UNDO + 2 * lag);
+        self.ask_for_missing(cx.now);
         // Their clock may be set back, so this doesn't count for long.
         self.left.retain(|_, (_, came)| cx.now - *came < LATE);
         if self.group.is_none() {
@@ -531,10 +596,10 @@ impl Call {
             let others = self.asks.iter().filter(|(_, a)| cx.now - a.came < 2 * self.again());
             let turn = others.filter(|(d, _)| **d < cx.me.device).count() as i64 * NEXT;
             let empty = match self.alive {
-                None => self.asks_since.is_some_and(|t| cx.now - t > self.wait + turn),
-                Some(t) => cx.now - t > LEFT.max(self.wait) + turn,
+                None => self.asks_since.is_some_and(|t| cx.now - t > self.wait + 2 * lag + turn),
+                Some(t) => cx.now - t > LEFT.max(self.wait) + 2 * lag + turn,
             };
-            if empty || self.asks_since.is_some_and(|t| cx.now - t > SILENT) {
+            if empty || self.asks_since.is_some_and(|t| cx.now - t > SILENT + 3 * lag) {
                 let who = if empty { "nobody is inside" } else { "nobody lets this device in" };
                 info!("call {}: {who}, so it is opened anew. {} more ask", self.id.short(), self.asks.len());
                 self.group = Some(Group::create(&cx.me.member, &self.id.0, None)?);
@@ -557,7 +622,8 @@ impl Call {
         }
         let me = cx.me.device;
         let dead = |d: &Hash| {
-            let silent = self.heard.get(d).is_some_and(|t| cx.now - t > SILENT);
+            let late = self.late.get(d).copied().unwrap_or(0).min(LATEST);
+            let silent = self.heard.get(d).is_some_and(|t| cx.now - t > SILENT + 3 * late);
             *d != me && (self.gone.contains(d) || silent || cx.list.device(d).is_none())
         };
         let remove: Vec<Hash> = self.order.iter().filter(|d| dead(d)).copied().collect();
@@ -574,10 +640,23 @@ impl Call {
         let since = *self.due.get_or_insert(cx.now);
         // The one who came first does it, then the next.
         let turn = self.order.iter().filter(|d| !remove.contains(d)).position(|d| *d == me).unwrap_or(0) as i64;
-        if cx.now < since + 50 + turn * TURN {
+        if cx.now < since + 50 + turn * (TURN + lag) {
             return Ok(());
         }
         self.change(cx, remove)
+    }
+
+    /// Asks for what others have and what didn't come here in time.
+    fn ask_for_missing(&mut self, now: i64) {
+        let mut want = vec![];
+        self.offered.retain(|h, (due, by)| {
+            if now >= *due {
+                *due = now + AGAIN;
+                want.extend(by.pop().map(|d| (d, *h)));
+            }
+            now < *due && !by.is_empty()
+        });
+        self.out.extend(want.into_iter().map(|(d, h)| CallOut::Send(Some(d), CallMsg::Want(h))));
     }
 
     fn change(&mut self, cx: CallCx, mut remove: Vec<Hash>) -> Result<()> {
