@@ -5,7 +5,7 @@ mod common;
 
 use common::Pc;
 use warble_core::{Cmd, Event};
-use warble_net::pretend::only_dht;
+use warble_net::pretend::{only_dht, set_shut};
 
 /// People who find each other over the DHT and nothing else. This is alone in its file because nobody in the same program
 /// has another way after this.
@@ -20,7 +20,10 @@ fn found_in_the_dht() {
     bob.join(&l);
     let porch = alice.make_room("Porch");
     let l = alice.invite(porch, true);
+    // As if Alice's router let nobody in. There is no relay either, so her PC has to call Carol.
+    set_shut(true);
     carol.join(&l);
+    set_shut(false);
 
     // Both are at a new place, and nobody could tell them.
     let (a, b) = (alice.off(), bob.off());

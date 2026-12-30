@@ -58,6 +58,13 @@ fn host(url: &str) -> Option<String> {
     Some(u.host_str()?.trim_matches(['[', ']']).to_owned())
 }
 
+impl RelaySpec {
+    /// Whether it is one of the public relays.
+    pub(crate) fn is_public(&self) -> bool {
+        address(&self.url).is_some_and(|u| is_public(&u))
+    }
+}
+
 impl Pins {
     pub fn add(&self, r: &RelaySpec) {
         if let (Some(c), Some(h)) = (r.cert, host(&r.url)) {

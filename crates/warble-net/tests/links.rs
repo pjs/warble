@@ -193,7 +193,8 @@ async fn someone_knocks() {
     let secret: [u8; 32] = random();
     let specs = relay.specs([[127, 0, 0, 1].into()]);
     let direct = a.net.open_door(secret, &[], false, true).await.unwrap();
-    let ask = |n: Net, key, at| async move { n.knock(key, &at, false, true, Duration::from_secs(10)).await };
+    let ask =
+        |n: Net, key, at| async move { n.knock(key, &at, false, true, Duration::ZERO, Duration::from_secs(10)).await };
     let port = loop {
         if let Some(p) = direct.at().direct.first().map(|a| a.port()) {
             break p;
