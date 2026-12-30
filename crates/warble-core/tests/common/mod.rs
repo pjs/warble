@@ -106,6 +106,12 @@ impl Pc {
         Self::with(name, Config { outside: true, ..config(folder(name), name) }).set_up()
     }
 
+    /// The same, back at another port, where nobody has seen them yet.
+    pub fn moved(name: &str, dir: PathBuf) -> Self {
+        let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        Self::with(name, Config { outside: true, port, ..config(dir, name) })
+    }
+
     fn set_up(mut self) -> Self {
         self.until("nobody is here", |p| p.fresh);
         self.send(Cmd::Finish { name: self.name.clone(), face: Pick::Letter });

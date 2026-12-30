@@ -45,13 +45,13 @@
       </ul>
 
       <h2>People who once knew your device</h2>
-      <p>Every device has an address key that others use to find it. Someone who left one of your rooms, or whom you blocked, still knows it and can look up your device’s IP address. <b>Settings</b>, <b>Devices</b> has a button that changes the key. Only people you still share a room or chat with learn the new one.</p>
+      <p>Every device has an address key that others use to find it. Your device’s IP address can only be looked up by people you share a room or chat with. Someone who left all of them, or whom you blocked, can’t look it up any more. They still know the last one they saw, and can at times tell that your device is online. <b>Settings</b>, <b>Devices</b> has a button that changes the key, which ends that, too. Only people you still share a room or chat with learn the new one.</p>
 
       <h2>Services that help PCs find each other</h2>
       <p>These are run by others. None of them sees what you say or send, or who you are in Warble.</p>
       <ul>
         <li><b>Your own network.</b> Warble announces that it is there, so that PCs in one home find each other without the internet. The name it uses changes every day, and only people you share a room or chat with recognize it.</li>
-        <li><b>Address lookup.</b> Your PC publishes its current address under its address key in the BitTorrent network’s public directory. While it uses a relay, it also publishes which one in a directory run by <a href="https://n0.computer">n0</a>, the makers of the networking software in Warble. Looking you up takes your address key. The computers that hold these records see your IP address.</li>
+        <li><b>Address lookup.</b> Your PC publishes its current address in the BitTorrent network’s public directory, once for each friend’s device that it isn’t connected to. Each of these records is encrypted, and only that friend can find and read it, under a name that changes every day. While your PC uses a relay, it also publishes which one, under its address key, in a directory run by <a href="https://n0.computer">n0</a>, the makers of the networking software in Warble. The computers that hold these records see your IP address.</li>
         <li><b>Relays.</b> When two PCs can’t reach each other and no friend can pass their data on, it goes through a public relay run by n0. A relay sees the IP addresses of both, when they talk and how much, but everything it passes on is encrypted. Screen shares and large files never go through public relays. Your PC stays connected to one while nobody could reach you otherwise, while your own link works, and until your invites expire. The admins of a room can turn public relays off or name a relay of their own.</li>
       </ul>
 

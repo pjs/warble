@@ -386,6 +386,8 @@ impl Node {
         for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
             n.hub.hush(&who, true);
         }
+        // What changed right before this was closed may not be in the copy that friends hold.
+        n.hold.due = true;
         n.load_doors()?;
         n.bring_to_life();
         for id in n.places.keys() {

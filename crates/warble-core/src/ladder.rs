@@ -37,12 +37,14 @@ impl Node {
         r.specs(self.net.own_ips().into_iter().filter(|ip| !warble_net::is_private(*ip)))
     }
 
-    /// Tells the others where this device is.
+    /// Tells the others where this device is. Someone who was removed may still be linked, but doesn't learn it.
     pub fn say_where(&self, only: Option<&Hash>) {
         let w = Wire::Here { here: self.here(), open: self.ladder.open };
-        match only {
-            Some(d) => self.send(d, &w),
-            None => self.net.links().iter().for_each(|l| l.send(pack(&w))),
+        for l in self.net.links() {
+            let d = l.device();
+            if only.is_none_or(|o| *o == d) && self.known.get(&d).is_some_and(|k| k.dial) {
+                l.send(pack(&w));
+            }
         }
     }
 

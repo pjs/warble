@@ -206,6 +206,9 @@ pub(crate) fn is_public(u: &iroh::RelayUrl) -> bool {
 
 /// The public relays that n0 runs, by address.
 pub(crate) fn public() -> HashMap<iroh::RelayUrl, Arc<iroh::RelayConfig>> {
+    if crate::only_dht() {
+        return HashMap::new();
+    }
     let map = iroh::RelayMode::Default.relay_map();
     map.relays::<Vec<_>>().into_iter().map(|r| (r.url.clone(), r)).collect()
 }

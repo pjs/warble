@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) The Warble Contributors
+
+//! How members find each other in the DHT without anyone else being able to.
+//!
+//! Two devices that know each other's address keys share a secret that they work out from them, so nothing has to be
+//! sent for it. A device leaves a record for each device it looks for, encrypted with that secret, under a name that
+//! only those two can work out and that changes every day. Once a device looks for another one no longer, it leaves
+//! nothing for it, and nobody else's records change.
+//!
+//! Clocks can be wrong, so a device that isn't found under today's name is looked for under those of the days around it.
+//!
+//! A name is the address key times a number from the secret, as onion services do it. So only the device itself can sign
+//! for it, and nobody can tell which key it belongs to, or that two names belong to the same one.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use curve25519_dalek::Scalar;
+use curve25519_dalek::traits::IsIdentity;
+use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::hazmat::{ExpandedSecretKey, raw_sign};
+use futures_util::stream::{self, BoxStream, StreamExt};
+use iroh::address_lookup::{AddressLookup, EndpointData, EndpointInfo, Error, Item};
+use iroh::{Endpoint, EndpointId};
+use n0_mainline::errors::PutMutableError;
+use n0_mainline::{Dht, MutableItem};
+use sha2::Sha512;
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
+use tracing::debug;
+use warble_crypto::{derive, pack, seal, unpack};
+
+use crate::{Here, RelaySpec};
+
+const DAY: u64 = 86_400;
+/// Nodes forget a record after two hours.
+const AGAIN: Duration = Duration::from_secs(60 * 60);
+/// How many days a clock may be wrong by.
+pub(crate) const DAYS: u64 = 7;
+/// How often to look at another day once all of them had their turn.
+const ASIDE: Duration = Duration::from_secs(10 * 60);
+/// How long to wait after a record couldn't be left.
+const LATER: Duration = Duration::from_secs(60);
+/// How many records are on their way at once.
+const AT_ONCE: usize = 8;
+/// All records are this long, so that none of them tells how many addresses are in it. It has to fit in one packet.
+const LENGTH: usize = 512;
+const ABOUT: &[u8] = b"warble record in the DHT";
+
+/// The other days to look at, one after the other. The one that is nearer in time comes first.
+fn aside(at: Duration, turn: u64) -> u64 {
+    let day = at.as_secs() / DAY;
+    let (far, near) = (turn / 2 % DAYS + 1, turn.is_multiple_of(2));
+    if near == (at.as_secs() % DAY < DAY / 2) { day.saturating_sub(far) } else { day + far }
+}
+
+/// Whether the day has just changed, or is about to.
+fn is_midnight(at: Duration) -> bool {
+    let s = at.as_secs() % DAY;
+    s < ASIDE.as_secs() || s > DAY - ASIDE.as_secs()
+}
+
+/// What two devices share because each knows the other's address key.
+#[derive(Clone, Copy)]
+pub(crate) struct Pair([u8; 32]);
+
+impl Pair {
+    /// From one device's secret half and the other one's public half.
+    pub fn new(secret: &[u8; 32], other: &[u8; 32]) -> Option<Self> {
+        let mine = ed25519_dalek::SigningKey::from_bytes(secret);
+        let theirs = VerifyingKey::from_bytes(other).ok()?.to_edwards();
+        let point = (theirs * ExpandedSecretKey::from(secret).scalar).mul_by_cofactor();
+        if point.is_identity() {
+            return None;
+        }
+        let mut both = [mine.verifying_key().to_bytes(), *other];
+        both.sort_unstable();
+        Some(Self(derive(point.compress().as_bytes(), &both.concat(), "warble pair of devices")))
+    }
+
+    fn blind(&self, whose: &[u8; 32], day: u64) -> Scalar {
+        let wide = derive(&self.0, &[whose, &day.to_be_bytes()[..]].concat(), "warble name in the dht");
+        Scalar::from_bytes_mod_order_wide(&wide)
+    }
+
+    /// The name one of the two goes by for the other on a day.
+    fn name(&self, whose: &[u8; 32], day: u64) -> Option<[u8; 32]> {
+        let key = VerifyingKey::from_bytes(whose).ok()?.to_edwards();
+        Some((key * self.blind(whose, day)).compress().to_bytes())
+    }
+
+    /// What the record under that name is encrypted with.
+    fn key(&self, whose: &[u8; 32], day: u64) -> [u8; 32] {
+        derive(&self.0, &[whose, &day.to_be_bytes()[..]].concat(), "warble record in the dht")
+    }
+
+    /// The secret half of the key that one of the two uses to come to the other one's front door, when the other one
+    /// doesn't know its real one.
+    pub fn caller(&self, whose: &[u8; 32]) -> [u8; 32] {
+        derive(&self.0, whose, "warble caller")
+    }
+
+    /// A record of the device with this secret half, for the other one.
+    fn write(&self, secret: &[u8; 32], day: u64, seq: i64, here: &Here) -> Option<MutableItem> {
+        let whose = crate::address_of(secret);
+        let own = ExpandedSecretKey::from(secret);
+        let blind = self.blind(&whose, day);
+        let key = ExpandedSecretKey {
+            scalar: own.scalar * blind,
+            hash_prefix: derive(&own.hash_prefix, blind.as_bytes(), "warble name in the dht"),
+        };
+        let name = VerifyingKey::from_bytes(&self.name(&whose, day)?).ok()?;
+        let mut here = here.clone();
+        let mut plain = pack(&here);
+        // More than fits is rare. The first ones are the best.
+        while plain.len() > LENGTH - 2 {
+            if here.direct.pop().is_none() {
+                here.relays.pop()?;
+            }
+            plain = pack(&here);
+        }
+        let mut full = (plain.len() as u16).to_be_bytes().to_vec();
+        full.append(&mut plain);
+        full.resize(LENGTH, 0);
+        let value = seal::seal(&self.key(&whose, day), ABOUT, &full);
+        let mut signed = format!("3:seqi{seq}e1:v{}:", value.len()).into_bytes();
+        signed.extend_from_slice(&value);
+        let sig = raw_sign::<Sha512>(&key, &signed, &name);
+        Some(MutableItem::new_signed_unchecked(name.to_bytes(), sig.to_bytes(), &value, seq, None))
+    }
+
+    /// Reads what the other one left.
+    fn read(&self, whose: &[u8; 32], day: u64, value: &[u8]) -> Option<Here> {
+        let full = seal::open(&self.key(whose, day), ABOUT, value).ok()?;
+        let (n, rest) = full.split_first_chunk()?;
+        unpack(rest.get(..u16::from_be_bytes(*n) as usize)?).ok()
+    }
+}
+
+/// Finds a way into the DHT. This looks up a few names first, which takes half a minute when no name server answers, and
+/// nothing at home may wait for that.
+pub(crate) async fn join(ep: Endpoint, names: Names) {
+    match tokio::task::spawn_blocking(|| crate::dht().build()).await {
+        Ok(Ok(dht)) => {
+            names.join(dht);
+            if let Ok(l) = ep.address_lookup() {
+                l.add(names);
+            }
+        }
+        e => tracing::warn!("the DHT can't be used: {:?}", e.map(|r| r.err())),
+    }
+}
+
+struct Shared {
+    secret: [u8; 32],
+    dht: OnceLock<Dht>,
+    /// Where this device is, and how often that has changed.
+    here: Mutex<(Here, u64)>,
+    changed: Notify,
+    looks: Mutex<HashMap<[u8; 32], Looks>>,
+    /// How many seconds a test has set the clock forward.
+    #[cfg(test)]
+    ahead: std::sync::atomic::AtomicI64,
+}
+
+/// How a device was looked for so far.
+#[derive(Default)]
+struct Looks {
+    last: Option<Instant>,
+    aside: Option<Instant>,
+    turns: u64,
+    /// How far their clock was off when something was found under the name of another day.
+    off: Option<i64>,
+}
+
+impl Looks {
+    /// The days whose names are looked up now. Today's always is.
+    fn days(&mut self, at: Duration, now: Instant) -> Vec<u64> {
+        // They were linked in the meantime, or this PC was asleep, so everything may be different.
+        if self.last.is_none_or(|t| now - t > ASIDE) {
+            self.turns = 0;
+        }
+        self.last = Some(now);
+        let day = at.as_secs() / DAY;
+        let mut all = vec![day];
+        all.extend(self.off.and_then(|o| day.checked_add_signed(o)));
+        if is_midnight(at) {
+            all.push(aside(at, 0));
+        }
+        if self.turns < 2 * DAYS || self.aside.is_none_or(|t| now - t > ASIDE) {
+            all.push(aside(at, self.turns));
+            self.turns += 1;
+            self.aside = Some(now);
+        }
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+}
+
+/// The part of the DHT that this device uses.
+#[derive(Clone)]
+pub(crate) struct Names(Arc<Shared>);
+
+impl std::fmt::Debug for Names {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Names")
+    }
+}
+
+/// What was left for another device, and when.
+struct Left {
+    at: Duration,
+    change: u64,
+    done: bool,
+}
+
+impl Left {
+    /// Whether it is still good. This goes by the clock of the system, which also counts while the PC sleeps.
+    fn is_good(&self, now: Duration, change: u64) -> bool {
+        self.change == change
+            && self.at.as_secs() / DAY == now.as_secs() / DAY
+            && now.checked_sub(self.at).is_some_and(|t| t < if self.done { AGAIN } else { LATER })
+    }
+}
+
+/// Leaves a record in the DHT. The highest number wins there.
+async fn leave(dht: &Dht, pair: &Pair, secret: &[u8; 32], day: u64, seq: i64, here: &Here) -> Option<()> {
+    let r = dht.put_mutable(pair.write(secret, day, seq, here)?, None).await;
+    let r = match r {
+        // The clock was set back, or this device had a record there before it was started again.
+        Err(PutMutableError::Concurrency(_)) => {
+            let name = pair.name(&crate::address_of(secret), day)?;
+            let all = dht.get_mutable(&name, None, None).await.ok()?;
+            let old = all.map(|i| i.seq()).fold(seq, |a, b| std::future::ready(a.max(b))).await;
+            dht.put_mutable(pair.write(secret, day, old.checked_add(1)?, here)?, None).await
+        }
+        r => r,
+    };
+    r.inspect_err(|e| debug!("a record couldn't be left in the DHT: {e}")).ok().map(|_| ())
+}
+
+impl Names {
+    pub fn new(secret: [u8; 32]) -> Self {
+        Self(Arc::new(Shared {
+            secret,
+            dht: OnceLock::new(),
+            here: Mutex::default(),
+            changed: Notify::new(),
+            looks: Mutex::default(),
+            #[cfg(test)]
+            ahead: Default::default(),
+        }))
+    }
+
+    fn now(&self) -> Duration {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        #[cfg(test)]
+        let now = Duration::from_micros(
+            (now.as_micros() as i64 + self.0.ahead.load(std::sync::atomic::Ordering::Relaxed) * 1_000_000) as u64,
+        );
+        now
+    }
+
+    fn looks(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Looks>> {
+        self.0.looks.lock().expect("nobody panics here")
+    }
+
+    /// From here on there is a way into the DHT.
+    pub fn join(&self, dht: Dht) {
+        let _ = self.0.dht.set(dht);
+        self.wake();
+    }
+
+    /// Who needs a record may have changed.
+    pub fn wake(&self) {
+        self.0.changed.notify_one();
+    }
+
+    fn publish_at(&self, here: Here) {
+        let mut old = self.0.here.lock().expect("nobody panics here");
+        if old.0 != here {
+            *old = (here, old.1 + 1);
+            drop(old);
+            self.wake();
+        }
+    }
+
+    /// Leaves records for all devices that `wanted` names, for as long as this runs. Those that come first get theirs
+    /// first.
+    pub async fn publish(self, wanted: impl Fn() -> Vec<[u8; 32]>) {
+        let mut left: HashMap<[u8; 32], Left> = HashMap::new();
+        let mut going: JoinSet<([u8; 32], bool)> = JoinSet::new();
+        let mut busy: Vec<[u8; 32]> = vec![];
+        let mut seq = 0;
+        let mut clock = tokio::time::interval(LATER);
+        loop {
+            let (here, change) = self.0.here.lock().expect("nobody panics here").clone();
+            let now = self.now();
+            if let Some(dht) = self.0.dht.get()
+                && !(here.direct.is_empty() && here.relays.is_empty())
+            {
+                let wanted = wanted();
+                left.retain(|a, _| wanted.contains(a));
+                for a in wanted {
+                    if busy.contains(&a) || left.get(&a).is_some_and(|l| l.is_good(now, change)) {
+                        continue;
+                    }
+                    if busy.len() >= AT_ONCE {
+                        break;
+                    }
+                    left.insert(a, Left { at: now, change, done: true });
+                    let Some(pair) = Pair::new(&self.0.secret, &a) else { continue };
+                    busy.push(a);
+                    let (dht, secret, here) = (dht.clone(), self.0.secret, here.clone());
+                    let day = now.as_secs() / DAY;
+                    seq = (now.as_micros() as i64).max(seq + 1);
+                    going.spawn(async move { (a, leave(&dht, &pair, &secret, day, seq, &here).await.is_some()) });
+                }
+            }
+            tokio::select! {
+                () = self.0.changed.notified() => {}
+                Some(r) = going.join_next() => {
+                    let Ok((a, done)) = r else { return };
+                    busy.retain(|b| *b != a);
+                    if let Some(l) = left.get_mut(&a) {
+                        l.done = done;
+                    }
+                }
+                _ = clock.tick() => {}
+            }
+        }
+    }
+
+    /// Everything the DHT has from a device for this one, as it comes in.
+    fn look(&self, whose: [u8; 32]) -> Option<BoxStream<'static, (i64, Here)>> {
+        let dht = self.0.dht.get()?.clone();
+        let pair = Pair::new(&self.0.secret, &whose)?;
+        let now = self.now();
+        let today = now.as_secs() / DAY;
+        let days = self.looks().entry(whose).or_default().days(now, Instant::now());
+        let all = days.into_iter().map(|day| {
+            let (dht, me) = (dht.clone(), self.clone());
+            // The same record comes from many nodes, and some have an older one. Another day has numbers of its own.
+            let mut newest = i64::MIN;
+            stream::once(async move {
+                let name = pair.name(&whose, day)?;
+                let found = dht.get_mutable(&name, None, None).await.ok()?;
+                Some(found.filter_map(move |i| {
+                    let new = i.seq() > newest;
+                    newest = newest.max(i.seq());
+                    let here = pair.read(&whose, day, i.value()).filter(|_| new);
+                    if here.is_some()
+                        && let Some(l) = me.looks().get_mut(&whose)
+                    {
+                        l.off = (day != today).then(|| day as i64 - today as i64);
+                    }
+                    std::future::ready(here.map(|h| (i.seq(), h)))
+                }))
+            })
+            .filter_map(std::future::ready)
+            .flatten()
+            .boxed()
+        });
+        let news = stream::select_all(all);
+        Some(news.boxed())
+    }
+}
+
+impl AddressLookup for Names {
+    fn publish(&self, data: &EndpointData) {
+        let here = Here {
+            direct: data.ip_addrs().copied().collect(),
+            relays: data.relay_urls().map(|u| RelaySpec { url: u.to_string(), cert: None }).collect(),
+        };
+        self.publish_at(here);
+    }
+
+    fn resolve(&self, id: EndpointId) -> Option<BoxStream<'static, Result<Item, Error>>> {
+        let found = self.look(*id.as_bytes())?;
+        Some(
+            found
+                .map(move |(seq, here)| {
+                    let data: EndpointData = here.transports(true).into_iter().collect();
+                    Ok(Item::new(EndpointInfo::from_parts(id, data), "warble-dht", Some(seq as u64)))
+                })
+                .boxed(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use n0_mainline::Testnet;
+    use warble_crypto::random;
+
+    use super::*;
+
+    fn here(port: u16) -> Here {
+        Here { direct: vec![([192, 0, 2, 1], port).into()], relays: vec![] }
+    }
+
+    #[test]
+    fn only_two_know_a_name() {
+        let [a, b, x]: [[u8; 32]; 3] = [random(), random(), random()];
+        let [pa, pb] = [a, b].map(|s| crate::address_of(&s));
+        let (ours, theirs) = (Pair::new(&a, &pb).unwrap(), Pair::new(&b, &pa).unwrap());
+        assert_eq!(ours.0, theirs.0);
+        let i = ours.write(&a, 20_000, 5, &here(7)).unwrap();
+        assert_eq!(theirs.name(&pa, 20_000).unwrap(), *i.key());
+        assert_eq!(theirs.read(&pa, 20_000, i.value()), Some(here(7)));
+        // Each of the two has a name of their own, and another one the next day.
+        assert_ne!(theirs.name(&pb, 20_000), theirs.name(&pa, 20_000));
+        assert_ne!(theirs.name(&pa, 20_001), theirs.name(&pa, 20_000));
+        assert_eq!(theirs.read(&pa, 20_001, i.value()), None);
+        // Someone else who knows both keys can't work it out.
+        for p in [Pair::new(&x, &pa).unwrap(), Pair::new(&x, &pb).unwrap()] {
+            assert_ne!(p.name(&pa, 20_000).unwrap(), *i.key());
+            assert_eq!(p.read(&pa, 20_000, i.value()), None);
+        }
+        // The other one can't sign for it either, and the length says nothing.
+        let forged = theirs.write(&b, 20_000, 5, &here(7)).unwrap();
+        assert_ne!(forged.key(), i.key());
+        let mut much = here(7);
+        much.direct = (0..100).map(|n| ([192, 0, 2, 1], n).into()).collect();
+        let m = ours.write(&a, 20_000, 5, &much).unwrap();
+        assert_eq!(m.value().len(), i.value().len());
+        assert_eq!(theirs.read(&pa, 20_000, m.value()).unwrap().direct[0], much.direct[0]);
+        let name = VerifyingKey::from_bytes(i.key()).unwrap();
+        let mut signed = format!("3:seqi{}e1:v{}:", i.seq(), i.value().len()).into_bytes();
+        signed.extend_from_slice(i.value());
+        name.verify_strict(&signed, &ed25519_dalek::Signature::from_bytes(i.signature())).unwrap();
+        assert!(Pair::new(&a, &[0; 32]).is_none(), "that isn't a real key");
+    }
+
+    #[test]
+    fn other_days_get_their_turn() {
+        let at = |h: u64| Duration::from_secs(100 * DAY + h * 3600);
+        let (mut l, start) = (Looks::default(), Instant::now());
+        let after = |s| start + Duration::from_secs(s);
+        assert_eq!(l.days(at(1), start), [99, 100]);
+        assert_eq!(l.days(at(1), after(1)), [100, 101]);
+        let mut all: Vec<u64> = (2..14).flat_map(|n| l.days(at(1), after(n))).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all, (93..=107).filter(|d| ![99, 101].contains(d)).collect::<Vec<_>>());
+        // From then on now and then, unless something was found there.
+        assert_eq!(l.days(at(1), after(100)), [100]);
+        assert_eq!(l.days(at(1), after(620)), [99, 100]);
+        l.off = Some(3);
+        assert_eq!(l.days(at(1), after(700)), [100, 103]);
+        // Around midnight the nearer day always counts, and after a break everything starts again.
+        l.off = None;
+        assert_eq!(l.days(at(24) - Duration::from_secs(60), after(800)), [100, 101]);
+        assert_eq!(l.days(at(23), after(1500)), [100, 101]);
+        assert_eq!(l.days(at(23), after(1501)), [99, 100]);
+    }
+
+    #[test]
+    fn records_are_renewed() {
+        let l = Left { at: Duration::from_secs(100 * DAY), change: 1, done: true };
+        let after = |s| l.at + Duration::from_secs(s);
+        assert!(l.is_good(after(3000), 1));
+        assert!(!l.is_good(after(3700), 1) && !l.is_good(after(1), 2), "it is too old, or this device has moved");
+        assert!(!l.is_good(l.at - Duration::from_secs(1), 1), "the clock was set back");
+        assert!(!Left { done: false, ..l }.is_good(after(61), 1));
+    }
+
+    async fn find(n: &Names, whose: [u8; 32]) -> Option<Here> {
+        let mut last = None;
+        let mut all = n.look(whose)?;
+        while let Some((_, h)) = all.next().await {
+            last = Some(h);
+        }
+        last
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn through_the_dht() {
+        let net = Testnet::new(10).await.unwrap();
+        let join = || Dht::builder().bootstrap(&net.bootstrap).build().unwrap();
+        let [a, b, x]: [[u8; 32]; 3] = [random(), random(), random()];
+        let [pa, pb, px] = [a, b, x].map(|s| crate::address_of(&s));
+        let [na, nb, nx] = [a, b, x].map(Names::new);
+        [&na, &nb, &nx].into_iter().for_each(|n| n.join(join()));
+        // A looks for both, until one is removed.
+        let wanted = Arc::new(Mutex::new(vec![pb, px]));
+        let w = wanted.clone();
+        tokio::spawn(na.clone().publish(move || w.lock().unwrap().clone()));
+        let moves = |port| na.publish_at(here(port));
+        let sees = async |n: &Names, port| {
+            for _ in 0..100 {
+                if find(n, pa).await == Some(here(port)) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        moves(1);
+        assert!(sees(&nb, 1).await && sees(&nx, 1).await);
+        *wanted.lock().unwrap() = vec![pb];
+        moves(2);
+        assert!(sees(&nb, 2).await);
+        assert_eq!(find(&nx, pa).await, Some(here(1)), "they only have what was there before");
+        assert_eq!(find(&nb, px).await, None);
+    }
+
+    /// Clocks are wrong by days, or are put right while Warble runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wrong_clocks() {
+        let net = Testnet::new(10).await.unwrap();
+        let [a, b]: [[u8; 32]; 2] = [random(), random()];
+        let (pa, pb) = (crate::address_of(&a), crate::address_of(&b));
+        let join = |n: &Names| n.join(Dht::builder().bootstrap(&net.bootstrap).build().unwrap());
+        let set = |n: &Names, days: f32| {
+            n.0.ahead.store((days * DAY as f32) as i64, std::sync::atomic::Ordering::Relaxed);
+            n.wake();
+        };
+        // How many looks it takes until the place is right.
+        let looks = async |n: &Names, whose, port| {
+            for i in 1..=20 {
+                let mut all = n.look(whose).unwrap();
+                while let Some((_, h)) = all.next().await {
+                    if h == here(port) {
+                        return i;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("not found at {port}");
+        };
+        let mut port = 0;
+        for days in [1.0, -1.0, 2.5, -2.5, 6.0, -6.0] {
+            let [na, nb] = [a, b].map(Names::new);
+            [&na, &nb].into_iter().for_each(join);
+            set(&na, days);
+            let tasks = [
+                tokio::spawn(na.clone().publish(move || vec![pb])),
+                tokio::spawn(nb.clone().publish(move || vec![pa])),
+            ];
+            port += 10;
+            na.publish_at(here(port));
+            nb.publish_at(here(port + 1));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (x, y) = (looks(&nb, pa, port).await, looks(&na, pb, port + 1).await);
+            assert!(x <= 14 && y <= 14, "{days} days: {x} and {y} looks");
+            // It is known where to look from now on.
+            assert_eq!((looks(&nb, pa, port).await, looks(&na, pb, port + 1).await), (1, 1));
+            // The clock is put right, and then the device moves.
+            set(&na, 0.0);
+            na.publish_at(here(port + 2));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(looks(&nb, pa, port + 2).await <= 3, "{days}");
+            assert!(looks(&na, pb, port + 1).await <= 3, "{days}");
+            tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        }
+        // Started again after the clock was set back by a few hours, or less if the day had just begun.
+        let into = Names::new(a).now().as_secs() % DAY;
+        let back = into.min(3 * 3600) as f32 / DAY as f32 * 0.9;
+        for (i, days) in [0.0, -back].into_iter().enumerate() {
+            let na = Names::new(a);
+            join(&na);
+            set(&na, days);
+            let t = tokio::spawn(na.clone().publish(move || vec![pb]));
+            na.publish_at(here(200 + i as u16));
+            let nb = Names::new(b);
+            join(&nb);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            looks(&nb, pa, 200 + i as u16).await;
+            t.abort();
+        }
+    }
+}

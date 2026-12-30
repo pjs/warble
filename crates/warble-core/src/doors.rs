@@ -1095,17 +1095,23 @@ impl Node {
         }
         self.doors.back = Some(Instant::now());
         let cards: Vec<DeviceCard> = self.store.get("lost cards").ok().flatten().unwrap_or_default();
+        let old = self.old_addresses();
         for c in cards {
             let (d, me) = (c.id(), self.me.device);
             if d == me || self.net.link(&d).is_some() {
                 continue;
             }
             let here = self.store.get::<Here>(&format!("at {}", d.hex())).ok().flatten().unwrap_or_default();
-            let (net, jobs, rooms) = (self.net.clone(), self.jobs.clone(), rooms.clone());
+            let (net, jobs, rooms, old) = (self.net.clone(), self.jobs.clone(), rooms.clone(), old.clone());
             let public = self.outside;
             self.doors.talks.spawn(async move {
-                if let Err(e) = come_back(&net, &jobs, c.address, here, rooms, public).await {
-                    debug!("no way back over one device: {e}");
+                // Nobody can say which of the old devices this member knows. Without any, only a direct way works.
+                let none = old.is_empty().then_some(None);
+                for old in old.into_iter().map(Some).chain(none) {
+                    match come_back(&net, &jobs, c.address, here.clone(), rooms.clone(), public, old).await {
+                        Ok(()) => return,
+                        Err(e) => debug!("no way back over one device: {e}"),
+                    }
                 }
             });
         }
@@ -1141,6 +1147,9 @@ impl Node {
                 self.enter(&id, w)?;
                 lost.retain(|r| *r != id);
             }
+        }
+        if lost.is_empty() {
+            self.forget_old_addresses()?;
         }
         Ok(self.store.set("lost rooms", &lost)?)
     }
@@ -1545,8 +1554,16 @@ async fn knock_on(net: &Net, jobs: &Jobs, l: &DmLink, public: bool) -> Res<bool>
     }
 }
 
-async fn come_back(net: &Net, jobs: &Jobs, door: [u8; 32], here: Here, rooms: Vec<Hash>, public: bool) -> Res {
-    let mut t = net.knock(door, &here, public, true, TURN).await?;
+async fn come_back(
+    net: &Net,
+    jobs: &Jobs,
+    member: [u8; 32],
+    here: Here,
+    rooms: Vec<Hash>,
+    public: bool,
+    old: Option<[u8; 32]>,
+) -> Res {
+    let mut t = net.knock_again(member, &here, public, old, TURN).await?;
     let exporter = t.exporter;
     let b = jobs.ask(move |n| Back {
         person: n.me.person.clone(),

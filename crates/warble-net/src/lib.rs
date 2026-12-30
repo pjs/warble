@@ -9,6 +9,7 @@
 
 mod door;
 mod lan;
+mod names;
 mod net;
 mod place;
 mod relay;
@@ -76,12 +77,31 @@ fn is_quantum_safe(c: &Connection) -> bool {
     data.and_then(|d| d.negotiated_key_exchange_group) == Some(NamedGroup::X25519MLKEM768)
 }
 
-/// Lets an endpoint find others in the DHT and be found there. This looks up a few names first, which takes half a minute
+/// Whether a test left nothing but the DHT.
+fn only_dht() -> bool {
+    #[cfg(feature = "pretend")]
+    return pretend::dht().is_some();
+    #[cfg(not(feature = "pretend"))]
+    false
+}
+
+/// How to get into the DHT.
+fn dht() -> n0_mainline::DhtBuilder {
+    #[allow(unused_mut)]
+    let mut b = n0_mainline::Dht::builder();
+    #[cfg(feature = "pretend")]
+    if let Some(nodes) = pretend::dht() {
+        b.bootstrap(&nodes);
+    }
+    b
+}
+
+/// Lets a door be found in the DHT under its own key, and find others that way. This looks up a few names first, which takes half a minute
 /// when no name server answers, and nothing at home may wait for that.
 fn join_dht(ep: &Endpoint, filter: AddrFilter) -> tokio::task::JoinHandle<()> {
     let ep = ep.clone();
     tokio::spawn(async move {
-        let b = DhtAddressLookup::builder().secret_key(ep.secret_key().clone()).addr_filter(filter);
+        let b = DhtAddressLookup::builder().secret_key(ep.secret_key().clone()).dht_builder(dht()).addr_filter(filter);
         match tokio::task::spawn_blocking(move || b.build()).await {
             Ok(Ok(dht)) => {
                 if let Ok(l) = ep.address_lookup() {
@@ -159,6 +179,23 @@ pub mod pretend {
     /// The link between them ends, and no new one comes about.
     pub fn set_cut(a: Hash, b: Hash, yes: bool) {
         set(&CUT, a, b, yes);
+    }
+
+    static DHT: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+    /// A DHT on this computer, for as long as this exists.
+    pub struct Dht(#[allow(dead_code)] n0_mainline::Testnet);
+
+    /// From now on, everyone in this program who looks outside has nothing but a DHT of their own: no relays, no name
+    /// server and nobody in the same network.
+    pub async fn only_dht() -> Dht {
+        let net = n0_mainline::Testnet::new(10).await.expect("a DHT");
+        *DHT.lock().expect("nobody panics here") = Some(net.bootstrap.clone());
+        Dht(net)
+    }
+
+    pub(crate) fn dht() -> Option<Vec<String>> {
+        DHT.lock().expect("nobody panics here").clone()
     }
 
     static STRANGE: AtomicBool = AtomicBool::new(false);

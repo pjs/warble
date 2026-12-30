@@ -50,16 +50,20 @@ impl Drop for Shown {
     }
 }
 
+fn daemon() -> Option<ServiceDaemon> {
+    if crate::only_dht() { None } else { ServiceDaemon::new().ok() }
+}
+
 /// Announces a door, so that a code also works between two devices at home while the internet is down.
 pub(crate) fn show(door: &[u8; 32], port: u16) -> Option<Shown> {
-    let shown = Shown(ServiceDaemon::new().ok()?);
+    let shown = Shown(daemon()?);
     announce(&shown.0, door, port, today())?;
     Some(shown)
 }
 
 /// Waits until a door is found.
 pub(crate) async fn find(door: &[u8; 32]) -> Option<Vec<SocketAddr>> {
-    let asking = Shown(ServiceDaemon::new().ok()?);
+    let asking = Shown(daemon()?);
     let events = asking.0.browse(SERVICE).ok()?;
     let names = table(&[*door], today());
     while let Ok(e) = events.recv_async().await {
@@ -80,7 +84,7 @@ pub(crate) async fn run(
     mut known: watch::Receiver<Vec<[u8; 32]>>,
     found: mpsc::Sender<([u8; 32], Vec<SocketAddr>)>,
 ) {
-    let Ok(daemon) = ServiceDaemon::new() else { return };
+    let Some(daemon) = daemon() else { return };
     let Ok(events) = daemon.browse(SERVICE) else { return };
     let mut day = 0;
     let mut ours: Vec<String> = vec![];
@@ -129,6 +133,7 @@ pub(crate) async fn run(
 
 /// Clocks differ and a day ends at some point, so the names of the days before and after count too.
 fn table(known: &[[u8; 32]], day: u64) -> HashMap<String, [u8; 32]> {
-    let days = day.saturating_sub(1)..=day + 1;
+    // Clocks can be wrong by days, and here it costs nothing to look at all of them.
+    let days = day.saturating_sub(crate::names::DAYS)..=day + crate::names::DAYS;
     days.flat_map(|d| known.iter().map(move |k| (name(k, d)[..16].to_owned(), *k))).collect()
 }

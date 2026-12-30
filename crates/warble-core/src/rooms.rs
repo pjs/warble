@@ -479,8 +479,8 @@ impl Node {
         account::keep(&self.store, &Kept::lock(&secrets, None)?)?;
         let mut carry: Vec<(String, (Moment, Option<Vec<u8>>))> = vec![];
         for (k, at, v) in self.keeps.snapshot() {
-            // The old link names the old identity, and the new code isn't saved yet.
-            if k != "link" && k != CODE_SAVED && !k.starts_with("read/") {
+            // The old link names the old identity, and the new code isn't saved yet. The old one opens nothing any more.
+            if k != "link" && k != CODE_SAVED && !k.starts_with("read/") && !k.starts_with("trail/") {
                 carry.push((k, (at, v)));
             }
         }

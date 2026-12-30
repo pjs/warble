@@ -13,14 +13,15 @@ use std::time::Duration;
 
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher};
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
+use crate::names::{self, Names, Pair};
 use crate::relay::Pins;
-use crate::{DOOR, Error, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
+use crate::{DOOR, Error, LINK, Result, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
 
 /// How long the local network still has to answer once the internet had nothing to say.
 const NEARBY: Duration = Duration::from_secs(3);
@@ -109,8 +110,15 @@ fn near<T>(f: impl FnOnce(&mut HashMap<[u8; 32], crate::Here>) -> T) -> T {
     f(NEAR.lock().expect("nobody panics here").get_or_insert_default())
 }
 
-/// The endpoint, and what lets it into the DHT.
-async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
+/// The endpoint, and what lets it into the DHT. A member leaves no record there that everyone could find, so whoever
+/// looks for one needs the address key of the `old` device that it was left for.
+async fn endpoint(
+    key: [u8; 32],
+    w: &Ways,
+    direct: bool,
+    port: u16,
+    old: Option<[u8; 32]>,
+) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
     let map = RelayMap::empty();
     for r in &w.relays {
         map.insert(r.url.clone(), r.clone());
@@ -132,7 +140,10 @@ async fn endpoint(key: [u8; 32], w: &Ways, direct: bool, port: u16) -> Result<(E
         b.clear_ip_transports()
     };
     let ep = b.bind().await.map_err(failed)?;
-    let dht = w.dht.then(|| crate::join_dht(&ep, filter));
+    let dht = w.dht.then(|| match old {
+        Some(o) => tokio::spawn(names::join(ep.clone(), Names::new(o))),
+        None => crate::join_dht(&ep, filter),
+    });
     Ok((ep, dht))
 }
 
@@ -146,7 +157,7 @@ pub struct Door {
 
 impl Door {
     pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
-        let (endpoint, _) = endpoint(secret, w, direct, 0).await?;
+        let (endpoint, _) = endpoint(secret, w, direct, 0, None).await?;
         let key = *endpoint.id().as_bytes();
         if !w.dht {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
@@ -186,13 +197,63 @@ impl Door {
 /// Knocks at a door that has no address but its key, before anyone is signed in on this device.
 pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Result<Talk> {
     let relays = if outside { crate::relay::public().into_values().collect() } else { vec![] };
-    let w = Ways { relays, pins: Pins::default(), dht: outside, dns: outside };
+    let w = Ways { relays, pins: Pins::default(), dht: outside, dns: outside && !crate::only_dht() };
     knock(door, &crate::Here::default(), &w, true, wait).await
+}
+
+/// Calls a device through a relay and nothing else, and lets `f` go on with the connection until it ends.
+pub(crate) async fn call<F: Future<Output = Result<()>>>(
+    key: [u8; 32],
+    who: [u8; 32],
+    relay: RelayUrl,
+    pins: Pins,
+    f: impl FnOnce(Connection) -> F,
+) -> Result<()> {
+    let id = PublicKey::from_bytes(&who).map_err(|_| Error::Nonsense)?;
+    let ep = Endpoint::builder(presets::Empty)
+        .crypto_provider(crate::provider())
+        .secret_key(SecretKey::from_bytes(&key))
+        .transport_config(crate::net::transport())
+        .ca_tls_config(pins.trust())
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay.clone()])))
+        .clear_ip_transports()
+        .bind()
+        .await
+        .map_err(failed)?;
+    let r = timeout(Duration::from_secs(20), async {
+        let conn =
+            ep.connect(EndpointAddr::from_parts(id, [TransportAddr::Relay(relay)]), LINK).await.map_err(failed)?;
+        f(conn.clone()).await?;
+        Ok(conn)
+    });
+    let r = match r.await {
+        Ok(Ok(conn)) => {
+            conn.closed().await;
+            Ok(())
+        }
+        other => other.map_err(|_| Error::TooSlow).flatten().map(drop),
+    };
+    ep.close().await;
+    r
 }
 
 /// Knocks at a door, with a key that is used only this once.
 pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bool, wait: Duration) -> Result<Talk> {
-    let (ep, dht) = endpoint(warble_crypto::random(), w, direct, 0).await?;
+    knock_as(None, door, at, w, direct, wait).await
+}
+
+/// The same, or in the name of an old device whose address key is still there.
+pub(crate) async fn knock_as(
+    old: Option<[u8; 32]>,
+    door: [u8; 32],
+    at: &crate::Here,
+    w: &Ways,
+    direct: bool,
+    wait: Duration,
+) -> Result<Talk> {
+    let pair = old.and_then(|o| Some((o, Pair::new(&o, &door)?)));
+    let key = pair.map_or_else(warble_crypto::random, |(o, p)| p.caller(&crate::address_of(&o)));
+    let (ep, dht) = endpoint(key, w, direct, 0, pair.map(|(o, _)| o)).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
     let at = if w.dht { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));
