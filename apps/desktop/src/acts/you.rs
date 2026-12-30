@@ -131,6 +131,15 @@ impl App {
         self.cur = self.home();
     }
 
+    pub fn finish_linked(&mut self) {
+        let hello = self.own_name().map_or_else(|| t!("Welcome back"), |n| t!("Welcome back, {name}", name = n));
+        self.toast(hello).icon = Some("circle-check");
+        self.filled = Filled::default();
+        self.view = View::App;
+        self.cur = "home".into();
+        self.send(Cmd::Settled);
+    }
+
     // ---- the mic ----
 
     pub fn toggle_mic_test(&mut self) {

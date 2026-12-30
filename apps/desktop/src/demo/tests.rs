@@ -520,6 +520,43 @@ fn enter_answers_a_question() {
     assert_eq!(sent(&s), Some(vec!["Hollow Crown".into(), String::new()]));
 }
 
+/// A linked device asks once whether it starts with the computer. It is signed in already, so there is no way back.
+#[test]
+fn a_linked_device_asks_about_its_start() {
+    let mut s = screen("linkstay", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let has = |s: &mut super::Screen, x: &str| {
+        let all = s.stage.ui.told("Warble", 1.0);
+        all.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|l| l == x))
+    };
+    assert!(has(&mut s, "Start Warble when you sign in") && has(&mut s, "Finish") && !has(&mut s, "Back"));
+    s.app.finish_linked();
+    s.show();
+    assert!(matches!(&sent.borrow()[..], [crate::cmd::Cmd::Settled]));
+    assert!(s.app.view == crate::app::View::App && !has(&mut s, "Finish"));
+}
+
+/// A question can't be answered any more once you are out of the room, or the bot is.
+#[test]
+fn nobody_answers_a_bot_that_is_gone() {
+    let id: crate::model::Id = "owls".into();
+    for out in [Some(false), Some(true), None] {
+        let mut s = screen("botyou", SIZE, false).unwrap();
+        match out {
+            Some(true) => s.app.room_mut(&id).unwrap().out = Some("judy".into()),
+            Some(false) => s.app.people.get_mut("planner").unwrap().bot = None,
+            None => {}
+        }
+        s.show();
+        let all = s.stage.ui.told("Warble", 1.0);
+        let is = |x: &str| all.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|l| l.contains(x)));
+        assert_eq!(is("Your answer goes to"), out.is_none(), "{out:?}");
+        assert_eq!(is("Closed"), out.is_some(), "{out:?}");
+    }
+}
+
 #[test]
 fn a_screen_reader_hears_all_of_it() {
     let s = screen("main", SIZE, false).unwrap();

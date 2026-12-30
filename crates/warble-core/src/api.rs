@@ -779,6 +779,8 @@ pub enum Event {
     },
     /// This device joined or left voice.
     InCall(Option<Hash>),
+    /// This person joined voice with another of their devices, so this one leaves it.
+    InCallOn(Hash),
     Missed {
         who: Hash,
         out: bool,

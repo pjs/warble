@@ -936,7 +936,7 @@ impl App {
     // ---- looking things up ----
 
     pub fn person(&self, who: &str) -> &Person {
-        thread_local!(static NOBODY: &'static Person = Box::leak(Box::new(Person { name: "?".into(), ..Person::default() })));
+        thread_local!(static NOBODY: &'static Person = Box::leak(Box::new(Person { name: t!("Someone"), ..Person::default() })));
         self.people.get(who).unwrap_or_else(|| NOBODY.with(|n| *n))
     }
 

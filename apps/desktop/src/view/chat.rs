@@ -261,12 +261,20 @@ fn clip(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
         _ => e,
     };
     let length = f.length.unwrap_or_default();
-    match play {
+    let e = match play {
         Some(p) => e.kid(playing(p, length, chat, m, n)),
         None => e
             .kid(play_button(t!("Play {name}", name = f.name), turn(chat, m, n, true)))
             .kid(f.length.map(|l| span("dur num").kid(when::length(l)))),
-    }
+    };
+    let (c, id) = (chat.clone(), m.id.clone());
+    e.kid(
+        button("vb save")
+            .label(t!("Save {name}", name = f.name))
+            .tip(t!("Save as"))
+            .click(move |a, _| a.save_file(&c, &id, n))
+            .kid(ic("download", 16.0)),
+    )
 }
 
 fn link(a: &App, m: &Msg, chat: &Id, n: usize, l: &Link) -> El<App> {

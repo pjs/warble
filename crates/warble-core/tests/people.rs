@@ -253,6 +253,8 @@ fn watching_on_one_device_and_talking_on_another() {
     assert!(alice.core.media().watched()[0].on);
     // On the other hand, he talks on one of them at a time.
     laptop.send(Cmd::Voice { room, side: String::new() });
+    let on = bob.hear("he hears where he is now", |e| if let Event::InCallOn(d) = e { Some(*d) } else { None });
+    assert_eq!(bob.me.as_ref().unwrap().devices.iter().find(|d| d.id == on).unwrap().name, "Laptop's PC");
     bob.hear("he isn't in voice here any more", |e| matches!(e, Event::InCall(None)).then_some(()));
     alice.until("he is there once", |p| p.rooms[&room].voice.iter().flat_map(|(_, t)| t).count() == 2);
 }

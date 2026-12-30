@@ -1133,6 +1133,8 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 }
 .vb.turn:hover { background: rgba(64,64,61,.85) }
 .vb.turn:disabled { background: rgba(12,12,11,.55) }
+.vb.save { position: absolute; right: 8px; top: 8px; background: rgba(20,20,19,.82) }
+.vb.save:hover { background: #141413 }
 .title .b6 { letter-spacing: -.003em }
 .head { padding-left: 16px; flex: 1; min-width: 0 }
 .side { box-shadow: inset -1px 0 var(--line); flex-direction: column; flex: none; min-height: 0; overflow: hidden }

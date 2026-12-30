@@ -94,6 +94,8 @@ struct Said {
     call: Option<Id>,
     /// The call that was asked for is there.
     in_call: Option<Hash>,
+    /// The note that says which device you are in voice on now.
+    call_on: Option<u32>,
     asked_at: f64,
     /// Another device of yours signed this one out.
     taken_off: bool,
@@ -379,6 +381,9 @@ impl Live {
 
     /// Starts with the computer or not, as the switch says, unless that was changed outside Warble.
     fn follow_login(&mut self, a: &mut App) {
+        if self.kept.linked {
+            return;
+        }
         let was = self.kept.starts;
         if self.system.stay(a.prefs.login, &mut self.kept.starts) {
             a.prefs.login = false;
