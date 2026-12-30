@@ -1019,17 +1019,14 @@ impl Members {
         if l.device(device).is_some() {
             return Reach::All;
         }
-        let out = |set: &HashSet<Hash>| self.at(Some(set)).device(device).is_none();
-        let own = l.off.get(device).map(|o| o.change);
         let theirs = self.person_of(device).is_some_and(|p| l.members.contains_key(&p));
-        if own.is_none() && (theirs || l.kind != Some(Kind::Room)) {
+        if !l.off.contains_key(device) && (theirs || l.kind != Some(Kind::Room)) {
             // It may be let in by its person, or be told by it that they are back.
             return Reach::All;
         }
-        if let Some(end) = own.or_else(|| l.ends.get(device).copied()) {
-            let set = self.before(&[end]);
-            // What was done at the same time can have decided it.
-            return if out(&set) { Reach::Until(set) } else { Reach::All };
+        let end = |d: &Hash| l.off.get(d).map(|o| o.change).or_else(|| l.ends.get(d).copied());
+        if let Some(end) = end(device) {
+            return Reach::Until(self.before(&[end]));
         }
         // Someone let them in, but that came to nothing. Only their own room knows them as a member until they hear why.
         let joins = |c: &SignedChange| match &c.change.act {
@@ -1037,18 +1034,24 @@ impl Members {
             _ => None,
         };
         let all: Vec<_> = self.changes.values().filter_map(|e| joins(&e.signed)).collect();
-        let was_in = |h: &Hash| self.list_at(&[*h]).device(device).is_some();
-        let Some((id, by, invite, _)) = all.iter().find(|(h, .., d)| d == device && was_in(h)) else {
-            return Reach::Nothing;
-        };
-        let mut why = vec![*id];
-        why.extend(l.ends.get(by));
-        why.extend(l.off.get(by).map(|o| o.change));
-        why.extend(l.invites.get(invite).and_then(|i| i.off));
-        why.extend(all.iter().filter(|(.., i, _)| i == invite).map(|(h, ..)| *h));
-        let set = self.before(&why);
-        // Nobody who was removed can get at more by letting someone in.
-        if !out(&set) && l.device(by).is_some() { Reach::All } else { Reach::Until(set) }
+        let came = |d: &Hash| all.iter().find(|(h, .., who)| who == d && self.list_at(&[*h]).device(d).is_some());
+        let Some(first) = came(device) else { return Reach::Nothing };
+        // Whoever is out can still sign that they let someone in, and name the latest changes there. That explains nothing,
+        // and must not open those changes to anyone.
+        let counts =
+            |h: &Hash, by: &Hash| l.device(by).is_some() || end(by).is_some_and(|e| self.before(&[e]).contains(h));
+        let (mut why, mut todo, mut seen) = (vec![], vec![first], HashSet::from([*device]));
+        while let Some((id, by, invite, _)) = todo.pop() {
+            why.push(*id);
+            why.extend(l.invites.get(invite).and_then(|i| i.off));
+            why.extend(all.iter().filter(|(h, b, i, _)| i == invite && counts(h, b)).map(|(h, ..)| *h));
+            why.extend(end(by));
+            // If nobody took out the one who let them in, that one never counted either, and there is a reason for that.
+            if end(by).is_none() && l.device(by).is_none() && seen.insert(*by) {
+                todo.extend(came(by));
+            }
+        }
+        Reach::Until(self.before(&why))
     }
 
     /// What a device lacks that has these heads, as far as it may have it.

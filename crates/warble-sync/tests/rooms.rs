@@ -556,6 +556,96 @@ fn nobody_hears_more_through_someone_new() {
     w.agree(&[0, 1, 3, 4]);
 }
 
+/// Mallory was removed. With three more identities of her own and a changed app, she wants to hear what came later.
+#[test]
+fn nobody_who_is_out_opens_later_changes() {
+    let mut w = World::room(&["Carol", "Bob", "Mallory"]);
+    for name in ["Dave", "Erin", "Xena", "Fay"] {
+        w.pcs.push(Pc::new(name));
+    }
+    let room = w.pcs[0].room.as_ref().unwrap().id;
+    let (old, old_key) = w.invite(2, false);
+    w.run(3000);
+    let then = w.pcs[2].room.as_ref().unwrap().members().heads();
+    w.groups(&[&[0, 1]]);
+    w.remove(0, 2);
+    w.run(3000);
+    w.join(3, 0);
+    w.run(15_000);
+    let dave = w.pcs[3].me.device;
+    let knows = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().members().device(&dave).is_some();
+    assert!(knows(&w, 1) && !knows(&w, 2));
+
+    let time = w.now;
+    let make = |w: &World, i: usize, after: Vec<Hash>, act: Act| {
+        let me = &w.pcs[i].me;
+        let c = Change { room, by: me.device, after, epoch: Hash::ZERO, time, salt: random(), act };
+        SignedChange::new(&me.key, c)
+    };
+    let joins = |w: &World, i: usize, invite: [u8; 16], key: &Single| {
+        let me = &w.pcs[i].me;
+        let said = joining(&room, &invite, &me.id, &me.device, time);
+        Act::Join(Box::new(Joining {
+            person: me.person.clone(),
+            device: me.card.clone(),
+            invite,
+            made: time,
+            ticket: key.sign(Use::Join, &said),
+            consent: me.key.sign(Use::Join, &said),
+        }))
+    };
+    // From how the room was then, she lets in Erin, who makes a link and lets in Xena.
+    let erin = make(&w, 2, then, joins(&w, 4, old, &old_key));
+    let (id, key) = (random(), Single::from_seed(&random()));
+    let until = time + 86_400_000;
+    let card = InviteCard { id, key: key.public().to_vec(), answer: vec![], until, history: false, once: false };
+    let link = make(&w, 4, vec![erin.id()], Act::Invite(card));
+    let xena = make(&w, 4, vec![link.id()], joins(&w, 5, id, &key));
+    let mut hers = w.pcs[2].room.as_ref().unwrap().members().missing(&[]);
+    hers.extend([erin, link, xena.clone()]);
+    let p = &mut w.pcs[5];
+    p.room = Some(Room::enter(Cx { store: &p.store, me: &p.me, now: w.now }, hers).unwrap());
+    w.connect(1, 5);
+    w.run(4000);
+    assert!(w.pcs[1].room.as_ref().unwrap().list().waiting.contains_key(&w.id(5)));
+    assert!(!knows(&w, 5));
+    // Bob's Hello names the latest changes. Erin says that she let someone in after those, through the same link.
+    let mut after = w.pcs[1].room.as_ref().unwrap().members().heads();
+    after.push(xena.id());
+    after.sort();
+    after.dedup();
+    let fay = make(&w, 4, after, joins(&w, 6, id, &key));
+    let d = w.pcs[5].me.device;
+    w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![fay.clone()]))).unwrap();
+    assert!(w.pcs[1].room.as_ref().unwrap().members().has(&fay.id()));
+    w.run(4000);
+    assert!(!knows(&w, 5), "Dave is none of her business");
+}
+
+/// Bob is removed while he and Carl, whom he let in, are elsewhere. Carl lets in Dora there.
+#[test]
+fn everyone_down_the_line_hears_why_they_are_out() {
+    let mut w = World::room(&["Ana", "Bob"]);
+    for name in ["Carl", "Dora"] {
+        w.pcs.push(Pc::new(name));
+    }
+    w.groups(&[&[0], &[1]]);
+    w.remove(0, 1);
+    w.join(2, 1);
+    w.run(5000);
+    w.join(3, 2);
+    w.connect(3, 1);
+    w.run(15_000);
+    let is_in = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().is_member(&w.pcs[i].me);
+    assert!(is_in(&w, 1) && is_in(&w, 2) && is_in(&w, 3));
+    // Each of them meets Ana alone.
+    for i in [3, 2, 1] {
+        w.groups(&[&[0, i]]);
+        w.run(15_000);
+        assert!(!is_in(&w, i), "{} hears it", w.pcs[i].name);
+    }
+}
+
 #[test]
 fn a_removed_member_cannot_use_a_split() {
     let mut w = World::room(&["Carol", "Bob", "Mallory", "Dave"]);
