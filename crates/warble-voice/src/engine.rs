@@ -76,6 +76,8 @@ enum Msg {
     Play(Sound),
     Stop(Sound),
     Look,
+    /// A longer sound goes on after a pause.
+    Go,
     /// A device stopped working.
     Broken {
         mic: bool,
@@ -202,9 +204,11 @@ impl Voice {
 
     /// Plays something longer, such as a file.
     pub fn feed(&self) -> Feed {
-        let f = self.s.mixer.feed(1.0);
         self.send(Msg::Look);
-        f
+        let to = self.to.clone();
+        self.s.mixer.feed(1.0).waking(move || {
+            let _ = to.send(Msg::Go);
+        })
     }
 
     pub fn mixer(&self) -> &Mixer {
@@ -363,6 +367,7 @@ impl Keeper {
             }
             Msg::Stop(s) => self.rings.retain(|(r, _)| *r != s),
             Msg::Look => self.looked = None,
+            Msg::Go => self.retry = None,
             Msg::Moved { mic } => (self.moved[usize::from(!mic)], self.looked) = (true, None),
             Msg::Broken { mic, denied } => {
                 if mic {

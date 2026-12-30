@@ -164,6 +164,8 @@ pub struct Live {
     /// Files to open or show once they are here.
     opening: HashMap<[u8; 32], (Id, FileRef, out::Then)>,
     beat: f64,
+    /// How many whole seconds of a call its clock shows.
+    lasted: Option<i64>,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
     sources_at: f64,
     /// Until when the start waits for the chat that was open last.
@@ -273,6 +275,7 @@ impl App {
             probed: HashMap::new(),
             opening: HashMap::new(),
             beat: 0.0,
+            lasted: None,
             sources_at: f64::INFINITY,
             lands: None,
             health: talk::Health::default(),
@@ -554,7 +557,7 @@ impl Live {
         )];
         if let Some(g) = a.grid.as_ref().filter(|g| !g.hidden) {
             let s = spot("streams");
-            let title = a.room(&g.room).map_or_else(|| "Warble".to_owned(), |r| r.name.clone());
+            let title = a.title_of(&g.room).unwrap_or_else(|| "Warble".to_owned());
             let spec = Spec {
                 title,
                 size: size(s, (960.0, 600.0)),

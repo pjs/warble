@@ -15,7 +15,7 @@ use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
 use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
-use crate::model::{Id, ME, Notify, Role};
+use crate::model::{Id, ME, Notify, Person, Role};
 use crate::{t, when};
 
 const HOME: &str = "https://github.com/pjs/warble";
@@ -462,7 +462,9 @@ fn recovery(a: &App) -> El<App> {
 }
 
 fn blocked(a: &App) -> El<App> {
-    let mut l: Vec<&Id> = a.people.iter().filter(|(_, p)| p.blocked).map(|(u, _)| u).collect();
+    // The bots of someone who is blocked go with them.
+    let along = |p: &Person| p.bot.as_ref().is_some_and(|b| a.person(&b.owner).blocked);
+    let mut l: Vec<&Id> = a.people.iter().filter(|(_, p)| p.blocked && !along(p)).map(|(u, _)| u).collect();
     l.sort_by_key(|u| a.name(u));
     let p = page(t!("Blocked people"));
     if l.is_empty() {
@@ -477,7 +479,11 @@ fn blocked(a: &App) -> El<App> {
                     div("li")
                         .key(u.clone())
                         .kid(face(a, u, 28.0))
-                        .kid(div("lt").kid(div("").kid(a.name(u))))
+                        .kid(
+                            div("lt")
+                                .kid(div("").kid(a.name(u)))
+                                .kid(a.is_bot(u).then(|| div("ld").kid(bots::owner(a, u)))),
+                        )
                         .kid(btn("", t!("Unblock")).click(move |a, _| a.unblock(&who, false))),
                 )
             })

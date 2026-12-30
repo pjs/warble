@@ -299,7 +299,7 @@ fn shown(a: &App) -> Shown {
     let popped = |u: &Id| a.pops.iter().any(|(p, _)| p == u);
     Shown {
         seen: a.watch.iter().filter(|u| a.stream(u).is_some() && !popped(u)).cloned().collect(),
-        rest: room.map(|r| a.live(&r)).unwrap_or_default().into_iter().filter(|u| !a.watch.contains(u)).collect(),
+        rest: a.live(&a.cur).into_iter().filter(|u| !a.watch.contains(u)).collect(),
         out: a.pops.iter().map(|(u, _)| u.clone()).filter(|u| a.stream(u).is_some()).collect(),
         mine,
     }
@@ -538,7 +538,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
     let rest: Vec<Id> = every.iter().filter(|u| !watched(u)).cloned().collect();
     let focus = w.focus.clone().filter(|u| all.contains(u));
     let mac = a.os == Os::Mac;
-    let title = a.room(&w.room).map_or_else(|| t!("Streams"), |r| r.name.clone());
+    let title = a.title_of(&w.room).unwrap_or_else(|| t!("Streams"));
     let n = every.len();
     let pin = vb("pin", t!("Keep on top")).cls_if(w.top, "on").attr("aria-pressed", w.top.to_string()).click(|a, _| {
         if let Some(w) = &mut a.grid {

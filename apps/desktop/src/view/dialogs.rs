@@ -789,10 +789,14 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
 fn block(a: &App, u: &Id) -> El<App> {
     let n = a.name(u);
     let who = u.clone();
-    let d = dialog(t!("Block {name}?", name = n), 440.0).sub(t!(
-        "You won’t see or hear {name} anywhere, and they can’t message you. They aren’t told. In rooms you share they can still see and hear you.",
+    let mut text = t!(
+        "You won’t see or hear {name} anywhere, or get their messages, unless you unblock them. They aren’t told. In rooms you share they can still see and hear you.",
         name = n
-    ));
+    );
+    if a.people.values().any(|p| p.bot.as_ref().is_some_and(|b| b.owner == *u)) {
+        text = format!("{text} {}", t!("Their bots are blocked, too."));
+    }
+    let d = dialog(t!("Block {name}?", name = n), 440.0).sub(text);
     Foot::new().danger().ok(d, t!("Block"), move |a, _| {
         a.shut();
         a.block(&who);
@@ -968,13 +972,15 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
         |a, k| dlg!(a, Dlg::Share { kind, at, .. } => { *kind = k; *at = 0; }),
     );
     let cards = list.iter().enumerate().map(|(i, s)| {
-        let on = i == at;
+        let on = i == at && !s.gone;
         let ring = if on { "inset 0 0 0 2px var(--t1)" } else { "inset 0 0 0 1px transparent" };
         button("")
             .key(s.id.clone())
             .role("radio")
             .attr("aria-checked", on.to_string())
             .css(format!("border-radius:var(--r3);padding:5px;box-shadow:{ring}"))
+            .css_if(s.gone, "opacity:.4")
+            .disabled(s.gone)
             .kid(
                 div("")
                     .css("aspect-ratio:16/9;border-radius:8px;overflow:hidden;position:relative;box-shadow:0 0 0 1px var(--line);background:#0e0e0d")
@@ -988,7 +994,7 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
                     }),
             )
             .kid(div("el b5").css("padding:7px 4px 0").kid(s.title.clone()))
-            .kid(div("xs t3").css("padding:0 4px 4px").kid(s.about.clone()))
+            .kid(div("xs t3").css("padding:0 4px 4px").kid(if s.gone { t!("Closed") } else { s.about.clone() }))
             .click(move |a, c| {
                 dlg!(a, Dlg::Share { at, .. } => *at = i);
                 if c.clicks > 1 {
@@ -1029,7 +1035,7 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
         .foot(span("f1"))
         .foot(how)
         .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
-        .foot(btn("p", t!("Share")).disabled(at >= list.len()).click(|a, _| a.start_share()))
+        .foot(btn("p", t!("Share")).disabled(list.get(at).is_none_or(|s| s.gone)).click(|a, _| a.start_share()))
         .show()
 }
 

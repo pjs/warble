@@ -793,6 +793,7 @@ fn live(a: &App, n: usize) -> El<App> {
     };
     let rest = label.trim_start_matches(&n.to_string()).to_owned();
     button("btn s g")
+        .key("live")
         .css_if(a.panel, "background:var(--fill2)")
         .attr("aria-pressed", a.panel.to_string())
         .label(label)
@@ -809,16 +810,17 @@ fn join_top(a: &App, id: &Id, sides: &[Id]) -> El<App> {
     let words = span("jt").kid(first.to_owned()).kid(span("hl").kid(format!(" {rest}")));
     let i = id.clone();
     let b = button("btn s p")
+        .key("join")
         .label(label.clone())
         .tip(label.clone())
         .kid(ic("volume-2", 16.0))
         .kid(words)
         .click(move |a, c| a.ask_join(c, &i, &"".into()));
     if sides.is_empty() {
-        return span("").css("margin-left:4px").kid(b);
+        return span("").key("voice").css("margin-left:4px").kid(b);
     }
     let (i, sides) = (id.clone(), sides.to_vec());
-    span("split").css("margin-left:4px").kid(b).kid(
+    span("split").key("voice").css("margin-left:4px").kid(b).kid(
         button("btn s p").label(t!("Pick a side room")).kid(ic("chevron-down", 14.0)).click(move |a, c| {
             let name = a.room(&i).map(|r| r.name.clone()).unwrap_or_default();
             let r = i.clone();
@@ -845,6 +847,8 @@ fn title(a: &App, id: &Id) -> El<App> {
         })
 }
 
+/// What comes and goes in here has a name of its own. Without one, a click on a button that moved along at that moment
+/// would get lost.
 fn head(a: &App) -> Vec<El<App>> {
     let plain = |l: String| span("b6").css("padding-left:6px").kid(l);
     match a.view {
@@ -902,6 +906,7 @@ fn head(a: &App) -> Vec<El<App>> {
     }
     out.push(
         button("btn s g")
+            .key("invite")
             .label(t!("Invite"))
             .tip(t!("Invite"))
             .kid(ic("user-plus", 16.0))
@@ -936,8 +941,8 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
         None if !p.on => Some(span("").kid(a.last_seen(u))),
         None => Some(a.note_of(u)).filter(|n| !n.is_empty()).map(|n| span("").kid(n)),
     };
-    out.extend(say.map(|s| span("t3 sm el").css("padding-left:3px").kid(s)));
-    out.push(span("f1"));
+    out.extend(say.map(|s| span("t3 sm el").key("say").css("padding-left:3px").kid(s)));
+    out.push(span("f1").key("rest"));
     if p.on && p.bot.is_none() && !p.asked && a.net != Net::Off {
         if call.is_some() {
             if a.streams() || p.stream.is_some() {
@@ -945,7 +950,7 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
             }
         } else {
             let who = u.clone();
-            out.push(btn_i("s g", "phone", t!("Call")).click(move |a, c| a.ask_call(c, &who)));
+            out.push(btn_i("s g", "phone", t!("Call")).key("call").click(move |a, c| a.ask_call(c, &who)));
         }
     }
     out

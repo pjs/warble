@@ -288,7 +288,9 @@ impl Node {
             }
             What::InviteKeys { id, answer, contacts } => self.note_invite(room, id, answer, contacts)?,
             What::Call { ms: None } | What::HungUp if !own && self.places[room].is_direct() => {
-                self.tell(Event::Missed { who: *who, out: false });
+                if !self.calls.was_turned_down(room) && !self.is_blocked(who) {
+                    self.tell(Event::Missed { who: *who, out: false });
+                }
             }
             _ => {}
         }

@@ -17,6 +17,9 @@ use crate::style::{Cursor, Len, Move, Overflow, Position};
 use crate::text::{Face, Fit, Layout, Run, Text};
 use crate::tree::{NONE, Node, Tree, flag};
 
+/// A list that has no more than this left below counts as being at its end.
+pub const NEAR: f32 = 140.0;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
     Left,
@@ -266,7 +269,25 @@ impl<S> Ui<S> {
             self.tree.keep.entry(n.id).or_default().size = (n.rect.w, n.rect.h);
             self.tell(*i, On::Size, self.cx(now), state);
         }
-        !changed.is_empty()
+        let mut moved = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.seen && n.handler(On::End).is_some()) {
+            let to = self.scroll_of(n);
+            let k = self.tree.keep.entry(n.id).or_default();
+            if k.near.replace(to.y <= NEAR) != Some(to.y <= NEAR) {
+                moved.push((i, to));
+            }
+        }
+        for (i, scroll) in &moved {
+            self.tell(*i, On::End, Cx { scroll: *scroll, ..self.cx(now) }, state);
+        }
+        !(changed.is_empty() && moved.is_empty())
+    }
+
+    /// How far a list is from its start and from its end, or will be once it stops moving.
+    fn scroll_of(&self, n: &Node<S>) -> Point {
+        let room = Self::room(n).1;
+        let y = self.tree.keep.get(&n.id).map_or(0.0, |k| k.goal.unwrap_or(k.scroll.1));
+        Point::new(y, room - y)
     }
 
     /// When the next frame is due even if nothing happens.
@@ -1202,9 +1223,7 @@ impl<S> Ui<S> {
         if n.handler(On::Scroll).is_none() {
             return;
         }
-        let room = Self::room(n).1;
-        let y = self.tree.keep.get(&n.id).map_or(0.0, |k| k.goal.unwrap_or(k.scroll.1));
-        let cx = Cx { scroll: Point::new(y, room - y), ..self.cx(now) };
+        let cx = Cx { scroll: self.scroll_of(n), ..self.cx(now) };
         self.tell(i, On::Scroll, cx, state);
     }
 

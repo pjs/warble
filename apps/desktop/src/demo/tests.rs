@@ -356,3 +356,88 @@ fn copied_text_is_whole() {
     s.stage.event(&mut s.app, warble_ui::Event::Up(warble_ui::Button::Left));
     assert_eq!(s.stage.ui.picked().as_deref(), Some(text.as_str()));
 }
+
+/// Whoever you call is offered for watching as in a room, also in the window that holds all streams.
+#[test]
+fn a_stream_in_a_call_can_be_watched() {
+    let mut s = screen("incall", SIZE, false).unwrap();
+    s.app.edit("alice").stream = Some(super::stream("The Lantern Coast", "sea", "1080p, 60 fps", true, &[]));
+    s.show();
+    assert!(s.click("1 stream") || s.click("[aria-label=1 stream]"));
+    assert!(s.app.panel);
+    assert!(s.click("Watch"), "it is there to be watched");
+    let alice: crate::model::Id = "alice".into();
+    assert_eq!(s.app.watch, std::slice::from_ref(&alice));
+    s.app.unwatch(&alice);
+    s.app.open_streams_window();
+    assert_eq!(s.app.grid_order(), std::slice::from_ref(&alice));
+    assert_eq!(s.app.title_of(&s.app.grid.as_ref().unwrap().room), Some(s.app.name(&alice)));
+    // It says so only where the call is.
+    s.app.grid = None;
+    s.app.go(&"owls".into());
+    assert!(!s.app.live("owls").contains(&alice));
+    s.app.call = None;
+    assert!(s.app.live("@alice").is_empty());
+}
+
+/// The way back to the newest message is only there while that is out of sight, however it came back.
+#[test]
+fn the_way_down_goes_away() {
+    let mut s = screen("main", (1000.0, 600.0), false).unwrap();
+    let wheel = |s: &mut super::Screen, by: f32| {
+        assert!(s.stage.point(&mut s.app, "[id=messages]"));
+        s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, by), true));
+        s.show();
+    };
+    assert_eq!(s.app.far, 0);
+    wheel(&mut s, -400.0);
+    assert_eq!(s.app.far, 1);
+    wheel(&mut s, 5000.0);
+    assert_eq!(s.app.far, 0);
+    // Another chat opens at its end.
+    wheel(&mut s, -400.0);
+    s.app.far = 2;
+    let (first, other) = (s.app.cur.clone(), s.app.dms[0].clone());
+    s.app.dm(&other);
+    s.show();
+    assert_eq!(s.app.far, 0);
+    // So does a chat that comes back after the settings.
+    s.app.go(&first);
+    s.show();
+    wheel(&mut s, -400.0);
+    assert_eq!(s.app.far, 1);
+    s.app.settings("profile");
+    s.show();
+    s.app.go(&first);
+    s.show();
+    assert_eq!(s.app.far, 0);
+}
+
+/// A button that moves along between the press and the release is still the same button.
+#[test]
+fn a_click_survives_what_comes_and_goes() {
+    use warble_ui::{Button, Event};
+    let mut s = screen("missed", SIZE, false).unwrap();
+    assert!(s.app.call.is_none());
+    s.app.edit("alice").note = String::new();
+    s.show();
+    assert!(s.stage.point(&mut s.app, "Call"));
+    s.stage.event(&mut s.app, Event::Down(Button::Left, 1));
+    s.app.edit("alice").note = "Back soon".into();
+    s.show();
+    s.stage.event(&mut s.app, Event::Up(Button::Left));
+    assert!(s.app.call.is_some());
+}
+
+/// What has closed can't be shared any more, and leaves its place empty.
+#[test]
+fn a_closed_window_is_not_shared() {
+    let mut s = screen("share", SIZE, false).unwrap();
+    let Some(crate::dialog::Dlg::Share { kind, at, .. }) = s.app.dlg.clone() else { panic!("the list is open") };
+    let i = s.app.sources.iter().position(|x| x.kind == kind).unwrap() + at;
+    s.app.sources[i].gone = true;
+    s.show();
+    s.app.share = None;
+    s.app.start_share();
+    assert!(s.app.share.is_none() && s.app.dlg.is_some());
+}

@@ -59,6 +59,8 @@ pub struct Calls {
     rings: HashMap<Hash, (Hash, Instant)>,
     /// Calls that this person turned down or let ring.
     refused: HashSet<Hash>,
+    /// The chats where this person has just turned a call down, here or on another device.
+    turned_down: HashMap<Hash, Instant>,
     seen: VecDeque<Hash>,
     /// The large call that this device passes on for the others.
     host: Option<Hash>,
@@ -87,6 +89,11 @@ impl Calls {
 
     pub fn rings_in(&self, chat: &Hash) -> bool {
         self.rings.contains_key(chat)
+    }
+
+    /// Whether the call that nobody took in this chat is one that this person turned down. It is nothing they missed then.
+    pub fn was_turned_down(&mut self, chat: &Hash) -> bool {
+        self.turned_down.remove(chat).is_some_and(|t| t.elapsed() < Duration::from_secs(60))
     }
 
     /// Whoever was removed from the room is out of its call, too. The call's own keys change with the member list.
@@ -331,6 +338,7 @@ impl Node {
             return self.join_voice(&room, String::new());
         }
         self.stop_ringing(&room);
+        self.calls.turned_down.insert(room, Instant::now());
         self.signal(&room, &Signal::Decline { call }, true);
         Ok(())
     }
@@ -338,8 +346,12 @@ impl Node {
     pub fn on_declined(&mut self, room: &Hash, call: &Hash) -> Res {
         self.calls.refused.insert(*call);
         self.stop_ringing(room);
-        if self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call && !m.met) {
-            self.leave_voice();
+        if self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call) {
+            if self.calls.mine.as_ref().is_some_and(|m| !m.met) {
+                self.leave_voice();
+            }
+        } else {
+            self.calls.turned_down.insert(*room, Instant::now());
         }
         Ok(())
     }

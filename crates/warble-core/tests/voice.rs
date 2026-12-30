@@ -419,6 +419,10 @@ fn a_call() {
     bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
     bob.send(Cmd::PickUp { who: a, yes: false });
     alice.hear("he doesn't want to", |e| matches!(e, Event::Missed { out: true, .. }).then_some(()));
+    // He knows about it, so nothing tells him that he missed a call.
+    let declined = |n: &Notice| matches!(n, Notice::Call { ms: None, .. });
+    bob.until("the chat says so", |p| p.chats[&a].msgs.iter().any(|m| m.notice.as_ref().is_some_and(declined)));
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::Missed { .. })), "he turned it down himself");
 
     // This time she hangs up again before he can answer.
     alice.send(Cmd::Call(b));
@@ -438,4 +442,13 @@ fn a_call() {
     bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
     bob.send(Cmd::Block { who: a, yes: true });
     bob.hear("it is quiet", |e| matches!(e, Event::Ringing { on: false, .. }).then_some(()));
+    // Nothing tells him about her calls any more.
+    alice.send(Cmd::LeaveVoice);
+    alice.send(Cmd::Call(b));
+    std::thread::sleep(Duration::from_secs(1));
+    alice.send(Cmd::LeaveVoice);
+    std::thread::sleep(Duration::from_secs(1));
+    bob.see();
+    let about = |e: &Event| matches!(e, Event::Missed { .. } | Event::Ringing { on: true, .. });
+    assert!(!bob.rest.iter().any(about), "she is blocked");
 }

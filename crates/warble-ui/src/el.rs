@@ -42,6 +42,9 @@ pub enum On {
     /// The element has another size than before.
     Size,
     Scroll,
+    /// A list gets close to its end, or away from it, for whatever reason. It is also told where it starts out.
+    /// [`Cx::scroll`] says how far it is.
+    End,
     Focus,
     Blur,
     /// Something that is dragged is over the element, or is let go there. It is named by [`Cx::text`].

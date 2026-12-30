@@ -1088,11 +1088,11 @@ pub fn chat(a: &App) -> El<App> {
         .attr("id", "messages")
         .stick()
         .on(On::Scroll, move |a, c| {
-            a.far = if c.scroll.y > 140.0 { a.far.max(1) } else { 0 };
             if c.scroll.x < 400.0 {
                 a.older(&c2);
             }
         })
+        .on(On::End, |a, c| a.far = if c.scroll.y > warble_ui::ui::NEAR { a.far.max(1) } else { 0 })
         .kid(
             div("in3")
                 .role("log")

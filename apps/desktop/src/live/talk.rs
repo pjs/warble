@@ -58,15 +58,21 @@ fn name_of(q: &str) -> Quality {
 /// How long the list of what can be shared stands before it is made anew.
 const LOOK: f64 = 2.5;
 
-/// Keeps what was listed before where it was, and picks the same thing again. Something else never takes the place of
-/// what was picked: once that has closed, nothing is.
-fn in_place(old: &[Shareable], new: &mut [Shareable], dlg: Option<&mut Dlg>) {
-    new.sort_by_key(|n| old.iter().position(|o| o.id == n.id).unwrap_or(usize::MAX));
-    let Some(Dlg::Share { kind, at, .. }) = dlg else { return };
-    let of = |l: &[Shareable]| l.iter().filter(|s| s.kind == *kind).map(|s| s.id.clone()).collect::<Vec<_>>();
-    if let Some(id) = of(old).get(*at) {
-        *at = of(new).iter().position(|n| n == id).unwrap_or(usize::MAX);
+/// Keeps everything where it was while someone picks from the list, or a click could share another window than the one
+/// that was there a moment ago. What has closed leaves its place empty, and can't be picked any more.
+fn in_place(old: &[Shareable], new: Vec<Shareable>, dlg: Option<&mut Dlg>) -> Vec<Shareable> {
+    let Some(Dlg::Share { kind, at, .. }) = dlg else { return new };
+    let mut new: Vec<Option<Shareable>> = new.into_iter().map(Some).collect();
+    let mut out: Vec<Shareable> = Vec::with_capacity(new.len());
+    for o in old {
+        let still = new.iter_mut().find(|n| n.as_ref().is_some_and(|n| n.id == o.id && n.kind == o.kind));
+        out.push(still.and_then(Option::take).unwrap_or_else(|| Shareable { gone: true, ..o.clone() }));
     }
+    out.extend(new.into_iter().flatten());
+    if out.iter().filter(|s| s.kind == *kind).nth(*at).is_some_and(|s| s.gone) {
+        *at = usize::MAX;
+    }
+    out
 }
 
 impl Live {
@@ -447,7 +453,8 @@ impl Live {
             return false;
         }
         self.beat = a.now + BEAT;
-        let mut changed = false;
+        let lasted = a.call.as_ref().and_then(|c| c.since).map(|since| (a.now - since) as i64);
+        let mut changed = std::mem::replace(&mut self.lasted, lasted) != lasted;
         let mut jumps = vec![];
         for (k, c) in &self.clips {
             if let Some(p) = a.playing.get_mut(k) {
@@ -546,7 +553,7 @@ impl Live {
             }
             let was: Vec<crate::model::Source> = a.sources.iter().map(|s| s.kind).collect();
             let mut screens = 0;
-            let mut new: Vec<Shareable> = l
+            let new: Vec<Shareable> = l
                 .into_iter()
                 .map(|f| {
                     screens += usize::from(f.kind == warble_screen::Kind::Screen);
@@ -570,11 +577,11 @@ impl Live {
                             p.read(&s).ok()?;
                             Some(warble_ui::Picture::pixels(p.width, p.height, p.rgba().ok()?))
                         }),
+                        gone: false,
                     }
                 })
                 .collect();
-            in_place(&a.sources, &mut new, a.dlg.as_mut());
-            a.sources = new;
+            a.sources = in_place(&a.sources, new, a.dlg.as_mut());
             // The first list opens where there is something to pick.
             if was.is_empty()
                 && let Some(Dlg::Share { kind, .. }) = &mut a.dlg
@@ -823,19 +830,25 @@ mod tests {
                 about: String::new(),
                 title: (*id).into(),
                 still: None,
+                gone: false,
             };
             ids.iter().map(one).collect()
         };
         let mut dlg = Dlg::Share { kind: Source::Window, at: 1, sound: false, quality: 0 };
-        let mut after = |old: &[&str], new: &[&str]| {
-            let mut new = list(new);
-            in_place(&list(old), &mut new, Some(&mut dlg));
+        let mut now = list(&["a", "b"]);
+        let mut after = |new: &[&str]| {
+            now = in_place(&now, list(new), Some(&mut dlg));
             let Dlg::Share { at, .. } = &dlg else { unreachable!() };
-            (new.iter().map(|s| s.id.clone()).collect::<Vec<_>>().join(" "), new.get(*at).map(|s| s.id.clone()))
+            let show = |s: &Shareable| if s.gone { format!("({})", s.id) } else { s.id.clone() };
+            (now.iter().map(show).collect::<Vec<_>>().join(" "), now.get(*at).map(show))
         };
-        assert_eq!(after(&["a", "b"], &["c", "b", "a"]), ("a b c".into(), Some("b".into())));
-        assert_eq!(after(&["a", "b", "c"], &["b", "d", "c"]), ("b c d".into(), Some("b".into())));
-        assert_eq!(after(&["b", "c", "d"], &["d", "c"]), ("c d".into(), None));
-        assert_eq!(after(&["c", "d"], &["d", "c", "e"]), ("c d e".into(), None));
+        assert_eq!(after(&["c", "b", "a"]), ("a b c".into(), Some("b".into())));
+        // Nothing moves up when something before it closes.
+        assert_eq!(after(&["b", "d", "c"]), ("(a) b c d".into(), Some("b".into())));
+        // Nothing else is picked when what was picked closes.
+        assert_eq!(after(&["d", "c"]), ("(a) (b) c d".into(), None));
+        assert_eq!(after(&["d", "c", "e", "a"]), ("a (b) c d e".into(), None));
+        // The next time, the list starts anew.
+        assert!(in_place(&now, list(&["e", "d"]), None).iter().map(|s| &*s.id).eq(["e", "d"]));
     }
 }

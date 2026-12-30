@@ -64,6 +64,8 @@ pub struct Shareable {
     pub title: String,
     pub about: String,
     pub still: Option<Picture>,
+    /// It has closed since the list was opened.
+    pub gone: bool,
 }
 
 /// An invite link that still works.

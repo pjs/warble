@@ -18,6 +18,7 @@ impl App {
     // ---- sharing ----
 
     pub fn open_share(&mut self, c: &mut Cx) {
+        self.sources.retain(|s| !s.gone);
         let names = ["Auto", "Smooth", "Sharp", "Source"];
         let quality = names.iter().position(|n| *n == self.prefs.stream_quality).unwrap_or(0);
         let kind = [Source::Game, Source::Window, Source::Screen]
@@ -29,7 +30,9 @@ impl App {
 
     pub fn start_share(&mut self) {
         let Some(Dlg::Share { kind, at, sound, quality }) = self.dlg.clone() else { return };
-        let Some(s) = self.sources.iter().filter(|s| s.kind == kind).nth(at).cloned() else { return };
+        let Some(s) = self.sources.iter().filter(|s| s.kind == kind).nth(at).filter(|s| !s.gone).cloned() else {
+            return;
+        };
         self.shut();
         let name = Dlg::qualities()[quality].0.clone();
         let sound = sound && !self.no_stream_sound;
@@ -177,10 +180,11 @@ impl App {
     }
 
     pub fn open_streams_window(&mut self) {
-        let room = if self.room(&self.cur).is_some() {
-            self.cur.clone()
-        } else {
-            self.voice.as_ref().map_or_else(|| self.home(), |v| v.room.clone())
+        let room = match (&self.call, &self.voice) {
+            _ if self.room(&self.cur).is_some() => self.cur.clone(),
+            (Some(c), _) => dm(&c.with),
+            (None, Some(v)) => v.room.clone(),
+            _ => self.home(),
         };
         let mut order = self.watch.clone();
         for u in self.live(&room) {
@@ -216,10 +220,7 @@ impl App {
 
     /// Whether someone else shares something where you are looking.
     fn others_stream(&self) -> bool {
-        match self.with(&self.cur) {
-            Some(u) => self.stream(&u).is_some(),
-            None => self.live(&self.cur).iter().any(|u| &**u != ME),
-        }
+        !self.live(&self.cur).is_empty()
     }
 
     /// What the streams window shows, in the order you left it: whatever is being watched, and everyone else live in its

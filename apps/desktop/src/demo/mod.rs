@@ -552,6 +552,7 @@ fn you(a: &mut App) {
         title: title.into(),
         about: about.into(),
         still: Some(scene(of)),
+        gone: false,
     };
     a.sources = vec![
         source("1", Source::Game, "The Lantern Coast", "Running now", "sea"),

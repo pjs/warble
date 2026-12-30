@@ -1019,13 +1019,21 @@ impl App {
         self.mates().iter().any(|u| self.talking(u))
     }
 
-    /// Who is live in a room, apart from you.
-    pub fn live(&self, room: &str) -> Vec<Id> {
-        let Some(r) = self.room(room) else { return Vec::new() };
-        r.talkers()
-            .filter(|u| &***u != ME && !self.person(u).blocked && self.person(u).stream.is_some())
-            .cloned()
-            .collect()
+    /// Who is live in a room, or in the call that belongs to a chat, apart from you.
+    pub fn live(&self, chat: &str) -> Vec<Id> {
+        let live = |u: &&Id| &***u != ME && !self.person(u).blocked && self.person(u).stream.is_some();
+        match (self.room(chat), &self.call) {
+            (Some(r), _) => r.talkers().filter(live).cloned().collect(),
+            (None, Some(c)) if c.since.is_some() && *dm(&c.with) == *chat => {
+                Some(&c.with).filter(live).cloned().into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a chat is called: the room, or the person.
+    pub fn title_of(&self, chat: &str) -> Option<String> {
+        self.room(chat).map(|r| r.name.clone()).or_else(|| self.with(chat).map(|u| self.name(&u)))
     }
 
     pub fn stream(&self, who: &str) -> Option<&Stream> {

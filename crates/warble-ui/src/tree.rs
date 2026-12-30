@@ -107,6 +107,8 @@ pub struct Keep {
     pub inner: (f32, f32),
     /// The size its handler was last told.
     pub size: (f32, f32),
+    /// Whether its handler knows it as close to its end.
+    pub near: Option<bool>,
     pub edit: Option<Edit>,
     /// Where a window that opened in the middle has its top edge.
     pub held: Option<(f32, f32)>,
