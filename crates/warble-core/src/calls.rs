@@ -678,15 +678,14 @@ impl Node {
         if let Some(m) = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.is_in()) {
             out.retain(|(d, v, ago)| v.call != m.call.id || m.call.who().contains(d) || *ago < 5000);
         }
-        let ghosts = self.ghosts(room);
-        out.retain(|(d, ..)| !ghosts.contains(d));
         let mut out: Vec<(Hash, InVoice)> = out.into_iter().map(|(d, v, _)| (d, v)).collect();
         out.sort_by_key(|(d, v)| (v.since, *d));
         out
     }
 
     /// Those who only seem to be in a call that this device isn't in, because their computer went off before they could say
-    /// goodbye. Everyone who is still inside tells how many they are when that changes.
+    /// goodbye. Everyone who is still inside tells how many they are when that changes. This is only about what is shown:
+    /// it may be wrong for a moment, and nobody's voice may get lost because of that.
     fn ghosts(&self, room: &Hash) -> HashSet<Hash> {
         let Some(p) = self.places.get(room) else { return HashSet::new() };
         let own = self.calls.mine.as_ref().filter(|m| m.call.is_in()).map(|m| m.call.id);
@@ -714,6 +713,8 @@ impl Node {
     pub fn voice_view(&self, room: &Hash) -> Vec<(String, Vec<Talker>)> {
         let mut out: Vec<(String, Vec<Talker>)> = vec![(String::new(), vec![])];
         let mut all = self.talkers(room);
+        let ghosts = self.ghosts(room);
+        all.retain(|(d, _)| !ghosts.contains(d));
         all.extend(self.my_voice(room).map(|v| (self.me.device, v)));
         all.sort_by_key(|(d, v)| (v.since, *d));
         let mine = self.calls.mine.as_ref().filter(|m| m.room == *room);
