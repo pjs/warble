@@ -64,6 +64,8 @@ pub struct Shareable {
     pub title: String,
     pub about: String,
     pub still: Option<Picture>,
+    /// It has closed since the list was opened.
+    pub gone: bool,
 }
 
 /// An invite link that still works.
@@ -270,7 +272,6 @@ pub struct Knock {
 pub struct Emoji {
     pub name: String,
     pub picture: Picture,
-    pub by: Id,
 }
 
 #[derive(Clone)]
@@ -447,6 +448,8 @@ pub struct Question {
     pub sent: Option<Vec<String>>,
     /// Nobody else sees the question.
     pub only: bool,
+    /// Everyone sees who answered what. Otherwise, only the bot does.
+    pub open: bool,
     /// Why it no longer takes answers.
     pub closed: Option<String>,
     pub won: Option<usize>,
@@ -519,6 +522,10 @@ pub enum Notice {
         who: Id,
         out: bool,
     },
+    /// Someone called you, and you turned it down.
+    TurnedDown {
+        who: Id,
+    },
     /// You called someone, and hung up before they answered.
     Called {
         who: Id,
@@ -586,6 +593,10 @@ pub struct Chat {
     pub msgs: Vec<Msg>,
     /// Older ones are there, but not loaded.
     pub more: bool,
+    /// Newer ones are there, but not loaded.
+    pub later: bool,
+    /// More of them were asked for and haven't come yet.
+    pub asked: bool,
     /// The first message you had not read when you last looked.
     pub new: Option<Id>,
     /// Older messages that came in late: how many, from whom, and the first of them.

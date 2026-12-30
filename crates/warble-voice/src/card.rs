@@ -152,6 +152,25 @@ pub fn find(h: &cpal::Host, want: &str, input: bool) -> Option<cpal::Device> {
     named.or_else(usual).or_else(|| h.input_devices().ok()?.find(|d| !is_echo(d)))
 }
 
+/// The device itself that the system would pick. Windows also has a stand-in for whichever that is, which [`find`] gives
+/// because it follows along when the choice changes. But at times it can't be opened though the device can.
+#[cfg(windows)]
+pub fn itself(h: &cpal::Host, input: bool) -> Option<cpal::Device> {
+    let usual = if input { h.default_input_device() } else { h.default_output_device() }?.id().ok()?;
+    let is = |d: &cpal::Device| d.id().is_ok_and(|i| i == usual);
+    if input { h.input_devices().ok()?.find(is) } else { h.output_devices().ok()?.find(is) }
+}
+
+#[cfg(not(windows))]
+pub fn itself(_: &cpal::Host, _: bool) -> Option<cpal::Device> {
+    None
+}
+
+/// Whether the system doesn't let the app have the device. Windows has a switch for that, and says so only by a number.
+pub fn denied(e: &cpal::Error) -> bool {
+    e.kind() == cpal::ErrorKind::PermissionDenied || cfg!(windows) && e.to_string().contains("-2147024891")
+}
+
 /// The way of running a device that needs the least work.
 fn pick(all: impl Iterator<Item = SupportedStreamConfigRange>) -> Option<(StreamConfig, SampleFormat)> {
     let rank = |c: &SupportedStreamConfigRange| {

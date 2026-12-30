@@ -7,7 +7,7 @@
 //! call, what the keys are, and which way leads to whom. Everything a device sends is encrypted for the call first, so
 //! whoever passes it on, a member or a relay, can't open it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use iroh::endpoint::RecvStream;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use warble_crypto::media::{Base, Receiver, Sender};
 use warble_crypto::{Hash, pack, unpack};
 use warble_net::{Link, Net};
@@ -285,6 +286,8 @@ struct Watcher {
     /// The last one for them couldn't go out in time.
     late: bool,
     trouble: Instant,
+    /// When it last got a smaller size.
+    less: Option<Instant>,
 }
 
 impl Watcher {
@@ -302,8 +305,8 @@ impl Watcher {
             return again;
         }
         // It is too much for them. The next smaller size may fit.
-        if !self.lost && self.trouble.elapsed() > Duration::from_secs(2) && self.level + 1 < sizes {
-            self.level += 1;
+        if self.less.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) && self.level + 1 < sizes {
+            (self.level, self.less) = (self.level + 1, Some(Instant::now()));
         }
         (self.lost, self.trouble) = (true, Instant::now());
         true
@@ -434,7 +437,7 @@ impl Hub {
 
     /// The keys of a call: this device's own place in it, and who has the others.
     pub fn set_call(&self, id: Hash, place: u32, base: Base, at: HashMap<u32, Hash>) {
-        self.keys.lock().expect("nobody panics here").rekey(base.clone(), Instant::now());
+        self.keys.lock().expect("nobody panics here").rekey(base.clone(), at.clone(), Instant::now());
         let mut s = self.state();
         let who: Vec<Hash> = at.values().copied().collect();
         match &mut s.call {
@@ -515,7 +518,7 @@ impl Hub {
             let (queue, take) = mpsc::channel(4);
             tokio::spawn(send_pictures(net.clone(), c.tag, mine, r.clone(), take));
             let (path, trouble) = (r.path.clone(), Instant::now());
-            let w = Watcher { path, level: most, most, plays, queue, lost: true, late: false, trouble };
+            let w = Watcher { path, level: most, most, plays, queue, lost: true, late: false, trouble, less: None };
             c.watchers.insert(r.to, w);
             c.keys_wanted[usize::from(most)] = true;
         }
@@ -789,7 +792,11 @@ impl Hub {
                 let mut s = self.state();
                 if let Some(c) = &mut s.call {
                     c.keys_wanted[usize::from(b[9]).min(LEVELS - 1)] = true;
-                    c.watchers.iter_mut().filter(|(d, _)| tag(d) == who).for_each(|(_, w)| w.lost = true);
+                    for (_, w) in c.watchers.iter_mut().filter(|(d, _)| tag(d) == who) {
+                        // They may ask because of a late picture in a size that they don't get any more.
+                        w.lost = true;
+                        c.keys_wanted[usize::from(w.level)] = true;
+                    }
                 }
             }
             _ => {}
@@ -798,8 +805,7 @@ impl Hub {
 
     fn open(&self, sealed: &[u8]) -> Option<(Hash, Vec<u8>)> {
         let o = self.keys.lock().expect("nobody panics here").open(sealed, Instant::now()).ok()?;
-        let s = self.state();
-        Some((*s.call.as_ref()?.at.get(&o.from)?, o.frame))
+        Some((o.from, o.frame))
     }
 
     fn sound(&self, net: &Net, by: Hash, sealed: &[u8]) {
@@ -881,13 +887,7 @@ impl Hub {
                 if let Some(l) = net.link(&d).filter(|l| may_carry(l, Kind::Video)) {
                     let (b, about) = (b.clone(), pack(&About { to: To::You, ..a }));
                     tokio::spawn(async move {
-                        let r = async {
-                            let mut s = l.stream(&about, VIDEO).await?;
-                            s.write_all(&b).await.map_err(std::io::Error::other)?;
-                            let _ = s.finish();
-                            Ok::<_, warble_net::Error>(())
-                        };
-                        let _ = tokio::time::timeout(patience(a.key, 500), r).await;
+                        l.fleeting(&about, &b, VIDEO, patience(a.key, 500)).await;
                     });
                 }
             }
@@ -932,7 +932,7 @@ fn patience(key: bool, ms: u64) -> Duration {
     Duration::from_millis(if key { 1500 } else { ms })
 }
 
-/// Streams go after voice and before chat.
+/// Streams go after voice and messages, and before files.
 const VIDEO: i32 = 20;
 
 /// The public relays are for everyone, so streams never go there, neither their pictures nor their sound.
@@ -1002,6 +1002,7 @@ impl Order {
 
 /// Sends the pictures of a stream to one device, each on a QUIC stream of its own.
 async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::Receiver<Shot>) {
+    let mut going: VecDeque<(Instant, JoinHandle<bool>)> = VecDeque::new();
     while let Some(Shot { level, key, too, data }) = take.recv().await {
         let (next, to) = match r.path {
             Path::Direct => (r.to, To::You),
@@ -1010,16 +1011,22 @@ async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::R
         };
         let Some(l) = net.link(&next).filter(|l| may_carry(l, Kind::Video)) else { continue };
         let about = pack(&About { call, by, level, key, to });
-        let send = async {
-            let mut s = l.stream(&about, VIDEO).await?;
-            s.write_all(&data).await.map_err(std::io::Error::other)?;
-            let _ = s.finish();
-            Ok::<_, warble_net::Error>(())
-        };
         // A picture that takes this long would only show the past.
-        let _ = tokio::time::timeout(patience(key, 400), send).await;
-        // Once the line fills up, it is better to send less than to make the voices wait.
+        let (way, time) = (l.clone(), patience(key, 400));
+        let there = tokio::spawn(async move { way.fleeting(&about, &data, VIDEO, time).await });
+        going.push_back((Instant::now(), there));
+        // Once the line fills up, it is better to send less than to make the voices wait. Either packets take longer, or
+        // the pictures do because they aren't let onto the line.
         l.room().await;
+        while let Some((since, there)) = going.front_mut() {
+            if !there.is_finished() {
+                if since.elapsed() < l.rtt() * 2 + Duration::from_millis(100) {
+                    break;
+                }
+                let _ = there.await;
+            }
+            going.pop_front();
+        }
     }
 }
 
@@ -1092,7 +1099,7 @@ mod tests {
     fn a_stream_can_be_too_much_for_the_line() {
         let w = |path: Path, level, late| {
             let (queue, _) = mpsc::channel(1);
-            Watcher { path, level, most: 0, plays: 0, queue, lost: true, late, trouble: Instant::now() }
+            Watcher { path, level, most: 0, plays: 0, queue, lost: true, late, trouble: Instant::now(), less: None }
         };
         let fine = || w(Path::Direct, 0, false);
         assert!(!too_much([fine(), fine()].iter()), "it waits for the first picture, which is no trouble");

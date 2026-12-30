@@ -57,7 +57,8 @@ fn role<S>(n: &Node<S>) -> Role {
         ("article", _) => Role::Article,
         ("header", _) => Role::Header,
         ("h1" | "h2" | "h3", _) => Role::Heading,
-        ("p", _) => Role::Paragraph,
+        // As a paragraph, it would be silent on Linux.
+        ("p", _) => Role::Label,
         (_, Body::Slider { .. }) => Role::Slider,
         (_, Body::Field(f)) if f.secret => Role::PasswordInput,
         (_, Body::Field(f)) if f.multiline => Role::MultilineTextInput,
@@ -107,7 +108,7 @@ impl Out {
 
 impl<S> Ui<S> {
     /// The words of an element, if need be without those on buttons.
-    pub(crate) fn words(&self, i: usize, buttons: bool, out: &mut String) {
+    pub fn words(&self, i: usize, buttons: bool, out: &mut String) {
         let n = &self.tree.nodes[i];
         if n.attr("aria-hidden").is_some() {
             return;
@@ -238,7 +239,7 @@ impl<S> Ui<S> {
                 | Role::Tab
                 | Role::ListBoxOption
                 | Role::Heading
-                | Role::Paragraph
+                | Role::Label
                 | Role::Article
         );
         let label = n.attr("aria-label").map(str::to_owned).or_else(|| {
@@ -250,7 +251,7 @@ impl<S> Ui<S> {
         });
         let label = label.filter(|l| !l.is_empty()).or_else(|| n.attr("data-tip").map(str::to_owned));
         if let Some(l) = label {
-            if role == Role::Paragraph { t.set_value(l) } else { t.set_label(l) }
+            if role == Role::Label { t.set_value(l) } else { t.set_label(l) }
         }
         if n.has(flag::DISABLED) {
             t.set_disabled();
@@ -273,8 +274,13 @@ impl<S> Ui<S> {
         if let Some(v) = n.attr("aria-current") {
             t.set_aria_current(if v == "page" { AriaCurrent::Page } else { AriaCurrent::True });
         }
+        // The focus stays in a text field while the arrow keys go through the list under it.
+        if let Some(i) = n.attr("aria-activedescendant").and_then(|id| self.by_name(id)) {
+            t.set_active_descendant(NodeId(self.tree.nodes[i].id));
+        }
         if let Some(v) = n.attr("aria-expanded") {
             t.set_expanded(v == "true");
+            t.add_action(if v == "true" { Action::Collapse } else { Action::Expand });
         }
         if let Some(v) = n.attr("aria-description") {
             t.set_description(v);
@@ -384,6 +390,13 @@ impl<S> Ui<S> {
                     self.set_focus(Some(id), true, state, now);
                 }
                 self.tell(i, On::Click, cx, state);
+            }
+            // What opens and closes does both with a click.
+            Action::Expand | Action::Collapse => {
+                let open = self.tree.nodes[i].attr("aria-expanded") == Some("true");
+                if open != (r.action == Action::Expand) {
+                    self.tell(i, On::Click, cx, state);
+                }
             }
             Action::ShowContextMenu => {
                 self.tell(i, On::Menu, cx, state);

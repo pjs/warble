@@ -190,7 +190,7 @@
       "fields": { "room": ["room", "Where."], "person": ["Person", "Who."] }
     },
     "call": {
-      "about": "Someone calls the bot. Pick up by joining voice in their chat, or `decline`.",
+      "about": "Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`.",
       "fields": { "room": ["room", "The chat with them."], "by": ["Person", "Who."] }
     },
     "sound": {
@@ -347,7 +347,7 @@
       "fields": { "person": ["text", "Whose."], "on": ["yes=true", "Whether to watch."] }
     },
     "status": {
-      "about": "Sets the note below the bot's name.",
+      "about": "Sets the note on the bot's card.",
       "fields": { "text": ["text", "The note, or nothing."] }
     },
     "log": {

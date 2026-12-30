@@ -175,6 +175,17 @@
 .btn.lg { height: 40px; padding: 0 18px; border-radius: var(--r2); font-size: 15px }
 .btn.f1 { flex: 1 }
 .btn:disabled { opacity: .42; pointer-events: none }
+/* a filled one fades as a whole, so its words don't fade once more into its own color */
+.btn.p:disabled, .dark .grp .btn.p:disabled, .dark .set .grp .btn.p:disabled {
+    opacity: 1;
+    background: color-mix(in srgb,var(--prim) 42%,transparent);
+    color: color-mix(in srgb,var(--primt) 42%,var(--bg));
+}
+.btn.d:disabled {
+    opacity: 1;
+    background: color-mix(in srgb,var(--bad) 42%,transparent);
+    color: color-mix(in srgb,#fff 42%,var(--bg));
+}
 .split { display: flex; gap: 1px; flex: none }
 .split .btn:first-child { border-radius: var(--r2) 0 0 var(--r2) }
 .split .btn:last-child { border-radius: 0 var(--r2) var(--r2) 0; padding: 0 5px }
@@ -485,6 +496,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     line-height: 18px;
     color: var(--t3);
     margin: 0 0 1px;
+    width: fit-content;
     max-width: 100%;
     position: relative;
 }
@@ -518,6 +530,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     gap: 1px;
     z-index: 3;
 }
+.wb .m:focus-visible { outline-offset: -1.5px; box-shadow: none; border-radius: var(--r2) }
 .m:hover .mbar, .m:focus-within .mbar, .m.hov .mbar { display: flex }
 .sys { display: flex; gap: 12px; font-size: 13.5px; color: var(--t2) }
 .sys .gi { display: grid; place-items: center; color: var(--t3); flex: none; width: 28px }
@@ -731,7 +744,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     border-radius: 1px;
     background: var(--ring);
 }
-.vid { background: #0e0e0d; color: #fff }
+.vid { background: #0e0e0d; color: #fff; container: vid/inline-size }
 .scene { position: absolute; inset: 0; width: 100%; height: 100% }
 .far {
     position: absolute;
@@ -770,6 +783,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .vid:hover .ov, .vid:focus-within .ov, .vid.show .ov { opacity: 1 }
 .vb { border-radius: var(--r2); color: #fff; font: 500 12.5px/18px var(--sans) }
 .vb:hover, .vb.on { background: rgba(255,255,255,.2) }
+.vb:disabled { opacity: .38; background: none }
 .vid .sl { --sc: #fff; width: 76px; --fill2: rgba(255,255,255,.32) }
 .vlab {
     position: absolute;
@@ -829,7 +843,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .fullv { position: absolute; inset: 0; z-index: 45; background: #000 }
 .fullv .vid { border-radius: 0; height: 100%; aspect-ratio: auto }
 /* settings */
-.set { flex: 1; min-width: 0; min-height: 0; scrollbar-gutter: stable }
+.set { flex: 1; min-width: 0; min-height: 0; scrollbar-gutter: stable; container: set/inline-size }
 .set .pg { padding: 36px 32px 72px }
 .grp { border-radius: var(--r3); box-shadow: inset 0 0 0 1px var(--line); background: var(--raise) }
 .dark .grp { background: #2c2c2a }
@@ -970,6 +984,10 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 }
 .lctl button:hover { background: color-mix(in srgb,var(--t1) 18%,transparent) }
 .os-mac .main, .os-mac .pan, .os-mac .body>.set, .os-mac .body>.setup { background: var(--bg) }
+.wb.glass, .glass .win { background: none }
+.glass .lead.bare { background: var(--bg) }
+.glass .side, .glass:not(.rail) .lead:not(.bare) { background: color-mix(in srgb,var(--side) 70%,transparent) }
+.glass.dark .side, .glass.dark:not(.rail) .lead:not(.bare) { background: color-mix(in srgb,var(--side) 95%,transparent) }
 /* ---- status text ---- */
 .nt { font-size: 12.5px; color: var(--t3); text-align: left; font-weight: 400; padding-left: 1px }
 .in.nte { color: var(--t3) }
@@ -1104,6 +1122,17 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     padding: 0 6px;
     flex: none;
 }
+.vb.turn {
+    position: absolute;
+    top: 50%;
+    margin-top: -22px;
+    width: 44px;
+    height: 44px;
+    border-radius: 99px;
+    background: rgba(12,12,11,.55);
+}
+.vb.turn:hover { background: rgba(64,64,61,.85) }
+.vb.turn:disabled { background: rgba(12,12,11,.55) }
 .title .b6 { letter-spacing: -.003em }
 .head { padding-left: 16px; flex: 1; min-width: 0 }
 .side { box-shadow: inset -1px 0 var(--line); flex-direction: column; flex: none; min-height: 0; overflow: hidden }
@@ -1277,6 +1306,11 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .set h3 { font: 400 13px/18px var(--sans); color: var(--t3); margin: 34px 0 0 }
 .set .grp, .dark .set .grp { background: none; box-shadow: none; border-radius: 0 }
 .set .li { padding: 13px 0 }
+/* The smallest window with large text: what doesn't fit next to its name goes below it. */
+@container set (max-width:380px) {
+    .li { flex-wrap: wrap; gap: 8px 16px }
+    .li .lt { min-width: 88px }
+}
 .dark .set .grp .btn, .dark .set .grp .pick { background: var(--raise) }
 .dark .set .grp .btn.p { background: var(--prim) }
 .dark .set .grp .btn.g { background: none }
@@ -1677,6 +1711,11 @@ button.word:hover { background: var(--h) }
 @container swin (max-height:460px) {
     .thumbs>button:not(.card) { width: 128px; height: 72px }
 }
+/* a small picture has no room for the slider next to its buttons */
+@container vid (max-width:290px) {
+    .vid .ov .sl { display: none }
+    .vid .ov { gap: 0; padding-left: 4px; padding-right: 4px }
+}
 
 /* shortcuts stay out of the way until you point at the thing they belong to, here as in the tips on every other button */
 .sb-top .nr .kbd { opacity: 0; transition: opacity 60ms }
@@ -1947,6 +1986,8 @@ button.word:hover { background: var(--h) }
 .rqt .who { display: flex; align-items: baseline; gap: 7px }
 .rqt .who time { font-size: 12px; color: var(--t3) }
 .rqt .who b { font-weight: 600; font-size: 14.5px }
+/* the name could be mistaken for someone else's */
+.rqk { font-weight: 500; margin-top: 4px }
 .rqx { color: var(--t2); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
 .crs { padding: 0 2px }
 .sugg.nocmd { width: auto; padding: 8px 12px; font-size: 13.5px }

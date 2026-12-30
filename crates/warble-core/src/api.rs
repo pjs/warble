@@ -123,6 +123,8 @@ pub enum Cmd {
     ReadInvite(String),
     Join {
         link: String,
+        /// What to be called there, if it is something else than everywhere.
+        name: Option<String>,
     },
     StopJoining,
     LeaveRoom {
@@ -266,6 +268,8 @@ pub enum Cmd {
         re: Option<Hash>,
     },
     Older(Hash),
+    /// The next ones, while the newest are not on the screen.
+    Newer(Hash),
     Around {
         chat: Hash,
         msg: Hash,
@@ -547,13 +551,21 @@ pub enum Notice {
     HungUp {
         who: Hash,
     },
+    /// They called, and this person didn't want to talk.
+    TurnedDown {
+        who: Hash,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MsgView {
     pub id: Hash,
     pub who: Hash,
+    /// Where it belongs in the chat.
     pub at: i64,
+    /// The time to show. A clock that is ahead puts a message where it belongs after others, but nothing was written later
+    /// than it came.
+    pub time: i64,
     pub text: String,
     pub edited: bool,
     pub re: Option<Hash>,
@@ -593,6 +605,8 @@ pub struct ChatView {
     pub more: bool,
     /// The newest message is in the list.
     pub newest: bool,
+    /// It isn't, and something new has come since then.
+    pub came: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -600,6 +614,7 @@ pub struct DeviceView {
     pub id: Hash,
     pub name: String,
     pub system: String,
+    pub online: bool,
     pub seen: i64,
     pub here: bool,
 }
@@ -625,6 +640,9 @@ pub struct MeView {
     pub status: String,
     pub until: Option<i64>,
     pub safe: Safe,
+    /// Somebody has written the recovery code down, on this device or another one. If not, and this isn't the device that
+    /// still holds it, nobody here can say what it is.
+    pub code_saved: bool,
     pub devices: Vec<DeviceView>,
     pub holds: Option<Hash>,
     /// Whether this PC is signed in as a bot, and whose.
@@ -658,11 +676,17 @@ pub struct DmInfo {
 }
 
 /// How far joining a room has come.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Joining {
     Looking,
-    /// An admin has to let them in.
-    Waiting,
+    /// Someone is there, but their Warble and this one don't understand each other. It goes on looking.
+    Strange,
+    /// One of these has to let them in.
+    Waiting {
+        names: Vec<String>,
+        /// When this person asked to come in.
+        since: i64,
+    },
     In(Hash),
     Off,
     Expired,
@@ -686,10 +710,19 @@ pub enum Event {
     Fresh,
     /// Another device of this person signed this one out. [`Event::Fresh`] comes next.
     TakenOff,
+    /// So many rooms and chats are stored here that this version can't open. They stay where they are.
+    CantOpen(usize),
     Me(Box<MeView>),
     Person(Box<PersonView>),
     Room(Box<RoomView>),
     RoomGone(Hash),
+    /// What was to be said in a chat couldn't be. It goes back to where it was written.
+    Unsaid(Hash),
+    /// Someone reset their identity. The chat with them goes on under the new one.
+    Renewed {
+        old: Hash,
+        new: Hash,
+    },
     /// Who is in the call of a direct message.
     Direct {
         who: Hash,
@@ -712,6 +745,8 @@ pub enum Event {
     InviteLink {
         room: Hash,
         link: String,
+        /// Whether it opens what was said before, too.
+        history: bool,
         shows_ip: bool,
     },
     DmLink(String),
@@ -773,7 +808,9 @@ pub enum Event {
         number: String,
     },
     Bots(crate::bots::Tell),
-    /// Something was refused, and why.
+    /// What is stored here can't be opened at all, so nothing runs. Why is in the log.
+    CantStart,
+    /// Something was refused, and why. These words are for the log.
     Refused(String),
     /// Whether the words were the right ones to offer a room to someone else.
     Offered(bool),
@@ -793,6 +830,8 @@ pub enum Linking {
     Show(String),
     Done(String),
     Wrong,
+    /// Other digits were typed on the other device than this one shows.
+    Unlike,
     Failed,
 }
 

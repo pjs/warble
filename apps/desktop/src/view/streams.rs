@@ -81,8 +81,8 @@ pub fn picture(s: &Stream, whole: bool, label: String) -> El<App> {
 }
 
 /// Where a stream is shown decides which buttons it carries.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum At {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum At {
     Panel,
     Window,
     Pop,
@@ -91,7 +91,7 @@ enum At {
 
 pub fn label(a: &App, u: &Id, s: &Stream) -> El<App> {
     span("vlab hide")
-        .kid(face_with(a, u, Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() }))
+        .kid(face_with(a, u, Look { size: 18.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() }))
         .kid(span("el").kid(name(a, u)))
         .kid(span("el").css("opacity:.75").kid(s.title.clone()))
 }
@@ -129,9 +129,11 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
         });
     }
     let text = t!("{name} is sharing {title}", name = a.name_here(u), title = s.title);
+    let who = u.clone();
     Some(
         div("vid")
             .cls_if(show, "show")
+            .on(On::Size, move |a, c| _ = a.tiles.insert((who.clone(), at), c.rect.h))
             .kid(picture(s, true, text))
             .kid(match (s.far, s.small) {
                 (true, _) => {
@@ -160,9 +162,20 @@ fn clicks(e: El<App>, u: &Id, click: Option<impl Fn(&mut App) + 'static>) -> El<
     let u = u.clone();
     e.click(move |a, c| {
         if c.clicks == 2 {
+            // The first click was only a part of this one, so leaving full screen leads to where things were before it.
+            if let Some((wide, large, focus)) = a.unclicked.take() {
+                (a.wide, a.large) = (wide, large);
+                if let Some(g) = &mut a.grid {
+                    g.focus = focus;
+                }
+            }
             a.full = Some(u.clone());
-        } else if let Some(f) = &click {
-            f(a);
+        } else {
+            let now = (a.wide, a.large.clone(), a.grid.as_ref().and_then(|g| g.focus.clone()));
+            a.unclicked = click.is_some().then_some(now);
+            if let Some(f) = &click {
+                f(a);
+            }
         }
     })
 }
@@ -189,7 +202,7 @@ fn card(a: &App, u: &Id, go: String, icon: &'static str, on: impl Fn(&mut App, &
                     .kid(face_with(
                         a,
                         u,
-                        Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() },
+                        Look { size: 18.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() },
                     ))
                     .kid(span("nmx").kid(name(a, u)))
                     .kid(span("el").css("opacity:.75").kid(s.title.clone())),
@@ -204,12 +217,14 @@ fn watch_card(a: &App, u: &Id) -> Option<El<App>> {
 }
 
 /// The small picture of a stream while another one is large.
-fn small(a: &App, u: &Id, on: impl Fn(&mut App) + 'static) -> Option<El<App>> {
+fn small(a: &App, u: &Id, at: At, on: impl Fn(&mut App) + 'static) -> Option<El<App>> {
     let s = info(a, u)?;
     let l = if &**u == ME { t!("Focus your stream") } else { t!("Focus {name}", name = a.name_here(u)) };
+    let who = u.clone();
     Some(
         button("")
             .key(format!("small {u}"))
+            .on(On::Size, move |a, c| _ = a.tiles.insert((who.clone(), at), c.rect.h))
             .label(l)
             .kid(picture(s, false, String::new()))
             .kid(
@@ -217,7 +232,7 @@ fn small(a: &App, u: &Id, on: impl Fn(&mut App) + 'static) -> Option<El<App>> {
                     .kid(face_with(
                         a,
                         u,
-                        Look { size: 16.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() },
+                        Look { size: 16.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() },
                     ))
                     .kid(span("el xs").kid(name(a, u))),
             )
@@ -299,7 +314,7 @@ fn shown(a: &App) -> Shown {
     let popped = |u: &Id| a.pops.iter().any(|(p, _)| p == u);
     Shown {
         seen: a.watch.iter().filter(|u| a.stream(u).is_some() && !popped(u)).cloned().collect(),
-        rest: room.map(|r| a.live(&r)).unwrap_or_default().into_iter().filter(|u| !a.watch.contains(u)).collect(),
+        rest: a.live(&a.cur).into_iter().filter(|u| !a.watch.contains(u)).collect(),
         out: a.pops.iter().map(|(u, _)| u.clone()).filter(|u| a.stream(u).is_some()).collect(),
         mine,
     }
@@ -345,7 +360,7 @@ pub fn panel(a: &App) -> El<App> {
                 .click(move |a, _| a.unwatch(&u2))
         };
         let look =
-            Look { size: 24.0, behind: Some("var(--bg)"), room: a.voice_room(), talk: a.talking(u), ..Look::default() };
+            Look { size: 24.0, behind: Some("var(--bg)"), room: a.room_here(u), talk: a.talking(u), ..Look::default() };
         Some(
             div("").key(format!("one {u}")).css("min-width:0").kid(picture).kid(
                 div("row")
@@ -442,7 +457,7 @@ pub fn panel(a: &App) -> El<App> {
         if big.is_some() || !cards.is_empty() {
             let others = all.iter().filter(|u| big.as_ref().is_some_and(|b| b != *u)).filter_map(|u| {
                 let u2 = u.clone();
-                small(a, u, move |a| a.large = Some(u2.clone()))
+                small(a, u, At::Panel, move |a| a.large = Some(u2.clone()))
             });
             e = e.kid(div("thumbs").key("thumbs").kids(others.collect::<Vec<_>>()).kids(cards));
         }
@@ -491,7 +506,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
             .css("width:56px"),
     );
     let top = div("ov tp")
-        .kid(face_with(a, u, Look { size: 18.0, room: a.voice_room(), talk: a.talking(u), ..Look::default() }))
+        .kid(face_with(a, u, Look { size: 18.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() }))
         .kid(
             span("el sm b5 f1")
                 .kid(a.name_here(u))
@@ -502,7 +517,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
         .kid(vb("mouse-pointer-click", t!("Let clicks pass through")).click(move |a, _| a.pop(&u2).through = true))
         .kid(vb("undo-2", t!("Back to Warble")).click(move |a, _| a.pop_in(&u3)))
         .kid(vb("x", t!("Close")).click(move |a, _| a.unwatch(&u4)));
-    let Some(e) = tile(a, u, At::Pop, false, Some(top)) else { return div("") };
+    let Some(e) = tile(a, u, At::Pop, a.menu.is_some(), Some(top)) else { return div("") };
     let u5 = u.clone();
     frame(e.css("aspect-ratio:auto").on(On::Down, |_, c| c.ask(Ask::MoveWindow)).click(move |a, c| {
         if c.clicks == 2 {
@@ -538,7 +553,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
     let rest: Vec<Id> = every.iter().filter(|u| !watched(u)).cloned().collect();
     let focus = w.focus.clone().filter(|u| all.contains(u));
     let mac = a.os == Os::Mac;
-    let title = a.room(&w.room).map_or_else(|| t!("Streams"), |r| r.name.clone());
+    let title = a.title_of(&w.room).unwrap_or_else(|| t!("Streams"));
     let n = every.len();
     let pin = vb("pin", t!("Keep on top")).cls_if(w.top, "on").attr("aria-pressed", w.top.to_string()).click(|a, _| {
         if let Some(w) = &mut a.grid {
@@ -609,7 +624,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
         let others: Vec<El<App>> = all
             .iter()
             .filter(|u| focus.as_ref().is_some_and(|f| f != *u))
-            .filter_map(|u| small(a, u, look(Some(u.clone()))))
+            .filter_map(|u| small(a, u, At::Window, look(Some(u.clone()))))
             .collect();
         let cards: Vec<El<App>> = rest.iter().filter_map(|u| watch_card(a, u)).collect();
         e = e.kid(div("thumbs").key("thumbs").kids(others).kids(cards));
@@ -639,12 +654,12 @@ pub fn full(a: &App) -> Option<El<App>> {
     let s = info(a, u)?;
     let top = div("ov tp")
         .css("padding:14px 16px 40px")
-        .kid(face_in(a, u, a.voice_room(), 24.0))
+        .kid(face_in(a, u, a.room_here(u), 24.0))
         .kid(span("b6").kid(name(a, u)))
         .kid(span("").css("opacity:.75").kid(s.title.clone()))
         .kid(span("f1"))
         .kid(vb("x", t!("Exit full screen")).click(|a, _| a.full = None));
-    let e = tile(a, u, At::Full, false, Some(top))?.click(|a, c| {
+    let e = tile(a, u, At::Full, a.menu.is_some(), Some(top))?.click(|a, c| {
         if c.clicks == 2 {
             a.full = None;
         }

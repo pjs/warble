@@ -149,7 +149,7 @@ impl Opener {
             let (to, from, child) = loop {
                 match box_::spawn(&self.0.exe, &self.0.args) {
                     Ok(h) => break h,
-                    Err(e) if tries < 3 => {
+                    Err(e) if tries < 4 => {
                         tracing::debug!("the helper that opens files didn't start yet: {e}");
                         std::thread::sleep(Duration::from_millis(50 << (2 * tries)));
                         tries += 1;

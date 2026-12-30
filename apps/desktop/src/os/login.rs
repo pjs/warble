@@ -18,12 +18,16 @@ fn is_trial() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+pub use sys::release;
+
+#[cfg(target_os = "windows")]
 mod sys {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW,
+        RegSetKeyValueW,
     };
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::{HSTRING, PCWSTR, w};
 
     use super::{QUIET, exe};
     use crate::os::{NAME, SCHEME};
@@ -43,6 +47,26 @@ mod sys {
         }
     }
 
+    /// The half year that this Windows is from, such as `25H2`.
+    pub fn release() -> String {
+        let mut v = [0u16; 16];
+        let mut size = size_of_val(&v) as u32;
+        // SAFETY: the buffer lives until the call returns, and the size counts its bytes.
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+                w!("DisplayVersion"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(v.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        let end = v.iter().position(|c| *c == 0).unwrap_or(v.len());
+        if r == ERROR_SUCCESS { String::from_utf16_lossy(&v[..end]) } else { String::new() }
+    }
+
     pub fn is_on() -> bool {
         let (key, name) = (HSTRING::from(RUN), HSTRING::from(NAME));
         // SAFETY: it only asks whether the value is there.
@@ -58,6 +82,35 @@ mod sys {
             let (key, name) = (HSTRING::from(RUN), HSTRING::from(NAME));
             // SAFETY: both strings live until the call returns.
             let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) };
+        }
+    }
+
+    /// A text in the part of the registry that belongs to this user, or nothing if there is none.
+    fn read(key: &str, name: Option<&str>) -> String {
+        let mut v = [0u16; 1024];
+        let mut size = size_of_val(&v) as u32;
+        let (key, name) = (HSTRING::from(key), name.map(HSTRING::from));
+        let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+        let to = Some(v.as_mut_ptr().cast());
+        // SAFETY: the buffers live until the call returns, and the size counts their bytes.
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, name, RRF_RT_REG_SZ, None, to, Some(&mut size)) };
+        let end = v.iter().position(|c| *c == 0).unwrap_or(v.len());
+        if r == ERROR_SUCCESS { String::from_utf16_lossy(&v[..end]) } else { String::new() }
+    }
+
+    /// Takes back what [`set`] and [`links`] wrote, before this copy is uninstalled. What belongs to another one stays.
+    pub fn forget() {
+        let Some(e) = exe().map(|e| e.display().to_string().to_lowercase()) else { return };
+        let ours = |v: String| v.to_lowercase().contains(&e);
+        if ours(read(RUN, Some(NAME))) {
+            set(false);
+        }
+        let k = format!(r"Software\Classes\{SCHEME}");
+        if ours(read(&format!(r"{k}\shell\open\command"), None)) {
+            for k in [k, format!(r"Software\Classes\AppUserModelId\{}", crate::os::APP_ID)] {
+                // SAFETY: the string lives until the call returns.
+                let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(k)) };
+            }
         }
     }
 
@@ -203,6 +256,18 @@ pub fn is_on() -> bool {
 pub fn set(on: bool) {
     if !is_trial() {
         sys::set(on);
+    }
+}
+
+/// Leaves nothing behind that leads to a program that is gone. What people said and who they are stays where it is.
+#[cfg(target_os = "windows")]
+pub fn before_uninstall() {
+    sys::forget();
+    // Only an administrator can take this one away, so Windows asks. Warble goes either way.
+    if warble_keys::helper::is_there()
+        && let Err(e) = warble_keys::helper::ask_to_remove()
+    {
+        log::warn!("the talk key helper stays: {e}");
     }
 }
 

@@ -2,6 +2,9 @@
 // Copyright (C) The Warble Contributors
 
 //! Windows tells every program about raw input. Nothing is blocked, so the game still gets it.
+//!
+//! It keeps quiet while a program that runs as administrator is in front, or while it asks something itself. What is held
+//! then would seem to be held forever, so as long as something is, Windows is also asked about it.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -22,19 +25,88 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE,
     RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostThreadMessageW,
-    RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer,
+    MSG, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT,
+    WM_QUIT, WM_TIMER, WNDCLASSW, WS_CAPTION,
 };
 use windows::core::{Result, w};
 
 type Tell = Box<dyn FnMut(&str, bool) + Send>;
+
+/// How often Windows is asked about what is held, in milliseconds.
+const ASK: u32 = 50;
+
+/// What the window's messages work with.
+struct Inside {
+    tell: Tell,
+    held: Vec<Held>,
+}
+
+struct Held {
+    name: String,
+    codes: [u16; 2],
+    /// Windows has agreed that it is down. Until then it can't tell, and only the next message counts.
+    sure: bool,
+}
+
+impl Inside {
+    fn heard(&mut self, name: String, code: u16, down: bool) {
+        (self.tell)(&name, down);
+        if !down {
+            self.held.retain(|h| h.name != name);
+        } else if self.held.iter().all(|h| h.name != name) {
+            self.held.push(Held { codes: codes(&name, code), name, sure: false });
+        }
+    }
+
+    /// Lets go of what isn't held any more.
+    fn look(&mut self, is_down: impl Fn(u16) -> bool) {
+        let Self { tell, held } = self;
+        held.retain_mut(|h| {
+            let down = h.codes.iter().any(|c| is_down(*c));
+            let gone = h.sure && !down;
+            h.sure |= down;
+            if gone {
+                tell(&h.name, false);
+            }
+            !gone
+        });
+    }
+}
+
+/// Under which numbers Windows knows a key that is held. On the number pad they change with Num Lock and Shift.
+fn codes(name: &str, code: u16) -> [u16; 2] {
+    const PAD: [u16; 10] = [0x2d, 0x23, 0x28, 0x22, 0x25, 0x0c, 0x27, 0x24, 0x26, 0x21];
+    let pad = name.strip_prefix("Num ").and_then(|n| n.parse::<u16>().ok()).filter(|n| *n < 10);
+    match name {
+        "Left Shift" => [0xa0; 2],
+        "Right Shift" => [0xa1; 2],
+        "Left Ctrl" => [0xa2; 2],
+        "Right Ctrl" => [0xa3; 2],
+        "Left Alt" => [0xa4; 2],
+        "Right Alt" => [0xa5; 2],
+        _ => match (pad, code) {
+            (Some(n), _) => [0x60 + n, PAD[usize::from(n)]],
+            // The point of the number pad is Delete at other times.
+            (None, 0x6e | 0x2e) => [0x6e, 0x2e],
+            (None, c) => [c; 2],
+        },
+    }
+}
+
+fn is_down(code: u16) -> bool {
+    // SAFETY: a plain question. The top bit says whether it is down right now.
+    unsafe { GetAsyncKeyState(code.into()) < 0 }
+}
 
 /// Hears keys and mouse buttons until it is dropped.
 pub struct Listener {
@@ -73,9 +145,9 @@ impl Drop for Listener {
 }
 
 fn listen(keys: bool, mouse: bool, tell: Tell, ready: &Sender<Result<u32>>) -> Result<()> {
-    let mut tell = tell;
+    let mut inside = Inside { tell, held: vec![] };
     let name = w!("WarbleShortcuts");
-    // SAFETY: the class and the window belong to this thread, and `tell` lives longer than the window.
+    // SAFETY: the class and the window belong to this thread, and `inside` lives longer than the window.
     unsafe {
         let me = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -100,7 +172,7 @@ fn listen(keys: bool, mouse: bool, tell: Tell, ready: &Sender<Result<u32>>) -> R
             Some(me.into()),
             None,
         )?;
-        SetWindowLongPtrW(window, GWLP_USERDATA, (&raw mut tell) as isize);
+        SetWindowLongPtrW(window, GWLP_USERDATA, (&raw mut inside) as isize);
         let device = |usage, on: bool| RAWINPUTDEVICE {
             usUsagePage: HID_USAGE_PAGE_GENERIC,
             usUsage: usage,
@@ -119,18 +191,33 @@ fn listen(keys: bool, mouse: bool, tell: Tell, ready: &Sender<Result<u32>>) -> R
         let off: Vec<_> = all.iter().filter(|a| a.1).map(|a| device(a.0, false)).collect();
         let _ = RegisterRawInputDevices(&off, size);
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-        DestroyWindow(window)
+        DestroyWindow(window)?;
     }
+    for h in std::mem::take(&mut inside.held) {
+        (inside.tell)(&h.name, false);
+    }
+    Ok(())
 }
 
 unsafe extern "system" fn on_message(window: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if m == WM_INPUT {
-        // SAFETY: the pointer is the `tell` of `listen`, which runs on this very thread, or nothing.
-        let tell = unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Tell).as_mut() };
-        if let Some(tell) = tell {
+    if m == WM_INPUT || m == WM_TIMER {
+        // SAFETY: the pointer is the `inside` of `listen`, which runs on this very thread, or nothing.
+        let inside = unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Inside).as_mut() };
+        if let Some(inside) = inside {
+            let before = inside.held.len();
+            if m == WM_TIMER {
+                inside.look(is_down);
             // SAFETY: a raw input message carries this handle.
-            if let Some((name, down)) = unsafe { read(HRAWINPUT(l.0 as *mut c_void)) } {
-                tell(&name, down);
+            } else if let Some((name, code, down)) = unsafe { read(HRAWINPUT(l.0 as *mut c_void)) } {
+                inside.heard(name, code, down);
+            }
+            // SAFETY: the timer belongs to this window, on its own thread.
+            unsafe {
+                match (before, inside.held.len()) {
+                    (0, 1..) => _ = SetTimer(Some(window), 1, ASK, None),
+                    (1.., 0) => _ = KillTimer(Some(window), 1),
+                    _ => {}
+                }
             }
         }
     }
@@ -138,7 +225,8 @@ unsafe extern "system" fn on_message(window: HWND, m: u32, w: WPARAM, l: LPARAM)
     unsafe { DefWindowProcW(window, m, w, l) }
 }
 
-unsafe fn read(h: HRAWINPUT) -> Option<(String, bool)> {
+/// What a message is about: the name, the number Windows has for it, and whether it went down.
+unsafe fn read(h: HRAWINPUT) -> Option<(String, u16, bool)> {
     let mut r = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     // SAFETY: the buffer is as large as `size` says. Keyboards and mice never send more than that.
@@ -151,20 +239,20 @@ unsafe fn read(h: HRAWINPUT) -> Option<(String, bool)> {
     if r.header.dwType == RIM_TYPEKEYBOARD.0 {
         // SAFETY: the type says which part of the union is there.
         let k = unsafe { r.data.keyboard };
-        Some((name(k.VKey, k.MakeCode, u32::from(k.Flags) & 2 != 0)?, u32::from(k.Flags) & 1 == 0))
+        Some((name(k.VKey, k.MakeCode, u32::from(k.Flags) & 2 != 0)?, k.VKey, u32::from(k.Flags) & 1 == 0))
     } else if r.header.dwType == RIM_TYPEMOUSE.0 {
         // SAFETY: as above.
         let b = unsafe { r.data.mouse.Anonymous.Anonymous.usButtonFlags };
-        let (n, down) = match b & 0x3f0 {
-            0x10 => ("Middle mouse", true),
-            0x20 => ("Middle mouse", false),
-            0x40 => ("Mouse 4", true),
-            0x80 => ("Mouse 4", false),
-            0x100 => ("Mouse 5", true),
-            0x200 => ("Mouse 5", false),
+        let (n, code, down) = match b & 0x3f0 {
+            0x10 => ("Middle mouse", 4, true),
+            0x20 => ("Middle mouse", 4, false),
+            0x40 => ("Mouse 4", 5, true),
+            0x80 => ("Mouse 4", 5, false),
+            0x100 => ("Mouse 5", 6, true),
+            0x200 => ("Mouse 5", 6, false),
             _ => return None,
         };
-        Some((n.into(), down))
+        Some((n.into(), code, down))
     } else {
         None
     }
@@ -260,7 +348,7 @@ impl Drop for Peek {
     }
 }
 
-/// Whether a window fills its screen.
+/// Whether a window fills its screen the way games do. One with a title bar can lie over all of it by chance.
 fn is_full(w: HWND) -> bool {
     let (mut r, mut m) =
         (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
@@ -268,6 +356,7 @@ fn is_full(w: HWND) -> bool {
     let ok = unsafe {
         GetWindowRect(w, &mut r).is_ok()
             && GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut m).as_bool()
+            && GetWindowLongPtrW(w, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0
     };
     let s = m.rcMonitor;
     ok && r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom
@@ -343,6 +432,29 @@ mod tests {
         assert_eq!(name(0x10, 0x36, false).as_deref(), Some("Right Shift"));
         assert_eq!(name(0x65, 0x4c, false).as_deref(), Some("Num 5"));
         assert_eq!(name(0xff, 0, false), None);
+    }
+
+    #[test]
+    fn lets_go_of_what_is_not_held() {
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let to = heard.clone();
+        let tell = move |n: &str, down: bool| to.lock().unwrap().push((n.to_owned(), down));
+        let mut i = Inside { tell: Box::new(tell), held: vec![] };
+        for (n, code) in [("Mouse 4", 5), ("Num 0", 0x60), ("Left Shift", 0x10), ("V", 0x56)] {
+            i.heard(n.into(), code, true);
+            i.heard(n.into(), code, true);
+        }
+        heard.lock().unwrap().clear();
+        // Nobody can tell about V.
+        i.look(|c| c != 0x56 && c != 0x60);
+        assert!(heard.lock().unwrap().is_empty());
+        i.look(|c| c == 0x2d);
+        let up = |n: &str| (n.to_owned(), false);
+        assert_eq!(*heard.lock().unwrap(), [up("Mouse 4"), up("Left Shift")]);
+        i.heard("Num 0".into(), 0x60, false);
+        i.look(|_| false);
+        assert_eq!(heard.lock().unwrap().len(), 3);
+        assert_eq!(i.held.len(), 1, "V may still be held");
     }
 
     #[test]

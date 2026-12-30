@@ -58,7 +58,7 @@ fn emoji(name: &str) -> Emoji {
         "blackcat" => preset_picture("cat").unwrap_or_else(|| scene("sea")),
         _ => preset_picture("shroom").unwrap_or_else(|| scene("sea")),
     };
-    Emoji { name: name.into(), picture, by: "alice".into() }
+    Emoji { name: name.into(), picture }
 }
 
 struct Who(&'static str, &'static str, &'static str, &'static str, u32, &'static str);
@@ -512,8 +512,8 @@ fn you(a: &mut App) {
     };
     a.devices = vec![
         device("d1", "Desk PC", "Windows 11", "monitor", "this device"),
-        device("d2", "Travel laptop", "macOS 15", "laptop", "Online now"),
-        device("d3", "Old laptop", "Linux", "laptop", "Last seen 94 days ago"),
+        device("d2", "Travel laptop", "macOS 26", "laptop", "online now"),
+        device("d3", "Old laptop", "Linux", "laptop", "last seen 94 days ago"),
     ];
     a.my_face = Portrait::Preset("peak");
     a.seed = SEED.split(' ').map(str::to_owned).collect();
@@ -552,6 +552,7 @@ fn you(a: &mut App) {
         title: title.into(),
         about: about.into(),
         still: Some(scene(of)),
+        gone: false,
     };
     a.sources = vec![
         source("1", Source::Game, "The Lantern Coast", "Running now", "sea"),
@@ -603,6 +604,7 @@ pub fn rush() -> Question {
             choice("Maybe", &["dave"]),
             choice("Can’t make it", &[]),
         ],
+        open: true,
         voice: Some("owls".into()),
         ..Question::default()
     }
@@ -672,7 +674,10 @@ pub fn screen(name: &str, size: (f32, f32), dark: bool) -> Option<Screen> {
     let app = if dark { boards::dark(app) } else { app };
     let view: fn(&App) -> warble_ui::El<App> = match name {
         "grid" | "focus" => |a| crate::view::frame(a).kid(crate::view::streams::window(a, false)),
-        "popped" => |a| crate::view::frame(a).kid(crate::view::streams::pop(a, &"bob".into())),
+        "popped" => |a| {
+            let menu = crate::view::menus(a, "pop bob");
+            crate::view::frame(a).kid(crate::view::streams::pop(a, &"bob".into())).kid(menu)
+        },
         "full" => |a| crate::view::frame(a).kid(crate::view::streams::full(a)),
         _ => crate::view::main,
     };
@@ -693,6 +698,24 @@ pub fn screen(name: &str, size: (f32, f32), dark: bool) -> Option<Screen> {
     }
     s.show();
     Some(s)
+}
+
+/// Says what a copy of a data folder holds. See [`warble_core::look`].
+pub fn look(
+    folder: &std::path::Path,
+    save: Option<&std::path::Path>,
+    with: Option<&std::path::Path>,
+) -> Result<String, String> {
+    if !folder.join("warble.db").exists() {
+        return Err(format!("there is no warble.db in {}", folder.display()));
+    }
+    let key = crate::os::secret::key(folder).map_err(|e| format!("there is no key: {e:?}"))?;
+    if let Some(p) = save {
+        let all = warble_core::look::changes(folder, &key).map_err(|e| e.to_string())?;
+        std::fs::write(p, all).map_err(|e| e.to_string())?;
+    }
+    let others = with.map(std::fs::read).transpose().map_err(|e| e.to_string())?;
+    warble_core::look::look(folder, &key, others.as_deref()).map_err(|e| e.to_string())
 }
 
 /// Saves pictures of the states with these names, or of all of them.

@@ -119,7 +119,7 @@ pub struct Machine {
 
 impl Account {
     /// A new device of a person.
-    pub fn new(person: Person, identity: &Key, copy: Vec<u8>, m: &Machine, now: i64) -> Self {
+    pub fn new(person: Person, identity: &Key, copy: Vec<u8>, now: i64) -> Self {
         let device = Seed::new();
         let key = Key::from_seed(&device);
         let address: [u8; 32] = random();
@@ -128,8 +128,10 @@ impl Account {
             key: key.public().clone(),
             address: warble_net::address_of(&address),
             inbox: inbox(&device).public(),
-            name: m.name.clone(),
-            system: m.system.clone(),
+            // Every room gets the card, and what someone calls their computer is nobody's business there. Their own
+            // devices tell each other.
+            name: String::new(),
+            system: String::new(),
             made: now,
             version: 0,
         };
@@ -174,4 +176,17 @@ pub fn keep(store: &Store, k: &Kept) -> Res {
 
 pub fn kept(store: &Store) -> Res<Kept> {
     store.get("kept")?.ok_or_else(|| Fail::from("the keys of this person are missing"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every member of a room gets the card of each device in it.
+    #[test]
+    fn a_card_says_nothing_about_the_computer() {
+        let m = Master::new();
+        let a = Account::new(m.person(), &Secrets::of(&m, false).key(), m.copy().public(), 1);
+        assert_eq!((a.card.what.name.as_str(), a.card.what.system.as_str()), ("", ""));
+    }
 }

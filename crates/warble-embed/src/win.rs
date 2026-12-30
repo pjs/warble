@@ -11,12 +11,12 @@ use std::sync::Once;
 use raw_window_handle::RawWindowHandle;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    BasicAuthenticationRequestedEventHandler, ContainsFullScreenElementChangedEventHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
-    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    WebResourceRequestedEventHandler, take_pwstr,
+    AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DownloadStartingEventHandler, FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoTaskMemFree, IStream};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOP, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
@@ -360,6 +360,28 @@ fn watch(me: &Rc<Inner>, c: &ICoreWebView2Controller, view: &ICoreWebView2) -> W
             })),
             &raw mut t,
         )?;
+        let w = weak();
+        c.add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, a| {
+                let Some(a) = a else { return Ok(()) };
+                let (mut kind, mut key) = (COREWEBVIEW2_KEY_EVENT_KIND::default(), 0u32);
+                a.KeyEventKind(&raw mut kind)?;
+                a.VirtualKey(&raw mut key)?;
+                let held = |k: u16| GetKeyState(i32::from(k)) < 0;
+                let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                // AltGr counts as both.
+                if down
+                    && held(VK_CONTROL.0)
+                    && !held(VK_MENU.0)
+                    && let Some(k) = shortcut(key)
+                {
+                    a.SetHandled(true)?;
+                    say(&w, News::Shortcut(k, held(VK_SHIFT.0)));
+                }
+                Ok(())
+            })),
+            &raw mut t,
+        )?;
         for on in [true, false] {
             let w = weak();
             let h = FocusChangedEventHandler::create(Box::new(move |_, _| {
@@ -370,6 +392,14 @@ fn watch(me: &Rc<Inner>, c: &ICoreWebView2Controller, view: &ICoreWebView2) -> W
         }
     }
     Ok(())
+}
+
+/// The letter or digit of a key that is Warble's and not the player's together with Ctrl.
+fn shortcut(key: u32) -> Option<char> {
+    // These numbers are those of the characters. Others that look like small letters are the keys of the number pad.
+    let k = u8::try_from(key).ok().filter(|k| k.is_ascii_digit() || k.is_ascii_uppercase())?;
+    // Text on the page can still be picked and copied.
+    Some(k.to_ascii_lowercase().into()).filter(|k| !"acvx".contains(*k))
 }
 
 fn say(me: &Weak<Inner>, n: News) {

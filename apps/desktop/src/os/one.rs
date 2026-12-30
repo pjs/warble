@@ -62,15 +62,18 @@ pub fn token() -> Option<String> {
     fine.then_some(t)
 }
 
-/// Says something to the one that already runs. Returns whether there is one.
+/// Says something to the one that already runs. Returns whether there is one that answers.
 pub fn hand_over(dir: &Path, what: &str) -> bool {
     let Some(mut s) = name(dir).ok().and_then(|n| Stream::connect(n).ok()) else { return false };
     let what = what.replace(['\n', '\r', '\t'], "");
-    if writeln!(s, "{what}\t{}", token().unwrap_or_default()).is_err() {
-        return false;
-    }
-    let mut answer = [0; 1];
-    s.read_exact(&mut answer).is_ok()
+    let (tell, told) = std::sync::mpsc::channel();
+    // One that is still starting, or that shows a question instead, doesn't answer until that is over.
+    std::thread::spawn(move || {
+        let said = writeln!(s, "{what}\t{}", token().unwrap_or_default());
+        let mut answer = [0; 1];
+        let _ = tell.send(said.is_ok() && s.read_exact(&mut answer).is_ok());
+    });
+    told.recv_timeout(PATIENCE).unwrap_or(false)
 }
 
 /// Whether this one gets the data for itself. Where files can't be locked, nobody is kept out.

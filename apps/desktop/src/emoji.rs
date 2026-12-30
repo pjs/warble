@@ -21,6 +21,11 @@ pub fn name(e: &str) -> String {
     emojis::get(e).map_or_else(|| e.to_owned(), |e| short(e).to_owned())
 }
 
+/// What a screen reader says for one. The short codes are for typing.
+pub fn spoken(e: &str) -> String {
+    emojis::get(e).map_or_else(|| e.trim_matches(':').to_owned(), |e| e.name().to_owned())
+}
+
 fn short(e: &'static Emoji) -> &'static str {
     e.shortcode().unwrap_or_else(|| e.name())
 }

@@ -50,14 +50,15 @@ pub fn main(a: &App) -> El<App> {
         .kid(dialogs::show(a).map(|e| e.key("dialog")))
         .kid(dialogs::ring(a).map(|e| e.key("ring")))
         .kid(toasts(a))
-        .kid(a.menu.as_ref().map(|m| {
-            // A click anywhere else closes it.
-            div("")
-                .key("menus")
-                .css("position:absolute;inset:0;z-index:52")
-                .kid(div("").css("position:absolute;inset:0").attr("data-under", "").on(On::Down, |a, _| a.menu = None))
-                .kid(parts::menu(a, m))
-        }))
+        .kid(menus(a, "main"))
+}
+
+/// The menu that is open in a window, if one is.
+pub fn menus(a: &App, win: &str) -> Option<El<App>> {
+    let m = a.menu.as_ref().filter(|m| &*m.win == win)?;
+    // A click anywhere else closes it.
+    let under = div("").css("position:absolute;inset:0").attr("data-under", "").on(On::Down, |a, _| a.menu = None);
+    Some(div("").key("menus").css("position:absolute;inset:0;z-index:52").kid(under).kid(parts::menu(a, m)))
 }
 
 fn toasts(a: &App) -> El<App> {

@@ -13,9 +13,11 @@ mod calls;
 mod chat;
 mod doors;
 mod files;
+mod hidden;
 mod hold;
 mod ladder;
 pub mod links;
+pub mod look;
 pub mod media;
 mod node;
 mod own;
@@ -55,8 +57,9 @@ use std::sync::{Arc, Mutex};
 
 pub use account::Machine;
 pub use api::{Cmd, Event};
-pub use files::{Reader, open_file, open_file_to};
+pub use files::{PASTED, Reader, open_file, open_file_to};
 pub use hold::asks_for_passphrase;
+pub use people::plain;
 use tokio::sync::mpsc;
 use warble_sync::room::RoomError;
 use warble_sync::store::{Store, StoreError};
@@ -66,6 +69,8 @@ use warble_sync::store::{Store, StoreError};
 pub enum Fail {
     /// It needs the keys behind the identity lock.
     Locked,
+    /// Someone uses a version of Warble that doesn't fit this one.
+    Version,
     Said(String),
 }
 
@@ -75,6 +80,7 @@ impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Locked => f.write_str("the identity lock is closed"),
+            Self::Version => f.write_str("they use a version of Warble that doesn't fit this one"),
             Self::Said(s) => f.write_str(s),
         }
     }
@@ -97,7 +103,13 @@ macro_rules! fails {
         }
     )*};
 }
-fails!(RoomError, StoreError, warble_crypto::Error, warble_net::Error, std::io::Error, serde_json::Error);
+fails!(RoomError, StoreError, warble_crypto::Error, std::io::Error, serde_json::Error);
+
+impl From<warble_net::Error> for Fail {
+    fn from(e: warble_net::Error) -> Self {
+        if matches!(e, warble_net::Error::Version) { Self::Version } else { Self::Said(e.to_string()) }
+    }
+}
 
 /// How much this device does for others.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

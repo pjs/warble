@@ -20,11 +20,11 @@ Expect a few rough edges. If something breaks, please [report it](https://github
 
 | Your system | File |
 | --- | --- |
-| Windows 11 | [Warble-{version}-windows-x64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-x64-setup.exe) |
-| Windows 11 on ARM, such as a PC with a Snapdragon chip | [Warble-{version}-windows-arm64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-arm64-setup.exe) |
-| macOS 15 or later | [Warble-{version}-macos-universal.dmg](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-macos-universal.dmg) |
-| Most Linux systems | [Warble-{version}-linux-x86_64.AppImage](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-linux-x86_64.AppImage) |
-| Ubuntu and Debian | [warble_{version}_amd64.deb](https://github.com/pjs/warble/releases/download/v{version}/warble_{version}_amd64.deb) |
+| Windows 11, version 25H2 or later | [Warble-{version}-windows-x64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-x64-setup.exe) |
+| The same on ARM, such as a PC with a Snapdragon chip | [Warble-{version}-windows-arm64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-arm64-setup.exe) |
+| macOS 26 or later, on a Mac with Apple silicon (M1 or newer) | [Warble-{version}-macos-arm64.dmg](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-macos-arm64.dmg) |
+| Most Linux systems, on an Intel or AMD processor | [Warble-{version}-linux-x86_64.AppImage](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-linux-x86_64.AppImage) |
+| Ubuntu and Debian, on an Intel or AMD processor | [warble_{version}_amd64.deb](https://github.com/pjs/warble/releases/download/v{version}/warble_{version}_amd64.deb) |
 
 Your system will warn you the first time, because these files aren’t signed by Microsoft or Apple. [Here is what to do.](https://github.com/pjs/warble#faq)
 

@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use warble_keys::Help;
 use warble_ui::el::{Handler, Video};
 use warble_ui::{Anchor, Ask, Cx, Rect};
 
@@ -22,12 +23,20 @@ use crate::os::NoCamera;
 use crate::t;
 use crate::view::setup::{Filled, Step};
 
+/// How many messages of a chat are drawn at first.
+pub const SHOWN: usize = 120;
+
 /// The version this is.
 /// Warble Dev adds the number of its build.
 pub const VERSION: &str = match option_env!("WARBLE_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
 };
+
+/// Which commit Warble Dev was built from, in brackets. Nobody needs that for a release, which has a tag of its own.
+pub fn commit() -> String {
+    option_env!("WARBLE_COMMIT").filter(|_| crate::os::DEV).map(|c| format!(" ({c})")).unwrap_or_default()
+}
 
 pub type Act = Handler<App>;
 
@@ -150,8 +159,10 @@ pub struct Waiting {
     /// Who can let you in.
     pub names: Vec<String>,
     pub admin: bool,
-    /// It has been a day.
-    pub long: bool,
+    /// When you asked to come in, once it is known.
+    pub since: Option<i64>,
+    /// Someone is there, but with a version of Warble that doesn't fit this one.
+    pub strange: bool,
 }
 
 /// Where an emoji goes once it is picked.
@@ -331,6 +342,9 @@ pub enum Popup {
 
 #[derive(Clone)]
 pub struct Menu {
+    /// The window it opens in, and how high that was.
+    pub win: Rc<str>,
+    pub room: f32,
     pub at: Anchor,
     pub width: Option<f32>,
     pub label: String,
@@ -542,6 +556,8 @@ pub struct App {
     pub talking_muted: bool,
     /// Your internet can't keep up.
     pub slow: bool,
+    /// The only other one in voice, once they are out of reach.
+    pub missing: Option<Id>,
     pub share: Option<Share>,
     /// What the desktop gave along for bringing the main window to the front.
     pub token: Option<String>,
@@ -584,12 +600,20 @@ pub struct App {
     pub update: Update,
     /// The recovery code has been saved.
     pub code_saved: bool,
+    /// This device still holds the code, so it can show it.
+    pub code_here: bool,
+    /// A backup is being opened, which takes a while.
+    pub opening: bool,
+    /// What is used instead of the speakers and the microphone that are gone.
+    pub instead: [String; 2],
     pub code_later: bool,
     pub asks: Vec<Ask>,
 
     pub dlg: Option<Dlg>,
     /// The message you are changing, and its text.
     pub edit: Option<(Id, String)>,
+    /// Where a chat goes once that is loaded: to one message, or to its end.
+    pub seek: Option<(Id, Option<Id>)>,
     /// A message that was jumped to, and until when it is lit.
     pub hit: Option<(Id, f64)>,
     /// The message under the pointer or the keyboard.
@@ -670,6 +694,8 @@ pub struct App {
     pub mic_test: Option<f32>,
     /// The test has heard you.
     pub mic_heard: bool,
+    /// When the test began.
+    pub mic_since: f64,
     /// The sidebar was folded or unfolded by hand, so what is in it slides in.
     pub slid: bool,
     /// How wide the chat is.
@@ -681,10 +707,14 @@ pub struct App {
     pub large: Option<Id>,
     /// Messages that came in while streams cover the chat.
     pub missed: u32,
+    /// How streams were laid out before the last click on one: `wide`, `large` and what the streams window showed.
+    pub unclicked: Option<(bool, Option<Id>, Option<Id>)>,
     pub panel_width: f32,
     /// How wide the panel was when its edge was grabbed.
     pub grabbed: f32,
     pub sizes: HashMap<&'static str, (f32, f32)>,
+    /// How tall each stream is shown, wherever it was shown last.
+    pub tiles: HashMap<(Id, crate::view::streams::At), f32>,
     pub grid: Option<Grid>,
     pub drop_stream: Option<Id>,
     pub watch_quality: HashMap<Id, String>,
@@ -703,8 +733,8 @@ pub struct App {
     pub step: Step,
     /// The words that were looked up. For a wrong one, it says what may have been meant.
     pub spelled: HashMap<String, Option<Vec<String>>>,
-    /// The helper that sees the talk key in games that run as administrator is there.
-    pub helper: bool,
+    /// The helper that sees the talk key in games that run as administrator.
+    pub helper: Help,
     /// This account can have programs that run as administrator, which the helper has to be.
     pub admin: bool,
     /// The picture you picked for yourself.
@@ -763,6 +793,7 @@ impl Default for App {
             lan_blocked: false,
             talking_muted: false,
             slow: false,
+            missing: None,
             share: None,
             token: None,
             next_share: None,
@@ -793,17 +824,21 @@ impl Default for App {
             note: String::new(),
             update: Update::default(),
             code_saved: false,
+            code_here: true,
+            opening: false,
+            instead: Default::default(),
             code_later: false,
             asks: Vec::new(),
             dlg: None,
             edit: None,
+            seek: None,
             hit: None,
             hover: None,
             playing: HashMap::new(),
             tube: None,
             clock: 0,
             clock_off: None,
-            shown: 120,
+            shown: SHOWN,
             far: 0,
             files_over: false,
             sel: false,
@@ -845,15 +880,18 @@ impl Default for App {
             mic_level: 0.0,
             mic_test: None,
             mic_heard: false,
+            mic_since: 0.0,
             slid: false,
             chat_width: 0.0,
             pops: Vec::new(),
             full: None,
             large: None,
             missed: 0,
+            unclicked: None,
             panel_width: 404.0,
             grabbed: 0.0,
             sizes: HashMap::new(),
+            tiles: HashMap::new(),
             grid: None,
             drop_stream: None,
             watch_quality: HashMap::new(),
@@ -867,7 +905,7 @@ impl Default for App {
             filled: Filled::default(),
             step: Step::Start,
             spelled: HashMap::new(),
-            helper: false,
+            helper: Help::No,
             admin: true,
             my_face: Portrait::Letter,
             typed: None,
@@ -910,6 +948,19 @@ impl App {
         self.person(who).name.clone()
     }
 
+    /// Someone you know already whose name a stranger's could be mistaken for, everywhere or in a room, or you yourself.
+    pub fn namesake(&self, stranger: &Id) -> Option<(Id, String)> {
+        let name = warble_core::plain(&self.name(stranger));
+        let nicks = self.rooms.iter().flat_map(|(_, r)| {
+            let mine = std::iter::once((Id::from(ME), &r.nick));
+            r.nicks.iter().map(|(u, n, _)| (u.clone(), n)).chain(mine)
+        });
+        let all = self.people.iter().map(|(u, p)| (u.clone(), &p.name)).chain(nicks);
+        let mut all = all.filter(|(u, _)| u != stranger && !self.requests.contains(u));
+        let found = all.find(|(_, n)| !name.is_empty() && warble_core::plain(n) == name);
+        found.map(|(u, n)| (u, n.clone()))
+    }
+
     /// Someone's name in a room, where they may have a different one.
     pub fn name_in(&self, who: &str, room: &str) -> String {
         match self.room(room) {
@@ -934,9 +985,15 @@ impl App {
         there.and_then(|n| n.2.as_ref()).unwrap_or(&self.person(who).art)
     }
 
-    /// The name of someone in the same voice as you.
+    /// The name of someone in voice, in the room they are there in.
     pub fn name_here(&self, who: &str) -> String {
-        self.name_in(who, self.voice_room())
+        self.name_in(who, self.room_here(who))
+    }
+
+    /// The room that someone is in voice in, or else yours. Streams can be watched from outside.
+    pub fn room_here(&self, who: &str) -> &str {
+        let there = self.rooms.iter().find(|(_, r)| r.voice.iter().any(|(_, l)| l.iter().any(|u| &**u == who)));
+        there.map_or(self.voice_room(), |(id, _)| id)
     }
 
     /// The room you are in voice in, or nothing.
@@ -1019,13 +1076,21 @@ impl App {
         self.mates().iter().any(|u| self.talking(u))
     }
 
-    /// Who is live in a room, apart from you.
-    pub fn live(&self, room: &str) -> Vec<Id> {
-        let Some(r) = self.room(room) else { return Vec::new() };
-        r.talkers()
-            .filter(|u| &***u != ME && !self.person(u).blocked && self.person(u).stream.is_some())
-            .cloned()
-            .collect()
+    /// Who is live in a room, or in the call that belongs to a chat, apart from you.
+    pub fn live(&self, chat: &str) -> Vec<Id> {
+        let live = |u: &&Id| &***u != ME && !self.person(u).blocked && self.person(u).stream.is_some();
+        match (self.room(chat), &self.call) {
+            (Some(r), _) => r.talkers().filter(live).cloned().collect(),
+            (None, Some(c)) if c.since.is_some() && *dm(&c.with) == *chat => {
+                Some(&c.with).filter(live).cloned().into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a chat is called: the room, or the person.
+    pub fn title_of(&self, chat: &str) -> Option<String> {
+        self.room(chat).map(|r| r.name.clone()).or_else(|| self.with(chat).map(|u| self.name(&u)))
     }
 
     pub fn stream(&self, who: &str) -> Option<&Stream> {
@@ -1097,7 +1162,9 @@ impl App {
             Anchor::Below { of, gap: 6.0, end: o.right }
         };
         self.menus += 1;
-        self.menu = Some(Menu { at, width: o.width, label, what, sub: Vec::new(), serial: self.menus });
+        let main = cx.win.is_empty() || &*cx.win == "main";
+        let (win, serial) = (if main { "main".into() } else { cx.win.clone() }, self.menus);
+        self.menu = Some(Menu { win, room: cx.window.y, at, width: o.width, label, what, sub: Vec::new(), serial });
         self.note.clone_from(&self.me.note);
     }
 
@@ -1136,11 +1203,18 @@ impl App {
         if self.room(&self.cur).is_some() {
             self.folds.entry(self.cur.clone()).or_insert(true);
         }
-        self.view = View::App;
+        if std::mem::replace(&mut self.view, View::App) != View::App {
+            // Coming back from the settings leads to where the chat was. Whoever opens a chat wants to see what is new.
+            self.asks.push(Ask::ScrollEnd("messages".into()));
+        }
         if self.one || *id != self.cur {
             self.panel = !self.one && self.panel && self.watch.iter().any(|u| !self.popped(u));
         }
+        if *id != self.cur {
+            (self.shown, self.seek) = (SHOWN, None);
+        }
         self.cur = id.clone();
+        self.newest(id);
         self.wide = false;
         self.menu = None;
         self.edit = None;
@@ -1292,12 +1366,18 @@ impl App {
 
     pub fn leave(&mut self) {
         self.without(ME);
+        self.hush_all();
         self.voice = None;
         self.call = None;
         self.share = None;
         self.slow = false;
         self.talking_muted = false;
         self.cut_off.clear();
+    }
+
+    /// Nobody talks as far as you know. Only a call you are in can tell.
+    pub fn hush_all(&mut self) {
+        self.people.values_mut().for_each(|p| p.talk = false);
     }
 
     pub fn toggle_mute(&mut self) {
@@ -1384,27 +1464,34 @@ impl App {
         let p = self.edit(who);
         p.blocked = true;
         let name = p.name.clone();
-        self.listed.insert(who.clone(), self.dms.contains(who));
-        self.dms.retain(|u| u != who);
-        self.requests.retain(|u| u != who);
-        self.unwatch(who);
+        self.unlist(who, true);
         self.menu = None;
         self.send(Cmd::Block { who: who.clone(), yes: true });
-        if self.cur == dm(who) || &*self.cur == "req" && self.requests.is_empty() {
-            self.go(&self.home());
-        }
         let u = who.clone();
         self.toast(t!("{name} is blocked", name = name)).button =
             Some((t!("Undo"), act(move |a, _| a.unblock(&u, true))));
+    }
+
+    /// Takes someone's chat out of the sidebar, or brings it back.
+    pub fn unlist(&mut self, who: &Id, yes: bool) {
+        if yes {
+            self.listed.insert(who.clone(), self.dms.contains(who));
+            self.dms.retain(|u| u != who);
+            self.requests.retain(|u| u != who);
+            self.unwatch(who);
+            if self.cur == dm(who) || &*self.cur == "req" && self.requests.is_empty() {
+                self.go(&self.home());
+            }
+        } else if self.listed.remove(who) == Some(true) && !self.dms.contains(who) {
+            self.dms.push(who.clone());
+        }
     }
 
     pub fn unblock(&mut self, who: &Id, quiet: bool) {
         let p = self.edit(who);
         p.blocked = false;
         let name = p.name.clone();
-        if self.listed.remove(who) == Some(true) && !self.dms.contains(who) {
-            self.dms.push(who.clone());
-        }
+        self.unlist(who, false);
         self.menu = None;
         self.send(Cmd::Block { who: who.clone(), yes: false });
         if !quiet {

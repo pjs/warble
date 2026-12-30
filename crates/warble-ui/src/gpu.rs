@@ -172,6 +172,8 @@ impl Gpu {
         };
         let adapter =
             adapter(false).or_else(|_| adapter(true)).map_err(|e| format!("no way to draw was found: {e}"))?;
+        let about = adapter.get_info();
+        log::info!("{} draws the windows with {} ({:?})", about.name, about.backend, about.device_type);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),

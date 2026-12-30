@@ -15,7 +15,7 @@ use sframe::key::{DecryptionKey, EncryptionKey};
 use sframe::mls::{MlsKeyId, MlsKeyIdBitRange};
 use zeroize::Zeroizing;
 
-use crate::{Error, Result, random};
+use crate::{Error, Hash, Result, random};
 
 const SUITE: CipherSuite = CipherSuite::AesGcm256Sha512;
 /// A stream takes a new context after this many frames.
@@ -72,18 +72,28 @@ impl Sender {
     }
 }
 
+/// The keys of one epoch, and who was in the call then.
+struct Epoch {
+    number: u64,
+    base: Base,
+    at: HashMap<u32, Hash>,
+    until: Option<Instant>,
+}
+
 /// Decrypts everything the others in a call send.
 #[derive(Default)]
 pub struct Receiver {
-    epochs: Vec<(Base, Option<Instant>)>,
-    keys: HashMap<u64, DecryptionKey>,
+    epochs: Vec<Epoch>,
+    /// How many there have been. Two can have the same number in the call when two devices changed the keys at once.
+    count: u64,
+    /// The key of each stream, with the epoch it belongs to.
+    keys: HashMap<u64, (u64, DecryptionKey)>,
 }
 
 /// What a frame turned out to be.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Opened {
-    /// The sender's place in the call's group.
-    pub from: u32,
+    pub from: Hash,
     /// Which of the sender's streams it is, for this run of it.
     pub stream: u64,
     pub count: u64,
@@ -91,42 +101,50 @@ pub struct Opened {
 }
 
 impl Receiver {
-    /// Takes the keys of a new epoch. The ones before it count for two seconds more.
-    pub fn rekey(&mut self, base: Base, now: Instant) {
+    /// Takes the keys of a new epoch and who has which place in it. The ones before it count for two seconds more.
+    pub fn rekey(&mut self, base: Base, at: HashMap<u32, Hash>, now: Instant) {
         self.sweep(now);
-        for (_, until) in &mut self.epochs {
-            until.get_or_insert(now + GRACE);
+        for e in &mut self.epochs {
+            e.until.get_or_insert(now + GRACE);
         }
-        self.epochs.push((base, None));
+        self.count += 1;
+        self.epochs.push(Epoch { number: self.count, base, at, until: None });
     }
 
     fn sweep(&mut self, now: Instant) {
-        self.epochs.retain(|(_, until)| until.is_none_or(|t| t > now));
-        let live: Vec<u64> = self.epochs.iter().map(|(b, _)| b.epoch & 0xff).collect();
-        self.keys.retain(|id, _| live.contains(&(id & 0xff)));
+        self.epochs.retain(|e| e.until.is_none_or(|t| t > now));
+        let live: Vec<u64> = self.epochs.iter().map(|e| e.number).collect();
+        self.keys.retain(|_, (n, _)| live.contains(n));
     }
 
     pub fn open(&mut self, sealed: &[u8], now: Instant) -> Result<Opened> {
-        if self.epochs.iter().any(|(_, until)| until.is_some_and(|t| t <= now)) {
+        if self.epochs.iter().any(|e| e.until.is_some_and(|t| t <= now)) {
             self.sweep(now);
         }
         let f = EncryptedFrameView::try_new(sealed).map_err(|_| Error::Damaged)?;
         let (raw, count) = (f.header().key_id(), f.header().counter());
         let id = MlsKeyId::from_key_id(raw, bits());
-        let known = self.keys.contains_key(&raw);
-        if !known {
-            let (base, _) =
-                self.epochs.iter().rev().find(|(b, _)| b.epoch & 0xff == id.epoch_lsb()).ok_or(Error::OtherEpoch)?;
-            let key = DecryptionKey::derive_from(SUITE, id, base.key.as_slice()).map_err(|_| Error::Damaged)?;
-            self.keys.insert(raw, key);
+        let opened = |e: &Epoch, frame: Vec<u8>| {
+            let from = *e.at.get(&(id.member_index() as u32)).ok_or(Error::Forged)?;
+            Ok(Opened { from, stream: id.context_id(), count, frame })
+        };
+        if let Some((n, key)) = self.keys.get(&raw) {
+            let frame = f.decrypt(key).map_err(|_| Error::Forged)?.payload().to_vec();
+            return opened(self.epochs.iter().find(|e| e.number == *n).ok_or(Error::OtherEpoch)?, frame);
         }
-        let opened = f.decrypt(&self.keys[&raw]).map_err(|_| Error::Forged);
-        // Whoever sends rubbish under ever new key names must not fill the table.
-        if opened.is_err() && !known {
-            self.keys.remove(&raw);
+        let mut last = Error::OtherEpoch;
+        for e in self.epochs.iter().rev().filter(|e| e.base.epoch & 0xff == id.epoch_lsb()) {
+            let key = DecryptionKey::derive_from(SUITE, id, e.base.key.as_slice()).map_err(|_| Error::Damaged)?;
+            // Whoever sends rubbish under ever new key names must not fill the table.
+            let Ok(frame) = f.decrypt(&key) else {
+                last = Error::Forged;
+                continue;
+            };
+            let frame = frame.payload().to_vec();
+            self.keys.insert(raw, (e.number, key));
+            return opened(e, frame);
         }
-        let frame = opened?.payload().to_vec();
-        Ok(Opened { from: id.member_index() as u32, stream: id.context_id(), count, frame })
+        Err(last)
     }
 }
 
@@ -138,16 +156,20 @@ mod tests {
         Base { epoch, key: Zeroizing::new([epoch as u8; 32]) }
     }
 
+    fn who(n: u8) -> HashMap<u32, Hash> {
+        (0..8).map(|i| (i, Hash([n + i as u8; 48]))).collect()
+    }
+
     #[test]
     fn frames_go_through() {
         let now = Instant::now();
         let (mut s, mut r) = (Sender::new(base(300), 5).unwrap(), Receiver::default());
-        r.rekey(base(300), now);
+        r.rekey(base(300), who(0), now);
         for n in 0..3 {
             let sealed = s.seal(b"voice").unwrap();
             assert!(sealed.len() <= 5 + 28);
             let o = r.open(&sealed, now).unwrap();
-            assert_eq!((o.from, o.count, o.frame.as_slice()), (5, n, &b"voice"[..]));
+            assert_eq!((o.from, o.count, o.frame.as_slice()), (Hash([5; 48]), n, &b"voice"[..]));
         }
         let mut bad = s.seal(b"voice").unwrap();
         *bad.last_mut().unwrap() ^= 1;
@@ -159,13 +181,31 @@ mod tests {
     fn old_keys_stop_after_two_seconds() {
         let now = Instant::now();
         let (mut s, mut r) = (Sender::new(base(1), 0).unwrap(), Receiver::default());
-        r.rekey(base(1), now);
-        r.rekey(base(2), now);
+        r.rekey(base(1), who(0), now);
+        r.rekey(base(2), who(0), now);
         let old = s.seal(b"a").unwrap();
         assert!(r.open(&old, now + Duration::from_secs(1)).is_ok());
         assert_eq!(r.open(&s.seal(b"b").unwrap(), now + Duration::from_secs(3)), Err(Error::OtherEpoch));
         s.rekey(base(2)).unwrap();
         assert!(r.open(&s.seal(b"c").unwrap(), now + Duration::from_secs(3)).is_ok());
+    }
+
+    /// Two devices changed the keys at once, so there are two epochs with the same number for a moment.
+    #[test]
+    fn each_epoch_knows_who_was_in_it() {
+        let now = Instant::now();
+        let other = Base { epoch: 1, key: Zeroizing::new([9; 32]) };
+        let (mut a, mut b) = (Sender::new(base(1), 2).unwrap(), Sender::new(other.clone(), 2).unwrap());
+        let mut r = Receiver::default();
+        r.rekey(base(1), who(0), now);
+        r.rekey(other, who(10), now);
+        for _ in 0..2 {
+            assert_eq!(r.open(&a.seal(b"a").unwrap(), now).unwrap().from, Hash([2; 48]));
+            assert_eq!(r.open(&b.seal(b"b").unwrap(), now).unwrap().from, Hash([12; 48]));
+        }
+        let later = now + Duration::from_secs(3);
+        assert!(r.open(&a.seal(b"a").unwrap(), later).is_err());
+        assert!(r.open(&b.seal(b"b").unwrap(), later).is_ok());
     }
 
     #[test]

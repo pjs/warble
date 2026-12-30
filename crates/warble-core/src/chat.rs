@@ -13,7 +13,7 @@ use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::files::{SMALL, plain_name};
-use crate::node::{Node, Place};
+use crate::node::{Node, PAGE, Place};
 use crate::papers::Version;
 use crate::people::clean;
 use crate::{Res, account, files};
@@ -53,10 +53,23 @@ pub fn behind(room: &Hash) -> String {
     format!("behind {}", room.hex())
 }
 
+/// A call that this person didn't want is nothing they missed.
+fn turned_down(call: &Hash) -> String {
+    format!("turned down {}", call.hex())
+}
+
 impl Node {
     // ---- writing ----
 
     pub fn post(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
+        let done = self.post_it(chat, text, re, files);
+        if done.is_err() {
+            self.tell(Event::Unsaid(*chat));
+        }
+        done
+    }
+
+    fn post_it(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
         let room = match self.chat_room(chat) {
             Some(r) => r,
             None if self.doors.asking.contains_key(chat) => return self.say_more(chat, &text),
@@ -77,9 +90,13 @@ impl Node {
         if files.is_empty() {
             return self.send_message(&room, text, re, long.into_iter().collect()).map(|_| ());
         }
-        self.attach_files(files, move |n, mut list| {
-            list.extend(long);
-            n.send_message(&room, text, re, list).map(|_| ())
+        let chat = *chat;
+        self.try_files(files, move |n, list| {
+            let list = list.map(|l| l.into_iter().chain(long).collect());
+            if let Err(e) = list.and_then(|l| n.send_message(&room, text, re, l)) {
+                n.tell(Event::Unsaid(chat));
+                n.tell(Event::Refused(e.to_string()));
+            }
         });
         Ok(())
     }
@@ -211,20 +228,17 @@ impl Node {
 
     pub fn on_ops(&mut self, room: &Hash, new: &[Hash]) -> Res {
         let n = self.places[room].room.n;
-        let mut gone = false;
+        let mut gone = vec![];
         for h in new {
             let Some(op) = self.store.op(n, h)? else { continue };
             let Some(what) = &op.what else {
-                gone = true;
+                gone.push(*h);
                 continue;
             };
             let Some(who) = self.places[room].room.person_of(&op.link.by) else { continue };
             self.on_op(room, &who, &op, what)?;
         }
-        if gone {
-            self.sweep_files(room)?;
-        }
-        Ok(())
+        self.files_of_deleted(room, &gone)
     }
 
     fn on_op(&mut self, room: &Hash, who: &Hash, op: &Op, what: &What) -> Res {
@@ -248,12 +262,14 @@ impl Node {
                     self.for_program(room, who, op, what);
                     return Ok(());
                 }
-                // Someone who is let in with history hasn't missed what was said before they came.
+                // Someone who is let in with history hasn't missed what was said before they came. The clock of whoever let
+                // them in may be ahead, but what is only just written wasn't said before that.
+                let new = self.age(op) < 10_000;
                 let since = self.list(room).and_then(|l| l.members.get(&self.me.id).map(|m| m.joined)).unwrap_or(0);
                 // What another device of yours has read before this one was linked isn't new here either.
                 let read =
                     || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
-                if op.link.at.ms < since || op.link.at.ms < self.me.card.what.made && read() {
+                if op.link.at.ms < since && !new || op.link.at.ms < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows <= self.now && !self.is_blocked(who) {
                     let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
@@ -267,6 +283,11 @@ impl Node {
                     if self.looking == Some(*room) {
                         self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                         self.read_mark(room)?;
+                    }
+                    // Also while something else is in front of the chat, which is still at the same place afterwards.
+                    let main = self.directs_beside(room).first().copied().unwrap_or(*room);
+                    if let Some(p) = self.places.get_mut(&main) {
+                        p.came = p.around.is_some();
                     }
                 }
             }
@@ -287,8 +308,15 @@ impl Node {
                 self.take_keep(name, op.link.at, value.clone())?;
             }
             What::InviteKeys { id, answer, contacts } => self.note_invite(room, id, answer, contacts)?,
+            // Whoever was in the call knows of it.
+            What::Call { ms: Some(_) } if !own => self.store.set_seen(self.places[room].room.n, &[op.hash])?,
             What::Call { ms: None } | What::HungUp if !own && self.places[room].is_direct() => {
-                self.tell(Event::Missed { who: *who, out: false });
+                if self.calls.was_turned_down(room) {
+                    self.store.set(&turned_down(&op.hash), &true)?;
+                    self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                } else if !self.is_blocked(who) {
+                    self.tell(Event::Missed { who: *who, out: false });
+                }
             }
             _ => {}
         }
@@ -415,15 +443,9 @@ impl Node {
         let id = with.unwrap_or(*room);
         let mut v =
             ChatView { id, new: p.new, late: p.late.clone(), flood: p.flooder, newest: true, ..ChatView::default() };
-        let around = match p.around {
-            Some(h) => {
-                let room = self.room_of(&id, &h)?;
-                self.store.op(self.places[&room].room.n, &h)?.map(|o| (o.link.at, o.hash))
-            }
-            None => None,
-        };
+        let around = self.around(main)?;
         for r in &rooms {
-            self.collect(r, around, p.loaded, &mut v)?;
+            self.collect(r, around, p.loaded, p.after, &mut v)?;
         }
         if let Some(who) = with
             && !v.msgs.iter().any(|m| m.who == who && m.notice.is_none())
@@ -431,7 +453,9 @@ impl Node {
         {
             v.msgs.push(MsgView { text: tidy(&text), ..blank(Hash::of("warble first", &[&main.0]), who, at) });
         }
-        v.msgs.sort_by_key(|m| (m.at, m.id));
+        v.came = p.came && !v.newest;
+        // What came in the same millisecond is in order already, and stays that way.
+        v.msgs.sort_by_key(|m| m.at);
         for r in &rooms {
             let new = self.store.unseen(self.places[r].room.n, self.now)?;
             for o in new.iter().filter(|o| !self.is_hidden(r, o)) {
@@ -453,7 +477,7 @@ impl Node {
             (v.draft, v.reply) = (text, re);
         }
         v.old = self.too_old(room)?;
-        v.moved = rooms.iter().any(|r| self.places[r].room.list().has_moved());
+        v.moved = rooms.iter().any(|r| self.places[r].room.has_moved());
         Ok(Some(v))
     }
 
@@ -467,24 +491,47 @@ impl Node {
         Ok(l.members.iter().find(|(w, m)| !gone.contains(w) && m.devices.keys().any(old)).map(|(w, _)| *w))
     }
 
-    fn collect(&self, room: &Hash, around: Option<(Moment, Hash)>, most: usize, v: &mut ChatView) -> Res {
+    /// Where the message is that the chat was opened at.
+    fn around(&self, room: &Hash) -> Res<Option<(Moment, Hash)>> {
+        let Some(h) = self.places.get(room).and_then(|p| p.around) else { return Ok(None) };
+        let room = self.room_of(&self.chat_of(room), &h)?;
+        Ok(self.store.op(self.places[&room].room.n, &h)?.map(|o| (o.link.at, o.hash)))
+    }
+
+    /// Once the newest messages are on the screen again, the chat goes on from its end, so that new ones show.
+    pub fn reach_end(&mut self, room: &Hash) -> Res {
+        let at = self.around(room)?;
+        let Some(p) = self.places.get(room) else { return Ok(()) };
+        let mut all = PAGE;
+        if let Some(at) = at {
+            for r in self.directs_beside(room) {
+                let n = self.places[&r].room.n;
+                let later = self.store.after(n, at, self.now, p.after)?.len();
+                if later == p.after {
+                    return Ok(());
+                }
+                all = all.max(later + self.store.before(n, at, self.now, p.loaded)?.len());
+            }
+        }
+        let p = self.places.get_mut(room).expect("it was there a moment ago");
+        (p.around, p.loaded) = (None, all);
+        Ok(())
+    }
+
+    fn collect(&self, room: &Hash, around: Option<(Moment, Hash)>, most: usize, after: usize, v: &mut ChatView) -> Res {
         let p = &self.places[room];
         let n = p.room.n;
         let end = (Moment { ms: i64::MAX, tick: u32::MAX }, Hash([255; 48]));
-        let mut ops;
+        let mut ops = self.store.before(n, around.unwrap_or(end), self.now, most)?;
+        let more = ops.len() == most;
+        v.more |= more;
+        ops.reverse();
         if let Some(at) = around {
-            ops = self.store.before(n, at, self.now, most)?;
-            v.more |= ops.len() == most;
-            ops.reverse();
-            let later = self.store.after(n, at, self.now, most)?;
-            v.newest &= later.len() < most;
+            let later = self.store.after(n, at, self.now, after)?;
+            v.newest &= later.len() < after;
             ops.extend(later);
-        } else {
-            ops = self.store.before(n, end, self.now, most)?;
-            v.more |= ops.len() == most;
-            ops.reverse();
         }
-        let first = if ops.len() >= most { ops.first().map_or(0, |o| o.link.at.ms) } else { i64::MIN };
+        let first = if more { ops.first().map_or(0, |o| o.link.at.ms) } else { i64::MIN };
         let last = if v.newest { i64::MAX } else { ops.last().map_or(i64::MAX, |o| o.link.at.ms) };
         for op in &ops {
             if !self.is_hidden(room, op)
@@ -497,7 +544,8 @@ impl Node {
             if (first..=last).contains(&e.time)
                 && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
-                v.msgs.push(MsgView { notice: Some(notice), ..blank(e.id, who, e.time) });
+                let time = e.time.min(self.now);
+                v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, e.time) });
             }
         }
         for (d, place) in p.room.clashes() {
@@ -542,6 +590,7 @@ impl Node {
         let n = p.room.n;
         let Some(who) = p.room.person_of(&op.link.by) else { return Ok(None) };
         let mut m = blank(op.hash, who, op.link.at.ms);
+        m.time = m.at.min(op.shows);
         let mut asked = None;
         match self.opened(room, op) {
             Some(What::Say { text, re, files, preview, ask }) => {
@@ -552,6 +601,11 @@ impl Node {
                 asked = ask;
             }
             Some(What::Command { name, values, .. }) => m.command = Some((clean(&name, 100), values)),
+            Some(What::Call { ms: None } | What::HungUp)
+                if self.store.get(&turned_down(&op.hash))?.unwrap_or(false) =>
+            {
+                m.notice = Some(Notice::TurnedDown { who });
+            }
             Some(What::Call { ms }) => m.notice = Some(Notice::Call { who, ms }),
             Some(What::HungUp) => m.notice = Some(Notice::HungUp { who }),
             _ => return Ok(None),
@@ -565,7 +619,7 @@ impl Node {
             for (name, (_, c, vals)) in
                 self.store.all::<(Moment, Option<u32>, Vec<Given>)>(&format!("answer {n} {} ", op.hash.hex()))?
             {
-                if let Some(w) = crate::own::hash(&name) {
+                if let Some(w) = name.rsplit(' ').next().and_then(crate::own::hash) {
                     put(w, c, vals);
                 }
             }
@@ -684,24 +738,26 @@ impl Node {
     }
 
     pub fn request_views(&self) -> Vec<RequestView> {
-        self.doors
-            .requests()
-            .map(|r| RequestView { who: r.who, name: clean(&r.name, 32), text: tidy(&r.text), at: r.at })
-            .collect()
+        let all = self.doors.requests();
+        let mut all: Vec<_> =
+            all.map(|r| RequestView { who: r.who, name: clean(&r.name, 32), text: tidy(&r.text), at: r.at }).collect();
+        all.sort_by_key(|r| std::cmp::Reverse(r.at));
+        all
     }
 }
 
-/// A line in the chat with nothing in it yet.
 /// The first link in a text, with whatever touches it.
 fn link(text: &str) -> Option<&str> {
     text.split_whitespace().find(|w| w.contains("://"))
 }
 
+/// A line in the chat with nothing in it yet.
 pub fn blank(id: Hash, who: Hash, at: i64) -> MsgView {
     MsgView {
         id,
         who,
         at,
+        time: at,
         text: String::new(),
         edited: false,
         re: None,

@@ -61,7 +61,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 global-hotkey = { version = "0.11", optional = true }
 objc2-core-foundation = { version = "0.3", optional = true, features = ["CFMachPort", "CFRunLoop"] }
-objc2-core-graphics = { version = "0.3", optional = true, features = ["CGEvent", "CGEventTypes", "CGRemoteOperation"] }
+objc2-core-graphics = { version = "0.3", optional = true, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
 
 [lints]
 workspace = true

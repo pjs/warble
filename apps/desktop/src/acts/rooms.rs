@@ -101,7 +101,8 @@ impl App {
             self.shut();
             return self.go(&id);
         }
-        let name = self.name(ME);
+        // After signing in with nothing but the recovery code, nobody knows yet what you are called.
+        let name = self.own_name().unwrap_or_default();
         self.ask(c, Dlg::JoinAs { door, name, face: self.my_face.clone(), step: 0 });
     }
 
@@ -118,7 +119,7 @@ impl App {
     /// Shows who has to let you into the room you wait for.
     pub fn ask_waiting(&mut self, c: &mut Cx) {
         let Some(w) = self.waiting.clone() else { return };
-        self.ask(c, Dlg::Waiting { room: w.room, names: w.names, admin: w.admin, long: w.long });
+        self.ask(c, Dlg::Waiting { room: w.room, names: w.names, admin: w.admin });
     }
 
     // ---- invites ----
@@ -480,7 +481,7 @@ impl App {
     pub fn add_emoji(&mut self, room: &Id) {
         let Some(Dlg::NewEmoji { name, face, .. }) = &self.dlg else { return };
         let Portrait::Own(picture, path) = face else { return };
-        let e = Emoji { name: name.clone(), picture: picture.clone(), by: ME.into() };
+        let e = Emoji { name: name.clone(), picture: picture.clone() };
         let cmd = Cmd::AddEmoji { room: room.clone(), name: name.clone(), picture: path.clone() };
         self.shut();
         self.send(cmd);
@@ -561,16 +562,21 @@ impl App {
 
     /// The headset went away in the middle of a call. Warble carries on with what is left, and says so until it is
     /// dismissed.
-    pub fn unplugged(&mut self, what: &str, mic: bool) {
-        self.speakers.retain(|s| s != what);
-        let speakers = self.speakers.first().cloned().unwrap_or_default();
-        let text = if mic {
-            let mic = self.device_name(true);
-            t!("Using {speakers} and {mic}", speakers = speakers, mic = mic)
-        } else {
-            t!("Using {speakers}", speakers = speakers)
+    pub fn unplugged(&mut self, was: &str, now: &str, mic: bool) {
+        if !mic {
+            self.speakers.retain(|s| s != was);
+        }
+        now.clone_into(&mut self.instead[usize::from(mic)]);
+        // A headset takes both along, one right after the other.
+        let (title, text) = match self.instead.each_ref().map(|s| &**s) {
+            ["", mic] => (t!("Microphone unplugged"), t!("Using {speakers}", speakers = mic)),
+            [speakers, ""] => (t!("Speakers unplugged"), t!("Using {speakers}", speakers = speakers)),
+            [speakers, mic] => {
+                (t!("Headset unplugged"), t!("Using {speakers} and {mic}", speakers = speakers, mic = mic))
+            }
         };
-        let t = self.toast(t!("Headset unplugged"));
+        self.toasts.retain(|t| t.icon != Some("headphone-off"));
+        let t = self.toast(title);
         t.more = text;
         t.icon = Some("headphone-off");
         t.until = None;

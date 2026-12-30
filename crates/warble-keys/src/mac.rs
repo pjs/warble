@@ -3,17 +3,23 @@
 
 //! macOS has two ways. The system itself watches shortcuts with modifiers and F keys. A single key such as V needs a
 //! look at the keyboard, which the system allows only after asking. Mouse buttons need no leave.
+//!
+//! It keeps quiet about the keyboard while someone types a password. What is held then would seem to be held forever, so
+//! as long as something is, the system is also asked about it.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventTapProxy, CGEventType, CGPreflightListenEventAccess, CGRequestListenEventAccess,
+    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton, CGPreflightListenEventAccess,
+    CGRequestListenEventAccess,
 };
 
 use crate::Combo;
@@ -23,6 +29,7 @@ pub struct Sys {
     manager: Option<GlobalHotKeyManager>,
     set: Vec<HotKey>,
     tap: Option<Tap>,
+    look: Option<Look>,
     asked: bool,
 }
 
@@ -56,7 +63,7 @@ impl Sys {
     pub fn start(_: &Arc<Shared>) -> Self {
         let manager =
             GlobalHotKeyManager::new().map_err(|e| log::warn!("no shortcuts outside of the window: {e}")).ok();
-        Self { manager, set: vec![], tap: None, asked: false }
+        Self { manager, set: vec![], tap: None, look: None, asked: false }
     }
 
     pub fn plan(&mut self, shared: &Arc<Shared>, p: &Plan) {
@@ -97,7 +104,71 @@ impl Sys {
                 self.tap = Some(Tap::start(shared.clone(), need));
             }
         }
+        if !p.on {
+            self.look = None;
+        } else if self.look.is_none() {
+            self.look = Some(Look::start(shared.clone()));
+        }
     }
+}
+
+/// Asks the system a few times a second whether what is down still is, until this is dropped.
+struct Look(Arc<AtomicBool>);
+
+impl Look {
+    fn start(shared: Arc<Shared>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = stop.clone();
+        let _ = std::thread::Builder::new().name("held".into()).spawn(move || {
+            // Only what the system knows is down can go up. Without leave to look at the keyboard, it may never tell.
+            let mut sure: Vec<Combo> = vec![];
+            while !end.load(Ordering::Relaxed) {
+                let (down, up): (Vec<_>, Vec<_>) = shared.down().into_iter().partition(is_down);
+                if up.iter().any(|c| sure.contains(c)) {
+                    shared.let_go();
+                    sure.clear();
+                } else {
+                    sure = down;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Self(stop)
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether the key that finishes a shortcut is held, by a hand or by another program.
+fn is_down(c: &Combo) -> bool {
+    let all = [CGEventSourceStateID::HIDSystemState, CGEventSourceStateID::CombinedSessionState];
+    let key = |k: u16| all.iter().any(|s| CGEventSource::key_state(*s, k));
+    let button = |b: u32| all.iter().any(|s| CGEventSource::button_state(*s, CGMouseButton(b)));
+    match &*c.key {
+        "Middle mouse" => button(2),
+        k if c.is_mouse() => k[6..].parse::<u32>().is_ok_and(|n| n > 0 && button(n - 1)),
+        // It is down for as long as its light is on.
+        "Caps Lock" => all.iter().any(|s| CGEventSource::flags_state(*s).0 & 0x0001_0000 != 0),
+        k => codes(k).any(key),
+    }
+}
+
+/// The places on the keyboard of a key, which are two for a modifier without its side.
+fn codes(key: &str) -> impl Iterator<Item = u16> {
+    const SIDES: [(&str, u16); 6] = [
+        ("Left Ctrl", 0x37),
+        ("Right Ctrl", 0x36),
+        ("Left Shift", 0x38),
+        ("Right Shift", 0x3c),
+        ("Left Alt", 0x3a),
+        ("Right Alt", 0x3d),
+    ];
+    let sides = SIDES.into_iter().filter(move |(n, _)| *n == key || n.split_once(' ').is_some_and(|n| n.1 == key));
+    sides.map(|s| s.1).chain((0..0x80).filter(move |c| name(i64::from(*c)) == Some(key)))
 }
 
 struct Tap {
@@ -128,7 +199,7 @@ impl Tap {
 
 impl Drop for Tap {
     fn drop(&mut self) {
-        if let Ok(l) = self.stop.recv_timeout(std::time::Duration::from_millis(500)) {
+        if let Ok(l) = self.stop.recv_timeout(Duration::from_millis(500)) {
             l.0.stop();
         }
     }
@@ -295,6 +366,9 @@ mod tests {
         assert!(hotkey(&Combo::read("F5")).is_some());
         assert!(hotkey(&Combo::read("V")).is_none(), "that would take the key from everyone");
         assert!(hotkey(&Combo::read("Mouse 4")).is_none());
+        assert_eq!(codes("M").collect::<Vec<_>>(), [0x2e]);
+        assert_eq!(codes("Shift").collect::<Vec<_>>(), [0x38, 0x3c]);
+        assert_eq!(codes("Right Ctrl").collect::<Vec<_>>(), [0x36]);
         assert_eq!(name(0x2e), Some("M"));
         assert_eq!(name(9), Some("V"));
     }

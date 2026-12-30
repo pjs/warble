@@ -145,6 +145,7 @@ pub const ALL: &[&str] = &[
     "showdigits",
     "lock",
     "svoice",
+    "smicquiet",
     "sptt",
     "sshare",
     "skeys",
@@ -395,7 +396,9 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "deaf" => a.deaf = true,
         "micbad" => a.mic_blocked = true,
         "unplug" => {
-            a.unplugged("Headset (Arctis Nova)", true);
+            a.instead[0] = a.speakers.iter().find(|s| *s != "Headset (Arctis Nova)").cloned().unwrap_or_default();
+            let mic = a.device_name(true);
+            a.unplugged("Headset (Arctis Nova)", &mic, true);
         }
         "recon" => a.net = Net::Reconnecting,
         "nopath" => {
@@ -625,6 +628,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "newdm" => show(a, Dlg::new_dm()),
         "mylink" => show(a, Dlg::MyLink { ask: false }),
         "request" => open(a, "req"),
+        "requestname" => {
+            open(a, "req");
+            a.people.get_mut("eve").expect("she asks").name = "B0b".into();
+        }
         "requests" | "requestone" => {
             open(a, "req");
             a.requests = ids(&["wendy", "eve", "mallory"]);
@@ -672,7 +679,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 art: Art::Letter,
                 names,
                 admin: name == "waitadm",
-                long: name == "waitlong",
+                since: (name == "waitlong").then_some(a.clock - 90_000_000),
+                strange: false,
             });
             a.ask_waiting(c);
         }
@@ -778,6 +786,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "slook" => settings(a, "look"),
         "svoice" => settings(a, "voice"),
+        "smicquiet" => {
+            settings(a, "voice");
+            (a.mic_test, a.mic_since) = (Some(0.02), a.now - 6.0);
+        }
         "sptt" => {
             settings(a, "voice");
             a.prefs.push = true;
@@ -841,7 +853,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "export" => {
             settings(a, "recovery");
-            show(a, Dlg::export());
+            show(a, Dlg::Export { history: true, pass: None, see: false });
         }
         "import" => {
             settings(a, "recovery");

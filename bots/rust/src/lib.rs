@@ -24,7 +24,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -238,7 +239,7 @@ impl Warble {
 
     /// Has Warble do something, such as [`Say`] or [`Ask`], and waits until it has.
     pub fn act(&self, action: impl Into<Action>) -> Result<DoneEvent> {
-        let n = self.0.n.fetch_add(1, Ordering::Relaxed) + 1;
+        let n = self.0.n.fetch_add(1, Relaxed) + 1;
         let (tell, done) = channel();
         open(&self.0.waits).insert(n, tell);
         write(Some(n), action.into());
@@ -380,11 +381,19 @@ impl Bot {
                 }
             }
         });
+        let mut test = false;
         while let Some(e) = self.next(&warble, &events) {
+            if let Event::Hello(h) = &e {
+                test = h.test;
+            }
             self.happens(&warble, &e);
             if matches!(e, Event::Stop(_)) {
                 break;
             }
+        }
+        // A test ends well only if everything in it did.
+        if test && FAILED.load(Relaxed) {
+            std::process::exit(1);
         }
     }
 
@@ -431,7 +440,14 @@ impl Bot {
     }
 }
 
+/// Whether something went wrong since the bot started.
+static FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Writes down what went wrong.
 fn log<T>(r: Result<T>) -> bool {
-    r.inspect_err(|e| eprintln!("{e}")).is_ok()
+    r.inspect_err(|e| {
+        eprintln!("{e}");
+        FAILED.store(true, Relaxed);
+    })
+    .is_ok()
 }

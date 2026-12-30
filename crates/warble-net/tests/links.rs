@@ -66,11 +66,18 @@ async fn two_devices_talk() {
     }
     lb.packet(Bytes::from_static(b"voice"));
     assert_eq!(a.inc.packets.recv().await.unwrap().1, "voice");
-    let mut s = lb.stream(b"about", 20).await.unwrap();
-    s.write_all(b"picture").await.unwrap();
-    s.finish().unwrap();
+    let come = async {
+        let (_, about, mut r) = a.inc.streams.recv().await.unwrap();
+        (about, r.read_to_end(100).await.unwrap())
+    };
+    let (there, got) = tokio::join!(lb.fleeting(b"about", b"picture", 20, Duration::from_secs(10)), come);
+    assert_eq!((there, got), (true, (b"about".to_vec(), b"picture".to_vec())));
+    // Nobody takes this one in, and it doesn't wait for that longer than it is worth something.
+    let much = vec![0; 100_000_000];
+    assert!(!lb.fleeting(b"late", &much, 20, Duration::from_millis(200)).await);
     let (_, about, mut r) = a.inc.streams.recv().await.unwrap();
-    assert_eq!((about, r.read_to_end(100).await.unwrap()), (b"about".to_vec(), b"picture".to_vec()));
+    assert_eq!(about, b"late");
+    assert!(r.read_to_end(much.len()).await.is_err(), "the rest of it never comes");
     let mut q = la.ask(b"file?", 0).await.unwrap();
     let mut there = b.next("question", |e| if let Event::Asked(_, w, r) = e { Some((w, r)) } else { None }).await;
     assert_eq!(there.0, b"file?");
@@ -80,7 +87,31 @@ async fn two_devices_talk() {
     assert_eq!(la.way(), Way::Lan);
     // One goes offline, and the other notices.
     b.net.stop().await;
-    a.next("end", |e| matches!(e, Event::Down(_)).then_some(())).await;
+    a.next("end", |e| matches!(e, Event::Down(_, true)).then_some(())).await;
+}
+
+/// What a router made of this device's address, only the others can tell.
+#[tokio::test(flavor = "multi_thread")]
+async fn others_say_where_they_see_this_device() {
+    let (mut a, mut b) = (dev().await, dev().await);
+    let (out, other): (std::net::SocketAddr, std::net::SocketAddr) =
+        ("203.0.113.7:4100".parse().unwrap(), "203.0.113.7:4200".parse().unwrap());
+    a.net.seen_from(&b.peer.device, out);
+    a.net.set_peers(vec![b.peer.clone()]);
+    b.net.set_peers(vec![a.peer.clone()]);
+    a.net.found(&b.peer.device, b.here());
+    a.next("link", up).await;
+    b.next("link", up).await;
+    assert!(!a.net.here().direct.contains(&out), "nobody was linked when that was said");
+    for at in [out, other] {
+        a.net.seen_from(&b.peer.device, at);
+        a.next("address", |e| matches!(e, Event::Here(h) if h.direct.contains(&at)).then_some(())).await;
+        a.net.seen_from(&b.peer.device, "10.0.0.3:4100".parse().unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let here = a.net.here().direct;
+    assert!(here.contains(&other) && !here.contains(&out) && here.iter().all(|x| x.port() != 4100), "{here:?}");
+    assert!(!a.net.own_ips().contains(&other.ip()), "it has no such address itself");
 }
 
 /// Both dial at the same moment, again and again, and each time they settle on one link.

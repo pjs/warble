@@ -213,6 +213,10 @@ pub enum Cmd {
         yes: bool,
     },
     Older(Id),
+    /// The next ones, while the newest are not loaded.
+    Newer(Id),
+    /// Back to the newest ones.
+    Newest(Id),
     /// Loads the messages around one that is not here yet.
     Around {
         chat: Id,

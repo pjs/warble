@@ -157,11 +157,54 @@ fn files_go_around() {
 }
 
 #[test]
+fn deleted_files_leave_the_disk() {
+    fn size(d: &std::path::Path) -> u64 {
+        std::fs::read_dir(d).map_or(0, |all| {
+            all.flatten()
+                .map(|f| if f.path().is_dir() { size(&f.path()) } else { f.metadata().map_or(0, |m| m.len()) })
+                .sum()
+        })
+    }
+    let (alice, mut bob, room) = two(true);
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = ["one", "two"].map(|n| {
+        let path = dir.join(n).with_extension("txt");
+        std::fs::write(&path, n.repeat(2_000_000)).unwrap();
+        (n, Attach { path, name: format!("{n}.txt"), kind: FileKind::Other })
+    });
+    for (text, file) in files {
+        alice.send(Cmd::Say { chat: room, text: text.into(), re: None, files: vec![file] });
+        bob.until("it is here", |p| p.msg(room, text).is_some_and(|m| m.files[0].1 == Have::Here));
+    }
+    let both = |a: &Pc, b: &Pc| (size(&a.dir) / 1_000_000, size(&b.dir) / 1_000_000);
+    assert!(both(&alice, &bob).0 >= 12 && both(&alice, &bob).1 >= 12);
+    let msg = |p: &Pc, text: &str| p.msg(room, text).map(|m| m.id);
+    alice.send(Cmd::Delete { chat: room, msg: msg(&bob, "one").unwrap() });
+    bob.until("it is gone", |p| msg(p, "one").is_none());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let left = both(&alice, &bob);
+    assert!((6..12).contains(&left.0) && (6..12).contains(&left.1), "{left:?} MB are left");
+    // The same after a new start.
+    let (alice, mut bob) = (alice.again(), bob.again());
+    bob.until("it is still here", |p| p.msg(room, "two").is_some_and(|m| m.files[0].1 == Have::Here));
+    alice.send(Cmd::Delete { chat: room, msg: msg(&bob, "two").unwrap() });
+    bob.within(60, "it is gone", |p| msg(p, "two").is_none());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let left = both(&alice, &bob);
+    assert!(left.0 < 6 && left.1 < 6, "{left:?} MB are left");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn asking_to_come_in() {
     common::log();
     let mut alice = Pc::person("Alice");
     let mut bob = Pc::person("Bob");
+    let mut carol = Pc::person("Carol");
     let room = alice.make_room("Lounge");
+    let first = alice.invite(room, false);
+    carol.join(&first);
     alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
     alice.until("it is set", |p| p.rooms[&room].settings.approve);
     let link = alice.invite(room, false);
@@ -169,12 +212,18 @@ fn asking_to_come_in() {
     alice.reads(room, "from before");
     let b = bob.id();
     let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
-    bob.send(Cmd::Join { link: link.clone() });
+    bob.send(Cmd::Join { link: link.clone(), name: Some("Bobby Lounge".into()) });
     alice.until("he asks", asks);
-    bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting)).then_some(()));
+    // Everyone who may decide about him sees who he is, by the name that he wants to have here.
+    for p in [&mut alice, &mut carol] {
+        p.until("he has a name", |p| p.rooms[&room].nicks.iter().any(|n| n.0 == b && n.1 == "Bobby Lounge"));
+    }
+    bob.hear("he waits", |e| {
+        matches!(e, Event::Joining(Joining::Waiting { names, .. }) if names == &["Alice"]).then_some(())
+    });
     bob.send(Cmd::StopJoining);
     alice.until("he changed his mind", |p| !asks(p));
-    bob.send(Cmd::Join { link });
+    bob.send(Cmd::Join { link, name: None });
     alice.until("he asks again", asks);
     bob.see();
     assert!(bob.rooms.get(&room).is_none_or(|r| !r.ready), "nobody let him in yet");
@@ -193,6 +242,10 @@ fn taking_someone_out() {
     let mut carol = Pc::person("Carol");
     let link = bob.invite(room, true);
     carol.join(&link);
+    carol.send(Cmd::Nick { room, name: "Caz".into(), face: Pick::Same });
+    let (c, b) = (carol.id(), bob.id());
+    let named = |p: &Pc| p.rooms[&room].nicks.iter().any(|(w, n, _)| *w == c && n == "Caz");
+    alice.until("she has a name here", named);
     carol.say(room, "spam");
     alice.reads(room, "spam");
     bob.reads(room, "spam");
@@ -201,7 +254,7 @@ fn taking_someone_out() {
     bob.send(Cmd::Remove { room, who: vec![carol.id()], since: Some(0) });
     alice.until("she is out", |p| p.rooms[&room].members.len() == 2);
     alice.until("what she said is gone", |p| p.msg(room, "spam").is_none());
-    let (c, b) = (carol.id(), bob.id());
+    assert!(named(&alice), "she keeps her name in what is about her");
     alice.until("it says so", |p| {
         let say = |n: &Notice| matches!(n, Notice::Removed { who, by, .. } if *who == [c] && *by == b);
         p.chats[&room].msgs.iter().any(|m| m.notice.as_ref().is_some_and(say))
@@ -212,7 +265,7 @@ fn taking_someone_out() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     carol.see();
     assert!(carol.msg(room, "just the two of us").is_none());
-    carol.send(Cmd::Join { link });
+    carol.send(Cmd::Join { link, name: None });
     std::thread::sleep(std::time::Duration::from_secs(3));
     alice.see();
     assert_eq!(alice.rooms[&room].members.len(), 2, "her link doesn't work any more");
@@ -280,7 +333,7 @@ fn a_backup_file() {
         _ => None,
     }));
     back.send(Cmd::Restore { path: file.clone(), secret: common::secret(&words) });
-    back.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == id));
+    back.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.code_saved));
     back.reads(room, "keep this");
     back.until("she is back in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     back.say(room, "from the new PC");
@@ -305,7 +358,14 @@ fn a_backup_file_while_signed_in() {
         _ => None,
     });
     let file = std::env::temp_dir().join(format!("warble-backup-{:x}", common::rand()));
-    alice.send(Cmd::Export { path: file.clone(), history: true, pass: Some(common::secret("a long enough one")) });
+    let export = || Cmd::Export { path: file.clone(), history: true, pass: Some(common::secret("a long enough one")) };
+    // The file doesn't hold the words, so nobody would have them once this PC is gone.
+    alice.send(export());
+    alice.hear("she has to save the words first", |e| matches!(e, Event::Refused(_)).then_some(()));
+    assert!(!alice.me.as_ref().unwrap().code_saved);
+    alice.send(Cmd::WordsSaved(None));
+    alice.until("they are saved", |p| p.me.as_ref().unwrap().code_saved);
+    alice.send(export());
     alice.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
     let open = |s: &str| Cmd::Restore { path: file.clone(), secret: common::secret(s) };
 
@@ -331,6 +391,7 @@ fn a_backup_file_while_signed_in() {
     back.until("nobody is here", |p| p.fresh);
     back.send(Cmd::Recover(common::secret(&words)));
     back.until("it is her again", |p| p.me.as_ref().is_some_and(|m| m.id == id));
+    back.until("she has the words, or she wouldn't be here", |p| p.me.as_ref().unwrap().code_saved);
     assert!(back.rooms.is_empty());
     back.send(open("a long enough one"));
     back.until("she is back in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
@@ -377,8 +438,15 @@ fn leaving_and_coming_back() {
     bob.send(Cmd::LeaveRoom { room, delete: true });
     alice.until("he is gone", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bob.id()));
     bob.until("the room is gone", |p| !p.rooms.contains_key(&room));
+    // What can't be said goes back to where it was written.
+    let unsaid = |e: &Event| matches!(e, Event::Unsaid(c) if *c == room).then_some(());
+    bob.say(room, "too late");
+    bob.hear("it isn't said", unsaid);
     let link = alice.invite(room, true);
     bob.join(&link);
+    let gone = Attach { path: bob.dir.join("nothing here"), name: "it.txt".into(), kind: FileKind::Other };
+    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: vec![gone] });
+    bob.hear("nor is a file that isn't there", unsaid);
     bob.say(room, "three");
     alice.reads(room, "three");
     alice.say(room, "four");
@@ -386,4 +454,98 @@ fn leaving_and_coming_back() {
     // What he said before is there again, and he didn't need a new key for that.
     bob.reads(room, "one");
     assert_eq!(bob.me.as_ref().unwrap().device, device);
+}
+
+/// A chat that was opened at an early message has a way back to the newest ones, and goes on from there.
+/// Someone who reads what was said long ago still gets to know that there is something new.
+#[test]
+fn new_ones_while_reading_early_ones() {
+    let (mut alice, bob, room) = two(true);
+    for i in 1..=150 {
+        alice.say(room, &format!("message {i}"));
+    }
+    alice.reads(room, "message 150");
+    alice.send(Cmd::Look(Some(room)));
+    alice.send(Cmd::Older(room));
+    alice.send(Cmd::Older(room));
+    let early = alice.reads(room, "message 5").id;
+    alice.send(Cmd::Around { chat: room, msg: early });
+    alice.until("it is there", |p| !p.chats[&room].newest);
+    assert!(!alice.chats[&room].came);
+    bob.say(room, "are you there?");
+    alice.until("something new came", |p| p.chats[&room].came);
+    assert!(alice.msg(room, "are you there?").is_none());
+    alice.send(Cmd::Newest(room));
+    alice.reads(room, "are you there?");
+    assert!(!alice.chats[&room].came);
+
+    // The same while another window is in front of it.
+    alice.send(Cmd::Around { chat: room, msg: early });
+    alice.until("it is there again", |p| !p.chats[&room].newest);
+    alice.send(Cmd::Look(None));
+    bob.say(room, "hello?");
+    alice.until("he wrote", |p| p.chats[&room].unread > 0);
+    alice.send(Cmd::Look(Some(room)));
+    alice.until("she sees that there is something new", |p| p.chats[&room].came);
+}
+
+#[test]
+fn from_an_early_message_to_the_newest() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lounge");
+    for i in 1..=200 {
+        alice.say(room, &format!("message {i}"));
+    }
+    alice.reads(room, "message 200");
+    for _ in 0..3 {
+        alice.send(Cmd::Older(room));
+    }
+    let early = alice.reads(room, "message 25").id;
+    let all = |p: &Pc| -> Vec<String> {
+        p.chats[&room].msgs.iter().filter(|m| m.notice.is_none()).map(|m| m.text.clone()).collect()
+    };
+    alice.send(Cmd::Newest(room));
+    alice.until("only the newest are shown", |p| all(p).first().is_some_and(|t| t == "message 141"));
+    // The ones around it are shown, however many were before.
+    alice.send(Cmd::Around { chat: room, msg: early });
+    alice.until("it is there", |p| p.msg(room, "message 25").is_some());
+    assert_eq!((all(&alice).len(), alice.chats[&room].newest), (84, false));
+    alice.send(Cmd::Newer(room));
+    alice.until("the next ones come", |p| p.msg(room, "message 144").is_some());
+    assert!(!alice.chats[&room].newest);
+    alice.send(Cmd::Newer(room));
+    alice.until("the newest come", |p| p.chats[&room].newest);
+    let said: Vec<String> = (1..=200).map(|i| format!("message {i}")).collect();
+    assert_eq!(all(&alice), said, "also those of the same millisecond are in order");
+    // From here on, new ones show as always.
+    for i in 201..=300 {
+        alice.send(Cmd::Draft { chat: room, text: String::new(), re: None });
+        alice.say(room, &format!("message {i}"));
+    }
+    alice.reads(room, "message 300");
+    alice.send(Cmd::Around { chat: room, msg: early });
+    alice.until("it is there again", |p| p.msg(room, "message 25").is_some());
+    alice.send(Cmd::Newest(room));
+    alice.until("the newest are back", |p| p.chats[&room].newest && p.msg(room, "message 300").is_some());
+    // Close to the end, both are on the screen together.
+    let late = alice.reads(room, "message 280").id;
+    alice.send(Cmd::Around { chat: room, msg: late });
+    alice.until("it goes on to the end", |p| p.chats[&room].newest && p.msg(room, "message 220").is_some());
+}
+
+/// What developers see of a folder without any network.
+#[test]
+fn a_look_into_a_folder() {
+    let (mut a, mut b) = (Pc::person("Ada"), Pc::person("Ben"));
+    let room = a.make_room("Den");
+    b.join(&a.invite(room, false));
+    a.say(room, "hello");
+    b.reads(room, "hello");
+    let (_, dir) = b.off();
+    let theirs = warble_core::look::changes(&a.off().1, &[7; 32]).unwrap();
+    let seen = warble_core::look::look(&dir, &[7; 32], Some(&theirs)).unwrap();
+    for s in ["Den", "Ada: owner", "Ben: member", "in it", " 0 can't be read", "they agree", "2 members"] {
+        assert!(seen.contains(s), "{s} is missing in {seen}");
+    }
 }

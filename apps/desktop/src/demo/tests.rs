@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::boards;
 use super::screen;
 
@@ -243,13 +246,142 @@ fn what_opens_takes_the_keyboard() {
     assert_eq!(draft(&s), "");
     s.app.menu = None;
     s.show();
-    assert_eq!(has(&s).as_deref(), Some("Emoji"), "it goes back to where it was");
+    assert_eq!(has(&s).as_deref(), Some("composer"), "whoever was writing goes on with that");
+    // A window that opens from another one goes back to that one.
+    let room = s.app.cur.clone();
+    assert!(s.click("[aria-label=Emoji]"));
+    s.app.menu = None;
+    s.app.dlg = Some(crate::dialog::Dlg::Invite { room, history: false, all: false, fresh: false });
+    s.show();
+    assert_eq!(has(&s).as_deref(), Some("dialog"));
+    s.app.dlg = None;
+    s.show();
+    assert_eq!(has(&s).as_deref(), Some("composer"));
     // Making a room opens its invite, and nothing is typed behind that.
     let room = s.app.cur.clone();
     s.app.dlg = Some(crate::dialog::Dlg::Invite { room: room.clone(), history: false, all: false, fresh: true });
     s.app.go(&room);
     s.show();
     assert_eq!(has(&s).as_deref(), Some("dialog"));
+}
+
+#[test]
+fn a_stranger_with_a_familiar_name() {
+    let mut s = screen("request", SIZE, false).unwrap();
+    assert!(s.stage.find(".rqk").is_none());
+    // With a zero in it.
+    s.app.people.get_mut("eve").unwrap().name = "B0b".into();
+    s.show();
+    assert!(s.stage.find(".rqk").is_some());
+    // The name that someone goes by in a room is the one you know, and yours is familiar too.
+    let before = s.app.rooms[0].1.nicks.len();
+    s.app.rooms[0].1.nicks.push(("carol".into(), "Caz from work".into(), None));
+    s.app.people.get_mut("eve").unwrap().name = "Caz from w0rk".into();
+    s.show();
+    assert!(s.stage.find(".rqk").is_some());
+    s.app.rooms[0].1.nicks.truncate(before);
+    let mine = s.app.name(crate::model::ME);
+    s.app.people.get_mut("eve").unwrap().name = mine;
+    s.show();
+    assert!(s.stage.find(".rqk").is_some());
+    // Another stranger isn't someone you know.
+    s.app.people.get_mut("eve").unwrap().name = "Mallory".into();
+    s.app.requests.push("mallory".into());
+    s.show();
+    assert!(s.stage.find(".rqk").is_none());
+}
+
+/// From the box to write in, the messages are one step back, and the arrows go from one to the next.
+#[test]
+fn messages_can_be_reached_with_the_keyboard() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key, shift: bool| {
+        let mods = Mods { shift, ..Mods::default() };
+        Press { key, plain: None, mods, repeat: false, text: None }
+    };
+    let at = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        let mut i = ui.tree.index(ui.focus?)?;
+        while ui.tree.nodes[i].attr("data-roam").is_none() {
+            i = usize::try_from(ui.tree.nodes[i].parent).ok().filter(|p| *p < ui.tree.nodes.len())?;
+        }
+        ui.tree.nodes[i].attr("id").map(str::to_owned)
+    };
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    assert!(s.click("[id=composer]"));
+    let mut left = 12;
+    while at(&s).is_none() {
+        s.key(press(Key::Tab, true));
+        left -= 1;
+        assert!(left > 0, "no message on the way back");
+    }
+    let last = s.app.chat(&s.app.cur).unwrap().msgs.iter().rev().find(|m| m.notice.is_none()).unwrap().id.clone();
+    assert_eq!(at(&s), Some(format!("m-{last}")));
+    s.key(press(Key::Up, false));
+    let before = at(&s).unwrap();
+    assert_ne!(before, format!("m-{last}"));
+    s.key(press(Key::Enter, false));
+    assert!(s.app.menu.is_some());
+    s.key(press(Key::Escape, false));
+    assert_eq!(at(&s).as_ref(), Some(&before));
+    s.key(press(Key::End, false));
+    assert_eq!(at(&s), Some(format!("m-{last}")));
+    // A click on a message leaves the keyboard where it is.
+    assert!(s.click("[id=composer]"));
+    assert!(s.click(&format!("[id=m-{last}] >> .txt")));
+    assert_eq!(at(&s), None);
+}
+
+/// Whatever opens over the chat gives the keyboard back to where it was opened from, also if that only shows while the
+/// keyboard or the mouse is there.
+#[test]
+fn closing_goes_back_to_where_it_was() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let on = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        ui.focus.and_then(|f| ui.tree.index(f)).map(|i| {
+            let n = &ui.tree.nodes[i];
+            n.attr("id").or(n.attr("aria-label")).unwrap_or("something else").to_owned()
+        })
+    };
+    for keys in [false, true] {
+        let mut s = screen("main", SIZE, false).unwrap();
+        s.app.menu = None;
+        s.show();
+        for button in [".img", "[aria-label=Invite]"] {
+            let i = s.stage.find(button).expect(button);
+            let id = s.stage.ui.tree.nodes[i].id;
+            if keys {
+                s.stage.ui.focus = Some(id);
+                s.stage.ui.ring = true;
+                s.key(press(Key::Enter));
+            } else {
+                assert!(s.click(button));
+            }
+            assert!(s.app.dlg.is_some() && s.stage.ui.focus != Some(id), "{button}");
+            s.key(press(Key::Escape));
+            assert!(s.app.dlg.is_none());
+            assert_eq!((s.stage.ui.focus, s.stage.ui.ring), (Some(id), keys), "{button}, {:?}", on(&s));
+        }
+        // A question that a menu leads to goes back to what the menu was for.
+        let (chat, m) = (s.app.cur.clone(), "m-mine".to_owned());
+        s.app.chat_mut(&chat).msgs.push(super::say("mine", crate::model::ME, super::at(0, 23, 0), "Oops"));
+        s.show();
+        let i = s.stage.find(&format!("[id={m}]")).unwrap();
+        s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
+        s.stage.ui.ring = true;
+        s.key(press(Key::Enter));
+        s.key(press(Key::Escape));
+        assert_eq!((on(&s).as_ref(), s.stage.ui.ring), (Some(&m), true));
+        s.key(press(Key::Enter));
+        s.key(press(Key::End));
+        s.key(press(Key::Enter));
+        assert!(s.app.menu.is_none() && s.app.dlg.is_some());
+        s.key(press(Key::Escape));
+        assert_eq!((on(&s).as_ref(), s.stage.ui.ring), (Some(&m), true));
+    }
 }
 
 /// Whoever uses no mouse gets to every menu, too.
@@ -272,6 +404,82 @@ fn menus_open_with_the_keyboard() {
     }
     s.key(press(Key::F(10), false));
     assert!(s.app.menu.is_none());
+    // A menu inside a menu opens to the right, and going left leads back.
+    let i = s.stage.find("[data-room=owls]").unwrap();
+    s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
+    s.key(press(Key::Menu, false));
+    let opens = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        let n = &ui.tree.nodes[ui.tree.index(ui.focus.unwrap()).unwrap()];
+        n.attr("aria-expanded").map(str::to_owned)
+    };
+    let mut left = 20;
+    while opens(&s).is_none() {
+        s.key(press(Key::Down, false));
+        left -= 1;
+        assert!(left > 0, "no menu in the menu");
+    }
+    let from = s.stage.ui.focus;
+    s.key(press(Key::Right, false));
+    assert_eq!((opens(&s), s.app.menu.as_ref().unwrap().sub.len()), (None, 1));
+    let first = s.stage.ui.focus;
+    s.key(press(Key::Down, false));
+    assert!(s.stage.ui.focus != first && s.app.menu.is_some());
+    s.key(press(Key::Left, false));
+    assert_eq!((s.stage.ui.focus, s.stage.ui.ring), (from, true));
+    assert!(s.app.menu.as_ref().unwrap().sub.is_empty());
+}
+
+/// A list opens at what is picked, and Home and End go to both ends of it and of choices next to each other.
+#[test]
+fn lists_start_at_what_is_picked() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("svoice", SIZE, false).unwrap();
+    s.app.mics = ["One", "Two", "Three", "Four"].map(String::from).to_vec();
+    s.app.prefs.mic = "Three".into();
+    s.show();
+    fn spoken(ui: &warble_ui::Ui<super::App>, i: usize) -> String {
+        let mut out = String::new();
+        ui.words(i, true, &mut out);
+        out.trim().to_owned()
+    }
+    let on = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        let i =
+            ui.focus.and_then(|f| ui.tree.nodes.iter().position(|n| n.id == f)).expect("something has the keyboard");
+        spoken(ui, i)
+    };
+    let named = |s: &super::Screen, start: &str| {
+        let ui = &s.stage.ui;
+        (0..ui.tree.nodes.len()).find(|&i| ui.tree.nodes[i].takes_focus() && spoken(ui, i).starts_with(start)).unwrap()
+    };
+    let i = named(&s, "Microphone, ");
+    s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
+    s.key(press(Key::Enter));
+    assert_eq!(on(&s), "Three");
+    for (key, there) in
+        [(Key::Up, "Two"), (Key::End, "Four"), (Key::Down, "One"), (Key::End, "Four"), (Key::Home, "One")]
+    {
+        s.key(press(key));
+        assert_eq!(on(&s), there);
+    }
+    s.key(press(Key::Enter));
+    assert_eq!((s.app.prefs.mic.as_str(), s.app.menu.is_none()), ("One", true));
+
+    let mut s = screen("slook", SIZE, false).unwrap();
+    let ui = &s.stage.ui;
+    let group = ui.tree.nodes.iter().position(|n| n.attr("role") == Some("radiogroup")).unwrap();
+    let all: Vec<u64> =
+        ui.tree.nodes[group..].iter().filter(|n| n.attr("role") == Some("radio")).map(|n| n.id).collect();
+    let all = &all[..3];
+    s.stage.ui.focus = Some(all[1]);
+    for (key, there) in [(Key::End, 2), (Key::Home, 0), (Key::Left, 2)] {
+        s.key(press(key));
+        assert_eq!(s.stage.ui.focus, Some(all[there]));
+        let i = s.stage.ui.tree.nodes.iter().position(|n| n.id == all[there]).unwrap();
+        assert_eq!(s.stage.ui.tree.nodes[i].attr("aria-checked"), Some("true"));
+    }
 }
 
 /// Enter takes what is suggested, and sends the command after that.
@@ -320,6 +528,24 @@ fn a_screen_reader_hears_all_of_it() {
     for x in ["Bob, 11:02: gg all. same time tomorrow?", "Yesterday", "Frank joined with Alice’s invite.", "👍 3"] {
         assert!(is(x), "{x}");
     }
+    // The list on the left says which chat is open, who is there and where something is new.
+    let told = |f: &dyn Fn(&str) -> bool| all.nodes.iter().any(|(_, n)| n.label().is_some_and(f));
+    assert!(told(&|l| l.ends_with(" Online")) && told(&|l| l.ends_with(" New messages")));
+    assert!(all.nodes.iter().any(|(_, n)| n.aria_current().is_some()));
+    // The arrow keys move through what was found, while the focus stays in the field.
+    let mut s = screen("search", SIZE, false).unwrap();
+    s.stage.ui.focus_on("first", false, 0.0);
+    let mut heard = vec![];
+    for _ in 0..2 {
+        let all = s.stage.ui.told("Warble", 1.0);
+        let node = |id| all.nodes.iter().find(|(i, _)| *i == id).map(|(_, n)| n).unwrap();
+        let hit = node(node(all.focus).active_descendant().expect("one is picked"));
+        assert_eq!(hit.is_selected(), Some(true));
+        heard.push(hit.label().unwrap().to_owned());
+        let mods = warble_ui::Mods::default();
+        s.key(warble_ui::Press { key: warble_ui::Key::Down, plain: None, mods, repeat: false, text: None });
+    }
+    assert_ne!(heard[0], heard[1]);
     // What happened is one thing to say, with the time, but without what can be done about it.
     let mut s = screen("remove", SIZE, false).unwrap();
     s.app.dlg = None;
@@ -355,4 +581,315 @@ fn copied_text_is_whole() {
     s.stage.event(&mut s.app, warble_ui::Event::Down(warble_ui::Button::Left, 3));
     s.stage.event(&mut s.app, warble_ui::Event::Up(warble_ui::Button::Left));
     assert_eq!(s.stage.ui.picked().as_deref(), Some(text.as_str()));
+}
+
+/// Whoever you call is offered for watching as in a room, also in the window that holds all streams.
+#[test]
+fn a_stream_in_a_call_can_be_watched() {
+    let mut s = screen("incall", SIZE, false).unwrap();
+    s.app.edit("alice").stream = Some(super::stream("The Lantern Coast", "sea", "1080p, 60 fps", true, &[]));
+    s.show();
+    assert!(s.click("1 stream") || s.click("[aria-label=1 stream]"));
+    assert!(s.app.panel);
+    assert!(s.click("Watch"), "it is there to be watched");
+    let alice: crate::model::Id = "alice".into();
+    assert_eq!(s.app.watch, std::slice::from_ref(&alice));
+    s.app.unwatch(&alice);
+    s.app.open_streams_window();
+    assert_eq!(s.app.grid_order(), std::slice::from_ref(&alice));
+    assert_eq!(s.app.title_of(&s.app.grid.as_ref().unwrap().room), Some(s.app.name(&alice)));
+    // It says so only where the call is.
+    s.app.grid = None;
+    s.app.go(&"owls".into());
+    assert!(!s.app.live("owls").contains(&alice));
+    s.app.call = None;
+    assert!(s.app.live("@alice").is_empty());
+}
+
+/// The way back to the newest message is only there while that is out of sight, however it came back.
+#[test]
+fn the_way_down_goes_away() {
+    let mut s = screen("main", (1000.0, 600.0), false).unwrap();
+    let wheel = |s: &mut super::Screen, by: f32| {
+        assert!(s.stage.point(&mut s.app, "[id=messages]"));
+        s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, by), true));
+        s.show();
+    };
+    assert_eq!(s.app.far, 0);
+    wheel(&mut s, -400.0);
+    assert_eq!(s.app.far, 1);
+    wheel(&mut s, 5000.0);
+    assert_eq!(s.app.far, 0);
+    // Another chat opens at its end.
+    wheel(&mut s, -400.0);
+    s.app.far = 2;
+    let (first, other) = (s.app.cur.clone(), s.app.dms[0].clone());
+    s.app.dm(&other);
+    s.show();
+    assert_eq!(s.app.far, 0);
+    // So does a chat that comes back after the settings.
+    s.app.go(&first);
+    s.show();
+    wheel(&mut s, -400.0);
+    assert_eq!(s.app.far, 1);
+    s.app.settings("profile");
+    s.show();
+    s.app.go(&first);
+    s.show();
+    for ask in std::mem::take(&mut s.app.asks) {
+        s.stage.ui.grant(ask, &mut s.app, s.stage.now);
+    }
+    s.show();
+    assert_eq!(s.app.far, 0);
+}
+
+/// A button that moves along between the press and the release is still the same button.
+#[test]
+fn a_click_survives_what_comes_and_goes() {
+    use warble_ui::{Button, Event};
+    let mut s = screen("missed", SIZE, false).unwrap();
+    assert!(s.app.call.is_none());
+    s.app.edit("alice").note = String::new();
+    s.show();
+    assert!(s.stage.point(&mut s.app, "Call"));
+    s.stage.event(&mut s.app, Event::Down(Button::Left, 1));
+    s.app.edit("alice").note = "Back soon".into();
+    s.show();
+    s.stage.event(&mut s.app, Event::Up(Button::Left));
+    assert!(s.app.call.is_some());
+}
+
+/// What has closed can't be shared any more, and leaves its place empty.
+#[test]
+fn a_closed_window_is_not_shared() {
+    let mut s = screen("share", SIZE, false).unwrap();
+    let Some(crate::dialog::Dlg::Share { kind, at, .. }) = s.app.dlg.clone() else { panic!("the list is open") };
+    let i = s.app.sources.iter().position(|x| x.kind == kind).unwrap() + at;
+    s.app.sources[i].gone = true;
+    s.show();
+    s.app.share = None;
+    s.app.start_share();
+    assert!(s.app.share.is_none() && s.app.dlg.is_some());
+}
+
+/// Only a call you are in tells who talks, so nobody does any more once you have left it.
+#[test]
+fn nobody_goes_on_talking_after_you_left() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    assert!(s.app.people.values().any(|p| p.talk));
+    s.app.leave();
+    assert!(!s.app.people.values().any(|p| p.talk) && !s.app.talking(crate::model::ME));
+}
+
+/// A chat that was opened at an early message stays where it is while the next ones are loaded, and finds its end again.
+#[test]
+fn an_early_message_and_the_way_back() {
+    use crate::cmd::Cmd;
+    let mut s = screen("main", (1000.0, 600.0), false).unwrap();
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let id = s.app.cur.clone();
+    let made = |a: &super::App, r: std::ops::Range<usize>| -> Vec<crate::model::Msg> {
+        let one = |i: usize| crate::model::Msg { id: format!("n{i}").into(), text: format!("number {i}"), ..a.mine() };
+        r.map(one).collect()
+    };
+    let grant = |s: &mut super::Screen| {
+        // What was asked for meanwhile waits for the new picture.
+        s.stage.ui.stale = true;
+        for ask in std::mem::take(&mut s.app.asks) {
+            s.stage.ui.grant(ask, &mut s.app, 0.0);
+        }
+        s.show();
+    };
+    let put = |s: &mut super::Screen, r: std::ops::Range<usize>, later: bool| {
+        let msgs = made(&s.app, r);
+        let c = s.app.chat_mut(&id);
+        (c.msgs, c.more, c.later, c.asked) = (msgs, true, later, false);
+        s.app.arrive(&id);
+        grant(s);
+    };
+    let at = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect(what)].rect;
+    let inside = |s: &super::Screen, what: &str| {
+        let (l, m) = (at(s, "[id=messages]"), at(s, what));
+        m.y >= l.y - 1.0 && m.bottom() <= l.bottom() + 1.0
+    };
+    let wheel = |s: &mut super::Screen, by: f32| {
+        assert!(s.stage.point(&mut s.app, "[id=messages]"));
+        s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, by), false));
+        s.show();
+    };
+    put(&mut s, 900..1000, false);
+    assert!(inside(&s, "[id=m-n999]"));
+
+    sent.borrow_mut().clear();
+    s.app.jump(&mut warble_ui::Cx::default(), &id, &"n25".into());
+    assert!(matches!(&sent.borrow()[..], [Cmd::Around { .. }]));
+    put(&mut s, 0..240, true);
+    assert!(inside(&s, "[id=m-n25]"), "it goes to the message itself");
+    assert!(s.app.hit.is_some());
+
+    // The end of what is loaded isn't the end of the chat.
+    sent.borrow_mut().clear();
+    wheel(&mut s, 50_000.0);
+    assert!(matches!(&sent.borrow()[..], [Cmd::Newer(_)]));
+    assert!(inside(&s, "[id=m-n239]"));
+    let was = at(&s, "[id=m-n239]").y;
+    put(&mut s, 0..300, true);
+    assert!((at(&s, "[id=m-n239]").y - was).abs() < 1.0, "nothing moves under the eyes");
+
+    // The button leads to the newest message.
+    sent.borrow_mut().clear();
+    assert!(s.click(".latest"));
+    assert!(matches!(&sent.borrow()[..], [Cmd::Newest(_)]));
+    put(&mut s, 900..1000, false);
+    assert!(inside(&s, "[id=m-n999]"));
+    assert!(s.stage.find(".latest").is_none());
+    put(&mut s, 900..1001, false);
+    assert!(inside(&s, "[id=m-n1000]"), "it follows along again");
+}
+
+/// Leaving the end of a chat changes the screen around it at once, before anything has moved.
+#[test]
+fn a_jump_from_the_end_gets_there() {
+    use warble_ui::Ask;
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    let id = s.app.cur.clone();
+    let one = s.app.chat(&id).unwrap().msgs.iter().find(|m| m.notice.is_none() && m.files.is_empty()).unwrap().clone();
+    let msg = |n: usize| crate::model::Msg { id: format!("n{n}").into(), re: None, reactions: vec![], ..one.clone() };
+    s.app.chat_mut(&id).msgs = (0..100).map(msg).collect();
+    s.stage.ui.grant(Ask::ScrollEnd("messages".into()), &mut s.app, 0.0);
+    s.show();
+    let view = s.view;
+    s.stage.ui.stale = true;
+    s.stage.ui.grant(Ask::ScrollTo("m-n40".into()), &mut s.app, 1.0);
+    for _ in 0..2 {
+        s.stage.ui.show(view(&s.app), 1.0);
+        s.app.far = 1;
+    }
+    let there = |s: &super::Screen| {
+        let rect = |what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect(what)].rect;
+        let (l, m) = (rect("[id=messages]"), rect("[id=m-n40]"));
+        assert!((l.center().y - m.center().y).abs() < 20.0, "{l:?} {m:?}");
+    };
+    s.stage.ui.frame(2.0);
+    there(&s);
+    // It also stays there when everything around it gets longer, as when pictures arrive.
+    for (from, to) in [(0, 20), (20, 40), (41, 60)] {
+        for m in &mut s.app.chat_mut(&id).msgs[from..to] {
+            m.text = "one line\n".repeat(30);
+        }
+        s.show();
+        there(&s);
+    }
+    // The settings take the place of the chat for a while.
+    s.app.settings("profile");
+    s.app.asks.clear();
+    s.show();
+    assert!(s.stage.find("[id=messages]").is_none());
+    s.app.view = crate::app::View::App;
+    s.show();
+    there(&s);
+    // Whoever scrolls on is free again.
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 900.0), false));
+    s.show();
+    assert!(s.stage.ui.tree.nodes[s.stage.find("[id=m-n40]").unwrap()].rect.y < 0.0);
+}
+
+/// The qualities of a stream in a window of its own are in that window, however small it is.
+#[test]
+fn a_menu_opens_where_its_button_is() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("popped", (440.0, 248.0), false).unwrap();
+    s.stage.ui.name = "pop bob".into();
+    assert!(s.click("[aria-label=Quality]"));
+    assert_eq!(s.app.menu.as_ref().map(|m| &*m.win), Some("pop bob"));
+    assert!(crate::view::menus(&s.app, "main").is_none());
+    let i = s.stage.find("[id=menu]").unwrap();
+    let r = s.stage.ui.tree.nodes[i].rect;
+    assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 440.0 && r.y + r.h <= 248.0, "{r:?}");
+    s.key(Press { key: Key::Escape, plain: None, mods: Mods::default(), repeat: false, text: None });
+    assert!(s.app.menu.is_none());
+}
+
+/// The arrow keys go from one picture of a chat to the next.
+#[test]
+fn pictures_in_a_row() {
+    use crate::dialog::Dlg;
+    use crate::model::Att;
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("image", SIZE, false).unwrap();
+    let press = |s: &mut super::Screen, key| {
+        s.key(Press { key, plain: None, mods: Mods::default(), repeat: false, text: None });
+        let Some(Dlg::Image { msg, at, .. }) = &s.app.dlg else { panic!("it was closed") };
+        (msg.clone(), *at)
+    };
+    let mut more = s.app.chat("owls").unwrap().msg("o9").unwrap().clone();
+    more.files.push(more.files[0].clone());
+    more.id = "o99".into();
+    s.app.chat_mut("owls").msgs.push(more);
+    s.show();
+    let c = s.app.chat("owls").unwrap();
+    let all: Vec<_> = c
+        .msgs
+        .iter()
+        .flat_map(|m| (0..m.files.len()).map(move |i| (m, i)))
+        .filter(|(m, i)| matches!(&m.files[*i], Att::Picture(f) if f.picture.is_some()))
+        .map(|(m, i)| (m.id.clone(), i))
+        .collect();
+    assert!(all.len() > 1);
+    for _ in 0..all.len() {
+        press(&mut s, Key::Left);
+    }
+    assert_eq!(press(&mut s, Key::Left), all[0]);
+    for x in &all[1..] {
+        assert_eq!(press(&mut s, Key::Right), *x);
+    }
+    assert_eq!(press(&mut s, Key::Right), *all.last().unwrap(), "it stays at the last one");
+    // The arrows at the edges do the same. They keep their place, and the one that turns grey leaves the keys alone.
+    let place = |s: &super::Screen, what: &str| {
+        let i = s.stage.find(&format!("[aria-label={what}]")).unwrap();
+        s.stage.ui.tree.nodes[i].rect
+    };
+    let was = (place(&s, "Previous picture"), place(&s, "Next picture"));
+    assert!(was.0.x < 20.0 && was.1.x + was.1.w > SIZE.0 - 20.0, "{was:?}");
+    for _ in 1..all.len() {
+        assert!(s.click("[aria-label=Previous picture]"));
+        assert_eq!((place(&s, "Previous picture"), place(&s, "Next picture")), was);
+    }
+    assert_eq!(press(&mut s, Key::Left), all[0]);
+    assert_eq!(press(&mut s, Key::Right), all[1], "the keys go on");
+}
+
+/// What turns while something loads takes few frames, and nothing else may keep the screen busy.
+#[test]
+fn a_wheel_turns_quietly() {
+    let mut s = screen("waitadm", SIZE, false).unwrap();
+    s.show();
+    let now = s.stage.now;
+    let next = s.stage.ui.due(now).unwrap() - now;
+    assert!((0.02..0.05).contains(&next), "{next}");
+    s.stage.ui.weak = true;
+    assert!(s.stage.ui.due(now).unwrap() - now > 0.05);
+}
+
+/// Leaving full screen leads to where the stream was before the double click, though its first click already did something.
+#[test]
+fn a_double_click_is_not_a_click_first() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let two: Vec<_> = ["bob", "erin"].map(Into::into).into();
+    (s.app.watch, s.app.panel) = (two, true);
+    s.app.set_wide(true);
+    s.show();
+    assert!(s.stage.point(&mut s.app, ".vid"));
+    for n in 1..=2 {
+        for e in [warble_ui::Event::Down(warble_ui::Button::Left, n), warble_ui::Event::Up(warble_ui::Button::Left)] {
+            s.stage.event(&mut s.app, e);
+        }
+        assert_eq!(s.app.large.is_some(), n == 1);
+        // It doesn't have to be drawn in between.
+    }
+    assert!(s.app.full.is_some() && s.app.wide);
 }

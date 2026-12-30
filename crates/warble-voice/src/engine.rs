@@ -64,8 +64,10 @@ pub enum News {
     },
     /// The system doesn't let the app use the microphone, or does again.
     Blocked(bool),
-    /// They talk, but nobody hears it.
-    TalksMuted,
+    /// There is a microphone, but it can't be opened, or can again.
+    Fails(bool),
+    /// They talk, but nobody hears it, or they have stopped.
+    TalksMuted(bool),
 }
 
 enum Msg {
@@ -76,6 +78,8 @@ enum Msg {
     Play(Sound),
     Stop(Sound),
     Look,
+    /// A longer sound goes on after a pause.
+    Go,
     /// A device stopped working.
     Broken {
         mic: bool,
@@ -202,9 +206,11 @@ impl Voice {
 
     /// Plays something longer, such as a file.
     pub fn feed(&self) -> Feed {
-        let f = self.s.mixer.feed(1.0);
         self.send(Msg::Look);
-        f
+        let to = self.to.clone();
+        self.s.mixer.feed(1.0).waking(move || {
+            let _ = to.send(Msg::Go);
+        })
     }
 
     pub fn mixer(&self) -> &Mixer {
@@ -241,11 +247,20 @@ struct Keeper {
     needed: Instant,
     rings: Vec<(Sound, Instant)>,
     blocked: bool,
+    /// How often in a row the microphone couldn't be opened.
+    failed: u8,
+    /// How often the others were told that it is quiet since there was a microphone.
+    quiet: u8,
     used: [Used; 2],
+    /// It is the device itself and not the system's stand-in, so it doesn't follow when the system picks another one.
+    fixed: [bool; 2],
     /// The system moved on to another microphone or other speakers by itself.
     moved: [bool; 2],
     others: Others,
 }
+
+/// A microphone that can't be opened this often in a row is worth a word.
+const FAILS: u8 = 3;
 
 /// The microphone or the speakers that are in use.
 #[derive(Default)]
@@ -307,6 +322,9 @@ impl Keeper {
             needed: Instant::now(),
             rings: vec![],
             blocked: false,
+            failed: 0,
+            quiet: 2,
+            fixed: [false; 2],
             used: Default::default(),
             moved: [false; 2],
             others: Others::new(keep),
@@ -336,6 +354,7 @@ impl Keeper {
             Msg::Set(set) => {
                 if set.mic != self.set.mic {
                     (self.mic, self.used[0]) = (None, Used::default());
+                    self.set_failing(false);
                 }
                 if set.speakers != self.set.speakers {
                     (self.speakers, self.used[1]) = (None, Used::default());
@@ -363,6 +382,7 @@ impl Keeper {
             }
             Msg::Stop(s) => self.rings.retain(|(r, _)| *r != s),
             Msg::Look => self.looked = None,
+            Msg::Go => self.retry = None,
             Msg::Moved { mic } => (self.moved[usize::from(!mic)], self.looked) = (true, None),
             Msg::Broken { mic, denied } => {
                 if mic {
@@ -385,6 +405,14 @@ impl Keeper {
         }
     }
 
+    fn set_failing(&mut self, yes: bool) {
+        let was = self.failed >= FAILS;
+        self.failed = if yes { self.failed.saturating_add(1) } else { 0 };
+        if was != (self.failed >= FAILS) {
+            self.tell(News::Fails(!was));
+        }
+    }
+
     fn keep_going(&mut self) {
         for (s, at) in &mut self.rings {
             if s.again().is_some_and(|a| at.elapsed().as_secs_f32() > a) {
@@ -396,7 +424,8 @@ impl Keeper {
         if active || self.in_call || self.s.mixer.has_clips() || !self.rings.is_empty() {
             self.needed = Instant::now();
         }
-        if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(if active { 3 } else { 30 })) {
+        let often = active || self.in_call;
+        if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(if often { 3 } else { 30 })) {
             self.look();
         }
         self.s.mixer.set(self.set.volume, self.s.deaf.load(Ordering::Relaxed));
@@ -410,7 +439,16 @@ impl Keeper {
                 self.open_speakers();
             }
         }
-        if !active && self.mic.take().is_some() {
+        if !active {
+            self.mic = None;
+            self.set_failing(false);
+        }
+        if self.mic.is_some() {
+            self.quiet = 0;
+        } else if self.quiet < 2 {
+            // Nothing else says that it is quiet now, least of all a microphone that was pulled out. The second time is
+            // for a sound that was still on its way.
+            self.quiet += 1;
             self.s.level.store(0, Ordering::Relaxed);
             self.s.open.store(false, Ordering::Relaxed);
         }
@@ -433,6 +471,19 @@ impl Keeper {
             names = card::all(&self.host);
         }
         if names != self.names {
+            tracing::debug!("there are {} microphones and {} speakers now", names.0.len(), names.1.len());
+            // Windows says nothing to those who use a device that was switched off, and there is only silence.
+            let is_gone = |now: &str, old: &[String], new: &[String]| {
+                let has = |l: &[String]| l.iter().any(|d| d == now);
+                has(old) && !has(new)
+            };
+            if self.mic.as_ref().is_some_and(|m| is_gone(&m.name, &self.names.0, &names.0)) {
+                tracing::debug!("the microphone in use is gone");
+                (self.mic, self.retry) = (None, None);
+            }
+            if self.speakers.as_ref().is_some_and(|p| is_gone(&p.name, &self.names.1, &names.1)) {
+                (self.speakers, self.retry) = (None, None);
+            }
             self.tell(News::Devices { mics: names.0.clone(), speakers: names.1.clone() });
             self.names = names;
         }
@@ -444,6 +495,13 @@ impl Keeper {
             self.speakers = None;
         }
         for (i, mic) in [true, false].into_iter().enumerate() {
+            let used = if mic { self.mic.as_ref().map(|m| &m.name) } else { self.speakers.as_ref().map(|p| &p.name) };
+            if self.fixed[i]
+                && let Some(used) = used
+                && card::find(&self.host, "", mic).is_some_and(|d| card::name(&d) != *used)
+            {
+                if mic { self.mic = None } else { self.speakers = None }
+            }
             if std::mem::take(&mut self.moved[i])
                 && let Some(d) = card::find(&self.host, "", mic)
             {
@@ -455,6 +513,12 @@ impl Keeper {
     fn note(&mut self, mic: bool, now: &str) {
         let (want, all) = if mic { (&self.set.mic, &self.names.0) } else { (&self.set.speakers, &self.names.1) };
         if let Some(n) = self.used[usize::from(!mic)].note(mic, want, all, now) {
+            let what = if mic { "microphone" } else { "speakers" };
+            match &n {
+                News::Unplugged { now, .. } if now.is_empty() => tracing::info!("there is no {what} left"),
+                News::Unplugged { .. } => tracing::info!("another {what} has to do for the one that is gone"),
+                _ => tracing::info!("the {what} is back"),
+            }
             self.tell(n);
         }
     }
@@ -462,7 +526,7 @@ impl Keeper {
     fn trouble(&self, mic: bool) -> card::Trouble {
         let back = self.back.clone();
         Box::new(move |e| {
-            let denied = e.kind() == cpal::ErrorKind::PermissionDenied;
+            let denied = card::denied(&e);
             if matches!(
                 e.kind(),
                 cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged
@@ -481,25 +545,44 @@ impl Keeper {
     fn open_mic(&mut self) {
         let Some(d) = card::find(&self.host, &self.set.mic, true) else {
             self.note(true, "");
+            self.set_failing(false);
             self.retry = Some(Instant::now() + Duration::from_secs(2));
             return;
         };
-        // Half a second of what the speakers play.
-        let (tx, rx) = rtrb::RingBuffer::new(UNIT * 50);
-        *self.heard.lock().expect("nobody panics here") = Some(tx);
-        let mut ear = Ear::new(self.s.clone(), rx);
-        match card::listen(&d, move |unit| ear.hear(unit), self.trouble(true)) {
+        let mut got = self.listen(&d);
+        self.fixed[0] = false;
+        if let Err(e) = &got
+            && !card::denied(e)
+            && card::name(&d) != self.set.mic
+            && let Some(d) = card::itself(&self.host, true)
+        {
+            tracing::debug!("the microphone itself has to do: {e}");
+            (got, self.fixed[0]) = (self.listen(&d), true);
+        }
+        match got {
             Ok(l) => {
+                tracing::debug!("the microphone listens");
                 self.set_blocked(false);
+                self.set_failing(false);
                 self.note(true, &l.name);
                 self.mic = Some(l);
             }
             Err(e) => {
                 tracing::debug!("no microphone: {e}");
-                self.set_blocked(e.kind() == cpal::ErrorKind::PermissionDenied);
+                let denied = card::denied(&e);
+                self.set_blocked(denied);
+                self.set_failing(!denied);
                 self.retry = Some(Instant::now() + Duration::from_secs(2));
             }
         }
+    }
+
+    fn listen(&self, d: &cpal::Device) -> Result<Listening, cpal::Error> {
+        // Half a second of what the speakers play.
+        let (tx, rx) = rtrb::RingBuffer::new(UNIT * 50);
+        *self.heard.lock().expect("nobody panics here") = Some(tx);
+        let mut ear = Ear::new(self.s.clone(), rx);
+        card::listen(d, move |unit| ear.hear(unit), self.trouble(true))
     }
 
     fn open_speakers(&mut self) {
@@ -508,6 +591,28 @@ impl Keeper {
             self.retry = Some(Instant::now() + Duration::from_secs(2));
             return;
         };
+        let mut got = self.play(&d);
+        self.fixed[1] = false;
+        if let Err(e) = &got
+            && card::name(&d) != self.set.speakers
+            && let Some(d) = card::itself(&self.host, false)
+        {
+            tracing::debug!("the speakers themselves have to do: {e}");
+            (got, self.fixed[1]) = (self.play(&d), true);
+        }
+        match got {
+            Ok(p) => {
+                self.note(false, &p.name);
+                self.speakers = Some(p);
+            }
+            Err(e) => {
+                tracing::debug!("no speakers: {e}");
+                self.retry = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+    }
+
+    fn play(&self, d: &cpal::Device) -> Result<Speakers, cpal::Error> {
         let (s, heard) = (self.s.clone(), self.heard.clone());
         let mix = move |bit: &mut [f32]| {
             let line = s.line();
@@ -518,16 +623,7 @@ impl Keeper {
                 }
             }
         };
-        match card::play(&d, mix, self.trouble(false)) {
-            Ok(p) => {
-                self.note(false, &p.name);
-                self.speakers = Some(p);
-            }
-            Err(e) => {
-                tracing::debug!("no speakers: {e}");
-                self.retry = Some(Instant::now() + Duration::from_secs(2));
-            }
-        }
+        card::play(d, mix, self.trouble(false))
     }
 }
 
@@ -542,8 +638,7 @@ struct Ear {
     /// Counts all units, also those nobody hears, so that the others know how long a pause was.
     unit: u32,
     loop_back: Option<Feed>,
-    muted_for: u32,
-    told: Option<Instant>,
+    wasted: Wasted,
 }
 
 impl Ear {
@@ -560,8 +655,7 @@ impl Ear {
             to_room: false,
             unit: 0,
             loop_back: None,
-            muted_for: 0,
-            told: None,
+            wasted: Wasted::default(),
         }
     }
 
@@ -585,7 +679,9 @@ impl Ear {
 
         let line = self.s.line();
         let muted = on(&self.s.mute);
-        self.warn(muted && line.is_some() && !set.push && self.mic.speech);
+        if let Some(yes) = self.wasted.hear(muted && line.is_some() && !set.push, self.mic.speech) {
+            let _ = self.s.news.send(News::TalksMuted(yes));
+        }
         let open = gate != Gate::Shut && !muted && line.is_some();
         self.s.open.store(open, Ordering::Relaxed);
         let Some(line) = line else { return };
@@ -629,15 +725,34 @@ impl Ear {
         let both: Vec<f32> = if ch == 2 { pcm.to_vec() } else { pcm.iter().flat_map(|s| [*s, *s]).collect() };
         f.push(&both);
     }
+}
 
-    /// Says so when someone has talked for a while without being heard.
-    fn warn(&mut self, wasted: bool) {
-        self.muted_for = if wasted { self.muted_for + 1 } else { self.muted_for.saturating_sub(1) };
-        if self.muted_for > 60 && self.told.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
-            self.told = Some(Instant::now());
-            self.muted_for = 0;
-            let _ = self.s.news.send(News::TalksMuted);
+/// Notices when someone talks for a while without being heard.
+#[derive(Default)]
+struct Wasted {
+    talked: u32,
+    quiet: u32,
+    told: bool,
+}
+
+impl Wasted {
+    /// How much speech it takes, and how long it has to be quiet after that, in pieces of 10 ms.
+    const TALK: u32 = 60;
+    const REST: u32 = 150;
+
+    /// Takes the next 10 ms. Says when it begins and when it is over.
+    fn hear(&mut self, muted: bool, speech: bool) -> Option<bool> {
+        if muted && speech {
+            (self.talked, self.quiet) = (self.talked + 1, 0);
+        } else {
+            (self.talked, self.quiet) = (self.talked.saturating_sub(1), self.quiet.saturating_add(1));
         }
+        let told = if self.told { muted && self.quiet < Self::REST } else { self.talked > Self::TALK };
+        if told != self.told {
+            (self.talked, self.told) = (0, told);
+            return Some(told);
+        }
+        None
     }
 }
 
@@ -665,6 +780,21 @@ mod tests {
     use super::*;
     use crate::codec::Level;
     use crate::codec::tests::{hum, power};
+
+    #[test]
+    fn the_reminder_of_being_muted_ends() {
+        let mut w = Wasted::default();
+        let mut run =
+            |n: u32, muted: bool, speech: bool| -> Vec<bool> { (0..n).filter_map(|_| w.hear(muted, speech)).collect() };
+        assert!(run(40, true, true).is_empty(), "a cough is nothing");
+        assert_eq!(run(40, true, true), [true]);
+        // A break between two sentences isn't the end.
+        assert!(run(100, true, false).is_empty() && run(300, true, true).is_empty());
+        assert_eq!(run(1000, true, false), [false]);
+        assert_eq!(run(100, true, true), [true]);
+        assert_eq!(run(1, false, true), [false], "they are heard again");
+        assert!(run(1000, false, true).is_empty());
+    }
 
     /// Hands everything that is sent straight to a second mixer.
     struct Wire(Mixer);

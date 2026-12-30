@@ -12,10 +12,12 @@ use warble_net::Here;
 use warble_sync::log::{Moment, Profile};
 use warble_sync::members::{Act, Did, Icon, Kind, Role};
 use warble_sync::room::Room;
+use warble_sync::store::Op;
 
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
-use crate::node::{Node, clock, cx};
+use crate::node::{Node, Place, clock, cx};
+use crate::own::CODE_SAVED;
 use crate::papers::{VERSION, Version};
 use crate::wire::{Beat, Signal};
 
@@ -24,6 +26,8 @@ const DAY: i64 = 86_400_000;
 
 /// Someone counts as online for this long after the last sign of them.
 const AROUND: Duration = Duration::from_secs(70);
+/// A clock that is off by less than this wasn't set, but only ran a little slower or faster.
+const MOVED: i64 = 2000;
 pub const BEAT: Duration = Duration::from_secs(30);
 
 /// What this device knows of another one since it started.
@@ -41,7 +45,7 @@ pub struct Heard {
     /// The link is new, so every room starts over with it.
     pub again: bool,
     /// The link ended without a goodbye.
-    pub lost: bool,
+    pub lost: Option<Instant>,
     pub status: String,
     pub score: u32,
     pub version: Version,
@@ -50,7 +54,7 @@ pub struct Heard {
 impl Node {
     pub fn on_heard(&mut self, d: &Hash) {
         let h = self.heard.entry(*d).or_default();
-        (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, false);
+        (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, None);
     }
 
     // ---- beats ----
@@ -58,34 +62,42 @@ impl Node {
     /// Tells every room that this device is here, and what it does.
     pub fn beat(&mut self) {
         self.beat_due = Some(Instant::now() + BEAT);
-        let status = self.status().map(|(t, _)| t).unwrap_or_default();
-        let news = self.calls.news.take();
-        let score = self.host_score();
-        self.calls.told = score;
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let beat = Beat {
-                time: clock(),
-                bye: false,
-                status: status.clone(),
-                voice: self.my_voice(&id),
-                open: self.ladder.open,
-                relays: self.relay_specs(),
-                host: self.hosting(&id),
-                score,
-                version: VERSION,
-                notice: self.papers.notice(),
-            };
-            // Who is in voice is told at once and signed. The rest only shares the room's key.
-            self.signal(&id, &Signal::Beat(beat), news == Some(id));
+            self.beat_in(&id, false);
             self.tell_far(&id);
         }
+    }
+
+    /// Tells one room. One that is signed says for certain who it is from, but it is a lot of work for everyone.
+    pub fn beat_in(&mut self, room: &Hash, signed: bool) {
+        self.calls.told = self.host_score();
+        let beat = Beat {
+            time: clock(),
+            bye: false,
+            status: self.status().map(|(t, _)| t).unwrap_or_default(),
+            voice: self.my_voice(room),
+            open: self.ladder.open,
+            relays: self.relay_specs(),
+            host: self.hosting(room),
+            score: self.calls.told,
+            version: VERSION,
+            notice: self.papers.notice(),
+        };
+        self.signal(room, &Signal::Beat(beat), signed);
     }
 
     pub fn beat_soon(&mut self) {
         self.beat_due = Some(Instant::now());
     }
 
-    pub fn on_beat(&mut self, room: &Hash, from: Hash, b: Beat) -> Res {
+    pub fn on_beat(&mut self, room: &Hash, from: Hash, b: Beat, signed: bool) -> Res {
+        // Beats may take different ways, and one that was overtaken says what is no longer so. How long that can take has
+        // a limit, because their clock may have been set back. A signature counts in any case, because the time in a beat
+        // without one can be made up by any member.
+        let late = |(o, t): &(Beat, Instant)| (1..10_000).contains(&(o.time - b.time)) && t.elapsed() < AROUND;
+        if !signed && self.places.get(room).and_then(|p| p.beats.get(&from)).is_some_and(late) {
+            return Ok(());
+        }
         let who = self.known.get(&from).map(|k| k.person);
         let now = clock();
         let h = self.heard.entry(from).or_default();
@@ -118,10 +130,12 @@ impl Node {
     }
 
     pub fn people_tick(&mut self) -> Res {
+        self.note_machine();
         // Whoever hasn't been heard from drops off.
         let gone: Vec<Hash> =
             self.sent_people.iter().filter(|(w, v)| v.online != self.is_online(w)).map(|(w, _)| *w).collect();
         self.dirty.people.extend(gone);
+        self.dirty.me |= self.own_near() != self.sent_near;
         if let Some((_, Some(until))) = self.status()
             && until <= clock()
         {
@@ -132,7 +146,8 @@ impl Node {
         for (id, p) in &mut self.places {
             let n = p.beats.len();
             p.beats.retain(|_, (_, t)| t.elapsed() < AROUND);
-            if p.beats.len() != n {
+            // Whoever seems to be in voice may turn out to be gone without a word from anyone.
+            if p.beats.len() != n || p.beats.values().any(|(b, _)| b.voice.is_some()) {
                 self.dirty.rooms.insert(*id);
             }
             p.far.retain(|_, (_, t)| t.elapsed() < AROUND);
@@ -150,6 +165,36 @@ impl Node {
     }
 
     // ---- the clock ----
+
+    /// How many milliseconds ago something was written. The clock of whoever wrote it may be off, and once their device
+    /// was heard from, it is known by how much.
+    pub fn age(&self, op: &Op) -> i64 {
+        let off = self.heard.get(&op.link.by).and_then(|h| h.clock);
+        off.map_or(self.now, |off| clock() + off) - op.link.at.ms
+    }
+
+    /// Looks whether this computer's clock was set to another time since the last look.
+    pub fn look_at_clock(&mut self) -> Res {
+        let c = clock();
+        let (was, since) = std::mem::replace(&mut self.clock_was, (c, Instant::now()));
+        let by = c - was - i64::try_from(since.elapsed().as_millis()).unwrap_or(0);
+        if by.abs() > MOVED {
+            // What is known of the friends' clocks is how far they are from this one. A computer that was asleep looks
+            // the same as one whose clock was set ahead, so then they have to be heard from again.
+            self.heard.values_mut().for_each(|h| h.clock = h.clock.filter(|_| by < 0).map(|c| c - by));
+        }
+        let was = std::mem::replace(&mut self.now, c + self.shift);
+        if self.now < was - MOVED {
+            self.next_show = None;
+            self.dirty.chats.extend(self.places.keys());
+            self.store.keep_shown(was, self.now)?;
+            for id in self.places.keys().copied().collect::<Vec<_>>() {
+                let p = self.places.get_mut(&id).expect("it was there a moment ago");
+                p.room.clock_went_back(cx!(self))?;
+            }
+        }
+        Ok(())
+    }
 
     /// Compares this PC's clock with the friends', one of each person.
     fn check_clock(&mut self) {
@@ -200,7 +245,12 @@ impl Node {
             return Some(Profile { name: m.name, face: m.face, nick: false });
         }
         let known = self.places.values().find_map(|p| p.room.own_profile(who));
-        known.cloned().or_else(|| self.doors.names.get(who).cloned()).or_else(|| self.bot_profile(who))
+        let known = known.cloned().or_else(|| self.doors.names.get(who).cloned()).or_else(|| self.bot_profile(who));
+        // Someone who just reset their identity is called what they were called before, until they say otherwise.
+        known.or_else(|| {
+            let was = |p: &Place| p.room.list().resets.iter().find(|(_, new)| *new == who).map(|(old, _)| *old);
+            self.profile(&self.places.values().find_map(was)?, None)
+        })
     }
 
     pub fn name_of(&self, who: &Hash) -> String {
@@ -230,7 +280,7 @@ impl Node {
         let p = self.profile(who, None);
         let mut v = PersonView {
             id: *who,
-            name: self.name_of(who),
+            name: p.as_ref().map(|p| clean(&p.name, 32)).unwrap_or_default(),
             face: p.map_or(Icon::Letter, |p| p.face),
             online: self.is_online(who),
             seen: self.store.get(&format!("seen {}", who.hex())).ok().flatten().unwrap_or(0),
@@ -251,7 +301,7 @@ impl Node {
             if let Some(l) = self.net.link(d) {
                 v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
             } else if matches!(v.reach, Reach::Not | Reach::Lost) && v.online {
-                let lost = if self.heard.get(d).is_some_and(|h| h.lost) { Reach::Lost } else { Reach::Not };
+                let lost = if self.heard.get(d).is_some_and(|h| h.lost.is_some()) { Reach::Lost } else { Reach::Not };
                 v.reach = self.via(d).map_or(lost, |(who, ms)| Reach::Via(who, ms));
             }
             if self.is_near(d)
@@ -324,12 +374,24 @@ impl Node {
                 cards.extend(m.devices.iter().map(|(d, c)| (*d, c.clone())));
             }
         }
-        let devices = cards.iter().map(|(d, c)| DeviceView {
-            id: *d,
-            name: c.name.clone(),
-            system: c.system.clone(),
-            seen: if *d == self.me.device || self.is_near(d) { clock() } else { self.device_seen(d).unwrap_or(c.made) },
-            here: *d == self.me.device,
+        let near = self.own_near();
+        let devices = cards.iter().map(|(d, c)| {
+            let here = (*d == self.me.device).then(|| (self.machine.name.clone(), self.machine.system.clone()));
+            // Cards from earlier versions say it themselves.
+            let (name, system) =
+                here.or_else(|| self.machine_of(d)).unwrap_or_else(|| (c.name.clone(), c.system.clone()));
+            DeviceView {
+                id: *d,
+                name: clean(&name, 60),
+                system: clean(&system, 60),
+                online: near.contains(d) || *d == self.me.device,
+                seen: if near.contains(d) || *d == self.me.device {
+                    clock()
+                } else {
+                    self.device_seen(d).unwrap_or(c.made)
+                },
+                here: *d == self.me.device,
+            }
         });
         let status = self.status();
         MeView {
@@ -340,10 +402,22 @@ impl Node {
             until: status.as_ref().and_then(|s| s.1),
             status: status.map(|s| s.0).unwrap_or_default(),
             safe: if self.account.bot.is_some() { Safe::Open } else { self.kept.safe() },
+            code_saved: self.is_code_saved(),
             devices: devices.collect(),
             holds: self.keeps.get("holds"),
             bot: self.account.bot,
         }
+    }
+
+    /// Whether this person has their recovery code on paper. The device that made it notes that for the others.
+    pub fn is_code_saved(&self) -> bool {
+        self.account.bot.is_some() || self.kept.safe() != Safe::Unsaved && self.keeps.get(CODE_SAVED).unwrap_or(false)
+    }
+
+    /// Which other devices of this person are there right now.
+    pub fn own_near(&self) -> BTreeSet<Hash> {
+        let own = self.known.iter().filter(|(d, k)| k.person == self.me.id && **d != self.me.device);
+        own.map(|(d, _)| *d).filter(|d| self.is_near(d)).collect()
     }
 
     fn device_seen(&self, d: &Hash) -> Option<i64> {
@@ -370,17 +444,22 @@ impl Node {
     }
 
     pub fn on_list(&mut self, id: &Hash) -> Res {
+        if self.heed_removals(id)? {
+            return Ok(());
+        }
         if *id == self.account.own {
             self.after_own_list()?;
         }
         let Some(p) = self.places.get_mut(id) else { return Ok(()) };
+        // This person's devices are shown from all rooms together.
+        self.dirty.me = true;
         let list = p.room.list().clone();
         let from = std::mem::replace(&mut p.events, list.events.len()).min(list.events.len());
         let direct = p.is_direct();
         for e in &list.events[from..] {
             match &e.did {
                 // A reset counts everywhere this person is known, so it is passed on.
-                Did::Reset { old, new: _ } => self.pass_reset_on(id, old)?,
+                Did::Reset { old, new } => self.pass_reset_on(id, old, new)?,
                 Did::Removed { who, .. } => self.after_removal(id, who)?,
                 Did::Unlocked { who, .. } if *who == self.me.id => {
                     let cx = cx!(self);
@@ -401,7 +480,17 @@ impl Node {
         Ok(())
     }
 
-    fn pass_reset_on(&mut self, from: &Hash, old: &Hash) -> Res {
+    fn pass_reset_on(&mut self, from: &Hash, old: &Hash, new: &Hash) -> Res {
+        self.treat_alike(old, new)?;
+        if self.places[from].is_direct() && *old != self.me.id {
+            // The chat with them goes on, and so does what was being written there.
+            if let Some((_, text, re)) = self.store.drafts()?.into_iter().find(|(c, ..)| c == old) {
+                self.store.set_draft(new, &text, re.as_ref())?;
+                self.store.set_draft(old, "", None)?;
+            }
+            self.tell(Event::Renewed { old: *old, new: *new });
+            self.dirty.chats.insert(*from);
+        }
         let Some(change) = self.places[from].room.members().reset_of(old).cloned() else { return Ok(()) };
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let l = self.places[&id].room.list();
@@ -413,12 +502,36 @@ impl Node {
         self.keep::<bool>(&format!("verified/{}", old.hex()), None)
     }
 
+    /// Someone with a new recovery code is still the same person, so whatever was set for them goes on. What was set for
+    /// the new one since then stays.
+    fn treat_alike(&mut self, old: &Hash, new: &Hash) -> Res {
+        let block = |w: &Hash| format!("block/{}", w.hex());
+        if self.keeps.get(&block(old)) == Some(true) && !self.keeps.was_set(&block(new)) {
+            self.keep(&block(new), Some(&true))?;
+        }
+        let name = |what: &str, w: &Hash| format!("{what} {}", w.hex());
+        if let Some(percent) = self.store.get::<u32>(&name("volume", old))?
+            && self.store.get::<u32>(&name("volume", new))?.is_none()
+        {
+            self.store.set(&name("volume", new), &percent)?;
+            self.hub.volume(new, percent);
+        }
+        if let Some(yes) = self.store.get::<bool>(&name("hush", old))?
+            && self.store.get::<bool>(&name("hush", new))?.is_none()
+        {
+            self.store.set(&name("hush", new), &yes)?;
+            self.hub.hush(new, yes || self.is_blocked(new));
+        }
+        self.dirty.people.insert(*new);
+        Ok(())
+    }
+
     pub fn on_signal(&mut self, room: &Hash, from: Hash, s: Signal, signed: bool) -> Res {
         let Some(who) = self.known.get(&from).map(|k| k.person) else { return Ok(()) };
         match s {
             Signal::Beat(b) => {
                 // A device in voice says so with its name on it. Later updates only repeat it.
-                self.on_beat(room, from, b)
+                self.on_beat(room, from, b, signed)
             }
             Signal::Commands { about, list } if signed => self.on_commands(&who, about, list),
             Signal::Move { who: whom, side } if signed => self.on_moved(room, &who, &whom, side),
@@ -462,9 +575,7 @@ impl Node {
         }
         self.keep_dm(who)?;
         self.spread_profile(Some(&id))?;
-        if self.keeps.get::<Hash>("holds").is_some() {
-            self.tell_holder()?;
-        }
+        self.tell_holder_to(&id)?;
         Ok(id)
     }
 

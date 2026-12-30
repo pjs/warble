@@ -5,7 +5,7 @@
 
 use warble_ui::{Ask, Cx, Key};
 
-use crate::app::{App, Choose, EmojiFor, Form, Net, dm};
+use crate::app::{App, Choose, EmojiFor, Form, Net, SHOWN, dm};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Search};
 use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Wait};
@@ -221,7 +221,7 @@ impl App {
     // ---- sending ----
 
     /// A message from you that is written now.
-    fn mine(&self) -> Msg {
+    pub(crate) fn mine(&self) -> Msg {
         Msg { who: ME.into(), at: self.clock, ..Msg::default() }
     }
 
@@ -297,6 +297,7 @@ impl App {
         self.caret = 0;
         self.sel = false;
         self.far = 0;
+        self.newest(&id);
         c.focus("composer");
         c.ask(Ask::ScrollEnd("messages".into()));
     }
@@ -438,22 +439,59 @@ impl App {
         }
         let known = self.chat(chat).and_then(|x| x.msgs.iter().rev().position(|m| m.id == *msg));
         match known {
-            Some(back) => self.shown = self.shown.max(back + 40),
+            Some(back) => {
+                (self.seek, self.shown) = (None, self.shown.max(back + 40));
+                self.hit = Some((msg.clone(), self.now + 2.2));
+                c.ask(Ask::ScrollTo(format!("m-{msg}")));
+            }
             None => {
+                self.seek = Some((chat.clone(), Some(msg.clone())));
                 self.send(Cmd::Around { chat: chat.clone(), msg: msg.clone() });
             }
         }
-        self.hit = Some((msg.clone(), self.now + 2.2));
-        c.ask(Ask::ScrollTo(format!("m-{msg}")));
     }
 
     /// The start of what is loaded came into view.
     pub fn older(&mut self, chat: &Id) {
-        let n = self.chat(chat).map_or(0, |c| c.msgs.len());
-        if self.shown < n {
-            self.shown += 120;
-        } else {
+        let shown = self.shown;
+        let Some(c) = self.chats.get_mut(chat) else { return };
+        if shown < c.msgs.len() {
+            self.shown += SHOWN;
+        } else if c.more && !std::mem::replace(&mut c.asked, true) {
             self.send(Cmd::Older(chat.clone()));
+        }
+    }
+
+    /// The end of what is loaded came into view.
+    pub fn newer(&mut self, chat: &Id) {
+        if let Some(c) = self.chats.get_mut(chat)
+            && c.later
+            && !std::mem::replace(&mut c.asked, true)
+        {
+            self.send(Cmd::Newer(chat.clone()));
+        }
+    }
+
+    /// Brings the newest messages back after a jump to earlier ones.
+    pub fn newest(&mut self, chat: &Id) {
+        if self.chat(chat).is_some_and(|c| c.later) {
+            (self.shown, self.seek) = (SHOWN, Some((chat.clone(), None)));
+            self.send(Cmd::Newest(chat.clone()));
+        }
+    }
+
+    /// What was loaded has come, so the chat can go to where it was meant to.
+    pub fn arrive(&mut self, chat: &Id) {
+        let Some((at, msg)) = self.seek.take_if(|(c, _)| c == chat) else { return };
+        let Some(c) = self.chat(chat) else { return };
+        match &msg {
+            None if !c.later => self.asks.push(Ask::ScrollEnd("messages".into())),
+            Some(m) if let Some(back) = c.msgs.iter().rev().position(|x| x.id == *m) => {
+                self.shown = self.shown.max(back + 40);
+                self.hit = Some((m.clone(), self.now + 2.2));
+                self.asks.push(Ask::ScrollTo(format!("m-{m}")));
+            }
+            _ => self.seek = Some((at, msg)),
         }
     }
 

@@ -60,11 +60,18 @@ function got(button) {
   button.lastChild.textContent = "Download again";
 }
 
-/** On a Windows PC with an ARM chip, the button is for that version. Not every browser says which chip it has. */
+/**
+ * On a Windows PC with an ARM chip, the button is for that version. For Linux there is none, so the page says that.
+ * Not every browser says which chip it has.
+ */
 async function arm() {
   const about = await navigator.userAgentData?.getHighEntropyValues(["architecture"]);
-  if (about?.platform !== "Windows" || about.architecture !== "arm") return;
-  for (const b of document.querySelectorAll('a[data-for="windows"]')) b.href = $("arm").href;
+  if (about?.architecture !== "arm" && !/arm|aarch64/i.test(navigator.platform)) return;
+  const system = about?.platform || navigator.platform;
+  if (/^win/i.test(system)) {
+    for (const b of document.querySelectorAll('a[data-for="windows"]')) b.href = $("arm").href;
+  }
+  $("chip").hidden = !/^linux/i.test(system);
 }
 
 function show() {

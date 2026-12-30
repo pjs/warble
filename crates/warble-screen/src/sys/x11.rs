@@ -29,6 +29,7 @@ x11rb::atom_manager! {
         _NET_WM_PID,
         _NET_WM_STATE,
         _NET_WM_STATE_FULLSCREEN,
+        _NET_WM_STATE_HIDDEN,
         _NET_WM_STATE_SKIP_TASKBAR,
         UTF8_STRING,
     }
@@ -276,7 +277,9 @@ fn work(
             What::Window(win) => {
                 let Ok(g) = x.c.get_geometry(*win).map_err(say("X11"))?.reply() else { return Err("closed".into()) };
                 let shows = x.c.get_window_attributes(*win).ok().and_then(|a| a.reply().ok());
-                let gone = shows.is_none_or(|a| a.map_state != MapState::VIEWABLE);
+                // Some desktops, such as Cinnamon, keep a minimised window as it was and only write down that it is one.
+                let gone = shows.is_none_or(|a| a.map_state != MapState::VIEWABLE)
+                    || x.numbers(*win, x.a._NET_WM_STATE, AtomEnum::ATOM).contains(&x.a._NET_WM_STATE_HIDDEN);
                 small.store(gone, Relaxed);
                 if gone {
                     // It's minimised. The last picture stays.

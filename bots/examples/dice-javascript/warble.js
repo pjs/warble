@@ -201,6 +201,7 @@ class Bot extends Actions {
   #waits = new Map();
   #n = 0;
   #runs = false;
+  #failed = false;
   #out = process.stdout.write.bind(process.stdout);
 
   get data() {
@@ -231,7 +232,10 @@ class Bot extends Actions {
     }
     // What the bot prints goes to its log.
     console.log = console.info = console.debug = console.error;
-    process.on("unhandledRejection", (e) => console.error(e));
+    process.on("unhandledRejection", (e) => {
+      console.error(e);
+      this.#failed = true;
+    });
     this.#runs = true;
     const commands = [...this.#commands.values()].map(([c]) => ({
       ...c,
@@ -245,7 +249,8 @@ class Bot extends Actions {
 
   #end() {
     this.#save();
-    process.exit(0);
+    // A test ends well only if everything in it did.
+    process.exit(this.test && this.#failed ? 1 : 0);
   }
 
   async #happens(d) {
@@ -310,6 +315,7 @@ class Bot extends Actions {
       return true;
     } catch (e) {
       console.error(e);
+      this.#failed = true;
       return false;
     }
   }

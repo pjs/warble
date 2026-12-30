@@ -53,6 +53,7 @@ impl DeviceCard {
 pub struct DeviceGone {
     pub person: Hash,
     pub device: Hash,
+    /// When. A negative one says that the device wasn't taken away, but goes on with a new key.
     pub made: i64,
 }
 
