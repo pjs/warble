@@ -640,8 +640,10 @@ impl Program for App {
                 if let Some(s) = self.live.as_ref().and_then(|l| l.share.as_ref()) {
                     s.hold(self.shows_secret());
                 }
-                // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read.
-                view::main(self).cls_if(self.os == Os::Mac && !self.prefs.contrast, "glass")
+                // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read. In
+                // full screen there is only black behind it.
+                let glass = self.os == Os::Mac && !self.prefs.contrast && !s.full;
+                view::main(self).cls_if(glass, "glass")
             }
             None => view::frame(self).kid(view::streams::window(self, s.maximized)),
             Some(("pop", u)) => view::frame(self).kid(view::streams::pop(self, &u.into())),

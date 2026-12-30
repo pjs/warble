@@ -253,6 +253,19 @@ impl<P> Pane<P> {
     }
 }
 
+/// In full screen, the system's bar would cover the top of what Warble draws on newer systems.
+#[cfg(target_os = "macos")]
+fn hide_bar_when_full(w: &Window) {
+    let Ok(h) = w.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
+    // SAFETY: the view lives as long as its window, which is borrowed here.
+    let view = unsafe { h.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    let shown = w.fullscreen().is_none();
+    if let Some(bar) = view.window().and_then(|n| n.toolbar()).filter(|b| b.isVisible() != shown) {
+        bar.setVisible(shown);
+    }
+}
+
 #[cfg(target_os = "macos")]
 objc2::define_class!(
     // SAFETY: NSVisualEffectView may have subclasses, and this one has nothing to drop.
@@ -897,6 +910,8 @@ impl<P: Program> Runner<P> {
             p.window.set_content_protected(true);
         }
         p.ui.frame(now);
+        #[cfg(target_os = "macos")]
+        hide_bar_when_full(&p.window);
         let Some(gpu) = &mut self.gpu else { return };
         if (p.config.width, p.config.height) != (px.width, px.height) {
             (p.config.width, p.config.height) = (px.width, px.height);
