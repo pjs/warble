@@ -9,6 +9,7 @@ use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::codec::{RATE, UNIT};
 use crate::dsp::meter;
+use crate::echo::Echo;
 
 /// How the sound of the microphone is worked on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +40,8 @@ impl Cleanup {
     }
 }
 
+/// How many samples later the voice comes out where the echo is taken out.
+const LATE: usize = 430;
 /// How many units before the first word go out with it, so that it isn't cut off.
 const BEFORE: usize = 3;
 /// How long the microphone stays open between words, in units.
@@ -56,7 +59,12 @@ pub enum Gate {
 
 pub struct Mic {
     set: Cleanup,
-    apm: AudioProcessing,
+    parts: Parts,
+    echo: Echo,
+    /// How much is taken from before the echo was taken out, from 0 to 1.
+    past: f32,
+    /// The end of what each channel was before that, because it takes a moment.
+    late: Vec<Vec<f32>>,
     noise: Vec<Box<DenoiseState<'static>>>,
     /// The loudness of the room when nobody talks.
     floor: f32,
@@ -70,33 +78,61 @@ pub struct Mic {
     pub speech: bool,
 }
 
-fn processing(c: &Cleanup) -> AudioProcessing {
-    let gain = GainController2 {
-        adaptive_digital: Some(AdaptiveDigital {
-            max_gain_db: 30.0,
-            initial_gain_db: 8.0,
-            ..AdaptiveDigital::default()
-        }),
-        ..GainController2::default()
-    };
-    let config = Config {
-        pipeline: Pipeline { maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz, ..Pipeline::default() },
-        high_pass_filter: (c.echo || c.noise).then(HighPassFilter::default),
-        echo_canceller: c.echo.then(EchoCanceller::default),
-        gain_controller2: c.gain.then_some(gain),
-        ..Config::default()
-    };
-    AudioProcessing::builder()
-        .config(config)
-        .capture_config(StreamConfig::new(RATE, c.channels() as u16))
-        .render_config(StreamConfig::new(RATE, 1))
-        .build()
+/// Each part of the work by itself, because what takes the echo out isn't always listened to.
+struct Parts {
+    low: AudioProcessing,
+    echo: AudioProcessing,
+    gain: AudioProcessing,
+}
+
+impl Parts {
+    fn new(c: &Cleanup) -> Self {
+        let build = |config: Config| {
+            let pipeline =
+                Pipeline { maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz, ..Pipeline::default() };
+            AudioProcessing::builder()
+                .config(Config { pipeline, ..config })
+                .capture_config(StreamConfig::new(RATE, c.channels() as u16))
+                .render_config(StreamConfig::new(RATE, 1))
+                .build()
+        };
+        let gain = GainController2 {
+            adaptive_digital: Some(AdaptiveDigital {
+                max_gain_db: 30.0,
+                initial_gain_db: 8.0,
+                ..AdaptiveDigital::default()
+            }),
+            ..GainController2::default()
+        };
+        let echo = EchoCanceller { enforce_high_pass_filtering: false, ..EchoCanceller::default() };
+        Self {
+            low: build(Config {
+                high_pass_filter: (c.echo || c.noise).then(HighPassFilter::default),
+                ..Config::default()
+            }),
+            echo: build(Config { echo_canceller: c.echo.then_some(echo), ..Config::default() }),
+            gain: build(Config { gain_controller2: c.gain.then_some(gain), ..Config::default() }),
+        }
+    }
+}
+
+/// Lets one part work on each channel in place.
+fn work(part: &mut AudioProcessing, channels: &mut [Vec<f32>]) {
+    let from = channels.to_vec();
+    let input: Vec<&[f32]> = from.iter().map(Vec::as_slice).collect();
+    let mut output: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+    if let Err(e) = part.process_capture_f32(&input, &mut output) {
+        tracing::debug!("the sound wasn't cleaned: {e:?}");
+    }
 }
 
 impl Mic {
     pub fn new(set: Cleanup) -> Self {
         Self {
-            apm: processing(&set),
+            parts: Parts::new(&set),
+            echo: Echo::default(),
+            past: 0.0,
+            late: vec![vec![0.0; LATE]; set.channels()],
             noise: (0..set.channels()).map(|_| DenoiseState::new()).collect(),
             set,
             floor: 0.002,
@@ -114,7 +150,8 @@ impl Mic {
         let (old, new) = (build(&self.set), build(&set));
         self.set = set;
         if old != new {
-            self.apm = processing(&set);
+            self.parts = Parts::new(&set);
+            self.late = vec![vec![0.0; LATE]; set.channels()];
             self.noise = (0..set.channels()).map(|_| DenoiseState::new()).collect();
             self.before.clear();
         }
@@ -124,11 +161,17 @@ impl Mic {
         self.set.channels()
     }
 
+    /// The sound comes out somewhere else from now on.
+    pub fn has_new_speakers(&mut self) {
+        self.echo.start_over();
+    }
+
     /// One unit of what the speakers play, in one channel, so that it can be taken out of what the microphone hears.
     pub fn hears_speakers(&mut self, unit: &[f32]) {
         if self.set.echo {
             let mut out = [0.0; UNIT];
-            let _ = self.apm.process_render_f32(&[unit], &mut [&mut out]);
+            let _ = self.parts.echo.process_render_f32(&[unit], &mut [&mut out]);
+            self.echo.plays(unit);
         }
     }
 
@@ -142,13 +185,12 @@ impl Mic {
 
         let part = |c: usize| pcm.iter().skip(c).step_by(n).copied().collect::<Vec<f32>>();
         let mut parts: Vec<Vec<f32>> = (0..n).map(part).collect();
-        let from = parts.clone();
-        let input: Vec<&[f32]> = from.iter().map(Vec::as_slice).collect();
-        let mut output: Vec<&mut [f32]> = parts.iter_mut().map(Vec::as_mut_slice).collect();
-        let _ = self.apm.set_stream_delay_ms(20);
-        if let Err(e) = self.apm.process_capture_f32(&input, &mut output) {
-            tracing::debug!("the sound wasn't cleaned: {e:?}");
+        work(&mut self.parts.low, &mut parts);
+        if self.set.echo {
+            self.echo.hears(&parts[0]);
+            self.take_echo(&mut parts);
         }
+        work(&mut self.parts.gain, &mut parts);
 
         let mut voice = 0f32;
         for (p, d) in parts.iter_mut().zip(&mut self.noise) {
@@ -164,6 +206,25 @@ impl Mic {
             pcm.iter_mut().skip(c).step_by(n).zip(p).for_each(|(s, p)| *s = *p);
         }
         self.gate(pcm, voice, key)
+    }
+
+    fn take_echo(&mut self, parts: &mut [Vec<f32>]) {
+        for (late, p) in self.late.iter_mut().zip(&*parts) {
+            late.extend_from_slice(p);
+        }
+        let _ = self.parts.echo.set_stream_delay_ms(20);
+        work(&mut self.parts.echo, parts);
+        // Without an echo, the voice stays as it was. It changes over a tenth of a second, so that nobody hears it.
+        let to = if self.echo.is_none() { 1.0 } else { 0.0 };
+        let step = 10.0 / RATE as f32;
+        let from = self.past;
+        for (late, p) in self.late.iter_mut().zip(parts) {
+            self.past = from;
+            for (p, was) in p.iter_mut().zip(late.drain(..UNIT)) {
+                self.past = if self.past < to { (self.past + step).min(to) } else { (self.past - step).max(to) };
+                *p += (was - *p) * self.past;
+            }
+        }
     }
 
     fn gate(&mut self, pcm: &[f32], voice: f32, key: bool) -> Gate {
@@ -220,6 +281,7 @@ impl Mic {
 mod tests {
     use super::*;
     use crate::codec::tests::{hum, power};
+    use crate::echo::tests::talk;
 
     fn noise(n: usize, loud: f32) -> Vec<f32> {
         let mut x = 1u32;
@@ -291,5 +353,43 @@ mod tests {
         let end = 400 * UNIT;
         let r = power(&left[end..]) / power(&heard[end..]);
         assert!(r < 0.02, "{r} of the echo is left");
+    }
+
+    #[test]
+    fn a_headset_keeps_every_word() {
+        // Someone else begins to talk, and then both do.
+        let set = Cleanup { noise: false, gain: false, push: true, ..Cleanup::default() };
+        let (mut m, mut plain) = (Mic::new(set), Mic::new(Cleanup { echo: false, ..set }));
+        let (far, near) = (talk(7, 3000), talk(99, 3000));
+        let (mut all, mut lost) = (0, 0);
+        for (i, (f, n)) in far.chunks(UNIT).zip(near.chunks(UNIT)).enumerate() {
+            let quiet = [0.0; UNIT];
+            m.hears_speakers(if i < 100 { &quiet } else { f });
+            let mut own = if i < 500 { quiet.to_vec() } else { n.to_vec() };
+            let mut same = own.clone();
+            m.run(&mut own, true);
+            plain.run(&mut same, true);
+            all += u32::from(power(&same) > 1e-3);
+            lost += u32::from(power(&same) > 1e-3 && power(&own) < power(&same) / 16.0);
+        }
+        assert!(all > 500 && lost * 50 < all, "{lost} of {all}");
+    }
+
+    #[test]
+    fn nobody_hears_the_change() {
+        // What was before the echo was taken out has to be as late as what comes out of that.
+        let mut m = Mic::new(Cleanup { gain: false, noise: false, ..Cleanup::default() });
+        let said = noise(200 * UNIT, 0.1);
+        let mut out = vec![];
+        for c in said.chunks(UNIT) {
+            m.hears_speakers(&[0.0; UNIT]);
+            let mut parts = vec![c.to_vec()];
+            m.take_echo(&mut parts);
+            out.extend(parts.remove(0));
+        }
+        let end = 100 * UNIT..200 * UNIT;
+        let same: f32 = end.clone().map(|i| out[i] * said[i - LATE]).sum();
+        let all: f32 = end.map(|i| said[i] * said[i]).sum();
+        assert!(same > all * 0.9, "{same} of {all}");
     }
 }
