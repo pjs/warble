@@ -419,6 +419,14 @@ pub struct Event {
     pub did: Did,
 }
 
+/// How much of the changes a device may have.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Reach {
+    All,
+    Until(HashSet<Hash>),
+    Nothing,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Off {
     /// The change that says so.
@@ -441,6 +449,8 @@ pub struct List {
     pub emoji: BTreeMap<String, (FileRef, Hash)>,
     /// Where the chains of removed devices end (the first place that doesn't count), and since when.
     pub last: BTreeMap<Hash, (u64, i64)>,
+    /// The changes that took them out together with their person.
+    pub ends: BTreeMap<Hash, Hash>,
     /// The devices that their own person took off. They never come back.
     pub off: BTreeMap<Hash, Off>,
     /// Whose messages were cleared, from when to when.
@@ -1002,11 +1012,64 @@ impl Members {
         self.pieces(heads, usize::MAX).pop().unwrap_or_default()
     }
 
+    /// Which changes a device may have. Whoever isn't in the room any more, or not after all, gets those that say so, and
+    /// doesn't hear who came and went later.
+    pub fn reach(&self, device: &Hash) -> Reach {
+        let l = &self.list;
+        if l.device(device).is_some() {
+            return Reach::All;
+        }
+        let out = |set: &HashSet<Hash>| self.at(Some(set)).device(device).is_none();
+        let own = l.off.get(device).map(|o| o.change);
+        let theirs = self.person_of(device).is_some_and(|p| l.members.contains_key(&p));
+        if own.is_none() && (theirs || l.kind != Some(Kind::Room)) {
+            // It may be let in by its person, or be told by it that they are back.
+            return Reach::All;
+        }
+        if let Some(end) = own.or_else(|| l.ends.get(device).copied()) {
+            let set = self.before(&[end]);
+            // What was done at the same time can have decided it.
+            return if out(&set) { Reach::Until(set) } else { Reach::All };
+        }
+        // Someone let them in, but that came to nothing. Only their own room knows them as a member until they hear why.
+        let joins = |c: &SignedChange| match &c.change.act {
+            Act::Join(j) => Some((c.id(), c.change.by, j.invite, j.device.what.id())),
+            _ => None,
+        };
+        let all: Vec<_> = self.changes.values().filter_map(|e| joins(&e.signed)).collect();
+        let was_in = |h: &Hash| self.list_at(&[*h]).device(device).is_some();
+        let Some((id, by, invite, _)) = all.iter().find(|(h, .., d)| d == device && was_in(h)) else {
+            return Reach::Nothing;
+        };
+        let mut why = vec![*id];
+        why.extend(l.ends.get(by));
+        why.extend(l.off.get(by).map(|o| o.change));
+        why.extend(l.invites.get(invite).and_then(|i| i.off));
+        why.extend(all.iter().filter(|(.., i, _)| i == invite).map(|(h, ..)| *h));
+        let set = self.before(&why);
+        // Nobody who was removed can get at more by letting someone in.
+        if !out(&set) && l.device(by).is_some() { Reach::All } else { Reach::Until(set) }
+    }
+
+    /// What a device lacks that has these heads, as far as it may have it.
+    pub fn pieces_for(&self, device: &Hash, heads: &[Hash], size: usize) -> Vec<Vec<SignedChange>> {
+        match self.reach(device) {
+            Reach::All => self.pieces(heads, size),
+            Reach::Until(set) => self.pieces_in(Some(&set), heads, size),
+            Reach::Nothing => vec![],
+        }
+    }
+
     /// The same in pieces of about this many. Each of them can be taken in without the next one: what is only kept for a
     /// change that builds on it comes in the same piece as that change.
     pub fn pieces(&self, heads: &[Hash], size: usize) -> Vec<Vec<SignedChange>> {
+        self.pieces_in(None, heads, size)
+    }
+
+    fn pieces_in(&self, only: Option<&HashSet<Hash>>, heads: &[Hash], size: usize) -> Vec<Vec<SignedChange>> {
         let mut out = self.before(heads);
-        let mut all: Vec<_> = self.changes.iter().filter(|(h, e)| !e.idle && !out.contains(*h)).collect();
+        let open = |h: &Hash| only.is_none_or(|o| o.contains(h));
+        let mut all: Vec<_> = self.changes.iter().filter(|(h, e)| !e.idle && !out.contains(*h) && open(h)).collect();
         all.sort_by_key(|(h, e)| (e.depth, **h));
         let mut pieces = vec![vec![]];
         for (h, e) in all {
@@ -1260,6 +1323,7 @@ impl Members {
                 l.gone.remove(&new);
                 for d in m.devices.keys() {
                     l.last.insert(*d, (u64::MAX, c.time));
+                    l.ends.insert(*d, *h);
                 }
                 if m.role == Role::Admin {
                     m.role = Role::Member;
@@ -1544,6 +1608,7 @@ impl Members {
             let place =
                 last.iter().find(|x| x.device == *d).map_or(if by == *who { u64::MAX } else { 0 }, |x| x.place + 1);
             l.last.insert(*d, (place, at));
+            l.ends.insert(*d, *change);
         }
         // Whoever is removed also knows the keys behind the links they made.
         l.invites.values_mut().filter(|i| i.by == *who).for_each(|i| i.off = Some(*change));

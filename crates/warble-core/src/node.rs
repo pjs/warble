@@ -15,7 +15,7 @@ use warble_crypto::{Hash, pack, unpack};
 use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Named, Profile, What};
-use warble_sync::members::{Act, Kind, List, SignedChange};
+use warble_sync::members::{Act, Kind, List, Reach, SignedChange};
 use warble_sync::room::{self, Me, Out, Room, To};
 use warble_sync::store::Store;
 
@@ -780,7 +780,8 @@ impl Node {
                 }
             }
             Wire::Unknown(room) => {
-                if self.relevant(&room, d) {
+                // Someone who isn't in it any more has nothing to begin with here.
+                if self.relevant(&room, d) && self.places[&room].room.members().reach(d) == Reach::All {
                     let all = self.places[&room].room.members().missing(&[]);
                     self.send(d, &Wire::Start(all));
                     // It can't read what was said before it came, and people say their names only once.

@@ -494,6 +494,69 @@ fn a_removed_member_gets_nothing_new() {
 }
 
 #[test]
+fn a_removed_member_never_hears_who_comes_later() {
+    let mut w = World::room(&["Carol", "Bob", "Mallory"]);
+    let knows = |w: &World, i: usize, who: usize| {
+        w.pcs[i].room.as_ref().unwrap().members().device(&w.pcs[who].me.device).is_some()
+    };
+    for name in ["Dave", "Eve", "Frank"] {
+        w.pcs.push(Pc::new(name));
+    }
+    // Mallory is away when it happens, and hears it from someone who was away as well.
+    w.groups(&[&[0]]);
+    w.remove(0, 2);
+    w.run(1000);
+    w.join(3, 0);
+    w.run(15_000);
+    w.groups(&[&[0, 1, 3]]);
+    w.run(15_000);
+    w.agree(&[0, 1, 3]);
+    assert_eq!(w.role(2, 2), Some(Role::Member));
+    w.connect(1, 2);
+    w.run(5000);
+    assert!(w.saw(2, &Event::Out));
+    assert!(!knows(&w, 2, 3), "Dave came later");
+    // Not while they are linked, either.
+    w.join(4, 0);
+    w.run(15_000);
+    assert!(knows(&w, 1, 4) && !knows(&w, 2, 4), "Eve came later");
+    w.agree(&[0, 1, 3, 4]);
+
+    // Let back in, they hear it all.
+    w.join(2, 1);
+    w.run(5000);
+    assert!(!knows(&w, 2, 3), "nobody has said yes yet");
+    w.act(0, Act::LetIn { who: w.id(2), yes: true });
+    w.run(15_000);
+    w.agree(&[0, 1, 2, 3, 4]);
+    assert!(knows(&w, 2, 3) && knows(&w, 2, 4));
+}
+
+/// Whoever comes in through someone who was already removed hears why they have to wait, and no more.
+#[test]
+fn nobody_hears_more_through_someone_new() {
+    let mut w = World::room(&["Carol", "Bob", "Mallory"]);
+    for name in ["Eve", "Dave"] {
+        w.pcs.push(Pc::new(name));
+    }
+    w.groups(&[&[0, 1]]);
+    w.remove(0, 2);
+    w.run(15_000);
+    // Mallory hasn't heard of it yet and lets Eve in, and then Dave joins the others.
+    w.join(3, 2);
+    w.join(4, 0);
+    w.run(15_000);
+    w.connect(1, 3);
+    w.run(15_000);
+    let eve = w.pcs[3].room.as_ref().unwrap();
+    assert!(eve.list().waiting.contains_key(&w.id(3)), "she knows that she has to wait");
+    assert!(eve.members().device(&w.pcs[4].me.device).is_none(), "Dave is none of her business yet");
+    w.act(0, Act::LetIn { who: w.id(3), yes: true });
+    w.run(20_000);
+    w.agree(&[0, 1, 3, 4]);
+}
+
+#[test]
 fn a_removed_member_cannot_use_a_split() {
     let mut w = World::room(&["Carol", "Bob", "Mallory", "Dave"]);
     w.pcs.push(Pc::new("Eve"));
