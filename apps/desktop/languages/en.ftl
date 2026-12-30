@@ -960,6 +960,7 @@ they-have-your-link-you-share-no-rooms-until-you-accept-they = They have your li
 they-match = They match
 they-wait-until-the-owner-or-an-admin-lets-them-in = They wait until the owner or an admin lets them in.
 they-wont-know-youve-read-this-until-you-accept = They won’t know you’ve read this until you accept.
+this-bot-is-from-an-early-version-remove-it-and-set-it-up-ag = This bot is from an early version. Remove it and set it up again.
 this-chat-has-moved-to-a-newer-version-of-warble-update-to-g = This chat has moved to a newer version of Warble. Update to go on.
 this-copy-doesnt-update-by-itself = This copy doesn’t update by itself.
 this-device = This device

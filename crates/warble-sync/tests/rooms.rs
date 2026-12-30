@@ -75,13 +75,15 @@ struct World {
     links: BTreeSet<(usize, usize)>,
     wire: VecDeque<(i64, usize, usize, Msg)>,
     sent: usize,
+    /// Links are slow, each in its own way, which changes with this number.
+    slow: usize,
 }
 
 impl World {
     /// A room made by the first, with everyone else let in and all links up.
     fn room(names: &[&'static str]) -> Self {
         let pcs = names.iter().map(|n| Pc::new(n)).collect();
-        let mut w = Self { now: START, pcs, links: BTreeSet::new(), wire: VecDeque::new(), sent: 0 };
+        let mut w = Self { now: START, pcs, links: BTreeSet::new(), wire: VecDeque::new(), sent: 0, slow: 0 };
         let p = &mut w.pcs[0];
         p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START }, Kind::Room).unwrap());
         for i in 1..names.len() {
@@ -120,7 +122,10 @@ impl World {
                         self.sent += 1;
                         // Everything crosses the wire as bytes, as it would for real.
                         let m = warble_crypto::unpack(&warble_crypto::pack(&m)).unwrap();
-                        self.wire.push_back((self.now + 20, i, j, m));
+                        let lag = if self.slow > 0 { (i * 31 + j * 17 + i * j * self.slow) * 97 % 400 } else { 0 };
+                        let at = self.now + 20 + lag as i64;
+                        let place = self.wire.partition_point(|m| m.0 <= at);
+                        self.wire.insert(place, (at, i, j, m));
                     }
                 }
             }
@@ -755,6 +760,37 @@ fn a_clock_that_was_ahead_hides_nothing() {
     assert_eq!(w.texts(1)[6..], ["seven", "eight", "in two days"]);
 }
 
+/// While someone's clock is ahead, everything is dated after it. A newcomer still gets nothing from before they came.
+#[test]
+fn a_clock_that_is_ahead_shows_newcomers_nothing_old() {
+    for approve in [false, true] {
+        let mut w = World::room(&["Carol", "Bob"]);
+        w.act(0, Act::Set(Setting::Approve(approve)));
+        w.pcs[1].off = 20 * 3_600_000;
+        w.say(1, "my clock is wrong");
+        w.run(1000);
+        w.say(0, "a secret");
+        w.run(1000);
+        w.pcs.push(Pc::new("Alice"));
+        w.join(2, 0);
+        w.run(1000);
+        if approve {
+            w.act(0, Act::LetIn { who: w.id(2), yes: true });
+        }
+        w.connect(2, 1);
+        w.run(2000);
+        w.groups(&[&[0, 1]]);
+        w.say(0, "for all of you");
+        w.run(1000);
+        w.groups(&[&[0, 1, 2]]);
+        w.run(2000);
+        w.say(1, "welcome");
+        w.run(3000);
+        w.agree(&[0, 1, 2]);
+        assert_eq!(w.texts(2), ["for all of you", "welcome"]);
+    }
+}
+
 /// What someone said until they were removed goes with them, even if their clock was ahead.
 #[test]
 fn a_removal_clears_what_is_dated_ahead() {
@@ -1027,5 +1063,35 @@ fn a_chain_that_claims_too_much_is_mended() {
             "{:?}",
             w.pcs[1].store.chains(w.pcs[1].room.as_ref().unwrap().n).unwrap()[&ana]
         );
+    }
+}
+
+/// In a big room, not everyone is linked with everyone. A newcomer gets the keys at once anyway.
+#[test]
+fn newcomers_of_a_big_room_are_let_in_at_once() {
+    const NAMES: [&str; 14] = ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10", "P11", "P12", "P13"];
+    let mut w = World::room(&NAMES[..2]);
+    w.slow = 3;
+    for (i, name) in NAMES.iter().enumerate().skip(2) {
+        w.pcs.push(Pc::new(name));
+        w.join(i, (i - 1).saturating_sub(i % 3));
+        (1..=4.min(i)).for_each(|back| w.connect(i, i - back));
+        w.run(3000);
+        assert!(w.pcs[i].room.as_ref().unwrap().is_in(), "{name} waits");
+    }
+}
+
+/// Whoever is asked for the keys may leave that to someone who doesn't know yet that anyone waits.
+#[test]
+fn a_newcomer_does_not_wait_for_a_link_that_just_came_up() {
+    for ms in [40, 100, 160, 240] {
+        let mut w = World::room(&["Carol", "Bob"]);
+        w.cut(0, 1);
+        w.pcs.push(Pc::new("Alice"));
+        w.join(2, 1);
+        w.run(ms);
+        w.connect(0, 1);
+        w.run(3000);
+        assert!(w.pcs[2].room.as_ref().unwrap().is_in(), "after {ms} ms");
     }
 }

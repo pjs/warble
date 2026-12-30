@@ -39,6 +39,8 @@ fn plain(why: &str) -> String {
         t!("An admin removed this bot, so only an admin can let it back in")
     } else if has(&["you share no room with them"]) {
         t!("You don’t share a room with them any more")
+    } else if has(&["this bot is from an early version"]) {
+        t!("This bot is from an early version. Remove it and set it up again.")
     } else {
         t!("That didn’t work")
     }

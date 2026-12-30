@@ -487,9 +487,12 @@ impl Live {
         let (Some(voice), Some(phone)) = (&self.voice, &self.phone) else { return changed };
         let level = voice.level();
         if a.mic_test.is_some() {
-            a.mic_heard |= level > 0.25;
+            // Some microphones crackle when they start.
+            a.mic_heard |= level > 0.25 && a.now - a.mic_since > 0.4;
             changed |= a.mic_test.is_some_and(|l| (l - level).abs() > 0.01);
             a.mic_test = Some(level);
+            let silent = a.mic_silent().is_some();
+            changed |= std::mem::replace(&mut self.silent, silent) != silent;
         }
         a.mic_level = level;
         if a.voice.is_none() && a.call.is_none() {

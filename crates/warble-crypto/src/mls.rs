@@ -173,6 +173,7 @@ fn context(fingerprint: Option<&Hash>) -> Extensions<GroupContext> {
 }
 
 /// What a device hands out so that others can add it to a group. The private half stays in the [`Ticket`].
+#[derive(Clone)]
 pub struct Ticket {
     package: Vec<u8>,
     state: State,
@@ -265,6 +266,7 @@ pub struct Group {
     /// What was last handed out by [`Group::changes`].
     saved: State,
     epoch: Hash,
+    let_in: Option<Hash>,
 }
 
 impl Group {
@@ -321,8 +323,10 @@ impl Group {
             .map(|m| check_card(&m.credential, &m.signature_key, devices))
             .collect::<Result<Vec<_>>>()?;
         check(&members, read_context(staged.group_context().extensions())?)?;
+        let by = staged.welcome_sender().map_err(failed)?;
+        let by = card(by.credential())?.device;
         let group = staged.into_group(&provider).map_err(failed)?;
-        Self::wrap(provider, group)
+        Ok(Self { let_in: Some(by), ..Self::wrap(provider, group)? })
     }
 
     /// Opens a group from what was saved.
@@ -335,7 +339,7 @@ impl Group {
     }
 
     fn wrap(provider: Provider, group: MlsGroup) -> Result<Self> {
-        let mut g = Self { provider, group, saved: State::new(), epoch: Hash::ZERO };
+        let mut g = Self { provider, group, saved: State::new(), epoch: Hash::ZERO, let_in: None };
         g.epoch = g.name()?;
         Ok(g)
     }
@@ -348,6 +352,11 @@ impl Group {
 
     pub fn epoch(&self) -> Hash {
         self.epoch
+    }
+
+    /// The device whose welcome led this one into the group just now.
+    pub fn let_in(&self) -> Option<Hash> {
+        self.let_in
     }
 
     /// How many changes the group has been through.

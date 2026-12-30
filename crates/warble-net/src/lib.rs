@@ -76,12 +76,15 @@ fn is_quantum_safe(c: &Connection) -> bool {
     data.and_then(|d| d.negotiated_key_exchange_group) == Some(NamedGroup::X25519MLKEM768)
 }
 
-/// Lets an endpoint find others in the DHT and be found there. This looks up a few names first, which takes half a minute
-/// when no name server answers, and nothing at home may wait for that.
-fn join_dht(ep: &Endpoint, filter: AddrFilter) -> tokio::task::JoinHandle<()> {
+/// Lets an endpoint find others in the DHT, and be found there if it is `shown`. This looks up a few names first, which
+/// takes half a minute when no name server answers, and nothing at home may wait for that.
+///
+/// What is shown once keeps its part of the DHT busy until the program ends, even when the endpoint is long gone.
+fn join_dht(ep: &Endpoint, filter: AddrFilter, shown: bool) -> tokio::task::JoinHandle<()> {
     let ep = ep.clone();
     tokio::spawn(async move {
-        let b = DhtAddressLookup::builder().secret_key(ep.secret_key().clone()).addr_filter(filter);
+        let b = DhtAddressLookup::builder().addr_filter(filter);
+        let b = if shown { b.secret_key(ep.secret_key().clone()) } else { b.no_publish() };
         match tokio::task::spawn_blocking(move || b.build()).await {
             Ok(Ok(dht)) => {
                 if let Ok(l) = ep.address_lookup() {

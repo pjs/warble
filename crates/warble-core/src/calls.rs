@@ -253,7 +253,8 @@ impl Node {
         let m = self.calls.mine.as_ref().filter(|m| m.room == *room)?;
         Some(InVoice {
             call: m.call.id,
-            size: m.call.who().len().max(1) as u32,
+            // Nobody is to come to a call because of someone who only asks to come in.
+            size: m.call.who().len() as u32,
             side: m.side.clone(),
             mute: self.calls.mute,
             deaf: self.calls.deaf,
@@ -417,15 +418,28 @@ impl Node {
         match (&b.voice, self.calls.mine.as_mut().filter(|m| m.room == *room)) {
             (Some(v), Some(m)) => {
                 m.met |= v.call == m.call.id;
-                // If two started at once, the larger call goes on, then the one with the lower name.
-                let theirs = (std::cmp::Reverse(v.size), v.call);
-                let mine = (std::cmp::Reverse(m.call.who().len().max(1) as u32), m.call.id);
-                if v.call != m.call.id && theirs < mine {
-                    let list = self.places[room].room.list().clone();
-                    let new = Call::join(call_cx!(self, list), v.call)?;
+                // If two started at once, the larger call goes on, then the one with the lower name. How large they are
+                // is known from everyone in them, because this device may not have been let into its own yet.
+                let p = &self.places[room];
+                let said = |id: &Hash| {
+                    let all = p.beats.iter().filter(|(d, (_, t))| **d != self.me.device && t.elapsed() < STALE);
+                    all.filter_map(|(_, (b, _))| b.voice.as_ref()).filter(|v| v.call == *id).map(|v| v.size).max()
+                };
+                let rank = |id: &Hash, size: u32| (std::cmp::Reverse(said(id).unwrap_or(0).max(size)), *id);
+                if v.call != m.call.id && rank(&v.call, v.size) < rank(&m.call.id, m.call.who().len() as u32) {
+                    let list = p.room.list().clone();
+                    let cx = call_cx!(self, list);
+                    let new = Call::join(cx, v.call)?;
                     let m = self.calls.mine.as_mut().expect("it was there a moment ago");
-                    (m.call, m.met) = (new, true);
-                    m.first &= mine.0 < theirs.0;
+                    let mut old = std::mem::replace(&mut m.call, new);
+                    (m.met, m.first) = (true, false);
+                    // Whoever is in the other one has to know that this device isn't any more.
+                    old.leave(cx);
+                    for o in old.take() {
+                        if let CallOut::Send(to, msg) = o {
+                            self.send_call(room, old.id, to, msg, None);
+                        }
+                    }
                     self.drain_call()?;
                     self.voice_news(room);
                 }

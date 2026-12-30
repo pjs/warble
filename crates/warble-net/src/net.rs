@@ -555,7 +555,7 @@ impl Net {
         if o.outside {
             tasks.push(tokio::spawn(net.clone().look_around()));
             // Only those who know the address key can look it up, and only members do.
-            tasks.push(crate::join_dht(&net.0.endpoint, AddrFilter::unfiltered()));
+            tasks.push(crate::join_dht(&net.0.endpoint, AddrFilter::unfiltered(), true));
         }
         *net.0.tasks.lock().expect("nobody panics here") = tasks;
         Ok((net, Incoming { events: r1, packets: r2, streams: r3 }))

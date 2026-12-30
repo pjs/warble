@@ -151,7 +151,9 @@ fn a_bot_beside_its_owner() {
     use_it(&bob, room, bot, "test chat", vec![]);
     bob.until("a direct message", |p| says(p, bot, "Only you and me: True"));
 
-    // Out of the room and in again, it goes on where it was.
+    // Out of the room and in again, it goes on where it was, and does nothing twice.
+    use_it(&bob, room, bot, "echo", vec![("Text", text("only"))]);
+    bob.reads(room, "only only");
     alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![] }));
     bob.until("it is out of the room", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -169,6 +171,7 @@ fn a_bot_beside_its_owner() {
     alice.hear("it starts again", |e| list(e, |b| b.log.iter().any(|(_, l)| l.contains("files changed"))));
     use_it(&bob, room, bot, "test count", vec![]);
     bob.until("two", |p| says(p, bot, "2"));
+    assert_eq!(bob.chats[&room].msgs.iter().filter(|m| m.text == "only only").count(), 1);
 
     // And it goes.
     alice.send(Cmd::Bots(Do::Remove(b.id)));

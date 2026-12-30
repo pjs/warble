@@ -535,6 +535,10 @@ pub enum Bad {
     NotAllowed,
 }
 
+/// This many changes in a row may do nothing. They travel together with the one that builds on them, and have to fit into
+/// a message.
+const IDLE: usize = 64;
+
 /// The changes of one room, and the list they make.
 #[derive(Clone, Debug, Default)]
 pub struct Members {
@@ -557,6 +561,8 @@ struct Entry {
     signed: SignedChange,
     /// How far it is from the first entry.
     depth: u32,
+    /// Nobody was allowed to make it, and it is only there for what comes after it.
+    idle: bool,
 }
 
 impl Members {
@@ -656,6 +662,12 @@ impl Members {
 
     /// Takes a change in, once its signatures check out. Whether it counts is worked out afterwards.
     pub fn add(&mut self, signed: SignedChange) -> Result<bool, Bad> {
+        self.take(signed, false)
+    }
+
+    /// With `even_idle`, it also takes one that nobody was allowed to make. That one does nothing, and is only there for
+    /// what comes after it.
+    fn take(&mut self, signed: SignedChange, even_idle: bool) -> Result<bool, Bad> {
         let id = signed.id();
         if self.has(&id) {
             return Ok(false);
@@ -690,11 +702,13 @@ impl Members {
         };
         self.check(&id, &signed)?;
         // What nobody could have been allowed to do is not kept, so a removed member can't fill the list with it.
+        let mut idle = false;
         if depth > 0 {
             let same = c.after.len() == self.heads.len() && c.after.iter().all(|a| self.heads.contains(a));
             let mut then = if same && self.settled { (*self.list).clone() } else { self.list_at(&c.after) };
             let known = self.remember(&c.act);
-            if self.apply(&mut then, &id, &c, &HashSet::new()).is_err() {
+            idle = self.apply(&mut then, &id, &c, &HashSet::new()).is_err() || self.idle_below(&c.after).len() > IDLE;
+            if idle && !even_idle {
                 self.forget(known);
                 return Err(Bad::NotAllowed);
             }
@@ -709,13 +723,26 @@ impl Members {
             self.heads.remove(a);
         }
         self.heads.insert(id);
-        self.changes.insert(id, Entry { signed, depth });
+        self.changes.insert(id, Entry { signed, depth, idle });
         Ok(true)
     }
 
     /// Takes in several, in any order, then works out the list again. Gives back the ones that were new.
-    pub fn add_all(&mut self, mut list: Vec<SignedChange>) -> Vec<SignedChange> {
-        let mut new = vec![];
+    pub fn add_all(&mut self, list: Vec<SignedChange>) -> Vec<SignedChange> {
+        let (mut new, early, refused) = self.take_in(list);
+        if !early.is_empty() && !refused.is_empty() {
+            new.extend(self.build_on(early, refused));
+        }
+        if !new.is_empty() {
+            self.settle();
+        }
+        new
+    }
+
+    /// Gives back the ones that were new, the ones that something is missing for, and the ones that nobody was allowed to
+    /// make.
+    fn take_in(&mut self, mut list: Vec<SignedChange>) -> (Vec<SignedChange>, Vec<SignedChange>, Vec<SignedChange>) {
+        let (mut new, mut refused) = (vec![], vec![]);
         loop {
             let before = new.len();
             list.retain(|c| match self.add(c.clone()) {
@@ -724,16 +751,43 @@ impl Members {
                     false
                 }
                 Err(Bad::Early) => true,
+                Err(Bad::NotAllowed) => {
+                    refused.push(c.clone());
+                    false
+                }
                 _ => false,
             });
             if new.len() == before {
-                break;
+                return (new, list, refused);
             }
         }
-        if !new.is_empty() {
-            self.settle();
+    }
+
+    /// An older version may have allowed more than this one does, and its members went on from there. Without the changes
+    /// that are refused here, everything after them would be lost, whoever made it. So they are kept, without doing
+    /// anything, if something that a member was allowed to do comes after them. Nothing else is kept, so nobody who was
+    /// removed can fill the list. It depends only on the changes themselves, so everyone keeps the same ones, in whatever
+    /// order they arrive.
+    fn build_on(&mut self, mut early: Vec<SignedChange>, mut refused: Vec<SignedChange>) -> Vec<SignedChange> {
+        let mut trial = self.clone();
+        let (mut all, mut good) = (vec![], vec![]);
+        while !early.is_empty() && !refused.is_empty() {
+            refused.retain(|c| trial.take(c.clone(), true) == Ok(true));
+            all.append(&mut refused);
+            let (new, still_early, more) = trial.take_in(early);
+            good.extend(new.iter().map(SignedChange::id).filter(|id| trial.is_by_member(id)));
+            all.extend(new);
+            (early, refused) = (still_early, more);
         }
-        new
+        let need = trial.before(&good);
+        all.retain(|c| need.contains(&c.id()) && self.take(c.clone(), true) == Ok(true));
+        all
+    }
+
+    /// Whether a change is by someone who was in the room then.
+    fn is_by_member(&self, id: &Hash) -> bool {
+        let by = self.get(id).and_then(|c| self.device(&c.change.by));
+        by.is_some_and(|d| self.list_at(&[*id]).members.contains_key(&d.person))
     }
 
     /// The signatures, which don't depend on who may do what.
@@ -886,12 +940,45 @@ impl Members {
         seen
     }
 
-    /// The changes someone lacks who has everything up to `heads`, earliest first.
+    /// The changes that do nothing and lie between these and the ones that do something.
+    fn idle_below(&self, from: &[Hash]) -> HashSet<Hash> {
+        let mut seen = HashSet::new();
+        let mut todo = from.to_vec();
+        while let Some(h) = todo.pop() {
+            if let Some(e) = self.changes.get(&h).filter(|e| e.idle)
+                && seen.insert(h)
+            {
+                todo.extend(&e.signed.change.after);
+            }
+        }
+        seen
+    }
+
+    /// The changes someone lacks who has everything up to `heads`, earliest first. One that does nothing comes right
+    /// before the one that builds on it.
     pub fn missing(&self, heads: &[Hash]) -> Vec<SignedChange> {
-        let have = self.before(heads);
-        let mut out: Vec<_> = self.changes.iter().filter(|(h, _)| !have.contains(*h)).collect();
-        out.sort_by_key(|(h, e)| (e.depth, **h));
-        out.into_iter().map(|(_, e)| e.signed.clone()).collect()
+        self.pieces(heads, usize::MAX).pop().unwrap_or_default()
+    }
+
+    /// The same in pieces of about this many. Each of them can be taken in without the next one.
+    pub fn pieces(&self, heads: &[Hash], size: usize) -> Vec<Vec<SignedChange>> {
+        let mut out = self.before(heads);
+        let sort = |l: &mut Vec<(Hash, &Entry)>| l.sort_by_key(|(h, e)| (e.depth, *h));
+        let mut all: Vec<_> = self.changes.iter().filter(|(h, _)| !out.contains(*h)).map(|(h, e)| (*h, e)).collect();
+        sort(&mut all);
+        let mut pieces = vec![vec![]];
+        for (h, e) in all.iter().filter(|(_, e)| !e.idle) {
+            if pieces.last().is_some_and(|p| p.len() >= size) {
+                pieces.push(vec![]);
+            }
+            let below = self.idle_below(&e.signed.change.after).into_iter().filter(|h| out.insert(*h));
+            let mut below: Vec<_> = below.map(|h| (h, &self.changes[&h])).collect();
+            sort(&mut below);
+            let piece = pieces.last_mut().expect("there is always one");
+            piece.extend(below.into_iter().chain([(*h, *e)]).map(|(_, e)| e.signed.clone()));
+        }
+        pieces.retain(|p| !p.is_empty());
+        pieces
     }
 
     /// Works out the list from all changes.
@@ -959,9 +1046,12 @@ impl Members {
         while !ready.is_empty() {
             let best = (0..ready.len()).min_by_key(|i| self.order(&list, &ready[*i])).expect("there is one");
             let h = ready.swap_remove(best);
-            let c = &self.changes[&h].signed.change;
+            let Entry { signed, idle, .. } = &self.changes[&h];
+            let c = &signed.change;
             let may_count = !dropped.contains(&h) || matches!(c.act, Act::Join(_) | Act::Invite(_));
-            if may_count && let Ok(did) = self.apply(&mut list, &h, c, dropped) {
+            if *idle {
+                // It did nothing where it was made, so it does nothing here either.
+            } else if may_count && let Ok(did) = self.apply(&mut list, &h, c, dropped) {
                 if let Act::Remove { .. } = &c.act
                     && let Some(Did::Removed { who, .. }) = &did
                 {
@@ -1702,6 +1792,121 @@ pub(crate) mod tests {
         let turn = x.takes_over(Reset { old: mallory.id(), new: x.person.clone(), sig });
         assert!(!act(&mut m, &mallory, 50, turn));
         assert!(m.list().role(&mallory.id()).is_some() && m.list().role(&x.id()).is_none());
+    }
+
+    /// Makes a change as a version would that allows more than this one.
+    fn force(m: &mut Members, by: &Pal, now: i64, act: Act) {
+        let c = by.make(m, now, act);
+        assert_eq!(m.take(c, true), Ok(true));
+        m.settle();
+    }
+
+    fn mix<T>(list: &mut [T]) {
+        for i in (1..list.len()).rev() {
+            list.swap(i, u32::from_le_bytes(random()) as usize % (i + 1));
+        }
+    }
+
+    /// What this version refuses doesn't take along what others did afterwards.
+    #[test]
+    fn a_refused_change_does_not_hide_the_ones_after_it() {
+        let (o, a, x, bot, new) = (Pal::new(), Pal::new(), Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &o, &x, 12);
+        let short = m.clone();
+        // An old version let a bot and a new identity in like this, and they did something themselves.
+        let Act::Bot { person, card, device, .. } = bot.belongs_to(&a) else { unreachable!() };
+        force(&mut m, &a, 20, Act::OldBot { person, card, device });
+        force(&mut m, &bot, 21, Act::Formats(vec![1]));
+        let sig = x.master.recovery().sign(Use::Reset, &resetting(&x.id(), &new.id()));
+        let reset = Box::new(Reset { old: x.id(), new: new.person.clone(), sig });
+        force(&mut m, &new, 22, Act::OldReset { reset, device: Box::new(new.card.clone()) });
+        force(&mut m, &new, 23, Act::Formats(vec![1]));
+        assert!(act(&mut m, &o, 30, Act::Set(Setting::Name("later".into()))));
+        assert!(act(&mut m, &o, 31, Act::Remove { who: vec![a.id()], last: vec![], since: None }));
+        // Nothing that counts comes after this one.
+        let kept = m.heads();
+        force(&mut m, &bot, 40, Act::Formats(vec![1]));
+
+        // The last one goes nowhere. The others may come in any order, and in pieces.
+        assert_eq!(m.missing(&[]).len(), m.len() - 1);
+        for round in 0..20 {
+            let mut n = Members::default();
+            for mut piece in m.pieces(&[], 1 + round) {
+                mix(&mut piece);
+                assert_eq!(n.add_all(piece.clone()).len(), piece.len());
+            }
+            assert_eq!(n.heads(), kept);
+            assert_eq!(n.len(), m.len() - 1);
+            assert_eq!(n.list().settings.name, "later");
+            assert_eq!(n.list().members.keys().collect::<BTreeSet<_>>(), BTreeSet::from([&o.id(), &x.id()]));
+            assert_eq!(n.list().events, m.list().events);
+        }
+
+        // Someone who had lost the rest went on without it.
+        let mut cut = short;
+        assert!(act(&mut cut, &o, 50, Act::Set(Setting::Rate(64))));
+        cut.add_all(m.missing(&cut.heads()));
+        m.add_all(cut.missing(&m.heads()));
+        assert_eq!((cut.list().settings.rate, cut.list().settings.name.as_str()), (64, "later"));
+        assert_eq!(cut.list().fingerprint(), m.list().fingerprint());
+        assert!(cut.list().role(&a.id()).is_none(), "they were removed after that");
+    }
+
+    /// Whoever was removed can't fill the list, also not with something that would count by itself.
+    #[test]
+    fn nobody_who_was_removed_fills_the_list() {
+        let (o, a, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &o, &x, 12);
+        assert!(act(&mut m, &o, 20, Act::Remove { who: vec![x.id()], last: vec![], since: None }));
+        let mut theirs = m.clone();
+        for i in 0..30 {
+            force(&mut theirs, &x, 30 + i, Act::Set(Setting::Name(format!("{i}"))));
+        }
+        let mut card = a.card.what.clone();
+        card.version = 1;
+        let card = Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, card);
+        force(&mut theirs, &x, 70, Act::Device(Box::new(card)));
+        assert_eq!(theirs.list().members[&a.id()].devices[&a.dev()].version, 1);
+        let junk = theirs.missing(&m.heads());
+        assert_eq!(junk.len(), 31);
+        assert_eq!(m.add_all(junk).len(), 0);
+        assert_eq!(m.list().members[&a.id()].devices[&a.dev()].version, 0);
+    }
+
+    /// A member could still put some there, but only as many as fit into a message.
+    #[test]
+    fn refused_changes_have_a_limit() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        for (junk, taken) in [(IDLE, IDLE + 1), (IDLE + 1, 0)] {
+            let mut theirs = m.clone();
+            for i in 0..junk {
+                force(&mut theirs, &a, 30 + i as i64, Act::Set(Setting::Rate(64)));
+            }
+            force(&mut theirs, &a, 200, Act::Formats(vec![1]));
+            assert_eq!(theirs.pieces(&m.heads(), 1).first().map_or(0, Vec::len), taken);
+            assert_eq!(m.clone().add_all(theirs.missing(&[])).len(), taken);
+        }
+    }
+
+    /// Something that did nothing where it was made does nothing later either.
+    #[test]
+    fn a_refused_change_never_counts() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let mut theirs = m.clone();
+        force(&mut theirs, &a, 30, Act::Set(Setting::Name("mine".into())));
+        assert!(act(&mut theirs, &a, 31, Act::Formats(vec![1])));
+        assert!(act(&mut m, &o, 40, Act::Role { who: a.id(), role: Role::Admin }));
+        merge(&mut m, &mut theirs);
+        assert_eq!((m.list().role(&a.id()), m.list().settings.name.as_str()), (Some(Role::Admin), ""));
+        assert!(m.list().formats.contains_key(&a.dev()));
     }
 
     /// Someone may join as who they are now before the room hears that they were someone else.
