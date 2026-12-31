@@ -209,6 +209,17 @@ pub mod pretend {
         SHUT.load(Ordering::Relaxed)
     }
 
+    static APART: AtomicBool = AtomicBool::new(false);
+
+    /// The doors don't call anyone. If nobody gets in by coming straight to them either, only a relay is left.
+    pub fn set_apart(yes: bool) {
+        APART.store(yes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_apart() -> bool {
+        APART.load(Ordering::Relaxed)
+    }
+
     static STRANGE: AtomicBool = AtomicBool::new(false);
 
     /// Whoever comes to a door says things that this version doesn't understand.

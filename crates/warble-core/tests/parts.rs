@@ -9,7 +9,7 @@ use common::Pc;
 use warble_core::Cmd;
 use warble_core::api::{Event, Joining, RoomSet};
 use warble_net::MemberRelay;
-use warble_net::pretend::{only_dht, set_public, set_shut, set_slow};
+use warble_net::pretend::{only_dht, set_apart, set_public, set_shut, set_slow};
 
 /// How much of the room has come, each time that was said.
 fn steps(p: &Pc) -> Vec<u8> {
@@ -69,7 +69,9 @@ fn a_big_room_comes_from_several_people() {
     frank.within(60, "he is in", |p| p.rooms.contains_key(&room));
     assert!(named(&frank));
 
-    // The same goes for someone who stops it and uses the same link again.
+    // The same goes for someone who stops it and uses the same link again. If the inviter called her, all of it would be
+    // here before she can.
+    set_apart(true);
     let link = all[1].invite(room, true);
     let mut grace = Pc::person_outside("Grace");
     grace.send(Cmd::Join { link: link.clone(), name: None });

@@ -303,6 +303,10 @@ impl Lookout {
                         }
                         seen.insert(who, i.seq());
                         let Ok(id) = PublicKey::from_bytes(&who) else { continue };
+                        #[cfg(feature = "pretend")]
+                        if crate::pretend::is_apart() {
+                            continue;
+                        }
                         debug!("someone at a door is called");
                         busy.insert(who);
                         let (ep, to, soon) = (ep.clone(), to.clone(), soon.clone());
