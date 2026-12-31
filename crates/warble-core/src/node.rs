@@ -16,7 +16,7 @@ use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
-use warble_sync::room::{self, Me, Out, Room, To};
+use warble_sync::room::{self, Me, Msg, Out, Room, To};
 use warble_sync::store::Store;
 
 use crate::account::{Account, Kept, Secrets, kept};
@@ -182,6 +182,13 @@ pub enum End {
     Again,
 }
 
+/// This device starts over in a moment.
+pub struct Leaves {
+    pub since: Instant,
+    /// Who doesn't know yet of everything that it said in each room.
+    pub left: HashMap<Hash, Vec<Hash>>,
+}
+
 pub struct Node {
     pub dir: PathBuf,
     pub bots_dir: PathBuf,
@@ -247,6 +254,7 @@ pub struct Node {
     /// This device goes on with a new key or as someone new, and that is stored already. It starts over in a moment, and
     /// until then it still goes by the old one, but nothing it hears counts any more.
     pub moved_on: bool,
+    pub leaves: Option<Leaves>,
     ticks: u64,
     refused: VecDeque<String>,
 }
@@ -416,6 +424,7 @@ impl Node {
             end: None,
             again: HashSet::new(),
             moved_on: false,
+            leaves: None,
             ticks: 0,
             refused: VecDeque::new(),
         };
@@ -802,7 +811,8 @@ impl Node {
     }
 
     fn on_wire(&mut self, d: &Hash, w: Wire) -> Res {
-        if self.moved_on {
+        // What others have heard still matters.
+        if self.moved_on && !matches!(w, Wire::Room { msg: Msg::Hello(_) | Msg::Echo(_), .. }) {
             return Ok(());
         }
         match w {
@@ -895,6 +905,10 @@ impl Node {
 
     /// Works out which devices to keep links to.
     pub fn refresh_peers(&mut self) {
+        // The rooms know this device under its new key only. Until it goes by that, it still talks to the same ones.
+        if self.moved_on {
+            return;
+        }
         let mut all: HashMap<Hash, Known> = HashMap::new();
         let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool| {
             let k = all.entry(*d).or_insert_with(|| Known { person, card: card.clone(), dial: false, shut: false });
@@ -1021,6 +1035,7 @@ impl Node {
 
     fn tick(&mut self) -> Res {
         self.ticks += 1;
+        self.leaves_tick();
         self.calls_tick()?;
         if !self.ticks.is_multiple_of(4) {
             return Ok(());

@@ -935,6 +935,12 @@ impl Room {
         if self.members.has(&id) { Ok(id) } else { Err(RoomError::NotAllowed("the room did not accept this change")) }
     }
 
+    /// Whether a device has said that it knows of every change that is here and that it may see.
+    pub fn knows_all(&self, device: &Hash) -> bool {
+        let hello = self.peers.get(device).and_then(|p| p.hello.as_ref());
+        hello.is_some_and(|h| self.members.pieces_for(device, &h.heads, 50).is_empty())
+    }
+
     /// Takes in changes that came another way than through a link.
     pub fn learn(&mut self, cx: Cx, changes: Vec<SignedChange>) -> Result<()> {
         self.awake(|r| r.take_changes(cx, changes, None).map(|_| ()))
