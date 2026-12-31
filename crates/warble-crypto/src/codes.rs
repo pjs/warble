@@ -135,6 +135,11 @@ impl LinkSecret {
         derive(&self.0, b"", "warble link address")
     }
 
+    /// What both devices have to know to find each other, besides that address.
+    pub fn word(&self) -> [u8; 32] {
+        derive(&self.0, b"", "warble link word")
+    }
+
     pub fn key(&self) -> [u8; 32] {
         derive(&self.0, b"", "warble link key")
     }

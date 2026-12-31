@@ -168,7 +168,7 @@ impl Node {
         let (net, out) = (self.net.clone(), self.out.clone());
         tokio::spawn(async move {
             let mut works = false;
-            if let Ok(door) = net.open_door(random(), &[RelaySpec { url, cert: None }], false, false).await {
+            if let Ok(door) = net.open_door(random(), random(), &[RelaySpec { url, cert: None }], false, false).await {
                 for _ in 0..40 {
                     works = door.is_at_relay();
                     if works {

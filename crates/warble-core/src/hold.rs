@@ -22,7 +22,7 @@ use warble_sync::room::{Cx, Me, Room};
 use warble_sync::store::{OpKind, Store};
 use zeroize::Zeroizing;
 
-use crate::account::{self, Account, Kept, Secrets};
+use crate::account::{self, Account, Kept, Secrets, Trace};
 use crate::api::Event;
 use crate::node::{End, Node, clock, cx};
 use crate::wire::Wire;
@@ -62,22 +62,26 @@ struct Record {
     cards: Vec<(DeviceCard, Here)>,
 }
 
-/// The address key of one of a person's devices, sealed to their recovery code. What others leave in the DHT for that
-/// device can only be found with it, so without it a new device that takes its place would have to know where they are.
+/// The [`Trace`] of one of a person's devices, sealed to their recovery code. What others leave in the DHT for that device
+/// can only be found with it, so without it a new device that takes its place would have to know where they are.
 #[derive(Serialize, Deserialize)]
 struct Trail {
+    version: u8,
     address: [u8; 32],
     sealed: Vec<u8>,
 }
 
-const TRAIL: &[u8] = b"warble trail";
-/// What the devices whose place this one takes were found by.
-const OLD: &str = "old addresses";
+/// The version of what is sealed in a [`Trail`].
+const TRACE: u8 = 1;
 
-fn note_old(store: &Store, secret: [u8; 32]) -> Res {
-    let mut all: Vec<[u8; 32]> = store.get(OLD)?.unwrap_or_default();
-    all.retain(|a| *a != secret);
-    all.insert(0, secret);
+const TRAIL: &[u8] = b"warble trail";
+/// What the devices whose place this one takes found others by.
+const OLD: &str = "old traces";
+
+fn note_old(store: &Store, trace: Trace) -> Res {
+    let mut all: Vec<Trace> = store.get(OLD)?.unwrap_or_default();
+    all.retain(|t| *t != trace);
+    all.insert(0, trace);
     all.truncate(8);
     Ok(store.set(OLD, &all)?)
 }
@@ -143,22 +147,22 @@ impl Node {
         self.keep("ring", Some(&random::<32>()))
     }
 
-    /// The address keys of the devices that this one takes the place of.
-    pub fn old_addresses(&self) -> Vec<[u8; 32]> {
+    /// What the devices that this one takes the place of found others by.
+    pub fn old_traces(&self) -> Vec<Trace> {
         self.store.get(OLD).ok().flatten().unwrap_or_default()
     }
 
     /// Everything is found again.
-    pub fn forget_old_addresses(&self) -> Res {
+    pub fn forget_old_traces(&self) -> Res {
         Ok(self.store.unset(OLD)?)
     }
 
     fn leave_trail(&mut self) -> Res {
         let address = warble_net::address_of(&self.account.address);
         let name = format!("trail/{}", self.me.device.hex());
-        if self.keeps.get::<Trail>(&name).is_none_or(|t| t.address != address) {
-            let sealed = seal::seal_to(&self.account.copy, TRAIL, &self.account.address)?;
-            self.keep(&name, Some(&Trail { address, sealed }))?;
+        if self.keeps.get::<Trail>(&name).is_none_or(|t| t.address != address || t.version < TRACE) {
+            let sealed = seal::seal_to(&self.account.copy, TRAIL, &pack(&self.account.trace()))?;
+            self.keep(&name, Some(&Trail { version: TRACE, address, sealed }))?;
         }
         let own: Vec<String> = self.own_cards().iter().map(|c| c.what.id().hex()).collect();
         let gone: Vec<String> =
@@ -302,9 +306,10 @@ impl Node {
         for (name, _, v) in &r.keeps {
             if let (true, Some(b), Some(v)) = (name.starts_with("trail/"), &words, v)
                 && let Ok(t) = unpack::<Trail>(v)
-                && let Some(secret) = b.open(TRAIL, &t.sealed).ok().and_then(|s| s.try_into().ok())
+                && t.version == TRACE
+                && let Some(trace) = b.open(TRAIL, &t.sealed).ok().and_then(|s| unpack(&s).ok())
             {
-                note_old(&self.store, secret)?;
+                note_old(&self.store, trace)?;
             }
         }
         self.take_copied(r.keeps)?;
@@ -582,7 +587,7 @@ impl Node {
             there.push((c, at));
         }
         self.lost(&rooms, there)?;
-        note_old(&self.store, was.address)?;
+        note_old(&self.store, was.trace())?;
         rooms.extend(self.again.iter().filter(|r| !rooms.contains(r)).copied().collect::<Vec<_>>());
         self.store.set("begin again in", &rooms)?;
         // The rooms are read from the database anew before anything else is written to it.
@@ -718,6 +723,7 @@ fn take_over(store: &Store, old: &Store) -> Res {
     let rooms = store.rooms()?;
     let mut cards: Vec<DeviceCard> = vec![];
     let mut lost = vec![];
+    let trace = was.trace();
     let mut a = Account::new(b.person, &b.secrets.key(), was.copy, clock());
     let me = a.me()?;
     for (n, id) in rooms {
@@ -741,7 +747,7 @@ fn take_over(store: &Store, old: &Store) -> Res {
     cards.sort_by_key(|c| (c.id(), std::cmp::Reverse(c.version)));
     cards.dedup_by_key(|c| c.id());
     store.set("lost cards", &cards)?;
-    note_old(store, was.address)?;
+    note_old(store, trace)?;
     for name in ["port", "relay port", "copy number", crate::own::FORMER] {
         store.unset(name)?;
     }

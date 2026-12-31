@@ -28,11 +28,11 @@ use warble_crypto::hybrid::{Key, Public, Signature};
 use warble_crypto::pair::{self, Side};
 use warble_crypto::{Hash, pack, unpack};
 
-use crate::door::{self, Door, Talk, To, Ways};
+use crate::door::{self, Door, Lead, Talk, To, Ways};
 use crate::names::{self, Names, Pair};
 use crate::relay::{Pins, RelaySpec};
 use crate::{
-    DOOR, Error, LINK, MESSAGE, Result, VERSION, exporter, failed, is_quantum_safe, lan, read_frame, write_frame,
+    DOOR, Error, LINK, MESSAGE, Result, Ties, VERSION, exporter, failed, is_quantum_safe, lan, read_frame, write_frame,
 };
 
 /// A device to keep a link to.
@@ -43,6 +43,8 @@ pub struct Peer {
     pub address: [u8; 32],
     /// Whether to look for it. Without this it only gets in when it comes by itself.
     pub dial: bool,
+    /// What the two leave records for each other in the DHT under, next to the address keys.
+    pub ties: Ties,
 }
 
 pub struct Options {
@@ -499,6 +501,10 @@ struct Outer {
 }
 
 impl State {
+    fn ties(&self) -> HashMap<[u8; 32], Ties> {
+        self.peers.values().filter(|p| p.dial).map(|p| (p.address, p.ties)).collect()
+    }
+
     /// Whether someone was removed and knows it. If they saw every time that this device is online, they would learn
     /// when that is.
     fn has_heard(&self, address: &[u8; 32]) -> bool {
@@ -748,8 +754,9 @@ impl Net {
         }
         s.callers = callers;
         s.peers = new;
+        let ties = s.ties();
         drop(s);
-        self.0.names.wake();
+        self.0.names.set_ties(ties);
         self.0.known.send_replace(known);
     }
 
@@ -764,6 +771,10 @@ impl Net {
             .into_iter()
             .map(|(a, old)| (a, (old, names.entry(old).or_insert_with(|| Names::new(old)).clone())))
             .collect();
+        let ties = s.ties();
+        for (_, names) in s.former.values() {
+            names.set_ties(ties.clone());
+        }
     }
 
     /// The addresses that this device has for itself, without those that only others see.
@@ -883,15 +894,23 @@ impl Net {
     }
 
     /// Opens a door that strangers can find with its key. It shows no IP address unless `direct`.
-    pub async fn open_door(&self, secret: [u8; 32], relays: &[RelaySpec], public: bool, direct: bool) -> Result<Door> {
-        Door::open(secret, &self.ways(relays, public), direct, self.0.events.clone()).await
+    /// The word is that of the [`Lead`] to it.
+    pub async fn open_door(
+        &self,
+        secret: [u8; 32],
+        word: [u8; 32],
+        relays: &[RelaySpec],
+        public: bool,
+        direct: bool,
+    ) -> Result<Door> {
+        Door::open(secret, word, &self.ways(relays, public), direct, self.0.events.clone()).await
     }
 
     /// Knocks at a door, without saying who this is. Whoever comes `again` takes a moment more, which helps behind routers
     /// that change the port.
     pub async fn knock(
         &self,
-        door: [u8; 32],
+        door: &Lead,
         at: &Here,
         public: bool,
         direct: bool,
@@ -901,14 +920,14 @@ impl Net {
         door::knock(door, at, &self.ways(&at.relays, public), direct, again, wait).await
     }
 
-    /// Knocks at the front door of a member who doesn't know this device yet. If the address key of an old device that
-    /// they do know is still there, it helps to find them and to be let through a relay.
+    /// Knocks at the front door of a member who doesn't know this device yet. If what an old device that they do know found
+    /// others by is still there, it helps to find them and to be let through a relay.
     pub async fn knock_again(
         &self,
         member: [u8; 32],
         at: &Here,
         public: bool,
-        old: Option<[u8; 32]>,
+        old: Option<([u8; 32], Ties)>,
         wait: Duration,
     ) -> Result<Talk> {
         door::knock_as(old, member, at, &self.ways(&at.relays, public), true, wait).await
@@ -1390,7 +1409,8 @@ mod tests {
         let secret: [u8; 32] = warble_crypto::random();
         let key = Key::from_seed(&warble_crypto::hybrid::Seed::new());
         let device = Hash(warble_crypto::random());
-        let peer = Peer { device, key: key.public().clone(), address: crate::address_of(&secret), dial: true };
+        let ties = crate::Finder::new(&secret, b"").ties(&device, b"", None, false);
+        let peer = Peer { device, key: key.public().clone(), address: crate::address_of(&secret), dial: true, ties };
         let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
         Dev { net, inc, peer }
     }
@@ -1475,7 +1495,8 @@ mod tests {
         let at = Here { direct: vec![], relays: specs };
         let wait = Duration::from_secs(10);
         let to = a.peer.address;
-        let come = |old| new.net.knock_again(to, &at, false, old, wait);
+        let ties = a.peer.ties;
+        let come = |old: Option<[u8; 32]>| new.net.knock_again(to, &at, false, old.map(|o| (o, ties)), wait);
         let mut t = come(Some(old)).await.expect("they are let in");
         t.say(b"it's me again").await.unwrap();
         a.next(|e| matches!(e, Event::Knock(_)).then_some(())).await;

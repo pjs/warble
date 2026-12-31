@@ -15,11 +15,13 @@ mod net;
 mod place;
 mod quiet;
 mod relay;
+mod ties;
 
-pub use door::{Door, Talk, knock_early};
+pub use door::{Door, Lead, Talk, knock_early};
 pub use net::{Event, Here, Incoming, Link, Net, Options, Peer, Request, Way, is_private};
 pub use place::Place;
 pub use relay::{MemberRelay, RelaySpec, is_address};
+pub use ties::{Finder, Ties};
 
 use std::sync::Arc;
 

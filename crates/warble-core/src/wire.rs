@@ -66,6 +66,11 @@ pub enum Wire {
     /// What everyone in a room is called, for a device that has just been let in by another one of its person, and for a
     /// bot of theirs.
     Names(Hash, Vec<warble_sync::cards::Signed<warble_sync::log::Named>>),
+    /// What the other device is to leave its records in the DHT for this one under, next to the address keys. It comes
+    /// with every link.
+    Tag([u8; 32]),
+    /// The other device's tag is stored.
+    HasTag,
 }
 
 /// To everyone in a room, unsaved.

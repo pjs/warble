@@ -7,7 +7,7 @@ use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::Single;
 use warble_crypto::{Hash, derive, pack, unpack};
-use warble_net::Here;
+use warble_net::{Here, Lead};
 
 pub const PAGE: &str = "https://pjs.github.io/warble/";
 
@@ -49,6 +49,17 @@ impl RoomLink {
         Single::from_seed(&derive(secret, b"", "warble invite key"))
     }
 
+    /// The word at the doors of an invite. Everyone who may answer there knows it, also without the link.
+    pub fn word(id: &[u8; 16], answer: &[u8; 32]) -> [u8; 32] {
+        derive(&[&id[..], answer].concat(), b"", "warble word at an invite")
+    }
+
+    /// What leads to its doors, the inviter's first.
+    pub fn leads(&self) -> Vec<Lead> {
+        let word = Self::word(&Self::id(&self.secret), &self.answer);
+        self.doors.iter().map(|d| Lead { door: *d, word }).collect()
+    }
+
     pub fn write(&self) -> String {
         write("room", self)
     }
@@ -59,6 +70,15 @@ impl RoomLink {
 }
 
 impl DmLink {
+    /// The word at the door of a person's link.
+    pub fn word(who: &Hash) -> [u8; 32] {
+        derive(&who.0, b"", "warble word at a person")
+    }
+
+    pub fn lead(&self) -> Lead {
+        Lead { door: self.door, word: Self::word(&self.who) }
+    }
+
     pub fn write(&self) -> String {
         write("dm", self)
     }
