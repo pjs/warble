@@ -3,43 +3,41 @@
 
 //! The keys of a call, between simulated PCs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use warble_crypto::hybrid::{Key, Seed, Use};
 use warble_crypto::identity::Master;
 use warble_crypto::mls::MemberKey;
-use warble_crypto::{Hash, random};
+use warble_crypto::{Hash, pack, random};
 use warble_sync::call::{Call, CallCx, CallMsg, CallOut};
 use warble_sync::cards::{DeviceCard, Signed};
-use warble_sync::members::{List, Member, Role};
+use warble_sync::members::{List, Member, Role, Since};
 use warble_sync::room::Me;
 
 struct World {
     now: i64,
     /// How far the clock of each one is off.
     off: Vec<i64>,
+    /// The last moment that the last call of each one knew.
+    until: Vec<i64>,
     pcs: Vec<Me>,
     list: List,
     calls: Vec<Option<Call>>,
     cut: BTreeSet<(usize, usize)>,
     /// How much longer everything takes from and to each one.
     slow: Vec<i64>,
+    /// How many bytes everyone's line takes in a millisecond, and until when what they sent keeps it busy.
+    rate: Option<i64>,
+    busy: Vec<i64>,
+    /// How many bytes went out.
+    bytes: usize,
     wire: Vec<(i64, usize, usize, Hash, CallMsg)>,
 }
 
 fn me() -> Me {
     let master = Master::new();
     let (person, key) = (master.person(), Key::from_seed(&Seed::new()));
-    let card = DeviceCard {
-        person: person.id(),
-        key: key.public().clone(),
-        address: random(),
-        inbox: vec![],
-        name: String::new(),
-        system: String::new(),
-        made: 0,
-        version: 0,
-    };
+    let card = DeviceCard::new(person.id(), key.public().clone(), &random(), vec![], 0);
     let card = Signed::new(&Key::from_seed(&master.identity()), Use::Device, card);
     let device = card.what.id();
     Me { id: person.id(), device, member: MemberKey::new(device, &key), key, card, person }
@@ -55,8 +53,8 @@ impl World {
                 role: Role::Member,
                 bot: None,
                 devices: [(p.device, p.card.what.clone())].into(),
-                from: 0,
-                joined: 0,
+                from: Since::default(),
+                joined: Since::default(),
                 by: p.id,
             };
             list.members.insert(p.id, m);
@@ -64,11 +62,15 @@ impl World {
         Self {
             now: 1000,
             off: vec![0; n],
+            until: vec![0; n],
             pcs,
             list,
             calls: (0..n).map(|_| None).collect(),
             cut: BTreeSet::new(),
             slow: vec![0; n],
+            rate: None,
+            busy: vec![0; n],
+            bytes: 0,
             wire: vec![],
         }
     }
@@ -81,19 +83,39 @@ impl World {
         self.calls[i] = Some(Call::start(self.cx(i)).unwrap());
     }
 
+    /// The same for a call that comes after another one.
+    fn cx_after(&self, i: usize) -> CallCx<'_> {
+        let cx = self.cx(i);
+        CallCx { now: cx.now.max(self.until[i]), ..cx }
+    }
+
     fn join(&mut self, i: usize, by: usize) {
         let id = self.calls[by].as_ref().unwrap().id;
         let wait = 1000 + 2 * (self.slow[i] + self.slow.iter().max().unwrap());
-        self.calls[i] = Some(Call::join(self.cx(i), id, wait).unwrap());
+        let first = self.calls[by].as_ref().unwrap().who().first().copied();
+        self.calls[i] = Some(Call::join(self.cx_after(i), id, wait, first).unwrap());
+    }
+
+    /// Puts a message on the line. The small ones don't wait for the big ones.
+    fn put(&mut self, i: usize, j: usize, call: Hash, m: &CallMsg) {
+        let mut at = self.now;
+        let size = pack(m).len();
+        self.bytes += size;
+        if let Some(rate) = self.rate.filter(|_| m.is_big()) {
+            self.busy[i] = self.busy[i].max(self.now) + size as i64 / rate;
+            at = self.busy[i];
+        }
+        self.wire.push((at + 20 + self.slow[i] + self.slow[j], i, j, call, m.clone()));
     }
 
     /// Says goodbye.
     fn leave(&mut self, i: usize) {
         let mut c = self.calls[i].take().unwrap();
         c.leave(self.cx(i));
+        self.until[i] = c.time();
         for m in c.take().into_iter().filter_map(|o| if let CallOut::Send(_, m) = o { Some(m) } else { None }) {
             for j in (0..self.pcs.len()).filter(|j| *j != i) {
-                self.wire.push((self.now + 20 + self.slow[i] + self.slow[j], i, j, c.id, m.clone()));
+                self.put(i, j, c.id, &m);
             }
         }
     }
@@ -111,26 +133,38 @@ impl World {
                 }
                 if let Some(mut c) = self.calls[to].take() {
                     if c.id == id {
-                        c.receive(self.cx(to), m).unwrap();
+                        c.receive(self.cx(to), &self.pcs[from].device, m).unwrap();
                     }
                     self.calls[to] = Some(c);
                 }
             }
             for i in 0..self.pcs.len() {
                 let Some(mut c) = self.calls[i].take() else { continue };
+                if self.rate.is_some() {
+                    c.set_late(HashMap::new(), self.pcs.iter().map(|p| p.device).collect());
+                }
                 c.tick(self.cx(i)).unwrap();
                 for o in c.take() {
                     let (to, m) = match o {
-                        CallOut::Send(to, m) => (to, m),
-                        CallOut::Pass(m) => (None, m),
+                        CallOut::Send(to, m) => (to.map(|d| vec![d]), m),
+                        CallOut::Share(to, m) => (Some(to), m),
+                        // Here everyone is told of what changed the keys, as by someone who isn't sure of a link.
+                        CallOut::Pass(m) => match &m {
+                            CallMsg::Commit { count, .. } => (None, CallMsg::Has(m.name(), *count)),
+                            CallMsg::Welcome { to, .. } => (Some(to.clone()), m),
+                            CallMsg::Package(_) => continue,
+                            _ => (None, m),
+                        },
                         _ => continue,
                     };
+                    let there = |j: usize| !self.cut.contains(&(i.min(j), i.max(j)));
+                    let place = |d: &Hash| self.pcs.iter().position(|p| p.device == *d);
+                    let to: Option<Vec<usize>> = to.map(|t| t.iter().filter_map(place).collect());
+                    // For someone without a link, the others pass it on.
+                    let all = to.as_ref().is_none_or(|t| t.iter().any(|k| !there(*k)));
                     for j in (0..self.pcs.len()).filter(|j| *j != i) {
-                        let there = |j: usize| !self.cut.contains(&(i.min(j), i.max(j)));
-                        let direct = to.and_then(|d| (0..self.pcs.len()).find(|k| self.pcs[*k].device == d));
-                        if direct.is_none_or(|k| k == j || !there(k)) {
-                            let at = self.now + 20 + self.slow[i] + self.slow[j];
-                            self.wire.push((at, i, j, c.id, m.clone()));
+                        if all || to.as_ref().is_some_and(|t| t.contains(&j)) {
+                            self.put(i, j, c.id, &m);
                         }
                     }
                 }
@@ -452,7 +486,7 @@ fn a_second_answer_while_others_leave() {
         w.slow[1] = 1800;
         let id = w.calls[0].as_ref().unwrap().id;
         // How long the line is, it doesn't know.
-        w.calls[1] = Some(Call::join(w.cx(1), id, 1000).unwrap());
+        w.calls[1] = Some(Call::join(w.cx(1), id, 1000, None).unwrap());
         w.run(at);
         w.leave(3);
         w.leave(4);
@@ -487,4 +521,135 @@ fn a_goodbye_overtakes_the_question() {
     }
     let took = w.time_to_settle(&[0, 1, 2, 4], "");
     assert!(took < 6000, "it took {took} ms");
+}
+
+/// Something goes wrong only at these moments and with lines like these.
+#[test]
+fn slow_lines_and_many_changes() {
+    let mut w = World::new(6);
+    w.slow = vec![1291, 15, 48, 1419, 797, 426];
+    w.start(0);
+    let events = [
+        (1100, 1, true),
+        (1980, 5, true),
+        (2480, 2, true),
+        (2720, 4, true),
+        (3080, 1, false),
+        (3840, 3, true),
+        (5100, 1, true),
+        (5940, 5, false),
+        (6940, 1, false),
+        (7660, 4, false),
+        (8480, 1, true),
+        (10300, 5, true),
+    ];
+    for (at, i, comes) in events {
+        w.run(at - w.now);
+        if comes { w.join(i, 0) } else { w.leave(i) }
+    }
+    w.run(11600 - w.now);
+    w.time_to_settle(&[0, 1, 2, 3, 5], "");
+}
+
+/// Everyone's line takes no more than a public relay lets through. A call has to come together there without filling the
+/// lines for long, and then rest.
+#[test]
+fn a_slow_line_brings_everyone_together() {
+    for (n, apart) in [(2, 0), (3, 0), (5, 0), (5, 100), (5, 700), (5, 3000), (8, 50), (8, 1000), (12, 30)] {
+        let mut w = World::new(n);
+        w.rate = Some(60);
+        w.start(0);
+        let start = w.now;
+        for i in 1..n {
+            w.join(i, 0);
+            w.run(apart);
+        }
+        let came = w.now;
+        let all: Vec<usize> = (0..n).collect();
+        let took = w.time_to_agree(&all);
+        let kb = w.bytes / 1000;
+        println!("{n} of them, {apart} apart: {took} ms after {} and {kb} kB", came - start);
+        assert!(took < 2000 + 1200 * n as i64, "{n} of them, {apart} apart: {took} ms");
+        assert!(kb < 300 * n * n, "{n} of them, {apart} apart: {kb} kB");
+    }
+}
+
+/// The clock of a PC is set back while it is in a call, as the network does it.
+#[test]
+fn a_clock_that_is_set_back_puts_nobody_out() {
+    for step in [2000, 12_000, 28_000, 40_000, 7_200_000] {
+        let mut w = World::new(3);
+        w.start(0);
+        w.run(100);
+        w.join(1, 0);
+        w.run(500);
+        w.join(2, 0);
+        w.run(20_000);
+        w.agree(&[0, 1, 2]);
+        w.off[2] -= step;
+        let key = |w: &World| w.calls[0].as_ref().unwrap().media().unwrap().1.key;
+        let before = key(&w);
+        for _ in 0..600 {
+            w.run(100);
+            w.agree(&[0, 1, 2]);
+        }
+        assert_eq!(key(&w), before, "{step}");
+    }
+}
+
+/// The same, but then they leave and come back. The others must not take that for a question from before.
+#[test]
+fn back_in_after_the_clock_was_set_back() {
+    for step in [0, 10_000, 28_000, 7_200_000] {
+        for stay in [1000, 20_000] {
+            let mut w = World::new(3);
+            w.start(0);
+            w.run(100);
+            w.join(1, 0);
+            w.run(500);
+            w.join(2, 0);
+            w.run(20_000);
+            w.off[2] -= step;
+            w.run(stay);
+            w.leave(2);
+            w.run(2000);
+            w.join(2, 0);
+            w.run(2500);
+            w.agree(&[0, 1, 2]);
+            for _ in 0..600 {
+                w.run(100);
+                w.agree(&[0, 1, 2]);
+            }
+        }
+    }
+}
+
+/// Mallory is in the room but not in the call, and says all the time that someone is about to change the keys.
+#[test]
+fn nobody_keeps_someone_in_who_was_removed() {
+    let mut w = World::new(5);
+    w.start(0);
+    w.run(100);
+    for i in 1..4 {
+        w.join(i, 0);
+        w.run(500);
+    }
+    w.run(10_000);
+    w.agree(&[0, 1, 2, 3]);
+    let mallory = w.pcs[4].device;
+    let id = w.pcs[3].id;
+    w.list.members.remove(&id);
+    for n in 0..10u64 {
+        for i in 0..3 {
+            let mut c = w.calls[i].take().unwrap();
+            for count in 0..12 {
+                let new = Hash::of("new", &[&n.to_be_bytes()]);
+                let m = CallMsg::Soon { by: w.pcs[1].device, count, adds: vec![new], takes: u32::MAX };
+                c.receive(w.cx(i), &mallory, m).unwrap();
+            }
+            w.calls[i] = Some(c);
+        }
+        w.run(200);
+    }
+    w.agree(&[0, 1, 2]);
 }

@@ -49,6 +49,8 @@ struct Mine {
 }
 
 const WEAK: u8 = 3;
+/// What a device scores that would be no help as a host. Then everyone rather sends to everyone else.
+const NO_HELP: u32 = 1;
 /// What a device whose line is poor right now scores as a host. Only one that is too weak for the call is worse.
 const POOR: u32 = 2;
 /// What each device in the call that a host gets through to badly takes off its score. The rest of it is less than this.
@@ -72,11 +74,15 @@ pub struct Calls {
     rings: HashMap<Hash, (Hash, Instant)>,
     /// Calls that this person turned down or let ring.
     refused: HashSet<Hash>,
-    /// The call that this device left last.
+    /// The call that this device left last, and the last moment it knew. The next one goes on from there.
     left: Option<Hash>,
+    until: i64,
     /// The chats where this person has just turned a call down, here or on another device.
     turned_down: HashMap<Hash, Instant>,
     seen: VecDeque<Hash>,
+    /// Packages of those who asked over this device to come into a call: the name, where the question came from, and who
+    /// wants to have it.
+    ways: VecDeque<(Hash, Hash, HashSet<Hash>)>,
     /// The large call that this device passes on for the others.
     host: Option<Hash>,
     /// Who passed the voices on at the last look, for the log.
@@ -171,10 +177,10 @@ impl Node {
         if !list.members.contains_key(&self.me.id) {
             return Err("only members join".into());
         }
-        let cx = call_cx!(self, list);
+        let cx = CallCx { now: clock().max(self.calls.until), ..call_cx!(self, list) };
         let there = self.best_call(&room);
         let call = match there {
-            Some(id) => Call::join(cx, id, self.wait_for(&room, &id))?,
+            Some(id) => Call::join(cx, id, self.wait_for(&room, &id), self.first_in(&room, &id))?,
             None => Call::start(cx)?,
         };
         let now = clock();
@@ -226,8 +232,20 @@ impl Node {
 
     /// How long the answer of those in a call can take, in milliseconds.
     fn wait_for(&self, room: &Hash, call: &Hash) -> i64 {
-        let way = |d: &Hash| self.net.link(d).map_or(500, |l| l.rtt().as_millis() as i64);
+        // A public relay may still be busy with something else.
+        let slow = self.net.links().iter().any(Link::is_public);
+        let way = |d: &Hash| match self.net.link(d) {
+            Some(l) => l.rtt().as_millis() as i64 + if l.is_public() { 2000 } else { 0 },
+            // Over someone in between.
+            None => 500 + if slow { 4000 } else { 0 },
+        };
         1000 + self.inside(room, call).iter().map(way).max().unwrap_or(0).min(5000)
+    }
+
+    /// Whoever has been in a call the longest. Most likely they let it in.
+    fn first_in(&self, room: &Hash, call: &Hash) -> Option<Hash> {
+        let all = self.voices_with_time(room).into_iter().filter(|(_, v, _)| v.call == *call);
+        all.max_by_key(|(d, _, ago)| (*ago, std::cmp::Reverse(*d))).map(|(d, ..)| d)
     }
 
     /// Whether a device is gone, even if it never said so in this room.
@@ -250,8 +268,9 @@ impl Node {
         let Some(best) = self.best_call(&room).filter(|b| *b != id) else { return Ok(()) };
         let Some(list) = self.list(&room) else { return Ok(()) };
         tracing::info!("call {}: goes over to call {}", id.short(), best.short());
-        let cx = call_cx!(self, list);
-        let new = Call::join(cx, best, self.wait_for(&room, &best))?;
+        let until = self.calls.mine.as_ref().map_or(0, |m| m.call.time());
+        let cx = CallCx { now: clock().max(until), ..call_cx!(self, list) };
+        let new = Call::join(cx, best, self.wait_for(&room, &best), self.first_in(&room, &best))?;
         let Some(m) = &mut self.calls.mine else { return Ok(()) };
         let mut old = std::mem::replace(&mut m.call, new);
         (m.met, m.first) = (true, false);
@@ -281,6 +300,7 @@ impl Node {
         self.calls.left = Some(m.call.id);
         if let Some(list) = self.list(&m.room) {
             m.call.leave(call_cx!(self, list));
+            self.calls.until = m.call.time();
             let room = m.room;
             for o in m.call.take() {
                 if let CallOut::Send(to, msg) = o {
@@ -556,12 +576,45 @@ impl Node {
         if list.device(d).is_none() {
             return Ok(());
         }
+        let mine = self.calls.mine.as_mut().filter(|m| m.room == room && m.call.id == call);
+        // Whoever has no link to someone who wants to come in asks this device for the package.
+        let ways = &mut self.calls.ways;
+        match &msg {
+            CallMsg::Ask { package, .. } if !ways.iter().any(|w| w.0 == *package) => {
+                ways.push_back((*package, *d, HashSet::new()));
+                if ways.len() > 50 {
+                    ways.pop_front();
+                }
+            }
+            CallMsg::Want(h) if mine.as_ref().is_none_or(|m| !m.call.has(h)) => {
+                if let Some((_, from, who)) = ways.iter_mut().find(|w| w.0 == *h && w.1 != *d) {
+                    who.insert(*d);
+                    let from = *from;
+                    self.send(&from, &Wire::Call { room, call, msg });
+                }
+                return Ok(());
+            }
+            CallMsg::Package(_) => {
+                let name = msg.name();
+                let who = ways.iter_mut().find(|w| w.0 == name).map(|w| std::mem::take(&mut w.2)).unwrap_or_default();
+                if !who.is_empty() {
+                    self.share_call(&room, call, &who, msg.clone());
+                }
+            }
+            _ => {}
+        }
         match self.calls.mine.as_mut().filter(|m| m.room == room && m.call.id == call) {
             Some(m) => {
-                if let Err(e) = m.call.receive(call_cx!(self, list), msg) {
+                if let Err(e) = m.call.receive(call_cx!(self, list), d, msg) {
                     tracing::debug!("something about a call made no sense: {e}");
                 }
                 self.drain_call(Some(d))?;
+            }
+            None if matches!(msg, CallMsg::Has(..) | CallMsg::Want(_) | CallMsg::Package(_)) => {}
+            None if matches!(msg, CallMsg::Hand(..)) => {
+                if let CallMsg::Hand(to, msg) = msg {
+                    self.share_call(&room, call, &to.into_iter().collect(), *msg);
+                }
             }
             None => {
                 // Whoever isn't in the call passes it on, for those in it who have no link to each other.
@@ -588,17 +641,19 @@ impl Node {
         for o in outs {
             match o {
                 CallOut::Send(to, msg) => self.send_call(&room, id, to, msg),
+                CallOut::Share(to, msg) => self.share_call(&room, id, &to.into_iter().collect(), msg),
                 CallOut::Pass(msg) => {
                     if let Some(d) = from {
                         self.pass_on(&room, id, msg, d);
                     }
                 }
-                CallOut::Keys => {
+                CallOut::Speak => self.hub.speak(),
+                CallOut::Keys { wait, out } => {
                     let Some(m) = &mut self.calls.mine else { continue };
                     if let Some((place, base)) = m.call.media() {
                         let at = (0..4096).filter_map(|i| Some((i, m.call.at(i)?))).collect();
                         m.met |= m.call.who().len() > 1;
-                        self.hub.set_call(id, place, base, at);
+                        self.hub.set_call(id, place, base, at, wait, out);
                     }
                     self.set_routes();
                 }
@@ -628,29 +683,49 @@ impl Node {
     /// Sends something about a call to one device, or to everyone in it that this device has a link to, and to those who
     /// can pass it on.
     fn send_call(&self, room: &Hash, call: Hash, to: Option<Hash>, msg: CallMsg) {
-        let w = Wire::Call { room: *room, call, msg };
-        if let Some(d) = to
-            && self.net.link(&d).is_some()
-        {
-            self.send(&d, &w);
-            return;
+        let Some(d) = to else { return self.share_call(room, call, &self.inside(room, &call), msg) };
+        if self.net.link(&d).is_some() {
+            return self.share_call(room, call, &HashSet::from([d]), msg);
         }
-        let inside = self.inside(room, &call);
+        if !msg.is_big() {
+            // Someone has a link to them, and passes it on.
+            let mut all = self.inside(room, &call);
+            all.insert(d);
+            return self.share_call(room, call, &all, msg);
+        }
+        // What is big only goes where it has to, over one of those in between.
+        let msg = match msg {
+            CallMsg::Hand(mut to, m) => {
+                to.insert(0, d);
+                CallMsg::Hand(to, m)
+            }
+            m => CallMsg::Hand(vec![d], Box::new(m)),
+        };
         let linked = self.linked_in(room);
-        let mut to: HashSet<Hash> = linked.iter().filter(|d| inside.contains(d)).copied().collect();
+        let between = self.places.get(room).and_then(|p| p.room.between(&d).find(|b| linked.contains(b)).copied());
+        if let Some(b) = between {
+            self.share_call(room, call, &HashSet::from([b]), msg);
+        }
+    }
+
+    fn share_call(&self, room: &Hash, call: Hash, who: &HashSet<Hash>, msg: CallMsg) {
+        let linked = self.linked_in(room);
+        let mut to: HashSet<Hash> = who.iter().filter(|d| self.net.link(d).is_some()).copied().collect();
         // For those without a link, one member in between is enough.
-        for d in inside.iter().filter(|d| !linked.contains(d)) {
+        for d in who.iter().filter(|d| !to.contains(d)).copied().collect::<Vec<_>>() {
             if let Some(p) = self.places.get(room) {
-                to.extend(p.room.between(d).next().copied());
+                to.extend(p.room.between(&d).find(|b| linked.contains(b)).copied());
             }
         }
+        let (big, w) = (msg.is_big(), Wire::Call { room: *room, call, msg });
         for d in &to {
-            self.send(d, &w);
+            if big { self.send_big(d, &w) } else { self.send(d, &w) }
         }
     }
 
     /// Passes something about a call on to those in it who have no link to whoever it came from. A link may also have died
-    /// without anyone knowing yet, so two of those in the call pass it on to everyone.
+    /// without anyone knowing yet, so two of those in the call pass it on to everyone. If it is big, they only say that
+    /// they have it.
     fn pass_on(&self, room: &Hash, call: Hash, msg: CallMsg, from: &Hash) {
         let Some(p) = self.places.get(room) else { return };
         let inside = self.inside(room, &call);
@@ -658,10 +733,24 @@ impl Node {
         let me = &self.me.device;
         let is_in = self.calls.mine.as_ref().is_some_and(|m| m.call.id == call);
         let spare = is_in && theirs.iter().filter(|d| **d < me && inside.contains(**d)).count() < 2;
-        let w = Wire::Call { room: *room, call, msg };
-        for d in self.linked_in(room).iter().filter(|d| inside.contains(d) && *d != from) {
-            if spare || !theirs.contains(d) {
-                self.send(d, &w);
+        let linked = self.linked_in(room);
+        let has = match &msg {
+            CallMsg::Commit { count, .. } => Some(CallMsg::Has(msg.name(), *count)),
+            // This is for one device only.
+            CallMsg::Welcome { to, .. } => {
+                let left: HashSet<Hash> =
+                    to.iter().filter(|d| *d != me && *d != from && !theirs.contains(*d)).copied().collect();
+                return self.share_call(room, call, &left, msg);
+            }
+            _ => None,
+        };
+        let has = has.map(|msg| Wire::Call { room: *room, call, msg });
+        let (big, w) = (msg.is_big(), Wire::Call { room: *room, call, msg });
+        for d in linked.iter().filter(|d| inside.contains(d) && *d != from) {
+            if !theirs.contains(d) {
+                if big { self.send_big(d, &w) } else { self.send(d, &w) }
+            } else if spare && let Some(w) = has.as_ref().or((!big).then_some(&w)) {
+                self.send(d, w);
             }
         }
     }
@@ -762,14 +851,30 @@ impl Node {
 
     // ---- which way ----
 
+    /// How many devices in one call this one only gets through to over a public relay.
+    fn most_far(&self) -> usize {
+        let mut each: HashMap<Hash, usize> = HashMap::new();
+        for (d, v) in self.places.keys().flat_map(|r| self.talkers(r)) {
+            if self.net.link(&d).is_some_and(|l| l.is_public()) {
+                *each.entry(v.call).or_default() += 1;
+            }
+        }
+        each.into_values().max().unwrap_or(0)
+    }
+
     /// How good a host this device would be: whether others can reach it, whether it hangs on a cable and a power plug,
-    /// and how much it is known to upload without trouble. Nobody picks one whose score is 0.
+    /// and how much it is known to upload without trouble. Nobody picks one that is no help.
     pub fn host_score(&self) -> u32 {
         if !self.helps.forward {
             return 0;
         }
         if self.calls.mine.as_ref().is_some_and(|m| m.weak >= WEAK) {
-            return 1;
+            return NO_HELP;
+        }
+        // A public relay gives each device a small share. A host sends every voice to each of them, which is more than fits,
+        // while everyone's own share is enough for their own voice.
+        if self.most_far() > 1 {
+            return NO_HELP;
         }
         if self.calls.poor.1.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             return POOR;
@@ -893,8 +998,8 @@ impl Node {
                 self.calls.fewer = if fewer { self.calls.fewer + 1 } else { 0 };
             }
             let fine = score > POOR && self.calls.fewer < 5;
-            let stays = now == Some(self.me.device) && (fine || best.is_none_or(|b| b <= score));
-            if stays || now.is_none() && told > 0 && best.is_none_or(|b| told >= b) {
+            let stays = now == Some(self.me.device) && score > NO_HELP && (fine || best.is_none_or(|b| b <= score));
+            if stays || now.is_none() && told > NO_HELP && best.is_none_or(|b| told >= b) {
                 host = Some(call);
             }
         }
@@ -1087,6 +1192,10 @@ impl Node {
         {
             let cx = call_cx!(self, list);
             if let Some(m) = &mut self.calls.mine {
+                let links = self.net.links();
+                let late = links.iter().map(|l| (l.device(), l.delay().as_millis() as i64));
+                let slow = links.iter().filter(|l| l.is_public()).map(warble_net::Link::device);
+                m.call.set_late(late.filter(|(_, ms)| *ms > 300).collect(), slow.collect());
                 m.call.tick(cx)?;
             }
             self.drain_call(None)?;

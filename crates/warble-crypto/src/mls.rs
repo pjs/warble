@@ -92,10 +92,15 @@ struct Card {
     proof: Signature,
 }
 
+/// What a device signs for its member key.
+fn vouched(device: &Hash, key: &[u8]) -> Vec<u8> {
+    pack(&(device, key))
+}
+
 impl MemberKey {
     pub fn new(device: Hash, key: &Key) -> Self {
         let pair = SignatureKeyPair::new(SignatureScheme::MLDSA87).expect("the system's random generator works");
-        let credential = pack(&Card { device, proof: key.sign(Use::Member, pair.public()) });
+        let credential = pack(&Card { device, proof: key.sign(Use::Member, &vouched(&device, pair.public())) });
         Self { device, pair, credential }
     }
 
@@ -137,7 +142,7 @@ fn card(credential: &openmls::prelude::Credential) -> Result<Card> {
 fn check_card(credential: &openmls::prelude::Credential, signature_key: &[u8], devices: &dyn Devices) -> Result<Hash> {
     let c = card(credential)?;
     let key = devices.key(&c.device).ok_or(Error::Refused("a device that is not on the list"))?;
-    key.check(Use::Member, signature_key, &c.proof)?;
+    key.check(Use::Member, &vouched(&c.device, signature_key), &c.proof)?;
     Ok(c.device)
 }
 
@@ -263,8 +268,10 @@ pub struct Staged {
 pub struct Group {
     provider: Provider,
     group: MlsGroup,
-    /// What was last handed out by [`Group::changes`].
+    /// What is on disk.
     saved: State,
+    /// What [`Group::changes`] handed out, until it is on disk as well.
+    next: Option<State>,
     epoch: Hash,
     let_in: Option<Hash>,
 }
@@ -339,7 +346,7 @@ impl Group {
     }
 
     fn wrap(provider: Provider, group: MlsGroup) -> Result<Self> {
-        let mut g = Self { provider, group, saved: State::new(), epoch: Hash::ZERO, let_in: None };
+        let mut g = Self { provider, group, saved: State::new(), next: None, epoch: Hash::ZERO, let_in: None };
         g.epoch = g.name()?;
         Ok(g)
     }
@@ -373,8 +380,11 @@ impl Group {
         self.provider.storage.values.read().expect("nothing panicked while holding it").clone()
     }
 
-    /// What changed since the last call. `None` means the key is gone.
-    pub fn changes(&mut self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    /// What changed since it was last [saved](Group::saved). `None` means the key is gone. If it can't be written, the
+    /// group is ahead of what is on disk, and what comes later must not be written without it. So the group takes part in
+    /// nothing any more until it is loaded again.
+    pub fn changes(&mut self) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        self.sure()?;
         let now = self.state();
         let mut out: Vec<_> = now
             .iter()
@@ -382,8 +392,20 @@ impl Group {
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .collect();
         out.extend(self.saved.keys().filter(|k| !now.contains_key(*k)).map(|k| (k.clone(), None)));
-        self.saved = now;
-        out
+        self.next = Some(now);
+        Ok(out)
+    }
+
+    /// Everything from [`Group::changes`] is on disk.
+    pub fn saved(&mut self) {
+        if let Some(s) = self.next.take() {
+            self.saved = s;
+        }
+    }
+
+    /// Whether everything that was handed out is on disk.
+    pub fn sure(&self) -> Result<()> {
+        if self.next.is_some() { Err(Error::Unsaved) } else { Ok(()) }
     }
 
     /// Says what is on disk already, so that [`Group::changes`] gives the difference to it.
@@ -421,6 +443,7 @@ impl Group {
         remove: &[Hash],
         fingerprint: Option<&Hash>,
     ) -> Result<Made> {
+        self.sure()?;
         self.drop_change()?;
         let adds = add.iter().map(|p| read_package(p)).collect::<Result<Vec<_>>>()?;
         let removes: Vec<_> = remove.iter().filter_map(|d| self.place(d)).collect();
@@ -465,6 +488,7 @@ impl Group {
 
     /// Reads someone else's commit and holds it against the short list. Nothing counts until [`Group::apply`].
     pub fn read_commit(&mut self, commit: &[u8], devices: &dyn Devices) -> Result<Staged> {
+        self.sure()?;
         let m = self.protocol(commit)?;
         let skip = LeafNodeLifetimePolicy::Skip;
         let m = self.group.process_message_with_lifetime_policy(&self.provider, m, skip).map_err(failed)?;
@@ -527,6 +551,7 @@ impl Group {
 
     /// Encrypts a message for everyone in the group. `about` goes along readable but can't be changed.
     pub fn seal(&mut self, me: &MemberKey, about: &[u8], text: &[u8]) -> Result<Vec<u8>> {
+        self.sure()?;
         let p = &self.provider;
         self.group.set_aad(about.to_vec());
         let m = self.group.create_message(p, &me.pair.signer(&p.crypto), text).map_err(failed)?;
@@ -534,6 +559,7 @@ impl Group {
     }
 
     pub fn open(&mut self, message: &[u8]) -> Result<Message> {
+        self.sure()?;
         let m = self.protocol(message)?;
         let m = self.group.process_message(&self.provider, m).map_err(failed)?;
         let from = card(m.credential())?.device;
@@ -611,7 +637,7 @@ mod tests {
 
     use super::*;
     use crate::hybrid::Seed;
-    use crate::identity::device_id;
+    use crate::identity::{device_id, key_print};
 
     struct Pc {
         id: Hash,
@@ -621,7 +647,7 @@ mod tests {
 
     fn pc(n: u8) -> Pc {
         let k = Key::from_seed(&Seed([n; 32]));
-        let id = device_id(k.public());
+        let id = device_id(&Hash::ZERO, &key_print(k.public()));
         Pc { id, public: k.public().clone(), key: MemberKey::new(id, &k) }
     }
 
@@ -691,19 +717,22 @@ mod tests {
         let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
         let mut disk = State::new();
         let mut write = |g: &mut Group| {
-            for (k, v) in g.changes() {
+            for (k, v) in g.changes().unwrap() {
                 match v {
                     Some(v) => disk.insert(k, v),
                     None => disk.remove(&k),
                 };
             }
+            g.saved();
             disk.clone()
         };
         write(&mut gb);
         let m = ga.seal(&a.key, b"", b"one").unwrap();
         gb.open(&m).unwrap();
         let state = write(&mut gb);
-        assert!(gb.changes().is_empty());
+        assert!(gb.changes().unwrap().is_empty());
+        // Nobody said that this was written, so it does nothing more.
+        assert!(gb.changes().is_err() && gb.seal(&b.key, b"", b"no").is_err());
         let mut gb = Group::load(b"room", state).unwrap();
         assert!(gb.open(&m).is_err(), "a message opens once");
         let m = ga.seal(&a.key, b"", b"two").unwrap();

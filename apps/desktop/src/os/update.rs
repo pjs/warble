@@ -10,9 +10,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use velopack::locator::{LocationContext, auto_locate_app_manifest};
+use velopack::locator::{LocationContext, VelopackLocatorConfig, auto_locate_app_manifest};
 use velopack::sources::UpdateSource;
 use velopack::{UpdateCheck, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset, VelopackAssetFeed};
 use warble_core::papers::Shelf;
@@ -31,9 +31,9 @@ const FROM: Option<&str> = option_env!("WARBLE_FROM");
 const EVERY: Duration = Duration::from_secs(3 * 60 * 60);
 const FIRST: Duration = Duration::from_secs(15);
 
-/// Whether this copy can come from GitHub's releases, which is where updates are.
+/// Whether this copy can come from GitHub's releases, which is where updates are, and is where it can be replaced.
 pub fn can() -> bool {
-    FROM == Some("github")
+    FROM == Some("github") && !super::login::is_in_passing()
 }
 
 enum Do {
@@ -59,7 +59,8 @@ impl Updater {
         let dir = dir.to_owned();
         let r = std::thread::Builder::new().name("updates".into()).spawn(move || match open(&dir) {
             Ok(book) => {
-                Work { wake, book, on: false, asked: false, friends: vec![], shown: Update::default() }.run(&from)
+                let shown = Update::default();
+                Work { wake, dir, book, on: false, asked: false, unsure: true, friends: vec![], shown }.run(&from)
             }
             Err(e) => log::error!("updates don't work: {e}"),
         });
@@ -98,8 +99,9 @@ impl Updater {
     }
 }
 
-/// Runs what the installer asks for, before anything else. It may end the program.
-pub fn hooks() {
+/// Runs what the installer asks for, before anything else, and takes away packages that are too old. It may end the
+/// program.
+pub fn hooks(dir: &Path) {
     if can() {
         // A package that is there may not have been checked, so nothing is installed without asking the book.
         let app = VelopackApp::build().set_auto_apply_on_startup(false);
@@ -107,6 +109,12 @@ pub fn hooks() {
         let app = app
             .set_app_user_model_id(super::APP_ID)
             .on_before_uninstall_fast_callback(|_| super::login::before_uninstall());
+        #[cfg(target_os = "linux")]
+        let app = match place(dir) {
+            Ok((Some(p), _)) => app.set_locator(p),
+            _ => return,
+        };
+        let _ = dir;
         let mut app = app;
         app.run();
     }
@@ -118,7 +126,7 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
         return false;
     }
     let r = open(dir).and_then(|mut b| match b.try_ready() {
-        Some(l) => install(&l, args).map(|()| true),
+        Some(l) => install(dir, &l, args).map(|()| true),
         None => Ok(false),
     });
     r.unwrap_or_else(|e| {
@@ -147,10 +155,14 @@ fn kind() -> String {
 
 struct Work {
     wake: Waker<Wake>,
+    /// Where everything of this person is.
+    dir: PathBuf,
     book: Book,
     on: bool,
     /// Someone pressed the button.
     asked: bool,
+    /// It hasn't got an answer yet since the start.
+    unsure: bool,
     /// Friends whose version is newer, and which that is.
     friends: Vec<(String, String)>,
     shown: Update,
@@ -160,13 +172,14 @@ impl Work {
     fn run(mut self, from: &Receiver<Do>) {
         self.tell_friends();
         self.show(false);
-        let mut wait = FIRST;
+        let mut next = Instant::now() + FIRST;
         loop {
-            match from.recv_timeout(wait) {
+            match from.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Do::On(on)) => {
-                    let new = on && !self.on;
+                    if on && !self.on {
+                        next = Instant::now() + FIRST;
+                    }
                     self.on = on;
-                    wait = if new { FIRST } else { EVERY };
                     self.show(false);
                     continue;
                 }
@@ -193,7 +206,7 @@ impl Work {
                     self.tell_friends();
                 }
                 Ok(Do::Install(args, to)) => {
-                    let ok = self.book.ready().is_some_and(|l| match install(&l, &args) {
+                    let ok = self.book.ready().is_some_and(|l| match install(&self.dir, &l, &args) {
                         Ok(()) => true,
                         Err(e) => {
                             log::warn!("the update can't be installed: {e}");
@@ -206,7 +219,7 @@ impl Work {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            wait = EVERY;
+            next = Instant::now() + EVERY;
             if self.on || self.asked {
                 self.look();
             }
@@ -226,10 +239,11 @@ impl Work {
         };
         let r = self.book.check(&web, when::now());
         self.shown.failed = r.is_err();
+        self.unsure &= r.is_err();
         match r {
             Ok(Some(f)) if self.book.ready().is_none_or(|r| r.version < f.list.version) => {
                 self.shown.newer = Some(f.list.version.to_string());
-                match fetch(&f, web) {
+                match fetch(&self.dir, &f, web) {
                     Ok(true) => self.book.set_ready(&f.list),
                     // It was installed some other way, which is how it has to be updated too.
                     Ok(false) => {}
@@ -252,6 +266,7 @@ impl Work {
             stale: self.on && self.book.behind(when::now()),
             checking: checking && self.asked,
             failed: self.shown.failed,
+            unsure: self.unsure,
             seen: self.friends.last().cloned(),
             own: false,
         };
@@ -354,22 +369,44 @@ impl UpdateSource for Source {
     }
 }
 
-fn manager(of: Option<Source>) -> Result<UpdateManager, velopack::Error> {
-    let options = UpdateOptions { ExplicitChannel: Some(kind()), ..UpdateOptions::default() };
-    match of {
-        Some(s) => UpdateManager::new(s, Some(options), None),
-        None => UpdateManager::new(velopack::sources::NoneSource {}, Some(options), None),
-    }
+/// Where this copy is, and where its packages go: on Linux into the data of this person, which nobody else can open.
+/// Elsewhere every person has a folder for them already.
+#[cfg(target_os = "linux")]
+fn place(dir: &Path) -> Res<(Option<VelopackLocatorConfig>, PathBuf)> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let l = auto_locate_app_manifest(LocationContext::FromCurrentExe)?;
+    let (bin, packages) = (l.get_current_bin_dir(), dir.join("updates"));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&packages)?;
+    let place = VelopackLocatorConfig {
+        RootAppDir: l.get_appimage_path(),
+        UpdateExePath: l.get_update_path(),
+        PackagesDir: packages.clone(),
+        ManifestPath: bin.join("sq.version"),
+        CurrentBinaryDir: bin,
+        IsPortable: true,
+    };
+    Ok((Some(place), packages))
 }
 
-fn packages() -> Res<PathBuf> {
-    Ok(auto_locate_app_manifest(LocationContext::FromCurrentExe)?.get_packages_dir())
+#[cfg(not(target_os = "linux"))]
+fn place(_: &Path) -> Res<(Option<VelopackLocatorConfig>, PathBuf)> {
+    Ok((None, auto_locate_app_manifest(LocationContext::FromCurrentExe)?.get_packages_dir()))
+}
+
+fn manager(of: Option<Source>, place: Option<VelopackLocatorConfig>) -> Res<UpdateManager> {
+    let options = UpdateOptions { ExplicitChannel: Some(kind()), ..UpdateOptions::default() };
+    Ok(match of {
+        Some(s) => UpdateManager::new(s, Some(options), place)?,
+        None => UpdateManager::new(velopack::sources::NoneSource {}, Some(options), place)?,
+    })
 }
 
 /// Downloads a release and checks what comes out of it. Returns false if this copy can't replace itself, as when it was
 /// installed as a `.deb`.
-fn fetch(f: &Found, web: Net) -> Res<bool> {
-    let m = match manager(Some(Source { of: f.clone(), web })) {
+fn fetch(dir: &Path, f: &Found, web: Net) -> Res<bool> {
+    let from = Source { of: f.clone(), web };
+    let (m, packages) = match place(dir).and_then(|(p, to)| Ok((manager(Some(from), p)?, to))) {
         Ok(m) => m,
         Err(e) => {
             log::info!("this copy isn't updated by itself: {e}");
@@ -380,7 +417,7 @@ fn fetch(f: &Found, web: Net) -> Res<bool> {
         return Err("the release has nothing for this computer".into());
     };
     let name = &u.TargetFullRelease.FileName;
-    let (file, path) = (f.list.file(name)?, packages()?.join(name));
+    let (file, path) = (f.list.file(name)?, packages.join(name));
     let get = |u: &_| -> Res {
         m.download_updates(u, None)?;
         file.is(&path).inspect_err(|_| {
@@ -397,7 +434,7 @@ fn fetch(f: &Found, web: Net) -> Res<bool> {
 }
 
 /// Checks the package of this release once more and starts the installer, which waits until this program ends.
-fn install(l: &List, args: &[String]) -> Res {
+fn install(dir: &Path, l: &List, args: &[String]) -> Res {
     let end = format!("-{}-full.nupkg", kind());
     let start = format!("{}-{}-", super::APP_ID, l.version);
     let (name, file) = l
@@ -405,7 +442,8 @@ fn install(l: &List, args: &[String]) -> Res {
         .iter()
         .find(|(n, _)| n.starts_with(&start) && n.ends_with(&end))
         .ok_or("the release has nothing for this computer")?;
-    file.is(&packages()?.join(name))?;
+    let (place, packages) = place(dir)?;
+    file.is(&packages.join(name))?;
     let asset = VelopackAsset {
         PackageId: super::APP_ID.into(),
         Version: l.version.to_string(),
@@ -413,6 +451,6 @@ fn install(l: &List, args: &[String]) -> Res {
         FileName: name.clone(),
         ..VelopackAsset::default()
     };
-    manager(None)?.wait_exit_then_apply_updates(&asset, true, true, args)?;
+    manager(None, place)?.wait_exit_then_apply_updates(&asset, true, true, args)?;
     Ok(())
 }

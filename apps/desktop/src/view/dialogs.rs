@@ -1634,7 +1634,7 @@ fn remove_device(a: &App, id: &Id) -> El<App> {
 
 fn reset(words: &[String]) -> El<App> {
     let d = dialog(t!("Reset your identity"), 560.0)
-        .sub(t!("Use this if a device was stolen. Your other devices are signed out, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
+        .sub(t!("Use this if a device was stolen. Your other devices are signed out as soon as they’re online, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
         .kid(span("lab").css("margin:6px 0 -8px").kid(t!("Enter your recovery code")))
         .kid(word_entry(words, 3, |a, f| dlg!(a, Dlg::Reset { words } => f(words))));
     Foot::new().danger().off(!full(words)).ok(d, t!("Reset identity"), |a, c| a.reset_identity(c))

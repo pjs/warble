@@ -171,6 +171,10 @@ pub fn open_settings(which: &str) {
         "mic" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
         "camera" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
         "network" => "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork",
+        "notes" if super::DEV => {
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=io.github.pjs.warble.dev"
+        }
+        "notes" => "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=io.github.pjs.warble",
         _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     };
     #[cfg(target_os = "windows")]

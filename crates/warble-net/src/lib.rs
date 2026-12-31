@@ -9,6 +9,7 @@
 
 mod door;
 mod lan;
+mod line;
 mod names;
 mod net;
 mod place;
@@ -29,8 +30,8 @@ use rustls::crypto::CryptoProvider;
 /// The version of what devices say to each other. This build also speaks the one before, once there is one.
 pub const VERSION: u16 = 1;
 
-const LINK: &[u8] = b"warble/1";
-const DOOR: &[u8] = b"warble/door/1";
+const LINK: &[u8] = b"warble/2";
+const DOOR: &[u8] = b"warble/door/2";
 
 /// The most one message may take. The longest one is a whole list of members with all its changes, for a new device.
 pub const MESSAGE: usize = 32 << 20;
@@ -114,12 +115,18 @@ async fn write_frame(s: &mut SendStream, b: &[u8]) -> Result<()> {
 }
 
 async fn read_frame(r: &mut RecvStream, most: usize) -> Result<Vec<u8>> {
+    let n = read_size(r, most).await?;
+    read_rest(r, n).await
+}
+
+async fn read_size(r: &mut RecvStream, most: usize) -> Result<usize> {
     let mut n = [0; 4];
     r.read_exact(&mut n).await.map_err(|_| Error::Closed)?;
     let n = u32::from_be_bytes(n) as usize;
-    if n > most {
-        return Err(Error::Nonsense);
-    }
+    if n > most { Err(Error::Nonsense) } else { Ok(n) }
+}
+
+async fn read_rest(r: &mut RecvStream, n: usize) -> Result<Vec<u8>> {
     let mut b = vec![0; n];
     r.read_exact(&mut b).await.map_err(|_| Error::Closed)?;
     Ok(b)

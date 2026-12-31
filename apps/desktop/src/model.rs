@@ -200,6 +200,8 @@ pub struct Person {
     pub verified: bool,
     pub fresh: bool,
     pub blocked: bool,
+    /// They go on with a new identity, which is blocked as well.
+    pub renewed: bool,
     /// You muted them for yourself.
     pub hush: bool,
     pub volume: u32,
@@ -229,6 +231,7 @@ impl Default for Person {
             verified: false,
             fresh: false,
             blocked: false,
+            renewed: false,
             hush: false,
             volume: 100,
             asked: false,
@@ -360,6 +363,8 @@ pub enum Wait {
     /// Anyone in the room, because nobody else is around.
     Anyone,
     Person(Id),
+    /// Others there have a version of Warble that doesn't fit this one.
+    Versions,
 }
 
 /// Where a file is.
@@ -446,6 +451,8 @@ pub struct Question {
     pub draft: Vec<String>,
     /// What you answered.
     pub sent: Option<Vec<String>>,
+    /// The same, while you change it.
+    pub was: Option<Vec<String>>,
     /// Nobody else sees the question.
     pub only: bool,
     /// Everyone sees who answered what. Otherwise, only the bot does.
@@ -576,12 +583,20 @@ impl Default for Msg {
 }
 
 /// Something you have put in the message box and not sent yet.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub name: String,
     pub size: u64,
     pub path: std::path::PathBuf,
     pub picture: Option<Picture>,
+}
+
+/// What was in a message box.
+#[derive(Clone, Debug, Default)]
+pub struct Unsent {
+    pub draft: String,
+    pub files: Vec<Pending>,
+    pub reply: Option<Id>,
 }
 
 /// A conversation.
@@ -618,6 +633,17 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// Puts something that couldn't be said back into the message box, before what was typed since.
+    pub fn take_back(&mut self, was: Unsent) {
+        if self.draft.is_empty() {
+            self.draft = was.draft;
+        } else if !was.draft.is_empty() {
+            self.draft = format!("{}\n{}", was.draft, self.draft);
+        }
+        self.files.splice(..0, was.files);
+        self.reply = self.reply.take().or(was.reply);
+    }
+
     pub fn has_words(&self) -> bool {
         self.msgs.iter().any(|m| m.notice.is_none())
     }

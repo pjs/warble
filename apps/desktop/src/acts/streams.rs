@@ -19,6 +19,7 @@ impl App {
 
     pub fn open_share(&mut self, c: &mut Cx) {
         self.sources.retain(|s| !s.gone);
+        self.sources_old = true;
         let names = ["Auto", "Smooth", "Sharp", "Source"];
         let quality = names.iter().position(|n| *n == self.prefs.stream_quality).unwrap_or(0);
         let kind = [Source::Game, Source::Window, Source::Screen]

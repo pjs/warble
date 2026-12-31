@@ -9,9 +9,11 @@ mod files;
 mod game;
 mod keys;
 mod lock;
-mod login;
+pub mod login;
 #[cfg(target_os = "linux")]
 mod look;
+#[cfg(target_os = "macos")]
+pub mod menu;
 #[cfg(target_os = "macos")]
 mod nearby;
 mod notes;
@@ -22,6 +24,7 @@ pub mod secret;
 mod tray;
 pub mod update;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub use camera::Camera;
@@ -78,6 +81,9 @@ pub enum News {
     Leave,
     Settings,
     Quit,
+    /// A line of a Mac's menu bar was picked.
+    #[cfg(target_os = "macos")]
+    Menu(menu::Line),
     /// To end without a question, because a command or the system says so.
     End,
     /// A notification was clicked, about this message.
@@ -103,6 +109,9 @@ pub enum News {
     Pressed(String),
     /// Warble's talk command was run: on, off, or the other way around.
     Talk(Option<bool>),
+    /// The system shows Warble's notifications, or not. Only a Mac says so.
+    #[cfg(target_os = "macos")]
+    Notes(bool),
     /// The system lets Warble look for friends on the local network, or not. Only a Mac asks before that.
     #[cfg(target_os = "macos")]
     Nearby(bool),
@@ -125,9 +134,13 @@ pub struct System {
     keys: keys::Keys,
     update: update::Updater,
     notes: notes::Notes,
+    /// What the notifications about messages say, by chat.
+    noted: HashMap<String, Note>,
     login: Option<bool>,
     #[cfg(target_os = "macos")]
     nearby: bool,
+    #[cfg(target_os = "macos")]
+    _menu: tray_icon::menu::Menu,
 }
 
 /// Hands something to the windows from any thread.
@@ -146,9 +159,12 @@ impl System {
             keys: keys::Keys::start(wake.clone()),
             update: update::Updater::start(wake.clone(), dir),
             notes: notes::Notes::start(wake.clone()),
+            noted: HashMap::new(),
             login: None,
             #[cfg(target_os = "macos")]
             nearby: false,
+            #[cfg(target_os = "macos")]
+            _menu: menu::show(),
             wake,
         }
     }
@@ -170,7 +186,7 @@ impl System {
         let out = login && *put && !on;
         if out {
             self.login = Some(false);
-        } else if on != login {
+        } else if on != login || on && !login::is_right() {
             login::set(login);
         }
         *put = login && !out;
@@ -199,13 +215,37 @@ impl System {
         self.tray.as_ref().is_some_and(tray::Tray::is_there)
     }
 
+    /// Looks whether the system shows Warble's notifications. Someone may have changed that in its settings.
+    pub fn look_at_notes(&self) {
+        self.notes.look();
+    }
+
     pub fn note(&mut self, n: Note) {
+        if n.msg.is_some() {
+            self.noted.insert(n.id.clone(), n.clone());
+        }
         self.notes.show(n);
+    }
+
+    /// These messages were deleted, so no notification shows them any more.
+    pub fn unsay(&mut self, msgs: &[String]) {
+        for (id, _) in self.noted.extract_if(|_, n| n.msg.as_ref().is_some_and(|m| msgs.contains(m))) {
+            self.notes.close(id);
+        }
+    }
+
+    /// A message was changed. If a notification still shows it, that says the new text.
+    pub fn say_anew(&mut self, msg: &str, text: String) {
+        if let Some(n) = self.noted.values_mut().find(|n| n.msg.as_deref() == Some(msg)) {
+            n.text = text;
+            self.notes.change(n.clone());
+        }
     }
 
     /// A chat was read, so what it said outside the window is no news any more.
     pub fn read(&mut self, chat: &str) {
         let missed = format!("missed {}", chat.trim_start_matches('@'));
+        self.noted.remove(chat);
         for id in [chat.to_owned(), missed, format!("knock {chat}")] {
             self.notes.close(id);
         }

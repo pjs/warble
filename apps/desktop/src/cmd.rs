@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::model::{Filled, Id, Notify, Role};
+use crate::model::{Filled, Id, Notify, Role, Unsent};
 
 /// What the rest of the app does for a click. Where you are in voice, who you call, whether you are muted and what your
 /// status says are not here, because those are compared with what was said last.
@@ -21,6 +21,8 @@ pub enum Cmd {
     FixClock,
     /// Opens the privacy settings of the system for the mic or the screen.
     OpenSystemSettings(&'static str),
+    /// A file was taken out of a message again. If it was made here for that, it goes away.
+    Unattach(std::path::PathBuf),
     /// Puts a word into the dictionary.
     AddWord(String),
     InstallTalkHelper,
@@ -196,6 +198,8 @@ pub enum Cmd {
         text: String,
         re: Option<Id>,
         files: Vec<PathBuf>,
+        /// What goes back into the message box if it can't be said.
+        was: Unsent,
     },
     Edit {
         chat: Id,

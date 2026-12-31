@@ -21,7 +21,7 @@ use warble_crypto::identity::{Person, RecoverySignature};
 use warble_crypto::{Hash, bytes, pack, random};
 
 use crate::cards::{BotCard, DeviceCard, DeviceGone, Signed, check_device};
-use crate::log::FileRef;
+use crate::log::{FileRef, ahead, said};
 
 /// The room formats that this version speaks, oldest first. A format covers the encryption of a room and how voices are
 /// packed, so everyone in a room has to use the same one. Every version speaks at least the first.
@@ -100,9 +100,7 @@ impl Default for Settings {
 /// What the room knows of an invite link. The link's secret is never written down.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InviteCard {
-    #[serde(with = "bytes")]
-    pub id: [u8; 16],
-    /// The public half of the key that comes from the link's secret.
+    /// The public half of the key that comes from the link's secret. The invite goes by its hash.
     pub key: Vec<u8>,
     /// The public half of the key the room proves itself with.
     pub answer: Vec<u8>,
@@ -111,7 +109,18 @@ pub struct InviteCard {
     pub once: bool,
 }
 
-/// Where a chain ended when its device was removed. Nothing after it counts.
+impl InviteCard {
+    pub fn id(&self) -> Hash {
+        invite_id(&self.key)
+    }
+}
+
+/// What a room knows an invite by. It comes from the invite's key, so no two invites with different keys go by the same.
+pub fn invite_id(key: &[u8]) -> Hash {
+    Hash::of("warble invite", &[key])
+}
+
+/// Where a chain ended at some moment, and what stands there. Nothing counts that comes after the one of a removed device.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Last {
     pub device: Hash,
@@ -124,7 +133,7 @@ pub struct Last {
 pub struct Joining {
     pub person: Person,
     pub device: Signed<DeviceCard>,
-    pub invite: [u8; 16],
+    pub invite: Hash,
     pub made: i64,
     /// By the invite's key.
     pub ticket: Vec<u8>,
@@ -133,7 +142,7 @@ pub struct Joining {
 }
 
 /// What a newcomer signs.
-pub fn joining(room: &Hash, invite: &[u8; 16], person: &Hash, device: &Hash, made: i64) -> Vec<u8> {
+pub fn joining(room: &Hash, invite: &Hash, person: &Hash, device: &Hash, made: i64) -> Vec<u8> {
     pack(&(room, invite, person, device, made))
 }
 
@@ -205,24 +214,13 @@ pub enum Act {
         offer: Hash,
         yes: bool,
     },
-    /// A reset without a word from the new identity. It does nothing any more, and stays because old rooms have it.
-    OldReset {
-        reset: Box<Reset>,
-        device: Box<Signed<DeviceCard>>,
-    },
     Set(Setting),
     Invite(InviteCard),
-    TurnOff([u8; 16]),
+    TurnOff(Hash),
     /// Gives someone history from before they joined.
     Unlock {
         who: Hash,
         from: i64,
-    },
-    /// A bot without a word from the bot. It does nothing any more either.
-    OldBot {
-        person: Box<Person>,
-        card: Box<Signed<BotCard>>,
-        device: Box<Signed<DeviceCard>>,
     },
     Emoji {
         name: String,
@@ -269,6 +267,12 @@ pub struct Change {
     /// The epoch the room was in.
     pub epoch: Hash,
     pub time: i64,
+    /// By how much `time` is later than the clock of the device, in milliseconds, because someone else's was ahead.
+    pub ahead: u32,
+    /// The ends of the chains that hold something dated later than this, for a change that lets someone in. All of that
+    /// was said before, by someone whose clock was ahead, and the dates alone would give it to the newcomer. An end only
+    /// counts if the chain has that there, and nobody knows the hash of something that isn't said yet.
+    pub past: Vec<Last>,
     #[serde(with = "bytes")]
     pub salt: [u8; 16],
     pub act: Act,
@@ -278,6 +282,13 @@ pub struct Change {
 pub struct SignedChange {
     pub change: Arc<Change>,
     pub sig: Signature,
+}
+
+impl Change {
+    /// When it was made, by the clock of the device that made it.
+    pub fn said(&self) -> i64 {
+        said(self.time, self.ahead)
+    }
 }
 
 impl SignedChange {
@@ -300,6 +311,27 @@ pub struct Bot {
     pub owner: Hash,
 }
 
+/// The moment from which something is for someone, or new to them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Since {
+    pub ms: i64,
+    /// The same by the clock of whoever set it.
+    pub said: i64,
+    /// Where the chains of some devices ended then, and what stands there. Everything up to that was there before, whatever
+    /// its date says.
+    pub ends: Arc<BTreeMap<Hash, (u64, Hash)>>,
+}
+
+impl Since {
+    fn of(c: &Change) -> Self {
+        Self {
+            ms: c.time,
+            said: c.said(),
+            ends: Arc::new(c.past.iter().map(|l| (l.device, (l.place, l.hash))).collect()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Member {
     pub person: Arc<Person>,
@@ -307,10 +339,17 @@ pub struct Member {
     pub bot: Option<Bot>,
     pub devices: BTreeMap<Hash, DeviceCard>,
     /// What was said before this moment is not for them.
-    pub from: i64,
-    pub joined: i64,
+    pub from: Since,
+    pub joined: Since,
     /// Who let them in.
     pub by: Hash,
+}
+
+impl Member {
+    /// Whether they were let in with history.
+    pub fn sees_more(&self) -> bool {
+        self.from.ms < self.joined.ms
+    }
 }
 
 /// Someone who has an invite and waits for the owner or an admin.
@@ -416,6 +455,8 @@ pub enum Did {
 pub struct Event {
     pub id: Hash,
     pub time: i64,
+    /// When it was, by the clock of the device that did it.
+    pub said: i64,
     pub did: Did,
 }
 
@@ -442,10 +483,12 @@ pub struct List {
     pub members: BTreeMap<Hash, Member>,
     pub waiting: BTreeMap<Hash, Waiting>,
     pub gone: BTreeMap<Hash, Gone>,
+    /// The requests to join that were taken, by whom and when they were made. Each of them counts once.
+    pub asked: BTreeSet<(Hash, i64)>,
     /// The owner's identity. It stays when they leave, so they are the owner again when they come back.
     pub owner: Option<Hash>,
     pub settings: Settings,
-    pub invites: BTreeMap<[u8; 16], Invite>,
+    pub invites: BTreeMap<Hash, Invite>,
     pub emoji: BTreeMap<String, (FileRef, Hash)>,
     /// Where the chains of removed devices end (the first place that doesn't count), and since when.
     pub last: BTreeMap<Hash, (u64, i64)>,
@@ -554,6 +597,12 @@ const IDLE: usize = 64;
 /// A change names at most this many that it comes after, and so does a change of the keys.
 pub const HEADS: usize = 64;
 
+/// How many chains a change may say were already there. See [`Change::past`].
+pub const PAST: usize = 200;
+
+/// No chain gets longer than this, because a database can't count any further.
+const LAST: u64 = i64::MAX as u64 - 1;
+
 /// Someone who isn't on the list may bring this many changes that come to nothing.
 const VAIN: usize = 64;
 
@@ -588,8 +637,17 @@ impl Members {
     pub fn start(key: &Key, kind: Kind, by: Person, device: Signed<DeviceCard>, time: i64) -> SignedChange {
         let by_device = device.what.id();
         let act = Act::Make { kind, by, device };
-        let change =
-            Change { room: Hash::ZERO, by: by_device, after: vec![], epoch: Hash::ZERO, time, salt: random(), act };
+        let change = Change {
+            room: Hash::ZERO,
+            by: by_device,
+            after: vec![],
+            epoch: Hash::ZERO,
+            time,
+            ahead: 0,
+            past: vec![],
+            salt: random(),
+            act,
+        };
         SignedChange::new(key, change)
     }
 
@@ -653,8 +711,21 @@ impl Members {
 
     /// Makes a change that comes after everything known here. It still has to be [added](Members::add).
     pub fn change(&self, key: &Key, by: Hash, epoch: Hash, now: i64, act: Act) -> SignedChange {
-        let (after, time) = (self.latest(&by), self.stamp(now));
-        SignedChange::new(key, Change { room: self.room(), by, after, epoch, time, salt: random(), act })
+        self.change_at(key, by, epoch, (self.stamp(now), now), vec![], act)
+    }
+
+    /// The same, with its date, the clock of this device and what is in the [past](Change::past) of whoever it lets in.
+    pub(crate) fn change_at(
+        &self,
+        key: &Key,
+        by: Hash,
+        epoch: Hash,
+        (time, now): (i64, i64),
+        past: Vec<Last>,
+        act: Act,
+    ) -> SignedChange {
+        let (after, ahead) = (self.latest(&by), ahead(time, now));
+        SignedChange::new(key, Change { room: self.room(), by, after, epoch, time, ahead, past, salt: random(), act })
     }
 
     /// The heads, or as many of them as a change may name. A device's own come first, then those of whoever has the most
@@ -674,7 +745,7 @@ impl Members {
     }
 
     /// Now, or just after the newest change. A clock that is far ahead doesn't pull the others along.
-    fn stamp(&self, now: i64) -> i64 {
+    pub(crate) fn stamp(&self, now: i64) -> i64 {
         let newest = self.heads.iter().filter_map(|h| self.get(h)).map(|c| c.change.time + 1).max();
         now.max(newest.unwrap_or(now).min(now + 60 * 60 * 1000))
     }
@@ -688,6 +759,8 @@ impl Members {
             after: self.latest(by),
             epoch: Hash::ZERO,
             time: self.stamp(now),
+            ahead: 0,
+            past: vec![],
             salt: [0; 16],
             act: act.clone(),
         };
@@ -709,7 +782,7 @@ impl Members {
         let c = signed.change.clone();
         let depth = match &c.act {
             Act::Make { by, device, .. } => {
-                if self.room.is_some() || !c.after.is_empty() || c.room != Hash::ZERO {
+                if self.room.is_some() || !c.after.is_empty() || !c.past.is_empty() || c.room != Hash::ZERO {
                     return Err(Bad::OtherRoom);
                 }
                 if !check_device(by, device) || device.what.id() != c.by {
@@ -724,7 +797,9 @@ impl Members {
                 if self.room != Some(c.room) {
                     return Err(Bad::OtherRoom);
                 }
-                if c.after.is_empty() || c.after.len() > HEADS {
+                let lets_in = matches!(c.act, Act::Join(_) | Act::LetIn { .. } | Act::Bot { .. });
+                let past = c.past.len() <= if lets_in { PAST } else { 0 } && c.past.iter().all(|l| l.place <= LAST);
+                if c.after.is_empty() || c.after.len() > HEADS || !past {
                     return Err(Bad::Nonsense);
                 }
                 let mut depth = 0;
@@ -873,15 +948,13 @@ impl Members {
             }
             Act::DeviceGone { card, .. } => {
                 let p = self.people.get(&card.what.person).ok_or(Bad::Early)?;
-                good(card.check(&p.identity, Use::Device).is_ok())?;
+                good(card.check(&p.identity, Use::Gone).is_ok())?;
             }
-            Act::Reset { reset, device, .. } | Act::OldReset { reset, device } => {
+            Act::Reset { reset, device, yes } => {
                 let old = self.people.get(&reset.old).ok_or(Bad::Early)?;
                 let said = resetting(&reset.old, &reset.new.id());
                 good(old.recovery.check(Use::Reset, &said, &reset.sig).is_ok())?;
-                if let Act::Reset { yes, .. } = &c.act {
-                    good(reset.new.identity.check(Use::Reset, &said, yes).is_ok())?;
-                }
+                good(reset.new.identity.check(Use::Reset, &said, yes).is_ok())?;
                 good(check_device(&reset.new, device))?;
                 fresh = (device.what.id() == c.by).then_some(&device.what.key);
             }
@@ -895,13 +968,11 @@ impl Members {
                 let d = self.devices.get(device).filter(|d| d.what.person == *who).ok_or(Bad::Early)?;
                 good(d.what.key.check(Use::Join, &taking_back(&c.room, who, *made), sig).is_ok())?;
             }
-            Act::Bot { person, card, device, .. } | Act::OldBot { person, card, device } => {
+            Act::Bot { person, card, device, yes } => {
                 let owner = self.people.get(&card.what.owner).ok_or(Bad::Early)?;
                 good(card.what.bot == person.id() && card.check(&owner.identity, Use::Bot).is_ok())?;
-                if let Act::Bot { yes, .. } = &c.act {
-                    let said = belonging(&card.what.owner, &card.what.bot);
-                    good(person.identity.check(Use::Machine, &said, yes).is_ok())?;
-                }
+                let said = belonging(&card.what.owner, &card.what.bot);
+                good(person.identity.check(Use::Machine, &said, yes).is_ok())?;
                 good(check_device(person, device))?;
             }
             Act::Set(Setting::Name(n)) if n.trim().is_empty() || n.len() > 400 => return Err(Bad::Nonsense),
@@ -915,9 +986,9 @@ impl Members {
         good(key.check(Use::Operation, &id.0, &signed.sig).is_ok())
     }
 
-    fn invite_key(&self, id: &[u8; 16]) -> Option<Vec<u8>> {
+    fn invite_key(&self, id: &Hash) -> Option<Vec<u8>> {
         self.changes.values().find_map(|e| match &e.signed.change.act {
-            Act::Invite(i) if i.id == *id => Some(i.key.clone()),
+            Act::Invite(i) if i.id() == *id => Some(i.key.clone()),
             _ => None,
         })
     }
@@ -944,11 +1015,11 @@ impl Members {
                 person(&j.person);
                 Some(&j.device)
             }
-            Act::Reset { reset, device, .. } | Act::OldReset { reset, device } => {
+            Act::Reset { reset, device, .. } => {
                 person(&reset.new);
                 Some(&**device)
             }
-            Act::Bot { person: p, device, .. } | Act::OldBot { person: p, device, .. } => {
+            Act::Bot { person: p, device, .. } => {
                 person(p);
                 Some(&**device)
             }
@@ -1035,14 +1106,17 @@ impl Members {
         };
         let all: Vec<_> = self.changes.values().filter_map(|e| joins(&e.signed)).collect();
         let came = |d: &Hash| all.iter().find(|(h, .., who)| who == d && self.list_at(&[*h]).device(d).is_some());
-        let Some(first @ (id, by, ..)) = came(device) else { return Reach::Nothing };
+        let Some(first) = came(device) else { return Reach::Nothing };
         // Whoever is out can still sign that they let someone in, and name the latest changes there. That explains nothing,
         // and must not open those changes to anyone.
         let counts =
             |h: &Hash, by: &Hash| l.device(by).is_some() || end(by).is_some_and(|e| self.before(&[e]).contains(h));
         let (mut why, mut todo, mut seen) = (vec![], vec![first], HashSet::from([*device]));
+        // The join by a member that all of it goes back to.
+        let mut top = None;
         while let Some((id, by, invite, _)) = todo.pop() {
             why.push(*id);
+            top = l.device(by).is_some().then_some(id);
             why.extend(l.invites.get(invite).and_then(|i| i.off));
             why.extend(all.iter().filter(|(h, b, i, _)| i == invite && counts(h, b)).map(|(h, ..)| *h));
             why.extend(end(by));
@@ -1053,11 +1127,9 @@ impl Members {
         }
         let set = self.before(&why);
         let out = |set: &HashSet<Hash>| self.at(Some(set)).device(device).is_none();
-        if l.device(by).is_none() || out(&set) {
-            return Reach::Until(set);
-        }
-        // Only members let them in, so it was a setting or a place in a full room, decided elsewhere at the same time. As
-        // much of that as it takes is theirs to know, the oldest first.
+        let Some(id) = top.filter(|_| !out(&set)) else { return Reach::Until(set) };
+        // Nobody who was removed had a part in it, so it was a setting or a place in a full room, decided elsewhere at the
+        // same time. As much of that as it takes is theirs to know, the oldest first.
         let later = self.after(id);
         let decides = |c: &Act| matches!(c, Act::Set(Setting::Approve(_) | Setting::Limit(_)) | Act::Join(_));
         let mut same: Vec<_> = self
@@ -1229,10 +1301,10 @@ impl Members {
                 {
                     removals.push((h, who.clone()));
                 }
-                list.events.extend(did.map(|did| Event { id: h, time: c.time, did }));
+                list.events.extend(did.map(|did| Event { id: h, time: c.time, said: c.said(), did }));
                 counts = !dropped.contains(&h) && (was_in || is_in(&list));
             } else if let Some(did) = self.overruled(&list, c) {
-                list.events.push(Event { id: h, time: c.time, did });
+                list.events.push(Event { id: h, time: c.time, said: c.said(), did });
             }
             list.vain += usize::from(!counts);
             for n in next.remove(&h).unwrap_or_default() {
@@ -1282,8 +1354,8 @@ impl Members {
                 role,
                 bot: None,
                 devices,
-                from: c.time,
-                joined: c.time,
+                from: Since::of(c),
+                joined: Since::of(c),
                 by: me,
             };
             let role = if matches!(kind, Kind::Direct(_)) { Role::Member } else { Role::Owner };
@@ -1330,25 +1402,24 @@ impl Members {
                 return Ok(Some(Did::DeviceAdded { who: card.person, device: id }));
             }
             Act::DeviceGone { card, last } => {
-                let g = &card.what;
+                let (g, d) = (&card.what, card.what.device());
                 let m = l.members.get_mut(&g.person).ok_or("nobody with that name is here")?;
-                let off = Off { change: *h, moved: g.made < 0 || c.by == g.device };
+                let off = Off { change: *h, moved: g.made < 0 };
                 let at = g.made.saturating_abs().max(c.time);
-                if m.devices.remove(&g.device).is_some() {
-                    let place = last.as_ref().filter(|x| x.device == g.device).map_or(u64::MAX, |x| x.place + 1);
-                    l.last.insert(g.device, (place, at));
-                    l.off.insert(g.device, off);
-                    return Ok(Some(Did::DeviceGone { who: g.person, device: g.device }));
+                if m.devices.remove(&d).is_some() {
+                    let place = last.as_ref().filter(|x| x.device == d).map_or(u64::MAX, |x| x.place + 1);
+                    l.last.insert(d, (place, at));
+                    l.off.insert(d, off);
+                    return Ok(Some(Did::DeviceGone { who: g.person, device: d }));
                 }
                 // It isn't here, and now it can't come either. That it was removed counts more than that it moved on.
-                if l.off.get(&g.device).is_some_and(|o| off.moved || !o.moved) {
+                if l.off.get(&d).is_some_and(|o| off.moved || !o.moved) {
                     return Err("the device was removed");
                 }
-                l.last.entry(g.device).or_insert((0, at));
-                l.off.insert(g.device, off);
+                l.last.entry(d).or_insert((0, at));
+                l.off.insert(d, off);
                 return Ok(None);
             }
-            Act::OldReset { .. } => return Err("the new identity never said yes"),
             Act::Reset { reset, device, .. } => {
                 if l.resets.contains_key(&reset.old) {
                     return Err("another reset was first");
@@ -1385,7 +1456,10 @@ impl Members {
                     m.devices.insert(device.what.id(), device.what.clone());
                 }
                 if let Some(t) = there {
-                    (m.role, m.from) = (m.role.max(t.role), m.from.min(t.from));
+                    m.role = m.role.max(t.role);
+                    if t.from.ms < m.from.ms {
+                        m.from = t.from;
+                    }
                 }
                 // Their bots stop until the new identity vouches for them. The thief may hold any link, so all of them go.
                 l.members.retain(|_, m| m.bot.as_ref().is_none_or(|b| b.owner != reset.old));
@@ -1411,6 +1485,11 @@ impl Members {
             if l.members.contains_key(&who) || l.resets.contains_key(&who) {
                 return Err("they are in the room already");
             }
+            // Members keep every request they see. One that was made before its person left mustn't bring them back.
+            let left = l.gone.get(&who).is_some_and(|g| g.by == who && j.made <= g.at);
+            if left || l.asked.contains(&(who, j.made)) {
+                return Err("it is an old request");
+            }
             let full = l.is_full();
             let i = l.invites.get_mut(&j.invite).ok_or("no such invite")?;
             if j.made > i.card.until || (i.card.once && i.used > 0) {
@@ -1426,8 +1505,10 @@ impl Members {
                 return Err("the room is full");
             }
             i.used += 1;
+            l.asked.insert((who, j.made));
             let (by, open) = (i.by, i.card.history && l.settings.history);
-            let from = if open { l.members.get(&by).map_or(c.time, |m| m.from) } else { c.time };
+            let joined = Since::of(c);
+            let from = l.members.get(&by).filter(|_| open).map_or_else(|| joined.clone(), |m| m.from.clone());
             let owner = l.owner == Some(who);
             let member = Member {
                 person: Arc::new(j.person.clone()),
@@ -1435,7 +1516,7 @@ impl Members {
                 bot: None,
                 devices: BTreeMap::from([(j.device.what.id(), j.device.what.clone())]),
                 from,
-                joined: c.time,
+                joined,
                 by,
             };
             let back = l.gone.get(&who).filter(|g| g.by != who).map(|g| (g.by, g.at));
@@ -1454,7 +1535,7 @@ impl Members {
                 && (dropped.contains(h) || l.waiting.contains_key(&me))
             {
                 let invite = Invite { card: card.clone(), by: me, made: c.time, used: 0, off: Some(Hash::ZERO) };
-                l.invites.entry(card.id).or_insert(invite);
+                l.invites.entry(card.id()).or_insert(invite);
             }
             return Err("only members may do that");
         }
@@ -1474,10 +1555,10 @@ impl Members {
                     return Err("the room is full");
                 }
                 let mut m = w.member;
-                let (by, open) = (m.by, m.from < m.joined);
-                m.joined = c.time;
+                let (by, open) = (m.by, m.sees_more());
+                m.joined = Since::of(c);
                 if !open {
-                    m.from = c.time;
+                    m.from = m.joined.clone();
                 }
                 l.gone.remove(who);
                 l.members.insert(*who, m);
@@ -1571,8 +1652,8 @@ impl Members {
                 // One that brings history along works for one person, and only where the room allows it.
                 card.history &= l.settings.history;
                 card.once |= card.history;
-                may(card.until > c.time && !l.invites.contains_key(&i.id))?;
-                l.invites.insert(i.id, Invite { card, by: me, made: c.time, used: 0, off: None });
+                may(card.until > c.time && !l.invites.contains_key(&i.id()))?;
+                l.invites.insert(i.id(), Invite { card, by: me, made: c.time, used: 0, off: None });
                 Ok(None)
             }
             Act::TurnOff(id) => {
@@ -1585,12 +1666,11 @@ impl Members {
                 may(!bot && *who != me && l.settings.history && !l.is_direct())?;
                 let m = l.members.get_mut(who).ok_or("nobody with that name is here")?;
                 // Nobody gives away more than they can see themselves.
-                let from = (*from).max(my.from);
-                may(from < m.from)?;
-                m.from = from;
+                let from = (*from).max(my.from.ms);
+                may(from < m.from.ms)?;
+                m.from = Since { ms: from, ..my.from };
                 Ok(Some(Did::Unlocked { who: *who, by: me, from }))
             }
-            Act::OldBot { .. } => Err("the bot never said yes"),
             Act::Bot { person, card, device, .. } => {
                 may(!bot && card.what.owner == me && matches!(l.kind, Some(Kind::Room)))?;
                 let who = person.id();
@@ -1609,7 +1689,7 @@ impl Members {
                     bot: Some(Bot { owner: me }),
                     devices: BTreeMap::from([(device.what.id(), device.what.clone())]),
                     from: my.from,
-                    joined: c.time,
+                    joined: Since::of(c),
                     by: me,
                 };
                 l.members.insert(who, m);
@@ -1638,12 +1718,7 @@ impl Members {
                 l.format = *to;
                 Ok(None)
             }
-            Act::Make { .. }
-            | Act::Join(_)
-            | Act::Device(_)
-            | Act::DeviceGone { .. }
-            | Act::Reset { .. }
-            | Act::OldReset { .. } => {
+            Act::Make { .. } | Act::Join(_) | Act::Device(_) | Act::DeviceGone { .. } | Act::Reset { .. } => {
                 unreachable!("these were dealt with above")
             }
         }
@@ -1692,16 +1767,7 @@ pub(crate) mod tests {
         /// Another device of the same person.
         pub fn device(master: &Master, person: &Person) -> Self {
             let key = Key::from_seed(&Seed::new());
-            let card = DeviceCard {
-                person: person.id(),
-                key: key.public().clone(),
-                address: random(),
-                inbox: vec![],
-                name: "PC".into(),
-                system: "Linux".into(),
-                made: 0,
-                version: 0,
-            };
+            let card = crate::cards::tests::card(person, &key, 0);
             let card = Signed::new(&Key::from_seed(&master.identity()), Use::Device, card);
             Self { master: master.clone(), person: person.clone(), key, card }
         }
@@ -1734,7 +1800,7 @@ pub(crate) mod tests {
             Act::Bot { person: Box::new(self.person.clone()), card, device: Box::new(self.card.clone()), yes }
         }
 
-        fn joining(&self, room: Hash, invite: &([u8; 16], Single), made: i64) -> Act {
+        fn joining(&self, room: Hash, invite: &(Hash, Single), made: i64) -> Act {
             let said = joining(&room, &invite.0, &self.id(), &self.dev(), made);
             Act::Join(Box::new(Joining {
                 person: self.person.clone(),
@@ -1760,10 +1826,10 @@ pub(crate) mod tests {
         !m.add_all(vec![c]).is_empty()
     }
 
-    fn invite(m: &mut Members, by: &Pal, now: i64, history: bool) -> ([u8; 16], Single) {
-        let (id, key) = (random(), Single::from_seed(&random()));
-        let card =
-            InviteCard { id, key: key.public().to_vec(), answer: vec![], until: now + 1000, history, once: false };
+    fn invite(m: &mut Members, by: &Pal, now: i64, history: bool) -> (Hash, Single) {
+        let key = Single::from_seed(&random());
+        let card = InviteCard { key: key.public().to_vec(), answer: vec![], until: now + 1000, history, once: false };
+        let id = card.id();
         assert!(act(m, by, now, Act::Invite(card)));
         (id, key)
     }
@@ -1872,7 +1938,7 @@ pub(crate) mod tests {
         assert_eq!(m.list().waiting[&a.id()].back, Some((o.id(), 20)));
         assert!(act(&mut m, &o, 40, Act::LetIn { who: a.id(), yes: true }));
         assert_eq!(m.list().role(&a.id()), Some(Role::Member));
-        assert_eq!(m.list().members[&a.id()].from, 40);
+        assert_eq!(m.list().members[&a.id()].from.ms, 40);
     }
 
     #[test]
@@ -1902,14 +1968,14 @@ pub(crate) mod tests {
         let (o, a, b) = (Pal::new(), Pal::new(), Pal::new());
         let mut m = room(&o);
         bring(&mut m, &o, &a, 100);
-        let sees = m.list().members[&a.id()].from;
+        let sees = m.list().members[&a.id()].from.ms;
         assert!(sees >= 100);
         assert!(!act(&mut m, &a, 110, Act::Unlock { who: a.id(), from: 0 }), "not for yourself");
         bring(&mut m, &a, &b, 200);
         assert!(act(&mut m, &a, 210, Act::Unlock { who: b.id(), from: 0 }));
-        assert_eq!(m.list().members[&b.id()].from, sees, "A sees no further than that");
+        assert_eq!(m.list().members[&b.id()].from.ms, sees, "A sees no further than that");
         assert!(act(&mut m, &o, 220, Act::Unlock { who: b.id(), from: 0 }));
-        assert_eq!(m.list().members[&b.id()].from, 0);
+        assert_eq!(m.list().members[&b.id()].from.ms, 0);
         act(&mut m, &o, 230, Act::Set(Setting::History(false)));
         assert!(!act(&mut m, &o, 240, Act::Unlock { who: a.id(), from: 0 }));
     }
@@ -1943,7 +2009,7 @@ pub(crate) mod tests {
         for victim in [&o, &a, &x] {
             let sig = mallory.master.recovery().sign(Use::Reset, &resetting(&mallory.id(), &victim.id()));
             let reset = Reset { old: mallory.id(), new: victim.person.clone(), sig };
-            let mut turn = victim.takes_over(reset.clone());
+            let mut turn = victim.takes_over(reset);
             let Act::Reset { yes, .. } = &mut turn else { unreachable!() };
             let key = Key::from_seed(&mallory.master.identity());
             **yes = key.sign(Use::Reset, &resetting(&mallory.id(), &victim.id()));
@@ -1954,11 +2020,6 @@ pub(crate) mod tests {
             **yes = key.sign(Use::Machine, &belonging(&mallory.id(), &victim.id()));
             let c = mallory.make(&m, 20, bot);
             assert_eq!(m.add(c), Err(Bad::Forged));
-            // What rooms had before these signatures counts for nothing.
-            let old = Act::OldReset { reset: Box::new(reset), device: Box::new(victim.card.clone()) };
-            assert!(!act(&mut m, &mallory, 20, old));
-            let Act::Bot { person, card, device, .. } = victim.belongs_to(&mallory) else { unreachable!() };
-            assert!(!act(&mut m, &mallory, 20, Act::OldBot { person, card, device }));
         }
         assert_eq!(m.list().members, was);
         // Whoever was removed doesn't come back as the new identity of someone who wasn't.
@@ -1968,6 +2029,60 @@ pub(crate) mod tests {
         let turn = x.takes_over(Reset { old: mallory.id(), new: x.person.clone(), sig });
         assert!(!act(&mut m, &mallory, 50, turn));
         assert!(m.list().role(&mallory.id()).is_some() && m.list().role(&x.id()).is_none());
+    }
+
+    /// A device belongs to whoever its id names, whatever someone else says about it.
+    #[test]
+    fn nobody_claims_the_device_of_another() {
+        let (o, a, mallory) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &a, &mallory, 12);
+        let was = m.list().members.clone();
+        let sign = |c: DeviceCard| Box::new(Signed::new(&Key::from_seed(&mallory.master.identity()), Use::Device, c));
+        // With Ana's key and address, but another person.
+        let mut card = a.card.what.clone();
+        (card.person, card.version) = (mallory.id(), 1);
+        let c = mallory.make(&m, 20, Act::Device(sign(card.clone())));
+        assert_eq!(m.add(c), Err(Bad::Forged), "that address isn't Mallory's");
+        let secret = random();
+        card.move_to(&secret);
+        assert_ne!(card.id(), a.dev());
+        assert!(act(&mut m, &mallory, 21, Act::Device(sign(card))));
+        let l = m.list();
+        assert_eq!((&l.members[&o.id()], &l.members[&a.id()]), (&was[&o.id()], &was[&a.id()]));
+        assert_eq!(m.person_of(&a.dev()), Some(a.id()));
+        assert!(act(&mut m, &a, 22, Act::Formats(vec![1])), "Ana goes on as before");
+        // Nor does Mallory keep out one that is still to come.
+        let phone = Pal::device(&a.master, &a.person);
+        let gone = DeviceGone { person: mallory.id(), ..DeviceGone::of(&phone.card.what, 30) };
+        let card = Signed::new(&Key::from_seed(&mallory.master.identity()), Use::Gone, gone);
+        assert!(act(&mut m, &mallory, 30, Act::DeviceGone { card, last: None }));
+        assert!(act(&mut m, &a, 31, Act::Device(Box::new(phone.card.clone()))));
+        assert!(m.list().device(&phone.dev()).is_some());
+    }
+
+    /// Every member keeps the requests of those who came in. None of them counts twice.
+    #[test]
+    fn nobody_is_brought_back_without_asking() {
+        let (o, a, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let i = invite(&mut m, &o, 11, false);
+        let (early, first) = (x.joining(m.room(), &i, 12), x.joining(m.room(), &i, 13));
+        assert!(act(&mut m, &o, 14, first.clone()));
+        assert!(act(&mut m, &x, 20, Act::Leave));
+        assert!(!act(&mut m, &a, 30, first.clone()), "it was used");
+        assert!(!act(&mut m, &a, 30, early), "it was made before they left");
+        let again = x.joining(m.room(), &i, 31);
+        assert!(act(&mut m, &a, 31, again.clone()));
+        assert!(act(&mut m, &o, 40, Act::Remove { who: vec![x.id()], last: vec![], since: None }));
+        let j = invite(&mut m, &o, 41, false);
+        assert!(!act(&mut m, &a, 42, first) && !act(&mut m, &a, 42, again));
+        assert!(m.list().waiting.is_empty());
+        let c = x.joining(m.room(), &j, 15);
+        assert!(act(&mut m, &o, 43, c), "the clocks of others don't matter");
+        assert!(m.list().waiting.contains_key(&x.id()));
     }
 
     /// Makes a change as a version would that allows more than this one.
@@ -1986,18 +2101,18 @@ pub(crate) mod tests {
     /// What this version refuses doesn't take along what others did afterwards.
     #[test]
     fn a_refused_change_does_not_hide_the_ones_after_it() {
-        let (o, a, x, bot, new) = (Pal::new(), Pal::new(), Pal::new(), Pal::new(), Pal::new());
+        let (o, a, x, y, bot, new) = (Pal::new(), Pal::new(), Pal::new(), Pal::new(), Pal::new(), Pal::new());
         let mut m = room(&o);
         bring(&mut m, &o, &a, 10);
         bring(&mut m, &o, &x, 12);
+        bring(&mut m, &o, &y, 14);
+        assert!(act(&mut m, &y, 16, Act::Leave));
         let short = m.clone();
-        // An old version let a bot and a new identity in like this, and they did something themselves.
-        let Act::Bot { person, card, device, .. } = bot.belongs_to(&a) else { unreachable!() };
-        force(&mut m, &a, 20, Act::OldBot { person, card, device });
+        // Another version let a bot and a new identity in like this, and they did something themselves.
+        force(&mut m, &x, 20, bot.belongs_to(&a));
         force(&mut m, &bot, 21, Act::Formats(vec![1]));
-        let sig = x.master.recovery().sign(Use::Reset, &resetting(&x.id(), &new.id()));
-        let reset = Box::new(Reset { old: x.id(), new: new.person.clone(), sig });
-        force(&mut m, &new, 22, Act::OldReset { reset, device: Box::new(new.card.clone()) });
+        let sig = y.master.recovery().sign(Use::Reset, &resetting(&y.id(), &new.id()));
+        force(&mut m, &new, 22, new.takes_over(Reset { old: y.id(), new: new.person.clone(), sig }));
         force(&mut m, &new, 23, Act::Formats(vec![1]));
         assert!(act(&mut m, &o, 30, Act::Set(Setting::Name("later".into()))));
         assert!(act(&mut m, &o, 31, Act::Remove { who: vec![a.id()], last: vec![], since: None }));
@@ -2054,10 +2169,7 @@ pub(crate) mod tests {
                     1 => Act::Remove { who: vec![who], last: vec![], since: None },
                     2 => Act::Role { who, role: if r(2) == 0 { Role::Admin } else { Role::Member } },
                     3 => Act::Leave,
-                    4 => {
-                        let Act::Bot { person, card, device, .. } = pals[5].belongs_to(by) else { unreachable!() };
-                        Act::OldBot { person, card, device }
-                    }
+                    4 => pals[5].belongs_to(&pals[1 + r(4)]),
                     5 => pals[5].belongs_to(by),
                     6 | 7 => new.joining(m.room(), &invites[r(2)], now),
                     8 => Act::Device(Box::new(new.card.clone())),
@@ -2111,8 +2223,7 @@ pub(crate) mod tests {
         let (o, a, bot) = (Pal::new(), Pal::new(), Pal::new());
         let mut m = room(&o);
         bring(&mut m, &o, &a, 10);
-        let Act::Bot { person, card, device, .. } = bot.belongs_to(&o) else { unreachable!() };
-        force(&mut m, &o, 20, Act::OldBot { person, card, device });
+        force(&mut m, &a, 20, bot.belongs_to(&o));
         assert!(act(&mut m, &a, 30, Act::Leave));
         let mut n = Members::default();
         n.add_all(m.missing(&[]));
@@ -2261,8 +2372,8 @@ pub(crate) mod tests {
         assert_eq!(m.add(c), Err(Bad::Forged));
 
         let off = |d: &Pal, moved| {
-            let gone = DeviceGone { person: a.id(), device: d.dev(), made: if moved { -30 } else { 30 } };
-            Act::DeviceGone { card: Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, gone), last: None }
+            let gone = DeviceGone::of(&d.card.what, if moved { -30 } else { 30 });
+            Act::DeviceGone { card: Signed::new(&Key::from_seed(&a.master.identity()), Use::Gone, gone), last: None }
         };
         assert!(act(&mut m, &phone, 30, off(&a, false)));
         assert!(!act(&mut m, &a, 40, Act::Leave), "the removed device has no say");
@@ -2291,20 +2402,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Before cards said so themselves, a device that went on with a new key was the one that took itself off.
-    #[test]
-    fn a_device_that_took_itself_off_has_moved() {
-        let (o, a) = (Pal::new(), Pal::new());
-        let mut m = room(&o);
-        bring(&mut m, &o, &a, 10);
-        let new = Pal::device(&a.master, &a.person);
-        assert!(act(&mut m, &a, 20, Act::Device(Box::new(new.card.clone()))));
-        let gone = DeviceGone { person: a.id(), device: a.dev(), made: 20 };
-        let card = Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, gone);
-        assert!(act(&mut m, &a, 20, Act::DeviceGone { card, last: None }));
-        assert!(m.list().off[&a.dev()].moved);
-    }
-
     /// What is written here can be in anyone's database, and has to stay readable forever. If this test fails, a room of
     /// theirs would lose its members or not open any more. Leave the old form as it is, and add a new kind at the end.
     #[test]
@@ -2317,10 +2414,9 @@ pub(crate) mod tests {
         let sig = o.master.recovery().sign(Use::Reset, b"x");
         let last = Last { device: h, place: 1, hash: h };
         let file = FileRef { id: [1; 32], key: [2; 32], size: 3, name: "a".into(), kind: FileKind::default() };
-        let gone = DeviceGone { person: h, device: h, made: 5 };
+        let gone = DeviceGone { person: h, key: h, made: 5 };
         let bot = Box::new(Signed::new(&key, Use::Bot, BotCard { owner: h, bot: h, made: 5 }));
-        let card =
-            InviteCard { id: [1; 16], key: vec![1; 32], answer: vec![1; 32], until: 5, history: true, once: true };
+        let card = InviteCard { key: vec![1; 32], answer: vec![1; 32], until: 5, history: true, once: true };
         let (person, device) = (Box::new(a.person.clone()), Box::new(a.card.clone()));
         let reset = Box::new(Reset { old: h, new: a.person.clone(), sig: sig.clone() });
         let all = [
@@ -2328,18 +2424,16 @@ pub(crate) mod tests {
             a.joining(m.room(), &i, 5),
             Act::LetIn { who: h, yes: true },
             Act::Device(device.clone()),
-            Act::DeviceGone { card: Signed::new(&key, Use::Device, gone), last: Some(last.clone()) },
+            Act::DeviceGone { card: Signed::new(&key, Use::Gone, gone), last: Some(last.clone()) },
             Act::Remove { who: vec![h], last: vec![last], since: Some(5) },
             Act::Leave,
             Act::Role { who: h, role: Role::Admin },
             Act::HandOver { to: h, sig: Box::new(sig) },
             Act::TakeOver { offer: h, yes: true },
-            Act::OldReset { reset: reset.clone(), device: device.clone() },
             Act::Set(Setting::Icon(Icon::File(file.clone()))),
             Act::Invite(card),
-            Act::TurnOff([1; 16]),
+            Act::TurnOff(h),
             Act::Unlock { who: h, from: 5 },
-            Act::OldBot { person: person.clone(), card: bot.clone(), device: device.clone() },
             Act::Emoji { name: "a".into(), file },
             Act::NoEmoji("a".into()),
             Act::Formats(vec![1]),
@@ -2349,14 +2443,22 @@ pub(crate) mod tests {
             Act::Bot { person, card: bot, device, yes: Box::new(key.sign(Use::Machine, b"x")) },
         ];
         let form: Vec<usize> = all.iter().map(|a| pack(a).len()).collect();
-        let want = [
-            18411, 22333, 51, 7512, 4926, 153, 1, 51, 34571, 51, 47531, 73, 87, 17, 51, 17786, 73, 3, 3, 2, 4826,
-            52257, 22512,
-        ];
+        let want =
+            [18467, 22422, 51, 7568, 4926, 153, 1, 51, 34571, 51, 73, 70, 50, 51, 73, 3, 3, 2, 4826, 52313, 22568];
         assert_eq!(form, want);
         assert!(all.iter().enumerate().all(|(i, a)| usize::from(pack(a)[0]) == i), "new kinds go to the end");
-        let change = Change { room: h, by: h, after: vec![h], epoch: h, time: 5, salt: [1; 16], act: Act::Leave };
-        assert_eq!(pack(&SignedChange::new(&key, change)).len(), 4942);
+        let change = Change {
+            room: h,
+            by: h,
+            after: vec![h],
+            epoch: h,
+            time: 5,
+            ahead: 3,
+            past: vec![Last { device: h, place: 5, hash: h }],
+            salt: [1; 16],
+            act: Act::Leave,
+        };
+        assert_eq!(pack(&SignedChange::new(&key, change)).len(), 5043);
     }
 
     #[test]
@@ -2409,14 +2511,7 @@ pub(crate) mod tests {
             Act::Set(Setting::Name("x".into())),
             Act::Remove { who: vec![a.id()], last: vec![], since: None },
             Act::Unlock { who: a.id(), from: 0 },
-            Act::Invite(InviteCard {
-                id: [0; 16],
-                key: vec![],
-                answer: vec![],
-                until: 99,
-                history: false,
-                once: false,
-            }),
+            Act::Invite(InviteCard { key: vec![], answer: vec![], until: 99, history: false, once: false }),
         ] {
             assert!(!act(&mut m, &bot, 30, w));
         }
@@ -2446,7 +2541,7 @@ pub(crate) mod tests {
         let mut m = room(&o);
         let (r, i) = (m.room(), invite(&mut m, &o, 0, true));
         assert!(act(&mut m, &o, 500, a.joining(r, &i, 500)));
-        assert_eq!(m.list().members[&a.id()].from, 0, "it brought history");
+        assert_eq!(m.list().members[&a.id()].from.ms, 0, "it brought history");
         assert!(!act(&mut m, &o, 600, b.joining(r, &i, 600)), "a link with history works once");
         let i = invite(&mut m, &o, 700, false);
         act(&mut m, &o, 700, Act::Set(Setting::Limit(2)));

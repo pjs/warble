@@ -349,7 +349,8 @@ impl Node {
         for f in files {
             let known = self.store.file(&f.id)?.is_some();
             self.store.save_file(f, who, n, self.now)?;
-            if known || *who == self.me.id {
+            // What this device sent itself is known here. Everything else is fetched, also from another one of this person.
+            if known {
                 continue;
             }
             let bot = self.account.bot.is_some();
@@ -684,7 +685,7 @@ impl Node {
         let here = self.store.file(&id).ok().flatten().is_some_and(|s| s.here);
         let path = here.then(|| place(&self.dir, &id));
         let own = self.known.get(d).is_none_or(|k| k.person == self.me.id) || self.is_beside(d);
-        let (net, hub, jobs) = (self.net.clone(), self.hub.clone(), self.jobs.clone());
+        let (net, hub, jobs, link) = (self.net.clone(), self.hub.clone(), self.jobs.clone(), self.net.link(d));
         tokio::spawn(async move {
             let Request { mut send, .. } = r;
             let file = match path {
@@ -709,7 +710,12 @@ impl Node {
                     while hub.is_busy() && net.links().iter().any(|l| l.delay() > Duration::from_millis(40)) {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
-                    send.write_all(&b[..n]).await.map_err(io::Error::other)?;
+                    for piece in b[..n].chunks(4096) {
+                        if let Some(l) = &link {
+                            l.pace(piece.len()).await;
+                        }
+                        send.write_all(piece).await.map_err(io::Error::other)?;
+                    }
                 }
                 send.finish().map_err(io::Error::other)?;
                 send.stopped().await.map_err(io::Error::other)?;

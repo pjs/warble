@@ -54,13 +54,15 @@ const SMALL: usize = 256 << 10;
 const EARLY: usize = 32;
 const BIG: usize = 32 << 20;
 const TURN: Duration = Duration::from_secs(15);
+/// How long to wait before looking for a way back into a room once more, at first.
+const BACK: Duration = Duration::from_secs(60);
 
 // ---- what is said at a door ----
 
 /// What someone comes for.
 #[derive(Serialize, Deserialize)]
 enum Knock {
-    Invite([u8; 16]),
+    Invite(Hash),
     /// With a direct message link.
     Person,
     /// A device the others don't know yet, of someone who is in these rooms.
@@ -139,7 +141,7 @@ struct Prove {
 impl Prove {
     fn check(&self, t: &Talk) -> bool {
         self.badge.what.person == self.person.id()
-            && self.badge.check(&self.person.identity, Use::Device).is_ok()
+            && self.badge.check(&self.person.identity, Use::Badge).is_ok()
             && pair::check(&self.badge.what.key, &t.exporter, t.side.other(), &self.proof).is_ok()
     }
 }
@@ -292,7 +294,8 @@ pub struct Doors {
     taking_back: HashMap<Hash, AbortHandle>,
     talks: JoinSet<()>,
     writing: HashMap<Hash, AbortHandle>,
-    back: Option<Instant>,
+    /// When this device last looked for a way back into rooms that don't know it, and how often before that.
+    back: Option<(Instant, u32)>,
 }
 
 impl Doors {
@@ -359,11 +362,8 @@ impl Node {
     fn set_doors(&mut self) -> Res {
         let mut want: HashMap<[u8; 32], (For, [u8; 32], Option<Hash>, bool)> = HashMap::new();
         for (name, k) in self.store.all::<Keys>("invite ")? {
-            let live = self.list(&k.room).and_then(|l| {
-                let id =
-                    <[u8; 16]>::try_from(data_encoding::HEXLOWER.decode(name.rsplit(' ').next()?.as_bytes()).ok()?);
-                l.invites.get(&id.ok()?).cloned()
-            });
+            let live =
+                self.list(&k.room).and_then(|l| l.invites.get(&crate::own::hash(name.rsplit(' ').next()?)?).cloned());
             let Some(i) = live.filter(|i| i.card.until > clock()) else {
                 if self.places.contains_key(&k.room)
                     && self.list(&k.room).is_some_and(|l| l.members.contains_key(&self.me.id))
@@ -541,10 +541,10 @@ impl Node {
     }
 
     /// Notes the keys of an invite that someone in the room made.
-    pub fn note_invite(&mut self, room: &Hash, id: &[u8; 16], answer: &[u8], contacts: &[Contact]) -> Res {
+    pub fn note_invite(&mut self, room: &Hash, id: &Hash, answer: &[u8], contacts: &[Contact]) -> Res {
         if let Ok(answer) = <[u8; 32]>::try_from(answer) {
             let k = Keys { room: *room, answer, contacts: contacts.iter().take(16).cloned().collect() };
-            self.store.set(&format!("invite {}", hex(id)), &k)?;
+            self.store.set(&format!("invite {}", id.hex()), &k)?;
             self.dirty.doors = true;
             self.share_spares(room)?;
         }
@@ -559,7 +559,7 @@ impl Node {
         let i = list.invites.get(&id)?;
         let fresh = l.until > clock() + WEEK - DAY;
         // This device may have gone by another name back then, and that one's door stays shut.
-        let k = self.store.get::<Keys>(&format!("invite {}", hex(&id))).ok()??;
+        let k = self.store.get::<Keys>(&format!("invite {}", id.hex())).ok()??;
         let mine = k.contacts.first().is_some_and(|c| c.device == self.me.device);
         (mine && fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
     }
@@ -583,13 +583,12 @@ impl Node {
         // The others that are named are those who are around the most, one device each.
         let mut others = self.spares(room)?;
         others.retain(|c| c.device != self.me.device);
-        others.sort_by_key(|c| (!self.is_near(&c.device), Hash::of("warble pick", &[&id, &c.address])));
+        others.sort_by_key(|c| (!self.is_near(&c.device), Hash::of("warble pick", &[&id.0, &c.address])));
         let mut people = HashSet::new();
         let list = p.room.list().clone();
         others.retain(|c| list.owner_of(&c.device).is_some_and(|w| *w != self.me.id && people.insert(*w)));
         contacts.extend(others.into_iter().take(4));
         let card = InviteCard {
-            id,
             key: RoomLink::key(&secret).public().to_vec(),
             answer: Single::from_seed(&answer).public().to_vec(),
             until,
@@ -765,6 +764,7 @@ impl Node {
 
     /// Notes what people in a room are called, and tells those who have no link to the device it came from.
     pub fn take_names(&mut self, room: &Hash, names: Vec<Signed<Named>>, from: Option<&Hash>) -> Res {
+        self.wake(room)?;
         let cx = cx!(self);
         let p = self.places.get_mut(room).ok_or("there is no such chat")?;
         // The change that lets someone in can still be on its way.
@@ -797,6 +797,13 @@ impl Node {
         }
     }
 
+    /// When this person left a room, or 0.
+    fn left_at(&self, room: &Hash) -> i64 {
+        let list = self.list(room);
+        let here = list.as_ref().and_then(|l| l.gone.get(&self.me.id)).filter(|g| g.by == self.me.id).map(|g| g.at);
+        self.keeps.get::<i64>(&format!("left/{}", room.hex())).max(here).unwrap_or(0)
+    }
+
     /// Takes in the room that a door led to.
     fn enter(&mut self, room: &Hash, w: Welcome) -> Res {
         if w.changes.first().map(SignedChange::id) != Some(*room) {
@@ -817,7 +824,7 @@ impl Node {
             self.add_place(r);
         }
         self.take_names(room, w.names, None)?;
-        self.keep::<bool>(&format!("left/{}", room.hex()), None)?;
+        self.keep::<i64>(&format!("left/{}", room.hex()), None)?;
         self.keep(&format!("room/{}", room.hex()), Some(&true))?;
         self.bring_devices(room);
         self.refresh_now();
@@ -846,8 +853,8 @@ impl Node {
     }
 
     /// What to say to someone with this invite.
-    fn greeting(&self, id: &[u8; 16], exporter: &[u8; 32]) -> Greeting {
-        let Ok(Some(k)) = self.store.get::<Keys>(&format!("invite {}", hex(id))) else { return Greeting::Unknown };
+    fn greeting(&self, id: &Hash, exporter: &[u8; 32]) -> Greeting {
+        let Ok(Some(k)) = self.store.get::<Keys>(&format!("invite {}", id.hex())) else { return Greeting::Unknown };
         let Some(l) = self.list(&k.room) else { return Greeting::Unknown };
         let Some(i) = l.invites.get(id) else { return Greeting::Unknown };
         let state = if i.off.is_some() || !l.members.contains_key(&self.me.id) || (i.card.once && i.used > 0) {
@@ -868,8 +875,8 @@ impl Node {
     }
 
     /// Lets someone in, or puts them on the list of those who wait.
-    fn let_in(&mut self, id: &[u8; 16], a: &Asks, first: bool) -> Res<Reply> {
-        let k: Keys = self.store.get(&format!("invite {}", hex(id)))?.ok_or("there is no such invite")?;
+    fn let_in(&mut self, id: &Hash, a: &Asks, first: bool) -> Res<Reply> {
+        let k: Keys = self.store.get(&format!("invite {}", id.hex()))?.ok_or("there is no such invite")?;
         let who = a.joining.person.id();
         let device = a.joining.device.what.id();
         let list = self.list(&k.room).ok_or("there is no such room")?;
@@ -1034,7 +1041,7 @@ impl Node {
             loop {
                 match knock_on(&net, &jobs, &link, public).await {
                     Ok(true) => return,
-                    Ok(false) => wait = 5.0,
+                    Ok(false) => debug!("there are too many requests already"),
                     Err(e) => debug!("no answer yet: {e}"),
                 }
                 tokio::time::sleep(Duration::from_secs_f32(wait)).await;
@@ -1063,6 +1070,7 @@ impl Node {
         let Some(a) = self.doors.asking.remove(who) else { return Ok(()) };
         self.store.unset(&format!("asking {}", who.hex()))?;
         // They keep the time they were written at, and stand before whatever the other one has said since.
+        self.wake(room)?;
         let cx = cx!(self);
         let p = self.places.get_mut(room).ok_or("there is no such chat")?;
         for (at, text) in a.texts {
@@ -1126,10 +1134,13 @@ impl Node {
     fn look_for_ways_back(&mut self) {
         let Ok(rooms) = self.store.get::<Vec<Hash>>("lost rooms") else { return };
         let Some(rooms) = rooms.filter(|r| !r.is_empty()) else { return };
-        if self.doors.back.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
-            return;
-        }
-        self.doors.back = Some(Instant::now());
+        // Every time, many computers of strangers are asked where those people are, so the pauses grow.
+        let n = match self.doors.back {
+            Some((t, n)) if t.elapsed() < BACK * (1 << n.min(4)) => return,
+            Some((_, n)) => n + 1,
+            None => 0,
+        };
+        self.doors.back = Some((Instant::now(), n));
         let cards: Vec<DeviceCard> = self.store.get("lost cards").ok().flatten().unwrap_or_default();
         let old = self.old_addresses();
         for c in cards {
@@ -1304,7 +1315,7 @@ async fn serve(mut t: Talk, what: Option<For>, jobs: &Jobs) -> Res {
     }
 }
 
-async fn serve_invite(mut t: Talk, jobs: &Jobs, id: [u8; 16]) -> Res {
+async fn serve_invite(mut t: Talk, jobs: &Jobs, id: Hash) -> Res {
     let exporter = t.exporter;
     let g = jobs.ask(move |n| n.greeting(&id, &exporter)).await?;
     // Someone who waits already may still ask once the invite is off.
@@ -1421,11 +1432,12 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
             // The new device shows the digits, so it should say as well that these aren't the ones.
             t.say(&[]).await?;
         }
+        // The door goes only now, because this talk is behind it.
+        t.end().await;
         jobs.run(move |n| {
             n.stop_linking();
             n.tell(Event::Linking(if wrong { Linking::Wrong } else { Linking::Failed }));
         });
-        t.end().await;
         return Err("the digits were wrong".into());
     }
     let b = jobs.ask(|n| n.bundle()).await??;
@@ -1517,7 +1529,8 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, not: bool) ->
     };
     let (secret, room, exporter) = (l.secret, l.room, t.exporter);
     let asks = jobs.ask(move |n| {
-        let made = clock();
+        // Whoever left takes no request for a new one that is older than that, also if the clock was put right since.
+        let made = clock().max(n.left_at(&room) + 1);
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
         Asks {
             joining: Box::new(Newcomer {
@@ -1673,7 +1686,7 @@ pub async fn hall(
             }
             Some(Cmd::Restore { path, secret }) => {
                 let r = crate::hold::restore(c, store, &path, &secret);
-                let _ = out.send(Event::Restored(r.as_ref().copied().map_err(|_| "secret")));
+                let _ = out.send(Event::Restored(r.as_ref().copied().map_err(crate::hold::wrong)));
                 r.map(|()| true)
             }
             Some(Cmd::LinkHere(words)) if LinkSecret::from_words(&words).is_err() => {

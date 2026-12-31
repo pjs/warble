@@ -71,6 +71,8 @@ pub enum Fail {
     Locked,
     /// Someone uses a version of Warble that doesn't fit this one.
     Version,
+    /// The data is from one of the first test versions. Nothing was changed about it.
+    Old,
     Said(String),
 }
 
@@ -81,6 +83,7 @@ impl std::fmt::Display for Fail {
         match self {
             Self::Locked => f.write_str("the identity lock is closed"),
             Self::Version => f.write_str("they use a version of Warble that doesn't fit this one"),
+            Self::Old => f.write_str("it is from an older test version of Warble, and this one can't open it"),
             Self::Said(s) => f.write_str(s),
         }
     }
@@ -103,7 +106,13 @@ macro_rules! fails {
         }
     )*};
 }
-fails!(RoomError, StoreError, warble_crypto::Error, std::io::Error, serde_json::Error);
+fails!(RoomError, warble_crypto::Error, std::io::Error, serde_json::Error);
+
+impl From<StoreError> for Fail {
+    fn from(e: StoreError) -> Self {
+        if matches!(e, StoreError::Old) { Self::Old } else { Self::Said(e.to_string()) }
+    }
+}
 
 impl From<warble_net::Error> for Fail {
     fn from(e: warble_net::Error) -> Self {
@@ -164,6 +173,9 @@ impl Core {
     pub fn start(c: Config) -> Res<(Self, mpsc::UnboundedReceiver<Event>)> {
         std::fs::create_dir_all(files::folder(&c.dir))?;
         let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
+        if let Err(e) = store.give_back() {
+            tracing::warn!("the database stays larger than it has to be: {e}");
+        }
         let (cmds, todo) = mpsc::unbounded_channel();
         let (out, events) = mpsc::unbounded_channel();
         let media = Arc::new(media::Hub::default());

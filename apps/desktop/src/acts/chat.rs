@@ -8,7 +8,7 @@ use warble_ui::{Ask, Cx, Key};
 use crate::app::{App, Choose, EmojiFor, Form, Net, SHOWN, dm};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Search};
-use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Wait};
+use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Unsent, Wait};
 use crate::view::bots::{self, fill, said};
 use crate::view::chat::{Offer, offer, opens};
 use crate::{emoji, t, when};
@@ -238,7 +238,7 @@ impl App {
 
     /// What a message to a chat has to wait for. In a room it waits only when nobody else is online to take it. A bot on
     /// another computer counts.
-    fn waits(&self, chat: &Id) -> Option<Wait> {
+    pub fn waits(&self, chat: &Id) -> Option<Wait> {
         if let Some(u) = self.with(chat) {
             return (!self.up(&u) || self.person(&u).asked).then_some(Wait::Person(u));
         }
@@ -272,7 +272,8 @@ impl App {
         }
         let text = emoji::fill(&text, &self.own_emoji(&id));
         let files = conv.files.iter().map(|f| f.path.clone()).collect();
-        if !self.send(Cmd::Post { chat: id.clone(), text: text.clone(), re: conv.reply.clone(), files }) {
+        let was = Unsent { draft: conv.draft.clone(), files: conv.files.clone(), reply: conv.reply.clone() };
+        if !self.send(Cmd::Post { chat: id.clone(), text: text.clone(), re: conv.reply.clone(), files, was }) {
             let files = conv
                 .files
                 .iter()

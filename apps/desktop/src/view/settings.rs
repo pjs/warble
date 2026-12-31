@@ -479,7 +479,8 @@ fn recovery(a: &App) -> El<App> {
 fn blocked(a: &App) -> El<App> {
     // The bots of someone who is blocked go with them.
     let along = |p: &Person| p.bot.as_ref().is_some_and(|b| a.person(&b.owner).blocked);
-    let mut l: Vec<&Id> = a.people.iter().filter(|(_, p)| p.blocked && !along(p)).map(|(u, _)| u).collect();
+    let mut l: Vec<&Id> =
+        a.people.iter().filter(|(_, p)| p.blocked && !p.renewed && !along(p)).map(|(u, _)| u).collect();
     l.sort_by_key(|u| a.name(u));
     let p = page(t!("Blocked people"));
     if l.is_empty() {
@@ -550,6 +551,8 @@ fn general(a: &App) -> El<App> {
                 format!("{}.", t!("Warble couldn’t check for updates"))
             } else if a.update.stale {
                 t!("Last checked today.")
+            } else if a.update.unsure {
+                t!("Warble hasn’t checked for updates yet.")
             } else {
                 format!("{}.", t!("You have the latest version"))
             },
@@ -896,8 +899,18 @@ fn notifications(a: &App) -> El<App> {
                 .kid(notify_pick(r.notify, &r.name, true, move |a, n| a.set_notify(&i, n))),
         )
     });
+    let blocked = a.notes_blocked.then(|| {
+        line(
+            t!("macOS doesn’t show Warble’s notifications"),
+            Some(t!("Turn on Warble under Notifications to see them.")),
+            btn("", t!("Open System Settings")).click(|a, _| {
+                a.send(Cmd::OpenSystemSettings("notes"));
+            }),
+        )
+    });
     page(t!("Notifications"))
         .group(vec![
+            blocked.flatten(),
             line(
                 title.clone(),
                 (!a.rooms.is_empty()).then(|| t!("You can choose differently for each room below.")),
@@ -937,7 +950,7 @@ fn chats(a: &App) -> El<App> {
                 p.enter_sends,
                 t!("Send with Enter"),
                 Some(if p.enter_sends {
-                    t!("Shift+Enter starts a new line.")
+                    t!("{keys} starts a new line.", keys = a.keys("Shift+Enter"))
                 } else {
                     t!("Enter starts a new line. Use the send button to send.")
                 }),
@@ -1234,11 +1247,15 @@ fn about(a: &App) -> El<App> {
                 .kid(app_icon(72.0))
                 .kid(
                     div("")
-                        .kid(div("").css("font:600 22px/28px var(--sans);letter-spacing:-.02em").kid("Warble"))
+                        .kid(div("").css("font:600 22px/28px var(--sans);letter-spacing:-.02em").kid(crate::os::NAME))
                         .kid(div("t2").kid(from)),
                 )
                 .kid(span("f1"))
-                .kid(copy(format!("Warble {VERSION} beta{}, GitHub, {}", commit(), a.system), t!("Copy details"), "")),
+                .kid(copy(
+                    format!("{} {VERSION} beta{}, GitHub, {}", crate::os::NAME, commit(), a.system),
+                    t!("Copy details"),
+                    "",
+                )),
         )
         .group(vec![
             line(

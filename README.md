@@ -120,7 +120,8 @@ Warble isn’t signed by Microsoft or Apple, so your system checks with you the 
 
 - **Windows:** on the blue SmartScreen window, choose **More info**, then **Run anyway**. Smart App Control blocks it
   completely on some PCs.
-- **macOS:** open Warble once, then go to **System Settings**, **Privacy & Security** and choose **Open Anyway**.
+- **macOS:** open Warble once. macOS says that it wasn’t opened, so choose **Done**, not **Move to Trash**. Then go to
+  **System Settings**, **Privacy & Security** and choose **Open Anyway**.
 - **Linux:** allow the AppImage to run, or install the `.deb`. Warble needs an Intel or AMD processor, and Ubuntu 24.04,
   Debian 13, or another system from 2024 or later.
 
@@ -147,13 +148,18 @@ PC passes the sound along to everyone.
 <details>
 <summary><b>How do I remove Warble?</b></summary>
 
-Uninstall it like any other app. Your identity, messages and files stay on your PC in case you come back. To remove them
-too, delete this folder afterwards. There is no other copy, so save your recovery code first if you want to keep your
-identity.
+Uninstall it like any other app. An AppImage is only a file, so turn off **Start Warble when you sign in** in Settings
+first, and then delete the file. Its line in the menu of your apps is `io.github.pjs.warble.desktop` in
+`~/.local/share/applications`.
+
+Your identity, messages and files stay on your PC in case you come back. To remove them too, delete this folder
+afterwards. There is no other copy, so save your recovery code first if you want to keep your identity.
 
 - **Windows:** `%LocalAppData%\Warble`
 - **macOS:** `~/Library/Application Support/Warble`
 - **Linux:** `~/.local/share/warble`
+
+The nightly has a folder of its own beside that one, called `Warble Dev`, or `warble-dev` on Linux.
 
 </details>
 

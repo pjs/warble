@@ -24,6 +24,12 @@ impl Mods {
     pub fn main(self) -> bool {
         if cfg!(target_os = "macos") { self.meta } else { self.ctrl }
     }
+
+    /// That key alone, or together with Shift.
+    pub fn only_main(shift: bool) -> Self {
+        let mac = cfg!(target_os = "macos");
+        Self { ctrl: !mac, meta: mac, shift, alt: false }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

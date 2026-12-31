@@ -137,13 +137,14 @@
       }
     },
     "answer": {
-      "about": "Someone answered a question of the bot, or changed their answer.",
+      "about": "Someone answered a question of the bot, changed their answer, or took it back.",
       "fields": {
         "room": ["room", "Where."],
         "question": ["text", "Which one."],
         "by": ["Person", "Who."],
-        "button": ["number?", "The button they pressed, counted from 0, or nothing if they took it back."],
-        "values": ["{any}", "What they filled in."]
+        "button": ["number?", "The button they pressed, counted from 0, or nothing if they pressed none."],
+        "values": ["{any}", "What they filled in."],
+        "on": ["yes", "They took their answer back if this is false."]
       }
     },
     "typing": {

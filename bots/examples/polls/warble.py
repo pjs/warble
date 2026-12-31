@@ -408,7 +408,7 @@ class CommandEvent(Answerable):
 
 @dataclass
 class AnswerEvent(Event):
-    """Someone answered a question of the bot, or changed their answer."""
+    """Someone answered a question of the bot, changed their answer, or took it back."""
 
     #: Where.
     room: Room
@@ -419,11 +419,14 @@ class AnswerEvent(Event):
     #: Who.
     by: Person
 
-    #: The button they pressed, counted from 0, or nothing if they took it back.
+    #: The button they pressed, counted from 0, or nothing if they pressed none.
     button: int | None = None
 
     #: What they filled in.
     values: dict[str, Any] = field(default_factory=dict)
+
+    #: They took their answer back if this is false.
+    on: bool = False
 
 
 @dataclass

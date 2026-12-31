@@ -8736,17 +8736,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
-name = "tauri-winrt-notification"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f01786b66918c193611fdfd1c75e665cdd36e3eb081bc31a8820466c2562d16"
-dependencies = [
- "thiserror 2.0.27",
- "windows",
- "windows-version",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9646,7 +9635,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sys-locale",
- "tauri-winrt-notification",
  "tokio",
  "tray-icon",
  "unicode-segmentation",
@@ -9877,6 +9865,7 @@ dependencies = [
 name = "warble-sync"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "rusqlite",
  "serde",
  "thiserror 2.0.27",

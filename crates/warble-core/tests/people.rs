@@ -194,9 +194,19 @@ fn a_second_device() {
     alice.send(Cmd::Look(Some(room)));
     alice.until("she read it", |p| p.chats[&room].unread == 0);
     alice.send(Cmd::Look(None));
+    let files = |p: &Pc| std::fs::read_dir(p.dir.join("files")).map_or(0, |d| d.flatten().count());
+    let attach = |p: &Pc, name: &str| {
+        let path = p.dir.join(name);
+        std::fs::write(&path, format!("a few words in {name}")).unwrap();
+        vec![Attach { path, name: name.into(), kind: FileKind::Other }]
+    };
+    let list = attach(&alice, "list.txt");
+    alice.send(Cmd::Say { chat: room, text: "a list".into(), re: None, files: list });
+    alice.reads(room, "a list");
     let mut laptop = link(&mut alice, "Laptop");
     laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     laptop.reads(room, "before the laptop");
+    laptop.until("the file from before is there, too", |p| files(p) == 1);
     laptop.reads(room, "read on the PC");
     laptop.until("nothing is new there either", |p| p.chats[&room].unread == 0);
     laptop.say(room, "from the laptop");
@@ -221,13 +231,11 @@ fn a_second_device() {
     assert_eq!(alice.chats[&bob.id()].unread, 0);
 
     // One is taken off the list again.
-    let files = |p: &Pc| std::fs::read_dir(p.dir.join("files")).map_or(0, |d| d.flatten().count());
-    let notes = laptop.dir.join("notes.txt");
-    std::fs::write(&notes, "a few words").unwrap();
-    let notes = Attach { path: notes, name: "notes.txt".into(), kind: FileKind::Other };
-    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: vec![notes] });
+    let notes = attach(&laptop, "notes.txt");
+    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: notes });
     laptop.reads(room, "for later");
-    assert_eq!(files(&laptop), 1);
+    assert_eq!(files(&laptop), 2);
+    alice.until("what the laptop sent comes to the PC", |p| files(p) == 2);
     let gone = laptop.me.as_ref().unwrap().device;
     alice.send(Cmd::RemoveDevice(gone));
     alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
@@ -575,6 +583,44 @@ fn a_chat_outlives_a_new_recovery_code() {
         alice.reads(new, "hello");
         bob.see();
         assert!(!bob.chats.contains_key(&old) && !bob.chats.contains_key(&new), "nobody has a chat with themselves");
+    }
+}
+
+/// After a new recovery code this person is still in every room, whatever their other device does in that moment. That
+/// one is signed out, because it may be the stolen one.
+#[test]
+fn a_new_recovery_code_keeps_the_rooms() {
+    common::log();
+    for away in [false, true, false, true] {
+        let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+        let shared = alice.make_room("Lounge");
+        bob.join(&alice.invite(shared, true));
+        let more = ["Den", "Attic", "Shed"].map(|n| bob.make_room(n));
+        let mut stolen = link(&mut bob, "Laptop");
+        let rooms = [shared, more[0], more[1], more[2]];
+        stolen.until("it has the rooms", |p| rooms.iter().all(|r| p.rooms.get(r).is_some_and(|r| r.ready)));
+        // Without the DHT it only finds someone whom it was linked to before.
+        let her = alice.id();
+        stolen.until("it has met her", |p| p.people.get(&her).is_some_and(|a| a.online));
+        let (old, code) = (bob.id(), words(&mut bob));
+        let (mut stolen, off) = if away { (None, Some(stolen.off())) } else { (Some(stolen), None) };
+        bob.send(Cmd::NewIdentity(common::secret(&code)));
+        bob.until("he is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+        let new = bob.id();
+        alice.until("she knows", |p| p.rooms[&shared].members.iter().any(|m| m.0 == new));
+        let mut stolen = stolen.take().unwrap_or_else(|| off.map(|(name, dir)| Pc::at(&name, dir)).unwrap());
+        stolen.until("it is signed out", |p| p.fresh);
+        assert!(stolen.rest.iter().any(|e| matches!(e, Event::TakenOff)));
+        let mut bob = bob.again();
+        bob.until("he has the rooms", |p| rooms.iter().all(|r| p.rooms.get(r).is_some_and(|r| r.ready)));
+        assert_eq!((bob.id(), bob.me.as_ref().unwrap().devices.len()), (new, 1));
+        for r in rooms {
+            bob.say(r, "still here");
+            bob.reads(r, "still here");
+        }
+        alice.reads(shared, "still here");
+        alice.say(shared, "good");
+        bob.reads(shared, "good");
     }
 }
 

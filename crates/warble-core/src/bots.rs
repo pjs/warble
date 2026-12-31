@@ -213,6 +213,11 @@ fn yes_name(p: &Hash) -> String {
     format!("bot yes/{}", p.hex())
 }
 
+/// Where the device of a bot is kept that was removed while it was away, so that it still hears of that, and since when.
+fn gone_name(p: &Hash) -> String {
+    format!("bot gone/{}", p.hex())
+}
+
 /// The name of a folder that goes with a bot's name.
 pub fn slug(name: &str) -> String {
     let s: String = name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
@@ -244,9 +249,14 @@ impl Node {
         self.records().into_iter().find(|r| r.id(&self.me.device) == id)
     }
 
+    fn gone_bots(&self) -> impl Iterator<Item = (DeviceCard, i64)> {
+        self.keeps.all("bot gone/").filter_map(|(_, b)| warble_crypto::unpack(b).ok())
+    }
+
     /// The device cards of this person's bots, or of a bot's owner, who stay in touch even without a room in common.
     pub fn bot_cards(&self) -> Vec<DeviceCard> {
         let mut out: Vec<DeviceCard> = self.records().into_iter().map(|r| r.device.what).collect();
+        out.extend(self.gone_bots().filter(|(_, at)| self.now - at < 30 * 86_400_000).map(|(c, _)| c));
         if self.account.bot.is_some() {
             let all = self.store.all::<Signed<DeviceCard>>("owner ").unwrap_or_default();
             out.extend(all.into_iter().map(|(_, c)| c.what));
@@ -549,6 +559,9 @@ impl Node {
         if let Some(r) = self.record(id) {
             self.to_bot(&r, Far::Gone);
             let p = r.person.id();
+            if r.folder.is_none() && self.net.link(&r.device.what.id()).is_none() {
+                self.keep(&gone_name(&p), Some(&(&r.device.what, self.now)))?;
+            }
             if self.keeps.get::<Hash>("holds") == Some(p) {
                 self.keep::<Hash>("holds", None)?;
             }
@@ -632,6 +645,20 @@ impl Node {
         }
         if self.account.bot.is_some() {
             self.tell_commands();
+        }
+        if let Some(who) = who.filter(|_| self.gone_bots().any(|(c, _)| c.id() == *d)) {
+            self.send(d, &Wire::Bot(Far::Gone));
+            // Without that, there would be no link to it any more, so it has to get there first.
+            let jobs = self.jobs.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                jobs.run(move |n| {
+                    if let Err(e) = n.keep::<(DeviceCard, i64)>(&gone_name(&who), None) {
+                        tracing::warn!("a bot that is gone stays on the list: {e}");
+                    }
+                    n.dirty.peers = true;
+                });
+            });
         }
     }
 
@@ -778,9 +805,7 @@ impl Node {
     }
 
     fn device_name(&self, d: &Hash) -> Option<String> {
-        let name =
-            self.machine_of(d).map(|m| clean(&m.0, 60)).or_else(|| Some(clean(&self.known.get(d)?.card.name, 60)));
-        name.filter(|n| !n.is_empty())
+        self.machine_of(d).map(|m| clean(&m.0, 60)).filter(|n| !n.is_empty())
     }
 
     pub fn bots_tick(&mut self) -> Res {
@@ -822,7 +847,7 @@ impl Node {
             self.store.set("renewed", &clock())?;
             let cx = cx!(self);
             for p in self.places.values_mut() {
-                p.room.renew(cx)?;
+                p.room.renew(cx).unwrap_or_else(|e| tracing::warn!("a room keeps its old keys for now: {e}"));
             }
         }
         Ok(())
