@@ -137,6 +137,11 @@ impl Node {
             return Err("this person isn't in the room any more".into());
         }
         if first && self.list(&room).is_some_and(|l| l.device(&s.device).is_none()) {
+            // They could also be someone who was removed, and those can't fill the list.
+            let r = &self.places.get(&room).ok_or("there is no such room")?.room;
+            if !r.members().may_bring(&s.device, &s.joined) {
+                return Err("what they bring doesn't let them in".into());
+            }
             self.learn(&room, s.joined.clone())?;
         }
         Ok(self.list(&room).is_some_and(|l| l.device(&s.device).is_some()).then_some(room))
@@ -372,8 +377,9 @@ impl Getting {
         for l in p.lacks {
             let Some(i) = s.by_print.get(&l).copied().filter(|i| wants.contains(i)) else { continue };
             came += 1;
-            if matches!(s.items[i], Item::Name(_)) {
-                // They go by another name since, and the room says so.
+            if door == 0 && matches!(s.items[i], Item::Name(_)) {
+                // The list is from this door, so they go by another name since, and the room says so. Any other door may just
+                // not know it yet.
                 if s.asked.remove(&i).is_some() {
                     s.done += 1;
                 }
@@ -603,11 +609,14 @@ mod tests {
         g.take(0, &first, Part { changes: all[1..10].to_vec(), lacks, ..Part::default() }).unwrap();
         let again = asks(&g, 0).unwrap();
         assert!(!again.contains(&0) && (10..AT_ONCE).all(|i| again.contains(&i)));
-        // Someone goes by another name by now, and the room will say so.
+        // The second door doesn't know the newest name yet. But if the first one, which has named it, has it no longer, then
+        // they go by another name by now, and the room will say so.
         let lacks = vec![print(&pack(&alice))];
-        g.take(1, &second, Part { changes: all[AT_ONCE..].to_vec(), lacks, ..Part::default() }).unwrap();
+        g.take(1, &second, Part { changes: all[AT_ONCE..].to_vec(), lacks: lacks.clone(), ..Part::default() }).unwrap();
         let rest = asks(&g, 1).unwrap();
-        assert!(rest.contains(&0));
+        assert!(rest.contains(&0) && !rest.contains(&20));
+        assert_eq!(asks(&g, 0).unwrap(), [20]);
+        g.take(0, &[20], Part { lacks, ..Part::default() }).unwrap();
         // The first door is slow, so the second one is asked for the same, and the later answer changes nothing.
         let mut twice = rest.clone();
         twice.extend(asks(&g, 1).unwrap_or_default());

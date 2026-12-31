@@ -339,8 +339,6 @@ pub struct Doors {
     /// Who is getting a big room in parts right now, and over which connection, counted.
     pub parts: HashMap<Hash, u64>,
     pub parts_begun: u64,
-    /// A door has let this person in, but the room isn't here yet.
-    let_in: bool,
 }
 
 impl Doors {
@@ -848,13 +846,31 @@ impl Node {
     pub fn stop_joining(&mut self) {
         let _ = self.store.unset("joining");
         let _ = self.store.unset("joining waits");
-        let _ = self.store.unset("joining let in");
         if let Some((link, t)) = self.doors.joining.take() {
             t.abort();
-            self.doors.let_in = false;
             if std::mem::take(&mut self.doors.waits) {
                 self.say_no_more(link);
             }
+        }
+    }
+
+    /// The invites that have let this person in, while the room isn't here yet. The room takes them for used, but for this
+    /// person they still work, also if they stop in the middle and come back to it later.
+    fn let_in_by(&self) -> Vec<(Hash, i64)> {
+        self.store.get("joining let in").ok().flatten().unwrap_or_default()
+    }
+
+    fn note_let_in(&mut self, link: &RoomLink, yes: bool) {
+        let (id, was) = (RoomLink::id(&link.secret), self.let_in_by());
+        let mut all: Vec<_> = was.iter().filter(|(i, until)| *i != id && *until > clock()).copied().collect();
+        if yes {
+            all.push((id, link.until));
+            // They don't wait for anyone any more.
+            self.doors.waits = false;
+            let _ = self.store.unset("joining waits");
+        }
+        if all != was {
+            let _ = self.store.set("joining let in", &all);
         }
     }
 
@@ -863,8 +879,8 @@ impl Node {
     pub fn give_up_on(&mut self, room: &Hash) {
         if let Some((_, t)) = self.doors.joining.take_if(|(l, _)| l.room == *room) {
             t.abort();
-            (self.doors.waits, self.doors.let_in) = (false, false);
-            for key in ["joining", "joining since", "joining waits", "joining let in", "joining as"] {
+            self.doors.waits = false;
+            for key in ["joining", "joining since", "joining waits", "joining as"] {
                 let _ = self.store.unset(key);
             }
             self.tell(Event::Joining(Joining::Left));
@@ -902,7 +918,6 @@ impl Node {
         let (net, jobs, l) = (self.net.clone(), self.jobs.clone(), link.clone());
         let public = self.outside;
         self.doors.waits = self.store.get("joining waits").ok().flatten().unwrap_or_default();
-        self.doors.let_in = self.store.get("joining let in").ok().flatten().unwrap_or_default();
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
@@ -955,11 +970,12 @@ impl Node {
         {
             debug!("the name for this room wasn't taken: {e}");
         }
-        self.doors.joining = None;
+        if let Some((link, _)) = self.doors.joining.take() {
+            self.note_let_in(&link, false);
+        }
         let _ = self.store.unset("joining");
         let _ = self.store.unset("joining since");
         let _ = self.store.unset("joining waits");
-        let _ = self.store.unset("joining let in");
         let _ = self.store.unset("joining as");
         self.tell(Event::Joining(end));
     }
@@ -1879,7 +1895,7 @@ async fn go_in(
 ) -> Res<Option<Joining>> {
     let id = RoomLink::id(&l.secret);
     // The room knows them already, so it doesn't matter any more whether the invite still counts.
-    let known = not || jobs.ask(|n| n.doors.waits || n.doors.let_in).await?;
+    let known = not || jobs.ask(move |n| n.doors.waits || n.let_in_by().iter().any(|(i, _)| *i == id)).await?;
     let mut tries = JoinSet::new();
     let began = tokio::time::Instant::now();
     for (i, door) in l.doors.iter().copied().enumerate() {
@@ -2006,12 +2022,11 @@ async fn go_in(
             }
             Reply::Parts(p) => {
                 debug!("let in after {} ms, and the rest comes in parts", began.elapsed().as_millis());
-                if !not {
-                    // They are in the room now, so the invite has done its work, also if this breaks off.
-                    jobs.run(|n| {
-                        n.doors.let_in = true;
-                        let _ = n.store.set("joining let in", &true);
-                    });
+                let link = l.clone();
+                jobs.ask(move |n| n.note_let_in(&link, true)).await?;
+                if not {
+                    // Someone was faster. They don't want the room, so it doesn't come, unless they use the invite again.
+                    return Ok(Some(Joining::Left));
                 }
                 let w = parts::get(t, net, jobs, l, public, kept, *p).await?;
                 debug!("all of the room is here after {} ms", began.elapsed().as_millis());

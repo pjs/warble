@@ -68,4 +68,17 @@ fn a_big_room_comes_from_several_people() {
     let mut frank = Pc::moved(&name, dir);
     frank.within(60, "he is in", |p| p.rooms.contains_key(&room));
     assert!(named(&frank));
+
+    // The same goes for someone who stops it and uses the same link again.
+    let link = all[1].invite(room, true);
+    let mut grace = Pc::person_outside("Grace");
+    grace.send(Cmd::Join { link: link.clone(), name: None });
+    grace.within(60, "it begins", |p| !steps(p).is_empty());
+    grace.send(Cmd::StopJoining);
+    std::thread::sleep(Duration::from_secs(3));
+    grace.see();
+    assert!(!grace.rooms.contains_key(&room), "she stopped it");
+    grace.send(Cmd::Join { link, name: None });
+    grace.within(60, "she is in", |p| p.rooms.contains_key(&room));
+    assert!(named(&grace));
 }
