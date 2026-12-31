@@ -21,6 +21,8 @@ use crate::wire::{Beat, InVoice, Signal, Want, Wire};
 /// A call that has been going on for this long, in milliseconds, goes on when there is another one, and not the one with the
 /// lower name.
 const SETTLED: i64 = 5000;
+/// Two of a person's devices that go into voice within this time, in milliseconds, may not have heard of each other yet.
+const SAME: i64 = 2000;
 /// How long it rings.
 const RING: Duration = Duration::from_secs(30);
 /// Someone who only looks at a beat once in a while counts as gone after this long.
@@ -84,6 +86,8 @@ pub struct Calls {
     /// The call that this device left last, and the last moment it knew. The next one goes on from there.
     left: Option<Hash>,
     until: i64,
+    /// This person goes on with the call on another device, so it isn't over for the other one.
+    moves: bool,
     /// The chats where this person has just turned a call down, here or on another device.
     turned_down: HashMap<Hash, Instant>,
     seen: VecDeque<Hash>,
@@ -180,7 +184,7 @@ macro_rules! call_cx {
 /// Whether one device went into voice later than another one, from how many milliseconds ago each of them did. If it was
 /// at nearly the same time, their names decide, so that both come to the same answer.
 fn later(a: &Hash, a_ago: i64, b: &Hash, b_ago: i64) -> bool {
-    if (a_ago - b_ago).abs() < 2000 { a > b } else { a_ago < b_ago }
+    if (a_ago - b_ago).abs() < SAME { a > b } else { a_ago < b_ago }
 }
 
 impl Node {
@@ -195,10 +199,12 @@ impl Node {
         let side = clean(&side, 32);
         if let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == room) {
             m.side = side;
-            if m.watching && !watching {
-                m.since = clock();
-            }
+            let talks = m.watching && !watching;
             m.watching = watching;
+            if talks {
+                let since = self.after_the_others();
+                self.calls.mine.as_mut().expect("it is still there").since = since;
+            }
             self.voice_news(&room);
             return Ok(());
         }
@@ -214,12 +220,13 @@ impl Node {
             None => Call::start(cx)?,
         };
         let now = clock();
+        let since = if watching { now } else { self.after_the_others() };
         let first = there.is_none();
         self.calls.mine = Some(Mine {
             room,
             call,
             side,
-            since: now,
+            since,
             began: now,
             first,
             met: !first,
@@ -232,6 +239,17 @@ impl Node {
         self.tell(Event::InCall(Some(self.chat_of(&room))));
         self.voice_news(&room);
         self.drain_call(None)
+    }
+
+    /// Since when this device is in voice if it goes there now. Another one of this person may be there already, and only
+    /// just. It has to see that this one came later, or both would stay.
+    fn after_the_others(&self) -> i64 {
+        let now = clock();
+        let mine = |d: &Hash| self.known.get(d).is_some_and(|k| k.person == self.me.id);
+        let all = self.places.keys().flat_map(|r| self.voices_with_time(r));
+        let there = all.filter(|(d, v, _)| !v.watching && mine(d)).map(|(.., ago)| ago).min();
+        // It takes its beats a moment to get there.
+        there.map_or(now, |ago| now.max(now - ago + SAME + 500))
     }
 
     /// The call that is going on in a room. When several people start one at the same moment, all of them have to come to
@@ -373,17 +391,28 @@ impl Node {
             }
         }
         self.tell(Event::InCall(None));
-        self.voice_news(&m.room);
+        if std::mem::take(&mut self.calls.moves) {
+            // Whoever hears this before the news of the other device would take the call for over.
+            self.voice_news_later(&m.room);
+            self.set_routes();
+        } else {
+            self.voice_news(&m.room);
+        }
         self.program_left();
     }
 
     /// Something about this person's voice changed, so the room hears of it at once. When many people come at the same
     /// moment, it changes a few times, and only how it is in the end gets a signature.
     fn voice_news(&mut self, room: &Hash) {
-        self.calls.news.entry(*room).or_insert_with(|| Instant::now() + Duration::from_secs(1));
-        self.dirty.rooms.insert(*room);
+        self.voice_news_later(room);
         self.beat_in(room, false);
         self.set_routes();
+    }
+
+    /// The same, but the room only hears of it in a second.
+    fn voice_news_later(&mut self, room: &Hash) {
+        self.calls.news.entry(*room).or_insert_with(|| Instant::now() + Duration::from_secs(1));
+        self.dirty.rooms.insert(*room);
     }
 
     pub fn mute(&mut self, mic: bool, sound: bool) {
@@ -560,6 +589,7 @@ impl Node {
             {
                 self.calls.mine.as_mut().expect("checked above").first = false;
                 self.tell(Event::InCallOn(from));
+                self.calls.moves = self.places[room].is_direct();
                 self.leave_voice();
             }
             if b.voice.is_some() {

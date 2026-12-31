@@ -1805,6 +1805,29 @@ fn arrow_keys_go_through_the_emoji() {
     assert_eq!(at(&s), first);
 }
 
+/// A second emoji with the same name would take the place of the first one in everything that was written with it.
+#[test]
+fn an_emoji_needs_a_name_of_its_own() {
+    use crate::dialog::Dlg;
+    use crate::model::Portrait;
+    use crate::view::art::preset_picture;
+    let mut s = screen("main", SIZE, false).unwrap();
+    let count = |s: &super::Screen| s.app.room("owls").unwrap().emoji.len();
+    let before = count(&s);
+    let face = Portrait::Own(preset_picture("cat").unwrap(), Default::default());
+    for (name, hint) in
+        [("owl", Some("There’s already an emoji with that name.")), ("o", Some("Two letters or more.")), ("owls", None)]
+    {
+        s.app.dlg = Some(Dlg::NewEmoji { room: "owls".into(), name: name.into(), face: face.clone() });
+        s.show();
+        assert!(hint.is_none_or(|h| s.stage.find(h).is_some()), "{name}");
+        s.click("Add");
+        s.show();
+        assert_eq!(s.app.dlg.is_none(), hint.is_none(), "{name}");
+        assert_eq!(count(&s), before + usize::from(hint.is_none()), "{name}");
+    }
+}
+
 /// Two change the name of a room at the same moment. Whoever comes second reads what it is called now, and not what they
 /// typed.
 #[test]

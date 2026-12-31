@@ -1058,9 +1058,11 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
         Notice::Owner { who } => ("crown", bold(&t!("{who} is now the owner."), &[("who", name(who))]), None),
         Notice::Overruled { who, by, role } => {
             let start = if *role {
-                t!("{by} changed what {who} can do while the room was split. That doesn’t count any more.")
+                t!(
+                    "{by} changed what {who} can do before hearing what someone else had changed. It doesn’t count any more."
+                )
             } else {
-                t!("{by} removed {who} while the room was split. That doesn’t count any more.")
+                t!("{by} removed {who} before hearing what someone else had changed. It doesn’t count any more.")
             };
             let names: Vec<String> = who.iter().map(name).collect();
             ("triangle-alert", bold(&start, &[("by", name(by)), ("who", self::who(&names))]), None)

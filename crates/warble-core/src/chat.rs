@@ -968,9 +968,10 @@ impl Node {
         Some(p.with(&self.me.id).map_or(Wait::Anyone, Wait::Person))
     }
 
-    /// This PC has no network at all.
+    /// This PC has no network at all, or one that lets nobody through.
     pub fn is_cut_off(&self) -> bool {
-        self.outside && self.net.links().is_empty() && self.net.here().direct.iter().all(|a| a.ip().is_loopback())
+        let alone = || self.net.here().direct.iter().all(|a| a.ip().is_loopback());
+        self.outside && self.net.links().is_empty() && (self.sent_online == Some(false) || alone())
     }
 
     /// Looks at messages again once they have waited long enough to say so.

@@ -398,6 +398,55 @@ fn a_call_moves_to_another_device() {
     assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
 }
 
+/// When someone answers on two devices at once, the call goes on with one of them, and the other one knows it at once.
+#[test]
+fn a_call_answered_on_two_devices() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let (a, b) = (alice.id(), bob.id());
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it knows Alice", |p| p.people.get(&a).is_some_and(|a| a.online));
+    alice.until("Bob is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let is_in = |p: &mut Pc| {
+        p.see();
+        let last = |e: &Event| if let Event::InCall(c) = e { Some(c.is_some()) } else { None };
+        p.rest.iter().rev().find_map(last).unwrap_or_default()
+    };
+    for wait in [0, 0, 5, 30, 200, 1000] {
+        for p in [&mut alice, &mut bob, &mut laptop] {
+            p.see();
+            p.rest.clear();
+        }
+        alice.send(Cmd::Call(b));
+        for p in [&mut bob, &mut laptop] {
+            p.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+        }
+        bob.send(Cmd::PickUp { who: a, yes: true });
+        sleep(wait);
+        laptop.send(Cmd::Call(a));
+        sleep(1500);
+        for _ in 0..25 {
+            let (one, other) = (is_in(&mut bob), is_in(&mut laptop));
+            assert!(one != other, "after {wait} ms, he is in it with {}", if one { "both" } else { "none" });
+            assert!(is_in(&mut alice), "after {wait} ms, it is over for her");
+            sleep(100);
+        }
+        alice.send(Cmd::LeaveVoice);
+        for p in [&mut bob, &mut laptop] {
+            p.until("it is over", |p| {
+                let last = |e: &Event| if let Event::InCall(c) = e { Some(c.is_some()) } else { None };
+                !p.rest.iter().rev().find_map(last).unwrap_or_default()
+            });
+        }
+        sleep(1500);
+    }
+}
+
 /// A device that only shows a stream isn't in the way of the one that someone talks on.
 #[test]
 fn watching_on_one_device_and_talking_on_another() {

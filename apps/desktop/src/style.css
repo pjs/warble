@@ -1047,6 +1047,8 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     animation: fd 120ms var(--ez);
 }
 .latest:hover { color: var(--t1) }
+/* The row of buttons for formatting is where it would be. */
+.dock:has(.fmtb) .latest { top: -92px }
 .latest.new { padding: 0 10px 0 14px; color: var(--t1) }
 .li>.btn.g.dt { margin-right: -10px }
 .ntr .ntc:not(.q) { padding: 0 6px; font-size: 12px }

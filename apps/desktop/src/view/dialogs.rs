@@ -14,7 +14,7 @@ use super::chat::{file_icon, own_emoji};
 use super::parts::{Dialog, btn, btn_i, ck, ib, pick, seg, sw, who as list_names};
 use super::people::bot_tag;
 use super::tags::{Body, Element, button, div, input, label, p as para, span};
-use crate::app::{App, Os, Place, act};
+use crate::app::{App, Net, Os, Place, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door, Scan, since};
 use crate::model::{Art, Att, Id, ME, Portrait, Role, Shut, Source};
@@ -60,7 +60,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Export { history, pass, see } => export(a, *history, pass.as_deref(), *see),
         Dlg::Import { pass, bad, .. } => import(a, pass, *bad),
         Dlg::Lock { why, pass, bad, .. } => lock(why, pass, *bad),
-        Dlg::NewEmoji { room, name, face } => new_emoji(room, name, face),
+        Dlg::NewEmoji { room, name, face } => new_emoji(a, room, name, face),
         Dlg::OldWarble { room } => old(a, room),
         Dlg::Quit => quit(a),
         Dlg::NewBot(b) => bots::new_bot(a, b),
@@ -367,7 +367,7 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         return d
             .stays()
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
-            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(&door.by))))
+            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(a, &door.by))))
             .foot(span("spin"))
             .foot(span("t2 f1").kid(t!("Looking for someone in the room")))
             .foot(btn("g", t!("Cancel")).click(|a, _| {
@@ -390,7 +390,10 @@ fn is_late(a: &App) -> bool {
 }
 
 /// Nobody can tell whether the others are away or the invite is of no use any more.
-fn no_answer(by: &str) -> String {
+fn no_answer(a: &App, by: &str) -> String {
+    if a.net == Net::Off {
+        return t!("You’re offline. This goes on by itself when you’re back.");
+    }
     let why = t!("Nobody has answered yet. They may be offline, or this invite may have been used already.");
     let ask = if by.is_empty() {
         t!("If this takes too long, ask your friend for a new link.")
@@ -426,7 +429,7 @@ fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
                     .kid(div("t3 sm").kid(t!("You can close this. The room will appear in your sidebar."))),
             ),
         )
-        .kid((!admin && is_late(a)).then(|| para("hint").kid(no_answer(""))))
+        .kid((!admin && is_late(a)).then(|| para("hint").kid(no_answer(a, ""))))
         .kid(long.then(|| {
             para("hint")
                 .kid(t!("It’s been a day. The invite may have been turned off, so ask your friend for a new one."))
@@ -1871,8 +1874,15 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
     Foot::new().off(pass.trim().is_empty() || a.opening).ok(d, t!("Open backup"), |a, _| a.import())
 }
 
-fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
-    let fits = name.len() >= 2 && matches!(of, Portrait::Own(..));
+fn new_emoji(a: &App, room: &Id, name: &str, of: &Portrait) -> El<App> {
+    // The new one would take the place of the other in everything that was written with it.
+    let taken = a.room(room).is_some_and(|r| r.emoji.iter().any(|e| e.name == name));
+    let fits = name.len() >= 2 && !taken && matches!(of, Portrait::Own(..));
+    let hint = match name.len() {
+        1 => Some(div("hint").css("margin-top:5px").kid(t!("Two letters or more."))),
+        _ if taken => Some(div("hint badt").css("margin-top:5px").kid(t!("There’s already an emoji with that name."))),
+        _ => None,
+    };
     let show = match of {
         Portrait::Own(p, _) => own_emoji(name, p).css("width:48px;height:48px"),
         _ => ic_w("image-plus", 24.0, 1.55),
@@ -1888,20 +1898,29 @@ fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
                     .kid(show)
                     .click(|a, _| a.pick_picture(|a, p| dlg!(a, Dlg::NewEmoji { face, .. } => *face = p))),
             )
-            .kid(div("f1").kid(label("lab").kid(t!("Name"))).kid(enter(
-                input("in", name, "").attr("id", "first").label(t!("Name")).field(|f| f.max = Some(24)).on(
-                    On::Input,
-                    |a, c| {
-                        let n: String = c.text.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
-                        dlg!(a, Dlg::NewEmoji { name, .. } => *name = n);
-                    },
-                ),
-                move |a, _| {
-                    if fits {
-                        a.add_emoji(&r2);
-                    }
-                },
-            ))),
+            .kid(
+                div("f1")
+                    .kid(label("lab").kid(t!("Name")))
+                    .kid(enter(
+                        input("in", name, "")
+                            .cls_if(taken, "bad")
+                            .attr_if(taken, "aria-invalid", "true")
+                            .attr("id", "first")
+                            .label(t!("Name"))
+                            .field(|f| f.max = Some(24))
+                            .on(On::Input, |a, c| {
+                                let n: String =
+                                    c.text.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
+                                dlg!(a, Dlg::NewEmoji { name, .. } => *name = n);
+                            }),
+                        move |a, _| {
+                            if fits {
+                                a.add_emoji(&r2);
+                            }
+                        },
+                    ))
+                    .kid(hint),
+            ),
     );
     Foot::new().off(!fits).ok(d, t!("Add"), move |a, _| a.add_emoji(&r))
 }

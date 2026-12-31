@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot};
@@ -233,6 +234,7 @@ pub struct Node {
     pub sent_rooms: HashMap<Hash, RoomView>,
     pub sent_direct: HashMap<Hash, Vec<Talker>>,
     pub sent_online: Option<bool>,
+    pub quiet: Option<Quiet>,
     /// The other devices of this person that were there at the last look.
     pub sent_near: BTreeSet<Hash>,
     pub files: Files,
@@ -339,6 +341,18 @@ async fn serve(
 
 /// How often to try whether things can be saved again.
 const SAVES: Duration = Duration::from_secs(10);
+
+/// Nobody has to answer for this long before Warble asks around, and it asks again after this long.
+const QUIET: Duration = Duration::from_secs(20);
+
+/// No relay lets this device in, and no friend is there.
+pub struct Quiet {
+    since: Instant,
+    /// When to ask around.
+    next: Instant,
+    /// Whether anyone answered the last time.
+    heard: Arc<AtomicBool>,
+}
 
 /// Whether the system knows a way to the internet. Nothing is sent to find out.
 fn has_route() -> bool {
@@ -448,6 +462,7 @@ impl Node {
             sent_rooms: HashMap::new(),
             sent_direct: HashMap::new(),
             sent_online: None,
+            quiet: None,
             sent_near: BTreeSet::new(),
             calls: Calls::default(),
             doors: Doors::default(),
@@ -1191,9 +1206,29 @@ impl Node {
         Ok(())
     }
 
+    /// Whether anyone out there has answered lately. A network may let nobody through, such as one in a hotel that wants
+    /// a room number first.
+    fn is_heard(&mut self) -> bool {
+        if self.net.is_at_relay() {
+            self.quiet = None;
+            return true;
+        }
+        let now = Instant::now();
+        let new = || Quiet { since: now, next: now + QUIET, heard: Arc::new(AtomicBool::new(true)) };
+        let q = self.quiet.get_or_insert_with(new);
+        let heard = q.heard.load(Ordering::Relaxed);
+        if q.next <= now {
+            // Without relays nobody but the DHT answers, and that isn't bothered all the time.
+            q.next = now + if heard { (now - q.since).clamp(QUIET, 15 * QUIET) } else { QUIET };
+            let (net, heard) = (self.net.clone(), q.heard.clone());
+            tokio::spawn(async move { heard.store(net.is_heard().await, Ordering::Relaxed) });
+        }
+        heard
+    }
+
     /// Tells when this PC loses its network or gets one again.
     fn check_network(&mut self) {
-        let on = !self.outside || !self.net.links().is_empty() || has_route();
+        let on = !self.outside || !self.net.links().is_empty() || has_route() && self.is_heard();
         if self.sent_online != Some(on) {
             if self.sent_online == Some(false) {
                 let net = self.net.clone();

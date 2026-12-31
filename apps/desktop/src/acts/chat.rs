@@ -379,9 +379,9 @@ impl App {
     /// their own isn't lost.
     pub fn on_gone(&mut self, gone: &[String]) {
         let is_gone = |id: &Id| gone.iter().any(|g| **g == **id);
-        let mut kept = false;
+        let (mut kept, mut answered) = (false, false);
         for (id, c) in &mut self.chats {
-            c.reply.take_if(|r| is_gone(r));
+            answered |= c.reply.take_if(|r| is_gone(r)).is_some() && *id == self.cur;
             let Some((msg, text)) = c.edit.take_if(|(m, _)| is_gone(m)) else { continue };
             if !text.trim().is_empty() && c.msg(&msg).is_none_or(|m| m.text != text) {
                 c.take_back(Unsent { draft: text, ..Unsent::default() });
@@ -390,6 +390,8 @@ impl App {
         }
         if kept {
             self.toast(t!("This message was deleted. What you wrote is in the message box now."));
+        } else if answered {
+            self.toast(t!("The message you were replying to was deleted"));
         }
     }
 

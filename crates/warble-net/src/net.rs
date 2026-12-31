@@ -982,6 +982,12 @@ impl Net {
         self.0.endpoint.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected)
     }
 
+    /// Whether anyone out there answers, a relay or someone in the DHT. This takes a few seconds if nobody does.
+    pub async fn is_heard(&self) -> bool {
+        let Some(dht) = self.0.dht.now().filter(|_| !self.is_at_relay()) else { return self.is_at_relay() };
+        crate::meet::ask(&dht).await.is_some()
+    }
+
     /// Whether a relay that is for everyone lets devices in. It is asked under a name that is used only for this.
     pub async fn answers(&self, relay: RelaySpec) -> bool {
         let Ok(door) = self.open_door(warble_crypto::random(), &[relay], false, false).await else { return false };

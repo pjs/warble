@@ -414,9 +414,8 @@ mod win {
         instead: Arc<Mutex<Option<Listener>>>,
         peek: Option<Peek>,
         line: Option<Line>,
-        /// The shortcuts that Windows has asked about last, or the first ones. Others come from a click, so then it may
-        /// ask. If someone has said no, it doesn't ask about the same ones again.
-        asked: Vec<Combo>,
+        /// All shortcuts as they are now, to see whether the helper has the same ones.
+        all: Vec<Combo>,
         /// Windows is asking right now.
         asking: Arc<AtomicBool>,
         said: Option<Help>,
@@ -443,16 +442,11 @@ mod win {
         }
 
         pub fn plan(&mut self, shared: &Arc<Shared>, p: &Plan) {
-            let mut help = if self.asking.load(Ordering::Acquire) { Help::Asking } else { state(&p.all) };
+            // The helper keeps its own list, which only an administrator can change. Windows asks about that when someone
+            // presses the button for it, and never by itself.
+            let help = if self.asking.load(Ordering::Acquire) { Help::Asking } else { state(&p.all) };
             let any = p.all.iter().any(Combo::is_set);
-            if self.asked.is_empty() && any {
-                self.asked.clone_from(&p.all);
-            }
-            if help == Help::Old && any && !p.record && self.asked != p.all {
-                // The helper keeps its own list, which only an administrator can change.
-                self.install_helper(shared, p);
-                help = Help::Asking;
-            }
+            self.all.clone_from(&p.all);
             if any && help != Help::Asking && self.said != Some(help) {
                 self.said = Some(help);
                 shared.tell(Heard::Helper(help));
@@ -521,7 +515,7 @@ mod win {
         }
 
         pub fn install_helper(&mut self, shared: &Arc<Shared>, p: &Plan) {
-            self.asked.clone_from(&p.all);
+            self.all.clone_from(&p.all);
             let all = p.all.clone();
             self.ask(shared, move || helper::ask_to_install(&all));
         }
@@ -538,7 +532,7 @@ mod win {
             self.line = None;
             self.said = None;
             shared.tell(Heard::Helper(Help::Asking));
-            let (to, asking, all) = (shared.clone(), self.asking.clone(), self.asked.clone());
+            let (to, asking, all) = (shared.clone(), self.asking.clone(), self.all.clone());
             let run = move || {
                 if let Err(e) = what() {
                     log::warn!("the talk key helper stays as it is: {e}");

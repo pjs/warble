@@ -7,6 +7,8 @@
 #[cfg(target_os = "linux")]
 pub mod ask;
 mod camera;
+#[cfg(windows)]
+pub mod end;
 mod files;
 mod game;
 mod keys;

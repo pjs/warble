@@ -260,6 +260,9 @@ struct Pane<P> {
     finger: Option<crate::touch::Finger>,
     /// Where the mouse went down on something that moves the window, or pulls at this edge of it.
     pull: Option<(Point, Option<ResizeDirection>)>,
+    /// Where on the screens the mouse button went down.
+    #[cfg(windows)]
+    grip: Option<(i32, i32)>,
     /// Where the mouse is.
     #[cfg(target_os = "macos")]
     at: PhysicalPosition<f64>,
@@ -624,6 +627,9 @@ struct Runner<P: Program> {
     again: Option<f64>,
     /// The window that gets the keyboard once it is there.
     raise: Option<String>,
+    /// The color that Windows shows where nothing has been drawn yet.
+    #[cfg(windows)]
+    ground: Option<Color>,
     /// There was a card, so it isn't normal that the processor draws. How long to wait before looking for it again.
     strong: bool,
     patience: f64,
@@ -673,6 +679,8 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         losses: Vec::new(),
         again: None,
         raise: None,
+        #[cfg(windows)]
+        ground: None,
         strong: false,
         patience: 30.0,
         panes: HashMap::new(),
@@ -838,6 +846,81 @@ fn mouse_at(w: &Window) -> Option<PhysicalPosition<f64>> {
         let mut p = POINT { x: i32::from(at as u16 as i16), y: i32::from((at >> 16) as u16 as i16) };
         let known = ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p).as_bool();
         known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
+    }
+}
+
+/// Where on the screens the mouse is, or where it was when it did what Windows is just telling of.
+#[cfg(windows)]
+fn on_screen(then: bool) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetMessagePos};
+    let mut p = POINT::default();
+    // SAFETY: plain questions, and the point is only written to.
+    unsafe {
+        if then {
+            let at = GetMessagePos();
+            return Some((i32::from(at as u16 as i16), i32::from((at >> 16) as u16 as i16)));
+        }
+        GetCursorPos(&raw mut p).ok()?;
+    }
+    Some((p.x, p.y))
+}
+
+/// Brings a window, or the edge that someone pulls at, along to where the mouse is by now. Windows moves it from there on,
+/// and a quick hand has gone a long way since it took hold at `from`.
+#[cfg(windows)]
+fn catch_up(w: &Window, from: (i32, i32), edge: Option<ResizeDirection>, min: (f32, f32)) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+    let Some(to) = on_screen(false).filter(|t| *t != from && !is_max(w) && !is_full(w)) else { return };
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    let h = HWND(h.hwnd.get() as *mut std::ffi::c_void);
+    let mut r = RECT::default();
+    // SAFETY: the window is open, and the rectangle is only written to.
+    if unsafe { GetWindowRect(h, &raw mut r) }.is_err() {
+        return;
+    }
+    let k = w.scale_factor() as f32;
+    let least = ((min.0 * k).ceil() as i32, (min.1 * k).ceil() as i32);
+    let r = pulled((r.left, r.top, r.right, r.bottom), (to.0 - from.0, to.1 - from.1), edge, least);
+    let how = SWP_NOACTIVATE | SWP_NOZORDER;
+    // SAFETY: the window is open.
+    let _ = unsafe { SetWindowPos(h, None, r.0, r.1, r.2 - r.0, r.3 - r.1, how) };
+}
+
+/// Where the sides of a window are, left, top, right and bottom, once it or one of its edges was pulled this far.
+#[cfg(any(windows, test))]
+fn pulled(
+    r: (i32, i32, i32, i32),
+    by: (i32, i32),
+    edge: Option<ResizeDirection>,
+    least: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    use ResizeDirection::*;
+    let Some(e) = edge else { return (r.0 + by.0, r.1 + by.1, r.2 + by.0, r.3 + by.1) };
+    let left = if matches!(e, West | NorthWest | SouthWest) { (r.0 + by.0).min(r.2 - least.0) } else { r.0 };
+    let top = if matches!(e, North | NorthWest | NorthEast) { (r.1 + by.1).min(r.3 - least.1) } else { r.1 };
+    let right = if matches!(e, East | NorthEast | SouthEast) { (r.2 + by.0).max(r.0 + least.0) } else { r.2 };
+    let bottom = if matches!(e, South | SouthWest | SouthEast) { (r.3 + by.1).max(r.1 + least.1) } else { r.3 };
+    (left, top, right, bottom)
+}
+
+/// Gives Windows the color for what it shows where nothing has been drawn yet, as beside a window that is just growing.
+/// It would be black otherwise.
+#[cfg(windows)]
+fn set_ground(w: &Window, c: Color) {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::{GCLP_HBRBACKGROUND, SetClassLongPtrW};
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    let part = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    // SAFETY: the window is open. Its class owns the new brush from now on, and nothing uses the old one any more.
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(part(c.r) | part(c.g) << 8 | part(c.b) << 16));
+        let was = SetClassLongPtrW(HWND(h.hwnd.get() as *mut std::ffi::c_void), GCLP_HBRBACKGROUND, brush.0 as isize);
+        if was != 0 {
+            let _ = DeleteObject(HGDIOBJ(was as *mut std::ffi::c_void));
+        }
     }
 }
 
@@ -1308,6 +1391,8 @@ impl<P: Program> Runner<P> {
             clicks: (Instant::now(), Point::default(), 0, Button::Middle),
             finger: None,
             pull: None,
+            #[cfg(windows)]
+            grip: None,
             #[cfg(target_os = "macos")]
             at: PhysicalPosition::default(),
             #[cfg(target_os = "macos")]
@@ -1608,6 +1693,14 @@ impl<P: Program> Runner<P> {
         }
         let (Some(gpu), Some(Surface { on, config })) = (&mut self.gpu, &mut p.surface) else { return };
         if (config.width, config.height) != (px.width, px.height) {
+            #[cfg(windows)]
+            {
+                // All windows are of one class, and only the one whose size changes needs it.
+                let ground = self.program.back(name);
+                if self.ground.replace(ground) != Some(ground) {
+                    set_ground(&p.window, ground);
+                }
+            }
             (config.width, config.height) = (px.width, px.height);
             on.configure(&gpu.device, config);
         }
@@ -1719,6 +1812,10 @@ impl<P: Program> Runner<P> {
             return;
         }
         p.pull = None;
+        #[cfg(windows)]
+        if let Some(from) = p.grip.take() {
+            catch_up(&p.window, from, edge, p.spec.min);
+        }
         let _ = match edge {
             #[cfg(target_os = "macos")]
             Some(_) => {
@@ -2089,6 +2186,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     self.moved(&name, at);
                 }
                 let Some(p) = self.panes.get_mut(&name) else { return };
+                #[cfg(windows)]
+                {
+                    p.grip = on_screen(true);
+                }
                 let b = match button {
                     MouseButton::Left => Button::Left,
                     MouseButton::Right => Button::Right,
@@ -2252,6 +2353,17 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_pulled_stays_on_the_mouse() {
+        let (r, least) = ((100, 100, 900, 700), (480, 480));
+        assert_eq!(pulled(r, (60, -20), None, least), (160, 80, 960, 680));
+        assert_eq!(pulled(r, (60, -20), Some(ResizeDirection::West), least), (160, 100, 900, 700));
+        assert_eq!(pulled(r, (60, -20), Some(ResizeDirection::NorthEast), least), (100, 80, 960, 700));
+        // No smaller than it may be, and the other side stays where it is.
+        assert_eq!(pulled(r, (600, 500), Some(ResizeDirection::NorthWest), least), (420, 220, 900, 700));
+        assert_eq!(pulled(r, (-600, -500), Some(ResizeDirection::SouthEast), least), (100, 100, 580, 580));
+    }
 
     #[test]
     fn windows_line_up_without_hiding_each_other() {

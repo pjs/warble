@@ -37,6 +37,9 @@ fn plain(why: &str) -> String {
         t!("The file changed while Warble was reading it")
     } else if has(&["an admin removed this bot"]) {
         t!("An admin removed this bot, so only an admin can let it back in")
+    } else if has(&["not allowed to"]) {
+        // The buttons for it go away with the role, so it was taken from them at this moment.
+        t!("Only the owner and admins can do that")
     } else if has(&["you share no room with them"]) {
         t!("You don’t share a room with them any more")
     } else if has(&["this bot is from an early version"]) {
