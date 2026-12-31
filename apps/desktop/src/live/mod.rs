@@ -814,6 +814,12 @@ impl Program for App {
         });
     }
 
+    fn seen(&mut self, window: &str, on: bool) {
+        if window == "main" {
+            self.covered = !on;
+        }
+    }
+
     fn focused(&mut self, window: &str, on: bool) {
         live!(self, l => {
             if on { l.focused.insert(window.to_owned()) } else { l.focused.remove(window) };

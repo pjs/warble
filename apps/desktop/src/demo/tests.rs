@@ -990,6 +990,10 @@ fn the_mic_test_ends_with_its_page() {
     a.toggle_mic_test();
     a.go(&a.cur.clone());
     assert!(a.end_mic_test() && !a.end_mic_test());
+    a.settings("voice");
+    a.toggle_mic_test();
+    a.covered = true;
+    assert!(a.end_mic_test() && a.mic_test.is_none());
 }
 
 /// Return presses the button that a dialog is about. A red one takes a click or the Tab key first.

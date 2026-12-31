@@ -797,6 +797,8 @@ pub struct App {
     pub wishes: Vec<Act>,
     /// The main window is closed, and Warble keeps running.
     pub hidden: bool,
+    /// The main window is open, but minimized or all behind others.
+    pub covered: bool,
     /// What is selected in the message box.
     pub selected: std::ops::Range<usize>,
     pub(crate) made: u32,
@@ -965,6 +967,7 @@ impl Default for App {
             pending: None,
             wishes: Vec::new(),
             hidden: false,
+            covered: false,
             selected: 0..0,
             made: 0,
             picked: -1.0,

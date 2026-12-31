@@ -175,6 +175,7 @@ impl App {
     /// The microphone is only open for the test while the page with the test is there. Says whether it was stopped.
     pub fn end_mic_test(&mut self) -> bool {
         let there = !self.hidden
+            && !self.covered
             && match self.view {
                 View::Settings => self.tab == "voice",
                 View::Setup => self.step == Step::Mic,

@@ -183,6 +183,8 @@ pub trait Program: Sized + 'static {
     /// A window is somewhere else, or as large as this. `maximized` says that it fills the screen for now.
     fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool);
     fn focused(&mut self, window: &str, on: bool);
+    /// A window went out of sight without being closed, as when it was minimized, or it is back.
+    fn seen(&mut self, _window: &str, _on: bool) {}
     /// The system ends the program, as when someone quits it in the Dock of a Mac. Nothing runs after this.
     fn ending(&mut self) {}
     /// The colour behind everything, seen while a window grows.
@@ -1682,7 +1684,11 @@ impl<P: Program> Runner<P> {
                 let Some(p) = self.panes.get_mut(name) else { return };
                 let Some(a) = p.ui.grant(a, &mut self.program, now) else { continue };
                 match a {
-                    Ask::Minimize => p.window.set_minimized(true),
+                    Ask::Minimize => {
+                        p.window.set_minimized(true);
+                        // Not every desktop says it, and then a window that gets the keyboard again is back.
+                        self.program.seen(name, false);
+                    }
                     Ask::Front => {
                         p.window.set_minimized(false);
                         p.window.focus_window();
@@ -1945,7 +1951,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             }
             WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
                 let size = p.window.inner_size();
-                p.flat = size.width == 0 || size.height == 0;
+                let was = std::mem::replace(&mut p.flat, size.width == 0 || size.height == 0);
+                if was != p.flat {
+                    self.program.seen(&name, p.in_sight());
+                }
                 p.ui.dirty = true;
                 p.ui.stale = true;
                 p.rests = p.shown.then_some(self.start.elapsed().as_secs_f64() + 0.25);
@@ -1961,6 +1970,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::Occluded(c) => {
                 p.covered = c;
                 p.draw_soon();
+                self.program.seen(&name, p.in_sight());
             }
             WindowEvent::CloseRequested => {
                 self.settle(f64::INFINITY);
@@ -1969,6 +1979,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             }
             WindowEvent::Focused(on) => {
                 p.focused = on;
+                if on {
+                    self.program.seen(&name, true);
+                }
                 p.ui.awake = on;
                 p.ui.still &= !on;
                 p.caret = None;
