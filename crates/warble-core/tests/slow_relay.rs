@@ -73,8 +73,9 @@ fn talk(who: &[Pc], begun: Instant, long: Duration) {
 
 /// Five people come into voice at once, and there is nothing between them but a public relay, which takes only half a
 /// megabit each second from everyone. All of them talk and hear each other. Then one goes and comes back, and the others
-/// don't notice that the keys change. This is alone in its file because nobody in the same program has another way after
-/// this.
+/// don't notice that the keys change. Whoever comes back hears them once all of them have the new keys, which takes about
+/// five seconds here, and more on a busy computer. This is alone in its file because nobody in the same program has another
+/// way after this.
 #[test]
 fn a_call_through_a_slow_relay() {
     common::log();
@@ -126,7 +127,7 @@ fn a_call_through_a_slow_relay() {
     check("one goes", ALL - 1, then, 500);
     let then = Instant::now();
     all[ALL - 1].send(Cmd::Voice { room, side: String::new() });
-    talk(&all, begun, Duration::from_secs(12));
+    talk(&all, begun, Duration::from_secs(20));
     check("one comes", ALL - 1, then, 500);
     check("and is there", ALL, Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), 400);
     assert!(!bad);

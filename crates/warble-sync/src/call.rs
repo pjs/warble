@@ -140,11 +140,14 @@ const ANSWER: i64 = 5000;
 const SLOW: i64 = 4000;
 /// How many bytes such a line takes in a millisecond.
 const PACE: i64 = 30;
-/// How long everyone goes on speaking with the keys that all of them have while a change is on its way to some. When it
-/// puts someone out, that is less, but no less than it takes over a slow line.
+/// How long everyone goes on speaking with the keys that all of them have while a change is on its way to some. Over a
+/// slow line, what it takes there comes on top. When it puts someone out, that is less, but no less than it takes over a
+/// slow line.
 const SPEAK: i64 = 5000;
 const SPEAK_OUT: i64 = 1000;
 const SPEAK_OUT_SLOW: i64 = 3000;
+/// If one change follows another, it is no longer than this for all of them. `media::GRACE` is longer still.
+const SPEAK_ALL: i64 = 20_000;
 /// It never counts on a change being on its way for longer than this.
 const LONGEST: i64 = 30_000;
 /// This much time doesn't pass between two looks at the clock, unless someone set it or the PC slept. Then only so much
@@ -155,6 +158,16 @@ const STEP: i64 = 1000;
 const LATEST: i64 = 20_000;
 /// Those who find nobody inside don't all open the call at once. If two do, they find each other soon.
 const NEXT: i64 = 300;
+
+/// While this device waits for others before it speaks with the last keys.
+struct Waits {
+    /// Who doesn't have them yet as far as this device knows.
+    who: HashSet<Hash>,
+    /// When it speaks with them in any case.
+    until: i64,
+    /// When it does even if they change once more.
+    end: i64,
+}
 
 /// Someone who wants to come into a call.
 #[derive(Clone)]
@@ -239,8 +252,7 @@ pub struct Call {
     last_word: HashSet<Hash>,
     /// What this device sent lately has left it by then.
     busy: i64,
-    /// Who doesn't have the last keys yet as far as this device knows, and when it speaks with them in any case.
-    waits: Option<(HashSet<Hash>, i64)>,
+    waits: Option<Waits>,
     /// Who was let in and hasn't shown yet that they have the keys, and when they are taken to have them in any case. Until
     /// then a voice would be nothing but noise to them, and on a slow line it would hold up the keys.
     comes: HashMap<Hash, i64>,
@@ -681,9 +693,9 @@ impl Call {
 
     /// Whoever is in the last epoch can hear what this device says with its keys.
     fn has_keys(&mut self, device: &Hash) {
-        if let Some((who, _)) = &mut self.waits {
-            who.remove(device);
-            if who.is_empty() {
+        if let Some(w) = &mut self.waits {
+            w.who.remove(device);
+            if w.who.is_empty() {
                 self.waits = None;
                 self.out.push(CallOut::Speak);
             }
@@ -858,14 +870,15 @@ impl Call {
         let out = self.order.iter().any(|d| !new.contains(d));
         let stayed = self.order.iter().filter(|d| **d != cx.me.device && new.contains(d));
         let behind: HashSet<Hash> = stayed.filter(|d| self.where_at.get(d) != Some(&g.epoch())).copied().collect();
-        let until = match (out, self.slow.is_empty()) {
-            (false, _) => cx.now + SPEAK,
-            (true, true) => cx.now + SPEAK_OUT,
-            (true, false) => cx.now + SPEAK_OUT_SLOW,
+        let long = match (out, self.slow.is_empty()) {
+            (false, _) => SPEAK + takes,
+            (true, true) => SPEAK_OUT,
+            (true, false) => SPEAK_OUT_SLOW,
         };
-        let before = self.waits.take().map_or(i64::MAX, |(_, t)| t);
+        let end = self.waits.take().map_or(cx.now + SPEAK_ALL, |w| w.end);
+        let until = end.min(cx.now + long);
         let wait = on && !behind.is_empty();
-        self.waits = wait.then(|| (behind, until.min(before)));
+        self.waits = wait.then(|| Waits { who: behind, until, end: if out { until } else { end } });
         // Those who were in here before get it as usual.
         let with_me = std::mem::take(&mut self.with_me);
         let late = cx.now + takes + ANSWER + self.patience();
@@ -892,7 +905,7 @@ impl Call {
         let (lag, patience) = (self.lag(), self.patience());
         self.before.retain(|b| cx.now - b.at < UNDO + patience);
         self.ask_for_missing(cx.now);
-        if self.waits.take_if(|(_, t)| *t <= cx.now).is_some() {
+        if self.waits.take_if(|w| w.until <= cx.now).is_some() {
             self.out.push(CallOut::Speak);
         }
         let n = self.comes.len();
@@ -1082,6 +1095,7 @@ impl Call {
             }
         }
         self.send(None, CallMsg::Soon { by: cx.me.device, count, adds: adds.clone(), takes: takes as u32 });
+        self.soon.push(Soon { count, at: cx.now, until: cx.now, takes });
         let commit = CallMsg::Commit { count, order: order.clone(), bytes: made.commit };
         self.mark(&commit);
         self.hand_out(cx.now, inside, &commit, made.welcome.is_some());

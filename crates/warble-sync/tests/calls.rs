@@ -759,6 +759,53 @@ fn everyone_knows_who_waits_for_the_keys() {
     }
 }
 
+/// Someone comes back over a line that is nearly full of voices, or two do, one soon after the other. The keys get around
+/// slowly then, and until everyone has them, the others go on hearing each other with those from before.
+#[test]
+fn nobody_is_lost_while_someone_comes_in() {
+    // Warble gives the keys 30 bytes a millisecond over such a line.
+    for (rate, ways) in [(30, 4), (22, 2), (15, 1)] {
+        for two in [None, Some(3000), Some(500), Some(6000)].into_iter().take(ways) {
+            let n = 6;
+            let mut w = World::new(n);
+            w.rate = Some(rate);
+            w.slow = vec![150; n];
+            w.start(0);
+            for i in 1..n {
+                w.join(i, 0);
+                w.run(700);
+            }
+            w.run(50_000);
+            w.agree(&[0, 1, 2, 3, 4, 5]);
+            w.leave(5);
+            w.leave(4);
+            w.run(30_000);
+            w.agree(&[0, 1, 2, 3]);
+            let start = w.now;
+            w.join(4, 0);
+            let (mut all, old) = (None, w.speaks[0]);
+            while w.now - start < 40_000 {
+                if two.is_some_and(|t| w.now - start == t) {
+                    w.join(5, 0);
+                }
+                w.run(20);
+                for i in 0..4 {
+                    for j in (0..4).filter(|j| *j != i) {
+                        let k = w.speaks[j].unwrap();
+                        assert!(w.knows[i].contains(&k), "{i} lost {j} after {} ms, {rate}, {two:?}", w.now - start);
+                    }
+                }
+                if all.is_none() && w.speaks[..4].iter().all(|k| *k != old) {
+                    all = Some(w.now - start);
+                }
+            }
+            println!("at {rate} bytes a millisecond and {two:?}: the new keys count after {all:?} ms");
+            assert!(all.is_some_and(|t| t < 25_000));
+            w.agree(if two.is_some() { &[0, 1, 2, 3, 4, 5] } else { &[0, 1, 2, 3, 4] });
+        }
+    }
+}
+
 /// One of them hangs, someone else is removed from the room, and not everyone knows that at once. All of it goes over a
 /// line that is nearly full of voices. The others mustn't lose each other for long.
 #[test]
