@@ -202,6 +202,7 @@ impl Share {
             maker,
             game,
             began: Instant::now(),
+            at: 0,
             shot: None,
             held: None,
             whole: Picture::default(),
@@ -353,6 +354,9 @@ struct Work {
     maker: Maker,
     game: bool,
     began: Instant,
+    /// The time of the last picture. Each has one of its own, also when two come within a millisecond because this computer
+    /// was busy: encoders and those who watch go by it.
+    at: u32,
     shot: Option<Shot>,
     /// The newest one that came while nothing may go out.
     held: Option<Shot>,
@@ -511,6 +515,7 @@ impl Work {
         }
         let settle = now - self.changed < SETTLE;
         let count = self.levels.len();
+        let at = ((now - self.began).as_millis() as u32).max(self.at + 1);
         let mut anew = false;
         for i in 0..count {
             let l = &mut self.levels[i];
@@ -585,7 +590,7 @@ impl Work {
             // The levels that this picture has no size for get the same one.
             let levels = (i..3).filter(|n| asked[*n].on && (*n == i || i + 1 == count)).fold(0, |all, n| all | 1 << n);
             way.levels.store(levels, Relaxed);
-            let at = (now - self.began).as_millis() as u32;
+            self.at = at;
             let codec = e.codec();
             let made = match e.encode(p, l.key, at) {
                 Ok(m) => m,
@@ -989,7 +994,8 @@ mod tests {
         std::thread::sleep(SETTLE + Duration::from_millis(200));
         let sent = std::mem::take(&mut *line.sent.lock().unwrap());
         assert!(sent.len() > 40, "{}", sent.len());
-        assert!(sent.windows(2).all(|p| p[1].seq == p[0].seq + 1 && p[1].at > p[0].at), "they are in order");
+        let wrong = sent.windows(2).find(|p| p[1].seq != p[0].seq + 1 || p[1].at <= p[0].at);
+        assert!(wrong.is_none(), "they are in order: {:?}", wrong.map(|p| [(p[0].seq, p[0].at), (p[1].seq, p[1].at)]));
         assert!(sent.iter().all(|p| p.data == p.at.to_be_bytes()), "each has its own time");
         assert_eq!(sent.iter().filter(|p| p.key).count(), 1, "the one that was left out is asked for again, once");
         assert!(sent[0].key);
