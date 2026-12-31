@@ -148,7 +148,8 @@ impl Node {
     pub fn via(&self, d: &Hash) -> Option<(Hash, u32)> {
         let mut all: Vec<Hash> = self.places.values().flat_map(|p| p.room.between(d).copied()).collect();
         all.retain(|f| self.net.link(f).is_some());
-        all.sort_by_key(|f| (self.net.link(f).map(|l| (l.is_relayed(), l.rtt())), *f));
+        // Asked once for each, because a link can change in the middle of it, and then there is no right order.
+        all.sort_by_cached_key(|f| (self.net.link(f).map(|l| (l.is_relayed(), l.rtt())), *f));
         let f = all.first()?;
         let ms = self.net.link(f).map_or(0, |l| l.rtt().as_millis() as u32).max(1);
         Some((self.known.get(f)?.person, ms))
