@@ -492,6 +492,7 @@ impl Live {
                     sound: s.sound,
                     watched_by: watched(&t.who),
                     far: t.far,
+                    unfit: t.unfit,
                     small: s.small,
                     video: was.as_ref().and_then(|w| w.video.clone()),
                     still: was.filter(|w| w.title == s.title).and_then(|w| w.still),

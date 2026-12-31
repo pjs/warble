@@ -150,6 +150,10 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
                         t!("You reach {name} only through a public relay, and those don’t carry streams.", name = who);
                     Some(div("far").kid(l))
                 }
+                // Whatever plays does fit, also when nobody has said so yet.
+                _ if s.unfit && s.video.as_ref().is_none_or(|v| v.serial() == 0) => {
+                    Some(div("far dim").kid(t!("Update Warble on both computers to watch this.")))
+                }
                 (_, true) if &**u == ME => {
                     Some(div("far dim").kid(t!("This window is minimized, so the others see its last picture.")))
                 }

@@ -1538,3 +1538,29 @@ fn a_menu_line_holds_no_key() {
     assert_eq!(s.stage.ui.mods, warble_ui::Mods::default());
     assert!(matches!(s.app.dlg, Some(crate::dialog::Dlg::Search(_))));
 }
+
+/// A stream from a version that doesn't fit says so, but never over a picture that plays.
+#[test]
+fn a_stream_that_does_not_fit() {
+    struct Plays(u64);
+    impl warble_ui::el::Video for Plays {
+        fn serial(&self) -> u64 {
+            self.0
+        }
+        fn frame(&self) -> Option<warble_ui::el::Frame> {
+            None
+        }
+    }
+    let mut s = screen("watch", SIZE, false).unwrap();
+    for (unfit, pictures, says) in [(false, 0, false), (true, 0, true), (true, 1, false)] {
+        let bob = s.app.edit("bob").stream.as_mut().unwrap();
+        bob.unfit = unfit;
+        bob.video = Some(std::sync::Arc::new(Plays(pictures)));
+        s.show();
+        assert_eq!(
+            s.stage.find("Update Warble on both computers to watch this.").is_some(),
+            says,
+            "{unfit} {pictures}"
+        );
+    }
+}

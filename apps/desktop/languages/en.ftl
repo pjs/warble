@@ -1086,6 +1086,7 @@ update-automatically = Update automatically
 update-available = Update available
 update-helper = Update helper
 update-ready = Update ready
+update-warble-on-both-computers-to-watch-this = Update Warble on both computers to watch this.
 updates = Updates
 upload-limit-for-this = Upload limit for this
 use-a-passphrase = Use a passphrase

@@ -494,6 +494,7 @@ pub fn stream(title: &str, of: &str, quality: &str, sound: bool, watched_by: &[&
         sound,
         watched_by: ids(watched_by),
         far: false,
+        unfit: false,
         small: false,
         video: None,
         still: Some(scene(of)),
