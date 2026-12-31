@@ -698,6 +698,34 @@ fn a_lost_device_beside_one_that_does_not_know() {
     assert!(all(&new) && all(&laptop));
 }
 
+/// A device that was taken off stays out of the rooms its person came into afterwards, too.
+#[test]
+fn a_lost_device_stays_out_of_later_rooms() {
+    common::log();
+    let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let laptop = link(&mut alice, "Laptop");
+    let device = laptop.me.as_ref().unwrap().device;
+    let laptop = laptop.off();
+    alice.send(Cmd::RemoveDevice(device));
+    alice.until("only one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    let den = bob.make_room("Den");
+    alice.join(&bob.invite(den, true));
+    alice.say(den, "here");
+    bob.reads(den, "here");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    drop(alice.off());
+
+    let mut laptop = Pc::at(&laptop.0, laptop.1);
+    laptop.until("it is itself", |p| p.me.is_some());
+    laptop.send(Cmd::Join { link: bob.invite(den, true), name: None });
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    bob.say(den, "not for the laptop");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    laptop.see();
+    assert!(!laptop.rooms.get(&den).is_some_and(|r| r.ready));
+    assert!(laptop.msg(den, "not for the laptop").is_none());
+}
+
 /// The backup is older than the move of a friend to another PC, so neither the new device nor the friend can find each
 /// other. Only the lost PC knows both, and it is still online.
 #[test]

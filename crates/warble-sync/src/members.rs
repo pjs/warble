@@ -1378,6 +1378,10 @@ impl Members {
         match &c.act {
             Act::Device(d) => {
                 let (id, card) = (d.what.id(), &d.what);
+                // Whoever was removed lets nobody in, but a device may always speak for itself.
+                if id != c.by && !self.person_of(&c.by).is_some_and(|p| l.members.contains_key(&p)) {
+                    return Err("they aren't here");
+                }
                 let place = l.members.get_mut(&card.person);
                 let m = match place {
                     Some(m) => m,
@@ -2286,13 +2290,35 @@ pub(crate) mod tests {
         card.version = 1;
         let card = Signed::new(&Key::from_seed(&a.master.identity()), Use::Device, card);
         force(&mut theirs, &x, 70, Act::Device(Box::new(card)));
-        assert_eq!(theirs.list().members[&a.id()].devices[&a.dev()].version, 1);
+        assert_eq!(theirs.list().members[&a.id()].devices[&a.dev()].version, 0);
         assert!(theirs.missing(&m.heads()).is_empty(), "nobody passes it on");
         let all = theirs.changes.iter().filter(|(h, _)| !m.has(h));
         let junk: Vec<_> = all.map(|(_, e)| e.signed.clone()).collect();
         assert_eq!(junk.len(), 31);
         assert_eq!(m.add_all(junk).len(), 0);
         assert_eq!(m.list().members[&a.id()].devices[&a.dev()].version, 0);
+    }
+
+    /// Whoever was removed doesn't let in another device of a member, whether they know that they are out or not. The
+    /// device can still speak for itself.
+    #[test]
+    fn whoever_is_out_lets_no_device_in() {
+        let (o, a, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &o, &x, 12);
+        let phone = Pal::device(&a.master, &a.person);
+        let add = || Act::Device(Box::new(phone.card.clone()));
+        let mut before = m.clone();
+        assert!(act(&mut m, &o, 20, Act::Remove { who: vec![x.id()], last: vec![], since: None }));
+        assert!(!m.would_count(&x.dev(), &add(), 30));
+        assert!(!act(&mut m, &x, 30, add()));
+        assert!(act(&mut before, &x, 31, add()));
+        merge(&mut m, &mut before);
+        assert!(m.list().device(&phone.dev()).is_none());
+        assert!(m.would_count(&phone.dev(), &add(), 40));
+        assert!(act(&mut m, &phone, 40, add()));
+        assert!(m.list().device(&phone.dev()).is_some());
     }
 
     /// A member could still put some there, but only as many as fit into a message.
