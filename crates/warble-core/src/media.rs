@@ -879,7 +879,7 @@ impl Hub {
         }
         drop(s);
         for (to, path, at) in ask {
-            self.answer(&net, &to, Some(&path), [&[NOTHING][..], &tag(&me), &at].concat());
+            self.report(&net, &to, Some(&path), [&[NOTHING][..], &tag(&me), &at].concat());
         }
     }
 
@@ -895,7 +895,7 @@ impl Hub {
         let level = o.level;
         let route = c.routes.iter().find(|r| r.to == *from).map(|r| r.path.clone());
         drop(s);
-        self.answer(&net, from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
+        self.report(&net, from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
     }
 
     pub fn send_video(&self, f: &Frame) {
@@ -1098,6 +1098,13 @@ impl Hub {
         }
     }
 
+    /// Tells whoever shares something about their stream. That goes straight to them if there is a link, also when someone
+    /// hosts the call: they may not know yet who that is, and would take it for a report by someone else.
+    fn report(&self, net: &Net, to: &Hash, path: Option<&Path>, b: Vec<u8>) {
+        let straight = net.link(to).is_some_and(|l| !l.is_silent());
+        self.answer(net, to, path.filter(|_| !straight), b);
+    }
+
     /// A stream came in: one picture of what someone shows, for this device or to be passed on.
     pub fn stream(self: Arc<Self>, net: Net, from: Hash, about: Vec<u8>, mut r: RecvStream) {
         let Ok(a) = unpack::<About>(&about) else { return };
@@ -1202,7 +1209,7 @@ impl Hub {
         let (Some(me), Some(c)) = (s.me, &s.call) else { return };
         for (by, t, how) in news {
             if let Some(r) = c.routes.iter().find(|r| tag(&r.to) == *by) {
-                self.answer(net, &r.to, Some(&r.path), [&[LATE][..], &tag(&me), t, &[*how]].concat());
+                self.report(net, &r.to, Some(&r.path), [&[LATE][..], &tag(&me), t, &[*how]].concat());
             }
         }
     }
@@ -1220,7 +1227,7 @@ impl Hub {
         let route = c.routes.iter().find(|r| r.to == from).map(|r| r.path.clone());
         drop(s);
         if ask {
-            self.answer(net, &from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
+            self.report(net, &from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
         }
         if let Some(k) = self.sink() {
             ready.into_iter().for_each(|f| k.video(&from, f));
