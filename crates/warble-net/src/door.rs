@@ -16,12 +16,14 @@ use std::time::Duration;
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{
-    ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, SendStream, TransportErrorCode, presets,
+    ConnectError, ConnectingError, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
+    TransportErrorCode, presets,
 };
 use iroh::{
     Endpoint, EndpointAddr, NetReportConfig, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     TransportAddr, Watcher,
 };
+use noq::congestion::CubicConfig;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -157,6 +159,15 @@ fn once() -> NetReportConfig {
     c
 }
 
+/// The keys and signatures that are said at a door take tens of kilobytes. By itself a connection starts with a tenth of
+/// that and waits for an answer before it sends more, again and again, which over a relay takes longer than all the rest.
+/// Nobody talks over this one, so nothing has to get past it.
+fn transport() -> QuicTransportConfig {
+    let mut c = CubicConfig::default();
+    c.initial_window(64 << 10);
+    QuicTransportConfig::builder().congestion_controller_factory(Arc::new(c)).build()
+}
+
 /// The endpoint, and what lets it into the DHT with the names it uses there. n0's directory names it only if it is
 /// `shown`, which nobody who knocks needs.
 async fn endpoint(
@@ -175,6 +186,7 @@ async fn endpoint(
         .crypto_provider(crate::provider())
         .secret_key(SecretKey::from_bytes(&key))
         .alpns(vec![DOOR.to_vec()])
+        .transport_config(transport())
         .ca_tls_config(w.pins.trust())
         .relay_mode(RelayMode::Custom(map));
     if w.dns {
