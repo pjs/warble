@@ -1793,11 +1793,9 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
     };
     let (secret, room, exporter) = (l.secret, l.room, t.exporter);
     let asks = jobs.ask(move |n| {
-        // It is the same request as before a restart, so that nobody has to say no to it twice. Whoever left takes no
-        // request for a new one that is older than that, also if the clock was put right since.
         let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
         let left = n.left_at(&room);
-        let made = if not { clock().max(since) } else { since.max(left + 1) };
+        let made = asked_at(since, left, not.then(clock));
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
         let asks = Asks {
             joining: Box::new(Newcomer {
@@ -2166,11 +2164,27 @@ async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::Unbo
     Ok(Found::Bot(Box::new(a), Box::new(secrets), Box::new(g)))
 }
 
+/// When a request for a room was made, which began at `since`. It stays the same after a restart, so that nobody has to say no
+/// to it twice. Whoever left at `left` takes no request for a new one that is as old as that, also if the clock was put right
+/// since. Taking it back happens `now`, and that is just as much newer than the leaving.
+fn asked_at(since: i64, left: i64, now: Option<i64>) -> i64 {
+    since.max(left + 1).max(now.unwrap_or(i64::MIN))
+}
+
 #[cfg(test)]
 mod tests {
     use warble_crypto::hybrid::Key;
 
     use super::*;
+
+    #[test]
+    fn a_request_is_newer_than_the_leaving() {
+        assert_eq!(asked_at(100, 0, None), 100);
+        assert_eq!(asked_at(100, 200, None), 201);
+        assert_eq!(asked_at(100, 200, Some(300)), 300);
+        // The clock was ahead when this device left, and is right now.
+        assert_eq!(asked_at(100, 9000, Some(300)), 9001);
+    }
 
     struct Someone {
         person: Person,
