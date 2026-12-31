@@ -483,8 +483,10 @@ impl Node {
         let reset = Reset { old: self.me.id, new: person, sig };
         let turn = Act::Reset { reset: Box::new(reset), device: Box::new(account.card.clone()), yes };
         let (me, kept, mine) = (account.me()?, Kept::lock(&secrets, None)?, self.mine());
-        // The old link names the old identity, and the new code isn't saved yet. The old one opens nothing any more.
-        let stays = |k: &str| k != "link" && k != CODE_SAVED && !k.starts_with("read/") && !k.starts_with("trail/");
+        // The old link names the old identity, and the new code isn't saved yet. The old one opens nothing any more. The
+        // old devices know the key for the copy that friends hold, so there will be another.
+        let gone = ["link", "ring", CODE_SAVED];
+        let stays = |k: &str| !gone.contains(&k) && !k.starts_with("read/") && !k.starts_with("trail/");
         let carry: Vec<_> = self.keeps.snapshot().into_iter().filter(|(k, ..)| stays(k)).collect();
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             self.wake(&id)?;
