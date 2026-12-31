@@ -78,6 +78,7 @@ impl Node {
                 self.tell(Event::Joining(crate::api::Joining::In(id)));
             }
             Cmd::ReadInvite(text) => self.read_invite(&text),
+            Cmd::HoldInvite(link) => crate::doors::hold_invite(&self.store, link)?,
             Cmd::Join { link, name } => self.join(&link, name)?,
             Cmd::StopJoining => self.stop_joining(),
             Cmd::LeaveRoom { room, delete } => self.leave_room(&room, delete)?,

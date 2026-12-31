@@ -229,6 +229,9 @@ enum Signal<W> {
     Wake(W),
     Paint,
     Reader(accesskit_winit::Event),
+    /// A character that came in two halves.
+    #[cfg(windows)]
+    Whole(WindowId, char),
 }
 
 impl<W> From<accesskit_winit::Event> for Signal<W> {
@@ -650,8 +653,12 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
     }
+    #[cfg(windows)]
+    let wakes = wholes(&mut builder);
     let events = builder.build().map_err(|e| format!("no windows can be opened: {e}"))?;
     let proxy = events.create_proxy();
+    #[cfg(windows)]
+    let _ = wakes.set(proxy.clone());
     let icon = about.icon.and_then(|i| {
         let (w, h) = i.dimensions();
         winit::window::Icon::from_rgba(i.into_raw(), w, h).ok()
@@ -735,6 +742,55 @@ fn parts(text: &str) -> (String, Option<String>) {
         Some(at) => (text[..at].to_owned(), None),
         None => (String::new(), Some(text.to_owned())),
     }
+}
+
+/// Puts together what programs that type for people send in halves, as Windows has two for each emoji.
+#[derive(Default)]
+#[cfg(any(windows, test))]
+struct Halves(Option<u16>);
+
+#[cfg(any(windows, test))]
+impl Halves {
+    /// Takes the next half, or anything else that was typed. If `more` follows right away as part of the same key, winit
+    /// puts that together by itself.
+    fn take(&mut self, unit: u32, more: bool) -> Option<char> {
+        let was = self.0.take();
+        let unit = u16::try_from(unit).ok()?;
+        match unit {
+            0xd800..=0xdbff => self.0 = Some(unit).filter(|_| !more),
+            0xdc00..=0xdfff => return char::decode_utf16([was?, unit]).next()?.ok(),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Listens for characters that come in two halves, each as a key of its own. winit throws those away. They are sent the
+/// way that this gives back, once there is one.
+#[cfg(windows)]
+fn wholes<W: Send + 'static>(
+    builder: &mut winit::event_loop::EventLoopBuilder<Signal<W>>,
+) -> Rc<std::cell::OnceCell<EventLoopProxy<Signal<W>>>> {
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_CHAR, WM_KEYFIRST, WM_KEYLAST};
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    let way = Rc::new(std::cell::OnceCell::<EventLoopProxy<Signal<W>>>::new());
+    let (to, mut halves) = (way.clone(), Halves::default());
+    builder.with_msg_hook(move |m| {
+        // SAFETY: winit gives out the message that it is about to pass on.
+        let m = unsafe { &*m.cast::<MSG>() };
+        if m.message == WM_CHAR {
+            let mut next = MSG::default();
+            // SAFETY: it only looks at what comes next, and `next` outlives the call.
+            let more = unsafe { PeekMessageW(&raw mut next, Some(m.hwnd), WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) };
+            let more = more.as_bool() && next.message == WM_CHAR;
+            if let (Some(c), Some(to)) = (halves.take(m.wParam.0 as u32, more), to.get()) {
+                let _ = to.send_event(Signal::Whole(WindowId::from(m.hwnd.0 as u64), c));
+            }
+        }
+        false
+    });
+    way
 }
 
 /// Asks for what only counts once a window can be seen. On X11, whoever manages the windows doesn't hear of it before.
@@ -1927,6 +1983,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
                 }
             }
+            #[cfg(windows)]
+            Signal::Whole(id, c) => {
+                if let Some(name) = self.named(id) {
+                    self.input(&name, Event::Text(c.into()));
+                }
+            }
         }
     }
 
@@ -2223,6 +2285,17 @@ mod tests {
         assert_eq!(parts("'\r"), ("'".into(), None));
         assert_eq!(parts("\u{8}"), (String::new(), None));
         assert_eq!(parts("é"), (String::new(), Some("é".into())));
+    }
+
+    #[test]
+    fn two_halves_make_a_character() {
+        let mut h = Halves::default();
+        // As one key after the other, which is how programs send them.
+        assert_eq!([0x61, 0xd83d, 0xde00, 0x62].map(|u| h.take(u, false)), [None, None, Some('😀'), None]);
+        // winit puts them together itself if they belong to the same key.
+        assert_eq!((h.take(0xd83d, true), h.take(0xde00, false)), (None, None));
+        // Something is missing.
+        assert_eq!([0xde00, 0xd83d, 0x61, 0xde00, 0xd83d, 0xd83d, 0xde00].map(|u| h.take(u, false))[..6], [None; 6]);
     }
 
     #[test]

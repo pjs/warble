@@ -92,6 +92,42 @@ fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<T> {
     if *v == 1 { unpack(b).ok() } else { None }
 }
 
+/// The longest code that is worth a look.
+const LONGEST: usize = 6000;
+
+/// Finds one of Warble's links in what someone pasted, and gives it back without anything around it. Chat and mail apps
+/// break links into lines, put invisible characters and marks of their own into them, or leave out how they begin.
+pub fn find(text: &str) -> Option<String> {
+    let unseen = |c: char| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+    let text: String = text.chars().filter(|c| !unseen(*c)).take(100_000).collect();
+    let mut all: Vec<_> = ["room", "dm"]
+        .into_iter()
+        .flat_map(|kind| text.match_indices(kind).map(move |(at, _)| (at, kind)))
+        .filter_map(|(at, kind)| Some((at, kind, text[at + kind.len()..].strip_prefix('/')?)))
+        .collect();
+    all.sort_unstable_by_key(|(at, ..)| *at);
+    let is_code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    for (_, kind, mut rest) in all.into_iter().take(20) {
+        let mut code = String::new();
+        while code.len() <= LONGEST {
+            let end = rest.find(|c| !is_code(c)).unwrap_or(rest.len());
+            code += &rest[..end];
+            let link = format!("{PAGE}#{kind}/{code}");
+            let fits = if kind == "room" { RoomLink::read(&link).is_some() } else { DmLink::read(&link).is_some() };
+            if fits {
+                return Some(link);
+            }
+            // The rest of it may be in the next line, which starts with a mark in an answer to a mail.
+            let next = rest[end..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '>' | '=' | '|'));
+            if end == 0 || next.len() == rest[end..].len() {
+                break;
+            }
+            rest = next;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +142,48 @@ mod tests {
         assert_eq!(DmLink::read(&t.replace(&format!("{PAGE}#"), "warble://")), Some(l));
         assert_eq!(RoomLink::read(&t), None);
         assert_eq!(DmLink::read("https://pjs.github.io/warble/#dm/AAAA"), None);
+    }
+
+    #[test]
+    fn finds_a_link_in_what_was_pasted() {
+        let here = Here::default();
+        let dm = DmLink { who: Hash([7; 48]), name: "Alice".into(), door: [1; 32], here: here.clone() }.write();
+        let (room, by, doors) = ("Lounge".to_owned(), "Bob".to_owned(), vec![[3; 32]; 3]);
+        let id = Hash([9; 48]);
+        let room = RoomLink { room: id, name: room, by, secret: [2; 32], until: 5, answer: [4; 32], here, doors };
+        for link in [dm, room.write()] {
+            let link = link.replace("dev/", "");
+            let bare = link.strip_prefix("https://").unwrap();
+            let (first, second) = link.split_at(link.len() - 70);
+            let (first, second) = (&first[..first.len() - 40], [&first[first.len() - 40..], second].concat());
+            let zero = second.replacen('A', "\u{200b}A\u{ad}", 1);
+            for text in [
+                link.clone(),
+                format!("  {link}\n"),
+                format!("Come in: {link}. See you there!"),
+                format!("<{link}>"),
+                format!("“{link}”, she said"),
+                format!("({link})"),
+                format!("[our room]({link})"),
+                bare.to_owned(),
+                format!("www.{bare}"),
+                format!("http://{bare}/"),
+                format!("{link}?fbclid=IwAR0room/x"),
+                link.replace("/#", "/?utm_source=dm/chat#"),
+                link.replace("/#", "/#dev/"),
+                link.replace("https://pjs.github.io/warble/#", "warble://"),
+                format!("{first}\n{second}"),
+                format!("> {first}\r\n> {second}\n> Bye"),
+                format!("{first}=\n{second}"),
+                format!("{first}{zero}"),
+                format!("dm/ me in the room/ {link}"),
+            ] {
+                assert_eq!(find(&text).as_ref(), Some(&link), "{text}");
+            }
+            assert_eq!(find(&link[..link.len() - 5]), None);
+        }
+        for text in ["", "room/", "Is the room/hall free?", "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR"] {
+            assert_eq!(find(text), None, "{text}");
+        }
     }
 }

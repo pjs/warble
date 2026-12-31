@@ -700,6 +700,7 @@ impl Node {
             return Ok(());
         }
         self.stop_joining();
+        hold_invite(&self.store, None)?;
         self.store.set("joining", &link.write())?;
         self.store.set("joining since", &clock())?;
         self.store.set("joining as", &name.map(|n| clean(&n, 32)).filter(|n| !n.is_empty()))?;
@@ -765,7 +766,7 @@ impl Node {
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
-        self.tell(Event::Joining(Joining::Looking(link.name.clone())));
+        self.tell(Event::Joining(Joining::Looking { room: link.room, name: link.name.clone() }));
         let task = tokio::spawn(async move {
             let me = tokio::task::id();
             let mut wait = 3.0f32;
@@ -1947,6 +1948,15 @@ async fn come_back(
 
 // ---- before anyone is signed in ----
 
+/// Keeps the invite of someone who isn't signed in yet, or hasn't said yet whether they want to come in.
+pub fn hold_invite(store: &Store, link: Option<String>) -> Res {
+    match link.filter(|l| l.len() < 10_000) {
+        Some(l) => store.set("invited", &l)?,
+        None => store.unset("invited")?,
+    }
+    Ok(())
+}
+
 /// Waits until there is someone: a new person, one who comes back, a second device, or a bot. Gives whether to go on.
 pub async fn hall(
     c: &Config,
@@ -2016,6 +2026,7 @@ pub async fn hall(
                 }
                 Ok(false)
             }
+            Some(Cmd::HoldInvite(link)) => hold_invite(store, link).map(|()| false),
             Some(_) => Ok(false),
         };
         match r {

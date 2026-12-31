@@ -154,7 +154,8 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
                     let who = a.name_here(u);
                     let l =
                         t!("You reach {name} only through a public relay, and those don’t carry streams.", name = who);
-                    Some(div("far").kid(l))
+                    // The last picture may still be there, and these words have to be read over it.
+                    Some(div("far").cls_if(s.still.is_some(), "dim").kid(l))
                 }
                 (_, true) if &**u == ME => {
                     Some(div("far dim").kid(t!("This window is minimized, so the others see its last picture.")))
@@ -542,7 +543,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
         return frame(div("vid").css("aspect-ratio:auto;background:none").kid(picture(s, true, s.title.clone())));
     }
     let (u1, u2, u3, u4) = (u.clone(), u.clone(), u.clone(), u.clone());
-    let clear = span("row").css("gap:2px").tip(t!("Opacity")).kid(ic("eye", 16.0)).kid(
+    let clear = span("row see").css("gap:2px").tip(t!("Opacity")).kid(ic("eye", 16.0)).kid(
         slide(p.opacity as f32, (30.0, 100.0), t!("Opacity"), move |a, x| a.pop(&u1).opacity = x as u32)
             .css("width:56px"),
     );

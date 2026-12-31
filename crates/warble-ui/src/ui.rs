@@ -368,7 +368,30 @@ impl<S> Ui<S> {
         for (i, scroll) in &moved {
             self.tell(*i, On::End, Cx { scroll: *scroll, ..self.cx(now) }, state);
         }
-        !(changed.is_empty() && moved.is_empty())
+        let mut gone = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.handler(On::Above).is_some()) {
+            let Some(above) = self.list_of(n).map(|l| n.rect.bottom() <= l.rect.y) else { continue };
+            if self.tree.keep.entry(n.id).or_default().above.replace(above) != Some(above) {
+                gone.push((i, above));
+            }
+        }
+        for (i, above) in &gone {
+            self.tell(*i, On::Above, Cx { value: f32::from(u8::from(*above)), ..self.cx(now) }, state);
+        }
+        !(changed.is_empty() && moved.is_empty() && gone.is_empty())
+    }
+
+    /// The list that an element scrolls with.
+    fn list_of(&self, n: &Node<S>) -> Option<&Node<S>> {
+        let mut at = n.parent;
+        while at != NONE {
+            let up = &self.tree.nodes[at as usize];
+            if up.style.scrolls() {
+                return Some(up);
+            }
+            at = up.parent;
+        }
+        None
     }
 
     /// How far a list is from its start and from its end, or will be once it stops moving.

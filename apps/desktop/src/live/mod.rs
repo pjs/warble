@@ -721,6 +721,8 @@ impl Program for App {
         if !cfg!(target_os = "linux") {
             self.dark_system = s.dark;
         }
+        // Other systems round the corners of a window by themselves.
+        let round = self.os == Os::Linux && !s.maximized && !s.full;
         match window.split_once(' ') {
             None if window == "main" => {
                 self.maximized = s.maximized;
@@ -732,12 +734,13 @@ impl Program for App {
                 // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read. In
                 // full screen there is only black behind it.
                 let glass = self.os == Os::Mac && !self.prefs.contrast && !s.full;
-                view::main(self).cls_if(glass, "glass").cls_if(s.full, "full-screen")
+                view::main(self).cls_if(glass, "glass").cls_if(s.full, "full-screen").cls_if(round, "round")
             }
             None if window == "ring" => view::frame(self).css("background:none").kid(view::dialogs::ring_alone(self)),
             None => view::frame(self)
                 .on(On::Key, view::streams::leave_full)
                 .cls_if(s.full, "full-screen")
+                .cls_if(round, "round")
                 .kid(view::streams::window(self, s.maximized))
                 .kid(view::menus(self, window)),
             Some(("pop", u)) => {
@@ -909,6 +912,13 @@ fn door(link: &str, i: &api::InviteInfo) -> Door {
 /// Files that were pasted wait here until they are sent.
 fn pasted_dir(dir: &Path) -> PathBuf {
     dir.join(warble_core::PASTED)
+}
+
+/// A new folder for one of them.
+fn own_folder(dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = dir.join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random())));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// Whatever was pasted and never sent. The message boxes don't keep files either when Warble closes.

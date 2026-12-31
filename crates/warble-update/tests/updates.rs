@@ -137,6 +137,11 @@ fn it_finds_what_the_website_offers() {
     let mut b = open("0.1.0", 3);
     assert_eq!(b.ready().unwrap().version.to_string(), "0.1.1");
     assert!(b.try_ready().is_some() && open("0.1.0", 3).try_ready().is_none());
+    // If what was downloaded is damaged, it comes once more, and gets another try.
+    b.drop_ready();
+    assert!(open("0.1.0", 3).ready().is_none());
+    b.set_ready(&f.list);
+    assert!(open("0.1.0", 3).try_ready().is_some());
     let b = open("0.1.1", 4);
     assert!(b.ready().is_none() && b.own().unwrap().contains("version 0.1.1"));
 

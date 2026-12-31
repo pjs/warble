@@ -332,12 +332,9 @@ impl Node {
                 let mut r = self.made_bot(&id)?;
                 r.name.clone_from(&name);
                 self.keep(&record_name(&r.person.id()), Some(&r))?;
-                let here = r.folder.as_ref().is_some_and(|f| f.0 == self.me.device);
-                if here && !self.bots.running.contains_key(&id) || self.net.link(&r.device.what.id()).is_none() {
-                    self.store.set(&renamed(&r.person.id()), &true)?;
-                } else {
-                    self.to_bot(&r, Far::Name(name));
-                }
+                // It gets the name with every new link until it goes by it. A link may break while the name is on its way.
+                self.store.set(&renamed(&r.person.id()), &true)?;
+                self.to_bot(&r, Far::Name(name));
             }
             Do::Remove(id) => self.remove_bot(&id)?,
             Do::Restart(id) => {
@@ -750,8 +747,13 @@ impl Node {
         if let Some(r) = self.records().into_iter().find(|r| Some(r.person.id()) == who)
             && let Ok(Some(true)) = self.store.get(&renamed(&r.person.id()))
         {
-            self.to_bot(&r, Far::Name(r.name.clone()));
-            let _ = self.store.unset(&renamed(&r.person.id()));
+            let p = r.person.id();
+            let says = self.places.values().find_map(|x| x.room.own_profile(&p));
+            if says.is_some_and(|x| clean(&x.name, 32) == r.name) {
+                let _ = self.store.unset(&renamed(&p));
+            } else {
+                self.to_bot(&r, Far::Name(r.name.clone()));
+            }
         }
         if let Some(who) = who.filter(|_| self.gone_bots().any(|(c, _)| c.id() == *d)) {
             self.send(d, &Wire::Bot(Far::Gone));

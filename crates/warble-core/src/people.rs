@@ -248,9 +248,11 @@ impl Node {
         let mut all: Vec<i64> = each.into_values().collect();
         all.sort_unstable();
         if all.len() < 3 {
-            // Too few to say whose clock is wrong. But a message from more than a day ahead isn't shown to anyone yet.
-            let ms = all.last().map_or(0, |far| -far);
-            return self.tell_clock(ms > DAY, ms, false);
+            // Too few to say whose clock is wrong. But a message from more than a day ahead isn't shown to anyone yet, and one
+            // from the past goes to where nobody looks.
+            let (low, high) = (all.first().copied().unwrap_or(0), all.last().copied().unwrap_or(0));
+            let ms = if high < -DAY { -high } else { (-low).min(0) };
+            return self.tell_clock(ms.abs() > DAY, ms, false);
         }
         let mid = all[all.len() / 2];
         let trust = self.store.get::<bool>("trust friends").ok().flatten();
@@ -517,9 +519,10 @@ impl Node {
         let list = p.room.list().clone();
         let from = std::mem::replace(&mut p.events, list.events.len()).min(list.events.len());
         let direct = p.is_direct();
-        // Whoever did something may have a clock that is ahead. The chat says when it came here.
-        let early: Vec<_> =
-            list.events[from..].iter().filter(|e| e.said > self.now).map(|e| (e.id, self.now)).collect();
+        // Whoever did something, or whoever changed the list before, may have a clock that is ahead. The chat says when it
+        // came here.
+        let far = |e: &&warble_sync::members::Event| e.said.max(e.time) > self.now;
+        let early: Vec<_> = list.events[from..].iter().filter(far).map(|e| (e.id, self.now)).collect();
         if !early.is_empty() {
             let mut all: Vec<(Hash, i64)> = self.store.get(&lines(id))?.unwrap_or_default();
             all.extend(early.into_iter().filter(|(e, _)| !all.iter().any(|(a, _)| a == e)).collect::<Vec<_>>());
@@ -672,14 +675,15 @@ impl Node {
     }
 }
 
-/// A name without characters that hide or turn it around, cut to a sane length.
+/// A name without characters that hide or turn it around, cut to a sane length. Nothing is left of one that looks empty.
 pub fn clean(s: &str, most: usize) -> String {
     let ok = |c: &char| {
         let hidden = matches!(*c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
             | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
         !c.is_control() && !hidden
     };
-    s.trim().chars().filter(ok).take(most).collect::<String>().trim().to_owned()
+    let name = s.trim().chars().filter(ok).take(most).collect::<String>().trim().to_owned();
+    if crate::is_blank(&name) { String::new() } else { name }
 }
 
 /// What names are sorted by: `guest 2` comes before `Guest 10`.
@@ -744,5 +748,8 @@ mod tests {
         assert_ne!(plain("Alice"), plain("Alicia"));
         assert_eq!(clean("Bob\u{202e}\u{200b}", 32), "Bob");
         assert_eq!(clean("👩\u{200d}🚀 Judy", 32), "👩\u{200d}🚀 Judy");
+        for empty in ["\u{3164}", "\u{2800}\u{2800}", "\u{115f}", "\u{ffa0} ", "\u{200d}"] {
+            assert_eq!(clean(empty, 32), "");
+        }
     }
 }

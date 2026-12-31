@@ -3,6 +3,8 @@
 What is here changes libraries of others until the change is part of one of their releases. Copies of their code keep
 their own license.
 
+- `accesskit_windows` is [version 0.35.3](https://crates.io/crates/accesskit_windows/0.35.3), without its tests. In
+  `src/node.rs` a program that fills in a field with half a character no longer ends the app.
 - `pulseaudio` is [version 0.3.2](https://crates.io/crates/pulseaudio/0.3.2), without its examples and tests. In
   `src/client/reactor.rs` it no longer clears a megabyte of memory before every read, which took a fifth of a processor
   core during a call, and it goes on when a signal interrupts it.

@@ -430,8 +430,9 @@ impl Node {
         if let Some(Want { level, plays }) = how {
             let here = self.calls.room().filter(|r| self.shows_in(r, who));
             let room = here.or_else(|| self.places.keys().find(|r| self.shows_in(r, who)).copied());
-            // The stream may have ended while this was on its way.
-            let Some(room) = room else { return Ok(()) };
+            // The stream may have ended while this was on its way, or this person is out of the room.
+            let inside = |r: &Hash| self.list(r).is_some_and(|l| l.members.contains_key(&self.me.id));
+            let Some(room) = room.filter(inside) else { return Ok(()) };
             if !self.calls.is_in(&room) {
                 self.enter_voice(&room, String::new(), true)?;
             }
@@ -567,6 +568,13 @@ impl Node {
             return Ok(());
         }
         let direct = self.places[room].is_direct();
+        // They may have gone on with the call on another device.
+        let elsewhere =
+            self.calls.mine.as_ref().filter(|m| b.voice.is_none() && direct && m.room == *room).is_some_and(|m| {
+                let says = self.voices(room).into_iter().filter(|(_, v)| v.call == m.call.id).map(|(d, _)| d);
+                let mut all = says.chain(m.call.who().iter().copied()).filter(|d| *d != from);
+                all.any(|d| self.known.get(&d).map(|k| k.person) == who)
+            });
         match (&b.voice, self.calls.mine.as_mut().filter(|m| m.room == *room)) {
             (Some(v), Some(m)) => {
                 m.met |= v.call == m.call.id;
@@ -599,7 +607,7 @@ impl Node {
                     self.program_rings(room, &w);
                 }
             }
-            (None, Some(m)) if direct && m.met => {
+            (None, Some(m)) if direct && m.met && !elsewhere => {
                 // The other one hung up.
                 self.leave_voice();
             }
@@ -1242,10 +1250,19 @@ impl Node {
         }
         // Someone whose Warble crashed or whose computer went off says no goodbye. When they count as offline, a call
         // between two is over. Until then they may come back into it.
+        // A device that was taken off doesn't come back.
+        let still = self.calls.mine.as_ref().is_some_and(|m| {
+            let list = self.places[&m.room].room.list();
+            let there = |d: &Hash| *d != self.me.device && list.device(d).is_some();
+            self.places[&m.room]
+                .beats
+                .iter()
+                .any(|(d, (b, _))| there(d) && b.voice.as_ref().is_some_and(|v| v.call == m.call.id))
+        });
         if let Some(m) = &mut self.calls.mine {
             let alone = m.met && m.call.who().len() < 2 && self.places[&m.room].is_direct();
             m.alone = if alone { m.alone.or_else(|| Some(Instant::now())) } else { None };
-            if m.alone.is_some_and(|t| t.elapsed() > STALE) {
+            if m.alone.is_some_and(|t| t.elapsed() > if still { STALE } else { MOMENT }) {
                 self.leave_voice();
             }
         }
@@ -1354,7 +1371,8 @@ fn hears(listener: &InVoice, talker: &InVoice, who: &Hash) -> [bool; 3] {
     let there = !listener.deaf && !listener.watching && !talker.watching;
     // From a side room, the room itself can be heard quietly by those who want to.
     let voice = listener.side == talker.side || talker.side.is_empty() && listener.hears;
-    let room = listener.side.is_empty() || listener.hears;
+    // What someone says to the whole room is for their own side room as well.
+    let room = listener.side.is_empty() || listener.side == talker.side || listener.hears;
     [there && voice, there && room, talker.shows.is_some() && listener.watches.contains_key(who)]
 }
 

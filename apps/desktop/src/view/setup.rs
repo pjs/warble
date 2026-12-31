@@ -3,6 +3,7 @@
 
 //! First launch: a name, a mic check you can skip, two choices, done.
 
+use warble_core::is_blank;
 use warble_ui::{Cx, El, IntoKid, On};
 
 use super::art::{face, ic, mark};
@@ -149,7 +150,7 @@ pub fn setup(a: &App) -> El<App> {
         ),
         Step::Name => {
             let name = f.name.clone();
-            let none = name.trim().is_empty();
+            let none = is_blank(&name);
             let field = input("in", name.clone(), "")
                 .attr("id", "first")
                 .label(t!("Name"))
@@ -164,7 +165,7 @@ pub fn setup(a: &App) -> El<App> {
                     under(t!("No email or password. You can change this later."), 26.0),
                     div("row").css("gap:18px;margin-bottom:22px").kid(portrait(&a.my_face, false, &name, 72.0)).kid(
                         div("f1").kid(label("lab").kid(t!("Name"))).kid(enter(field, |a, c| {
-                            if !a.filled.name.trim().is_empty() {
+                            if !is_blank(&a.filled.name) {
                                 a.setup_step(c, Step::Mic);
                             }
                         })),

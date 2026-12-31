@@ -3,6 +3,7 @@
 
 //! Making, joining, running and leaving rooms.
 
+use warble_core::is_blank;
 use warble_ui::Cx;
 
 use crate::app::{App, Place, act, dm};
@@ -44,7 +45,7 @@ impl App {
     pub fn make_room(&mut self, _: &mut Cx) {
         let Some(Dlg::New { name, icon: of, .. }) = &self.dlg else { return };
         let (name, of) = (name.trim().to_owned(), of.clone());
-        if name.is_empty() {
+        if is_blank(&name) {
             return;
         }
         self.shut();
@@ -62,21 +63,22 @@ impl App {
     /// Something was pasted that should be an invite.
     pub fn open_typed_link(&mut self, c: &mut Cx) {
         let Some(Dlg::New { link, .. }) = &self.dlg else { return };
-        let link = link.trim().to_owned();
+        let link = link.clone();
         self.open_link(c, &link);
     }
 
     /// Opens a link to a room or to a person.
     pub fn open_link(&mut self, c: &mut Cx, link: &str) {
-        match links::kind(link) {
-            Some(Kind::Room) => {
-                if !self.send(Cmd::ReadInvite(link.to_owned())) {
-                    self.at_door(c, Door { link: link.to_owned(), ..Door::default() });
+        match links::find(link) {
+            Some((Kind::Room, link)) => {
+                if !self.send(Cmd::ReadInvite(link.clone())) {
+                    self.at_door(c, Door { link, ..Door::default() });
                 }
             }
-            Some(Kind::Dm) => {
+            Some((Kind::Dm, link)) => {
                 self.shut();
-                self.send(Cmd::Knock(link.to_owned()));
+                self.send(Cmd::HoldInvite(None));
+                self.send(Cmd::Knock(link));
             }
             None => self.bad_invite(t!("That isn’t a Warble invite.")),
         }
@@ -84,6 +86,7 @@ impl App {
 
     /// The invite is no good, and why.
     pub fn bad_invite(&mut self, why: String) {
+        self.send(Cmd::HoldInvite(None));
         if matches!(self.dlg, Some(Dlg::New { .. })) {
             self.link_wrong = Some(why);
         } else {
@@ -99,6 +102,7 @@ impl App {
         {
             let id = id.clone();
             self.shut();
+            self.send(Cmd::HoldInvite(None));
             return self.go(&id);
         }
         // After signing in with nothing but the recovery code, nobody knows yet what you are called.
@@ -108,7 +112,7 @@ impl App {
 
     pub fn join_room(&mut self) {
         let Some(Dlg::JoinAs { door, name, face, step }) = &mut self.dlg else { return };
-        if name.trim().is_empty() {
+        if is_blank(name) {
             return;
         }
         *step = 1;
@@ -252,7 +256,7 @@ impl App {
     pub fn save_nick(&mut self, usual: bool) {
         let Some(Dlg::Nick { room, name, face }) = &self.dlg else { return };
         let (room, mut name, face) = (room.clone(), name.trim().to_owned(), face.clone());
-        if name.is_empty() && !usual {
+        if is_blank(&name) && !usual {
             return;
         }
         if usual || name == self.name(ME) {

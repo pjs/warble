@@ -17,7 +17,7 @@ use crate::app::{App, Call, Net, Place, View};
 use crate::dialog::Dlg;
 use crate::model::{
     Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
-    Notify, Param, Portrait, Question, Role, Room, Stream, Wait,
+    Notify, Param, Portrait, Question, Role, Room, Shut, Stream, Wait,
 };
 use crate::view::art::{icon_named, preset_picture};
 use crate::view::bots::said;
@@ -538,8 +538,14 @@ impl Live {
         }
         let c = a.chat_mut(&id);
         if new && c.draft.is_empty() {
-            c.draft.clone_from(&v.draft);
             c.reply = v.reply.map(|h| h.hex().into());
+            if v.draft.len() > crate::acts::chat::LONGEST {
+                // It stays saved until something else is written.
+                a.send(crate::cmd::Cmd::AttachText(id.clone(), v.draft.clone()));
+            } else {
+                c.draft.clone_from(&v.draft);
+            }
+            let c = a.chat_mut(&id);
             self.said.drafts.insert(id.clone(), (c.draft.clone(), c.reply.clone()));
         }
         self.views.chats.insert(id.clone(), v);
@@ -579,6 +585,7 @@ impl Live {
         if new > 0 && load {
             if far > 0 {
                 a.far = 2;
+                a.below += new as u32;
             }
             if a.wide {
                 a.missed += new as u32;
@@ -590,7 +597,10 @@ impl Live {
         let c = a.chat_mut(id);
         c.msgs = msgs;
         (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
-        c.new = v.new.map(|h| h.hex().into());
+        let new = v.new.map(|(h, n)| (h.hex().into(), n));
+        if new.as_ref().map(|(m, _)| m) != c.new.as_ref() {
+            (c.new, c.missed) = new.map_or((None, 0), |(m, n)| (Some(m), n));
+        }
         (c.more, c.later, c.asked) = (v.more, !v.newest, false);
         let late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
         c.late = late.filter(|(.., first)| c.jumped.as_ref() != Some(first));
@@ -692,6 +702,13 @@ impl Live {
                     x.picture = small.or(kept);
                     if full {
                         x.picture = self.pictures.file(f, Size::Full, still).or(x.picture);
+                        // Someone has asked for it already.
+                        if x.picture.is_some() && self.pictures.shut(f, Size::Full) == Some(Shut::Huge) {
+                            self.pictures.again(f, Size::Full);
+                        }
+                    }
+                    if x.picture.is_none() {
+                        x.shut = self.pictures.shut(f, Size::Chat);
                     }
                 }
                 Att::Picture(x)

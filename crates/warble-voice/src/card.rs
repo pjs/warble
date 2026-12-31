@@ -162,12 +162,13 @@ fn echoes(name: &str) -> bool {
     cfg!(target_os = "linux") && (name.ends_with(".monitor") || name.starts_with("Monitor of "))
 }
 
-/// The names of all microphones, and of all speakers.
+/// The names of all microphones, and of all speakers. The ones that the system would pick come first.
 pub fn all(h: &cpal::Host) -> (Vec<String>, Vec<String>) {
     let inputs = h.input_devices().map(Iterator::collect::<Vec<_>>);
     let outputs = h.output_devices().map(Iterator::collect::<Vec<_>>);
     let names = |l: Result<Vec<cpal::Device>, cpal::Error>, input: bool| {
-        let mut names: Vec<String> = vec![];
+        let usual = find(h, "", input).filter(|d| !is_nothing(d)).map(|d| name(&d));
+        let mut names: Vec<String> = usual.filter(|n| !n.is_empty()).into_iter().collect();
         for d in l.unwrap_or_default() {
             let n = name(&d);
             if !n.is_empty() && !(input && is_echo(&d)) && !is_nothing(&d) && !names.contains(&n) {

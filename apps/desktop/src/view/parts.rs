@@ -141,6 +141,11 @@ pub fn pick_named(
 /// A shortcut, one cap for each key.
 pub fn caps(a: &App, combo: &str) -> El<App> {
     span("row").css("gap:4px").kids(combo.split('+').map(|k| {
+        // Drawn like every other arrow in Warble, because each font has its own.
+        if k.contains(['↓', '↑']) {
+            let each = k.split(' ').map(|x| ic(if x == "↓" { "arrow-down" } else { "arrow-up" }, 13.0));
+            return span("key").label(k.to_owned()).kid(span("row").css("gap:3px;height:22px").kids(each));
+        }
         let k = match (a.os, k) {
             (Os::Mac, "Ctrl") => "⌘",
             (Os::Mac, "Shift") => "⇧",

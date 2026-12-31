@@ -906,7 +906,7 @@ fn leaving_before_the_door_answers() {
     // Whichever was faster, the window hears each time that nothing is going on any more.
     bob.until("every way in has ended", |p| {
         let count = |f: fn(&Joining) -> bool| p.rest.iter().filter(|e| matches!(e, Event::Joining(j) if f(j))).count();
-        count(|j| matches!(j, Joining::Looking(_))) == count(|j| matches!(j, Joining::In(_) | Joining::Left))
+        count(|j| matches!(j, Joining::Looking { .. })) == count(|j| matches!(j, Joining::In(_) | Joining::Left))
     });
 }
 

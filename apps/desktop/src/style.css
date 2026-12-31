@@ -1151,7 +1151,15 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 }
 .vb.turn:hover { background: rgba(64,64,61,.85) }
 .vb.turn:disabled { background: rgba(12,12,11,.55) }
-.vb.save { position: absolute; right: 8px; top: 8px; background: rgba(20,20,19,.82) }
+.vb.save {
+    position: absolute;
+    right: 8px;
+    top: 8px;
+    background: rgba(20,20,19,.82);
+    opacity: 0;
+    transition: opacity 140ms;
+}
+.clip:hover .vb.save, .clip:has(:focus-visible) .vb.save { opacity: 1 }
 .vb.save:hover { background: #141413 }
 .title .b6 { letter-spacing: -.003em }
 .head { padding-left: 16px; flex: 1; min-width: 0 }
@@ -1593,6 +1601,7 @@ button.word:hover { background: var(--h) }
 .m.men:has(.rx)+.m.men:not(.first) { margin-top: 0 }
 .os-mac { --rw: 16px }
 .os-linux { --rw: 14px }
+.wb.round { border-radius: var(--rw); overflow: hidden }
 .vcard .go.w, .vcard button.go[style*="100%"] { border-radius: var(--r2) }
 .pbl { padding: 0 8px 10px; font-size: 13px; line-height: 18px; color: var(--t2) }
 /* single marks at the right end (the +, a count, a muted bell, a screen to watch) share one centre line, 25px from the edge */
@@ -1740,10 +1749,11 @@ button.word:hover { background: var(--h) }
 @container swin (max-height:460px) {
     .thumbs>button:not(.card) { width: 128px; height: 72px }
 }
-/* a small picture has no room for the slider next to its buttons */
+/* a small picture has no room for the opacity next to its buttons */
 @container vid (max-width:290px) {
-    .vid .ov .sl { display: none }
+    .vid .ov .see { display: none }
     .vid .ov { gap: 0; padding-left: 4px; padding-right: 4px }
+    .vid .ov>.el { margin-left: 4px }
 }
 
 /* shortcuts stay out of the way until you point at the thing they belong to, here as in the tips on every other button */
@@ -1874,6 +1884,8 @@ button.word:hover { background: var(--h) }
 /* messages run on behind the top of the message box, so its rounded corners never cut them off flat */
 .msgs:has(+.dock) { margin-bottom: calc(-1*var(--r3)) }
 .msgs:has(+.dock)>.in3 { padding-bottom: calc(12px + var(--r3)) }
+/* The row of buttons for formatting stays open over the end of the chat. */
+.msgs.fmt:has(+.dock)>.in3 { padding-bottom: calc(52px + var(--r3)) }
 .msgs:has(+.dock)::-webkit-scrollbar-track { margin-bottom: var(--r3) }
 .dock .bar.w { background: linear-gradient(var(--warnb),var(--warnb)) var(--bg) }
 .dock .bar.r { background: linear-gradient(var(--badb),var(--badb)) var(--bg) }

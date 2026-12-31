@@ -312,6 +312,13 @@ impl Book {
         Some(l)
     }
 
+    /// What was ready can't be installed after all, so it is to be downloaded again.
+    pub fn drop_ready(&mut self) {
+        self.state.ready = None;
+        self.state.tried.clear();
+        self.save();
+    }
+
     /// Whether this copy may be missing updates: a friend has a version that the website keeps quiet about, or no check
     /// has worked for a month.
     pub fn behind(&self, now: i64) -> bool {

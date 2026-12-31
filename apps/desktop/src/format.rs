@@ -45,7 +45,8 @@ pub const CODES: (&str, &str) = ("```\n", "\n```");
 /// Whether nothing was written yet, or one of the buttons was pressed and nothing was written between its marks.
 pub fn is_empty(text: &str) -> bool {
     let t = text.trim();
-    t.is_empty() || [BOLD, ITALIC, STRIKE, QUOTE, CODE, CODES].iter().any(|(a, b)| t == format!("{a}{b}").trim())
+    warble_core::is_blank(t)
+        || [BOLD, ITALIC, STRIKE, QUOTE, CODE, CODES].iter().any(|(a, b)| t == format!("{a}{b}").trim())
 }
 
 /// Puts marks around a part of a text, or takes them away if they are there. Without a second one, the first marks a whole
@@ -329,6 +330,7 @@ mod tests {
     fn marks_alone_are_nothing() {
         for (a, b) in [BOLD, ITALIC, STRIKE, QUOTE, CODE, CODES] {
             assert!(is_empty(&mark("", 0..0, a, b).0));
+            assert!(is_empty("\u{200b} "));
             assert!(!is_empty(&mark("a", 0..1, a, b).0));
         }
         assert!(is_empty(" \n") && !is_empty("*") && !is_empty("~"));

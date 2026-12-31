@@ -25,14 +25,20 @@ pub fn site(link: &str) -> String {
     host.strip_prefix("www.").map_or(host.clone(), str::to_owned)
 }
 
+/// What comes after the start that all of Warble's links have.
+fn own(text: &str) -> Option<&str> {
+    let site = text.strip_prefix("https://").and_then(|t| t.strip_prefix(SITE)?.strip_prefix("/#"));
+    site.or_else(|| text.strip_prefix("warble://")).or_else(|| text.strip_prefix("warble-dev://"))
+}
+
+/// Whether the system hands this to Warble, also if nothing is behind it.
+pub fn is_own(text: &str) -> bool {
+    own(text.trim()).is_some()
+}
+
 /// Which kind of link this is, if it is one of Warble's.
 pub fn kind(text: &str) -> Option<Kind> {
-    let text = text.trim();
-    let rest = text
-        .strip_prefix("https://")
-        .and_then(|t| t.strip_prefix(SITE)?.strip_prefix("/#"))
-        .or_else(|| text.strip_prefix("warble://"))
-        .or_else(|| text.strip_prefix("warble-dev://"))?;
+    let rest = own(text.trim())?;
     // Those of Warble Dev say so.
     let (kind, secret) = rest.strip_prefix("dev/").unwrap_or(rest).split_once('/')?;
     let fits =
@@ -42,6 +48,12 @@ pub fn kind(text: &str) -> Option<Kind> {
         "dm" if fits => Some(Kind::Dm),
         _ => None,
     }
+}
+
+/// The invite or link to a person in what someone typed or pasted, which may have more around it, and which kind it is.
+pub fn find(text: &str) -> Option<(Kind, String)> {
+    let link = warble_core::links::find(text).or_else(|| kind(text).map(|_| text.trim().to_owned()))?;
+    Some((kind(&link)?, link))
 }
 
 #[cfg(test)]

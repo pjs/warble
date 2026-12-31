@@ -121,6 +121,9 @@ pub enum Cmd {
         icon: Pick,
     },
     ReadInvite(String),
+    /// Keeps an invite until someone comes in with it, or forgets it. That also works before anyone is signed in, and the
+    /// next start gives it back with [`Event::Invited`].
+    HoldInvite(Option<String>),
     Join {
         link: String,
         /// What to be called there, if it is something else than everywhere.
@@ -603,7 +606,8 @@ pub struct ChatView {
     pub unread: u32,
     /// How many of them name you.
     pub at: u32,
-    pub new: Option<Hash>,
+    /// The first message that was new when someone last looked, and how many were.
+    pub new: Option<(Hash, u32)>,
     pub late: Option<(u32, Vec<Hash>, Hash)>,
     pub draft: String,
     pub reply: Option<Hash>,
@@ -688,8 +692,11 @@ pub struct DmInfo {
 /// How far joining a room has come.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Joining {
-    /// The doors to a room of this name are being tried.
-    Looking(String),
+    /// The doors to a room are being tried.
+    Looking {
+        room: Hash,
+        name: String,
+    },
     /// Someone is there, but their Warble and this one don't understand each other. It goes on looking.
     Strange,
     /// One of these has to let them in.
@@ -760,6 +767,8 @@ pub enum Event {
     /// The code for another device, and its digits once it is there.
     Linking(Linking),
     InviteInfo(Result<InviteInfo, &'static str>),
+    /// An invite was kept that nobody came in with yet.
+    Invited(String),
     DmInfo(Result<DmInfo, &'static str>),
     Joining(Joining),
     /// A new invite link, and whether it shows this PC's address.

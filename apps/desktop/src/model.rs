@@ -424,6 +424,15 @@ pub enum Have {
     Saved,
 }
 
+/// Why a picture that is here doesn't show.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shut {
+    /// It is so large that someone has to ask for it.
+    Huge,
+    /// It isn't whole, or Warble can't read it.
+    Broken,
+}
+
 /// A file someone sent.
 #[derive(Clone, Default)]
 pub struct File {
@@ -432,6 +441,7 @@ pub struct File {
     pub have: Have,
     /// The picture itself, or a still of a clip.
     pub picture: Option<Picture>,
+    pub shut: Option<Shut>,
     /// How wide and high it is, for pictures and clips.
     pub shape: Option<(u32, u32)>,
     /// How long it plays, in seconds.
@@ -657,6 +667,8 @@ pub struct Chat {
     /// The first message you had not read when you last looked.
     pub new: Option<Id>,
     /// Older messages that came in late: how many, from whom, and the first of them.
+    /// How many there are from there on, until someone gets there.
+    pub missed: u32,
     pub late: Option<(u32, Vec<Id>, Id)>,
     /// What you are writing.
     pub draft: String,

@@ -157,6 +157,8 @@ pub struct Grid {
 #[derive(Clone)]
 pub struct Waiting {
     pub room: String,
+    /// What the room is called in the list. It is there already if you were in it before.
+    pub id: Id,
     pub art: Art,
     /// Who can let you in.
     pub names: Vec<String>,
@@ -656,6 +658,10 @@ pub struct App {
     pub shown: usize,
     /// 1 when the chat is scrolled up, 2 when something new came in meanwhile.
     pub far: u8,
+    /// How many that is, if it is known.
+    pub below: u32,
+    /// The first new message is out of sight over the top.
+    pub above: bool,
     pub files_over: bool,
     /// Text in the message box is selected.
     pub sel: bool,
@@ -883,6 +889,8 @@ impl Default for App {
             clock_off: None,
             shown: SHOWN,
             far: 0,
+            below: 0,
+            above: false,
             files_over: false,
             sel: false,
             tools: false,
@@ -1121,6 +1129,16 @@ impl App {
         self.room(&v.room).map(|r| r.channel(&v.side).to_vec()).unwrap_or_default()
     }
 
+    /// Whether you were in this room before and wait to be let in again.
+    pub fn comes_back(&self, room: &str) -> bool {
+        self.waiting.as_ref().is_some_and(|w| *w.id == *room) && self.room(room).is_some_and(|r| r.out.is_some())
+    }
+
+    /// The room you wait for, unless it has a line of its own already.
+    pub fn waits_for(&self) -> Option<&Waiting> {
+        self.waiting.as_ref().filter(|w| !self.comes_back(&w.id))
+    }
+
     pub fn anyone_talking(&self) -> bool {
         self.mates().iter().any(|u| self.talking(u))
     }
@@ -1279,6 +1297,7 @@ impl App {
         }
         if *id != self.cur {
             (self.shown, self.seek) = (SHOWN, None);
+            (self.far, self.below, self.above) = (0, 0, false);
             // Whoever comes back to the chat that is left here wants to see its end, not where a jump had led.
             if self.chat(&self.cur).is_some_and(|c| c.later || c.msgs.len() > SHOWN) {
                 self.send(Cmd::Newest(self.cur.clone()));

@@ -322,6 +322,9 @@ pub struct Since {
     /// Where the chains of some devices ended then, and what stands there. Everything up to that was there before, whatever
     /// its date says.
     pub ends: Arc<BTreeMap<Hash, (u64, Hash)>>,
+    /// Set when neither the dates nor the ends can tell, because the clock of this computer was far ahead then. From these
+    /// places on, what a device says is for them for certain. What others say isn't, as far as this device knows.
+    pub from: Option<Arc<BTreeMap<Hash, u64>>>,
 }
 
 impl Since {
@@ -331,6 +334,7 @@ impl Since {
             ms: c.time,
             said: c.said(),
             ends: Arc::new(c.past.iter().map(|l| (l.device, (l.place, l.hash))).collect()),
+            from: None,
         }
     }
 }

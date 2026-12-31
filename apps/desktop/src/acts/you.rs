@@ -63,7 +63,7 @@ impl App {
         let text = t.text.trim().to_owned();
         match t.field {
             Field::Relay(room) => self.set_room(&room, |r| r.relay = text),
-            _ if text.is_empty() => {}
+            _ if warble_core::is_blank(&text) => {}
             Field::Room(room) => self.set_room(&room, |r| r.name = text),
             Field::Me => {
                 if self.name(ME) != text {

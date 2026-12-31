@@ -83,8 +83,8 @@ pub struct Place {
     pub around: Option<Hash>,
     /// Something new has come after what is on the screen.
     pub came: bool,
-    /// The first message that was new when someone last looked.
-    pub new: Option<Hash>,
+    /// The first message that was new when someone last looked, and how many were.
+    pub new: Option<(Hash, u32)>,
     pub late: Option<(u32, Vec<Hash>, Hash)>,
     /// How many member changes were looked at.
     pub events: usize,
@@ -286,6 +286,9 @@ async fn serve(
     hub: Arc<media::Hub>,
     shelf: crate::papers::Shared,
 ) {
+    if let Ok(Some(link)) = store.get("invited") {
+        let _ = out.send(Event::Invited(link));
+    }
     loop {
         match Account::load(&store) {
             Ok(Some(_)) => {}

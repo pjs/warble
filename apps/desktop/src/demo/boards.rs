@@ -9,7 +9,7 @@ use super::{INVITE, NOW, OLD_INVITE, at, backup, friday, ids, knock, notice, rus
 use crate::app::{App, Call, ClockOff, Form, Grid, Net, Os, Pop, Share, Theme, View, Waiting, act};
 use crate::dialog::{Dlg, Door, Find, NewBot, Scan, Search};
 use crate::model::{
-    Art, Att, Buttons, Choice, Have, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Tube, Wait,
+    Art, Att, Buttons, Choice, Have, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Shut, Source, Tube, Wait,
 };
 use crate::view::setup::Step;
 
@@ -82,10 +82,13 @@ pub const ALL: &[&str] = &[
     "format",
     "image",
     "imgaway",
+    "imghuge",
+    "imgbroken",
     "manyfiles",
     "drop",
     "roomwait",
     "late",
+    "catchup",
     "offline",
     "notices",
     "clock",
@@ -143,6 +146,7 @@ pub const ALL: &[&str] = &[
     "leaveroom",
     "offer",
     "out",
+    "askedback",
     "toonew",
     "sprofile",
     "sdevices",
@@ -568,6 +572,13 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 }
             }
         }
+        "imghuge" | "imgbroken" => {
+            for m in &mut a.chat_mut(&owls).msgs {
+                if let Some(Att::Picture(f)) = m.files.first_mut() {
+                    (f.picture, f.shut) = (None, Some(if name == "imghuge" { Shut::Huge } else { Shut::Broken }));
+                }
+            }
+        }
         "drop" => a.files_over = true,
         "roomwait" => {
             open(a, "build");
@@ -591,6 +602,12 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             open(a, "build");
             unread(a, &[("dice", 1, 2), ("@alice", 0, 1)]);
             a.chat_mut("build").late = Some((14, ids(&["heidi", "dave"]), "b1".into()));
+        }
+        "catchup" => {
+            open(a, "build");
+            unread(a, &[("dice", 1, 2)]);
+            let c = a.chat_mut("build");
+            (c.new, c.missed) = (c.msgs.get(1).map(|m| m.id.clone()), 36);
         }
         "offline" => {
             a.leave();
@@ -716,6 +733,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             let names = if name == "waitadm" { vec!["Bob".to_owned()] } else { Vec::new() };
             a.waiting = Some(Waiting {
                 room: "Thursday squad".into(),
+                id: "squad".into(),
                 art: Art::Letter,
                 names,
                 admin: name == "waitadm",
@@ -806,6 +824,22 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             if let Some(r) = a.room_mut("build") {
                 r.out = Some("judy".into());
             }
+        }
+        "askedback" => {
+            open(a, "build");
+            place(a, "build", "", &[]);
+            if let Some(r) = a.room_mut("build") {
+                r.out = Some("judy".into());
+            }
+            a.waiting = Some(Waiting {
+                room: "Sunday Builders".into(),
+                id: "build".into(),
+                art: Art::Letter,
+                names: vec!["Judy".into()],
+                admin: true,
+                since: None,
+                strange: false,
+            });
         }
         "toonew" => {
             open(a, "build");

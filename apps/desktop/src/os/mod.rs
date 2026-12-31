@@ -363,8 +363,8 @@ impl System {
         self.update.notice(text, opened);
     }
 
-    /// Installs the update that is ready, to start again with it. Says whether there is one.
-    pub fn install(&mut self, args: Vec<String>) -> bool {
+    /// Installs the update that is ready, to start again with it.
+    pub fn install(&mut self, args: Vec<String>) -> Result<(), update::Stop> {
         self.update.install(args)
     }
 }

@@ -246,7 +246,7 @@ impl World {
 
     fn invite(&mut self, by: usize, history: bool) -> (Hash, Single) {
         let key = Single::from_seed(&random());
-        let until = self.now + 7 * 86_400_000;
+        let until = self.now + self.pcs[by].off.max(0) + 7 * 86_400_000;
         let card = InviteCard { key: key.public().to_vec(), answer: vec![], until, history, once: false };
         let id = card.id();
         self.act(by, Act::Invite(card));
@@ -1229,6 +1229,143 @@ fn a_clock_that_is_ahead_shows_newcomers_nothing_old() {
         w.run(3000);
         w.agree(&[0, 1, 2]);
         assert_eq!(w.texts(2), ["for all of you", "welcome"]);
+    }
+}
+
+/// Someone whose clock is wrong by days or years makes a room. Whatever the others say there gets to them, and once the
+/// clock is right, whatever they say gets to the others, also after a while without a link.
+#[test]
+fn a_room_made_by_a_clock_that_is_far_off_loses_nothing() {
+    const DAY: i64 = 86_400_000;
+    for days in [-730, -3, 3, 8, 730] {
+        for (closed, quiet) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("{days} days, closed: {closed}, quiet: {quiet}");
+            let mut w = World::room(&["Eve"]);
+            w.pcs[0].off = days * DAY;
+            let p = &mut w.pcs[0];
+            let cx = Cx { store: &p.store, me: &p.me, now: w.now + p.off, tick: w.now };
+            p.room = Some(Room::create(cx, Kind::Room).unwrap());
+            w.say(0, "nobody else is here yet");
+            w.pcs.push(Pc::new("Dan"));
+            w.pcs.push(Pc::new("Fay"));
+            w.run(1000);
+            w.join(1, 0);
+            w.run(3000);
+            w.say(1, "Dan, live");
+            w.run(1000);
+            w.cut(0, 1);
+            w.say(1, "Dan, apart");
+            if !quiet {
+                w.say(0, "Eve, apart");
+            }
+            w.run(1000);
+            w.connect(0, 1);
+            w.run(3000);
+            let has = |w: &World, i: usize, x: &str| w.texts(i).iter().any(|t| t == x);
+            for text in ["Dan, live", "Dan, apart"] {
+                assert!(has(&w, 0, text) || days < 0, "{what}: Eve lacks {text}");
+            }
+            w.cut(0, 1);
+            w.pcs[0].off = 0;
+            if closed {
+                let p = &mut w.pcs[0];
+                let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
+                p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+            } else if days > 0 {
+                w.with(0, |r, cx| r.clock_went_back(cx)).unwrap();
+            }
+            w.say(0, "Eve, put right");
+            w.say(1, "Dan, still apart");
+            w.run(1000);
+            w.connect(0, 1);
+            w.run(3000);
+            // Nobody who comes now gets what was said before.
+            w.join(2, 0);
+            w.run(3000);
+            w.cut(0, 2);
+            w.say(0, "Eve, to both");
+            w.run(1000);
+            w.connect(0, 2);
+            w.run(3000);
+            for i in [0, 1] {
+                for text in ["Dan, live", "Dan, apart", "Eve, put right", "Dan, still apart", "Eve, to both"] {
+                    assert!(has(&w, i, text), "{what}: {} lacks {text}", w.pcs[i].name);
+                }
+            }
+            assert!(!has(&w, 1, "nobody else is here yet"), "{what}");
+            assert_eq!(w.texts(2), ["Eve, to both"], "{what}");
+        }
+    }
+}
+
+/// Someone whose clock was far ahead lets a newcomer in, and only hears later what somebody else, whose clock was just as
+/// far ahead, had said before that. The newcomer doesn't get it, but does get what that person says from then on.
+#[test]
+fn nobody_gets_the_past_through_a_clock_that_was_far_ahead() {
+    const DAY: i64 = 86_400_000;
+    for (days, closed) in [(3, false), (3, true), (730, false), (730, true)] {
+        let what = format!("{days} days, closed: {closed}");
+        let mut w = World::room(&["Eve"]);
+        let p = &mut w.pcs[0];
+        p.off = days * DAY;
+        let cx = Cx { store: &p.store, me: &p.me, now: w.now + p.off, tick: w.now };
+        p.room = Some(Room::create(cx, Kind::Room).unwrap());
+        for name in ["Carl", "Gil", "Dan"] {
+            w.pcs.push(Pc::new(name));
+        }
+        w.pcs[1].off = days * DAY + 1000;
+        w.run(1000);
+        w.join(1, 0);
+        w.run(1000);
+        w.join(2, 0);
+        w.run(3000);
+        w.say(1, "Carl, known");
+        w.run(1000);
+        for i in [1, 2] {
+            w.cut(i, 0);
+        }
+        w.cut(1, 2);
+        w.say(1, "Carl, before Dan");
+        w.say(2, "Gil, before Dan");
+        w.run(1000);
+        w.join(3, 0);
+        for i in [1, 2] {
+            w.cut(i, 3);
+        }
+        w.run(3000);
+        w.cut(3, 0);
+        for i in [0, 1] {
+            w.pcs[i].off = 0;
+        }
+        if closed {
+            let p = &mut w.pcs[0];
+            let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
+            p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+        } else {
+            w.with(0, |r, cx| r.clock_went_back(cx)).unwrap();
+        }
+        w.run(100_000);
+        for i in [1, 2] {
+            w.connect(i, 0);
+        }
+        w.run(3000);
+        let (eve, carl) = (&w.pcs[0], &w.pcs[1].me.device);
+        let has =
+            |o: warble_sync::store::Op| matches!(o.what, Some(What::Say { text, .. }) if text == "Carl, before Dan");
+        let all = eve.store.said_by(eve.room.as_ref().unwrap().n, &[*carl], 0, i64::MAX).unwrap();
+        assert!(all.into_iter().any(has), "{what}");
+        w.with(1, |r, cx| r.clock_went_back(cx)).unwrap();
+        w.say(1, "Carl, later");
+        w.say(2, "Gil, later");
+        w.run(1000);
+        for i in [1, 2] {
+            w.cut(i, 0);
+        }
+        w.connect(3, 0);
+        w.run(3000);
+        let mut has = w.texts(3);
+        has.sort();
+        assert_eq!(has, ["Carl, later", "Gil, later"], "{what}");
     }
 }
 

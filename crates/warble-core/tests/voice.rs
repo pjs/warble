@@ -127,6 +127,20 @@ fn three_in_voice() {
     assert_eq!(heard, [0, 0]);
     let heard = speak(&carol, Kind::Room, &[&ea, &eb]);
     assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
+    // Whoever is in the side room with her hears both.
+    bob.send(Cmd::Voice { room, side: "Quiet corner".into() });
+    for p in [&mut alice, &mut bob, &mut carol] {
+        in_voice(p, room, "Quiet corner", &[b, c]);
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    for (kind, main) in [(Kind::Voice, false), (Kind::Room, true)] {
+        let heard = speak(&carol, kind, &[&ea, &eb]);
+        assert!((heard[0] > 90) == main && heard[1] > 90, "{heard:?} of 100");
+    }
+    bob.send(Cmd::Voice { room, side: String::new() });
+    for p in [&mut alice, &mut bob, &mut carol] {
+        in_voice(p, room, "", &[a, b]);
+    }
 
     // Alice shows her screen, and only Bob watches.
     let layers = vec![(1920, 1080, 60, 8000), (960, 540, 30, 1500)];

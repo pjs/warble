@@ -14,11 +14,12 @@ use super::bots;
 use super::parts::{btn, btn_i, ib, ib_s, slide, who, with_key};
 use super::people::{bot_tag, note, open_person};
 use super::tags::{Body, Element, button, div, h1, p as para, span, textarea};
+use crate::acts::chat::LONGEST;
 use crate::app::{App, EmojiFor, Item, Net, Open, Popup, dm};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::format::{self, Block, Piece};
-use crate::model::{Att, File, Have, Id, Link, ME, Msg, Notice, Play, Wait};
+use crate::model::{Att, File, Have, Id, Link, ME, Msg, Notice, Play, Shut, Wait};
 use crate::{emoji, t, when};
 
 // ---- the text of a message ----
@@ -234,8 +235,17 @@ pub fn missing(a: &App, f: &File) -> El<App> {
             (span("").kid(ic("clock", 16.0)), t!("{size}, not available right now", size = when::size(f.size)))
         }
         Have::There => (span("").kid(ic("download", 16.0)), when::size(f.size)),
-        // It is only being opened.
-        Have::Here | Have::Saved => return span("spin"),
+        Have::Here | Have::Saved => match f.shut {
+            Some(Shut::Huge) => (
+                span("").kid(ic("image", 16.0)),
+                t!("Very large picture, {size}. Click to show it.", size = when::size(f.size)),
+            ),
+            Some(Shut::Broken) => {
+                (span("").kid(ic("download", 16.0)), t!("Warble can’t show this picture. Click to save it."))
+            }
+            // It is only being opened.
+            None => return span("spin"),
+        },
     };
     span("away").kid(icon).kid(words)
 }
@@ -244,16 +254,24 @@ fn picture(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     let (w, ratio) = shown(f.shape.unwrap_or((360, 203)));
     let (c1, m1, c2, m2) = (chat.clone(), m.id.clone(), chat.clone(), m.id.clone());
     let e = button("img").css(format!("width:{w}px;max-width:100%;aspect-ratio:{ratio}"));
-    let here = f.picture.is_some() || matches!(f.have, Have::Here | Have::Saved);
+    let here = f.picture.is_some() || f.shut.is_none() && matches!(f.have, Have::Here | Have::Saved);
     if !here {
         let coming = matches!(f.have, Have::Coming(..));
-        let e = if coming { e } else { e.click(move |a, _| a.get_file(&c1, &m1, n)) };
+        let broken = f.shut == Some(Shut::Broken);
+        let on = move |a: &mut App, _: &mut Cx| {
+            if broken { a.save_file(&c1, &m1, n) } else { a.get_file(&c1, &m1, n) }
+        };
+        let e = if coming { e } else { e.click(on) };
         let l = match f.have {
             Have::Coming(..) => f.name.clone(),
             Have::Nowhere => {
                 format!("{}, {}", f.name, t!("{size}, not available right now", size = when::size(f.size)))
             }
-            _ => t!("Download {name}", name = f.name),
+            _ => match f.shut {
+                Some(Shut::Huge) => t!("Show {name}", name = f.name),
+                Some(Shut::Broken) => t!("Save {name}", name = f.name),
+                None => t!("Download {name}", name = f.name),
+            },
         };
         return e.label(l).kid(missing(a, f)).menu(move |a, c| {
             let (c, m, cx) = (c2.clone(), m2.clone(), c);
@@ -784,7 +802,7 @@ fn edit_box(a: &App, text: &str, chat: &Id) -> El<App> {
                 .attr("id", "edit")
                 .label(t!("Edit message"))
                 .css("padding:9px 13px")
-                .field(|f| f.ink = marks)
+                .field(|f| (f.ink, f.max) = (marks, Some(LONGEST)))
                 .menu(move |a, c| box_menu(a, c, "edit", &t2))
                 .on(On::Input, |a, c| {
                     let chat = a.cur.clone();
@@ -1155,7 +1173,13 @@ fn log(a: &App, id: &Id) -> Vec<El<App>> {
         }
         if chat.new.as_ref() == Some(&m.id) {
             before = None;
-            out.push(div("day new").key("new").kid(t!("New")));
+            let here = id.clone();
+            out.push(div("day new").key("new").kid(t!("New")).on(On::Above, move |a, c| {
+                a.above = c.value > 0.0;
+                if !a.above {
+                    a.chat_mut(&here).missed = 0;
+                }
+            }));
         }
         if let Some(n) = &m.notice {
             before = None;
@@ -1175,7 +1199,23 @@ pub fn chat(a: &App) -> El<App> {
     let room = a.room(&id);
     let with = a.with(&id);
     let empty = a.chat(&id).is_none_or(|c| c.msgs.is_empty());
-    let late = a.chat(&id).and_then(|c| c.late.clone()).map(|(n, from, first)| {
+    let first = a.chat(&id).filter(|c| c.missed > 0).and_then(|c| {
+        let new = c.new.as_ref()?;
+        let drawn = c.msgs.iter().rev().take(a.shown).any(|m| m.id == *new);
+        (a.above || !drawn).then(|| (c.missed, new.clone()))
+    });
+    let missed = first.map(|(n, first)| {
+        let c = id.clone();
+        button("late")
+            .key("missed")
+            .kid(span("").kid(if n == 1 { t!("New message") } else { t!("{n} new messages", n = n) }))
+            .kid(span("lk").css("padding:0 6px").kid(if n == 1 { t!("Jump to it") } else { t!("Jump to them") }))
+            .click(move |a, cx| {
+                a.chat_mut(&c).missed = 0;
+                a.jump(cx, &c, &first);
+            })
+    });
+    let late = a.chat(&id).filter(|_| missed.is_none()).and_then(|c| c.late.clone()).map(|(n, from, first)| {
         let names: Vec<String> = from.iter().map(|u| a.name_in(u, &id)).collect();
         let c = id.clone();
         button("late")
@@ -1207,7 +1247,7 @@ pub fn chat(a: &App) -> El<App> {
         div("sys").key("reads").kid(span("gi").kid(ic("eye", 18.0))).kid(span("f1").kids(words))
     });
     let (c2, c3) = (id.clone(), id.clone());
-    let list = div("msgs sc")
+    let list = div(if a.tools { "msgs sc fmt" } else { "msgs sc" })
         .key(format!("msgs {id}"))
         .attr("id", "messages")
         .stick()
@@ -1223,6 +1263,9 @@ pub fn chat(a: &App) -> El<App> {
         .on(On::End, move |a, c| {
             let near = c.scroll.y <= warble_ui::ui::NEAR;
             a.far = if near { 0 } else { a.far.max(1) };
+            if near {
+                a.below = 0;
+            }
             // Everything that is loaded costs time with every letter that someone types.
             if near && c.scroll.x > FULL && a.chat(&c3).is_some_and(|c| !c.later && c.edit.is_none()) {
                 a.newest(&c3);
@@ -1236,7 +1279,7 @@ pub fn chat(a: &App) -> El<App> {
                 .kid(reads)
                 .kids(log(a, &id)),
         );
-    div("chat").css("display:contents").kid(late).kid(list).kid(dock(a, &id))
+    div("chat").css("display:contents").kid(missed).kid(late).kid(list).kid(dock(a, &id))
 }
 
 /// The box to write in, and whatever wants an answer above it.
@@ -1255,10 +1298,10 @@ fn dock(a: &App, id: &Id) -> El<App> {
             .key("latest")
             .cls_if(new, "new")
             .label(t!("Jump to the newest message"))
-            .kid(new.then(|| t!("New message")))
+            .kid(new.then(|| if a.below > 1 { t!("{n} new messages", n = a.below) } else { t!("New message") }))
             .kid(ic("arrow-down", 16.0))
             .click(move |a, c| {
-                a.far = 0;
+                (a.far, a.below) = (0, 0);
                 a.newest(&here);
                 c.ask(Ask::ScrollEnd("messages".into()));
             });
@@ -1277,7 +1320,15 @@ fn dock(a: &App, id: &Id) -> El<App> {
                 t!("Your {pc}’s clock looks wrong. It’s {time} behind your friends’.", pc = pc, time = time)
             }
             // With one or two others, nobody can say whose clock is wrong.
-            _ => t!("Friends can’t see your new messages yet, because your clocks are {time} apart.", time = time),
+            (false, false) => {
+                t!(
+                    "Friends find your new messages far up in the chat, because your clocks are {time} apart.",
+                    time = time
+                )
+            }
+            (false, true) => {
+                t!("Friends can’t see your new messages yet, because your clocks are {time} apart.", time = time)
+            }
         };
         let fix = btn("s", t!("Use their time")).click(|a, _| {
             a.clock_off = None;
@@ -1340,6 +1391,14 @@ fn dock(a: &App, id: &Id) -> El<App> {
             bar(true, "refresh-cw", one(text))
                 .key("old")
                 .kid(btn("s", t!("What’s this?")).click(move |a, c| a.ask(c, Dlg::OldWarble { room: r.clone() }))),
+        );
+    }
+    if a.comes_back(id) {
+        return e.kid(
+            div("cmp row gone")
+                .key("gone")
+                .kid(span("f1 t2").kid(t!("You asked to come back to this room.")))
+                .kid(btn("", t!("Show request")).click(|a, c| a.ask_waiting(c))),
         );
     }
     if let Some(by) = room.and_then(|r| r.out.as_ref()) {

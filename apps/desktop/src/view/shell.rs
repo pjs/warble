@@ -189,6 +189,7 @@ pub fn room(a: &App, id: &Id) -> El<App> {
             span("rt row")
                 .css("gap:6px")
                 .kid(quiet.then(|| ic("bell-off", 14.0)))
+                .kid(a.comes_back(id).then(|| span("spin").css("width:13px;height:13px")))
                 .kid((can && !open).then(|| faces(a, &talkers)))
                 .kid((at > 0).then(|| {
                     let label = if at == 1 { t!("1 mention") } else { t!("{n} mentions", n = at) };
@@ -331,7 +332,13 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
         let answered = c.since.is_some();
         let p = a.person(&c.with);
         let id = dm(&c.with);
-        let sub = if answered { reached(p) } else { t!("Calling") };
+        let lost = answered && (p.lost || a.net != Net::Ok);
+        let sub = match (answered, a.net == Net::Ok) {
+            (false, _) => t!("Calling"),
+            (true, false) => t!("Reconnecting"),
+            (true, true) if p.lost => t!("Can’t reach {name}", name = a.name(&c.with)),
+            _ => reached(p),
+        };
         return Some(
             div("vcard")
                 .kid(
@@ -341,7 +348,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
                         .kid(
                             span("f1")
                                 .kid(span("el b6").css("display:block").kid(p.name.clone()))
-                                .kid(span("sub").kid(sub)),
+                                .kid(span("sub").css_if(lost, "color:var(--warnt)").kid(sub)),
                         ),
                 )
                 .kid(share_button(a))
@@ -719,7 +726,7 @@ fn rail(a: &App) -> Vec<El<App>> {
                 .kid(mine.then(|| rail_people(a, id)).flatten()),
         );
     }
-    if let Some(w) = &a.waiting {
+    if let Some(w) = a.waits_for() {
         let name = w.room.clone();
         list = list.kid(
             button("ri")
@@ -799,7 +806,7 @@ fn rooms(a: &App) -> Vec<El<App>> {
                 .kid(heading(t!("Rooms"), t!("New room"), |a, c| a.ask(c, Dlg::new_room())))
                 .kids(a.rooms.iter().map(|(id, _)| room(a, id)))
                 .kid((a.rooms.is_empty() && a.waiting.is_none()).then(|| hint(t!("Rooms you make or join show here"))));
-            if let Some(w) = &a.waiting {
+            if let Some(w) = a.waits_for() {
                 list = list.kid(
                     button("nr mut")
                         .kid(super::art::room_art(&w.room, &w.art, 20.0))

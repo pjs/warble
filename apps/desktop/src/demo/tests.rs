@@ -741,6 +741,31 @@ fn nobody_answers_a_bot_that_is_gone() {
     }
 }
 
+/// Someone who was removed and asks to come back has one line for the room, which still opens what was sent before.
+#[test]
+fn a_room_that_you_want_back_shows_once() {
+    let mut s = screen("askedback", SIZE, false).unwrap();
+    let spins = |s: &super::Screen| {
+        s.stage
+            .ui
+            .told("Warble", 1.0)
+            .nodes
+            .iter()
+            .filter(|(_, n)| {
+                n.label().is_some_and(|l| l.starts_with("Sunday Builders") || l.starts_with("Waiting to join"))
+            })
+            .count()
+    };
+    let with = spins(&s);
+    s.app.waiting = None;
+    s.show();
+    assert_eq!(with, spins(&s));
+    let mut s = screen("askedback", SIZE, false).unwrap();
+    assert!(s.stage.find("Show request").is_some() && s.stage.find("Delete room").is_none());
+    assert!(s.click("Show request"));
+    assert!(s.stage.find("Stop waiting").is_some());
+}
+
 #[test]
 fn a_screen_reader_hears_all_of_it() {
     let s = screen("main", SIZE, false).unwrap();
@@ -879,7 +904,7 @@ fn menus_have_names() {
 /// What lies behind a dialog can't be pressed, so nobody hears of it either until the dialog is gone.
 #[test]
 fn nothing_behind_a_dialog_is_told() {
-    let mut s = screen("main", SIZE, false).unwrap();
+    let mut s = screen("idle", SIZE, false).unwrap();
     let has = |s: &super::Screen, x: &str| {
         s.stage.ui.told("Warble", 1.0).nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l == x))
     };
@@ -900,7 +925,8 @@ fn marks_alone_arent_sent() {
     let count = sent.clone();
     s.app.core = Some(Rc::new(move |c| *count.borrow_mut() += u32::from(matches!(c, crate::cmd::Cmd::Post { .. }))));
     for (text, n) in [("****", 0), ("> ", 0), ("**a**", 1)] {
-        s.app.draft(text.into());
+        let id = s.app.cur.clone();
+        s.app.chat_mut(&id).draft = text.into();
         let mut c = warble_ui::Cx::default();
         s.app.post(&mut c);
         assert_eq!(*sent.borrow(), n, "{text}");
@@ -1027,6 +1053,39 @@ fn the_mic_test_ends_with_its_page() {
     assert!(a.end_mic_test() && a.mic_test.is_none());
 }
 
+/// Someone pastes a long log, with words in every line that the dictionary doesn't know, and goes on typing.
+#[test]
+fn a_long_text_stays_quick() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let line = "2026-12-31 12:00:00 INFO teh thing went throuhg after 12 ms, and nobody noticed\n";
+    for w in ["teh", "throuhg"] {
+        s.app.spelled.insert(w.into(), Some(vec![]));
+    }
+    s.app.prefs.spelling = true;
+    let id = s.app.cur.clone();
+    s.app.chat_mut(&id).draft = line.repeat(600);
+    s.show();
+    assert!(s.click("[id=composer]"));
+    let write = |s: &mut super::Screen, text: &str| {
+        let start = std::time::Instant::now();
+        s.stage.event(&mut s.app, warble_ui::Event::Text(text.into()));
+        s.show();
+        s.stage.ui.draw(&mut warble_ui::paint::Scene::new(1.0), 1.0);
+        start.elapsed()
+    };
+    let took = write(&mut s, "a");
+    println!("{took:?}");
+    let c = s.app.chat(&id).unwrap();
+    assert!(c.draft.len() == line.len() * 600 + 1 && c.files.is_empty());
+    assert!(took.as_secs_f32() < 1.0, "{took:?}");
+    // What doesn't fit any more goes along as a file, and what was there stays.
+    let took = write(&mut s, &line.repeat(20_000));
+    let c = s.app.chat(&id).unwrap();
+    assert_eq!((c.draft.len(), c.files.len()), (line.len() * 600 + 1, 1));
+    assert_eq!((c.files[0].name.as_str(), c.files[0].size), ("message.txt", line.len() as u64 * 20_000));
+    assert!(took.as_secs_f32() < 5.0, "{took:?}");
+}
+
 /// Return presses the button that a dialog is about. A red one takes a click or the Tab key first.
 #[test]
 fn return_answers_a_dialog() {
@@ -1072,6 +1131,34 @@ fn a_missing_picture_loads_with_a_click() {
     }));
     assert!(s.stage.press_told(&mut s.app, &format!("[aria-label=Download {name}]")));
     assert_eq!(*sent.borrow(), Some((msg, 0)));
+}
+
+/// A picture that is too large to open by itself says so and opens with a click. One that can't be opened can be saved.
+#[test]
+fn a_picture_that_doesnt_show_says_why() {
+    use crate::cmd::Cmd;
+    use crate::model::{Att, Shut};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let shut = |s: &mut super::Screen, why| {
+        let mut name = None;
+        for m in &mut s.app.chat_mut(&s.app.cur.clone()).msgs {
+            if let Some(Att::Picture(f)) = m.files.first_mut() {
+                (f.picture, f.shut) = (None, Some(why));
+                name = Some(f.name.clone());
+            }
+        }
+        s.show();
+        name.unwrap()
+    };
+    let asked = Rc::new(RefCell::new(0));
+    let n = asked.clone();
+    s.app.core = Some(Rc::new(move |x| *n.borrow_mut() += usize::from(matches!(x, Cmd::GetFile { .. }))));
+    let name = shut(&mut s, Shut::Huge);
+    assert!(s.stage.press_told(&mut s.app, &format!("[aria-label=Show {name}]")));
+    assert_eq!(*asked.borrow(), 1);
+    let name = shut(&mut s, Shut::Broken);
+    assert!(s.stage.press_told(&mut s.app, &format!("[aria-label=Save {name}]")));
+    assert_eq!((*asked.borrow(), s.app.choose.len()), (1, 1));
 }
 
 /// A screen reader can't take the same thing twice, and that would end the app.
@@ -1206,6 +1293,44 @@ fn a_full_stream_is_left_alone() {
     s.stage.event(&mut s.app, warble_ui::Event::Move(warble_ui::Point::new(300.0, 300.0)));
     s.show();
     assert_eq!((seen(&s), s.app.still.1), (1.0, false));
+}
+
+/// Whoever opens a chat with more new messages than fit into the window sees how many there are, and one click leads to
+/// the first of them.
+#[test]
+fn the_first_new_message_is_a_click_away() {
+    let mut s = screen("catchup", (1000.0, 600.0), false).unwrap();
+    let id = s.app.cur.clone();
+    let bar = |s: &super::Screen| s.stage.find(".late").is_some();
+    let inside = |s: &super::Screen, what: &str| {
+        let rect = |x: &str| s.stage.find(x).map(|i| s.stage.ui.tree.nodes[i].rect).unwrap();
+        let (r, list) = (rect(what), rect("[id=messages]"));
+        r.y >= list.y && r.bottom() <= list.bottom()
+    };
+    assert!(bar(&s) && !inside(&s, ".new"));
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    assert!(all.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("36 new messages"))));
+    assert!(s.click(".late"));
+    s.show();
+    assert!(!bar(&s) && inside(&s, ".new"));
+    // It doesn't come back on the way down.
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 5000.0), false));
+    s.show();
+    assert!(!bar(&s) && !inside(&s, ".new"));
+
+    // Going up by hand does the same.
+    s.app.chat_mut(&id).missed = 36;
+    s.show();
+    assert!(bar(&s));
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, -5000.0), false));
+    s.show();
+    assert!(!bar(&s) && s.app.chat(&id).unwrap().missed == 0);
+
+    // With enough room, there is nothing to say.
+    let mut s = screen("catchup", (1000.0, 3000.0), false).unwrap();
+    s.show();
+    assert!(!bar(&s) && inside(&s, ".new"));
 }
 
 /// The way back to the newest message is only there while that is out of sight, however it came back.

@@ -69,6 +69,11 @@ pub fn clock(ms: i64) -> String {
     }
 }
 
+/// Eight in the evening, as an example of how to write a time.
+pub fn evening() -> String {
+    if here(|h| h.twelve) { format!("8:00 {}", t!("PM")) } else { "20:00".into() }
+}
+
 /// A day the way files are named, such as `2026-12-28`.
 pub fn file_day(ms: i64) -> String {
     let z = at(ms);

@@ -16,12 +16,14 @@ use zeroize::Zeroizing;
 
 use super::ids::hex;
 use super::pictures::{Key, Pictures, Plain, Size};
-use super::{Join, Live, forget_pasted, pasted_dir};
-use crate::app::{App, Choose};
+use super::{Join, Live, forget_pasted, own_folder, pasted_dir};
+use crate::app::{App, Choose, act};
 use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
 use crate::dialog::Dlg;
 use crate::model::{Filled, Id, Notify, Pending, Portrait, Role, Unsent};
+use crate::os::update::Stop;
 use crate::os::{self, Chosen, Want};
+use crate::view::settings::LATEST;
 use crate::{t, when};
 
 /// What happens to a file once it is here.
@@ -131,19 +133,27 @@ impl Live {
             Cmd::Restart => {
                 let place = a.voice.as_ref().map(|v| (v.room.to_string(), v.side.to_string(), a.clock));
                 let args = if a.hidden { vec!["--quiet".into()] } else { vec![] };
-                if self.system.install(args) {
+                if let Err(why) = self.system.install(args) {
+                    let t = a.toast(match why {
+                        Stop::Full => t!("There isn’t enough free space to install the update"),
+                        Stop::Shut => t!("Warble isn’t allowed to replace itself in its folder"),
+                        Stop::Other => t!("The update couldn’t be installed"),
+                    });
+                    (t.icon, t.bad) = (Some("circle-alert"), true);
+                    if why == Stop::Shut {
+                        t.button = Some((t!("Download it"), act(|a, c| a.browse(c, LATEST))));
+                    }
+                } else {
                     self.kept.rejoin = place;
                     a.leave();
                     a.quit = true;
-                } else {
-                    let t = a.toast(t!("The update couldn’t be installed"));
-                    (t.icon, t.bad) = (Some("circle-alert"), true);
                 }
             }
             Cmd::CheckUpdates => self.system.check_updates(),
             Cmd::FixClock => self.send(Do::TrustFriends(true)),
             Cmd::OpenSystemSettings(which) => os::open_settings(which),
             Cmd::Unattach(p) => forget_pasted(&self.dir, &p),
+            Cmd::AttachText(chat, t) => self.add_text(chat, t),
             Cmd::AddWord(w) => self.add_word(w),
             Cmd::InstallTalkHelper => self.system.install_helper(),
             Cmd::RemoveTalkHelper => self.system.remove_helper(),
@@ -229,6 +239,7 @@ impl Live {
                 self.reading.clone_from(&l);
                 self.send(Do::ReadInvite(l));
             }
+            Cmd::HoldInvite(l) => self.send(Do::HoldInvite(l)),
             Cmd::Join { link, name, face } => {
                 let other = name != a.name(crate::model::ME);
                 let info = self.join.take().filter(|j| j.link == link).and_then(|j| j.info);
@@ -651,6 +662,27 @@ impl Live {
         );
     }
 
+    /// A long text becomes a file, too. If that fails, it goes back into the box.
+    pub fn add_text(&mut self, chat: Id, text: String) {
+        let dir = pasted_dir(&self.dir);
+        self.away(
+            move || {
+                let path = own_folder(&dir).map(|d| d.join("message.txt"));
+                match path.and_then(|p| std::fs::write(&p, &text).map(|()| p)) {
+                    Ok(p) => Ok(p),
+                    Err(e) => Err((text, e)),
+                }
+            },
+            move |l, a, r| match r {
+                Ok(p) => l.add_some(vec![p], 480, Some(chat)),
+                Err((text, e)) => {
+                    log::warn!("a long text couldn't be kept as a file: {e}");
+                    a.chat_mut(&chat).draft.push_str(&text);
+                }
+            },
+        );
+    }
+
     /// A picture that was pasted becomes a file first.
     pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
         let dir = pasted_dir(&self.dir);
@@ -658,9 +690,7 @@ impl Live {
             move || {
                 let img = image::RgbaImage::from_raw(width, height, rgba)?;
                 // A name with the time in it would tell the others in which part of the world this is.
-                let dir = dir.join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random())));
-                std::fs::create_dir_all(&dir).ok()?;
-                let path = dir.join("picture.png");
+                let path = own_folder(&dir).ok()?.join("picture.png");
                 img.save_with_format(&path, image::ImageFormat::Png).ok()?;
                 Some(path)
             },
@@ -676,6 +706,16 @@ impl Live {
 
     fn open_or_show(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize, then: Then) {
         let Some((_, f, have)) = self.file_ref(chat, msg, at) else { return };
+        if then == Then::Show && self.saved.get(&f.id).is_some_and(|p| !p.exists()) {
+            // The button to save it is there again then.
+            self.saved.remove(&f.id);
+            self.kept.saved.remove(&super::ids::hex(&f.id).to_string());
+            self.kept.dirty = true;
+            a.toast(t!("{name} isn’t where you saved it any more. You can save it again.", name = f.name)).icon =
+                Some("circle-alert");
+            let cur = a.cur.clone();
+            return self.show_chat(a, &cur);
+        }
         if have == Have::Here || self.saved.get(&f.id).is_some_and(|p| p.exists()) {
             self.take_out(a, &f, &then, chat);
         } else {

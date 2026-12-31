@@ -43,7 +43,17 @@ enum Do {
     /// The signed list of the release that a friend runs.
     Heard(String, String),
     Notice(String, bool),
-    Install(Vec<String>, SyncSender<bool>),
+    Install(Vec<String>, SyncSender<Result<(), Stop>>),
+}
+
+/// Why an update can't be put in place.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stop {
+    /// The disk is full.
+    Full,
+    /// Warble may not change anything in the folder that it is in.
+    Shut,
+    Other,
 }
 
 pub struct Updater {
@@ -92,10 +102,10 @@ impl Updater {
     }
 
     /// Hands over to the installer, which waits for this program to end and starts the new one with these arguments.
-    pub fn install(&mut self, args: Vec<String>) -> bool {
+    pub fn install(&mut self, args: Vec<String>) -> Result<(), Stop> {
         let (to, from) = sync_channel(1);
         self.say(Do::Install(args, to));
-        from.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+        from.recv_timeout(Duration::from_secs(5)).unwrap_or(Err(Stop::Other))
     }
 }
 
@@ -125,14 +135,8 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
     if !can() {
         return false;
     }
-    let r = open(dir).and_then(|mut b| match b.try_ready() {
-        Some(l) => install(dir, &l, args).map(|()| true),
-        None => Ok(false),
-    });
-    r.unwrap_or_else(|e| {
-        log::warn!("the update can't be installed: {e}");
-        false
-    })
+    let Ok(mut book) = open(dir).inspect_err(|e| log::warn!("updates don't work: {e}")) else { return false };
+    book.try_ready().is_some_and(|l| install(dir, &mut book, &l, args).is_ok())
 }
 
 fn open(dir: &Path) -> Res<Book> {
@@ -206,14 +210,17 @@ impl Work {
                     self.tell_friends();
                 }
                 Ok(Do::Install(args, to)) => {
-                    let ok = self.book.ready().is_some_and(|l| match install(&self.dir, &l, &args) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            log::warn!("the update can't be installed: {e}");
-                            false
-                        }
-                    });
-                    let _ = to.send(ok);
+                    let Some(l) = self.book.ready() else {
+                        let _ = to.send(Err(Stop::Other));
+                        continue;
+                    };
+                    let r = install(&self.dir, &mut self.book, &l, &args);
+                    let _ = to.send(r);
+                    if self.book.ready().is_none() {
+                        // It can still be downloaded by hand, and a whole one may be here in a moment.
+                        self.shown.newer = Some(l.version.to_string());
+                        self.look();
+                    }
                     continue;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -282,6 +289,28 @@ impl Work {
         let notice = self.book.newest_notice().and_then(|t| Some((number(t)?, t.to_owned())));
         let shelf = Shelf { release: self.book.own().map(str::to_owned), notice };
         self.wake.wake(Wake::Do(Box::new(move |l, _| l.has_papers(shelf))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_can_be_changed() {
+        let dir = std::env::temp_dir().join(format!("warble-may-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(may_write(&dir) && std::fs::read_dir(&dir).unwrap().next().is_none());
+        // Whoever may do anything may also write there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+            set(0o500);
+            assert_eq!(may_write(&dir), std::fs::write(dir.join("x"), "").is_ok());
+            set(0o700);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -402,10 +431,52 @@ fn manager(of: Option<Source>, place: Option<VelopackLocatorConfig>) -> Res<Upda
     })
 }
 
+/// The folder that this copy lies in, as one file or one folder of its own.
+fn around() -> Option<PathBuf> {
+    let l = auto_locate_app_manifest(LocationContext::FromCurrentExe).ok()?;
+    #[cfg(target_os = "linux")]
+    let own = l.get_appimage_path();
+    #[cfg(not(target_os = "linux"))]
+    let own = l.get_root_dir();
+    own.parent().map(Path::to_owned)
+}
+
+/// Whether this copy can be replaced where it is. If not, the installer would only find out once Warble has ended, and
+/// start the same version again.
+fn may_replace() -> bool {
+    // Windows has a place for it that belongs to each person.
+    if cfg!(windows) {
+        return true;
+    }
+    around().is_none_or(|p| may_write(&p))
+}
+
+fn may_write(dir: &Path) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+
+    let probe = dir.join(format!(".warble-{}", std::process::id()));
+    let r = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe);
+    if r.is_ok() {
+        let _ = std::fs::remove_file(&probe);
+    }
+    !r.is_err_and(|e| matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem))
+}
+
+/// Whether there is too little space to unpack this package and to put the new version beside the old one.
+fn is_full(package: &Path) -> bool {
+    let need = std::fs::metadata(package).map_or(0, |m| m.len() * 3);
+    let places = [package.parent().map(Path::to_owned), around()];
+    places.into_iter().flatten().any(|p| fs4::available_space(p).is_ok_and(|n| n < need))
+}
+
 /// Downloads a release and checks what comes out of it. Returns false if this copy can't replace itself, as when it was
 /// installed as a `.deb`.
 fn fetch(dir: &Path, f: &Found, web: Net) -> Res<bool> {
     let from = Source { of: f.clone(), web };
+    if !may_replace() {
+        log::info!("this copy isn't updated by itself, because nothing may be changed in its folder");
+        return Ok(false);
+    }
     let (m, packages) = match place(dir).and_then(|(p, to)| Ok((manager(Some(from), p)?, to))) {
         Ok(m) => m,
         Err(e) => {
@@ -428,8 +499,25 @@ fn fetch(dir: &Path, f: &Found, web: Net) -> Res<bool> {
     Ok(true)
 }
 
-/// Checks the package of this release once more and starts the installer, which waits until this program ends.
-fn install(dir: &Path, l: &List, args: &[String]) -> Res {
+/// Starts the installer, which waits until this program ends, unless it is clear already that it can't work. What isn't as
+/// it was signed any more goes away, so that it is downloaded again.
+fn install(dir: &Path, book: &mut Book, l: &List, args: &[String]) -> Result<(), Stop> {
+    let warn = |e: &Box<dyn std::error::Error + Send + Sync>| log::warn!("the update can't be installed: {e}");
+    let found = package(dir, l).inspect_err(warn);
+    let r = match &found {
+        Err(_) => Err(Stop::Other),
+        Ok(_) if !may_replace() => Err(Stop::Shut),
+        Ok((_, path)) if is_full(path) => Err(Stop::Full),
+        Ok((name, _)) => apply(dir, l, name, args).inspect_err(warn).map_err(|_| Stop::Other),
+    };
+    if found.is_err() || r == Err(Stop::Shut) {
+        book.drop_ready();
+    }
+    r
+}
+
+/// The package of this release that was downloaded, which is checked once more.
+fn package(dir: &Path, l: &List) -> Res<(String, PathBuf)> {
     let end = format!("-{}-full.nupkg", kind());
     let start = format!("{}-{}-", super::APP_ID, l.version);
     let (name, file) = l
@@ -437,15 +525,21 @@ fn install(dir: &Path, l: &List, args: &[String]) -> Res {
         .iter()
         .find(|(n, _)| n.starts_with(&start) && n.ends_with(&end))
         .ok_or("the release has nothing for this computer")?;
-    let (place, packages) = place(dir)?;
-    file.is(&packages.join(name))?;
+    let path = place(dir)?.1.join(name);
+    file.is(&path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&path);
+    })?;
+    Ok((name.clone(), path))
+}
+
+fn apply(dir: &Path, l: &List, name: &str, args: &[String]) -> Res {
     let asset = VelopackAsset {
         PackageId: super::APP_ID.into(),
         Version: l.version.to_string(),
         Type: "Full".into(),
-        FileName: name.clone(),
+        FileName: name.to_owned(),
         ..VelopackAsset::default()
     };
-    manager(None, place)?.wait_exit_then_apply_updates(&asset, true, true, args)?;
+    manager(None, place(dir)?.0)?.wait_exit_then_apply_updates(&asset, true, true, args)?;
     Ok(())
 }

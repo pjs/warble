@@ -29,6 +29,24 @@ fn after<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     (whole && start.to_lowercase() == name).then(|| rest.trim())
 }
 
+/// The longest text that a box for messages takes. More would make typing slow.
+pub const LONGEST: usize = 50_000;
+
+/// What is left of a text that got too long, and what goes along as a file: whatever came last, if that was a lot at once,
+/// and otherwise all of it.
+fn split_long(was: &str, now: &str) -> (String, String) {
+    let same = was.chars().zip(now.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum::<usize>();
+    let (w, n) = (&was[same..], &now[same..]);
+    let back = w.chars().rev().zip(n.chars().rev()).take_while(|(a, b)| a == b);
+    let end = back.map(|(a, _)| a.len_utf8()).sum::<usize>();
+    let new = &n[..n.len() - end];
+    if new.len() > 1000 && now.len() - new.len() <= LONGEST {
+        (format!("{}{}", &now[..same], &n[n.len() - end..]), new.to_owned())
+    } else {
+        (String::new(), now.to_owned())
+    }
+}
+
 impl App {
     // ---- writing ----
 
@@ -57,6 +75,17 @@ impl App {
             if let Some((bot, x)) = known.filter(|_| !longer) {
                 return self.pick_command(c, &bot, &x, None);
             }
+        }
+        if c.text.len() > LONGEST {
+            let was = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
+            let (rest, long) = split_long(&was, &c.text);
+            let text = long.clone();
+            if !self.send(Cmd::AttachText(id.clone(), long)) {
+                let f = Pending { name: "message.txt".into(), size: text.len() as u64, path: "".into(), picture: None };
+                self.attach(&id, vec![f]);
+            }
+            self.toast(t!("Long text is sent as a file")).icon = Some("file-text");
+            return self.draft(rest);
         }
         self.draft(c.text.clone());
     }
@@ -290,7 +319,8 @@ impl App {
         self.draft(String::new());
         self.caret = 0;
         self.sel = false;
-        self.far = 0;
+        (self.far, self.below) = (0, 0);
+        self.chat_mut(&id).missed = 0;
         self.newest(&id);
         c.focus("composer");
         c.ask(Ask::ScrollEnd("messages".into()));
@@ -608,6 +638,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_text_is_split() {
+        let (a, b) = ("é".repeat(10), "log\n".repeat(20_000));
+        assert_eq!(split_long(&a, &format!("{a}{b}")), (a.clone(), b.clone()));
+        assert_eq!(split_long("xy", &format!("x{b}y")), ("xy".into(), b.clone()));
+        assert_eq!(split_long("", &b), (String::new(), b.clone()));
+        // It got there a little at a time.
+        assert_eq!(split_long(&b, &format!("{b}a")), (String::new(), format!("{b}a")));
+        assert_eq!(split_long(&format!("a{b}"), &b), (String::new(), b));
+    }
 
     #[test]
     fn names_of_more_than_one_word() {

@@ -132,7 +132,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
                 })
         }
         Kind::When => {
-            let hint = if f.hint.is_empty() { t!("Tomorrow, 20:00") } else { f.hint.clone() };
+            let hint = if f.hint.is_empty() { t!("Tomorrow, {time}", time = when::evening()) } else { f.hint.clone() };
             input("in", v, hint)
                 .cls_if(bad, "bad")
                 .attr("id", id)
@@ -149,7 +149,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     };
     let limits = match f.kind {
         Kind::Number { min, max } if bad => Some(div("hint badt bfe").kid(t!("{min} to {max}", min = min, max = max))),
-        Kind::When if bad => Some(div("hint badt bfe").kid(t!("Such as tomorrow, 20:00"))),
+        Kind::When if bad => Some(div("hint badt bfe").kid(t!("Such as tomorrow, {time}", time = when::evening()))),
         _ => None,
     };
     div("bf")

@@ -358,6 +358,46 @@ fn a_call_turned_down_on_another_device() {
     assert!(!calls(&laptop).iter().any(|n| matches!(n, Notice::Call { .. } | Notice::HungUp { .. })));
 }
 
+/// A call between two goes on when one of them takes it over on another device, and it is over soon after that device was
+/// taken off.
+#[test]
+fn a_call_moves_to_another_device() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let (a, b) = (alice.id(), bob.id());
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it knows Alice", |p| p.people.get(&a).is_some_and(|a| a.online));
+    alice.until("Bob is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    alice.send(Cmd::Call(b));
+    for p in [&mut bob, &mut laptop] {
+        p.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+    }
+    bob.send(Cmd::PickUp { who: a, yes: true });
+    bob.hear("Bob is in", |e| matches!(e, Event::InCall(Some(_))).then_some(()));
+    laptop.hear("it rings no more", |e| matches!(e, Event::Ringing { on: false, .. }).then_some(()));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    alice.see();
+    laptop.send(Cmd::Call(a));
+    laptop.hear("it is in", |e| matches!(e, Event::InCall(Some(_))).then_some(()));
+    bob.hear("the first device hears where the call is now", |e| matches!(e, Event::InCallOn(_)).then_some(()));
+    bob.hear("it isn't here any more", |e| matches!(e, Event::InCall(None)).then_some(()));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let over = |e: &Event| matches!(e, Event::InCall(None) | Event::Ringing { on: true, .. });
+    for p in [&mut alice, &mut laptop] {
+        p.see();
+        assert!(!p.rest.iter().any(over), "{} is still in the call", p.name);
+    }
+    let gone = laptop.me.as_ref().unwrap().devices.iter().find(|d| d.name == "Laptop's PC").unwrap().id;
+    let start = std::time::Instant::now();
+    bob.send(Cmd::RemoveDevice(gone));
+    alice.hear("nobody is left in it", |e| matches!(e, Event::InCall(None)).then_some(()));
+    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+}
+
 /// A device that only shows a stream isn't in the way of the one that someone talks on.
 #[test]
 fn watching_on_one_device_and_talking_on_another() {

@@ -193,6 +193,13 @@ fn dial(
         .kid(span("num t2").css(format!("flex:none;width:{wide}px;text-align:right;white-space:nowrap")).kid(shown))
 }
 
+/// Where the newest version is. A nightly is never called the latest one there.
+pub const LATEST: &str = if crate::os::DEV {
+    "https://github.com/pjs/warble/releases"
+} else {
+    "https://github.com/pjs/warble/releases/latest"
+};
+
 fn web(label: String, url: &'static str) -> El<App> {
     btn_i("", "external-link", label).click(move |a, c| a.browse(c, url))
 }
@@ -347,7 +354,7 @@ fn my_bots(a: &App) -> El<App> {
         } else if b.fresh {
             t!("New. Turn it on to pick its rooms.")
         } else if let Some(why) = &b.broken {
-            t!("Stopped: {why}", why = why)
+            t!("Stopped. {why}", why = why)
         } else {
             let host = if b.host.is_empty() { t!("This {pc}", pc = pc) } else { b.host.clone() };
             let place = match b.rooms.as_slice() {
@@ -531,7 +538,6 @@ fn general(a: &App) -> El<App> {
             web(t!("Download it"), LATEST),
         )
     });
-    const LATEST: &str = "https://github.com/pjs/warble/releases/latest";
     let here = t!("Warble {version} beta", version = VERSION);
     let (title, about, end) = match &a.update.ready {
         _ if a.update.own => (here, t!("This copy doesn’t update by itself."), span("")),
@@ -1157,8 +1163,11 @@ fn keys(a: &App) -> El<App> {
     };
     match a.os {
         Os::Mac => hint += &format!(" {}", t!("The first time, macOS asks you to allow it.")),
-        Os::Linux => hint += &format!(" {}", t!("Your desktop may ask you to allow it.")),
-        Os::Windows => {}
+        // Where the desktop hasn't allowed them yet, the row above says so.
+        Os::Linux if a.desk_keys.is_none() || crate::os::may_ask(&a.prefs) => {
+            hint += &format!(" {}", t!("Your desktop may ask you to allow it."))
+        }
+        Os::Linux | Os::Windows => {}
     }
     page(t!("Shortcuts"))
         .head(t!("Work in any app, even in games"))

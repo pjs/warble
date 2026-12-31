@@ -17,7 +17,7 @@ use warble_voice::Sound;
 use super::{Join, Live, door};
 
 use crate::app::{App, ClockOff, Net, Used, View, Waiting, act, dm};
-use crate::cmd::Picked;
+use crate::cmd::{Cmd, Picked};
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};
 use crate::os::{self, Look, Note};
@@ -170,13 +170,15 @@ impl Live {
                     Err(why) => {
                         let expired = why.contains("expired");
                         a.bad_invite(if expired {
-                            t!("This invite has expired. Ask for a new one.")
+                            let pc = a.os.pc();
+                            t!("This invite has expired. Ask for a new one. If that doesn’t work either, check your {pc}’s date.", pc = pc)
                         } else {
                             t!("That isn’t a Warble invite.")
                         });
                     }
                 }
             }
+            Event::Invited(l) => self.link = self.link.take().or(Some(l)),
             Event::DmInfo(r) => self.on_dm_info(a, r),
             Event::Joining(j) => self.on_joining(a, j),
             Event::InviteLink { room, link, history, .. } => {
@@ -611,9 +613,10 @@ impl Live {
             (t.icon, t.until) = (Some("link"), None);
         };
         match j {
-            Joining::Looking(room) => {
+            Joining::Looking { room, name: called } => {
                 a.waiting = Some(Waiting {
-                    room: if name.is_empty() { room } else { name },
+                    room: if name.is_empty() { called } else { name },
+                    id: self.ids.chat(&room),
                     art: Art::Letter,
                     names: vec![],
                     admin: false,
@@ -627,8 +630,11 @@ impl Live {
                 }
             }
             Joining::Waiting { names, since } => {
+                let known = info.as_ref().map(|i| self.ids.chat(&i.room));
+                let id = known.or(a.waiting.as_ref().map(|w| w.id.clone())).unwrap_or_default();
                 a.waiting = Some(Waiting {
                     room: name.clone(),
+                    id,
                     art: Art::Letter,
                     names,
                     admin: true,
@@ -1014,6 +1020,10 @@ impl Live {
                 if l.ends_with(crate::links::NOTICE) {
                     self.open_notice(a, l.into());
                 } else if !l.is_empty() {
+                    if a.view == View::Setup && crate::links::find(&l).is_some() {
+                        // The setup may be left for later.
+                        a.send(Cmd::HoldInvite(Some(l.clone())));
+                    }
                     self.link = Some(l);
                 }
             }

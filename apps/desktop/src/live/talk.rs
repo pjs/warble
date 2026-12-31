@@ -538,10 +538,10 @@ impl Live {
             changed |= p.talk != on;
             p.talk = on;
         }
-        // People in other parts of the room can be heard, too.
+        // People in other parts of the room can be heard, too, and those who talk to the whole room always are.
         let beside: Vec<Id> = self.said.under.iter().flat_map(|u| &u.0).map(|h| self.ids.person(h)).collect();
         for u in beside {
-            let on = a.prefs.under && self.ids.hash(&u).is_some_and(|h| talking.contains(&h));
+            let on = self.ids.hash(&u).is_some_and(|h| talking.contains(&h));
             let p = a.edit(&u);
             changed |= p.talk != on;
             p.talk = on;

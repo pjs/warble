@@ -26,6 +26,18 @@ const SLOWED: (i64, usize) = (600_000, 500);
 /// How long a message waits for this device to be let into its room.
 const LET_IN: Duration = Duration::from_secs(30);
 
+/// Whether nobody would see anything of this text.
+pub fn is_blank(text: &str) -> bool {
+    let unseen = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180e}' | '\u{200b}'..='\u{200f}')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+            || matches!(c, '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    text.chars().all(unseen)
+}
+
 /// The text of a message without what could confuse the eye.
 pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
@@ -141,8 +153,11 @@ impl Node {
         };
         let was = text.clone();
         let mut text = tidy(text.trim_end()).trim_start_matches('\n').to_owned();
-        if text.is_empty() && files.is_empty() {
-            return Ok(());
+        if is_blank(&text) {
+            if files.is_empty() {
+                return Ok(());
+            }
+            text.clear();
         }
         let mut long = None;
         if text.chars().count() > TEXT {
@@ -567,7 +582,7 @@ impl Node {
             let bar = late.first().map(|o| (late.len() as u32, from, o.hash));
             let first_new = new.iter().find(|o| mark.is_none_or(|m| o.link.at > m)).unwrap_or(first).hash;
             if let Some(p) = self.places.get_mut(&room) {
-                (p.new, p.late) = (Some(first_new), bar);
+                (p.new, p.late) = (Some((first_new, (new.len() - late.len()) as u32)), bar);
             }
             for id in self.directs_beside(&room) {
                 let n = self.places[&id].room.n;
@@ -763,13 +778,22 @@ impl Node {
         let lines: Vec<(Hash, i64)> = self.store.get(&lines(room))?.unwrap_or_default();
         let ahead: Vec<(i64, i64)> =
             ops.iter().map(|o| (o.link.at.ms, o.link.said())).filter(|(at, said)| at > said).collect();
-        for e in &p.room.list().events {
-            let came = || lines.iter().find(|(id, _)| *id == e.id).map_or(e.said, |l| l.1);
-            let at = if ahead.is_empty() { e.time } else { line_at(e.time, came().min(e.said), &ahead) };
+        let events = &p.room.list().events;
+        // Nothing comes before the room was made, whatever the clocks said then.
+        let start = events.iter().map(|e| e.time).chain(ops.first().map(|o| o.link.at.ms)).min().unwrap_or(0);
+        for e in events {
+            // One that was dated later than it came here is where it came.
+            let early = lines.iter().find(|(id, _)| *id == e.id).map(|l| l.1);
+            let came = early.unwrap_or(e.said);
+            let at = match &e.did {
+                Did::Made { .. } if more => continue,
+                Did::Made { .. } if e.time > start => start - 1,
+                _ => line_at(early.map_or(e.time, |c| c.min(e.said)), came.min(e.said), &ahead),
+            };
             if (first..=last).contains(&at)
                 && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
-                let time = came().min(self.now);
+                let time = came.min(self.now);
                 v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, at) });
             }
         }
@@ -1083,6 +1107,16 @@ mod tests {
         assert!(!names("me@alice", "Alice"));
         assert!(!names("Alice", "Alice"));
         assert!(!names("@", ""));
+    }
+
+    #[test]
+    fn nothing_to_see_is_blank() {
+        for t in ["", " \n\t", "\u{200b}\u{200d}", "\u{2800} \u{3164}", "\u{feff}\u{fe0f}", "\u{ad}\u{2060}"] {
+            assert!(is_blank(t), "{t:?}");
+        }
+        for t in ["a", "\u{200b}a", "👩\u{200d}🚀", "❤\u{fe0f}", ".", "\u{301}"] {
+            assert!(!is_blank(t), "{t:?}");
+        }
     }
 
     #[test]
