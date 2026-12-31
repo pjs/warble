@@ -379,6 +379,9 @@ fn whoever_waits_gets_in_with_an_invite_that_is_off() {
     bob.send(Cmd::Join { link: link.clone(), name: None });
     alice.until("he asks", asks);
     let mut bob = bob.again();
+    bob.hear("he knows that he asked", |e| {
+        matches!(e, Event::Joining(Joining::Looking { asked: true, .. })).then_some(())
+    });
     waits(&mut bob);
     bob.send(Cmd::StopJoining);
     alice.until("he changed his mind", |p| !asks(p));
@@ -882,7 +885,7 @@ fn leaving_before_the_door_answers() {
     // Whichever was faster, the window hears each time that nothing is going on any more.
     bob.until("every way in has ended", |p| {
         let count = |f: fn(&Joining) -> bool| p.rest.iter().filter(|e| matches!(e, Event::Joining(j) if f(j))).count();
-        count(|j| matches!(j, Joining::Looking(_))) == count(|j| matches!(j, Joining::In(_) | Joining::Left))
+        count(|j| matches!(j, Joining::Looking { .. })) == count(|j| matches!(j, Joining::In(_) | Joining::Left))
     });
 }
 

@@ -682,8 +682,12 @@ pub struct DmInfo {
 /// How far joining a room has come.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Joining {
-    /// The doors to a room of this name are being tried.
-    Looking(String),
+    /// The doors to a room are being tried.
+    Looking {
+        name: String,
+        /// They have asked to come in before, and nobody has decided yet as far as they know.
+        asked: bool,
+    },
     /// Someone is there, but their Warble and this one don't understand each other. It goes on looking.
     Strange,
     /// One of these has to let them in.
