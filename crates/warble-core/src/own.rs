@@ -333,9 +333,10 @@ impl Node {
 
     /// Whoever is away while this device changes its address, or `all` of its keys, knows only the old ones. This device
     /// keeps those, together with the ones from before, until each of them has heard of the new ones, and calls them with
-    /// the old ones until then.
+    /// the old ones until then. Devices that `who` leaves out aren't called with any old keys from now on.
     pub fn formers_with(&self, all: bool, who: impl Fn(&Known) -> bool) -> Vec<Before> {
         let mut list = self.formers();
+        list.iter_mut().for_each(|f| f.who.retain(|d| self.known.get(d).is_some_and(&who)));
         let who = self.known.iter().filter(|(_, k)| k.dial && who(k)).map(|(d, _)| *d).collect();
         let device = all.then(|| (self.me.device, self.account.device.clone()));
         list.push(Before { secret: self.account.address, device, at: self.now, who });
@@ -343,12 +344,29 @@ impl Node {
     }
 
     fn formers(&self) -> Vec<Before> {
-        self.store.get(FORMER).ok().flatten().unwrap_or_default()
+        let all: Vec<Before> = self.store.get(FORMER).ok().flatten().unwrap_or_default();
+        // The oldest come first, and each needs what comes after it.
+        let over = |f: &Before| f.who.is_empty() || self.now - f.at >= 30 * 86_400_000;
+        all.into_iter().skip_while(over).collect()
+    }
+
+    fn keep_formers(&self, all: &Vec<Before>) -> Res {
+        if all.is_empty() {
+            self.store.unset(FORMER)?;
+        } else {
+            self.store.set(FORMER, all)?;
+        }
+        Ok(())
+    }
+
+    /// Lets go of old keys that nobody needs any more, or that are too old.
+    pub fn tidy_formers(&self) -> Res {
+        if self.store.get::<Vec<Before>>(FORMER)?.is_some() { self.keep_formers(&self.formers()) } else { Ok(()) }
     }
 
     /// The devices that may not know the keys of this one, each with those that they do know.
     pub fn former(&self) -> HashMap<Hash, Former> {
-        let all: Vec<_> = self.formers().into_iter().filter(|f| self.now - f.at < 30 * 86_400_000).collect();
+        let all = self.formers();
         // Someone who was away through more than one change knows the first of them. A device that only had another address
         // then was still what it was until the next time that all of its keys changed.
         let mut out = HashMap::new();
@@ -371,12 +389,8 @@ impl Node {
             return Ok(());
         }
         all.iter_mut().for_each(|f| f.who.retain(|d| d != device));
-        all.retain(|f| !f.who.is_empty() && self.now - f.at < 30 * 86_400_000);
-        if all.is_empty() {
-            self.store.unset(FORMER)?
-        } else {
-            self.store.set(FORMER, &all)?
-        }
+        self.keep_formers(&all)?;
+        self.tidy_formers()?;
         self.net.set_former(&self.former());
         Ok(())
     }

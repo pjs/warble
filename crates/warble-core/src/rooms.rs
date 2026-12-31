@@ -647,6 +647,9 @@ impl Node {
         if let Err(e) = self.forget_ways_back() {
             tracing::warn!("old addresses stay for now: {e}");
         }
+        if let Err(e) = self.tidy_formers() {
+            tracing::warn!("old keys stay for now: {e}");
+        }
         // This device may have heard that it was removed, but not have got around to it.
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             if self.heed_removals(&id).unwrap_or(false) {
