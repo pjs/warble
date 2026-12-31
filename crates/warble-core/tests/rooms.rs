@@ -8,6 +8,7 @@ use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, Room
 use warble_core::links::RoomLink;
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
+use warble_net::pretend::set_delay;
 use warble_sync::log::{FileKind, What};
 use warble_sync::members::Role;
 use warble_sync::store::{OpKind, Store};
@@ -840,9 +841,16 @@ fn a_room_where_nothing_happens_rests() {
     for p in [&mut alice, &mut bob] {
         p.see();
     }
-    std::thread::sleep(std::time::Duration::from_secs(12));
+    std::thread::sleep(std::time::Duration::from_secs(9));
+    // Only the time it takes to the other one changes by itself.
+    let device = |p: &Pc| p.me.as_ref().unwrap().device;
+    set_delay(device(&alice), device(&bob), std::time::Duration::from_millis(80));
+    std::thread::sleep(std::time::Duration::from_secs(3));
     for p in [&mut alice, &mut bob] {
-        assert_eq!(p.see(), [""; 0], "what {} shows anew", p.name);
+        let mut all = p.see();
+        assert!(all.contains(&common::DELAY));
+        all.retain(|e| *e != common::DELAY);
+        assert_eq!(all, [""; 0], "what {} shows anew", p.name);
     }
     bob.say(room, "still here");
     alice.reads(room, "still here");
