@@ -1147,6 +1147,9 @@ impl Node {
         if self.ticks.is_multiple_of(6000) {
             self.note_seen();
         }
+        if self.ticks.is_multiple_of(40) {
+            self.say_who_is_about();
+        }
         let cx = cx!(self);
         for p in self.places.values_mut() {
             // One that couldn't store something doesn't try again and again.

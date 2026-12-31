@@ -3,12 +3,12 @@
 
 //! Keeping a link to every device it is told about.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
@@ -238,6 +238,15 @@ const REMIND: Duration = Duration::from_secs(24 * 60 * 60);
 const CALL_BACK: Duration = Duration::from_secs(60);
 /// How many devices are called under an old address key at once.
 const FORMER: usize = 4;
+
+/// How long it takes at most until someone is called again who has just been here, or is with others now.
+const SOON: f32 = 120.0;
+/// Two devices that didn't find each other for a while try it again at the same moment, this often.
+const MEET: u64 = 5 * 60_000;
+/// Whoever looks for many tries each of them less often, down to this.
+const RARELY: u64 = MEET << 4;
+/// How long there is for each of those who are away.
+const EACH: u64 = 30_000;
 
 /// Packets that take this much longer than usual wait somewhere behind many others.
 const JAMMED: Duration = Duration::from_millis(400);
@@ -588,7 +597,22 @@ struct State {
     /// When each of them was last dialed, and when someone last said that they are back.
     dialed: HashMap<[u8; 32], Instant>,
     back: HashMap<[u8; 32], Instant>,
+    /// The devices that others have links to.
+    about: HashSet<Hash>,
     outer: Outer,
+}
+
+/// How long it is until two devices call each other the next time, if this one looks for so many who are away.
+///
+/// Both work out the same moment, also if one of them looks for more than the other. Behind two routers that let nobody in
+/// it only works for both at once, and nothing else may tell them when the other one is there.
+fn until_meeting(now: Duration, one: &[u8; 32], other: &[u8; 32], away: usize) -> Duration {
+    let every = (0..4).map(|n| MEET << n).find(|e| away as u64 * EACH <= *e).unwrap_or(RARELY);
+    let number = |a: &[u8; 32]| a.iter().take(8).fold(0u64, |n, b| n << 8 | u64::from(*b));
+    let at = (number(one) ^ number(other)) % RARELY;
+    // A clock that is a little early must not make it two calls.
+    let first = now.as_millis() as u64 + 2000;
+    Duration::from_millis(2000 + (at % every + every - first % every) % every)
 }
 
 /// The addresses of this device behind its router.
@@ -946,6 +970,34 @@ impl Net {
         }
     }
 
+    /// Says which devices others have links to now. This one tries them at once and goes on trying, and doesn't call those
+    /// often who aren't there for anyone.
+    pub fn set_about(&self, about: HashSet<Hash>) {
+        let mut s = self.state();
+        let new = |p: &&Peer| about.contains(&p.device) && !s.about.contains(&p.device);
+        for p in s.peers.values().filter(new).filter(|p| !s.links.contains_key(&p.device)) {
+            if let Some((_, wake)) = s.dials.get(&p.address) {
+                wake.notify_one();
+            }
+        }
+        s.about = about;
+    }
+
+    /// How long to wait after so many seconds, if someone didn't answer again.
+    fn pause(&self, peer: &Peer, wait: f32) -> Duration {
+        let s = self.state();
+        let is_away = |p: &&Peer| p.dial && !s.links.contains_key(&p.device) && !s.about.contains(&p.device);
+        let away = s.peers.values().filter(is_away).count();
+        let is_about = s.about.contains(&peer.device);
+        // Calling many who aren't there takes the line from those who are.
+        let long = if is_about { SOON } else { (5.0 * SOON / away.max(1) as f32).clamp(2.0, SOON) };
+        if is_about || wait < long {
+            return Duration::from_secs_f32(wait);
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        until_meeting(now, &self.0.address, &peer.address, away)
+    }
+
     fn hint_at(&self, s: &mut State, address: [u8; 32], at: Here) {
         at.relays.iter().for_each(|r| self.0.pins.add(r));
         let old = s.hints.entry(address).or_default();
@@ -1199,8 +1251,8 @@ impl Net {
             if self.link(&peer.device).is_some() || self.call_as_before(peer.address).await {
                 continue;
             }
-            wait = (wait * 1.7).clamp(1.0, 120.0);
-            if timeout(Duration::from_secs_f32(wait), wake.notified()).await.is_ok() {
+            wait = (wait * 1.7).clamp(1.0, SOON);
+            if timeout(self.pause(&peer, wait), wake.notified()).await.is_ok() {
                 wait = 0.0;
             }
         }
@@ -1604,6 +1656,25 @@ mod tests {
         assert!(look(&mut l, 5000, 4, 0, 25));
     }
 
+    #[test]
+    fn two_call_each_other_at_once() {
+        let (a, b) = ([7; 32], [200; 32]);
+        let now = Duration::from_secs(1_800_000_000);
+        // With few they meet often, with many rarely, and each of the rare times is one of the others, too.
+        let mut last = Duration::ZERO;
+        for (away, minutes) in [(1, 5), (10, 5), (11, 10), (40, 20), (80, 40), (81, 80), (500, 80)] {
+            let next = until_meeting(now, &a, &b, away);
+            assert!(next >= last && next <= Duration::from_secs(minutes * 60 + 2), "{away}");
+            assert_eq!(until_meeting(now + next - Duration::from_secs(9), &b, &a, 1), Duration::from_secs(9));
+            let again = until_meeting(now + next, &a, &b, away);
+            assert_eq!(again, Duration::from_secs(minutes * 60));
+            last = next;
+        }
+        // Not everyone is called at the same time.
+        let all: BTreeSet<_> = (0..99).map(|n| until_meeting(now, &a, &[n; 32], 99).as_secs() / 60).collect();
+        assert!(all.len() > 40, "{}", all.len());
+    }
+
     struct Dev {
         net: Net,
         inc: Incoming,
@@ -1634,6 +1705,27 @@ mod tests {
         async fn link(&mut self) -> Link {
             self.next(|e| if let Event::Up(l) = e { Some(l) } else { None }).await
         }
+    }
+
+    /// Someone who is away is called rarely if many are, but at once when others see them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_who_is_with_others_is_called_at_once() {
+        let (mut a, b) = (dev().await, dev().await);
+        let away = |_| Peer {
+            device: Hash(warble_crypto::random()),
+            address: crate::address_of(&warble_crypto::random()),
+            ..b.peer.clone()
+        };
+        a.net.set_peers((0..300).map(away).chain([b.peer.clone()]).collect());
+        let port = b.net.port();
+        a.net.hint(&b.peer.device, Here { direct: vec![([127, 0, 0, 1], port).into()], relays: vec![] });
+        // B doesn't know A yet, and doesn't call later either.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        b.net.set_peers(vec![Peer { dial: false, ..a.peer.clone() }]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(a.net.links().is_empty(), "A doesn't call any more for now");
+        a.net.set_about([b.peer.device].into());
+        assert_eq!(timeout(Duration::from_secs(3), a.link()).await.expect("at once").device(), b.peer.device);
     }
 
     /// Whoever was removed can't learn where a device is by calling it through a relay. They still hear that they are out,
