@@ -433,6 +433,9 @@ impl Node {
             if i.off.is_some() && !public && !warble_net::is_address(&set) {
                 continue;
             }
+            if k.contacts.iter().all(|c| c.device != self.me.device) {
+                continue;
+            }
             // Only the inviter's own door shows where it is.
             let direct = i.by == self.me.id && i.off.is_none();
             let id = i.card.id();
@@ -483,11 +486,13 @@ impl Node {
         Ok(())
     }
 
-    /// Whether someone has come with an invite who waits to be let in, or who may not know yet that they are in.
+    /// Whether someone has come with an invite who waits to be let in, or who may not know yet that they are in or that
+    /// they were turned away.
     fn is_awaited(&self, room: &Hash, invite: &Hash) -> bool {
         let Some(p) = self.places.get(room) else { return false };
         let l = p.room.list();
-        l.waiting.values().any(|w| w.member.invite == Some(*invite))
+        l.invites.get(invite).is_some_and(|i| i.turned_away)
+            || l.waiting.values().any(|w| w.member.invite == Some(*invite))
             || l.members.iter().any(|(who, m)| m.invite == Some(*invite) && !p.room.has_keys(who))
     }
 

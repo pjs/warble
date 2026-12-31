@@ -382,6 +382,8 @@ pub struct Invite {
     pub used: u32,
     /// The change that turned it off.
     pub off: Option<Hash>,
+    /// Someone who came with it was turned away, and may not have heard that yet.
+    pub turned_away: bool,
 }
 
 impl Invite {
@@ -1552,7 +1554,14 @@ impl Members {
             if let Act::Invite(card) = &c.act
                 && (dropped.contains(h) || l.waiting.contains_key(&me))
             {
-                let invite = Invite { card: card.clone(), by: me, made: c.time, used: 0, off: Some(Hash::ZERO) };
+                let invite = Invite {
+                    card: card.clone(),
+                    by: me,
+                    made: c.time,
+                    used: 0,
+                    off: Some(Hash::ZERO),
+                    turned_away: false,
+                };
                 l.invites.entry(card.id()).or_insert(invite);
             }
             return Err("only members may do that");
@@ -1566,6 +1575,9 @@ impl Members {
                 may(runs)?;
                 let w = l.waiting.remove(who).ok_or("nobody is waiting")?;
                 if !yes {
+                    if let Some(i) = w.member.invite.and_then(|i| l.invites.get_mut(&i)) {
+                        i.turned_away = true;
+                    }
                     return Ok(Some(Did::TurnedAway { who: *who, by: me }));
                 }
                 if l.is_full() {
@@ -1671,7 +1683,7 @@ impl Members {
                 card.history &= l.settings.history;
                 card.once |= card.history;
                 may(card.until > c.time && !l.invites.contains_key(&i.id()))?;
-                l.invites.insert(i.id(), Invite { card, by: me, made: c.time, used: 0, off: None });
+                l.invites.insert(i.id(), Invite { card, by: me, made: c.time, used: 0, off: None, turned_away: false });
                 Ok(None)
             }
             Act::TurnOff(id) => {

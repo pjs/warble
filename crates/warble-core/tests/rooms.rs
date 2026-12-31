@@ -403,6 +403,17 @@ fn doors_of_spent_invites() {
     common::log();
     let mut alice = Pc::person("Alice");
     let room = alice.make_room("Lounge");
+    // Dora was turned away while she was offline.
+    alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
+    alice.until("it is set", |p| p.rooms[&room].settings.approve);
+    let dora = Pc::person("Dora");
+    dora.send(Cmd::Join { link: alice.invite(room, true), name: None });
+    alice.until("she asks", |p| !p.rooms[&room].waiting.is_empty());
+    let dora = dora.off();
+    alice.send(Cmd::LetIn { room, who: alice.rooms[&room].waiting[0].0, yes: false });
+    alice.send(Cmd::Room { room, what: RoomSet::Approve(false) });
+    alice.until("it is set", |p| p.rooms[&room].waiting.is_empty() && !p.rooms[&room].settings.approve);
+
     let good = alice.invite(room, false);
     let mut spent = vec![];
     for i in 0..5 {
@@ -429,6 +440,8 @@ fn doors_of_spent_invites() {
     assert!(!bob.rest.iter().any(|e| matches!(e, Event::Joining(Joining::Off))), "its door is shut");
     bob.send(Cmd::StopJoining);
     bob.join(&good);
+    let mut dora = Pc::at(&dora.0, dora.1);
+    dora.hear("she was turned away", |e| matches!(e, Event::Joining(Joining::Off)).then_some(()));
 }
 
 #[test]
