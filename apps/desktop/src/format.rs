@@ -34,6 +34,20 @@ impl Piece {
     }
 }
 
+/// What the buttons above the message box put around a text.
+pub const BOLD: (&str, &str) = ("**", "**");
+pub const ITALIC: (&str, &str) = ("*", "*");
+pub const STRIKE: (&str, &str) = ("~~", "~~");
+pub const QUOTE: (&str, &str) = ("> ", "");
+pub const CODE: (&str, &str) = ("`", "`");
+pub const CODES: (&str, &str) = ("```\n", "\n```");
+
+/// Whether nothing was written yet, or one of the buttons was pressed and nothing was written between its marks.
+pub fn is_empty(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || [BOLD, ITALIC, STRIKE, QUOTE, CODE, CODES].iter().any(|(a, b)| t == format!("{a}{b}").trim())
+}
+
 /// Puts marks around a part of a text, or takes them away if they are there. Without a second one, the first marks a whole
 /// line. Gives the new text, and where the part is in it.
 pub fn mark(text: &str, r: Range<usize>, a: &str, b: &str) -> (String, Range<usize>) {
@@ -309,6 +323,15 @@ mod tests {
 
     fn cut(text: &str) -> Vec<(&str, Piece)> {
         pieces(text, &["Carol".into(), "Carol Ann".into()]).into_iter().map(|(r, p)| (&text[r], p)).collect()
+    }
+
+    #[test]
+    fn marks_alone_are_nothing() {
+        for (a, b) in [BOLD, ITALIC, STRIKE, QUOTE, CODE, CODES] {
+            assert!(is_empty(&mark("", 0..0, a, b).0));
+            assert!(!is_empty(&mark("a", 0..1, a, b).0));
+        }
+        assert!(is_empty(" \n") && !is_empty("*") && !is_empty("~"));
     }
 
     #[test]

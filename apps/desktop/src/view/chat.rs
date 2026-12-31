@@ -1576,12 +1576,12 @@ fn composer(a: &App, id: &Id) -> El<App> {
             .key("tools")
             .role("toolbar")
             .label(t!("Formatting"))
-            .kid(tool("bold", t!("Bold"), Some("Ctrl+B"), ("**", "**")))
-            .kid(tool("italic", t!("Italic"), Some("Ctrl+I"), ("*", "*")))
-            .kid(tool("strikethrough", t!("Strikethrough"), None, ("~~", "~~")))
-            .kid(tool("quote", t!("Quote"), None, ("> ", "")))
-            .kid(tool("code", t!("Code"), None, ("`", "`")))
-            .kid(tool("square-code", t!("Code block"), None, ("```\n", "\n```")))
+            .kid(tool("bold", t!("Bold"), Some("Ctrl+B"), format::BOLD))
+            .kid(tool("italic", t!("Italic"), Some("Ctrl+I"), format::ITALIC))
+            .kid(tool("strikethrough", t!("Strikethrough"), None, format::STRIKE))
+            .kid(tool("quote", t!("Quote"), None, format::QUOTE))
+            .kid(tool("code", t!("Code"), None, format::CODE))
+            .kid(tool("square-code", t!("Code block"), None, format::CODES))
     });
     let reply = re.map(|r| {
         div("cbar")
@@ -1627,7 +1627,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
         }))
     });
 
-    let ready = !v.trim().is_empty() || !conv.files.is_empty();
+    let ready = !format::is_empty(&v) || !conv.files.is_empty();
     let (c1, c2) = (id.clone(), id.clone());
     let marks = ink(a, &v, &names_in(a, id), a.caret);
     let v2 = v.clone();

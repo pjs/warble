@@ -118,8 +118,8 @@ impl App {
                 self.edit_message(c, &id, &m);
             }
             Some(Key::Escape) if self.chat(&id).is_some_and(|c| c.reply.is_some()) => self.chat_mut(&id).reply = None,
-            _ if !c.sel.is_empty() && c.is("Ctrl+B") => self.wrap(c, "**", "**"),
-            _ if !c.sel.is_empty() && c.is("Ctrl+I") => self.wrap(c, "*", "*"),
+            _ if !c.sel.is_empty() && c.is("Ctrl+B") => self.wrap(c, format::BOLD.0, format::BOLD.1),
+            _ if !c.sel.is_empty() && c.is("Ctrl+I") => self.wrap(c, format::ITALIC.0, format::ITALIC.1),
             _ => return,
         }
         c.take();
@@ -248,7 +248,7 @@ impl App {
     pub fn post(&mut self, c: &mut Cx) {
         let id = self.cur.clone();
         let conv = self.chat(&id).cloned().unwrap_or_default();
-        let text = conv.draft.trim().to_owned();
+        let text = if format::is_empty(&conv.draft) { "" } else { conv.draft.trim() }.to_owned();
         if text.is_empty() && conv.files.is_empty() {
             return;
         }

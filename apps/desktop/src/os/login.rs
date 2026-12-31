@@ -319,7 +319,7 @@ pub fn is_right() -> bool {
 pub fn before_uninstall(dir: &std::path::Path) {
     sys::forget();
     // If Warble is installed again, nobody has taken it out of the programs that start with the computer.
-    let mut kept = crate::live::Kept::load(dir);
+    let mut kept = crate::live::prefs::Kept::load(dir);
     if std::mem::take(&mut kept.starts) {
         kept.save(dir);
     }

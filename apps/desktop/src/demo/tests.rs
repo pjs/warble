@@ -876,6 +876,37 @@ fn menus_have_names() {
     assert_eq!(menu.label(), Some(s.app.room(&s.app.cur).unwrap().name.as_str()));
 }
 
+/// What lies behind a dialog can't be pressed, so nobody hears of it either until the dialog is gone.
+#[test]
+fn nothing_behind_a_dialog_is_told() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let has = |s: &super::Screen, x: &str| {
+        s.stage.ui.told("Warble", 1.0).nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l == x))
+    };
+    assert!(has(&s, "Join voice"));
+    s.app.dlg = Some(crate::dialog::Dlg::Quit);
+    s.show();
+    assert!(!has(&s, "Join voice") && has(&s, "Cancel"));
+    s.app.dlg = None;
+    s.show();
+    assert!(has(&s, "Join voice"));
+}
+
+/// A button for bold letters in an empty message box puts something there, but nothing that anyone could want to send.
+#[test]
+fn marks_alone_arent_sent() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(0));
+    let count = sent.clone();
+    s.app.core = Some(Rc::new(move |c| *count.borrow_mut() += u32::from(matches!(c, crate::cmd::Cmd::Post { .. }))));
+    for (text, n) in [("****", 0), ("> ", 0), ("**a**", 1)] {
+        s.app.draft(text.into());
+        let mut c = warble_ui::Cx::default();
+        s.app.post(&mut c);
+        assert_eq!(*sent.borrow(), n, "{text}");
+    }
+}
+
 /// A button that opens a menu can be pressed without the mouse. On Windows, one that says so only offers to be opened.
 #[test]
 fn menus_open_when_they_are_told_to() {
