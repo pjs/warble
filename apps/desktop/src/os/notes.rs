@@ -421,6 +421,7 @@ mod sys {
 mod sys {
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use block2::{DynBlock, RcBlock};
@@ -491,6 +492,9 @@ mod sys {
         shown: Shown,
         next: u64,
         asked: Cell<bool>,
+        /// The system said no when it was asked in this run. Until someone changes that, it may go on saying that nobody has
+        /// decided yet.
+        refused: Arc<AtomicBool>,
     }
 
     impl Sys {
@@ -505,7 +509,7 @@ mod sys {
                 c.removeAllDeliveredNotifications();
                 (c, d)
             });
-            Self { wake: to, center, shown, next: 0, asked: Cell::new(false) }
+            Self { wake: to, center, shown, next: 0, asked: Cell::new(false), refused: Arc::default() }
         }
 
         /// The system asks for leave with the first notification, not at the first start.
@@ -542,8 +546,9 @@ mod sys {
                 set("direct", &About::Message("@".into(), some())),
                 set("call", &About::Call("@".into())),
             ]));
-            let wake = self.wake.clone();
+            let (wake, refused) = (self.wake.clone(), self.refused.clone());
             let done = RcBlock::new(move |yes: Bool, e: *mut NSError| {
+                refused.store(!yes.as_bool(), Ordering::Relaxed);
                 if !yes.as_bool() {
                     // SAFETY: the system hands over an error or nothing, and it lives through this call.
                     let why = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
@@ -563,11 +568,15 @@ mod sys {
         /// Whoever said no once, or left while the system was asking, isn't asked again.
         pub fn look(&self) {
             let Some((c, _)) = &self.center else { return };
-            let wake = self.wake.clone();
+            let (wake, refused) = (self.wake.clone(), self.refused.clone());
             let done = RcBlock::new(move |s: std::ptr::NonNull<UNNotificationSettings>| {
                 // SAFETY: the system hands them over, and they live through this call.
-                let s = unsafe { s.as_ref() }.authorizationStatus();
-                tell(&wake, crate::os::News::Notes(s != UNAuthorizationStatus::Denied));
+                let may = match unsafe { s.as_ref() }.authorizationStatus() {
+                    UNAuthorizationStatus::Denied => false,
+                    UNAuthorizationStatus::NotDetermined => !refused.load(Ordering::Relaxed),
+                    _ => true,
+                };
+                tell(&wake, crate::os::News::Notes(may));
             });
             c.getNotificationSettingsWithCompletionHandler(&done);
         }

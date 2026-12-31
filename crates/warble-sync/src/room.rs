@@ -330,10 +330,15 @@ const ON_ITS_WAY: i64 = 40_000;
 /// How long an answer to a request for the keys may take.
 const WISH_LASTS: i64 = 10 * 60 * 1000;
 
+/// How long someone who came in has to wait for a chain whose end at that moment isn't here yet.
+const UNKNOWN: i64 = 10 * 60 * 1000;
+
 /// How long two changes for the same epoch count as a race.
 const RACE: i64 = 10_000;
 /// How long the next device in line waits for the one before it.
 const TURN: i64 = 10_000;
+/// The most that a slow line adds to that when someone was removed.
+const OUT_LAG: i64 = 20_000;
 /// How long to gather changes before making a commit.
 const GATHER: i64 = 200;
 /// How long until the others are told again that someone waits for the keys. It gets longer each time.
@@ -408,6 +413,8 @@ pub struct Room {
     due: Option<i64>,
     /// Since when others have gone on from the epoch here.
     passed: Option<i64>,
+    /// Since when someone has the keys who was removed.
+    leaving: Option<i64>,
     hello_due: Option<i64>,
     have_due: Option<i64>,
     seen: HashSet<Hash>,
@@ -569,6 +576,7 @@ impl Room {
             early_welcome: None,
             due: None,
             passed: None,
+            leaving: None,
             hello_due: None,
             have_due: None,
             seen: HashSet::new(),
@@ -785,8 +793,10 @@ impl Room {
 
     /// The moment for something said now. It comes after everything seen so far, and is late enough for whoever came last.
     fn next_moment(&self, now: i64) -> Moment {
-        // Whoever let them in may have a clock that is a little ahead of this one.
-        let all = self.list().members.values().map(|m| m.from.ms);
+        // Whoever let them in may have a clock that is ahead of this one. What is said next stands below that in the chat, so
+        // it isn't dated the same.
+        let list = self.list();
+        let all = list.members.values().map(|m| m.from.ms).chain(list.events.iter().map(|e| e.time + 1));
         let from = all.filter(|f| *f <= now + AHEAD + 60 * 60 * 1000).max().unwrap_or(0);
         let newest = self.newest.max(Moment { ms: from, tick: 0 });
         Moment::next(now, newest.min(Moment { ms: from.max(now + AHEAD), tick: 0 }))
@@ -1498,7 +1508,10 @@ impl Room {
             }
         }
         self.hello(cx, None);
-        self.answers.clear();
+        if now.fingerprint() != was.fingerprint() {
+            // An answer that didn't go with the list before may go with this one.
+            self.answers.clear();
+        }
         self.event(Event::List);
         let is_in = self.is_member(cx.me);
         if self.was_in && !is_in {
@@ -1726,16 +1739,28 @@ impl Room {
         });
         self.passed = if passed { self.passed.or(Some(now)) } else { None };
         if self.is_in() && self.is_member(cx.me) && !self.has_moved() {
-            match self.due(cx) {
+            let due = self.due(cx);
+            // Someone still has the keys who doesn't belong here any more. Nobody can say anything until that is over, so it
+            // doesn't wait for long, whatever the others say or fail to do.
+            let out = due.as_ref().is_some_and(|(_, r)| r.iter().any(|d| self.list().device(d).is_none()));
+            self.leaving = if out { self.leaving.or(Some(now)) } else { None };
+            let slowest = self.slowest(cx);
+            let passed = match (self.passed, self.leaving) {
+                (Some(_), Some(t)) => now - t < TURN + (3 * slowest).min(OUT_LAG),
+                (Some(t), None) => now - t < 5 * ON_ITS_WAY,
+                (None, _) => false,
+            };
+            match due {
                 None => self.due = None,
                 // Another change from here would split the room. What they did is on its way, or this device asks for it.
-                _ if self.passed.is_some_and(|t| now - t < 5 * ON_ITS_WAY) => {}
+                _ if passed => {}
                 Some((add, _)) => {
                     let since = *self.due.get_or_insert(now + GATHER);
                     if let Some(ahead) = self.ahead(cx).filter(|_| now >= since) {
                         // What they do may take a while to get here, and two changes at once are worse than a late one.
-                        let lag = ahead.iter().map(|d| self.peers[d].lag(now)).max().unwrap_or(0);
-                        if now >= since + ahead.len() as i64 * TURN + 3 * lag {
+                        let lag = 3 * ahead.iter().map(|d| self.peers[d].lag(now)).max().unwrap_or(0);
+                        let lag = if out { lag.min(OUT_LAG) } else { lag };
+                        if now >= since + ahead.len() as i64 * TURN + lag {
                             self.commit(cx)?;
                         } else if now >= since + 500 {
                             // They may not know yet that someone waits.
@@ -2411,7 +2436,8 @@ impl Room {
                 let seer = self.sees(from);
                 for h in holes.into_iter().take(1000) {
                     if let (Some(i), Some(since)) = (self.item(cx, &h)?, &seer)
-                        && !since.is_after(&i.link)
+                        && i.link.at.ms >= since.ms
+                        && self.first_for(cx, &i.link.by, since)?.0.is_some_and(|p| i.link.place >= p)
                         && let Some(b) = i.body
                     {
                         out.push((h, b));
@@ -2470,10 +2496,39 @@ impl Room {
         Some(if list.is_direct() { Since::default() } else { m.from.clone() })
     }
 
+    /// Whether the chain of a device has this at that place, if it can be told from what is here.
+    fn stands(&self, store: &Store, device: &Hash, place: u64, hash: &Hash) -> Result<Option<bool>> {
+        if let Some((h, _)) = store.at_place(self.n, device, place)? {
+            return Ok(Some(h == *hash));
+        }
+        Ok(store.at_place(self.n, device, place + 1)?.map(|(_, l)| l.prev == *hash))
+    }
+
+    /// Whether something was there already when someone came in, although it may be dated later.
+    pub fn had(&self, store: &Store, since: &Since, l: &Link) -> bool {
+        since.ends.get(&l.by).is_some_and(|(place, hash)| {
+            l.place <= *place && matches!(self.stands(store, &l.by, *place, hash), Ok(Some(true)))
+        })
+    }
+
+    /// Whether something was said before someone came in.
+    pub fn is_before(&self, store: &Store, since: &Since, l: &Link) -> bool {
+        l.at.ms < since.ms || self.had(store, since, l)
+    }
+
     /// The first place of a chain that is for someone, if there is any yet, and whether nothing before it can be. The
     /// date of something says when it was said, unless whoever let them in knew better.
     fn first_for(&self, cx: Cx, device: &Hash, since: &Since) -> Result<(Option<u64>, bool)> {
-        let after = since.ends.get(device).map(|p| p.saturating_add(1));
+        let after = match since.ends.get(device) {
+            Some((place, hash)) => match self.stands(cx.store, device, *place, hash)? {
+                Some(true) => Some(place + 1),
+                Some(false) => None,
+                // That should get here soon, and then it is known what is for them. It may also be made up, though.
+                None if cx.now - since.said < UNKNOWN => return Ok((None, false)),
+                None => None,
+            },
+            None => None,
+        };
         if since.ms <= 0 {
             return Ok((after.or(Some(0)), true));
         }
@@ -2723,7 +2778,13 @@ impl Room {
             {
                 let Some(back) = list.owner_of(&device).and_then(|p| list.members.get(p)) else { break };
                 // What it said in between is only a link of its chain, so that what comes after it can follow.
-                between = back.joined.is_after(l);
+                between = l.at.ms < back.joined.ms
+                    || self.had(cx.store, &back.joined, l)
+                    || back.joined.ends.get(&device).is_some_and(|(place, hash)| {
+                        // It may only just come along.
+                        let stands = |x: &Item| x.link.place == *place && x.link.hash() == *hash;
+                        l.place <= *place && items.iter().any(stands)
+                    });
             }
             let c = self.chains.entry(device).or_default();
             if c.clash.is_some_and(|p| l.place > p) {

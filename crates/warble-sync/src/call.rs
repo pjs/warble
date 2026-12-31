@@ -207,6 +207,9 @@ pub struct Call {
     left: HashMap<Hash, (i64, i64)>,
     due: Option<i64>,
     beat: i64,
+    /// The time when it was last used, and how much the clock was set back since the start. Without that, everything here
+    /// would stand still until it is as late again.
+    clock: (i64, i64),
     /// Someone else is about to change the keys to this number. Until then this device leaves it to them. The last number is
     /// how long it takes them to hand it out.
     soon: Option<(u64, i64, i64)>,
@@ -258,6 +261,7 @@ impl Call {
             left: HashMap::new(),
             due: None,
             beat: now,
+            clock: (now, 0),
             soon: None,
             busy: i64::MIN,
             waits: None,
@@ -365,7 +369,15 @@ impl Call {
 
     /// Whether nothing has come from a device for a few seconds.
     pub fn is_quiet(&self, device: &Hash, now: i64) -> bool {
-        self.heard.get(device).is_some_and(|t| now - t > QUIET)
+        self.heard.get(device).is_some_and(|t| now + self.clock.1 - t > QUIET)
+    }
+
+    /// The same moment by a clock that never goes back.
+    fn steady<'a>(&mut self, cx: CallCx<'a>) -> CallCx<'a> {
+        let (last, back) = self.clock;
+        let back = back + (last - cx.now - back).max(0);
+        self.clock = (cx.now + back, back);
+        CallCx { now: cx.now + back, ..cx }
     }
 
     /// The key for voice and streams, and this device's own place.
@@ -390,6 +402,7 @@ impl Call {
 
     /// Says goodbye. The others change the keys.
     pub fn leave(&mut self, cx: CallCx) {
+        let cx = self.steady(cx);
         self.send(None, CallMsg::Bye { by: cx.me.device, time: cx.now });
         self.group = None;
     }
@@ -422,6 +435,7 @@ impl Call {
     /// Takes something about this call from a device of the room. What goes to everyone is passed on once, for those
     /// who have no direct link.
     pub fn receive(&mut self, cx: CallCx, from: &Hash, m: CallMsg) -> Result<()> {
+        let cx = self.steady(cx);
         match m {
             CallMsg::Has(h, count) => {
                 let new = self.group.as_ref().is_some_and(|g| count >= g.count()) && !self.seen.contains(&h);
@@ -496,8 +510,11 @@ impl Call {
                 let takes = i64::from(takes).min(LONGEST);
                 let until = cx.now + ANSWER + self.patience() + takes;
                 match &self.group {
+                    // The next one for the same change doesn't put it off any further.
                     Some(g) if g.count() + 1 == count && self.order.contains(&by) => {
-                        self.soon = Some((count, until, takes))
+                        if self.soon.is_none_or(|(n, ..)| n != count) {
+                            self.soon = Some((count, until, takes));
+                        }
                     }
                     None if adds.contains(&cx.me.device) => (self.promised, self.alive) = (Some(until), Some(cx.now)),
                     _ => {}
@@ -772,6 +789,7 @@ impl Call {
     }
 
     pub fn tick(&mut self, cx: CallCx) -> Result<()> {
+        let cx = self.steady(cx);
         self.tickets.retain(|(_, t, _)| cx.now - t < LATE);
         let (lag, patience) = (self.lag(), self.patience());
         self.before.retain(|b| cx.now - b.at < UNDO + patience);
@@ -842,7 +860,12 @@ impl Call {
         // The one who came first does it, then the next.
         let turn = self.order.iter().filter(|d| !remove.contains(d)).position(|d| *d == me).unwrap_or(0) as i64;
         let count = self.group.as_ref().map_or(0, Group::count);
-        let others_turn = self.soon.is_some_and(|(n, until, _)| n == count + 1 && cx.now < until);
+        // Anyone in the room can say that a change is on its way, so that puts off a removal from the room by a moment only.
+        let must = remove.iter().any(|d| cx.list.device(d).is_none());
+        let short = since + if self.slow.is_empty() { TURN } else { SLOW };
+        let others_turn = self
+            .soon
+            .is_some_and(|(n, until, _)| n == count + 1 && cx.now < if must { until.min(short) } else { until });
         if others_turn || cx.now < self.busy || cx.now < since + turn * (TURN + patience) {
             return Ok(());
         }

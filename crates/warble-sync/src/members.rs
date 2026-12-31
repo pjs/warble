@@ -21,7 +21,7 @@ use warble_crypto::identity::{Person, RecoverySignature};
 use warble_crypto::{Hash, bytes, pack, random};
 
 use crate::cards::{BotCard, DeviceCard, DeviceGone, Signed, check_device};
-use crate::log::{FileRef, Link, ahead, said};
+use crate::log::{FileRef, ahead, said};
 
 /// The room formats that this version speaks, oldest first. A format covers the encryption of a room and how voices are
 /// packed, so everyone in a room has to use the same one. Every version speaks at least the first.
@@ -120,7 +120,7 @@ pub fn invite_id(key: &[u8]) -> Hash {
     Hash::of("warble invite", &[key])
 }
 
-/// Where a chain ended when its device was removed. Nothing after it counts.
+/// Where a chain ended at some moment, and what stands there. Nothing counts that comes after the one of a removed device.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Last {
     pub device: Hash,
@@ -269,9 +269,10 @@ pub struct Change {
     pub time: i64,
     /// By how much `time` is later than the clock of the device, in milliseconds, because someone else's was ahead.
     pub ahead: u32,
-    /// How far the chains go that hold something dated later than this, for a change that lets someone in. All of that
-    /// was said before, by someone whose clock was ahead, and the dates alone would give it to the newcomer.
-    pub past: Vec<(Hash, u64)>,
+    /// The ends of the chains that hold something dated later than this, for a change that lets someone in. All of that
+    /// was said before, by someone whose clock was ahead, and the dates alone would give it to the newcomer. An end only
+    /// counts if the chain has that there, and nobody knows the hash of something that isn't said yet.
+    pub past: Vec<Last>,
     #[serde(with = "bytes")]
     pub salt: [u8; 16],
     pub act: Act,
@@ -314,23 +315,20 @@ pub struct Bot {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Since {
     pub ms: i64,
-    /// Up to these places in the chains of some devices, everything was there before, whatever its date says.
-    pub ends: Arc<BTreeMap<Hash, u64>>,
+    /// The same by the clock of whoever set it.
+    pub said: i64,
+    /// Where the chains of some devices ended then, and what stands there. Everything up to that was there before, whatever
+    /// its date says.
+    pub ends: Arc<BTreeMap<Hash, (u64, Hash)>>,
 }
 
 impl Since {
     fn of(c: &Change) -> Self {
-        Self { ms: c.time, ends: Arc::new(c.past.iter().copied().collect()) }
-    }
-
-    /// Whether something is known to have been there already, although it may be dated later.
-    pub fn had(&self, l: &Link) -> bool {
-        self.ends.get(&l.by).is_some_and(|end| l.place <= *end)
-    }
-
-    /// Whether something was said before this.
-    pub fn is_after(&self, l: &Link) -> bool {
-        l.at.ms < self.ms || self.had(l)
+        Self {
+            ms: c.time,
+            said: c.said(),
+            ends: Arc::new(c.past.iter().map(|l| (l.device, (l.place, l.hash))).collect()),
+        }
     }
 }
 
@@ -600,7 +598,10 @@ const IDLE: usize = 64;
 pub const HEADS: usize = 64;
 
 /// How many chains a change may say were already there. See [`Change::past`].
-pub const PAST: usize = 1000;
+pub const PAST: usize = 200;
+
+/// No chain gets longer than this, because a database can't count any further.
+const LAST: u64 = i64::MAX as u64 - 1;
 
 /// Someone who isn't on the list may bring this many changes that come to nothing.
 const VAIN: usize = 64;
@@ -720,7 +721,7 @@ impl Members {
         by: Hash,
         epoch: Hash,
         (time, now): (i64, i64),
-        past: Vec<(Hash, u64)>,
+        past: Vec<Last>,
         act: Act,
     ) -> SignedChange {
         let (after, ahead) = (self.latest(&by), ahead(time, now));
@@ -781,7 +782,7 @@ impl Members {
         let c = signed.change.clone();
         let depth = match &c.act {
             Act::Make { by, device, .. } => {
-                if self.room.is_some() || !c.after.is_empty() || c.room != Hash::ZERO {
+                if self.room.is_some() || !c.after.is_empty() || !c.past.is_empty() || c.room != Hash::ZERO {
                     return Err(Bad::OtherRoom);
                 }
                 if !check_device(by, device) || device.what.id() != c.by {
@@ -796,7 +797,9 @@ impl Members {
                 if self.room != Some(c.room) {
                     return Err(Bad::OtherRoom);
                 }
-                if c.after.is_empty() || c.after.len() > HEADS || c.past.len() > PAST {
+                let lets_in = matches!(c.act, Act::Join(_) | Act::LetIn { .. } | Act::Bot { .. });
+                let past = c.past.len() <= if lets_in { PAST } else { 0 } && c.past.iter().all(|l| l.place <= LAST);
+                if c.after.is_empty() || c.after.len() > HEADS || !past {
                     return Err(Bad::Nonsense);
                 }
                 let mut depth = 0;
@@ -1665,7 +1668,7 @@ impl Members {
                 // Nobody gives away more than they can see themselves.
                 let from = (*from).max(my.from.ms);
                 may(from < m.from.ms)?;
-                m.from = Since { ms: from, ends: my.from.ends };
+                m.from = Since { ms: from, ..my.from };
                 Ok(Some(Did::Unlocked { who: *who, by: me, from }))
             }
             Act::Bot { person, card, device, .. } => {
@@ -2451,11 +2454,11 @@ pub(crate) mod tests {
             epoch: h,
             time: 5,
             ahead: 3,
-            past: vec![(h, 5)],
+            past: vec![Last { device: h, place: 5, hash: h }],
             salt: [1; 16],
             act: Act::Leave,
         };
-        assert_eq!(pack(&SignedChange::new(&key, change)).len(), 4994);
+        assert_eq!(pack(&SignedChange::new(&key, change)).len(), 5043);
     }
 
     #[test]

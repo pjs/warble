@@ -16,7 +16,7 @@ use warble_crypto::mls::State;
 use warble_crypto::{Hash, pack, unpack};
 
 use crate::log::{Item, Link, Moment, What, read_body};
-use crate::members::SignedChange;
+use crate::members::{Last, SignedChange};
 use crate::pieces;
 
 #[derive(Debug, thiserror::Error)]
@@ -232,16 +232,19 @@ impl Store {
     /// Opens the database, or makes a new one.
     pub fn open(path: &Path, key: &[u8; 32]) -> Result<Self> {
         wake();
-        Self::ready(Connection::open(path)?, key)
+        // If the program ended in the middle of something, a part is still in another file.
+        let wal = path.with_file_name(format!("{}-wal", path.file_name().unwrap_or_default().display()));
+        let open = std::fs::metadata(wal).is_ok_and(|m| m.len() > 0);
+        Self::ready(Connection::open(path)?, key, open)
     }
 
     /// One that lives in memory only, for tests.
     pub fn in_memory() -> Result<Self> {
         wake();
-        Self::ready(Connection::open_in_memory()?, &[0; 32])
+        Self::ready(Connection::open_in_memory()?, &[0; 32], false)
     }
 
-    fn ready(db: Connection, key: &[u8; 32]) -> Result<Self> {
+    fn ready(db: Connection, key: &[u8; 32], open: bool) -> Result<Self> {
         let hex = zeroize::Zeroizing::new(format!("x'{}'", warble_crypto::hex(key)));
         // A wrong key is reported to the caller, so SQLCipher needn't print anything.
         let _ = db.pragma_update(None, "cipher_log_level", "NONE");
@@ -256,6 +259,8 @@ impl Store {
         };
         // The first test versions signed most things in another form. Nothing is written to what they left here.
         if version == 1 {
+            // Not even when it is closed, which would otherwise put that part where it belongs.
+            db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
             return Err(StoreError::Old);
         }
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -882,13 +887,15 @@ impl Store {
     }
 
     /// The last places of the chains that hold something from a moment on, up to that.
-    pub fn ends_after(&self, room: i64, ms: i64, most: usize) -> Result<Vec<(Hash, u64)>> {
+    pub fn ends_after(&self, room: i64, ms: i64, most: usize) -> Result<Vec<Last>> {
         // With each kind named, this only looks at what is that new.
         let mut q = self.db.prepare_cached(
-            "SELECT device, max(place) FROM op WHERE room = ? AND kind IN (0, 1, 2, 3, 4, 5, 6, 7) AND ms >= ?
+            "SELECT device, max(place), hash FROM op WHERE room = ? AND kind IN (0, 1, 2, 3, 4, 5, 6, 7) AND ms >= ?
              GROUP BY device LIMIT ?",
         )?;
-        let rows = q.query_map(params![room, ms, most], |r| Ok((hash(r, 0)?, r.get(1)?)))?;
+        let rows = q.query_map(params![room, ms, most], |r| {
+            Ok(Last { device: hash(r, 0)?, place: r.get(1)?, hash: hash(r, 2)? })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1149,6 +1156,17 @@ mod tests {
         assert!(matches!(Store::open(&path, &[8; 32]), Err(StoreError::WrongKey)));
         assert!(std::fs::read(&path).unwrap() == was, "nothing was written");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // It ended in the middle of something, so a part is still in another file.
+        let s = Store::open(&dir.join("b.db"), &[7; 32]).unwrap();
+        s.db.pragma_update(None, "user_version", 1).unwrap();
+        let wal = dir.join("a.db-wal");
+        std::fs::copy(dir.join("b.db"), &path).unwrap();
+        std::fs::copy(dir.join("b.db-wal"), &wal).unwrap();
+        let was = [&path, &wal].map(|f| std::fs::read(f).unwrap());
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Old)));
+        assert!([&path, &wal].map(|f| std::fs::read(f).unwrap()) == was, "it isn't tidied up either");
+        drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

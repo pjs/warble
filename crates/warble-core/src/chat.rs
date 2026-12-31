@@ -277,13 +277,15 @@ impl Node {
                 // Someone who is let in with history hasn't missed what was said before they came. The clock of whoever let
                 // them in may be ahead, but what is only just written wasn't said before that.
                 let new = self.age(op) < 10_000;
-                let joined =
-                    self.places.get(room).and_then(|p| p.room.list().members.get(&self.me.id)).map(|m| &m.joined);
+                let joined = self
+                    .places
+                    .get(room)
+                    .and_then(|p| Some((&p.room, &p.room.list().members.get(&self.me.id)?.joined)));
                 // What another device of yours has read before this one was linked isn't new here either.
                 let read =
                     || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
-                let before = joined.is_some_and(|j| j.is_after(&op.link));
-                let had = joined.is_some_and(|j| j.had(&op.link));
+                let before = joined.is_some_and(|(r, j)| r.is_before(&self.store, j, &op.link));
+                let had = joined.is_some_and(|(r, j)| r.had(&self.store, j, &op.link));
                 // Of what was said before a direct message was here, only the message request has been read, which let it begin.
                 let old = if self.places[room].is_direct() {
                     before && self.was_asked(room, text)?
@@ -765,7 +767,7 @@ impl Node {
         }
         let list = p.room.list();
         let own = |b: &Option<Bot>| b.as_ref().is_some_and(|b| b.owner == self.me.id);
-        let for_them = |m: &Member| !own(&m.bot) && !m.from.is_after(&op.link);
+        let for_them = |m: &Member| !own(&m.bot) && !p.room.is_before(&self.store, &m.from, &op.link);
         if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && for_them(m)) {
             // Nobody else was in the room yet, and whoever came later doesn't get what was said before.
             return None;

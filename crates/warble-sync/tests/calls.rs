@@ -563,3 +563,56 @@ fn a_slow_line_brings_everyone_together() {
         assert!(kb < 300 * n * n, "{n} of them, {apart} apart: {kb} kB");
     }
 }
+
+/// The clock of a PC is set back while it is in a call, as the network does it.
+#[test]
+fn a_clock_that_is_set_back_puts_nobody_out() {
+    for step in [2000, 12_000, 28_000, 40_000, 7_200_000] {
+        let mut w = World::new(3);
+        w.start(0);
+        w.run(100);
+        w.join(1, 0);
+        w.run(500);
+        w.join(2, 0);
+        w.run(20_000);
+        w.agree(&[0, 1, 2]);
+        w.off[2] -= step;
+        let key = |w: &World| w.calls[0].as_ref().unwrap().media().unwrap().1.key;
+        let before = key(&w);
+        for _ in 0..600 {
+            w.run(100);
+            w.agree(&[0, 1, 2]);
+        }
+        assert_eq!(key(&w), before, "{step}");
+    }
+}
+
+/// Mallory is in the room but not in the call, and says all the time that someone is about to change the keys.
+#[test]
+fn nobody_keeps_someone_in_who_was_removed() {
+    let mut w = World::new(5);
+    w.start(0);
+    w.run(100);
+    for i in 1..4 {
+        w.join(i, 0);
+        w.run(500);
+    }
+    w.run(10_000);
+    w.agree(&[0, 1, 2, 3]);
+    let mallory = w.pcs[4].device;
+    let id = w.pcs[3].id;
+    w.list.members.remove(&id);
+    for n in 0..10u64 {
+        for i in 0..3 {
+            let mut c = w.calls[i].take().unwrap();
+            for count in 0..12 {
+                let new = Hash::of("new", &[&n.to_be_bytes()]);
+                let m = CallMsg::Soon { by: w.pcs[1].device, count, adds: vec![new], takes: u32::MAX };
+                c.receive(w.cx(i), &mallory, m).unwrap();
+            }
+            w.calls[i] = Some(c);
+        }
+        w.run(200);
+    }
+    w.agree(&[0, 1, 2]);
+}

@@ -865,6 +865,7 @@ impl Node {
             return;
         }
         let Some(list) = self.list(room) else { return };
+        let r = &self.places[room].room;
         let member = |w: &Hash| list.members.get(w);
         // Two bots could answer each other forever, so they only hear each other if their owner wants it.
         if self.places[room].kind == Kind::Own || member(who).is_some_and(|m| m.bot.is_some()) && !p.toml.hears_bots {
@@ -873,7 +874,9 @@ impl Node {
         // What was said before it came in isn't for it. The clock of whoever let it in may be ahead, though, and what is
         // only just written comes after that in any case.
         let age = self.age(op);
-        let before = |m: &Member| m.joined.had(&op.link) || m.joined.is_after(&op.link) && age > JUST_NOW;
+        let before = |m: &Member| {
+            r.had(&self.store, &m.joined, &op.link) || r.is_before(&self.store, &m.joined, &op.link) && age > JUST_NOW
+        };
         if member(&self.me.id).is_none_or(before) {
             tracing::debug!("something from before the bot came in isn't for it, {age} ms old");
             return;

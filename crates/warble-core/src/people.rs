@@ -205,6 +205,10 @@ impl Node {
             // What is known of the friends' clocks is how far they are from this one. A computer that was asleep looks
             // the same as one whose clock was set ahead, so then they have to be heard from again.
             self.heard.values_mut().for_each(|h| h.clock = h.clock.filter(|_| by < 0).map(|c| c - by));
+            if by < 0 {
+                // It was ahead until now, and what made up for that would put it as far behind.
+                self.check_clock();
+            }
         }
         let was = std::mem::replace(&mut self.now, c + self.shift);
         let ahead = self.now - was - i64::try_from(since.elapsed().as_millis()).unwrap_or(0);
