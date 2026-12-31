@@ -275,9 +275,9 @@ impl Node {
     }
 
     /// Whether this device was taken off its person's own list.
-    pub fn is_off(&self) -> bool {
+    pub fn has_left(&self) -> bool {
         let list = self.list(&self.account.own);
-        list.and_then(|l| l.members.get(&self.me.id)).is_some_and(|m| !m.devices.contains_key(&self.me.device))
+        list.is_some_and(|l| l.members.get(&self.me.id).is_some_and(|m| !m.devices.contains_key(&self.me.device)))
     }
 
     /// Makes sure that every device of this person is in every place.

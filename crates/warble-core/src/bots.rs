@@ -1082,7 +1082,7 @@ impl Node {
         match done {
             Ok(()) => self.again_soon(),
             // This person's own list decides, and there is no way back from there. Their other devices tell the rest.
-            Err(e) if self.is_off() => {
+            Err(e) if self.has_left() => {
                 tracing::warn!("a room doesn't know yet that this device is gone: {e}");
                 self.again_soon();
             }
@@ -1100,7 +1100,7 @@ impl Node {
     pub fn turn_after_all(&mut self) -> Res {
         match self.store.get::<Found>(TURNS) {
             Ok(None) => Ok(()),
-            Ok(Some(_)) if self.is_off() => {
+            Ok(Some(_)) if self.has_left() => {
                 self.turns = true;
                 self.signed_out()
             }
