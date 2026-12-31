@@ -520,6 +520,7 @@ impl Room {
             r.note_profile(p);
         }
         r.was_in = r.is_member(cx.me);
+        r.let_go(cx)?;
         Ok(r)
     }
 
@@ -866,6 +867,11 @@ impl Room {
         let id = c.id();
         self.take_changes(cx, vec![c], None)?;
         if self.members.has(&id) { Ok(id) } else { Err(RoomError::NotAllowed("the room did not accept this change")) }
+    }
+
+    /// Takes in changes that came another way than through a link.
+    pub fn learn(&mut self, cx: Cx, changes: Vec<SignedChange>) -> Result<()> {
+        self.awake(|r| r.take_changes(cx, changes, None).map(|_| ()))
     }
 
     /// Nothing can come after more changes than [`HEADS`] at once. If there are more loose ends than that, this ties them
@@ -1497,6 +1503,7 @@ impl Room {
         }
         let now = self.list().clone();
         self.clear(cx, &was, &now)?;
+        self.let_go(cx)?;
         // Something else may count now.
         self.peers.values_mut().for_each(|p| p.vain.clear());
         self.due.get_or_insert(cx.now + GATHER);
@@ -2184,6 +2191,7 @@ impl Room {
         self.lost = false;
         self.line = line[1..].iter().map(|(e, _)| *e).collect();
         self.entered(cx, epoch);
+        self.let_go(cx)?;
         self.hello(cx, None);
         self.go_on(cx)?;
         Ok(())
@@ -2211,6 +2219,26 @@ impl Room {
     }
 
     // ---- a room that split ----
+
+    /// Whether this device was taken out since its keys were made, also when it is back by now. The others go on without
+    /// these keys, so whoever is let in with them ends up in a room of their own.
+    fn is_left_behind(&self, cx: Cx) -> Result<bool> {
+        let (Some(out), Some(mine)) = (self.list().ends.get(&cx.me.device), self.epoch()) else { return Ok(false) };
+        if !self.is_member(cx.me) {
+            return Ok(false);
+        }
+        let then = cx.store.epoch(self.n, &mine)?.map(|e| e.heads);
+        Ok(then.is_some_and(|heads| !self.members.before(&heads).contains(out)))
+    }
+
+    /// Gives up the keys from before this device was taken out, and waits to be let in like anyone who comes.
+    fn let_go(&mut self, cx: Cx) -> Result<()> {
+        if !self.lost && self.is_left_behind(cx)? {
+            self.lost = true;
+            self.before = None;
+        }
+        Ok(())
+    }
 
     fn on_notes(&mut self, cx: Cx, from: Hash, notes: Vec<Signed<Note>>) -> Result<()> {
         let mut new = vec![];
@@ -2320,7 +2348,10 @@ impl Room {
     /// of the parts that are here goes on after all.
     fn unstick(&mut self, cx: Cx) -> Result<()> {
         let alive = self.peers.values().any(|p| p.hello.as_ref().is_some_and(|h| !h.line.is_empty()));
-        if !self.lost || alive {
+        // Someone who isn't linked may have the keys that count.
+        let all = self.list().devices().all(|(d, _)| *d == cx.me.device || self.peers.contains_key(d));
+        let waits = self.lost && !all && self.is_left_behind(cx)?;
+        if !self.lost || alive || waits {
             self.stuck = None;
             return Ok(());
         }

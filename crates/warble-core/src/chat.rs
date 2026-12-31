@@ -13,7 +13,7 @@ use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::files::{SMALL, plain_name};
-use crate::node::{Node, PAGE, Place};
+use crate::node::{Node, PAGE, PAGES, Place};
 use crate::papers::Version;
 use crate::people::clean;
 use crate::{Res, account, files};
@@ -317,6 +317,9 @@ impl Node {
             }
             What::Profile(p) => {
                 self.want_icon(&p.what.profile.face, who, room)?;
+                if own && self.places[room].room.person_of(&p.what.by) == Some(self.me.id) {
+                    self.recall_name(&p.what)?;
+                }
                 self.dirty.people.insert(*who);
                 self.dirty.rooms.insert(*room);
             }
@@ -566,6 +569,51 @@ impl Node {
         Ok(self.store.op(self.places[&room].room.n, &h)?.map(|o| (o.link.at, o.hash)))
     }
 
+    /// Puts one more page of earlier messages on the screen. If that gets too many, those furthest below go.
+    pub fn load_older(&mut self, room: &Hash) -> Res {
+        let at = self.around(room)?;
+        let Some(p) = self.places.get(room) else { return Ok(()) };
+        let (most, after) = (p.loaded, if at.is_some() { p.after } else { 0 });
+        let mut edge = None;
+        if most + after + PAGE > PAGES {
+            let from = at.unwrap_or((Moment { ms: i64::MAX, tick: u32::MAX }, Hash([255; 48])));
+            for r in self.directs_beside(room) {
+                let ops = self.store.before(self.places[&r].room.n, from, self.now, most)?;
+                // Where there is no more of one room, the others say how far this got.
+                edge = edge.max(ops.last().filter(|_| ops.len() == most).map(|o| (o.link.at, o.hash)));
+            }
+        }
+        let p = self.places.get_mut(room).expect("it was there a moment ago");
+        match edge {
+            Some((_, h)) => (p.around, p.loaded, p.after) = (Some(h), PAGE, PAGES - PAGE),
+            None => p.loaded += PAGE,
+        }
+        Ok(())
+    }
+
+    /// The same for later ones.
+    pub fn load_newer(&mut self, room: &Hash) -> Res {
+        let Some(at) = self.around(room)? else { return Ok(()) };
+        let Some(p) = self.places.get(room) else { return Ok(()) };
+        let (before, most) = (p.loaded, p.after);
+        let mut edge: Option<(Moment, Hash)> = None;
+        if before + most + PAGE > PAGES {
+            for r in self.directs_beside(room) {
+                let ops = self.store.after(self.places[&r].room.n, at, self.now, most)?;
+                if let Some(o) = ops.last().filter(|_| ops.len() == most) {
+                    let last = (o.link.at, o.hash);
+                    edge = Some(edge.map_or(last, |e| e.min(last)));
+                }
+            }
+        }
+        let p = self.places.get_mut(room).expect("it was there a moment ago");
+        match edge {
+            Some((_, h)) => (p.around, p.loaded, p.after) = (Some(h), PAGES - PAGE, PAGE),
+            None => p.after += PAGE,
+        }
+        Ok(())
+    }
+
     /// Once the newest messages are on the screen again, the chat goes on from its end, so that new ones show.
     pub fn reach_end(&mut self, room: &Hash) -> Res {
         let at = self.around(room)?;
@@ -609,13 +657,16 @@ impl Node {
             }
         }
         let lines: Vec<(Hash, i64)> = self.store.get(&lines(room))?.unwrap_or_default();
+        let ahead: Vec<(i64, i64)> =
+            ops.iter().map(|o| (o.link.at.ms, o.link.said())).filter(|(at, said)| at > said).collect();
         for e in &p.room.list().events {
-            if (first..=last).contains(&e.time)
+            let came = || lines.iter().find(|(id, _)| *id == e.id).map_or(e.said, |l| l.1);
+            let at = if ahead.is_empty() { e.time } else { line_at(e.time, came().min(e.said), &ahead) };
+            if (first..=last).contains(&at)
                 && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
-                let came = lines.iter().find(|(id, _)| *id == e.id).map_or(e.said, |l| l.1);
-                let time = came.min(self.now);
-                v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, e.time) });
+                let time = came().min(self.now);
+                v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, at) });
             }
         }
         for (d, place) in p.room.clashes() {
@@ -637,26 +688,33 @@ impl Node {
     /// The line in the chat for a change of the member list, if it has one.
     fn notice(&self, p: &Place, change: &Hash, did: &Did) -> Option<(Hash, Notice)> {
         let l = p.room.list();
-        Some(match did {
-            Did::Made { by } if p.is_room() => (*by, Notice::Made { by: *by }),
+        // Someone who has reset their identity since is still the same person, as with what they said.
+        let now = |who: &Hash| l.now(who);
+        let all = |who: &[Hash]| who.iter().map(now).collect::<Vec<_>>();
+        let (who, n) = match did {
+            Did::Made { by } if p.is_room() => (now(by), Notice::Made { by: now(by) }),
             Did::Joined { who, by, .. } => {
-                let open = l.members.get(who).is_some_and(Member::sees_more);
-                (*who, Notice::Joined { who: *who, by: *by, like: self.looks_like(&p.room, who), open })
+                let who = now(who);
+                let open = l.members.get(&who).is_some_and(Member::sees_more);
+                (who, Notice::Joined { who, by: now(by), like: self.looks_like(&p.room, &who), open })
             }
-            Did::Bot { who, by } => (*who, Notice::Bot { who: *who, by: *by }),
-            Did::DeviceAdded { who, .. } if p.is_room() => (*who, Notice::DeviceAdded { who: *who }),
-            Did::DeviceGone { who, .. } => (*who, Notice::DeviceGone { who: *who }),
+            Did::Bot { who, by } => (*who, Notice::Bot { who: *who, by: now(by) }),
+            Did::DeviceAdded { who, .. } if p.is_room() => (now(who), Notice::DeviceAdded { who: now(who) }),
+            Did::DeviceGone { who, .. } => (now(who), Notice::DeviceGone { who: now(who) }),
             Did::Removed { who, by, since } => {
                 let ended = |i: &&Invite| i.off == Some(*change) && i.card.until > self.now;
                 let links = l.invites.values().filter(ended).any(|i| i.by == self.me.id);
-                (*by, Notice::Removed { who: who.clone(), by: *by, cleared: since.is_some(), links })
+                (now(by), Notice::Removed { who: all(who), by: now(by), cleared: since.is_some(), links })
             }
-            Did::Left { who } => (*who, Notice::Left { who: *who }),
-            Did::Reset { new, .. } => (*new, Notice::Reset { who: *new }),
-            Did::Owner { who } => (*who, Notice::Owner { who: *who }),
-            Did::Overruled { who, by, role } => (*by, Notice::Overruled { who: who.clone(), by: *by, role: *role }),
+            Did::Left { who } => (now(who), Notice::Left { who: now(who) }),
+            Did::Reset { new, .. } => (now(new), Notice::Reset { who: now(new) }),
+            Did::Owner { who } => (now(who), Notice::Owner { who: now(who) }),
+            Did::Overruled { who, by, role } => {
+                (now(by), Notice::Overruled { who: all(who), by: now(by), role: *role })
+            }
             _ => return None,
-        })
+        };
+        Some((who, n))
     }
 
     fn msg_view(&self, room: &Hash, op: &Op) -> Res<Option<MsgView>> {
@@ -849,9 +907,25 @@ pub fn blank(id: Hash, who: Hash, at: i64) -> MsgView {
     }
 }
 
+/// Where the line for a change of the member list goes. After someone's clock was ahead, messages are dated later than they
+/// were said, for a day at most. The line comes after those that were there before it.
+fn line_at(time: i64, said: i64, ahead: &[(i64, i64)]) -> i64 {
+    ahead.iter().filter(|(_, s)| *s <= said).map(|(at, _)| *at).fold(time, i64::max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_stay_where_they_were_said() {
+        // Two messages are dated ahead. Someone is removed between them, and someone else had come before both.
+        let ahead = [(1200, 1000), (1201, 1100)];
+        assert_eq!(line_at(1050, 1050, &ahead), 1200);
+        assert_eq!(line_at(1150, 1150, &ahead), 1201);
+        assert_eq!(line_at(900, 900, &ahead), 900);
+        assert_eq!(line_at(1300, 1300, &ahead), 1300);
+    }
 
     #[test]
     fn mentions() {

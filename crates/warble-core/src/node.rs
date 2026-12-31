@@ -15,7 +15,7 @@ use warble_crypto::{Hash, pack, unpack};
 use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Named, Profile, What};
-use warble_sync::members::{Act, Kind, List, Reach, SignedChange};
+use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
 use warble_sync::room::{self, Me, Out, Room, To};
 use warble_sync::store::Store;
 
@@ -65,6 +65,9 @@ const CLOCK: &str = "clock";
 
 /// How many messages are put on the screen at once.
 pub const PAGE: usize = 60;
+
+/// The most that stay there while someone scrolls through a long chat. Whatever is further away goes again.
+pub const PAGES: usize = 3 * PAGE;
 
 /// A room, a direct message or the group of this person's own devices.
 pub struct Place {
@@ -490,8 +493,11 @@ impl Node {
         if let Err(e) = self.look_at_clock() {
             tracing::error!("the chats couldn't be put right after the clock was: {e}");
         }
+        let over = self.moved_on;
         match f(self) {
             Ok(()) => {}
+            // This is about to start anew under another identity, and what no longer works here isn't worth telling anyone.
+            Err(e) if over => debug!("left undone: {e}"),
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
             Err(Fail::Version) => tracing::warn!("they use another version"),
             Err(e @ (Fail::Old | Fail::Said(_))) => {
@@ -964,6 +970,15 @@ impl Node {
         };
         if !(own || direct && !self.is_blocked(&from)) || self.is_off(d) {
             return Ok(());
+        }
+        // Another device of this person may still have a room that they have left since.
+        let left = if direct { 0 } else { self.left_at(&id) };
+        if left > 0 {
+            let mut all = Members::default();
+            all.add_all(changes.clone());
+            if !all.list().asked.iter().any(|(who, made)| *who == self.me.id && *made > left) {
+                return Ok(());
+            }
         }
         let r = Room::enter(cx!(self), changes)?;
         let id = self.add_place(r);

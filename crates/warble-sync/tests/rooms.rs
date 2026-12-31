@@ -823,6 +823,82 @@ fn coming_right_back_brings_the_other_pc_along() {
     }
 }
 
+/// Someone leaves and comes back while their other PC is off. That one still has the keys from before, which lead nowhere
+/// by now, so it lets nobody in with them and waits to be let in itself.
+#[test]
+fn keys_from_before_someone_left_lead_nowhere() {
+    for (apart, hears) in [(0, false), (500, false), (500, true), (3000, true)] {
+        let mut w = World::room(&["Alice", "Bob"]);
+        let laptop = w.pcs[1].other("Bob's laptop");
+        w.pcs.push(laptop);
+        let card = Box::new(w.pcs[2].me.card.clone());
+        w.act(1, Act::Device(card));
+        w.learn(2, 1);
+        w.connect(2, 1);
+        w.connect(2, 0);
+        w.run(30_000);
+        w.agree(&[0, 1, 2]);
+        w.groups(&[&[0, 1]]);
+        w.act(1, Act::Leave);
+        w.run(5000);
+        w.pcs[1].room = None;
+        w.pcs[1].store = Store::in_memory().unwrap();
+        if hears {
+            // It learns that they left before it learns that they are back.
+            w.connect(2, 0);
+            w.run(100);
+            w.cut(2, 0);
+        }
+        w.join(1, 0);
+        w.cut(1, 0);
+        w.now += 1;
+        let card = DeviceCard { made: w.now, ..w.pcs[2].me.card.what.clone() };
+        let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Device, card);
+        w.act(1, Act::Device(Box::new(card)));
+        // The two are linked first.
+        w.connect(1, 2);
+        w.run(apart);
+        w.connect(1, 0);
+        w.connect(2, 0);
+        w.run(1000);
+        w.say(0, "welcome back");
+        w.say(1, "thanks");
+        w.say(2, "from the laptop");
+        w.run(4000);
+        w.show(&format!("apart for {apart}, hears {hears}"));
+        for i in 0..3 {
+            let texts = w.texts(i);
+            assert!(
+                ["welcome back", "thanks", "from the laptop"].iter().all(|t| texts.contains(&(*t).to_owned())),
+                "{texts:?}"
+            );
+        }
+        w.agree(&[0, 1, 2]);
+    }
+}
+
+/// Everyone was taken out and let back in since the keys were made, so nobody has any that count. They go on with the
+/// old ones once they are all there.
+#[test]
+fn a_room_goes_on_when_everyone_was_out() {
+    let mut w = World::room(&["Alice", "Bob"]);
+    w.run(20_000);
+    w.agree(&[0, 1]);
+    // It all happens before anyone gets to change the keys.
+    for (who, by) in [(0, 1), (1, 0)] {
+        w.act(who, Act::Leave);
+        w.run(40);
+        w.join(who, by);
+        w.run(40);
+    }
+    assert!((0..2).all(|i| !w.with(i, |r, _| r.is_in())));
+    w.run(10_000);
+    w.say(0, "still here");
+    w.say(1, "me too");
+    w.run(2000);
+    w.agree(&[0, 1]);
+}
+
 #[test]
 fn a_stolen_pc_is_shut_out_by_a_reset() {
     let mut w = World::room(&["Carol", "Bob"]);
