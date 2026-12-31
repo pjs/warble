@@ -316,6 +316,44 @@ fn a_bot_on_another_machine() {
     tower.until("nobody is here any more", |p| p.fresh);
 }
 
+/// A bot's machine may be the reason for a new identity, so nobody goes there with the old keys afterwards.
+#[test]
+fn a_reset_stays_away_from_bots() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
+    let code = alice.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    let mut tower = Pc::new("Tower");
+    helper(tower.core.dir());
+    tower.until("nobody is here", |p| p.fresh);
+    tower.send(Cmd::RunBot(code));
+    alice.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    alice.send(Cmd::Bots(Do::Allow(true)));
+    let old = alice.id();
+    tower.until("it knows its owner", |p| p.people.get(&old).is_some_and(|a| a.online));
+    let (name, dir) = tower.off();
+    alice.send(Cmd::Words);
+    let code = alice.hear("24 words", |e| match e {
+        Event::Words(w) => Some(w.join(" ")),
+        _ => None,
+    });
+    alice.send(Cmd::NewIdentity(common::secret(&code)));
+    alice.until("she is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+    let mut tower = Pc::at(&name, dir);
+    tower.until("it is back", |p| p.me.is_some());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < end {
+        tower.see();
+        alice.see();
+        assert!(!tower.people.get(&old).is_some_and(|a| a.online), "it sees her");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Two versions have to understand each other, because friends don't update on the same day. `WARBLE_OTHER` is the
 /// `warble-headless` of another one.
 #[test]
