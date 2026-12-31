@@ -1713,6 +1713,37 @@ fn whoever_talks_to_the_old_device_may_have_the_keys() {
     assert!(w.with(0, |r, _| r.is_in()) && w.with(1, |r, _| r.is_in()));
 }
 
+/// Ben asks for the keys, and then his Warble starts anew. What he asked with is gone, so an answer to that is of no use to
+/// him, and he gets another one soon.
+#[test]
+fn whoever_starts_anew_while_waiting_for_the_keys() {
+    for gone in [0, 150] {
+        for after in (0..=600).step_by(60) {
+            for new in [false, true] {
+                let mut w = World::room(&["Ana", "Cy"]);
+                w.pcs.push(Pc::new("Ben"));
+                w.join(2, 0);
+                w.connect(2, 1);
+                if !new {
+                    w.run(3000);
+                    w.with(2, |r, cx| r.begin_again(cx)).unwrap();
+                }
+                w.run(after);
+                w.groups(&[&[0, 1]]);
+                w.run(gone);
+                let p = &mut w.pcs[2];
+                let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
+                p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+                w.groups(&[&[0, 1, 2]]);
+                w.run(8000);
+                let what = format!("gone for {gone} ms after {after} ms, new: {new}");
+                assert!(w.with(2, |r, _| r.is_in()), "{what}");
+                w.agree(&[0, 1, 2]);
+            }
+        }
+    }
+}
+
 /// The same, but he never lets the new one in, and the link comes and goes. That can't hold up the room forever.
 #[test]
 fn whoever_talks_to_the_old_device_for_too_long() {

@@ -1204,8 +1204,10 @@ impl Room {
 
     /// Another device of this room proved itself on a link.
     pub fn link_up(&mut self, cx: Cx, device: Hash) {
-        // Whatever was on its way over an old link is gone.
+        // Whatever was on its way over an old link is gone. It asks for the keys again if it needs them, and may not have
+        // what goes with the old request any more, so an answer to that would be in vain and hold up the next one.
         self.on_its_way.remove(&device);
+        self.packages.remove(&device);
         // It may have a newer version of Warble now, so it gets one more chance.
         if let Some(all) = self.answers.get_mut(&device) {
             all.drain(..all.len().saturating_sub(ANSWERS - 1));
