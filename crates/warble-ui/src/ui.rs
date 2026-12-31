@@ -108,6 +108,8 @@ pub struct Ui<S> {
     want_select: Option<(String, std::ops::Range<usize>)>,
     /// What waits for the focus to be where it was asked to be.
     want_then: Vec<Ask>,
+    /// See [`Ui::has_finished`].
+    finished: bool,
 }
 
 impl<S> Ui<S> {
@@ -144,6 +146,7 @@ impl<S> Ui<S> {
             want_scroll: None,
             want_select: None,
             want_then: Vec::new(),
+            finished: false,
         }
     }
 
@@ -1018,6 +1021,7 @@ impl<S> Ui<S> {
             Ask::Show(id) if self.stale => self.want_scroll = Some((id, false)),
             Ask::Paste | Ask::Type(_) if self.stale && self.want_focus.is_some() => self.want_then.push(a),
             Ask::Focus(id, all) => {
+                self.finish(state, now);
                 self.focus_on(&id, all, now);
             }
             Ask::Blur => self.set_focus(None, false, state, now),
@@ -1048,10 +1052,19 @@ impl<S> Ui<S> {
                     self.crossed(&was, state, now);
                 }
             }
-            Event::Down(b, clicks) => self.down(b, clicks, state, now),
+            Event::Down(b, clicks) => {
+                self.finish(state, now);
+                self.down(b, clicks, state, now);
+            }
             Event::Up(b) => self.up(b, state, now),
             Event::Wheel(by, glide) => self.wheel(by, glide, state, now),
-            Event::Press(p) => self.press(p, state, now),
+            Event::Press(p) => {
+                // An input method keeps the keys that it needs, so this one is for Warble.
+                if p.mods.main() || p.mods.alt || !matches!(p.key, Key::Char(_) | Key::Other) {
+                    self.finish(state, now);
+                }
+                self.press(p, state, now);
+            }
             Event::Text(t) => {
                 self.with_edit(now, |e, _| e.pending.clear());
                 self.type_text(&t, state, now);
@@ -1341,6 +1354,9 @@ impl<S> Ui<S> {
         if self.focus == id && self.ring == ring {
             return;
         }
+        if self.focus != id {
+            self.finish(state, now);
+        }
         let was = std::mem::replace(&mut self.focus, id);
         self.ring = ring;
         self.dirty = true;
@@ -1371,6 +1387,19 @@ impl<S> Ui<S> {
     fn pending(&self) -> Option<&str> {
         let n = &self.tree.nodes[self.field()?];
         Some(&self.tree.keep.get(&n.id)?.edit.as_ref()?.pending)
+    }
+
+    /// Takes what an input method has begun to write as it stands, because the keyboard is about to go somewhere else.
+    fn finish(&mut self, state: &mut S, now: f64) {
+        let Some(t) = self.pending().filter(|t| !t.is_empty()).map(str::to_owned) else { return };
+        self.with_edit(now, |e, _| e.pending.clear());
+        self.type_text(&t, state, now);
+        self.finished = true;
+    }
+
+    /// Whether that has just happened. Then the input method has to begin anew.
+    pub fn has_finished(&mut self) -> bool {
+        std::mem::take(&mut self.finished)
     }
 
     /// Whether the keyboard goes into a text field, and where its caret is.

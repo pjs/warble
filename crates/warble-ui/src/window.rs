@@ -72,6 +72,9 @@ pub struct Spec {
     /// Lets a blurred picture of what is behind it show through wherever nothing is drawn, the way the Mac's own windows
     /// do, either light or dark. The other systems don't have that. A window has it from the start or not at all.
     pub glass: Option<Glass>,
+    /// Whether what a Mac draws on the window itself is light or dark, such as the bar that comes down over it while it
+    /// fills the screen. Without it, that goes by the system.
+    pub look: Option<Glass>,
     /// Keeps the window out of screenshots and recordings.
     pub hidden_from_capture: bool,
     /// Floats over everything as a picture does: 16 to 9, and drawn to the edges of the screen when it is let go near
@@ -95,6 +98,7 @@ impl Default for Spec {
             active: true,
             clear: false,
             glass: None,
+            look: None,
             hidden_from_capture: false,
             floats: false,
         }
@@ -105,6 +109,13 @@ impl Default for Spec {
 pub enum Glass {
     Light,
     Dark,
+}
+
+#[cfg(target_os = "macos")]
+impl Glass {
+    fn theme(self) -> Theme {
+        if self == Self::Dark { Theme::Dark } else { Theme::Light }
+    }
 }
 
 impl Spec {
@@ -161,6 +172,8 @@ pub trait Program: Sized + 'static {
     /// A window is somewhere else, or as large as this. `maximized` says that it fills the screen for now.
     fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool);
     fn focused(&mut self, window: &str, on: bool);
+    /// The system ends the program, as when someone quits it in the Dock of a Mac. Nothing runs after this.
+    fn ending(&mut self) {}
     /// The colour behind everything, seen while a window grows.
     fn back(&self, window: &str) -> Color;
     /// Where the holes in a window are, each time that it is drawn, for whatever the system shows in them. One point is
@@ -658,6 +671,52 @@ fn edge(e: Edge) -> ResizeDirection {
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_x11(w: &Window) -> bool {
+    w.window_handle().is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn is_x11(_: &Window) -> bool {
+    false
+}
+
+/// Tells the input method that the word it is at is done, because Warble has taken it as it stood. It has no other way to
+/// know on Windows and on a Mac. Elsewhere it goes away with [`Window::set_ime_allowed`].
+#[cfg(windows)]
+fn forget_word(w: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::Ime::{
+        CPS_CANCEL, ImmGetContext, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR,
+    };
+
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    let h = HWND(h.hwnd.get() as *mut _);
+    // SAFETY: The window is open, and the context goes back to it.
+    unsafe {
+        let c = ImmGetContext(h);
+        if !c.is_invalid() {
+            let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            let _ = ImmReleaseContext(h, c);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn forget_word(w: &Window) {
+    use objc2_app_kit::NSView;
+
+    let Ok(RawWindowHandle::AppKit(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    // SAFETY: It is the view of a window that is open, and windows are only used by the main thread.
+    let v: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    if let Some(c) = v.inputContext() {
+        c.discardMarkedText();
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn forget_word(_: &Window) {}
+
 fn key(code: &Code) -> Key {
     match code {
         Code::Character(c) => Key::Char(c.to_string()),
@@ -731,6 +790,10 @@ impl<P: Program> Runner<P> {
             .with_content_protected(spec.hidden_from_capture)
             .with_window_icon(self.icon.clone())
             .with_window_level(if spec.top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+        #[cfg(target_os = "macos")]
+        {
+            a = a.with_theme(spec.look.map(Glass::theme));
+        }
         if spec.full {
             a = a.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -1035,6 +1098,10 @@ impl<P: Program> Runner<P> {
                 }
             }
             #[cfg(target_os = "macos")]
+            if was.look != now.look {
+                p.window.set_theme(now.look.map(Glass::theme));
+            }
+            #[cfg(target_os = "macos")]
             if let (Some(p), Some(look)) = (&p.blur, now.glass.filter(|_| was.glass != now.glass)) {
                 p.set(look);
             }
@@ -1259,7 +1326,9 @@ impl<P: Program> Runner<P> {
             && p.caret != Some(c)
         {
             p.caret = Some(c);
-            p.window.set_ime_cursor_area(LogicalPosition::new(c[0], c[1]), LogicalSize::new(c[2], c[3]));
+            // X11 only gets to know a point, and the list of words opens right below it.
+            let top = if is_x11(&p.window) { c[1] + c[3] } else { c[1] };
+            p.window.set_ime_cursor_area(LogicalPosition::new(c[0], top), LogicalSize::new(c[2], c[3]));
         }
         if p.ui.cursor != p.cursor {
             p.cursor = p.ui.cursor;
@@ -1408,6 +1477,15 @@ impl<P: Program> Runner<P> {
         let Some(p) = self.panes.get_mut(name) else { return };
         p.ui.event(e, &mut self.program, now);
         self.asks(name);
+        if let Some(p) = self.panes.get_mut(name)
+            && p.ui.has_finished()
+        {
+            // It is allowed again with the next picture.
+            forget_word(&p.window);
+            p.window.set_ime_allowed(false);
+            p.typing = false;
+            p.draw_soon();
+        }
         if self.panes.get(name).is_some_and(|p| p.ui.stale) {
             self.refresh();
         } else if let Some(p) = self.panes.get_mut(name)
@@ -1673,6 +1751,8 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 self.input(&name, Event::Press(press));
             }
             WindowEvent::Ime(Ime::Enabled) => p.caret = None,
+            // What an input method still says about a word that was finished without it.
+            WindowEvent::Ime(Ime::Commit(_) | Ime::Preedit(..)) if !p.typing => {}
             WindowEvent::Ime(Ime::Commit(t)) => self.input(&name, Event::Text(t)),
             WindowEvent::Ime(Ime::Preedit(t, _)) => self.input(&name, Event::Pending(t)),
             WindowEvent::HoveredFile(f) => {
@@ -1694,6 +1774,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             _ => {}
         }
         self.sync(events);
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if !self.program.done() {
+            self.program.ending();
+        }
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {

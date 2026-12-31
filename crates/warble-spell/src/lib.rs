@@ -93,6 +93,18 @@ fn common(word: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// The dictionary for a language such as `en-US`, or for the language in general, which may be `en`.
+#[cfg(any(target_os = "macos", test))]
+fn best(language: &str, known: &[String]) -> Option<String> {
+    let mut l = language.replace('-', "_");
+    loop {
+        if let Some(k) = known.iter().find(|k| k.replace('-', "_").eq_ignore_ascii_case(&l)) {
+            return Some(k.clone());
+        }
+        l.truncate(l.rfind('_')?);
+    }
+}
+
 fn check(sys: &impl Checks, word: String) -> Checked {
     // Dictionaries know only the straight one.
     let plain = word.replace('’', "'");
@@ -127,6 +139,16 @@ mod tests {
         }
 
         fn add(&mut self, _: &str) {}
+    }
+
+    #[test]
+    fn a_language_finds_its_dictionary() {
+        let known = ["en", "en_GB", "pt_BR", "de"].map(str::to_owned);
+        let best = |l: &str| best(l, &known);
+        assert_eq!(best("en-US").as_deref(), Some("en"));
+        assert_eq!(best("en-GB").as_deref(), Some("en_GB"));
+        assert_eq!(best("de-Latn-AT").as_deref(), Some("de"));
+        assert_eq!((best("pt-PT"), best("ja")), (None, None));
     }
 
     #[test]

@@ -157,6 +157,12 @@ impl Live {
                 }
             }
             Event::Told(t) => self.on_told(a, &t),
+            Event::Untold(l) => self.system.unsay(&l.iter().map(Hash::hex).collect::<Vec<_>>()),
+            Event::Retold { msg, text } => {
+                if a.prefs.show_text {
+                    self.system.say_anew(&msg.hex(), crate::format::plain(&text));
+                }
+            }
             Event::Found { text, chat, hits } => {
                 let asked = match &a.dlg {
                     Some(Dlg::Search(s)) => s.text == text && s.one.as_ref().and_then(|c| self.ids.hash(c)) == chat,
@@ -822,6 +828,39 @@ impl Live {
 
     // ---- the system ----
 
+    /// Someone picked a line of the menu bar, or pressed its keys.
+    #[cfg(target_os = "macos")]
+    fn on_menu(&mut self, a: &mut App, l: os::menu::Line) {
+        use os::menu::Line;
+        match l {
+            Line::Press(k, shift) => {
+                return a.asks.push(Ask::Press(warble_ui::Press {
+                    key: warble_ui::Key::Char(k.to_string()),
+                    plain: Some(k),
+                    mods: warble_ui::Mods::only_main(shift),
+                    repeat: false,
+                    text: None,
+                }));
+            }
+            Line::Quit => return self.on_system(a, os::News::Quit),
+            Line::Report => {
+                return a.asks.push(Ask::Open("https://github.com/pjs/warble/issues/new/choose".into()));
+            }
+            _ => self.show_main(a),
+        }
+        if a.view == View::Setup {
+            return;
+        }
+        a.shut();
+        match l {
+            Line::NewRoom => a.wishes.push(act(|a, c| a.ask(c, Dlg::new_room()))),
+            Line::Join => a.wishes.push(act(|a, c| a.ask(c, Dlg::join_room()))),
+            Line::Keys => a.settings("keys"),
+            Line::About => a.settings("about"),
+            _ => a.settings("profile"),
+        }
+    }
+
     pub fn on_system(&mut self, a: &mut App, n: os::News) {
         match n {
             os::News::Key(name, down) => self.on_key(a, name, down),
@@ -846,6 +885,8 @@ impl Live {
                 self.show_main(a);
                 a.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
             }
+            #[cfg(target_os = "macos")]
+            os::News::Menu(l) => self.on_menu(a, l),
             os::News::End => {
                 a.leave();
                 a.quit = true;
@@ -946,6 +987,8 @@ impl Live {
             os::News::Dark(yes) => a.dark_system = yes,
             #[cfg(target_os = "macos")]
             os::News::Nearby(yes) => a.lan_blocked = !yes,
+            #[cfg(target_os = "macos")]
+            os::News::Notes(yes) => a.notes_blocked = !yes,
             os::News::Notice(new) => {
                 let (text, icon) = match new {
                     Some(true) => (t!("Warble follows this notice from now on"), "circle-check"),

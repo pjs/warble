@@ -246,6 +246,15 @@ fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     }
 }
 
+/// Tells the Warble that runs, and says in the terminal if that didn't work out.
+fn tell_first(dir: &Path, what: &str) -> i32 {
+    let ok = os::one::hand_over(dir, what);
+    if !ok {
+        eprintln!("{}", t!("Warble isn’t running, or it doesn’t answer because a message waits for you."));
+    }
+    i32::from(!ok)
+}
+
 /// Runs the app until it is quit.
 pub fn run(args: &[String]) -> i32 {
     let dir = os::data_dir();
@@ -258,8 +267,8 @@ pub fn run(args: &[String]) -> i32 {
             println!("{HELP}");
             return 0;
         }
-        Want::Talk(what) => return i32::from(!os::one::hand_over(&dir, &format!("talk {what}"))),
-        Want::Quit => return i32::from(!os::one::hand_over(&dir, "quit")),
+        Want::Talk(what) => return tell_first(&dir, &format!("talk {what}")),
+        Want::Quit => return tell_first(&dir, "quit"),
         Want::Bot(args) => {
             let places =
                 cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir], called: "warble bot" };
@@ -267,7 +276,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         Want::Open { quiet, link } => (quiet, link),
     };
-    os::update::hooks();
+    os::update::hooks(&dir);
     // Started by the system, it may stand in one of the system's own folders, and that is where windows for choosing
     // files would open. A folder that something stands in also can't be replaced on Windows.
     if let Some(home) = std::env::home_dir() {
@@ -352,7 +361,7 @@ pub fn run(args: &[String]) -> i32 {
         a
     });
     match done {
-        Ok(app) => {
+        Ok(mut app) => {
             app.stop();
             0
         }

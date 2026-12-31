@@ -160,6 +160,15 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
         .kid(limits)
 }
 
+/// The beginning of a long answer. All of it is there again when someone changes it.
+fn short(s: &str) -> String {
+    const MOST: usize = 300;
+    match s.char_indices().nth(MOST) {
+        Some((i, _)) => format!("{}…", s[..i].trim_end()),
+        None => s.to_owned(),
+    }
+}
+
 /// Changes a question in place.
 fn change(a: &mut App, chat: &str, msg: &str, n: usize, f: impl FnOnce(&mut Question)) {
     if let Some(Att::Ask(q)) = a.chat_mut(chat).msg_mut(msg).and_then(|m| m.files.get_mut(n)) {
@@ -236,7 +245,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
                 values = q.fields.iter().zip(&q.draft).map(|(f, v)| fill(f, v)).collect();
             });
             let sent = values.iter().map(|v| said(a, &c, v)).collect();
-            change(a, &c, &m, n, |q| q.sent = Some(sent));
+            change(a, &c, &m, n, |q| (q.sent, q.was) = (Some(sent), None));
             a.send(Cmd::Answer { chat: c.clone(), msg: m.clone(), values });
         });
         let go = send.clone();
@@ -253,8 +262,9 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     if let Some(s) = &q.sent {
         let (c, m) = at.clone();
         let said: Vec<&str> = s.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
-        let again = btn("s g", t!("Change")).click(move |a, _| change(a, &c, &m, n, |q| q.sent = None));
-        b = b.kid(div("bqs").kid(ic("check", 16.0)).kid(span("f1").kid(said.join(", "))).kid((!shut).then_some(again)));
+        let said = short(&said.join(", "));
+        let again = btn("s g", t!("Change")).click(move |a, _| change(a, &c, &m, n, |q| q.was = q.sent.take()));
+        b = b.kid(div("bqs").kid(ic("check", 16.0)).kid(span("f1").kid(said)).kid((!shut).then_some(again)));
     }
     let (icon, about) = match &q.closed {
         Some(why) => ("lock", why.clone()),

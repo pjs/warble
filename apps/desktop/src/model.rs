@@ -363,6 +363,8 @@ pub enum Wait {
     /// Anyone in the room, because nobody else is around.
     Anyone,
     Person(Id),
+    /// Others there have a version of Warble that doesn't fit this one.
+    Versions,
 }
 
 /// Where a file is.
@@ -449,6 +451,8 @@ pub struct Question {
     pub draft: Vec<String>,
     /// What you answered.
     pub sent: Option<Vec<String>>,
+    /// The same, while you change it.
+    pub was: Option<Vec<String>>,
     /// Nobody else sees the question.
     pub only: bool,
     /// Everyone sees who answered what. Otherwise, only the bot does.

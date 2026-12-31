@@ -398,6 +398,7 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
 fn waits(a: &App, m: &Msg, w: &Wait) -> El<App> {
     let text = match w {
         Wait::Net => t!("Waiting for your connection"),
+        Wait::Versions => t!("Waiting until everyone here has updated Warble"),
         // Someone is there, so it only takes its time, as through a slow relay.
         _ if a.waits(&a.cur).is_none() => t!("Still on its way"),
         Wait::Anyone => t!("Waiting for someone to come online"),
@@ -1511,7 +1512,8 @@ fn composer(a: &App, id: &Id) -> El<App> {
                         let c = a.cur.clone();
                         let files = &mut a.chat_mut(&c).files;
                         if i < files.len() {
-                            files.remove(i);
+                            let f = files.remove(i);
+                            a.send(Cmd::Unattach(f.path));
                         }
                     }),
             )

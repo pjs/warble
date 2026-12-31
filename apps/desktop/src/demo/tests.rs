@@ -126,6 +126,8 @@ fn a_desktop_that_gives_out_shortcuts() {
     let mut s = screen("sptt", SIZE, false).unwrap();
     s.app.prefs.push = true;
     s.app.toasts.clear();
+    // Not every system has that from the start.
+    s.app.prefs.keys.iter_mut().filter(|k| k.0 == "Push to talk").for_each(|k| k.1 = "Mouse 4".into());
     assert_eq!(s.app.key("Push to talk"), "Mouse 4");
     s.app.desk_keys = Some(DeskKeys::default());
     assert_eq!(s.app.key("Push to talk"), "", "it takes no buttons of the mouse");
@@ -1012,4 +1014,32 @@ fn a_double_click_is_not_a_click_first() {
         // It doesn't have to be drawn in between.
     }
     assert!(s.app.full.is_some() && s.app.wide);
+}
+
+/// An input method puts together what someone types in Japanese, Chinese or Korean.
+#[test]
+fn a_word_that_is_still_put_together_stays_where_it_was_begun() {
+    use warble_ui::{Event, Key, Mods, Press};
+    let press = |key, mods| Event::Press(Press { key, plain: None, mods, repeat: false, text: None });
+    let mut s = screen("main", SIZE, false).unwrap();
+    let room = s.app.cur.clone();
+    let draft = |s: &super::Screen| s.app.chat(&room).unwrap().draft.clone();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, Event::Pending("にほ".into()));
+    s.show();
+    assert_eq!(draft(&s), "");
+    // The method needs keys like Shift itself.
+    s.stage.event(&mut s.app, press(Key::Other, Mods { shift: true, ..Mods::default() }));
+    assert!(!s.stage.ui.has_finished());
+    s.stage.event(&mut s.app, press(Key::Down, Mods { alt: true, ..Mods::default() }));
+    s.show();
+    assert_ne!(s.app.cur, room);
+    assert_eq!(draft(&s), "にほ");
+    assert!(s.stage.ui.has_finished(), "the method hears of it");
+    // Also when the mouse takes the keyboard somewhere else.
+    let room = s.app.cur.clone();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, Event::Pending("하".into()));
+    assert!(s.click("[aria-label=Emoji]"));
+    assert!(s.app.chat(&room).unwrap().draft.ends_with('하'));
 }

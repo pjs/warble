@@ -22,7 +22,7 @@ use crate::t;
 fn watch_button(a: &App, u: &Id) -> Option<El<App>> {
     let s = a.stream(u)?;
     let on = a.watch.contains(u);
-    let name = a.name(u);
+    let name = a.name_here(u);
     let label = if on {
         t!("Stop watching {name}", name = name)
     } else {
@@ -974,9 +974,9 @@ pub fn app_items() -> Vec<Item> {
         Item::sep(),
         Item::new(t!("Settings")).icon("settings").key("Ctrl+,").on(|a, _| a.settings("profile")),
         Item::new(t!("Keyboard shortcuts")).icon("keyboard").on(|a, _| a.settings("keys")),
-        Item::new(t!("About Warble")).icon("info").on(|a, _| a.settings("about")),
+        Item::new(t!("About {app}", app = crate::os::NAME)).icon("info").on(|a, _| a.settings("about")),
         Item::sep(),
-        Item::new(t!("Quit Warble")).icon("power").on(|a, c| a.ask(c, Dlg::Quit)),
+        Item::new(t!("Quit {app}", app = crate::os::NAME)).icon("power").on(|a, c| a.ask(c, Dlg::Quit)),
     ]
 }
 
@@ -1006,14 +1006,14 @@ pub fn shell(a: &App) -> El<App> {
     let word = if mac || rail {
         None
     } else if setup {
-        Some(span("word").kid("Warble"))
+        Some(span("word").kid(crate::os::NAME))
     } else {
         Some(
             button("word")
                 .attr("id", "app-menu")
                 .label(t!("Warble menu"))
                 .tip(t!("Menu"))
-                .kid("Warble")
+                .kid(crate::os::NAME)
                 .click(|a, c| app_menu(a, c)),
         )
     };
@@ -1057,7 +1057,7 @@ pub fn shell(a: &App) -> El<App> {
             }
         };
     }
-    div("win").role("application").label("Warble").kid(header("chrome").kid(lead).kid(top)).kid(body)
+    div("win").role("application").label(crate::os::NAME).kid(header("chrome").kid(lead).kid(top)).kid(body)
 }
 
 /// A waiting update sits in one spot at the bottom of the sidebar, on every page.
