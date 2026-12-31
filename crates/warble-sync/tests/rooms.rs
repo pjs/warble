@@ -211,7 +211,7 @@ impl World {
         while self.now < end {
             while self.wire.front().is_some_and(|m| m.0 <= self.now) {
                 let (_, from, to, m) = self.wire.pop_front().unwrap();
-                if self.hung == Some(to) || self.hung == Some(from) {
+                if self.hung == Some(to) || self.hung == Some(from) || self.pcs[to].room.is_none() {
                     continue;
                 }
                 let d = self.pcs[from].me.device;
@@ -785,6 +785,42 @@ fn a_second_device_and_its_removal() {
     w.run(500);
     w.agree_on(&[0, 2], &["from the PC", "from the laptop", "bye PC"]);
     assert_eq!(w.texts(1).len(), 2);
+}
+
+/// Whoever deletes a room keeps the links, but what still comes for it leads nowhere, also the questions. Right after,
+/// they come back with their other PC, which still waits for the answers.
+#[test]
+fn coming_right_back_brings_the_other_pc_along() {
+    let mut w = World::room(&["Alice", "Bob"]);
+    let laptop = w.pcs[1].other("Bob's laptop");
+    w.pcs.push(laptop);
+    // An old card doesn't bring a device back.
+    let card = |w: &World| {
+        let made = w.now;
+        let card = DeviceCard { made, ..w.pcs[2].me.card.what.clone() };
+        Box::new(Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Device, card))
+    };
+    w.act(1, Act::Device(card(&w)));
+    w.learn(2, 1);
+    w.connect(2, 1);
+    w.connect(2, 0);
+    w.run(30_000);
+    for pause in [60, 200, 500, 1000, 2000] {
+        w.act(1, Act::Leave);
+        w.run(40);
+        w.pcs[1].room = None;
+        w.pcs[1].store = Store::in_memory().unwrap();
+        w.run(pause);
+        w.join(1, 0);
+        for j in [0, 2] {
+            let d = w.pcs[j].me.device;
+            w.with(1, |r, cx| r.link_up(cx, d));
+        }
+        w.act(1, Act::Device(card(&w)));
+        w.run(8000);
+        w.show(&format!("back after {pause}"));
+        w.agree(&[0, 1, 2]);
+    }
 }
 
 #[test]

@@ -318,7 +318,7 @@ struct Wish {
     ticket: Ticket,
     asked: i64,
     of: Hash,
-    /// The link to whoever was asked is gone.
+    /// Nobody has to wait for the answer, because it came, or whoever was asked is gone or has no keys either.
     gone: bool,
 }
 
@@ -1131,10 +1131,15 @@ impl Room {
     pub fn link_down(&mut self, cx: Cx, device: &Hash) {
         if self.peers.remove(device).is_some() {
             // Whoever was asked for the keys may not answer any more.
-            if let Some(w) = self.wishes.last_mut().filter(|w| w.of == *device) {
-                w.gone = true;
-            }
+            self.asks_in_vain(device);
             self.hello_due.get_or_insert(cx.now + 1000);
+        }
+    }
+
+    /// Whoever was asked for the keys won't answer, so someone else is asked as soon as they are here.
+    fn asks_in_vain(&mut self, of: &Hash) {
+        if let Some(w) = self.wishes.last_mut().filter(|w| w.of == *of) {
+            w.gone = true;
         }
     }
 
@@ -1322,7 +1327,10 @@ impl Room {
                 p.commits.clear();
                 p.packages.clear();
                 p.changes.clear();
+                // That goes for a question, too. Waiting for the answer would only make them look slow.
+                (p.echo, p.again, p.echoes.1) = (None, false, p.echoes.0);
                 self.on_its_way.remove(&from);
+                self.asks_in_vain(&from);
                 self.greet(cx, from, true, false, false);
             }
             let Some(h) = self.whole(&from, h) else {
@@ -1461,7 +1469,11 @@ impl Room {
         {
             h.line.insert(0, self.line[i - 1]);
         }
+        let without = h.line.is_empty();
         p.hello = Some(h);
+        if without {
+            self.asks_in_vain(&from);
+        }
         if came.is_some() {
             self.on_its_way.remove(&from);
         }
@@ -2152,8 +2164,10 @@ impl Room {
             }
             return Ok(());
         };
-        // Newer requests can still be answered by someone who doesn't know of this answer, and so can this one.
+        // Newer requests can still be answered by someone who doesn't know of this answer, and so can this one. But
+        // nobody has to wait for that.
         self.wishes.retain(|w| w.asked >= asked);
+        self.wishes[0].gone = true;
         cx.store.together(|| -> Result<()> {
             cx.store.clear_group(self.n)?;
             cx.store.save_group(self.n, &g.changes()?)?;
