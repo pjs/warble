@@ -429,8 +429,9 @@ impl Live {
     // ---- after everything that happens ----
 
     fn tick(&mut self, a: &mut App, c: &mut Cx) -> Due {
+        let late = a.waiting.as_ref().map_or(f64::INFINITY, |w| w.late);
+        let mut changed = (self.now..a.now).contains(&late);
         self.now = a.now;
-        let mut changed = false;
         if a.typed.as_ref().and_then(|t| t.save).is_some_and(|t| t <= a.now) {
             a.save_typed();
             changed = true;
@@ -535,6 +536,7 @@ impl Live {
             a.now + (60_000 - a.clock.rem_euclid(60_000)) as f64 / 1000.0 + 0.05,
             if self.kept.dirty { self.keep_at } else { f64::INFINITY },
             self.next_beat(a),
+            a.waiting.as_ref().map(|w| w.late).filter(|t| *t > a.now).unwrap_or(f64::INFINITY),
             self.sources_at,
             self.lands.unwrap_or(f64::INFINITY),
         ];

@@ -29,6 +29,7 @@ use crate::ladder::Ladder;
 use crate::own::Keeps;
 use crate::papers::Papers;
 use crate::people::Heard;
+use crate::tags::Tags;
 use crate::wire::{Beat, Signal, Wire};
 use crate::{Config, Fail, Helping, Machine, Res, media};
 
@@ -97,6 +98,10 @@ pub struct Place {
     pub rests: Option<Instant>,
     /// What people are called whose coming isn't known yet.
     pub early: Vec<Signed<Named>>,
+    /// When to look whether the others need new spare addresses of this device.
+    pub spares_due: Option<Instant>,
+    /// The epoch in which this device has let others go first with theirs.
+    pub spares_turn: Option<Hash>,
     /// For how many seconds there has been a link, until that is enough.
     pub linked: u32,
 }
@@ -122,6 +127,8 @@ impl Place {
             greeted: false,
             rests: None,
             early: vec![],
+            spares_due: Some(Instant::now()),
+            spares_turn: None,
             linked: 0,
         }
     }
@@ -233,6 +240,7 @@ pub struct Node {
     pub ladder: Ladder,
     pub bots: crate::bots::Bots,
     pub hold: crate::hold::Hold,
+    pub tags: Tags,
     pub helps: Helping,
     pub host: Offer,
     pub beat_due: Option<Instant>,
@@ -392,6 +400,7 @@ impl Node {
         for (n, yes) in store.all::<bool>("hush ")? {
             who(n).into_iter().for_each(|w| hub.hush(&w, yes));
         }
+        let tags = Tags::load(&store, &me.device)?;
         let mut n = Self {
             dir: c.dir.clone(),
             bots_dir: c.bots.clone(),
@@ -439,6 +448,7 @@ impl Node {
             program_dir: c.program.clone(),
             talks: crate::program::Talks::default(),
             hold: crate::hold::Hold::default(),
+            tags,
             helps,
             host: Offer::new(upload),
             beat_due: Some(Instant::now()),
@@ -851,6 +861,7 @@ impl Node {
                 self.attach(&d);
                 self.introduce(&d);
                 self.tell_names(&d);
+                self.give_tag(&d);
                 self.beat_due = Some(Instant::now() + Duration::from_millis(150));
                 self.offer_copies(&d);
                 self.ask_back(&d)?;
@@ -948,6 +959,8 @@ impl Node {
             Wire::Hold(b) => self.on_hold(d, b)?,
             Wire::Held { room, ops } => self.on_held(d, room, &ops)?,
             Wire::Bot(b) => self.on_far_bot(d, b)?,
+            Wire::Tag(t) => self.on_tag(d, t)?,
+            Wire::HasTag => self.on_has_tag(d)?,
             Wire::Back { card, rooms } => self.on_back(d, &card, &rooms),
             Wire::Welcome(w) => self.on_welcome(d, *w)?,
         }
@@ -1044,6 +1057,7 @@ impl Node {
             key: k.card.key.clone(),
             address: k.card.address,
             dial: k.dial,
+            ties: self.ties(d, &k.card),
         });
         self.net.set_peers(peers.collect());
         self.known = all;

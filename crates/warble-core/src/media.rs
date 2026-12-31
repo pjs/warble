@@ -1454,7 +1454,7 @@ mod many;
 mod tests {
     use warble_crypto::hybrid::{Key, Seed};
     use warble_crypto::random;
-    use warble_net::{Event, Here, Options, Peer};
+    use warble_net::{Event, Finder, Here, Options, Peer};
 
     use super::*;
 
@@ -1525,7 +1525,9 @@ mod tests {
         let dev = async || {
             let (secret, device) = (random::<32>(), Hash(random()));
             let key = Key::from_seed(&Seed::new());
-            let peer = Peer { device, key: key.public().clone(), address: warble_net::address_of(&secret), dial: true };
+            let address = warble_net::address_of(&secret);
+            let ties = Finder::new(&secret, b"").ties(&device, b"", None, false);
+            let peer = Peer { device, key: key.public().clone(), address, dial: true, ties };
             let o = Options { address: secret, device, key, port: 0, outside: false };
             let (net, inc) = Net::start(o).await.unwrap();
             (net, inc, peer)

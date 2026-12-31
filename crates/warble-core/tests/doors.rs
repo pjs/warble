@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 use warble_crypto::hybrid::{Key, Seed};
 use warble_crypto::{Hash, random};
-use warble_net::{Event, Here, Net, Options, address_of, pretend};
+use warble_net::{Event, Here, Lead, Net, Options, address_of, pretend};
 
 /// Doors are found with nothing but their key, and leave nothing behind once they are closed. This is alone in its file
 /// because nobody in the same program has another way than the DHT after this.
@@ -22,13 +22,13 @@ fn doors_come_and_go() {
         let (a, mut inc) = start().await.unwrap();
         let (b, _others) = start().await.unwrap();
         let mut visit = async || {
-            let secret: [u8; 32] = random();
-            let door = a.open_door(secret, &[], false, true).await.unwrap();
+            let (secret, word): ([u8; 32], _) = (random(), random());
+            let door = a.open_door(secret, word, &[], false, true).await.unwrap();
             assert_eq!(door.key, address_of(&secret));
             let wait = Duration::from_secs(20);
             // The door may not have left its record yet.
             let mut talk = loop {
-                match b.knock(door.key, &Here::default(), false, true, false, wait).await {
+                match b.knock(&Lead { door: door.key, word }, &Here::default(), false, true, false, wait).await {
                     Ok(t) => break t,
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
