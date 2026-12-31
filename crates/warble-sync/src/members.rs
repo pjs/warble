@@ -1115,6 +1115,17 @@ impl Members {
         seen
     }
 
+    /// The latest of these changes and of everything up to some others.
+    pub fn tops(&self, set: &HashSet<Hash>, others: &[Hash]) -> Vec<Hash> {
+        let mut all = self.before(others);
+        all.extend(set);
+        let below: HashSet<&Hash> =
+            all.iter().filter_map(|h| self.changes.get(h)).flat_map(|e| &e.signed.change.after).collect();
+        let mut tops: Vec<Hash> = all.iter().filter(|h| !below.contains(h)).copied().collect();
+        tops.sort_unstable();
+        tops
+    }
+
     /// The changes that do nothing and lie between these and the ones that do something.
     fn idle_below(&self, from: &[Hash]) -> HashSet<Hash> {
         let mut seen = HashSet::new();

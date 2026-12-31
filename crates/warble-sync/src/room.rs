@@ -26,7 +26,7 @@ use warble_crypto::{Hash, media, pack, seal, unpack};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
-use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, PAST, Role, SignedChange, Since};
+use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, PAST, Reach, Role, SignedChange, Since};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 
 /// This device.
@@ -253,6 +253,16 @@ pub enum Out {
     Event(Event),
 }
 
+/// A change that was sent to someone.
+#[derive(Clone, Copy, Default)]
+struct Sent {
+    /// Which of the questions went after it. Once that is answered, it isn't on its way any more.
+    after: u32,
+    times: u32,
+    /// Not before this it is sent once more.
+    again: i64,
+}
+
 struct Peer {
     /// They know this device only as the one that it was before, so what they say is meant for that one.
     former: bool,
@@ -307,8 +317,14 @@ struct Peer {
     echoes: (u32, u32),
     /// Another one has to follow, because something was sent after the last.
     again: bool,
-    /// The changes that are on their way to them, and which of the questions went after each.
-    changes: HashMap<Hash, u32>,
+    /// The changes that were sent to them.
+    changes: HashMap<Hash, Sent>,
+    /// When to look again whether they still lack any of those.
+    retry: Option<i64>,
+    /// The latest changes that the last hello to them named.
+    named: Vec<Hash>,
+    /// How much they may know, and with which changes that was worked out. Only for those who aren't in the room.
+    reach: Option<(Vec<Hash>, Reach)>,
     /// They seemed to lack something that was on its way.
     held: bool,
     /// How long the last answer took. It waited behind everything that was sent before it, there as well as here.
@@ -400,6 +416,9 @@ const CHANGED: Hash = Hash::ZERO;
 const ALL: Hash = Hash([1; 48]);
 /// Nobody has more of them.
 const LINKS: usize = 5000;
+/// So often someone gets the same change without a pause, and how long the first pause after that is.
+const AT_ONCE: u32 = 3;
+const AGAIN: i64 = 1000;
 /// Asks for the last messages of everyone even if they are the same there.
 const ANY: Hash = Hash::ZERO;
 /// Up to so many devices, a room is small enough that everyone tells everyone everything at once.
@@ -1315,6 +1334,9 @@ impl Room {
             echoes: (0, 0),
             again: false,
             changes: HashMap::new(),
+            retry: None,
+            named: vec![],
+            reach: None,
             held: false,
             lag: 0,
             heard: 0,
@@ -1365,11 +1387,18 @@ impl Room {
         let belongs = self.list().device(&to).is_some() && self.is_member(cx.me);
         let is_in = self.is_in();
         let notes = if belongs { self.notes_hash() } else { Hash::ZERO };
-        let heads = self.members.heads();
+        let outside = self.heads_outside(&to);
         let links: Vec<Hash> = if belongs { self.peers.keys().copied().collect() } else { vec![] };
         let Some(p) = self.peers.get_mut(&to) else { return };
         let anew = std::mem::take(&mut p.anew);
         let (whole, first) = (whole || anew, first || anew);
+        let heads = match outside {
+            // What goes on in the room is nothing to them, not even that something does.
+            Some((heads, new)) if !whole && !first && !asks && !(new && p.named != heads) => return,
+            Some((heads, _)) => heads,
+            None => self.members.heads(),
+        };
+        p.named.clone_from(&heads);
         let mut line = if belongs && (is_in || self.lost) { self.line.clone() } else { vec![] };
         // The epochs that were in the last hello are known there.
         let known = line.iter().position(|e| p.said.contains(e)).filter(|i| {
@@ -1396,17 +1425,25 @@ impl Room {
         }
     }
 
-    /// Sends changes, except what is on its way there already.
+    /// Sends changes, except what is on its way there already. Someone who goes on lacking the same ones can't take them
+    /// in, for whatever reason, so they get them again after longer and longer pauses only.
     fn send_changes(&mut self, cx: Cx, to: Hash, mut list: Vec<SignedChange>) {
         let Some(p) = self.peers.get_mut(&to) else { return };
         let (next, answered) = (p.echoes.0 + 1, p.echoes.1);
-        p.changes.retain(|_, after| *after > answered);
+        // What builds on one that has to wait is of no use without it.
+        let waits = |c: &SignedChange| p.changes.get(&c.id()).filter(|s| s.after <= answered && cx.tick < s.again);
+        if let Some((i, at)) = list.iter().enumerate().find_map(|(i, c)| Some((i, waits(c)?.again))) {
+            p.retry = Some(p.retry.map_or(at, |t| t.min(at)));
+            list.truncate(i);
+        }
         let all = list.len();
         list.retain(|c| {
-            let id = c.id();
-            let new = !p.changes.contains_key(&id);
+            let s = p.changes.entry(c.id()).or_default();
+            let new = s.times == 0 || s.after <= answered;
             if new {
-                p.changes.insert(id, next);
+                s.times += 1;
+                s.after = next;
+                s.again = cx.tick + if s.times < AT_ONCE { 0 } else { AGAIN << (s.times - AT_ONCE).min(9) };
             }
             new
         });
@@ -1439,6 +1476,28 @@ impl Room {
             self.send_changes(cx, to, part);
         }
         true
+    }
+
+    /// The latest changes that someone hears of who isn't in the room: what they may know, and what they said they have.
+    /// It also tells whether they hear of it when these change. `None` for everyone else, who hears of all.
+    fn heads_outside(&mut self, to: &Hash) -> Option<(Vec<Hash>, bool)> {
+        if self.list().device(to).is_some() {
+            return None;
+        }
+        let now = self.members.heads();
+        // It takes a while to work out, and doesn't change without a change.
+        let known = self.peers.get_mut(to).and_then(|p| p.reach.take()).filter(|(at, _)| *at == now);
+        let reach = known.map_or_else(|| self.members.reach(to), |(_, r)| r);
+        let heads = match &reach {
+            Reach::All => None,
+            Reach::Until(set) => Some((self.members.tops(set, &self.latest_of(to)), true)),
+            // Perhaps they have just come in, and nobody has said so here yet. Then they know these.
+            Reach::Nothing => Some((now.clone(), false)),
+        };
+        if let Some(p) = self.peers.get_mut(to) {
+            p.reach = Some((now, reach));
+        }
+        heads
     }
 
     /// The latest changes that a device has, as far as they are known here. What it had once, it still has.
@@ -1573,7 +1632,11 @@ impl Room {
             {
                 (p.lag, p.heard) = (cx.tick - t, cx.tick);
                 p.echoes.1 += 1;
-                let (again, held) = (p.again, std::mem::take(&mut p.held));
+                // As long as some are still on their way, they would be held again.
+                let last = p.echoes.1;
+                let held = p.held && p.changes.values().all(|s| s.after <= last);
+                p.held &= !held;
+                let again = p.again;
                 let known = |h: &Hello| h.asks || h.heads.iter().all(|x| self.members.has(x));
                 if held && !self.rests && p.hello.as_ref().is_some_and(known) {
                     self.fill_in(cx, from, true);
@@ -1594,6 +1657,7 @@ impl Room {
                 p.commits.clear();
                 p.packages.clear();
                 p.changes.clear();
+                (p.held, p.retry) = (false, None);
                 (p.summed, p.other, p.fine) = (None, None, None);
                 // That goes for a question, too. Waiting for the answer would only make them look slow.
                 (p.echo, p.again, p.echoes.1) = (None, false, p.echoes.0);
@@ -2114,6 +2178,13 @@ impl Room {
             p.lacking = None;
             if p.hello.as_ref().is_some_and(|h| h.heads.iter().any(|x| !self.members.has(x))) {
                 self.greet(cx, d, false, false, true);
+            }
+        }
+        for d in self.peers.keys().copied().collect::<Vec<_>>() {
+            let Some(p) = self.peers.get_mut(&d).filter(|p| p.retry.is_some_and(|t| t <= now)) else { continue };
+            p.retry = None;
+            if p.hello.as_ref().is_some_and(|h| h.asks || h.heads.iter().all(|x| self.members.has(x))) {
+                self.fill_in(cx, d, true);
             }
         }
         let passed = self.peers.iter().any(|(d, p)| {
