@@ -693,6 +693,8 @@ pub enum Joining {
         since: i64,
     },
     In(Hash),
+    /// They have left the room again before the door has answered, so nobody waits for that any more.
+    Left,
     Off,
     Expired,
     Full,

@@ -712,6 +712,22 @@ impl Node {
         }
     }
 
+    /// This person leaves a room that they may still be on their way into: someone else can have brought it here before the
+    /// door has answered.
+    pub fn give_up_on(&mut self, room: &Hash) {
+        if let Some((_, t)) = self.doors.joining.take_if(|(l, _)| l.room == *room) {
+            t.abort();
+            self.doors.waits = false;
+            for key in ["joining", "joining since", "joining waits", "joining as"] {
+                let _ = self.store.unset(key);
+            }
+            self.tell(Event::Joining(Joining::Left));
+        }
+        if let Some(t) = self.doors.taking_back.remove(room) {
+            t.abort();
+        }
+    }
+
     /// Tells the room that this person doesn't wait any more, or someone would let them in after all.
     fn say_no_more(&mut self, link: RoomLink) {
         let (net, jobs, room) = (self.net.clone(), self.jobs.clone(), link.room);
@@ -745,16 +761,17 @@ impl Node {
         }
         self.tell(Event::Joining(Joining::Looking(link.name.clone())));
         let task = tokio::spawn(async move {
+            let me = tokio::task::id();
             let mut wait = 3.0f32;
             let mut again = false;
             loop {
                 if l.until < clock() {
-                    jobs.run(|n| n.joined(Joining::Expired));
+                    jobs.run(move |n| n.joined(me, Joining::Expired));
                     return;
                 }
                 match go_in(&net, &jobs, &l, public, std::mem::replace(&mut again, true), false).await {
                     Ok(Some(end)) => {
-                        jobs.run(move |n| n.joined(end));
+                        jobs.run(move |n| n.joined(me, end));
                         return;
                     }
                     Ok(None) => wait = 3.0,
@@ -777,7 +794,14 @@ impl Node {
         self.store.get::<Option<String>>("joining as").ok().flatten().flatten()
     }
 
-    fn joined(&mut self, end: Joining) {
+    fn joined(&mut self, by: tokio::task::Id, end: Joining) {
+        if self.doors.joining.as_ref().is_none_or(|(_, t)| t.id() != by) {
+            // It was given up while this was on its way. If they are in the room all the same, they hear of it.
+            if matches!(&end, Joining::In(r) if self.places.get(r).is_some_and(|p| p.room.is_member(&self.me))) {
+                self.tell(Event::Joining(end));
+            }
+            return;
+        }
         if let (Joining::In(room), Some(name)) = (&end, self.joining_as())
             && let Err(e) = self.go_by(room, Profile { name, face: Icon::Letter, nick: true })
         {
@@ -1728,9 +1752,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
     let (secret, room, exporter) = (l.secret, l.room, t.exporter);
     let asks = jobs.ask(move |n| {
         // Whoever left takes no request for a new one that is older than that, also if the clock was put right since.
-        let made = clock().max(n.left_at(&room) + 1);
+        let left = n.left_at(&room);
+        let made = clock().max(left + 1);
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
-        Asks {
+        let asks = Asks {
             joining: Box::new(Newcomer {
                 person: n.me.person.clone(),
                 device: n.me.card.clone(),
@@ -1749,15 +1774,22 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
                 Box::new(Signed::new(&n.me.key, Use::Name, Named { room, by: n.me.device, at, profile }))
             }),
             proof: pair::prove(&n.me.key, &exporter, Side::Caller),
-        }
+        };
+        (asks, left)
     });
-    let asks = asks.await?;
+    let (asks, left) = asks.await?;
     say(&mut t, &asks).await?;
     let mut wait = Duration::from_secs(30);
     loop {
         match hear::<Reply>(&mut t, BIG, wait).await? {
             Reply::In(w) => {
-                let r = jobs.ask(move |n| n.enter(&room, w)).await?;
+                let r = jobs.ask(move |n| {
+                    // They can have come in some other way since they asked, and have left again. The answer doesn't know
+                    // that, and must not bring back the room as it was before.
+                    let inside = n.places.get(&room).is_some_and(|p| p.room.is_member(&n.me));
+                    if !inside && n.left_at(&room) != left { None } else { Some(n.enter(&room, w)) }
+                });
+                let Some(r) = r.await? else { return Err("this person has left since".into()) };
                 // The room is there, whether the other side has heard of it yet or not.
                 tokio::spawn(t.end());
                 return Ok(Some(match r {

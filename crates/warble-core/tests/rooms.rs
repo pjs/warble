@@ -748,3 +748,40 @@ fn someone_who_is_named_after_many_messages_hears_of_it() {
     let quick = told(&bob, "quick").len();
     assert!(quick > 0 && quick < 13, "{quick}");
 }
+
+/// Someone who comes back into a room that is still here can hear from the others that they are in before the door that
+/// they knocked on has answered. If they leave again right then, the answer comes too late to count.
+#[test]
+fn leaving_before_the_door_answers() {
+    common::log();
+    let (mut ana, mut bob) = (Pc::person("Ana"), Pc::person("Bob"));
+    let shed = ana.make_room("Shed");
+    bob.join(&ana.invite(shed, true));
+    let him = bob.id();
+    let den = ana.make_room("Den");
+    let link = ana.invite(den, false);
+    bob.join(&link);
+    let out = |p: &Pc| p.rooms.get(&den).is_none_or(|r| r.out.is_some());
+    for n in 0..4 {
+        bob.send(Cmd::LeaveRoom { room: den, delete: false });
+        bob.until("he is out", out);
+        ana.until("she sees it", |p| p.rooms[&den].members.iter().all(|m| m.0 != him));
+        bob.send(Cmd::Join { link: link.clone(), name: None });
+        bob.until("he is in again", |p| !out(p));
+        bob.send(Cmd::LeaveRoom { room: den, delete: n % 2 == 1 });
+        bob.until("he is out again", out);
+        for _ in 0..100 {
+            bob.see();
+            assert!(out(&bob), "he stays out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ana.until("she sees that, too", |p| p.rooms[&den].members.iter().all(|m| m.0 != him));
+        bob.send(Cmd::Join { link: link.clone(), name: None });
+        bob.until("he is back", |p| !out(p));
+    }
+    // Whichever was faster, the window hears each time that nothing is going on any more.
+    bob.until("every way in has ended", |p| {
+        let count = |f: fn(&Joining) -> bool| p.rest.iter().filter(|e| matches!(e, Event::Joining(j) if f(j))).count();
+        count(|j| matches!(j, Joining::Looking(_))) == count(|j| matches!(j, Joining::In(_) | Joining::Left))
+    });
+}
