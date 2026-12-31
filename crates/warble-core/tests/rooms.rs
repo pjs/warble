@@ -608,6 +608,11 @@ fn the_owner_goes() {
     alice.send(Cmd::HandOver { room, who: bob.id(), words: common::secret(&words) });
     alice.hear("they are right", |e| matches!(e, Event::Offered(true)).then_some(()));
     bob.until("it is offered", |p| p.rooms[&room].offer.is_some());
+    alice.until("she sees that he has to answer", |p| p.rooms[&room].offered == Some(bob.id()));
+    alice.send(Cmd::TakeOver { room, yes: false });
+    bob.until("she took it back", |p| p.rooms[&room].offer.is_none());
+    alice.send(Cmd::HandOver { room, who: bob.id(), words: common::secret(&words) });
+    bob.until("it is offered again", |p| p.rooms[&room].offer.is_some());
     bob.send(Cmd::TakeOver { room, yes: true });
     let b = bob.id();
     alice.until("it is his", |p| p.rooms[&room].members.contains(&(b, Role::Owner)));

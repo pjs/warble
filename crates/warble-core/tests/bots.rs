@@ -424,8 +424,19 @@ fn a_bot_on_another_machine() {
     // Its owner turns it off and on from afar.
     alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: false }));
     alice.hear("it is off", |e| list(e, |b| !b.on));
+    alice.until("everyone sees that", |p| !p.people[&bot].online);
+    let (name, dir) = tower.off();
+    alice.hear("its computer is away", |e| list(e, |b| b.away));
+    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
+    alice.hear("nothing comes of it", |e| matches!(e, Event::Refused(_)).then_some(()));
+    let mut tower = Pc::at(&name, dir);
+    tower.until("it is back", |p| p.me.as_ref().is_some_and(|m| m.id == bot));
+    alice.hear("it can be reached and is still off", |e| list(e, |b| !b.away && !b.on));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    alice.until("nobody sees it come back", |p| !p.people[&bot].online);
     alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
     alice.hear("it is on", |e| list(e, |b| b.on));
+    alice.until("everyone sees that, too", |p| p.people[&bot].online);
     use_it(&alice, room, bot, "test count", vec![]);
     alice.reads(room, "1");
 
@@ -456,6 +467,9 @@ fn a_bot_on_another_machine() {
 
     alice.send(Cmd::Bots(Do::Remove(b.id)));
     tower.until("nobody is here any more", |p| p.fresh);
+    let (name, dir) = alice.off();
+    let mut alice = Pc::at(&name, dir);
+    alice.until("what it wrote still has its name", |p| p.people.get(&bot).is_some_and(|x| x.name == "Helper"));
 }
 
 /// A spare device of someone becomes their bot. They stay signed in there until that has worked, and then nothing of them

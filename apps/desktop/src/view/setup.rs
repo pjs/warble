@@ -311,7 +311,7 @@ pub fn setup(a: &App) -> El<App> {
                     ),
                     file,
                     enter(
-                        word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)),
+                        word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| other_words(a, f)),
                         move |a, _| {
                             if !off {
                                 open(a);
@@ -358,9 +358,7 @@ pub fn setup(a: &App) -> El<App> {
                     ),
                     enter(
                         div("")
-                            .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| {
-                                f(&mut a.filled.words)
-                            }))
+                            .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| other_words(a, f)))
                             .kid(camera),
                         move |a, _| {
                             if full(&a.filled.words) && !a.filled.asking {
@@ -423,6 +421,7 @@ pub fn setup(a: &App) -> El<App> {
                 .on(On::Input, |a, c| {
                     let letters: Vec<char> =
                         c.text.to_uppercase().chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+                    a.filled.wrong = None;
                     a.filled.bot =
                         letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-");
                 });
@@ -504,6 +503,12 @@ pub fn setup(a: &App) -> El<App> {
             )
         }
     }
+}
+
+/// What was wrong with the last ones says nothing about these.
+fn other_words(a: &mut App, change: &dyn Fn(&mut Vec<String>)) {
+    change(&mut a.filled.words);
+    a.filled.wrong = None;
 }
 
 fn wrong(a: &App) -> El<App> {

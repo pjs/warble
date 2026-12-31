@@ -837,7 +837,7 @@ impl Live {
             move |l, a, c| {
                 let Some(c) = c else {
                     a.playing.remove(&key);
-                    a.toast(t!("This file can’t be played")).icon = Some("circle-alert");
+                    a.fault(t!("This file can’t be played"));
                     return;
                 };
                 if let Some(p) = a.playing.get_mut(&key) {

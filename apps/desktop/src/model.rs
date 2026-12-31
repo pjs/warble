@@ -142,6 +142,8 @@ pub struct MyBot {
     /// It stopped by itself, and why.
     pub broken: Option<String>,
     pub log: Vec<(String, String)>,
+    /// The computer it runs on can't be reached.
+    pub away: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -336,6 +338,10 @@ pub struct Room {
     pub out: Option<Id>,
     /// Who wants to hand the room over to you.
     pub offer: Option<Id>,
+    /// When you made it or joined it.
+    pub since: i64,
+    /// Whom you want to hand it over to, until they answer.
+    pub offered: Option<Id>,
     pub emoji: Vec<Emoji>,
     /// New members can be given what was said before they came.
     pub history: bool,
@@ -367,6 +373,8 @@ impl Default for Room {
             knocks: Vec::new(),
             out: None,
             offer: None,
+            since: 0,
+            offered: None,
             emoji: Vec::new(),
             history: true,
             rate: 64,

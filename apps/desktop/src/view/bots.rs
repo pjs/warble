@@ -734,6 +734,9 @@ pub fn gone(a: &App, id: &Id) -> El<App> {
     } else if b.host.is_empty() {
         about += &format!(" {}", t!("Its folder stays on this {pc}.", pc = a.os.pc()));
     }
+    if a.holder.as_ref() == Some(id) {
+        about += &format!(" {}", t!("It also stops holding your direct messages."));
+    }
     let i = id.clone();
     let d = dialog(t!("Remove {name}?", name = name), 430.0).sub(about);
     Foot::new().danger().ok(d, t!("Remove"), move |a, c| {

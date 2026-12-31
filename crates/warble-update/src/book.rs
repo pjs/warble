@@ -4,6 +4,7 @@
 //! What this copy of Warble knows about versions, kept in a file from one start to the next.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use semver::Version;
@@ -148,7 +149,12 @@ impl Book {
         let new = self.path.with_extension("new");
         let r = serde_json::to_vec(&self.state)
             .map_err(std::io::Error::other)
-            .and_then(|b| std::fs::write(&new, b))
+            .and_then(|b| {
+                let mut f = std::fs::File::create(&new)?;
+                f.write_all(&b)?;
+                // Otherwise there may be an empty file with the right name after a power cut.
+                f.sync_all()
+            })
             .and_then(|()| std::fs::rename(&new, &self.path));
         if let Err(e) = r {
             log::warn!("what is known about updates couldn't be saved: {e}");

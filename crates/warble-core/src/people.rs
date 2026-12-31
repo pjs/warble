@@ -78,7 +78,8 @@ impl Node {
         self.calls.told = self.host_score();
         let beat = Beat {
             time: clock(),
-            bye: false,
+            // A bot that is off stays linked, but it is there for nobody except its owner.
+            bye: self.is_asleep(),
             status: self.status().map(|(t, _)| t).unwrap_or_default(),
             voice: self.my_voice(room),
             open: self.ladder.open,
@@ -181,12 +182,14 @@ impl Node {
     }
 
     pub fn is_near(&self, d: &Hash) -> bool {
-        self.net.link(d).is_some()
-            || self.heard.get(d).is_some_and(|h| {
-                let broke = h.lost.filter(|t| h.last.is_none_or(|l| l < *t));
-                let around = |l: Instant| broke.map_or(l.elapsed() < AROUND, |t| t.elapsed() < MISSED);
-                !h.bye && h.last.is_some_and(around)
-            })
+        let h = self.heard.get(d);
+        !h.is_some_and(|h| h.bye)
+            && (self.net.link(d).is_some()
+                || h.is_some_and(|h| {
+                    let broke = h.lost.filter(|t| h.last.is_none_or(|l| l < *t));
+                    let around = |l: Instant| broke.map_or(l.elapsed() < AROUND, |t| t.elapsed() < MISSED);
+                    h.last.is_some_and(around)
+                }))
     }
 
     pub fn is_online(&self, who: &Hash) -> bool {

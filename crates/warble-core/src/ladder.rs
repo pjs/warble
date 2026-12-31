@@ -319,7 +319,8 @@ impl Node {
     fn run_relay(&mut self) {
         let global = self.net.own_ips().into_iter().any(|ip| !warble_net::is_private(ip));
         let bot_alone = self.account.bot.is_some() && !self.bots.hosted;
-        let want = self.outside && self.helps.forward && global && (self.ladder.open || bot_alone);
+        let on = !self.is_asleep();
+        let want = on && self.outside && self.helps.forward && global && (self.ladder.open || bot_alone);
         if want && self.ladder.relay.is_none() && !self.ladder.starting {
             self.ladder.starting = true;
             // Where the port for links is set by hand, it is the only one that others can reach, so the relay takes the

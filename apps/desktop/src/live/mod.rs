@@ -763,9 +763,13 @@ impl Program for App {
         live!(self, l => l.woken(self, w));
     }
 
-    fn tick(&mut self, c: &mut Cx) -> Due {
-        self.now = c.now;
+    fn at(&mut self, now: f64) {
+        self.now = now;
         self.clock = when::now();
+    }
+
+    fn tick(&mut self, c: &mut Cx) -> Due {
+        self.at(c.now);
         live!(self, l => l.tick(self, c)).unwrap_or_default()
     }
 

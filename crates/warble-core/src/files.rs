@@ -143,6 +143,23 @@ impl<W: Write> Write for Hashing<W> {
     }
 }
 
+/// Gives a finished file its name once all of it is on the disk. Otherwise the name may be there after a power cut or on
+/// a stick that was pulled out, and nothing behind it. This waits for the disk, so it isn't for the core's own thread.
+pub fn put(half: &Path, to: &Path) -> io::Result<()> {
+    let sync = |p: &Path| std::fs::File::options().write(true).open(p)?.sync_all();
+    sync(half)?;
+    std::fs::rename(half, to)?;
+    if cfg!(windows) {
+        return sync(to);
+    }
+    let folder = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    match std::fs::File::open(folder)?.sync_all() {
+        // Some network folders can't do that.
+        Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => Ok(()),
+        r => r,
+    }
+}
+
 /// Encrypts something into the folder of files.
 fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind) -> Res<FileRef> {
     let key = new_key();
@@ -160,7 +177,10 @@ fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind)
         let _ = std::fs::remove_file(&temp);
         return Err("the file changed while it was read".into());
     }
-    std::fs::rename(&temp, place(dir, &id))?;
+    if let Err(e) = put(&temp, &place(dir, &id)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e.into());
+    }
     Ok(FileRef { id, key, size, name: name.to_owned(), kind })
 }
 
@@ -1048,8 +1068,7 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
             let _ = std::fs::remove_file(&part);
             return Err(Fail::from("the file is not what it should be"));
         }
-        std::fs::rename(&part, &to)?;
-        Ok(Came::All)
+        Ok(put(&part, &to).map_or_else(Came::NotSaved, |()| Came::All))
     })
     .await
     .map_err(|e| Fail::Said(e.to_string()))?

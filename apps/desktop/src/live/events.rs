@@ -316,7 +316,7 @@ impl Live {
                 if yes {
                     a.toast(t!("Your relay works")).icon = Some("circle-check");
                 } else {
-                    a.toast(t!("That relay didn’t answer")).icon = Some("circle-alert");
+                    a.fault(t!("That relay didn’t answer"));
                 }
             }
             Event::SafetyNumber { who, number } => {
@@ -547,7 +547,7 @@ impl Live {
             Linking::Failed | Linking::Unlike => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
                     a.shut();
-                    a.toast(t!("The other device went away")).icon = Some("circle-alert");
+                    a.fault(t!("The other device went away"));
                 }
             }
         }
@@ -577,9 +577,7 @@ impl Live {
                     "old" => t!("That backup is from an older test version, and this version can’t open it"),
                     _ => t!("That backup is damaged"),
                 };
-                let until = Some(a.now + 8.0);
-                let t = a.toast(text);
-                (t.icon, t.until) = (Some("circle-alert"), until);
+                a.fault(text);
             }
             Err(_) => {
                 if let Some(Dlg::Import { bad, .. }) = &mut a.dlg {
@@ -896,6 +894,7 @@ impl Live {
                         fresh: b.fresh,
                         broken: b.broken.as_deref().map(trouble),
                         log: b.log.into_iter().map(|(at, text)| (when::clock(at), text)).collect(),
+                        away: b.away,
                         id,
                     });
                 }
@@ -1122,7 +1121,7 @@ impl Live {
                 a.update = u;
                 let done = was && !a.update.checking && a.update.ready.is_none();
                 if done && a.update.failed {
-                    a.toast(t!("Warble couldn’t check for updates")).icon = Some("circle-alert");
+                    a.fault(t!("Warble couldn’t check for updates"));
                 } else if done && !a.update.stale && a.update.newer.is_none() {
                     a.toast(t!("You have the latest version")).icon = Some("circle-check");
                 }
@@ -1142,7 +1141,7 @@ impl Live {
             Ok(t) => self.system.notice(t, true),
             Err(e) => {
                 log::warn!("a notice can't be read: {e}");
-                a.toast(t!("The file couldn’t be opened")).icon = Some("circle-alert");
+                a.fault(t!("The file couldn’t be opened"));
             }
         }
     }

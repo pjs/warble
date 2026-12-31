@@ -132,6 +132,8 @@ pub struct MyBot {
     pub broken: Option<String>,
     pub log: Vec<(i64, String)>,
     pub keeps: bool,
+    /// The machine it runs on can't be reached, so nothing can be said about it or done with it.
+    pub away: bool,
 }
 
 /// Between a person's own device and their bot on another machine.
@@ -482,7 +484,15 @@ impl Node {
 
     fn turn_bot(&mut self, id: &str, on: bool) -> Res {
         let known = self.record(id);
-        if let Some(r) = known.as_ref().filter(|r| r.folder.as_ref().is_none_or(|f| f.0 != self.me.device)) {
+        let far = known.as_ref().filter(|r| r.folder.as_ref().is_none_or(|f| f.0 != self.me.device));
+        if far.is_some_and(|r| self.is_away(r)) {
+            return Err("this bot's computer can't be reached".into());
+        }
+        // One that is off holds nothing.
+        if !on && known.as_ref().is_some_and(|r| self.keeps.get::<Hash>("holds") == Some(r.person.id())) {
+            self.keep::<Hash>("holds", None)?;
+        }
+        if let Some(r) = far {
             self.to_bot(r, Far::On(on));
             return Ok(());
         }
@@ -720,6 +730,15 @@ impl Node {
 
     // ---- bots elsewhere ----
 
+    fn is_away(&self, r: &Record) -> bool {
+        self.net.link(&r.device.what.id()).is_none()
+    }
+
+    /// Whether this is a bot that its owner turned off from afar. It only waits to be turned on again.
+    pub fn is_asleep(&self) -> bool {
+        self.account.bot.is_some() && self.store.get("asleep").ok().flatten() == Some(true)
+    }
+
     fn to_bot(&self, r: &Record, f: Far) {
         self.send(&r.device.what.id(), &Wire::Bot(f));
     }
@@ -776,7 +795,7 @@ impl Node {
     pub fn report(&self) {
         let p = self.bots.program.as_ref();
         self.to_owner(&Far::State {
-            on: true,
+            on: !self.is_asleep(),
             broken: p.and_then(Program::trouble),
             keeps: p.is_none(),
             about: p.map(|p| p.toml.description.clone()).unwrap_or_default(),
@@ -818,9 +837,13 @@ impl Node {
                     self.store.set("asleep", &!on)?;
                     if on {
                         self.start_program();
-                    } else if let Some(p) = self.bots.program.take() {
-                        tokio::spawn(p.stop());
+                    } else {
+                        self.leave_voice();
+                        if let Some(p) = self.bots.program.take() {
+                            tokio::spawn(p.stop());
+                        }
                     }
+                    self.beat_soon();
                     self.to_owner(&Far::State {
                         on,
                         broken: None,
@@ -882,6 +905,7 @@ impl Node {
                 broken: toml.as_ref().err().cloned().or_else(|| s.and_then(|s| s.broken.clone())),
                 log: s.map(|s| s.log.clone()).unwrap_or_default(),
                 keeps: false,
+                away: false,
             });
         }
         for r in &records {
@@ -906,6 +930,7 @@ impl Node {
                 broken: if gone { Some("its folder is gone".into()) } else { s.and_then(|s| s.broken.clone()) },
                 log: s.map(|s| s.log.clone()).unwrap_or_default(),
                 keeps: s.is_some_and(|s| s.keeps),
+                away: !gone && self.is_away(r),
             });
         }
         if out != self.bots.shown {

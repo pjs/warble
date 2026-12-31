@@ -473,6 +473,8 @@ pub struct InviteView {
 pub struct RoomView {
     pub id: Hash,
     pub settings: warble_sync::members::Settings,
+    /// When this person made it or joined it.
+    pub since: i64,
     pub members: Vec<(Hash, Role)>,
     /// The names and pictures people go by only here.
     pub nicks: Vec<(Hash, String, Icon)>,
@@ -483,7 +485,10 @@ pub struct RoomView {
     pub voice: Vec<(String, Vec<Talker>)>,
     pub waiting: Vec<(Hash, Hash, i64, Option<(Hash, i64)>)>,
     pub out: Option<Hash>,
+    /// Who wants to hand this person the room.
     pub offer: Option<Hash>,
+    /// Whom this person wants to hand it to.
+    pub offered: Option<Hash>,
     pub emoji: Vec<(String, FileRef, Hash)>,
     pub invites: Vec<InviteView>,
     pub code: Option<String>,

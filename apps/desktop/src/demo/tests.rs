@@ -797,6 +797,29 @@ fn what_cant_be_said_comes_back() {
         s.app.didnt_work("There isn’t enough free space on this disk".into());
     }
     assert_eq!(s.app.toasts.len(), before + 1);
+    // Nothing happened for a while, and then there is something to say.
+    warble_ui::window::Program::at(&mut s.app, 500.0);
+    assert!(s.app.toast("Saved").until.is_some_and(|t| t > 504.0));
+}
+
+/// What someone types next lands where they expect it, and is only wrong once it was tried.
+#[test]
+fn fields_that_wait_for_something() {
+    let mut s = screen("rconn", SIZE, false).unwrap();
+    s.app.asks.clear();
+    assert!(s.click("[aria-label=Use your own relay]"));
+    assert!(s.app.own_relay);
+    let [warble_ui::Ask::Focus(id, _)] = &s.app.asks[..] else { panic!("the field isn't asked for") };
+    assert!(s.stage.find(&format!("[id={id}]")).is_some());
+
+    let mut s = screen("linkwords", SIZE, false).unwrap();
+    s.app.filled.words = vec!["abandon".into(); 12];
+    s.app.filled.wrong = Some("Those words don’t fit.".into());
+    s.show();
+    assert!(s.stage.find("Those words don’t fit.").is_some());
+    assert!(s.click("[id=first]"));
+    s.stage.event(&mut s.app, warble_ui::Event::Text("x".into()));
+    assert_eq!(s.app.filled.wrong, None);
 }
 
 /// A question can't be answered any more once you are out of the room, or the bot is.

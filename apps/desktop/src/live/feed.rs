@@ -336,6 +336,8 @@ impl Live {
             knocks,
             out: v.out.as_ref().map(|h| self.ids.person(h)),
             offer: v.offer.as_ref().map(|h| self.ids.person(h)),
+            since: v.since,
+            offered: v.offered.as_ref().map(|h| self.ids.person(h)),
             emoji,
             history: s.history,
             rate: s.rate,
@@ -408,11 +410,13 @@ impl Live {
         &*a.cur != "home"
     }
 
-    /// Rooms keep the order they were made or joined in.
+    /// Rooms keep the order they were made or joined in, on every device.
     fn sort_rooms(&mut self, a: &mut App) {
-        for (id, _) in &a.rooms {
+        for (id, r) in &a.rooms {
             if !self.kept.order.iter().any(|o| **o == **id) {
-                self.kept.order.push(id.to_string());
+                let later = |o: &String| a.room(o).is_some_and(|x| x.since > r.since);
+                let at = self.kept.order.iter().position(later).unwrap_or(self.kept.order.len());
+                self.kept.order.insert(at, id.to_string());
                 self.kept.dirty = true;
             }
         }

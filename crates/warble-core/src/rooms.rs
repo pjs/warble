@@ -405,6 +405,10 @@ impl Node {
         Some(RoomView {
             id: *id,
             settings: l.settings.clone(),
+            since: match l.members.get(&self.me.id) {
+                Some(m) => m.joined.ms,
+                None => l.gone.get(&self.me.id).map_or(0, |g| g.at),
+            },
             members,
             nicks: nicks.collect(),
             tell: self.tells(id),
@@ -414,6 +418,7 @@ impl Node {
             waiting: if self.runs(id, &self.me.id) { waiting.collect() } else { vec![] },
             out: if inside { None } else { Some(l.gone.get(&self.me.id).map_or(self.me.id, |g| g.by)) },
             offer: l.offer.filter(|(_, _, to)| *to == self.me.id).map(|(_, from, _)| from),
+            offered: l.offer.filter(|(_, from, _)| *from == self.me.id).map(|(_, _, to)| to),
             emoji: l.emoji.iter().map(|(n, (f, by))| (n.clone(), f.clone(), *by)).collect(),
             invites: live
                 .map(|(id, i)| InviteView {

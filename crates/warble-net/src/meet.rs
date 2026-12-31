@@ -134,6 +134,8 @@ pub(crate) async fn outer(dht: &Dht, port: u16, asked: Option<SocketAddrV4>) -> 
 /// is seen there, too, unless the router uses another one for everyone it talks to.
 pub(crate) async fn ask(dht: &Dht) -> Option<(u16, SocketAddrV4)> {
     let nodes: Vec<SocketAddr> = dht.to_bootstrap().await.ok()?.iter().filter_map(|a| a.parse().ok()).collect();
+    #[cfg(feature = "pretend")]
+    let nodes = crate::pretend::only_ours(nodes);
     let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
     let port = s.local_addr().ok()?.port();
     let id: [u8; 20] = random();

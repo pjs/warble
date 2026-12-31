@@ -62,15 +62,23 @@ pub struct Kept {
 }
 
 const NAME: &str = "settings.json";
+/// The ones before. After a power cut the newest may be empty, and these have been on the disk for longer.
+const LAST: &str = "settings.last.json";
 
 impl Kept {
     pub fn load(dir: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(dir.join(NAME)) else { return Self::default() };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
-            log::warn!("the settings can't be read, so they start anew: {e}");
-            let _ = std::fs::rename(dir.join(NAME), dir.join("settings.old.json"));
-            Self::default()
-        })
+        let read = |name: &str| {
+            let text = std::fs::read_to_string(dir.join(name)).ok()?;
+            serde_json::from_str(&text).inspect_err(|e| log::warn!("{name} can't be read: {e}")).ok()
+        };
+        if let Some(k) = read(NAME) {
+            return k;
+        }
+        let last = read(LAST);
+        if last.is_none() && std::fs::rename(dir.join(NAME), dir.join("settings.old.json")).is_ok() {
+            log::warn!("the settings start anew");
+        }
+        last.unwrap_or_default()
     }
 
     /// Writes a new file first, so that a crash never leaves half of one behind.
@@ -83,7 +91,10 @@ impl Kept {
         let done = serde_json::to_string_pretty(self)
             .map_err(std::io::Error::other)
             .and_then(|t| std::fs::write(&temp, t))
-            .and_then(|()| std::fs::rename(&temp, dir.join(NAME)));
+            .and_then(|()| {
+                let _ = std::fs::rename(dir.join(NAME), dir.join(LAST));
+                std::fs::rename(&temp, dir.join(NAME))
+            });
         if let Err(e) = done {
             log::warn!("the settings can't be kept: {e}");
         }
@@ -134,6 +145,11 @@ mod tests {
         assert_eq!(l.prefs.keys[2].1, "");
         std::fs::write(dir.join(NAME), "{").unwrap();
         assert_eq!(Kept::load(&dir).prefs, Prefs::default());
+        // After a power cut, the ones before are still there.
+        k.save(&dir);
+        k.save(&dir);
+        std::fs::write(dir.join(NAME), "").unwrap();
+        assert_eq!(Kept::load(&dir).prefs, k.prefs);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

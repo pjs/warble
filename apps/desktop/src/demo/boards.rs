@@ -148,6 +148,8 @@ pub const ALL: &[&str] = &[
     "flood",
     "leaveown",
     "hand",
+    "handcode",
+    "handed",
     "leaveroom",
     "offer",
     "out",
@@ -207,6 +209,7 @@ pub const ALL: &[&str] = &[
     "botdm",
     "bothold",
     "sbots",
+    "botaway",
     "botmenu",
     "newbot",
     "boton",
@@ -848,6 +851,16 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "leaveown" => show(a, Dlg::LeaveOwn { room: owls }),
         "hand" => show(a, Dlg::Hand { room: owls, who: None, words: None, bad: false }),
+        "handcode" => {
+            a.code_here = true;
+            show(a, Dlg::Hand { room: owls, who: None, words: None, bad: false });
+        }
+        "handed" => {
+            room_settings(a, "general");
+            if let Some(r) = a.room_mut("owls") {
+                r.offered = Some("bob".into());
+            }
+        }
         "leaveroom" => {
             open(a, "build");
             show(a, Dlg::leave(&"build".into()));
@@ -1087,6 +1100,11 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             ch.msgs.push(held("h1", at(0, 16, 12), "No rush. I saved you a seat for Sunday.", false));
         }
         "sbots" => settings(a, "bots"),
+        "botaway" => {
+            settings(a, "bots");
+            (a.bots[0].on, a.bots[0].away) = (false, true);
+            a.edit("nest").on = false;
+        }
         "botmenu" => {
             settings(a, "bots");
             then = Some(Click("[aria-label=More about Nest]"));

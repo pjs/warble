@@ -17,6 +17,6 @@ fn a_network_that_lets_nobody_through() {
     let dht = rt.block_on(only_dht());
     let mut alice = Pc::person_outside("Alice");
     alice.hear("it looks good at first", |e| matches!(e, Event::Online(true)).then_some(()));
-    drop(dht);
+    let _silence = rt.block_on(dht.hush());
     alice.hear("nobody answers", |e| matches!(e, Event::Online(false)).then_some(()));
 }

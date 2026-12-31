@@ -4,7 +4,7 @@
 //! The settings of the app and of a room.
 
 use warble_keys::Help;
-use warble_ui::{Cx, El, IntoKid, Key, On};
+use warble_ui::{Ask, Cx, El, IntoKid, Key, On};
 
 use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
 use super::bots;
@@ -366,7 +366,9 @@ fn my_bots(a: &App) -> El<App> {
                 [r] => t!("in {name}", name = a.room(r).map(|r| r.name.clone()).unwrap_or_default()),
                 l => t!("in {n} rooms", n = l.len()),
             };
-            let more = if b.on && keeps {
+            let more = if b.away {
+                format!(". {}", t!("Can’t be reached right now."))
+            } else if b.on && keeps {
                 format!(". {}", t!("Keeps them going while you’re away."))
             } else {
                 String::new()
@@ -1459,7 +1461,9 @@ pub fn room_settings(a: &App) -> El<App> {
                         Some(t!("Warble tries it before the public ones.")),
                         sw(own, title, move |a, v| {
                             a.own_relay = v;
-                            if !v {
+                            if v {
+                                a.asks.push(Ask::Focus("relay".into(), false));
+                            } else {
                                 a.set_room(&i2, |r| r.relay.clear());
                             }
                         })
@@ -1499,6 +1503,13 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
     );
     let title = t!("Notifications");
     let hand = own.then(|| {
+        if let Some(u) = &r.offered {
+            return line(
+                t!("Hand over the room"),
+                Some(t!("{name} still has to accept.", name = a.name_in(u, id))),
+                btn("", t!("Take back")).click(move |a, _| a.take_back(&i6)),
+            );
+        }
         line(
             t!("Hand over the room"),
             Some(t!("Pick a new owner. You’ll need your recovery code.")),

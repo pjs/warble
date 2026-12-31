@@ -233,7 +233,7 @@ impl App {
     pub fn test_relay(&mut self) {
         let Some(url) = self.room(&self.room_set).map(|r| r.relay.clone()) else { return };
         if !warble_net::is_address(&url) {
-            self.toast(t!("That isn’t an address")).icon = Some("circle-alert");
+            self.fault(t!("That isn’t an address"));
             return;
         }
         self.testing = self.send(Cmd::TestRelay(url));
@@ -361,13 +361,25 @@ impl App {
 
     /// Whether the words were right.
     pub fn offered(&mut self, yes: bool) {
-        let Some(Dlg::Hand { who: Some(who), bad, .. }) = &mut self.dlg else { return };
+        let Some(Dlg::Hand { room, who: Some(who), bad, .. }) = &mut self.dlg else { return };
         *bad = !yes;
         if yes {
-            let who = who.clone();
+            let (room, who) = (room.clone(), who.clone());
+            if let Some(r) = self.room_mut(&room) {
+                r.offered = Some(who.clone());
+            }
             self.shut();
             self.toast(t!("{name} has to accept first", name = self.name(&who)));
         }
+    }
+
+    /// You keep a room that you wanted to hand over.
+    pub fn take_back(&mut self, room: &Id) {
+        if let Some(r) = self.room_mut(room) {
+            r.offered = None;
+        }
+        self.send(Cmd::TakeOver { room: room.clone(), yes: false });
+        self.toast(t!("You’re still the owner")).icon = Some("crown");
     }
 
     /// Someone hands you a room. You decide, and everyone sees who the owner is now.

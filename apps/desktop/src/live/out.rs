@@ -750,7 +750,7 @@ impl Live {
         a.asks.push(Ask::Focus("composer".into(), false));
         // A name with the time in it would tell the others in which part of the world this is.
         self.make(a, a.cur.clone(), "picture.png", write, |a, _| {
-            a.toast(t!("That picture can’t be opened")).icon = Some("circle-alert");
+            a.fault(t!("That picture can’t be opened"));
         });
     }
 
@@ -763,8 +763,7 @@ impl Live {
             self.saved.remove(&f.id);
             self.kept.saved.remove(&super::ids::hex(&f.id).to_string());
             self.kept.dirty = true;
-            a.toast(t!("{name} isn’t where you saved it any more. You can save it again.", name = f.name)).icon =
-                Some("circle-alert");
+            a.fault(t!("{name} isn’t where you saved it any more. You can save it again.", name = f.name));
             let cur = a.cur.clone();
             return self.show_chat(a, &cur);
         }
@@ -817,7 +816,7 @@ impl Live {
                 }
                 Err(e) => {
                     log::warn!("a file can't be written: {e}");
-                    a.toast(t!("The file couldn’t be opened")).icon = Some("circle-alert");
+                    a.fault(t!("The file couldn’t be opened"));
                 }
             },
         );
@@ -873,7 +872,9 @@ impl Live {
                         },
                         move |l, a, r| match (r, l.framing.take()) {
                             (Some((p, path)), Some(then)) => then(a, Portrait::Own(p, path)),
-                            _ => a.toast(t!("That picture can’t be opened")).icon = Some("circle-alert"),
+                            _ => {
+                                a.fault(t!("That picture can’t be opened"));
+                            }
                         },
                     );
                 };
@@ -925,7 +926,7 @@ fn picked_backup(a: &mut App, c: Chosen) {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or_else(String::new, |d| when::short(d.as_millis() as i64));
     let Some(locked) = warble_core::asks_for_passphrase(&path) else {
-        a.toast(t!("That file is no Warble backup")).icon = Some("circle-alert");
+        a.fault(t!("That file is no Warble backup"));
         return;
     };
     if a.view == crate::app::View::Setup && !locked {

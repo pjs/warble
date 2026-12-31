@@ -1278,12 +1278,22 @@ impl App {
         &mut self.toasts[last]
     }
 
+    /// Something went wrong. Nobody waits for such a line, so it stays for longer.
+    pub fn fault(&mut self, text: impl Into<String>) -> &mut Toast {
+        let until = Some(self.now + 8.0);
+        let t = self.toast(text);
+        (t.icon, t.until) = (Some("circle-alert"), until);
+        t
+    }
+
     /// Says why something didn't work. When the same is in the way of one thing after the other, that is said once.
     pub fn didnt_work(&mut self, why: String) {
-        let until = Some(self.now + 4.2);
+        let until = Some(self.now + 8.0);
         match self.toasts.iter_mut().find(|t| t.text == why) {
             Some(t) => t.until = until,
-            None => self.toast(why).icon = Some("circle-alert"),
+            None => {
+                self.fault(why);
+            }
         }
     }
 

@@ -170,6 +170,8 @@ pub trait Program: Sized + 'static {
     fn windows(&self) -> Vec<(String, Spec)>;
     fn view(&mut self, window: &str, state: State) -> El<Self>;
     fn woken(&mut self, wake: Self::Wake);
+    /// What time it is, before anything that happens now. The last `tick` may be a minute ago.
+    fn at(&mut self, _now: f64) {}
     /// Runs after everything that happened. Does what is due, and tells when to be called again. What it asks for goes
     /// to the first window.
     fn tick(&mut self, c: &mut Cx) -> Due;
@@ -2122,6 +2124,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
         let now = self.now();
+        self.program.at(now);
         for p in self.panes.values_mut() {
             if p.in_sight() && p.ui.due(now).is_some_and(|d| d <= now) {
                 p.draw_soon();

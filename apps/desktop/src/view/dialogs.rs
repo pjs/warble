@@ -738,6 +738,12 @@ fn leave_own(a: &App, room: &Id) -> El<App> {
 
 fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: bool) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
+    if a.code_here {
+        let d = dialog(t!("Save your recovery code first"), 440.0)
+            .sub(t!("Handing over a room takes its 24 words, and you haven’t saved them yet."));
+        let next = Dlg::Hand { room: room.clone(), who: None, words: None, bad: false };
+        return Foot::new().ok(d, t!("Save it now"), move |a, c| a.ask(c, Dlg::recovery(Some(next.clone()))));
+    }
     if let (Some(w), Some(u)) = (words, to) {
         let d = dialog(t!("Enter your recovery code"), 560.0)
             .sub(t!("This proves it’s you. {name} then accepts, and you become an admin.", name = a.name_in(u, room)));
@@ -787,6 +793,10 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
     let owner = a.person(u).bot.as_ref().map(|b| b.owner.clone());
     let text = match &owner {
         Some(o) => t!("{name} stays. Only an admin can let the bot back in.", name = a.name_in(o, room)),
+        None if clear => t!(
+            "{name} keeps what others wrote, but gets nothing new. The room’s invite links stop working too.",
+            name = n
+        ),
         None => t!(
             "{name} keeps what they already have, but gets nothing new. The room’s invite links stop working too.",
             name = n

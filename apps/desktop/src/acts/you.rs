@@ -394,6 +394,11 @@ impl App {
     /// The switch in the list. The first time, Warble says what a bot can do.
     pub fn flip_bot(&mut self, id: &Id, on: bool) {
         let Some(b) = self.bot_mut(id) else { return };
+        if b.away {
+            let host = b.host.clone();
+            self.fault(t!("Warble can’t reach {host} right now", host = host));
+            return;
+        }
         if on && b.fresh {
             let rooms = b.rooms.clone();
             self.wishes.push(act({
@@ -426,6 +431,9 @@ impl App {
         }
         if !self.send(Cmd::Bot { id: id.clone(), what: BotSet::On(on) }) {
             self.edit(id).on = on;
+            if !on && self.holder.as_ref() == Some(id) {
+                self.holder = None;
+            }
         }
     }
 
