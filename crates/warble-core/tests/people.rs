@@ -7,7 +7,8 @@ use common::Pc;
 use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
-use warble_sync::log::FileKind;
+use warble_sync::log::{FileKind, Moment, What};
+use warble_sync::store::{Op, OpKind, Store};
 
 #[test]
 fn two_people_talk() {
@@ -309,6 +310,42 @@ fn watching_on_one_device_and_talking_on_another() {
     assert_eq!(bob.me.as_ref().unwrap().devices.iter().find(|d| d.id == on).unwrap().name, "Laptop's PC");
     bob.hear("he isn't in voice here any more", |e| matches!(e, Event::InCall(None)).then_some(()));
     alice.until("he is there once", |p| p.rooms[&room].voice.iter().flat_map(|(_, t)| t).count() == 2);
+}
+
+/// The key that a person's devices share, as it is in their files.
+fn ring(dir: &std::path::Path) -> Option<Vec<u8>> {
+    let s = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    let kept = s.rooms().unwrap().into_iter().flat_map(|(n, _)| s.of_kind(n, OpKind::Keep).unwrap());
+    let one = |o: Op| match o.what {
+        Some(What::Keep { name, value }) if name == "ring" => Some((o.link.at, value)),
+        _ => None,
+    };
+    let copied = s.all::<(Moment, Option<Vec<u8>>)>("copied ").unwrap().into_iter();
+    let all = kept.filter_map(one).chain(copied.filter(|(name, _)| name.ends_with("ring")).map(|(_, v)| v));
+    all.max_by_key(|(at, _)| *at).and_then(|(_, v)| v)
+}
+
+/// Whoever has a stolen device knows that key, and could read the copies that friends hold.
+#[test]
+fn a_reset_changes_the_key_of_the_copies() {
+    common::log();
+    let wait = || std::thread::sleep(std::time::Duration::from_secs(5));
+    let mut bob = Pc::person("Bob");
+    bob.make_room("Lounge");
+    wait();
+    let (name, dir) = bob.off();
+    let before = ring(&dir).expect("there is one");
+    let mut bob = Pc::at(&name, dir);
+    bob.until("he is back", |p| p.me.is_some());
+    bob.send(Cmd::Words);
+    let code = bob.hear("24 words", |e| if let Event::Words(w) = e { Some(w.join(" ")) } else { None });
+    let old = bob.id();
+    bob.send(Cmd::NewIdentity(common::secret(&code)));
+    bob.until("he is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+    wait();
+    let (_, dir) = bob.off();
+    let after = ring(&dir).expect("there is another");
+    assert!(before != after);
 }
 
 /// Whoever was removed and comes back brings their other devices along.
@@ -772,6 +809,11 @@ fn a_chat_outlives_a_new_recovery_code() {
         bob.reads(a, "hello");
         let code = words(&mut bob);
         bob.send(Cmd::NewIdentity(common::secret(&code)));
+        while bob.id() == old {
+            assert_eq!(bob.rooms[&room].out, None, "his room looks as if he had been taken out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            bob.see();
+        }
         bob.hear("the new words", |e| matches!(e, Event::Words(_)).then_some(()));
         // They are shown right away, which asks for them again.
         bob.send(Cmd::Words);

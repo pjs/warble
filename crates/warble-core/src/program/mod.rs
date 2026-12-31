@@ -874,8 +874,10 @@ impl Node {
         // What was said before it came in isn't for it. The clock of whoever let it in may be ahead, though, and what is
         // only just written comes after that in any case.
         let age = self.age(op);
+        // Something old may be dated ahead, too, if its writer's clock was.
+        let just_now = (-JUST_NOW..=JUST_NOW).contains(&age);
         let before = |m: &Member| {
-            r.had(&self.store, &m.joined, &op.link) || r.is_before(&self.store, &m.joined, &op.link) && age > JUST_NOW
+            r.had(&self.store, &m.joined, &op.link) || r.is_before(&self.store, &m.joined, &op.link) && !just_now
         };
         if member(&self.me.id).is_none_or(before) {
             tracing::debug!("something from before the bot came in isn't for it, {age} ms old");

@@ -177,6 +177,8 @@ pub const ALL: &[&str] = &[
     "linkstay",
     "backhome",
     "quit",
+    "quitfile",
+    "watchers",
     "botask",
     "botyou",
     "botshut",
@@ -886,6 +888,16 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.code_saved = true;
         }
         "quit" => show(a, Dlg::Quit),
+        "quitfile" => {
+            a.giving = true;
+            show(a, Dlg::Quit);
+        }
+        "watchers" => {
+            a.voice = None;
+            let r = a.room_mut("owls").expect("it is there");
+            r.voice.iter_mut().for_each(|(_, l)| l.retain(|u| &**u != ME));
+            r.watchers = vec!["grace".into(), ME.into()];
+        }
         "botask" | "botshut" => {
             old(a);
             let mut q = rush();

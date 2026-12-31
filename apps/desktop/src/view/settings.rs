@@ -878,11 +878,12 @@ fn sharing(a: &App) -> El<App> {
         ])
         .head(t!("Pop-outs"))
         .group(vec![switch(p.remember_windows, t!("Remember their position"), None, |p, v| p.remember_windows = v)])
-        .kid(
-            para("hint")
-                .css("margin-top:12px")
-                .kid(t!("If a full-screen game covers your pop-outs, switch the game to borderless mode.")),
-        )
+        .kid(para("hint").css("margin-top:12px").kid(if a.os == Os::Mac {
+            // Games for a Mac rarely have a borderless mode.
+            t!("If a full-screen game covers your pop-outs, run the game in a window.")
+        } else {
+            t!("If a full-screen game covers your pop-outs, switch the game to borderless mode.")
+        }))
         .show()
 }
 

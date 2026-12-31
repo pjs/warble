@@ -4,6 +4,8 @@
 //! Everything that is different on every system: the tray, notifications, shortcuts that work in games, the lock in
 //! front of the identity, and files.
 
+#[cfg(target_os = "linux")]
+pub mod ask;
 mod camera;
 mod files;
 mod game;
@@ -404,12 +406,16 @@ pub fn name() -> String {
 
 /// What this computer is called on a list of devices.
 pub fn machine() -> warble_core::Machine {
-    let mut name = gethostname::gethostname().to_string_lossy().into_owned();
-    for end in [".local", ".lan", ".home"] {
-        if let Some(n) = name.strip_suffix(end) {
-            name = n.to_owned();
-        }
-    }
+    // On a Mac the network's name for it is made from the one in the settings, without spaces and with an end.
+    #[cfg(target_os = "macos")]
+    let given = objc2_foundation::NSHost::currentHost().localizedName().map(|n| n.to_string());
+    #[cfg(not(target_os = "macos"))]
+    let given: Option<String> = None;
+    let mut name = given.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+        let name = gethostname::gethostname().to_string_lossy().into_owned();
+        let ends = [".localdomain", ".local", ".lan", ".home"];
+        ends.iter().find_map(|end| name.strip_suffix(end)).map(str::to_owned).unwrap_or(name)
+    });
     if name.is_empty() || name == "localhost" {
         name = if cfg!(target_os = "macos") { "Mac".into() } else { "PC".into() };
     }

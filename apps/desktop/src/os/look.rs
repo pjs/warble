@@ -25,6 +25,18 @@ pub fn watch(wake: Waker<Wake>) {
     });
 }
 
+/// How it is set right now.
+pub fn is_dark() -> bool {
+    Connection::session().and_then(|bus| ask(&bus)).unwrap_or(false)
+}
+
+fn ask(bus: &Connection) -> zbus::Result<bool> {
+    let ask = |how: &str| bus.call_method(Some(TO), AT, Some(SETTINGS), how, &(SPACE, KEY));
+    // Older portals only know the second one.
+    let m = ask("ReadOne").or_else(|_| ask("Read"))?;
+    Ok(dark(&m.body().deserialize::<OwnedValue>()?.into()))
+}
+
 fn follow(wake: &Waker<Wake>) -> zbus::Result<()> {
     let bus = Connection::session()?;
     let rule = zbus::MatchRule::builder()
@@ -36,10 +48,8 @@ fn follow(wake: &Waker<Wake>) -> zbus::Result<()> {
         .build();
     // Listens before it asks, so that no change is missed in between.
     let changes = MessageIterator::for_match_rule(rule, &bus, Some(8))?;
-    let ask = |how: &str| bus.call_method(Some(TO), AT, Some(SETTINGS), how, &(SPACE, KEY));
-    // Older portals only know the second one.
-    match ask("ReadOne").or_else(|_| ask("Read")) {
-        Ok(m) => tell(wake, News::Dark(dark(&m.body().deserialize::<OwnedValue>()?.into()))),
+    match ask(&bus) {
+        Ok(yes) => tell(wake, News::Dark(yes)),
         Err(e) => log::info!("this desktop doesn't say whether it is dark: {e}"),
     }
     for m in changes.flatten() {

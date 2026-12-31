@@ -22,7 +22,7 @@ const SUITE: CipherSuite = CipherSuite::AesGcm256Sha512;
 const FRAMES: u64 = 1 << 24;
 /// How long the keys from before a change still count, so no word is cut off. When it only lets people in, some may speak
 /// with those keys for a while longer, until everyone has the new ones.
-const GRACE: Duration = Duration::from_secs(8);
+const GRACE: Duration = Duration::from_secs(30);
 const GRACE_OUT: Duration = Duration::from_secs(4);
 
 pub const LABEL: &str = "SFrame 1.0 Base Key";
@@ -185,7 +185,7 @@ mod tests {
     fn old_keys_stop_after_a_few_seconds() {
         let now = Instant::now();
         let after = |s: u64| now + Duration::from_secs(s);
-        for (out, last) in [(false, 7), (true, 3)] {
+        for (out, last) in [(false, 29), (true, 3)] {
             let (mut s, mut r) = (Sender::new(base(1), 0).unwrap(), Receiver::default());
             r.rekey(base(1), who(0), false, now);
             r.rekey(base(2), who(0), out, now);
@@ -194,13 +194,20 @@ mod tests {
             s.rekey(base(2)).unwrap();
             assert!(r.open(&s.seal(b"c").unwrap(), after(last + 2)).is_ok());
         }
-        // Once someone is out, whatever they had a key for is over soon, too.
-        let (mut s, mut r) = (Sender::new(base(1), 0).unwrap(), Receiver::default());
+        // Once someone is out, whatever they had a key for is over soon, too, however many came in just before.
+        let mut before = [1, 2].map(|e| Sender::new(base(e), 0).unwrap());
+        let mut r = Receiver::default();
         r.rekey(base(1), who(0), false, now);
         r.rekey(base(2), who(0), false, now);
-        r.rekey(base(3), who(0), true, after(1));
-        assert!(r.open(&s.seal(b"a").unwrap(), after(4)).is_ok());
-        assert_eq!(r.open(&s.seal(b"b").unwrap(), after(6)), Err(Error::OtherEpoch));
+        r.rekey(base(3), who(0), false, now);
+        r.rekey(base(4), who(0), true, after(1));
+        r.rekey(base(5), who(0), false, after(2));
+        for s in &mut before {
+            assert!(r.open(&s.seal(b"a").unwrap(), after(4)).is_ok());
+        }
+        for s in &mut before {
+            assert_eq!(r.open(&s.seal(b"b").unwrap(), after(6)), Err(Error::OtherEpoch));
+        }
     }
 
     /// Two devices changed the keys at once, so there are two epochs with the same number for a moment.
@@ -216,7 +223,7 @@ mod tests {
             assert_eq!(r.open(&a.seal(b"a").unwrap(), now).unwrap().from, Hash([2; 48]));
             assert_eq!(r.open(&b.seal(b"b").unwrap(), now).unwrap().from, Hash([12; 48]));
         }
-        let later = now + Duration::from_secs(9);
+        let later = now + Duration::from_secs(31);
         assert!(r.open(&a.seal(b"a").unwrap(), later).is_err());
         assert!(r.open(&b.seal(b"b").unwrap(), later).is_ok());
     }

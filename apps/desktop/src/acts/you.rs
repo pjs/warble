@@ -21,11 +21,29 @@ impl App {
             self.done_typing();
         }
         let text = text.trim_start().to_owned();
-        self.typed = Some(Typed { field, text, save: Some(self.now + 2.0) });
+        self.typed = Some(Typed { field, text, save: Some(self.now + 2.0), saved: None });
     }
 
     pub fn being_typed(&self, field: &Field) -> Option<&str> {
         self.typed.as_ref().filter(|t| t.field == *field).map(|t| &*t.text)
+    }
+
+    /// Stops showing a name that was typed and saved, but didn't last: it can't be used, or an admin gave another one at
+    /// the same moment.
+    pub fn check_typed(&mut self) -> bool {
+        let Some(t) = &self.typed else { return false };
+        let text = t.text.trim();
+        let now = match &t.field {
+            Field::Room(id) => self.room(id).map(|r| &*r.name),
+            Field::Relay(id) => self.room(id).map(|r| &*r.relay),
+            Field::Me => return false,
+        };
+        let empty = text.is_empty() && matches!(t.field, Field::Room(_));
+        let lost = !empty && t.saved.is_some_and(|at| at + 1.0 <= self.now) && now != Some(text);
+        if lost {
+            self.typed = None;
+        }
+        lost
     }
 
     pub fn done_typing(&mut self) {
@@ -40,6 +58,7 @@ impl App {
         if t.save.take().is_none() {
             return;
         }
+        t.saved = Some(self.now);
         let t = t.clone();
         let text = t.text.trim().to_owned();
         match t.field {
@@ -70,7 +89,8 @@ impl App {
     }
 
     pub fn own_name(&self) -> Option<String> {
-        Some(self.name(ME)).filter(|n| !n.is_empty() && *n != t!("Someone"))
+        // Until it is known, this is what the person themselves reads there.
+        Some(self.name(ME)).filter(|n| !n.is_empty() && *n != t!("You"))
     }
 
     pub fn greeting(&self) -> String {

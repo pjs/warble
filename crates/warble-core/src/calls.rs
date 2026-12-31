@@ -70,6 +70,8 @@ pub struct Calls {
     news_of_others: bool,
     /// Someone came into the call of this device, or left it.
     new_faces: bool,
+    /// Who has the keys of this device's call without saying that they are in it.
+    unsaid: Unsaid,
     /// Who is ringing, in which chat, since when.
     rings: HashMap<Hash, (Hash, Instant)>,
     /// Calls that this person turned down or let ring.
@@ -122,6 +124,29 @@ impl Calls {
     /// Whoever was removed from the room is out of its call, too. The call's own keys change with the member list.
     pub fn drop_people(&mut self, _: &Hash, who: &[Hash]) {
         self.watches.retain(|w, _| !who.contains(w));
+    }
+}
+
+/// The apps of those in a call tell that they are, but only its keys say who can really hear it. So whoever has them is
+/// shown to everyone in the call, whatever their app says.
+#[derive(Default)]
+struct Unsaid(HashMap<Hash, (Instant, Instant)>);
+
+impl Unsaid {
+    /// Notes who has the keys right now and doesn't say so. Whoever comes and goes doesn't start anew each time.
+    fn look(&mut self, all: impl Iterator<Item = Hash>, says: impl Fn(&Hash) -> bool, now: Instant) {
+        for d in all.filter(|d| !says(d)) {
+            self.0.entry(d).or_insert((now, now)).1 = now;
+        }
+        self.0.retain(|d, (_, last)| !says(d) && now.duration_since(*last) < Duration::from_secs(60));
+    }
+
+    /// Who is to be shown. What someone says about themselves may come a bit later than the keys, and after a goodbye it
+    /// takes a while until these change.
+    fn shown(&self, has: impl Fn(&Hash) -> bool, leaves: impl Fn(&Hash) -> bool, now: Instant) -> Vec<Hash> {
+        let long = |d: &Hash| Duration::from_secs(if leaves(d) { 20 } else { 5 });
+        let all = self.0.iter().filter(|(d, (since, _))| has(d) && now.duration_since(*since) >= long(d));
+        all.map(|(d, _)| *d).collect()
     }
 }
 
@@ -242,10 +267,16 @@ impl Node {
         1000 + self.inside(room, call).iter().map(way).max().unwrap_or(0).min(5000)
     }
 
-    /// Whoever has been in a call the longest. Most likely they let it in.
+    /// Whoever has been in a call the longest. Most likely they let it in, so they get what they need for that unasked.
+    /// That is big, and when several people have just started calls at the same moment, some of them give theirs up again.
+    /// So over a slow line they have to ask for it.
     fn first_in(&self, room: &Hash, call: &Hash) -> Option<Hash> {
-        let all = self.voices_with_time(room).into_iter().filter(|(_, v, _)| v.call == *call);
-        all.max_by_key(|(d, _, ago)| (*ago, std::cmp::Reverse(*d))).map(|(d, ..)| d)
+        let all: Vec<_> = self.voices_with_time(room).into_iter().filter(|(_, v, _)| v.call == *call).collect();
+        let new = !all.iter().any(|(_, v, ago)| v.size > 0 && *ago > SETTLED);
+        if new && self.net.links().iter().any(Link::is_public) {
+            return None;
+        }
+        all.into_iter().max_by_key(|(d, v, ago)| (v.size > 0, *ago, std::cmp::Reverse(*d))).map(|(d, ..)| d)
     }
 
     /// Whether a device is gone, even if it never said so in this room.
@@ -648,6 +679,7 @@ impl Node {
                     }
                 }
                 CallOut::Speak => self.hub.speak(),
+                CallOut::There => self.set_routes(),
                 CallOut::Keys { wait, out } => {
                     let Some(m) = &mut self.calls.mine else { continue };
                     if let Some((place, base)) = m.call.media() {
@@ -846,7 +878,33 @@ impl Node {
                 None => out.push((side, vec![t])),
             }
         }
+        if let Some(m) = mine {
+            let has = |d: &Hash| m.call.who().contains(d);
+            let mut unsaid = self.calls.unsaid.shown(has, |d| m.call.is_leaving(d), Instant::now());
+            unsaid.sort_unstable();
+            for d in unsaid {
+                let who = self.known.get(&d).map_or(d, |k| k.person);
+                if !out.iter().any(|(_, l)| l.iter().any(|t| t.who == who)) {
+                    out[0].1.push(Talker {
+                        who,
+                        mute: false,
+                        deaf: false,
+                        quiet: false,
+                        shows: None,
+                        far: false,
+                        watches: vec![],
+                        watching: true,
+                    });
+                }
+            }
+        }
         out
+    }
+
+    /// Whether a device tells that it is in this call.
+    fn says_in(&self, room: &Hash, d: &Hash, call: &Hash) -> bool {
+        let beat = self.places.get(room).and_then(|p| p.beats.get(d));
+        beat.is_some_and(|(b, t)| t.elapsed() < STALE && b.voice.as_ref().is_some_and(|v| v.call == *call))
     }
 
     // ---- which way ----
@@ -962,9 +1020,11 @@ impl Node {
     fn can_host(&self, d: &Hash, room: &Hash) -> bool {
         let there = self.places.get(room).and_then(|p| p.beats.get(d));
         let call = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.who().contains(d)).map(|m| &m.call);
+        let call = call.filter(|c| !c.is_leaving(d));
         there.is_some_and(|(b, t)| !b.bye && t.elapsed() < STALE)
             && match call {
-                Some(c) => !c.is_quiet(d, clock()),
+                // Nobody gets the voices who can hear them and doesn't say so.
+                Some(c) => !c.is_quiet(d, clock()) && self.says_in(room, d, &c.id),
                 None => self.net.link(d).is_none_or(|l| !l.is_silent()),
             }
     }
@@ -1027,11 +1087,13 @@ impl Node {
                 let mut all = self.talkers(&r);
                 all.retain(|(_, v)| v.call == call);
                 let person = |d: &Hash| self.known.get(d).map(|k| k.person);
+                let mine = self.calls.mine.as_ref().filter(|m| m.call.id == call);
+                let comes = |d: &Hash| mine.is_some_and(|m| m.call.is_coming(d));
                 let mut f = Fan { call: tag(&call), ..Fan::default() };
                 for (s, t) in &all {
                     let who = person(s).unwrap_or(*s);
                     let mut to = [vec![], vec![], vec![]];
-                    for (d, v) in all.iter().filter(|(d, _)| d != s) {
+                    for (d, v) in all.iter().filter(|(d, _)| d != s && !comes(d)) {
                         let kinds = hears(v, t, &who);
                         to.iter_mut().zip(kinds).filter(|(_, yes)| *yes).for_each(|(l, _)| l.push(*d));
                         if let Some(w) = v.watches.get(&who) {
@@ -1064,7 +1126,7 @@ impl Node {
             }
             let Some((path, far)) = self.path(&m.room, host, &d) else { continue };
             let who = self.known.get(&d).map_or(d, |k| k.person);
-            let to = hears(&v, &own, &self.me.id);
+            let to = if m.call.is_coming(&d) { [false; 3] } else { hears(&v, &own, &self.me.id) };
             let watches = v.watches.get(&self.me.id).filter(|_| own.shows.is_some() && !far);
             routes.push(Route {
                 to: d,
@@ -1222,6 +1284,14 @@ impl Node {
                     self.tell_far(&r);
                 }
             }
+            let mut unsaid = std::mem::take(&mut self.calls.unsaid);
+            if let Some(m) = &self.calls.mine {
+                let all = m.call.who().iter().filter(|d| **d != self.me.device).copied();
+                unsaid.look(all, |d| self.says_in(&m.room, d, &m.call.id), Instant::now());
+            } else {
+                unsaid = Unsaid::default();
+            }
+            self.calls.unsaid = unsaid;
             if self.calls.mine.is_some() {
                 self.set_routes();
                 self.dirty.rooms.extend(self.calls.room());
@@ -1266,6 +1336,35 @@ mod tests {
         assert!(later(&a, 100, &b, 60_000) && !later(&b, 60_000, &a, 100));
         // Both at once: they agree on who stays, also if each thinks that the other one was a little later.
         assert!(!later(&a, 0, &b, 300) && later(&b, 0, &a, 300));
+    }
+
+    #[test]
+    fn nobody_listens_unseen() {
+        let (a, b, start) = (Hash([1; 48]), Hash([2; 48]), Instant::now());
+        let at = |s: u64| start + Duration::from_secs(s);
+        let no = |_: &Hash| false;
+        let mut u = Unsaid::default();
+        // Both have the keys, and only one says so.
+        u.look([a, b].into_iter(), |d| *d == a, at(0));
+        assert!(u.shown(|_| true, no, at(4)).is_empty());
+        assert_eq!(u.shown(|_| true, no, at(5)), [b]);
+        // After a goodbye, the keys change a bit later. Whoever keeps them is shown all the same.
+        assert!(u.shown(|_| true, |_| true, at(19)).is_empty());
+        assert_eq!(u.shown(|_| true, |_| true, at(20)), [b]);
+        // Leaving for a moment doesn't help.
+        for s in 6..30 {
+            u.look([b].into_iter().filter(|_| s % 4 == 0), no, at(s));
+        }
+        assert!(u.shown(no, no, at(30)).is_empty());
+        assert_eq!(u.shown(|_| true, no, at(30)), [b]);
+        // Now it says so itself.
+        u.look([b].into_iter(), |_| true, at(31));
+        assert!(u.shown(|_| true, no, at(60)).is_empty());
+        // After a while away it is as if nothing had been.
+        u.look([b].into_iter(), no, at(100));
+        u.look([].into_iter(), no, at(161));
+        u.look([b].into_iter(), no, at(162));
+        assert!(u.shown(|_| true, no, at(163)).is_empty());
     }
 
     #[test]

@@ -24,10 +24,13 @@ use zeroize::Zeroizing;
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::Event;
-use crate::node::{End, Node, clock, cx};
+use crate::node::{End, Node, clock, cx, ticks};
 use crate::wire::Wire;
 use crate::{Config, Fail, Res};
 
+/// How long a copy waits until it goes over a public relay, and how long after the one before.
+const COPY_WAITS: Duration = Duration::from_secs(60);
+const COPY_EACH: Duration = Duration::from_secs(5);
 const MONTH: i64 = 30 * 86_400_000;
 /// The largest copy a friend holds.
 const MOST: usize = 4 << 20;
@@ -108,6 +111,8 @@ pub struct Hold {
     pub ring_due: bool,
     made: Option<Instant>,
     mine: Option<Copy>,
+    /// Who still gets that copy, and when. Over a public relay it isn't sent while there may be more urgent things.
+    owed: HashMap<Hash, Instant>,
     /// Which devices of others in each room are in the last copy, and whether it says where they are.
     friends: HashMap<Hash, Vec<(Hash, bool)>>,
     /// Up to which operation each chat was left with the bot.
@@ -218,11 +223,33 @@ impl Node {
         self.store.set("copy number", &number)?;
         let sig = self.me.key.sign(Use::Record, &Copy::print(&me, number, &sealed));
         let c = Copy { who: me, number, by: self.me.card.clone(), sig, sealed };
-        for l in self.net.links() {
-            l.send(pack(&Wire::Copy(Box::new(c.clone()))));
-        }
         self.hold.mine = Some(c);
+        for l in self.net.links() {
+            self.give_copy(l.device());
+        }
         Ok(())
+    }
+
+    /// A device is to get the copy of this person's own lists. It is large, and through a public relay not much gets
+    /// through at once. Those who have just come into a room have more urgent things to say.
+    fn give_copy(&mut self, d: Hash) {
+        if self.net.link(&d).is_some_and(|l| l.is_public()) {
+            let last = self.hold.owed.values().max().copied();
+            let next = last.map_or(Instant::now() + COPY_WAITS, |t| t + COPY_EACH);
+            self.hold.owed.entry(d).or_insert(next);
+        } else if let Some(c) = &self.hold.mine {
+            self.send_big(&d, &Wire::Copy(Box::new(c.clone())));
+        }
+    }
+
+    fn give_copies(&mut self) {
+        let due: Vec<Hash> = self.hold.owed.iter().filter(|(_, t)| **t <= Instant::now()).map(|(d, _)| *d).collect();
+        for d in due {
+            self.hold.owed.remove(&d);
+            if let Some(c) = &self.hold.mine {
+                self.send_big(&d, &Wire::Copy(Box::new(c.clone())));
+            }
+        }
     }
 
     /// The members of a room changed. Without someone who is in it, a new device would never find its way back there, and
@@ -264,8 +291,8 @@ impl Node {
         if let Some(n) = numbers.iter().max().filter(|n| **n > known.max(mine) || waits) {
             self.send(d, &Wire::WantCopy { who, number: *n });
         }
-        if let Some(c) = self.hold.mine.as_ref().filter(|c| !numbers.contains(&c.number)) {
-            self.send(d, &Wire::Copy(Box::new(c.clone())));
+        if self.hold.mine.as_ref().is_some_and(|c| !numbers.contains(&c.number)) {
+            self.give_copy(*d);
         }
     }
 
@@ -275,7 +302,7 @@ impl Node {
             let mut all = self.copies(&who);
             all.extend(self.hold.mine.clone().filter(|c| c.who == who));
             if let Some(c) = all.into_iter().find(|c| c.number == number) {
-                self.send(d, &Wire::Copy(Box::new(c)));
+                self.send_big(d, &Wire::Copy(Box::new(c)));
             }
         }
         Ok(())
@@ -374,6 +401,7 @@ impl Node {
             (self.hold.due, self.hold.made) = (false, Some(Instant::now()));
             self.write_copy()?;
         }
+        self.give_copies();
         self.leave_with_bots()
     }
 
@@ -747,7 +775,7 @@ pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
 /// The devices in the rooms of a database, which know the way back into them. The person's own count, too: what is lost
 /// may still be online, and since then friends may have moved to devices that only it knows.
 fn devices(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
-    let r = Room::open(Cx { store, me, now: clock() }, n, id)?;
+    let r = Room::open(Cx { store, me, now: clock(), tick: ticks() }, n, id)?;
     Ok(r.list().devices().map(|(_, c)| c.clone()).collect())
 }
 

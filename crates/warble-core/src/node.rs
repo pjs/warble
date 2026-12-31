@@ -16,12 +16,13 @@ use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
-use warble_sync::room::{self, Me, Out, Room, To};
+use warble_sync::room::{self, Me, Msg, Out, Room, To};
 use warble_sync::store::Store;
 
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, PersonView, RoomView, Talker};
 use crate::calls::{Calls, Offer};
+use crate::chat::Flood;
 use crate::doors::Doors;
 use crate::files::Files;
 use crate::ladder::Ladder;
@@ -34,7 +35,7 @@ use crate::{Config, Fail, Helping, Machine, Res, media};
 /// What a room needs from outside for each step. A macro, so that the parts can be borrowed one by one.
 macro_rules! cx {
     ($n:expr) => {
-        warble_sync::room::Cx { store: &$n.store, me: &$n.me, now: $n.now }
+        warble_sync::room::Cx { store: &$n.store, me: &$n.me, now: $n.now, tick: $crate::node::ticks() }
     };
 }
 pub(crate) use cx;
@@ -87,8 +88,8 @@ pub struct Place {
     pub late: Option<(u32, Vec<Hash>, Hash)>,
     /// How many member changes were looked at.
     pub events: usize,
-    /// When each person sent things lately, for telling the admins about a flood.
-    pub flood: HashMap<Hash, i64>,
+    /// Who has been slowed down lately, for telling the admins about a flood.
+    pub flood: HashMap<Hash, Flood>,
     pub flooder: Option<Hash>,
     /// Who still has to be told what the room's name and picture of this person are.
     pub greeted: bool,
@@ -181,6 +182,13 @@ pub enum End {
     Again,
 }
 
+/// This device starts over in a moment.
+pub struct Leaves {
+    pub since: Instant,
+    /// Who doesn't know yet of everything that it said in each room.
+    pub left: HashMap<Hash, Vec<Hash>>,
+}
+
 pub struct Node {
     pub dir: PathBuf,
     pub bots_dir: PathBuf,
@@ -246,6 +254,7 @@ pub struct Node {
     /// This device goes on with a new key or as someone new, and that is stored already. It starts over in a moment, and
     /// until then it still goes by the old one, but nothing it hears counts any more.
     pub moved_on: bool,
+    pub leaves: Option<Leaves>,
     ticks: u64,
     refused: VecDeque<String>,
 }
@@ -300,6 +309,13 @@ fn has_route() -> bool {
     to("0.0.0.0:0", "192.0.2.1:9") || to("[::]:0", "[2001:db8::1]:9")
 }
 
+/// The time for waiting, which nobody can set.
+pub fn ticks() -> i64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    // Nothing that ever happened is close to this.
+    (1 << 40) + i64::try_from(START.elapsed().as_millis()).unwrap_or(0)
+}
+
 pub fn clock() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -331,7 +347,7 @@ impl Node {
         store.set(CLOCK, &now)?;
         let (mut places, mut closed) = (BTreeMap::new(), 0);
         for (n, id) in store.rooms()? {
-            let cx = room::Cx { store: &store, me: &me, now };
+            let cx = room::Cx { store: &store, me: &me, now, tick: ticks() };
             match Room::open(cx, n, id) {
                 Ok(r) => {
                     if r.unread() > 0 {
@@ -415,6 +431,7 @@ impl Node {
             end: None,
             again: HashSet::new(),
             moved_on: false,
+            leaves: None,
             ticks: 0,
             refused: VecDeque::new(),
         };
@@ -802,7 +819,8 @@ impl Node {
     }
 
     fn on_wire(&mut self, d: &Hash, w: Wire) -> Res {
-        if self.moved_on {
+        // What others have heard still matters.
+        if self.moved_on && !matches!(w, Wire::Room { msg: Msg::Hello(_) | Msg::Echo(_), .. }) {
             return Ok(());
         }
         match w {
@@ -897,6 +915,10 @@ impl Node {
 
     /// Works out which devices to keep links to.
     pub fn refresh_peers(&mut self) {
+        // The rooms know this device under its new key only. Until it goes by that, it still talks to the same ones.
+        if self.moved_on {
+            return;
+        }
         let mut all: HashMap<Hash, Known> = HashMap::new();
         let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool| {
             let k = all.entry(*d).or_insert_with(|| Known { person, card: card.clone(), dial: false, shut: false });
@@ -1024,6 +1046,7 @@ impl Node {
 
     fn tick(&mut self) -> Res {
         self.ticks += 1;
+        self.leaves_tick();
         self.calls_tick()?;
         if !self.ticks.is_multiple_of(4) {
             return Ok(());
@@ -1091,6 +1114,10 @@ impl Node {
 
     /// Shows what has changed.
     fn flush(&mut self) {
+        // The rooms know the new key or identity already, and to the old one they look as if it had been taken out.
+        if self.moved_on {
+            return;
+        }
         let mut d = std::mem::take(&mut self.dirty);
         if d.doors {
             self.refresh_doors();

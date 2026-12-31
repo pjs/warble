@@ -415,6 +415,11 @@ impl App {
     }
 
     pub fn shut(&mut self) {
+        // They knew the words, so the code is saved, also without the lock that comes last.
+        if matches!(self.dlg, Some(Dlg::Recovery { step: 2, .. })) {
+            self.send(crate::cmd::Cmd::SeedSaved(None));
+            return self.done_recovery();
+        }
         self.dlg = None;
     }
 }

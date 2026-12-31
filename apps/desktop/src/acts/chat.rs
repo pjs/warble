@@ -318,15 +318,15 @@ impl App {
     // ---- a message that is there ----
 
     pub fn reply(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
-        self.chat_mut(chat).reply = Some(msg.clone());
-        self.edit = None;
+        let conv = self.chat_mut(chat);
+        (conv.reply, conv.edit) = (Some(msg.clone()), None);
         c.focus("composer");
     }
 
     pub fn edit_message(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
         let Some(text) = self.chat(chat).and_then(|x| x.msg(msg)).map(|m| m.text.clone()) else { return };
         let end = text.len();
-        self.edit = Some((msg.clone(), text));
+        self.chat_mut(chat).edit = Some((msg.clone(), text));
         c.focus("edit");
         c.ask(Ask::Select("edit".into(), end..end));
     }
@@ -337,8 +337,8 @@ impl App {
     }
 
     pub fn save_edit(&mut self, c: &mut Cx) {
-        let Some((msg, text)) = self.edit.take() else { return };
         let chat = self.cur.clone();
+        let Some((msg, text)) = self.chat_mut(&chat).edit.take() else { return };
         let text = emoji::fill(text.trim(), &self.own_emoji(&chat));
         c.focus("composer");
         if text.is_empty() {
@@ -353,8 +353,27 @@ impl App {
         }
     }
 
+    /// Messages were deleted. An answer to one becomes a message like any other, and what someone was making of one of
+    /// their own isn't lost.
+    pub fn on_gone(&mut self, gone: &[String]) {
+        let is_gone = |id: &Id| gone.iter().any(|g| **g == **id);
+        let mut kept = false;
+        for (id, c) in &mut self.chats {
+            c.reply.take_if(|r| is_gone(r));
+            let Some((msg, text)) = c.edit.take_if(|(m, _)| is_gone(m)) else { continue };
+            if !text.trim().is_empty() && c.msg(&msg).is_none_or(|m| m.text != text) {
+                c.take_back(Unsent { draft: text, ..Unsent::default() });
+                kept |= *id == self.cur;
+            }
+        }
+        if kept {
+            self.toast(t!("This message was deleted. What you wrote is in the message box now."));
+        }
+    }
+
     pub fn stop_edit(&mut self, c: &mut Cx) {
-        self.edit = None;
+        let chat = self.cur.clone();
+        self.chat_mut(&chat).edit = None;
         c.focus("composer");
     }
 
@@ -424,7 +443,7 @@ impl App {
     /// Whether a text names you.
     pub fn names_me(&self, chat: &Id, text: &str) -> bool {
         let nick = self.room(chat).map(|r| r.nick.clone()).filter(|n| !n.is_empty());
-        let names: Vec<String> = [self.name(ME)].into_iter().chain(nick).filter(|n| !n.is_empty()).collect();
+        let names: Vec<String> = self.own_name().into_iter().chain(nick).collect();
         crate::format::pieces(text, &names).iter().any(|(_, p)| *p == crate::format::Piece::Name)
     }
 
@@ -473,12 +492,16 @@ impl App {
         }
     }
 
-    /// Brings the newest messages back after a jump to earlier ones.
+    /// Brings the newest messages back after a jump to earlier ones, and lets go of the many that were read before them.
     pub fn newest(&mut self, chat: &Id) {
-        if self.chat(chat).is_some_and(|c| c.later) {
-            (self.shown, self.seek) = (SHOWN, Some((chat.clone(), None)));
-            self.send(Cmd::Newest(chat.clone()));
+        let Some(c) = self.chat(chat) else { return };
+        if c.later {
+            self.seek = Some((chat.clone(), None));
+        } else if c.msgs.len() <= SHOWN {
+            return;
         }
+        self.shown = SHOWN;
+        self.send(Cmd::Newest(chat.clone()));
     }
 
     /// What was loaded has come, so the chat can go to where it was meant to.

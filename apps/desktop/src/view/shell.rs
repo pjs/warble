@@ -103,6 +103,21 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
     if a.admin(room) || me { row.attr("data-drag", format!("{room}:{u}|{name}")) } else { row }
 }
 
+/// Someone who isn't in voice and watches a stream. That gives them the keys of the call, so they are listed as well.
+fn watcher(a: &App, u: &Id, room: &Id) -> El<App> {
+    let (u1, r1) = (u.clone(), room.clone());
+    let (u2, r2) = (u.clone(), room.clone());
+    let row = button("vp")
+        .cls_if(&**u == ME, "me")
+        .click(move |a, c| open_person(a, c, &u1, Some(&r1), Open { side: true, ..Open::default() }))
+        .menu(move |a, c| open_person(a, c, &u2, Some(&r2), Open::default()))
+        .kid(face_with(a, u, Look { size: 20.0, room, ..Look::default() }))
+        .kid(span("el").css("flex:0 1 auto").kid(a.name_in(u, room)))
+        .kid(ic("eye", 14.0))
+        .kid(span("xs t3").css("flex:none").kid(t!("watching")));
+    div("rw keep").key(format!("watches {u}")).css("position:relative").kid(row)
+}
+
 /// Joining works the same for a room and its side rooms: a click only looks, and Join joins.
 fn join(a: &App, room: &Id, side: &Id) -> El<App> {
     let name =
@@ -174,7 +189,10 @@ pub fn room(a: &App, id: &Id) -> El<App> {
                 .css("gap:6px")
                 .kid(quiet.then(|| ic("bell-off", 14.0)))
                 .kid((can && !open).then(|| faces(a, &talkers)))
-                .kid((at > 0).then(|| span("badge").label(t!("{n} mentions", n = at)).kid(cap(at, 99)))),
+                .kid((at > 0).then(|| {
+                    let label = if at == 1 { t!("1 mention") } else { t!("{n} mentions", n = at) };
+                    span("badge").label(label).kid(cap(at, 99))
+                })),
         );
     let arrow = can.then(|| {
         let label = if open { t!("Fold {name}", name = r.name) } else { t!("See who is in {name}", name = r.name) };
@@ -195,6 +213,9 @@ pub fn room(a: &App, id: &Id) -> El<App> {
         .kid(arrow)
         .kid(joins.then(|| join(a, id, &none)));
     let mut kids: Vec<El<App>> = r.channel("").iter().map(|u| voice_person(a, u, id, &none)).collect();
+    if can {
+        kids.extend(r.watchers.iter().map(|u| watcher(a, u, id)));
+    }
     for side in r.sides() {
         let (i4, i5, s5, i6, s6) = (id.clone(), id.clone(), side.clone(), id.clone(), side.clone());
         let more = if a.here(id, side) {
@@ -756,7 +777,7 @@ fn rooms(a: &App) -> Vec<El<App>> {
                     .click(|a, c| a.open_search(c, None)),
             );
             let heading = |l: String, plus: String, f: fn(&mut App, &mut warble_ui::Cx)| {
-                div("sb-h").kid(span("f1").kid(l)).kid(ib("plus", plus).click(f))
+                div("sb-h").kid(span("f1").attr("role", "heading").kid(l)).kid(ib("plus", plus).click(f))
             };
             let hint = |l: String| div("t3 sm").css("padding:2px 8px").kid(l);
             let mut list = div("sb-list sc")

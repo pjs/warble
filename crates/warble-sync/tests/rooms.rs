@@ -107,7 +107,7 @@ impl World {
             hung: None,
         };
         let p = &mut w.pcs[0];
-        p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START }, Kind::Room).unwrap());
+        p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START, tick: START }, Kind::Room).unwrap());
         for i in 1..names.len() {
             w.join(i, 0);
             for j in 0..i {
@@ -121,7 +121,7 @@ impl World {
 
     fn with<T>(&mut self, i: usize, f: impl FnOnce(&mut Room, Cx) -> T) -> T {
         let p = &mut self.pcs[i];
-        let cx = Cx { store: &p.store, me: &p.me, now: self.now + p.off };
+        let cx = Cx { store: &p.store, me: &p.me, now: self.now + p.off, tick: self.now };
         let r = f(p.room.as_mut().unwrap(), cx);
         self.gather(i);
         r
@@ -281,7 +281,8 @@ impl World {
         let changes = self.pcs[by].room.as_ref().unwrap().members().missing(&[]);
         let p = &mut self.pcs[who];
         if p.room.is_none() {
-            p.room = Some(Room::enter(Cx { store: &p.store, me: &p.me, now: self.now }, changes).unwrap());
+            let cx = Cx { store: &p.store, me: &p.me, now: self.now + p.off, tick: self.now };
+            p.room = Some(Room::enter(cx, changes).unwrap());
         }
     }
 
@@ -397,7 +398,7 @@ fn a_change_that_can_not_be_read_stops_the_room_until_it_comes_again() {
     }
     p.store = Store::open(&path, &[0; 32]).unwrap();
     let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     w.groups(&[]);
     assert!(w.with(1, |r, _| r.list().role(&cleo).is_some() && r.has_moved()), "it doesn't know who is out");
     let epoch = w.with(1, |r, _| r.epoch());
@@ -649,7 +650,7 @@ fn nobody_who_is_out_opens_later_changes() {
     let mut hers = w.pcs[2].room.as_ref().unwrap().members().missing(&[]);
     hers.extend([erin, link, xena.clone()]);
     let p = &mut w.pcs[5];
-    p.room = Some(Room::enter(Cx { store: &p.store, me: &p.me, now: w.now }, hers).unwrap());
+    p.room = Some(Room::enter(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, hers).unwrap());
     w.connect(1, 5);
     w.run(4000);
     assert!(w.pcs[1].room.as_ref().unwrap().list().waiting.contains_key(&w.id(5)));
@@ -1022,7 +1023,7 @@ fn a_restart_loses_nothing() {
     w.say(1, "two");
     let p = &mut w.pcs[1];
     let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     w.connect(0, 1);
     w.run(1000);
     w.say(1, "three");
@@ -1046,7 +1047,7 @@ fn an_old_disk_image_is_noticed() {
     w.groups(&[&[0, 2]]);
     let p = &mut w.pcs[1];
     p.store = copy;
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     p.events.clear();
     w.groups(&[&[0, 1, 2]]);
     w.run(2000);
@@ -1069,7 +1070,7 @@ fn a_chain_that_goes_two_ways_stops() {
     let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
     let p = &mut w.pcs[1];
     p.store = copy;
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     w.groups(&[&[1, 2]]);
     w.say(1, "no");
     w.run(500);
@@ -1128,8 +1129,41 @@ fn a_clock_that_was_ahead_hides_nothing() {
     let p = &mut w.pcs[1];
     p.off = 0;
     let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     assert_eq!(w.texts(1)[6..], ["seven", "eight", "in two days"]);
+}
+
+/// A computer whose clock is hours off, as when another system on it takes the same clock for local time, gets the keys like
+/// any other. That stays so when the clock is put right a moment after, or goes wrong later.
+#[test]
+fn someone_whose_clock_is_wrong_gets_the_keys() {
+    const HOUR: i64 = 3_600_000;
+    for off in [-30, -5, -1, 1, 5, 20] {
+        for then in [off, 0, -off] {
+            let mut w = World::room(&["Carol", "Bob"]);
+            w.pcs.push(Pc::new("Alice"));
+            w.pcs[2].off = off * HOUR;
+            w.join(2, 0);
+            w.connect(2, 1);
+            // Her clock is set again before she has the keys, while she waits for them, or once she has them.
+            let wait = [0, 300, 3000][(off + then).rem_euclid(3) as usize];
+            w.run(wait);
+            w.pcs[2].off = then * HOUR;
+            if then < off {
+                w.with(2, |r, cx| r.clock_went_back(cx)).unwrap();
+            }
+            w.run(15_000);
+            let what = format!("first {off} h, after {wait} ms {then} h");
+            assert!(w.pcs[2].room.as_ref().unwrap().is_in(), "{what}: she is not in");
+            w.agree(&[0, 1, 2]);
+            // She may need them once more, and by then the others' clocks were set, too.
+            w.pcs[0].off = off * HOUR;
+            w.with(2, |r, cx| r.begin_again(cx)).unwrap();
+            w.run(30_000);
+            assert!(w.pcs[2].room.as_ref().unwrap().is_in(), "{what}: she is not in again");
+            w.agree(&[0, 1, 2]);
+        }
+    }
 }
 
 /// While someone's clock is ahead, everything is dated after it. A newcomer still gets nothing from before they came.
@@ -1317,7 +1351,7 @@ fn what_does_not_count_is_not_asked_for_forever() {
     let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
     let p = &mut w.pcs[1];
     p.store = copy;
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     w.groups(&[&[1, 2]]);
     for t in ["no", "no no", "never"] {
         w.say(1, t);
@@ -1648,7 +1682,7 @@ fn a_chain_that_claims_too_much_is_mended() {
         let r = p.room.as_mut().unwrap();
         lost.iter().for_each(|h| p.store.lose(r.n, h).unwrap());
         assert_eq!(p.store.mended(r.n, &p.store.chains(r.n).unwrap()).unwrap().len(), 1);
-        r.read_again(Cx { store: &p.store, me: &p.me, now: w.now }).unwrap();
+        r.read_again(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }).unwrap();
         assert_eq!(p.store.mended(r.n, &p.store.chains(r.n).unwrap()).unwrap().len(), 0);
         assert_eq!(w.texts(1).len(), 4);
         w.run(40_000);
@@ -2047,7 +2081,7 @@ fn can_not_come_in(how: Welcomes) {
     if apart {
         let p = &mut w.pcs[3];
         let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
-        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     }
     w.groups(&[&[0, 1, 2, 3]]);
     w.run(80_000);
@@ -2222,4 +2256,154 @@ fn a_removal_doesnt_wait_for_what_someone_makes_up() {
         w.run(1000);
         assert_eq!(w.texts(1), ["without Carol"]);
     }
+}
+
+/// Whoever lets someone in gives that a date far ahead. The others go by when it came, and by what was there then, or
+/// nobody would hand the newcomer anything until that day.
+#[test]
+fn a_date_far_ahead_keeps_nothing_from_a_newcomer() {
+    for days in [2i64, 365] {
+        let mut w = World::room(&["Alice", "Mallory", "Carol"]);
+        w.pcs.push(Pc::new("Bob"));
+        for (i, text) in ["Alice, before", "Mallory, before", "Carol, before"].into_iter().enumerate() {
+            w.say(i, text);
+            w.run(1000);
+        }
+        let (invite, key) = w.invite(1, false);
+        w.run(2000);
+        let room = w.pcs[1].room.as_ref().unwrap().id;
+        let me = &w.pcs[3].me;
+        let said = joining(&room, &invite, &me.id, &me.device, w.now);
+        let j = Joining {
+            person: me.person.clone(),
+            device: me.card.clone(),
+            invite,
+            made: w.now,
+            ticket: key.sign(Use::Join, &said),
+            consent: me.key.sign(Use::Join, &said),
+        };
+        let (alice, mallory) = (w.pcs[0].me.device, w.pcs[1].me.device);
+        let r = w.pcs[1].room.as_ref().unwrap();
+        let c = Change {
+            room,
+            by: mallory,
+            after: r.members().heads(),
+            epoch: r.epoch().unwrap(),
+            time: w.now + days * 86_400_000,
+            ahead: 0,
+            past: vec![],
+            salt: random(),
+            act: Act::Join(Box::new(j)),
+        };
+        let c = SignedChange::new(&w.pcs[1].me.key, c);
+        for (to, from) in [(0, mallory), (1, alice)] {
+            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()]))).unwrap();
+        }
+        w.learn(3, 0);
+        (0..3).for_each(|i| w.connect(3, i));
+        w.run(20_000);
+        w.say(0, "live");
+        w.run(1000);
+        (0..3).for_each(|i| w.cut(3, i));
+        w.run(1000);
+        w.say(0, "Alice, while Bob was away");
+        w.say(2, "Carol, while Bob was away");
+        w.run(1000);
+        // It is still known after everyone has started again.
+        for i in 0..3 {
+            w.with(i, |r, cx| r.read_again(cx)).unwrap();
+        }
+        (0..3).for_each(|i| w.connect(3, i));
+        w.run(30_000);
+        let mut got = w.texts(3);
+        got.sort();
+        assert_eq!(got, ["Alice, while Bob was away", "Carol, while Bob was away", "live"], "{days}");
+        w.say(3, "Bob, too");
+        w.run(1000);
+        assert!((0..3).all(|i| w.texts(i).len() == 7), "{days}");
+    }
+}
+
+/// Several people come into a new room one right after the other, through a relay that takes only half a megabit each
+/// second from everyone. What one of them missed is still on its way when the next one says that they don't have it. To
+/// be let in once more would cost all of them a change of the keys.
+#[test]
+fn newcomers_over_a_slow_line_are_let_in_once() {
+    for (n, apart) in [(4, 1500), (5, 0), (5, 700), (5, 1500), (5, 3000), (7, 2000)] {
+        let mut w = World::room(&["Ada"]);
+        w.pcs.extend((1..n).map(|_| Pc::new("Ben")));
+        w.rate = 65_000;
+        let start = w.now;
+        for i in 1..n {
+            w.join(i, 0);
+            for j in 1..i {
+                w.connect(i, j);
+            }
+            w.run(apart);
+        }
+        let key = |w: &World, i: usize| w.pcs[i].room.as_ref().and_then(|r| r.is_in().then(|| r.epoch()).flatten());
+        let mut same = 0;
+        while same < 250 {
+            assert!(w.now - start < 120_000, "{n} of them, {apart} apart: they never have the same keys");
+            w.run(20);
+            let first = key(&w, 0);
+            same = if first.is_some() && (1..n).all(|i| key(&w, i) == first) { same + 1 } else { 0 };
+        }
+        let all: usize = w.bytes.values().map(|(_, b)| b).sum();
+        let welcomes = w.bytes["Welcome"].0;
+        println!("{n} of them, {apart} apart: {} ms, {} kB, {:?}", w.now - start - 5000, all / 1000, w.bytes);
+        assert!(welcomes < n, "{n} of them, {apart} apart: let in {welcomes} times");
+    }
+}
+
+impl World {
+    /// The signals on the line get there now, and everything else half a second later.
+    fn signals_first(&mut self) {
+        for m in &mut self.wire {
+            m.0 = if matches!(m.3, Msg::Blip { .. }) { self.now } else { self.now + 500 };
+        }
+        self.wire.make_contiguous().sort_by_key(|m| m.0);
+    }
+
+    fn signals(&self, i: usize) -> Vec<&[u8]> {
+        fn of(e: &Event) -> Option<&[u8]> {
+            if let Event::Signal { bytes, .. } = e { Some(bytes) } else { None }
+        }
+        self.pcs[i].events.iter().filter_map(of).collect()
+    }
+}
+
+/// Who is in voice is said with the room's keys and not said again before long, so it can't get lost when they change.
+#[test]
+fn signals_count_while_the_keys_change() {
+    let mut w = World::room(&["Ada", "Ben", "Cem"]);
+    // Ada has new keys, and what Ben said with the old ones is still on its way.
+    w.with(1, |r, cx| r.signal(cx, b"old keys".to_vec(), false)).unwrap();
+    w.with(0, |r, cx| r.renew(cx)).unwrap();
+    w.run(1000);
+    assert_eq!(w.signals(0), [b"old keys"]);
+    // Ada says something with keys that nobody else has yet.
+    w.with(0, |r, cx| r.renew(cx)).unwrap();
+    w.with(0, |r, cx| r.signal(cx, b"new keys".to_vec(), false)).unwrap();
+    w.signals_first();
+    w.run(300);
+    assert_eq!((w.signals(1), w.signals(2)), (vec![], vec![&b"old keys"[..]]));
+    w.run(1000);
+    for i in [1, 2] {
+        assert_eq!(w.signals(i).last(), Some(&&b"new keys"[..]));
+    }
+}
+
+/// Someone who was taken out still has the old keys, and could speak for everyone with them.
+#[test]
+fn signals_with_the_keys_of_someone_removed_do_not_count() {
+    let mut w = World::room(&["Ada", "Ben", "Cem"]);
+    w.with(1, |r, cx| r.signal(cx, b"from before".to_vec(), false)).unwrap();
+    let late = w.wire.iter().find(|m| m.2 == 0 && matches!(m.3, Msg::Blip { .. })).unwrap().clone();
+    w.wire.retain(|m| !matches!(m.3, Msg::Blip { .. }));
+    w.remove(0, 2);
+    w.run(2000);
+    w.wire.push_front((w.now, late.1, late.2, late.3));
+    w.run(1000);
+    assert!(w.signals(0).is_empty());
 }

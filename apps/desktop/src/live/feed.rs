@@ -165,7 +165,7 @@ impl Live {
         let own = &*id == ME;
         let waits = v.asked && !own;
         let was = a.people.entry(id.clone()).or_default();
-        was.name = named(&v.name);
+        was.name = named(&v.name, own);
         was.art = match (art, &v.bot) {
             (Art::Letter, Some(_)) if matches!(v.face, Icon::Letter) => Art::Icon("bot"),
             (art, _) => art,
@@ -206,7 +206,7 @@ impl Live {
         let art = self.icon(&v.face);
         a.my_face = portrait(&v.face, &art);
         let me = a.edit(ME);
-        me.name = named(&v.name);
+        me.name = named(&v.name, true);
         (me.art, me.on) = (art, true);
         color(&v.id).clone_into(&mut me.color);
         a.me.note.clone_from(&v.status);
@@ -232,6 +232,10 @@ impl Live {
             toast.icon = Some("laptop");
             toast.until = None;
             toast.button = Some((t!("Your devices"), crate::app::act(|a, _| a.settings("devices"))));
+        }
+        if first {
+            // Someone is signed in here again, so that nobody was is old news.
+            a.toasts.retain(|t| t.icon != Some("log-out"));
         }
         if let Some(owner) = v.bot {
             // This computer is signed in as a bot, so there is nothing to read here.
@@ -303,6 +307,7 @@ impl Live {
             })
             .collect();
         let voice = self.voice(a, &id, &v.voice);
+        let watchers = self.watchers(&voice, &v.voice);
         let room = Room {
             name: s.name.clone(),
             art,
@@ -316,6 +321,7 @@ impl Live {
                 Tell::Nothing => Notify::Nothing,
             },
             voice,
+            watchers,
             knocks,
             out: v.out.as_ref().map(|h| self.ids.person(h)),
             offer: v.offer.as_ref().map(|h| self.ids.person(h)),
@@ -427,6 +433,15 @@ impl Live {
         }
         out.retain(|(n, l)| n.is_empty() || !l.is_empty());
         out
+    }
+
+    /// Whoever only watches a stream can hear the call, too, so everyone sees that they are there.
+    fn watchers(&self, voice: &[(Id, Vec<Id>)], v: &[(String, Vec<Talker>)]) -> Vec<Id> {
+        let all = v.iter().flat_map(|(_, l)| l).filter(|t| t.watching).map(|t| self.ids.person(&t.who));
+        let mut all: Vec<Id> = all.filter(|u| !voice.iter().any(|(_, l)| l.contains(u))).collect();
+        all.sort();
+        all.dedup();
+        all
     }
 
     /// Everything about the people in voice that isn't where they are: what they show, and whether they hear you.
@@ -762,8 +777,12 @@ impl Live {
 }
 
 /// What someone is called whose name hasn't come yet.
-fn named(name: &str) -> String {
-    if name.is_empty() { t!("Someone") } else { name.to_owned() }
+fn named(name: &str, me: bool) -> String {
+    match name {
+        "" if me => t!("You"),
+        "" => t!("Someone"),
+        _ => name.to_owned(),
+    }
 }
 
 /// How long a device can be out of sight before Warble asks whether to remove it. It still has the keys to every room.
