@@ -1027,7 +1027,8 @@ fn shortcuts_leave_room_to_type() {
 fn marks_come_and_go() {
     let mut s = screen("main", SIZE, false).unwrap();
     let press = |c: char| {
-        let mods = warble_ui::Mods { ctrl: true, ..warble_ui::Mods::default() };
+        let mac = cfg!(target_os = "macos");
+        let mods = warble_ui::Mods { ctrl: !mac, meta: mac, ..warble_ui::Mods::default() };
         warble_ui::Press { key: warble_ui::Key::Char(c.into()), plain: Some(c), mods, repeat: false, text: None }
     };
     let draft = |s: &super::Screen| s.app.chat(&s.app.cur).unwrap().draft.clone();

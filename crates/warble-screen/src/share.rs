@@ -336,6 +336,8 @@ struct Size {
     due: Instant,
     /// The last picture was taken when this one was already encoded.
     seen: u64,
+    /// The time that the next picture has at least, because no two of them may have the same one.
+    next: u32,
     key: bool,
     failed: u32,
 }
@@ -462,7 +464,7 @@ impl Work {
         }
         self.made_for = Some((quality, from, fast));
         // The old encoders may still send something, so they go on counting together.
-        let old: Vec<_> = self.levels.iter().map(|l| l.seq.clone()).collect();
+        let old: Vec<_> = self.levels.iter().map(|l| (l.seq.clone(), l.next)).collect();
         let size = |(i, plan): (usize, Plan)| Size {
             plan,
             enc: None,
@@ -470,7 +472,8 @@ impl Work {
             by_itself: false,
             meant: H264,
             small: Picture::default(),
-            seq: old.get(i).cloned().unwrap_or_else(|| Arc::new(AtomicU32::new(first(200)))),
+            seq: old.get(i).map_or_else(|| Arc::new(AtomicU32::new(first(200))), |o| o.0.clone()),
+            next: old.get(i).map_or(0, |o| o.1),
             due: Instant::now(),
             seen: 0,
             key: true,
@@ -576,7 +579,9 @@ impl Work {
             // The levels that this picture has no size for get the same one.
             let levels = (i..3).filter(|n| asked[*n].on && (*n == i || i + 1 == count)).fold(0, |all, n| all | 1 << n);
             way.levels.store(levels, Relaxed);
-            let at = (now - self.began).as_millis() as u32;
+            // After a hold-up the next picture may be due at once.
+            let at = l.next.max((now - self.began).as_millis() as u32);
+            l.next = at + 1;
             let codec = e.codec();
             let made = match e.encode(p, l.key, at) {
                 Ok(m) => m,
@@ -987,6 +992,42 @@ mod tests {
         let fps: Vec<u32> =
             rx.try_iter().filter_map(|n| if let News::Sizes(l) = n { Some(l[0].2) } else { None }).collect();
         assert_eq!(fps, [60], "it never makes fewer of them");
+    }
+
+    #[test]
+    fn no_two_pictures_have_the_same_time() {
+        /// An encoder that is held up now and then for almost as long as two pictures take.
+        struct Held(u64);
+        impl Encode for Held {
+            fn encode(&mut self, _: &Picture, _: bool, at: u32) -> Res<Option<Made>> {
+                self.0 += 1;
+                if self.0.is_multiple_of(3) {
+                    std::thread::sleep(Duration::from_micros(31_000 + self.0 * 97 % 2_500));
+                }
+                Ok(Some((true, at.to_be_bytes().to_vec())))
+            }
+            fn finish(&mut self) -> Res<()> {
+                Ok(())
+            }
+            fn rate(&mut self, _: u32) {}
+            fn name(&self) -> &'static str {
+                "One that is held up"
+            }
+        }
+        let card = Maker { best: |_| H264, encoder: |_, _, _| Ok(Box::new(Held(0))) };
+        let line = Arc::new(Pretend::default());
+        let slot = Arc::new(Slot::default());
+        let (tx, _rx) = channel();
+        let _share = Share::with(slot.clone(), true, Quality::Auto, line.clone(), tx, card).unwrap();
+        line.watched.lock().unwrap()[0] = Asked { on: true, key: true, plays: 0 };
+        for t in 0..200 {
+            slot.put(|s| *s = drawn(320, 180, t));
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let sent = std::mem::take(&mut *line.sent.lock().unwrap());
+        assert!(sent.len() > 40, "{}", sent.len());
+        let wrong: Vec<_> = sent.windows(2).map(|p| (p[0].at, p[1].at)).filter(|(a, b)| a >= b).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]
