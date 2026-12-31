@@ -1452,6 +1452,10 @@ mod many;
 
 #[cfg(test)]
 mod tests {
+    use warble_crypto::hybrid::{Key, Seed};
+    use warble_crypto::random;
+    use warble_net::{Event, Here, Options, Peer};
+
     use super::*;
 
     #[test]
@@ -1513,6 +1517,49 @@ mod tests {
         assert!(s.listeners(call, &b, 0, 0).is_empty());
         assert!(s.listeners(call, &a, 7, 0).is_empty());
         assert!(s.listeners([8; 8], &a, 0, 0).is_empty());
+    }
+
+    /// The one who shares may not know yet who hosts the call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_go_straight() {
+        let dev = async || {
+            let (secret, device) = (random::<32>(), Hash(random()));
+            let key = Key::from_seed(&Seed::new());
+            let peer = Peer { device, key: key.public().clone(), address: warble_net::address_of(&secret), dial: true };
+            let o = Options { address: secret, device, key, port: 0, outside: false };
+            let (net, inc) = Net::start(o).await.unwrap();
+            (net, inc, peer)
+        };
+        let ((a, mut to_a, pa), (b, _to_b, pb)) = (dev().await, dev().await);
+        a.set_peers(vec![pb.clone()]);
+        b.set_peers(vec![pa.clone()]);
+        let here = Here { direct: vec![([127, 0, 0, 1], b.port()).into()], relays: vec![] };
+        a.hint(&pb.device, here);
+        let wait = Duration::from_secs(20);
+        while tokio::time::timeout(wait, to_a.events.recv()).await.unwrap().is_some_and(|e| !matches!(e, Event::Up(_)))
+        {
+        }
+        let start = Instant::now();
+        while b.link(&pa.device).is_none() {
+            assert!(start.elapsed() < wait);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let hub = Hub::default();
+        hub.start(pb.device, b);
+        let base = Base { epoch: 1, key: random::<32>().into() };
+        hub.set_call(Hash([9; 48]), 0, base, HashMap::from([(0, pb.device), (1, pa.device)]), false, false);
+        hub.set_routes(vec![Route {
+            to: pa.device,
+            path: Path::Host(Hash([7; 48])),
+            between: vec![],
+            voice: true,
+            room: false,
+            hears: [true; 3],
+            shown: true,
+        }]);
+        hub.broken(&pa.device);
+        let (from, b) = tokio::time::timeout(wait, to_a.packets.recv()).await.unwrap().unwrap();
+        assert_eq!((from, &b[..9]), (pb.device, &[&[KEY][..], &tag(&pb.device)].concat()[..]));
     }
 
     #[test]
