@@ -514,8 +514,8 @@ pub struct Room {
     /// Since when nobody here has had any keys of the room.
     keyless: Option<i64>,
     /// Since when this device waits for someone who takes it for the one that it was before. Counts for the room, also
-    /// while the link to them is gone.
-    former: Option<i64>,
+    /// while the link to them is gone for a while. The other is when they were last here.
+    former: Option<(i64, i64)>,
     /// Commits and welcomes that came before the changes they go with.
     early: Vec<(Hash, Commit)>,
     early_welcome: Option<(Line, Vec<u8>)>,
@@ -827,6 +827,18 @@ impl Room {
         self.group.as_ref().map(Group::epoch)
     }
 
+    /// Who could read what was said in an epoch: whether nobody could who isn't here any more, and whether everyone could
+    /// who is here now. Of an epoch that isn't known any more, it says neither.
+    pub fn readers(&self, store: &Store, epoch: &Hash) -> Result<(bool, bool)> {
+        let Some(e) = store.epoch(self.n, epoch)? else { return Ok((false, false)) };
+        let (now, then) = (self.list(), self.members.list_at(&e.heads));
+        // Whoever came and went since may have been given what was said before.
+        let was_here = |d: &Hash| self.members.device(d).is_some() && now.device(d).is_none();
+        let mut left = now.last.iter().filter(|(d, _)| was_here(d));
+        let safe = left.all(|(d, end)| then.last.get(d) == Some(end) && then.device(d).is_none());
+        Ok((safe, now.members.keys().all(|w| then.members.contains_key(w))))
+    }
+
     /// The number of times the keys have changed.
     pub fn count(&self) -> u64 {
         self.group.as_ref().map_or(0, Group::count)
@@ -958,6 +970,12 @@ impl Room {
     /// Who is behind a device, also when it has been removed.
     pub fn person_of(&self, device: &Hash) -> Option<Hash> {
         self.members.device(device).map(|d| d.person)
+    }
+
+    /// Whether someone has the room's keys on any device, as far as this one can tell.
+    pub fn has_keys(&self, person: &Hash) -> bool {
+        let members = self.group.iter().flat_map(|g| g.members());
+        members.into_iter().any(|(_, d)| self.person_of(&d) == Some(*person))
     }
 
     pub fn is_linked(&self, device: &Hash) -> bool {
@@ -2781,9 +2799,13 @@ impl Room {
             return Ok(());
         };
         // That one is out, so they don't say what they have.
-        if here.iter().any(|(_, p)| p.former) && cx.tick - *self.former.get_or_insert(cx.tick) < FORMER {
-            self.keyless = None;
-            return Ok(());
+        if here.iter().any(|(_, p)| p.former) {
+            let (since, last) = self.former.filter(|(_, last)| cx.tick - last < 2 * FORMER).unwrap_or((cx.tick, 0));
+            self.former = Some((since, last.max(cx.tick)));
+            if cx.tick - since < FORMER {
+                self.keyless = None;
+                return Ok(());
+            }
         }
         let none = here.iter().filter(|(_, p)| p.former || hello(p, |h| h.was.is_empty())).count();
         let all = none + 1 == list.devices().count();
