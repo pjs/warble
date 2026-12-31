@@ -163,7 +163,7 @@ pub struct Cx {
     /// What a screen reader calls it, for a click or a menu.
     pub name: String,
     /// That element and everything around it, by class.
-    pub boxes: Vec<(Vec<Atom>, Rect)>,
+    pub boxes: Vec<(Rc<[Atom]>, Rect)>,
     /// The name of the window it is in, and how large that is.
     pub win: Rc<str>,
     pub window: Point,

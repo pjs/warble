@@ -13,7 +13,7 @@ use crate::cx::{Ask, Cx, Key, Mods, Press};
 use crate::edit::{Edit, Step};
 use crate::el::{Anchor, Body, El, On};
 use crate::geom::{Point, Rect};
-use crate::layout::{Boxes, shift};
+use crate::layout::{Boxes, Kept, shift};
 use crate::style::{Cursor, Len, Move, Overflow, Position};
 use crate::text::{Face, Fit, Layout, Run, Text};
 use crate::tree::{NONE, Node, Tree, flag};
@@ -68,6 +68,7 @@ type Trail = Vec<(u64, usize)>;
 
 pub struct Ui<S> {
     pub tree: Tree<S>,
+    kept: Kept,
     pub text: Rc<RefCell<Text>>,
     pub size: (f32, f32),
     pub focus: Option<u64>,
@@ -126,6 +127,7 @@ impl<S> Ui<S> {
     pub fn new(sheet: Rc<Sheet>, text: Rc<RefCell<Text>>) -> Self {
         Self {
             tree: Tree::new(sheet),
+            kept: Kept::default(),
             text,
             size: (0.0, 0.0),
             focus: None,
@@ -456,7 +458,7 @@ impl<S> Ui<S> {
     fn layout(&mut self) {
         let mut text = self.text.borrow_mut();
         text.tick();
-        let placed = Boxes::run(&self.tree.nodes, &mut text, self.size);
+        let placed = Boxes::run(&self.tree.nodes, &mut text, self.size, &mut self.kept);
         for (n, p) in self.tree.nodes.iter_mut().zip(placed) {
             n.rect = p.rect;
             n.reach = p.reach;

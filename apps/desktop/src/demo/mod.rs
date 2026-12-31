@@ -4,6 +4,7 @@
 //! Made-up people, rooms and messages, for tests and for pictures of the app. Nothing here is real.
 
 pub mod boards;
+pub mod pace;
 #[cfg(test)]
 mod tests;
 pub mod tiles;

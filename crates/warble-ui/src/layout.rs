@@ -3,6 +3,7 @@
 
 //! Works out where everything goes. Boxes are placed by Taffy, lines of text by [`crate::text`].
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,11 +17,16 @@ use taffy::{
 
 use crate::el::Body;
 use crate::geom::Rect;
+use crate::quick::{Map, Quick};
 use crate::style::{self, Align, Basis, Calc, Len, Lift, Overflow, Track, WhiteSpace};
 use crate::text::{Face, Fit, Layout as Lines, Run, Text};
-use crate::tree::{NONE, Node};
+use crate::tree::{NONE, Node, flag};
 
 type TStyle = taffy::Style;
+
+/// How many elements a part has that is worth keeping, and how many at most, so that little is lost when one changes.
+const LEAST: u32 = 6;
+const MOST: u32 = 400;
 
 /// Lines of text, and where they were put.
 #[derive(Clone)]
@@ -52,6 +58,33 @@ struct Pieces {
     boxes: Vec<(u16, usize)>,
 }
 
+/// A part of the screen that was laid out before, with everything in it.
+struct Part {
+    cache: taffy::Cache,
+    /// The elements in it, in the order of [`Boxes::walk`].
+    nodes: Vec<u32>,
+    /// What was found out about each of them, and the corner it was measured from.
+    placed: Vec<Placed>,
+    corner: (f32, f32),
+}
+
+/// What is kept of the layout of one screen for the next one. A part in which nothing changed that could move something
+/// doesn't have to be laid out again, wherever it is now.
+#[derive(Default)]
+pub struct Kept {
+    parts: Map<u64, (Rc<Part>, u32)>,
+    pass: u32,
+}
+
+/// What stands for an element and everything in it.
+#[derive(Clone, Copy, Default)]
+struct Sum {
+    hash: u64,
+    count: u32,
+    /// Whether it may be kept as one part.
+    part: bool,
+}
+
 struct Item {
     style: TStyle,
     kids: Vec<NodeId>,
@@ -61,6 +94,10 @@ struct Item {
     out: taffy::Layout,
     hoisted: Vec<NodeId>,
     grid: DetailedLayoutInfo,
+    /// It is as it was, and nothing in it was looked at so far.
+    part: Option<Rc<Part>>,
+    /// Something in it is placed by an element further out.
+    leaks: bool,
 }
 
 pub struct Boxes<'a, S> {
@@ -69,6 +106,12 @@ pub struct Boxes<'a, S> {
     items: Vec<Item>,
     calcs: Vec<(Rc<Calc>, Basis)>,
     view: (f32, f32),
+    kept: &'a mut Kept,
+    sums: Vec<Sum>,
+    /// The parts that had to be laid out.
+    fresh: Vec<usize>,
+    /// Inside a line of text, where nothing is kept.
+    in_line: u32,
 }
 
 /// What the layout found out about one element.
@@ -88,8 +131,20 @@ fn ix(id: NodeId) -> usize {
 
 impl<'a, S> Boxes<'a, S> {
     /// Lays out the whole tree in a window of the given size.
-    pub fn run(nodes: &'a [Node<S>], text: &'a mut Text, view: (f32, f32)) -> Vec<Placed> {
-        let mut b = Self { nodes, text, items: Vec::with_capacity(nodes.len()), calcs: Vec::new(), view };
+    pub fn run(nodes: &'a [Node<S>], text: &'a mut Text, view: (f32, f32), kept: &'a mut Kept) -> Vec<Placed> {
+        kept.pass = kept.pass.wrapping_add(1);
+        let mut b = Self {
+            nodes,
+            text,
+            items: Vec::with_capacity(nodes.len() / 4),
+            calcs: Vec::new(),
+            view,
+            kept,
+            sums: Vec::new(),
+            fresh: Vec::new(),
+            in_line: 0,
+        };
+        b.sum_up();
         let mut out = vec![Placed::default(); nodes.len()];
         if nodes.is_empty() {
             return out;
@@ -98,7 +153,106 @@ impl<'a, S> Boxes<'a, S> {
         let space = Size { width: AvailableSpace::Definite(view.0), height: AvailableSpace::Definite(view.1) };
         compute_root_layout(&mut b, root, space);
         b.place(ix(root), 0.0, 0.0, &mut out);
+        b.keep(&out);
         out
+    }
+
+    /// Finds out what every element comes to, with all that is in it.
+    fn sum_up(&mut self) {
+        self.sums = vec![Sum::default(); self.nodes.len()];
+        // Whatever is in an element comes after it.
+        for i in (0..self.nodes.len()).rev() {
+            let n = &self.nodes[i];
+            if n.has(flag::GONE) {
+                continue;
+            }
+            let mut h = Quick::default();
+            let mut count = 1;
+            n.shape.0.hash(&mut h);
+            if n.shape.1 {
+                let b = self.basis(i as u32);
+                for v in [b.view.0, b.view.1, b.container.0, b.container.1] {
+                    v.to_bits().hash(&mut h);
+                }
+            }
+            if let Some(t) = &n.text {
+                // People choose these, so they get the hash that nobody can work out keys for by the way.
+                let mut words = DefaultHasher::new();
+                t.hash(&mut words);
+                words.finish().hash(&mut h);
+            } else {
+                (n.tag_atom, n.takes_focus(), std::mem::discriminant(&n.body)).hash(&mut h);
+                if let Body::Field(f) = &n.body {
+                    let mut words = DefaultHasher::new();
+                    n.edit_text.as_deref().unwrap_or(&f.value).hash(&mut words);
+                    (words.finish(), f.multiline).hash(&mut h);
+                }
+                if n.style.display != style::Display::None {
+                    for k in &n.flow {
+                        let kid = self.sums[*k as usize];
+                        kid.hash.hash(&mut h);
+                        count += kid.count;
+                    }
+                    n.flow.len().hash(&mut h);
+                }
+            }
+            // One that isn't placed by itself could have something in it that is placed by what is around it.
+            let own = n.style.position != style::Position::Static && matches!(n.body, Body::None);
+            let part = own && n.style.display != style::Display::None && (LEAST..=MOST).contains(&count);
+            self.sums[i] = Sum { hash: h.finish(), count, part };
+        }
+    }
+
+    /// An element with everything in it that is laid out, always in the same order.
+    fn walk(&self, node: u32) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.sums[node as usize].count as usize);
+        let mut todo = vec![node];
+        while let Some(i) = todo.pop() {
+            out.push(i);
+            let n = &self.nodes[i as usize];
+            if n.style.display != style::Display::None {
+                todo.extend(n.flow.iter().rev());
+            }
+        }
+        out
+    }
+
+    /// Keeps the parts that were laid out, and forgets those that are gone.
+    fn keep(&mut self, out: &[Placed]) {
+        for i in std::mem::take(&mut self.fresh) {
+            let node = self.items[i].source;
+            if self.items[i].leaks || !out[node as usize].seen {
+                continue;
+            }
+            let nodes = self.walk(node);
+            let placed = nodes.iter().map(|n| out[*n as usize].clone()).collect();
+            let r = out[node as usize].rect;
+            let cache = std::mem::take(&mut self.items[i].cache);
+            let part = Part { cache, nodes, placed, corner: (r.x, r.y) };
+            self.kept.parts.insert(self.sums[node as usize].hash, (Rc::new(part), self.kept.pass));
+        }
+        let pass = self.kept.pass;
+        self.kept.parts.retain(|_, (_, used)| pass.wrapping_sub(*used) < 2);
+    }
+
+    /// Puts a part that was kept where it is now.
+    fn put_back(&self, part: &Part, node: u32, x: f32, y: f32, out: &mut [Placed]) {
+        let (dx, dy) = (x - part.corner.0, y - part.corner.1);
+        let nodes = self.walk(node);
+        let still = nodes == part.nodes;
+        let find = |old: u32| part.nodes.iter().position(|n| *n == old).map_or(old, |k| nodes[k]);
+        for (n, p) in nodes.iter().zip(&part.placed) {
+            let mut p = p.clone();
+            p.rect = p.rect.shift(dx, dy);
+            for a in &mut p.paras {
+                a.rect = a.rect.shift(dx, dy);
+                if !still {
+                    a.runs = a.runs.iter().map(|r| Run { node: find(r.node), ..r.clone() }).collect();
+                    a.marks = a.marks.iter().map(|(n, from, to)| (find(*n), *from, *to)).collect();
+                }
+            }
+            out[*n as usize] = p;
+        }
     }
 
     fn add(&mut self, style: TStyle, source: u32) -> usize {
@@ -111,6 +265,8 @@ impl<'a, S> Boxes<'a, S> {
             out: taffy::Layout::new(),
             hoisted: Vec::new(),
             grid: DetailedLayoutInfo::None,
+            part: None,
+            leaks: false,
         });
         self.items.len() - 1
     }
@@ -297,9 +453,48 @@ impl<'a, S> Boxes<'a, S> {
         if !matches!(n.body, Body::None) {
             return NodeId::from(i);
         }
+        // A button keeps its text in the middle of its height.
+        let flex = matches!(self.items[i].style.display, Display::Flex | Display::Grid);
+        if n.tag == "button" && !flex && self.items[i].style.display != Display::None {
+            let st = &mut self.items[i].style;
+            st.display = Display::Flex;
+            st.flex_direction = FlexDirection::Column;
+            st.justify_content = JustifyContent::CENTER;
+        }
+        let sum = self.sums[node as usize];
+        if sum.part && self.in_line == 0 {
+            if let Some((p, used)) = self.kept.parts.get_mut(&sum.hash) {
+                *used = self.kept.pass;
+                (self.items[i].cache, self.items[i].part) = (p.cache.clone(), Some(p.clone()));
+                return NodeId::from(i);
+            }
+            self.fresh.push(i);
+        }
+        self.fill(i, flex);
+        NodeId::from(i)
+    }
+
+    /// Looks into a part after all, because it gets another size than before.
+    fn unfold(&mut self, i: usize) {
+        if self.items[i].part.take().is_none() {
+            return;
+        }
+        // What is in it has no place yet, so nothing may count as done.
+        self.items[i].cache.clear();
+        self.fresh.push(i);
+        let display = self.nodes[self.items[i].source as usize].style.display;
+        let flex = matches!(
+            display,
+            style::Display::Flex | style::Display::InlineFlex | style::Display::Grid | style::Display::InlineGrid
+        );
+        self.fill(i, flex);
+    }
+
+    /// Makes the boxes for what is in an element.
+    fn fill(&mut self, i: usize, flex: bool) {
+        let node = self.items[i].source;
         let mut kids = Vec::new();
         self.shown(node, &mut kids);
-        let flex = matches!(self.items[i].style.display, Display::Flex | Display::Grid);
         let mut made: Vec<NodeId> = Vec::with_capacity(kids.len());
         let mut line: Vec<u32> = Vec::new();
         for k in &kids {
@@ -326,15 +521,7 @@ impl<'a, S> Boxes<'a, S> {
         if !line.is_empty() {
             made.push(self.paragraph(node, &line));
         }
-        // A button keeps its text in the middle of its height.
-        if n.tag == "button" && !flex && self.items[i].style.display != Display::None {
-            let st = &mut self.items[i].style;
-            st.display = Display::Flex;
-            st.flex_direction = FlexDirection::Column;
-            st.justify_content = JustifyContent::CENTER;
-        }
         self.items[i].kids = made;
-        NodeId::from(i)
     }
 
     /// Puts text and the small things in it into one paragraph.
@@ -406,9 +593,11 @@ impl<'a, S> Boxes<'a, S> {
                 runs.push(gap(outer[1]));
             }
         } else {
+            self.in_line += 1;
             let id = self.element(node);
             let space = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
             compute_root_layout(self, id, space);
+            self.in_line -= 1;
             let l = &self.items[ix(id)].out;
             let (m, size) = (l.margin, l.size);
             // The box stands on the line with the text inside it, or with its own foot when it has none.
@@ -526,6 +715,10 @@ impl<'a, S> Boxes<'a, S> {
             out[source].paras.push(Para { rect, lines, runs, marks, align });
             return;
         }
+        if let Some(part) = self.items[i].part.clone() {
+            self.put_back(&part, source as u32, x, y, out);
+            return;
+        }
         out[source].rect = rect;
         out[source].seen = true;
         out[source].reach = (l.scrollable_overflow_rect.right(), l.scrollable_overflow_rect.bottom());
@@ -610,7 +803,11 @@ impl<S> CacheTree for Boxes<'_, S> {
     }
 
     fn cache_store(&mut self, id: NodeId, input: &LayoutInput, output: LayoutOutput) {
-        self.items[ix(id)].cache.store(input, output);
+        let item = &mut self.items[ix(id)];
+        if input.run_mode == RunMode::PerformLayout {
+            item.leaks = !output.oof_candidates.is_empty();
+        }
+        item.cache.store(input, output);
     }
 
     fn cache_clear(&mut self, id: NodeId) {
@@ -625,6 +822,7 @@ impl<S> Boxes<'_, S> {
         }
         compute_cached_layout(self, id, input, |tree, id, input| {
             let i = ix(id);
+            tree.unfold(i);
             let input = tree.fitted(id, input);
             let mut out = match (tree.items[i].style.display, tree.items[i].kids.is_empty()) {
                 (Display::None, _) => compute_hidden_layout(tree, id),
