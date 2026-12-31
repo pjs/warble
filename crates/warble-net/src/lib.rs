@@ -8,6 +8,7 @@
 //! are, over a value that only this connection has. A device that isn't expected gets no further than that.
 
 mod door;
+mod gate;
 mod lan;
 mod line;
 mod meet;

@@ -158,8 +158,14 @@ async fn strangers_get_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn through_a_member() {
+    through(MemberRelay::start(0).await.unwrap()).await;
+    let limited = MemberRelay::start_with(0, Some(5000)).await.unwrap();
+    assert!(limited.is_limited());
+    through(limited).await;
+}
+
+async fn through(relay: MemberRelay) {
     let (mut a, mut b) = (dev().await, dev().await);
-    let relay = MemberRelay::start(0).await.unwrap();
     relay.allow([a.peer.address, b.peer.address]);
     let specs = relay.specs([[127, 0, 0, 1].into()]);
     a.net.wait_at(&specs, false).await;

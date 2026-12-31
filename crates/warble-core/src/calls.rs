@@ -59,6 +59,10 @@ const STRONGER: Duration = Duration::from_secs(600);
 const NO_HELP: u32 = 1;
 /// What a device whose line is poor right now scores as a host. Only one that is too weak for the call is worse.
 const POOR: u32 = 2;
+/// What the voices take on their way to one of the others, in kbps, with everything around them: three who speak at once.
+const VOICES: u32 = 3 * 190;
+/// Whoever had to pass on more than they want to isn't asked again for this long, if there is someone else.
+const OVER: Duration = Duration::from_secs(600);
 /// What each device in the call that a host gets through to badly takes off its score. The rest of it is less than this.
 const REACH: u32 = 1000;
 
@@ -102,6 +106,8 @@ pub struct Calls {
     poor: (u8, Option<Instant>),
     /// To how many of those in voice the way is a bad one, at the last look and for longer than that.
     bad: [u32; 2],
+    /// When the voices that this device passes on last took more than it may give to others.
+    pub over: Option<Instant>,
     /// For how many looks in a row someone else would have been the better host for that reason.
     fewer: u32,
     /// The score that the others know. They decide by it, so this device does, too. Otherwise two could each wait for the
@@ -950,7 +956,7 @@ impl Node {
         if self.most_far() > 1 {
             return NO_HELP;
         }
-        if self.is_poor() {
+        if self.is_poor() || self.is_over() {
             return POOR;
         }
         let links = self.net.links();
@@ -965,6 +971,35 @@ impl Node {
             + if links.iter().any(|l| l.delay() > Duration::from_millis(80)) { 0 } else { 50 };
         // To get through well to all of them counts more than anything else.
         (REACH * 100u32.saturating_sub(self.calls.bad[1])).max(POOR + 1) + all.min(REACH - 10)
+    }
+
+    /// Whether passing a call on takes more than this device may give to others.
+    fn is_over(&self) -> bool {
+        let most = self.helps.most;
+        if most == 0 {
+            return false;
+        }
+        let mut each: HashMap<Hash, u32> = HashMap::new();
+        for r in self.places.keys() {
+            for v in self.talkers(r).into_iter().map(|(_, v)| v).chain(self.my_voice(r)) {
+                *each.entry(v.call).or_default() += 1;
+            }
+        }
+        let n = each.into_values().max().unwrap_or(0);
+        self.calls.over.is_some_and(|t| t.elapsed() < OVER) || n.saturating_sub(1) * VOICES > most
+    }
+
+    /// Shares what this device may give to others between voices, streams and its relay. This is to be called about once a
+    /// second.
+    pub fn share_upload(&mut self) {
+        let ([voices, streams], most) = (self.hub.passed(), self.helps.most);
+        if most > 0 && voices > most {
+            self.calls.over = Some(Instant::now());
+        }
+        // The relay always keeps a little, because it may be the only way to someone.
+        let rest = most.saturating_sub(voices).saturating_sub(streams).max(most / 8);
+        let relayed = self.limit_relay(rest);
+        self.hub.set_relayed(relayed);
     }
 
     /// Whether the way to most others has been a bad one in the last minute.

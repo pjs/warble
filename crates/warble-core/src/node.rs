@@ -1174,6 +1174,7 @@ impl Node {
             self.bots_tick()?;
             self.doors_tick();
             self.look_at_host();
+            self.share_upload();
             self.store.forget(Duration::from_secs(10)).unwrap_or_else(|e| warn!("used keys stay for now: {e}"));
         }
         if self.ticks.is_multiple_of(1200) {
