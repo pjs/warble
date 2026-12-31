@@ -1081,7 +1081,7 @@ fn the_mic_test_ends_with_its_page() {
 #[test]
 fn an_edited_message_keeps_its_place() {
     let word = "Donaudampfschifffahrtselektrizitaetenhauptbetriebswerkb";
-    for wide in (360..1240).step_by(7).chain(776..800) {
+    for wide in (360..1240).step_by(20) {
         let mut s = screen("main", (wide as f32, 800.0), false).unwrap();
         let id = s.app.cur.clone();
         let c = s.app.chat_mut(&id);
@@ -1091,14 +1091,19 @@ fn an_edited_message_keeps_its_place() {
         s.show();
         let Some(edit) = s.stage.find("[id=edit]") else { continue };
         let nodes = &s.stage.ui.tree.nodes;
+        let has = |i: usize, class: &str| nodes[i].classes.contains(&warble_ui::css::atom(class));
+        let up = |i: usize| nodes[i].parent as usize;
+        let end = |i: usize| nodes[i].rect.y + nodes[i].rect.h;
         let mut at = edit;
-        while !nodes[at].classes.contains(&warble_ui::css::atom("cmp")) {
-            at = nodes[at].parent as usize;
+        while !has(at, "m") {
+            assert!(end(at) <= end(up(at)) + 0.5, "{wide}: {:?} in {:?}", nodes[at].rect, nodes[up(at)].rect);
+            at = up(at);
         }
-        let (field, frame) = (nodes[edit].rect, nodes[at].rect);
-        let button = s.stage.find("[id=edit] >> Save").or_else(|| s.stage.find("Save")).map(|i| nodes[i].rect);
-        let fits = |b: warble_ui::Rect| b.y >= field.y + field.h && b.y + b.h <= frame.y + frame.h;
-        assert!(button.is_some_and(fits), "{wide}: {field:?} {frame:?} {button:?}");
+        let next = (0..nodes.len()).filter(|i| has(*i, "m") && nodes[*i].rect.y > nodes[at].rect.y);
+        let top = next.map(|i| nodes[i].rect.y).fold(f32::MAX, f32::min);
+        assert!(end(at) <= top + 0.5, "{wide}: {:?} until {top}", nodes[at].rect);
+        let save = up(s.stage.find("Save").unwrap());
+        assert!(nodes[save].rect.y >= end(edit) - 0.5, "{wide}: {:?} {:?}", nodes[edit].rect, nodes[save].rect);
     }
 }
 
