@@ -25,6 +25,7 @@ pub mod papers;
 mod people;
 pub mod program;
 mod rooms;
+mod spread;
 mod wire;
 
 /// Where `fuzz/` puts its junk in.

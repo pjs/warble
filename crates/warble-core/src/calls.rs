@@ -16,6 +16,7 @@ use crate::api::{Event, Showing, Talker};
 use crate::media::{Fan, Kind, Path, Route, mostly, tag};
 use crate::node::{Node, clock};
 use crate::people::{BEAT, clean};
+use crate::spread::Seat;
 use crate::wire::{Beat, InVoice, Signal, Want, Wire};
 
 /// A call that has been going on for this long, in milliseconds, goes on when there is another one, and not the one with the
@@ -851,7 +852,6 @@ impl Node {
         all.extend(self.my_voice(room).map(|v| (self.me.device, v)));
         all.sort_by_key(|(d, v)| (v.since, *d));
         let mine = self.calls.mine.as_ref().filter(|m| m.room == *room);
-        let host = mine.and_then(|m| self.host_for(m));
         for (d, v) in all {
             let who = if d == self.me.device { self.me.id } else { self.known.get(&d).map_or(d, |k| k.person) };
             let t = Talker {
@@ -859,7 +859,7 @@ impl Node {
                 mute: v.mute,
                 deaf: v.deaf,
                 quiet: mine.is_some_and(|m| m.call.is_quiet(&d, clock())),
-                far: v.shows.is_some() && d != self.me.device && self.is_far(room, host, &d),
+                far: v.shows.is_some() && d != self.me.device && self.is_far(room, &d),
                 shows: v.shows,
                 watches: v.watches.into_keys().collect(),
                 watching: v.watching,
@@ -1092,13 +1092,10 @@ impl Node {
                 let mut f = Fan { call: tag(&call), ..Fan::default() };
                 for (s, t) in &all {
                     let who = person(s).unwrap_or(*s);
-                    let mut to = [vec![], vec![], vec![]];
+                    let mut to = [vec![], vec![]];
                     for (d, v) in all.iter().filter(|(d, _)| d != s && !comes(d)) {
                         let kinds = hears(v, t, &who);
                         to.iter_mut().zip(kinds).filter(|(_, yes)| *yes).for_each(|(l, _)| l.push(*d));
-                        if let Some(w) = v.watches.get(&who) {
-                            f.watchers.entry(tag(s)).or_default().push((*d, w.level));
-                        }
                     }
                     f.hears.insert(tag(s), to);
                 }
@@ -1118,27 +1115,44 @@ impl Node {
                 host.map_or("straight to everyone".into(), |h| format!("through {}", h.short()))
             );
         }
-        let sizes = self.calls.shows.as_ref().map_or(1, |s| s.layers.len()).clamp(1, crate::media::LEVELS) as u8;
+        let rates: Vec<u32> = self.calls.shows.iter().flat_map(|s| &s.layers).map(|l| l.3).collect();
         let mut routes = vec![];
-        for (d, v) in self.talkers(&m.room) {
+        let (mut seats, mut passes) = (BTreeMap::new(), HashMap::<_, HashSet<Hash>>::new());
+        let all = self.talkers(&m.room);
+        for (d, v) in &all {
+            // Nobody gets anything who hasn't the keys of the call.
+            for w in v.watches.keys().filter(|w| own.watches.contains_key(w) && m.call.who().contains(d)) {
+                let by =
+                    all.iter().filter(|(b, x)| x.shows.is_some() && self.known.get(b).is_some_and(|k| k.person == *w));
+                by.for_each(|(b, _)| _ = passes.entry(tag(b)).or_default().insert(*d));
+            }
+        }
+        for (d, v) in all {
             if v.call != m.call.id || !m.call.who().contains(&d) {
                 continue;
             }
-            let Some((path, far)) = self.path(&m.room, host, &d) else { continue };
+            let Some((path, _)) = self.path(&m.room, host, &d) else { continue };
             let who = self.known.get(&d).map_or(d, |k| k.person);
             let to = if m.call.is_coming(&d) { [false; 3] } else { hears(&v, &own, &self.me.id) };
-            let watches = v.watches.get(&self.me.id).filter(|_| own.shows.is_some() && !far);
+            if let Some(want) = v.watches.get(&self.me.id).filter(|_| own.shows.is_some())
+                && let Some((way, false)) = self.path(&m.room, None, &d)
+            {
+                let via = if let Path::Via(f) = way { Some(f) } else { None };
+                seats.insert(d, Seat { want: *want, via, helps: self.may_pass(&d) });
+            }
             routes.push(Route {
                 to: d,
                 path,
                 voice: to[Kind::Voice as usize],
                 room: to[Kind::Room as usize],
-                watches: watches.map(|w| Want { level: w.level.min(sizes - 1), ..*w }),
                 hears: hears(&own, &v, &who),
                 shown: own.watches.contains_key(&who),
             });
         }
-        self.hub.set_routes(routes, sizes);
+        self.hub.set_routes(routes);
+        self.hub.set_show(&seats, &rates, self.host.upload);
+        let most = Some(self.helps.most).filter(|m| *m > 0);
+        self.hub.set_passes(if self.helps.forward { passes } else { HashMap::new() }, most, self.host.upload);
         self.calls.through = host;
     }
 
@@ -1167,8 +1181,8 @@ impl Node {
     }
 
     /// Whether every way to a device needs a public relay.
-    fn is_far(&self, room: &Hash, host: Option<Hash>, d: &Hash) -> bool {
-        self.path(room, host, d).is_some_and(|(_, far)| far)
+    fn is_far(&self, room: &Hash, d: &Hash) -> bool {
+        self.path(room, None, d).is_some_and(|(_, far)| far)
     }
 
     /// Those in voice in a room that this device only reaches through a public relay.
@@ -1264,6 +1278,7 @@ impl Node {
         }
         self.calls.beats += 1;
         if self.calls.beats.is_multiple_of(20) {
+            self.hub.look();
             let weak = self.hub.is_weak();
             if let Some(m) = self.calls.mine.as_mut().filter(|m| m.weak < WEAK) {
                 m.weak = if weak { m.weak + 1 } else { 0 };
