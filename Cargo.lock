@@ -9858,6 +9858,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.27",
  "tracing",
+ "unicode-normalization",
  "warble-crypto",
  "zeroize",
 ]
