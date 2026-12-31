@@ -145,6 +145,10 @@ const SPEAK_OUT: i64 = 1000;
 const SPEAK_OUT_SLOW: i64 = 3000;
 /// It never counts on a change being on its way for longer than this.
 const LONGEST: i64 = 30_000;
+/// This much time doesn't pass between two looks at the clock, unless someone set it or the PC slept. Then only so much
+/// counts.
+const LEAP: i64 = 5000;
+const STEP: i64 = 1000;
 /// A line can be late by more than this, but then it takes others who go on without it.
 const LATEST: i64 = 20_000;
 /// Those who find nobody inside don't all open the call at once. If two do, they find each other soon.
@@ -392,10 +396,14 @@ impl Call {
         self.clock.0
     }
 
-    /// The same moment by a clock that never goes back.
+    /// The same moment by a clock that never goes back, and never far ahead at once. If it did, everyone else would seem to
+    /// have been silent all that time.
     fn steady<'a>(&mut self, cx: CallCx<'a>) -> CallCx<'a> {
         let (last, back) = self.clock;
-        let back = back + (last - cx.now - back).max(0);
+        let mut back = back + (last - cx.now - back).max(0);
+        if cx.now + back - last > LEAP {
+            back = last + STEP - cx.now;
+        }
         self.clock = (cx.now + back, back);
         CallCx { now: cx.now + back, ..cx }
     }

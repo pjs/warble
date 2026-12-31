@@ -597,6 +597,51 @@ fn a_clock_that_is_set_back_puts_nobody_out() {
     }
 }
 
+/// The clock of a PC was behind and is put right while it is in a call.
+#[test]
+fn a_clock_that_is_set_forward_puts_nobody_out() {
+    for step in [2000, 8000, 20_000, 3_600_000, 86_400_000] {
+        let mut w = World::new(3);
+        w.start(0);
+        w.join(1, 0);
+        w.join(2, 0);
+        w.run(20_000);
+        w.agree(&[0, 1, 2]);
+        let key = |w: &World| w.calls[0].as_ref().unwrap().media().unwrap().1.key;
+        let before = key(&w);
+        w.off[2] += step;
+        for _ in 0..600 {
+            w.run(100);
+            w.agree(&[0, 1, 2]);
+        }
+        assert_eq!(key(&w), before, "{step}");
+        w.leave(2);
+        w.run(2000);
+        w.join(2, 0);
+        w.run(2500);
+        w.agree(&[0, 1, 2]);
+    }
+}
+
+/// A PC sleeps for a while in a call. The others go on without it, and it comes back in by itself.
+#[test]
+fn someone_who_slept_comes_back() {
+    for long in [4000, 15_000, 600_000] {
+        for who in [0, 2] {
+            let mut w = World::new(3);
+            w.start(0);
+            w.join(1, 0);
+            w.join(2, 0);
+            w.run(20_000);
+            let call = w.calls[who].take();
+            w.run(long);
+            w.calls[who] = call;
+            let took = w.time_to_agree(&[0, 1, 2]);
+            assert!(took < 6000, "{who} after {long} ms: {took} ms");
+        }
+    }
+}
+
 /// The same, but then they leave and come back. The others must not take that for a question from before.
 #[test]
 fn back_in_after_the_clock_was_set_back() {
