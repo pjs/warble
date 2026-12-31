@@ -121,7 +121,8 @@ pub struct Hello {
     /// The same, for a device whose half of a split room lost and that waits to be welcomed into the other.
     pub was: Vec<Hash>,
     /// Which devices of this room it has a link to, so that nobody sends anything twice. If it begins with `CHANGED`, it
-    /// only names those that came or went since the hello before.
+    /// only names those that came or went since the hello before, and with `ALL`, it names them all. The first version
+    /// knew neither, so whoever begins with a device has that one, and is told everything in the old way.
     pub links: Vec<Hash>,
     /// The line goes on from this epoch as it did in the hello before, and whether it is the one in `was`. It can be long,
     /// and rarely changes by much.
@@ -269,6 +270,8 @@ struct Peer {
     epoch: Option<Hash>,
     /// The line in the last hello to them.
     said: Vec<Hash>,
+    /// Whether they understand `CHANGED` and `History::Sum`, as far as their hellos tell.
+    new: bool,
     /// The links in the last hello to them.
     told: Vec<Hash>,
     /// The latest changes that they had when that could last be told here.
@@ -388,6 +391,8 @@ const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
 /// Stands before the links in a hello if they are only those that changed.
 const CHANGED: Hash = Hash::ZERO;
+/// Stands before them if they are all.
+const ALL: Hash = Hash([1; 48]);
 /// Nobody has more of them.
 const LINKS: usize = 5000;
 /// Asks for the last messages of everyone even if they are the same there.
@@ -534,12 +539,12 @@ pub struct Room {
     out: Vec<Out>,
 }
 
-/// Which links came or went since a peer was told of them, or all of them if that is shorter.
-fn news(told: &mut Vec<Hash>, links: Vec<Hash>) -> Vec<Hash> {
+/// Which links came or went since a peer was told of them, or all of them if that is shorter or has to be.
+fn news(told: &mut Vec<Hash>, links: Vec<Hash>, all: bool) -> Vec<Hash> {
     let (old, new): (HashSet<Hash>, HashSet<Hash>) = (told.drain(..).collect(), links.iter().copied().collect());
     told.clone_from(&links);
     let changed: Vec<Hash> = std::iter::once(CHANGED).chain(old.symmetric_difference(&new).copied()).collect();
-    if old.is_empty() || changed.len() >= links.len() { links } else { changed }
+    if all || changed.len() > links.len() { std::iter::once(ALL).chain(links).collect() } else { changed }
 }
 
 /// A hash of the last messages of everyone.
@@ -1257,6 +1262,7 @@ impl Room {
             lacks: HashMap::new(),
             epoch: None,
             said: vec![],
+            new: false,
             told: vec![],
             had: vec![],
             summed: None,
@@ -1331,12 +1337,7 @@ impl Room {
             !whole && (old.clone().eq(new) || line.len() == LINE && old.take(new.len()).eq(new))
         });
         p.said.clone_from(&line);
-        let links = if whole {
-            p.told.clone_from(&links);
-            links
-        } else {
-            news(&mut p.told, links)
-        };
+        let links = news(&mut p.told, links, whole || !p.new);
         let rest = known.map(|i| (line[i], !is_in));
         line.truncate(known.unwrap_or(line.len()));
         let (line, was) = if is_in { (line, vec![]) } else { (vec![], line) };
@@ -1433,6 +1434,8 @@ impl Room {
                 return None;
             }
             h.links.extend(links);
+        } else if h.links.first() == Some(&ALL) {
+            h.links.remove(0);
         }
         h.line.truncate(LINE);
         h.was.truncate(LINE);
@@ -1468,7 +1471,8 @@ impl Room {
             }
             p.summed = Some(now);
         }
-        let what = if tops.len() > BIG { History::Sum(sum) } else { History::Have { tops, holes: vec![] } };
+        let big = tops.len() > BIG;
+        let (sum, all) = (History::Sum(sum), History::Have { tops, holes: vec![] });
         let to: Vec<Hash> = match to {
             Some(d) => vec![d],
             None => self
@@ -1480,7 +1484,8 @@ impl Room {
         };
         for d in to {
             if list.device(&d).is_some() {
-                self.send_history(d, &what)?;
+                let short = big && self.peers.get(&d).is_some_and(|p| p.new);
+                self.send_history(d, if short { &sum } else { &all })?;
             }
         }
         Ok(())
@@ -1555,6 +1560,9 @@ impl Room {
                 self.on_its_way.remove(&from);
                 self.asks_in_vain(&from);
                 self.greet(cx, from, true, false, false);
+            }
+            if let Some(p) = self.peers.get_mut(&from) {
+                p.new = matches!(h.links.first(), Some(&CHANGED | &ALL));
             }
             let Some(h) = self.whole(&from, h) else {
                 self.greet(cx, from, true, true, false);

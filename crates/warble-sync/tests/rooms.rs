@@ -82,6 +82,8 @@ struct World {
     welcomes: Option<(usize, Welcomes)>,
     /// Its links stay up, but it does nothing.
     hung: Option<usize>,
+    /// They have the first version, which knows neither links that begin with a mark nor a hash of the last messages.
+    old: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +110,7 @@ impl World {
             bytes: BTreeMap::new(),
             welcomes: None,
             hung: None,
+            old: vec![],
         };
         let p = &mut w.pcs[0];
         p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START, tick: START }, Kind::Room).unwrap());
@@ -157,6 +160,20 @@ impl World {
                             match how {
                                 Welcomes::ReadApart => line[0].1 = vec![self.pcs[i].room.as_ref().unwrap().id],
                                 Welcomes::Lost => continue,
+                            }
+                        }
+                        if self.old.contains(&i) || self.old.contains(&j) {
+                            match &mut m {
+                                Msg::Hello(h) => {
+                                    assert_ne!(h.links.first(), Some(&Hash::ZERO), "only what changed");
+                                    h.links.retain(|d| *d != Hash([1; 48]));
+                                }
+                                Msg::History { bytes, .. } => {
+                                    let k = self.pcs[i].room.as_ref().unwrap().secret("warble history").unwrap();
+                                    let h = warble_crypto::seal::open(&k, &self.pcs[j].me.device.0, bytes).unwrap();
+                                    assert!(h[0] < 4, "a message that the first version doesn't know");
+                                }
+                                _ => {}
                             }
                         }
                         let lag = if self.slow > 0 { (i * 31 + j * 17 + i * j * self.slow) * 97 % 400 } else { 0 };
@@ -2574,6 +2591,47 @@ fn what_got_lost_in_a_big_room_comes_back() {
             let d = w.pcs[j].me.device;
             assert_eq!(w.pcs[i].room.as_ref().unwrap().between(&d).count(), 18, "{i} about {j}");
         }
+    }
+}
+
+/// Whoever still has the first version gets everything, too, and tells the others everything.
+#[test]
+fn old_and_new_versions_share_a_big_room() {
+    let names: Vec<&'static str> = (0..20).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names);
+    for i in 0..20 {
+        w.say(i, &format!("I am {i}"));
+        w.run(50);
+    }
+    w.run(20_000);
+    // Four of them start again with the old one.
+    let all = |old: bool| (0..20).filter(move |i| (*i >= 16) == old);
+    let apart = |w: &mut World| all(true).for_each(|i| (0..20).filter(|j| *j != i).for_each(|j| w.cut(i, j)));
+    let together = |w: &mut World| all(true).for_each(|i| (0..20).filter(|j| *j != i).for_each(|j| w.connect(i, j)));
+    apart(&mut w);
+    w.old = all(true).collect();
+    together(&mut w);
+    w.run(5000);
+    apart(&mut w);
+    for i in 0..5 {
+        w.say(i, &format!("while away {i}"));
+        w.run(500);
+    }
+    w.say(17, "written alone");
+    w.run(5000);
+    together(&mut w);
+    w.run(3000);
+    for i in 0..20 {
+        assert_eq!(w.texts(i).len(), 26, "{i}");
+    }
+    // They know who is linked to whom, also when a link is lost.
+    w.cut(3, 4);
+    w.run(20_000);
+    let d = w.pcs[4].me.device;
+    for i in (0..20).filter(|i| *i != 4) {
+        let by: Vec<Hash> = w.pcs[i].room.as_ref().unwrap().between(&d).copied().collect();
+        assert!(!by.contains(&w.pcs[3].me.device), "{i}");
+        assert_eq!(by.len(), if i == 3 { 18 } else { 17 }, "{i}");
     }
 }
 
