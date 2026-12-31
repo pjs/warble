@@ -16,7 +16,7 @@ use warble_sync::room::Room;
 use warble_sync::store::OpKind;
 
 use crate::api::{Event, Pick, Tell};
-use crate::node::{Node, cx};
+use crate::node::{Node, cx, ticks};
 use crate::people::clean;
 use crate::{Res, files};
 
@@ -439,7 +439,7 @@ impl Node {
 
     /// Starts the group of this person's own devices.
     pub fn start_own(store: &warble_sync::store::Store, me: &warble_sync::room::Me, now: i64) -> Res<Hash> {
-        let cx = warble_sync::room::Cx { store, me, now };
+        let cx = warble_sync::room::Cx { store, me, now, tick: ticks() };
         Ok(Room::create(cx, Kind::Own)?.id)
     }
 

@@ -107,7 +107,7 @@ impl World {
             hung: None,
         };
         let p = &mut w.pcs[0];
-        p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START }, Kind::Room).unwrap());
+        p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START, tick: START }, Kind::Room).unwrap());
         for i in 1..names.len() {
             w.join(i, 0);
             for j in 0..i {
@@ -121,7 +121,7 @@ impl World {
 
     fn with<T>(&mut self, i: usize, f: impl FnOnce(&mut Room, Cx) -> T) -> T {
         let p = &mut self.pcs[i];
-        let cx = Cx { store: &p.store, me: &p.me, now: self.now + p.off };
+        let cx = Cx { store: &p.store, me: &p.me, now: self.now + p.off, tick: self.now };
         let r = f(p.room.as_mut().unwrap(), cx);
         self.gather(i);
         r
@@ -281,7 +281,8 @@ impl World {
         let changes = self.pcs[by].room.as_ref().unwrap().members().missing(&[]);
         let p = &mut self.pcs[who];
         if p.room.is_none() {
-            p.room = Some(Room::enter(Cx { store: &p.store, me: &p.me, now: self.now }, changes).unwrap());
+            let cx = Cx { store: &p.store, me: &p.me, now: self.now + p.off, tick: self.now };
+            p.room = Some(Room::enter(cx, changes).unwrap());
         }
     }
 
@@ -397,7 +398,7 @@ fn a_change_that_can_not_be_read_stops_the_room_until_it_comes_again() {
     }
     p.store = Store::open(&path, &[0; 32]).unwrap();
     let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     w.groups(&[]);
     assert!(w.with(1, |r, _| r.list().role(&cleo).is_some() && r.has_moved()), "it doesn't know who is out");
     let epoch = w.with(1, |r, _| r.epoch());
@@ -649,7 +650,7 @@ fn nobody_who_is_out_opens_later_changes() {
     let mut hers = w.pcs[2].room.as_ref().unwrap().members().missing(&[]);
     hers.extend([erin, link, xena.clone()]);
     let p = &mut w.pcs[5];
-    p.room = Some(Room::enter(Cx { store: &p.store, me: &p.me, now: w.now }, hers).unwrap());
+    p.room = Some(Room::enter(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, hers).unwrap());
     w.connect(1, 5);
     w.run(4000);
     assert!(w.pcs[1].room.as_ref().unwrap().list().waiting.contains_key(&w.id(5)));
@@ -1022,7 +1023,7 @@ fn a_restart_loses_nothing() {
     w.say(1, "two");
     let p = &mut w.pcs[1];
     let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     w.connect(0, 1);
     w.run(1000);
     w.say(1, "three");
@@ -1046,7 +1047,7 @@ fn an_old_disk_image_is_noticed() {
     w.groups(&[&[0, 2]]);
     let p = &mut w.pcs[1];
     p.store = copy;
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     p.events.clear();
     w.groups(&[&[0, 1, 2]]);
     w.run(2000);
@@ -1069,7 +1070,7 @@ fn a_chain_that_goes_two_ways_stops() {
     let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
     let p = &mut w.pcs[1];
     p.store = copy;
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     w.groups(&[&[1, 2]]);
     w.say(1, "no");
     w.run(500);
@@ -1128,8 +1129,41 @@ fn a_clock_that_was_ahead_hides_nothing() {
     let p = &mut w.pcs[1];
     p.off = 0;
     let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     assert_eq!(w.texts(1)[6..], ["seven", "eight", "in two days"]);
+}
+
+/// A computer whose clock is hours off, as when another system on it takes the same clock for local time, gets the keys like
+/// any other. That stays so when the clock is put right a moment after, or goes wrong later.
+#[test]
+fn someone_whose_clock_is_wrong_gets_the_keys() {
+    const HOUR: i64 = 3_600_000;
+    for off in [-30, -5, -1, 1, 5, 20] {
+        for then in [off, 0, -off] {
+            let mut w = World::room(&["Carol", "Bob"]);
+            w.pcs.push(Pc::new("Alice"));
+            w.pcs[2].off = off * HOUR;
+            w.join(2, 0);
+            w.connect(2, 1);
+            // Her clock is set again before she has the keys, while she waits for them, or once she has them.
+            let wait = [0, 300, 3000][(off + then).rem_euclid(3) as usize];
+            w.run(wait);
+            w.pcs[2].off = then * HOUR;
+            if then < off {
+                w.with(2, |r, cx| r.clock_went_back(cx)).unwrap();
+            }
+            w.run(15_000);
+            let what = format!("first {off} h, after {wait} ms {then} h");
+            assert!(w.pcs[2].room.as_ref().unwrap().is_in(), "{what}: she is not in");
+            w.agree(&[0, 1, 2]);
+            // She may need them once more, and by then the others' clocks were set, too.
+            w.pcs[0].off = off * HOUR;
+            w.with(2, |r, cx| r.begin_again(cx)).unwrap();
+            w.run(30_000);
+            assert!(w.pcs[2].room.as_ref().unwrap().is_in(), "{what}: she is not in again");
+            w.agree(&[0, 1, 2]);
+        }
+    }
 }
 
 /// While someone's clock is ahead, everything is dated after it. A newcomer still gets nothing from before they came.
@@ -1317,7 +1351,7 @@ fn what_does_not_count_is_not_asked_for_forever() {
     let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
     let p = &mut w.pcs[1];
     p.store = copy;
-    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     w.groups(&[&[1, 2]]);
     for t in ["no", "no no", "never"] {
         w.say(1, t);
@@ -1648,7 +1682,7 @@ fn a_chain_that_claims_too_much_is_mended() {
         let r = p.room.as_mut().unwrap();
         lost.iter().for_each(|h| p.store.lose(r.n, h).unwrap());
         assert_eq!(p.store.mended(r.n, &p.store.chains(r.n).unwrap()).unwrap().len(), 1);
-        r.read_again(Cx { store: &p.store, me: &p.me, now: w.now }).unwrap();
+        r.read_again(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }).unwrap();
         assert_eq!(p.store.mended(r.n, &p.store.chains(r.n).unwrap()).unwrap().len(), 0);
         assert_eq!(w.texts(1).len(), 4);
         w.run(40_000);
@@ -2047,7 +2081,7 @@ fn can_not_come_in(how: Welcomes) {
     if apart {
         let p = &mut w.pcs[3];
         let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
-        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
     }
     w.groups(&[&[0, 1, 2, 3]]);
     w.run(80_000);

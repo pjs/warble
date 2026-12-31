@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::Event;
-use crate::node::{End, Node, clock, cx};
+use crate::node::{End, Node, clock, cx, ticks};
 use crate::wire::Wire;
 use crate::{Config, Fail, Res};
 
@@ -746,7 +746,7 @@ pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
 /// The devices in the rooms of a database, which know the way back into them. The person's own count, too: what is lost
 /// may still be online, and since then friends may have moved to devices that only it knows.
 fn devices(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
-    let r = Room::open(Cx { store, me, now: clock() }, n, id)?;
+    let r = Room::open(Cx { store, me, now: clock(), tick: ticks() }, n, id)?;
     Ok(r.list().devices().map(|(_, c)| c.clone()).collect())
 }
 

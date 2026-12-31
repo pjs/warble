@@ -35,7 +35,7 @@ use crate::{Config, Fail, Helping, Machine, Res, media};
 /// What a room needs from outside for each step. A macro, so that the parts can be borrowed one by one.
 macro_rules! cx {
     ($n:expr) => {
-        warble_sync::room::Cx { store: &$n.store, me: &$n.me, now: $n.now }
+        warble_sync::room::Cx { store: &$n.store, me: &$n.me, now: $n.now, tick: $crate::node::ticks() }
     };
 }
 pub(crate) use cx;
@@ -309,6 +309,13 @@ fn has_route() -> bool {
     to("0.0.0.0:0", "192.0.2.1:9") || to("[::]:0", "[2001:db8::1]:9")
 }
 
+/// The time for waiting, which nobody can set.
+pub fn ticks() -> i64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    // Nothing that ever happened is close to this.
+    (1 << 40) + i64::try_from(START.elapsed().as_millis()).unwrap_or(0)
+}
+
 pub fn clock() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -340,7 +347,7 @@ impl Node {
         store.set(CLOCK, &now)?;
         let (mut places, mut closed) = (BTreeMap::new(), 0);
         for (n, id) in store.rooms()? {
-            let cx = room::Cx { store: &store, me: &me, now };
+            let cx = room::Cx { store: &store, me: &me, now, tick: ticks() };
             match Room::open(cx, n, id) {
                 Ok(r) => {
                     if r.unread() > 0 {

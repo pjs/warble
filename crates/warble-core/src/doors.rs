@@ -31,7 +31,7 @@ use warble_sync::store::{OpKind, Store};
 use crate::account::{self, Account, Badge, Kept, Secrets};
 use crate::api::{Cmd, DmInfo, Event, InviteInfo, Joining, Linking, Pick};
 use crate::links::{DmLink, RoomLink, answer_print};
-use crate::node::{Jobs, Node, clock, cx};
+use crate::node::{Jobs, Node, clock, cx, ticks};
 use crate::own::Mine;
 use crate::people::clean;
 use crate::wire::Wire;
@@ -1769,7 +1769,7 @@ impl Found {
         match self {
             Self::Device(mut a, s, w) => {
                 let me = a.me()?;
-                let cx = warble_sync::room::Cx { store, me: &me, now: clock() };
+                let cx = warble_sync::room::Cx { store, me: &me, now: clock(), tick: ticks() };
                 a.own = Room::enter(cx, w.changes)?.id;
                 for (d, h) in w.near {
                     store.set(&format!("at {}", d.hex()), &h)?;
@@ -1782,7 +1782,7 @@ impl Found {
                 a.own = Node::start_own(store, &me, clock())?;
                 a.bot = Some(g.owner.id());
                 for w in g.rooms {
-                    let cx = warble_sync::room::Cx { store, me: &me, now: clock() };
+                    let cx = warble_sync::room::Cx { store, me: &me, now: clock(), tick: ticks() };
                     let mut r = Room::enter(cx, w.changes)?;
                     r.take_names(cx, w.names)?;
                     for (d, h) in w.near {
