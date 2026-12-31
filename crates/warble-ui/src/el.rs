@@ -234,7 +234,7 @@ pub enum Anchor {
         gap: f32,
         end: bool,
     },
-    /// Beside a box, to its right, or to its left when there is no room.
+    /// Beside a box, to its right, or to its left when there is no room. Their top edges line up, or their middles.
     Beside {
         of: Rect,
         gap: f32,

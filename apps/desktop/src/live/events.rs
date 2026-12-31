@@ -60,6 +60,29 @@ fn trouble(why: &str) -> String {
     }
 }
 
+/// Why a file wasn't sent.
+fn unread(name: &str, why: &str) -> String {
+    let has = |l: &[&str]| l.iter().any(|w| why.contains(w));
+    let (gone, used, shut): (&[&str], &[&str], &str) = if cfg!(windows) {
+        (&["(os error 2)", "(os error 3)"], &["(os error 32)", "(os error 33)"], "(os error 5)")
+    } else {
+        (&["(os error 2)", "(os error 20)"], &[], "(os error 13)")
+    };
+    if has(gone) {
+        t!("Nothing was sent, because {name} isn’t there any more", name = name)
+    } else if has(used) {
+        t!("Nothing was sent, because another program is using {name}", name = name)
+    } else if has(&[shut]) {
+        t!("Nothing was sent, because Warble isn’t allowed to read {name}", name = name)
+    } else if has(&["the file changed while"]) {
+        t!("Nothing was sent, because {name} changed while Warble was reading it", name = name)
+    } else {
+        let known = plain(why);
+        let sorry = t!("Nothing was sent, because {name} can’t be read", name = name);
+        if known == t!("That didn’t work") { sorry } else { known }
+    }
+}
+
 impl Live {
     pub fn heard(&mut self, a: &mut App, e: Event) {
         match e {
@@ -313,6 +336,10 @@ impl Live {
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 log::warn!("refused: {why}");
                 a.didnt_work(plain(&why));
+            }
+            Event::Unread { name, why } => {
+                log::warn!("a file can't be sent: {why}");
+                a.didnt_work(unread(&name, &why));
             }
             Event::Stopped => {}
         }
@@ -1116,5 +1143,19 @@ impl Live {
                 x.seen = when::ago(p.seen, a.clock);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_says_which_file_and_why() {
+        let gone = std::fs::File::open("/nothing here/at all").unwrap_err().to_string();
+        assert_eq!(unread("a.txt", &gone), "Nothing was sent, because a.txt isn’t there any more");
+        let changed = "the file changed while it was read";
+        assert_eq!(unread("a.txt", changed), "Nothing was sent, because a.txt changed while Warble was reading it");
+        assert_eq!(unread("a.txt", "something else"), "Nothing was sent, because a.txt can’t be read");
     }
 }

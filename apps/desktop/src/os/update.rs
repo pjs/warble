@@ -108,7 +108,7 @@ pub fn hooks(dir: &Path) {
         #[cfg(windows)]
         let app = app
             .set_app_user_model_id(super::APP_ID)
-            .on_before_uninstall_fast_callback(|_| super::login::before_uninstall());
+            .on_before_uninstall_fast_callback(|_| super::login::before_uninstall(dir));
         #[cfg(target_os = "linux")]
         let app = match place(dir) {
             Ok((Some(p), _)) => app.set_locator(p),

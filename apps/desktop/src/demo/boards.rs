@@ -82,6 +82,7 @@ pub const ALL: &[&str] = &[
     "format",
     "image",
     "imgaway",
+    "manyfiles",
     "drop",
     "roomwait",
     "late",
@@ -550,6 +551,14 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             };
             ch.files = vec![room, Pending { name: "loadout.txt".into(), size: 3_000, ..Default::default() }];
             a.sel = true;
+        }
+        "manyfiles" => {
+            let files = (1..=60).map(|i| {
+                let picture = (i % 3 == 0).then(|| scene("crown"));
+                let name = if picture.is_some() { format!("holiday {i}.jpg") } else { format!("notes {i}.txt") };
+                Pending { name, size: 40_000 * i, picture, ..Default::default() }
+            });
+            a.chat_mut("owls").files = files.collect();
         }
         "image" => show(a, Dlg::Image { chat: owls, msg: "o9".into(), at: 0 }),
         "imgaway" => {

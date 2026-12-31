@@ -183,6 +183,8 @@ pub struct Live {
     warned: bool,
     /// Whether the test of the microphone said that nothing is heard.
     silent: bool,
+    /// When the test of the microphone last looked, and for how long it has heard something by then.
+    loud: (f64, f64),
     /// How many whole seconds of a call its clock shows.
     lasted: Option<i64>,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
@@ -303,6 +305,7 @@ impl App {
             beat: 0.0,
             warned: false,
             silent: false,
+            loud: (0.0, 0.0),
             lasted: None,
             sources_at: f64::INFINITY,
             lands: None,

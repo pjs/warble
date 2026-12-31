@@ -33,6 +33,9 @@ pub enum Then {
     Play(Id, usize),
 }
 
+/// This many files go into a message box at once, at most, and this many of them are looked at before they show up there.
+const FILES: usize = 500;
+const SOME: usize = 20;
 /// How many pixels a side of a face, an icon or an emoji has.
 const FACE: u32 = 256;
 
@@ -583,33 +586,46 @@ impl Live {
 
     /// Puts files into the message box, with a small picture of those that have one.
     pub fn add_files(&mut self, files: Vec<PathBuf>) {
+        let edge = if files.len() > 50 { 250 } else { 480 };
+        self.add_some(files, edge, None);
+    }
+
+    /// Opening many pictures takes a while, so they show up a few at a time, all in the same chat.
+    fn add_some(&mut self, mut files: Vec<PathBuf>, edge: u32, to: Option<Id>) {
         let opener = self.pictures.opener.clone();
         let folders = files.iter().any(|f| f.is_dir());
         self.away(
             move || {
+                files.retain(|f| f.is_file());
+                let more = files.len() > FILES;
+                files.truncate(FILES);
+                let rest = files.split_off(files.len().min(SOME));
                 let mut out = vec![];
-                for path in files.into_iter().filter(|f| f.is_file()).take(50) {
+                for path in files {
                     let size = path.metadata().map_or(0, |m| m.len());
                     let k = Pictures::probe(&opener, &path).map(kind);
                     let picture = match k.as_ref().unwrap_or(&FileKind::Other) {
                         FileKind::Picture { .. } => {
                             let f = Plain::open(&path).ok();
-                            f.and_then(|f| opener.look(&f, (480, 480), true).ok()).and_then(super::pictures::shown)
+                            f.and_then(|f| opener.look(&f, (edge, edge), true).ok()).and_then(super::pictures::shown)
                         }
                         FileKind::Clip { still, .. } => {
-                            opener.look(still, (480, 480), false).ok().and_then(super::pictures::shown)
+                            opener.look(still, (edge, edge), false).ok().and_then(super::pictures::shown)
                         }
                         _ => None,
                     };
                     out.push((Pending { name: name_of(&path), size, path, picture }, k));
                 }
-                out
+                (out, rest, more)
             },
-            move |l, a, files| {
+            move |l, a, (files, rest, more)| {
                 let mut all = vec![];
                 let mut plain = false;
                 if folders {
                     a.toast(t!("Folders can’t be sent, only files"));
+                }
+                if more {
+                    a.toast(t!("Only the first {n} files were added", n = FILES));
                 }
                 for (p, k) in files {
                     match k {
@@ -619,11 +635,18 @@ impl Live {
                     }
                     all.push(p);
                 }
-                if plain {
-                    a.toast(t!("Pictures and videos can’t be opened right now, so they may go out as plain files"));
+                let sorry = t!("Pictures and videos can’t be opened right now, so they may go out as plain files");
+                if plain && a.toasts.iter().all(|t| t.text != sorry) {
+                    a.toast(sorry);
                 }
-                a.attach(all);
-                a.asks.push(Ask::Focus("composer".into(), false));
+                if to.is_none() {
+                    a.asks.push(Ask::Focus("composer".into(), false));
+                }
+                let to = to.unwrap_or_else(|| a.cur.clone());
+                a.attach(&to, all);
+                if !rest.is_empty() {
+                    l.add_some(rest, edge, Some(to));
+                }
             },
         );
     }

@@ -146,10 +146,15 @@ fn what_a_request_said_keeps_its_time_and_place() {
         assert_eq!(all[..2], [("hello from Bob", first), ("it is about the trip", second)], "{all:?}");
         assert_eq!(all[2].0, "welcome", "{all:?}");
     }
-    // She has read it all before.
+    // She has read it all before, and that counts on a device that comes later, too.
     assert_eq!(alice.chats[&who].unread, 0);
+    let mut laptop = self::link(&mut alice, "Laptop");
+    laptop.reads(who, "welcome");
+    laptop.reads(who, "hello from Bob");
+    laptop.until("nothing is new there", |p| p.chats[&who].unread == 0);
     bob.say(known, "hello from Bob");
     alice.until("a new message is new", |p| p.chats[&who].unread == 1);
+    laptop.until("there as well", |p| p.chats[&who].unread == 1);
 }
 
 #[test]

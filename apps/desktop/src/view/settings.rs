@@ -537,7 +537,12 @@ fn general(a: &App) -> El<App> {
         _ if a.update.own => (here, t!("This copy doesn’t update by itself."), span("")),
         None if a.update.newer.is_some() => (
             t!("Warble {version} is available", version = a.update.newer.clone().unwrap_or_default()),
-            t!("Install it over this one. Everything stays as it is."),
+            // On Linux it is a package. Elsewhere this copy lies somewhere by itself, and the installer has its own place.
+            if cfg!(target_os = "linux") {
+                t!("Install it over this one. Everything stays as it is.")
+            } else {
+                t!("Everything stays as it is, and you can delete this copy once the new one is installed.")
+            },
             web(t!("Download it"), LATEST),
         ),
         Some(v) => (

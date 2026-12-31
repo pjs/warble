@@ -332,6 +332,14 @@ impl<S> Ui<S> {
             Role::Status => t.set_live(Live::Polite),
             Role::Alert | Role::AlertDialog => t.set_live(Live::Assertive),
             Role::Dialog => t.set_modal(),
+            // In percent. One that only turns has no number.
+            Role::ProgressIndicator => {
+                if let Some(v) = n.attr("aria-valuenow").and_then(|v| v.parse().ok()) {
+                    t.set_min_numeric_value(0.0);
+                    t.set_max_numeric_value(100.0);
+                    t.set_numeric_value(v);
+                }
+            }
             Role::Heading => t.set_level(n.tag.as_bytes().get(1).map_or(2, |c| usize::from(c.saturating_sub(b'0')))),
             _ => {}
         }

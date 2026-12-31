@@ -102,6 +102,7 @@ fn text(e: Fail) -> String {
         Fail::Locked => "Warble is locked".into(),
         Fail::Version => "They use another version of Warble".into(),
         Fail::Old => Fail::Old.to_string(),
+        e @ Fail::Unread(..) => e.to_string(),
         Fail::Said(s) => s,
     }
 }

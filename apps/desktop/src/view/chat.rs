@@ -218,10 +218,18 @@ fn attachment(a: &App, m: &Msg, chat: &Id, n: usize) -> El<App> {
     }
 }
 
+/// How far a download is, for everyone who can't see it turn.
+fn coming(f: &File, part: f32) -> El<App> {
+    span("spin")
+        .role("progressbar")
+        .label(t!("Downloading {name}", name = f.name))
+        .attr("aria-valuenow", format!("{:.0}", (part * 100.0).floor()))
+}
+
 /// What stands in for a picture that isn't on this PC: how large it is, and whether it can come.
 pub fn missing(a: &App, f: &File) -> El<App> {
     let (icon, words) = match &f.have {
-        Have::Coming(who, _) => (span("spin"), t!("Downloading from {name}", name = a.name(who))),
+        Have::Coming(who, part) => (coming(f, *part), t!("Downloading from {name}", name = a.name(who))),
         Have::Nowhere => {
             (span("").kid(ic("clock", 16.0)), t!("{size}, not available right now", size = when::size(f.size)))
         }
@@ -385,7 +393,7 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     };
     let play = a.playing.get(&(m.id.clone(), n));
     let end = match &f.have {
-        Have::Coming(..) => span("spin").css("margin:6px"),
+        Have::Coming(_, part) => coming(f, *part).css("margin:6px"),
         Have::Nowhere => span("t3")
             .css("padding:6px")
             .tip(t!("Downloads automatically when someone who has it is online"))
@@ -693,6 +701,18 @@ fn spoken(m: &Msg, who: String, re: Option<String>) -> String {
     };
     if !m.text.trim().is_empty() && !m.files.is_empty() {
         add(format::files(m));
+    }
+    let have = m.files.iter().filter_map(|f| match f {
+        Att::File(f) | Att::Picture(f) | Att::Clip(f) => Some(&f.have),
+        _ => None,
+    });
+    let (mut coming, mut gone) = (false, false);
+    have.for_each(|h| (coming, gone) = (coming || matches!(h, Have::Coming(..)), gone || *h == Have::Nowhere));
+    if coming {
+        add(t!("downloading"));
+    }
+    if gone {
+        add(t!("not available right now"));
     }
     if m.edited {
         add(t!("edited"));
@@ -1580,7 +1600,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
             }))
     });
     let files = (!conv.files.is_empty()).then(|| {
-        div("pend").key("files").kids(conv.files.iter().enumerate().map(|(i, f)| {
+        div("pend sc").key("files").kids(conv.files.iter().enumerate().map(|(i, f)| {
             let show = match &f.picture {
                 Some(p) => div("")
                     .css("width:124px;height:70px;border-radius:var(--r3);overflow:hidden;box-shadow:0 0 0 1px var(--line);position:relative")

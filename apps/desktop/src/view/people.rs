@@ -216,7 +216,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
                 }))
                 .kid(
                     div("row sm")
-                        .css("justify-content:space-between;margin-top:5px")
+                        .css("justify-content:space-between;margin-top:10px")
                         .kid(span("t2").kid(t!("Mute for me")))
                         .kid(sw(p.hush, t!("Mute {name} for me", name = p.name), move |a, on| a.set_hush(&u3, on))),
                 ),

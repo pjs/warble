@@ -127,7 +127,13 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
         }
         if !matches!(at, At::Pop | At::Full) {
             let u = u.clone();
-            ov = ov.kid(vb("picture-in-picture-2", t!("Pop out")).click(move |a, _| a.pop_out(&u)));
+            ov = ov.kid(vb("picture-in-picture-2", t!("Pop out")).click(move |a, c| {
+                a.pop_out(&u);
+                // Whoever uses the mouse may be in the middle of something else.
+                if c.keyboard {
+                    c.ask(warble_ui::Ask::Raise(format!("pop {u}")));
+                }
+            }));
         }
         ov = ov.kid(if at == At::Full {
             vb("minimize", t!("Exit full screen")).click(|a, _| a.full = None)
@@ -720,6 +726,7 @@ pub fn full(a: &App) -> Option<El<App>> {
     let moved = |a: &mut App, c: &mut warble_ui::Cx| a.still = (c.now, false);
     Some(
         div("fullv")
+            .attr("data-cover", "")
             .cls_if(a.still.1, "still")
             .on(On::Move, moved)
             .on(On::Enter, moved)

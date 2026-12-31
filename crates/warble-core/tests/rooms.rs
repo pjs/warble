@@ -636,6 +636,26 @@ fn what_the_chat_says_about_the_room() {
     }
 }
 
+/// What doesn't fit into one message goes out in the ones after it, in the same order.
+#[test]
+fn many_files_at_once() {
+    let (alice, mut bob, room) = two(true);
+    let files = (0..120).map(|n| {
+        let path = alice.dir.join(format!("many {n}"));
+        std::fs::write(&path, format!("this is {n}")).unwrap();
+        Attach { path, name: format!("{n}.txt"), kind: FileKind::Other }
+    });
+    alice.send(Cmd::Say { chat: room, text: "all of them".into(), re: None, files: files.collect() });
+    let names = |p: &Pc| -> Vec<(String, usize)> {
+        let all = p.chats[&room].msgs.iter().filter(|m| !m.files.is_empty());
+        all.map(|m| (m.text.clone(), m.files.len())).collect()
+    };
+    bob.until("all of them are there", |p| names(p).iter().map(|(_, n)| n).sum::<usize>() == 120);
+    assert_eq!(names(&bob), [("all of them".to_owned(), 50), (String::new(), 50), (String::new(), 20)]);
+    let all = bob.chats[&room].msgs.iter().flat_map(|m| m.files.iter().map(|f| f.0.name.clone()));
+    assert!(all.eq((0..120).map(|n| format!("{n}.txt"))));
+}
+
 #[test]
 fn leaving_and_coming_back() {
     let (mut alice, mut bob, room) = two(true);
@@ -655,6 +675,7 @@ fn leaving_and_coming_back() {
     let gone = Attach { path: bob.dir.join("nothing here"), name: "it.txt".into(), kind: FileKind::Other };
     bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: vec![gone] });
     bob.hear("nor is a file that isn't there", unsaid);
+    bob.hear("which one it was", |e| matches!(e, Event::Unread { name, .. } if name == "it.txt").then_some(()));
     bob.say(room, "three");
     alice.reads(room, "three");
     alice.say(room, "four");

@@ -664,6 +664,12 @@ impl Node {
         let at: Moment = self.places.get(room).map(|p| p.room.newest()).unwrap_or_default();
         self.keep(&format!("read/{}", room.hex()), Some(&at))
     }
+
+    /// Everything up to here has been read, if not more.
+    pub fn read_until(&mut self, room: &Hash, at: Moment) -> Res {
+        let name = format!("read/{}", room.hex());
+        if self.keeps.get::<Moment>(&name).is_some_and(|m| m >= at) { Ok(()) } else { self.keep(&name, Some(&at)) }
+    }
 }
 
 /// A name without characters that hide or turn it around, cut to a sane length.

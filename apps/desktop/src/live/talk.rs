@@ -515,8 +515,12 @@ impl Live {
         let (Some(voice), Some(phone)) = (&self.voice, &self.phone) else { return changed };
         let level = voice.level();
         if a.mic_test.is_some() {
-            // Some microphones crackle when they start.
-            a.mic_heard |= level > 0.25 && a.now - a.mic_since > 0.4;
+            // Some microphones crackle when they start, and a single bang isn't a voice.
+            let gone = (a.now - self.loud.0).clamp(0.0, 0.1);
+            let loud =
+                if a.now - a.mic_since < 0.4 { 0.0 } else { self.loud.1 + if level > 0.25 { gone } else { 0.0 } };
+            self.loud = (a.now, loud);
+            a.mic_heard |= loud > 0.4;
             changed |= a.mic_test.is_some_and(|l| (l - level).abs() > 0.01);
             a.mic_test = Some(level);
             let silent = a.mic_silent().is_some();

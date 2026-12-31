@@ -51,6 +51,24 @@ fn a_message_box_grows_with_its_text() {
     assert_eq!(top(&s), at_first);
 }
 
+/// However many files wait there, the message box and its button stay on the screen.
+#[test]
+fn many_files_scroll() {
+    for size in [(1200.0, 800.0), (480.0, 480.0)] {
+        let mut s = screen("manyfiles", size, false).unwrap();
+        let at = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).unwrap()].rect;
+        let (list, write) = (at(&s, ".pend"), at(&s, "[id=composer]"));
+        assert!(list.h <= 211.0 && list.bottom() <= write.y && write.bottom() < size.1, "{list:?} {write:?}");
+        let last = "[aria-label=Remove notes 59.txt]";
+        assert!(at(&s, last).y > list.bottom());
+        assert!(s.stage.point(&mut s.app, "[aria-label=Remove notes 1.txt]"));
+        s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 9000.0), false));
+        s.show();
+        let (list, last) = (at(&s, ".pend"), at(&s, last));
+        assert!(last.y > list.y && last.bottom() < list.bottom(), "{last:?} in {list:?}");
+    }
+}
+
 /// The list of a crowd stays inside the window, and its end can be reached with the wheel.
 #[test]
 fn a_crowd_scrolls() {
@@ -410,6 +428,59 @@ fn messages_can_be_reached_with_the_keyboard() {
     assert!(s.click("[id=composer]"));
     assert!(s.click(&format!("[id=m-{last}] >> .txt")));
     assert_eq!(at(&s), None);
+}
+
+/// Tab stops at one message and what is in it, and not at everything in all of them.
+#[test]
+fn tab_goes_past_the_messages() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    s.show();
+    let tab = |s: &mut super::Screen| {
+        s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
+        let tree = &s.stage.ui.tree;
+        let i = s.stage.ui.focus.and_then(|f| tree.index(f)).unwrap();
+        let mut at = i;
+        let entry = loop {
+            match tree.nodes.get(at) {
+                Some(n) if n.attr("data-roam").is_some() => break n.attr("id").map(str::to_owned),
+                Some(n) => at = n.parent as usize,
+                None => break None,
+            }
+        };
+        (tree.nodes[i].attr("id").map(str::to_owned), entry)
+    };
+    let (mut seen, mut left) = (std::collections::BTreeSet::new(), 200);
+    loop {
+        let (id, entry) = tab(&mut s);
+        seen.extend(entry);
+        if id.as_deref() == Some("composer") {
+            break;
+        }
+        left -= 1;
+        assert!(left > 0, "the box to write in never came");
+    }
+    assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+/// What fills the window with a stream hides everything else from the keyboard as well.
+#[test]
+fn tab_stays_in_front_of_a_stream_that_fills_the_screen() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("main", SIZE, false).unwrap();
+    (s.app.menu, s.app.full) = (None, Some("bob".into()));
+    s.show();
+    assert!(s.stage.find(".fullv").is_some());
+    for _ in 0..12 {
+        s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
+        let tree = &s.stage.ui.tree;
+        let mut at = s.stage.ui.focus.and_then(|f| tree.index(f)).unwrap();
+        while tree.nodes[at].attr("data-cover").is_none() {
+            at = tree.nodes[at].parent as usize;
+            assert!(at < tree.nodes.len(), "something behind the stream has the keyboard");
+        }
+    }
 }
 
 /// Whatever opens over the chat gives the keyboard back to where it was opened from, also if that only shows while the
@@ -809,6 +880,15 @@ fn menus_have_names() {
 #[test]
 fn menus_open_when_they_are_told_to() {
     let mut s = screen("main", SIZE, false).unwrap();
+    // The name over a direct chat opens a card.
+    let room = std::mem::replace(&mut s.app.cur, "@alice".into());
+    s.show();
+    #[cfg(not(target_os = "macos"))]
+    assert!(s.stage.open_told(&mut s.app, "[id=title]"));
+    s.show();
+    #[cfg(not(target_os = "macos"))]
+    assert!(s.stage.close_told(&mut s.app, "[id=title]") && s.app.menu.is_none());
+    s.app.cur = room;
     s.show();
     let all = s.stage.ui.told("Warble", 1.0).nodes;
     let opens: Vec<_> = all.iter().filter(|(_, n)| n.has_popup().is_some()).collect();

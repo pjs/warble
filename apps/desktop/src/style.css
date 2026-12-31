@@ -1289,7 +1289,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .cmp .tx { flex: 1; min-width: 0; margin-left: 4px }
 .send { border-radius: var(--r2); place-items: center; width: 32px; height: 32px; margin: 1px 0 }
 .send:disabled { background: none; color: var(--t3) }
-.pend { padding: 12px 12px 2px; flex-wrap: wrap }
+.pend { padding: 12px 12px 2px; flex-wrap: wrap; max-height: min(210px, 30vh) }
 .menu { border-radius: var(--r3); padding: 5px; min-width: 200px }
 .sugg { border-radius: var(--r3); padding: 5px; left: 0; width: 320px; max-width: 100%; bottom: calc(100% + 8px) }
 .mi {

@@ -842,6 +842,11 @@ pub enum Event {
     CantStart,
     /// Something was refused, and why. These words are for the log.
     Refused(String),
+    /// Nothing was sent, because a file of that name can't be read. Why is in the words of the system.
+    Unread {
+        name: String,
+        why: String,
+    },
     /// Whether the words were the right ones to offer a room to someone else.
     Offered(bool),
     Stopped,

@@ -16,6 +16,8 @@ pub mod geom;
 pub mod gpu;
 pub mod layout;
 pub mod paint;
+#[cfg(target_os = "macos")]
+mod panel;
 pub mod stage;
 pub mod style;
 pub mod svg;

@@ -24,7 +24,7 @@ use crate::color::Color;
 use crate::css::Sheet;
 use crate::cx::{Ask, Cx, Edge, Key, Mods, Press};
 use crate::el::{El, Hole};
-use crate::geom::Point;
+use crate::geom::{Point, Rect};
 use crate::gpu::Gpu;
 use crate::paint::Scene;
 use crate::style::Cursor;
@@ -328,6 +328,41 @@ fn in_line(n: usize, (w, h): (f32, f32), screen: (f32, f32)) -> (f32, f32) {
     (screen.0 - SIDE - (n / rows + 1) as f32 * w - step, TOP + (n % rows) as f32 * h + step)
 }
 
+/// How much of the screen two boxes share.
+fn shared(a: &Rect, b: &Rect) -> f32 {
+    let both = a.cross(b);
+    both.w * both.h
+}
+
+/// The free place on the screen that is closest to where a window should be. It may lie over a part of another one, as
+/// someone may want it that way, but not over most of it.
+fn beside(own: Rect, others: &[Rect], screen: Rect) -> Rect {
+    const GAP: f32 = 14.0;
+    let hides = |r: &Rect| others.iter().any(|o| shared(r, o) > 0.5 * (r.w * r.h).min(o.w * o.h));
+    if !hides(&own) {
+        return own;
+    }
+    let is_free = |r: &Rect| {
+        let inside = r.x >= screen.x && r.y >= screen.y && r.right() <= screen.right() && r.bottom() <= screen.bottom();
+        inside && others.iter().all(|o| shared(r, o) == 0.0)
+    };
+    let around = others.iter().flat_map(|o| {
+        let (xs, ys) = ([o.x - GAP - own.w, o.right() + GAP], [o.y - GAP - own.h, o.bottom() + GAP]);
+        let sides = xs.into_iter().flat_map(move |x| [own.y, o.y].map(|y| (x, y)));
+        sides.chain(ys.into_iter().flat_map(move |y| [own.x, o.x].map(|x| (x, y))))
+    });
+    let far = |r: &Rect| (r.x - own.x).hypot(r.y - own.y);
+    let free = around.map(|(x, y)| Rect::new(x, y, own.w, own.h)).filter(is_free);
+    free.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or_else(|| {
+        // There is no room left, so at least none lies exactly on another one.
+        let mut r = own;
+        while others.iter().any(|o| (o.x - r.x).abs() < 20.0 && (o.y - r.y).abs() < 20.0) {
+            (r.x, r.y) = (r.x + 28.0, r.y + 28.0);
+        }
+        r
+    })
+}
+
 /// The system's own window.
 #[cfg(target_os = "macos")]
 fn mac(w: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
@@ -361,48 +396,6 @@ fn is_max(w: &Window) -> bool {
         }
     }
     w.is_maximized()
-}
-
-#[cfg(target_os = "macos")]
-objc2::define_class!(
-    /// A panel that takes the keyboard as winit's windows do.
-    // SAFETY: a panel asks nothing of what is built on it, and this one adds neither variables nor anything to clean up.
-    #[unsafe(super(objc2_app_kit::NSPanel))]
-    #[thread_kind = objc2::MainThreadOnly]
-    #[name = "WarblePanel"]
-    struct Panel;
-
-    impl Panel {
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn can_be_key(&self) -> bool {
-            true
-        }
-    }
-);
-
-/// A small window that floats stays in sight on every desktop. Over another program that fills the screen, a Mac shows only
-/// panels. Winit doesn't make those, so its window becomes one.
-#[cfg(target_os = "macos")]
-fn over_all(w: &Window, spec: &Spec) {
-    use objc2::ClassType;
-    use objc2_app_kit::{NSPanel, NSWindow, NSWindowCollectionBehavior as As, NSWindowStyleMask as Mask};
-    let Some(n) = mac(w) else { return };
-    let (was, new) = (n.class(), Panel::class());
-    // Anything else than winit's own kind of window means that the system watches it, and then it has to stay what it is.
-    let is_plain = was.superclass() == Some(NSWindow::class()) && was.instance_size() == new.instance_size();
-    if is_plain {
-        // SAFETY: both are windows of the same size in memory, and the new one takes every call that winit makes: those are
-        // the ones of a window, and winit's kind only adds that it can have the keyboard.
-        unsafe { objc2::runtime::AnyObject::set_class(&n, new) };
-        n.setStyleMask(n.styleMask() | Mask::NonactivatingPanel);
-        // SAFETY: it is a panel now.
-        let panel: &NSPanel = unsafe { &*std::ptr::from_ref::<NSWindow>(&n).cast() };
-        panel.setBecomesKeyOnlyIfNeeded(spec.aloof);
-        n.setHidesOnDeactivate(false);
-    } else {
-        log::warn!("a small window can't be shown over a program that fills the screen");
-    }
-    n.setCollectionBehavior(As::CanJoinAllSpaces | As::FullScreenAuxiliary);
 }
 
 /// What fills the screen has neither round corners nor an edge, or the desktop would shine through there. What lets the
@@ -624,6 +617,8 @@ struct Runner<P: Program> {
     /// When the graphics card was lost in the last two minutes, and when to open one again.
     losses: Vec<Instant>,
     again: Option<f64>,
+    /// The window that gets the keyboard once it is there.
+    raise: Option<String>,
     /// There was a card, so it isn't normal that the processor draws. How long to wait before looking for it again.
     strong: bool,
     patience: f64,
@@ -668,6 +663,7 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         gpu: None,
         losses: Vec::new(),
         again: None,
+        raise: None,
         strong: false,
         patience: 30.0,
         panes: HashMap::new(),
@@ -727,6 +723,15 @@ fn veil(w: &Window, on: bool) {
     };
     if let Err(e) = r {
         log::warn!("a window can't be kept out of sight: {e}");
+    }
+}
+
+/// What a key types before it does its own work, and what it types otherwise. An accent key waits for a letter. If Enter
+/// or Backspace comes instead, Windows gives out the accent together with that.
+fn parts(text: &str) -> (String, Option<String>) {
+    match text.find(char::is_control) {
+        Some(at) => (text[..at].to_owned(), None),
+        None => (String::new(), Some(text.to_owned())),
     }
 }
 
@@ -945,17 +950,23 @@ impl<P: Program> Runner<P> {
         self.start.elapsed().as_secs_f64()
     }
 
-    /// The next place from here on where no other floating window is, or it would lie exactly on top of that.
-    fn beside_others(&self, mut x: f32, mut y: f32) -> (f32, f32) {
+    /// The place for a floating window that was here the last time, unless another one lies there now.
+    fn beside_others(&self, x: f32, y: f32, (w, h): (f32, f32), events: &ActiveEventLoop) -> (f32, f32) {
         let at = |p: &Pane<P>| {
-            let at = p.window.outer_position().ok()?.to_logical::<f32>(p.window.scale_factor());
-            Some((at.x, at.y))
+            let k = p.window.scale_factor();
+            let at = p.window.outer_position().ok()?.to_logical::<f32>(k);
+            let size = p.window.outer_size().to_logical::<f32>(k);
+            Some(Rect::new(at.x, at.y, size.width, size.height))
         };
         let others: Vec<_> = self.panes.values().filter(|p| p.spec.floats).filter_map(at).collect();
-        while others.iter().any(|o| (o.0 - x).abs() < 20.0 && (o.1 - y).abs() < 20.0) {
-            (x, y) = (x + 28.0, y + 28.0);
-        }
-        (x, y)
+        let screens = events.available_monitors().map(|m| {
+            let (k, p, s) = (m.scale_factor() as f32, m.position(), m.size());
+            Rect::new(p.x as f32 / k, p.y as f32 / k, s.width as f32 / k, s.height as f32 / k - BAR)
+        });
+        let own = Rect::new(x, y, w, h);
+        let on = screens.max_by(|a, b| shared(a, &own).total_cmp(&shared(b, &own)));
+        let r = on.map_or(own, |s| beside(own, &others, s));
+        (r.x, r.y)
     }
 
     fn attributes(&self, spec: &Spec, events: &ActiveEventLoop) -> WindowAttributes {
@@ -991,7 +1002,7 @@ impl<P: Program> Runner<P> {
         match spec.place {
             Place::Any => {}
             Place::At(x, y) => {
-                let (x, y) = if spec.floats { self.beside_others(x, y) } else { (x, y) };
+                let (x, y) = if spec.floats { self.beside_others(x, y, size, events) } else { (x, y) };
                 // A place on a screen that is gone would put the window out of reach.
                 let there = events.available_monitors().any(|m| {
                     let k = m.scale_factor() as f32;
@@ -1175,6 +1186,12 @@ impl<P: Program> Runner<P> {
             }
             _ => look,
         };
+        #[cfg(target_os = "macos")]
+        let floats = spec.top && spec.edges == Edges::Bare;
+        #[cfg(target_os = "macos")]
+        if floats {
+            crate::panel::next();
+        }
         let window = events.create_window(look).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         if spec.hidden_from_capture {
@@ -1185,8 +1202,10 @@ impl<P: Program> Runner<P> {
             tall_bar(&window);
         }
         #[cfg(target_os = "macos")]
-        if spec.top && spec.edges == Edges::Bare {
-            over_all(&window, &spec);
+        if floats {
+            if let Some(n) = mac(&window) {
+                crate::panel::over_all(&n, spec.aloof);
+            }
         }
         #[cfg(target_os = "macos")]
         let blur = spec.glass.and_then(|g| Blur::new(&window, g));
@@ -1568,7 +1587,8 @@ impl<P: Program> Runner<P> {
             }
             p.window.set_visible(true);
             in_sight(&p.window, &p.spec);
-            if p.spec.active {
+            let raise = self.raise.take_if(|n| *n == name).is_some();
+            if p.spec.active || raise {
                 p.window.focus_window();
             }
         }
@@ -1673,11 +1693,11 @@ impl<P: Program> Runner<P> {
                             log::info!("the window stays where it is: {e}");
                         }
                     }
-                    Ask::Raise(n) => {
-                        if let Some(p) = self.panes.get(&n) {
-                            to_top(&p.window);
-                        }
-                    }
+                    Ask::Raise(n) => match self.panes.get(&n) {
+                        Some(p) if p.shown => to_top(&p.window),
+                        // It is still to be opened.
+                        _ => self.raise = Some(n),
+                    },
                     Ask::Maximize => p.window.set_maximized(!is_max(&p.window)),
                     Ask::Close => self.program.close(name),
                     Ask::MoveWindow => p.pull = Some((p.ui.pointer.unwrap_or_default(), None)),
@@ -2041,7 +2061,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 let mods = p.ui.mods;
                 // AltGr counts as Ctrl and Alt together, and types letters.
                 let typed = !mods.meta && (mods.ctrl == mods.alt);
-                let text = event.text.filter(|t| typed && !t.chars().any(char::is_control)).map(|t| t.to_string());
+                let (first, text) = typed.then_some(event.text).flatten().map_or_else(Default::default, |t| parts(&t));
+                if !first.is_empty() {
+                    self.input(&name, Event::Text(first));
+                }
                 let press = Press { key: key(&event.logical_key), plain, mods, repeat: event.repeat, text };
                 self.input(&name, Event::Press(press));
             }
@@ -2161,6 +2184,32 @@ mod tests {
         fn rows(screen: (f32, f32)) -> usize {
             ((screen.1 - 140.0) / 262.0) as usize
         }
+    }
+
+    #[test]
+    fn a_window_goes_beside_the_one_that_is_there() {
+        let screen = Rect::new(0.0, 0.0, 1920.0, 1040.0);
+        let own = Rect::new(1450.0, 92.0, 440.0, 248.0);
+        assert_eq!(beside(own, &[], screen), own);
+        // Someone put them there so that they overlap a little.
+        let near = Rect { x: own.x - 300.0, ..own };
+        assert_eq!(beside(own, &[near], screen), own);
+        let mut all = vec![own];
+        for _ in 0..9 {
+            let r = beside(own, &all, screen);
+            assert!(all.iter().all(|o| shared(o, &r) == 0.0) && r.x >= 0.0 && r.bottom() <= 1040.0, "{r:?} {all:?}");
+            all.push(r);
+        }
+        let small = Rect::new(0.0, 0.0, 600.0, 400.0);
+        let here = Rect::new(100.0, 100.0, 440.0, 248.0);
+        assert_eq!(beside(here, &[here], small), Rect::new(128.0, 128.0, 440.0, 248.0));
+    }
+
+    #[test]
+    fn an_accent_is_typed_before_the_key_after_it() {
+        assert_eq!(parts("'\r"), ("'".into(), None));
+        assert_eq!(parts("\u{8}"), (String::new(), None));
+        assert_eq!(parts("é"), (String::new(), Some("é".into())));
     }
 
     #[test]

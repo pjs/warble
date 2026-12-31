@@ -5,7 +5,7 @@
 //! typing, and hands out shapes to draw.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::css::Sheet;
@@ -596,7 +596,7 @@ impl<S> Ui<S> {
             Anchor::Beside { of, gap, middle } => {
                 let right = of.right() + gap;
                 let x = if right + w > sw - 8.0 { of.x - gap - w } else { right };
-                let y = if middle { of.center().y - h / 2.0 } else { of.y - 5.0 };
+                let y = if middle { of.center().y - h / 2.0 } else { of.y };
                 Point::new(x.max(6.0).round(), keep_in(y, h, sh, 6.0).round())
             }
             Anchor::Tip { of } => {
@@ -1956,8 +1956,10 @@ impl<S> Ui<S> {
     fn tab(&mut self, back: bool, state: &mut S, now: f64) {
         let nodes = &self.tree.nodes;
         let trap = nodes.iter().rposition(|n| n.seen && matches!(n.attr("role"), Some("dialog" | "menu")));
+        // What fills the window hides everything before it, but not what opens over it.
+        let cover = nodes.iter().rposition(|n| n.seen && n.attr("data-cover").is_some());
         let within = |i: usize| {
-            let Some(t) = trap else { return true };
+            let Some(t) = trap else { return cover.is_none_or(|c| i > c) };
             let mut at = i as u32;
             while at != NONE {
                 if at as usize == t {
@@ -1977,12 +1979,17 @@ impl<S> Ui<S> {
             let stop = here.filter(|h| all.contains(h)).or(all.first().copied());
             skip.extend(all.into_iter().filter(|n| Some(*n) != stop));
         }
+        // Whatever is in another entry is left out as well. The arrow keys lead there.
+        let mut last = HashMap::new();
+        for i in (0..nodes.len()).filter(|i| nodes[*i].seen && nodes[*i].attr("data-roam").is_some()) {
+            last.insert(nodes[i].parent, i);
+        }
         let stops = |i: usize| {
-            !skip.contains(&i) && nodes[i].attr("data-roam").is_none()
-                || match mine.filter(|m| nodes[*m].parent == nodes[i].parent) {
-                    Some(m) => m == i,
-                    None => self.roams(i).last() == Some(&i),
-                }
+            !skip.contains(&i)
+                && self.roamed(i).is_none_or(|e| {
+                    let list = nodes[e].parent;
+                    mine.filter(|m| nodes[*m].parent == list).or(last.get(&list).copied()) == Some(e)
+                })
         };
         let all: Vec<usize> = (0..nodes.len())
             .filter(|i| {

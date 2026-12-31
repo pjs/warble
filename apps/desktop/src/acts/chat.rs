@@ -297,10 +297,9 @@ impl App {
     }
 
     /// Adds files to the message box.
-    pub fn attach(&mut self, files: Vec<Pending>) {
-        let id = self.cur.clone();
-        if self.chat(&id).is_some() || self.room(&id).is_some() {
-            self.chat_mut(&id).files.extend(files);
+    pub fn attach(&mut self, id: &Id, files: Vec<Pending>) {
+        if self.chat(id).is_some() || self.room(id).is_some() {
+            self.chat_mut(id).files.extend(files);
         }
     }
 

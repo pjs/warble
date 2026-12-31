@@ -68,6 +68,9 @@ fn turned_down(call: &Hash) -> String {
     format!("turned down {}", call.hex())
 }
 
+/// This many files fit into one message, whatever their names are.
+const FILES: usize = 50;
+
 /// Under which name the last call in a chat that this person turned down is kept for their other devices.
 fn declined(room: &Hash) -> String {
     format!("declined/{}", room.hex())
@@ -154,10 +157,21 @@ impl Node {
         }
         let chat = *chat;
         self.try_files(files, move |n, list| {
-            let list = list.map(|l| l.into_iter().chain(long).collect());
-            if let Err(e) = list.and_then(|l| n.send_message(&room, text, re, l)) {
+            let first = list.and_then(|mut l| {
+                // More than fit into one message go out in the ones after it.
+                let rest = l.split_off(l.len().min(FILES));
+                n.send_message(&room, text, re, l.into_iter().chain(long).collect())?;
+                Ok(rest)
+            });
+            let rest = first.map_err(|e| {
                 n.tell(Event::Unsaid { chat, text: was });
-                n.tell(Event::Refused(e.to_string()));
+                e
+            });
+            let all = rest.and_then(|l| {
+                l.chunks(FILES).try_for_each(|l| n.send_message(&room, String::new(), None, l.to_vec()).map(|_| ()))
+            });
+            if let Err(e) = all {
+                n.refuse(e);
             }
         });
         Ok(())
@@ -350,6 +364,10 @@ impl Node {
                 };
                 if old || op.link.said() < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                    // Only this device knows what the request said.
+                    if old && self.places[room].is_direct() {
+                        self.read_until(room, op.link.at)?;
+                    }
                 } else if op.shows <= self.now {
                     self.on_shown(room, who, op, what, false)?;
                 } else if op.shows < self.now + SLOWED.0 && self.slowed.len() < SLOWED.1 {

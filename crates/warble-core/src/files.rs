@@ -782,8 +782,15 @@ impl Node {
     pub fn attach_files(&self, files: Vec<Attach>, then: impl FnOnce(&mut Self, Vec<FileRef>) -> Res + Send + 'static) {
         self.try_files(files, move |n, list| {
             if let Err(e) = list.and_then(|l| then(n, l)) {
-                n.tell(Event::Refused(e.to_string()));
+                n.refuse(e);
             }
+        });
+    }
+
+    pub fn refuse(&self, e: Fail) {
+        self.tell(match e {
+            Fail::Unread(name, why) => Event::Unread { name, why },
+            e => Event::Refused(e.to_string()),
         });
     }
 
@@ -791,7 +798,11 @@ impl Node {
     pub fn try_files(&self, files: Vec<Attach>, then: impl FnOnce(&mut Self, Res<Vec<FileRef>>) + Send + 'static) {
         let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
         tokio::task::spawn_blocking(move || {
-            let done: Res<Vec<FileRef>> = files.into_iter().map(|a| attach(&dir, a)).collect();
+            let seal = |a: Attach| {
+                let name = a.name.clone();
+                attach(&dir, a).map_err(|e| Fail::Unread(name, e.to_string()))
+            };
+            let done: Res<Vec<FileRef>> = files.into_iter().map(seal).collect();
             jobs.run(move |n| {
                 let list = done.and_then(|list| {
                     list.iter().try_for_each(|f| n.own_file(f))?;

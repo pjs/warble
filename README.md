@@ -118,8 +118,9 @@ The [privacy page](https://pjs.github.io/warble/privacy/) lists everything that 
 
 Warble isn’t signed by Microsoft or Apple, so your system checks with you the first time you open it.
 
-- **Windows:** on the blue SmartScreen window, choose **More info**, then **Run anyway**. Smart App Control blocks it
-  completely on some PCs.
+- **Windows:** Edge may say that the file “isn’t commonly downloaded”. Choose **…** next to it, then **Keep**, and in the
+  window that opens the small arrow beside **Delete** and **Keep anyway**. If a blue SmartScreen window comes when you
+  open the file, choose **More info**, then **Run anyway**. Smart App Control blocks it completely on some PCs.
 - **macOS:** drag Warble into Applications and open it once. macOS says that it wasn’t opened, so choose **Done**, not
   **Move to Trash**. Then go to **System Settings**, **Privacy & Security** and choose **Open Anyway**.
 - **Linux:** an AppImage only opens once it is allowed to run. Right-click it, choose **Properties** and turn on
@@ -161,6 +162,10 @@ afterwards. There is no other copy, so save your recovery code first if you want
 - **Linux:** `~/.local/share/warble`
 
 The nightly has a folder of its own beside that one, called `Warble Dev`, or `warble-dev` on Linux.
+
+Two small things stay as well and do no harm. The key to that folder is an entry with `io.github.pjs.warble` in its name,
+in Credential Manager on Windows, in Keychain Access on a Mac, and in your keyring on Linux. Without the folder it opens
+nothing. If you let Warble through the Windows firewall, its rule is still in the list of allowed apps.
 
 </details>
 
