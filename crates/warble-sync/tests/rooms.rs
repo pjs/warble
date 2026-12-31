@@ -259,7 +259,14 @@ impl World {
         self.join_with(who, by, &i);
     }
 
-    fn join_with(&mut self, who: usize, by: usize, (invite, key): &(Hash, Single)) {
+    fn join_with(&mut self, who: usize, by: usize, invite: &(Hash, Single)) {
+        self.let_in(who, by, invite);
+        self.learn(who, by);
+        self.connect(who, by);
+    }
+
+    /// `by` has someone on the list, and they don't know it yet.
+    fn let_in(&mut self, who: usize, by: usize, (invite, key): &(Hash, Single)) {
         let room = self.pcs[by].room.as_ref().unwrap().id;
         let me = &self.pcs[who].me;
         let said = joining(&room, invite, &me.id, &me.device, self.now);
@@ -272,8 +279,6 @@ impl World {
             consent: me.key.sign(Use::Join, &said),
         };
         self.act(by, Act::Join(Box::new(j)));
-        self.learn(who, by);
-        self.connect(who, by);
     }
 
     /// Hands `who` the changes `by` has.
@@ -765,8 +770,11 @@ fn a_removed_member_cannot_use_a_split() {
 /// none that count either. Both get them from the others then, and that question must not take them away again later.
 #[test]
 fn nobody_loses_the_keys_to_an_old_question() {
-    for wait in [0, 60, 100, 140] {
+    // It is as old when it comes from a clock that is ahead.
+    for (wait, off) in [0, 60, 100, 140].into_iter().flat_map(|w| [(w, 0), (w, 5000)]) {
         let mut w = World::room(&["Carol", "Bob", "Alice", "Dave", "Erin"]);
+        w.pcs[3].off = off;
+        w.pcs[4].off = off;
         w.run(12_000);
         w.groups(&[&[0, 1, 2]]);
         for i in [0, 3, 4] {
@@ -845,6 +853,33 @@ fn coming_right_back_brings_the_other_pc_along() {
         w.run(8000);
         w.show(&format!("back after {pause}"));
         w.agree(&[0, 1, 2]);
+    }
+}
+
+/// Someone asks for the keys and leaves again before they are there. When they come right back, nothing they have opens what
+/// they asked for before, so only the new question counts.
+#[test]
+fn leaving_before_the_keys_are_there() {
+    // Alice gathers what is asked for a moment, and the new question comes right after it.
+    for (stay, way) in (40..200).step_by(40).flat_map(|s| (150..200).step_by(10).map(move |w| (s, w))) {
+        let mut w = World::room(&["Alice", "Bob"]);
+        w.run(30_000);
+        for (way, stay) in [(0, stay), (way, 8000)] {
+            w.act(1, Act::Leave);
+            w.run(500);
+            w.cut(1, 0);
+            w.pcs[1].room = None;
+            w.pcs[1].store = Store::in_memory().unwrap();
+            w.run(300);
+            let invite = w.invite(0, false);
+            w.let_in(1, 0, &invite);
+            w.run(way);
+            w.learn(1, 0);
+            w.connect(1, 0);
+            w.run(stay);
+        }
+        w.show(&format!("back after a stay of {stay}, with {way} on the way"));
+        w.agree(&[0, 1]);
     }
 }
 
@@ -1580,6 +1615,31 @@ fn a_room_begins_again_or_not_at_all() {
     assert!(!w.with(0, |r, _| r.is_in()) && w.pcs[0].store.group(n).unwrap().is_empty());
     w.with(0, |r, cx| r.read_again(cx).and_then(|()| r.begin_again(cx))).unwrap();
     assert!(w.with(0, |r, _| r.is_in()) && !w.pcs[0].store.group(n).unwrap().is_empty());
+}
+
+/// Someone floods the room, is removed with all of it, and let in again. What they say then shows at once.
+#[test]
+fn whoever_comes_back_after_a_flood_is_heard() {
+    let mut w = World::room(&["Ana", "Ben", "Cy"]);
+    for n in 0..300 {
+        w.say(1, &n.to_string());
+        w.run(20);
+    }
+    w.run(1000);
+    assert!(w.texts(0).len() < 40, "{} of them show already", w.texts(0).len());
+    let who = vec![w.id(1)];
+    let last = w.pcs[0].room.as_ref().unwrap().last_of(&who);
+    w.act(0, Act::Remove { who, last, since: Some(START) });
+    w.run(3000);
+    w.join(1, 0);
+    // Whoever was removed waits until someone says yes.
+    w.act(0, Act::LetIn { who: w.id(1), yes: true });
+    w.run(3000);
+    w.say(1, "sorry");
+    w.run(1000);
+    for i in [0, 2] {
+        assert_eq!(w.texts(i), ["sorry"], "{}", w.pcs[i].name);
+    }
 }
 
 /// Everyone who is here lets go of the keys, as after new recovery codes, so nobody can let anyone in. Those who are here go
