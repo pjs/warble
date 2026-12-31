@@ -785,3 +785,30 @@ fn leaving_before_the_door_answers() {
         count(|j| matches!(j, Joining::Looking(_))) == count(|j| matches!(j, Joining::In(_) | Joining::Left))
     });
 }
+
+/// Someone leaves while nobody else is there to hear it, and comes back by the invite. Whoever lets them in may still take
+/// them for a member. They are only told that they are in once they are.
+#[test]
+fn coming_back_before_anyone_knows() {
+    common::log();
+    let (mut ana, mut bob) = (Pc::person("Ana"), Pc::person("Bob"));
+    let den = ana.make_room("Den");
+    let link = ana.invite(den, false);
+    bob.join(&link);
+    let him = bob.id();
+    for _ in 0..2 {
+        let (name, dir) = ana.off();
+        bob.send(Cmd::LeaveRoom { room: den, delete: false });
+        bob.until("he is out", |p| p.rooms[&den].out.is_some());
+        bob.see();
+        bob.rest.clear();
+        bob.send(Cmd::Join { link: link.clone(), name: None });
+        ana = Pc::at(&name, dir);
+        bob.hear("he is in", |e| matches!(e, Event::Joining(Joining::In(_))).then_some(()));
+        bob.until("he is really in", |p| p.rooms[&den].out.is_none());
+        ana.until("she sees him", |p| p.rooms.get(&den).is_some_and(|r| r.members.iter().any(|m| m.0 == him)));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        bob.see();
+        assert!(bob.rooms[&den].out.is_none(), "he stays in");
+    }
+}
