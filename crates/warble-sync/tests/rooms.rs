@@ -31,16 +31,7 @@ struct Pc {
 
 fn device(master: &Master, person: &Person) -> Me {
     let key = Key::from_seed(&Seed::new());
-    let card = DeviceCard {
-        person: person.id(),
-        key: key.public().clone(),
-        address: random(),
-        inbox: vec![],
-        name: "PC".into(),
-        system: "Linux".into(),
-        made: START,
-        version: 0,
-    };
+    let card = DeviceCard::new(person.id(), key.public().clone(), &random(), vec![], START);
     let card = Signed::new(&Key::from_seed(&master.identity()), Use::Device, card);
     let device = card.what.id();
     Me { id: person.id(), device, member: MemberKey::new(device, &key), key, card, person: person.clone() }
@@ -202,10 +193,11 @@ impl World {
         self.with(i, |r, cx| r.say(cx, &What::text(text))).unwrap()
     }
 
-    fn invite(&mut self, by: usize, history: bool) -> ([u8; 16], Single) {
-        let (id, key) = (random(), Single::from_seed(&random()));
+    fn invite(&mut self, by: usize, history: bool) -> (Hash, Single) {
+        let key = Single::from_seed(&random());
         let until = self.now + 7 * 86_400_000;
-        let card = InviteCard { id, key: key.public().to_vec(), answer: vec![], until, history, once: false };
+        let card = InviteCard { key: key.public().to_vec(), answer: vec![], until, history, once: false };
+        let id = card.id();
         self.act(by, Act::Invite(card));
         (id, key)
     }
@@ -216,7 +208,7 @@ impl World {
         self.join_with(who, by, &i);
     }
 
-    fn join_with(&mut self, who: usize, by: usize, (invite, key): &([u8; 16], Single)) {
+    fn join_with(&mut self, who: usize, by: usize, (invite, key): &(Hash, Single)) {
         let room = self.pcs[by].room.as_ref().unwrap().id;
         let me = &self.pcs[who].me;
         let said = joining(&room, invite, &me.id, &me.device, self.now);
@@ -579,10 +571,10 @@ fn nobody_who_is_out_opens_later_changes() {
     let time = w.now;
     let make = |w: &World, i: usize, after: Vec<Hash>, act: Act| {
         let me = &w.pcs[i].me;
-        let c = Change { room, by: me.device, after, epoch: Hash::ZERO, time, salt: random(), act };
+        let c = Change { room, by: me.device, after, epoch: Hash::ZERO, time, past: vec![], salt: random(), act };
         SignedChange::new(&me.key, c)
     };
-    let joins = |w: &World, i: usize, invite: [u8; 16], key: &Single| {
+    let joins = |w: &World, i: usize, invite: Hash, key: &Single| {
         let me = &w.pcs[i].me;
         let said = joining(&room, &invite, &me.id, &me.device, time);
         Act::Join(Box::new(Joining {
@@ -596,9 +588,10 @@ fn nobody_who_is_out_opens_later_changes() {
     };
     // From how the room was then, she lets in Erin, who makes a link and lets in Xena.
     let erin = make(&w, 2, then, joins(&w, 4, old, &old_key));
-    let (id, key) = (random(), Single::from_seed(&random()));
+    let key = Single::from_seed(&random());
     let until = time + 86_400_000;
-    let card = InviteCard { id, key: key.public().to_vec(), answer: vec![], until, history: false, once: false };
+    let card = InviteCard { key: key.public().to_vec(), answer: vec![], until, history: false, once: false };
+    let id = card.id();
     let link = make(&w, 4, vec![erin.id()], Act::Invite(card));
     let xena = make(&w, 4, vec![link.id()], joins(&w, 5, id, &key));
     let mut hers = w.pcs[2].room.as_ref().unwrap().members().missing(&[]);
@@ -646,12 +639,12 @@ fn everyone_down_the_line_hears_why_they_are_out() {
     }
 }
 
-/// Bob lets Carl in while Ana, elsewhere, turns on that newcomers wait, or fills the room.
+/// Bob lets Carl in while Ana, elsewhere, turns on that newcomers wait, or fills the room. Carl lets Eve in there, too.
 #[test]
 fn a_newcomer_hears_that_the_room_decided_otherwise() {
     for full in [false, true] {
         let mut w = World::room(&["Ana", "Bob"]);
-        for name in ["Carl", "Dave"] {
+        for name in ["Carl", "Dave", "Eve"] {
             w.pcs.push(Pc::new(name));
         }
         w.groups(&[&[0], &[1]]);
@@ -663,19 +656,24 @@ fn a_newcomer_hears_that_the_room_decided_otherwise() {
         }
         w.run(2000);
         w.join(2, 1);
+        w.run(2000);
+        w.join(4, 2);
+        w.connect(4, 1);
         w.run(15_000);
         // What Ana does after that has nothing to do with it.
         w.act(0, Act::Set(Setting::Name("Later".into())));
         w.run(2000);
         let has = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().is_member(&w.pcs[i].me);
         let name = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().list().settings.name.clone();
-        assert!(has(&w, 2));
+        assert!(has(&w, 2) && has(&w, 4));
         w.connect(0, 1);
         w.run(15_000);
-        assert_eq!(w.role(1, 2), None);
         assert_eq!(name(&w, 1), "Later");
-        assert!(!has(&w, 2), "he hears that he isn't in, full: {full}");
-        assert_ne!(name(&w, 2), "Later");
+        for i in [2, 4] {
+            assert_eq!(w.role(1, i), None);
+            assert!(!has(&w, i), "{} hears that they aren't in, full: {full}", w.pcs[i].name);
+            assert_ne!(name(&w, i), "Later");
+        }
     }
 }
 
@@ -726,8 +724,8 @@ fn a_second_device_and_its_removal() {
     w.agree_on(&[0, 1, 2], &["from the PC"]);
     w.say(2, "from the laptop");
     w.run(500);
-    let gone = DeviceGone { person: w.id(1), device: w.pcs[1].me.device, made: w.now };
-    let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Device, gone);
+    let gone = DeviceGone::of(&w.pcs[1].me.card.what, w.now);
+    let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Gone, gone);
     let last = w.pcs[2].room.as_ref().unwrap().last_of(&[w.id(1)]).into_iter().find(|l| l.device == w.pcs[1].me.device);
     w.act(2, Act::DeviceGone { card, last });
     w.run(15_000);
@@ -1474,7 +1472,7 @@ fn nobody_who_was_removed_stops_a_room() {
         let one = |i| {
             let act = Act::Formats(vec![1]);
             let (after, time) = (heads.clone(), w.now + i);
-            Change { room, by: me.device, after, epoch: Hash::ZERO, time, salt: random(), act }
+            Change { room, by: me.device, after, epoch: Hash::ZERO, time, past: vec![], salt: random(), act }
         };
         (0..n).map(|i| SignedChange::new(&me.key, one(i))).collect()
     };
@@ -1504,4 +1502,157 @@ fn nobody_who_was_removed_stops_a_room() {
     w.say(0, "still here");
     w.run(2000);
     w.agree(&[0, 1]);
+}
+
+/// Mallory, a plain member or someone who only waits, says that Ana's PC is Mallory's.
+#[test]
+fn nobody_takes_the_device_of_another() {
+    for waits in [false, true] {
+        let mut w = World::room(&["Ana", "Bob"]);
+        w.pcs.push(Pc::new("Mallory"));
+        if waits {
+            w.act(0, Act::Set(Setting::Approve(true)));
+        }
+        w.join(2, 0);
+        w.connect(1, 2);
+        w.run(3000);
+        let (id, ana) = (w.id(2), w.pcs[0].me.device);
+        let r = w.pcs[1].room.as_ref().unwrap();
+        let (room, after) = (r.id, r.members().heads());
+        let mut stolen = w.pcs[0].me.card.what.clone();
+        (stolen.person, stolen.version) = (id, 1);
+        // The second one has an address of Mallory's own.
+        let mut own = stolen.clone();
+        own.move_to(&random());
+        for card in [stolen, own] {
+            let m = &w.pcs[2];
+            let card = Signed::new(&Key::from_seed(&m.master.identity()), Use::Device, card);
+            let c = Change {
+                room,
+                by: m.me.device,
+                after: after.clone(),
+                epoch: Hash::ZERO,
+                time: w.now,
+                past: vec![],
+                salt: random(),
+                act: Act::Device(Box::new(card)),
+            };
+            let (c, d) = (SignedChange::new(&m.me.key, c), m.me.device);
+            let _ = w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![c])));
+        }
+        w.run(5000);
+        for i in [0, 1] {
+            let l = w.pcs[i].room.as_ref().unwrap().list();
+            assert_eq!(l.members[&w.id(0)].devices.keys().collect::<Vec<_>>(), [&ana]);
+            assert_eq!(l.role(&w.id(0)), Some(Role::Owner));
+        }
+        w.say(0, "still here");
+        w.run(2000);
+        assert!(w.texts(1).contains(&"still here".to_owned()));
+        if !waits {
+            w.remove(0, 2);
+            w.run(3000);
+            assert!(!w.pcs[1].room.as_ref().unwrap().list().members.contains_key(&id));
+        }
+        w.agree(&[0, 1]);
+    }
+}
+
+/// Every member still has the request to join of someone who left. It doesn't bring them back.
+#[test]
+fn whoever_left_stays_away() {
+    let mut w = World::room(&["Ana", "Bob", "Mallory"]);
+    w.pcs.push(Pc::new("Carol"));
+    let link = w.invite(0, false);
+    w.join_with(3, 0, &link);
+    for i in [1, 2] {
+        w.connect(3, i);
+    }
+    w.run(5000);
+    let c = w.id(3);
+    let asks = |c: &SignedChange, who: Hash| match &c.change.act {
+        Act::Join(j) if j.person.id() == who => Some(j.clone()),
+        _ => None,
+    };
+    let all = w.pcs[2].room.as_ref().unwrap().members().missing(&[]);
+    let old = all.iter().find_map(|x| asks(x, c)).unwrap();
+    w.act(3, Act::Leave);
+    w.run(5000);
+    let there = |w: &World| w.pcs[1].room.as_ref().unwrap().list().members.contains_key(&c);
+    assert!(!there(&w));
+    for i in 0..3 {
+        w.cut(3, i);
+    }
+    w.run(60_000);
+    let _ = w.with(2, |r, cx| r.act(cx, Act::Join(old)));
+    w.run(5000);
+    assert!(!there(&w));
+    // Whoever wants to come back does, through the same link.
+    w.join_with(3, 1, &link);
+    w.run(5000);
+    assert!(there(&w));
+}
+
+/// Sol's clock was days ahead once. What was said until then isn't for those who come in later, whatever its date says.
+#[test]
+fn a_clock_that_was_wrong_gives_newcomers_nothing_old() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    for slow in [false, true] {
+        let mut w = World::room(&["Ana", "Sol", "Rhea"]);
+        for name in ["Zed", "Yan"] {
+            w.pcs.push(Pc::new(name));
+        }
+        if slow {
+            // The clock of whoever lets them in is a little behind.
+            w.pcs[0].off = -4000;
+        }
+        w.say(1, "old 1");
+        w.run(2000);
+        w.pcs[1].off = 2 * DAY;
+        w.say(1, "old 2");
+        w.run(2000);
+        w.pcs[1].off = 0;
+        for i in 3..6 {
+            w.say(1, &format!("old {i}"));
+            w.say(2, &format!("old too {i}"));
+            w.run(1000);
+        }
+        w.join(3, 0);
+        w.groups(&[&[0, 1, 2, 3]]);
+        w.run(10_000);
+        for (i, what) in [(0, "new from Ana"), (1, "new from Sol"), (2, "new from Rhea"), (3, "new from Zed")] {
+            w.say(i, what);
+            w.run(1000);
+        }
+        w.run(10_000);
+        // Sol said the last thing before Yan comes, and only Rhea is there to tell.
+        w.pcs[1].off = 2 * DAY;
+        w.say(1, "old for Yan");
+        w.pcs[1].off = 0;
+        w.run(2000);
+        w.join(4, 2);
+        w.run(10_000);
+        w.say(1, "new for Yan");
+        w.run(10_000);
+        let all = |i: usize| {
+            // Everything that is stored, also what only shows later.
+            let p = &w.pcs[i];
+            let n = p.room.as_ref().unwrap().n;
+            let ops = p.store.after(n, (Moment::default(), Hash::ZERO), i64::MAX, 100_000).unwrap();
+            let text = |o: warble_sync::store::Op| match o.what {
+                Some(What::Say { text, .. }) => Some(text),
+                _ => None,
+            };
+            ops.into_iter().filter_map(text).collect::<BTreeSet<String>>()
+        };
+        let zed = all(3);
+        let old: Vec<_> = zed.iter().filter(|t| t.starts_with("old") && *t != "old for Yan").collect();
+        assert!(old.is_empty(), "slow {slow}: Zed has {old:?}");
+        for what in ["new from Ana", "new from Sol", "new from Rhea", "new from Zed", "old for Yan", "new for Yan"] {
+            assert!(zed.contains(what), "slow {slow}: Zed lacks {what}");
+        }
+        assert_eq!(all(4), ["new for Yan".to_owned()].into(), "slow {slow}");
+        assert_eq!(all(0).len(), 14, "those who were there have everything");
+        assert_eq!(all(0), all(2));
+    }
 }

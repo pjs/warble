@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use warble_crypto::hybrid::{Key, Public, Seed};
-use warble_crypto::identity::device_id;
+use warble_crypto::identity::{device_id, key_print};
 use warble_crypto::mls::{Group, MemberKey, Ticket};
 use warble_crypto::{Error, Hash, hex, pack, unpack};
 use warble_sync::store::Store;
@@ -30,14 +30,18 @@ impl Pc {
     }
 }
 
+fn id(k: &Key) -> Hash {
+    device_id(&Hash::ZERO, &key_print(k.public()))
+}
+
 /// As many devices in one group, the first of them alone at first and each of the others let in by the one before.
 fn room(n: u8) -> Vec<Pc> {
     let keys: Vec<_> = (0..n).map(|i| Key::from_seed(&Seed([i + 1; 32]))).collect();
-    let ids: HashMap<Hash, Public> = keys.iter().map(|k| (device_id(k.public()), k.public().clone())).collect();
+    let ids: HashMap<Hash, Public> = keys.iter().map(|k| (id(k), k.public().clone())).collect();
     let devices = |d: &Hash| ids.get(d).cloned();
     let mut all: Vec<Pc> = vec![];
     for k in &keys {
-        let key = MemberKey::new(device_id(k.public()), k);
+        let key = MemberKey::new(id(k), k);
         let Some(last) = all.last_mut() else {
             let group = Group::create(&key, b"room", Some(&PRINT)).unwrap();
             all.push(Pc { key, group });

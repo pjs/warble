@@ -469,12 +469,12 @@ impl Live {
                     t.button = Some((t!("See your devices"), act(|a, _| a.settings("devices"))));
                 }
             }
-            Err("person" | "damaged") if dialog => {
+            Err(why @ ("person" | "damaged" | "old")) if dialog => {
                 a.shut();
-                let text = if r == Err("person") {
-                    t!("That backup belongs to someone else")
-                } else {
-                    t!("That backup is damaged")
+                let text = match why {
+                    "person" => t!("That backup belongs to someone else"),
+                    "old" => t!("That backup is from an older test version, and this version can’t open it"),
+                    _ => t!("That backup is damaged"),
                 };
                 a.toast(text).icon = Some("circle-alert");
             }
@@ -483,7 +483,11 @@ impl Live {
                     *bad = true;
                     a.asks.push(Ask::Focus("first".into(), true));
                 } else {
-                    a.filled.wrong = Some(t!("Those words don’t open this file."));
+                    a.filled.wrong = Some(if r == Err("old") {
+                        t!("This backup is from an older test version, and this version can’t open it.")
+                    } else {
+                        t!("Those words don’t open this file.")
+                    });
                 }
             }
         }

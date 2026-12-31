@@ -180,6 +180,7 @@ impl Live {
         was.verified = v.verified;
         was.fresh = v.fresh;
         let blocked = std::mem::replace(&mut was.blocked, v.blocked);
+        was.renewed = v.renewed;
         was.hush = v.hush;
         was.volume = v.volume;
         was.asked = waits;
@@ -330,7 +331,7 @@ impl Live {
             a.codes.insert(id.clone(), c.clone());
         }
         let invites = v.invites.iter().map(|i| Invite {
-            id: hex(&i.id),
+            id: hex(&i.id.0),
             by: self.ids.person(&i.by),
             left: left(i.until, a.clock),
             history: i.history,

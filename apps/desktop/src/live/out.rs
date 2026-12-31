@@ -292,7 +292,7 @@ impl Live {
             }
             // Both come with the room by themselves.
             Cmd::TurnOff { room, invite } => {
-                self.on(h(&room).zip(super::ids::unhex(&invite)), |(room, invite)| Do::TurnOff { room, invite });
+                self.on(h(&room).zip(h(&invite)), |(room, invite)| Do::TurnOff { room, invite });
             }
             Cmd::LetIn { room, who, yes } => {
                 self.on(h(&room).zip(h(&who)), |(room, who)| Do::LetIn { room, who, yes });

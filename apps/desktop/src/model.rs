@@ -200,6 +200,8 @@ pub struct Person {
     pub verified: bool,
     pub fresh: bool,
     pub blocked: bool,
+    /// They go on with a new identity, which is blocked as well.
+    pub renewed: bool,
     /// You muted them for yourself.
     pub hush: bool,
     pub volume: u32,
@@ -229,6 +231,7 @@ impl Default for Person {
             verified: false,
             fresh: false,
             blocked: false,
+            renewed: false,
             hush: false,
             volume: 100,
             asked: false,

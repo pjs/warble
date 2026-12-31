@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use warble_core::api::Linking;
 use warble_core::bots::Tell;
 use warble_core::program::cli;
-use warble_core::{Cmd, Config, Core, Event};
+use warble_core::{Cmd, Config, Core, Event, Fail};
 
 const HELP: &str = "\
 Warble without a window. It runs one of your bots on a machine that stays on.
@@ -107,6 +107,9 @@ fn start() -> i32 {
         Ok(c) => c,
         Err(e) => {
             say(&format!("Warble can't open its data in {}: {e}", s.data.display()));
+            if matches!(e, Fail::Old) {
+                say("Nothing was changed there. To start fresh, move that data away, or use another folder.");
+            }
             return 1;
         }
     };

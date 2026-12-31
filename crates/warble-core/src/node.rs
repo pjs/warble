@@ -489,9 +489,9 @@ impl Node {
             Ok(()) => {}
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
             Err(Fail::Version) => tracing::warn!("they use another version"),
-            Err(Fail::Said(s)) => {
-                debug!("refused: {s}");
-                self.refused.push_back(s);
+            Err(e @ (Fail::Old | Fail::Said(_))) => {
+                debug!("refused: {e}");
+                self.refused.push_back(e.to_string());
             }
         }
         for _ in 0..100 {

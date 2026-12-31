@@ -165,7 +165,7 @@ pub enum Cmd {
     },
     TurnOff {
         room: Hash,
-        invite: [u8; 16],
+        invite: Hash,
     },
     LetIn {
         room: Hash,
@@ -411,6 +411,8 @@ pub struct PersonView {
     pub verified: bool,
     pub fresh: bool,
     pub blocked: bool,
+    /// They go on with a new identity, which is blocked as well.
+    pub renewed: bool,
     pub hush: bool,
     pub volume: u32,
     /// They haven't accepted your message request yet.
@@ -453,7 +455,7 @@ pub struct Talker {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InviteView {
-    pub id: [u8; 16],
+    pub id: Hash,
     pub by: Hash,
     pub until: i64,
     pub history: bool,
@@ -799,7 +801,7 @@ pub enum Event {
     Weighed(u64),
     Exported(bool),
     /// Whether the recovery code or a backup file worked, and otherwise what is wrong: the "words", the "secret" of the
-    /// file, the "person" it belongs to, or that it is "damaged".
+    /// file, the "person" it belongs to, that it is too "old", or that it is "damaged".
     Restored(Result<(), &'static str>),
     RelayWorks(bool),
     /// Someone's Warble is newer. This is the signed list of what it is made of.

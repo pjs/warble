@@ -11,7 +11,7 @@ use warble_crypto::mls::MemberKey;
 use warble_crypto::{Hash, random};
 use warble_sync::call::{Call, CallCx, CallMsg, CallOut};
 use warble_sync::cards::{DeviceCard, Signed};
-use warble_sync::members::{List, Member, Role};
+use warble_sync::members::{List, Member, Role, Since};
 use warble_sync::room::Me;
 
 struct World {
@@ -30,16 +30,7 @@ struct World {
 fn me() -> Me {
     let master = Master::new();
     let (person, key) = (master.person(), Key::from_seed(&Seed::new()));
-    let card = DeviceCard {
-        person: person.id(),
-        key: key.public().clone(),
-        address: random(),
-        inbox: vec![],
-        name: String::new(),
-        system: String::new(),
-        made: 0,
-        version: 0,
-    };
+    let card = DeviceCard::new(person.id(), key.public().clone(), &random(), vec![], 0);
     let card = Signed::new(&Key::from_seed(&master.identity()), Use::Device, card);
     let device = card.what.id();
     Me { id: person.id(), device, member: MemberKey::new(device, &key), key, card, person }
@@ -55,8 +46,8 @@ impl World {
                 role: Role::Member,
                 bot: None,
                 devices: [(p.device, p.card.what.clone())].into(),
-                from: 0,
-                joined: 0,
+                from: Since::default(),
+                joined: Since::default(),
                 by: p.id,
             };
             list.members.insert(p.id, m);

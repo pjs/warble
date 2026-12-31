@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use warble_crypto::Hash;
 use warble_sync::log::{Ask, Field, FieldKind, FileKind, FileRef, Given, What};
-use warble_sync::members::Kind;
+use warble_sync::members::{Kind, Member};
 use warble_sync::store::Op;
 
 use crate::api::{Attach, Pick};
@@ -96,6 +96,7 @@ fn text(e: Fail) -> String {
     match e {
         Fail::Locked => "Warble is locked".into(),
         Fail::Version => "They use another version of Warble".into(),
+        Fail::Old => Fail::Old.to_string(),
         Fail::Said(s) => s,
     }
 }
@@ -872,7 +873,8 @@ impl Node {
         // What was said before it came in isn't for it. The clock of whoever let it in may be ahead, though, and what is
         // only just written comes after that in any case.
         let age = self.age(op);
-        if member(&self.me.id).is_none_or(|m| op.link.at.ms < m.joined && age > JUST_NOW) {
+        let before = |m: &Member| m.joined.had(&op.link) || m.joined.is_after(&op.link) && age > JUST_NOW;
+        if member(&self.me.id).is_none_or(before) {
             tracing::debug!("something from before the bot came in isn't for it, {age} ms old");
             return;
         }

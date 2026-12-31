@@ -28,16 +28,7 @@ fn pc() -> Pc {
     let master = Master::new();
     let person = master.person();
     let key = Key::from_seed(&Seed::new());
-    let card = DeviceCard {
-        person: person.id(),
-        key: key.public().clone(),
-        address: [7; 32],
-        inbox: vec![],
-        name: "PC".into(),
-        system: "Linux".into(),
-        made: START,
-        version: 0,
-    };
+    let card = DeviceCard::new(person.id(), key.public().clone(), &[7; 32], vec![], START);
     let card = Signed::new(&Key::from_seed(&master.identity()), Use::Device, card);
     let device = card.what.id();
     let me = Me { id: person.id(), device, member: MemberKey::new(device, &key), key, card, person };

@@ -26,7 +26,7 @@ use warble_crypto::{Hash, media, pack, seal, unpack};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, body_hash, read_body, sign, write_body};
-use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, Role, SignedChange};
+use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, PAST, Role, SignedChange, Since};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 
 /// This device.
@@ -674,8 +674,8 @@ impl Room {
     pub fn news(&self, me: &Me) -> Vec<Signed<Named>> {
         let l = self.list();
         let Some(my) = l.members.get(&me.id) else { return vec![] };
-        let since = my.joined.max(my.devices.get(&me.device).map_or(0, |d| d.made));
-        let new = |w: &Hash| l.waiting.contains_key(w) || l.members.get(w).is_some_and(|m| m.joined >= since);
+        let since = my.joined.ms.max(my.devices.get(&me.device).map_or(0, |d| d.made));
+        let new = |w: &Hash| l.waiting.contains_key(w) || l.members.get(w).is_some_and(|m| m.joined.ms >= since);
         self.unsaid().filter(|(w, _)| **w != me.id && new(w)).map(|(_, p)| p.clone()).collect()
     }
 
@@ -694,9 +694,11 @@ impl Room {
 
     /// The moment for something said now. It comes after everything seen so far, and is late enough for whoever came last.
     fn next_moment(&self, now: i64) -> Moment {
-        let from = self.list().members.values().map(|m| m.from).filter(|f| *f <= now + AHEAD).max();
-        let newest = self.newest.max(Moment { ms: from.unwrap_or(0), tick: 0 });
-        Moment::next(now, newest.min(Moment { ms: now + AHEAD, tick: 0 }))
+        // Whoever let them in may have a clock that is a little ahead of this one.
+        let all = self.list().members.values().map(|m| m.from.ms);
+        let from = all.filter(|f| *f <= now + AHEAD + 60 * 60 * 1000).max().unwrap_or(0);
+        let newest = self.newest.max(Moment { ms: from, tick: 0 });
+        Moment::next(now, newest.min(Moment { ms: from.max(now + AHEAD), tick: 0 }))
     }
 
     /// Tells the room what this person is called.
@@ -753,11 +755,13 @@ impl Room {
         let epoch = self.epoch().unwrap_or(Hash::ZERO);
         // What newcomers may see starts when they are let in. While someone's clock is ahead, everything here is dated
         // after what they said, so that moment has to be as well.
-        let now = match &act {
-            Act::Join(_) | Act::LetIn { .. } => cx.now.max(self.newest.ms.min(cx.now + AHEAD) + 1),
-            _ => cx.now,
+        let (time, past) = if matches!(act, Act::Join(_) | Act::LetIn { yes: true, .. } | Act::Bot { .. }) {
+            let time = self.members.stamp(cx.now.max(self.newest.ms.min(cx.now + AHEAD) + 1));
+            (time, cx.store.ends_after(self.n, time, PAST)?)
+        } else {
+            (self.members.stamp(cx.now), vec![])
         };
-        let c = self.members.change(&cx.me.key, cx.me.device, epoch, now, act);
+        let c = self.members.change_at(&cx.me.key, cx.me.device, epoch, time, past, act);
         let id = c.id();
         self.take_changes(cx, vec![c], None)?;
         if self.members.has(&id) { Ok(id) } else { Err(RoomError::NotAllowed("the room did not accept this change")) }
@@ -1964,7 +1968,8 @@ impl Room {
                 let mut out = vec![];
                 let seer = self.sees(from);
                 for h in holes.into_iter().take(1000) {
-                    if let Some(i) = self.item(cx, &h)?.filter(|i| seer.is_some_and(|s| i.link.at.ms >= s))
+                    if let (Some(i), Some(since)) = (self.item(cx, &h)?, &seer)
+                        && !since.is_after(&i.link)
                         && let Some(b) = i.body
                     {
                         out.push((h, b));
@@ -1984,7 +1989,7 @@ impl Room {
                 for (device, lo, hi) in list.into_iter().take(5000) {
                     // Without an answer they would wait for it, and ask nobody else meanwhile.
                     let nothing = Stretch { device, items: vec![], sig: None, floor: false, top: hi };
-                    let s = self.stretch(cx, device, lo, hi, since)?.unwrap_or(nothing);
+                    let s = self.stretch(cx, device, lo, hi, &since)?.unwrap_or(nothing);
                     self.send_history(from, &History::Run(Box::new(s)))?;
                 }
             }
@@ -2017,21 +2022,36 @@ impl Room {
 
     /// From when on a device may see what was said. In a direct message both have been there from the start, and what one
     /// of them wrote before that was meant for the other.
-    fn sees(&self, device: Hash) -> Option<i64> {
+    fn sees(&self, device: Hash) -> Option<Since> {
         let list = self.list();
         let m = list.owner_of(&device).and_then(|p| list.members.get(p))?;
-        Some(if list.is_direct() { 0 } else { m.from })
+        Some(if list.is_direct() { Since::default() } else { m.from.clone() })
+    }
+
+    /// The first place of a chain that is for someone, if there is any yet, and whether nothing before it can be. The
+    /// date of something says when it was said, unless whoever let them in knew better.
+    fn first_for(&self, cx: Cx, device: &Hash, since: &Since) -> Result<(Option<u64>, bool)> {
+        let after = since.ends.get(device).map(|p| p.saturating_add(1));
+        if since.ms <= 0 {
+            return Ok((after.or(Some(0)), true));
+        }
+        let first = cx.store.first_since(self.n, device, after.unwrap_or(0), since.ms)?;
+        // Otherwise, this device has to have the one before it, which is older then.
+        let sure = first.is_none_or(|p| {
+            p == 0 || after == Some(p) || matches!(cx.store.at_place(self.n, device, p - 1), Ok(Some(_)))
+        });
+        Ok((first, sure))
     }
 
     /// Gathers places of a chain for someone who asked, newest first until the piece is big enough.
-    fn stretch(&self, cx: Cx, device: Hash, lo: u64, hi: u64, since: i64) -> Result<Option<Stretch>> {
+    fn stretch(&self, cx: Cx, device: Hash, lo: u64, hi: u64, since: &Since) -> Result<Option<Stretch>> {
         let Some(c) = self.chains.get(&device) else { return Ok(None) };
         let Some(&(a, b)) = c.parts.iter().rev().find(|(a, _)| *a <= hi) else { return Ok(None) };
         let (hi, lo) = (hi.min(b), lo.max(a));
         if hi < lo {
             return Ok(None);
         }
-        let first = if since <= 0 { Some(0) } else { cx.store.first_since(self.n, &device, since)? };
+        let (first, sure) = self.first_for(cx, &device, since)?;
         let start = first.unwrap_or(u64::MAX);
         let (mut items, mut size) = (vec![], 0);
         for i in cx.store.stretch(self.n, &device, lo.max(start.min(i64::MAX as u64)), hi, 2000)? {
@@ -2044,8 +2064,6 @@ impl Room {
         items.reverse();
         // Two operations can claim one place after a clash. Only the first that came here travels in a run.
         items.dedup_by_key(|i| i.link.place);
-        // There is nothing before the first one they may see only if this device has the one before it, and that is older.
-        let sure = start == u64::MAX || start == 0 || cx.store.at_place(self.n, &device, start - 1)?.is_some();
         let floor = sure && items.first().map_or(start > lo, |i| i.link.place <= start);
         let sig = c.sig.clone().filter(|_| c.end() == Some(hi));
         Ok(Some(Stretch { device, items, sig, floor: floor && start > 0, top: hi }))
@@ -2262,7 +2280,7 @@ impl Room {
             {
                 let Some(back) = list.owner_of(&device).and_then(|p| list.members.get(p)) else { break };
                 // What it said in between is only a link of its chain, so that what comes after it can follow.
-                between = l.at.ms < back.joined;
+                between = back.joined.is_after(l);
             }
             let c = self.chains.entry(device).or_default();
             if c.clash.is_some_and(|p| l.place > p) {

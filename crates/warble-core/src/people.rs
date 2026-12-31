@@ -16,6 +16,7 @@ use warble_sync::store::Op;
 
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
+use crate::chat::lines;
 use crate::node::{Node, Place, clock, cx};
 use crate::own::CODE_SAVED;
 use crate::papers::{VERSION, Version};
@@ -304,6 +305,17 @@ impl Node {
         has(who) || owner.is_some_and(|o| has(&o))
     }
 
+    /// Who someone is by now, if they go on with a new identity.
+    fn now_is(&self, who: &Hash) -> Option<Hash> {
+        self.places.values().map(|p| p.room.list().now(who)).find(|n| n != who)
+    }
+
+    /// The identities that someone had before this one.
+    pub fn was(&self, who: &Hash) -> BTreeSet<Hash> {
+        let lists = self.places.values().map(|p| p.room.list());
+        lists.flat_map(|l| l.resets.keys().filter(|old| l.now(old) == *who)).copied().collect()
+    }
+
     pub fn person_view(&self, who: &Hash) -> PersonView {
         let p = self.profile(who, None);
         let mut v = PersonView {
@@ -317,6 +329,7 @@ impl Node {
             verified: self.keeps.get::<bool>(&format!("verified/{}", who.hex())) == Some(true),
             fresh: false,
             blocked: self.is_blocked(who),
+            renewed: self.is_blocked(who) && self.now_is(who).is_some_and(|n| self.is_blocked(&n)),
             hush: self.store.get(&format!("hush {}", who.hex())).ok().flatten().unwrap_or(false),
             volume: self.store.get(&format!("volume {}", who.hex())).ok().flatten().unwrap_or(100),
             asked: self.doors.asking.contains_key(who),
@@ -366,8 +379,8 @@ impl Node {
     pub fn looks_like(&self, room: &Room, who: &Hash) -> Option<String> {
         let l = room.list();
         let name = plain(&room.profile(who)?.name);
-        let joined = l.members.get(who)?.joined;
-        l.members.iter().filter(|(w, m)| *w != who && m.joined < joined).find_map(|(w, _)| {
+        let joined = l.members.get(who)?.joined.ms;
+        l.members.iter().filter(|(w, m)| *w != who && m.joined.ms < joined).find_map(|(w, _)| {
             let n = room.profile(w)?.name;
             (!name.is_empty() && plain(&n) == name).then(|| clean(&n, 32))
         })
@@ -405,9 +418,7 @@ impl Node {
         let near = self.own_near();
         let devices = cards.iter().map(|(d, c)| {
             let here = (*d == self.me.device).then(|| (self.machine.name.clone(), self.machine.system.clone()));
-            // Cards from earlier versions say it themselves.
-            let (name, system) =
-                here.or_else(|| self.machine_of(d)).unwrap_or_else(|| (c.name.clone(), c.system.clone()));
+            let (name, system) = here.or_else(|| self.machine_of(d)).unwrap_or_default();
             DeviceView {
                 id: *d,
                 name: clean(&name, 60),
@@ -489,6 +500,14 @@ impl Node {
         let list = p.room.list().clone();
         let from = std::mem::replace(&mut p.events, list.events.len()).min(list.events.len());
         let direct = p.is_direct();
+        // While someone's clock is ahead, what happens is dated later than it was. The chat says when it came here.
+        let early: Vec<_> =
+            list.events[from..].iter().filter(|e| e.time > self.now).map(|e| (e.id, self.now)).collect();
+        if !early.is_empty() {
+            let mut all: Vec<(Hash, i64)> = self.store.get(&lines(id))?.unwrap_or_default();
+            all.extend(early.into_iter().filter(|(e, _)| !all.iter().any(|(a, _)| a == e)).collect::<Vec<_>>());
+            self.store.set(&lines(id), &all)?;
+        }
         for e in &list.events[from..] {
             match &e.did {
                 // A reset counts everywhere this person is known, so it is passed on.

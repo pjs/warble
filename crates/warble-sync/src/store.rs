@@ -25,6 +25,8 @@ pub enum StoreError {
     Db(#[from] rusqlite::Error),
     #[error("the database holds something this version can't read")]
     Damaged,
+    #[error("the database is from an older test version, and this one can't read it")]
+    Old,
     #[error("the key does not open the database")]
     WrongKey,
 }
@@ -60,7 +62,7 @@ CREATE TABLE file (id BLOB PRIMARY KEY, data BLOB NOT NULL, by BLOB NOT NULL, ro
     size INTEGER NOT NULL, here INTEGER NOT NULL, used INTEGER NOT NULL);
 CREATE TABLE dead (room INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY (room, hash)) WITHOUT ROWID;
 CREATE TABLE draft (room BLOB PRIMARY KEY, text TEXT NOT NULL, re BLOB);
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 ";
 
 /// What an operation is, for finding it again quickly.
@@ -252,6 +254,10 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         };
+        // The first test versions signed most things in another form. Nothing is written to what they left here.
+        if version == 1 {
+            return Err(StoreError::Old);
+        }
         db.pragma_update(None, "journal_mode", "WAL")?;
         // Each message is on disk before it is sent, so a crash never loses a place in the chain.
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -259,7 +265,7 @@ impl Store {
         db.set_prepared_statement_cache_capacity(100);
         match version {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
-            1 => {}
+            2 => {}
             _ => return Err(StoreError::Damaged),
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
@@ -826,10 +832,23 @@ impl Store {
         r.optional()?.map(|(h, l)| Ok((h, unpack(&l)?))).transpose()
     }
 
-    /// The first place of a chain that is not older than a moment.
-    pub fn first_since(&self, room: i64, device: &Hash, ms: i64) -> Result<Option<u64>> {
-        let mut q = self.db.prepare_cached("SELECT min(place) FROM op WHERE room = ? AND device = ? AND ms >= ?")?;
-        Ok(q.query_row(params![room, &device.0[..], ms], |r| r.get(0))?)
+    /// The first place of a chain, from `lo` on, that is not older than a moment.
+    pub fn first_since(&self, room: i64, device: &Hash, lo: u64, ms: i64) -> Result<Option<u64>> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT min(place) FROM op WHERE room = ? AND device = ? AND place >= ? AND ms >= ?")?;
+        Ok(q.query_row(params![room, &device.0[..], lo.min(i64::MAX as u64), ms], |r| r.get(0))?)
+    }
+
+    /// The last places of the chains that hold something from a moment on, up to that.
+    pub fn ends_after(&self, room: i64, ms: i64, most: usize) -> Result<Vec<(Hash, u64)>> {
+        // With each kind named, this only looks at what is that new.
+        let mut q = self.db.prepare_cached(
+            "SELECT device, max(place) FROM op WHERE room = ? AND kind IN (0, 1, 2, 3, 4, 5, 6, 7) AND ms >= ?
+             GROUP BY device LIMIT ?",
+        )?;
+        let rows = q.query_map(params![room, ms, most], |r| Ok((hash(r, 0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The messages of some devices in a stretch of time.
@@ -1048,6 +1067,23 @@ mod tests {
         assert!(s.undo_kept(3 * DAY, 7 * DAY + 20).unwrap());
         assert_eq!(shows(), [DAY, 6 * DAY, 7 * DAY + 5, 8 * DAY]);
         assert!(!s.undo_kept(3 * DAY, 7 * DAY + 20).unwrap());
+    }
+
+    #[test]
+    fn what_an_old_version_left_stays_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("warble-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.db");
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        s.db.pragma_update(None, "user_version", 1).unwrap();
+        drop(s);
+        let was = std::fs::read(&path).unwrap();
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Old)));
+        assert!(matches!(Store::open(&path, &[8; 32]), Err(StoreError::WrongKey)));
+        assert!(std::fs::read(&path).unwrap() == was, "nothing was written");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

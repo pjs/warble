@@ -300,13 +300,7 @@ impl Node {
         }
         // One that was taken off while nobody here knew of it.
         for d in there.keys() {
-            let Some((card, moved)) = self.off_in(&self.account.own, d).map(|(c, m)| (c.clone(), m)) else { continue };
-            // Its own word that it goes on with a new key only counts from itself, unless the card says so.
-            let card = match self.secrets() {
-                _ if !moved || card.what.made < 0 => card,
-                Ok(s) => Signed::new(&s.key(), Use::Device, DeviceGone { made: -self.now, ..card.what }),
-                Err(_) => continue,
-            };
+            let Some(card) = self.off_in(&self.account.own, d).map(|(c, _)| c.clone()) else { continue };
             let _ = self.act(id, Act::DeviceGone { card, last: None });
         }
     }
@@ -373,9 +367,9 @@ impl Node {
 
     /// Takes one of this person's devices off the list of a room, or makes sure that it never gets on it.
     pub fn take_off(&mut self, room: &Hash, card: Signed<DeviceGone>) -> Res {
-        let done = self.removed_in(room, &card.what.device).is_some();
+        let done = self.removed_in(room, &card.what.device()).is_some();
         let Some(p) = self.places.get(room).filter(|_| !done) else { return Ok(()) };
-        let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == card.what.device);
+        let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == card.what.device());
         self.act(room, Act::DeviceGone { card, last }).map(|_| ())
     }
 
@@ -414,6 +408,7 @@ impl Node {
             let who = p.with(&self.me.id);
             self.drop_files_of(p.room.n)?;
             p.room.forget(cx!(self))?;
+            self.store.unset(&crate::chat::lines(id))?;
             self.sent_rooms.remove(id);
             self.tell(Event::RoomGone(who.unwrap_or(*id)));
             self.dirty.peers = true;

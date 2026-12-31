@@ -479,7 +479,8 @@ fn recovery(a: &App) -> El<App> {
 fn blocked(a: &App) -> El<App> {
     // The bots of someone who is blocked go with them.
     let along = |p: &Person| p.bot.as_ref().is_some_and(|b| a.person(&b.owner).blocked);
-    let mut l: Vec<&Id> = a.people.iter().filter(|(_, p)| p.blocked && !along(p)).map(|(u, _)| u).collect();
+    let mut l: Vec<&Id> =
+        a.people.iter().filter(|(_, p)| p.blocked && !p.renewed && !along(p)).map(|(u, _)| u).collect();
     l.sort_by_key(|u| a.name(u));
     let p = page(t!("Blocked people"));
     if l.is_empty() {

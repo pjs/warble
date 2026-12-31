@@ -54,6 +54,11 @@ pub fn behind(room: &Hash) -> String {
 }
 
 /// A call that this person didn't want is nothing they missed.
+/// Where it is kept when those changes of a room's member list came here that are dated later.
+pub fn lines(room: &Hash) -> String {
+    format!("lines {}", room.hex())
+}
+
 fn turned_down(call: &Hash) -> String {
     format!("turned down {}", call.hex())
 }
@@ -267,14 +272,19 @@ impl Node {
                 // Someone who is let in with history hasn't missed what was said before they came. The clock of whoever let
                 // them in may be ahead, but what is only just written wasn't said before that.
                 let new = self.age(op) < 10_000;
-                let since = self.list(room).and_then(|l| l.members.get(&self.me.id).map(|m| m.joined)).unwrap_or(0);
+                let joined =
+                    self.places.get(room).and_then(|p| p.room.list().members.get(&self.me.id)).map(|m| &m.joined);
                 // What another device of yours has read before this one was linked isn't new here either.
                 let read =
                     || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
-                let before = op.link.at.ms < since;
+                let before = joined.is_some_and(|j| j.is_after(&op.link));
+                let had = joined.is_some_and(|j| j.had(&op.link));
                 // Of what was said before a direct message was here, only the message request has been read, which let it begin.
-                let old =
-                    if self.places[room].is_direct() { before && self.was_asked(room, text)? } else { before && !new };
+                let old = if self.places[room].is_direct() {
+                    before && self.was_asked(room, text)?
+                } else {
+                    before && (had || !new)
+                };
                 if old || op.link.at.ms < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows <= self.now && !self.is_blocked(who) {
@@ -552,11 +562,13 @@ impl Node {
                 v.msgs.push(m);
             }
         }
+        let lines: Vec<(Hash, i64)> = self.store.get(&lines(room))?.unwrap_or_default();
         for e in &p.room.list().events {
             if (first..=last).contains(&e.time)
                 && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
-                let time = e.time.min(self.now);
+                let came = lines.iter().find(|(id, _)| *id == e.id).map_or(e.time, |l| l.1);
+                let time = came.min(self.now);
                 v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, e.time) });
             }
         }
@@ -578,7 +590,7 @@ impl Node {
         Some(match did {
             Did::Made { by } if p.is_room() => (*by, Notice::Made { by: *by }),
             Did::Joined { who, by, .. } => {
-                let open = l.members.get(who).is_some_and(|m| m.from < m.joined);
+                let open = l.members.get(who).is_some_and(Member::sees_more);
                 (*who, Notice::Joined { who: *who, by: *by, like: self.looks_like(&p.room, who), open })
             }
             Did::Bot { who, by } => (*who, Notice::Bot { who: *who, by: *by }),
@@ -705,7 +717,7 @@ impl Node {
         }
         let list = p.room.list();
         let own = |b: &Option<Bot>| b.as_ref().is_some_and(|b| b.owner == self.me.id);
-        let for_them = |m: &Member| !own(&m.bot) && m.from <= op.link.at.ms;
+        let for_them = |m: &Member| !own(&m.bot) && !m.from.is_after(&op.link);
         if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && for_them(m)) {
             // Nobody else was in the room yet, and whoever came later doesn't get what was said before.
             return None;

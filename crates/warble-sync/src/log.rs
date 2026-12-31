@@ -213,8 +213,7 @@ pub enum What {
     },
     /// The keys behind an invite, for every member who may answer it.
     InviteKeys {
-        #[serde(with = "bytes")]
-        id: [u8; 16],
+        id: Hash,
         answer: Vec<u8>,
         contacts: Vec<Contact>,
     },
@@ -412,7 +411,7 @@ mod tests {
             What::Command { bot: h, name: one(), values: vec![(one(), given[0].clone())] },
             What::Sealed { to: vec![(h, vec![1])], body: vec![1] },
             What::Keep { name: one(), value: Some(vec![1]) },
-            What::InviteKeys { id: [1; 16], answer: vec![1], contacts: vec![contact.clone()] },
+            What::InviteKeys { id: h, answer: vec![1], contacts: vec![contact.clone()] },
             What::Spares(vec![contact]),
             What::HungUp,
         ];
@@ -422,7 +421,7 @@ mod tests {
             Named { room: h, by: h, at: Moment { ms: 1, tick: 2 }, profile }
         });
         let link = Link { room: h, by: h, place: 1, prev: h, epoch: h, at: Moment { ms: 1, tick: 2 }, body: h };
-        assert_eq!(Hash::of("form", &[&pack(&all), &pack(&named), &pack(&link)]).short(), "0b1eb079");
+        assert_eq!(Hash::of("form", &[&pack(&all), &pack(&named), &pack(&link)]).short(), "2777b293");
     }
 
     #[test]
