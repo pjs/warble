@@ -2607,6 +2607,10 @@ fn nobody_keeps_the_others_from_being_asked() {
         let sum = (4u8, Hash::of("something else", &[&[n]]));
         let bytes = warble_crypto::seal::seal(&r.secret("warble history").unwrap(), &to.0, &warble_crypto::pack(&sum));
         w.wire.push_front((w.now, bad, away, Msg::History { epoch: r.epoch().unwrap(), bytes }));
+        if n % 40 == 39 {
+            w.cut(away, bad);
+            w.connect(away, bad);
+        }
         w.run(20);
     }
     assert!(w.texts(away).contains(&"while away".into()));

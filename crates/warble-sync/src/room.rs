@@ -1261,7 +1261,8 @@ impl Room {
             had: vec![],
             summed: None,
             other: None,
-            compared: 0,
+            // Whoever connects again and again isn't always the first.
+            compared: cx.tick,
             fine: None,
             anew: false,
             notes: HashMap::new(),
