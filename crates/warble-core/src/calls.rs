@@ -46,9 +46,14 @@ struct Mine {
     /// How often in a row this device's line was too weak for the call, up to `WEAK`. From there on one member sends
     /// everything to everyone, so it can't be told any more whether it got better.
     weak: u8,
+    /// Since when it has been like that, and how often it was before.
+    weakened: (Option<Instant>, u32),
 }
 
 const WEAK: u8 = 3;
+/// It may only have been a short jam, so after this long the call goes straight to everyone again. Each time that this
+/// turns out to be too much, it takes twice as long.
+const STRONGER: Duration = Duration::from_secs(600);
 /// What a device scores that would be no help as a host. Then everyone rather sends to everyone else.
 const NO_HELP: u32 = 1;
 /// What a device whose line is poor right now scores as a host. Only one that is too weak for the call is worse.
@@ -210,8 +215,19 @@ impl Node {
         };
         let now = clock();
         let first = there.is_none();
-        self.calls.mine =
-            Some(Mine { room, call, side, since: now, began: now, first, met: !first, watching, alone: None, weak: 0 });
+        self.calls.mine = Some(Mine {
+            room,
+            call,
+            side,
+            since: now,
+            began: now,
+            first,
+            met: !first,
+            watching,
+            alone: None,
+            weak: 0,
+            weakened: (None, 0),
+        });
         self.stop_ringing(&room);
         self.tell(Event::InCall(Some(self.chat_of(&room))));
         self.voice_news(&room);
@@ -934,7 +950,7 @@ impl Node {
         if self.most_far() > 1 {
             return NO_HELP;
         }
-        if self.calls.poor.1.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        if self.is_poor() {
             return POOR;
         }
         let links = self.net.links();
@@ -949,6 +965,11 @@ impl Node {
             + if links.iter().any(|l| l.delay() > Duration::from_millis(80)) { 0 } else { 50 };
         // To get through well to all of them counts more than anything else.
         (REACH * 100u32.saturating_sub(self.calls.bad[1])).max(POOR + 1) + all.min(REACH - 10)
+    }
+
+    /// Whether the way to most others has been a bad one in the last minute.
+    fn is_poor(&self) -> bool {
+        self.calls.poor.1.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
     }
 
     /// Notices when the way to most others is a bad one, and not only the way to one of them.
@@ -1264,15 +1285,26 @@ impl Node {
         }
         self.calls.beats += 1;
         if self.calls.beats.is_multiple_of(20) {
-            let weak = self.hub.is_weak();
-            if let Some(m) = self.calls.mine.as_mut().filter(|m| m.weak < WEAK) {
-                m.weak = if weak { m.weak + 1 } else { 0 };
-                if m.weak == WEAK {
-                    tracing::info!("this line is too weak to send to everyone in the call");
-                    self.beat_soon();
+            self.look_at_line();
+            let (weak, poor) = (self.hub.is_weak(), self.is_poor());
+            let (mut soon, mine) = (false, self.calls.mine.as_mut());
+            if let Some(m) = mine {
+                let (since, times) = &mut m.weakened;
+                if m.weak < WEAK {
+                    m.weak = if weak { m.weak + 1 } else { 0 };
+                    if m.weak == WEAK {
+                        tracing::info!("this line is too weak to send to everyone in the call");
+                        (*since, soon) = (Some(Instant::now()), true);
+                    }
+                } else if !poor && since.is_none_or(|t| t.elapsed() >= STRONGER * (1 << (*times).min(4))) {
+                    tracing::info!("this line may be good enough again to send to everyone in the call");
+                    *times += 1;
+                    (m.weak, soon) = (0, true);
                 }
             }
-            self.look_at_line();
+            if soon {
+                self.beat_soon();
+            }
             let (score, told) = (self.host_score(), self.calls.told);
             let old = self.beat_due.is_some_and(|t| t < Instant::now() + BEAT - Duration::from_secs(4));
             if self.calls.mine.is_some() && old && (score / REACH, score > POOR) != (told / REACH, told > POOR) {

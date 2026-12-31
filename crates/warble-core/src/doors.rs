@@ -1028,6 +1028,9 @@ impl Node {
         if who == self.me.id {
             return Err("that is your own link".into());
         }
+        // Writing back is an answer as well.
+        self.answer_request(&who, true)?;
+        self.store.unset(&format!("refused {}", who.hex()))?;
         if self.is_known(&who) {
             self.direct(&who)?;
             return self.post(&who, text, None, vec![]);
@@ -1110,6 +1113,11 @@ impl Node {
         if !self.directs(&who).is_empty() {
             return Ok(Verdict::Yes(Box::new(self.myself())));
         }
+        // Both wrote to each other, so there is nothing left to decide.
+        if !self.is_blocked(&who) && self.doors.asking.contains_key(&who) {
+            self.begin(l)?;
+            return Ok(Verdict::Yes(Box::new(self.myself())));
+        }
         let refused = self.store.get::<bool>(&format!("refused {}", who.hex()))?.is_some();
         if self.is_blocked(&who) || refused {
             return Ok(Verdict::Waits);
@@ -1129,14 +1137,27 @@ impl Node {
     }
 
     pub fn answer_request(&mut self, who: &Hash, yes: bool) -> Res {
-        let Some(l) = self.doors.letters.remove(who) else { return Ok(()) };
-        self.store.unset(&format!("letter {}", who.hex()))?;
-        self.dirty.requests = true;
-        self.dirty.people.insert(*who);
+        let Some(l) = self.doors.letters.get(who).cloned() else { return Ok(()) };
+        self.drop_letter(who)?;
         if !yes {
             self.store.set(&format!("refused {}", who.hex()), &true)?;
             return Ok(());
         }
+        self.begin(l)
+    }
+
+    fn drop_letter(&mut self, who: &Hash) -> Res {
+        self.doors.letters.remove(who);
+        self.store.unset(&format!("letter {}", who.hex()))?;
+        self.dirty.requests = true;
+        self.dirty.people.insert(*who);
+        Ok(())
+    }
+
+    /// Opens a chat with whoever wrote this.
+    fn begin(&mut self, l: Letter) -> Res {
+        let who = &l.who;
+        self.drop_letter(who)?;
         let r = Room::create(cx!(self), Kind::Direct(Box::new(l.person)))?;
         let id = self.add_place(r);
         for c in self.own_cards() {
@@ -1145,8 +1166,10 @@ impl Node {
         self.keep_dm(who)?;
         self.spread_profile(Some(&id))?;
         // What they wrote shows until their own message arrives.
-        self.store.set(&format!("first {}", id.hex()), &(l.at, l.text))?;
-        Ok(())
+        for name in ["first", "unheard"] {
+            self.store.set(&format!("{name} {}", id.hex()), &(l.at, &l.text))?;
+        }
+        self.after_direct(&id, who)
     }
 
     // ---- a device that the others don't know yet ----
@@ -1711,8 +1734,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
     };
     let (secret, room, exporter) = (l.secret, l.room, t.exporter);
     let asks = jobs.ask(move |n| {
-        // Whoever left takes no request for a new one that is older than that, also if the clock was put right since.
-        let made = clock().max(n.left_at(&room) + 1);
+        // It is the same request as before a restart, so that nobody has to say no to it twice. Whoever left takes no
+        // request for a new one that is older than that, also if the clock was put right since.
+        let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
+        let made = if not { clock().max(since) } else { since.max(n.left_at(&room) + 1) };
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
         Asks {
             joining: Box::new(Newcomer {
@@ -1737,6 +1762,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
     });
     let asks = asks.await?;
     say(&mut t, &asks).await?;
+    let mut waits = known && !not;
     let mut wait = Duration::from_secs(30);
     loop {
         match hear::<Reply>(&mut t, BIG, wait).await? {
@@ -1760,8 +1786,10 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
                     let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
                     n.tell(Event::Joining(Joining::Waiting { names, since }));
                 });
-                wait = Duration::from_secs(86_400);
+                (wait, waits) = (Duration::from_secs(86_400), true);
             }
+            // Whoever waits may still come in after the invite was turned off, so it isn't about that.
+            Reply::No(State::Off) if waits => return Ok(Some(Joining::Refused)),
             Reply::No(s) => return Ok(Some(no(s))),
         }
     }
@@ -1794,7 +1822,15 @@ async fn knock_on(net: &Net, jobs: &Jobs, l: &DmLink, public: bool) -> Res<bool>
                 if !k.is_sound(&who) {
                     return Err("it doesn't check out".into());
                 }
-                let me = jobs.ask(move |n| n.meet(&k).map(|()| n.myself())).await??;
+                let me = jobs.ask(move |n| {
+                    n.meet(&k)?;
+                    // The chat may be here already, from when this person said yes to them.
+                    if let Some(room) = n.directs(&who).first().copied() {
+                        n.after_direct(&room, &who)?;
+                    }
+                    Ok::<_, Fail>(n.myself())
+                });
+                let me = me.await??;
                 say(&mut t, &me).await?;
                 t.end().await;
                 return Ok(true);

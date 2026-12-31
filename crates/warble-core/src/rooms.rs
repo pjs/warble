@@ -18,7 +18,7 @@ use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
 use crate::node::{End, Leaves, Node, PAGE, Place, clock, cx};
 use crate::own::{CODE_SAVED, FORMER};
-use crate::people::clean;
+use crate::people::{by_name, clean};
 use crate::wire::Want;
 use crate::{Fail, Res, files};
 
@@ -113,6 +113,11 @@ impl Node {
                 self.keep(&format!("tell/{}", room.hex()), Some(&what))?;
                 self.dirty.rooms.insert(room);
             }
+            Cmd::Usually(what) => {
+                if std::mem::replace(&mut self.usual, what) != what {
+                    self.dirty.rooms.extend(self.places.keys());
+                }
+            }
             Cmd::SetRole { room, who, role } => {
                 self.act(&room, Act::Role { who, role })?;
             }
@@ -197,7 +202,12 @@ impl Node {
             }
             Cmd::HoldMessages(bot) => self.keep("holds", bot.as_ref())?,
 
-            Cmd::Say { chat, text, re, files } => self.post(&chat, text, re, files)?,
+            Cmd::Say { chat, .. } if self.is_let_in(&chat) => self.unsent.push((Instant::now(), c)),
+            Cmd::Say { chat, text, re, files } => {
+                // What was written before comes first.
+                self.say_unsent();
+                self.post(&chat, text, re, files)?;
+            }
             Cmd::Edit { chat, msg, text } => self.edit(&chat, &msg, text)?,
             Cmd::Delete { chat, msg } => {
                 let room = self.room_of(&chat, &msg)?;
@@ -250,6 +260,7 @@ impl Node {
             }
             Cmd::Search { text, chat } => self.search(text, chat)?,
             Cmd::GetFile { chat, file } => self.get_file(&chat, &file)?,
+            Cmd::StopFile(file) => self.leave_file(&file)?,
             Cmd::SaveFile { chat, file, to } => self.save_file(&chat, &file, to)?,
             Cmd::ClearFile(id) => self.clear_file(&id)?,
             Cmd::Space { most, daily, each } => self.set_space(most, daily, each)?,
@@ -362,6 +373,12 @@ impl Node {
     pub fn after_removal(&mut self, room: &Hash, who: &[Hash]) -> Res {
         self.calls.drop_people(room, who);
         self.dirty.doors = true;
+        if let Some(p) = self.places.get_mut(room) {
+            p.flood.retain(|w, _| !who.contains(w));
+            if p.flooder.take_if(|w| who.contains(w)).is_some() {
+                self.dirty.chats.insert(*room);
+            }
+        }
         Ok(())
     }
 
@@ -370,7 +387,7 @@ impl Node {
         let l = p.room.list();
         let inside = l.members.contains_key(&self.me.id);
         let mut members: Vec<(Hash, Role)> = l.members.iter().map(|(w, m)| (*w, m.role)).collect();
-        members.sort_by_key(|(w, r)| (std::cmp::Reverse(*r), self.name_of(w).to_lowercase()));
+        members.sort_by_cached_key(|(w, r)| (std::cmp::Reverse(*r), by_name(&self.name_of(w))));
         // What those who are gone wrote still goes by the name they had here.
         let nicks = l.members.keys().chain(l.waiting.keys()).chain(l.gone.keys()).filter_map(|w| {
             let n = p.room.nick(w)?;
@@ -385,6 +402,7 @@ impl Node {
             members,
             nicks: nicks.collect(),
             tell: self.tells(id),
+            muted: self.told(id) == Some(crate::api::Tell::Nothing),
             // From outside, nobody can tell who is talking.
             voice: if inside { self.voice_view(id) } else { vec![] },
             waiting: if self.runs(id, &self.me.id) { waiting.collect() } else { vec![] },

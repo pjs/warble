@@ -186,6 +186,7 @@ fn a_bot_that_makes_mistakes() {
     let mut alice = Pc::person("Alice");
     let room = alice.make_room("Lab");
     let code = r#"
+import os
 from warble import Bot, Error
 
 bot = Bot()
@@ -210,6 +211,18 @@ def wrong(c):
     c.react("\u2764\ufe0f")
     c.reply(f"{n} mistakes")
 
+@bot.command("flood", "Says far too much")
+def flood(c):
+    n = 0
+    for i in range(150):
+        try:
+            c.room.say(str(i))
+        except Error:
+            n += 1
+    with open("refused.part", "w") as f:
+        f.write(str(n))
+    os.rename("refused.part", "refused")
+
 bot.run()
 "#;
     write(alice.core.dir(), "Clumsy", code);
@@ -218,10 +231,95 @@ bot.run()
     alice.send(Cmd::Bots(Do::Start { id: b.id, rooms: vec![room] }));
     let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
     alice.until("its command", |p| {
-        p.people.get(&bot).is_some_and(|p| p.bot.as_ref().is_some_and(|b| b.commands.len() == 1))
+        p.people.get(&bot).is_some_and(|p| p.bot.as_ref().is_some_and(|b| b.commands.len() == 2))
     });
     use_it(&alice, room, bot, "try", vec![]);
     alice.reads(room, "7 mistakes");
+    // Ten in ten seconds show, and a hundred may wait.
+    use_it(&alice, room, bot, "flood", vec![]);
+    let count = alice.core.dir().join("bots-here/clumsy/refused");
+    alice.until("it was stopped", |_| count.exists());
+    let refused: usize = std::fs::read_to_string(count).unwrap().parse().unwrap();
+    assert!((40..60).contains(&refused), "{refused} of 150 were refused");
+}
+
+/// A bot can be turned on again right after it was turned off or removed, and goes by the name it got in between.
+#[test]
+fn a_bot_is_turned_on_again() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = "from warble import Bot\n\nbot = Bot()\n\n@bot.command(\"roll\", \"Rolls\")\ndef roll(c):\n    \
+                c.reply(\"rolled\")\n\nbot.run()\n";
+    write(alice.core.dir(), "Dice", code);
+    alice.send(Cmd::Bots(Do::List));
+    let id = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Dice")).id;
+    let start = || Cmd::Bots(Do::Start { id: id.clone(), rooms: vec![room] });
+    let started = |p: &mut Pc| {
+        p.hear("it starts", |e| match e {
+            Event::Bots(Tell::Started(_)) => Some(()),
+            Event::Refused(why) => panic!("{why}"),
+            _ => None,
+        });
+        p.hear("it is on", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person))
+    };
+    let rolls = |p: &mut Pc, bot: Hash, times: usize| {
+        let knows = |p: &PersonView| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 1);
+        p.until("it is there", |p| p.people.get(&bot).is_some_and(knows));
+        use_it(p, room, bot, "roll", vec![]);
+        p.until("it answers", |p| p.chats[&room].msgs.iter().filter(|m| m.text == "rolled").count() == times);
+    };
+    alice.send(start());
+    let bot = started(&mut alice);
+    rolls(&mut alice, bot, 1);
+    alice.send(Cmd::Bots(Do::On { id: id.clone(), on: false }));
+    alice.send(Cmd::Bots(Do::Name { id: id.clone(), name: "Cube".into() }));
+    alice.send(Cmd::Bots(Do::On { id: id.clone(), on: true }));
+    alice.until("it has its new name", |p| p.people.get(&bot).is_some_and(|b| b.name == "Cube"));
+    rolls(&mut alice, bot, 2);
+    alice.send(Cmd::Bots(Do::Remove(id.clone())));
+    alice.send(start());
+    let new = started(&mut alice);
+    assert_ne!(new, bot, "it is another one now");
+    rolls(&mut alice, new, 3);
+    assert!(alice.people[&bot].bot.is_some(), "what the old one wrote still comes from a bot");
+    let folders = |p: &Pc| std::fs::read_dir(p.core.dir().join("bots")).unwrap().count();
+    alice.until("nothing is left of the old one", |p| folders(p) == 1);
+}
+
+/// What another bot said isn't for a bot, also when that one has left before it hears of it.
+#[test]
+fn a_bot_does_not_hear_one_that_left() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = "from warble import Bot\n\nbot = Bot()\n\n@bot.on(\"message\")\ndef heard(m):\n    \
+                m.reply(f\"heard {m.by.name}\")\n\n@bot.command(\"call\", \"Says something\")\ndef call(c):\n    \
+                c.room.say(\"@Ear hello\")\n\nbot.run()\n";
+    let mut bots = vec![];
+    for name in ["Ear", "Mouth"] {
+        write(alice.core.dir(), name, code);
+        alice.send(Cmd::Bots(Do::List));
+        let id = alice.hear("the bot in the folder", |e| list(e, |b| b.name == name)).id;
+        alice.send(Cmd::Bots(Do::Start { id: id.clone(), rooms: vec![room] }));
+        let bot =
+            alice.hear("it is on", |e| list(e, |b| b.name == name && b.on && b.rooms == [room]).and_then(|b| b.person));
+        let knows = |p: &PersonView| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 1);
+        alice.until("it is there", |p| p.people.get(&bot).is_some_and(knows));
+        bots.push((id, bot));
+    }
+    let [(ear, e), (mouth, m)] = &bots[..] else { unreachable!() };
+    alice.send(Cmd::Bots(Do::On { id: ear.clone(), on: false }));
+    alice.until("one is off", |p| !p.people[e].online);
+    use_it(&alice, room, *m, "call", vec![]);
+    alice.until("the other says something", |p| says(p, *m, "@Ear hello"));
+    alice.send(Cmd::Bots(Do::Remove(mouth.clone())));
+    alice.until("it is gone", |p| !p.rooms[&room].members.iter().any(|(w, _)| w == m));
+    alice.send(Cmd::Bots(Do::On { id: ear.clone(), on: true }));
+    alice.until("the first one is back", |p| p.people[e].online);
+    alice.say(room, "@Ear and me?");
+    alice.until("it answers", |p| says(p, *e, "heard Alice"));
+    assert!(!says(&alice, *e, "heard Mouth"));
 }
 
 /// A bot that can't stay up isn't shown as if it were fine.

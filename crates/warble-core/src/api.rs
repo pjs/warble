@@ -145,6 +145,8 @@ pub enum Cmd {
         room: Hash,
         what: Tell,
     },
+    /// What someone is told about in every room for which they haven't chosen anything themselves.
+    Usually(Tell),
     SetRole {
         room: Hash,
         who: Hash,
@@ -284,6 +286,8 @@ pub enum Cmd {
         chat: Hash,
         file: [u8; 32],
     },
+    /// Doesn't load a file any further, and forgets what came of it.
+    StopFile([u8; 32]),
     /// Saves a file somewhere, once it is here.
     SaveFile {
         chat: Hash,
@@ -470,6 +474,8 @@ pub struct RoomView {
     /// The names and pictures people go by only here.
     pub nicks: Vec<(Hash, String, Icon)>,
     pub tell: Tell,
+    /// They want nothing from this very room.
+    pub muted: bool,
     /// The room's voice first, with no name, then the side rooms.
     pub voice: Vec<(String, Vec<Talker>)>,
     pub waiting: Vec<(Hash, Hash, i64, Option<(Hash, i64)>)>,
@@ -693,6 +699,8 @@ pub enum Joining {
         since: i64,
     },
     In(Hash),
+    /// Nobody let them in.
+    Refused,
     Off,
     Expired,
     Full,
@@ -717,6 +725,9 @@ pub enum Event {
     TakenOff,
     /// So many rooms and chats are stored here that this version can't open. They stay where they are.
     CantOpen(usize),
+    /// Whether nothing can be saved, because the disk is full or Warble may not write to its folder. What friends send
+    /// doesn't show up until that is over.
+    CantSave(bool),
     Me(Box<MeView>),
     Person(Box<PersonView>),
     Room(Box<RoomView>),
