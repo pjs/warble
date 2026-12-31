@@ -138,6 +138,10 @@ impl Node {
             }
             Cmd::TakeOver { room, yes } => {
                 let offer = self.list(&room).and_then(|l| l.offer).ok_or("nobody offers this room")?;
+                // Whoever takes it back later than it was accepted undoes all that the new owner did since then.
+                if !yes && offer.1 == self.me.id && !self.meets_someone(&room) {
+                    return Err("nobody else of this room is here".into());
+                }
                 self.act(&room, Act::TakeOver { offer: offer.0, yes })?;
             }
             Cmd::Invite { room, history } => self.invite(&room, history)?,

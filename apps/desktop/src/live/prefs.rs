@@ -59,6 +59,9 @@ pub struct Kept {
     pub talk_commands: bool,
     #[serde(skip)]
     pub dirty: bool,
+    /// The newest ones couldn't be read, so the ones before are the only ones for now.
+    #[serde(skip)]
+    before: bool,
 }
 
 const NAME: &str = "settings.json";
@@ -78,7 +81,7 @@ impl Kept {
         if last.is_none() && std::fs::rename(dir.join(NAME), dir.join("settings.old.json")).is_ok() {
             log::warn!("the settings start anew");
         }
-        last.unwrap_or_default()
+        Self { before: last.is_some(), ..last.unwrap_or_default() }
     }
 
     /// Writes a new file first, so that a crash never leaves half of one behind.
@@ -92,7 +95,9 @@ impl Kept {
             .map_err(std::io::Error::other)
             .and_then(|t| std::fs::write(&temp, t))
             .and_then(|()| {
-                let _ = std::fs::rename(dir.join(NAME), dir.join(LAST));
+                if !std::mem::take(&mut self.before) {
+                    let _ = std::fs::rename(dir.join(NAME), dir.join(LAST));
+                }
                 std::fs::rename(&temp, dir.join(NAME))
             });
         if let Err(e) = done {
@@ -148,6 +153,11 @@ mod tests {
         // After a power cut, the ones before are still there.
         k.save(&dir);
         k.save(&dir);
+        std::fs::write(dir.join(NAME), "").unwrap();
+        let mut l = Kept::load(&dir);
+        assert_eq!(l.prefs, k.prefs);
+        // Nor does an empty file ever take their place.
+        l.save(&dir);
         std::fs::write(dir.join(NAME), "").unwrap();
         assert_eq!(Kept::load(&dir).prefs, k.prefs);
         std::fs::remove_dir_all(&dir).unwrap();

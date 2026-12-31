@@ -11,6 +11,7 @@ use crate::dialog::{Dlg, Door, Find, NewBot, Scan, Search};
 use crate::model::{
     Art, Att, Buttons, Choice, Have, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Shut, Source, Tube, Wait,
 };
+use crate::os::update::Stop;
 use crate::view::setup::Step;
 
 /// What to do once the first picture is there.
@@ -173,6 +174,9 @@ pub const ALL: &[&str] = &[
     "snotif",
     "sgeneral",
     "stale",
+    "updcome",
+    "updfull",
+    "updshut",
     "schats",
     "sconn",
     "lanblocked",
@@ -914,6 +918,16 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             settings(a, "general");
             a.update.stale = true;
             a.update.seen = Some(("Bob".into(), "0.1.1".into()));
+        }
+        "updcome" | "updfull" | "updshut" => {
+            settings(a, "general");
+            a.update.newer = Some("0.1.1".into());
+            a.update.coming = name == "updcome";
+            a.update.stop = match name {
+                "updfull" => Some(Stop::Full),
+                "updshut" => Some(Stop::Shut),
+                _ => None,
+            };
         }
         "slook" => settings(a, "look"),
         "svoice" => settings(a, "voice"),

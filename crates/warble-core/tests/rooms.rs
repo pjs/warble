@@ -613,8 +613,15 @@ fn the_owner_goes() {
     bob.until("she took it back", |p| p.rooms[&room].offer.is_none());
     alice.send(Cmd::HandOver { room, who: bob.id(), words: common::secret(&words) });
     bob.until("it is offered again", |p| p.rooms[&room].offer.is_some());
-    bob.send(Cmd::TakeOver { room, yes: true });
+    // While nobody else is there, he may have accepted long ago, so it can't be taken back.
     let b = bob.id();
+    let (name, dir) = bob.off();
+    alice.until("he is away", |p| !p.people[&b].online);
+    alice.send(Cmd::TakeOver { room, yes: false });
+    alice.hear("she can't know", |e| matches!(e, Event::Refused(..)).then_some(()));
+    let mut bob = Pc::at(&name, dir);
+    bob.until("it is still offered", |p| p.rooms.get(&room).is_some_and(|r| r.offer.is_some()));
+    bob.send(Cmd::TakeOver { room, yes: true });
     alice.until("it is his", |p| p.rooms[&room].members.contains(&(b, Role::Owner)));
     alice.send(Cmd::LeaveRoom { room, delete: true });
     alice.until("she is out", |p| !p.rooms.contains_key(&room));

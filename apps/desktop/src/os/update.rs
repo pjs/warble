@@ -46,7 +46,7 @@ enum Do {
     Install(Vec<String>, SyncSender<Result<(), Stop>>),
 }
 
-/// Why an update can't be put in place.
+/// Why an update can't be downloaded or put in place.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
     /// The disk is full.
@@ -69,8 +69,8 @@ impl Updater {
         let dir = dir.to_owned();
         let r = std::thread::Builder::new().name("updates".into()).spawn(move || match open(&dir) {
             Ok(book) => {
-                let shown = Update::default();
-                Work { wake, dir, book, on: false, asked: false, unsure: true, friends: vec![], shown }.run(&from)
+                let (now, told) = Default::default();
+                Work { wake, dir, book, on: false, asked: false, unsure: true, friends: vec![], now, told }.run(&from)
             }
             Err(e) => log::error!("updates don't work: {e}"),
         });
@@ -174,7 +174,9 @@ struct Work {
     unsure: bool,
     /// Friends whose version is newer, and which that is.
     friends: Vec<(String, String)>,
-    shown: Update,
+    /// How things are, and what the window knows of that.
+    now: Update,
+    told: Update,
 }
 
 impl Work {
@@ -224,7 +226,7 @@ impl Work {
                     let _ = to.send(r);
                     if self.book.ready().is_none() {
                         // It can still be downloaded by hand, and a whole one may be here in a moment.
-                        self.shown.newer = Some(l.version.to_string());
+                        self.now.newer = Some(l.version.to_string());
                         self.look();
                     }
                     continue;
@@ -240,31 +242,35 @@ impl Work {
     }
 
     fn look(&mut self) {
+        // Whatever was in the way the last time may be gone.
+        self.now.stop = None;
         self.show(true);
         let web = match Net::new() {
             Ok(w) => w,
             Err(e) => {
                 log::warn!("updates can't be looked for: {e}");
-                self.shown.failed = true;
+                self.now.failed = true;
                 self.asked = false;
                 return self.show(false);
             }
         };
         let r = self.book.check(&web, when::now());
-        self.shown.failed = r.is_err();
+        self.now.failed = r.is_err();
         self.unsure &= r.is_err();
         match r {
             Ok(Some(f)) if self.book.ready().is_none_or(|r| r.version < f.list.version) => {
-                self.shown.newer = Some(f.list.version.to_string());
+                (self.now.newer, self.now.coming) = (Some(f.list.version.to_string()), true);
+                self.show(true);
                 match fetch(&self.dir, &f, web, self.book.ready().as_ref()) {
                     Ok(true) => self.book.set_ready(&f.list),
                     // It was installed some other way, which is how it has to be updated too.
                     Ok(false) => {}
-                    Err(e) => log::warn!("version {} couldn't be downloaded: {e}", f.list.version),
+                    Err(why) => self.now.stop = Some(why),
                 }
+                self.now.coming = false;
             }
             Ok(Some(_)) => {}
-            Ok(None) => self.shown.newer = None,
+            Ok(None) => self.now.newer = None,
             Err(e) => log::info!("no update was found: {e}"),
         }
         self.tell_friends();
@@ -275,16 +281,18 @@ impl Work {
     fn show(&mut self, checking: bool) {
         let u = Update {
             ready: self.book.ready().map(|l| l.version.to_string()),
-            newer: self.shown.newer.clone(),
+            newer: self.now.newer.clone(),
+            coming: self.now.coming,
+            stop: self.now.stop,
             stale: self.on && self.book.behind(when::now()),
             checking: checking && self.asked,
-            failed: self.shown.failed,
+            failed: self.now.failed,
             unsure: self.unsure,
             seen: self.friends.last().cloned(),
             own: false,
         };
-        if u != self.shown {
-            self.shown = u.clone();
+        if u != self.told {
+            self.told = u.clone();
             tell(&self.wake, News::Update(u));
         }
     }
@@ -476,14 +484,10 @@ fn is_left(name: &str, own: Option<&str>, next: Option<&str>) -> bool {
     name.ends_with(".partial") || name.ends_with(".nupkg") && !stays
 }
 
-/// Downloads a release and checks what comes out of it. Returns false if this copy can't replace itself, as when it was
+/// Downloads a release and checks what comes out of it. Returns false if this copy doesn't replace itself, as when it was
 /// installed as a `.deb`.
-fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Res<bool> {
+fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Result<bool, Stop> {
     let from = Source { of: f.clone(), web };
-    if !may_replace() {
-        log::info!("this copy isn't updated by itself, because nothing may be changed in its folder");
-        return Ok(false);
-    }
     let (m, packages) = match place(dir).and_then(|(p, to)| Ok((manager(Some(from), p)?, to))) {
         Ok(m) => m,
         Err(e) => {
@@ -491,6 +495,24 @@ fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Res<bool> {
             return Ok(false);
         }
     };
+    let stop = |why, e: &dyn std::fmt::Display| {
+        log::warn!("version {} can't be downloaded: {e}", f.list.version);
+        Err(why)
+    };
+    if !may_replace() {
+        return stop(Stop::Shut, &"nothing may be changed in the folder of this copy");
+    }
+    match download(&m, &packages, dir, f, ready) {
+        Ok(None) => Ok(true),
+        Ok(Some(need)) => stop(Stop::Full, &format!("it takes {need} bytes")),
+        // Something else may have filled the disk meanwhile.
+        Err(e) if lacks(&packages, 1 << 20) => stop(Stop::Full, &e),
+        Err(e) => stop(Stop::Other, &e),
+    }
+}
+
+/// Returns how much space it takes if there is less than that.
+fn download(m: &UpdateManager, packages: &Path, dir: &Path, f: &Found, ready: Option<&List>) -> Res<Option<u64>> {
     let UpdateCheck::UpdateAvailable(mut u) = m.check_for_updates()? else {
         return Err("the release has nothing for this computer".into());
     };
@@ -501,17 +523,17 @@ fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Res<bool> {
     u.DeltasToTarget.clear();
     // The package, and what it takes to install it. Nobody is to lose their last space to an update.
     let need = u.TargetFullRelease.Size * 4;
-    if lacks(&packages, need) {
+    if lacks(packages, need) {
         tidy(dir, ready, false);
-        if lacks(&packages, need) {
-            return Err("there is too little space for it".into());
+        if lacks(packages, need) {
+            return Ok(Some(need));
         }
     }
     m.download_updates(&u, None)?;
     file.is(&path).inspect_err(|_| {
         let _ = std::fs::remove_file(&path);
     })?;
-    Ok(true)
+    Ok(None)
 }
 
 /// Starts the installer, which waits until this program ends, unless it is clear already that it can't work. What isn't as

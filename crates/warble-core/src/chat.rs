@@ -983,6 +983,13 @@ impl Node {
         Some(p.with(&self.me.id).map_or(Wait::Anyone, Wait::Person))
     }
 
+    /// Whether there is a link to someone else in this room.
+    pub fn meets_someone(&self, room: &Hash) -> bool {
+        let Some(l) = self.list(room) else { return false };
+        let other = |d: &Hash| l.device(d).is_some_and(|c| c.person != self.me.id);
+        self.net.links().iter().any(|l| other(&l.device()))
+    }
+
     /// This PC has no network at all, or one that lets nobody through.
     pub fn is_cut_off(&self) -> bool {
         let alone = || self.net.here().direct.iter().all(|a| a.ip().is_loopback());

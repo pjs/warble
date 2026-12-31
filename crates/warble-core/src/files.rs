@@ -146,22 +146,46 @@ impl<W: Write> Write for Hashing<W> {
 /// Gives a finished file its name once all of it is on the disk. Otherwise the name may be there after a power cut or on
 /// a stick that was pulled out, and nothing behind it. This waits for the disk, so it isn't for the core's own thread.
 pub fn put(half: &Path, to: &Path) -> io::Result<()> {
-    let sync = |p: &Path| std::fs::File::options().write(true).open(p)?.sync_all();
-    sync(half)?;
+    settle(&std::fs::File::options().write(true).open(half)?)?;
     std::fs::rename(half, to)?;
-    if cfg!(windows) {
-        return sync(to);
-    }
-    let folder = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    match std::fs::File::open(folder)?.sync_all() {
-        // Some network folders can't do that.
-        Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => Ok(()),
+    settle_name(to);
+    Ok(())
+}
+
+/// Waits until a file is on the disk.
+fn settle(f: &std::fs::File) -> io::Result<()> {
+    let r = f.sync_all();
+    // Folders in the network can't do all of it there.
+    #[cfg(target_os = "macos")]
+    let r = r.or_else(|_| Ok(rustix::fs::fsync(f)?));
+    let unknown = |e: &io::Error| {
+        matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported)
+            || cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50))
+            || cfg!(target_os = "macos") && matches!(e.raw_os_error(), Some(25 | 45 | 102))
+    };
+    match r {
+        Err(e) if unknown(&e) => {
+            tracing::debug!("this disk doesn't say when a file is on it: {e}");
+            Ok(())
+        }
         r => r,
     }
 }
 
-/// Encrypts something into the folder of files.
-fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind) -> Res<FileRef> {
+/// The same for the name that a file has now. It is there in any case, so nobody has to know if this doesn't work.
+fn settle_name(of: &Path) {
+    let there = if cfg!(windows) {
+        std::fs::File::options().write(true).open(of)
+    } else {
+        std::fs::File::open(of.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
+    };
+    if let Err(e) = there.and_then(|f| settle(&f)) {
+        tracing::debug!("a file may lose its name if the power goes now: {e}");
+    }
+}
+
+/// Encrypts something into the folder of files. What `waits` is on the disk afterwards, and the rest a moment later.
+fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind, waits: bool) -> Res<FileRef> {
     let key = new_key();
     let temp = folder(dir).join(format!("{}.new", HEXLOWER.encode(&warble_crypto::random::<16>())));
     let mut counted = Counted(from, 0);
@@ -177,9 +201,17 @@ fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind)
         let _ = std::fs::remove_file(&temp);
         return Err("the file changed while it was read".into());
     }
-    if let Err(e) = put(&temp, &place(dir, &id)) {
+    let to = place(dir, &id);
+    if let Err(e) = if waits { put(&temp, &to) } else { std::fs::rename(&temp, &to) } {
         let _ = std::fs::remove_file(&temp);
         return Err(e.into());
+    }
+    if !waits {
+        std::thread::spawn(move || {
+            let done = std::fs::File::options().write(true).open(&to).and_then(|f| settle(&f));
+            done.unwrap_or_else(|e| tracing::debug!("a file may be gone if the power goes now: {e}"));
+            settle_name(&to);
+        });
     }
     Ok(FileRef { id, key, size, name: name.to_owned(), kind })
 }
@@ -194,8 +226,9 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
+/// Something small, for the core's own thread.
 pub fn seal_bytes(dir: &Path, b: &[u8], name: &str) -> Res<FileRef> {
-    seal_from(dir, b, b.len() as u64, name, FileKind::default())
+    seal_from(dir, b, b.len() as u64, name, FileKind::default(), false)
 }
 
 /// The same for a picture, without what its file hides.
@@ -991,7 +1024,7 @@ fn attach(dir: &Path, a: Attach) -> Res<FileRef> {
     let f = std::fs::File::open(&a.path)?;
     let size = f.metadata()?.len();
     let (f, size) = hidden::without(f, size)?;
-    let done = seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind)?;
+    let done = seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind, true)?;
     // Only Warble has this one, and from here on it is kept encrypted.
     if a.path.starts_with(dir.join(PASTED)) {
         let _ = std::fs::remove_file(&a.path);

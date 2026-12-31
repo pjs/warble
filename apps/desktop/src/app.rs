@@ -247,8 +247,12 @@ pub struct Me {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Update {
     pub ready: Option<String>,
-    /// There is a newer version, but this copy can't put it in place by itself.
+    /// There is a newer version that isn't here yet.
     pub newer: Option<String>,
+    /// It is on its way.
+    pub coming: bool,
+    /// Why it can't be. If there is nothing here either, this copy doesn't put new versions in place by itself.
+    pub stop: Option<crate::os::update::Stop>,
     /// This copy didn't come from GitHub's releases, so it isn't updated from there.
     pub own: bool,
     /// Updates have not been found for a long time.
