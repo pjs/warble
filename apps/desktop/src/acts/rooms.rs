@@ -110,18 +110,8 @@ impl App {
         self.ask(c, Dlg::JoinAs { door, name, face: self.my_face.clone(), step: 0 });
     }
 
-    /// Whether this will do for a name in one room. An empty box shows the usual name, so that is what it stands for, if it
-    /// is known.
-    pub fn is_name(&self, typed: &str) -> bool {
-        if typed.trim().is_empty() { self.own_name().is_some() } else { !is_blank(typed) }
-    }
-
     pub fn join_room(&mut self) {
-        let own = self.own_name().unwrap_or_default();
         let Some(Dlg::JoinAs { door, name, face, step }) = &mut self.dlg else { return };
-        if name.trim().is_empty() {
-            *name = own;
-        }
         if is_blank(name) {
             return;
         }
@@ -266,7 +256,7 @@ impl App {
     pub fn save_nick(&mut self, usual: bool) {
         let Some(Dlg::Nick { room, name, face }) = &self.dlg else { return };
         let (room, mut name, face) = (room.clone(), name.trim().to_owned(), face.clone());
-        if !usual && !self.is_name(&name) {
+        if is_blank(&name) && !usual {
             return;
         }
         if usual || name == self.name(ME) {

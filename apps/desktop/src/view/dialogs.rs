@@ -360,7 +360,7 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
                 |a, _| a.join_room(),
             )),
         )
-        .kid(portraits(who, false, &shown(a, name), |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
+        .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
     if step == 1 {
         let strange = a.waiting.as_ref().is_some_and(|w| w.strange);
         // The room behind this is another one. Nobody should end up in its voice because they clicked too early.
@@ -376,7 +376,7 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
             }))
             .show();
     }
-    Foot::new().off(!a.is_name(name)).ok(d, t!("Join room"), |a, _| a.join_room())
+    Foot::new().off(is_blank(name)).ok(d, t!("Join room"), |a, _| a.join_room())
 }
 
 /// It goes on looking all the same, because they may update while it does.
@@ -621,11 +621,6 @@ fn switch(a: &App, to: Option<&Place>, call: Option<&Id>) -> El<App> {
     })
 }
 
-/// The name that a box for the name in a room shows, whether it was typed or is the usual one.
-fn shown(a: &App, typed: &str) -> String {
-    if typed.trim().is_empty() { a.name(ME) } else { typed.to_owned() }
-}
-
 fn nick(a: &App, room: &Id, name: &str, who: &Portrait) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
     let d = dialog(t!("Your name in {name}", name = r.name), 440.0)
@@ -639,10 +634,10 @@ fn nick(a: &App, room: &Id, name: &str, who: &Portrait) -> El<App> {
                 .on(On::Input, |a, c| dlg!(a, Dlg::Nick { name, .. } => name.clone_from(&c.text))),
             |a, _| a.save_nick(false),
         ))
-        .kid(portraits(who, false, &shown(a, name), |a, p| dlg!(a, Dlg::Nick { face, .. } => *face = p)));
+        .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::Nick { face, .. } => *face = p)));
     let left = (!r.nick.is_empty() || r.face.is_some())
         .then(|| btn("g", t!("Use {name}", name = a.name(ME))).click(|a, _| a.save_nick(true)));
-    Foot::new().off(!a.is_name(name)).left(left).ok(d, t!("Save"), |a, _| a.save_nick(false))
+    Foot::new().off(is_blank(name)).left(left).ok(d, t!("Save"), |a, _| a.save_nick(false))
 }
 
 fn fives(code: &str) -> El<App> {

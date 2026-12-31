@@ -209,14 +209,6 @@ impl Live {
         me.name = named(&v.name, true);
         (me.art, me.on) = (art, true);
         color(&v.id).clone_into(&mut me.color);
-        // Whoever opens an invite to start Warble may be asked for a name before this was known.
-        let (own, usual) = (a.own_name(), a.my_face.clone());
-        if first
-            && let (Some(Dlg::JoinAs { name, face, .. }), Some(own)) = (&mut a.dlg, own)
-            && name.is_empty()
-        {
-            (*name, *face) = (own, usual);
-        }
         a.me.note.clone_from(&v.status);
         a.me.clear = match v.until {
             _ if v.status.is_empty() => String::new(),
