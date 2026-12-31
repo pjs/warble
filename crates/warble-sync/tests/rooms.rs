@@ -1903,6 +1903,29 @@ fn whoever_talks_to_the_old_device_for_too_long() {
     }
 }
 
+/// He was gone for long, and she is still waiting. Once he is back, she gives him the same time again.
+#[test]
+fn whoever_talks_to_the_old_device_after_a_long_time() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    w.run(3000);
+    w.cut(0, 1);
+    for i in [0, 1] {
+        w.with(i, |r, cx| r.begin_again(cx)).unwrap();
+    }
+    for _ in 0..2 {
+        w.connect(0, 1);
+        for (i, other) in [(0, 1), (1, 0)] {
+            let d = w.pcs[other].me.device;
+            w.with(i, |r, _| r.knows_former(&d));
+        }
+        w.run(200_000);
+        assert!(!w.with(0, |r, _| r.is_in()));
+        w.cut(0, 1);
+        w.run(700_000);
+        assert!(!w.with(0, |r, _| r.is_in()), "nobody is here to talk to");
+    }
+}
+
 /// Ben missed that Cy was removed, and both have no keys any more. They may begin with new ones, but once Ben hears of the
 /// removal, Cy reads nothing more.
 #[test]

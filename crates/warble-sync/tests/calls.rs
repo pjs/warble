@@ -63,6 +63,7 @@ impl World {
                 from: Since::default(),
                 joined: Since::default(),
                 by: p.id,
+                invite: None,
             };
             list.members.insert(p.id, m);
         }

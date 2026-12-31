@@ -31,7 +31,7 @@ use warble_sync::store::{OpKind, Store};
 use crate::account::{self, Account, Badge, Kept, Secrets};
 use crate::api::{Cmd, DmInfo, Event, InviteInfo, Joining, Linking, Pick};
 use crate::links::{DmLink, RoomLink, answer_print};
-use crate::node::{Jobs, Node, clock, cx, ticks};
+use crate::node::{Jobs, Node, Place, clock, cx, ticks};
 use crate::own::Mine;
 use crate::people::clean;
 use crate::wire::Wire;
@@ -48,6 +48,21 @@ const FIND: Duration = Duration::from_secs(45);
 const REQUESTS: usize = 50;
 /// How many spare contacts each device leaves in a room.
 const SPARES: usize = 3;
+/// How long after someone came or went the devices look whether the room needs new ones, for each person in it. What they
+/// say goes to everyone and stays, so a large room waits until more have come.
+const SPARES_IN: Duration = Duration::from_secs(1);
+/// When everyone knows spare contacts of so many people, the others keep theirs to themselves.
+const ENOUGH: usize = 5;
+/// So many devices look at the same time, and the next ones this much later, when they have heard what the first ones said.
+const TURNS: Duration = Duration::from_secs(4);
+/// Spare contacts from before the keys have changed this often aren't looked at any more.
+const EPOCHS: usize = 16;
+/// For how long the door of an invite stays open that was just used up or turned off.
+const LATE: Duration = Duration::from_secs(600);
+/// How often to look whether that is over.
+const LOOK: Duration = Duration::from_secs(300);
+/// How many doors of invites that are spent stay open after that, for telling whoever still comes with one.
+const SPENT: usize = 3;
 /// How many others an invite names, besides whoever made it.
 const OTHERS: usize = 4;
 /// The most anyone says before they are let in.
@@ -311,11 +326,23 @@ pub struct Doors {
     back: Option<(Instant, u32)>,
     /// Linked members who haven't said anything about a room, by room and device, and when to ask them about it.
     quiet: HashMap<(Hash, Hash), Instant>,
+    /// The invites that have worked since this device started, and since when they don't any more.
+    worked: HashMap<Hash, Option<Instant>>,
+    /// When it was last decided which doors are open.
+    looked: Option<Instant>,
 }
 
 impl Doors {
     pub fn requests(&self) -> impl Iterator<Item = &Letter> {
         self.letters.values()
+    }
+}
+
+impl Place {
+    /// When to look whether the room needs new spare addresses, after someone came or went.
+    pub fn next_spares(&self) -> Instant {
+        let people = u32::try_from(self.room.list().members.len()).unwrap_or(u32::MAX);
+        Instant::now() + SPARES_IN * people.clamp(2, 300)
     }
 }
 
@@ -375,7 +402,9 @@ impl Node {
     }
 
     fn set_doors(&mut self) -> Res {
+        self.doors.looked = Some(Instant::now());
         let mut want: HashMap<[u8; 32], (For, [u8; 32], Option<Hash>, bool)> = HashMap::new();
+        let (mut invites, mut spent) = (vec![], vec![]);
         for (name, k) in self.store.all::<Keys>("invite ")? {
             let live =
                 self.list(&k.room).and_then(|l| l.invites.get(&crate::own::hash(name.rsplit(' ').next()?)?).cloned());
@@ -404,10 +433,31 @@ impl Node {
             if i.off.is_some() && !public && !warble_net::is_address(&set) {
                 continue;
             }
+            if k.contacts.iter().all(|c| c.device != self.me.device) {
+                continue;
+            }
+            // Only the inviter's own door shows where it is.
+            let direct = i.by == self.me.id && i.off.is_none();
+            let id = i.card.id();
+            if !i.is_spent() || self.is_awaited(&k.room, &id) {
+                self.doors.worked.insert(id, None);
+                invites.push((k, direct));
+                continue;
+            }
+            // Whoever used it may not have the answer yet.
+            let since = self.doors.worked.get_mut(&id).map(|t| *t.get_or_insert_with(Instant::now));
+            if since.is_some_and(|t| t.elapsed() < LATE) {
+                invites.push((k, direct));
+            } else {
+                spent.push((i.made, k, direct));
+            }
+        }
+        // Each door costs a connection of its own, all the time. The last few still say that their invite is spent.
+        spent.sort_by_key(|(made, ..)| std::cmp::Reverse(*made));
+        invites.extend(spent.into_iter().take(SPENT).map(|(_, k, direct)| (k, direct)));
+        for (k, direct) in invites {
             for c in k.contacts.iter().filter(|c| c.device == self.me.device) {
                 if let Some(secret) = self.store.get::<[u8; 32]>(&format!("spare {}", hex(&c.address)))? {
-                    // Only the inviter's own door shows where it is.
-                    let direct = i.by == self.me.id && i.off.is_none();
                     want.insert(c.address, (For::Invite, secret, Some(k.room), direct));
                 }
             }
@@ -434,6 +484,16 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// Whether someone has come with an invite who waits to be let in, or who may not know yet that they are in or that
+    /// they were turned away.
+    fn is_awaited(&self, room: &Hash, invite: &Hash) -> bool {
+        let Some(p) = self.places.get(room) else { return false };
+        let l = p.room.list();
+        l.invites.get(invite).is_some_and(|i| i.turned_away)
+            || l.waiting.values().any(|w| w.member.invite == Some(*invite))
+            || l.members.iter().any(|(who, m)| m.invite == Some(*invite) && !p.room.has_keys(who))
     }
 
     fn rules(&self, room: Option<Hash>, direct: bool) -> Rules {
@@ -496,6 +556,9 @@ impl Node {
             self.tell(Event::Linking(Linking::Failed));
             self.dirty.doors = true;
         }
+        if self.doors.looked.is_some_and(|t| t.elapsed() >= LOOK) {
+            self.dirty.doors = true;
+        }
         if self.doors.new_key_due && self.secrets().is_ok() {
             self.doors.new_key_due = false;
             if let Err(e) = self.needs_new_key() {
@@ -516,6 +579,12 @@ impl Node {
         }
         self.look_for_ways_back();
         self.ask_the_silent();
+        let due = |p: &Place| p.spares_due.is_some_and(|t| t <= Instant::now());
+        for id in self.places.iter().filter(|(_, p)| due(p)).map(|(id, _)| *id).collect::<Vec<_>>() {
+            if let Err(e) = self.renew_spares(&id) {
+                warn!("no new spare addresses: {e}");
+            }
+        }
     }
 
     // ---- invites ----
@@ -526,10 +595,44 @@ impl Node {
         if !p.is_room() || !p.room.is_member(&self.me) {
             return Ok(());
         }
-        let left = self.spares(room)?.iter().filter(|c| c.device == self.me.device).count();
-        if left >= 2 {
+        let left = self.spares(room)?.iter().filter(|(c, _)| c.device == self.me.device).count();
+        if left < 2 { self.say_spares(room) } else { Ok(()) }
+    }
+
+    /// Someone came or went. Whoever came doesn't know the spare addresses from before, and those that someone knows who
+    /// went aren't used any more.
+    fn renew_spares(&mut self, room: &Hash) -> Res {
+        let Some(p) = self.places.get_mut(room) else { return Ok(()) };
+        p.spares_due = None;
+        if !p.is_room() || !p.room.is_member(&self.me) {
             return Ok(());
         }
+        let epoch = p.room.epoch().filter(|_| p.room.is_in());
+        let Some(epoch) = epoch.filter(|e| p.room.readers(&self.store, e).is_ok_and(|(safe, all)| safe && all)) else {
+            // The keys have yet to change.
+            p.spares_due = Some(p.next_spares());
+            return Ok(());
+        };
+        let list = p.room.list().clone();
+        let known: Vec<_> = self.spares(room)?.into_iter().filter(|(_, all)| *all).map(|(c, _)| c.device).collect();
+        let people: HashSet<_> = known.iter().filter_map(|d| list.owner_of(d)).collect();
+        let own = known.contains(&self.me.device);
+        if own || people.len() >= ENOUGH {
+            return Ok(());
+        }
+        // If all of them spoke at once, a large room would get many more than it needs.
+        let turn = |d: &Hash| Hash::of("warble spares", &[&epoch.0, &d.0]);
+        let mine = turn(&self.me.device);
+        let first = list.devices().filter(|(d, _)| turn(d) < mine).count() / ENOUGH;
+        let p = self.places.get_mut(room).expect("it was there a moment ago");
+        if first > 0 && p.spares_turn.replace(epoch) != Some(epoch) {
+            p.spares_due = Some(Instant::now() + TURNS * u32::try_from(first).unwrap_or(u32::MAX).min(100));
+            return Ok(());
+        }
+        self.say_spares(room)
+    }
+
+    fn say_spares(&mut self, room: &Hash) -> Res {
         let mut new = vec![];
         for _ in 0..SPARES {
             new.push(self.contact()?);
@@ -545,18 +648,29 @@ impl Node {
         Ok(Contact { device: self.me.device, address })
     }
 
-    /// The spare addresses of a room that no invite has used yet.
-    fn spares(&self, room: &Hash) -> Res<Vec<Contact>> {
+    /// The spare addresses of a room that no invite has used yet and nobody knows who isn't in it any more, each with
+    /// whether everyone knows it who is.
+    fn spares(&self, room: &Hash) -> Res<Vec<(Contact, bool)>> {
         let p = &self.places[room];
-        let (mut all, mut used) = (vec![], HashSet::new());
-        for o in self.store.of_kind(p.room.n, OpKind::Other)? {
+        let (mut all, mut used, mut readers) = (vec![], HashSet::new(), HashMap::new());
+        for o in self.store.of_kind(p.room.n, OpKind::Other)?.into_iter().rev() {
             match o.what {
-                Some(What::Spares(l)) => all.extend(l.into_iter().filter(|c| c.device == o.link.by)),
+                Some(What::Spares(l)) => {
+                    let e = o.link.epoch;
+                    let (safe, known) = match readers.get(&e) {
+                        Some(r) => *r,
+                        None if readers.len() == EPOCHS => continue,
+                        None => *readers.entry(e).or_insert(p.room.readers(&self.store, &e)?),
+                    };
+                    if safe {
+                        all.extend(l.into_iter().filter(|c| c.device == o.link.by).map(|c| (c, known)));
+                    }
+                }
                 Some(What::InviteKeys { contacts, .. }) => used.extend(contacts.into_iter().map(|c| c.address)),
                 _ => {}
             }
         }
-        all.retain(|c| !used.contains(&c.address) && p.room.list().device(&c.device).is_some());
+        all.retain(|(c, _): &(Contact, _)| !used.contains(&c.address) && p.room.list().device(&c.device).is_some());
         Ok(all)
     }
 
@@ -584,11 +698,11 @@ impl Node {
         let mine = k.contacts.first().is_some_and(|c| c.device == self.me.device);
         let named: HashSet<_> = k.contacts.iter().filter_map(|c| list.owner_of(&c.device)).collect();
         let all_here = k.contacts.iter().all(|c| list.device(&c.device).is_some());
-        let is_new = |c: &Contact| list.owner_of(&c.device).is_some_and(|w| !named.contains(&w));
+        let is_new = |(c, _): &(Contact, bool)| list.owner_of(&c.device).is_some_and(|w| !named.contains(&w));
         if !all_here || k.contacts.len() <= OTHERS && self.spares(room).ok()?.iter().any(is_new) {
             return None;
         }
-        (mine && fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
+        (mine && fresh && !i.is_spent()).then_some(l)
     }
 
     /// Makes an invite. Whoever asks again a little later gets the same one.
@@ -608,7 +722,7 @@ impl Node {
         let id = RoomLink::id(&secret);
         let mut contacts = vec![self.contact()?];
         // The others that are named are those who are around the most, one device each.
-        let mut others = self.spares(room)?;
+        let mut others: Vec<_> = self.spares(room)?.into_iter().map(|(c, _)| c).collect();
         others.retain(|c| c.device != self.me.device);
         // Once for each, because links come and go meanwhile.
         others.sort_by_cached_key(|c| (!self.is_near(&c.device), Hash::of("warble pick", &[&id.0, &c.address])));
@@ -766,7 +880,8 @@ impl Node {
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
-        self.tell(Event::Joining(Joining::Looking { room: link.room, name: link.name.clone() }));
+        let looking = Joining::Looking { room: link.room, name: link.name.clone(), asked: self.doors.waits };
+        self.tell(Event::Joining(looking));
         let task = tokio::spawn(async move {
             let me = tokio::task::id();
             let mut wait = 3.0f32;

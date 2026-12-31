@@ -696,6 +696,8 @@ pub enum Joining {
     Looking {
         room: Hash,
         name: String,
+        /// They have asked to come in before, and nobody has decided yet as far as they know.
+        asked: bool,
     },
     /// Someone is there, but their Warble and this one don't understand each other. It goes on looking.
     Strange,

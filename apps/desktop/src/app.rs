@@ -167,6 +167,13 @@ pub struct Waiting {
     pub since: Option<i64>,
     /// Someone is there, but with a version of Warble that doesn't fit this one.
     pub strange: bool,
+    /// When to say that nobody has answered, in seconds of the app's clock.
+    pub late: f64,
+}
+
+impl Waiting {
+    /// For how long an invite is tried before you hear that it may be of no use.
+    pub const PATIENCE: f64 = 30.0;
 }
 
 /// Where an emoji goes once it is picked.
