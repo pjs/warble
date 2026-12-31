@@ -600,13 +600,16 @@ impl Node {
         self.show_bots();
     }
 
-    pub async fn stop_bots(&mut self) {
+    /// Stops all bots. What comes back is done once they have said goodbye and closed their databases.
+    pub async fn stop_bots(&mut self) -> tokio::task::JoinSet<()> {
         if let Some(p) = self.bots.program.take() {
             p.stop().await;
         }
+        let mut all = tokio::task::JoinSet::new();
         for (_, c) in self.bots.running.drain() {
-            c.send(Cmd::Stop);
+            all.spawn_blocking(move || c.close());
         }
+        all
     }
 
     /// Bots in this app go offline with it, so what only they have still waits for someone else.

@@ -657,7 +657,7 @@ impl Node {
                 warn!("something that wasn't sent yet is lost: {e}");
             }
         }
-        self.stop_bots().await;
+        let bots = self.stop_bots().await;
         self.leave_voice();
         let beat = Signal::Beat(Beat { bye: true, time: self.now, ..Beat::default() });
         for id in self.places.keys().copied().collect::<Vec<_>>() {
@@ -669,6 +669,10 @@ impl Node {
         self.stop_relay().await;
         self.net.stop().await;
         self.hub.stop();
+        // Once this is over the program may end, or the same bots may start again.
+        if tokio::time::timeout(Duration::from_secs(3), bots.join_all()).await.is_err() {
+            warn!("a bot takes too long to stop");
+        }
     }
 
     pub fn tell(&self, e: Event) {
