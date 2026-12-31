@@ -165,7 +165,7 @@ impl warble_screen::Line for Out {
         if !self.on.load(Relaxed) {
             return Default::default();
         }
-        self.hub.watched().map(|w| Asked { on: w.on, key: w.key, plays: w.plays })
+        self.hub.watched().map(|w| Asked { on: w.on, key: w.key, plays: w.plays, less: w.less })
     }
 
     fn send(&self, p: Packet) {
