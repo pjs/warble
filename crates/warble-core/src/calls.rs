@@ -242,10 +242,16 @@ impl Node {
         1000 + self.inside(room, call).iter().map(way).max().unwrap_or(0).min(5000)
     }
 
-    /// Whoever has been in a call the longest. Most likely they let it in.
+    /// Whoever has been in a call the longest. Most likely they let it in, so they get what they need for that unasked.
+    /// That is big, and when several people have just started calls at the same moment, some of them give theirs up again.
+    /// So over a slow line they have to ask for it.
     fn first_in(&self, room: &Hash, call: &Hash) -> Option<Hash> {
-        let all = self.voices_with_time(room).into_iter().filter(|(_, v, _)| v.call == *call);
-        all.max_by_key(|(d, _, ago)| (*ago, std::cmp::Reverse(*d))).map(|(d, ..)| d)
+        let all: Vec<_> = self.voices_with_time(room).into_iter().filter(|(_, v, _)| v.call == *call).collect();
+        let new = !all.iter().any(|(_, v, ago)| v.size > 0 && *ago > SETTLED);
+        if new && self.net.links().iter().any(Link::is_public) {
+            return None;
+        }
+        all.into_iter().max_by_key(|(d, v, ago)| (v.size > 0, *ago, std::cmp::Reverse(*d))).map(|(d, ..)| d)
     }
 
     /// Whether a device is gone, even if it never said so in this room.
@@ -648,6 +654,7 @@ impl Node {
                     }
                 }
                 CallOut::Speak => self.hub.speak(),
+                CallOut::There => self.set_routes(),
                 CallOut::Keys { wait, out } => {
                     let Some(m) = &mut self.calls.mine else { continue };
                     if let Some((place, base)) = m.call.media() {
@@ -1027,11 +1034,13 @@ impl Node {
                 let mut all = self.talkers(&r);
                 all.retain(|(_, v)| v.call == call);
                 let person = |d: &Hash| self.known.get(d).map(|k| k.person);
+                let mine = self.calls.mine.as_ref().filter(|m| m.call.id == call);
+                let comes = |d: &Hash| mine.is_some_and(|m| m.call.is_coming(d));
                 let mut f = Fan { call: tag(&call), ..Fan::default() };
                 for (s, t) in &all {
                     let who = person(s).unwrap_or(*s);
                     let mut to = [vec![], vec![], vec![]];
-                    for (d, v) in all.iter().filter(|(d, _)| d != s) {
+                    for (d, v) in all.iter().filter(|(d, _)| d != s && !comes(d)) {
                         let kinds = hears(v, t, &who);
                         to.iter_mut().zip(kinds).filter(|(_, yes)| *yes).for_each(|(l, _)| l.push(*d));
                         if let Some(w) = v.watches.get(&who) {
@@ -1064,7 +1073,7 @@ impl Node {
             }
             let Some((path, far)) = self.path(&m.room, host, &d) else { continue };
             let who = self.known.get(&d).map_or(d, |k| k.person);
-            let to = hears(&v, &own, &self.me.id);
+            let to = if m.call.is_coming(&d) { [false; 3] } else { hears(&v, &own, &self.me.id) };
             let watches = v.watches.get(&self.me.id).filter(|_| own.shows.is_some() && !far);
             routes.push(Route {
                 to: d,

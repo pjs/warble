@@ -100,6 +100,8 @@ pub enum CallOut {
     },
     /// Everyone has the last keys, so this device speaks with them from now on.
     Speak,
+    /// Someone who was let in has the keys now, so voices may go to them.
+    There,
     /// Someone came or went.
     Who,
 }
@@ -217,6 +219,11 @@ pub struct Call {
     busy: i64,
     /// Who doesn't have the last keys yet as far as this device knows, and when it speaks with them in any case.
     waits: Option<(HashSet<Hash>, i64)>,
+    /// Who was let in and hasn't shown yet that they have the keys, and when they are taken to have them in any case. Until
+    /// then a voice would be nothing but noise to them, and on a slow line it would hold up the keys.
+    comes: HashMap<Hash, i64>,
+    /// Who else comes in together with this device.
+    with_me: Vec<Hash>,
     /// The epoch each one was in when they were last heard from.
     where_at: HashMap<Hash, Hash>,
     /// When they said so, by their own clock.
@@ -265,6 +272,8 @@ impl Call {
             soon: None,
             busy: i64::MIN,
             waits: None,
+            comes: HashMap::new(),
+            with_me: vec![],
             where_at: HashMap::new(),
             said: HashMap::new(),
             apart: HashMap::new(),
@@ -365,6 +374,11 @@ impl Call {
     /// Everyone in the call, the one who came first at the front.
     pub fn who(&self) -> &[Hash] {
         &self.order
+    }
+
+    /// Whether a device was let in just now and doesn't have the keys yet.
+    pub fn is_coming(&self, device: &Hash) -> bool {
+        self.comes.contains_key(device)
     }
 
     /// Whether nothing has come from a device for a few seconds.
@@ -522,7 +536,10 @@ impl Call {
                             self.soon = Some((count, until, takes));
                         }
                     }
-                    None if adds.contains(&cx.me.device) => (self.promised, self.alive) = (Some(until), Some(cx.now)),
+                    None if adds.contains(&cx.me.device) => {
+                        (self.promised, self.alive) = (Some(until), Some(cx.now));
+                        self.with_me = adds;
+                    }
                     _ => {}
                 }
             }
@@ -556,6 +573,11 @@ impl Call {
                     return Ok(());
                 }
                 *last = time;
+                // Whoever is further on already has these keys, too.
+                let has = self.group.as_ref().is_some_and(|g| count > g.count()) || self.epochs.contains(&epoch);
+                if has && self.comes.remove(&by).is_some() {
+                    self.out.push(CallOut::There);
+                }
                 if self.order.contains(&by) {
                     self.heard.insert(by, cx.now);
                     self.where_at.insert(by, epoch);
@@ -783,6 +805,15 @@ impl Call {
         let before = self.waits.take().map_or(i64::MAX, |(_, t)| t);
         let wait = on && !behind.is_empty();
         self.waits = wait.then(|| (behind, until.min(before)));
+        // Those who were in here before get it as usual.
+        let with_me = std::mem::take(&mut self.with_me);
+        let late = cx.now + takes + ANSWER + self.patience();
+        for d in new.iter().filter(|d| **d != cx.me.device) {
+            if if on { !self.order.contains(d) } else { with_me.contains(d) } {
+                self.comes.insert(*d, late);
+            }
+        }
+        self.comes.retain(|d, _| new.contains(d));
         self.epochs.push_front(g.epoch());
         self.epochs.truncate(8);
         self.due = None;
@@ -802,6 +833,11 @@ impl Call {
         self.ask_for_missing(cx.now);
         if self.waits.take_if(|(_, t)| *t <= cx.now).is_some() {
             self.out.push(CallOut::Speak);
+        }
+        let n = self.comes.len();
+        self.comes.retain(|_, t| *t > cx.now);
+        if self.comes.len() != n {
+            self.out.push(CallOut::There);
         }
         // Their clock may be set back, so this doesn't count for long.
         self.left.retain(|_, (_, came)| cx.now - *came < LATE);

@@ -269,6 +269,10 @@ struct Peer {
     /// The packages that they were handed: when each was made, when it went, and how often.
     packages: HashMap<Hash, (i64, i64, u32)>,
     behind: Option<i64>,
+    /// Whether they were asked for those commits once more.
+    late: bool,
+    /// Whether they asked for all that they lack, whoever else may be about to send it.
+    asks: bool,
     /// When they were asked for an answer that hasn't come yet.
     echo: Option<i64>,
     /// How many of these questions went, and how many were answered.
@@ -341,6 +345,8 @@ const TURN: i64 = 10_000;
 const OUT_LAG: i64 = 20_000;
 /// How long to gather changes before making a commit.
 const GATHER: i64 = 200;
+/// How long to wait for the request of someone who has just come in.
+const EXPECTED: i64 = 5000;
 /// How long until the others are told again that someone waits for the keys. It gets longer each time.
 const REMIND: i64 = 3000;
 /// Where the names are kept that came along when this device came in.
@@ -352,6 +358,12 @@ const MANY: usize = 1000;
 /// The size of a piece of history, about.
 const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
+/// For how many epochs the keys of signals are kept, how many signals wait for keys that aren't here yet, and how long.
+const LATELY: usize = 3;
+const UNOPENED: usize = 64;
+const WAITS: i64 = 10_000;
+
+type BlipKey = zeroize::Zeroizing<[u8; 32]>;
 /// So many bytes of commits are kept for others, and so many are handed to someone who lacks them. An answer that lets them
 /// in anew is smaller than that.
 const COMMITS: usize = 1 << 20;
@@ -411,6 +423,11 @@ pub struct Room {
     members: Members,
     group: Option<Group>,
     before: Option<Before>,
+    /// The names and keys of the last few epochs, for signals from those who don't have the last change of the keys yet,
+    /// each with the devices that were in it.
+    lately: VecDeque<(Hash, BlipKey, HashSet<Hash>)>,
+    /// Signals from an epoch that this device doesn't have yet, who brought them, and when.
+    unopened: VecDeque<(Hash, Msg, i64)>,
     /// When the current epoch began here.
     entered: i64,
     noted: bool,
@@ -436,6 +453,8 @@ pub struct Room {
     untidy: u32,
     /// Which linked device brought each of the latest changes, and when.
     brought: HashMap<Hash, (Hash, i64)>,
+    /// The same for the latest commits, by the epoch that each leads to.
+    given: HashMap<Hash, (Hash, i64)>,
     /// What this device asked for the keys with, oldest first.
     wishes: Vec<Wish>,
     /// This half of a split room lost, so this device has to be welcomed into the other.
@@ -598,6 +617,8 @@ impl Room {
             members,
             group,
             before: None,
+            lately: VecDeque::new(),
+            unopened: VecDeque::new(),
             entered: cx.now,
             noted: false,
             notes: HashMap::new(),
@@ -612,6 +633,7 @@ impl Room {
             apart: None,
             untidy: TIDY,
             brought: HashMap::new(),
+            given: HashMap::new(),
             wishes: vec![],
             lost: false,
             stuck: None,
@@ -1159,6 +1181,8 @@ impl Room {
             commits: HashMap::new(),
             packages: HashMap::new(),
             behind: None,
+            late: false,
+            asks: false,
             echo: None,
             echoes: (0, 0),
             again: false,
@@ -1446,18 +1470,9 @@ impl Room {
                     }
                 }
             }
-            Msg::Blip { epoch, by, bytes } => {
-                let m = Msg::Blip { epoch, by, bytes };
-                if !self.mark(Hash::of("warble flood", &[&pack(&m)])) || Some(epoch) != self.epoch() {
-                    return Ok(());
-                }
-                let Msg::Blip { bytes, .. } = &m else { return Ok(()) };
-                let Some(k) = self.secret("warble blip") else { return Ok(()) };
-                if let Ok(b) = seal::open(&k, &by.0, bytes)
-                    && self.list().device(&by).is_some()
-                {
-                    self.event(Event::Signal { from: by, bytes: b, signed: false });
-                    self.flood(cx.now, &m, Some(from), by);
+            Msg::Blip { .. } => {
+                if self.mark(Hash::of("warble flood", &[&pack(&m)])) {
+                    self.on_blip(cx, from, m);
                 }
             }
             Msg::History { epoch, bytes } => {
@@ -1475,6 +1490,40 @@ impl Room {
             }
         }
         Ok(())
+    }
+
+    /// Someone said something that isn't saved. While the keys change, not everyone has the same ones, and nobody says it
+    /// again before long. So it also counts with the keys before, and waits for those that are still on their way.
+    fn on_blip(&mut self, cx: Cx, from: Hash, m: Msg) {
+        let Msg::Blip { epoch, by, bytes } = &m else { return };
+        self.note_keys();
+        let Some((_, k, _)) = self.lately.iter().find(|(e, ..)| e == epoch) else {
+            if !self.line.contains(epoch) {
+                self.unopened.push_back((from, m, cx.now));
+                if self.unopened.len() > UNOPENED {
+                    self.unopened.pop_front();
+                }
+            }
+            return;
+        };
+        if let Ok(b) = seal::open(k, &by.0, bytes)
+            && self.list().device(by).is_some()
+        {
+            let by = *by;
+            self.event(Event::Signal { from: by, bytes: b, signed: false });
+            self.flood(cx.now, &m, Some(from), by);
+        }
+    }
+
+    /// Remembers what signals are sealed with right now. When someone is taken out, the keys that they had don't count any
+    /// more.
+    fn note_keys(&mut self) {
+        let Some(epoch) = self.epoch().filter(|e| self.lately.front().is_none_or(|(l, ..)| l != e)) else { return };
+        let (Some(k), Some(g)) = (self.secret("warble blip"), &self.group) else { return };
+        let inside: HashSet<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
+        self.lately.retain(|(e, _, then)| *e != epoch && then.is_subset(&inside));
+        self.lately.push_front((epoch, k, inside));
+        self.lately.truncate(LATELY);
     }
 
     /// Someone else has this device's messages up to here.
@@ -1497,6 +1546,7 @@ impl Room {
         let all = h.first || h.asks;
         let knows_more = h.heads.iter().any(|x| !self.members.has(x));
         let Some(p) = self.peers.get_mut(&from) else { return Ok(()) };
+        p.asks = all;
         // What they have and this device doesn't is on its way from whoever brought it. If it doesn't come, this device
         // asks for it, once.
         if !knows_more {
@@ -1651,7 +1701,15 @@ impl Room {
             commits.reverse();
             // Without all of them, they learn that they have to be welcomed. What went a moment ago may still be on its way.
             let all = commits.len() == i;
+            // Whoever is linked to the one who brought it gets it from there.
+            let soon = 2000 + 3 * self.slowest(cx);
+            self.given.retain(|_, (_, at)| cx.now - *at < soon);
             let p = self.peers.get_mut(&peer).expect("they are here");
+            if !std::mem::take(&mut p.asks) {
+                let elsewhere =
+                    |c: &Commit| self.given.get(&c.to).is_some_and(|(by, _)| *by == peer || hello.links.contains(by));
+                commits.truncate(commits.iter().position(elsewhere).unwrap_or(commits.len()));
+            }
             let long = ON_ITS_WAY + 3 * p.lag(cx.now);
             p.commits.retain(|_, (at, _)| cx.now - *at < long);
             commits.retain(|c| all && !p.commits.contains_key(&c.to));
@@ -1669,11 +1727,16 @@ impl Room {
             let first = p.behind.is_none();
             let since = *p.behind.get_or_insert(cx.now);
             let long = ON_ITS_WAY + 3 * p.lag(cx.now);
+            let late = since > 0 && cx.now - since >= 2000 + 3 * p.lag(cx.now);
             if first {
                 // They may not know, so this tells them which commits to send.
+                p.late = false;
                 self.hello(cx, Some(peer));
+            } else if late && !std::mem::replace(&mut p.late, true) {
+                // They thought that these come from someone else.
+                self.greet(cx, peer, false, false, true);
             }
-            if cx.now - since >= long {
+            if cx.now - since >= long && !self.may_catch_up(cx, &mine) {
                 self.ask_welcome(cx, peer)?;
             }
             return Ok(());
@@ -1681,6 +1744,18 @@ impl Room {
         // The room has split.
         self.tell_notes(cx, peer);
         self.mend(cx, peer, &hello.line)
+    }
+
+    /// Whether someone may still hand over the commits that this device missed. Someone who has just come in themselves
+    /// doesn't have them, but to be welcomed once more costs everyone a change of the keys.
+    fn may_catch_up(&mut self, cx: Cx, mine: &Hash) -> bool {
+        self.peers.values_mut().any(|p| {
+            let further = |h: &Hello| h.line.first() != Some(mine) && h.line.contains(mine);
+            p.hello.as_ref().is_some_and(further) && {
+                let since = *p.behind.get_or_insert(cx.now);
+                cx.now - since < ON_ITS_WAY
+            }
+        })
     }
 
     /// Tells a peer which notes are here if they have others. Each is large, so only the missing ones are worth sending.
@@ -1733,6 +1808,13 @@ impl Room {
         }
         let stale = g.fingerprint() != Some(list.fingerprint());
         (!add.is_empty() || !remove.is_empty() || stale).then_some((add, remove))
+    }
+
+    /// Whether a device is on the list that has no keys and hasn't asked for them yet.
+    fn expects_someone(&self) -> bool {
+        let inside: HashSet<Hash> =
+            self.group.iter().flat_map(|g| g.members()).map(|(_, d)| d).chain(self.packages.keys().copied()).collect();
+        self.peers.keys().any(|d| !inside.contains(d) && self.list().device(d).is_some())
     }
 
     /// Whether a device was let in so often lately that another time would be in vain, too.
@@ -1813,8 +1895,12 @@ impl Room {
                 None => self.due = None,
                 // Another change from here would split the room. What they did is on its way, or this device asks for it.
                 _ if passed => {}
-                Some((add, _)) => {
-                    let since = *self.due.get_or_insert(now + GATHER);
+                Some((add, remove)) => {
+                    let mut since = *self.due.get_or_insert(now + GATHER);
+                    if add.is_empty() && remove.is_empty() && self.expects_someone() {
+                        // One change of the keys does for both, them being on the list and in the group.
+                        since += EXPECTED;
+                    }
                     if let Some(ahead) = self.ahead(cx).filter(|_| now >= since) {
                         // What they do may take a while to get here, and two changes at once are worse than a late one.
                         let lag = 3 * ahead.iter().map(|d| self.peers[d].lag(now)).max().unwrap_or(0);
@@ -1958,6 +2044,12 @@ impl Room {
             p.behind = None;
         }
         self.event(Event::Epoch);
+        self.note_keys();
+        for (from, m, came) in std::mem::take(&mut self.unopened) {
+            if cx.now - came < WAITS {
+                self.on_blip(cx, from, m);
+            }
+        }
     }
 
     /// Says that this device is in this epoch. From now on another change for the epoch before is a split, not a race.
@@ -1993,6 +2085,7 @@ impl Room {
         let Some(mine) = self.epoch().filter(|_| self.is_in()) else { return Ok(()) };
         if c.from == mine {
             if self.apply(cx, &c)? {
+                self.given.insert(c.to, (from, cx.now));
                 self.flood(cx.now, &Msg::Commits(vec![c]), Some(from), from);
                 self.hello(cx, None);
                 self.go_on(cx)?;
@@ -2131,11 +2224,15 @@ impl Room {
         }
         self.wishes.retain(|w| cx.now - w.asked < WISH_LASTS);
         if let Some(w) = self.wishes.last() {
-            // An answer can be on its way for long, and every request costs everyone a change of the keys.
-            let lag = self.peers.get(&w.of).map_or(0, |p| p.lag(cx.now));
+            // An answer can be on its way for long, and every request costs everyone a change of the keys. It may come from
+            // anyone here, behind whatever else they have to send.
+            let lag = self.peers.get(&w.of).map_or(0, |p| p.lag(cx.now)).max(self.slowest(cx).min(OUT_LAG / 3));
             let wait = (10_000 << (self.wishes.len() - 1).min(4)) + 3 * lag;
             // Someone else may do better, so they come first.
             if !w.gone && cx.now < w.asked + wait + if w.of == peer { 1000 } else { 0 } {
+                if self.peers.get(&peer).is_some_and(|p| p.echo.is_none() && cx.now - p.heard >= 1000) {
+                    self.ask_echo(cx, peer);
+                }
                 return Ok(());
             }
         }

@@ -653,3 +653,32 @@ fn nobody_keeps_someone_in_who_was_removed() {
     }
     w.agree(&[0, 1, 2]);
 }
+
+/// To someone who has no keys yet, a voice is only noise that keeps the keys from getting there.
+#[test]
+fn everyone_knows_who_waits_for_the_keys() {
+    let mut w = World::new(5);
+    w.rate = Some(60);
+    w.start(0);
+    w.join(1, 0);
+    w.join(2, 0);
+    w.time_to_agree(&[0, 1, 2]);
+    w.join(3, 0);
+    w.join(4, 1);
+    let mut waited = 0;
+    for _ in 0..500 {
+        w.run(20);
+        for new in [3, 4] {
+            let (d, has) = (w.pcs[new].device, w.calls[new].as_ref().unwrap().is_in());
+            for c in w.calls[..3].iter().flatten().filter(|c| c.who().contains(&d)) {
+                assert!(has || c.is_coming(&d), "a voice goes to someone without keys at {}", w.now);
+                waited += i32::from(!has);
+            }
+        }
+    }
+    assert!(waited > 0);
+    w.agree(&[0, 1, 2, 3, 4]);
+    for c in w.calls.iter().flatten() {
+        assert!(w.pcs.iter().all(|p| !c.is_coming(&p.device)));
+    }
+}

@@ -2189,3 +2189,85 @@ fn a_date_far_ahead_keeps_nothing_from_a_newcomer() {
         assert!((0..3).all(|i| w.texts(i).len() == 7), "{days}");
     }
 }
+
+/// Several people come into a new room one right after the other, through a relay that takes only half a megabit each
+/// second from everyone. What one of them missed is still on its way when the next one says that they don't have it. To
+/// be let in once more would cost all of them a change of the keys.
+#[test]
+fn newcomers_over_a_slow_line_are_let_in_once() {
+    for (n, apart) in [(4, 1500), (5, 0), (5, 700), (5, 1500), (5, 3000), (7, 2000)] {
+        let mut w = World::room(&["Ada"]);
+        w.pcs.extend((1..n).map(|_| Pc::new("Ben")));
+        w.rate = 65_000;
+        let start = w.now;
+        for i in 1..n {
+            w.join(i, 0);
+            for j in 1..i {
+                w.connect(i, j);
+            }
+            w.run(apart);
+        }
+        let key = |w: &World, i: usize| w.pcs[i].room.as_ref().and_then(|r| r.is_in().then(|| r.epoch()).flatten());
+        let mut same = 0;
+        while same < 250 {
+            assert!(w.now - start < 120_000, "{n} of them, {apart} apart: they never have the same keys");
+            w.run(20);
+            let first = key(&w, 0);
+            same = if first.is_some() && (1..n).all(|i| key(&w, i) == first) { same + 1 } else { 0 };
+        }
+        let all: usize = w.bytes.values().map(|(_, b)| b).sum();
+        let welcomes = w.bytes["Welcome"].0;
+        println!("{n} of them, {apart} apart: {} ms, {} kB, {:?}", w.now - start - 5000, all / 1000, w.bytes);
+        assert!(welcomes < n, "{n} of them, {apart} apart: let in {welcomes} times");
+    }
+}
+
+impl World {
+    /// The signals on the line get there now, and everything else half a second later.
+    fn signals_first(&mut self) {
+        for m in &mut self.wire {
+            m.0 = if matches!(m.3, Msg::Blip { .. }) { self.now } else { self.now + 500 };
+        }
+        self.wire.make_contiguous().sort_by_key(|m| m.0);
+    }
+
+    fn signals(&self, i: usize) -> Vec<&[u8]> {
+        let of = |e| if let &Event::Signal { ref bytes, .. } = e { Some(&bytes[..]) } else { None };
+        self.pcs[i].events.iter().filter_map(of).collect()
+    }
+}
+
+/// Who is in voice is said with the room's keys and not said again before long, so it can't get lost when they change.
+#[test]
+fn signals_count_while_the_keys_change() {
+    let mut w = World::room(&["Ada", "Ben", "Cem"]);
+    // Ada has new keys, and what Ben said with the old ones is still on its way.
+    w.with(1, |r, cx| r.signal(cx, b"old keys".to_vec(), false)).unwrap();
+    w.with(0, |r, cx| r.renew(cx)).unwrap();
+    w.run(1000);
+    assert_eq!(w.signals(0), [b"old keys"]);
+    // Ada says something with keys that nobody else has yet.
+    w.with(0, |r, cx| r.renew(cx)).unwrap();
+    w.with(0, |r, cx| r.signal(cx, b"new keys".to_vec(), false)).unwrap();
+    w.signals_first();
+    w.run(300);
+    assert_eq!((w.signals(1), w.signals(2)), (vec![], vec![&b"old keys"[..]]));
+    w.run(1000);
+    for i in [1, 2] {
+        assert_eq!(w.signals(i).last(), Some(&&b"new keys"[..]));
+    }
+}
+
+/// Someone who was taken out still has the old keys, and could speak for everyone with them.
+#[test]
+fn signals_with_the_keys_of_someone_removed_do_not_count() {
+    let mut w = World::room(&["Ada", "Ben", "Cem"]);
+    w.with(1, |r, cx| r.signal(cx, b"from before".to_vec(), false)).unwrap();
+    let late = w.wire.iter().find(|m| m.2 == 0 && matches!(m.3, Msg::Blip { .. })).unwrap().clone();
+    w.wire.retain(|m| !matches!(m.3, Msg::Blip { .. }));
+    w.remove(0, 2);
+    w.run(2000);
+    w.wire.push_front((w.now, late.1, late.2, late.3));
+    w.run(1000);
+    assert!(w.signals(0).is_empty());
+}
