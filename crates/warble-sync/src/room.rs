@@ -345,6 +345,10 @@ const GATHER: i64 = 200;
 const REMIND: i64 = 3000;
 /// Where the names are kept that came along when this device came in.
 const NAMES: &str = "names";
+/// Where it is kept when someone really came in.
+const FAR: &str = "far";
+/// So many of those are enough. Beyond that, only the date counts.
+const MANY: usize = 1000;
 /// The size of a piece of history, about.
 const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
@@ -367,6 +371,37 @@ pub const AHEAD: i64 = 86_400_000;
 /// Whether something was said before its device was removed at that time, whatever the clock of the device made of it.
 fn is_before(list: &List, l: &Link, removed: i64) -> bool {
     list.last.get(&l.by).is_some_and(|(end, at)| *at == removed && l.place < *end)
+}
+
+/// A change, its date, when it came here, and where the chains ended then.
+type Far = (Hash, i64, i64, BTreeMap<Hash, (u64, Hash)>);
+
+/// Whoever lets someone in can give that any date, and until then nobody would hand that person anything. A date that is
+/// further ahead than any clock may be doesn't count, so this notes what was here when the change came.
+fn note_far(
+    cx: Cx,
+    n: i64,
+    new: &[SignedChange],
+    chains: &HashMap<Hash, Chain>,
+    far: &mut HashMap<Hash, (i64, Since)>,
+) -> Result<()> {
+    let lets_in = |a: &Act| matches!(a, Act::Join(_) | Act::LetIn { yes: true, .. } | Act::Bot { .. });
+    let odd: Vec<_> = new
+        .iter()
+        .filter(|c| c.change.time > cx.now + AHEAD + 60 * 60 * 1000 && lets_in(&c.change.act))
+        .take(MANY.saturating_sub(far.len()))
+        .collect();
+    if odd.is_empty() {
+        return Ok(());
+    }
+    let ends: Arc<BTreeMap<_, _>> =
+        Arc::new(chains.iter().filter_map(|(d, c)| Some((*d, (c.end()?, c.top?)))).collect());
+    for c in odd {
+        let since = Since { change: c.id(), ms: cx.now, said: cx.now, ends: ends.clone() };
+        far.insert(c.id(), (c.change.time, since));
+    }
+    let all: Vec<Far> = far.iter().map(|(id, (ms, s))| (*id, *ms, s.ms, (*s.ends).clone())).collect();
+    Ok(cx.store.room_set(n, FAR, &all)?)
 }
 
 pub struct Room {
@@ -426,6 +461,8 @@ pub struct Room {
     /// Devices beside this one that go offline with it, so what they have doesn't count as passed on.
     pub near: HashSet<Hash>,
     was_in: bool,
+    /// When someone was let in, as far as this device can tell, where the change has a date that can't be right.
+    far: HashMap<Hash, (i64, Since)>,
     /// So many of the stored changes come from another version.
     unread: usize,
     /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
@@ -472,14 +509,17 @@ impl Room {
             return Err(RoomError::NotAllowed("there is no such room"));
         }
         let id = members.room();
+        let mut far = HashMap::new();
         let n = cx.store.together(|| -> Result<i64> {
             let n = cx.store.add_room(&id)?;
             for c in &new {
                 cx.store.save_change(n, c)?;
             }
+            note_far(cx, n, &new, &HashMap::new(), &mut far)?;
             Ok(n)
         })?;
         let mut r = Self::with(cx, n, members, None);
+        r.far = far;
         r.was_in = r.is_member(cx.me);
         Ok(r)
     }
@@ -502,6 +542,9 @@ impl Room {
             // On a full disk it is found again the next time.
             let _ = cx.store.save_chain(n, &d, &c);
             r.chains.insert(d, c);
+        }
+        for (id, ms, at, ends) in cx.store.room_get::<Vec<Far>>(n, FAR)?.unwrap_or_default() {
+            r.far.insert(id, (ms, Since { change: id, ms: at, said: at, ends: Arc::new(ends) }));
         }
         r.trust_clock(cx, false)?;
         if let Some(g) = &r.group {
@@ -586,6 +629,7 @@ impl Room {
             said: HashMap::new(),
             near: HashSet::new(),
             was_in: false,
+            far: HashMap::new(),
             unread: 0,
             rests: false,
             out: vec![],
@@ -773,7 +817,7 @@ impl Room {
     pub fn news(&self, me: &Me) -> Vec<Signed<Named>> {
         let l = self.list();
         let Some(my) = l.members.get(&me.id) else { return vec![] };
-        let since = my.joined.ms.max(my.devices.get(&me.device).map_or(0, |d| d.made));
+        let since = self.real(&my.joined).ms.max(my.devices.get(&me.device).map_or(0, |d| d.made));
         let new = |w: &Hash| l.waiting.contains_key(w) || l.members.get(w).is_some_and(|m| m.joined.ms >= since);
         self.unsaid().filter(|(w, _)| **w != me.id && new(w)).map(|(_, p)| p.clone()).collect()
     }
@@ -1479,7 +1523,10 @@ impl Room {
         if new.is_empty() {
             return Ok(false);
         }
-        cx.store.together(|| new.iter().try_for_each(|c| cx.store.save_change(self.n, c)))?;
+        cx.store.together(|| -> Result<()> {
+            new.iter().try_for_each(|c| cx.store.save_change(self.n, c))?;
+            note_far(cx, self.n, &new, &self.chains, &mut self.far)
+        })?;
         if self.unread > 0 {
             self.unread = cx.store.changes(self.n)?.1;
         }
@@ -2493,7 +2540,7 @@ impl Room {
     fn sees(&self, device: Hash) -> Option<Since> {
         let list = self.list();
         let m = list.owner_of(&device).and_then(|p| list.members.get(p))?;
-        Some(if list.is_direct() { Since::default() } else { m.from.clone() })
+        Some(if list.is_direct() { Since::default() } else { self.real(&m.from).clone() })
     }
 
     /// Whether the chain of a device has this at that place, if it can be told from what is here.
@@ -2504,16 +2551,21 @@ impl Room {
         Ok(store.at_place(self.n, device, place + 1)?.map(|(_, l)| l.prev == *hash))
     }
 
+    /// When that was as far as this device can tell, if whoever let them in gave it a date that can't be right.
+    fn real<'a>(&'a self, since: &'a Since) -> &'a Since {
+        self.far.get(&since.change).filter(|(ms, _)| *ms == since.ms).map_or(since, |(_, s)| s)
+    }
+
     /// Whether something was there already when someone came in, although it may be dated later.
     pub fn had(&self, store: &Store, since: &Since, l: &Link) -> bool {
-        since.ends.get(&l.by).is_some_and(|(place, hash)| {
+        self.real(since).ends.get(&l.by).is_some_and(|(place, hash)| {
             l.place <= *place && matches!(self.stands(store, &l.by, *place, hash), Ok(Some(true)))
         })
     }
 
     /// Whether something was said before someone came in.
     pub fn is_before(&self, store: &Store, since: &Since, l: &Link) -> bool {
-        l.at.ms < since.ms || self.had(store, since, l)
+        l.at.ms < self.real(since).ms || self.had(store, since, l)
     }
 
     /// The first place of a chain that is for someone, if there is any yet, and whether nothing before it can be. The
@@ -2778,9 +2830,10 @@ impl Room {
             {
                 let Some(back) = list.owner_of(&device).and_then(|p| list.members.get(p)) else { break };
                 // What it said in between is only a link of its chain, so that what comes after it can follow.
-                between = l.at.ms < back.joined.ms
-                    || self.had(cx.store, &back.joined, l)
-                    || back.joined.ends.get(&device).is_some_and(|(place, hash)| {
+                let joined = self.real(&back.joined);
+                between = l.at.ms < joined.ms
+                    || self.had(cx.store, joined, l)
+                    || joined.ends.get(&device).is_some_and(|(place, hash)| {
                         // It may only just come along.
                         let stands = |x: &Item| x.link.place == *place && x.link.hash() == *hash;
                         l.place <= *place && items.iter().any(stands)

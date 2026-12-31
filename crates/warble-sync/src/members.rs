@@ -314,6 +314,8 @@ pub struct Bot {
 /// The moment from which something is for someone, or new to them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Since {
+    /// The change that set it.
+    pub change: Hash,
     pub ms: i64,
     /// The same by the clock of whoever set it.
     pub said: i64,
@@ -323,8 +325,9 @@ pub struct Since {
 }
 
 impl Since {
-    fn of(c: &Change) -> Self {
+    fn of(h: &Hash, c: &Change) -> Self {
         Self {
+            change: *h,
             ms: c.time,
             said: c.said(),
             ends: Arc::new(c.past.iter().map(|l| (l.device, (l.place, l.hash))).collect()),
@@ -1354,8 +1357,8 @@ impl Members {
                 role,
                 bot: None,
                 devices,
-                from: Since::of(c),
-                joined: Since::of(c),
+                from: Since::of(h, c),
+                joined: Since::of(h, c),
                 by: me,
             };
             let role = if matches!(kind, Kind::Direct(_)) { Role::Member } else { Role::Owner };
@@ -1507,7 +1510,7 @@ impl Members {
             i.used += 1;
             l.asked.insert((who, j.made));
             let (by, open) = (i.by, i.card.history && l.settings.history);
-            let joined = Since::of(c);
+            let joined = Since::of(h, c);
             let from = l.members.get(&by).filter(|_| open).map_or_else(|| joined.clone(), |m| m.from.clone());
             let owner = l.owner == Some(who);
             let member = Member {
@@ -1556,7 +1559,7 @@ impl Members {
                 }
                 let mut m = w.member;
                 let (by, open) = (m.by, m.sees_more());
-                m.joined = Since::of(c);
+                m.joined = Since::of(h, c);
                 if !open {
                     m.from = m.joined.clone();
                 }
@@ -1689,7 +1692,7 @@ impl Members {
                     bot: Some(Bot { owner: me }),
                     devices: BTreeMap::from([(device.what.id(), device.what.clone())]),
                     from: my.from,
-                    joined: Since::of(c),
+                    joined: Since::of(h, c),
                     by: me,
                 };
                 l.members.insert(who, m);

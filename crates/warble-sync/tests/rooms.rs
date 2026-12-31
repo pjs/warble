@@ -2087,3 +2087,69 @@ fn a_removal_doesnt_wait_for_what_someone_makes_up() {
         assert_eq!(w.texts(1), ["without Carol"]);
     }
 }
+
+/// Whoever lets someone in gives that a date far ahead. The others go by when it came, and by what was there then, or
+/// nobody would hand the newcomer anything until that day.
+#[test]
+fn a_date_far_ahead_keeps_nothing_from_a_newcomer() {
+    for days in [2i64, 365] {
+        let mut w = World::room(&["Alice", "Mallory", "Carol"]);
+        w.pcs.push(Pc::new("Bob"));
+        for (i, text) in ["Alice, before", "Mallory, before", "Carol, before"].into_iter().enumerate() {
+            w.say(i, text);
+            w.run(1000);
+        }
+        let (invite, key) = w.invite(1, false);
+        w.run(2000);
+        let room = w.pcs[1].room.as_ref().unwrap().id;
+        let me = &w.pcs[3].me;
+        let said = joining(&room, &invite, &me.id, &me.device, w.now);
+        let j = Joining {
+            person: me.person.clone(),
+            device: me.card.clone(),
+            invite,
+            made: w.now,
+            ticket: key.sign(Use::Join, &said),
+            consent: me.key.sign(Use::Join, &said),
+        };
+        let (alice, mallory) = (w.pcs[0].me.device, w.pcs[1].me.device);
+        let r = w.pcs[1].room.as_ref().unwrap();
+        let c = Change {
+            room,
+            by: mallory,
+            after: r.members().heads(),
+            epoch: r.epoch().unwrap(),
+            time: w.now + days * 86_400_000,
+            ahead: 0,
+            past: vec![],
+            salt: random(),
+            act: Act::Join(Box::new(j)),
+        };
+        let c = SignedChange::new(&w.pcs[1].me.key, c);
+        for (to, from) in [(0, mallory), (1, alice)] {
+            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()]))).unwrap();
+        }
+        w.learn(3, 0);
+        (0..3).for_each(|i| w.connect(3, i));
+        w.run(20_000);
+        w.say(0, "live");
+        w.run(1000);
+        (0..3).for_each(|i| w.cut(3, i));
+        w.run(1000);
+        w.say(0, "Alice, while Bob was away");
+        w.say(2, "Carol, while Bob was away");
+        w.run(1000);
+        // It is still known after everyone has started again.
+        for i in 0..3 {
+            w.with(i, |r, cx| r.read_again(cx)).unwrap();
+        }
+        (0..3).for_each(|i| w.connect(3, i));
+        w.run(30_000);
+        let mut got = w.texts(3);
+        got.sort();
+        assert_eq!(got, ["Alice, while Bob was away", "Carol, while Bob was away", "live"], "{days}");
+        w.say(3, "Bob, too");
+        w.run(1000);
+        assert!((0..3).all(|i| w.texts(i).len() == 7), "{days}");
+    }
+}
