@@ -551,6 +551,7 @@ impl Live {
                     admin: false,
                     since: None,
                     strange: false,
+                    late: a.now + Waiting::PATIENCE,
                 });
             }
             Joining::Strange => {
@@ -566,6 +567,7 @@ impl Live {
                     admin: true,
                     since: Some(since),
                     strange: false,
+                    late: f64::INFINITY,
                 });
                 if here {
                     a.wishes.push(act(App::ask_waiting));

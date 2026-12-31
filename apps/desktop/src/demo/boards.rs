@@ -109,6 +109,7 @@ pub const ALL: &[&str] = &[
     "fresh",
     "join",
     "joinas",
+    "joinlate",
     "waitadm",
     "waitmem",
     "waitlong",
@@ -670,9 +671,18 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.link_wrong = Some("This invite ran out on December 4. Ask Bob for a new one.".into());
             show(a, d);
         }
-        "joinas" | "turnedoff" => {
+        "joinas" | "joinlate" | "turnedoff" => {
             let door = Door { link: INVITE.into(), room: "Thursday squad".into(), by: "Bob".into(), ..Door::default() };
-            let step = if name == "turnedoff" { 2 } else { 0 };
+            let step = ["joinas", "joinlate", "turnedoff"].iter().position(|n| *n == name).unwrap_or_default() as u8;
+            a.waiting = (name == "joinlate").then(|| Waiting {
+                room: "Thursday squad".into(),
+                art: Art::Letter,
+                names: Vec::new(),
+                admin: false,
+                since: None,
+                strange: false,
+                late: 0.0,
+            });
             show(a, Dlg::JoinAs { door, name: "Carol".into(), face: a.my_face.clone(), step });
         }
         "waitadm" | "waitmem" | "waitlong" => {
@@ -684,6 +694,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 admin: name == "waitadm",
                 since: (name == "waitlong").then_some(a.clock - 90_000_000),
                 strange: false,
+                late: f64::INFINITY,
             });
             a.ask_waiting(c);
         }
