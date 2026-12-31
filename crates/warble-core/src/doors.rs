@@ -2176,6 +2176,7 @@ pub fn settle_in(store: &Store, person: Person, s: &Secrets, copy: Vec<u8>) -> R
 }
 
 /// What came of a code.
+#[derive(Serialize, Deserialize)]
 pub enum Found {
     Device(Box<Account>, Box<Secrets>, Welcome),
     Bot(Box<Account>, Box<Secrets>, Box<BotGets>),

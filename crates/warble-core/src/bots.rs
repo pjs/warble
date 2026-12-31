@@ -25,7 +25,7 @@ use warble_sync::store::{Op, Store};
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Command, Event, Linking};
 use crate::doors::Found;
-use crate::node::{Node, clock, cx};
+use crate::node::{Node, OUT, clock, cx};
 use crate::own::Mine;
 use crate::people::clean;
 use crate::program::{Program, Toml, read_toml};
@@ -1075,16 +1075,36 @@ impl Node {
             return;
         }
         let done = found.and_then(|f| {
-            self.next = Some(f);
+            self.store.set(TURNS, &f)?;
+            self.turns = true;
             self.take_out(&self.me.device.clone(), card)
         });
         match done {
             Ok(()) => self.again_soon(),
+            // This person's own list decides, and there is no way back from there. Their other devices tell the rest.
+            Err(e) if self.is_off() => {
+                tracing::warn!("a room doesn't know yet that this device is gone: {e}");
+                self.again_soon();
+            }
             Err(e) => {
                 tracing::debug!("this device doesn't become a bot: {e}");
-                self.next = None;
+                self.turns = false;
+                self.store.unset(TURNS).unwrap_or_else(|e| tracing::warn!("what came of the code stays: {e}"));
                 self.tell(Event::Linking(Linking::Failed));
             }
+        }
+    }
+
+    /// Goes on with becoming a bot if something came between, such as a power cut. If that was before this device left its
+    /// person's list, everything stays as it was.
+    pub fn turn_after_all(&mut self) -> Res {
+        match self.store.get::<Found>(TURNS) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) if self.is_off() => {
+                self.turns = true;
+                self.signed_out()
+            }
+            _ => Ok(self.store.unset(TURNS)?),
         }
     }
 }
@@ -1096,6 +1116,19 @@ impl Record {
             _ => self.person.id().hex(),
         }
     }
+}
+
+/// What this device needs to become a bot, from when the code worked until it is one.
+pub const TURNS: &str = "turns into";
+
+/// Makes this device the bot that it was to become, once nothing of the person is left here.
+pub fn turn(store: &Store) -> Res<bool> {
+    let Some(f) = store.get::<Found>(TURNS)? else { return Ok(false) };
+    store.together(|| {
+        store.clear(OUT)?;
+        f.settle(store)
+    })?;
+    Ok(true)
 }
 
 /// The folder for bots when nobody has picked another one.

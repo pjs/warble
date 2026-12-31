@@ -15,7 +15,8 @@ use warble_sync::members::{Act, Icon, Kind, Reset, Role, Setting, handing, reset
 use warble_sync::room::{Room, RoomError};
 
 use crate::account::{self, Account, Kept, Secrets};
-use crate::api::{Cmd, Event, InviteView, Linking, Opens, Pick, Put, RoomSet, RoomView};
+use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
+use crate::bots::TURNS;
 use crate::node::{End, Leaves, Node, OUT, PAGE, Place, clock, cx};
 use crate::own::{CODE_SAVED, FORMER};
 use crate::people::{by_name, clean};
@@ -523,12 +524,10 @@ impl Node {
             }
             self.leaves = None;
             self.end = Some(End::Again);
-            if self.next.is_some()
+            if self.turns
                 && let Err(e) = self.signed_out()
             {
-                tracing::warn!("this device can't become a bot: {e}");
-                self.next = None;
-                self.tell(Event::Linking(Linking::Failed));
+                tracing::warn!("this device can't become a bot yet: {e}");
             }
         }
     }
@@ -632,13 +631,18 @@ impl Node {
         Ok(())
     }
 
+    /// What stays when this person is signed out.
+    pub fn stays(&self) -> &'static [&'static str] {
+        if self.turns { &["port", TURNS] } else { OUT }
+    }
+
     /// Another device of this person took this one out.
     pub fn signed_out(&mut self) -> Res {
         for id in self.places.keys() {
             tracing::debug!("signed out of {}", id.short());
         }
         let files = self.store.files()?;
-        self.store.clear(OUT)?;
+        self.store.clear(self.stays())?;
         self.end = Some(End::Out);
         // Without the keys nobody can read the files any more, but they needn't lie around either.
         for f in files {

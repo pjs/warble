@@ -22,9 +22,10 @@ use warble_sync::store::Store;
 
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, Linking, PersonView, RoomView, Talker, Tell};
+use crate::bots::TURNS;
 use crate::calls::{Calls, Offer};
 use crate::chat::Flood;
-use crate::doors::{Doors, Found};
+use crate::doors::Doors;
 use crate::files::Files;
 use crate::ladder::Ladder;
 use crate::own::Keeps;
@@ -285,7 +286,7 @@ pub struct Node {
     /// Asks another computer for a bot to run here.
     pub turning: Option<tokio::task::AbortHandle>,
     /// The bot that this device becomes once the person who was signed in here is out.
-    pub next: Option<Found>,
+    pub turns: bool,
     /// What was written in a room that this device is still being let into, and since when each waits.
     pub unsent: Vec<(Instant, Cmd)>,
     ticks: u64,
@@ -316,10 +317,26 @@ async fn serve(
     if let Ok(Some(link)) = store.get("invited") {
         let _ = out.send(Event::Invited(link));
     }
+    let mut signed_in = false;
     loop {
         match Account::load(&store) {
             Ok(Some(_)) => {}
             Ok(None) => {
+                crate::files::clear(&c.dir);
+                match crate::bots::turn(&store) {
+                    Ok(true) => {
+                        if signed_in {
+                            let _ = out.send(Event::Fresh);
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!("this device can't become a bot: {e}");
+                        let _ = store.unset(TURNS);
+                        let _ = (out.send(Event::Fresh), out.send(Event::Linking(Linking::Failed)));
+                    }
+                }
                 if !crate::doors::hall(&c, &store, &mut todo, out).await {
                     break;
                 }
@@ -333,23 +350,26 @@ async fn serve(
         }
         match Node::start(&c, store, out.clone(), hub.clone(), shelf.clone()).await {
             Ok((mut n, incoming, work)) => {
+                signed_in = true;
                 n.serve(incoming, work, &mut todo).await;
+                let over = !matches!(n.end, Some(End::Again | End::Out));
+                // Whoever quits before the bot starts is gone from here all the same.
+                if over
+                    && n.turns
+                    && let Err(e) = n.signed_out()
+                {
+                    warn!("the next start signs this person out: {e}");
+                }
                 n.close().await;
+                let stays = n.stays();
                 store = n.store;
-                if matches!(n.end, Some(End::Out)) || n.next.is_some() {
+                if matches!(n.end, Some(End::Out)) {
                     // Something may have been written since, such as a text that was still in a message box.
-                    if let Err(e) = store.clear(OUT) {
+                    if let Err(e) = store.clear(stays) {
                         warn!("something may be left of who was signed in here: {e}");
                     }
                 }
-                if let Some(f) = n.next {
-                    let _ = out.send(Event::Fresh);
-                    if let Err(e) = f.settle(&store) {
-                        warn!("this device can't become a bot: {e}");
-                        let _ = out.send(Event::Linking(Linking::Failed));
-                    }
-                }
-                if !matches!(n.end, Some(End::Again | End::Out)) {
+                if over {
                     break;
                 }
             }
@@ -514,7 +534,7 @@ impl Node {
             moved_on: false,
             leaves: None,
             turning: None,
-            next: None,
+            turns: false,
             unsent: vec![],
             ticks: 0,
             refused: VecDeque::new(),
@@ -523,6 +543,7 @@ impl Node {
             n.tell(Event::CantOpen(closed));
         }
         n.load_keeps()?;
+        n.turn_after_all()?;
         for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
             n.hub.hush(&who, true);
         }

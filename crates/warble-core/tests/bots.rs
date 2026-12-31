@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::{Pc, link};
-use warble_core::api::{Attach, Linking, MsgView, PersonView, Put};
+use warble_core::api::{Attach, Have, Linking, MsgView, PersonView, Put};
 use warble_core::bots::{Do, MyBot, Tell};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
@@ -509,6 +509,54 @@ fn a_device_becomes_a_bot() {
 
     let mut tower = tower.again();
     tower.until("it stays the bot", |p| p.me.as_ref().is_some_and(|m| m.id == bot));
+}
+
+/// Someone's device is on its way to become a bot when it is turned off or loses its power. It is the bot at the next
+/// start, and nothing of the person is left.
+#[test]
+fn a_device_becomes_a_bot_after_all() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let mut tower = link(&mut alice, "Tower");
+    helper(tower.core.dir());
+    tower.until("the room is there", |p| p.rooms.contains_key(&room));
+    let person = tower.id();
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+    let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    tower.until("the file is here", |p| p.msg(room, "for you").is_some_and(|m| m.files[0].1 == Have::Here));
+    let files = |d: &std::path::Path| std::fs::read_dir(d.join("files")).unwrap().count();
+    assert_eq!(files(&tower.dir), 1);
+
+    alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
+    let code = alice.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    tower.send(Cmd::RunBot(code));
+    alice.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    alice.send(Cmd::Bots(Do::Allow(true)));
+    alice.until("the device is gone", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 1));
+    // What a power cut would leave at this moment.
+    let cut = common::folder("Tower");
+    common::copy(&tower.dir, &cut);
+    assert_eq!(files(&cut), 1);
+    let (name, off) = tower.off();
+    assert_eq!(files(&off), 0, "it was turned off properly");
+
+    let mut tower = Pc::at(&name, cut);
+    tower.until("it is the bot", |p| p.me.as_ref().is_some_and(|m| m.name == "Helper"));
+    assert_ne!(tower.id(), person);
+    assert_eq!(files(&tower.dir), 0);
+    let bot = tower.id();
+    alice.until("it is online", |p| p.people.get(&bot).is_some_and(|b| b.online));
+    let _ = tower.off();
+    let mut tower = Pc::at(&name, off);
+    tower.until("so it is where it was turned off", |p| p.me.as_ref().is_some_and(|m| m.id == bot));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A bot's machine may be the reason for a new identity, so nobody goes there with the old keys afterwards.

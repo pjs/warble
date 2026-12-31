@@ -102,6 +102,19 @@ fn want_name(id: &FileId) -> String {
 /// Pictures that were pasted wait here, each in a folder of its own, until they are sent.
 pub const PASTED: &str = "pasted";
 
+/// Deletes all files, once nobody is signed in any more. Without their keys they are of no use to anyone.
+pub fn clear(dir: &Path) {
+    for f in std::fs::read_dir(folder(dir)).into_iter().flatten().flatten() {
+        let name = f.file_name();
+        let of = name.to_str().and_then(|n| n.split('.').next());
+        if of.is_some_and(|n| id_of(n).is_some())
+            && let Err(e) = std::fs::remove_file(f.path())
+        {
+            tracing::warn!("a file of who was signed in here stays: {e}");
+        }
+    }
+}
+
 fn unsent_name(id: &FileId) -> String {
     format!("unsent {}", HEXLOWER.encode(id))
 }
@@ -518,6 +531,9 @@ impl Node {
     fn stop_file(&mut self, id: &FileId) {
         if let Some(c) = self.files.coming.remove(id) {
             c.task.abort();
+            let _ = std::fs::remove_file(half(&self.dir, id));
+            // It may have been complete just now, and nobody heard of that yet.
+            let _ = std::fs::remove_file(place(&self.dir, id));
         }
         let _ = std::fs::remove_file(half(&self.dir, id));
     }
@@ -610,9 +626,11 @@ impl Node {
             let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
             let task = tokio::spawn(async move {
                 let j = jobs.clone();
+                // What it said last may still wait when it is stopped, and doesn't count then.
+                let me = tokio::task::id();
                 let r = fetch(&dir, &l, &s.file, move |got| {
                     j.run(move |n| {
-                        if let Some(c) = n.files.coming.get_mut(&id) {
+                        if let Some(c) = n.files.coming.get_mut(&id).filter(|c| c.task.id() == me) {
                             c.got = got;
                             n.show_file(&id);
                         }
@@ -620,6 +638,9 @@ impl Node {
                 });
                 let r = r.await;
                 jobs.run(move |n| {
+                    if n.files.coming.get(&id).is_none_or(|c| c.task.id() != me) {
+                        return;
+                    }
                     if let Err(e) = n.file_came(&id, &d, r) {
                         tracing::warn!("a file couldn't be noted: {e}");
                     }
