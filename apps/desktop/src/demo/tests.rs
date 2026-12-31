@@ -1043,3 +1043,31 @@ fn a_word_that_is_still_put_together_stays_where_it_was_begun() {
     assert!(s.click("[aria-label=Emoji]"));
     assert!(s.app.chat(&room).unwrap().draft.ends_with('하'));
 }
+
+#[test]
+fn arrow_keys_go_through_the_emoji() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("main", SIZE, false).unwrap();
+    let at = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        ui.tree.nodes[ui.tree.index(ui.focus.unwrap()).unwrap()].rect.center()
+    };
+    assert!(s.click("[id=composer]"));
+    assert!(s.click("[aria-label=Emoji]"));
+    s.key(press(Key::Down));
+    let first = at(&s);
+    s.key(press(Key::Right));
+    let second = at(&s);
+    assert!(second.x > first.x && (second.y - first.y).abs() < 1.0);
+    // Below them comes the next group, whose rows are longer.
+    s.key(press(Key::Down));
+    let below = at(&s);
+    assert!(below.y > second.y && (below.x - second.x).abs() < 1.0, "{second:?} {below:?}");
+    s.key(press(Key::Up));
+    assert_eq!(at(&s), second);
+    // All of them together are one stop.
+    s.key(press(Key::Tab));
+    s.key(press(Key::Tab));
+    assert_eq!(at(&s), first);
+}

@@ -615,7 +615,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
         Element::new("article", "m")
             .key(m.id.clone())
             .attr("id", format!("m-{}", m.id))
-            .label(format!("{}, {}: {}", name(&m.who), when::short(m.at), format::line(m)))
+            .label(spoken(m, name(&m.who), re.map(|r| name(&r.who))))
             .attr("data-hold", "")
             .attr("tabindex", "0")
             .attr("data-roam", "")
@@ -633,6 +633,27 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
             .kid(inner)
             .kid(bar),
     )
+}
+
+/// A message as a screen reader says it, with what others see around the words.
+fn spoken(m: &Msg, who: String, re: Option<String>) -> String {
+    let mut all = vec![who, when::short(m.at)];
+    all.extend(re.map(|r| t!("in reply to {name}", name = r)));
+    let mut said = format!("{}: {}", all.join(", "), format::line(m));
+    let mut add = |s: String| {
+        said.push_str(", ");
+        said.push_str(&s);
+    };
+    if !m.text.trim().is_empty() && !m.files.is_empty() {
+        add(format::files(m));
+    }
+    if m.edited {
+        add(t!("edited"));
+    }
+    for (e, who) in &m.reactions {
+        add(format!("{} {}", emoji::spoken(e), who.len()));
+    }
+    said
 }
 
 /// The menu of a box for messages. For a word that may be misspelled, it offers what may have been meant.
@@ -764,7 +785,8 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
         .room(chat)
         .and_then(|r| r.emoji.iter().find(|e| !q.is_empty() && e.name.contains(&q)))
         .map(|e| format!(":{}:", e.name));
-    let mut list = div("sc").css("height:252px;margin-top:4px").attr("id", "emoji-list").on(On::Scroll, |a, c| {
+    let list = div("sc").css("height:252px;margin-top:4px").attr("id", "emoji-list").attr("data-grid", "");
+    let mut list = list.on(On::Scroll, |a, c| {
         if c.scroll.y < 300.0 {
             a.emoji_rows += 1;
         }

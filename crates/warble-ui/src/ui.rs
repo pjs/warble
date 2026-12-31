@@ -5,6 +5,7 @@
 //! typing, and hands out shapes to draw.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::css::Sheet;
@@ -1026,7 +1027,11 @@ impl<S> Ui<S> {
             }
             Ask::Blur => self.set_focus(None, false, state, now),
             Ask::Select(id, range) => self.want_select = Some((id, range)),
-            Ask::Step(by) => self.step(by),
+            Ask::Step(by) => {
+                if !self.turn_in_grid(if by < 0 { &Key::Up } else { &Key::Down }, state, now) {
+                    self.step(by);
+                }
+            }
             Ask::Type(t) => self.type_text(&t, state, now),
             Ask::Press(p) => self.event(Event::Press(p), state, now),
             Ask::ScrollTo(id) => {
@@ -1614,7 +1619,7 @@ impl<S> Ui<S> {
                     let cx = Cx { value: (value + by).clamp(min, max), keyboard: true, ..self.cx(now) };
                     self.ring = true;
                     self.tell(i, On::Input, cx, state);
-                } else {
+                } else if !self.turn_in_grid(&p.key, state, now) {
                     self.turn(matches!(p.key, Key::Left | Key::Up), state, now);
                 }
             }
@@ -1638,6 +1643,50 @@ impl<S> Ui<S> {
         if let Some(to) = to.and_then(|to| all.get(to)) {
             self.roam_to(*to, state, now);
         }
+    }
+
+    /// The entries of the grid that this one belongs to, such as all emoji. Tab stops at one of them.
+    fn grid(&self, i: usize) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        let mut at = nodes[i].parent;
+        while at != NONE && nodes[at as usize].attr("data-grid").is_none() {
+            at = nodes[at as usize].parent;
+        }
+        if at == NONE {
+            return vec![];
+        }
+        let all = at as usize + 1..nodes.len();
+        all.take_while(|n| self.is_in(*n, at as usize)).filter(|n| nodes[*n].takes_focus() && nodes[*n].seen).collect()
+    }
+
+    /// Goes to the entry of a grid beside, above or below the one that has the keyboard.
+    fn turn_in_grid(&mut self, key: &Key, state: &mut S, now: f64) -> bool {
+        let Some(i) = self.focus.and_then(|f| self.tree.index(f)) else { return false };
+        let all = self.grid(i);
+        let Some(at) = all.iter().position(|n| *n == i) else { return false };
+        let nodes = &self.tree.nodes;
+        let c = nodes[i].rect.center();
+        let up = *key == Key::Up;
+        let to = match key {
+            Key::Left => at.checked_sub(1).map(|n| all[n]),
+            Key::Right => all.get(at + 1).copied(),
+            _ => {
+                // How far away the row is comes first, then how far to the side.
+                let far = |n: &usize| {
+                    let o = nodes[*n].rect.center();
+                    (if up { c.y - o.y } else { o.y - c.y }, (o.x - c.x).abs())
+                };
+                let there = all.iter().copied().filter(|n| far(n).0 > 1.0);
+                there.min_by(|a, b| {
+                    let (a, b) = (far(a), far(b));
+                    if (a.0 - b.0).abs() > 1.0 { a.0.total_cmp(&b.0) } else { a.1.total_cmp(&b.1) }
+                })
+            }
+        };
+        if let Some(to) = to {
+            self.roam_to(to, state, now);
+        }
+        true
     }
 
     /// The entries of the long list that this one belongs to, such as the messages of a chat. Tab stops at one of them,
@@ -1788,8 +1837,15 @@ impl<S> Ui<S> {
             None if by < 0 => all.len().saturating_sub(1),
             None => 0,
         };
-        if let Some(i) = all.get(next) {
-            self.step_to(*i);
+        // From the field above a grid, it is the first one in there.
+        let nodes = &self.tree.nodes;
+        let grid = |n: &usize| nodes[*n].seen && nodes[*n].attr("data-grid").is_some();
+        let first = || {
+            let g = (0..nodes.len()).rfind(grid).filter(|_| all.is_empty() && by > 0)?;
+            (g + 1..nodes.len()).find(|n| nodes[*n].takes_focus() && self.is_in(*n, g))
+        };
+        if let Some(i) = all.get(next).copied().or_else(first) {
+            self.step_to(i);
         }
     }
 
@@ -1847,8 +1903,16 @@ impl<S> Ui<S> {
         };
         // Of a long list, it is the entry that has the focus, or the last one.
         let mine = self.focus.and_then(|f| self.tree.index(f)).and_then(|i| self.roamed(i));
+        let here = self.focus.and_then(|f| self.tree.index(f));
+        let mut skip = HashSet::new();
+        for g in (0..nodes.len()).filter(|n| nodes[*n].seen && nodes[*n].attr("data-grid").is_some()) {
+            let all = (g + 1..nodes.len()).find(|n| nodes[*n].takes_focus() && self.is_in(*n, g)).map(|n| self.grid(n));
+            let all = all.unwrap_or_default();
+            let stop = here.filter(|h| all.contains(h)).or(all.first().copied());
+            skip.extend(all.into_iter().filter(|n| Some(*n) != stop));
+        }
         let stops = |i: usize| {
-            nodes[i].attr("data-roam").is_none()
+            !skip.contains(&i) && nodes[i].attr("data-roam").is_none()
                 || match mine.filter(|m| nodes[*m].parent == nodes[i].parent) {
                     Some(m) => m == i,
                     None => self.roams(i).last() == Some(&i),

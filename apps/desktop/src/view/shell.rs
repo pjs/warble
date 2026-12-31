@@ -495,7 +495,10 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
     } else {
         t!("Mute")
     };
-    let mic = ib(if muted || bad { "mic-off" } else { "mic" }, label)
+    // That it is pressed says the rest to a screen reader.
+    let said = if bad || a.mics.is_empty() { label.clone() } else { t!("Mute") };
+    let mic = ib(if muted || bad { "mic-off" } else { "mic" }, said)
+        .tip(label)
         .cls_if(muted || bad, "off")
         .cls_if((muted || bad) && a.talking_muted, "heard")
         .attr("aria-pressed", muted.to_string())
@@ -505,15 +508,15 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
             a.items(c, items, Open::default());
         });
     let mic = if bad { mic } else { with_key(a, mic, a.key("Mute")) };
-    let ear =
-        ib(if a.deaf { "headphone-off" } else { "headphones" }, if a.deaf { t!("Undeafen") } else { t!("Deafen") })
-            .cls_if(a.deaf, "off")
-            .attr("aria-pressed", a.deaf.to_string())
-            .click(|a, _| a.toggle_deaf())
-            .menu(|a, c| {
-                let items = device_items(a, false);
-                a.items(c, items, Open::default());
-            });
+    let ear = ib(if a.deaf { "headphone-off" } else { "headphones" }, t!("Deafen"))
+        .tip(if a.deaf { t!("Undeafen") } else { t!("Deafen") })
+        .cls_if(a.deaf, "off")
+        .attr("aria-pressed", a.deaf.to_string())
+        .click(|a, _| a.toggle_deaf())
+        .menu(|a, c| {
+            let items = device_items(a, false);
+            a.items(c, items, Open::default());
+        });
     let ear = with_key(a, ear, a.key("Deafen"));
     let gear = with_key(a, ib("settings", t!("Settings")), "Ctrl+,")
         .cls_if(a.view == View::Settings, "on")
