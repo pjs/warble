@@ -530,6 +530,20 @@ impl Node {
                 _ => {}
             }
         }
+        if list.events[from..].iter().any(|e| {
+            matches!(
+                e.did,
+                Did::Joined { .. }
+                    | Did::Left { .. }
+                    | Did::Removed { .. }
+                    | Did::DeviceGone { .. }
+                    | Did::Reset { .. }
+            )
+        }) {
+            let p = self.places.get_mut(id).expect("it was here a moment ago");
+            let next = p.next_spares();
+            p.spares_due.get_or_insert(next);
+        }
         self.dirty.doors = true;
         self.after_list_for_bots(id)?;
         if self.is_retired(id) {

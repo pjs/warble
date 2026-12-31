@@ -774,6 +774,18 @@ impl Room {
         self.group.as_ref().map(Group::epoch)
     }
 
+    /// Who could read what was said in an epoch: whether nobody could who isn't here any more, and whether everyone could
+    /// who is here now. Of an epoch that isn't known any more, it says neither.
+    pub fn readers(&self, store: &Store, epoch: &Hash) -> Result<(bool, bool)> {
+        let Some(e) = store.epoch(self.n, epoch)? else { return Ok((false, false)) };
+        let (now, then) = (self.list(), self.members.list_at(&e.heads));
+        // Whoever came and went since may have been given what was said before.
+        let was_here = |d: &Hash| self.members.device(d).is_some() && now.device(d).is_none();
+        let mut left = now.last.iter().filter(|(d, _)| was_here(d));
+        let safe = left.all(|(d, end)| then.last.get(d) == Some(end) && then.device(d).is_none());
+        Ok((safe, now.members.keys().all(|w| then.members.contains_key(w))))
+    }
+
     /// The number of times the keys have changed.
     pub fn count(&self) -> u64 {
         self.group.as_ref().map_or(0, Group::count)

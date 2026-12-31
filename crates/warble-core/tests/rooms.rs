@@ -8,8 +8,9 @@ use warble_core::api::{Attach, Have, Joining, Notice, Opens, Pick, RoomSet, Safe
 use warble_core::links::RoomLink;
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
-use warble_sync::log::FileKind;
+use warble_sync::log::{FileKind, What};
 use warble_sync::members::Role;
+use warble_sync::store::{OpKind, Store};
 
 fn two(history: bool) -> (Pc, Pc, Hash) {
     common::log();
@@ -301,15 +302,66 @@ fn whoever_left_turns_no_invite_off() {
     std::thread::sleep(std::time::Duration::from_secs(3));
     let doors = |l: &str| RoomLink::read(l).unwrap().doors.len();
     assert_eq!((doors(&link), doors(&ana.invite(room, false))), (1, 3), "the new one names who has come since");
-    let link = eli.invite(room, false);
-    assert_eq!(doors(&link), 2, "Eli's and Pia's");
+    // Ana was here before him, so it takes a moment until he knows a door of hers, too.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let link = loop {
+        let link = eli.invite(room, false);
+        if doors(&link) == 3 {
+            break link;
+        }
+        assert!(std::time::Instant::now() < end, "it names only {}", doors(&link));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
     std::thread::sleep(std::time::Duration::from_secs(1));
     pia.send(Cmd::LeaveRoom { room, delete: false });
     eli.until("she is out", |p| p.rooms[&room].members.len() == 2);
-    assert_eq!(doors(&eli.invite(room, false)), 1, "a new one doesn't name Pia");
+    // She knows the doors of the others, too, so none of the old ones is left.
+    let [old, new] = [&link, &eli.invite(room, false)].map(|l| RoomLink::read(l).unwrap().doors);
+    assert_eq!(new.iter().filter(|d| old.contains(d)).count(), 0, "a new one doesn't name Pia");
     cem.join(&link);
     pia.send(Cmd::Join { link, name: None });
     pia.until("she is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready && r.members.len() == 4));
+}
+
+/// Every link names others in the room, also those who were there first, but none by a door that someone knows who was
+/// taken out.
+#[test]
+fn links_name_who_is_there() {
+    common::log();
+    let [mut ana, mut eli, mut rem] = ["Ana", "Eli", "Rem"].map(Pc::person);
+    let room = ana.make_room("Lounge");
+    let link = ana.invite(room, false);
+    rem.join(&link);
+    eli.join(&link);
+    let doors = |p: &mut Pc| RoomLink::read(&p.invite(room, false)).unwrap().doors;
+    let names = |p: &mut Pc, all: usize| {
+        let there = (0..60).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            doors(p).len() == all
+        });
+        assert!(there, "{} doesn't name everyone", p.name);
+    };
+    names(&mut eli, 3);
+    names(&mut rem, 3);
+    ana.send(Cmd::Remove { room, who: vec![rem.id()], since: None });
+    for p in [&mut ana, &mut eli] {
+        p.until("he is out", |p| p.rooms[&room].members.len() == 2);
+    }
+    assert_eq!(doors(&mut ana).len(), 1, "he knows every other door so far");
+    names(&mut ana, 2);
+    names(&mut eli, 2);
+    let (_, dir) = rem.off();
+    let store = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    let all = store.rooms().unwrap().into_iter().flat_map(|(n, _)| store.of_kind(n, OpKind::Other).unwrap());
+    let knows: Vec<_> = all
+        .flat_map(|o| match o.what {
+            Some(What::Spares(l) | What::InviteKeys { contacts: l, .. }) => l,
+            _ => vec![],
+        })
+        .map(|c| c.address)
+        .collect();
+    assert!(!knows.is_empty());
+    assert!([&mut ana, &mut eli].into_iter().flat_map(doors).all(|d| !knows.contains(&d)), "he knows a new door");
 }
 
 /// An invite with the history works only once, so it is off as soon as someone has asked with it.
