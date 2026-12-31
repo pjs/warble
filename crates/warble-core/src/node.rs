@@ -893,14 +893,15 @@ impl Node {
     }
 
     fn attach_to(&mut self, room: &Hash, d: &Hash) {
-        if self.net.link(d).is_none() || !self.relevant(room, d) {
-            return;
-        }
+        let Some(link) = self.net.link(d).filter(|_| self.relevant(room, d)) else { return };
         let cx = cx!(self);
         if let Some(p) = self.places.get_mut(room)
             && !p.room.is_linked(d)
         {
             p.room.link_up(cx, *d);
+            if link.is_as_former_device() {
+                p.room.knows_former(d);
+            }
         }
     }
 

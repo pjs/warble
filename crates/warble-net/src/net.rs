@@ -134,6 +134,8 @@ struct Inner {
     conn: Connection,
     dialer: [u8; 32],
     call: Call,
+    /// This device called as the one that it was before.
+    as_former_device: bool,
     /// The other device started it, and nothing that went out before can have opened the way for it.
     unasked: bool,
     run: u64,
@@ -369,6 +371,11 @@ impl Link {
     /// Whether they were called under an old address key and may not know the new one yet.
     pub fn is_former(&self) -> bool {
         self.0.call == Call::Former
+    }
+
+    /// Whether they take this device for the one that it was before.
+    pub fn is_as_former_device(&self) -> bool {
+        self.0.as_former_device
     }
 
     pub fn age(&self) -> Duration {
@@ -1172,7 +1179,8 @@ impl Net {
     }
 
     async fn keep_linked(self, peer: Peer, wake: Arc<Notify>) {
-        let mut wait = 0.0f32;
+        // Until the next call, and the next one beside a link under old keys.
+        let (mut wait, mut before) = (0.0f32, 0.5f32);
         let Ok(id) = PublicKey::from_bytes(&peer.address) else { return };
         // The one with the lower address starts, so that two links at once stay rare.
         if self.0.address > peer.address {
@@ -1181,10 +1189,16 @@ impl Net {
         loop {
             let link = self.link(&peer.device);
             if let Some(l) = link {
-                l.0.conn.closed().await;
-                wait = 0.0;
-                tokio::time::sleep(Duration::from_millis(if self.0.address > peer.address { 1500 } else { 200 })).await;
-                continue;
+                // Over a link under old keys they hear of the new ones, but may not find this device under those. So it goes
+                // on calling, until they let it in as what it is now.
+                let long = if l.is_former() { Duration::from_secs_f32(before) } else { Duration::MAX };
+                if timeout(long, l.0.conn.closed()).await.is_ok() {
+                    (wait, before) = (0.0, 0.5);
+                    let pause = if self.0.address > peer.address { 1500 } else { 200 };
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                    continue;
+                }
+                before = (before * 1.7).min(120.0);
             }
             let at = self.state().hints.get(&peer.address).cloned().unwrap_or_default();
             let addr = EndpointAddr::from_parts(id, at.transports(true));
@@ -1209,7 +1223,7 @@ impl Net {
                 Ok(Err(e)) => debug!("no link yet: {e}"),
                 Err(_) => debug!("no link yet: it took too long"),
             }
-            if self.link(&peer.device).is_none() && self.call_as_before(peer.address).await {
+            if self.link(&peer.device).is_some() || self.call_as_before(peer.address).await {
                 continue;
             }
             wait = (wait * 1.7).clamp(1.0, 120.0);
@@ -1315,6 +1329,7 @@ impl Net {
             conn,
             dialer,
             call,
+            as_former_device: before.is_some(),
             unasked,
             run: theirs.run,
             out,
@@ -1806,6 +1821,30 @@ mod tests {
         b.net.set_peers(vec![a.peer.clone()]);
         relay.allow([a.peer.address, b.peer.address]);
         let (la, lb) = (a.link().await, b.link().await);
+        assert!(!la.is_former() && la.device() == b.peer.device && lb.device() == a.peer.device);
+    }
+
+    /// After a reset, this device calls a friend as the one that it was. As soon as they have heard of the new one, it gets in
+    /// as that. They have no way to find it themselves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_keys_right_after_the_old_ones() {
+        let (mut a, mut b) = (dev().await, dev().await);
+        let secret: [u8; 32] = warble_crypto::random();
+        let key = Arc::new(Key::from_seed(&warble_crypto::hybrid::Seed::new()));
+        let device = Hash(warble_crypto::random());
+        let (ties, address) = (a.peer.ties, crate::address_of(&secret));
+        let was = Peer { device, key: key.public().clone(), address, dial: true, ties };
+        b.net.set_peers(vec![was.clone()]);
+        a.net.set_peers(vec![b.peer.clone()]);
+        let former = Former { address: secret, device: Some((device, key)), ties: b.peer.ties };
+        a.net.set_former(&HashMap::from([(b.peer.device, former)]));
+        let direct = vec![([127, 0, 0, 1], b.net.port()).into()];
+        a.net.hint(&b.peer.device, Here { direct, relays: vec![] });
+        let (la, lb) = (a.link().await, b.link().await);
+        assert!(la.is_as_former_device() && la.device() == b.peer.device && lb.device() == device);
+        // They would let it in, but don't call it. The old one is out, and may still hear so.
+        b.net.set_peers([a.peer.clone(), was].map(|p| Peer { dial: false, ..p }).into());
+        let (la, lb) = timeout(Duration::from_secs(10), async { (a.link().await, b.link().await) }).await.unwrap();
         assert!(!la.is_former() && la.device() == b.peer.device && lb.device() == a.peer.device);
     }
 }
