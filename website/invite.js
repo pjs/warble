@@ -2,7 +2,7 @@
 // Copyright (C) The Warble Contributors
 
 // Shows an invite or a direct message link and hands it to Warble. All of it happens on this computer: the part of the
-// address after the # never reaches a server, this page loads nothing from anywhere else, and it stores nothing.
+// address after the # never reaches a server, and this page loads nothing from anywhere else. Only this tab keeps the link.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -75,12 +75,14 @@ async function arm() {
 }
 
 function show() {
-  const m = /^#(room|dm)\/([\w-]{8,8000})\/?$/.exec(location.hash);
+  // Once it is out of the address, the tab still knows it, so that the page can be loaded again.
+  const hash = location.hash || history.state?.invite || "";
+  const m = /^#(room|dm)\/([\w-]{8,8000})\/?$/.exec(hash);
   if (!m) return;
   const [, kind, code] = m;
-  const link = location.href;
-  // Whoever looks at the screen or the history later doesn't get in with it.
-  history.replaceState(null, "", location.pathname);
+  const link = location.href.split("#")[0] + hash;
+  // Whoever looks at the screen later doesn't get in with it. The browser may still have it in its list of visited pages.
+  history.replaceState({ invite: hash }, "", location.pathname);
   let says = {};
   try {
     says = read(kind, code);
@@ -98,14 +100,15 @@ function show() {
   document.title = `${$("what").textContent} · Warble`;
   const open = `warble://${kind}/${code}`;
   $("open").href = open;
-  $("copy").addEventListener("click", async () => {
+  $("copy").textContent = "Copy it";
+  $("copy").onclick = async () => {
     try {
       await navigator.clipboard.writeText(link);
       $("copy").textContent = "Copied";
     } catch {
       $("copy").textContent = "Copying didn’t work";
     }
-  });
+  };
   $("invite").hidden = false;
   $("home").hidden = true;
 }
