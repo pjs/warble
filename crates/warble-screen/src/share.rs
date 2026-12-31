@@ -535,7 +535,7 @@ impl Work {
                 // The last picture may still be in there, and no other one pushes it out.
                 if let Some(Err(e)) = l.enc.as_mut().map(|e| e.finish()) {
                     tracing::info!("the last picture didn't come: {e}");
-                    l.enc = None;
+                    (l.enc, l.failed) = (None, l.failed + 1);
                 }
                 continue;
             }
