@@ -187,6 +187,7 @@ fn a_bot_that_makes_mistakes() {
     let room = alice.make_room("Lab");
     let code = r#"
 import os
+import time
 from warble import Bot, Error
 
 bot = Bot()
@@ -214,13 +215,14 @@ def wrong(c):
 @bot.command("flood", "Says far too much")
 def flood(c):
     n = 0
+    start = time.monotonic()
     for i in range(150):
         try:
             c.room.say(str(i))
         except Error:
             n += 1
     with open("refused.part", "w") as f:
-        f.write(str(n))
+        f.write(f"{n} {int(time.monotonic() - start) + 1}")
     os.rename("refused.part", "refused")
 
 bot.run()
@@ -235,12 +237,15 @@ bot.run()
     });
     use_it(&alice, room, bot, "try", vec![]);
     alice.reads(room, "7 mistakes");
-    // Ten in ten seconds show, and a hundred may wait.
+    // Ten in ten seconds show, and a hundred may wait. The longer it takes to say all that, the more have shown by then.
     use_it(&alice, room, bot, "flood", vec![]);
     let count = alice.core.dir().join("bots-here/clumsy/refused");
     alice.until("it was stopped", |_| count.exists());
-    let refused: usize = std::fs::read_to_string(count).unwrap().parse().unwrap();
-    assert!((40..60).contains(&refused), "{refused} of 150 were refused");
+    let said = std::fs::read_to_string(count).unwrap();
+    let (refused, took) = said.split_once(' ').unwrap();
+    let (refused, took): (usize, usize) = (refused.parse().unwrap(), took.parse().unwrap());
+    let least = 40usize.saturating_sub(took);
+    assert!((least..60).contains(&refused), "{refused} of 150 were refused in {took} s");
 }
 
 /// A bot can be turned on again right after it was turned off or removed, and goes by the name it got in between.
