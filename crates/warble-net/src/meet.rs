@@ -7,10 +7,11 @@
 //! doesn't know who comes. So they leave a note in the DHT that says where they are, and the door looks for notes and
 //! calls them. Now something has gone out on both sides, and both routers let the other one in.
 //!
-//! The name that a note has in the DHT comes from the key of the door and changes every day. Whoever has the link can
+//! The name that a note has in the DHT comes from what leads to the door and changes every day. Whoever has the link can
 //! work it out, and leave notes, too. But only the door can read them, so people with the same link don't learn each
-//! other's IP address. They don't learn either under which key someone came, or they could call them, too. A door that
-//! shows no address of its own looks for no notes, and nobody leaves any for it.
+//! other's IP address, nor under which key someone came, or they could call them, too. A door that shows no address of its
+//! own looks for no notes, and nobody leaves any for it. Between people with the same link that rests on the key of the
+//! door alone, which is on a curve, because all of them know the word.
 //!
 //! All notes for a door have the same name, and the DHT keeps only the last one. So they are left again and again until
 //! someone is in.
@@ -32,8 +33,8 @@ use tokio::time::timeout;
 use tracing::debug;
 use warble_crypto::{derive, pack, random, seal, unpack};
 
-use crate::DOOR;
 use crate::names::{Names, Pair, put};
+use crate::{DOOR, Lead};
 
 /// How often a door looks for notes while someone may come at any moment, and for how long it goes on like that.
 const OFTEN: Duration = Duration::from_secs(4);
@@ -63,16 +64,18 @@ fn is_good(a: &SocketAddr) -> bool {
 
 /// Where the notes for a door are on a day.
 struct Place {
+    word: [u8; 32],
     key: SigningKey,
     /// Hides that a note is for this door. Whoever has the link knows this.
     cover: [u8; 32],
 }
 
 impl Place {
-    fn new(door: &[u8; 32], day: u64) -> Self {
-        let day = day.to_be_bytes();
-        let key: [u8; 32] = derive(door, &day, "warble notes at a door in the dht");
-        Self { key: SigningKey::from_bytes(&key), cover: derive(door, &day, "warble cover of a note at a door") }
+    fn new(lead: &Lead, day: u64) -> Self {
+        let (all, day) = ([lead.door, lead.word].concat(), day.to_be_bytes());
+        let key: [u8; 32] = derive(&all, &day, "warble notes at a door in the dht");
+        let cover = derive(&all, &day, "warble cover of a note at a door");
+        Self { word: lead.word, key: SigningKey::from_bytes(&key), cover }
     }
 
     fn name(&self) -> [u8; 32] {
@@ -88,7 +91,7 @@ impl Place {
         plain.resize(LENGTH, 0);
         // Everyone with the link sees this key, so it is good for this note and nothing else.
         let once = random();
-        let inner = seal::seal(&Pair::new(&once, door)?.note(), ABOUT, &plain);
+        let inner = seal::seal(&Pair::new(&once, door)?.with(&self.word).note(), ABOUT, &plain);
         let whole = [&crate::address_of(&once)[..], &inner].concat();
         Some(MutableItem::new(&self.key, &seal::seal(&self.cover, ABOUT, &whole), seq, None))
     }
@@ -97,7 +100,7 @@ impl Place {
     fn read(&self, door: &[u8; 32], note: &[u8]) -> Option<([u8; 32], Vec<SocketAddr>)> {
         let whole = seal::open(&self.cover, ABOUT, note).ok()?;
         let (once, inner) = whole.split_first_chunk::<32>()?;
-        let plain = seal::open(&Pair::new(door, once)?.note(), ABOUT, inner).ok()?;
+        let plain = seal::open(&Pair::new(door, once)?.with(&self.word).note(), ABOUT, inner).ok()?;
         let (visitor, rest) = plain.split_first_chunk::<32>()?;
         let (n, rest) = rest.split_first()?;
         let mut at: Vec<SocketAddr> = unpack(rest.get(..usize::from(*n))?).ok()?;
@@ -181,7 +184,7 @@ fn seen_at(answer: &[u8], turn: &[u8; 4]) -> Option<SocketAddrV4> {
 pub(crate) async fn leave_notes(
     names: &Names,
     visitor: &[u8; 32],
-    door: &[u8; 32],
+    lead: &Lead,
     ep: &Endpoint,
     asked: Option<SocketAddrV4>,
 ) {
@@ -197,9 +200,9 @@ pub(crate) async fn leave_notes(
             let mut seen = HashSet::new();
             at.retain(|a| is_good(a) && seen.insert(*a));
             if !at.is_empty() {
-                let place = Place::new(door, day);
+                let place = Place::new(lead, day);
                 seq = (names.now().as_micros() as i64).max(seq + 1);
-                let done = put(&dht, &place.name(), seq, |seq| place.write(visitor, door, seq, &at)).await;
+                let done = put(&dht, &place.name(), seq, |seq| place.write(visitor, &lead.door, seq, &at)).await;
                 debug!("a note at a door: {}", done.is_some());
                 // Two who come at once must not go on taking turns at the same pace.
                 wait = AGAIN + Duration::from_millis(u64::from(random::<1>()[0]) * 6);
@@ -256,6 +259,8 @@ impl Soon {
 pub(crate) struct Lookout {
     pub names: Names,
     pub secret: [u8; 32],
+    /// That of the [`Lead`] to the door.
+    pub word: [u8; 32],
     /// Where the DHT saw the port before the door had it.
     pub asked: Option<SocketAddrV4>,
     /// What the endpoint was told about where others see it.
@@ -264,7 +269,7 @@ pub(crate) struct Lookout {
 
 impl Lookout {
     pub async fn run(self, ep: Endpoint, soon: Soon, to: mpsc::Sender<crate::Event>) {
-        let Self { names, secret, asked, mut told } = self;
+        let Self { names, secret, word, asked, mut told } = self;
         let door = crate::address_of(&secret);
         let port = port(&ep);
         // The last note of each, and who is being called.
@@ -285,7 +290,7 @@ impl Lookout {
                     told = at;
                 }
                 for day in names.today() {
-                    let place = Place::new(&door, day);
+                    let place = Place::new(&Lead { door, word }, day);
                     let Ok(mut all) = dht.get_mutable(&place.name(), None, None).await else { continue };
                     while let Some(i) = all.next().await {
                         let Some((who, at)) = place.read(&secret, i.value()) else { continue };
@@ -345,7 +350,8 @@ mod tests {
     fn only_the_door_reads_a_note() {
         let [door, visitor, other]: [[u8; 32]; 3] = [random(), random(), random()];
         let (key, who) = (crate::address_of(&door), crate::address_of(&visitor));
-        let place = Place::new(&key, 20_000);
+        let lead = Lead { door: key, word: random() };
+        let place = Place::new(&lead, 20_000);
         let at: Vec<SocketAddr> = ["198.51.100.7:4000", "[2001:db8::7]:4001"].map(|a| a.parse().unwrap()).into();
         let note = place.write(&visitor, &key, 5, &at).unwrap();
         assert_eq!(*note.key(), place.name());
@@ -358,7 +364,12 @@ mod tests {
             assert!(!whole.windows(4).any(|w| w == a));
         }
         // Someone without it doesn't even see that two notes are for the same door.
-        assert_ne!(Place::new(&key, 20_001).name(), place.name());
+        assert_ne!(Place::new(&lead, 20_001).name(), place.name());
+        // Nor does someone who knows only the key of the door, or even its other half.
+        let part = Place::new(&Lead { word: random(), ..lead }, 20_000);
+        assert_ne!(part.name(), place.name());
+        assert_eq!(part.read(&door, note.value()), None);
+        assert_eq!(Place { cover: place.cover, ..part }.read(&door, note.value()), None);
         assert!(!note.value().windows(32).any(|w| w == who || w == key));
         // The length says nothing, and more than a few addresses don't get in.
         let much: Vec<SocketAddr> = (0..100).map(|n| ([198, 51, 100, n], 4000).into()).collect();
@@ -373,7 +384,7 @@ mod tests {
     fn a_door_calls_only_what_can_be_someone() {
         let (door, visitor): ([u8; 32], [u8; 32]) = (random(), random());
         let key = crate::address_of(&door);
-        let place = Place::new(&key, 20_000);
+        let place = Place::new(&Lead { door: key, word: random() }, 20_000);
         let bad = ["192.168.1.1:4000", "127.0.0.1:4000", "198.51.100.7:53", "224.0.0.1:4000", "[::ffff:10.0.0.1]:4000"];
         for a in bad.map(|a| a.parse::<SocketAddr>().unwrap()) {
             assert!(!is_good(&a), "{a}");

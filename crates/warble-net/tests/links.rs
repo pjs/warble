@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::time::timeout;
 use warble_crypto::hybrid::{Key, Seed};
 use warble_crypto::{Hash, random};
-use warble_net::{Event, Here, Incoming, MemberRelay, Net, Options, Peer, Talk, Way};
+use warble_net::{Event, Here, Incoming, Lead, MemberRelay, Net, Options, Peer, Talk, Way};
 
 struct Dev {
     net: Net,
@@ -22,7 +22,8 @@ async fn dev() -> Dev {
     let key = Key::from_seed(&Seed::new());
     let device = Hash(random());
     let address = *iroh::SecretKey::from_bytes(&secret).public().as_bytes();
-    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true };
+    let ties = warble_net::Finder::new(&secret, b"").ties(&device, b"", None, false);
+    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, ties };
     let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
     Dev { net, inc, peer }
 }
@@ -190,10 +191,12 @@ async fn a_relay_turns_strangers_away() {
 async fn someone_knocks() {
     let (mut a, b) = (dev().await, dev().await);
     let relay = MemberRelay::start(0).await.unwrap();
-    let secret: [u8; 32] = random();
+    let (secret, word): ([u8; 32], _) = (random(), random());
     let specs = relay.specs([[127, 0, 0, 1].into()]);
-    let direct = a.net.open_door(secret, &[], false, true).await.unwrap();
-    let ask = |n: Net, key, at| async move { n.knock(key, &at, false, true, false, Duration::from_secs(10)).await };
+    let direct = a.net.open_door(secret, word, &[], false, true).await.unwrap();
+    let ask = |n: Net, door, at| async move {
+        n.knock(&Lead { door, word }, &at, false, true, false, Duration::from_secs(10)).await
+    };
     let port = loop {
         if let Some(p) = direct.at().direct.first().map(|a| a.port()) {
             break p;
@@ -211,7 +214,7 @@ async fn someone_knocks() {
     t.end().await;
     direct.close().await;
     // A door that shows no address can be found only through a relay.
-    let hidden = a.net.open_door(secret, &specs, false, false).await.unwrap();
+    let hidden = a.net.open_door(secret, word, &specs, false, false).await.unwrap();
     assert!(hidden.at().direct.is_empty());
     // This one belongs to a member, so it lets in nobody who isn't on its list.
     let is_in = async |most: u64| {

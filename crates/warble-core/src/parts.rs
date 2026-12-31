@@ -474,12 +474,12 @@ pub async fn get(
     let own = g.clone();
     doors.spawn(async move { own.from(0, &mut first).await });
     // One door is enough for a single part.
-    let others = if much > AT_ONCE { &l.doors[..] } else { &[] };
-    for (i, door) in others.iter().copied().enumerate().filter(|(_, d)| *d != at_first) {
+    let others = if much > AT_ONCE { l.leads() } else { vec![] };
+    for (i, door) in others.into_iter().enumerate().filter(|(_, l)| l.door != at_first) {
         let at = if i == 0 { l.here.clone() } else { Here { direct: vec![], relays: l.here.relays.clone() } };
         let (net, jobs, joined, g) = (net.clone(), jobs.clone(), joined.clone(), g.clone());
         doors.spawn(async move {
-            let mut t = net.knock(door, &at, public, true, false, TURN).await?;
+            let mut t = net.knock(&door, &at, public, true, false, TURN).await?;
             let exporter = t.exporter;
             let proof = jobs.ask(move |n| pair::prove(&n.me.key, &exporter, Side::Caller)).await?;
             say(&mut t, &Knock::Parts(Box::new(Shows { invite, device, joined, proof }))).await?;

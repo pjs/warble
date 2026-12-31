@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use warble_crypto::hybrid::{Key, Seed};
 use warble_crypto::{Hash, random};
-use warble_net::{Event, Here, Incoming, MemberRelay, Net, Options, Peer};
+use warble_net::{Event, Here, Incoming, Lead, MemberRelay, Net, Options, Peer};
 
 struct Dev {
     net: Net,
@@ -22,7 +22,8 @@ async fn dev() -> Dev {
     let key = Key::from_seed(&Seed::new());
     let device = Hash(random());
     let address = *iroh::SecretKey::from_bytes(&secret).public().as_bytes();
-    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true };
+    let ties = warble_net::Finder::new(&secret, b"").ties(&device, b"", None, false);
+    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, ties };
     let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
     Dev { net, inc, peer }
 }
@@ -103,15 +104,16 @@ async fn a_long_welcome_through_a_slow_relay() {
     let (mut a, b) = (dev().await, dev().await);
     let relay = MemberRelay::start(0).await.unwrap();
     let specs = relay.specs([[127, 0, 0, 1].into()]);
-    let door = a.net.open_door(random(), &specs, false, false).await.unwrap();
+    let word = random();
+    let door = a.net.open_door(random(), word, &specs, false, false).await.unwrap();
     while !door.is_at_relay() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let (net, key, at) = (b.net.clone(), door.key, Here { direct: vec![], relays: specs });
+    let (net, key, at) = (b.net.clone(), Lead { door: door.key, word }, Here { direct: vec![], relays: specs });
     let all: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
     let want = all.clone();
     let come = tokio::spawn(async move {
-        let mut t = net.knock(key, &at, false, false, false, Duration::from_secs(10)).await.unwrap();
+        let mut t = net.knock(&key, &at, false, false, false, Duration::from_secs(10)).await.unwrap();
         t.say(b"knock").await.unwrap();
         let begun = Instant::now();
         let got = t.hear(1 << 20, Duration::from_secs(5)).await.unwrap();
