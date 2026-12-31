@@ -75,6 +75,11 @@ pub enum Wire {
     },
     /// It is back in one of them.
     Welcome(Box<Welcome>),
+    /// What the other device is to leave its records in the DHT for this one under, next to the address keys. It comes
+    /// with every link.
+    Tag([u8; 32]),
+    /// The other device's tag is stored.
+    HasTag,
 }
 
 /// To everyone in a room, unsaved.

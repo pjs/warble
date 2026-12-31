@@ -20,7 +20,7 @@ fn an_invite_that_is_off_shows_no_address() {
     common::log();
     let rt = Runtime::new().unwrap();
     let _dht = rt.block_on(only_dht());
-    let is_found = |door| rt.block_on(knock_early(door, true, Duration::from_secs(5))).is_ok();
+    let is_found = |door| rt.block_on(knock_early(&door, true, Duration::from_secs(5))).is_ok();
     // It takes a moment until a door is open or shut.
     let turns = |door, yes: bool| {
         (0..12).any(|_| {
@@ -33,7 +33,7 @@ fn an_invite_that_is_off_shows_no_address() {
     let (with, without) = (alice.make_room("With relays"), alice.make_room("Without"));
     alice.send(Cmd::Room { room: without, what: RoomSet::Relays(false) });
     alice.until("it has none", |p| !p.rooms[&without].settings.relays);
-    let doors = [with, without].map(|r| RoomLink::read(&alice.invite(r, false)).unwrap().doors[0]);
+    let doors = [with, without].map(|r| RoomLink::read(&alice.invite(r, false)).unwrap().leads()[0]);
     for d in doors {
         assert!(turns(d, true), "a link that is on leads to her");
     }
@@ -51,7 +51,7 @@ fn an_invite_that_is_off_shows_no_address() {
     let a = alice.off();
     let mut alice = Pc::moved(&a.0, a.1);
     alice.until("she has the rooms", |p| p.rooms.contains_key(&with) && p.rooms.contains_key(&without));
-    let on = RoomLink::read(&alice.invite(without, false)).unwrap().doors[0];
+    let on = RoomLink::read(&alice.invite(without, false)).unwrap().leads()[0];
     assert!(turns(on, true), "a new link leads to her");
     for d in doors {
         assert!(!is_found(d), "a link that is off leads to her again");

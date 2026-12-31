@@ -9,6 +9,7 @@ use warble_crypto::identity::{Master, Person};
 use warble_crypto::mls::MemberKey;
 use warble_crypto::vault::{self, Cost, Locked};
 use warble_crypto::{Hash, pack, random, seal, unpack};
+use warble_net::Finder;
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::room::Me;
 use warble_sync::store::Store;
@@ -110,6 +111,15 @@ pub fn inbox(device: &Seed) -> seal::Box {
     seal::Box::from_seed(warble_crypto::derive(&device.0, b"", "warble inbox"))
 }
 
+/// What a device finds others by in the DHT. Whoever takes its place needs it, too, because others leave their records for
+/// the old device until they know the new one.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Trace {
+    /// The secret half of its address key.
+    pub address: [u8; 32],
+    pub finder: Finder,
+}
+
 /// What a device is called, and what it runs on.
 #[derive(Clone, Debug)]
 pub struct Machine {
@@ -151,6 +161,11 @@ impl Account {
             key,
             card: self.card.clone(),
         })
+    }
+
+    /// What this device finds others by.
+    pub fn trace(&self) -> Trace {
+        Trace { address: self.address, finder: Finder::new(&self.device.0, &self.card.what.inbox) }
     }
 
     pub fn load(store: &Store) -> Res<Option<Self>> {
