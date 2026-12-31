@@ -985,6 +985,11 @@ impl Node {
                 *each.entry(v.call).or_default() += 1;
             }
         }
+        // Whoever is in a call or hosts one has nothing to do with the others.
+        let own = [self.calls.mine.as_ref().map(|m| m.call.id), self.calls.host];
+        if own.iter().any(Option::is_some) {
+            each.retain(|id, _| own.contains(&Some(*id)));
+        }
         let n = each.into_values().max().unwrap_or(0);
         self.calls.over.is_some_and(|t| t.elapsed() < OVER) || n.saturating_sub(1) * VOICES > most
     }

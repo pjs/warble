@@ -17,6 +17,12 @@ use tokio::task::{AbortHandle, JoinSet};
 const BURST: Duration = Duration::from_millis(100);
 /// How much is read at a time.
 const PIECE: usize = 8 << 10;
+/// Whoever takes nothing for this long is gone.
+const STUCK: Duration = Duration::from_secs(10);
+/// The relay says something to each of its guests several times a minute, so this is only silent for others.
+const QUIET: Duration = Duration::from_secs(60);
+/// How many there may be at a time. Each takes three open files, and macOS often allows a program only 256.
+const MOST: usize = if cfg!(target_os = "macos") { 64 } else { 256 };
 
 /// What all connections together may send.
 struct Share {
@@ -70,12 +76,15 @@ impl Gate {
             // They all end with this.
             let mut all = JoinSet::new();
             loop {
+                while all.try_join_next().is_some() {}
+                if all.len() >= MOST {
+                    all.join_next().await;
+                }
                 match outside.accept().await {
                     Ok((c, _)) => _ = all.spawn(pass(c, relay, s.clone())),
                     // There may be too many open files for a moment.
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
-                while all.try_join_next().is_some() {}
             }
         });
         Ok(Self { share, task: task.abort_handle() })
@@ -109,12 +118,12 @@ async fn pass(outside: TcpStream, relay: SocketAddr, share: Arc<Share>) -> io::R
     let goes = async {
         let mut b = vec![0; PIECE];
         loop {
-            let n = back.read(&mut b).await?;
+            let n = tokio::time::timeout(QUIET, back.read(&mut b)).await??;
             if n == 0 {
                 return to.shutdown().await;
             }
             share.take(n).await;
-            to.write_all(&b[..n]).await?;
+            tokio::time::timeout(STUCK, to.write_all(&b[..n])).await??;
         }
     };
     // Whatever the relay ends is over, also if the other side says nothing about it.
