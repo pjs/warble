@@ -1001,9 +1001,15 @@ impl Net {
         if timeout(Duration::from_secs_f32(wait.min(2.0)), wake.notified()).await.is_ok() {
             return true;
         }
+        let mut before = Duration::MAX;
         loop {
             // The clock can be put right, the PC can sleep, and others come and go.
             let left = self.pause(peer, wait, began.elapsed());
+            if left > before {
+                // The moment has just passed, and the other one may still be calling.
+                return false;
+            }
+            before = left;
             if timeout(left.min(GLANCE), wake.notified()).await.is_ok() {
                 return true;
             }

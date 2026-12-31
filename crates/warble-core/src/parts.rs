@@ -129,7 +129,7 @@ pub fn cut(mut w: Welcome) -> Reply {
 
 impl Node {
     /// The room of an invite, if a device is in it that comes with what let it in.
-    fn is_let_in(&mut self, s: &Shows, first: bool) -> Res<Option<Hash>> {
+    fn room_for_parts(&mut self, s: &Shows, first: bool) -> Res<Option<Hash>> {
         let k: Keys = self.store.get(&format!("invite {}", s.invite.hex()))?.ok_or("there is no such invite")?;
         let room = k.room;
         let inside = |n: &Self| n.list(&room).is_some_and(|l| l.members.contains_key(&n.me.id));
@@ -233,7 +233,7 @@ pub async fn serve(t: Talk, jobs: &Jobs, s: Shows) -> Res {
     let room = loop {
         let shows = s.clone();
         let first = std::mem::take(&mut first);
-        if let Some(room) = jobs.ask(move |n| n.is_let_in(&shows, first)).await?? {
+        if let Some(room) = jobs.ask(move |n| n.room_for_parts(&shows, first)).await?? {
             break room;
         }
         if Instant::now() > until {
