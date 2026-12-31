@@ -36,12 +36,25 @@ pub struct Plan {
 /// One frame, and whether it needs none of those before it.
 pub type Made = (bool, Vec<u8>);
 
+/// Takes what became of a picture: when it was taken, whether it had to stand by itself, and the frame, or nothing if the
+/// encoder left it out.
+pub type Later = Box<dyn Fn(u32, bool, Option<Made>) + Send>;
+
 pub trait Encode: Send {
     fn codec(&self) -> u8 {
         H264
     }
     /// Encodes a picture taken at `at` milliseconds. Some encoders give a frame only after the next picture.
     fn encode(&mut self, p: &Picture, key: bool, at: u32) -> Res<Option<Made>>;
+    /// From now on every frame goes to `to` as soon as it is done, on another thread, and `encode` gives nothing back.
+    /// Says whether this encoder can do that.
+    fn hand_over(&mut self, _to: Later) -> bool {
+        false
+    }
+    /// Waits for the frames that still have to be handed over.
+    fn finish(&mut self) -> Res<()> {
+        Ok(())
+    }
     fn rate(&mut self, kbps: u32);
     fn name(&self) -> &'static str;
 }
