@@ -56,6 +56,10 @@ const BIG: usize = 32 << 20;
 const TURN: Duration = Duration::from_secs(15);
 /// How long to wait before looking for a way back into a room once more, at first.
 const BACK: Duration = Duration::from_secs(60);
+/// When the last of the lost rooms came back.
+const ALL_BACK: &str = "all back";
+/// For how long after that the addresses of old devices are kept.
+const KEEPS: i64 = 30 * 86_400_000;
 
 // ---- what is said at a door ----
 
@@ -1131,8 +1135,44 @@ impl Node {
 
     // ---- a device that the others don't know yet ----
 
+    /// Whoever put this device into a room may have been out of it already, without having heard of that. Then what they
+    /// did doesn't count, this device falls off the list again, and it still has to find its way back.
+    fn note_fallen_off(&mut self) -> Res {
+        // A bot runs on one device at a time. One that another took the place of must not come back.
+        if self.account.bot.is_some() {
+            return Ok(());
+        }
+        let (me, card) = (&self.me.id, &self.me.card.what);
+        let mut lost: Vec<Hash> = self.store.get("lost rooms")?.unwrap_or_default();
+        let mut more = vec![];
+        for (id, p) in self.places.iter().filter(|(_, p)| p.kind != Kind::Own) {
+            let l = p.room.list();
+            let fell = l.members.get(me).is_some_and(|m| !m.devices.contains_key(&self.me.device));
+            // If it was taken off, or went when its person did, only another device of theirs brings it back.
+            let went = l.off.contains_key(&self.me.device)
+                || l.last.get(&self.me.device).is_some_and(|(_, at)| *at >= card.made);
+            if fell && !went && !lost.contains(id) {
+                lost.push(*id);
+                more.extend(l.devices().map(|(_, c)| c.clone()));
+            }
+        }
+        if more.is_empty() {
+            return Ok(());
+        }
+        let mut cards: Vec<DeviceCard> = self.store.get("lost cards")?.unwrap_or_default();
+        cards.retain(|c| !more.iter().any(|m| m.id() == c.id()));
+        cards.extend(more);
+        self.store.set("lost cards", &cards)?;
+        self.store.set("lost rooms", &lost)?;
+        self.look_again();
+        Ok(())
+    }
+
     /// Goes to the doors of the members of rooms that don't know this device.
     fn look_for_ways_back(&mut self) {
+        if let Err(e) = self.note_fallen_off() {
+            warn!("rooms that this device fell out of aren't noted: {e}");
+        }
         let rooms = match self.lost_rooms() {
             Ok(r) if !r.is_empty() => r,
             _ => return,
@@ -1192,9 +1232,19 @@ impl Node {
         }
         lost.retain(|r| r != room);
         if lost.is_empty() {
-            self.forget_old_addresses()?;
+            self.store.set(ALL_BACK, &clock())?;
         }
         Ok(self.store.set("lost rooms", &lost)?)
+    }
+
+    /// The addresses of old devices aren't needed any more once everything has been back for a while. Until then, someone
+    /// may still turn up who says that this device was let in by nobody who could.
+    pub fn forget_ways_back(&self) -> Res {
+        if self.store.get::<i64>(ALL_BACK)?.is_some_and(|at| clock() - at > KEEPS) && self.lost_rooms()?.is_empty() {
+            self.forget_old_addresses()?;
+            self.store.unset(ALL_BACK)?;
+        }
+        Ok(())
     }
 
     /// Whether a device belongs to someone who was in one of the lost rooms.
@@ -1228,6 +1278,10 @@ impl Node {
     fn put_back(&mut self, card: &Signed<DeviceCard>, rooms: &[Hash]) -> Vec<Hash> {
         let (who, d) = (card.what.person, card.what.id());
         let mut out = vec![];
+        // Some of the rooms may not have heard yet that it was taken off.
+        if self.is_off(&d) {
+            return out;
+        }
         for id in rooms.iter().take(500) {
             // Someone who was removed is only told so.
             let Some(there) = self.list(id).and_then(|l| Some(l.members.get(&who)?.devices.contains_key(&d))) else {
@@ -1247,10 +1301,7 @@ impl Node {
         if card.what.id() != *d || self.known.get(d).is_none_or(|k| k.person != card.what.person) {
             return;
         }
-        // Direct messages come by themselves once there is a link.
-        let rooms: Vec<Hash> =
-            rooms.iter().filter(|r| self.places.get(r).is_some_and(|p| p.is_room())).copied().collect();
-        for r in self.put_back(card, &rooms) {
+        for r in self.put_back(card, rooms) {
             self.send(d, &Wire::Welcome(Box::new(self.welcome(&r))));
         }
     }
@@ -1263,10 +1314,17 @@ impl Node {
         let lost = self.lost_rooms()?;
         for w in list {
             let Some(id) = w.changes.first().map(SignedChange::id) else { continue };
-            if lost.contains(&id)
-                && let Err(e) = self.enter(&id, w)
-            {
+            if !lost.contains(&id) {
+                continue;
+            }
+            if let Err(e) = self.enter(&id, w) {
                 debug!("a room didn't come back: {e}");
+                continue;
+            }
+            if let Some(who) = self.places.get(&id).and_then(|p| p.with(&self.me.id)) {
+                self.keep_dm(&who)?;
+                self.after_direct(&id, &who)?;
+                self.tell_holder_to(&id)?;
             }
         }
         Ok(())

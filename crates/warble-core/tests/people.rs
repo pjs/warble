@@ -395,16 +395,16 @@ fn every_room_comes_back_with_the_words() {
     for room in [lounge, porch, yard] {
         bob.join(&alice.invite(room, true));
     }
-    carol.join(&alice.invite(den, true));
     // Someone who has left a room doesn't get it back.
     alice.send(Cmd::LeaveRoom { room: yard, delete: true });
     alice.until("she is out", |p| !p.rooms.contains_key(&yard));
     let (words, id) = (words(&mut alice), alice.id());
-    // What friends hold is written anew at most every 30 seconds, but always after the start.
+    // What friends hold is written right after the start, and then at most every 30 seconds. Nothing but Carol's coming
+    // changes it after that.
     let mut alice = alice.again();
-    let friends = [bob.id(), carol.id()];
-    alice.until("her friends are there", |p| friends.iter().all(|f| p.people.get(f).is_some_and(|f| f.online)));
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    carol.join(&alice.invite(den, true));
+    std::thread::sleep(std::time::Duration::from_secs(33));
     drop(alice.off());
 
     let mut new = come_back(&words, id, lounge, &mut bob);
@@ -416,6 +416,49 @@ fn every_room_comes_back_with_the_words() {
         assert_eq!(friend.reads(room, "same me").who, id);
     }
     assert!(!new.rooms.contains_key(&yard));
+}
+
+/// The first friend to answer was removed from one of the rooms while they were away, and doesn't know it. What they do
+/// there doesn't count, so the new device has to find someone else.
+#[test]
+fn back_through_someone_who_was_removed() {
+    common::log();
+    let [mut alice, mut bob, mut mallory] = ["Alice", "Bob", "Mallory"].map(Pc::person);
+    let [lounge, den] = ["Lounge", "Den"].map(|n| alice.make_room(n));
+    mallory.join(&alice.invite(lounge, true));
+    mallory.join(&alice.invite(den, true));
+    bob.join(&alice.invite(den, true));
+    let (words, id, m) = (words(&mut alice), alice.id(), mallory.id());
+    let friends = [bob.id(), m];
+    // What friends hold is written anew at most every 30 seconds, but always after the start.
+    let mut alice = alice.again();
+    alice.until("both are there", |p| friends.iter().all(|f| p.people.get(f).is_some_and(|f| f.online)));
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let mallory = mallory.off();
+    alice.send(Cmd::Remove { room: den, who: vec![m], since: None });
+    bob.until("she is out", |p| p.rooms[&den].members.len() == 2);
+    drop(alice.off());
+    let bob = bob.off();
+
+    let mut mallory = Pc::at(&mallory.0, mallory.1);
+    mallory.until("she has the room", |p| p.rooms.get(&lounge).is_some_and(|r| r.ready));
+    let mut new = come_back(&words, id, lounge, &mut mallory);
+    new.until("the other room is back", |p| p.rooms.contains_key(&den));
+    let mut bob = Pc::at(&bob.0, bob.1);
+    // The next time that everyone is asked can be a minute away.
+    new.within(90, "she hears who is out", |p| p.rooms.get(&den).is_some_and(|r| r.ready && r.members.len() == 2));
+    // For a moment she is on nobody's list, and can't write.
+    for _ in 0..30 {
+        new.say(den, "without her");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        bob.see();
+        if bob.msg(den, "without her").is_some() {
+            break;
+        }
+    }
+    assert_eq!(bob.reads(den, "without her").who, id);
+    mallory.see();
+    assert!(mallory.msg(den, "without her").is_none());
 }
 
 /// A lost PC comes back after its person went on with the recovery code on a new one and took it off the list. The new
