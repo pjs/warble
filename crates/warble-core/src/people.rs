@@ -193,7 +193,7 @@ impl Node {
     /// was heard from, it is known by how much.
     pub fn age(&self, op: &Op) -> i64 {
         let off = self.heard.get(&op.link.by).and_then(|h| h.clock);
-        off.map_or(self.now, |off| clock() + off) - op.link.at.ms
+        off.map_or(self.now, |off| clock() + off) - op.link.said()
     }
 
     /// Looks whether this computer's clock was set to another time since the last look.
@@ -500,9 +500,9 @@ impl Node {
         let list = p.room.list().clone();
         let from = std::mem::replace(&mut p.events, list.events.len()).min(list.events.len());
         let direct = p.is_direct();
-        // While someone's clock is ahead, what happens is dated later than it was. The chat says when it came here.
+        // Whoever did something may have a clock that is ahead. The chat says when it came here.
         let early: Vec<_> =
-            list.events[from..].iter().filter(|e| e.time > self.now).map(|e| (e.id, self.now)).collect();
+            list.events[from..].iter().filter(|e| e.said > self.now).map(|e| (e.id, self.now)).collect();
         if !early.is_empty() {
             let mut all: Vec<(Hash, i64)> = self.store.get(&lines(id))?.unwrap_or_default();
             all.extend(early.into_iter().filter(|(e, _)| !all.iter().any(|(a, _)| a == e)).collect::<Vec<_>>());

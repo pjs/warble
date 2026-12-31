@@ -256,7 +256,7 @@ export interface CommandEvent extends Answerable {
   values: Record<string, any>;
 }
 
-/** Someone answered a question of the bot, or changed their answer. */
+/** Someone answered a question of the bot, changed their answer, or took it back. */
 export interface AnswerEvent {
   /** Where. */
   room: Room;
@@ -264,10 +264,12 @@ export interface AnswerEvent {
   question: string;
   /** Who. */
   by: Person;
-  /** The button they pressed, counted from 0, or nothing if they took it back. */
+  /** The button they pressed, counted from 0, or nothing if they pressed none. */
   button?: number;
   /** What they filled in. */
   values: Record<string, any>;
+  /** They took their answer back if this is false. */
+  on: boolean;
 }
 
 /** Someone fills in a field that suggests something. Answer with `suggest`. */

@@ -235,6 +235,8 @@ pub struct Node {
     read: Option<Instant>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
+    /// Messages that came faster than anyone types, and when each of them shows.
+    pub slowed: Vec<(i64, Hash, Hash)>,
     pub end: Option<End>,
     /// The rooms that still have to begin again, because there was no space on the disk for it.
     pub again: HashSet<Hash>,
@@ -405,6 +407,7 @@ impl Node {
             stale: None,
             read: None,
             next_show: None,
+            slowed: vec![],
             end: None,
             again: HashSet::new(),
             new_key: false,
@@ -625,6 +628,13 @@ impl Node {
         }
     }
 
+    /// Sends something big, which others don't have to wait for.
+    pub fn send_big(&self, to: &Hash, w: &Wire) {
+        if let Some(l) = self.net.link(to) {
+            l.send_big(pack(w));
+        }
+    }
+
     pub fn list(&self, room: &Hash) -> Option<Arc<List>> {
         self.places.get(room).map(|p| p.room.list().clone())
     }
@@ -718,6 +728,9 @@ impl Node {
                 self.dirty.chats.insert(*id);
             }
             room::Event::SetBack => self.needs_new_key()?,
+            room::Event::Apart => {
+                self.dirty.chats.insert(*id);
+            }
         }
         Ok(())
     }
@@ -1043,6 +1056,7 @@ impl Node {
             if self.next_show.is_some() {
                 self.dirty.chats.extend(self.places.keys());
             }
+            self.tell_slowed()?;
             self.next_show = Some(self.store.next_show(self.now)?.unwrap_or(self.now + 5000).min(self.now + 5000));
         }
         // The line that says who has a message appears after two seconds, and goes away by itself.

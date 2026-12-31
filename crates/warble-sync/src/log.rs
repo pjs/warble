@@ -266,6 +266,9 @@ pub struct Link {
     pub prev: Hash,
     pub epoch: Hash,
     pub at: Moment,
+    /// By how much `at` is later than the clock of whoever said it, in milliseconds. It is when someone else's clock was
+    /// ahead, because everything comes after what was there before.
+    pub ahead: u32,
     pub body: Hash,
 }
 
@@ -273,6 +276,24 @@ impl Link {
     pub fn hash(&self) -> Hash {
         Hash::of("warble operation", &[&pack(self)])
     }
+
+    /// When it was said, by the clock of whoever said it. What comes after what goes by `at`.
+    pub fn said(&self) -> i64 {
+        said(self.at.ms, self.ahead)
+    }
+}
+
+/// How far something may be dated after the clock of whoever it is from.
+const PULLED: u32 = 25 * 60 * 60 * 1000;
+
+/// The time on the clock of whoever dated something this far ahead of it.
+pub(crate) fn said(at: i64, ahead: u32) -> i64 {
+    at.saturating_sub(ahead.min(PULLED).into())
+}
+
+/// How far ahead of this clock a date is.
+pub(crate) fn ahead(at: i64, now: i64) -> u32 {
+    at.saturating_sub(now).clamp(0, PULLED.into()).try_into().unwrap_or(0)
 }
 
 /// A body: random bytes, then what it says.
@@ -420,8 +441,9 @@ mod tests {
             let profile = Profile { name: one(), face, nick: true };
             Named { room: h, by: h, at: Moment { ms: 1, tick: 2 }, profile }
         });
-        let link = Link { room: h, by: h, place: 1, prev: h, epoch: h, at: Moment { ms: 1, tick: 2 }, body: h };
-        assert_eq!(Hash::of("form", &[&pack(&all), &pack(&named), &pack(&link)]).short(), "2777b293");
+        let link =
+            Link { room: h, by: h, place: 1, prev: h, epoch: h, at: Moment { ms: 1, tick: 2 }, ahead: 3, body: h };
+        assert_eq!(Hash::of("form", &[&pack(&all), &pack(&named), &pack(&link)]).short(), "d21edecf");
     }
 
     #[test]

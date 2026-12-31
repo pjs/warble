@@ -487,6 +487,8 @@ pub enum Wait {
     Net,
     Anyone,
     Person(Hash),
+    /// Others there have a version of Warble that this one can't share keys with.
+    Versions,
 }
 
 /// Where a file is.
@@ -763,6 +765,13 @@ pub enum Event {
         text: String,
     },
     Told(Told),
+    /// These messages were deleted, so nothing may go on showing what they said.
+    Untold(Vec<Hash>),
+    /// A message says something else now.
+    Retold {
+        msg: Hash,
+        text: String,
+    },
     Found {
         text: String,
         chat: Option<Hash>,

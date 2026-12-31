@@ -886,7 +886,7 @@ impl Node {
             self.talks.heard.pop_front();
         }
         let commands = p.commands.clone();
-        let (at, late) = (op.link.at.ms.min(op.shows), age > LATE);
+        let (at, late) = (op.link.said().min(op.shows), age > LATE);
         let (here, by, id) = (self.chat_of(room).hex(), self.program_person(room, who), op.hash.hex());
         let person = |h: &Hash| member(h).map(|_| self.program_person(room, h));
         let e = match what {
@@ -945,6 +945,7 @@ impl Node {
                         by,
                         button: choice.map(i64::from).filter(|c| (*c as usize) < ask.choices.len()),
                         values,
+                        on: choice.is_some() || !given.is_empty(),
                     }),
                     Err(e) => return self.log_bot(&format!("{} answered, but {e}", by.name)),
                 }

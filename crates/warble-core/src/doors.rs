@@ -54,6 +54,8 @@ const SMALL: usize = 256 << 10;
 const EARLY: usize = 32;
 const BIG: usize = 32 << 20;
 const TURN: Duration = Duration::from_secs(15);
+/// How long to wait before looking for a way back into a room once more, at first.
+const BACK: Duration = Duration::from_secs(60);
 
 // ---- what is said at a door ----
 
@@ -292,7 +294,8 @@ pub struct Doors {
     taking_back: HashMap<Hash, AbortHandle>,
     talks: JoinSet<()>,
     writing: HashMap<Hash, AbortHandle>,
-    back: Option<Instant>,
+    /// When this device last looked for a way back into rooms that don't know it, and how often before that.
+    back: Option<(Instant, u32)>,
 }
 
 impl Doors {
@@ -1038,7 +1041,7 @@ impl Node {
             loop {
                 match knock_on(&net, &jobs, &link, public).await {
                     Ok(true) => return,
-                    Ok(false) => wait = 5.0,
+                    Ok(false) => debug!("there are too many requests already"),
                     Err(e) => debug!("no answer yet: {e}"),
                 }
                 tokio::time::sleep(Duration::from_secs_f32(wait)).await;
@@ -1131,10 +1134,13 @@ impl Node {
     fn look_for_ways_back(&mut self) {
         let Ok(rooms) = self.store.get::<Vec<Hash>>("lost rooms") else { return };
         let Some(rooms) = rooms.filter(|r| !r.is_empty()) else { return };
-        if self.doors.back.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
-            return;
-        }
-        self.doors.back = Some(Instant::now());
+        // Every time, many computers of strangers are asked where those people are, so the pauses grow.
+        let n = match self.doors.back {
+            Some((t, n)) if t.elapsed() < BACK * (1 << n.min(4)) => return,
+            Some((_, n)) => n + 1,
+            None => 0,
+        };
+        self.doors.back = Some((Instant::now(), n));
         let cards: Vec<DeviceCard> = self.store.get("lost cards").ok().flatten().unwrap_or_default();
         let old = self.old_addresses();
         for c in cards {

@@ -9,6 +9,7 @@
 
 mod door;
 mod lan;
+mod line;
 mod names;
 mod net;
 mod place;

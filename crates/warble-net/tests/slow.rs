@@ -45,8 +45,8 @@ fn up(e: Event) -> Option<warble_net::Link> {
     if let Event::Up(l) = e { Some(l) } else { None }
 }
 
-/// A relay that takes less than what is said. Little is heard then, but not half a minute late, and once there is less to
-/// say, everything comes through again.
+/// A relay that takes less than what is said. Some of it is missing then, but what comes isn't late, and once there is
+/// less to say, everything comes through again.
 #[tokio::test(flavor = "multi_thread")]
 async fn through_a_slow_relay() {
     warble_net::pretend::set_slow(16_000);
@@ -92,7 +92,7 @@ async fn through_a_slow_relay() {
         all.iter().filter(|(said, _)| *said > calm + Duration::from_secs(5)).map(|(_, late)| *late).collect();
     let late = last.iter().max().unwrap();
     println!("{} came, the latest after {most:?}, in the end {} after {late:?}", all.len(), last.len());
-    assert!(most < Duration::from_secs(6), "{most:?}");
+    assert!(all.len() > 500 && most < Duration::from_millis(1500), "{} after {most:?}", all.len());
     assert!(last.len() > 100 && *late < Duration::from_millis(300), "{} after {late:?}", last.len());
 }
 

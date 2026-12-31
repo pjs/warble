@@ -251,15 +251,16 @@ Functions for `bot.on` get one of these.
 | `name` | text | Which one. |
 | `values` | values by name | What they filled in. A person is a `Person`, a file is a `File`, and a time is a number. |
 
-**`answer`** Someone answered a question of the bot, or changed their answer.
+**`answer`** Someone answered a question of the bot, changed their answer, or took it back.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
 | `room` | room | Where. |
 | `question` | text | Which one. |
 | `by` | Person | Who. |
-| `button` | number, or nothing | The button they pressed, counted from 0, or nothing if they took it back. |
+| `button` | number, or nothing | The button they pressed, counted from 0, or nothing if they pressed none. |
 | `values` | values by name | What they filled in. |
+| `on` | yes or no | They took their answer back if this is false. |
 
 **`typing`** Someone fills in a field that suggests something. Answer with `suggest`.
 

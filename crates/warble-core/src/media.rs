@@ -346,6 +346,8 @@ struct InCall {
     video: Option<Sender>,
     base: Base,
     place: u32,
+    /// The keys that this device speaks with once everyone has them.
+    next: Option<Base>,
     ears: HashMap<Hash, Ear>,
     watchers: HashMap<Hash, Watcher>,
     /// How many sizes the stream has.
@@ -437,24 +439,24 @@ impl Hub {
         !self.state().fans.is_empty()
     }
 
-    /// The keys of a call: this device's own place in it, and who has the others.
-    pub fn set_call(&self, id: Hash, place: u32, base: Base, at: HashMap<u32, Hash>) {
-        self.keys.lock().expect("nobody panics here").rekey(base.clone(), at.clone(), Instant::now());
+    /// The keys of a call: this device's own place in it, and who has the others. If someone is `out` now, the keys before
+    /// that don't count for long. As long as some don't have these, this device has to `wait` before it speaks with them.
+    pub fn set_call(&self, id: Hash, place: u32, base: Base, at: HashMap<u32, Hash>, wait: bool, out: bool) {
+        self.keys.lock().expect("nobody panics here").rekey(base.clone(), at.clone(), out, Instant::now());
         let mut s = self.state();
         let who: Vec<Hash> = at.values().copied().collect();
         match &mut s.call {
             Some(c) if c.id == id => {
                 c.at = at;
-                if c.place == place {
-                    let all = c.sounds.values_mut().chain(&mut c.video);
-                    all.for_each(|x| {
-                        let _ = x.rekey(base.clone());
-                    });
-                } else {
+                c.next = Some(base.clone());
+                if c.place != place {
                     c.sounds.clear();
                     c.video = None;
+                    (c.base, c.place) = (base, place);
                 }
-                (c.base, c.place) = (base, place);
+                if !wait {
+                    c.speak();
+                }
             }
             c => {
                 *c = Some(InCall {
@@ -468,6 +470,7 @@ impl Hub {
                     video: None,
                     base,
                     place,
+                    next: None,
                     ears: HashMap::new(),
                     watchers: HashMap::new(),
                     sizes: 1,
@@ -481,6 +484,13 @@ impl Hub {
         drop(s);
         if let Some(k) = self.sink() {
             k.call(&who);
+        }
+    }
+
+    /// Everyone has the last keys now.
+    pub fn speak(&self) {
+        if let Some(c) = &mut self.state().call {
+            c.speak();
         }
     }
 
@@ -982,6 +992,15 @@ impl Route {
 }
 
 impl InCall {
+    /// Goes over to the last keys.
+    fn speak(&mut self) {
+        let Some(base) = self.next.take() else { return };
+        for x in self.sounds.values_mut().chain(&mut self.video) {
+            let _ = x.rekey(base.clone());
+        }
+        self.base = base;
+    }
+
     /// The level that the way to someone can carry. Whoever hosts picks it for each of them from all that are sent.
     fn level_for(&self, r: &Route) -> u8 {
         self.levels.get(&r.to).copied().unwrap_or(0)

@@ -74,6 +74,15 @@ struct World {
     busy: Vec<i64>,
     /// How much of each kind was sent.
     bytes: BTreeMap<String, (usize, usize)>,
+    /// What happens to the welcomes that one PC gets.
+    welcomes: Option<(usize, Welcomes)>,
+}
+
+#[derive(Clone, Copy)]
+enum Welcomes {
+    /// It has a version of Warble that reads the member list in another way.
+    ReadApart,
+    Lost,
 }
 
 impl World {
@@ -90,6 +99,7 @@ impl World {
             rate: 0,
             busy: vec![],
             bytes: BTreeMap::new(),
+            welcomes: None,
         };
         let p = &mut w.pcs[0];
         p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START }, Kind::Room).unwrap());
@@ -129,7 +139,15 @@ impl World {
                         self.sent += 1;
                         // Everything crosses the wire as bytes, as it would for real.
                         let b = warble_crypto::pack(&m);
-                        let m = warble_crypto::unpack(&b).unwrap();
+                        let mut m = warble_crypto::unpack(&b).unwrap();
+                        if let (Msg::Welcome { line, .. }, Some((_, how))) =
+                            (&mut m, self.welcomes.filter(|w| w.0 == j))
+                        {
+                            match how {
+                                Welcomes::ReadApart => line[0].1 = vec![self.pcs[i].room.as_ref().unwrap().id],
+                                Welcomes::Lost => continue,
+                            }
+                        }
                         let lag = if self.slow > 0 { (i * 31 + j * 17 + i * j * self.slow) * 97 % 400 } else { 0 };
                         let mut at = self.now + 20 + lag as i64;
                         if let Some(takes) = (b.len() * 1000).checked_div(self.rate) {
@@ -596,7 +614,8 @@ fn nobody_who_is_out_opens_later_changes() {
     let time = w.now;
     let make = |w: &World, i: usize, after: Vec<Hash>, act: Act| {
         let me = &w.pcs[i].me;
-        let c = Change { room, by: me.device, after, epoch: Hash::ZERO, time, past: vec![], salt: random(), act };
+        let c =
+            Change { room, by: me.device, after, epoch: Hash::ZERO, time, ahead: 0, past: vec![], salt: random(), act };
         SignedChange::new(&me.key, c)
     };
     let joins = |w: &World, i: usize, invite: Hash, key: &Single| {
@@ -1021,6 +1040,47 @@ fn a_clock_that_was_wrong_keeps_nobody_from_the_past() {
     w.run(1000);
     for i in [0, 2] {
         assert_eq!(w.texts(i), ["four", "one", "three", "six", "two", "five"]);
+    }
+}
+
+/// Everyone's messages are dated after those of someone whose clock is ahead, but they say when they were written. So
+/// they show the right time also where they arrive much later.
+#[test]
+fn a_wrong_clock_changes_the_time_of_nobody_else() {
+    const HOUR: i64 = 3_600_000;
+    for off in [3, 20, 48] {
+        let mut w = World::room(&["Rhea", "Sol", "Tess"]);
+        w.groups(&[&[0, 1]]);
+        let mut said = vec![];
+        for (i, off, text) in
+            [(0, 0, "one"), (1, off, "two"), (0, 0, "three"), (1, 0, "four"), (0, 0, "five"), (0, 0, "six")]
+        {
+            w.pcs[1].off = off * HOUR;
+            w.say(i, text);
+            said.push((text.to_owned(), w.now));
+            w.run(10 * 60_000);
+        }
+        w.run(2 * HOUR);
+        w.connect(2, 0);
+        w.run(3000);
+        for i in [0, 2] {
+            let p = &w.pcs[i];
+            let all = p.store.after(p.room.as_ref().unwrap().n, (Moment::default(), Hash::ZERO), w.now, 100).unwrap();
+            let mut times = vec![];
+            for o in &all {
+                if let Some(What::Say { text, .. }) = &o.what {
+                    times.push((text.clone(), o.link.said().min(o.shows)));
+                }
+            }
+            for (text, time) in &said {
+                let Some((_, t)) = times.iter().find(|(t, _)| t == text) else {
+                    assert!(text == "two" && off == 48, "{off}: {text} is missing");
+                    continue;
+                };
+                // Whoever comes later can't know by how much Sol's clock was wrong.
+                assert!((t - time).abs() < 5000 || text == "two" && i == 2, "{off}: {text} is off by {}", t - time);
+            }
+        }
     }
 }
 
@@ -1499,7 +1559,7 @@ fn nobody_who_was_removed_stops_a_room() {
         let one = |i| {
             let act = Act::Formats(vec![1]);
             let (after, time) = (heads.clone(), w.now + i);
-            Change { room, by: me.device, after, epoch: Hash::ZERO, time, past: vec![], salt: random(), act }
+            Change { room, by: me.device, after, epoch: Hash::ZERO, time, ahead: 0, past: vec![], salt: random(), act }
         };
         (0..n).map(|i| SignedChange::new(&me.key, one(i))).collect()
     };
@@ -1560,6 +1620,7 @@ fn nobody_takes_the_device_of_another() {
                 after: after.clone(),
                 epoch: Hash::ZERO,
                 time: w.now,
+                ahead: 0,
                 past: vec![],
                 salt: random(),
                 act: Act::Device(Box::new(card)),
@@ -1748,6 +1809,89 @@ fn a_slow_relay_lets_many_in_at_once() {
     let took = (w.now - from) / 1000;
     assert!(took < 60, "{took} s");
     w.agree(&[0, 1, 2, 3, 4, 5]);
+}
+
+/// The keys changed so often that handing over all the changes would be more than letting someone in anew. Nobody keeps
+/// them all either.
+#[test]
+fn whoever_is_far_behind_is_let_in_anew() {
+    let mut w = World::room(&["Alice", "Bob", "Carol"]);
+    w.groups(&[&[0, 1]]);
+    let mut epochs = vec![];
+    for i in 0..60 {
+        w.with(i % 2, |r, cx| r.renew(cx)).unwrap();
+        w.run(200);
+        epochs.push(w.pcs[0].room.as_ref().unwrap().epoch().unwrap());
+    }
+    w.say(0, "a lot has changed");
+    w.run(2000);
+    w.sent = 0;
+    (w.rate, w.busy) = (10_000_000, vec![w.now; 3]);
+    w.groups(&[&[0, 1, 2]]);
+    w.run(20_000);
+    w.agree_on(&[0, 1, 2], &["a lot has changed"]);
+    let sent: usize = w.bytes.values().map(|b| b.1).sum();
+    assert!(sent < 1_000_000, "{sent} bytes: {:?}", w.bytes);
+    let kept = |w: &World| {
+        let p = &w.pcs[0];
+        let n = p.room.as_ref().unwrap().n;
+        let all = epochs.iter().filter_map(|e| p.store.epoch(n, e).unwrap()?.commit);
+        all.map(|b| b.len()).sum::<usize>()
+    };
+    let all = kept(&w);
+    assert!((300_000..1_800_000).contains(&all), "{all} bytes of old changes");
+}
+
+/// A device that can't come in asks again and again. The keys change for everyone each time, so that has to become rare.
+fn can_not_come_in(how: Welcomes) {
+    let mut w = World::room(&["Alice", "Bob", "Carol", "Dave"]);
+    w.groups(&[&[0, 1, 2]]);
+    for i in 0..50 {
+        w.with(i % 3, |r, cx| r.renew(cx)).unwrap();
+        w.run(200);
+    }
+    w.welcomes = Some((3, how));
+    w.groups(&[&[0, 1, 2, 3]]);
+    let (mut epoch, mut changes) = (None, 0);
+    let mut run = |w: &mut World, minutes: i64| {
+        changes = 0;
+        for _ in 0..minutes * 60 {
+            w.run(1000);
+            let e = w.pcs[0].room.as_ref().unwrap().epoch();
+            changes += usize::from(e != epoch);
+            epoch = e;
+        }
+        changes
+    };
+    let (first, later) = (run(&mut w, 30), run(&mut w, 30));
+    assert!(first <= 9 && later <= 3, "the keys changed {first} times in half an hour, then {later} times");
+    w.agree(&[0, 1, 2]);
+    let [r, other] = [3, 0].map(|i| w.pcs[i].room.as_ref().unwrap());
+    assert_ne!(r.epoch(), other.epoch());
+    let apart = r.is_apart();
+    assert_eq!(apart, matches!(how, Welcomes::ReadApart));
+    assert_eq!(w.saw(3, &Event::Apart), apart);
+    // Dave updates Warble, or the others do.
+    w.welcomes = None;
+    w.groups(&[&[0, 1, 2]]);
+    if apart {
+        let p = &mut w.pcs[3];
+        let (n, id) = (p.room.as_ref().unwrap().n, p.room.as_ref().unwrap().id);
+        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now }, n, id).unwrap());
+    }
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(80_000);
+    w.agree(&[0, 1, 2, 3]);
+}
+
+#[test]
+fn whoever_reads_the_list_apart_changes_the_keys_rarely() {
+    can_not_come_in(Welcomes::ReadApart);
+}
+
+#[test]
+fn whoever_never_gets_an_answer_changes_the_keys_rarely() {
+    can_not_come_in(Welcomes::Lost);
 }
 
 /// The answer to someone who asks for the keys can come long after they asked anew, and has to count.

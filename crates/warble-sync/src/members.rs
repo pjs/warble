@@ -21,7 +21,7 @@ use warble_crypto::identity::{Person, RecoverySignature};
 use warble_crypto::{Hash, bytes, pack, random};
 
 use crate::cards::{BotCard, DeviceCard, DeviceGone, Signed, check_device};
-use crate::log::{FileRef, Link};
+use crate::log::{FileRef, Link, ahead, said};
 
 /// The room formats that this version speaks, oldest first. A format covers the encryption of a room and how voices are
 /// packed, so everyone in a room has to use the same one. Every version speaks at least the first.
@@ -267,6 +267,8 @@ pub struct Change {
     /// The epoch the room was in.
     pub epoch: Hash,
     pub time: i64,
+    /// By how much `time` is later than the clock of the device, in milliseconds, because someone else's was ahead.
+    pub ahead: u32,
     /// How far the chains go that hold something dated later than this, for a change that lets someone in. All of that
     /// was said before, by someone whose clock was ahead, and the dates alone would give it to the newcomer.
     pub past: Vec<(Hash, u64)>,
@@ -279,6 +281,13 @@ pub struct Change {
 pub struct SignedChange {
     pub change: Arc<Change>,
     pub sig: Signature,
+}
+
+impl Change {
+    /// When it was made, by the clock of the device that made it.
+    pub fn said(&self) -> i64 {
+        said(self.time, self.ahead)
+    }
 }
 
 impl SignedChange {
@@ -448,6 +457,8 @@ pub enum Did {
 pub struct Event {
     pub id: Hash,
     pub time: i64,
+    /// When it was, by the clock of the device that did it.
+    pub said: i64,
     pub did: Did,
 }
 
@@ -631,6 +642,7 @@ impl Members {
             after: vec![],
             epoch: Hash::ZERO,
             time,
+            ahead: 0,
             past: vec![],
             salt: random(),
             act,
@@ -698,21 +710,21 @@ impl Members {
 
     /// Makes a change that comes after everything known here. It still has to be [added](Members::add).
     pub fn change(&self, key: &Key, by: Hash, epoch: Hash, now: i64, act: Act) -> SignedChange {
-        self.change_at(key, by, epoch, self.stamp(now), vec![], act)
+        self.change_at(key, by, epoch, (self.stamp(now), now), vec![], act)
     }
 
-    /// The same, with its date and what is in the [past](Change::past) of whoever it lets in.
+    /// The same, with its date, the clock of this device and what is in the [past](Change::past) of whoever it lets in.
     pub(crate) fn change_at(
         &self,
         key: &Key,
         by: Hash,
         epoch: Hash,
-        time: i64,
+        (time, now): (i64, i64),
         past: Vec<(Hash, u64)>,
         act: Act,
     ) -> SignedChange {
-        let after = self.latest(&by);
-        SignedChange::new(key, Change { room: self.room(), by, after, epoch, time, past, salt: random(), act })
+        let (after, ahead) = (self.latest(&by), ahead(time, now));
+        SignedChange::new(key, Change { room: self.room(), by, after, epoch, time, ahead, past, salt: random(), act })
     }
 
     /// The heads, or as many of them as a change may name. A device's own come first, then those of whoever has the most
@@ -746,6 +758,7 @@ impl Members {
             after: self.latest(by),
             epoch: Hash::ZERO,
             time: self.stamp(now),
+            ahead: 0,
             past: vec![],
             salt: [0; 16],
             act: act.clone(),
@@ -1285,10 +1298,10 @@ impl Members {
                 {
                     removals.push((h, who.clone()));
                 }
-                list.events.extend(did.map(|did| Event { id: h, time: c.time, did }));
+                list.events.extend(did.map(|did| Event { id: h, time: c.time, said: c.said(), did }));
                 counts = !dropped.contains(&h) && (was_in || is_in(&list));
             } else if let Some(did) = self.overruled(&list, c) {
-                list.events.push(Event { id: h, time: c.time, did });
+                list.events.push(Event { id: h, time: c.time, said: c.said(), did });
             }
             list.vain += usize::from(!counts);
             for n in next.remove(&h).unwrap_or_default() {
@@ -2437,11 +2450,12 @@ pub(crate) mod tests {
             after: vec![h],
             epoch: h,
             time: 5,
+            ahead: 3,
             past: vec![(h, 5)],
             salt: [1; 16],
             act: Act::Leave,
         };
-        assert_eq!(pack(&SignedChange::new(&key, change)).len(), 4993);
+        assert_eq!(pack(&SignedChange::new(&key, change)).len(), 4994);
     }
 
     #[test]

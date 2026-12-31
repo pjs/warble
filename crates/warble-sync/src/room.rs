@@ -25,7 +25,7 @@ use warble_crypto::mls::{self, Group, MemberKey, Ticket};
 use warble_crypto::{Hash, media, pack, seal, unpack};
 
 use crate::cards::{DeviceCard, Signed};
-use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, body_hash, read_body, sign, write_body};
+use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
 use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, PAST, Role, SignedChange, Since};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 
@@ -233,6 +233,8 @@ pub enum Event {
     Clash(Hash),
     /// The others have newer messages by this very device, so its disk was set back.
     SetBack,
+    /// The others can't let this device in, see [`Room::is_apart`].
+    Apart,
 }
 
 #[derive(Clone, Debug)]
@@ -341,6 +343,19 @@ const NAMES: &str = "names";
 /// The size of a piece of history, about.
 const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
+/// So many bytes of commits are kept for others, and so many are handed to someone who lacks them. An answer that lets them
+/// in anew is smaller than that.
+const COMMITS: usize = 1 << 20;
+const HANDED: usize = 300_000;
+/// After this many changes of the keys, those that nobody needs any more are cleared away.
+const TIDY: u32 = 20;
+/// So many times in this long a device is let in at once when it asks. After that it takes longer each time, because the
+/// keys change for everyone, and something must be wrong with it.
+const ANSWERS: usize = 5;
+const ANSWERS_IN: i64 = 60 * 60 * 1000;
+/// When another device reads the member list in another way than this one, asking it again is in vain. It is tried again
+/// after this long, and less often each time.
+const APART: i64 = 60_000;
 /// A message from further ahead than this waits until its day comes.
 pub const AHEAD: i64 = 86_400_000;
 
@@ -372,6 +387,13 @@ pub struct Room {
     welcomed: HashMap<Hash, i64>,
     /// Until when a welcome may still be on its way to each device, and how often it was welcomed without coming in.
     on_its_way: HashMap<Hash, (i64, u32)>,
+    /// When each device was let in lately.
+    answers: HashMap<Hash, VecDeque<i64>>,
+    /// An answer didn't go with the member list as this device reads it: how the list was, until when it doesn't ask again,
+    /// and how often this happened.
+    apart: Option<(Hash, i64, u32)>,
+    /// How many times the keys changed since the old ones were cleared away.
+    untidy: u32,
     /// Which linked device brought each of the latest changes, and when.
     brought: HashMap<Hash, (Hash, i64)>,
     /// What this device asked for the keys with, oldest first.
@@ -536,6 +558,9 @@ impl Room {
             packages: HashMap::new(),
             welcomed: HashMap::new(),
             on_its_way: HashMap::new(),
+            answers: HashMap::new(),
+            apart: None,
+            untidy: TIDY,
             brought: HashMap::new(),
             wishes: vec![],
             lost: false,
@@ -827,7 +852,7 @@ impl Room {
         } else {
             (self.members.stamp(cx.now), vec![])
         };
-        let c = self.members.change_at(&cx.me.key, cx.me.device, epoch, time, past, act);
+        let c = self.members.change_at(&cx.me.key, cx.me.device, epoch, (time, cx.now), past, act);
         let id = c.id();
         self.take_changes(cx, vec![c], None)?;
         if self.members.has(&id) { Ok(id) } else { Err(RoomError::NotAllowed("the room did not accept this change")) }
@@ -915,6 +940,7 @@ impl Room {
             prev: end.map_or(Hash::ZERO, |(_, top)| top),
             epoch: self.group.as_ref().map_or(Hash::ZERO, Group::epoch),
             at,
+            ahead: ahead(at.ms, cx.now),
             body: body_hash(&body),
         };
         let sig = sign(&cx.me.key, &link);
@@ -1056,6 +1082,15 @@ impl Room {
     pub fn link_up(&mut self, cx: Cx, device: Hash) {
         // Whatever was on its way over an old link is gone.
         self.on_its_way.remove(&device);
+        // It may have a newer version of Warble now, so it gets one more chance.
+        if let Some(all) = self.answers.get_mut(&device) {
+            all.drain(..all.len().saturating_sub(ANSWERS - 1));
+        }
+        if let Some((_, until, times)) = &mut self.apart
+            && cx.now > *until - (APART << (*times).min(6)) + APART
+        {
+            *until = cx.now;
+        }
         let p = Peer {
             hello: None,
             lacking: None,
@@ -1463,6 +1498,7 @@ impl Room {
             }
         }
         self.hello(cx, None);
+        self.answers.clear();
         self.event(Event::List);
         let is_in = self.is_member(cx.me);
         if self.was_in && !is_in {
@@ -1529,13 +1565,18 @@ impl Room {
             return self.have(Some(peer));
         }
         if let Some(i) = self.line.iter().position(|e| *e == theirs) {
-            // They are behind. Hand them the commits they missed, if they are all here.
-            let mut commits = vec![];
-            for name in self.line[..i].iter().rev() {
+            // They are behind. Hand them the commits they missed, if they are all here and not too much.
+            let (mut commits, mut size) = (vec![], 0);
+            for name in &self.line[..i] {
                 let e = cx.store.epoch(self.n, name)?;
                 let Some(Epoch { prev: Some(from), at, heads, commit: Some(bytes), .. }) = e else { break };
+                size += bytes.len();
+                if size > HANDED {
+                    break;
+                }
                 commits.push(Commit { from, to: *name, heads, at, bytes });
             }
+            commits.reverse();
             // Without all of them, they learn that they have to be welcomed. What went a moment ago may still be on its way.
             let all = commits.len() == i;
             let p = self.peers.get_mut(&peer).expect("they are here");
@@ -1611,7 +1652,7 @@ impl Room {
             let fresh = self.welcomed.get(d).is_none_or(|t| p.what.time > *t);
             // Whoever was welcomed a moment ago and asked again may only not have the answer yet.
             let waits = inside.contains(d) && self.on_its_way.get(d).is_some_and(|(until, _)| cx.now < *until);
-            if fresh && !waits && list.device(d).is_some() {
+            if fresh && !waits && !self.asks_too_often(cx.now, d) && list.device(d).is_some() {
                 add.push(*d);
                 if inside.contains(d) {
                     remove.push(*d);
@@ -1620,6 +1661,18 @@ impl Room {
         }
         let stale = g.fingerprint() != Some(list.fingerprint());
         (!add.is_empty() || !remove.is_empty() || stale).then_some((add, remove))
+    }
+
+    /// Whether a device was let in so often lately that another time would be in vain, too.
+    fn asks_too_often(&self, now: i64, device: &Hash) -> bool {
+        let Some(times) = self.answers.get(device) else { return false };
+        let lately = times.iter().filter(|t| now - **t < ANSWERS_IN).count();
+        let wait = match lately.checked_sub(ANSWERS) {
+            Some(more) => ((10 * 60 * 1000) << more.min(3)).min(ANSWERS_IN),
+            None if lately + 1 == ANSWERS => APART,
+            None => 0,
+        };
+        times.back().is_some_and(|t| now - t < wait)
     }
 
     /// The devices that come before this one when it is about who makes the next commit.
@@ -1652,6 +1705,10 @@ impl Room {
 
     fn look_around(&mut self, cx: Cx) -> Result<()> {
         let now = cx.now;
+        if self.untidy >= TIDY {
+            self.untidy = 0;
+            cx.store.trim_epochs(self.n, &self.line, COMMITS)?;
+        }
         if self.hello_due.is_some_and(|t| t <= now) {
             self.hello_due = None;
             self.hello(cx, None);
@@ -1809,6 +1866,8 @@ impl Room {
         self.line.insert(0, epoch);
         self.line.truncate(LINE);
         self.entered = cx.now;
+        self.untidy += 1;
+        self.apart = None;
         self.noted = false;
         self.due = None;
         for p in self.peers.values_mut() {
@@ -1876,6 +1935,11 @@ impl Room {
         let times = self.on_its_way.get(&d).map_or(0, |(_, times)| times + 1);
         let lag = self.peers.get(&d).map_or(0, |p| p.lag(cx.now));
         self.on_its_way.insert(d, (cx.now + (ON_ITS_WAY << times.min(3)) + 3 * lag, times));
+        let all = self.answers.entry(d).or_default();
+        all.push_back(cx.now);
+        if all.len() > 2 * ANSWERS {
+            all.pop_front();
+        }
     }
 
     /// Applies commits that came before their turn.
@@ -1977,6 +2041,10 @@ impl Room {
         if !self.is_member(cx.me) || self.has_moved() {
             return Ok(());
         }
+        let list = self.list().fingerprint();
+        if self.apart.is_some_and(|(l, until, _)| l == list && cx.now < until) {
+            return Ok(());
+        }
         self.wishes.retain(|w| cx.now - w.asked < WISH_LASTS);
         if let Some(w) = self.wishes.last() {
             // An answer can be on its way for long, and every request costs everyone a change of the keys.
@@ -2038,11 +2106,13 @@ impl Room {
         let list = self.members.list_at(&heads);
         let members = &self.members;
         let devices = |d: &Hash| members.device(d).map(|c| c.key.clone());
+        let apart = Cell::new(false);
         let allowed = |who: &[Hash], print: Option<Hash>| {
             let allowed = list_devices(&list);
             if who.iter().all(|d| allowed.contains(d)) && print == Some(list.fingerprint()) {
                 Ok(())
             } else {
+                apart.set(true);
                 Err(warble_crypto::Error::Refused("the welcome does not go with the member list"))
             }
         };
@@ -2051,7 +2121,12 @@ impl Room {
             let g = Group::join(&self.id.0, w.ticket.clone(), &bytes, &devices, allowed).ok()?;
             (g.epoch() == epoch).then_some((g, w.asked))
         });
-        let Some((mut g, asked)) = joined else { return Ok(()) };
+        let Some((mut g, asked)) = joined else {
+            if apart.get() {
+                self.read_apart(cx);
+            }
+            return Ok(());
+        };
         // Newer requests can still be answered by someone who doesn't know of this answer, and so can this one.
         self.wishes.retain(|w| w.asked >= asked);
         cx.store.together(|| -> Result<()> {
@@ -2073,6 +2148,27 @@ impl Room {
         self.hello(cx, None);
         self.go_on(cx)?;
         Ok(())
+    }
+
+    /// Someone let this device in, but they read the member list in another way, as other versions of Warble may do. Each
+    /// try costs everyone a change of the keys, so it is left at that for a while, unless the list changes.
+    fn read_apart(&mut self, cx: Cx) {
+        let list = self.list().fingerprint();
+        let times = self.apart.filter(|(l, ..)| *l == list).map_or(0, |(.., times)| times + 1);
+        if times == 0 {
+            tracing::info!(
+                "room {}: others read the member list in another way, so they can't let this device in",
+                self.id.short()
+            );
+        }
+        self.apart = Some((list, cx.now + (APART << times.min(6)), times));
+        self.wishes.clear();
+        self.event(Event::Apart);
+    }
+
+    /// Whether the others can't let this device in, because they read the member list in another way.
+    pub fn is_apart(&self) -> bool {
+        self.apart.is_some_and(|(l, ..)| l == self.list().fingerprint())
     }
 
     // ---- a room that split ----
@@ -2654,14 +2750,15 @@ impl Room {
                 cx.store.bury(self.n, &hash)?;
             }
             // Old things show at once. What has just been said shows at the pace of someone who types fast.
-            let shows = if l.at.ms < cx.now - AHEAD {
-                l.at.ms
+            let said = l.said();
+            let shows = if said < cx.now - AHEAD {
+                said
             } else if l.at.ms > cx.now + AHEAD {
                 l.at.ms - AHEAD
             } else if let Some((pace, latest)) = &mut filling {
-                pace.show(l.at.ms.min(cx.now)).min(*latest)
+                pace.show(said.min(cx.now)).min(*latest)
             } else {
-                self.paces.entry(device).or_default().show(l.at.ms.min(cx.now))
+                self.paces.entry(device).or_default().show(said.min(cx.now))
             };
             self.keep(cx, &i, sig, shows, device == cx.me.device, true)?;
             new.push(hash);

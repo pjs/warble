@@ -173,6 +173,9 @@ impl Core {
     pub fn start(c: Config) -> Res<(Self, mpsc::UnboundedReceiver<Event>)> {
         std::fs::create_dir_all(files::folder(&c.dir))?;
         let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
+        if let Err(e) = store.give_back() {
+            tracing::warn!("the database stays larger than it has to be: {e}");
+        }
         let (cmds, todo) = mpsc::unbounded_channel();
         let (out, events) = mpsc::unbounded_channel();
         let media = Arc::new(media::Hub::default());

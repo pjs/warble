@@ -561,9 +561,43 @@ impl Store {
         Ok(())
     }
 
-    /// Commits are kept for a year. The names stay.
-    pub fn drop_commits(&self, before: i64) -> Result<()> {
-        self.db.execute("UPDATE epoch SET bytes = NULL WHERE at < ? AND bytes IS NOT NULL", [before])?;
+    /// Keeps only the epochs on this line, which has the newest first, and the commits of the last ones that together are
+    /// no larger than `most`. Whoever is further behind is welcomed anew.
+    pub fn trim_epochs(&self, room: i64, line: &[Hash], most: usize) -> Result<()> {
+        let mut q = self.db.prepare_cached("SELECT n, name, coalesce(length(bytes), 0) FROM epoch WHERE room = ?")?;
+        let rows = q.query_map([room], |r| Ok((r.get::<_, i64>(0)?, hash(r, 1)?, r.get::<_, usize>(2)?)))?;
+        let mut all: HashMap<Hash, (i64, usize)> = HashMap::new();
+        for r in rows {
+            let (n, name, size) = r?;
+            all.insert(name, (n, size));
+        }
+        self.together(|| {
+            let mut total = 0;
+            for name in line {
+                let Some((n, size)) = all.remove(name) else { continue };
+                total += size;
+                if total > most && size > 0 {
+                    self.db.execute("UPDATE epoch SET bytes = NULL WHERE n = ?", [n])?;
+                }
+            }
+            all.values().try_for_each(|(n, _)| self.db.execute("DELETE FROM epoch WHERE n = ?", [n]).map(|_| ()))?;
+            Ok(())
+        })
+    }
+
+    /// Gives the disk back what this doesn't need any more, if that is most of a large file.
+    pub fn give_back(&self) -> Result<()> {
+        // Some of these come as a text.
+        let number = |v: rusqlite::types::Value| match v {
+            rusqlite::types::Value::Integer(n) => n.try_into().ok(),
+            rusqlite::types::Value::Text(t) => t.parse::<u64>().ok(),
+            _ => None,
+        };
+        let ask = |what: &str| self.db.pragma_query_value(None, what, |r| Ok(number(r.get(0)?).unwrap_or(0)));
+        let (all, free, page) = (ask("page_count")?, ask("freelist_count")?, ask("page_size")?);
+        if free > all / 2 && free * page > 32 << 20 {
+            self.shrink()?;
+        }
         Ok(())
     }
 
@@ -735,9 +769,16 @@ impl Store {
     /// The clock was set ahead by this much and is now at `now`. If that undoes how it was set back before, then what came
     /// or was kept in between didn't show as early as it says.
     pub fn undo_kept(&self, by: i64, now: i64) -> Result<bool> {
-        let Some((was, from)) = self.get::<(i64, i64)>(SET_BACK)?.filter(|(was, _)| *was <= now) else {
-            return Ok(false);
-        };
+        let Some((was, from)) = self.get::<(i64, i64)>(SET_BACK)? else { return Ok(false) };
+        if was > now {
+            // It was ahead before it was set back, or this computer was only asleep. Then this only holds for what was
+            // dated by a clock that agrees.
+            let mut q = self.db.prepare_cached(
+                "UPDATE op SET shows = ms WHERE shows >= ?1 AND ms > shows AND ms <= ?2
+                 AND (shows = ?1 OR ms - shows >= ?3 - 600000)",
+            )?;
+            return Ok(q.execute(params![from, now, by])? > 0);
+        }
         let mut q = self.db.prepare_cached(
             "UPDATE op SET shows = min(ms, shows + ?3) WHERE shows >= ?1 AND shows <= ?2 AND ms > shows",
         )?;
@@ -984,6 +1025,7 @@ mod tests {
             prev: Hash::ZERO,
             epoch: Hash::ZERO,
             at: Moment { ms, tick: 0 },
+            ahead: 0,
             body: body_hash(&body),
         };
         Item { link, body: Some(Arc::new(body)) }
@@ -1069,6 +1111,30 @@ mod tests {
         assert!(!s.undo_kept(3 * DAY, 7 * DAY + 20).unwrap());
     }
 
+    /// The clock is two days ahead, then two days behind, and then it is right.
+    #[test]
+    fn a_clock_that_was_wrong_twice_leaves_no_wrong_times() {
+        const DAY: i64 = 86_400_000;
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        let add = |n: u64, at: i64, shows: i64| {
+            assert!(s.save_op(r, &item(n, at, &What::text("hi")), shows, false, false).unwrap());
+        };
+        let shows = || s.unseen(r, i64::MAX).unwrap().iter().map(|o| o.shows).collect::<Vec<_>>();
+        add(0, 9 * DAY, 9 * DAY);
+        add(1, 10 * DAY, 10 * DAY);
+        // This one was written here, while the clock said it was the twelfth day.
+        add(2, 12 * DAY + 5, 12 * DAY + 5);
+        s.keep_shown(12 * DAY + 10, 8 * DAY).unwrap();
+        assert_eq!(shows(), [8 * DAY; 3]);
+        add(3, 10 * DAY + 20, 8 * DAY + 10);
+        assert!(s.undo_kept(2 * DAY, 10 * DAY + 30).unwrap());
+        assert_eq!(shows(), [9 * DAY, 10 * DAY, 10 * DAY + 20, 8 * DAY]);
+        // A computer that was only asleep looks the same. What came late keeps the time when it came.
+        add(4, 10 * DAY + 3_600_000, 10 * DAY + 40);
+        assert!(!s.undo_kept(DAY / 3, 10 * DAY + 50 + DAY / 3).unwrap());
+    }
+
     #[test]
     fn what_an_old_version_left_stays_as_it_is() {
         let dir = std::env::temp_dir().join(format!("warble-old-{}", std::process::id()));
@@ -1083,6 +1149,26 @@ mod tests {
         assert!(matches!(Store::open(&path, &[8; 32]), Err(StoreError::WrongKey)));
         assert!(std::fs::read(&path).unwrap() == was, "nothing was written");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_large_file_gets_small_again() {
+        let dir = std::env::temp_dir().join(format!("warble-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.db");
+        let _ = std::fs::remove_file(&path);
+        let size = || std::fs::metadata(&path).unwrap().len();
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        s.together(|| (0..40).try_for_each(|n| s.set(&format!("n {n}"), &vec![0u8; 1 << 20]))).unwrap();
+        s.give_back().unwrap();
+        let full = size();
+        assert!(full > 40 << 20, "nothing is taken out of a file that is full: {full}");
+        s.together(|| (1..40).try_for_each(|n| s.unset(&format!("n {n}")))).unwrap();
+        s.give_back().unwrap();
+        assert!(size() < 3 << 20, "{full} became {}", size());
+        assert_eq!(s.get::<Vec<u8>>("n 0").unwrap().unwrap().len(), 1 << 20);
+        drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
