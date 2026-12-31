@@ -1152,3 +1152,37 @@ fn a_new_recovery_code_while_a_friend_is_away() {
         bob.until("he sees her again", |p| p.people.get(&new).is_some_and(|a| a.online));
     }
 }
+
+/// Someone resets their identity while a friend is away, and the friend leaves the room and joins again before either has
+/// let the other in. Then nobody has the keys any more.
+#[test]
+fn a_friend_joins_again_after_a_new_recovery_code() {
+    common::log();
+    for (delete, history) in [(false, true), (true, true), (false, false)] {
+        let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+        let first = alice.id();
+        let room = alice.make_room("Attic");
+        bob.join(&alice.invite(room, true));
+        alice.say(room, "hello");
+        bob.reads(room, "hello");
+        bob.say(room, "hi");
+        alice.reads(room, "hi");
+        let (name, dir) = bob.off();
+        let code = words(&mut alice);
+        alice.send(Cmd::NewIdentity(common::secret(&code)));
+        alice.until("she is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != first));
+        alice.say(room, "I have a new code");
+        let mut bob = Pc::at(&name, dir);
+        bob.until("he is back", |p| p.rooms.contains_key(&room));
+        bob.say(room, "anyone?");
+        bob.send(Cmd::LeaveRoom { room, delete });
+        bob.until("he left", |p| p.rooms.get(&room).is_none_or(|r| r.out.is_some()));
+        let l = alice.invite(room, history);
+        bob.send(Cmd::Join { link: l, name: None });
+        bob.until("he is in", |p| p.rooms.get(&room).is_some_and(|r| r.ready && r.out.is_none()));
+        alice.say(room, "welcome back");
+        bob.say(room, "thanks");
+        bob.reads(room, "welcome back");
+        alice.reads(room, "thanks");
+    }
+}
