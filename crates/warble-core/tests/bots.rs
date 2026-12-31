@@ -342,7 +342,8 @@ fn a_reset_stays_away_from_bots() {
         _ => None,
     });
     alice.send(Cmd::NewIdentity(common::secret(&code)));
-    alice.until("she is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+    alice
+        .until("she is someone new with her name", |p| p.me.as_ref().is_some_and(|m| m.id != old && m.name == "Alice"));
     let mut tower = Pc::at(&name, dir);
     tower.until("it is back", |p| p.me.is_some());
     let end = std::time::Instant::now() + std::time::Duration::from_secs(8);

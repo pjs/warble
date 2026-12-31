@@ -341,7 +341,7 @@ fn a_reset_changes_the_key_of_the_copies() {
     let code = bob.hear("24 words", |e| if let Event::Words(w) = e { Some(w.join(" ")) } else { None });
     let old = bob.id();
     bob.send(Cmd::NewIdentity(common::secret(&code)));
-    bob.until("he is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+    bob.until("he is someone new with his name", |p| p.me.as_ref().is_some_and(|m| m.id != old && m.name == "Bob"));
     wait();
     let (_, dir) = bob.off();
     let after = ring(&dir).expect("there is another");

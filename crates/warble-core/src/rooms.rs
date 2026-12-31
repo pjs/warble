@@ -516,9 +516,9 @@ impl Node {
         }
         let old_own = self.account.own;
         // The other devices of this person may be in the hands of whoever made this necessary, and their bots may run there.
-        let mut mine: HashSet<Hash> = self.places.values().flat_map(|p| p.room.list().with_bots(&self.me.id)).collect();
-        mine.extend(self.bot_cards().iter().map(|c| c.person));
-        let former = self.formers_with(true, |k| k.person != self.me.id && !mine.contains(&k.person));
+        let mut bots: HashSet<Hash> = self.places.values().flat_map(|p| p.room.list().with_bots(&self.me.id)).collect();
+        bots.extend(self.bot_cards().iter().map(|c| c.person));
+        let former = self.formers_with(true, |k| k.person != self.me.id && !bots.contains(&k.person));
         // Either all of it happens or nothing does. With half of it, this person would be out of their own rooms.
         let done = self.store.together(|| {
             for (id, p) in &mut self.places {
