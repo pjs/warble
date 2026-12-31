@@ -5,6 +5,7 @@ mod common;
 
 use common::Pc;
 use warble_core::api::{Attach, Have, Joining, Notice, Opens, Pick, RoomSet, Safe, Tell};
+use warble_core::links::RoomLink;
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_sync::log::FileKind;
@@ -73,7 +74,7 @@ fn asking_for_an_invite_again_makes_no_other() {
     common::log();
     let mut alice = Pc::person("Alice");
     let room = alice.make_room("Lounge");
-    let secret = |l: &str| warble_core::links::RoomLink::read(l).map(|l| l.secret).unwrap();
+    let secret = |l: &str| RoomLink::read(l).map(|l| l.secret).unwrap();
     let first = secret(&alice.invite(room, false));
     assert_eq!(secret(&alice.invite(room, false)), first);
     assert_ne!(secret(&alice.invite(room, true)), first);
@@ -285,6 +286,30 @@ fn asking_to_come_in() {
     assert!(bob.msg(room, "from before").is_none(), "this was before his time");
     alice.send(Cmd::ShareHistory { room, who: bob.id(), from: 0 });
     bob.reads(room, "from before");
+}
+
+/// The link names the doors of others in the room, too. Someone who left still has the key to theirs.
+#[test]
+fn whoever_left_turns_no_invite_off() {
+    common::log();
+    let [mut ana, mut eli, mut pia, mut cem] = ["Ana", "Eli", "Pia", "Cem"].map(Pc::person);
+    let room = ana.make_room("Lounge");
+    let link = ana.invite(room, false);
+    eli.join(&link);
+    pia.join(&link);
+    // Each hands out keys to doors of its own first.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let doors = |l: &str| RoomLink::read(l).unwrap().doors.len();
+    assert_eq!((doors(&link), doors(&ana.invite(room, false))), (1, 3), "the new one names who has come since");
+    let link = eli.invite(room, false);
+    assert_eq!(doors(&link), 2, "Eli's and Pia's");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    pia.send(Cmd::LeaveRoom { room, delete: false });
+    eli.until("she is out", |p| p.rooms[&room].members.len() == 2);
+    assert_eq!(doors(&eli.invite(room, false)), 1, "a new one doesn't name Pia");
+    cem.join(&link);
+    pia.send(Cmd::Join { link, name: None });
+    pia.until("she is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready && r.members.len() == 4));
 }
 
 /// An invite with the history works only once, so it is off as soon as someone has asked with it.

@@ -48,6 +48,8 @@ const FIND: Duration = Duration::from_secs(45);
 const REQUESTS: usize = 50;
 /// How many spare contacts each device leaves in a room.
 const SPARES: usize = 3;
+/// How many others an invite names, besides whoever made it.
+const OTHERS: usize = 4;
 /// The most anyone says before they are let in.
 const SMALL: usize = 256 << 10;
 /// How many names are kept for people whose coming isn't known yet.
@@ -387,6 +389,10 @@ impl Node {
                 }
                 continue;
             };
+            // Whoever isn't in the room any more doesn't answer for it.
+            if !self.list(&k.room).is_some_and(|l| l.members.contains_key(&self.me.id)) {
+                continue;
+            }
             // An invite that was turned off shows nobody's address, or whoever was removed could still look it up. Its door
             // only says that it is off, and stays shut if it can't do that without showing where a member is.
             let (set, public, _) = self.rules(Some(k.room), false);
@@ -560,7 +566,8 @@ impl Node {
         Ok(())
     }
 
-    /// The last invite of this kind that was made here, if it is less than a day old and still works.
+    /// The last invite of this kind that was made here, if it is less than a day old, still works, and a new one would
+    /// name nobody else.
     fn last_invite(&self, room: &Hash, history: bool) -> Option<RoomLink> {
         let l = self.store.get::<RoomLink>(&made(room, history)).ok()??;
         let list = self.list(room)?;
@@ -570,6 +577,12 @@ impl Node {
         // This device may have gone by another name back then, and that one's door stays shut.
         let k = self.store.get::<Keys>(&format!("invite {}", id.hex())).ok()??;
         let mine = k.contacts.first().is_some_and(|c| c.device == self.me.device);
+        let named: HashSet<_> = k.contacts.iter().filter_map(|c| list.owner_of(&c.device)).collect();
+        let all_here = k.contacts.iter().all(|c| list.device(&c.device).is_some());
+        let is_new = |c: &Contact| list.owner_of(&c.device).is_some_and(|w| !named.contains(&w));
+        if !all_here || k.contacts.len() <= OTHERS && self.spares(room).ok()?.iter().any(is_new) {
+            return None;
+        }
         (mine && fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
     }
 
@@ -596,7 +609,7 @@ impl Node {
         let mut people = HashSet::new();
         let list = p.room.list().clone();
         others.retain(|c| list.owner_of(&c.device).is_some_and(|w| *w != self.me.id && people.insert(*w)));
-        contacts.extend(others.into_iter().take(4));
+        contacts.extend(others.into_iter().take(OTHERS));
         let card = InviteCard {
             key: RoomLink::key(&secret).public().to_vec(),
             answer: Single::from_seed(&answer).public().to_vec(),
@@ -876,9 +889,12 @@ impl Node {
     /// What to say to someone with this invite.
     fn greeting(&self, id: &Hash, exporter: &[u8; 32]) -> Greeting {
         let Ok(Some(k)) = self.store.get::<Keys>(&format!("invite {}", id.hex())) else { return Greeting::Unknown };
-        let Some(l) = self.list(&k.room) else { return Greeting::Unknown };
+        // Only those who are in the room know what counts there, and "off" outweighs what everyone else says.
+        let Some(l) = self.list(&k.room).filter(|l| l.members.contains_key(&self.me.id)) else {
+            return Greeting::Unknown;
+        };
         let Some(i) = l.invites.get(id) else { return Greeting::Unknown };
-        let state = if i.off.is_some() || !l.members.contains_key(&self.me.id) || (i.card.once && i.used > 0) {
+        let state = if i.off.is_some() || (i.card.once && i.used > 0) {
             State::Off
         } else if i.card.until < clock() {
             State::Expired
