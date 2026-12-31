@@ -776,6 +776,7 @@ impl Node {
                 self.tell_names(&d);
                 self.beat_due = Some(Instant::now() + Duration::from_millis(150));
                 self.offer_copies(&d);
+                self.ask_back(&d)?;
                 self.hand_over_held(&d)?;
                 self.look_for_files(Some(&d));
                 self.hub.linked(&d, true);
@@ -870,6 +871,8 @@ impl Node {
             Wire::Hold(b) => self.on_hold(d, b)?,
             Wire::Held { room, ops } => self.on_held(d, room, &ops)?,
             Wire::Bot(b) => self.on_far_bot(d, b)?,
+            Wire::Back { card, rooms } => self.on_back(d, &card, &rooms),
+            Wire::Welcome(w) => self.on_welcome(d, *w)?,
         }
         Ok(())
     }
@@ -1011,6 +1014,7 @@ impl Node {
             let card = self.me.card.clone();
             let _ = self.act(&id, Act::Device(Box::new(card)));
         }
+        self.is_back_in(&id)?;
         self.attach(d);
         if direct {
             self.keep_dm(&from)?;

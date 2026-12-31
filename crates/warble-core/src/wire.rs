@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 use warble_crypto::Hash;
 use warble_net::{Here, RelaySpec};
 use warble_sync::call::CallMsg;
+use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::members::SignedChange;
 use warble_sync::room::Msg;
 
 use crate::api::{Command, Showing};
+use crate::doors::Welcome;
 use crate::hold::{Copy, HeldBag};
 use crate::papers::Version;
 
@@ -65,7 +67,14 @@ pub enum Wire {
     Bot(crate::bots::Far),
     /// What everyone in a room is called, for a device that has just been let in by another one of its person, and for a
     /// bot of theirs.
-    Names(Hash, Vec<warble_sync::cards::Signed<warble_sync::log::Named>>),
+    Names(Hash, Vec<Signed<warble_sync::log::Named>>),
+    /// A new device of someone asks to be put back into rooms that they are in, as at a front door.
+    Back {
+        card: Box<Signed<DeviceCard>>,
+        rooms: Vec<Hash>,
+    },
+    /// It is back in one of them.
+    Welcome(Box<Welcome>),
 }
 
 /// To everyone in a room, unsaved.

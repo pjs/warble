@@ -374,6 +374,15 @@ impl Node {
         self.places.keys().any(|id| self.removed_in(id, device).is_some())
     }
 
+    /// Whether someone took one of their devices away, as far as any of the rooms here knows. One that only goes on with a
+    /// new key doesn't count.
+    pub fn is_taken_off(&self, who: &Hash, device: &Hash) -> bool {
+        self.places.values().any(|p| {
+            let off = p.room.list().off.get(device).filter(|o| !o.moved);
+            off.and_then(|o| p.room.members().gone_card(&o.change)).is_some_and(|c| c.what.person == *who)
+        })
+    }
+
     /// Takes one of this person's devices off the list of a room, or makes sure that it never gets on it.
     pub fn take_off(&mut self, room: &Hash, card: Signed<DeviceGone>) -> Res {
         let done = self.removed_in(room, &card.what.device()).is_some();
