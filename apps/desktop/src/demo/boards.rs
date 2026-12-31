@@ -757,6 +757,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 r.members.retain(|(u, _)| &**u != "frank");
             }
             gone(a, &["frank"]);
+            a.invites.remove("owls");
             old(a);
             let n = Notice::Removed { who: ids(&["frank"]), by: "alice".into(), cleared: false, link: true };
             more(a, "owls", vec![notice("rmw", at(0, 20, 58), n)]);
