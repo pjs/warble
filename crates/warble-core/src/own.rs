@@ -307,8 +307,10 @@ impl Node {
                 tracing::debug!("another device of this person can't be added: {e}");
             }
         }
-        // One that was taken off while nobody here knew of it.
-        for d in there.keys() {
+        // One that was taken off while nobody here knew of it, or before this person came here. Whoever has it could bring
+        // it in otherwise.
+        let own = self.list(&self.account.own).map(|l| l.off.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+        for d in own.iter().filter(|d| there.contains_key(d) || !list.off.contains_key(d)) {
             let Some(card) = self.off_in(&self.account.own, d).map(|(c, _)| c.clone()) else { continue };
             let _ = self.act(id, Act::DeviceGone { card, last: None });
         }
