@@ -195,6 +195,11 @@ impl MemberRelay {
         let cert = CertConfig::Manual { server_config: tls };
         relay.tls = Some(TlsConfig::from_https_listener(listener, cert)?);
         relay.access = Arc::new(guests.clone());
+        #[cfg(feature = "pretend")]
+        if let Some(slow) = crate::pretend::slow() {
+            relay.limits.client_rx = Some(iroh_relay::server::ClientRateLimit::new(slow));
+            relay.access = Arc::new(iroh_relay::server::AllowAll);
+        }
         let mut config = ServerConfig::default();
         config.relay = Some(relay);
         let server = Server::spawn(config).await.map_err(failed)?;
@@ -212,12 +217,22 @@ impl MemberRelay {
         at.into_iter().map(|ip| RelaySpec { url: url(ip), cert: Some(self.cert) }).collect()
     }
 
+    /// How many bytes came in from everyone.
+    #[cfg(feature = "pretend")]
+    pub fn carried(&self) -> u64 {
+        self.server.metrics().server.bytes_recv.get()
+    }
+
     pub async fn stop(self) {
-        let _ = self.server.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), self.server.shutdown()).await;
     }
 }
 
 pub(crate) fn is_public(u: &iroh::RelayUrl) -> bool {
+    #[cfg(feature = "pretend")]
+    if let Some(r) = crate::pretend::public() {
+        return address(&r.url).as_ref() == Some(u);
+    }
     static ALL: std::sync::LazyLock<HashSet<iroh::RelayUrl>> =
         std::sync::LazyLock::new(|| public().into_keys().collect());
     ALL.contains(u)
@@ -225,6 +240,10 @@ pub(crate) fn is_public(u: &iroh::RelayUrl) -> bool {
 
 /// The public relays that n0 runs, by address.
 pub(crate) fn public() -> HashMap<iroh::RelayUrl, Arc<iroh::RelayConfig>> {
+    #[cfg(feature = "pretend")]
+    if let Some(u) = crate::pretend::public().and_then(|r| address(&r.url)) {
+        return HashMap::from([(u.clone(), Arc::new(iroh::RelayConfig::new(u, None)))]);
+    }
     if crate::only_dht() {
         return HashMap::new();
     }

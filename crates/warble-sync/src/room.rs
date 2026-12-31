@@ -757,6 +757,25 @@ impl Room {
 
     /// Adds something to this device's chain and sends it.
     pub fn say(&mut self, cx: Cx, what: &What) -> Result<Hash> {
+        let at = self.next_moment(cx.now);
+        self.say_at(cx, what, at)
+    }
+
+    /// Says something that was written before this room was here, dated when it was written. Only what this device says
+    /// first in a room can be, because nothing in its chain is older than what comes before it.
+    pub fn say_late(&mut self, cx: Cx, what: &What, written: i64) -> Result<Hash> {
+        let now = self.next_moment(cx.now);
+        let end = self.own_end(&cx.me.device);
+        let last = self.chains.get(&cx.me.device).filter(|c| c.end() == end.map(|(e, _)| e)).map(|c| c.at);
+        let at = match (end, last) {
+            (None, _) => Moment { ms: written, tick: 0 },
+            (Some(_), Some(last)) => Moment::next(written, last),
+            (Some(_), None) => now,
+        };
+        self.say_at(cx, what, at.min(now))
+    }
+
+    fn say_at(&mut self, cx: Cx, what: &What, at: Moment) -> Result<Hash> {
         if !self.is_member(cx.me) {
             return Err(RoomError::NotAllowed("only members write here"));
         }
@@ -773,7 +792,6 @@ impl Room {
         }
         let end = self.own_end(&me);
         let place = end.map_or(0, |(e, _)| e + 1);
-        let at = self.next_moment(cx.now);
         let link = Link {
             room: self.id,
             by: me,
@@ -1899,10 +1917,12 @@ impl Room {
         Ok(cx.store.stretch(self.n, &l.by, l.place, l.place, 2)?.into_iter().find(|i| i.link.hash() == *h))
     }
 
-    /// From when on a device may see what was said.
+    /// From when on a device may see what was said. In a direct message both have been there from the start, and what one
+    /// of them wrote before that was meant for the other.
     fn sees(&self, device: Hash) -> Option<i64> {
         let list = self.list();
-        list.owner_of(&device).and_then(|p| list.members.get(p)).map(|m| m.from)
+        let m = list.owner_of(&device).and_then(|p| list.members.get(p))?;
+        Some(if list.is_direct() { 0 } else { m.from })
     }
 
     /// Gathers places of a chain for someone who asked, newest first until the piece is big enough.

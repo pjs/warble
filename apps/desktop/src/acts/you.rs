@@ -74,8 +74,16 @@ impl App {
     }
 
     pub fn greeting(&self) -> String {
-        let name = self.name(ME);
-        match crate::when::hour(self.clock) {
+        let hour = crate::when::hour(self.clock);
+        // A device that was only just linked hears a bit later what you are called.
+        let Some(name) = self.own_name() else {
+            return match hour {
+                5..12 => t!("Good morning"),
+                12..18 => t!("Good afternoon"),
+                _ => t!("Good evening"),
+            };
+        };
+        match hour {
             5..12 => t!("Good morning, {name}", name = name),
             12..18 => t!("Good afternoon, {name}", name = name),
             _ => t!("Good evening, {name}", name = name),
@@ -129,6 +137,15 @@ impl App {
         self.filled = Filled::default();
         self.view = View::App;
         self.cur = self.home();
+    }
+
+    pub fn finish_linked(&mut self) {
+        let hello = self.own_name().map_or_else(|| t!("Welcome back"), |n| t!("Welcome back, {name}", name = n));
+        self.toast(hello).icon = Some("circle-check");
+        self.filled = Filled::default();
+        self.view = View::App;
+        self.cur = "home".into();
+        self.send(Cmd::Settled);
     }
 
     // ---- the mic ----

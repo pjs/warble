@@ -9937,6 +9937,7 @@ dependencies = [
  "nnnoiseless",
  "opusic-sys",
  "rtrb",
+ "rustfft",
  "sonora",
  "tracing",
  "windows",

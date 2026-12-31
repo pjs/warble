@@ -170,7 +170,9 @@ fn change(a: &mut App, chat: &str, msg: &str, n: usize, f: impl FnOnce(&mut Ques
 /// It only asks. Nobody joins or opens anything until they press the button themselves.
 pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> {
     let own = a.person(&m.who).bot.as_ref().map(|b| a.name(&b.owner)).unwrap_or_default();
-    let shut = q.closed.is_some();
+    // Nobody hears an answer once the bot isn't here any more, or you aren't.
+    let gone = a.is_closed(chat) || own.is_empty();
+    let shut = q.closed.is_some() || gone;
     let at = (chat.clone(), m.id.clone());
     let mut b = div("bqb").kid(div("").kid(div("b6").kid(q.title.clone())).kid(
         (!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(super::chat::text(a, &q.text, false, chat))),
@@ -251,14 +253,12 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     if let Some(s) = &q.sent {
         let (c, m) = at.clone();
         let said: Vec<&str> = s.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
-        b = b.kid(div("bqs").kid(ic("check", 16.0)).kid(span("f1").kid(said.join(", "))).kid(
-            btn("s g", t!("Change")).click(move |a, _| {
-                change(a, &c, &m, n, |q| q.sent = None);
-            }),
-        ));
+        let again = btn("s g", t!("Change")).click(move |a, _| change(a, &c, &m, n, |q| q.sent = None));
+        b = b.kid(div("bqs").kid(ic("check", 16.0)).kid(span("f1").kid(said.join(", "))).kid((!shut).then_some(again)));
     }
     let (icon, about) = match &q.closed {
         Some(why) => ("lock", why.clone()),
+        None if gone => ("lock", t!("Closed")),
         None if q.only => ("eye-off", t!("Only you see this. Your answer goes to {name}’s bot.", name = own)),
         None if !q.open => ("eye-off", t!("Your answer goes to {name}’s bot. Nobody else sees it.", name = own)),
         None => ("eye", t!("Everyone here sees the answers.")),
@@ -277,6 +277,9 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
             btn_i("s", "play", t!("Watch")).click(move |a, c| a.start_stream(&u, c.now))
         }
     });
+    // Whoever answers hears who sees it before they do.
+    let heard = [&*q.text, &about].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+    b = b.role("group").label(heard);
     b = b.kid(div("row t3 bqf").css("gap:7px").kid(ic(icon, 14.0)).kid(span("f1").kid(about)).kid(voice).kid(stream));
     div("bq")
         .kid(q.picture.as_ref().map(|p| div("").css("position:relative;height:132px").kid(still(p, "scene"))))

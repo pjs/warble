@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wgpu::util::DeviceExt;
 
@@ -121,6 +122,7 @@ pub struct Gpu {
     blank: wgpu::BindGroup,
     svgs: Svgs,
     frame: u32,
+    lost: Arc<AtomicBool>,
 }
 
 fn plane(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -160,7 +162,8 @@ fn halve(d: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
 
 impl Gpu {
     /// Opens the graphics card that can draw to the given window, or any if there is none.
-    pub fn open(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, String> {
+    /// `plain` leaves the graphics card alone and lets the processor draw.
+    pub fn open(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, plain: bool) -> Result<Self, String> {
         let adapter = |fallback| {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 // The interface is light work. The strong card is left to games.
@@ -171,7 +174,7 @@ impl Gpu {
             }))
         };
         let adapter =
-            adapter(false).or_else(|_| adapter(true)).map_err(|e| format!("no way to draw was found: {e}"))?;
+            adapter(plain).or_else(|_| adapter(!plain)).map_err(|e| format!("no way to draw was found: {e}"))?;
         let about = adapter.get_info();
         log::info!("{} draws the windows with {} ({:?})", about.name, about.backend, about.device_type);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -181,6 +184,23 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("the graphics card could not be opened: {e}"))?;
+        // The system resets a card that hangs, and it is gone when its driver is updated or it is unplugged.
+        let lost = Arc::new(AtomicBool::new(false));
+        let l = lost.clone();
+        device.set_device_lost_callback(move |why, what| {
+            if why != wgpu::DeviceLostReason::Destroyed {
+                log::warn!("the graphics card was lost: {what}");
+            }
+            l.store(true, Ordering::Relaxed);
+        });
+        let l = lost.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            log::error!("the graphics card reported an error: {e}");
+            // Anything else is a mistake in how it is used. Tests are to find those.
+            let fatal = !matches!(e, wgpu::Error::Validation { .. });
+            debug_assert!(fatal, "{e}");
+            l.fetch_or(fatal, Ordering::Relaxed);
+        }));
 
         let base_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -245,7 +265,26 @@ impl Gpu {
             blank,
             svgs: Svgs::default(),
             frame: 0,
+            lost,
         })
+    }
+
+    /// Whether it doesn't draw anything any more. Everything has to be opened anew then.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Whether there is a graphics card that could draw.
+    pub fn is_there(instance: &wgpu::Instance) -> bool {
+        let wish =
+            wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::LowPower, ..Default::default() };
+        pollster::block_on(instance.request_adapter(&wish))
+            .is_ok_and(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+    }
+
+    /// Whether the processor does the drawing.
+    pub fn is_weak(&self) -> bool {
+        self.adapter.get_info().device_type == wgpu::DeviceType::Cpu
     }
 
     fn pipeline(&mut self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
@@ -578,6 +617,26 @@ fn group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, planes: &[&wgpu:
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::Color;
+
+    /// A computer without any way to draw has nothing to lose.
+    #[test]
+    fn a_lost_card_is_noticed() {
+        let Ok(mut gpu) = crate::stage::gpu() else { return };
+        let mut text = Text::new(true);
+        let (mut one, mut other) = (Scene::new(1.0), Scene::new(1.0));
+        gpu.snapshot(&mut one, &mut text, 8, 8, Color::CLEAR);
+        assert!(!gpu.is_lost());
+        gpu.device.destroy();
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        assert!(gpu.is_lost());
+        // Whatever is opened after it has nothing to do with it.
+        let mut new = crate::stage::gpu().unwrap();
+        assert!(!new.is_lost());
+        new.snapshot(&mut other, &mut text, 8, 8, Color::CLEAR);
+    }
+
     /// Says where the mistake is, which the graphics layer doesn't.
     #[test]
     fn the_shaders_are_right() {

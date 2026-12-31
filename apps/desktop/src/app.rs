@@ -936,7 +936,7 @@ impl App {
     // ---- looking things up ----
 
     pub fn person(&self, who: &str) -> &Person {
-        thread_local!(static NOBODY: &'static Person = Box::leak(Box::new(Person { name: "?".into(), ..Person::default() })));
+        thread_local!(static NOBODY: &'static Person = Box::leak(Box::new(Person { name: t!("Someone"), ..Person::default() })));
         self.people.get(who).unwrap_or_else(|| NOBODY.with(|n| *n))
     }
 
@@ -1212,6 +1212,10 @@ impl App {
         }
         if *id != self.cur {
             (self.shown, self.seek) = (SHOWN, None);
+            // Whoever comes back to the chat that is left here wants to see its end, not where a jump had led.
+            if self.chat(&self.cur).is_some_and(|c| c.later) {
+                self.send(Cmd::Newest(self.cur.clone()));
+            }
         }
         self.cur = id.clone();
         self.newest(id);
