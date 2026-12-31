@@ -581,7 +581,7 @@ impl Live {
             (t.icon, t.until) = (Some("link"), None);
         };
         match j {
-            Joining::Looking(room) => {
+            Joining::Looking { name: room, asked } => {
                 a.waiting = Some(Waiting {
                     room: if name.is_empty() { room } else { name },
                     art: Art::Letter,
@@ -589,6 +589,7 @@ impl Live {
                     admin: false,
                     since: None,
                     strange: false,
+                    late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
                 });
             }
             Joining::Strange => {
@@ -604,6 +605,7 @@ impl Live {
                     admin: true,
                     since: Some(since),
                     strange: false,
+                    late: f64::INFINITY,
                 });
                 if here {
                     a.wishes.push(act(App::ask_waiting));

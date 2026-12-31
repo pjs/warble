@@ -366,6 +366,7 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         return d
             .stays()
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
+            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(&door.by))))
             .foot(span("spin"))
             .foot(span("t2 f1").kid(t!("Looking for someone in the room")))
             .foot(btn("g", t!("Cancel")).click(|a, _| {
@@ -380,6 +381,22 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
 /// It goes on looking all the same, because they may update while it does.
 fn other_version() -> String {
     t!("Someone is there, but their version of Warble doesn’t fit yours. Update Warble on both computers.")
+}
+
+/// Whether an invite has been tried for so long that something may be wrong with it.
+fn is_late(a: &App) -> bool {
+    a.waiting.as_ref().is_some_and(|w| !w.strange && w.late <= a.now)
+}
+
+/// Nobody can tell whether the others are away or the invite is of no use any more.
+fn no_answer(by: &str) -> String {
+    let why = t!("Nobody has answered yet. They may be offline, or this invite may have been used already.");
+    let ask = if by.is_empty() {
+        t!("If this takes too long, ask your friend for a new link.")
+    } else {
+        t!("If this takes too long, ask {name} for a new link.", name = by)
+    };
+    format!("{why} {ask}")
 }
 
 fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
@@ -408,6 +425,7 @@ fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
                     .kid(div("t3 sm").kid(t!("You can close this. The room will appear in your sidebar."))),
             ),
         )
+        .kid((!admin && is_late(a)).then(|| para("hint").kid(no_answer(""))))
         .kid(long.then(|| {
             para("hint")
                 .kid(t!("It’s been a day. The invite may have been turned off, so ask your friend for a new one."))
