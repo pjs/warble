@@ -555,6 +555,11 @@ impl List {
         self.members.values().find_map(|m| m.devices.get(id))
     }
 
+    /// The change that let whoever has this device in.
+    pub fn came(&self, device: &Hash) -> Option<Hash> {
+        self.members.values().find(|m| m.devices.contains_key(device)).map(|m| m.joined.change)
+    }
+
     /// Whether a device can speak a format.
     pub fn speaks(&self, device: &Hash, format: u16) -> bool {
         self.formats.get(device).map_or(format == 1, |f| f.contains(&format))
@@ -629,6 +634,8 @@ pub struct Members {
     heads: BTreeSet<Hash>,
     people: HashMap<Hash, Arc<Person>>,
     devices: HashMap<Hash, Signed<DeviceCard>>,
+    /// The bots that ever were here, and who brought each.
+    bots: HashMap<Hash, Hash>,
     list: Arc<List>,
     /// The list goes with the changes as they are now.
     settled: bool,
@@ -644,6 +651,17 @@ struct Entry {
     depth: u32,
     /// Nobody was allowed to make it, and it is only there for what comes after it.
     idle: bool,
+}
+
+/// A change and everything that comes after it, directly or not.
+fn onwards(next: &HashMap<Hash, Vec<Hash>>, id: &Hash) -> HashSet<Hash> {
+    let (mut seen, mut todo) = (HashSet::new(), vec![*id]);
+    while let Some(h) = todo.pop() {
+        if seen.insert(h) {
+            todo.extend(next.get(&h).into_iter().flatten());
+        }
+    }
+    seen
 }
 
 impl Members {
@@ -704,6 +722,11 @@ impl Members {
     /// A person's public keys, also after they have left.
     pub fn person(&self, id: &Hash) -> Option<&Arc<Person>> {
         self.people.get(id)
+    }
+
+    /// Whose bot someone is, also after it has left.
+    pub fn bot_of(&self, id: &Hash) -> Option<&Hash> {
+        self.bots.get(id)
     }
 
     /// A device's card, also after it has been removed.
@@ -825,20 +848,28 @@ impl Members {
         };
         self.check(&id, &signed)?;
         // What nobody could have been allowed to do is not kept, so a removed member can't fill the list with it.
-        let mut idle = false;
+        let (mut idle, mut next) = (false, None);
         if depth > 0 {
             let same = c.after.len() == self.heads.len() && c.after.iter().all(|a| self.heads.contains(a));
-            let mut then = if same && self.settled { (*self.list).clone() } else { self.list_at(&c.after) };
+            if same && !self.settled {
+                self.settle();
+            }
+            let mut then = if same { (*self.list).clone() } else { self.list_at(&c.after) };
             let known = self.remember(&c.act);
-            idle = self.apply(&mut then, &id, &c, &HashSet::new()).is_err() || self.idle_below(&c.after).len() > IDLE;
+            idle = !self.count(&mut then, &id, &c, &HashSet::new()) || self.idle_below(&c.after).len() > IDLE;
             if idle && !even_idle {
                 self.forget(known);
                 return Err(Bad::NotAllowed);
             }
+            // It comes after everything that is here, so it can only add to the list and never change what counted before.
+            next = (same && !idle).then_some(then);
         } else {
             self.remember(&c.act);
         }
-        self.settled = false;
+        self.settled = next.is_some();
+        if let Some(l) = next {
+            self.list = Arc::new(l);
+        }
         if self.room.is_none() {
             self.room = Some(id);
         }
@@ -846,6 +877,11 @@ impl Members {
             self.heads.remove(a);
         }
         self.heads.insert(id);
+        if let Act::Bot { card, .. } = &signed.change.act
+            && !idle
+        {
+            self.bots.insert(card.what.bot, card.what.owner);
+        }
         self.changes.insert(id, Entry { signed, depth, idle });
         Ok(true)
     }
@@ -856,9 +892,11 @@ impl Members {
         if !early.is_empty() && !refused.is_empty() {
             new.extend(self.build_on(early, refused));
         }
-        if !new.is_empty() {
+        if !new.is_empty() && !self.settled {
             self.settle();
         }
+        #[cfg(test)]
+        assert_eq!(format!("{:?}", self.list), format!("{:?}", self.at(None)));
         new
     }
 
@@ -1169,19 +1207,18 @@ impl Members {
 
     /// Everything that was done by someone who knew of this change.
     fn after(&self, id: &Hash) -> HashSet<Hash> {
+        onwards(&self.next(), id)
+    }
+
+    /// The changes that come right after each one.
+    fn next(&self) -> HashMap<Hash, Vec<Hash>> {
         let mut next: HashMap<Hash, Vec<Hash>> = HashMap::new();
         for (h, e) in &self.changes {
             for a in &e.signed.change.after {
                 next.entry(*a).or_default().push(*h);
             }
         }
-        let (mut seen, mut todo) = (HashSet::new(), vec![*id]);
-        while let Some(h) = todo.pop() {
-            if seen.insert(h) {
-                todo.extend(next.get(&h).into_iter().flatten());
-            }
-        }
-        seen
+        next
     }
 
     /// What a device lacks that has these heads, as far as it may have it.
@@ -1264,18 +1301,20 @@ impl Members {
     /// The changes by removed people that neither knew of the removal nor were known to it.
     fn unaware(&self, only: Option<&HashSet<Hash>>, removals: &[(Hash, Vec<Hash>)]) -> HashSet<Hash> {
         let mut out = HashSet::new();
-        for (removal, who) in removals {
-            let before = self.before(&[*removal]);
-            for (h, e) in &self.changes {
-                let c = &e.signed.change;
-                if only.is_some_and(|o| !o.contains(h)) || before.contains(h) || h == removal {
-                    continue;
-                }
-                let by = self.person_of(&c.by);
-                if by.is_some_and(|p| who.contains(&p)) && !self.before(&[*h]).contains(removal) {
-                    out.insert(*h);
-                }
+        if removals.is_empty() {
+            return out;
+        }
+        let mut theirs: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        for (h, e) in self.changes.iter().filter(|(h, _)| only.is_none_or(|o| o.contains(h))) {
+            if let Some(p) = self.person_of(&e.signed.change.by) {
+                theirs.entry(p).or_default().push(*h);
             }
+        }
+        let next = self.next();
+        for (removal, who) in removals {
+            let (before, after) = (self.before(&[*removal]), onwards(&next, removal));
+            let all = who.iter().filter_map(|p| theirs.get(p)).flatten();
+            out.extend(all.filter(|h| !before.contains(h) && !after.contains(h)));
         }
         out
     }
@@ -1304,23 +1343,22 @@ impl Members {
             let Entry { signed, idle, .. } = &self.changes[&h];
             let c = &signed.change;
             let may_count = !dropped.contains(&h) || matches!(c.act, Act::Join(_) | Act::Invite(_));
-            let by = self.person_of(&c.by);
-            let is_in = |l: &List| by.is_some_and(|p| l.members.contains_key(&p));
-            let (was_in, mut counts) = (is_in(&list), false);
+            let events = list.events.len();
             if *idle {
                 // It did nothing where it was made, so it does nothing here either.
-            } else if may_count && let Ok(did) = self.apply(&mut list, &h, c, dropped) {
+                list.vain += 1;
+            } else if may_count && self.count(&mut list, &h, c, dropped) {
                 if let Act::Remove { .. } = &c.act
-                    && let Some(Did::Removed { who, .. }) = &did
+                    && let Some(Did::Removed { who, .. }) = list.events.get(events).map(|e| &e.did)
                 {
                     removals.push((h, who.clone()));
                 }
-                list.events.extend(did.map(|did| Event { id: h, time: c.time, said: c.said(), did }));
-                counts = !dropped.contains(&h) && (was_in || is_in(&list));
-            } else if let Some(did) = self.overruled(&list, c) {
-                list.events.push(Event { id: h, time: c.time, said: c.said(), did });
+            } else {
+                if let Some(did) = self.overruled(&list, c) {
+                    list.events.push(Event { id: h, time: c.time, said: c.said(), did });
+                }
+                list.vain += 1;
             }
-            list.vain += usize::from(!counts);
             for n in next.remove(&h).unwrap_or_default() {
                 let l = left.get_mut(&n).expect("every change was counted");
                 *l -= 1;
@@ -1330,6 +1368,17 @@ impl Members {
             }
         }
         (list, removals)
+    }
+
+    /// Makes a change count and notes what happened. Says whether its author was allowed to make it.
+    fn count(&self, list: &mut List, h: &Hash, c: &Change, dropped: &HashSet<Hash>) -> bool {
+        let by = self.person_of(&c.by);
+        let is_in = |l: &List| by.is_some_and(|p| l.members.contains_key(&p));
+        let was_in = is_in(list);
+        let Ok(did) = self.apply(list, h, c, dropped) else { return false };
+        list.events.extend(did.map(|did| Event { id: *h, time: c.time, said: c.said(), did }));
+        list.vain += usize::from(dropped.contains(h) || !was_in && !is_in(list));
+        true
     }
 
     /// What to say about a change that counted where it was made, and no longer does. Mostly someone else did the same, and

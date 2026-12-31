@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use warble_ui::Picture;
 
-use crate::app::{App, Place, Usage, dm};
+use crate::app::{App, Place, Usage, Used, dm};
 use crate::model::{
     Art, Att, Bot, Chat, Choice, Command, Device, Emoji, File, Have, Id, Invite, Kind, Knock, Link, ME, Msg, MyBot,
     Notice, Notify, Param, Person, Portrait, Question, Role, Room, Shareable, Source, Stream, Wait,
@@ -249,7 +249,7 @@ fn rooms(a: &mut App) {
         ("tide".into(), room("Low Tide Raiders", "waves", &tide, &[("", &[])])),
     ];
     if let Some(r) = a.room_mut("tide") {
-        r.notify = Notify::Nothing;
+        (r.notify, r.muted) = (Notify::Nothing, true);
     }
     let codes = [
         ("owls", "48213 90577 16604 33958 71240 05836"),
@@ -530,7 +530,9 @@ fn you(a: &mut App) {
     a.system = "Windows 11".into();
     a.history_size = 640_000_000;
     let mb = 1_000_000;
-    let part = |l: &[(&str, u64)]| l.iter().map(|(w, n)| ((*w).into(), *n)).collect();
+    let part = |l: &[(&str, u64)]| {
+        l.iter().map(|(w, n)| ((*w).into(), Used { all: *n, others: if *w == ME { 0 } else { *n } })).collect()
+    };
     a.usage = Usage {
         total: 6_200 * mb,
         free: 118_000 * mb,
@@ -651,6 +653,7 @@ impl Screen {
         if !self.app.wishes.is_empty() {
             let mut c = warble_ui::Cx::default();
             self.app.grant_wishes(&mut c);
+            self.stage.wish(&mut self.app, c.asks);
             self.stage.show(&mut self.app, |a| view(a));
         }
     }
@@ -676,9 +679,11 @@ pub fn screen(name: &str, size: (f32, f32), dark: bool) -> Option<Screen> {
         "grid" | "focus" => |a| crate::view::frame(a).kid(crate::view::streams::window(a, false)),
         "popped" => |a| {
             let menu = crate::view::menus(a, "pop bob");
-            crate::view::frame(a).kid(crate::view::streams::pop(a, &"bob".into())).kid(menu)
+            let e = crate::view::frame(a).css("background:none");
+            e.kid(crate::view::streams::pop(a, &"bob".into())).kid(menu)
         },
         "full" => |a| crate::view::frame(a).kid(crate::view::streams::full(a)),
+        "ringgame" => |a| crate::view::frame(a).css("background:none").kid(crate::view::dialogs::ring_alone(a)),
         _ => crate::view::main,
     };
     let mut s = Screen::new(app, size, view);
@@ -740,6 +745,7 @@ pub fn pictures(folder: &std::path::Path, names: &[String]) -> Result<(), String
         }
         let usual = match n.as_str() {
             "popped" => (440.0, 248.0),
+            "ringgame" => crate::view::dialogs::RING,
             "grid" | "focus" => (1040.0, 640.0),
             _ => (1440.0, 900.0),
         };

@@ -3,13 +3,21 @@
 
 //! Notifications.
 
-use warble_ui::Picture;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+
+use warble_ui::style::Family;
+use warble_ui::svg::Svgs;
+use warble_ui::text::{Face, Fit, Run};
 use warble_ui::window::Waker;
+use warble_ui::{Color, Picture, Text};
 
 use super::{News, tell};
+use crate::app::App;
 use crate::live::Wake;
 use crate::model::{Art, Id};
 use crate::t;
+use crate::view::art::initial;
 
 /// What a notification says.
 #[derive(Clone, Default)]
@@ -22,9 +30,105 @@ pub struct Note {
     pub chat: Option<Id>,
     /// The message to answer or jump to.
     pub msg: Option<String>,
-    pub face: Art,
+    pub face: Look,
 }
 
+/// How someone looks in the round place for their picture.
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+#[derive(Clone, Default)]
+pub struct Look {
+    art: Art,
+    /// What stands there without a picture.
+    letter: String,
+    /// The colour behind it.
+    color: String,
+}
+
+impl Look {
+    pub fn of(a: &App, who: &str, room: &str) -> Self {
+        let letter = initial(&a.name_in(who, room));
+        Self { art: a.art_in(who, room).clone(), letter, color: a.person(who).color.clone() }
+    }
+
+    /// The picture as a small file.
+    #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+    fn png(&self) -> Option<Vec<u8>> {
+        let i = match &self.art {
+            Art::Picture(p) => match p.at(0.0).0 {
+                Picture::Pixels { width, height, data, .. } => {
+                    let all = image::RgbaImage::from_raw(*width, *height, data.to_vec())?;
+                    image::imageops::resize(&all, FACE, FACE, image::imageops::FilterType::Triangle)
+                }
+                Picture::Svg(s) => {
+                    let r = Svgs::default().draw(s, FACE, FACE)?;
+                    let mut i = image::RgbaImage::from_raw(r.width, r.height, r.data)?;
+                    // Such a picture fills all of it, and only its rim could let something through.
+                    i.pixels_mut().for_each(|p| p.0[3] = 255);
+                    i
+                }
+                Picture::Moving(_) => return None,
+            },
+            _ => self.draw_letter()?,
+        };
+        let mut out = std::io::Cursor::new(vec![]);
+        i.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        Some(out.into_inner())
+    }
+
+    /// The same as in the window: a dark tone of the colour on the colour itself.
+    #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+    fn draw_letter(&self) -> Option<image::RgbaImage> {
+        let back = Color::from_hex(self.color.trim_start_matches('#'))?;
+        let ink = back.mix(0.26, Color::from_u8(28, 27, 24, 255), 0.74);
+        let size = FACE as f32;
+        let face = Face {
+            family: Family::Sans,
+            size: size * 0.44,
+            weight: 500,
+            italic: false,
+            line: size,
+            spacing: 0.0,
+            tabular: false,
+            color: ink,
+            underline: false,
+            strike: false,
+        };
+        // Warble's own letters are there at once. The system's have to be looked for.
+        let mut text = Text::new(!self.letter.is_ascii());
+        let set = text.layout(&[Run { text: self.letter.as_str().into(), face, node: 0, space: None }], Fit::default());
+        let line = set.lines.first()?;
+        let mut i = image::RgbaImage::from_pixel(FACE, FACE, bytes(back));
+        for g in &line.glyphs {
+            let (key, x, y) = Text::key(g, 1.0, g.x + (size - line.width) / 2.0, line.baseline + g.y);
+            let Some(b) = text.bitmap(key) else { continue };
+            let each = if b.color { 4 } else { 1 };
+            for (n, dot) in b.data.chunks_exact(each).enumerate() {
+                let n = n as i32;
+                let at = (x + b.left + n % b.width as i32, y - b.top + n / b.width as i32);
+                let Some(under) = i.get_pixel_mut_checked(at.0 as u32, at.1 as u32) else { continue };
+                // An emoji has colours of its own.
+                let (over, much) =
+                    if b.color { (image::Rgba([dot[0], dot[1], dot[2], 255]), dot[3]) } else { (bytes(ink), dot[0]) };
+                for (u, o) in under.0.iter_mut().zip(over.0) {
+                    *u = ((u32::from(*u) * u32::from(255 - much) + u32::from(o) * u32::from(much)) / 255) as u8;
+                }
+            }
+        }
+        Some(i)
+    }
+}
+
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+fn bytes(c: Color) -> image::Rgba<u8> {
+    image::Rgba(c.array().map(|v| (v * 255.0).round() as u8))
+}
+
+/// How many pixels wide and high these pictures are.
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+const FACE: u32 = 96;
+/// A Mac takes a notification off the screen after about five seconds, but a call rings for longer. So it comes up again
+/// until it is answered or swiped away.
+const CALL_AGAIN: Duration = Duration::from_secs(7);
 /// The buttons, as the system hands them back.
 const REPLY: &str = "reply";
 const MUTE: &str = "mute";
@@ -63,13 +167,14 @@ impl About {
 }
 
 /// One notification, ready for the system.
+#[derive(Clone)]
 struct Ready {
     id: String,
     title: String,
     text: String,
-    /// A small PNG.
+    /// Who it is from.
     #[cfg_attr(target_os = "macos", expect(dead_code, reason = "macOS shows the app's own icon"))]
-    face: Option<Vec<u8>>,
+    face: Look,
     about: About,
 }
 
@@ -90,12 +195,37 @@ impl Notes {
         let (tx, rx) = std::sync::mpsc::channel::<Do>();
         let _ = std::thread::Builder::new().name("notes".into()).spawn(move || {
             let mut sys = sys::Sys::new(wake);
-            while let Ok(d) = rx.recv() {
+            // A call that still rings, and when it comes up again.
+            let mut rings: Option<(Ready, Instant)> = None;
+            loop {
+                let next = match &rings {
+                    Some((_, at)) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                let d = match next {
+                    Ok(d) => d,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        rings = rings.filter(|(r, _)| sys.has(&r.id)).map(|(r, _)| {
+                            sys.show(r.clone(), false);
+                            (r, Instant::now() + CALL_AGAIN)
+                        });
+                        continue;
+                    }
+                };
                 match d {
-                    Do::Show(r) => sys.show(*r, false),
+                    Do::Show(r) => {
+                        if cfg!(target_os = "macos") && matches!(r.about, About::Call(_)) {
+                            rings = Some(((*r).clone(), Instant::now() + CALL_AGAIN));
+                        }
+                        sys.show(*r, false);
+                    }
                     Do::Change(r) if sys.has(&r.id) => sys.show(*r, true),
                     Do::Change(_) => {}
-                    Do::Close(id) => sys.close(&id),
+                    Do::Close(id) => {
+                        rings = rings.filter(|(r, _)| r.id != id);
+                        sys.close(&id);
+                    }
                     #[cfg(target_os = "macos")]
                     Do::Look => sys.look(),
                 }
@@ -113,10 +243,9 @@ impl Notes {
         let _ = self.0.send(Do::Change(Box::new(ready(n))));
     }
 
-    pub fn call(&self, who: &Id, name: String, face: &Art) {
+    pub fn call(&self, who: &Id, name: String, text: String, face: Look) {
         let about = About::Call(who.clone());
-        let r =
-            Ready { id: format!("call {who}"), title: name, text: t!("Calls you on Warble"), face: png(face), about };
+        let r = Ready { id: format!("call {who}"), title: name, text, face, about };
         let _ = self.0.send(Do::Show(Box::new(r)));
     }
 
@@ -157,18 +286,7 @@ fn escaped(s: &str) -> String {
 
 fn ready(n: Note) -> Ready {
     let about = n.chat.map_or(About::Nothing, |c| About::Message(c, n.msg));
-    Ready { id: n.id, title: n.title, text: n.text, face: png(&n.face), about }
-}
-
-/// A person's picture as a small file, if they have one.
-fn png(face: &Art) -> Option<Vec<u8>> {
-    let Art::Picture(p) = face else { return None };
-    let Picture::Pixels { width, height, data, .. } = p.at(0.0).0 else { return None };
-    let i = image::RgbaImage::from_raw(*width, *height, data.to_vec())?;
-    let i = image::imageops::thumbnail(&i, 96, 96);
-    let mut out = std::io::Cursor::new(vec![]);
-    i.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    Ready { id: n.id, title: n.title, text: n.text, face: n.face, about }
 }
 
 /// Where the pictures next to notifications are written, because the system wants a file. It is emptied at every start.
@@ -278,7 +396,7 @@ mod sys {
             if call {
                 hints.insert("urgency", 2u8.into());
             }
-            if let Some(f) = r.face.as_deref().and_then(face_file) {
+            if let Some(f) = r.face.png().as_deref().and_then(face_file) {
                 hints.insert("image-path", f.display().to_string().into());
             }
             let text = if self.markup {
@@ -341,14 +459,22 @@ mod sys {
     }
 
     fn xml(r: &Ready) -> String {
-        let call = if matches!(r.about, About::Call(_)) { " scenario=\"incomingCall\"" } else { "" };
-        let face = r.face.as_deref().and_then(face_file).map(|f| {
+        let call = matches!(r.about, About::Call(_));
+        let call = if call { " scenario=\"incomingCall\" useButtonStyle=\"true\"" } else { "" };
+        let face = r.face.png().as_deref().and_then(face_file).map(|f| {
             let (f, alt) = (escaped(&f.display().to_string()), escaped(&r.title));
             format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"file:///{f}\" alt=\"{alt}\"/>")
         });
         let buttons = r.about.buttons().into_iter();
-        let buttons: String =
-            buttons.map(|(id, l)| format!("<action content=\"{}\" arguments=\"{id}\"/>", escaped(&l))).collect();
+        let button = |(id, l): (&str, String)| {
+            let look = match id {
+                super::ANSWER => " hint-buttonStyle=\"Success\"",
+                super::DECLINE => " hint-buttonStyle=\"Critical\"",
+                _ => "",
+            };
+            format!("<action content=\"{}\" arguments=\"{id}\"{look}/>", escaped(&l))
+        };
+        let buttons: String = buttons.map(button).collect();
         format!(
             "<toast{call}><visual><binding template=\"ToastGeneric\">{}<text>{}</text><text>{}</text></binding></visual>\
              <audio silent=\"true\"/><actions>{buttons}</actions></toast>",
@@ -432,8 +558,9 @@ mod sys {
     use objc2_user_notifications::{
         UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
         UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-        UNNotificationInterruptionLevel, UNNotificationPresentationOptions, UNNotificationRequest,
-        UNNotificationResponse, UNNotificationSettings, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+        UNNotificationDismissActionIdentifier, UNNotificationInterruptionLevel, UNNotificationPresentationOptions,
+        UNNotificationRequest, UNNotificationResponse, UNNotificationSettings, UNUserNotificationCenter,
+        UNUserNotificationCenterDelegate,
     };
 
     use super::{About, Ready, Wake, Waker, tell};
@@ -460,7 +587,9 @@ mod sys {
                 let id = r.notification().request().identifier().to_string();
                 let button = r.actionIdentifier().to_string();
                 let about = self.ivars().shown.lock().ok().and_then(|mut s| s.remove(&id));
-                if let Some(a) = about {
+                // SAFETY: the system sets it once, before the program starts.
+                let away = button == unsafe { UNNotificationDismissActionIdentifier }.to_string();
+                if let Some(a) = about.filter(|_| !away) {
                     tell(&self.ivars().wake, a.clicked(&button));
                 }
                 done.call(());
@@ -537,7 +666,11 @@ mod sys {
                     &NSString::from_str(id),
                     &NSArray::from_retained_slice(&actions),
                     &NSArray::new(),
-                    UNNotificationCategoryOptions::empty(),
+                    // Whoever swipes a call away doesn't want to see it again.
+                    match about {
+                        About::Call(_) => UNNotificationCategoryOptions::CustomDismissAction,
+                        _ => UNNotificationCategoryOptions::empty(),
+                    },
                 )
             };
             let some = || Some(String::new());
@@ -640,5 +773,31 @@ mod tests {
         assert_eq!(About::Message("@x".into(), Some("m".into())).buttons().len(), 1);
         assert!(matches!(About::Call("x".into()).clicked(DECLINE), News::Answer(_, false)));
         assert!(matches!(About::Nothing.clicked("default"), News::Open));
+    }
+
+    /// Everyone has a face there, not only those with a photo of their own.
+    #[test]
+    fn everyone_has_a_face() {
+        let look = |art, letter: &str| Look { art, letter: letter.into(), color: "#CFDDB8".into() };
+        let photo =
+            Picture::Pixels { id: 1, width: 2, height: 2, data: std::sync::Arc::new([9, 90, 200, 255].repeat(4)) };
+        let all = [
+            ("letter", look(Art::Letter, "M")),
+            ("other", look(Art::Letter, "Ж")),
+            ("own", look(Art::Picture(crate::view::art::preset_picture("cat").unwrap()), "M")),
+            ("photo", look(Art::Picture(photo), "M")),
+        ];
+        for (name, l) in all {
+            let png = l.png().unwrap_or_else(|| panic!("{name}: no picture"));
+            if let Some(dir) = std::env::var_os("WARBLE_PICTURES") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), &png).unwrap();
+            }
+            let i = image::load_from_memory(&png).unwrap().into_rgba8();
+            assert_eq!(i.dimensions(), (FACE, FACE), "{name}");
+            assert!(i.pixels().all(|p| p.0[3] == 255), "{name}");
+            let tones: std::collections::HashSet<_> = i.pixels().collect();
+            assert_eq!(tones.len() == 1, name == "photo", "{name}: {} tones", tones.len());
+        }
+        assert!(Look::default().png().is_none());
     }
 }

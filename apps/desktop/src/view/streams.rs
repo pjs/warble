@@ -3,10 +3,12 @@
 
 //! What people share: beside the chat, in windows of their own, and on the whole screen.
 
-use warble_ui::{Ask, Cx, El, On};
+use std::rc::Rc;
+
+use warble_ui::{Ask, Cx, El, Key, On};
 
 use super::art::{Look, app_icon, face_in, face_with, ic};
-use super::parts::{btn, ib, slide, window_buttons, with_key};
+use super::parts::{btn, ib, left_buttons, slide, window_buttons, with_key};
 use super::shell::watchers;
 use super::tags::{Body, Element, aside, button, div, section, span};
 use crate::app::{App, Item, Open, Os};
@@ -55,7 +57,7 @@ fn quality(a: &App, u: &Id) -> El<App> {
     let now = a.watch_quality.get(u).cloned().unwrap_or_default();
     let l = now.split(',').next().filter(|l| !l.is_empty()).map_or_else(|| t!("Auto"), str::to_owned);
     let u = u.clone();
-    button("vb").label(t!("Quality")).kid(l).click(move |a, c| {
+    button("vb").label(t!("Quality")).attr("aria-haspopup", "menu").kid(l).click(move |a, c| {
         let mut l = vec![(String::new(), t!("Auto"))];
         l.extend(a.stream(&u).iter().flat_map(|s| &s.steps).map(|q| (q.clone(), q.clone())));
         let items = l
@@ -69,15 +71,15 @@ fn quality(a: &App, u: &Id) -> El<App> {
     })
 }
 
-/// The picture of a stream: what is live, or the last still of it. In small pictures, the edges may be cut off.
+/// The picture of a stream: what is live, or the last still of it. In small pictures, the edges may be cut off. Without
+/// a label, what it is in has its name already.
 pub fn picture(s: &Stream, whole: bool, label: String) -> El<App> {
-    match (&s.video, &s.still) {
+    let e = match (&s.video, &s.still) {
         (Some(v), _) => div("scene").body(Body::Video { of: v.clone(), cover: !whole }),
         (None, Some(p)) => div("scene").body(Body::Picture { of: p.clone(), cover: !whole }),
         _ => div("scene"),
-    }
-    .role("img")
-    .label(label)
+    };
+    if label.is_empty() { e.attr("aria-hidden", "true") } else { e.role("img").label(label) }
 }
 
 /// Where a stream is shown decides which buttons it carries.
@@ -89,11 +91,17 @@ pub enum At {
     Full,
 }
 
+/// Who shares what, in the corner of their picture. The name comes first, and in a small picture it is all there is.
 pub fn label(a: &App, u: &Id, s: &Stream) -> El<App> {
+    let tall = a.tiles.get(&(u.clone(), At::Window)).copied().unwrap_or(f32::MAX);
+    let (small, tiny) = (tall < 150.0, tall < 70.0);
+    let size = if small { 16.0 } else { 18.0 };
+    let look = Look { size, room: a.room_here(u), talk: a.talking(u), ..Look::default() };
     span("vlab hide")
-        .kid(face_with(a, u, Look { size: 18.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() }))
-        .kid(span("el").kid(name(a, u)))
-        .kid(span("el").css("opacity:.75").kid(s.title.clone()))
+        .cls_if(small, "low")
+        .kid((!tiny).then(|| face_with(a, u, look)))
+        .kid(span("nmx").cls_if(small, "xs").kid(name(a, u)))
+        .kid((!small).then(|| span("el ttl").kid(s.title.clone())))
 }
 
 /// One live picture with its controls.
@@ -149,18 +157,24 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
                     let l = t!("{name} has minimized this window. You see its last picture.", name = a.name_here(u));
                     Some(div("far dim").kid(l))
                 }
+                _ if &**u != ME && a.person(u).lost => {
+                    let l = t!("Reconnecting to {name}. You see the last picture.", name = a.name_here(u));
+                    Some(div("far dim").kid(l))
+                }
                 _ => None,
             })
             .kid((at == At::Window).then(|| label(a, u, s)))
-            .kid(ov)
-            .kid(more),
+            .kid(more)
+            .kid(ov),
     )
 }
 
-/// Puts a click and a double click on a tile. A double click fills the screen.
-fn clicks(e: El<App>, u: &Id, click: Option<impl Fn(&mut App) + 'static>) -> El<App> {
-    let u = u.clone();
-    e.click(move |a, c| {
+/// A tile that takes a click and a double click, which fills the screen. For the keyboard and for screen readers, there is a
+/// button over the picture that does the same. `back` says that a click leads back to all of them.
+fn clicks(a: &App, u: &Id, at: At, back: bool, click: Option<impl Fn(&mut App) + 'static>) -> Option<El<App>> {
+    let who = u.clone();
+    let leads = click.is_some();
+    let on = Rc::new(move |a: &mut App, c: &mut Cx| {
         if c.clicks == 2 {
             // The first click was only a part of this one, so leaving full screen leads to where things were before it.
             if let Some((wide, large, focus)) = a.unclicked.take() {
@@ -169,7 +183,7 @@ fn clicks(e: El<App>, u: &Id, click: Option<impl Fn(&mut App) + 'static>) -> El<
                     g.focus = focus;
                 }
             }
-            a.full = Some(u.clone());
+            a.full = Some(who.clone());
         } else {
             let now = (a.wide, a.large.clone(), a.grid.as_ref().and_then(|g| g.focus.clone()));
             a.unclicked = click.is_some().then_some(now);
@@ -177,7 +191,17 @@ fn clicks(e: El<App>, u: &Id, click: Option<impl Fn(&mut App) + 'static>) -> El<
                 f(a);
             }
         }
-    })
+    });
+    let over = leads.then(|| {
+        let on = on.clone();
+        let l = if back { t!("Back to grid") } else { focus(a, u) };
+        button("over").label(l).click(move |a, c| on(a, c))
+    });
+    Some(tile(a, u, at, false, over)?.click(move |a, c| on(a, c)))
+}
+
+fn focus(a: &App, u: &Id) -> String {
+    if &**u == ME { t!("Focus your stream") } else { t!("Focus {name}", name = a.name_here(u)) }
 }
 
 /// A stream you aren't watching is the same picture as one you are, held still and dimmed, with what a click does in the
@@ -205,7 +229,7 @@ fn card(a: &App, u: &Id, go: String, icon: &'static str, on: impl Fn(&mut App, &
                         Look { size: 18.0, room: a.room_here(u), talk: a.talking(u), ..Look::default() },
                     ))
                     .kid(span("nmx").kid(name(a, u)))
-                    .kid(span("el").css("opacity:.75").kid(s.title.clone())),
+                    .kid(span("el ttl").kid(s.title.clone())),
             )
             .click(on),
     )
@@ -219,7 +243,7 @@ fn watch_card(a: &App, u: &Id) -> Option<El<App>> {
 /// The small picture of a stream while another one is large.
 fn small(a: &App, u: &Id, at: At, on: impl Fn(&mut App) + 'static) -> Option<El<App>> {
     let s = info(a, u)?;
-    let l = if &**u == ME { t!("Focus your stream") } else { t!("Focus {name}", name = a.name_here(u)) };
+    let l = focus(a, u);
     let who = u.clone();
     Some(
         button("")
@@ -350,7 +374,8 @@ pub fn panel(a: &App) -> El<App> {
             place.map_or(s.title.clone(), |p| format!("{}, {}", s.title, t!("in {name}", name = p)))
         };
         let point = click.is_some();
-        let picture = clicks(tile(a, u, At::Panel, false, None)?, u, click).css_if(point, "cursor:pointer");
+        let back = big.as_ref() == Some(u);
+        let picture = clicks(a, u, At::Panel, back, click)?.css_if(point, "cursor:pointer");
         let u2 = u.clone();
         let end = if me {
             btn("s g soft", t!("Hide")).label(t!("Hide your stream")).click(|a, _| a.hide_self())
@@ -487,6 +512,14 @@ pub fn panel(a: &App) -> El<App> {
     e.kid(body)
 }
 
+/// A stream fills the screen from the main window, but not every desktop gives that one the keyboard then.
+pub fn leave_full(a: &mut App, c: &mut Cx) {
+    if a.full.is_some() && c.key() == Some(&Key::Escape) {
+        a.full = None;
+        c.take();
+    }
+}
+
 // ---- pop-outs: windows that stay on top of games ----
 
 /// What a window holds that shows one stream over everything else.
@@ -498,7 +531,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
         div("popw").css("position:absolute;inset:0").kid(div("").css(format!("opacity:{see};height:100%")).kid(e))
     };
     if p.through {
-        return frame(div("vid").css("aspect-ratio:auto").kid(picture(s, true, s.title.clone())));
+        return frame(div("vid").css("aspect-ratio:auto;background:none").kid(picture(s, true, s.title.clone())));
     }
     let (u1, u2, u3, u4) = (u.clone(), u.clone(), u.clone(), u.clone());
     let clear = span("row").css("gap:2px").tip(t!("Opacity")).kid(ic("eye", 16.0)).kid(
@@ -514,19 +547,40 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
                 .kid(span("").css("opacity:.75;font-weight:400").kid(s.title.clone())),
         )
         .kid(clear)
+        .kid((!a.tops).then(|| on_top(a, true)))
         .kid(vb("mouse-pointer-click", t!("Let clicks pass through")).click(move |a, _| a.pop(&u2).through = true))
         .kid(vb("undo-2", t!("Back to Warble")).click(move |a, _| a.pop_in(&u3)))
         .kid(vb("x", t!("Close")).click(move |a, _| a.unwatch(&u4)));
     let Some(e) = tile(a, u, At::Pop, a.menu.is_some(), Some(top)) else { return div("") };
+    // What lies under the picture would shine through it before the desktop does.
+    let clear = see < 1.0 && (s.video.is_some() || s.still.is_some());
     let u5 = u.clone();
-    frame(e.css("aspect-ratio:auto").on(On::Down, |_, c| c.ask(Ask::MoveWindow)).click(move |a, c| {
-        if c.clicks == 2 {
-            a.full = Some(u5.clone());
-        }
-    }))
+    frame(
+        e.css("aspect-ratio:auto")
+            .css_if(clear, "background:none")
+            .on(On::Down, |_, c| c.ask(if c.right { Ask::WindowMenu } else { Ask::MoveWindow }))
+            .click(move |a, c| {
+                if c.clicks == 2 {
+                    a.full = Some(u5.clone());
+                }
+            }),
+    )
     .role("dialog")
     .label(format!("{}, {}", a.name_here(u), s.title))
     .kid(div("rz").on(On::Down, |_, c| c.ask(Ask::ResizeWindow(warble_ui::cx::Edge::SouthEast))))
+}
+
+/// The button that keeps a window above others. Where only the desktop can do that, it opens the desktop's menu for it.
+fn on_top(a: &App, on: bool) -> El<App> {
+    let b = vb("pin", t!("Keep on top"));
+    if !a.tops {
+        return b.on(On::Down, |_, c| c.ask(Ask::WindowMenu));
+    }
+    b.cls_if(on, "on").attr("aria-pressed", on.to_string()).click(|a, _| {
+        if let Some(w) = &mut a.grid {
+            w.top = !w.top;
+        }
+    })
 }
 
 /// Where clicks pass through a stream, this small button beside it is the way back.
@@ -555,14 +609,9 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
     let mac = a.os == Os::Mac;
     let title = a.title_of(&w.room).unwrap_or_else(|| t!("Streams"));
     let n = every.len();
-    let pin = vb("pin", t!("Keep on top")).cls_if(w.top, "on").attr("aria-pressed", w.top.to_string()).click(|a, _| {
-        if let Some(w) = &mut a.grid {
-            w.top = !w.top;
-        }
-    });
-    let bar = div("tb")
-        .on(On::Down, |_, c| c.ask(if c.clicks == 2 { Ask::Maximize } else { Ask::MoveWindow }))
-        .kid(if mac { div("lights").attr("id", "window-buttons").css("width:58px") } else { app_icon(20.0) })
+    let bar = super::shell::grip(div("tb"))
+        .kid(left_buttons(a, maximized))
+        .kid(if mac { div("lights").attr("id", "window-buttons").css("width:81px") } else { app_icon(20.0) })
         .kid(span("el").kid(title))
         .kid(span("sm").css("opacity:.6").kid(if n == 1 { t!("1 stream") } else { t!("{n} streams", n = n) }))
         .kid(span("f1"))
@@ -573,7 +622,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
                 }
             })
         }))
-        .kid(pin)
+        .kid(on_top(a, w.top))
         .kid(vb("undo-2", t!("Move back to Warble")).click(|a, _| a.streams_back()))
         .kid(window_buttons(a, maximized));
     let mut e =
@@ -586,7 +635,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
         }
     };
     if let Some(u) = &focus {
-        let big = tile(a, u, At::Window, false, None).map(|e| clicks(e, u, Some(look(None))));
+        let big = clicks(a, u, At::Window, true, Some(look(None)));
         e = e.kid(
             div("f1").css("min-height:0;padding:0 8px 8px").kid(big.map(|e| e.css("height:100%;aspect-ratio:auto"))),
         );
@@ -597,7 +646,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
         let kids = all
             .iter()
             .filter_map(|u| {
-                let one = clicks(tile(a, u, At::Window, false, None)?, u, Some(look(Some(u.clone()))));
+                let one = clicks(a, u, At::Window, false, Some(look(Some(u.clone()))))?;
                 let (u1, u2) = (u.clone(), u.clone());
                 let over = a.drop_stream.as_ref() == Some(u);
                 Some(
@@ -664,7 +713,15 @@ pub fn full(a: &App) -> Option<El<App>> {
             a.full = None;
         }
     });
-    Some(div("fullv").kid(e).kid(a.prefs.show_talkers.then(|| talkers(a, u))))
+    let moved = |a: &mut App, c: &mut warble_ui::Cx| a.still = (c.now, false);
+    Some(
+        div("fullv")
+            .cls_if(a.still.1, "still")
+            .on(On::Move, moved)
+            .on(On::Enter, moved)
+            .kid(e)
+            .kid(a.prefs.show_talkers.then(|| talkers(a, u))),
+    )
 }
 
 #[cfg(test)]

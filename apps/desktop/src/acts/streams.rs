@@ -140,7 +140,8 @@ impl App {
 
     pub fn pop(&mut self, who: &Id) -> &mut Pop {
         let at = self.pops.iter().position(|(u, _)| u == who).unwrap_or_else(|| {
-            self.pops.push((who.clone(), Pop { opacity: 100, through: false }));
+            let place = (0..).find(|n| self.pops.iter().all(|(_, p)| p.place != *n)).unwrap_or(0);
+            self.pops.push((who.clone(), Pop { opacity: 100, through: false, place }));
             self.pops.len() - 1
         });
         &mut self.pops[at].1

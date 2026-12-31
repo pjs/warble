@@ -209,15 +209,66 @@ fn files_go_around() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Where Warble may not write, that isn't the sender's fault. The person hears of it, and the file comes once it works.
+#[test]
+fn a_file_that_cannot_be_saved() {
+    let (alice, mut bob, room) = two(true);
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+    // A file stands where the folder should be, which stops even an administrator.
+    let (files, aside) = (bob.dir.join("files"), bob.dir.join("aside"));
+    std::fs::rename(&files, &aside).unwrap();
+    std::fs::write(&files, "").unwrap();
+    let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    bob.reads(room, "for you");
+    bob.hear("nothing can be saved", |e| matches!(e, Event::CantSave(true)).then_some(()));
+    bob.until("she still has it", |p| matches!(p.msg(room, "for you"), Some(m) if m.files[0].1 == Have::There));
+    std::fs::remove_file(&files).unwrap();
+    std::fs::rename(&aside, &files).unwrap();
+    bob.hear("it works again", |e| matches!(e, Event::CantSave(false)).then_some(()));
+    bob.until("it is here", |p| matches!(p.msg(room, "for you"), Some(m) if m.files[0].1 == Have::Here));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// How many bytes a folder takes.
+fn size(d: &std::path::Path) -> u64 {
+    std::fs::read_dir(d).map_or(0, |all| {
+        all.flatten()
+            .map(|f| if f.path().is_dir() { size(&f.path()) } else { f.metadata().map_or(0, |m| m.len()) })
+            .sum()
+    })
+}
+
+/// Someone changes their mind while a large file comes. What came of it goes, and they can still get it later.
+#[test]
+fn a_download_that_is_stopped() {
+    let (alice, mut bob, room) = two(true);
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("film.bin");
+    std::fs::File::create(&path).unwrap().set_len(100_000_000).unwrap();
+    let a = Attach { path, name: "film.bin".into(), kind: FileKind::Other };
+    alice.send(Cmd::Say { chat: room, text: "big".into(), re: None, files: vec![a] });
+    let have = |p: &Pc| p.msg(room, "big").map(|m| m.files[0].1);
+    bob.until("she has it", |p| have(p) == Some(Have::There));
+    let file = bob.msg(room, "big").unwrap().files[0].0.id;
+    bob.send(Cmd::GetFile { chat: room, file });
+    bob.until("it comes", |p| matches!(have(p), Some(Have::Coming(_, part)) if part > 0.0));
+    bob.send(Cmd::StopFile(file));
+    bob.until("it doesn't any more", |p| have(p) == Some(Have::There));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    bob.see();
+    assert_eq!(have(&bob), Some(Have::There));
+    assert!(size(&bob.dir.join("files")) < 1_000_000, "{} bytes are left", size(&bob.dir.join("files")));
+    bob.send(Cmd::GetFile { chat: room, file });
+    bob.within(90, "it is here after all", |p| have(p) == Some(Have::Here));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn deleted_files_leave_the_disk() {
-    fn size(d: &std::path::Path) -> u64 {
-        std::fs::read_dir(d).map_or(0, |all| {
-            all.flatten()
-                .map(|f| if f.path().is_dir() { size(&f.path()) } else { f.metadata().map_or(0, |m| m.len()) })
-                .sum()
-        })
-    }
     let (alice, mut bob, room) = two(true);
     let dir = common::folder("sent");
     std::fs::create_dir_all(&dir).unwrap();
@@ -409,9 +460,10 @@ fn doors_of_spent_invites() {
     // Dora was turned away while she was offline.
     alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
     alice.until("it is set", |p| p.rooms[&room].settings.approve);
-    let dora = Pc::person("Dora");
+    let mut dora = Pc::person("Dora");
     dora.send(Cmd::Join { link: alice.invite(room, true), name: None });
     alice.until("she asks", |p| !p.rooms[&room].waiting.is_empty());
+    dora.hear("she waits", |e| matches!(e, Event::Joining(Joining::Waiting { .. })).then_some(()));
     let dora = dora.off();
     alice.send(Cmd::LetIn { room, who: alice.rooms[&room].waiting[0].0, yes: false });
     alice.send(Cmd::Room { room, what: RoomSet::Approve(false) });
@@ -444,7 +496,37 @@ fn doors_of_spent_invites() {
     bob.send(Cmd::StopJoining);
     bob.join(&good);
     let mut dora = Pc::at(&dora.0, dora.1);
-    dora.hear("she was turned away", |e| matches!(e, Event::Joining(Joining::Off)).then_some(()));
+    dora.hear("she was turned away", |e| matches!(e, Event::Joining(Joining::Refused)).then_some(()));
+}
+
+/// Whoever is turned away while they are gone hears it when they are back, and doesn't ask once more by themselves.
+#[test]
+fn turned_away_while_gone() {
+    common::log();
+    let [mut alice, mut bob] = ["Alice", "Bob"].map(Pc::person);
+    let room = alice.make_room("Lounge");
+    alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
+    alice.until("it is set", |p| p.rooms[&room].settings.approve);
+    let link = alice.invite(room, false);
+    let b = bob.id();
+    let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
+    let refused = |p: &mut Pc| p.hear("no", |e| matches!(e, Event::Joining(Joining::Refused)).then_some(()));
+    bob.send(Cmd::Join { link: link.clone(), name: None });
+    alice.until("he asks", asks);
+    bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting { .. })).then_some(()));
+    let away = bob.off();
+    alice.send(Cmd::LetIn { room, who: b, yes: false });
+    alice.until("he doesn't wait any more", |p| !asks(p));
+    let mut bob = Pc::at(&away.0, away.1);
+    refused(&mut bob);
+    alice.see();
+    assert!(!asks(&alice), "nobody has to say no to the same request twice");
+
+    // He may still ask anew, and hears a no at once while he is there.
+    bob.send(Cmd::Join { link, name: None });
+    alice.until("he asks again", asks);
+    alice.send(Cmd::LetIn { room, who: b, yes: false });
+    refused(&mut bob);
 }
 
 #[test]
@@ -508,6 +590,25 @@ fn the_owner_goes() {
     bob.reads(room, "quiet here");
     bob.send(Cmd::DeleteRoom(room));
     bob.until("it is gone", |p| !p.rooms.contains_key(&room));
+}
+
+/// What counts for all rooms also counts for those someone is already in, until they choose something for one of them.
+#[test]
+fn what_counts_where_nothing_was_chosen() {
+    use warble_core::api::Tell;
+    let mut alice = Pc::person("Alice");
+    let [one, two] = ["One", "Two"].map(|n| alice.make_room(n));
+    let is = |p: &Pc, r: &Hash, what, muted| p.rooms[r].tell == what && p.rooms[r].muted == muted;
+    assert!(is(&alice, &one, Tell::Mentions, false));
+    alice.send(Cmd::Notify { room: two, what: Tell::Mentions });
+    alice.send(Cmd::Usually(Tell::Nothing));
+    alice.until("it counts for the first", |p| is(p, &one, Tell::Nothing, false));
+    assert!(is(&alice, &two, Tell::Mentions, false), "what was chosen for a room stays");
+    alice.send(Cmd::Notify { room: two, what: Tell::Nothing });
+    alice.until("the second is muted", |p| is(p, &two, Tell::Nothing, true));
+    alice.send(Cmd::Usually(Tell::All));
+    alice.until("the first follows", |p| is(p, &one, Tell::All, false));
+    assert!(is(&alice, &two, Tell::Nothing, true));
 }
 
 #[test]

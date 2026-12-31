@@ -20,7 +20,7 @@ use warble_sync::room::{self, Me, Msg, Out, Room, To};
 use warble_sync::store::Store;
 
 use crate::account::{Account, Kept, Secrets, kept};
-use crate::api::{Cmd, Event, PersonView, RoomView, Talker};
+use crate::api::{Cmd, Event, PersonView, RoomView, Talker, Tell};
 use crate::calls::{Calls, Offer};
 use crate::chat::Flood;
 use crate::doors::Doors;
@@ -221,6 +221,8 @@ pub struct Node {
     pub known: HashMap<Hash, Known>,
     pub heard: HashMap<Hash, Heard>,
     pub keeps: Keeps,
+    /// What this person is told about in rooms for which they haven't chosen anything.
+    pub usual: Tell,
     pub kept: Kept,
     pub open: Option<(Secrets, Instant)>,
     pub looking: Option<Hash>,
@@ -250,6 +252,8 @@ pub struct Node {
     stale: Option<Instant>,
     /// When they were last read again.
     read: Option<Instant>,
+    /// Nothing can be saved here at the moment, and this is when to try again whether that is over.
+    pub cant_save: Option<Instant>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     /// Messages that came faster than anyone types, and when each of them shows.
@@ -261,16 +265,30 @@ pub struct Node {
     /// until then it still goes by the old one, but nothing it hears counts any more.
     pub moved_on: bool,
     pub leaves: Option<Leaves>,
+    /// What was written in a room that this device is still being let into, and since when each waits.
+    pub unsent: Vec<(Instant, Cmd)>,
     ticks: u64,
     refused: VecDeque<String>,
 }
 
-/// Opens the account or waits until there is one, then serves it.
+/// Opens the account or waits until there is one, then serves it. When it says that it has stopped, the store is closed.
 pub async fn run(
+    c: Config,
+    store: Store,
+    todo: mpsc::UnboundedReceiver<Cmd>,
+    out: mpsc::UnboundedSender<Event>,
+    hub: Arc<media::Hub>,
+    shelf: crate::papers::Shared,
+) {
+    serve(c, store, todo, &out, hub, shelf).await;
+    let _ = out.send(Event::Stopped);
+}
+
+async fn serve(
     c: Config,
     mut store: Store,
     mut todo: mpsc::UnboundedReceiver<Cmd>,
-    out: mpsc::UnboundedSender<Event>,
+    out: &mpsc::UnboundedSender<Event>,
     hub: Arc<media::Hub>,
     shelf: crate::papers::Shared,
 ) {
@@ -278,7 +296,7 @@ pub async fn run(
         match Account::load(&store) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                if !crate::doors::hall(&c, &store, &mut todo, &out).await {
+                if !crate::doors::hall(&c, &store, &mut todo, out).await {
                     break;
                 }
                 continue;
@@ -306,8 +324,10 @@ pub async fn run(
             }
         }
     }
-    let _ = out.send(Event::Stopped);
 }
+
+/// How often to try whether things can be saved again.
+const SAVES: Duration = Duration::from_secs(10);
 
 /// Whether the system knows a way to the internet. Nothing is sent to find out.
 fn has_route() -> bool {
@@ -400,6 +420,7 @@ impl Node {
             known: HashMap::new(),
             heard: HashMap::new(),
             keeps: Keeps::default(),
+            usual: Tell::default(),
             kept,
             open: None,
             looking: None,
@@ -432,12 +453,14 @@ impl Node {
             clock_was: (self::clock(), Instant::now()),
             stale: None,
             read: None,
+            cant_save: None,
             next_show: None,
             slowed: vec![],
             end: None,
             again: HashSet::new(),
             moved_on: false,
             leaves: None,
+            unsent: vec![],
             ticks: 0,
             refused: VecDeque::new(),
         };
@@ -545,6 +568,7 @@ impl Node {
             // is put right as well.
             let next = self.read.map_or_else(Instant::now, |t| t + Duration::from_secs(1));
             self.stale.get_or_insert(next);
+            self.not_saved();
         }
         if self.stale.is_some_and(|t| t <= Instant::now()) {
             self.read_again();
@@ -564,6 +588,34 @@ impl Node {
         }
         // If this failed as well, it is tried again anyway.
         room::has_failed();
+    }
+
+    /// Something couldn't be saved. The person hears of it once, because messages that others send now are missing here
+    /// until it works again.
+    pub fn not_saved(&mut self) {
+        if self.cant_save.replace(Instant::now() + SAVES).is_none() {
+            self.tell(Event::CantSave(true));
+        }
+    }
+
+    /// Looks whether things can be saved again.
+    fn saves_tick(&mut self) {
+        if self.cant_save.is_none_or(|t| t > Instant::now()) {
+            return;
+        }
+        // About as much as a few messages need, both in the database and next to it, where the files are.
+        const TRY: &str = "try to save";
+        let some = vec![0_u8; 64 * 1024];
+        let file = crate::files::folder(&self.dir).join("try.part");
+        let there = self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
+        let _ = (self.store.unset(TRY), std::fs::remove_file(&file));
+        if there {
+            self.cant_save = None;
+            self.tell(Event::CantSave(false));
+            self.look_for_files(None);
+        } else {
+            self.cant_save = Some(Instant::now() + SAVES);
+        }
     }
 
     fn read_room(&mut self, id: &Hash) -> Res {
@@ -589,8 +641,29 @@ impl Node {
         if self.places.get(id).is_some_and(|p| p.room.rests()) { self.read_room(id) } else { Ok(()) }
     }
 
+    /// Notes who is here now, for when they are gone the next time that this device looks.
+    fn note_seen(&self) {
+        let here = self.sent_people.iter().filter(|(_, v)| v.online).map(|(w, _)| w);
+        let done = self.store.together(|| {
+            for who in here.filter(|w| **w != self.me.id) {
+                self.store.set(&format!("seen {}", who.hex()), &clock())?;
+            }
+            Ok::<_, Fail>(())
+        });
+        if let Err(e) = done {
+            debug!("when others were last here can't be kept: {e}");
+        }
+    }
+
     async fn close(&mut self) {
-        self.stop_bots().await;
+        // After it was signed out, nothing about anyone may be left here.
+        if matches!(self.end, Some(End::Stop)) {
+            self.note_seen();
+            if let Err(e) = self.keep_unsent() {
+                warn!("something that wasn't sent yet is lost: {e}");
+            }
+        }
+        let bots = self.stop_bots().await;
         self.leave_voice();
         let beat = Signal::Beat(Beat { bye: true, time: self.now, ..Beat::default() });
         for id in self.places.keys().copied().collect::<Vec<_>>() {
@@ -602,6 +675,10 @@ impl Node {
         self.stop_relay().await;
         self.net.stop().await;
         self.hub.stop();
+        // Once this is over the program may end, or the same bots may start again.
+        if tokio::time::timeout(Duration::from_secs(3), bots.join_all()).await.is_err() {
+            warn!("a bot takes too long to stop");
+        }
     }
 
     pub fn tell(&self, e: Event) {
@@ -1054,9 +1131,15 @@ impl Node {
     fn tick(&mut self) -> Res {
         self.ticks += 1;
         self.leaves_tick();
+        self.saves_tick();
         self.calls_tick()?;
         if !self.ticks.is_multiple_of(4) {
             return Ok(());
+        }
+        self.say_unsent();
+        // Every five minutes, in case Warble doesn't get to do it at the end.
+        if self.ticks.is_multiple_of(6000) {
+            self.note_seen();
         }
         let cx = cx!(self);
         for p in self.places.values_mut() {

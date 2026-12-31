@@ -4,6 +4,7 @@
 //! Writing messages, taking them in, and putting a chat together from what the database holds.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use warble_crypto::file::new_key;
 use warble_crypto::{Hash, pack, seal, unpack};
@@ -11,7 +12,7 @@ use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
 use warble_sync::members::{Bot, Did, Invite, Kind, Member};
 use warble_sync::store::Op;
 
-use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
+use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::files::{SMALL, plain_name};
 use crate::node::{Node, PAGE, PAGES, Place};
 use crate::papers::Version;
@@ -22,6 +23,8 @@ use crate::{Res, account, files};
 const SOON: i64 = 2000;
 /// Someone hears of a message that has to wait if it isn't for longer than this, and of so many at most.
 const SLOWED: (i64, usize) = (600_000, 500);
+/// How long a message waits for this device to be let into its room.
+const LET_IN: Duration = Duration::from_secs(30);
 
 /// The text of a message without what could confuse the eye.
 pub fn tidy(text: &str) -> String {
@@ -55,14 +58,19 @@ pub fn behind(room: &Hash) -> String {
     format!("behind {}", room.hex())
 }
 
-/// A call that this person didn't want is nothing they missed.
 /// Where it is kept when those changes of a room's member list came here that are dated later.
 pub fn lines(room: &Hash) -> String {
     format!("lines {}", room.hex())
 }
 
+/// A call that this person didn't want is nothing they missed.
 fn turned_down(call: &Hash) -> String {
     format!("turned down {}", call.hex())
+}
+
+/// Under which name the last call in a chat that this person turned down is kept for their other devices.
+fn declined(room: &Hash) -> String {
+    format!("declined/{}", room.hex())
 }
 
 impl Node {
@@ -77,11 +85,56 @@ impl Node {
         done
     }
 
+    /// Whether this person is in a room again and this device isn't yet. Their other devices are let in a moment after the
+    /// first one.
+    pub fn is_let_in(&self, chat: &Hash) -> bool {
+        let p = self.chat_room(chat).and_then(|r| self.places.get(&r));
+        let m = p.and_then(|p| p.room.list().members.get(&self.me.id));
+        m.is_some_and(|m| !m.devices.contains_key(&self.me.device))
+    }
+
+    /// Sends what waited for that, all in the order it was written. If it takes too long, whoever wrote it hears why.
+    pub fn say_unsent(&mut self) {
+        for (since, c) in std::mem::take(&mut self.unsent) {
+            match c {
+                Cmd::Say { chat, .. } if self.is_let_in(&chat) && since.elapsed() < LET_IN => {
+                    self.unsent.push((since, c))
+                }
+                Cmd::Say { chat, text, re, files } => {
+                    if let Err(e) = self.post(&chat, text, re, files) {
+                        self.tell(Event::Refused(e.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Puts what still waits for that back where it was written, before whatever is there by now.
+    pub fn keep_unsent(&mut self) -> Res {
+        let mut drafts = self.store.drafts()?;
+        for (_, c) in std::mem::take(&mut self.unsent).into_iter().rev() {
+            let Cmd::Say { chat, text, .. } = c else { continue };
+            if !drafts.iter().any(|(c, ..)| *c == chat) {
+                drafts.push((chat, String::new(), None));
+            }
+            let (_, was, re) = drafts.iter_mut().find(|(c, ..)| *c == chat).expect("it is there now");
+            let parts = [text.trim(), was.trim()];
+            *was = parts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+            self.store.set_draft(&chat, was, re.as_ref())?;
+        }
+        Ok(())
+    }
+
     fn post_it(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
         let room = match self.chat_room(chat) {
             Some(r) => r,
             None if self.doors.asking.contains_key(chat) => return self.say_more(chat, &text),
-            None => self.direct(chat)?,
+            None => {
+                // Writing back is an answer as well.
+                self.answer_request(chat, true)?;
+                self.direct(chat)?
+            }
         };
         let was = text.clone();
         let mut text = tidy(text.trim_end()).trim_start_matches('\n').to_owned();
@@ -264,6 +317,9 @@ impl Node {
                 return Ok(());
             }
             What::Say { text, .. } => {
+                if !own && self.places[room].is_direct() && self.was_asked(room, text)? {
+                    self.heard_first(room)?;
+                }
                 self.note_files(room, &op.hash, who, what)?;
                 self.note_flood(room, who, op);
                 if own || op.seen {
@@ -315,6 +371,8 @@ impl Node {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 }
             }
+            // It may be the one that hasn't come yet.
+            What::Delete { .. } if !own && self.places[room].is_direct() => self.heard_first(room)?,
             What::Profile(p) => {
                 self.want_icon(&p.what.profile.face, who, room)?;
                 if own && self.places[room].room.person_of(&p.what.by) == Some(self.me.id) {
@@ -331,8 +389,10 @@ impl Node {
             What::Call { ms: Some(_) } if !own => self.store.set_seen(self.places[room].room.n, &[op.hash])?,
             What::Call { ms: None } | What::HungUp if !own && self.places[room].is_direct() => {
                 if self.calls.was_turned_down(room) {
-                    self.store.set(&turned_down(&op.hash), &true)?;
-                    self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                    self.keep(&declined(room), Some(&op.hash))?;
+                }
+                if self.keeps.get(&declined(room)) == Some(op.hash) {
+                    self.turn_down(room)?;
                 } else if !self.is_blocked(who) {
                     self.tell(Event::Missed { who: *who, out: false });
                 }
@@ -340,6 +400,16 @@ impl Node {
             _ => {}
         }
         self.for_program(room, who, op, what);
+        Ok(())
+    }
+
+    /// The last call that this person turned down in this chat, here or on another device, is nothing they missed.
+    pub fn turn_down(&mut self, room: &Hash) -> Res {
+        if let (Some(call), Some(p)) = (self.keeps.get::<Hash>(&declined(room)), self.places.get(room)) {
+            self.store.set(&turned_down(&call), &true)?;
+            self.store.set_seen(p.room.n, &[call])?;
+            self.dirty.chats.insert(*room);
+        }
         Ok(())
     }
 
@@ -390,8 +460,21 @@ impl Node {
 
     /// Whether this was in the message request that a direct message began with.
     fn was_asked(&self, room: &Hash, text: &str) -> Res<bool> {
-        let first: Option<(i64, String)> = self.store.get(&format!("first {}", room.hex()))?;
-        Ok(first.is_some_and(|(_, all)| format!("\n\n{all}\n\n").contains(&format!("\n\n{text}\n\n"))))
+        for r in self.directs_beside(room) {
+            let first: Option<(i64, String)> = self.store.get(&format!("first {}", r.hex()))?;
+            if first.is_some_and(|(_, all)| format!("\n\n{all}\n\n").contains(&format!("\n\n{text}\n\n"))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The message itself is there, so what the message request said doesn't have to stand in for it any more.
+    fn heard_first(&mut self, room: &Hash) -> Res {
+        for r in self.directs_beside(room) {
+            self.store.unset(&format!("unheard {}", r.hex()))?;
+        }
+        Ok(())
     }
 
     fn is_quiet(&self, bot: &Hash) -> bool {
@@ -518,11 +601,12 @@ impl Node {
         for r in &rooms {
             self.collect(r, around, p.loaded, p.after, &mut v)?;
         }
-        if let Some(who) = with
-            && !v.msgs.iter().any(|m| m.who == who && m.notice.is_none())
-            && let Some((at, text)) = self.store.get::<(i64, String)>(&format!("first {}", main.hex()))?
-        {
-            v.msgs.push(MsgView { text: tidy(&text), ..blank(Hash::of("warble first", &[&main.0]), who, at) });
+        for r in &rooms {
+            if let Some(who) = with
+                && let Some((at, text)) = self.store.get::<(i64, String)>(&format!("unheard {}", r.hex()))?
+            {
+                v.msgs.push(MsgView { text: tidy(&text), ..blank(Hash::of("warble first", &[&r.0]), who, at) });
+            }
         }
         v.came = p.came && !v.newest;
         // What came in the same millisecond is in order already, and stays that way.

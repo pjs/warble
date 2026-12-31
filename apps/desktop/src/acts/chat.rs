@@ -545,6 +545,10 @@ impl App {
         self.send(Cmd::GetFile { chat: chat.clone(), msg: msg.clone(), at });
     }
 
+    pub fn stop_file(&mut self, chat: &Id, msg: &Id, at: usize) {
+        self.send(Cmd::StopFile { chat: chat.clone(), msg: msg.clone(), at });
+    }
+
     /// Opens a file with the app it belongs to. A program is never started from here: it only shows where it is.
     pub fn open_file(&mut self, chat: &Id, msg: &Id, at: usize) {
         let Some(name) = self.file_of(chat, msg, at).map(|f| f.name.clone()) else { return };

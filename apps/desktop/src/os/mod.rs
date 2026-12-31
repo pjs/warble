@@ -35,8 +35,9 @@ pub use files::{
     show_file,
 };
 pub use game::is_game_in_front;
+pub use keys::may_ask;
 pub use login::links;
-pub use notes::Note;
+pub use notes::{Look, Note};
 use warble_keys::Help;
 use warble_ui::window::Waker;
 use zeroize::Zeroizing;
@@ -60,6 +61,18 @@ pub const ICON: &[u8] = if DEV {
 } else {
     include_bytes!("../../assets/app/warble-256.png")
 };
+
+/// The icon, 32 pixels wide, for places that show it small.
+pub const SMALL_ICON: &[u8] = if DEV {
+    include_bytes!("../../assets/app/dev/tray-32.png")
+} else {
+    include_bytes!("../../assets/app/tray-32.png")
+};
+
+/// Whether the windows are Wayland's. There, a window can't ask to stay above others, but its own menu may offer it.
+pub fn is_wayland() -> bool {
+    cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty())
+}
 
 /// Why there is no picture from a camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +113,7 @@ pub enum News {
     /// The system has asked who is there.
     Unlocked(Option<Zeroizing<[u8; 32]>>),
     /// A game hides the talk key.
-    Hidden(Option<String>),
+    Hidden(Option<String>, String),
     /// Something has changed about the helper that sees the talk key in such games.
     Helper(Help),
     /// This desktop gives apps no shortcuts.
@@ -120,6 +133,9 @@ pub enum News {
     /// The desktop is set to dark, or not. Elsewhere, the windows know that themselves.
     #[cfg(target_os = "linux")]
     Dark(bool),
+    /// Where the desktop puts the buttons of a window.
+    #[cfg(target_os = "linux")]
+    Buttons(crate::model::Buttons),
     /// The camera shows nothing, and why.
     NoCamera(NoCamera),
     /// What a code in front of the camera says.
@@ -256,7 +272,8 @@ impl System {
     /// Shows a call outside the window, or takes it away again.
     pub fn call(&mut self, a: &App, who: &Id, on: bool) {
         if on {
-            self.notes.call(who, a.name(who), &a.person(who).art);
+            let text = crate::view::dialogs::leaves(a).unwrap_or_else(|| t!("Calls you on Warble"));
+            self.notes.call(who, a.name(who), text, Look::of(a, who, ""));
         } else {
             self.notes.end_call(who);
         }
@@ -408,6 +425,7 @@ pub fn name() -> String {
 pub fn machine() -> warble_core::Machine {
     // On a Mac the network's name for it is made from the one in the settings, without spaces and with an end.
     #[cfg(target_os = "macos")]
+    #[expect(deprecated, reason = "what is to take its place doesn't know that name")]
     let given = objc2_foundation::NSHost::currentHost().localizedName().map(|n| n.to_string());
     #[cfg(not(target_os = "macos"))]
     let given: Option<String> = None;
@@ -445,5 +463,5 @@ pub fn free_space(dir: &Path) -> u64 {
 
 /// Whether so little is free that not even the database can be opened.
 pub fn is_full(dir: &Path) -> bool {
-    fs4::available_space(dir).is_ok_and(|n| n < 1 << 20)
+    fs4::available_space(dir).is_ok_and(|n| n < 8 << 20)
 }
