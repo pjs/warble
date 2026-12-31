@@ -604,6 +604,98 @@ fn a_removed_member_never_hears_who_comes_later() {
     assert!(knows(&w, 2, 3) && knows(&w, 2, 4));
 }
 
+/// Zoe was removed from a room with a long list of changes, and is in another one with the same people, so the links between
+/// them stay. They don't tell her what goes on in this one, and she doesn't send them all that she knows of it.
+#[test]
+fn whoever_is_out_and_the_others_leave_each_other_alone() {
+    let mut w = World::room(&["Ana", "Ben", "Zoe"]);
+    for i in 0..170 {
+        w.act(0, Act::Set(Setting::Name(format!("name {i}"))));
+        if i % 10 == 0 {
+            w.run(100);
+        }
+    }
+    w.run(3000);
+    w.remove(0, 2);
+    w.run(3000);
+    w.groups(&[&[0, 1]]);
+    w.act(0, Act::Set(Setting::Name("without her".into())));
+    w.run(3000);
+    let knows = |w: &World, h: &Hash| w.pcs[2].room.as_ref().unwrap().members().has(h);
+    (w.changes, w.rate) = (0, 1 << 30);
+    w.connect(0, 2);
+    w.connect(1, 2);
+    w.run(5000);
+    assert_eq!(w.changes, 0, "nobody lacks any");
+    // Nothing that happens there gets to her, not even that it does.
+    w.act(0, Act::Set(Setting::Name("still without her".into())));
+    w.say(0, "just us");
+    for _ in 0..250 {
+        assert!(w.wire.iter().all(|(_, _, to, m)| *to != 2 || !matches!(m, Msg::Hello(_) | Msg::Changes(_))));
+        w.run(20);
+    }
+    let heads = w.pcs[0].room.as_ref().unwrap().members().heads();
+    assert!(!heads.iter().any(|h| knows(&w, h)));
+    // With a new invite she is back, once Ana agrees.
+    w.join(2, 1);
+    w.run(5000);
+    w.act(0, Act::LetIn { who: w.id(2), yes: true });
+    w.run(15_000);
+    w.agree(&[0, 1, 2]);
+}
+
+/// Ben's PC takes nothing in, but goes on answering. Ana doesn't send him the same all the time.
+#[test]
+fn nobody_gets_the_same_changes_without_end() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    w.cut(0, 1);
+    for i in 0..170 {
+        w.act(0, Act::Set(Setting::Name(format!("name {i}"))));
+    }
+    let (ana, ben) = (w.pcs[0].me.device, w.pcs[1].me.device);
+    w.changes = 0;
+    w.connect(0, 1);
+    let hello = w.wire.iter().find_map(|(_, from, _, m)| match m {
+        Msg::Hello(h) if *from == 1 => Some(h.clone()),
+        _ => None,
+    });
+    let mut again = Msg::Hello(hello.unwrap());
+    if let Msg::Hello(h) = &mut again {
+        h.first = false;
+    }
+    let (start, end, mut late) = (w.now, w.now + 60_000, vec![]);
+    while w.now < end {
+        // For a while he says where he is again and again, and he is slow, so that there is always something on its way.
+        let since = w.now - start;
+        if since < 3000 && since % 60 == 0 {
+            let hello: Msg = warble_crypto::unpack(&warble_crypto::pack(&again)).unwrap();
+            w.with(0, |r, cx| r.receive(cx, ben, hello)).unwrap();
+        }
+        while w.wire.front().is_some_and(|m| m.0 <= w.now) {
+            let (at, from, to, m) = w.wire.pop_front().unwrap();
+            if to == 1 && since % 200 != 0 {
+                late.push((at, from, to, m));
+            } else if to == 0 {
+                w.with(0, |r, cx| r.receive(cx, ben, m)).unwrap();
+            } else if !matches!(m, Msg::Changes(_)) {
+                w.with(1, |r, cx| r.receive(cx, ana, m)).unwrap();
+            }
+        }
+        late.drain(..).rev().for_each(|m| w.wire.push_front(m));
+        for i in 0..2 {
+            w.with(i, |r, cx| r.tick(cx)).unwrap();
+        }
+        w.now += 20;
+    }
+    assert!(w.changes < 8 * 170, "{} changes", w.changes);
+    // It takes them in again, and doesn't wait long for them.
+    w.changes = 0;
+    w.cut(0, 1);
+    w.connect(0, 1);
+    w.run(3000);
+    w.agree(&[0, 1]);
+}
+
 /// Whoever comes in through someone who was already removed hears why they have to wait, and no more.
 #[test]
 fn nobody_hears_more_through_someone_new() {
