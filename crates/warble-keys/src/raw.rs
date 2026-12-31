@@ -23,7 +23,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
@@ -38,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT,
     WM_QUIT, WM_TIMER, WNDCLASSW, WS_CAPTION,
 };
-use windows::core::{Result, w};
+use windows::core::{PWSTR, Result, w};
 
 type Tell = Box<dyn FnMut(&str, bool) + Send>;
 
@@ -325,15 +326,16 @@ fn name(key: u16, scan: u16, second: bool) -> Option<String> {
 pub struct Peek(Arc<AtomicBool>);
 
 impl Peek {
-    pub fn start(mut tell: impl FnMut(Option<String>) + Send + 'static) -> Self {
+    /// Tells about each game once: what its window says, and which program it is.
+    pub fn start(tell: impl Fn(Option<String>, String) + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let end = stop.clone();
         let _ = std::thread::Builder::new().name("games".into()).spawn(move || {
+            let mut told: Vec<String> = vec![];
             while !end.load(Ordering::Relaxed) {
-                if let Some(game) = hides_keys() {
-                    tell(game);
-                    // Once is enough.
-                    return;
+                if let Some((game, program)) = hides_keys().filter(|(_, p)| !told.contains(p)) {
+                    told.push(program.clone());
+                    tell(game, program);
                 }
                 std::thread::sleep(Duration::from_secs(3));
             }
@@ -362,8 +364,9 @@ fn is_full(w: HWND) -> bool {
     ok && r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom
 }
 
-/// The title of the game in front, if it fills the screen and runs as administrator while this program doesn't.
-fn hides_keys() -> Option<Option<String>> {
+/// The title of the game in front and its program, if it fills the screen and runs as administrator while this program
+/// doesn't.
+fn hides_keys() -> Option<(Option<String>, String)> {
     // SAFETY: every handle is checked before it is used, and closed again.
     unsafe {
         let w = GetForegroundWindow();
@@ -374,6 +377,9 @@ fn hides_keys() -> Option<Option<String>> {
         GetWindowThreadProcessId(w, Some(&mut id));
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
         let high = is_elevated(p);
+        let (mut file, mut len) = ([0; 1024], 1024);
+        let known = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(file.as_mut_ptr()), &mut len).is_ok();
+        let program = String::from_utf16_lossy(&file[..if known { len as usize } else { 0 }]);
         let _ = CloseHandle(p);
         // An ordinary program isn't even allowed to look at the rights of one that has more.
         if !high.unwrap_or(true) {
@@ -382,7 +388,7 @@ fn hides_keys() -> Option<Option<String>> {
         let mut t = [0; 128];
         let n = GetWindowTextW(w, &mut t);
         let title = String::from_utf16_lossy(&t[..n.max(0) as usize]).trim().to_owned();
-        Some((!title.is_empty()).then_some(title))
+        Some(((!title.is_empty()).then_some(title), program))
     }
 }
 

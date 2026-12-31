@@ -4,8 +4,8 @@
 //! Describes the screen to screen readers, and does what they ask.
 
 use accesskit::{
-    Action, ActionData, ActionRequest, AriaCurrent, Live, Node as Told, NodeId, Rect as Bounds, Role, TextDirection,
-    TextPosition, TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, AriaCurrent, HasPopup, Invalid, Live, Node as Told, NodeId, Rect as Bounds,
+    Role, TextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 
 use crate::cx::Cx;
@@ -70,6 +70,8 @@ fn role<S>(n: &Node<S>) -> Role {
     }
 }
 
+const MAC: bool = cfg!(target_os = "macos");
+
 /// What is said so far, while going over the screen.
 struct Out {
     scale: f64,
@@ -125,13 +127,16 @@ impl<S> Ui<S> {
     }
 
     fn words_in(&self, i: usize, buttons: bool, out: &mut String) {
+        let mut apart = false;
         for &k in &self.tree.nodes[i].kids {
             if !buttons && self.tree.nodes[k as usize].tag == "button" {
                 continue;
             }
-            if !out.is_empty() && !out.ends_with(' ') && !self.flows(k as usize) {
+            let flows = self.flows(k as usize);
+            if !out.is_empty() && !out.ends_with(' ') && (apart || !flows) {
                 out.push(' ');
             }
+            apart = !flows;
             self.words(k as usize, buttons, out);
         }
     }
@@ -161,10 +166,27 @@ impl<S> Ui<S> {
     /// Elements next to each other, with the words between them.
     fn tell_all(&self, kids: &[u32], out: &mut Out, up: &mut Vec<NodeId>, whole: bool) {
         let mut said = Said::default();
-        for &k in kids {
+        for k in self.bottom_up(kids) {
             self.tell_node(k as usize, out, up, &mut said, whole);
         }
         out.end(&mut said, up);
+    }
+
+    /// Whoever asks what is at a place gets the last one there, so what lies over something that follows has to come after
+    /// it. Everything else stays in the order it is read in.
+    fn bottom_up(&self, kids: &[u32]) -> Vec<u32> {
+        let nodes = &self.tree.nodes;
+        let z = |k: &u32| nodes[*k as usize].style.z.unwrap_or(0);
+        let mut kids = kids.to_vec();
+        let covers = |a: &u32, b: &u32| {
+            let both = nodes[*a as usize].rect.cross(&nodes[*b as usize].rect);
+            z(a) > z(b) && both.w > 1.0 && both.h > 1.0
+        };
+        let mut above = kids.iter().enumerate().filter(|(_, k)| z(k) > 0);
+        if above.any(|(i, a)| kids[i + 1..].iter().any(|b| covers(a, b))) {
+            kids.sort_by_key(z);
+        }
+        kids
     }
 
     /// Whether an element is part of a line of text.
@@ -226,8 +248,13 @@ impl<S> Ui<S> {
             return;
         }
         out.end(said, up);
-        let mut t = Told::new(role);
+        let opens = n.attr("aria-haspopup").is_some();
+        // On a Mac, only this one says that it opens a menu.
+        let mut t = Told::new(if MAC && opens && role == Role::Button { Role::ComboBox } else { role });
         t.set_bounds(out.bounds(self.in_sight(i)));
+        if opens {
+            t.set_has_popup(HasPopup::Menu);
+        }
         let named = matches!(
             role,
             Role::Button
@@ -270,19 +297,30 @@ impl<S> Ui<S> {
         if let Some(v) = n.attr("aria-pressed").or(n.attr("aria-checked")) {
             t.set_toggled(Toggled::from(v == "true"));
         }
-        if let Some(v) = n.attr("aria-selected") {
+        // Picking something from a list under a text field does it at once, so that is pressed like a button and never stays
+        // selected. The active descendant says which one the arrow keys are at.
+        if let Some(v) = n.attr("aria-selected").filter(|_| role != Role::ListBoxOption) {
             t.set_selected(v == "true");
         }
         if let Some(v) = n.attr("aria-current") {
             t.set_aria_current(if v == "page" { AriaCurrent::Page } else { AriaCurrent::True });
+            // A Mac doesn't hear about it otherwise.
+            if MAC && role == Role::Button {
+                t.set_toggled(Toggled::True);
+            }
         }
         // The focus stays in a text field while the arrow keys go through the list under it.
         if let Some(i) = n.attr("aria-activedescendant").and_then(|id| self.by_name(id)) {
             t.set_active_descendant(NodeId(self.tree.nodes[i].id));
         }
-        if let Some(v) = n.attr("aria-expanded") {
+        // While a menu is open, nothing else can be reached, so whoever finds its button finds it closed. Windows has no other
+        // way to press one that says that it opens a menu.
+        if let Some(v) = n.attr("aria-expanded").or((opens && !MAC).then_some("false")) {
             t.set_expanded(v == "true");
             t.add_action(if v == "true" { Action::Collapse } else { Action::Expand });
+        }
+        if n.attr("aria-invalid").is_some() {
+            t.set_invalid(Invalid::True);
         }
         if let Some(v) = n.attr("aria-description") {
             t.set_description(v);
@@ -388,7 +426,8 @@ impl<S> Ui<S> {
         let cx = Cx { keyboard: true, ..self.cx(now) };
         match r.action {
             Action::Click => {
-                if self.tree.nodes[i].takes_focus() {
+                let n = &self.tree.nodes[i];
+                if n.takes_focus() && n.attr("data-keep-focus").is_none() {
                     self.set_focus(Some(id), true, state, now);
                 }
                 self.tell(i, On::Click, cx, state);

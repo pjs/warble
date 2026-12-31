@@ -37,8 +37,8 @@ pub enum Heard {
     /// The desktop gives out the shortcuts itself. These are the ones that it was asked for by number, with what it
     /// calls their key, or nothing if they have none. `opens` says whether it can show them to be changed.
     Given { keys: Vec<(usize, String)>, opens: bool },
-    /// A game that runs as administrator hides the keys.
-    Hidden(Option<String>),
+    /// A game that runs as administrator hides the keys. This is what its window says, and which program it is.
+    Hidden(Option<String>, String),
     /// Something has changed about the helper for such games.
     Helper(Help),
 }
@@ -511,12 +511,12 @@ mod win {
                     },
                 );
             }
-            if !p.on || there {
+            if !p.on || there || !p.may_ask {
                 self.peek = None;
             } else if self.peek.is_none() {
                 // Without the helper, a game may hide the keys. Then Warble offers it.
                 let to = shared.clone();
-                self.peek = Some(Peek::start(move |game| to.tell(Heard::Hidden(game))));
+                self.peek = Some(Peek::start(move |game, program| to.tell(Heard::Hidden(game, program))));
             }
         }
 

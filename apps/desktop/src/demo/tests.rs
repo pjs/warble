@@ -51,6 +51,29 @@ fn a_message_box_grows_with_its_text() {
     assert_eq!(top(&s), at_first);
 }
 
+/// The list of a crowd stays inside the window, and its end can be reached with the wheel.
+#[test]
+fn a_crowd_scrolls() {
+    let mut s = screen("crowd", (1200.0, 800.0), false).unwrap();
+    let last = |s: &super::Screen| {
+        let nodes = &s.stage.ui.tree.nodes;
+        let mut i = s.stage.find("[id=menu] >> Guest 28").unwrap();
+        // Words have no place of their own, only what they are in.
+        while !nodes[i].seen {
+            i = nodes[i].parent as usize;
+        }
+        nodes[i].rect
+    };
+    let menu = s.stage.ui.tree.nodes[s.stage.find("[id=menu]").unwrap()].rect;
+    assert!(menu.y + menu.h <= 800.0, "{menu:?}");
+    assert!(last(&s).y > menu.y + menu.h);
+    assert!(s.stage.point(&mut s.app, "[id=menu] >> Guest 1"));
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 5000.0), false));
+    s.show();
+    let end = last(&s);
+    assert!(end.y + end.h <= menu.y + menu.h, "{end:?} is below {menu:?}");
+}
+
 #[test]
 fn typing_goes_to_the_chat_that_was_opened() {
     let mut s = screen("main", SIZE, false).unwrap();
@@ -287,6 +310,40 @@ fn what_opens_takes_the_keyboard() {
     assert_eq!(has(&s).as_deref(), Some("dialog"));
 }
 
+/// A button that goes away when it's pressed doesn't send the keyboard back to the window's first corner.
+#[test]
+fn the_keyboard_stays_where_a_button_was() {
+    use warble_ui::{Key, Mods, Press};
+    let tab = |shift: bool| {
+        let mods = Mods { shift, ..Mods::default() };
+        Press { key: Key::Tab, plain: None, mods, repeat: false, text: None }
+    };
+    let at = |s: &super::Screen| s.stage.ui.focus.and_then(|f| s.stage.ui.tree.index(f));
+    let mut s = screen("main", SIZE, false).unwrap();
+    (s.app.menu, s.app.voice) = (None, None);
+    s.show();
+    // Forward from there comes what stands after the button, and back from there what stands before it.
+    for back in [false, true] {
+        let mut passed = vec![];
+        while at(&s).is_none_or(|i| s.stage.ui.tree.nodes[i].attr("aria-label") != Some("Join voice")) {
+            s.key(tab(false));
+            passed.push(at(&s).and_then(|i| s.stage.ui.tree.nodes[i].attr("aria-label").map(str::to_owned)));
+            assert!(passed.len() < 200, "no way to the button: {passed:?}");
+        }
+        let was = s.stage.ui.tree.nodes[at(&s).unwrap()].rect;
+        let room = s.app.cur.clone();
+        s.app.join(&room, &"".into());
+        s.show();
+        assert!(at(&s).is_none(), "the button is gone");
+        s.key(tab(back));
+        let n = &s.stage.ui.tree.nodes[at(&s).unwrap()];
+        assert!((n.rect.y - was.y).abs() < 48.0, "{:?} isn't in the bar with {was:?}", n.rect);
+        assert!(back || n.rect.x + n.rect.w > was.x, "{:?} is before {was:?}", n.rect);
+        s.app.voice = None;
+        s.show();
+    }
+}
+
 #[test]
 fn a_stranger_with_a_familiar_name() {
     let mut s = screen("request", SIZE, false).unwrap();
@@ -421,8 +478,10 @@ fn menus_open_with_the_keyboard() {
         s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
         s.key(key);
         assert!(s.app.menu.is_some());
+        // What it belongs to stays lit until it closes.
+        assert_eq!(s.stage.find("[data-open=]"), s.stage.find("[data-room=owls]"));
         s.key(press(Key::Escape, false));
-        assert!(s.app.menu.is_none());
+        assert!(s.app.menu.is_none() && s.stage.find("[data-open=]").is_none());
     }
     s.key(press(Key::F(10), false));
     assert!(s.app.menu.is_none());
@@ -631,7 +690,7 @@ fn a_screen_reader_hears_all_of_it() {
         let all = s.stage.ui.told("Warble", 1.0);
         let node = |id| all.nodes.iter().find(|(i, _)| *i == id).map(|(_, n)| n).unwrap();
         let hit = node(node(all.focus).active_descendant().expect("one is picked"));
-        assert_eq!(hit.is_selected(), Some(true));
+        assert_eq!(hit.is_selected(), None, "what counts as selected can't be pressed on Windows");
         heard.push(hit.label().unwrap().to_owned());
         let mods = warble_ui::Mods::default();
         s.key(warble_ui::Press { key: warble_ui::Key::Down, plain: None, mods, repeat: false, text: None });
@@ -659,6 +718,183 @@ fn a_screen_reader_hears_all_of_it() {
     assert!(mute.is_empty(), "{mute:#?}");
 }
 
+/// What is picked from a list under a text field with a screen reader does the same as with the mouse, also if the arrow keys
+/// are at another one.
+#[test]
+fn a_screen_reader_picks_from_a_list() {
+    let mut s = screen("botcmd", SIZE, false).unwrap();
+    s.stage.ui.focus_on("composer", false, 0.0);
+    let all = crate::view::bots::commands(&s.app, &s.app.cur);
+    let (bot, last) = all.last().unwrap().clone();
+    assert!(all.len() > 1 && s.app.hi == 0);
+    assert!(s.stage.press_told(&mut s.app, &format!("/{}", last.name)));
+    s.show();
+    let form = s.app.form.as_ref().expect("the command asks for more");
+    assert_eq!((&form.bot, &form.command.name), (&bot, &last.name));
+}
+
+/// Every stream in the window for all of them can be made large with the keyboard and a screen reader too.
+#[test]
+fn a_stream_is_brought_into_focus_without_a_mouse() {
+    let mut s = screen("grid", SIZE, false).unwrap();
+    let first = s.app.grid_order().into_iter().find(|u| s.app.watch.contains(u)).unwrap();
+    let l = format!("[aria-label=Focus {}]", s.app.name(&first));
+    assert!(s.stage.press_told(&mut s.app, &l), "{l}");
+    s.show();
+    assert_eq!(s.app.grid.as_ref().unwrap().focus, Some(first));
+    assert!(s.stage.press_told(&mut s.app, "[aria-label=Back to grid]"));
+    s.show();
+    assert_eq!(s.app.grid.as_ref().unwrap().focus, None);
+}
+
+/// The others may still want what this person sent, so clearing leaves it alone.
+#[test]
+fn clearing_keeps_what_you_sent() {
+    use crate::model::ME;
+    let mut a = screen("main", SIZE, false).unwrap().app;
+    let of = |a: &crate::app::App, who: &str| a.usage.parts[1].iter().find(|(w, _)| &**w == who).unwrap().1;
+    let (total, mine, bobs) = (a.usage.total, of(&a, ME), of(&a, "bob"));
+    a.clear_space(1, &ME.into());
+    assert_eq!((a.usage.total, of(&a, ME)), (total, mine));
+    a.clear_space(1, &"bob".into());
+    assert_eq!((a.usage.total, of(&a, "bob").all), (total - bobs.all, 0));
+}
+
+/// With many rooms, the one that opens comes into sight in the list too.
+#[test]
+fn the_open_room_can_be_seen_in_the_list() {
+    let mut s = screen("main", (1000.0, 460.0), false).unwrap();
+    // The part of its line that isn't scrolled away.
+    let sight = |s: &mut super::Screen| {
+        let all = s.stage.ui.told("Warble", 1.0).nodes;
+        let line = all
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| format!("{:?}", n.role()) == "Button" && n.label().is_some_and(|l| l.starts_with("Grace")));
+        line.and_then(|n| n.bounds()).map_or(0.0, |b| b.y1 - b.y0)
+    };
+    assert!(sight(&mut s) < 10.0);
+    s.app.go(&crate::app::dm("grace"));
+    for _ in 0..40 {
+        s.show();
+    }
+    assert!(sight(&mut s) > 25.0, "{}", sight(&mut s));
+}
+
+/// Only the main window fills the screen with a stream. Escape in another one leads back from there as well.
+#[test]
+fn escape_leaves_full_screen_from_any_window() {
+    let mut a = screen("grid", SIZE, false).unwrap().app;
+    a.full = Some("bob".into());
+    let mut c = warble_ui::Cx::default();
+    crate::view::streams::leave_full(&mut a, &mut c);
+    assert!(a.full.is_some());
+    let mods = warble_ui::Mods::default();
+    c.press = Some(warble_ui::Press { key: warble_ui::Key::Escape, plain: None, mods, repeat: false, text: None });
+    crate::view::streams::leave_full(&mut a, &mut c);
+    assert!(a.full.is_none());
+}
+
+/// A button says that it opens a menu, and the menu what it belongs to.
+#[test]
+fn menus_have_names() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    assert!(s.click("[id=title]"));
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let menu = all.iter().map(|(_, n)| n).find(|n| format!("{:?}", n.role()) == "Menu").unwrap();
+    assert_eq!(menu.label(), Some(s.app.room(&s.app.cur).unwrap().name.as_str()));
+}
+
+/// A button that opens a menu can be pressed without the mouse. On Windows, one that says so only offers to be opened.
+#[test]
+fn menus_open_when_they_are_told_to() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let opens: Vec<_> = all.iter().filter(|(_, n)| n.has_popup().is_some()).collect();
+    assert!(opens.len() > 3);
+    #[cfg(not(target_os = "macos"))]
+    assert!(opens.iter().all(|(_, n)| n.is_expanded() == Some(false)));
+    assert!(s.stage.open_told(&mut s.app, "[id=title]"));
+    assert!(s.app.menu.is_some());
+}
+
+/// Words that stand apart on the screen aren't read as one.
+#[test]
+fn lines_are_read_with_their_gaps() {
+    let mut s = screen("notices", SIZE, false).unwrap();
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let said = all.iter().filter_map(|(_, n)| n.label().or(n.value()));
+    let seen: Vec<_> = said.filter_map(|s| s.split_once("Can see earlier messages")).collect();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|(_, after)| after.is_empty() || after.starts_with(' ')), "{seen:?}");
+}
+
+/// A shortcut never takes what Warble does already, nor a key that people type with, unless it is held to talk.
+#[test]
+fn shortcuts_leave_room_to_type() {
+    let mut a = screen("sptt", SIZE, false).unwrap().app;
+    for k in ["Ctrl+K", "M"] {
+        a.capture = Some("Mute");
+        let was = a.key("Mute").to_owned();
+        a.captured(k);
+        assert_eq!((a.key("Mute"), a.capture), (was.as_str(), Some("Mute")), "it waits for another one");
+    }
+    a.captured("Ctrl+J");
+    assert_eq!((a.key("Mute"), a.capture), ("Ctrl+J", None));
+    a.capture = Some("Push to talk");
+    a.captured("T");
+    assert_eq!(a.key("Push to talk"), "T");
+}
+
+/// Return presses the button that a dialog is about. A red one takes a click or the Tab key first.
+#[test]
+fn return_answers_a_dialog() {
+    use crate::dialog::Dlg;
+    let mods = warble_ui::Mods::default();
+    let enter = warble_ui::Press { key: warble_ui::Key::Enter, plain: None, mods, repeat: false, text: None };
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.wishes.push(crate::app::act(|a, c| a.ask(c, Dlg::Quit)));
+    s.show();
+    assert!(s.app.dlg.is_some() && !s.app.quit);
+    s.key(enter.clone());
+    assert!(s.app.quit);
+
+    let mut s = screen("main", SIZE, false).unwrap();
+    let room = s.app.cur.clone();
+    s.app.wishes.push(crate::app::act(move |a, c| a.ask(c, Dlg::leave(&room))));
+    s.show();
+    s.key(enter);
+    assert!(s.app.dlg.is_some(), "leaving takes more than that");
+}
+
+/// A picture that isn't here says so, and a click gets it.
+#[test]
+fn a_missing_picture_loads_with_a_click() {
+    use crate::cmd::Cmd;
+    use crate::model::{Att, Have};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let mut found = None;
+    for m in &mut s.app.chat_mut(&s.app.cur.clone()).msgs {
+        if let Some(Att::Picture(f)) = m.files.first_mut() {
+            (f.picture, f.have) = (None, Have::There);
+            found = Some((m.id.clone(), f.name.clone()));
+        }
+    }
+    let (msg, name) = found.unwrap();
+    s.show();
+    let sent = Rc::new(RefCell::new(None));
+    let to = sent.clone();
+    s.app.core = Some(Rc::new(move |x| {
+        if let Cmd::GetFile { msg, at, .. } = x {
+            *to.borrow_mut() = Some((msg, at));
+        }
+    }));
+    assert!(s.stage.press_told(&mut s.app, &format!("[aria-label=Download {name}]")));
+    assert_eq!(*sent.borrow(), Some((msg, 0)));
+}
+
 /// A screen reader can't take the same thing twice, and that would end the app.
 fn each_is_told_once(s: &super::Screen) {
     let all = s.stage.ui.told("Warble", 1.0).nodes;
@@ -666,6 +902,40 @@ fn each_is_told_once(s: &super::Screen) {
     assert!(all.iter().all(|(id, _)| seen.insert(*id)));
     let mut under = std::collections::HashSet::new();
     assert!(all.iter().flat_map(|(_, n)| n.children()).all(|k| seen.contains(k) && under.insert(*k)));
+}
+
+/// In a narrow window the list on the left lies over the chat. Whoever points at it there has to find it, not the chat.
+#[test]
+fn a_screen_reader_finds_what_is_on_top() {
+    let mut s = screen("main", (600.0, 700.0), false).unwrap();
+    s.app.rail = false;
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let node = |id| all.iter().find(|(i, _)| *i == id).map(|(_, n)| n).unwrap();
+    let in_bar = |id| {
+        let up = |id: &_| all.iter().find(|(_, n)| n.children().contains(id)).map(|(i, _)| *i);
+        std::iter::successors(Some(id), up).any(|i| node(i).label() == Some("Rooms and messages"))
+    };
+    let mut found = 0;
+    for (id, n) in all.iter().filter(|(i, n)| format!("{:?}", n.role()) == "Button" && in_bar(*i)) {
+        let b = n.bounds().unwrap();
+        if b.y1 - b.y0 <= 1.0 {
+            continue; // It is scrolled out of sight.
+        }
+        let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+        // As screen readers do it: the last one there, then the last one in that.
+        let mut at = all.last().unwrap().0;
+        while let Some(k) = node(at)
+            .children()
+            .iter()
+            .rfind(|k| node(**k).bounds().is_some_and(|b| (b.x0..b.x1).contains(&x) && (b.y0..b.y1).contains(&y)))
+        {
+            at = *k;
+        }
+        assert_eq!(node(at).label(), n.label(), "{id:?}");
+        found += 1;
+    }
+    assert!(found > 5, "{found}");
 }
 
 /// Someone's clock was wrong, so the days in a chat go back and forth.
@@ -722,6 +992,41 @@ fn a_stream_in_a_call_can_be_watched() {
     assert!(!s.app.live("owls").contains(&alice));
     s.app.call = None;
     assert!(s.app.live("@alice").is_empty());
+}
+
+/// Over a game, a call has a window of its own that fits the card and doesn't bring the big one up.
+#[test]
+fn a_call_over_a_game() {
+    let mut s = screen("ringgame", crate::view::dialogs::RING, false).unwrap();
+    let nodes = &s.stage.ui.tree.nodes;
+    let r = nodes[s.stage.find("[role=alertdialog]").unwrap()].rect;
+    let (w, h) = crate::view::dialogs::RING;
+    assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w == w - 16.0 && r.y + r.h == h - 16.0, "{r:?} in {w} by {h}");
+    s.app.hidden = true;
+    assert!(s.click("[aria-label=Answer]"));
+    assert!(s.app.ringing.is_none() && s.app.call.is_some() && s.app.hidden);
+}
+
+/// What lies over a stream that fills the screen goes away while the pointer rests, but not from under the keyboard.
+#[test]
+fn a_full_stream_is_left_alone() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("full", SIZE, false).unwrap();
+    let seen = |s: &super::Screen| s.stage.ui.tree.nodes[s.stage.find(".ov").unwrap()].style.opacity;
+    assert!(s.stage.point(&mut s.app, ".vid"));
+    s.show();
+    assert_eq!(seen(&s), 1.0);
+    s.app.still.1 = true;
+    s.show();
+    assert_eq!((seen(&s), s.stage.ui.cursor), (0.0, warble_ui::style::Cursor::None));
+    s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
+    assert_eq!(seen(&s), 1.0);
+    s.stage.ui.focus = None;
+    s.show();
+    assert_eq!(seen(&s), 0.0);
+    s.stage.event(&mut s.app, warble_ui::Event::Move(warble_ui::Point::new(300.0, 300.0)));
+    s.show();
+    assert_eq!((seen(&s), s.app.still.1), (1.0, false));
 }
 
 /// The way back to the newest message is only there while that is out of sight, however it came back.

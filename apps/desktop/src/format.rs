@@ -233,14 +233,25 @@ pub fn files(m: &Msg) -> String {
     }
 }
 
-/// Text on one line, without its marks.
+/// A message as someone reads it out, with the code in it.
+pub fn aloud(m: &Msg) -> String {
+    let text = flat(&m.text, true);
+    if text.is_empty() { files(m) } else { text }
+}
+
+/// Text on one line, without its marks. Of a block of code, it only says that there is one.
 pub fn plain(text: &str) -> String {
+    flat(text, false)
+}
+
+fn flat(text: &str, code: bool) -> String {
     let mut out = String::new();
     for b in blocks(text) {
         if !out.is_empty() {
             out.push(' ');
         }
         match b {
+            Block::Code(c) if code => out.push_str(&c.split_whitespace().collect::<Vec<_>>().join(" ")),
             Block::Code(_) => out.push_str("code"),
             Block::Lines(l) | Block::Quote(l) => {
                 for (r, p) in pieces(l, &[]) {

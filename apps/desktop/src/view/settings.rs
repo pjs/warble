@@ -10,7 +10,7 @@ use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
 use super::bots;
 use super::chat::{asks, own_emoji};
 use super::dialogs::{copy, enter, invites, portraits};
-use super::parts::{btn, btn_i, caps, ib, ib_s, pick, seg, slide, sw, with_key};
+use super::parts::{btn, btn_i, caps, hidden, ib, ib_s, pick, seg, slide, sw, with_key};
 use super::people::open_person;
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
 use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View, commit};
@@ -369,10 +369,12 @@ fn my_bots(a: &App) -> El<App> {
                 .key(b.id.clone())
                 .kid(face_with(a, &b.id, look))
                 .kid(div("lt").kid(div("el").kid(n.clone())).kid(div("ld").kid(about)))
-                .kid(ib("ellipsis", t!("More about {name}", name = n)).click(move |a, c| {
-                    let items = bots::manage(a, &i1);
-                    a.items(c, items, Open { right: true, ..Open::default() });
-                }))
+                .kid(ib("ellipsis", t!("More about {name}", name = n)).attr("aria-haspopup", "menu").click(
+                    move |a, c| {
+                        let items = bots::manage(a, &i1);
+                        a.items(c, items, Open { right: true, ..Open::default() });
+                    },
+                ))
                 .kid(sw(b.on, n, move |a, on| a.flip_bot(&i2, on))),
         )
     });
@@ -481,7 +483,7 @@ fn blocked(a: &App) -> El<App> {
     let along = |p: &Person| p.bot.as_ref().is_some_and(|b| a.person(&b.owner).blocked);
     let mut l: Vec<&Id> =
         a.people.iter().filter(|(_, p)| p.blocked && !p.renewed && !along(p)).map(|(u, _)| u).collect();
-    l.sort_by_key(|u| a.name(u));
+    l.sort_by_cached_key(|u| warble_core::by_name(&a.name(u)));
     let p = page(t!("Blocked people"));
     if l.is_empty() {
         let text = t!("You haven’t blocked anyone. To block someone, click their name.");
@@ -808,7 +810,11 @@ pub fn key_name(k: &str) -> String {
 fn capture(a: &App, which: &'static str) -> El<App> {
     let on = a.capture == Some(which);
     let v = a.key(which).to_owned();
-    let said = if v.is_empty() { t!("not set") } else { v.clone() };
+    let said = match (on, v.is_empty()) {
+        (true, _) => t!("Press a key"),
+        (_, true) => t!("not set"),
+        _ => v.clone(),
+    };
     let inner = if on {
         span("t2").kid(t!("Press a key"))
     } else if v.is_empty() {
@@ -953,7 +959,7 @@ fn chats(a: &App) -> El<App> {
                 Some(if p.enter_sends {
                     t!("{keys} starts a new line.", keys = a.keys("Shift+Enter"))
                 } else {
-                    t!("Enter starts a new line. Use the send button to send.")
+                    t!("Enter starts a new line. Use the send button or {keys} to send.", keys = a.keys("Ctrl+Enter"))
                 }),
                 |p, v| p.enter_sends = v,
             ),
@@ -1012,7 +1018,7 @@ fn space(a: &App, pg: Page) -> Page {
     };
     let by = a.usage_by;
     let list = &u.parts[by.min(2)];
-    let most = list.first().map_or(1, |x| x.1).max(1);
+    let most = list.first().map_or(1, |x| x.1.all).max(1);
     let mut rows = vec![
         line(
             title.clone(),
@@ -1039,7 +1045,7 @@ fn space(a: &App, pg: Page) -> Page {
                 )),
         ),
     ];
-    rows.extend(list.iter().map(|(what, bytes)| {
+    rows.extend(list.iter().map(|(what, used)| {
         let icon = |n: &'static str| span("t2").css("width:24px;display:grid;place-items:center").kid(ic(n, 18.0));
         let (show, name) = match (by, &**what) {
             (0, "direct") => (icon("message-square"), t!("Direct messages")),
@@ -1051,23 +1057,20 @@ fn space(a: &App, pg: Page) -> Page {
             _ => (icon("file"), t!("Other files")),
         };
         let mine = by == 1 && &**what == ME;
-        let (w, size) = (what.clone(), *bytes);
+        let (w, size) = (what.clone(), used.all);
         Some(
             div("li use")
                 .key(format!("{by} {what}"))
                 .css("min-height:48px;padding:8px 0")
                 .kid(show)
                 .kid(div("lt el").kid(name))
-                .kid(
-                    span("ub")
-                        .kid(Element::new("i", "").css(format!("width:{}%", *bytes as f64 / most as f64 * 100.0))),
-                )
+                .kid(span("ub").kid(Element::new("i", "").css(format!("width:{}%", size as f64 / most as f64 * 100.0))))
                 .kid(span("num t2 ug").kid(if size == 0 { "0 MB".into() } else { when::size(size) }))
                 .kid(
                     btn("s g", t!("Clear"))
-                        .disabled(size == 0)
+                        .disabled(used.others == 0)
                         .css_if(mine, "visibility:hidden")
-                        .click(move |a, _| a.clear_space(by, &w, size)),
+                        .click(move |a, _| a.clear_space(by, &w)),
                 ),
         )
     }));
@@ -1122,6 +1125,13 @@ fn keys(a: &App) -> El<App> {
     ];
     let mut here: Vec<_> = ["Share screen", "Leave voice"].map(one).into_iter().collect();
     here.extend(fixed.map(|(l, k)| line(l, None, caps(a, k)).map(|e| e.css("min-height:46px;padding:8px 0"))));
+    if a.desk_keys.is_some() && !crate::os::may_ask(&a.prefs) {
+        any.push(line(
+            t!("In other apps"),
+            Some(t!("Your desktop has to allow these shortcuts. It asks you the next time you’re in voice.")),
+            btn("", t!("Set up")).click(|a, _| a.set(|p| p.ask_desk = true)),
+        ));
+    }
     if a.desk_keys.as_ref().is_some_and(|d| d.opens) {
         any.push(line(
             t!("Your desktop’s own list"),
@@ -1593,17 +1603,20 @@ fn members(a: &App, id: &Id) -> El<App> {
                             .css("gap:6px")
                             .kid(a.name_in(u, id))
                             .kid(me.then(|| span("t3 b4").kid(t!("(you)"))))
-                            .kid(p.verified.then(|| span("okt").tip(t!("Verified")).kid(ic("shield-check", 14.0))))
+                            .kid(p.verified.then(|| {
+                                span("okt").tip(t!("Verified")).label(t!("Verified")).kid(ic("shield-check", 14.0))
+                            }))
                             .kid(small.map(|s| span("t3 sm b4").css("margin-left:2px").kid(s))),
                     )
-                    .kid(about.map(|s| div("ld").kid(s))),
+                    .kid(about.map(|s| div("ld").kid(s)))
+                    .kid((a.up(u) && p.bot.is_none()).then(|| hidden(t!("Online")))),
             )
             .kid(match role {
                 Role::Owner => Some(span("t3 sm").kid(t!("Owner"))),
                 Role::Admin => Some(span("t3 sm").kid(t!("Admin"))),
                 Role::Member => None,
             })
-            .kid(ib("ellipsis", t!("More about {name}", name = a.name(u))).click(move |a, c| {
+            .kid(ib("ellipsis", t!("More about {name}", name = a.name_in(u, id))).click(move |a, c| {
                 open_person(a, c, &u1, Some(&r1), Open { right: true, ..Open::default() });
             }))
     });

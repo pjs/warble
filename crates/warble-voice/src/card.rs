@@ -109,6 +109,11 @@ pub fn name(d: &cpal::Device) -> String {
     d.description().map(|d| d.name().to_owned()).unwrap_or_default()
 }
 
+/// What Linux plays to when there is nothing to hear it with. Nobody has speakers of that name.
+pub fn is_nothing(d: &cpal::Device) -> bool {
+    cfg!(target_os = "linux") && d.id().is_ok_and(|i| i.id() == "auto_null")
+}
+
 /// What an app gets by listening to the speakers is no microphone, though Linux lists it as one.
 fn is_echo(d: &cpal::Device) -> bool {
     let id = d.id().map(|i| i.id().to_owned()).unwrap_or_default();
@@ -127,7 +132,7 @@ pub fn all(h: &cpal::Host) -> (Vec<String>, Vec<String>) {
         let mut names: Vec<String> = vec![];
         for d in l.unwrap_or_default() {
             let n = name(&d);
-            if !n.is_empty() && !(input && is_echo(&d)) && !names.contains(&n) {
+            if !n.is_empty() && !(input && is_echo(&d)) && !is_nothing(&d) && !names.contains(&n) {
                 names.push(n);
             }
         }
