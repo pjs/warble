@@ -240,8 +240,9 @@ pub struct Node {
     pub end: Option<End>,
     /// The rooms that still have to begin again, because there was no space on the disk for it.
     pub again: HashSet<Hash>,
-    /// This device got a new key. It starts over in a moment, and until then it still goes by the old one.
-    pub new_key: bool,
+    /// This device goes on with a new key or as someone new, and that is stored already. It starts over in a moment, and
+    /// until then it still goes by the old one, but nothing it hears counts any more.
+    pub moved_on: bool,
     ticks: u64,
     refused: VecDeque<String>,
 }
@@ -410,7 +411,7 @@ impl Node {
             slowed: vec![],
             end: None,
             again: HashSet::new(),
-            new_key: false,
+            moved_on: false,
             ticks: 0,
             refused: VecDeque::new(),
         };
@@ -468,7 +469,8 @@ impl Node {
                 j = work.recv() => if let Some(j) = j {
                     self.step(|n| { j(n); Ok(()) });
                 },
-                c = todo.recv() => match c {
+                // Whoever goes on as someone new does everything else as that.
+                c = todo.recv(), if !self.moved_on => match c {
                     Some(Cmd::Stop) | None => self.end = Some(End::Stop),
                     Some(c) => self.step(|n| n.command(c)),
                 },
@@ -522,7 +524,7 @@ impl Node {
 
     /// Something couldn't be stored, for example because the disk is full. Every room goes back to what is, or it would
     /// go on as if it had the rest.
-    fn read_again(&mut self) {
+    pub fn read_again(&mut self) {
         warn!("something couldn't be stored, so the rooms are read again");
         (self.stale, self.read) = (None, Some(Instant::now()));
         for id in self.places.keys().copied().collect::<Vec<_>>() {
@@ -793,6 +795,9 @@ impl Node {
     }
 
     fn on_wire(&mut self, d: &Hash, w: Wire) -> Res {
+        if self.moved_on {
+            return Ok(());
+        }
         match w {
             Wire::Room { room, msg } => {
                 self.attach_to(&room, d);

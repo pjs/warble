@@ -18,6 +18,8 @@ struct World {
     now: i64,
     /// How far the clock of each one is off.
     off: Vec<i64>,
+    /// The last moment that the last call of each one knew.
+    until: Vec<i64>,
     pcs: Vec<Me>,
     list: List,
     calls: Vec<Option<Call>>,
@@ -60,6 +62,7 @@ impl World {
         Self {
             now: 1000,
             off: vec![0; n],
+            until: vec![0; n],
             pcs,
             list,
             calls: (0..n).map(|_| None).collect(),
@@ -80,11 +83,17 @@ impl World {
         self.calls[i] = Some(Call::start(self.cx(i)).unwrap());
     }
 
+    /// The same for a call that comes after another one.
+    fn cx_after(&self, i: usize) -> CallCx<'_> {
+        let cx = self.cx(i);
+        CallCx { now: cx.now.max(self.until[i]), ..cx }
+    }
+
     fn join(&mut self, i: usize, by: usize) {
         let id = self.calls[by].as_ref().unwrap().id;
         let wait = 1000 + 2 * (self.slow[i] + self.slow.iter().max().unwrap());
         let first = self.calls[by].as_ref().unwrap().who().first().copied();
-        self.calls[i] = Some(Call::join(self.cx(i), id, wait, first).unwrap());
+        self.calls[i] = Some(Call::join(self.cx_after(i), id, wait, first).unwrap());
     }
 
     /// Puts a message on the line. The small ones don't wait for the big ones.
@@ -103,6 +112,7 @@ impl World {
     fn leave(&mut self, i: usize) {
         let mut c = self.calls[i].take().unwrap();
         c.leave(self.cx(i));
+        self.until[i] = c.time();
         for m in c.take().into_iter().filter_map(|o| if let CallOut::Send(_, m) = o { Some(m) } else { None }) {
             for j in (0..self.pcs.len()).filter(|j| *j != i) {
                 self.put(i, j, c.id, &m);
@@ -584,6 +594,33 @@ fn a_clock_that_is_set_back_puts_nobody_out() {
             w.agree(&[0, 1, 2]);
         }
         assert_eq!(key(&w), before, "{step}");
+    }
+}
+
+/// The same, but then they leave and come back. The others must not take that for a question from before.
+#[test]
+fn back_in_after_the_clock_was_set_back() {
+    for step in [0, 10_000, 28_000, 7_200_000] {
+        for stay in [1000, 20_000] {
+            let mut w = World::new(3);
+            w.start(0);
+            w.run(100);
+            w.join(1, 0);
+            w.run(500);
+            w.join(2, 0);
+            w.run(20_000);
+            w.off[2] -= step;
+            w.run(stay);
+            w.leave(2);
+            w.run(2000);
+            w.join(2, 0);
+            w.run(2500);
+            w.agree(&[0, 1, 2]);
+            for _ in 0..600 {
+                w.run(100);
+                w.agree(&[0, 1, 2]);
+            }
+        }
     }
 }
 

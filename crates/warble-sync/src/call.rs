@@ -372,6 +372,12 @@ impl Call {
         self.heard.get(device).is_some_and(|t| now + self.clock.1 - t > QUIET)
     }
 
+    /// The last moment this call knows. If the clock was set back since, the next call goes on from here, or the others
+    /// would take its question for one from before this device left.
+    pub fn time(&self) -> i64 {
+        self.clock.0
+    }
+
     /// The same moment by a clock that never goes back.
     fn steady<'a>(&mut self, cx: CallCx<'a>) -> CallCx<'a> {
         let (last, back) = self.clock;

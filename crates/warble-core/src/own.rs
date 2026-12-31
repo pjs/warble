@@ -260,8 +260,8 @@ impl Node {
         let Some(list) = self.list(&own) else { return Ok(()) };
         let Some(m) = list.members.get(&self.me.id) else { return Ok(()) };
         if !m.devices.contains_key(&self.me.device) {
-            // It goes on with a new key, or it isn't on the list yet.
-            if self.new_key || !list.last.contains_key(&self.me.device) {
+            // It isn't on the list yet.
+            if !list.last.contains_key(&self.me.device) {
                 return Ok(());
             }
             if self.is_retired(&own) {
@@ -282,7 +282,7 @@ impl Node {
     pub fn bring_devices(&mut self, id: &Hash) {
         let Some(list) = self.list(id) else { return };
         let there = list.members.get(&self.me.id).map(|m| &m.devices);
-        let Some(there) = there.filter(|d| d.contains_key(&self.me.device) && !self.new_key) else { return };
+        let Some(there) = there.filter(|d| d.contains_key(&self.me.device) && !self.moved_on) else { return };
         for mut c in self.own_cards() {
             let d = c.what.id();
             if there.get(&d).is_some_and(|o| o.version >= c.what.version) {
@@ -375,9 +375,15 @@ impl Node {
 
     /// A device that this person removed in one room is removed everywhere, and first of all from their own list. After a
     /// recovery the new device has a list of its own that never had the lost one on it, so the rooms have to tell. Says
-    /// whether it was this device, which is signed out then.
+    /// whether it was this device, which is signed out then. So it is when this person went on as someone new, because it
+    /// may be the one that was stolen.
     pub fn heed_removals(&mut self, room: &Hash) -> Res<bool> {
-        let Some(p) = self.places.get(room) else { return Ok(false) };
+        let Some(p) = self.places.get(room).filter(|_| !self.moved_on) else { return Ok(false) };
+        if p.room.list().resets.contains_key(&self.me.id) {
+            self.tell(Event::TakenOff);
+            self.signed_out()?;
+            return Ok(true);
+        }
         let off: Vec<Hash> = p.room.list().off.keys().copied().collect();
         let own = self.account.own;
         for d in off {

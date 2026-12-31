@@ -182,7 +182,11 @@ impl<S> Tree<S> {
             Some(k) => k.hash(&mut h),
             None => index.hash(&mut h),
         }
-        let id = h.finish() | 1;
+        let mut id = h.finish() | 1;
+        // Two with the same key would be one and the same to a screen reader, which can't take that.
+        while self.keep.get(&id).is_some_and(|k| k.seen == self.pass) {
+            id = id.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) | 1;
+        }
         let at = self.nodes.len() as u32;
         let keep = self.keep.entry(id).or_insert_with(|| Keep { at_end: true, ..Keep::default() });
         keep.seen = self.pass;

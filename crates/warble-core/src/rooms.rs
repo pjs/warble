@@ -9,9 +9,9 @@ use warble_crypto::Hash;
 use warble_crypto::hybrid::Use;
 use warble_crypto::identity::Master;
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
-use warble_sync::log::{FileRef, Moment, Profile, What};
+use warble_sync::log::{FileRef, Profile, What};
 use warble_sync::members::{Act, Icon, Kind, Reset, Role, Setting, handing, resetting};
-use warble_sync::room::Room;
+use warble_sync::room::{Room, RoomError};
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
@@ -481,38 +481,52 @@ impl Node {
         let said = resetting(&self.me.id, &person.id());
         let (sig, yes) = (old.recovery().sign(Use::Reset, &said), Box::new(secrets.key().sign(Use::Reset, &said)));
         let reset = Reset { old: self.me.id, new: person, sig };
-        let mine = self.mine();
+        let turn = Act::Reset { reset: Box::new(reset), device: Box::new(account.card.clone()), yes };
+        let (me, kept, mine) = (account.me()?, Kept::lock(&secrets, None)?, self.mine());
+        // The old link names the old identity, and the new code isn't saved yet. The old one opens nothing any more.
+        let stays = |k: &str| k != "link" && k != CODE_SAVED && !k.starts_with("read/") && !k.starts_with("trail/");
+        let carry: Vec<_> = self.keeps.snapshot().into_iter().filter(|(k, ..)| stays(k)).collect();
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let p = &self.places[&id];
-            if p.kind != Kind::Own && p.room.list().members.contains_key(&self.me.id) {
-                let (reset, device) = (Box::new(reset.clone()), Box::new(account.card.clone()));
-                self.act(&id, Act::Reset { reset, device, yes: yes.clone() })?;
-            }
+            self.wake(&id)?;
         }
-        // The devices' own group starts over, too, because a thief may still be in the old one.
-        let me = account.me()?;
-        account.own = Self::start_own(&self.store, &me, self.now)?;
-        let old_own = std::mem::replace(&mut self.account.own, account.own);
-        account.save(&self.store)?;
+        let old_own = self.account.own;
+        // Either all of it happens or nothing does. With half of it, this person would be out of their own rooms.
+        let done = self.store.together(|| {
+            for (id, p) in &mut self.places {
+                if !p.room.list().members.contains_key(&self.me.id) {
+                    continue;
+                }
+                match p.room.act(cx!(self), turn.clone()) {
+                    Err(RoomError::NotAllowed(why)) => tracing::warn!("{} keeps the old identity: {why}", id.short()),
+                    r => drop(r?),
+                }
+            }
+            // The devices' own group starts over, too, because a thief may still be in the old one.
+            account.own = Self::start_own(&self.store, &me, self.now)?;
+            if let Some(p) = self.places.get(&old_own) {
+                self.store.drop_room(p.room.n)?;
+            }
+            account.save(&self.store)?;
+            account::keep(&self.store, &kept)?;
+            for (k, at, v) in &carry {
+                self.store.set(&format!("copied {k}"), &(at, v))?;
+            }
+            self.store.set("me again", &mine)?;
+            self.store.unset(crate::own::FORMER)?;
+            Ok::<_, Fail>(self.store.set("begin again", &true)?)
+        });
+        if let Err(e) = done {
+            // What the rooms have in memory never happened, so nobody else may hear of it.
+            self.places.values_mut().for_each(|p| drop(p.room.take()));
+            self.read_again();
+            return Err(e);
+        }
+        self.moved_on = true;
         // The new words are asked for at once.
-        (self.kept, self.open) = (Kept::lock(&secrets, None)?, None);
-        account::keep(&self.store, &self.kept)?;
-        let mut carry: Vec<(String, (Moment, Option<Vec<u8>>))> = vec![];
-        for (k, at, v) in self.keeps.snapshot() {
-            // The old link names the old identity, and the new code isn't saved yet. The old one opens nothing any more.
-            if k != "link" && k != CODE_SAVED && !k.starts_with("read/") && !k.starts_with("trail/") {
-                carry.push((k, (at, v)));
-            }
-        }
-        for (k, v) in carry {
-            self.store.set(&format!("copied {k}"), &v)?;
-        }
-        self.store.set("me again", &mine)?;
-        self.store.unset(crate::own::FORMER)?;
-        self.store.set("begin again", &true)?;
-        if let Some(p) = self.places.remove(&old_own) {
-            self.store.drop_room(p.room.n)?;
-        }
+        (self.kept, self.open) = (kept, None);
+        // The others are told now, while there still are links to them.
+        self.pump();
+        self.places.remove(&old_own);
         self.tell(Event::Words(new.words()));
         self.again_soon();
         Ok(())
@@ -520,7 +534,7 @@ impl Node {
 
     /// After an old disk image came back, or two messages claim one place, this device goes on with a new key.
     pub fn needs_new_key(&mut self) -> Res {
-        if self.new_key {
+        if self.moved_on {
             return Ok(());
         }
         let Ok(s) = self.secrets() else {
@@ -539,7 +553,7 @@ impl Node {
             self.store.unset(crate::own::FORMER)?;
             Ok::<_, Fail>(self.store.set("begin again", &true)?)
         })?;
-        self.new_key = true;
+        self.moved_on = true;
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let _ = self.act(&id, Act::Device(Box::new(account.card.clone())));
             // Others may have more from the old key than this device does, and all of that still counts.

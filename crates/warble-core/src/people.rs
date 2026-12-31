@@ -487,7 +487,7 @@ impl Node {
     }
 
     pub fn on_list(&mut self, id: &Hash) -> Res {
-        if self.heed_removals(id)? {
+        if self.moved_on || self.heed_removals(id)? {
             return Ok(());
         }
         if *id == self.account.own {
@@ -531,7 +531,7 @@ impl Node {
         }
         self.dirty.doors = true;
         self.after_list_for_bots(id)?;
-        if !self.new_key && self.is_retired(id) {
+        if self.is_retired(id) {
             self.needs_new_key()?;
         }
         Ok(())

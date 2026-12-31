@@ -627,6 +627,7 @@ fn a_screen_reader_hears_all_of_it() {
     let mut mute = vec![];
     for name in boards::ALL {
         let s = screen(name, SIZE, false).unwrap();
+        each_is_told_once(&s);
         for (_, n) in s.stage.ui.told("Warble", 1.0).nodes {
             let kind = format!("{:?}", n.role());
             let named = ["Button", "Switch", "Slider", "TextInput", "Dialog", "MenuItem", "RadioButton", "Tab"];
@@ -636,6 +637,32 @@ fn a_screen_reader_hears_all_of_it() {
         }
     }
     assert!(mute.is_empty(), "{mute:#?}");
+}
+
+/// A screen reader can't take the same thing twice, and that would end the app.
+fn each_is_told_once(s: &super::Screen) {
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let mut seen = std::collections::HashSet::new();
+    assert!(all.iter().all(|(id, _)| seen.insert(*id)));
+    let mut under = std::collections::HashSet::new();
+    assert!(all.iter().flat_map(|(_, n)| n.children()).all(|k| seen.contains(k) && under.insert(*k)));
+}
+
+/// Someone's clock was wrong, so the days in a chat go back and forth.
+#[test]
+fn a_day_can_come_twice() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (now, day) = (s.app.clock, 86_400_000);
+    let msgs = &mut s.app.chat_mut("owls").msgs;
+    let from = msgs.len() - 4;
+    for (i, m) in msgs[from..].iter_mut().enumerate() {
+        m.at = now - day * (i as i64 % 2);
+    }
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let days = |x: &str| all.iter().filter(|(_, n)| n.value() == Some(x)).count();
+    assert!(days("Yesterday") >= 2 && days("Today") >= 2);
+    each_is_told_once(&s);
 }
 
 #[test]

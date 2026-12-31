@@ -1666,6 +1666,30 @@ mod tests {
         assert!(matches!(why, ConnectionError::ApplicationClosed(c) if c.reason == b"unknown"[..]));
     }
 
+    /// Whoever opened a door with another version turns everyone away before anything is said. That still says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_door_of_another_version() {
+        let other = Endpoint::builder(presets::Empty)
+            .crypto_provider(crate::provider())
+            .alpns(vec![b"warble/door/0".to_vec()])
+            .relay_mode(RelayMode::Custom(RelayMap::empty()))
+            .bind()
+            .await
+            .unwrap();
+        let port = other.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+        let here = Here { direct: vec![([127, 0, 0, 1], port).into()], relays: vec![] };
+        let door = *other.id().as_bytes();
+        let task = tokio::spawn(async move {
+            while let Some(i) = other.accept().await {
+                assert!(i.await.is_err());
+            }
+        });
+        let a = dev().await;
+        let r = a.net.knock(door, &here, false, true, Duration::from_secs(10)).await;
+        assert!(matches!(r, Err(Error::Version)));
+        task.abort();
+    }
+
     /// A device that calls while this one doesn't know where it is has found the way in by itself.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_from_somewhere_unknown() {

@@ -74,8 +74,9 @@ pub struct Calls {
     rings: HashMap<Hash, (Hash, Instant)>,
     /// Calls that this person turned down or let ring.
     refused: HashSet<Hash>,
-    /// The call that this device left last.
+    /// The call that this device left last, and the last moment it knew. The next one goes on from there.
     left: Option<Hash>,
+    until: i64,
     /// The chats where this person has just turned a call down, here or on another device.
     turned_down: HashMap<Hash, Instant>,
     seen: VecDeque<Hash>,
@@ -176,7 +177,7 @@ impl Node {
         if !list.members.contains_key(&self.me.id) {
             return Err("only members join".into());
         }
-        let cx = call_cx!(self, list);
+        let cx = CallCx { now: clock().max(self.calls.until), ..call_cx!(self, list) };
         let there = self.best_call(&room);
         let call = match there {
             Some(id) => Call::join(cx, id, self.wait_for(&room, &id), self.first_in(&room, &id))?,
@@ -267,7 +268,8 @@ impl Node {
         let Some(best) = self.best_call(&room).filter(|b| *b != id) else { return Ok(()) };
         let Some(list) = self.list(&room) else { return Ok(()) };
         tracing::info!("call {}: goes over to call {}", id.short(), best.short());
-        let cx = call_cx!(self, list);
+        let until = self.calls.mine.as_ref().map_or(0, |m| m.call.time());
+        let cx = CallCx { now: clock().max(until), ..call_cx!(self, list) };
         let new = Call::join(cx, best, self.wait_for(&room, &best), self.first_in(&room, &best))?;
         let Some(m) = &mut self.calls.mine else { return Ok(()) };
         let mut old = std::mem::replace(&mut m.call, new);
@@ -298,6 +300,7 @@ impl Node {
         self.calls.left = Some(m.call.id);
         if let Some(list) = self.list(&m.room) {
             m.call.leave(call_cx!(self, list));
+            self.calls.until = m.call.time();
             let room = m.room;
             for o in m.call.take() {
                 if let CallOut::Send(to, msg) = o {
