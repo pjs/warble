@@ -1334,10 +1334,19 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .set h3 { font: 400 13px/18px var(--sans); color: var(--t3); margin: 34px 0 0 }
 .set .grp, .dark .set .grp { background: none; box-shadow: none; border-radius: 0 }
 .set .li { padding: 13px 0 }
+.set .abt { gap: 18px; margin-bottom: 24px }
 /* The smallest window with large text: what doesn't fit next to its name goes below it. */
 @container set (max-width:380px) {
     .li { flex-wrap: wrap; gap: 8px 16px }
     .li .lt { min-width: 88px }
+    .li .pick { max-width: 100% }
+    .set .abt { flex-wrap: wrap }
+    .set .abt>.f1 { display: none }
+}
+@container set (max-width:270px) {
+    .li .seg { max-width: 100% }
+    .li .seg button { padding: 0 6px; font-size: 12px }
+    .li .seg .ic { display: none }
 }
 .dark .set .grp .btn, .dark .set .grp .pick { background: var(--raise) }
 .dark .set .grp .btn.p { background: var(--prim) }

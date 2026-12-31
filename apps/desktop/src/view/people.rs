@@ -385,7 +385,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
             a.last_seen(u)
         } else {
             let n = a.note_of(u);
-            if n.is_empty() && p.fresh { t!("New here") } else { n }
+            if n.is_empty() && p.fresh { t!("Same name as someone else") } else { n }
         };
         let role = match role {
             Role::Owner => Some(t!("Owner")),

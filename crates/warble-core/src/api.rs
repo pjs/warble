@@ -546,6 +546,12 @@ pub enum Notice {
     Owner {
         who: Hash,
     },
+    /// They took another name.
+    Named {
+        who: Hash,
+        old: String,
+        new: String,
+    },
     /// While the room was split, `by` removed these people or gave them another role, and that no longer counts.
     Overruled {
         who: Vec<Hash>,

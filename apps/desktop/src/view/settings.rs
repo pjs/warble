@@ -1271,8 +1271,7 @@ fn about(a: &App) -> El<App> {
     };
     page(t!("About"))
         .kid(
-            div("row")
-                .css("gap:18px;margin-bottom:24px")
+            div("row abt")
                 .kid(app_icon(72.0))
                 .kid(
                     div("")
@@ -1599,7 +1598,8 @@ fn members(a: &App, id: &Id) -> El<App> {
     let rows = us.into_iter().map(|(u, role)| {
         let p = a.person(u);
         let me = &**u == ME;
-        let small = if p.bot.is_some() { Some(bots::owner(a, u)) } else { p.fresh.then(|| t!("New here")) };
+        let small =
+            if p.bot.is_some() { Some(bots::owner(a, u)) } else { p.fresh.then(|| t!("Same name as someone else")) };
         let note = a.note_of(u);
         let about = match &p.bot {
             Some(_) if !a.up(u) => Some(t!("Turned off")),

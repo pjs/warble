@@ -89,6 +89,8 @@ pub const ALL: &[&str] = &[
     "roomwait",
     "late",
     "catchup",
+    "samename",
+    "samenames",
     "offline",
     "notices",
     "clock",
@@ -640,6 +642,22 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             l.extend(all.into_iter().enumerate().map(|(i, n)| notice(&format!("s{i}"), at(0, 18, 1 + i as i64), n)));
             l.extend(end);
         }
+        "samename" | "samenames" => {
+            // Heidi was here before Bob came back, and has just taken that name.
+            let bob = a.name("bob");
+            a.edit("heidi").fresh = true;
+            let r = a.room_mut("owls").unwrap();
+            r.nicks.push(("heidi".into(), bob.clone(), None));
+            r.voice[0].1.push("heidi".into());
+            let old = a.person("heidi").name.clone();
+            let l = &mut a.chat_mut("owls").msgs;
+            l.push(notice("named", at(0, 20, 53), Notice::Named { who: "heidi".into(), old, new: bob }));
+            l.push(say("copy", "heidi", at(0, 20, 54), "it’s me, new phone. can someone send me the invite?"));
+            if name == "samenames" {
+                a.chat_mut("owls").draft = "@bo".into();
+                a.caret = 3;
+            }
+        }
         "clock" => {
             a.clock_off = Some(ClockOff { by: crate::when::whole_days(2 * 86_400_000), ahead: true, sure: true })
         }
@@ -730,6 +748,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             let step = ["joinas", "joinlate", "turnedoff"].iter().position(|n| *n == name).unwrap_or_default() as u8;
             a.waiting = (name == "joinlate").then(|| Waiting {
                 room: "Thursday squad".into(),
+                id: "squad".into(),
                 art: Art::Letter,
                 names: Vec::new(),
                 admin: false,
@@ -850,6 +869,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 admin: true,
                 since: None,
                 strange: false,
+                late: f64::INFINITY,
             });
         }
         "toonew" => {

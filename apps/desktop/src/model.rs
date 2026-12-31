@@ -553,6 +553,12 @@ pub enum Notice {
     Left {
         who: Id,
     },
+    /// They took another name.
+    Named {
+        who: Id,
+        old: String,
+        new: String,
+    },
     Removed {
         who: Vec<Id>,
         by: Id,

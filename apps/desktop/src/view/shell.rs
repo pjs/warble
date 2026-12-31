@@ -92,6 +92,7 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
         .kid(span("el").css("flex:0 1 auto").kid(name.clone()))
         .kid(off.as_ref().map(|(i, _)| ic(i, 14.0)))
         .kid(off.map(|(_, l)| hidden(l)))
+        .kid(p.fresh.then(|| span("chip w").kid(t!("New"))))
         .kid(bot_tag(a, u, true))
         .kid(note(a, u, true))
         .kid(talk.then(|| speaking(a)))
@@ -375,6 +376,9 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
         t!("Reconnecting")
     } else if let Some(b) = bad {
         b
+    } else if room.channel(&v.side).iter().all(|u| &**u == ME) && v.side.is_empty() {
+        // There is no connection that could be good.
+        t!("Nobody else is here yet")
     } else if v.side.is_empty() {
         t!("Good connection")
     } else {
@@ -552,9 +556,15 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
             a.items(c, items, Open::default());
         });
     let ear = with_key(a, ear, a.key("Deafen"));
-    let gear = with_key(a, ib("settings", t!("Settings")), "Ctrl+,")
-        .cls_if(a.view == View::Settings, "on")
-        .click(|a, _| if a.view == View::Settings { a.view = View::App } else { a.settings("profile") });
+    let gear =
+        with_key(a, ib("settings", t!("Settings")), "Ctrl+,").cls_if(a.view == View::Settings, "on").click(|a, c| {
+            match a.view {
+                // The second click of a double click doesn't close it again.
+                View::Settings if c.clicks > 1 => {}
+                View::Settings => a.view = View::App,
+                _ => a.settings("profile"),
+            }
+        });
     let name = a.name(ME);
     let look = Look { size: 26.0, presence: true, ..Look::default() };
     if rail {
@@ -856,7 +866,11 @@ fn live(a: &App, n: usize) -> El<App> {
         .tip(tip)
         .kid(ic("monitor", 16.0))
         .kid(span("").kid(n.to_string()).kid(span("hl").kid(rest)))
-        .click(|a, _| a.toggle_streams())
+        .click(|a, c| {
+            if c.clicks < 2 {
+                a.toggle_streams()
+            }
+        })
 }
 
 fn join_top(a: &App, id: &Id, sides: &[Id]) -> El<App> {
@@ -1057,7 +1071,11 @@ pub fn shell(a: &App) -> El<App> {
     let toggle = (!setup).then(|| {
         let e =
             with_key(a, ib_s("panel-left", 18.0, if rail { t!("Show sidebar") } else { t!("Hide sidebar") }), "Ctrl+B")
-                .click(|a, _| a.toggle_rail());
+                .click(|a, c| {
+                    if c.clicks < 2 {
+                        a.toggle_rail()
+                    }
+                });
         if mac { e } else { e.menu(|a, c| app_menu(a, c)) }
     });
     let word = if mac || rail {

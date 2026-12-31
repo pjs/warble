@@ -511,7 +511,10 @@ impl Live {
                 a.filled.wrong = Some(if matches!(l, Linking::Unlike) {
                     t!("Those digits don’t match. Get a new code and try again.")
                 } else if a.step == Step::Words {
-                    t!("Your other device can’t be found. Check the words, or get a new code there.")
+                    t!(
+                        "Your other device can’t be found. Check the words and this {pc}’s date, or get a new code there.",
+                        pc = a.os.pc()
+                    )
                 } else {
                     t!("Your other device can’t be reached. Get a new code and try again.")
                 });
@@ -565,8 +568,10 @@ impl Live {
                 } else {
                     a.filled.wrong = Some(if r == Err("old") {
                         t!("This backup is from an older test version, and this version can’t open it.")
-                    } else {
+                    } else if self.said.file {
                         t!("Those words don’t open this file.")
+                    } else {
+                        t!("Those words aren’t a recovery code. Check them again.")
                     });
                 }
             }

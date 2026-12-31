@@ -393,17 +393,6 @@ impl Node {
         BotView { owner, keeps: commands.is_empty() && about.is_empty(), about, commands, quiet }
     }
 
-    /// The member whose name a newcomer's could be mistaken for.
-    pub fn looks_like(&self, room: &Room, who: &Hash) -> Option<String> {
-        let l = room.list();
-        let name = plain(&room.profile(who)?.name);
-        let joined = l.members.get(who)?.joined.ms;
-        l.members.iter().filter(|(w, m)| *w != who && m.joined.ms < joined).find_map(|(w, _)| {
-            let n = room.profile(w)?.name;
-            (!name.is_empty() && plain(&n) == name).then(|| clean(&n, 32))
-        })
-    }
-
     pub fn status(&self) -> Option<(String, Option<i64>)> {
         self.store.get("status").ok().flatten()
     }
@@ -560,6 +549,7 @@ impl Node {
             p.spares_due.get_or_insert(next);
         }
         self.dirty.doors = true;
+        self.note_names(id)?;
         self.after_list_for_bots(id)?;
         if self.is_retired(id) {
             self.needs_new_key()?;

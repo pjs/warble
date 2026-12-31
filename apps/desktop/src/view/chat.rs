@@ -1049,6 +1049,12 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             ("user-minus", words, more)
         }
         Notice::Left { who } => ("log-out", bold(&t!("{who} left."), &[("who", name(who))]), None),
+        Notice::Named { who, new, .. } if &**who == ME => {
+            ("user", bold(&t!("You are now called {name}."), &[("name", new.clone())]), None)
+        }
+        Notice::Named { old, new, .. } => {
+            ("user", bold(&t!("{old} is now called {name}."), &[("old", old.clone()), ("name", new.clone())]), None)
+        }
         Notice::Owner { who } => ("crown", bold(&t!("{who} is now the owner."), &[("who", name(who))]), None),
         Notice::Overruled { who, by, role } => {
             let start = if *role {
@@ -1577,6 +1583,7 @@ fn offers(a: &App, id: &Id, o: &Offer) -> Option<El<App>> {
                     .key(u.clone())
                     .kid(face_with(a, u, look))
                     .kid(span("").kid(a.name_in(u, id)))
+                    .kid(a.person(u).fresh.then(|| span("chip w").kid(t!("New"))))
                     .kid(if a.is_bot(u) { span("nt").kid(bots::owner(a, u)) } else { note(a, u, false) })
             }))
         }

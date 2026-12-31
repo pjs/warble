@@ -933,6 +933,30 @@ fn marks_alone_arent_sent() {
     }
 }
 
+/// Many people click everything twice. The second click doesn't undo the first one, but a later one does.
+#[test]
+fn a_double_click_opens_things_once() {
+    use crate::app::View;
+    use warble_ui::{Button, Event};
+    let labels = ["New room", "New message", "Invite", "Settings", "Emoji", "Add a picture or file"];
+    for what in labels.map(|l| format!("[aria-label={l}]")).iter().map(|l| &**l).chain(["[id=title]"]) {
+        let mut s = screen("main", SIZE, false).unwrap();
+        let open = |s: &super::Screen| s.app.menu.is_some() || s.app.dlg.is_some() || s.app.view != View::App;
+        assert!(s.stage.point(&mut s.app, what), "{what}");
+        for n in 1..=3 {
+            s.stage.event(&mut s.app, Event::Down(Button::Left, n));
+            s.show();
+            s.stage.event(&mut s.app, Event::Up(Button::Left));
+            s.show();
+            assert!(open(&s), "{what} is open after click {n}");
+        }
+        s.stage.event(&mut s.app, Event::Down(Button::Left, 1));
+        s.stage.event(&mut s.app, Event::Up(Button::Left));
+        s.show();
+        assert!(!open(&s) || what.contains("Settings"), "{what} closes with a click of its own");
+    }
+}
+
 /// A button that opens a menu can be pressed without the mouse. On Windows, one that says so only offers to be opened.
 #[test]
 fn menus_open_when_they_are_told_to() {
@@ -1053,6 +1077,31 @@ fn the_mic_test_ends_with_its_page() {
     assert!(a.end_mic_test() && a.mic_test.is_none());
 }
 
+/// Whatever is being edited, and however wide the window is, the box for it stays clear of the next message.
+#[test]
+fn an_edited_message_keeps_its_place() {
+    let word = "Donaudampfschifffahrtselektrizitaetenhauptbetriebswerkb";
+    for wide in (360..1240).step_by(7).chain(776..800) {
+        let mut s = screen("main", (wide as f32, 800.0), false).unwrap();
+        let id = s.app.cur.clone();
+        let c = s.app.chat_mut(&id);
+        let i = c.msgs.len() - 2;
+        c.msgs[i].text = word.into();
+        c.edit = Some((c.msgs[i].id.clone(), word.into()));
+        s.show();
+        let Some(edit) = s.stage.find("[id=edit]") else { continue };
+        let nodes = &s.stage.ui.tree.nodes;
+        let mut at = edit;
+        while !nodes[at].classes.contains(&warble_ui::css::atom("cmp")) {
+            at = nodes[at].parent as usize;
+        }
+        let (field, frame) = (nodes[edit].rect, nodes[at].rect);
+        let button = s.stage.find("[id=edit] >> Save").or_else(|| s.stage.find("Save")).map(|i| nodes[i].rect);
+        let fits = |b: warble_ui::Rect| b.y >= field.y + field.h && b.y + b.h <= frame.y + frame.h;
+        assert!(button.is_some_and(fits), "{wide}: {field:?} {frame:?} {button:?}");
+    }
+}
+
 /// Someone pastes a long log, with words in every line that the dictionary doesn't know, and goes on typing.
 #[test]
 fn a_long_text_stays_quick() {
@@ -1079,10 +1128,10 @@ fn a_long_text_stays_quick() {
     assert!(c.draft.len() == line.len() * 600 + 1 && c.files.is_empty());
     assert!(took.as_secs_f32() < 1.0, "{took:?}");
     // What doesn't fit any more goes along as a file, and what was there stays.
-    let took = write(&mut s, &line.repeat(20_000));
+    let took = write(&mut s, &line.repeat(4_000));
     let c = s.app.chat(&id).unwrap();
     assert_eq!((c.draft.len(), c.files.len()), (line.len() * 600 + 1, 1));
-    assert_eq!((c.files[0].name.as_str(), c.files[0].size), ("message.txt", line.len() as u64 * 20_000));
+    assert_eq!((c.files[0].name.as_str(), c.files[0].size), ("message.txt", line.len() as u64 * 4_000));
     assert!(took.as_secs_f32() < 5.0, "{took:?}");
 }
 

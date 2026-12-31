@@ -170,11 +170,21 @@ impl Pc {
         }
     }
 
-    /// Takes in what has happened.
-    pub fn see(&mut self) {
+    /// Takes in what has happened, and says how much that was.
+    pub fn see(&mut self) -> Vec<&'static str> {
+        let mut all = vec![];
         while let Ok(e) = self.events.try_recv() {
+            all.push(match e {
+                Event::Me(_) => "me",
+                Event::Person(_) => "a person",
+                Event::Room(_) => "a room",
+                Event::Chat(_) => "a chat",
+                Event::Requests(_) => "the requests",
+                _ => "something else",
+            });
             self.take(e);
         }
+        all
     }
 
     #[track_caller]

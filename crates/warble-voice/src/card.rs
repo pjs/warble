@@ -88,14 +88,13 @@ unsafe impl Send for Hurried {}
 impl Hurried {
     /// For the thread that this is called on. It counts once.
     fn hurry(&mut self) {
-        if std::mem::replace(&mut self.tried, true) {
-            return;
-        }
-        #[cfg(windows)]
-        {
-            use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
-            // SAFETY: the name is a constant that ends in a zero, and the number lives as long as the call.
-            self.task = unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Audio"), &mut 0) }.ok();
+        if !std::mem::replace(&mut self.tried, true) {
+            #[cfg(windows)]
+            {
+                use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+                // SAFETY: the name is a constant that ends in a zero, and the number lives as long as the call.
+                self.task = unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Audio"), &mut 0) }.ok();
+            }
         }
     }
 }

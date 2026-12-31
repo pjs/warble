@@ -4,7 +4,7 @@
 mod common;
 
 use common::Pc;
-use warble_core::api::{Attach, Have, Joining, Notice, Opens, Pick, RoomSet, Safe, Tell};
+use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, RoomSet, Safe, Tell};
 use warble_core::links::RoomLink;
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
@@ -415,6 +415,34 @@ fn links_name_who_is_there() {
     assert!([&mut ana, &mut eli].into_iter().flat_map(doors).all(|d| !knows.contains(&d)), "he knows a new door");
 }
 
+/// An invite that was opened before there was anyone is still there after a restart, until it is used or dismissed.
+#[test]
+fn an_invite_outlasts_the_setup() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lounge");
+    let link = alice.invite(room, false);
+    let held =
+        |p: &mut Pc| p.hear("the invite is there", |e| if let Event::Invited(l) = e { Some(l.clone()) } else { None });
+
+    let mut bob = Pc::new("Bob");
+    bob.until("nobody is here", |p| p.fresh);
+    bob.send(Cmd::HoldInvite(Some(link.clone())));
+    let mut bob = bob.again();
+    assert_eq!(held(&mut bob), link);
+    bob.until("nobody is here", |p| p.fresh);
+    bob.send(Cmd::Finish { name: "Bob".into(), face: Pick::Letter });
+    bob.until("there is someone", |p| p.me.is_some());
+    let mut bob = bob.again();
+    assert_eq!(held(&mut bob), link, "it hasn't been used yet");
+    bob.join(&link);
+    let mut bob = bob.again();
+    bob.until("the room is there", |p| p.rooms.contains_key(&room));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    bob.see();
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::Invited(_))), "it is used up");
+}
+
 /// An invite with the history works only once, so it is off as soon as someone has asked with it.
 #[test]
 fn whoever_waits_gets_in_with_an_invite_that_is_off() {
@@ -787,6 +815,67 @@ fn leaving_and_coming_back() {
     // What he said before is there again, and he didn't need a new key for that.
     bob.reads(room, "one");
     assert_eq!(bob.me.as_ref().unwrap().device, device);
+}
+
+/// Showing a chat takes work, so that only happens when there is something to show.
+#[test]
+fn a_room_where_nothing_happens_rests() {
+    let (mut alice, mut bob, room) = two(true);
+    alice.send(Cmd::Look(Some(room)));
+    bob.say(room, "good night");
+    alice.reads(room, "good night");
+    std::thread::sleep(std::time::Duration::from_secs(7));
+    for p in [&mut alice, &mut bob] {
+        p.see();
+    }
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    for p in [&mut alice, &mut bob] {
+        assert_eq!(p.see(), [""; 0], "what {} shows anew", p.name);
+    }
+    bob.say(room, "still here");
+    alice.reads(room, "still here");
+}
+
+/// Anyone can take any name. Whoever had it first in the room is the real one, also after leaving and coming back.
+#[test]
+fn the_one_who_copies_a_name_is_marked() {
+    let (mut alice, mut bob, room) = two(true);
+    let mut carol = Pc::person("Carol");
+    carol.join(&alice.invite(room, true));
+    let (b, c) = (bob.id(), carol.id());
+    for p in [&mut alice, &mut bob] {
+        p.until("she is there", |p| p.people.get(&c).is_some_and(|c| c.name == "Carol"));
+    }
+    bob.send(Cmd::LeaveRoom { room, delete: false });
+    alice.until("he is gone", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == b));
+    let link = alice.invite(room, true);
+    bob.join(&link);
+    alice.until("he is back", |p| p.rooms[&room].members.iter().any(|(w, _)| *w == b));
+    let nick = |name: &str| Cmd::Nick { room, name: name.into(), face: Pick::Same };
+    let named = |p: &Pc| {
+        let all = p.chats.get(&room).into_iter().flat_map(|c| &c.msgs);
+        let names = |m: &MsgView| match &m.notice {
+            Some(Notice::Named { who, old, new }) => Some((*who, old.clone(), new.clone())),
+            _ => None,
+        };
+        all.filter_map(names).collect::<Vec<_>>()
+    };
+    let line = |old: &str, new: &str| [(c, old.to_owned(), new.to_owned())];
+    alice.send(Cmd::Look(Some(room)));
+    carol.send(nick("B0b"));
+    alice.until("she is marked", |p| p.people[&c].fresh && named(p) == line("Carol", "B0b"));
+    assert!(!alice.people[&b].fresh, "and not the one who had the name first");
+    bob.until("he knows it too", |p| p.people[&c].fresh);
+    let mut alice = alice.again();
+    alice.send(Cmd::Look(Some(room)));
+    alice.until("that stays", |p| p.people.get(&c).is_some_and(|c| c.fresh) && named(p) == line("Carol", "B0b"));
+    assert!(!alice.people[&b].fresh);
+    // Nobody passes for the owner.
+    carol.send(nick("Alice"));
+    bob.until("she is still marked", |p| p.people[&c].fresh && named(p) == line("Carol", "Alice"));
+    assert!(!bob.people[&alice.id()].fresh);
+    carol.send(nick("Carol"));
+    bob.until("she has her own name again", |p| !p.people[&c].fresh && named(p).is_empty());
 }
 
 /// A chat that was opened at an early message has a way back to the newest ones, and goes on from there.

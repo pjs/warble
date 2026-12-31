@@ -14,7 +14,7 @@
 //!    same winning half, and the other half is welcomed back into it.
 //! 3. The messages. Each asks for the places of every chain it lacks, newest first.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock};
 
@@ -519,6 +519,8 @@ pub struct Room {
     set: i64,
     /// When someone was let in, as far as this device can tell, where the change has a date that can't be right.
     far: HashMap<Hash, (i64, Since)>,
+    /// Which changes were made by someone who had which other ones. That never changes, and finding out takes a while.
+    knew: RefCell<HashMap<(Hash, Hash), bool>>,
     /// So many of the stored changes come from another version.
     unread: usize,
     /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
@@ -697,6 +699,7 @@ impl Room {
             was_in: false,
             set: cx.now - cx.tick,
             far: HashMap::new(),
+            knew: RefCell::default(),
             unread: 0,
             rests: false,
             out: vec![],
@@ -2867,21 +2870,27 @@ impl Room {
     pub fn had(&self, store: &Store, since: &Since, l: &Link) -> bool {
         let real = self.real(since);
         match &real.from {
-            Some(from) => self.from_where(real, from, &l.by).is_none_or(|p| l.place < p),
+            Some(from) => self.place_from(real, from, &l.by).is_none_or(|p| l.place < p),
             None => self.was_there(store, real, l),
         }
     }
 
     /// From where on what a device says is for someone who was let in while this computer's clock was far ahead. Whoever
-    /// came in then or later, and for the first time, has said everything after that.
-    fn from_where(&self, since: &Since, from: &BTreeMap<Hash, u64>, device: &Hash) -> Option<u64> {
+    /// came in with them or after them, and for the first time, has said everything after that.
+    fn place_from(&self, since: &Since, from: &BTreeMap<Hash, u64>, device: &Hash) -> Option<u64> {
         let later = || {
             let (ms, _) = self.far.get(&since.change)?;
             let list = self.list();
             let joined = &list.members.get(list.owner_of(device)?)?.joined;
-            (joined.ms >= *ms && !list.last.contains_key(device)).then_some(0)
+            (joined.ms >= *ms && !list.last.contains_key(device) && self.knew(joined.change, since.change)).then_some(0)
         };
         from.get(device).copied().or_else(later)
+    }
+
+    /// Whether whoever made a change of the member list had another one then.
+    fn knew(&self, change: Hash, of: Hash) -> bool {
+        let known = || self.members.before(&[change]).contains(&of);
+        *self.knew.borrow_mut().entry((change, of)).or_insert_with(known)
     }
 
     /// Something that another device has said only just now is for everyone who is here, and so is what it says after that.
@@ -2931,7 +2940,7 @@ impl Room {
         }
         let (after, ms) = match &since.from {
             // What can't be told is left to others.
-            Some(from) => match self.from_where(since, from, device) {
+            Some(from) => match self.place_from(since, from, device) {
                 Some(p) => (Some(p), i64::MIN),
                 None => return Ok((None, false)),
             },
@@ -3353,7 +3362,8 @@ impl Room {
         let me = cx.me.device;
         let end = self.chains.get(&me).and_then(Chain::end).map_or(0, |e| e + 1);
         for s in odd.into_iter().take(MANY.saturating_sub(self.far.len())) {
-            let mine = cx.store.first_since(self.n, &me, 0, s.ms)?.unwrap_or(end);
+            let known = s.ends.get(&me).map_or(0, |(p, _)| p + 1);
+            let mine = cx.store.first_since(self.n, &me, known, s.ms)?.unwrap_or(end);
             let from = Some(Arc::new(BTreeMap::from([(me, mine)])));
             let since = Since { change: s.change, ms: cx.now, said: cx.now, ends: s.ends.clone(), from };
             self.far.insert(s.change, (s.ms, since));

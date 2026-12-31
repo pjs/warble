@@ -174,6 +174,8 @@ pub struct Dirty {
     pub rooms: BTreeSet<Hash>,
     /// Rooms, and people who haven't answered a message request yet.
     pub chats: BTreeSet<Hash>,
+    /// The chat that is open may look different by now, although nothing happened.
+    pub open: bool,
     pub requests: bool,
     pub files: bool,
     pub peers: bool,
@@ -256,6 +258,12 @@ pub struct Node {
     pub cant_save: Option<Instant>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
+    /// What was to show by then has been shown.
+    pub shown: i64,
+    /// Whether there was no network, and in which rooms nobody could be reached for want of a common version.
+    pub apart: (bool, BTreeSet<Hash>),
+    /// The chat that is open, the way it was shown last.
+    pub sent_chat: Option<Box<crate::api::ChatView>>,
     /// Messages that came faster than anyone types, and when each of them shows.
     pub slowed: Vec<(i64, Hash, Hash)>,
     pub end: Option<End>,
@@ -458,6 +466,9 @@ impl Node {
             read: None,
             cant_save: None,
             next_show: None,
+            shown: now,
+            apart: (false, BTreeSet::new()),
+            sent_chat: None,
             slowed: vec![],
             end: None,
             again: HashSet::new(),
@@ -479,6 +490,9 @@ impl Node {
         n.load_doors()?;
         n.sweep_files()?;
         n.bring_to_life();
+        for id in n.places.keys().copied().collect::<Vec<_>>() {
+            n.note_names(&id)?;
+        }
         for id in n.places.keys() {
             n.dirty.rooms.insert(*id);
             n.dirty.chats.insert(*id);
@@ -1193,12 +1207,21 @@ impl Node {
     /// Messages from the future show up once their time comes.
     fn check_shows(&mut self) -> Res {
         if self.next_show.is_none_or(|t| t <= self.now) {
-            if self.next_show.is_some() {
+            if self.store.next_show(self.shown)?.is_some_and(|t| t <= self.now) {
                 self.dirty.chats.extend(self.places.keys());
             }
+            self.shown = self.now;
+            self.dirty.open = true;
             self.tell_slowed()?;
             self.next_show = Some(self.store.next_show(self.now)?.unwrap_or(self.now + 5000).min(self.now + 5000));
         }
+        let apart = self.places.iter().filter(|(_, p)| p.room.is_apart()).map(|(id, _)| *id).collect();
+        let now = (self.is_cut_off(), apart);
+        let was = std::mem::replace(&mut self.apart, now);
+        if was.0 != self.apart.0 {
+            self.dirty.chats.extend(self.places.keys());
+        }
+        self.dirty.chats.extend(was.1.symmetric_difference(&self.apart.1));
         // The line that says who has a message appears after two seconds, and goes away by itself.
         let waiting: Vec<Hash> = self.files.waiting.drain().collect();
         self.dirty.chats.extend(waiting);
@@ -1266,9 +1289,19 @@ impl Node {
             let v = self.request_views();
             self.tell(Event::Requests(v));
         }
-        for id in d.chats {
+        let look = self.looking.filter(|l| d.open && !d.chats.contains(l));
+        for (id, changed) in d.chats.into_iter().map(|c| (c, true)).chain(look.map(|l| (l, false))) {
             match self.chat_view(&id) {
-                Ok(Some(v)) => self.tell(Event::Chat(Box::new(v))),
+                Ok(Some(v)) => {
+                    let v = Box::new(v);
+                    if self.looking == Some(id) {
+                        if !changed && self.sent_chat.as_ref() == Some(&v) {
+                            continue;
+                        }
+                        self.sent_chat = Some(v.clone());
+                    }
+                    self.tell(Event::Chat(v));
+                }
                 Ok(None) => {}
                 Err(e) => warn!("a chat can't be shown: {e}"),
             }

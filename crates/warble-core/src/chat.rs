@@ -370,7 +370,7 @@ impl Node {
                 let had = joined.is_some_and(|(r, j)| r.had(&self.store, j, &op.link));
                 // Of what was said before a direct message was here, only the message request has been read, which let it begin.
                 let old = if self.places[room].is_direct() {
-                    before && self.was_asked(room, text)?
+                    joined.is_some_and(|(_, j)| op.link.at.ms < j.ms) && self.was_asked(room, text)?
                 } else {
                     before && (had || !new)
                 };
@@ -797,6 +797,7 @@ impl Node {
                 v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, at) });
             }
         }
+        v.msgs.extend(self.name_lines(room, first..=last));
         for (d, place) in p.room.clashes() {
             if let Some(who) = p.room.person_of(d)
                 && let Some((_, l)) = self.store.at_place(n, d, place)?

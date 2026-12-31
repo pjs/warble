@@ -757,7 +757,7 @@ impl Halves {
         let was = self.0.take();
         let unit = u16::try_from(unit).ok()?;
         match unit {
-            0xd800..=0xdbff => self.0 = Some(unit).filter(|_| !more),
+            0xd800..=0xdbff => self.0 = (!more).then_some(unit),
             0xdc00..=0xdfff => return char::decode_utf16([was?, unit]).next()?.ok(),
             _ => {}
         }
@@ -957,6 +957,16 @@ fn forget_word(w: &Window) {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn forget_word(_: &Window) {}
+
+/// So soon after one click, the next one makes it a double click.
+fn twice() -> Duration {
+    #[cfg(windows)]
+    return Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.into());
+    #[cfg(target_os = "macos")]
+    return Duration::from_secs_f64(objc2_app_kit::NSEvent::doubleClickInterval().clamp(0.1, 5.0));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Duration::from_millis(450)
+}
 
 fn key(code: &Code) -> Key {
     match code {
@@ -2104,7 +2114,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 let at = p.ui.pointer.unwrap_or_default();
                 let (since, was, n, which) = p.clicks;
                 let near = (at.x - was.x).abs() < 4.0 && (at.y - was.y).abs() < 4.0;
-                let again = which == b && near && since.elapsed() < Duration::from_millis(450);
+                let again = which == b && near && since.elapsed() < twice();
                 let n = if again { n % 3 + 1 } else { 1 };
                 p.clicks = (Instant::now(), at, n, b);
                 self.input(&name, Event::Down(b, n));

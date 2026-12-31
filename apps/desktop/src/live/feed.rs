@@ -854,6 +854,7 @@ fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
         // Nobody does that to someone who leaves.
         api::Notice::Left { who } => Notice::Left { who: p(who) },
         api::Notice::Reset { who } => Notice::Reset { who: p(who) },
+        api::Notice::Named { who, old, new } => Notice::Named { who: p(who), old: old.clone(), new: new.clone() },
         api::Notice::Owner { who } => Notice::Owner { who: p(who) },
         api::Notice::Overruled { who, by, role } => Notice::Overruled { who: ids.people(who), by: p(by), role: *role },
         api::Notice::TwoWays { who } => Notice::TwoWays { who: p(who) },

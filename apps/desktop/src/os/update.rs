@@ -292,28 +292,6 @@ impl Work {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_folder_that_can_be_changed() {
-        let dir = std::env::temp_dir().join(format!("warble-may-write-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(may_write(&dir) && std::fs::read_dir(&dir).unwrap().next().is_none());
-        // Whoever may do anything may also write there.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let set = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
-            set(0o500);
-            assert_eq!(may_write(&dir), std::fs::write(dir.join("x"), "").is_ok());
-            set(0o700);
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
 // ---- the web ----
 
 #[derive(Clone)]
@@ -502,13 +480,13 @@ fn fetch(dir: &Path, f: &Found, web: Net) -> Res<bool> {
 /// Starts the installer, which waits until this program ends, unless it is clear already that it can't work. What isn't as
 /// it was signed any more goes away, so that it is downloaded again.
 fn install(dir: &Path, book: &mut Book, l: &List, args: &[String]) -> Result<(), Stop> {
-    let warn = |e: &Box<dyn std::error::Error + Send + Sync>| log::warn!("the update can't be installed: {e}");
-    let found = package(dir, l).inspect_err(warn);
+    let warn = |e: &dyn std::fmt::Display| log::warn!("the update can't be installed: {e}");
+    let found = package(dir, l).inspect_err(|e| warn(e));
     let r = match &found {
         Err(_) => Err(Stop::Other),
         Ok(_) if !may_replace() => Err(Stop::Shut),
         Ok((_, path)) if is_full(path) => Err(Stop::Full),
-        Ok((name, _)) => apply(dir, l, name, args).inspect_err(warn).map_err(|_| Stop::Other),
+        Ok((name, _)) => apply(dir, l, name, args).inspect_err(|e| warn(e)).map_err(|_| Stop::Other),
     };
     if found.is_err() || r == Err(Stop::Shut) {
         book.drop_ready();
@@ -542,4 +520,26 @@ fn apply(dir: &Path, l: &List, name: &str, args: &[String]) -> Res {
     };
     manager(None, place(dir)?.0)?.wait_exit_then_apply_updates(&asset, true, true, args)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_can_be_changed() {
+        let dir = std::env::temp_dir().join(format!("warble-may-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(may_write(&dir) && std::fs::read_dir(&dir).unwrap().next().is_none());
+        // Whoever may do anything may also write there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+            set(0o500);
+            assert_eq!(may_write(&dir), std::fs::write(dir.join("x"), "").is_ok());
+            set(0o700);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

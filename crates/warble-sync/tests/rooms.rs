@@ -1363,7 +1363,7 @@ fn nobody_gets_the_past_through_a_clock_that_was_far_ahead() {
         }
         w.connect(3, 0);
         w.run(3000);
-        let mut has = w.texts(3);
+        let mut has = all_texts(&w, 3);
         has.sort();
         assert_eq!(has, ["Carl, later", "Gil, later"], "{what}");
     }
@@ -2779,4 +2779,94 @@ fn signals_with_the_keys_of_someone_removed_do_not_count() {
     w.wire.push_front((w.now, late.1, late.2, late.3));
     w.run(1000);
     assert!(w.signals(0).is_empty());
+}
+
+/// Gil was let in by Carl, apart from Eve, by a clock further ahead, and spoke before Dan came.
+#[test]
+fn a_later_date_does_not_make_someone_come_later() {
+    const DAY: i64 = 86_400_000;
+    let mut w = World::room(&["Eve"]);
+    let p = &mut w.pcs[0];
+    p.off = 3 * DAY;
+    let cx = Cx { store: &p.store, me: &p.me, now: w.now + p.off, tick: w.now };
+    p.room = Some(Room::create(cx, Kind::Room).unwrap());
+    for name in ["Carl", "Gil", "Dan"] {
+        w.pcs.push(Pc::new(name));
+    }
+    w.pcs[1].off = 3 * DAY + 20 * 3_600_000;
+    w.run(1000);
+    w.join(1, 0);
+    w.run(3000);
+    w.cut(0, 1);
+    w.join(2, 1);
+    w.run(3000);
+    w.say(2, "Gil, before Dan");
+    w.run(60_000);
+    w.join(3, 0);
+    for i in [1, 2] {
+        w.cut(i, 3);
+    }
+    w.run(3000);
+    w.cut(3, 0);
+    for i in [0, 1] {
+        w.pcs[i].off = 0;
+        w.with(i, |r, cx| r.clock_went_back(cx)).unwrap();
+    }
+    w.run(100_000);
+    for i in [1, 2] {
+        w.connect(i, 0);
+    }
+    w.run(60_000);
+    assert_eq!(all_texts(&w, 0), ["Gil, before Dan"]);
+    for i in [1, 2] {
+        w.cut(i, 0);
+    }
+    w.connect(3, 0);
+    w.run(60_000);
+    assert!(all_texts(&w, 3).is_empty());
+}
+
+/// Eve's clock was put right in two steps, and Dan came between them.
+#[test]
+fn a_clock_put_right_in_two_steps_shows_nobody_the_past() {
+    const DAY: i64 = 86_400_000;
+    for late in [false, true] {
+        let mut w = World::room(&["Eve"]);
+        let p = &mut w.pcs[0];
+        p.off = 730 * DAY;
+        let cx = Cx { store: &p.store, me: &p.me, now: w.now + p.off, tick: w.now };
+        p.room = Some(Room::create(cx, Kind::Room).unwrap());
+        w.pcs.push(Pc::new("Dan"));
+        w.say(0, "Eve, before Dan");
+        w.run(1000);
+        w.pcs[0].off = 5 * DAY;
+        w.with(0, |r, cx| r.clock_went_back(cx)).unwrap();
+        w.run(1000);
+        w.join(1, 0);
+        if late {
+            w.run(3000);
+        }
+        w.cut(0, 1);
+        w.run(1000);
+        w.pcs[0].off = 0;
+        w.with(0, |r, cx| r.clock_went_back(cx)).unwrap();
+        w.say(0, "Eve, after");
+        w.run(1000);
+        w.connect(0, 1);
+        w.run(100_000);
+        assert_eq!(all_texts(&w, 1), ["Eve, after"], "late: {late}");
+    }
+}
+
+/// Also what is dated ahead and doesn't show yet.
+fn all_texts(w: &World, i: usize) -> Vec<String> {
+    let p = &w.pcs[i];
+    let who: Vec<Hash> = w.pcs.iter().map(|p| p.me.device).collect();
+    let all = p.store.said_by(p.room.as_ref().unwrap().n, &who, 0, i64::MAX).unwrap();
+    all.into_iter()
+        .filter_map(|o| match o.what {
+            Some(What::Say { text, .. }) => Some(text),
+            _ => None,
+        })
+        .collect()
 }

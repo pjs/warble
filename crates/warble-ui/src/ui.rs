@@ -79,6 +79,8 @@ pub struct Ui<S> {
     pub pointer: Option<Point>,
     pub mods: Mods,
     pressed: Option<Pressed>,
+    /// What took the last click.
+    clicked: Option<u64>,
     pub asks: Vec<Ask>,
     pub cursor: Cursor,
     /// The state changed, so the screen has to be described again.
@@ -131,6 +133,7 @@ impl<S> Ui<S> {
             pointer: None,
             mods: Mods::default(),
             pressed: None,
+            clicked: None,
             asks: Vec::new(),
             cursor: Cursor::Default,
             stale: true,
@@ -1263,6 +1266,12 @@ impl<S> Ui<S> {
             carrying: false,
         };
         self.dirty = true;
+        // Many people click everything twice. The second click isn't for what only came with the first one, such as a dialog
+        // that a click beside it closes again.
+        if clicks > 1 && self.clicked.is_some_and(|c| !d.path.contains(&c)) {
+            return;
+        }
+        self.clicked = None;
         let Some(hit) = hit else { return };
         if button == Button::Left
             && let Some(bar) = self.bar_at(p)
@@ -1362,7 +1371,7 @@ impl<S> Ui<S> {
         let Some(both) = here.iter().find(|i| d.path.contains(i)).and_then(|id| self.tree.index(*id)) else { return };
         match button {
             Button::Left => {
-                self.tell(both, On::Click, Cx { clicks: d.clicks, ..self.cx(now) }, state);
+                self.clicked = self.tell(both, On::Click, Cx { clicks: d.clicks, ..self.cx(now) }, state);
             }
             Button::Right => {
                 self.tell(both, On::Menu, self.cx(now), state);
