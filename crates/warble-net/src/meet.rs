@@ -10,6 +10,7 @@
 //! The name that a note has in the DHT comes from what leads to the door and changes every day. Whoever has the link can
 //! work it out, and leave notes, too. But only the door can read them, so people with the same link don't learn each
 //! other's IP address. A door that shows no address of its own looks for no notes, and nobody leaves any for it.
+//! Between them that rests on the key of the door alone, which is on a curve, because all of them know the word.
 //!
 //! All notes for a door have the same name, and the DHT keeps only the last one. So they are left again and again until
 //! someone is in.
