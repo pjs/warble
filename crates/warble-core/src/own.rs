@@ -15,8 +15,9 @@ use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Icon, Kind};
 use warble_sync::room::Room;
-use warble_sync::store::OpKind;
+use warble_sync::store::{OpKind, StoreError};
 
+use crate::account::Trace;
 use crate::api::{Event, Pick, Tell};
 use crate::node::{Known, Node, cx, ticks};
 use crate::people::clean;
@@ -27,8 +28,8 @@ pub const FORMER: &str = "former keys";
 
 #[derive(Serialize, Deserialize)]
 pub struct Before {
-    /// The secret half of the address key.
-    secret: [u8; 32],
+    /// What it found others by.
+    trace: Trace,
     /// The device itself and its key, if that changed as well.
     device: Option<(Hash, Seed)>,
     at: i64,
@@ -357,7 +358,7 @@ impl Node {
         list.iter_mut().for_each(|f| f.who.retain(|d| self.known.get(d).is_some_and(&who)));
         let who = self.known.iter().filter(|(_, k)| k.dial && who(k)).map(|(d, _)| *d).collect();
         let device = all.then(|| (self.me.device, self.account.device.clone()));
-        list.push(Before { secret: self.account.address, device, at: self.now, who });
+        list.push(Before { trace: self.account.trace(), device, at: self.now, who });
         list
     }
 
@@ -377,9 +378,14 @@ impl Node {
         Ok(())
     }
 
-    /// Lets go of old keys that nobody needs any more, or that are too old.
+    /// Lets go of old keys that nobody needs any more, or that are too old, or that this version can't read.
     pub fn tidy_formers(&self) -> Res {
-        if self.store.get::<Vec<Before>>(FORMER)?.is_some() { self.keep_formers(&self.formers()) } else { Ok(()) }
+        match self.store.get::<Vec<Before>>(FORMER) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => self.keep_formers(&self.formers()),
+            Err(StoreError::Damaged) => Ok(self.store.unset(FORMER)?),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The devices that may not know the keys of this one, each with those that they do know.
@@ -393,8 +399,11 @@ impl Node {
             if let Some((d, s)) = &f.device {
                 device = Some((*d, Arc::new(Key::from_seed(s))));
             }
+            let me = device.as_ref().map_or(self.me.device, |(d, _)| *d);
             for d in &f.who {
-                out.insert(*d, Former { address: f.secret, device: device.clone() });
+                let Some(k) = self.known.get(d) else { continue };
+                let ties = f.trace.finder.ties(d, &k.card.inbox, None, self.gave_tag(&me, d));
+                out.insert(*d, Former { address: f.trace.address, device: device.clone(), ties });
             }
         }
         out

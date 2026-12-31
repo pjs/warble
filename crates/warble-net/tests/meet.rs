@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use warble_crypto::hybrid::{Key, Seed};
 use warble_crypto::{Hash, random};
-use warble_net::{Door, Event, Here, Incoming, MemberRelay, Net, Options, pretend};
+use warble_net::{Door, Event, Here, Incoming, Lead, MemberRelay, Net, Options, pretend};
 
 const WAIT: Duration = Duration::from_secs(25);
 
@@ -33,9 +33,9 @@ async fn hears(inc: &mut Incoming) -> Vec<u8> {
 }
 
 /// Goes to a door and says who it is. Gives how long it took.
-async fn visit(net: Net, door: [u8; 32], at: Here, public: bool, who: &'static [u8]) -> Duration {
+async fn visit(net: Net, door: Lead, at: Here, public: bool, who: &'static [u8]) -> Duration {
     let begun = Instant::now();
-    let mut t = net.knock(door, &at, public, true, false, WAIT).await.expect("the door opens");
+    let mut t = net.knock(&door, &at, public, true, false, WAIT).await.expect("the door opens");
     let took = begun.elapsed();
     t.say(who).await.unwrap();
     assert_eq!(t.hear(100, WAIT).await.unwrap(), b"come in");
@@ -63,13 +63,14 @@ async fn behind_a_router() {
 
     // Nobody can come straight to this door, and there is no relay. It calls whoever leaves a note.
     pretend::set_shut(true);
-    let door = a.open_door(random(), &[], false, true).await.unwrap();
+    let word = random();
+    let door = a.open_door(random(), word, &[], false, true).await.unwrap();
     door.expect();
-    let at = door.at();
+    let (lead, at) = (Lead { door: door.key, word }, door.at());
     assert!(!at.direct.is_empty() && at.relays.is_empty());
     let (one, two) = (
-        tokio::spawn(visit(b.clone(), door.key, at.clone(), false, b"one")),
-        tokio::spawn(visit(c, door.key, at, false, b"two")),
+        tokio::spawn(visit(b.clone(), lead, at.clone(), false, b"one")),
+        tokio::spawn(visit(c, lead, at, false, b"two")),
     );
     let mut came = vec![hears(&mut inc).await, hears(&mut inc).await];
     came.sort();
@@ -78,9 +79,9 @@ async fn behind_a_router() {
     door.close().await;
 
     // With a relay nobody waits for that.
-    let door = a.open_door(random(), &[], true, true).await.unwrap();
+    let door = a.open_door(random(), word, &[], true, true).await.unwrap();
     at_relay(&door).await;
-    let visit = tokio::spawn(visit(b, door.key, door.at(), true, b"three"));
+    let visit = tokio::spawn(visit(b, Lead { door: door.key, word }, door.at(), true, b"three"));
     assert_eq!(hears(&mut inc).await, b"three");
     let took = visit.await.unwrap();
     println!("over the relay after {took:?}");

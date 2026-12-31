@@ -3,15 +3,15 @@
 
 //! How members find each other in the DHT without anyone else being able to.
 //!
-//! Two devices that know each other's address keys share a secret that they work out from them, so nothing has to be
-//! sent for it. A device leaves a record for each device it looks for, encrypted with that secret, under a name that
-//! only those two can work out and that changes every day. Once a device looks for another one no longer, it leaves
-//! nothing for it, and nobody else's records change.
+//! Two devices that know each other's address keys share a secret that they work out from them. Something that needs no
+//! curve goes into it, too, which [`crate::ties`] tells more about. A device leaves a record for each device it looks
+//! for, encrypted with that secret, under a name that only those two can work out and that changes every day. Once a
+//! device looks for another one no longer, it leaves nothing for it, and nobody else's records change.
 //!
 //! Clocks can be wrong, so a device that isn't found under today's name is looked for under those of the days around it.
 //!
-//! A door is found the same way by whoever has its key, which is in the link or comes from the code. For everyone else,
-//! also for the nodes that hold its record, neither the name nor the record says anything about that key.
+//! A door is found the same way by whoever has what leads to it, which is in the link or comes from the code. For
+//! everyone else, also for the nodes that hold its record, neither the name nor the record says anything about its key.
 //!
 //! A name is the address key times a number from the secret, as onion services do it. So only the device itself can sign
 //! for it, and nobody can tell which key it belongs to, or that two names belong to the same one.
@@ -35,7 +35,7 @@ use tokio::task::JoinSet;
 use tracing::debug;
 use warble_crypto::{derive, pack, seal, unpack};
 
-use crate::{Here, RelaySpec};
+use crate::{Here, RelaySpec, Ties};
 
 const DAY: u64 = 86_400;
 /// Nodes forget a record after two hours.
@@ -83,9 +83,14 @@ impl Pair {
         Some(Self(derive(point.compress().as_bytes(), &both.concat(), "warble pair of devices")))
     }
 
-    /// What everyone shares who knows the key of a door.
-    fn door(key: &[u8; 32]) -> Self {
-        Self(derive(key, b"", "warble door in the dht"))
+    /// The same with something else that both know. Whoever is to work out what comes from it needs both.
+    pub fn with(&self, more: &[u8; 32]) -> Self {
+        Self(derive(&[self.0, *more].concat(), b"", "warble pair of devices with ties"))
+    }
+
+    /// What everyone shares who knows what leads to a door.
+    fn door(key: &[u8; 32], word: &[u8; 32]) -> Self {
+        Self(derive(&[*key, *word].concat(), b"", "warble door in the dht"))
     }
 
     fn blind(&self, whose: &[u8; 32], day: u64) -> Scalar {
@@ -187,8 +192,9 @@ impl Way {
 enum For {
     /// Those of a device, for others that it knows.
     Device,
-    /// Those of a door, or of someone who looks for one. The record holds IP addresses only if it is `direct`.
-    Door { direct: bool },
+    /// Those of a door, or of someone who looks for one. The record holds IP addresses only if it is `direct`. The word is
+    /// that of the [`crate::Lead`].
+    Door { word: [u8; 32], direct: bool },
 }
 
 struct Shared {
@@ -200,6 +206,8 @@ struct Shared {
     changed: Notify,
     looks: Mutex<HashMap<[u8; 32], Looks>>,
     door: Mutex<Known>,
+    /// What this device shares with others besides the address keys, by theirs.
+    ties: Mutex<HashMap<[u8; 32], Ties>>,
     /// How many seconds a test has set the clock forward.
     #[cfg(test)]
     ahead: std::sync::atomic::AtomicI64,
@@ -263,13 +271,15 @@ impl std::fmt::Debug for Names {
 struct Left {
     at: Duration,
     change: u64,
+    under: Option<[u8; 32]>,
     done: bool,
 }
 
 impl Left {
     /// Whether it is still good. This goes by the clock of the system, which also counts while the PC sleeps.
-    fn is_good(&self, now: Duration, change: u64) -> bool {
+    fn is_good(&self, now: Duration, change: u64, under: Option<[u8; 32]>) -> bool {
         self.change == change
+            && self.under == under
             && self.at.as_secs() / DAY == now.as_secs() / DAY
             && now.checked_sub(self.at).is_some_and(|t| t < if self.done { AGAIN } else { LATER })
     }
@@ -306,8 +316,8 @@ impl Names {
         Self::with(For::Device, secret)
     }
 
-    pub fn door(secret: [u8; 32], direct: bool) -> Self {
-        Self::with(For::Door { direct }, secret)
+    pub fn door(secret: [u8; 32], word: [u8; 32], direct: bool) -> Self {
+        Self::with(For::Door { word, direct }, secret)
     }
 
     fn with(of: For, secret: [u8; 32]) -> Self {
@@ -319,6 +329,7 @@ impl Names {
             changed: Notify::new(),
             looks: Mutex::default(),
             door: Mutex::default(),
+            ties: Mutex::default(),
             #[cfg(test)]
             ahead: Default::default(),
         }))
@@ -331,10 +342,32 @@ impl Names {
         }
     }
 
-    fn pair(&self, other: &[u8; 32]) -> Option<Pair> {
+    /// Says which devices there are and what is shared with each. No others are looked for, and nothing is left for them.
+    pub fn set_ties(&self, all: HashMap<[u8; 32], Ties>) {
+        *self.0.ties.lock().expect("nobody panics here") = all;
+        self.wake();
+    }
+
+    fn ties(&self, other: &[u8; 32]) -> Option<Ties> {
+        self.0.ties.lock().expect("nobody panics here").get(other).copied()
+    }
+
+    /// What a record for another device is left under.
+    fn to_leave(&self, other: &[u8; 32]) -> Option<Pair> {
         match self.0.of {
-            For::Device => Pair::new(&self.0.secret, other),
-            For::Door { .. } => Some(Pair::door(other)),
+            For::Device => Some(Pair::new(&self.0.secret, other)?.with(&self.ties(other)?.to_leave())),
+            For::Door { word, .. } => Some(Pair::door(other, &word)),
+        }
+    }
+
+    /// What those of another device may be under.
+    fn to_look(&self, other: &[u8; 32]) -> Option<Vec<Pair>> {
+        match self.0.of {
+            For::Device => {
+                let (pair, ties) = (Pair::new(&self.0.secret, other)?, self.ties(other)?);
+                Some(ties.to_look().iter().map(|t| pair.with(t)).collect())
+            }
+            For::Door { word, .. } => Some(vec![Pair::door(other, &word)]),
         }
     }
 
@@ -419,14 +452,15 @@ impl Names {
                 let wanted = wanted();
                 left.retain(|a, _| wanted.contains(a));
                 for a in wanted {
-                    if busy.contains(&a) || left.get(&a).is_some_and(|l| l.is_good(now, change)) {
+                    let under = self.ties(&a).map(|t| t.to_leave());
+                    if busy.contains(&a) || left.get(&a).is_some_and(|l| l.is_good(now, change, under)) {
                         continue;
                     }
                     if busy.len() >= AT_ONCE {
                         break;
                     }
-                    left.insert(a, Left { at: now, change, done: true });
-                    let Some(pair) = self.pair(&a) else { continue };
+                    left.insert(a, Left { at: now, change, under, done: true });
+                    let Some(pair) = self.to_leave(&a) else { continue };
                     busy.push(a);
                     let (dht, secret, here) = (dht.clone(), self.0.secret, here.clone());
                     let day = now.as_secs() / DAY;
@@ -451,7 +485,7 @@ impl Names {
     /// Everything the DHT has from a device for this one, as it comes in.
     fn look(&self, whose: [u8; 32]) -> Option<BoxStream<'static, (i64, Here)>> {
         let dht = self.0.dht.get()?.clone();
-        let pair = self.pair(&whose)?;
+        let pairs = self.to_look(&whose)?;
         let now = self.now();
         let today = now.as_secs() / DAY;
         let days = match self.0.of {
@@ -462,35 +496,36 @@ impl Names {
                 None => (today.saturating_sub(DAYS)..=today + DAYS).collect(),
             },
         };
-        let all = days.into_iter().map(|day| {
-            let (dht, me) = (dht.clone(), self.clone());
-            // The same record comes from many nodes, and some have an older one. Another day has numbers of its own.
-            let mut newest = i64::MIN;
-            stream::once(async move {
-                let name = pair.name(&whose, day)?;
-                let found = dht.get_mutable(&name, None, None).await.ok()?;
-                Some(found.filter_map(move |i| {
-                    let new = i.seq() > newest;
-                    newest = newest.max(i.seq());
-                    let here = pair.read(&whose, day, i.value()).filter(|_| new);
-                    if here.is_some()
-                        && let Some(l) = me.looks().get_mut(&whose)
-                    {
-                        l.off = (day != today).then(|| day as i64 - today as i64);
-                    }
-                    if let Some(h) = here.as_ref().filter(|_| matches!(me.0.of, For::Door { .. })) {
-                        let mut k = me.known();
-                        if k.found.as_ref().is_none_or(|f| f.0 < i.seq()) {
-                            k.found = Some((i.seq(), day, h.clone()));
+        let all =
+            pairs.into_iter().flat_map(|p| days.iter().map(move |d| (p, *d)).collect::<Vec<_>>()).map(|(pair, day)| {
+                let (dht, me) = (dht.clone(), self.clone());
+                // The same record comes from many nodes, and some have an older one. Another day has numbers of its own.
+                let mut newest = i64::MIN;
+                stream::once(async move {
+                    let name = pair.name(&whose, day)?;
+                    let found = dht.get_mutable(&name, None, None).await.ok()?;
+                    Some(found.filter_map(move |i| {
+                        let new = i.seq() > newest;
+                        newest = newest.max(i.seq());
+                        let here = pair.read(&whose, day, i.value()).filter(|_| new);
+                        if here.is_some()
+                            && let Some(l) = me.looks().get_mut(&whose)
+                        {
+                            l.off = (day != today).then(|| day as i64 - today as i64);
                         }
-                    }
-                    std::future::ready(here.map(|h| (i.seq(), h)))
-                }))
-            })
-            .filter_map(std::future::ready)
-            .flatten()
-            .boxed()
-        });
+                        if let Some(h) = here.as_ref().filter(|_| matches!(me.0.of, For::Door { .. })) {
+                            let mut k = me.known();
+                            if k.found.as_ref().is_none_or(|f| f.0 < i.seq()) {
+                                k.found = Some((i.seq(), day, h.clone()));
+                            }
+                        }
+                        std::future::ready(here.map(|h| (i.seq(), h)))
+                    }))
+                })
+                .filter_map(std::future::ready)
+                .flatten()
+                .boxed()
+            });
         let news = stream::select_all(all);
         Some(news.boxed())
     }
@@ -498,7 +533,7 @@ impl Names {
 
 impl AddressLookup for Names {
     fn publish(&self, data: &EndpointData) {
-        let shows = !matches!(self.0.of, For::Door { direct: false });
+        let shows = !matches!(self.0.of, For::Door { direct: false, .. });
         let here = Here {
             direct: data.ip_addrs().filter(|_| shows).copied().collect(),
             relays: data.relay_urls().map(|u| RelaySpec { url: u.to_string(), cert: None }).collect(),
@@ -523,12 +558,35 @@ impl AddressLookup for Names {
 mod tests {
     use iroh::TransportAddr;
     use n0_mainline::Testnet;
-    use warble_crypto::random;
+    use warble_crypto::{Hash, random};
 
     use super::*;
+    use crate::Finder;
 
     fn here(port: u16) -> Here {
         Here { direct: vec![([192, 0, 2, 1], port).into()], relays: vec![] }
+    }
+
+    fn device(address: &[u8; 32]) -> Hash {
+        Hash::of("a device", &[address])
+    }
+
+    /// What the device with this secret half shares with others.
+    fn finder(secret: &[u8; 32]) -> Finder {
+        Finder::new(secret, &crate::address_of(secret))
+    }
+
+    /// Ties these devices to each other. With `tags`, all of them have been linked before.
+    fn tie(all: &[(&Names, [u8; 32])], tags: bool) {
+        for (n, mine) in all {
+            let me = crate::address_of(mine);
+            let others = all.iter().map(|(_, s)| (crate::address_of(s), s)).filter(|(a, _)| *a != me);
+            let ties = others.map(|(a, s)| {
+                let got = tags.then(|| finder(s).tag(&device(&me)));
+                (a, finder(mine).ties(&device(&a), &a, got, tags))
+            });
+            n.set_ties(ties.collect());
+        }
     }
 
     #[test]
@@ -564,6 +622,76 @@ mod tests {
         assert!(Pair::new(&a, &[0; 32]).is_none(), "that isn't a real key");
     }
 
+    /// Whoever has the address key of a device, and nothing else of it, finds none of its records.
+    #[test]
+    fn an_address_key_is_not_enough() {
+        let [a, b, seed]: [[u8; 32]; 3] = [random(), random(), random()];
+        let [pa, pb] = [a, b].map(|s| crate::address_of(&s));
+        let [na, nb, x] = [a, b, b].map(Names::new);
+        // Someone with the address key of B who has never seen the cards.
+        let strange = Finder::new(&seed, b"").ties(&device(&pa), b"", None, false);
+        x.set_ties(HashMap::from([(pa, strange)]));
+        // The same, but with both cards.
+        let y = Names::new(b);
+        y.set_ties(HashMap::from([(pa, Finder::new(&seed, &pb).ties(&device(&pa), &pa, None, false))]));
+        let finds = |n: &Names| {
+            let i = na.to_leave(&pb).unwrap().write(&a, 20_000, 5, &here(7)).unwrap();
+            n.to_look(&pa)
+                .unwrap()
+                .iter()
+                .any(|p| p.name(&pa, 20_000).unwrap() == *i.key() && p.read(&pa, 20_000, i.value()) == Some(here(7)))
+        };
+        tie(&[(&na, a), (&nb, b)], false);
+        assert!(finds(&nb) && !finds(&x));
+        assert!(finds(&y), "until the two have been linked, both cards are enough");
+        tie(&[(&na, a), (&nb, b)], true);
+        assert!(finds(&nb) && !finds(&x) && !finds(&y));
+        assert!(na.to_leave(&crate::address_of(&seed)).is_none(), "nobody leaves anything for a stranger");
+    }
+
+    /// Two devices meet for the first time, are linked, and then look for each other again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn from_cards_to_tags() {
+        let net = Testnet::new(10).await.unwrap();
+        let [a, b]: [[u8; 32]; 2] = [random(), random()];
+        let [pa, pb] = [a, b].map(|s| crate::address_of(&s));
+        let [na, nb] = [a, b].map(Names::new);
+        [&na, &nb].into_iter().for_each(|n| n.join(Dht::builder().bootstrap(&net.bootstrap).build().unwrap()));
+        let with = |mine: &[u8; 32], other: &[u8; 32], got, known| {
+            let (me, a) = (crate::address_of(mine), crate::address_of(other));
+            let got = if got { Some(finder(other).tag(&device(&me))) } else { None };
+            HashMap::from([(a, finder(mine).ties(&device(&a), &a, got, known))])
+        };
+        // What was left under the cards stays there for a while.
+        let sees = async |port| {
+            for _ in 0..100 {
+                if nb.look(pa).unwrap().any(async |(_, h)| h == here(port)).await {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        tie(&[(&na, a), (&nb, b)], false);
+        tokio::spawn(na.clone().publish(move || vec![pb]));
+        na.publish_at(here(1));
+        assert!(sees(1).await);
+        // A has the tag now, but its answer got lost. Without anything else having changed, A leaves a new record.
+        na.set_ties(with(&a, &b, true, false));
+        na.publish_at(here(2));
+        assert!(sees(2).await);
+        nb.set_ties(with(&b, &a, false, true));
+        assert!(sees(2).await);
+        // What someone leaves under the cards doesn't count any more.
+        let day = na.now().as_secs() / DAY;
+        let old = Pair::new(&a, &pb).unwrap().with(&with(&a, &b, false, false)[&pb].to_leave());
+        let dht = na.0.dht.get().unwrap();
+        leave(dht, &old, &a, day, na.now().as_micros() as i64 + 60_000_000, &here(66)).await.unwrap();
+        for _ in 0..10 {
+            assert_eq!(find(&nb, pa).await, Some(here(2)));
+        }
+    }
+
     #[test]
     fn other_days_get_their_turn() {
         let at = |h: u64| Duration::from_secs(100 * DAY + h * 3600);
@@ -589,12 +717,16 @@ mod tests {
 
     #[test]
     fn records_are_renewed() {
-        let l = Left { at: Duration::from_secs(100 * DAY), change: 1, done: true };
+        let l = Left { at: Duration::from_secs(100 * DAY), change: 1, under: None, done: true };
         let after = |s| l.at + Duration::from_secs(s);
-        assert!(l.is_good(after(3000), 1));
-        assert!(!l.is_good(after(3700), 1) && !l.is_good(after(1), 2), "it is too old, or this device has moved");
-        assert!(!l.is_good(l.at - Duration::from_secs(1), 1), "the clock was set back");
-        assert!(!Left { done: false, ..l }.is_good(after(61), 1));
+        assert!(l.is_good(after(3000), 1, None));
+        assert!(
+            !l.is_good(after(3700), 1, None) && !l.is_good(after(1), 2, None),
+            "it is too old, or this device has moved"
+        );
+        assert!(!l.is_good(l.at - Duration::from_secs(1), 1, None), "the clock was set back");
+        assert!(!Left { done: false, ..l }.is_good(after(61), 1, None));
+        assert!(!l.is_good(after(1), 1, Some([1; 32])), "it belongs under something else now");
     }
 
     async fn find(n: &Names, whose: [u8; 32]) -> Option<Here> {
@@ -614,6 +746,7 @@ mod tests {
         let [pa, pb, px] = [a, b, x].map(|s| crate::address_of(&s));
         let [na, nb, nx] = [a, b, x].map(Names::new);
         [&na, &nb, &nx].into_iter().for_each(|n| n.join(join()));
+        tie(&[(&na, a), (&nb, b), (&nx, x)], false);
         // A looks for both, until one is removed.
         let wanted = Arc::new(Mutex::new(vec![pb, px]));
         let w = wanted.clone();
@@ -642,9 +775,10 @@ mod tests {
         let net = Testnet::new(10).await.unwrap();
         let join = |n: &Names| n.join(Dht::builder().bootstrap(&net.bootstrap).build().unwrap());
         for (days, direct) in [(0, true), (3, true), (-3, false)] {
-            let (secret, visitor) = (random(), Names::door(random(), false));
-            let (key, door) = (crate::address_of(&secret), Names::door(secret, direct));
-            [&door, &visitor].into_iter().for_each(join);
+            let (secret, word) = (random(), random());
+            let [visitor, stranger] = [word, random()].map(|w| Names::door(random(), w, false));
+            let (key, door) = (crate::address_of(&secret), Names::door(secret, word, direct));
+            [&door, &visitor, &stranger].into_iter().for_each(join);
             door.0.ahead.store(days * DAY as i64, std::sync::atomic::Ordering::Relaxed);
             let relay: TransportAddr = TransportAddr::Relay("https://relay.example.org".parse().unwrap());
             let all = [TransportAddr::Ip(([192, 0, 2, 1], 7).into()), relay];
@@ -654,6 +788,7 @@ mod tests {
             // The first look has to do.
             let found = find(&visitor, key).await.expect("it is there");
             assert_eq!((found.direct.len(), found.relays.len()), (usize::from(direct), 1), "{days} days");
+            assert_eq!(find(&stranger, key).await, None, "the key alone isn't enough");
             // The key itself leads nowhere, so whoever holds the record can't come to the door.
             let dht = visitor.0.dht.get().unwrap();
             assert!(dht.get_mutable_most_recent(&key, None).await.unwrap().is_none());
@@ -689,6 +824,7 @@ mod tests {
         for days in [1.0, -1.0, 2.5, -2.5, 6.0, -6.0] {
             let [na, nb] = [a, b].map(Names::new);
             [&na, &nb].into_iter().for_each(join);
+            tie(&[(&na, a), (&nb, b)], true);
             set(&na, days);
             let tasks = [
                 tokio::spawn(na.clone().publish(move || vec![pb])),
@@ -721,6 +857,7 @@ mod tests {
             na.publish_at(here(200 + i as u16));
             let nb = Names::new(b);
             join(&nb);
+            tie(&[(&na, a), (&nb, b)], true);
             tokio::time::sleep(Duration::from_millis(500)).await;
             looks(&nb, pa, 200 + i as u16).await;
             t.abort();

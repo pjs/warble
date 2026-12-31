@@ -32,7 +32,7 @@ use crate::names::{self, Names, Pair};
 use crate::quiet::Quiet;
 use crate::relay::Pins;
 use crate::{
-    DOOR, Error, LINK, Result, close, exporter, failed, is_quantum_safe, lan, read_rest, read_size, write_frame,
+    DOOR, Error, LINK, Result, Ties, close, exporter, failed, is_quantum_safe, lan, read_rest, read_size, write_frame,
 };
 
 /// How long the local network still has to answer once the internet had nothing to say.
@@ -49,6 +49,15 @@ const SLACK: Duration = Duration::from_secs(10);
 
 /// What a connection closes with when one side doesn't understand the other.
 const STRANGE: u32 = 3;
+
+/// What leads to a door.
+#[derive(Clone, Copy)]
+pub struct Lead {
+    pub door: [u8; 32],
+    /// Something else that only those know who may come. Relays and name servers see the key of a door, and with nothing but
+    /// that they can't find or read what is left in the DHT for it, not even if they could work out the key's other half.
+    pub word: [u8; 32],
+}
 
 /// A conversation with someone at a door. Whatever is said is up to the caller, who has to have it proven over
 /// [`Talk::exporter`].
@@ -232,8 +241,14 @@ pub(crate) async fn greet(
 }
 
 impl Door {
-    pub(crate) async fn open(secret: [u8; 32], w: &Ways, direct: bool, to: mpsc::Sender<crate::Event>) -> Result<Self> {
-        let names = Names::door(secret, direct);
+    pub(crate) async fn open(
+        secret: [u8; 32],
+        word: [u8; 32],
+        w: &Ways,
+        direct: bool,
+        to: mpsc::Sender<crate::Event>,
+    ) -> Result<Self> {
+        let names = Names::door(secret, word, direct);
         // A record in the DHT goes out from the IP address of this device, and whoever has the link can work out which
         // nodes will hold it. So a door that shows none is found through n0's directory instead, which holds only relays
         // that are nobody's.
@@ -257,7 +272,7 @@ impl Door {
             if let Some(a) = at {
                 endpoint.add_external_addr(a).await;
             }
-            let look = meet::Lookout { names: names.clone(), secret, asked: asked.map(|a| a.1), told: at };
+            let look = meet::Lookout { names: names.clone(), secret, word, asked: asked.map(|a| a.1), told: at };
             tasks.push(tokio::spawn(look.run(endpoint.clone(), soon.clone(), to.clone())));
         }
         if w.dht.is_none() {
@@ -305,7 +320,7 @@ impl Door {
 }
 
 /// Knocks at a door that has no address but its key, before anyone is signed in on this device.
-pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Result<Talk> {
+pub async fn knock_early(door: &Lead, outside: bool, wait: Duration) -> Result<Talk> {
     let relays = if outside { crate::relay::public().into_values().collect() } else { vec![] };
     let w = Ways {
         relays,
@@ -371,16 +386,17 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
 /// Knocks at a door, with a key that is used only this once. Every way is tried at the same time, and the first one that
 /// works counts. Whoever comes `again` first finds out where their port is seen, which takes a moment.
 pub(crate) async fn knock(
-    door: [u8; 32],
+    lead: &Lead,
     at: &crate::Here,
     w: &Ways,
     direct: bool,
     again: bool,
     wait: Duration,
 ) -> Result<Talk> {
+    let Lead { door, word } = *lead;
     let key = warble_crypto::random();
     let meets = direct && w.dht.is_some();
-    let names = Names::door(key, false);
+    let names = Names::door(key, word, false);
     if meets && !at.direct.is_empty() {
         names.is_shown();
     }
@@ -406,7 +422,7 @@ pub(crate) async fn knock(
         tokio::select! {
             r = come => r,
             c = meet::called_by(&ep, id), if meets => Ok(c),
-            () = meet::leave_notes(&names, &key, &door, &ep, asked.map(|a| a.1)), if meets => Err(Error::Closed),
+            () = meet::leave_notes(&names, &key, lead, &ep, asked.map(|a| a.1)), if meets => Err(Error::Closed),
         }
     };
     begin(door, &ep, w, direct, far, wait).await
@@ -444,18 +460,21 @@ fn known(door: &[u8; 32], at: &crate::Here, w: &Ways) -> crate::Here {
 
 /// Knocks at the front door of a member, or does so in the name of an old device whose address key is still there.
 pub(crate) async fn knock_as(
-    old: Option<[u8; 32]>,
+    old: Option<([u8; 32], Ties)>,
     door: [u8; 32],
     at: &crate::Here,
     w: &Ways,
     direct: bool,
     wait: Duration,
 ) -> Result<Talk> {
-    let pair = old.and_then(|o| Some((o, Pair::new(&o, &door)?)));
-    let key = pair.map_or_else(warble_crypto::random, |(o, p)| p.caller(&crate::address_of(&o)));
-    // A member leaves no record in the DHT that everyone could find, so whoever looks for one needs the address key of the
-    // old device that it was left for.
-    let names = pair.map_or_else(|| Names::door(key, false), |(o, _)| Names::new(o));
+    let pair = old.and_then(|(o, t)| Some((o, t, Pair::new(&o, &door)?)));
+    let key = pair.map_or_else(warble_crypto::random, |(o, _, p)| p.caller(&crate::address_of(&o)));
+    // A member leaves no record in the DHT that everyone could find, so whoever looks for one needs what the old device
+    // that it was left for was found by.
+    let names = pair.map_or_else(|| Names::door(key, key, false), |(o, ..)| Names::new(o));
+    if let Some((_, t, _)) = pair {
+        names.set_ties(HashMap::from([(door, t)]));
+    }
     let (ep, dht) = endpoint(key, w, direct, false, names, None).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
     let addr = EndpointAddr::from_parts(id, known(&door, at, w).transports(direct));
@@ -540,7 +559,7 @@ mod tests {
         w.pins.add(&spec);
         let (visitor, door): ([u8; 32], [u8; 32]) = (random(), random());
         relay.allow([visitor, door].map(|s| crate::address_of(&s)));
-        let start = async |s| endpoint(s, &w, true, false, Names::door(s, false), None).await.unwrap().0;
+        let start = async |s| endpoint(s, &w, true, false, Names::door(s, random(), false), None).await.unwrap().0;
         let (visitor, door) = (start(visitor).await, start(door).await);
         timeout(Duration::from_secs(20), async {
             while !visitor.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected) {

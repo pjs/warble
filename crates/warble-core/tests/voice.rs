@@ -583,3 +583,70 @@ fn nobody_is_left_behind_in_voice() {
         all[2..].iter_mut().for_each(|p| in_voice(p, room, "", left));
     }
 }
+
+/// More people watch than the one who shares can send it to, so they pass it on to each other. One of those who got it
+/// that way is removed from the room, and gets nothing from anyone after that.
+#[test]
+fn removed_while_someone_passes_it_on() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol", "Dan", "Eve", "Finn", "Gwen"].map(Pc::person);
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids = all.each_ref().map(Pc::id);
+    all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    let ears = all.each_ref().map(ear);
+    let devices = all.each_ref().map(device);
+    // Three of these fill the line that a new device is taken to have.
+    let layers = vec![(960, 540, 30, 4000)];
+    all[1].send(Cmd::Show(Some(Showing { title: "Editor".into(), layers, ..Showing::default() })));
+    let who = ids[1];
+    for p in all.iter_mut().filter(|p| p.id() != who) {
+        p.until("something is shown", |p| {
+            p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == who && t.shows.is_some())
+        });
+        p.send(Cmd::Watch { who, level: 0, plays: 0, on: true });
+    }
+    let (core, stop) = (all[1].core.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let on = stop.clone();
+    let shows = std::thread::spawn(move || {
+        let mut seq = 0;
+        while !on.load(std::sync::atomic::Ordering::Relaxed) {
+            let w = core.media().watched()[0];
+            let key = seq == 0 || w.key;
+            let f = Frame { level: 0, seq, key, codec: 0, size: (96, 54), at: seq * 33, data: vec![7; 5000] };
+            core.media().send_video(&f);
+            seq += u32::from(w.on);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+    });
+    let until = Instant::now() + Duration::from_secs(20);
+    let out = loop {
+        let helped: Vec<Hash> = all.iter().flat_map(|p| p.core.media().helped()).collect();
+        // The first one removes them, so it has to be someone else.
+        if let Some(i) = (2..7).find(|i| helped.contains(&devices[*i])) {
+            break i;
+        }
+        assert!(Instant::now() < until, "nobody passes it on");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    all[0].send(Cmd::Remove { room, who: vec![ids[out]], since: None });
+    let left: Vec<Hash> = ids.iter().copied().filter(|d| *d != ids[out]).collect();
+    all.iter_mut().enumerate().filter(|(i, _)| *i != out).for_each(|(_, p)| in_voice(p, room, "", &left));
+    // What was on its way counts for a second.
+    std::thread::sleep(Duration::from_millis(1200));
+    ears.iter().for_each(|e| e.frames.lock().unwrap().clear());
+    for _ in 0..20 {
+        assert!(!all.iter().any(|p| p.core.media().helped().contains(&devices[out])), "someone still passes it on");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    shows.join().unwrap();
+    for (i, e) in ears.iter().enumerate().filter(|(i, _)| *i != 1) {
+        let n = e.frames.lock().unwrap().len();
+        assert!(if i == out { n == 0 } else { n > 15 }, "{n} pictures for {}", all[i].name);
+    }
+}
