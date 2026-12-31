@@ -769,17 +769,15 @@ pub fn run_as(a: &App) -> El<App> {
         return Foot::new().ok(d, t!("Save it now"), |a, c| a.ask(c, Dlg::recovery(Some(Dlg::RunAs))));
     }
     let d = dialog(t!("Turn this {pc} into your bot?", pc = pc), 440.0).sub(t!(
-        "You’re signed out here, and your identity and direct messages are deleted from this {pc}. Its room history stays with the bot.",
+        "Once the bot’s code works, you’re signed out here, and your identity and messages are deleted from this {pc}.",
         pc = pc
     ));
     Foot::new().ok(d, t!("Continue"), |a, c| {
-        a.lock(c, t!("Warble wants to sign you out of this {pc}.", pc = a.os.pc()), |a, c| {
-            a.shut();
-            a.leave();
-            a.send(Cmd::BecomeBot);
-            a.view = crate::app::View::Setup;
-            a.setup_step(c, super::setup::Step::Bot);
-        });
+        a.shut();
+        a.leave();
+        a.view = crate::app::View::Setup;
+        a.filled = super::setup::Filled { signed: true, ..Default::default() };
+        a.setup_step(c, super::setup::Step::Bot);
     })
 }
 

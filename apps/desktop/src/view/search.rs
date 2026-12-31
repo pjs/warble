@@ -523,7 +523,7 @@ pub fn search(a: &App, s: &Search) -> El<App> {
                                 .kid(span("b5 el").kids(h.title))
                                 .kid((!place.is_empty()).then(|| span("t3 el").kid(place)))
                                 .kid(span("f1"))
-                                .kid(Element::new("time", "t3").kid(time)),
+                                .kid(Element::new("time", "t3").css("flex:none;white-space:nowrap").kid(time)),
                         )
                         .kid(span("t2 el kx").kids(text)),
                 ),

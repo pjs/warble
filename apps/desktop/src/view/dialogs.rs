@@ -287,7 +287,8 @@ fn new(a: &App, join: bool, name: &str, icon: &Portrait, link: &str) -> El<App> 
             })));
         return Foot::new().off(is_blank(name)).ok(d, t!("Create room"), |a, c| a.make_room(c));
     }
-    let wrong = kind.is_none() && link.trim().len() > 12;
+    let typed = link.trim().len();
+    let wrong = kind.is_none() && (typed > 12 || typed > 2 && !links::begins(link));
     let old = a.link_wrong.clone().filter(|_| !link.is_empty());
     let why = match &old {
         Some(w) => span("badt").kid(w.clone()),
@@ -367,7 +368,7 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         return d
             .stays()
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
-            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(a, &door.by))))
+            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(a))))
             .foot(span("spin"))
             .foot(span("t2 f1").kid(t!("Looking for someone in the room")))
             .foot(btn("g", t!("Cancel")).click(|a, _| {
@@ -390,22 +391,17 @@ fn is_late(a: &App) -> bool {
 }
 
 /// Nobody can tell whether the others are away or the invite is of no use any more.
-fn no_answer(a: &App, by: &str) -> String {
+fn no_answer(a: &App) -> String {
     if a.net == Net::Off {
         return t!("You’re offline. This goes on by itself when you’re back.");
     }
-    let why = t!("Nobody has answered yet. They may be offline, or this invite may have been used already.");
-    let ask = if by.is_empty() {
-        t!("If this takes too long, ask your friend for a new link.")
-    } else {
-        t!("If this takes too long, ask {name} for a new link.", name = by)
-    };
-    format!("{why} {ask}")
+    t!("Nobody has answered yet. You can close this and get in once someone is online, or ask for a new link.")
 }
 
 fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
     let long = a.waiting.as_ref().and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
     let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
+    let late = !admin && is_late(a);
     let title = if !admin {
         t!("Waiting for a member to let you in")
     } else if names.is_empty() {
@@ -422,14 +418,12 @@ fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
             t!("Nobody from this room is online yet.")
         })
         .icon(door_face(room))
-        .kid(
-            div("box row").css("padding:14px 16px;gap:14px;margin-top:6px").kid(span("spin")).kid(
-                div("f1")
-                    .kid(div("b5").kid(title))
-                    .kid(div("t3 sm").kid(t!("You can close this. The room will appear in your sidebar."))),
+        .kid(div("box row").css("padding:14px 16px;gap:14px;margin-top:6px").kid(span("spin")).kid(
+            div("f1").kid(div("b5").kid(title)).kid(
+                (!late).then(|| div("t3 sm").kid(t!("You can close this. The room will appear in your sidebar."))),
             ),
-        )
-        .kid((!admin && is_late(a)).then(|| para("hint").kid(no_answer(a, ""))))
+        ))
+        .kid(late.then(|| para("hint").kid(no_answer(a))))
         .kid(long.then(|| {
             para("hint")
                 .kid(t!("It’s been a day. The invite may have been turned off, so ask your friend for a new one."))

@@ -50,6 +50,8 @@ struct Mine {
     weak: u8,
     /// Since when it has been like that, and how often it was before.
     weakened: (Option<Instant>, u32),
+    /// What the side room was called before someone last gave it another name, and when that was.
+    renamed: Option<(String, Instant)>,
 }
 
 const WEAK: u8 = 3;
@@ -234,6 +236,7 @@ impl Node {
             alone: None,
             weak: 0,
             weakened: (None, 0),
+            renamed: None,
         });
         self.stop_ringing(&room);
         self.tell(Event::InCall(Some(self.chat_of(&room))));
@@ -517,10 +520,17 @@ impl Node {
 
     pub fn on_renamed(&mut self, room: &Hash, side: &str, name: &str) -> Res {
         let name = clean(name, 32);
-        if let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == *room && m.side == side && !name.is_empty()) {
-            m.side = name;
-            self.voice_news(room);
+        let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == *room && !name.is_empty()) else { return Ok(()) };
+        // Two may have given it different names at the same moment. Everyone takes the one that comes first in the alphabet
+        // then, whichever they heard of first.
+        let just = m.renamed.as_ref().is_some_and(|(was, at)| was == side && at.elapsed() < MOMENT);
+        if m.side == side {
+            m.renamed = Some((side.to_owned(), Instant::now()));
+        } else if !just || name >= m.side {
+            return Ok(());
         }
+        m.side = name;
+        self.voice_news(room);
         Ok(())
     }
 

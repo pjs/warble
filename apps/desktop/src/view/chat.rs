@@ -146,6 +146,11 @@ pub fn opens(name: &str) -> bool {
     )
 }
 
+/// Whether a file is a picture or a video, going by its name.
+pub fn has_picture(name: &str) -> bool {
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "webm", "mov", "mkv"].contains(&&*ending(name))
+}
+
 pub fn file_icon(name: &str) -> &'static str {
     match ending(name).as_str() {
         "zip" | "7z" | "rar" | "gz" => "file-archive",
@@ -467,22 +472,29 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
 
 // ---- one message ----
 
-/// Says what a message is waiting for, once under the last of a run, and fades away when someone has it.
-fn waits(a: &App, m: &Msg, w: &Wait) -> El<App> {
-    let text = match w {
+/// What a message is waiting for.
+fn waits_for(a: &App, w: &Wait) -> String {
+    match w {
         Wait::Net => t!("Waiting for your connection"),
         Wait::Versions => t!("Waiting until everyone here has updated Warble"),
+        Wait::Until(ms) => {
+            t!("Your clock was wrong, so others can’t see this until {date}", date = when::day_ahead(*ms, a.clock))
+        }
         // Someone is there, so it only takes its time, as through a slow relay.
         _ if a.waits(&a.cur).is_none() => t!("Still on its way"),
         Wait::Anyone => t!("Waiting for someone to come online"),
         Wait::Person(u) if a.person(u).asked => t!("Waiting for {name} to accept", name = a.name(u)),
         Wait::Person(u) => t!("Waiting for {name} to come online", name = a.name(u)),
-    };
+    }
+}
+
+/// Says that once under the last of a run, and fades away when someone has it.
+fn waits(a: &App, m: &Msg, w: &Wait) -> El<App> {
     let e = div("row xs t3 mw")
         .cls_if(a.clock - m.at < 60_000, "soon")
         .cls_if(m.got, "got")
         .kid(ic("clock", 12.0))
-        .kid(text);
+        .kid(waits_for(a, w));
     if *w == Wait::Anyone { e.tip(t!("Only you have it until then")) } else { e }
 }
 
@@ -599,7 +611,28 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
     if let Some(t) = editing {
         inner = inner.kid(edit_box(a, t, chat).key("edit"));
     } else if !m.text.is_empty() {
-        inner = inner.kid(text(a, &m.text, m.edited, chat).key("text"));
+        // The text goes over about this many letters of a line.
+        let wide = ((a.size.0 - 330.0).clamp(240.0, 690.0) / 7.0) as usize;
+        let short = format::start(&m.text, wide);
+        let whole = a.unfolded.contains(&m.id);
+        let shows = short.as_ref().filter(|_| !whole).unwrap_or(&m.text);
+        inner = inner.kid(text(a, shows, m.edited, chat).key("text")).kid(short.is_some().then(|| {
+            let id = m.id.clone();
+            button("lk")
+                .key("fold")
+                .css("display:block;margin-top:2px")
+                .attr("aria-expanded", whole.to_string())
+                .kid(if whole { t!("Show less") } else { t!("Show more") })
+                .click(move |a, cx| {
+                    let place = format!("m-{id}");
+                    if a.unfolded.remove(&id) {
+                        cx.ask(Ask::Show(place));
+                    } else {
+                        a.unfolded.insert(id.clone());
+                        cx.ask(Ask::Stay(place));
+                    }
+                })
+        }));
     }
     if !m.files.is_empty() {
         inner = inner.kid(div("att").key("files").kids((0..m.files.len()).map(|n| attachment(a, m, chat, n))));
@@ -688,7 +721,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
         Element::new("article", "m")
             .key(m.id.clone())
             .attr("id", format!("m-{}", m.id))
-            .label(spoken(m, name(&m.who), re.map(|r| name(&r.who))))
+            .label(spoken(a, m, name(&m.who), re.map(|r| name(&r.who))))
             .attr("data-hold", "")
             .attr("tabindex", "0")
             .attr("data-roam", "")
@@ -709,7 +742,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
 }
 
 /// A message as a screen reader says it, with what others see around the words.
-fn spoken(m: &Msg, who: String, re: Option<String>) -> String {
+fn spoken(a: &App, m: &Msg, who: String, re: Option<String>) -> String {
     let mut all = vec![who, when::short(m.at)];
     all.extend(re.map(|r| t!("in reply to {name}", name = r)));
     let mut said = format!("{}: {}", all.join(", "), format::aloud(m));
@@ -737,6 +770,9 @@ fn spoken(m: &Msg, who: String, re: Option<String>) -> String {
     }
     for (e, who) in &m.reactions {
         add(format!("{} {}", emoji::spoken(e), who.len()));
+    }
+    if let Some(w) = m.wait.as_ref().filter(|_| !m.got) {
+        add(waits_for(a, w));
     }
     said
 }
@@ -1321,21 +1357,17 @@ fn dock(a: &App, id: &Id) -> El<App> {
     if let Some(off) = &a.clock_off {
         let (pc, time) = (a.os.pc(), off.by.clone());
         let text = match (off.sure, off.ahead) {
+            // With one or two others, nobody can say whose clock is wrong.
+            (false, _) => t!(
+                "Your {pc}’s clock and your friends’ are {time} apart, so new messages may be missing or in the wrong place.",
+                pc = pc,
+                time = time
+            ),
             (true, true) => {
                 t!("Your {pc}’s clock looks wrong. It’s {time} ahead of your friends’.", pc = pc, time = time)
             }
             (true, false) => {
                 t!("Your {pc}’s clock looks wrong. It’s {time} behind your friends’.", pc = pc, time = time)
-            }
-            // With one or two others, nobody can say whose clock is wrong.
-            (false, false) => {
-                t!(
-                    "Friends find your new messages far up in the chat, because your clocks are {time} apart.",
-                    time = time
-                )
-            }
-            (false, true) => {
-                t!("Friends can’t see your new messages yet, because your clocks are {time} apart.", time = time)
             }
         };
         let fix = btn("s", t!("Use their time")).click(|a, _| {
@@ -1670,13 +1702,16 @@ fn composer(a: &App, id: &Id) -> El<App> {
     let files = (!conv.files.is_empty()).then(|| {
         div("pend sc").key("files").kids(conv.files.iter().enumerate().map(|(i, f)| {
             let show = match &f.picture {
-                Some(p) => div("")
-                    .css("width:124px;height:70px;border-radius:var(--r3);overflow:hidden;box-shadow:0 0 0 1px var(--line);position:relative")
-                    .kid(still(p, "scene")),
+                Some(p) => div("shot").kid(still(p, "scene")),
+                None if f.opening && has_picture(&f.name) => div("shot").kid(span("spin")),
                 None => div("file")
                     .css("width:220px;height:56px")
                     .kid(ic(file_icon(&f.name), 20.0))
-                    .kid(div("f1").kid(file_name(&f.name, "sm")).kid(div("xs t3").kid(when::size(f.size)))),
+                    .kid(div("f1").kid(file_name(&f.name, "sm")).kid(div("xs t3").kid(if f.opening {
+                        "\u{a0}".to_owned()
+                    } else {
+                        when::size(f.size)
+                    }))),
             };
             div("").css("position:relative").kid(show).kid(
                 button("ib")

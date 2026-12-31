@@ -183,6 +183,8 @@ enum Do {
     /// The same, unless someone has taken the old one away.
     Change(Box<Ready>),
     Close(String),
+    /// All of them.
+    Clear,
     #[cfg(target_os = "macos")]
     Look,
 }
@@ -226,6 +228,12 @@ impl Notes {
                         rings = rings.filter(|(r, _)| r.id != id);
                         sys.close(&id);
                     }
+                    Do::Clear => {
+                        rings = None;
+                        for id in sys.all() {
+                            sys.close(&id);
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     Do::Look => sys.look(),
                 }
@@ -255,6 +263,11 @@ impl Notes {
 
     pub fn close(&self, id: String) {
         let _ = self.0.send(Do::Close(id));
+    }
+
+    /// Takes all of them away.
+    pub fn clear(&self) {
+        let _ = self.0.send(Do::Clear);
     }
 
     /// Finds out whether the system shows them.
@@ -424,6 +437,10 @@ mod sys {
             self.shown.lock().is_ok_and(|s| s.ids.contains_key(id))
         }
 
+        pub fn all(&self) -> Vec<String> {
+            self.shown.lock().map(|s| s.ids.keys().cloned().collect()).unwrap_or_default()
+        }
+
         pub fn close(&mut self, id: &str) {
             let n = self.shown.lock().ok().and_then(|mut s| s.ids.remove(id));
             if let (Some(n), Some(bus)) = (n, &self.bus) {
@@ -525,6 +542,10 @@ mod sys {
 
         pub fn has(&self, id: &str) -> bool {
             self.shown.contains_key(id)
+        }
+
+        pub fn all(&self) -> Vec<String> {
+            self.shown.keys().cloned().collect()
         }
 
         /// Takes it off the screen, and out of the list of those that nobody has looked at.
@@ -742,6 +763,10 @@ mod sys {
 
         pub fn has(&self, id: &str) -> bool {
             self.shown.lock().is_ok_and(|s| s.contains_key(id))
+        }
+
+        pub fn all(&self) -> Vec<String> {
+            self.shown.lock().map(|s| s.keys().cloned().collect()).unwrap_or_default()
         }
 
         pub fn close(&mut self, id: &str) {

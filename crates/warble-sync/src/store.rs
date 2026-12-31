@@ -445,6 +445,19 @@ impl Store {
         Ok(())
     }
 
+    /// Leaves nothing of anyone here, except what is kept under these names.
+    pub fn clear(&self, keep: &[&str]) -> Result<()> {
+        self.together(|| {
+            for name in self.names()?.iter().filter(|n| !keep.contains(&n.as_str())) {
+                self.unset(name)?;
+            }
+            for t in ["room", "room_kv", "change", "mls", "epoch", "note", "chain", "op", "file", "dead", "draft"] {
+                self.db.execute(&format!("DELETE FROM {t}"), [])?;
+            }
+            Ok(())
+        })
+    }
+
     /// The names of everything there is.
     pub fn names(&self) -> Result<Vec<String>> {
         let mut q = self.db.prepare_cached("SELECT name FROM kv ORDER BY name")?;

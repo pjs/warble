@@ -462,7 +462,9 @@ impl App {
         let Some(Dlg::Side { room, side, name }) = self.dlg.clone() else { return };
         let name: Id = name.trim().into();
         let Some(r) = self.room(&room) else { return };
-        if name.is_empty() || (Some(&name) != side.as_ref() && r.sides().any(|s| s.eq_ignore_ascii_case(&name))) {
+        // Its own name may also change by nothing but large and small letters.
+        let others = r.sides().filter(|s| Some(*s) != side.as_ref());
+        if name.is_empty() || others.into_iter().any(|s| s.eq_ignore_ascii_case(&name)) {
             return;
         }
         self.shut();

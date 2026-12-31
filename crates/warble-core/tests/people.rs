@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::Pc;
+use common::{Pc, link};
 use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
@@ -177,36 +177,6 @@ fn a_direct_message_from_a_room() {
     bob.reads(alice.id(), "what?");
 }
 
-/// Signs a new device in with the code that another one shows.
-fn link(old: &mut Pc, name: &str) -> Pc {
-    let mut new = Pc::new(name);
-    new.until("nobody is here", |p| p.fresh);
-    old.send(Cmd::LinkOther);
-    let words = old.hear("a code", |e| match e {
-        Event::Linking(Linking::Code { words, .. }) => Some(words.join(" ")),
-        _ => None,
-    });
-    new.send(Cmd::LinkHere(words));
-    let digits = new.hear("six digits", |e| match e {
-        Event::Linking(Linking::Show(d)) => Some(d.clone()),
-        _ => None,
-    });
-    old.hear("the other device is there", |e| matches!(e, Event::Linking(Linking::Digits)).then_some(()));
-    old.send(Cmd::LinkDigits(digits));
-    let its = format!("{name}'s PC");
-    old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(n)) if *n == its).then_some(()));
-    let id = old.id();
-    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == 2));
-    // Only a person's own devices know what each of them is called.
-    for p in [&mut new, old] {
-        p.until("each has its name", |p| {
-            let l = &p.me.as_ref().unwrap().devices;
-            l.iter().all(|d| d.name.ends_with("'s PC") && d.system == "Linux") && l.iter().any(|d| d.name == its)
-        });
-    }
-    new
-}
-
 #[test]
 fn other_digits_link_nothing() {
     common::log();
@@ -288,13 +258,28 @@ fn a_second_device() {
     laptop.reads(room, "for later");
     assert_eq!(files(&laptop), 2);
     alice.until("what the laptop sent comes to the PC", |p| files(p) == 2);
+    // What was being written there goes as well, also if it is said once more while the laptop is signed out.
+    let write = |p: &Pc, text: &str| {
+        for chat in [room, bob.id()] {
+            p.send(Cmd::Draft { chat, text: text.into(), re: None });
+        }
+    };
+    write(&laptop, "never sent");
     let gone = laptop.me.as_ref().unwrap().device;
     alice.send(Cmd::RemoveDevice(gone));
-    alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
     laptop.hear("it is signed out", |e| matches!(e, Event::TakenOff).then_some(()));
-    laptop.until("nothing of it stays there", |p| files(p) == 0);
+    write(&laptop, "never sent either");
+    laptop.until("nothing of it stays there", |p| p.fresh && files(p) == 0);
+    alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
     alice.say(room, "without the laptop");
     bob.reads(room, "without the laptop");
+    let (_, dir) = laptop.off();
+    let store = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    // The first one says how the search works, and is written whenever a database is opened.
+    assert_eq!(store.names().unwrap(), ["plain words", "port"]);
+    assert!(store.drafts().unwrap().is_empty() && store.rooms().unwrap().is_empty());
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Whoever can't read what was said before they came gets the names from the one who let them in. A second device gets

@@ -56,6 +56,13 @@ pub fn find(text: &str) -> Option<(Kind, String)> {
     Some((kind(&link)?, link))
 }
 
+/// Whether this may be the start of a link that someone is still typing.
+pub fn begins(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    let t = t.strip_prefix("https://").or(t.strip_prefix("http://")).unwrap_or(&t);
+    [SITE, "https://", "http://", "warble://", "warble-dev://"].iter().any(|l| l.starts_with(t) || t.starts_with(l))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +75,18 @@ mod tests {
         assert_eq!(kind("https://pjs.github.io/warble/#room/short"), None);
         assert_eq!(kind("https://example.com/#room/q7Zk2vXn9TfR"), None);
         assert_eq!(kind("https://pjs.github.io/warble/#room/q7Zk2v<b>9TfR"), None);
+    }
+
+    #[test]
+    fn knows_the_start_of_a_link() {
+        for t in
+            ["h", "https:", " https://pjs", "pjs.github.io/warble/#ro", "HTTPS://PJS.GITHUB.IO/", "warble://room/q7"]
+        {
+            assert!(begins(t), "{t}");
+        }
+        for t in ["Night Owls", "https://example.com", "room", "www"] {
+            assert!(!begins(t), "{t}");
+        }
     }
 
     #[test]

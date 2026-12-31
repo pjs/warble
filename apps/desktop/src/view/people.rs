@@ -430,6 +430,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     let line = (bots_from > 0 && bots_from < all.len()).then(|| div("msep").key("bots"));
     div("mlist").kid(search).kid(
         div("sc")
+            .attr("data-grid", "")
             .kids(all[..bots_from].iter().map(row))
             .kid(line)
             .kids(all[bots_from..].iter().map(row))

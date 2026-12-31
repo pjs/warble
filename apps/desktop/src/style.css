@@ -1300,6 +1300,17 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .send { border-radius: var(--r2); place-items: center; width: 32px; height: 32px; margin: 1px 0 }
 .send:disabled { background: none; color: var(--t3) }
 .pend { padding: 12px 12px 2px; flex-wrap: wrap; max-height: min(210px, 30vh) }
+.shot {
+    position: relative;
+    width: 124px;
+    height: 70px;
+    border-radius: var(--r3);
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: var(--fill);
+    box-shadow: 0 0 0 1px var(--line);
+}
 .menu { border-radius: var(--r3); padding: 5px; min-width: 200px }
 .sugg { border-radius: var(--r3); padding: 5px; left: 0; width: 320px; max-width: 100%; bottom: calc(100% + 8px) }
 .mi {
@@ -1376,6 +1387,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .in.nte { padding: 0 5px 0 8px; height: 34px; gap: 10px }
 .ntr>.t3 { padding-left: 0 }
 .setup .stp { align-self: start; margin-top: clamp(12px,100cqh - 430px,26vh) }
+.setup .stp.tall { margin-top: clamp(12px,100cqh - 620px,26vh) }
 .shr.bad { color: var(--badt) }
 .shr.bad+.shr { margin-top: 0 }
 .watch .ic { opacity: .75; margin-top: -2px }

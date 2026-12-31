@@ -176,6 +176,10 @@ pub struct Live {
     clips: HashMap<(Id, usize), Arc<Clip>>,
     /// What the files in the message boxes are.
     probed: HashMap<PathBuf, FileKind>,
+    /// Pasted things that are still being written into their files.
+    writing: HashSet<PathBuf>,
+    /// Messages that wait for one of those, and what was sent after them.
+    held: Vec<out::Held>,
     /// Files to open or show once they are here.
     opening: HashMap<[u8; 32], (Id, FileRef, out::Then)>,
     beat: f64,
@@ -301,6 +305,8 @@ impl App {
             coming: None,
             clips: HashMap::new(),
             probed: HashMap::new(),
+            writing: HashSet::new(),
+            held: vec![],
             opening: HashMap::new(),
             beat: 0.0,
             warned: false,
@@ -799,14 +805,14 @@ impl Program for App {
     fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>) {
         self.files_over = false;
         if window == "main" && self.view == View::App {
-            live!(self, l => l.add_files(files));
+            live!(self, l => l.add_files(self, files));
         }
     }
 
     fn pasted(&mut self, _: &str, what: Pasted) {
         live!(self, l => match what {
-            Pasted::Files(f) => l.add_files(f),
-            Pasted::Image { width, height, rgba } => l.add_image(width, height, rgba),
+            Pasted::Files(f) => l.add_files(self, f),
+            Pasted::Image { width, height, rgba } => l.add_image(self, width, height, rgba),
         });
     }
 
@@ -916,11 +922,9 @@ fn pasted_dir(dir: &Path) -> PathBuf {
     dir.join(warble_core::PASTED)
 }
 
-/// A new folder for one of them.
-fn own_folder(dir: &Path) -> std::io::Result<PathBuf> {
-    let dir = dir.join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random())));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+/// Where one of them goes. Each has a folder of its own.
+fn pasted_file(dir: &Path, name: &str) -> PathBuf {
+    pasted_dir(dir).join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random()))).join(name)
 }
 
 /// Whatever was pasted and never sent. The message boxes don't keep files either when Warble closes.

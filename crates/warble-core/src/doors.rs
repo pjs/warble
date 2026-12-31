@@ -227,7 +227,7 @@ struct BotAsks {
 }
 
 #[derive(Serialize, Deserialize)]
-struct BotGets {
+pub struct BotGets {
     name: String,
     owner: Person,
     card: Signed<BotCard>,
@@ -2081,10 +2081,6 @@ pub async fn hall(
 ) -> bool {
     let _ = out.send(Event::Fresh);
     let mut linking: Option<tokio::task::JoinHandle<Res<Found>>> = None;
-    if let Ok(Some(code)) = store.get::<String>("become") {
-        let _ = store.unset("become");
-        linking = Some(tokio::spawn(run_bot(c.machine.clone(), c.outside, code, out.clone())));
-    }
     loop {
         let cmd = tokio::select! {
             r = async { linking.as_mut().expect("checked below").await }, if linking.is_some() => {
@@ -2180,13 +2176,13 @@ pub fn settle_in(store: &Store, person: Person, s: &Secrets, copy: Vec<u8>) -> R
 }
 
 /// What came of a code.
-enum Found {
+pub enum Found {
     Device(Box<Account>, Box<Secrets>, Welcome),
     Bot(Box<Account>, Box<Secrets>, Box<BotGets>),
 }
 
 impl Found {
-    fn settle(self, store: &Store) -> Res {
+    pub fn settle(self, store: &Store) -> Res {
         match self {
             Self::Device(mut a, s, w) => {
                 let me = a.me()?;
@@ -2266,7 +2262,7 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
     Ok(Found::Device(Box::new(a), Box::new(b.secrets), b.own))
 }
 
-async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
+pub async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
     let secret = LinkSecret::from_code(&code)?;
     let mut t = meet_at(&secret, outside, Duration::from_millis(CODE as u64)).await?;
     let (_, key) = pair_up(&mut t, secret.key()).await?;

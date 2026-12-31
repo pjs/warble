@@ -10,7 +10,7 @@ use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
 use super::bots;
 use super::chat::{asks, own_emoji};
 use super::dialogs::{copy, enter, invites, portraits};
-use super::parts::{btn, btn_i, caps, hidden, ib, ib_s, pick, seg, slide, sw, with_key};
+use super::parts::{btn, btn_i, caps, hidden, ib, ib_s, pick, pick_device, seg, slide, sw, with_key};
 use super::people::open_person;
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
 use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View, commit};
@@ -74,7 +74,10 @@ fn list(
 ) -> Vec<El<App>> {
     let back = |a: &mut App, _: &mut Cx| a.view = View::App;
     if rail {
-        let back = with_key(a, ib_s("arrow-left", 18.0, t!("Back")), "Esc").css("width:36px;height:32px").click(back);
+        let back = with_key(a, ib_s("arrow-left", 18.0, t!("Back")), "Esc")
+            .key("back")
+            .css("width:36px;height:32px")
+            .click(back);
         let rows = groups.into_iter().flat_map(|(h, l)| {
             let line = div("rsep").key(h);
             [line].into_iter().chain(l.into_iter().map(|(k, l, i)| {
@@ -97,6 +100,7 @@ fn list(
     vec![
         div("sb-top").kid(
             button("nr")
+                .key("back")
                 .kid(ic("arrow-left", 18.0))
                 .kid(span("nm").kid(t!("Back")))
                 .kid(span("kbd").kid("Esc"))
@@ -751,18 +755,8 @@ fn voice(a: &App) -> El<App> {
     }
     page(t!("Voice"))
         .group(vec![
-            line(
-                t!("Microphone"),
-                None,
-                pick(&a.device_name(true), &a.mics, &t!("Microphone"), |a, v| a.set(|p| v.clone_into(&mut p.mic))),
-            ),
-            line(
-                t!("Speakers"),
-                None,
-                pick(&a.device_name(false), &a.speakers, &t!("Speakers"), |a, v| {
-                    a.set(|p| v.clone_into(&mut p.speakers));
-                }),
-            ),
+            line(t!("Microphone"), None, pick_device(a, true)),
+            line(t!("Speakers"), None, pick_device(a, false)),
             Some(mic_test),
         ])
         .head(t!("Talking"))

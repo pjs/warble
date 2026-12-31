@@ -11,7 +11,7 @@ use warble_crypto::codes::safety_number;
 use warble_net::Here;
 use warble_sync::log::{Moment, Profile};
 use warble_sync::members::{Act, Did, Icon, Kind, Role};
-use warble_sync::room::Room;
+use warble_sync::room::{AHEAD, Room};
 use warble_sync::store::Op;
 
 use crate::Res;
@@ -208,6 +208,7 @@ impl Node {
         let (was, since) = std::mem::replace(&mut self.clock_was, (c, Instant::now()));
         let by = c - was - i64::try_from(since.elapsed().as_millis()).unwrap_or(0);
         if by.abs() > MOVED {
+            self.clock_fits = false;
             // What is known of the friends' clocks is how far they are from this one. A computer that was asleep looks
             // the same as one whose clock was set ahead, so then they have to be heard from again.
             self.heard.values_mut().for_each(|h| h.clock = h.clock.filter(|_| by < 0).map(|c| c - by));
@@ -247,6 +248,13 @@ impl Node {
         }
         let mut all: Vec<i64> = each.into_values().collect();
         all.sort_unstable();
+        let fits = all.iter().filter(|c| c.abs() <= DAY).count() * 2 > all.len();
+        if fits != self.clock_fits && !all.is_empty() {
+            self.clock_fits = fits;
+            // What was written while it was far ahead says now that nobody sees it yet.
+            let ahead = self.places.iter().filter(|(_, p)| p.room.newest().ms - AHEAD > self.now);
+            self.dirty.chats.extend(ahead.map(|(id, _)| *id));
+        }
         if all.len() < 3 {
             // Too few to say whose clock is wrong. But a message from more than a day ahead isn't shown to anyone yet, and one
             // from the past goes to where nobody looks.

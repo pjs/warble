@@ -90,6 +90,8 @@ pub struct Ui<S> {
     pick: Option<(Spot, Spot)>,
     over: Option<u64>,
     rest: Option<(u64, f64)>,
+    /// What was clicked. It says nothing more about itself until the pointer has left it.
+    told: Option<u64>,
     pub tip: Option<u64>,
     /// The window it is in.
     pub name: Rc<str>,
@@ -141,6 +143,7 @@ impl<S> Ui<S> {
             pick: None,
             over: None,
             rest: None,
+            told: None,
             tip: None,
             name: "main".into(),
             weak: false,
@@ -978,17 +981,20 @@ impl<S> Ui<S> {
         });
     }
 
+    /// What the pointer is on that has something to say about itself.
+    fn hinting(&self) -> Option<u64> {
+        let tip = |i: usize| self.tree.nodes[i].attr("data-tip").is_some_and(|t| !t.is_empty());
+        self.hover.iter().find(|id| self.tree.index(**id).is_some_and(tip)).copied()
+    }
+
     fn watch_tip(&mut self, now: f64) {
-        let on = self
-            .hover
-            .iter()
-            .filter(|_| self.pressed.is_none())
-            .find(|id| {
-                self.tree
-                    .index(**id)
-                    .is_some_and(|i| self.tree.nodes[i].attr("data-tip").is_some_and(|t| !t.is_empty()))
-            })
-            .copied();
+        let on = self.hinting().filter(|_| self.pressed.is_none());
+        if on.is_some() && on == self.told {
+            return;
+        }
+        if self.pressed.is_none() {
+            self.told = None;
+        }
         match (on, self.rest) {
             (Some(id), Some((r, since))) if r == id => {
                 if now - since >= 0.38 && self.tip != Some(id) {
@@ -1121,6 +1127,18 @@ impl<S> Ui<S> {
             Ask::ScrollTo(id) => {
                 self.scroll_to(&id, true);
             }
+            Ask::Stay(id) => {
+                let mut at = self.by_name(&id).map_or(NONE, |i| self.tree.nodes[i].parent);
+                while at != NONE {
+                    let n = &self.tree.nodes[at as usize];
+                    if n.stick
+                        && let Some(k) = self.tree.keep.get_mut(&n.id)
+                    {
+                        k.at_end = false;
+                    }
+                    at = n.parent;
+                }
+            }
             Ask::Show(id) => {
                 self.scroll_to(&id, false);
             }
@@ -1249,6 +1267,7 @@ impl<S> Ui<S> {
         let Some(p) = self.pointer else { return };
         self.stale |= self.tip.take().is_some();
         self.rest = None;
+        self.told = self.hinting();
         let hit = self.at(p);
         let path = self.path(hit);
         let had_pick = self.pick.take().is_some();

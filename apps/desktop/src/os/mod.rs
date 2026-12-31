@@ -254,6 +254,12 @@ impl System {
         }
     }
 
+    /// Nobody is signed in here any more, so nothing that was written to them is shown.
+    pub fn unsay_all(&mut self) {
+        self.noted.clear();
+        self.notes.clear();
+    }
+
     /// A message was changed. If a notification still shows it, that says the new text.
     pub fn say_anew(&mut self, msg: &str, text: String) {
         if let Some(n) = self.noted.values_mut().find(|n| n.msg.as_deref() == Some(msg)) {

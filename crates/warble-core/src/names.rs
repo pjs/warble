@@ -18,8 +18,9 @@ use crate::people::{clean, plain};
 const EACH: usize = 20;
 /// So many lines about new names a room has. The oldest go first.
 const LINES: usize = 200;
-/// Whoever changes their name again this soon has one line for all of that.
-const AGAIN: i64 = 10 * 60 * 1000;
+/// Whoever changes their name again this soon, as after a slip, has one line for all of that. Later on each change has its
+/// own, so that whoever writes under another name leaves a trace.
+const AGAIN: i64 = 60_000;
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct Names {

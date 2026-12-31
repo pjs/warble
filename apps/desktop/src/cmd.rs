@@ -351,8 +351,7 @@ pub enum Cmd {
         what: BotSet,
     },
     OpenBotsFolder(Option<Id>),
-    /// Signs you out, so that this computer can run a bot.
-    BecomeBot,
+    /// Runs the bot with this code here. Whoever is signed in is signed out once the code has worked.
     RunBot(String),
     StopBeingBot,
 }

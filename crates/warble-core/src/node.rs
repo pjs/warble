@@ -21,10 +21,10 @@ use warble_sync::room::{self, Me, Msg, Out, Room, To};
 use warble_sync::store::Store;
 
 use crate::account::{Account, Kept, Secrets, kept};
-use crate::api::{Cmd, Event, PersonView, RoomView, Talker, Tell};
+use crate::api::{Cmd, Event, Linking, PersonView, RoomView, Talker, Tell};
 use crate::calls::{Calls, Offer};
 use crate::chat::Flood;
-use crate::doors::Doors;
+use crate::doors::{Doors, Found};
 use crate::files::Files;
 use crate::ladder::Ladder;
 use crate::own::Keeps;
@@ -187,9 +187,14 @@ pub struct Dirty {
 /// Why the core's loop ended.
 pub enum End {
     Stop,
-    /// This device signed out, or got another identity or address.
+    /// This device got another identity or address.
     Again,
+    /// It was signed out, so nothing about anyone may be left here.
+    Out,
 }
+
+/// What stays when a device is signed out.
+pub const OUT: &[&str] = &["port"];
 
 /// This device starts over in a moment.
 pub struct Leaves {
@@ -250,6 +255,8 @@ pub struct Node {
     pub unknown: HashMap<(Hash, Hash), (Instant, bool)>,
     /// Whether someone was told that the clock is wrong, and how sure that was.
     pub clock_told: Option<bool>,
+    /// Whether most friends who were heard from since this computer's clock was last set have about the same time.
+    pub clock_fits: bool,
     /// What the clock said when it was looked at last, and when that was.
     pub clock_was: (i64, Instant),
     /// What the rooms have in memory may not be what is stored.
@@ -275,6 +282,10 @@ pub struct Node {
     /// until then it still goes by the old one, but nothing it hears counts any more.
     pub moved_on: bool,
     pub leaves: Option<Leaves>,
+    /// Asks another computer for a bot to run here.
+    pub turning: Option<tokio::task::AbortHandle>,
+    /// The bot that this device becomes once the person who was signed in here is out.
+    pub next: Option<Found>,
     /// What was written in a room that this device is still being let into, and since when each waits.
     pub unsent: Vec<(Instant, Cmd)>,
     ticks: u64,
@@ -323,10 +334,22 @@ async fn serve(
         match Node::start(&c, store, out.clone(), hub.clone(), shelf.clone()).await {
             Ok((mut n, incoming, work)) => {
                 n.serve(incoming, work, &mut todo).await;
-                let end = n.end.take();
                 n.close().await;
                 store = n.store;
-                if !matches!(end, Some(End::Again)) {
+                if matches!(n.end, Some(End::Out)) || n.next.is_some() {
+                    // Something may have been written since, such as a text that was still in a message box.
+                    if let Err(e) = store.clear(OUT) {
+                        warn!("something may be left of who was signed in here: {e}");
+                    }
+                }
+                if let Some(f) = n.next {
+                    let _ = out.send(Event::Fresh);
+                    if let Err(e) = f.settle(&store) {
+                        warn!("this device can't become a bot: {e}");
+                        let _ = out.send(Event::Linking(Linking::Failed));
+                    }
+                }
+                if !matches!(n.end, Some(End::Again | End::Out)) {
                     break;
                 }
             }
@@ -476,6 +499,7 @@ impl Node {
             beat_due: Some(Instant::now()),
             unknown: HashMap::new(),
             clock_told: None,
+            clock_fits: false,
             clock_was: (self::clock(), Instant::now()),
             stale: None,
             read: None,
@@ -489,6 +513,8 @@ impl Node {
             again: HashSet::new(),
             moved_on: false,
             leaves: None,
+            turning: None,
+            next: None,
             unsent: vec![],
             ticks: 0,
             refused: VecDeque::new(),
@@ -688,7 +714,7 @@ impl Node {
     }
 
     async fn close(&mut self) {
-        // After it was signed out, nothing about anyone may be left here.
+        self.stop_turning();
         if matches!(self.end, Some(End::Stop)) {
             self.note_seen();
             if let Err(e) = self.keep_unsent() {

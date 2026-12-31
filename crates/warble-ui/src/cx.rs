@@ -131,6 +131,8 @@ pub enum Ask {
     ScrollTo(String),
     /// Scrolls only as far as it takes to see this element.
     Show(String),
+    /// The list with this in it stays where it is when something in it grows, even if it stands at its end.
+    Stay(String),
     /// Scrolls the element with this `id` to its end.
     ScrollEnd(String),
     Minimize,

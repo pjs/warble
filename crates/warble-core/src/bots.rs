@@ -17,14 +17,15 @@ use tokio::sync::oneshot;
 use warble_crypto::hybrid::{Signature, Use};
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::{Hash, random};
-use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
+use warble_sync::cards::{BotCard, DeviceCard, DeviceGone, Signed, check_device};
 use warble_sync::log::{Profile, What};
 use warble_sync::members::{Act, Icon, Kind, belonging};
 use warble_sync::store::{Op, Store};
 
 use crate::account::{self, Account, Kept, Secrets};
-use crate::api::{Cmd, Command, Event};
-use crate::node::{End, Node, clock, cx};
+use crate::api::{Cmd, Command, Event, Linking};
+use crate::doors::Found;
+use crate::node::{Node, clock, cx};
 use crate::own::Mine;
 use crate::people::clean;
 use crate::program::{Program, Toml, read_toml};
@@ -1037,29 +1038,54 @@ impl Node {
         Ok(())
     }
 
-    /// Turns this PC into a bot. The person signs out here first, so nobody seems to be around who isn't.
-    pub fn become_bot(&mut self, code: &str) -> Res {
-        if !warble_crypto::codes::LinkSecret::is_code(code) {
-            return Err("this isn't a code for a bot".into());
+    /// Turns this PC into a bot. The person stays signed in until the code has worked, so that a wrong one costs nothing.
+    pub fn become_bot(&mut self, code: String) -> Res {
+        if !warble_crypto::codes::LinkSecret::is_code(&code) {
+            self.tell(Event::Linking(Linking::Wrong));
+            return Ok(());
         }
         // The code would be gone together with this device, or nobody could come back without it.
         if self.kept.safe() == crate::api::Safe::Unsaved || self.own_devices() < 2 && !self.is_code_saved() {
             return Err("save the recovery code first".into());
         }
-        self.secrets()?;
-        let me = self.me.device;
-        self.remove_device(&me)?;
-        self.store.set("become", &code.to_owned())?;
+        // By the time that someone has said yes on the other computer, the lock is closed again.
+        let card = self.goodbye(&self.me.device)?;
+        self.stop_turning();
+        let found = crate::doors::run_bot(self.machine.clone(), self.outside, code, self.out.clone());
         let jobs = self.jobs.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            jobs.run(|n| {
-                if n.signed_out().is_err() {
-                    n.end = Some(End::Again);
-                }
-            });
+        let task = tokio::spawn(async move {
+            let found = found.await;
+            jobs.run(|n| n.turn_into(found, card));
         });
+        self.turning = Some(task.abort_handle());
         Ok(())
+    }
+
+    /// Nobody wants this PC to become a bot any more, or another code is tried.
+    pub fn stop_turning(&mut self) {
+        if let Some(t) = self.turning.take() {
+            t.abort();
+        }
+    }
+
+    /// The code worked, so the person signs out here. The bot starts once those who are around know it, so that nobody
+    /// seems to be here who isn't.
+    fn turn_into(&mut self, found: Res<Found>, card: Signed<DeviceGone>) {
+        if self.turning.take().is_none() || self.end.is_some() {
+            return;
+        }
+        let done = found.and_then(|f| {
+            self.next = Some(f);
+            self.take_out(&self.me.device.clone(), card)
+        });
+        match done {
+            Ok(()) => self.again_soon(),
+            Err(e) => {
+                tracing::debug!("this device doesn't become a bot: {e}");
+                self.next = None;
+                self.tell(Event::Linking(Linking::Failed));
+            }
+        }
     }
 }
 

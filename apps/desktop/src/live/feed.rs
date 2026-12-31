@@ -471,13 +471,16 @@ impl Live {
         };
         let cut = a.net == Net::Reconnecting;
         let shaky: Vec<Id> = a.watch.iter().filter(|u| cut || a.person(u).lost).cloned().collect();
+        let called = a.call.as_ref().filter(|c| c.since.is_some()).map(|c| c.with.clone());
         for (id, p) in &mut a.people {
             if &**id == ME {
                 continue;
             }
             let h = self.ids.hash(id);
             let t = h.and_then(|h| all.iter().find(|t| t.who == h));
-            (p.mute, p.deaf, p.lost) = t.map_or((false, false, false), |t| (t.mute, t.deaf, t.quiet));
+            // After a while without a sign they aren't in the list any more. In a call with them that changes nothing.
+            let gone = p.lost && called.as_ref() == Some(id);
+            (p.mute, p.deaf, p.lost) = t.map_or((false, false, gone), |t| (t.mute, t.deaf, t.quiet));
             p.stream = t.and_then(|t| {
                 let s = t.shows.as_ref()?;
                 let was = p.stream.take();
@@ -616,6 +619,7 @@ impl Live {
             api::Wait::Net => Wait::Net,
             api::Wait::Anyone => Wait::Anyone,
             api::Wait::Versions => Wait::Versions,
+            api::Wait::Until(ms) => Wait::Until(ms),
             api::Wait::Person(h) => Wait::Person(self.ids.person(&h)),
         });
         let mut files: Vec<Att> = vec![];

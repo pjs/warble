@@ -653,6 +653,8 @@ pub struct App {
     pub seek: Option<(Id, Option<Id>)>,
     /// A message that was jumped to, and until when it is lit.
     pub hit: Option<(Id, f64)>,
+    /// The very tall messages that show in full.
+    pub unfolded: HashSet<Id>,
     /// The message under the pointer or the keyboard.
     pub hover: Option<Id>,
     pub playing: HashMap<(Id, usize), Play>,
@@ -889,6 +891,7 @@ impl Default for App {
             dlg: None,
             seek: None,
             hit: None,
+            unfolded: HashSet::new(),
             hover: None,
             playing: HashMap::new(),
             tube: None,

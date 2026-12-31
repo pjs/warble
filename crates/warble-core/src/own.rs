@@ -275,6 +275,10 @@ impl Node {
 
     /// Makes sure that every device of this person is in every place.
     pub fn after_own_list(&mut self) -> Res {
+        // It took itself out, and is about to become a bot.
+        if self.next.is_some() {
+            return Ok(());
+        }
         let own = self.account.own;
         let Some(list) = self.list(&own) else { return Ok(()) };
         let Some(m) = list.members.get(&self.me.id) else { return Ok(()) };
@@ -430,7 +434,7 @@ impl Node {
     /// whether it was this device, which is signed out then. So it is when this person went on as someone new, because it
     /// may be the one that was stolen.
     pub fn heed_removals(&mut self, room: &Hash) -> Res<bool> {
-        let Some(p) = self.places.get(room).filter(|_| !self.moved_on) else { return Ok(false) };
+        let Some(p) = self.places.get(room).filter(|_| !self.moved_on && self.next.is_none()) else { return Ok(false) };
         if p.room.list().resets.contains_key(&self.me.id) {
             self.tell(Event::TakenOff);
             self.signed_out()?;

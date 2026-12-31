@@ -205,7 +205,7 @@ impl Live {
                 let posts = self.said.posts.entry(chat.clone()).or_default();
                 if let Some(i) = posts.iter().position(|(t, _)| *t == text) {
                     let (_, was) = posts.remove(i);
-                    a.chat_mut(&chat).take_back(was);
+                    self.take_back(a, &chat, was);
                 }
             }
             Event::Told(t) => self.on_told(a, &t),
@@ -340,6 +340,8 @@ impl Live {
                 self.renewing = false;
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 log::warn!("refused: {why}");
+                // The page before anyone is signed in waits for an answer, too.
+                a.filled.asking = false;
                 a.didnt_work(plain(&why));
             }
             Event::Unread { name, why } => {
@@ -363,10 +365,23 @@ impl Live {
         self.views = super::Views::default();
         self.said.voice = None;
         self.said.call = None;
+        self.said.drafts.clear();
+        self.said.posts.clear();
+        self.held.clear();
         self.people.clear();
         self.strangers.clear();
-        self.kept.order.clear();
-        self.kept.last.clear();
+        self.saved.clear();
+        // Nothing about whoever was signed in here stays with the settings, nor what they pasted or were told.
+        let k = &mut self.kept;
+        k.order.clear();
+        k.last.clear();
+        k.saved.clear();
+        k.streams.clear();
+        k.spots.retain(|w, _| !w.starts_with("pop "));
+        k.rejoin = None;
+        k.dirty = true;
+        super::forget_all_pasted(&self.dir);
+        self.system.unsay_all();
         let step = a.step;
         *a = App {
             os: a.os,
@@ -388,7 +403,7 @@ impl Live {
             admin: a.admin,
             update: a.update.clone(),
             view: View::Setup,
-            filled: a.filled.clone(),
+            filled: crate::view::setup::Filled { signed: false, ..a.filled.clone() },
             step: match step {
                 Step::Running => Step::Back,
                 Step::Opening => Step::Start,
@@ -562,7 +577,9 @@ impl Live {
                     "old" => t!("That backup is from an older test version, and this version can’t open it"),
                     _ => t!("That backup is damaged"),
                 };
-                a.toast(text).icon = Some("circle-alert");
+                let until = Some(a.now + 8.0);
+                let t = a.toast(text);
+                (t.icon, t.until) = (Some("circle-alert"), until);
             }
             Err(_) => {
                 if let Some(Dlg::Import { bad, .. }) = &mut a.dlg {

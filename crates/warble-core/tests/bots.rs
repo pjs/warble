@@ -7,7 +7,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::Pc;
+use common::{Pc, link};
 use warble_core::api::{Attach, Linking, MsgView, PersonView, Put};
 use warble_core::bots::{Do, MyBot, Tell};
 use warble_core::{Cmd, Event};
@@ -456,6 +456,59 @@ fn a_bot_on_another_machine() {
 
     alice.send(Cmd::Bots(Do::Remove(b.id)));
     tower.until("nobody is here any more", |p| p.fresh);
+}
+
+/// A spare device of someone becomes their bot. They stay signed in there until that has worked, and then nothing of them
+/// is left.
+#[test]
+fn a_device_becomes_a_bot() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let mut tower = link(&mut alice, "Tower");
+    helper(tower.core.dir());
+    tower.until("the room is there", |p| p.rooms.contains_key(&room));
+    let person = tower.id();
+    tower.fresh = false;
+    let code = |alice: &mut Pc| {
+        alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
+        alice.hear("a code", |e| match e {
+            Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+            _ => None,
+        })
+    };
+    let asked = |alice: &mut Pc, tower: &mut Pc, code: String, yes: bool| {
+        tower.send(Cmd::RunBot(code));
+        alice.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+        tower.hear("it waits", |e| matches!(e, Event::Bots(Tell::Waiting)).then_some(()));
+        alice.send(Cmd::Bots(Do::Allow(yes)));
+    };
+
+    tower.send(Cmd::RunBot("nonsense".into()));
+    tower.hear("it isn't a code", |e| matches!(e, Event::Linking(Linking::Wrong)).then_some(()));
+    let no = code(&mut alice);
+    asked(&mut alice, &mut tower, no, false);
+    tower.hear("it wasn't allowed", |e| matches!(e, Event::Linking(Linking::Failed)).then_some(()));
+    tower.say(room, "still me");
+    let m = alice.reads(room, "still me");
+    assert_eq!(m.who, person);
+    assert!(!tower.fresh);
+
+    let yes = code(&mut alice);
+    asked(&mut alice, &mut tower, yes, true);
+    tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Helper"));
+    assert!(tower.fresh, "nobody was signed in for a moment");
+    let bot = tower.id();
+    assert_ne!(bot, person);
+    alice.until("the device is gone", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 1));
+    alice.until("it is online with its commands", |p| {
+        p.people.get(&bot).is_some_and(|p| p.online && p.bot.as_ref().is_some_and(|b| !b.commands.is_empty()))
+    });
+    use_it(&alice, room, bot, "echo", vec![("Text", text("ho")), ("Times", text("1"))]);
+    assert_eq!(alice.reads(room, "ho").who, bot);
+
+    let mut tower = tower.again();
+    tower.until("it stays the bot", |p| p.me.as_ref().is_some_and(|m| m.id == bot));
 }
 
 /// A bot's machine may be the reason for a new identity, so nobody goes there with the old keys afterwards.

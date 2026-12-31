@@ -17,7 +17,7 @@ use velopack::sources::UpdateSource;
 use velopack::{UpdateCheck, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset, VelopackAssetFeed};
 use warble_core::papers::Shelf;
 use warble_ui::window::Waker;
-use warble_update::{Book, Channel, Found, LONGEST, List, Res, Web};
+use warble_update::{Book, Channel, File, Found, LONGEST, List, Res, Web};
 
 use super::{DEV, News, tell};
 use crate::app::{Update, VERSION};
@@ -136,6 +136,11 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
         return false;
     }
     let Ok(mut book) = open(dir).inspect_err(|e| log::warn!("updates don't work: {e}")) else { return false };
+    // There may be more space the next time, so this one doesn't count as a try.
+    if book.ready().is_some_and(|l| whole(dir, &l).is_ok_and(|(.., path)| is_full(&path))) {
+        log::info!("there is too little space to install the update");
+        return false;
+    }
     book.try_ready().is_some_and(|l| install(dir, &mut book, &l, args).is_ok())
 }
 
@@ -174,6 +179,7 @@ struct Work {
 
 impl Work {
     fn run(mut self, from: &Receiver<Do>) {
+        tidy(&self.dir, self.book.ready().as_ref(), true);
         self.tell_friends();
         self.show(false);
         let mut next = Instant::now() + FIRST;
@@ -250,7 +256,7 @@ impl Work {
         match r {
             Ok(Some(f)) if self.book.ready().is_none_or(|r| r.version < f.list.version) => {
                 self.shown.newer = Some(f.list.version.to_string());
-                match fetch(&self.dir, &f, web) {
+                match fetch(&self.dir, &f, web, self.book.ready().as_ref()) {
                     Ok(true) => self.book.set_ready(&f.list),
                     // It was installed some other way, which is how it has to be updated too.
                     Ok(false) => {}
@@ -368,8 +374,9 @@ impl UpdateSource for Source {
         _: Option<Sender<i16>>,
     ) -> Result<(), velopack::Error> {
         let file = self.of.list.file(&asset.FileName).map_err(failed)?;
-        self.web.save(&format!("{}/{}", self.of.folder, asset.FileName), asset.Size, to).map_err(failed)?;
-        file.is(to).map_err(|e| {
+        let done = self.web.save(&format!("{}/{}", self.of.folder, asset.FileName), asset.Size, to);
+        done.and_then(|()| file.is(to)).map_err(|e| {
+            // Half of it is of no use, and may be what fills the disk.
             let _ = std::fs::remove_file(to);
             failed(e)
         })
@@ -409,23 +416,22 @@ fn manager(of: Option<Source>, place: Option<VelopackLocatorConfig>) -> Res<Upda
     })
 }
 
-/// The folder that this copy lies in, as one file or one folder of its own.
+/// The folder in which something is put in the place of this copy. On Windows it holds nothing else.
 fn around() -> Option<PathBuf> {
     let l = auto_locate_app_manifest(LocationContext::FromCurrentExe).ok()?;
+    #[cfg(windows)]
+    return Some(l.get_root_dir());
     #[cfg(target_os = "linux")]
     let own = l.get_appimage_path();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     let own = l.get_root_dir();
+    #[cfg(not(windows))]
     own.parent().map(Path::to_owned)
 }
 
 /// Whether this copy can be replaced where it is. If not, the installer would only find out once Warble has ended, and
 /// start the same version again.
 fn may_replace() -> bool {
-    // Windows has a place for it that belongs to each person.
-    if cfg!(windows) {
-        return true;
-    }
     around().is_none_or(|p| may_write(&p))
 }
 
@@ -443,13 +449,36 @@ fn may_write(dir: &Path) -> bool {
 /// Whether there is too little space to unpack this package and to put the new version beside the old one.
 fn is_full(package: &Path) -> bool {
     let need = std::fs::metadata(package).map_or(0, |m| m.len() * 3);
-    let places = [package.parent().map(Path::to_owned), around()];
+    package.parent().is_some_and(|p| lacks(p, need))
+}
+
+/// Whether there is less space than this, where the packages are or where this copy lies.
+fn lacks(packages: &Path, need: u64) -> bool {
+    let places = [Some(packages.to_owned()), around()];
     places.into_iter().flatten().any(|p| fs4::available_space(p).is_ok_and(|n| n < need))
+}
+
+/// Takes away what is left of downloads and of older versions. The package that waits to be installed stays, and so may
+/// the one of this version, which can save most of the next download one day.
+fn tidy(dir: &Path, ready: Option<&List>, with_own: bool) {
+    let Ok((_, packages)) = place(dir) else { return };
+    let own = format!("{}-{VERSION}-", super::APP_ID);
+    let next = ready.map(|l| format!("{}-{}-", super::APP_ID, l.version));
+    for f in std::fs::read_dir(&packages).into_iter().flatten().flatten() {
+        if is_left(&f.file_name().to_string_lossy(), with_own.then_some(&*own), next.as_deref()) {
+            let _ = std::fs::remove_file(f.path()).inspect_err(|e| log::info!("an old package stays: {e}"));
+        }
+    }
+}
+
+fn is_left(name: &str, own: Option<&str>, next: Option<&str>) -> bool {
+    let stays = [own, next].into_iter().flatten().any(|s| name.starts_with(s));
+    name.ends_with(".partial") || name.ends_with(".nupkg") && !stays
 }
 
 /// Downloads a release and checks what comes out of it. Returns false if this copy can't replace itself, as when it was
 /// installed as a `.deb`.
-fn fetch(dir: &Path, f: &Found, web: Net) -> Res<bool> {
+fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Res<bool> {
     let from = Source { of: f.clone(), web };
     if !may_replace() {
         log::info!("this copy isn't updated by itself, because nothing may be changed in its folder");
@@ -470,6 +499,14 @@ fn fetch(dir: &Path, f: &Found, web: Net) -> Res<bool> {
     // Velopack can put a package together from the one before and what changed. It packs it anew, so that one is never the
     // file that was signed.
     u.DeltasToTarget.clear();
+    // The package, and what it takes to install it. Nobody is to lose their last space to an update.
+    let need = u.TargetFullRelease.Size * 4;
+    if lacks(&packages, need) {
+        tidy(dir, ready, false);
+        if lacks(&packages, need) {
+            return Err("there is too little space for it".into());
+        }
+    }
     m.download_updates(&u, None)?;
     file.is(&path).inspect_err(|_| {
         let _ = std::fs::remove_file(&path);
@@ -496,6 +533,15 @@ fn install(dir: &Path, book: &mut Book, l: &List, args: &[String]) -> Result<(),
 
 /// The package of this release that was downloaded, which is checked once more.
 fn package(dir: &Path, l: &List) -> Res<(String, PathBuf)> {
+    let (name, file, path) = whole(dir, l)?;
+    file.is(&path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&path);
+    })?;
+    Ok((name.clone(), path))
+}
+
+/// What the package of this release for this kind of computer is called, what was signed, and where it is once it is here.
+fn whole<'a>(dir: &Path, l: &'a List) -> Res<(&'a String, &'a File, PathBuf)> {
     let end = format!("-{}-full.nupkg", kind());
     let start = format!("{}-{}-", super::APP_ID, l.version);
     let (name, file) = l
@@ -503,11 +549,7 @@ fn package(dir: &Path, l: &List) -> Res<(String, PathBuf)> {
         .iter()
         .find(|(n, _)| n.starts_with(&start) && n.ends_with(&end))
         .ok_or("the release has nothing for this computer")?;
-    let path = place(dir)?.1.join(name);
-    file.is(&path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&path);
-    })?;
-    Ok((name.clone(), path))
+    Ok((name, file, place(dir)?.1.join(name)))
 }
 
 fn apply(dir: &Path, l: &List, name: &str, args: &[String]) -> Res {
@@ -525,6 +567,21 @@ fn apply(dir: &Path, l: &List, name: &str, args: &[String]) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_left_of_updates() {
+        let (own, next) = (Some("Warble-1.0.0-"), Some("Warble-1.1.0-"));
+        for (name, goes) in [
+            ("Warble-1.1.0-linux-x64-full.partial", true),
+            ("Warble-0.9.0-linux-x64-full.nupkg", true),
+            ("Warble-1.0.0-linux-x64-full.nupkg", false),
+            ("Warble-1.1.0-linux-x64-full.nupkg", false),
+            (".velopack_lock", false),
+        ] {
+            assert_eq!(is_left(name, own, next), goes, "{name}");
+        }
+        assert!(is_left("Warble-1.0.0-linux-x64-full.nupkg", None, next), "it goes when there is no other space");
+    }
 
     #[test]
     fn a_folder_that_can_be_changed() {

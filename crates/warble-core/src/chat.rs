@@ -10,6 +10,7 @@ use warble_crypto::file::new_key;
 use warble_crypto::{Hash, pack, seal, unpack};
 use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
 use warble_sync::members::{Bot, Did, Invite, Kind, Member};
+use warble_sync::room::AHEAD;
 use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
@@ -38,6 +39,9 @@ pub fn is_blank(text: &str) -> bool {
     text.chars().all(unseen)
 }
 
+/// This many empty lines in a row stay in a message. More of them would only push the others out of sight.
+const EMPTY: usize = 3;
+
 /// The text of a message without what could confuse the eye.
 pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
@@ -49,7 +53,13 @@ pub fn tidy(text: &str) -> String {
         pile = if accent(c) { pile + 1 } else { 0 };
         pile <= 4
     };
-    text.chars().filter(|c| ok(c) && !hidden(*c) && fits(*c)).collect()
+    let text: String = text.chars().filter(|c| ok(c) && !hidden(*c) && fits(*c)).collect();
+    let mut empty = 0;
+    let lines = text.split('\n').filter(|l| {
+        empty = if is_blank(l) { empty + 1 } else { 0 };
+        empty <= EMPTY
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Whether a text names someone, as in `@Alice`.
@@ -944,8 +954,13 @@ impl Node {
         (f, have)
     }
 
-    /// What a message of this person is still waiting for.
+    /// What a message of this person is still waiting for. Without friends who have the same time, it may be the present
+    /// clock that is wrong and not the one it was written by.
     fn waits(&self, p: &Place, op: &Op, m: &MsgView) -> Option<Wait> {
+        let there = op.link.at.ms - AHEAD;
+        if there > self.now && self.clock_fits {
+            return Some(Wait::Until(there));
+        }
         let files = m.files.iter().any(|(f, _)| f.size <= SMALL && self.files.is_unsent(&f.id));
         // Another device of this person has it, but only this one knows if anyone else does.
         let elsewhere = op.link.by != self.me.device;
@@ -1124,6 +1139,11 @@ mod tests {
     #[test]
     fn text_is_tidied() {
         assert_eq!(tidy("a\u{202e}b\nc\u{7}"), "ab\nc");
+        assert_eq!(tidy("a\n\n\n\nb\n\nc\n"), "a\n\n\n\nb\n\nc\n");
+        assert_eq!(
+            tidy(&format!("a{}\nb\n\nc", "\n\u{200b} ".repeat(800))),
+            "a\n\u{200b} \n\u{200b} \n\u{200b} \nb\n\nc"
+        );
         assert_eq!(tidy(&format!("a{}b", "\u{301}".repeat(30))), format!("a{}b", "\u{301}".repeat(4)));
     }
 }

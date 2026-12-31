@@ -131,6 +131,7 @@ impl Live {
             volume: p.speaker_volume as f32 / 100.0,
             sounds: p.sounds,
             duck: p.duck.then_some(p.duck_by as f32 / 100.0),
+            seen: a.sees_devices(),
         };
         if let Some(v) = self.voice.as_ref().filter(|_| self.said.sound.as_ref() != Some(&now)) {
             v.set(now.clone());

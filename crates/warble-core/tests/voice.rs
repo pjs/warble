@@ -137,6 +137,19 @@ fn three_in_voice() {
         let heard = speak(&carol, kind, &[&ea, &eb]);
         assert!((heard[0] > 90) == main && heard[1] > 90, "{heard:?} of 100");
     }
+    // Both give it another name at the same moment, and they still are in the same one after that.
+    let rename = |p: &Pc, side: &str, name: &str| {
+        p.send(Cmd::RenameSide { room, side: side.into(), name: name.into() });
+    };
+    rename(&bob, "Quiet corner", "Reading");
+    rename(&carol, "Quiet corner", "Music");
+    for p in [&mut alice, &mut bob, &mut carol] {
+        in_voice(p, room, "Music", &[b, c]);
+    }
+    rename(&bob, "Music", "Quiet corner");
+    for p in [&mut alice, &mut bob, &mut carol] {
+        in_voice(p, room, "Quiet corner", &[b, c]);
+    }
     bob.send(Cmd::Voice { room, side: String::new() });
     for p in [&mut alice, &mut bob, &mut carol] {
         in_voice(p, room, "", &[a, b]);

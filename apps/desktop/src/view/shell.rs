@@ -488,12 +488,13 @@ fn device_items(a: &App, mic: bool) -> Vec<Item> {
     let list = if mic { &a.mics } else { &a.speakers };
     let now = if mic { &a.prefs.mic } else { &a.prefs.speakers };
     let mut out = vec![Item::head(if mic { t!("Microphone") } else { t!("Speakers") })];
-    out.extend(list.iter().map(|d| {
-        let name = d.clone();
-        Item::new(d.clone()).check(d == now).on(move |a, _| {
-            if mic { a.set(|p| p.mic.clone_from(&name)) } else { a.set(|p| p.speakers.clone_from(&name)) }
+    let one = |shown: String, name: String| {
+        Item::new(shown).check(name == *now).on(move |a, _| {
+            a.set(|p| name.clone_into(if mic { &mut p.mic } else { &mut p.speakers }));
         })
-    }));
+    };
+    out.push(one(t!("System default"), String::new()));
+    out.extend(list.iter().map(|d| one(d.clone(), d.clone())));
     out.push(Item::sep());
     if mic {
         out.push(Item::new(t!("Voice activation")).check(!a.prefs.push).on(|a, _| a.set(|p| p.push = false)));

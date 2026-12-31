@@ -582,6 +582,51 @@ fn menus_open_with_the_keyboard() {
     assert!(s.app.menu.as_ref().unwrap().sub.is_empty());
 }
 
+/// From the field above it the arrows lead into the list of members, and on from one to the next.
+#[test]
+fn arrows_walk_through_the_members() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key: Key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("crowd", SIZE, false).unwrap();
+    let now = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        ui.focus.and_then(|f| ui.tree.index(f)).map(|i| ui.tree.nodes[i].rect.y).unwrap()
+    };
+    let field = now(&s);
+    let mut at = vec![field];
+    for _ in 0..30 {
+        s.key(press(Key::Down));
+        at.push(now(&s));
+    }
+    assert!(at[0] < at[1] && at[1] < at[2], "{at:?}");
+    let rest = s.stage.ui.tree.nodes[s.stage.find("[id=menu]").unwrap()].rect;
+    assert!(at.iter().all(|y| *y >= rest.y && *y < rest.bottom()), "each of them is in sight: {at:?}");
+    s.key(press(Key::Enter));
+    assert!(matches!(s.app.menu.as_ref().unwrap().what, crate::app::Popup::Person { .. }));
+}
+
+/// A button says what it is while the pointer rests on it, and not again once it was clicked.
+#[test]
+fn a_click_ends_the_hint() {
+    let mut s = screen("rail", SIZE, false).unwrap();
+    s.app.settings("devices");
+    s.show();
+    let rest = |s: &mut super::Screen| {
+        for _ in 0..4 {
+            s.stage.step(&mut s.app, |a| crate::view::main(a), 0.3);
+        }
+        s.stage.find(".tip").is_some()
+    };
+    for what in ["[id=tab-voice]", "[id=tab-look]"] {
+        assert!(s.stage.point(&mut s.app, what));
+        assert!(rest(&mut s), "{what}");
+        s.click(what);
+        assert!(!rest(&mut s), "{what} was clicked");
+    }
+    assert!(s.stage.point(&mut s.app, "[id=tab-voice]"));
+    assert!(rest(&mut s), "it does so again later");
+}
+
 /// A list opens at what is picked, and Home and End go to both ends of it and of choices next to each other.
 #[test]
 fn lists_start_at_what_is_picked() {
@@ -610,14 +655,15 @@ fn lists_start_at_what_is_picked() {
     s.stage.ui.focus = Some(s.stage.ui.tree.nodes[i].id);
     s.key(press(Key::Enter));
     assert_eq!(on(&s), "Three");
-    for (key, there) in
-        [(Key::Up, "Two"), (Key::End, "Four"), (Key::Down, "One"), (Key::End, "Four"), (Key::Home, "One")]
-    {
+    let own = "System default";
+    for (key, there) in [(Key::Up, "Two"), (Key::End, "Four"), (Key::Down, own), (Key::End, "Four"), (Key::Home, own)] {
         s.key(press(key));
         assert_eq!(on(&s), there);
     }
     s.key(press(Key::Enter));
-    assert_eq!((s.app.prefs.mic.as_str(), s.app.menu.is_none()), ("One", true));
+    // Whatever the system uses is taken from now on, and the field says which one that is.
+    assert_eq!((s.app.prefs.mic.as_str(), s.app.menu.is_none()), ("", true));
+    named(&s, "Microphone, One");
 
     let mut s = screen("slook", SIZE, false).unwrap();
     let ui = &s.stage.ui;
@@ -632,6 +678,37 @@ fn lists_start_at_what_is_picked() {
         let i = s.stage.ui.tree.nodes.iter().position(|n| n.id == all[there]).unwrap();
         assert_eq!(s.stage.ui.tree.nodes[i].attr("aria-checked"), Some("true"));
     }
+}
+
+/// A picture that was just pasted has its place in the message box before anything is known about it.
+#[test]
+fn a_file_has_its_place_at_once() {
+    use crate::model::{Id, Pending};
+    let mut s = screen("opening", SIZE, false).unwrap();
+    s.stage.find(".pend >> .shot").unwrap();
+    s.stage.find("[aria-label=Remove picture.png]").unwrap();
+    s.stage.find("[aria-label=Remove loadout.txt]").unwrap();
+    assert!(s.stage.clicks("[aria-label=Send]"), "it goes out once they are ready");
+    let owls: Id = "owls".into();
+    let files = s.app.chat(&owls).unwrap().files.clone();
+    let there = Pending { size: 2_000, opening: false, ..files[0].clone() };
+    let c = s.app.chat_mut(&owls);
+    c.files[0].path = "a".into();
+    c.opened(&Pending { path: "a".into(), ..there.clone() });
+    c.opened(&Pending { path: "one that was taken out".into(), ..there });
+    let left: Vec<_> = c.files.iter().map(|f| (f.size, f.opening)).collect();
+    assert_eq!(left, [(2_000, false), (0, true)]);
+}
+
+/// With only one or two friends around, Warble can't know whose clock is wrong, so it doesn't say so.
+#[test]
+fn nobody_is_blamed_for_a_clock() {
+    let s = screen("clocks", SIZE, false).unwrap();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let all: Vec<_> = all.iter().filter_map(|(_, n)| n.label().or(n.value())).collect();
+    let all = all.join("\n");
+    assert!(all.contains("clock and your friends’ are 2 days apart"), "{all}");
+    assert!(all.contains("so others can’t see this until"), "{all}");
 }
 
 /// Enter takes what is suggested, and sends the command after that.
@@ -1919,4 +1996,38 @@ fn a_menu_line_holds_no_key() {
     s.stage.ui.grant(warble_ui::Ask::Press(press), &mut s.app, 0.0);
     assert_eq!(s.stage.ui.mods, warble_ui::Mods::default());
     assert!(matches!(s.app.dlg, Some(crate::dialog::Dlg::Search(_))));
+}
+
+/// A very tall message shows its start. The rest opens where it stands, even at the end of the chat.
+#[test]
+fn a_tall_message_is_folded() {
+    let mut s = screen("idle", SIZE, false).unwrap();
+    let id = s.app.cur.clone();
+    let last = {
+        let m = s.app.chat_mut(&id).msgs.last_mut().unwrap();
+        m.text = vec!["one line"; 200].join("\n");
+        format!("[id=m-{}]", m.id)
+    };
+    let show = |s: &mut super::Screen| {
+        for a in std::mem::take(&mut s.app.asks) {
+            s.stage.ui.grant(a, &mut s.app, 0.0);
+        }
+        s.show();
+    };
+    show(&mut s);
+    let at = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect(what)].rect;
+    let (was, list) = (at(&s, &last), at(&s, "[id=messages]"));
+    assert!(was.h < 560.0, "{was:?}");
+    assert!(was.bottom() <= list.bottom(), "the end of the chat is in view");
+    assert!(s.click("Show more"));
+    show(&mut s);
+    let now = at(&s, &last);
+    assert!(now.h > 4000.0, "{now:?}");
+    assert!((now.y - was.y).abs() < 1.0, "it goes on where it was: {was:?} {now:?}");
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 50_000.0), false));
+    show(&mut s);
+    assert!(s.click("Show less"));
+    show(&mut s);
+    let now = at(&s, &last);
+    assert!(now.h < 560.0 && now.y >= list.y && now.bottom() <= list.bottom(), "{now:?}");
 }

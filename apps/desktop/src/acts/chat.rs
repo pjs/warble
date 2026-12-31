@@ -81,7 +81,12 @@ impl App {
             let (rest, long) = split_long(&was, &c.text);
             let text = long.clone();
             if !self.send(Cmd::AttachText(id.clone(), long)) {
-                let f = Pending { name: "message.txt".into(), size: text.len() as u64, path: "".into(), picture: None };
+                let f = Pending {
+                    name: "message.txt".into(),
+                    size: text.len() as u64,
+                    path: "".into(),
+                    ..Pending::default()
+                };
                 self.attach(&id, vec![f]);
             }
             self.toast(t!("Long text is sent as a file")).icon = Some("file-text");

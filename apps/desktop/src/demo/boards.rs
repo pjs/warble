@@ -85,6 +85,7 @@ pub const ALL: &[&str] = &[
     "imghuge",
     "imgbroken",
     "manyfiles",
+    "opening",
     "drop",
     "roomwait",
     "late",
@@ -94,6 +95,7 @@ pub const ALL: &[&str] = &[
     "offline",
     "notices",
     "clock",
+    "clocks",
     "old",
     "search",
     "find",
@@ -567,6 +569,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             });
             a.chat_mut("owls").files = files.collect();
         }
+        "opening" => {
+            let one = |name: &str| Pending { name: name.into(), opening: true, ..Default::default() };
+            a.chat_mut("owls").files = vec![one("picture.png"), one("loadout.txt")];
+        }
         "image" => show(a, Dlg::Image { chat: owls, msg: "o9".into(), at: 0 }),
         "imgaway" => {
             for m in &mut a.chat_mut(&owls).msgs {
@@ -660,6 +666,12 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "clock" => {
             a.clock_off = Some(ClockOff { by: crate::when::whole_days(2 * 86_400_000), ahead: true, sure: true })
+        }
+        "clocks" => {
+            a.clock_off = Some(ClockOff { by: crate::when::whole_days(2 * 86_400_000), ahead: true, sure: false });
+            let wait = Some(Wait::Until(a.clock + 3 * 86_400_000));
+            let early = Msg { wait, ..say("early", ME, at(0, 20, 55), "same time tomorrow?") };
+            a.chat_mut("owls").msgs.push(early);
         }
         "old" => a.chat_mut("owls").old = Some("dave".into()),
         "search" => show(a, Dlg::Search(Search::default())),

@@ -115,9 +115,29 @@ pub fn pick_named(
     label: &str,
     set: impl Fn(&mut App, &str) + 'static,
 ) -> El<App> {
-    let set = Rc::new(set);
     let shown = choices.iter().find(|c| c.0 == now).map_or_else(|| hint.to_owned(), |c| c.1.clone());
-    let now = now.to_owned();
+    pick_shown(now, choices, shown, label, set)
+}
+
+/// A microphone or speakers to pick, or whatever the system uses. The field says which one that is right now.
+pub fn pick_device(a: &App, mic: bool) -> El<App> {
+    let (now, all, label) =
+        if mic { (&a.prefs.mic, &a.mics, t!("Microphone")) } else { (&a.prefs.speakers, &a.speakers, t!("Speakers")) };
+    let choices =
+        std::iter::once((String::new(), t!("System default"))).chain(all.iter().map(|d| (d.clone(), d.clone())));
+    pick_shown(now, choices.collect(), a.device_name(mic), &label, move |a, v| {
+        a.set(|p| v.clone_into(if mic { &mut p.mic } else { &mut p.speakers }));
+    })
+}
+
+fn pick_shown(
+    now: &str,
+    choices: Vec<(String, String)>,
+    shown: String,
+    label: &str,
+    set: impl Fn(&mut App, &str) + 'static,
+) -> El<App> {
+    let (now, set) = (now.to_owned(), Rc::new(set));
     button("pick")
         .label(format!("{label}, {shown}"))
         .attr("aria-haspopup", "menu")
@@ -232,7 +252,12 @@ impl Dialog {
                     .kid(self.sub.map(|s| super::tags::p("t2").css("margin-top:3px;text-wrap:pretty").kid(s))),
             )
             .kid(ib("x", t!("Close")).css("margin:-2px -8px 0 0").click(move |a, c| shut(a, c)));
-        let last = if self.foot.is_empty() { div("").css("height:20px") } else { div("ft").kids(self.foot) };
+        // The second click of a double click isn't meant for the button that another question puts in the same place.
+        let last = if self.foot.is_empty() {
+            div("").css("height:20px")
+        } else {
+            div("ft").key(self.title.clone()).kids(self.foot)
+        };
         let window = div("dlg")
             .role("dialog")
             .label(self.title)

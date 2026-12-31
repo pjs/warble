@@ -407,6 +407,8 @@ pub enum Wait {
     Person(Id),
     /// Others there have a version of Warble that doesn't fit this one.
     Versions,
+    /// The day it is dated, because this PC's clock was far ahead.
+    Until(i64),
 }
 
 /// Where a file is.
@@ -647,6 +649,8 @@ pub struct Pending {
     pub size: u64,
     pub path: std::path::PathBuf,
     pub picture: Option<Picture>,
+    /// It has its place, but it wasn't looked at yet.
+    pub opening: bool,
 }
 
 /// What was in a message box.
@@ -704,6 +708,13 @@ impl Chat {
         }
         self.files.splice(..0, was.files);
         self.reply = self.reply.take().or(was.reply);
+    }
+
+    /// Shows what became of a file that is in the message box. It may have been taken out or sent meanwhile.
+    pub fn opened(&mut self, file: &Pending) {
+        for f in self.files.iter_mut().filter(|f| f.path == file.path) {
+            f.clone_from(file);
+        }
     }
 
     pub fn has_words(&self) -> bool {

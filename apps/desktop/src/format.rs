@@ -46,7 +46,10 @@ pub const CODES: (&str, &str) = ("```\n", "\n```");
 pub fn is_empty(text: &str) -> bool {
     let t = text.trim();
     warble_core::is_blank(t)
-        || [BOLD, ITALIC, STRIKE, QUOTE, CODE, CODES].iter().any(|(a, b)| t == format!("{a}{b}").trim())
+        || [BOLD, ITALIC, STRIKE, QUOTE, CODE].iter().any(|(a, b)| t == format!("{a}{b}").trim())
+        || blocks(t).iter().all(|b| match b {
+            Block::Lines(l) | Block::Quote(l) | Block::Code(l) => warble_core::is_blank(l),
+        })
 }
 
 /// Puts marks around a part of a text, or takes them away if they are there. Without a second one, the first marks a whole
@@ -267,6 +270,51 @@ fn lines<'a>(text: &'a str, out: &mut Vec<Block<'a>>) {
     }
 }
 
+/// With more lines than this, only the first of a message show at first, and how many those are.
+const TALL: usize = 30;
+const FIRST: usize = 20;
+
+/// The start of a message that would push the others out of sight. About `wide` letters go on a line.
+pub fn start(text: &str, wide: usize) -> Option<String> {
+    if text.len() / wide + text.bytes().filter(|b| *b == b'\n').count() < TALL {
+        return None;
+    }
+    let room = |c: char| if matches!(c as u32, 0x1100..=0x11FF | 0x2E80..=0xFFDC | 0x1F000..) { 2 } else { 1 };
+    let rows = |l: &str| l.chars().map(room).sum::<usize>().div_ceil(wide).max(1);
+    if text.lines().map(rows).sum::<usize>() <= TALL {
+        return None;
+    }
+    let (mut left, mut end, mut within) = (FIRST, 0, false);
+    for line in text.split_inclusive('\n') {
+        let n = rows(line.trim_end_matches('\n'));
+        if n <= left {
+            (left, end) = (left - n, end + line.len());
+            continue;
+        }
+        // Of a paragraph that goes on for long, only the start shows. Of anything shorter, nothing does.
+        if n > FIRST / 2 && left > 1 {
+            let mut had = 0;
+            let fits = line.char_indices().find(|(_, c)| {
+                had += room(*c);
+                had > left * wide
+            });
+            let part = &line[..fits.map_or(line.len(), |(i, _)| i)];
+            end += part.rfind(char::is_whitespace).filter(|i| *i > part.len() / 2).unwrap_or(part.len());
+            within = true;
+        }
+        break;
+    }
+    let mut out = text[..end].trim_end().to_owned();
+    if within {
+        out.push('…');
+    }
+    // Code that is cut off is still code.
+    if out.matches("```").count() % 2 == 1 && text[end..].contains("```") {
+        out.push_str("\n```");
+    }
+    Some(out)
+}
+
 /// A message on one line. Without any words, it is what came with it.
 pub fn line(m: &Msg) -> String {
     let text = plain(&m.text);
@@ -322,6 +370,25 @@ fn flat(text: &str, code: bool) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn very_tall_messages_start_short() {
+        let many = |n: usize, l: &str| vec![l; n].join("\n");
+        assert_eq!(start("Hello", 90), None);
+        assert_eq!(start(&many(TALL, "one line"), 90), None, "it isn't that tall yet");
+        assert_eq!(start(&many(800, "one line"), 90).unwrap(), many(FIRST, "one line"));
+        assert_eq!(start(&many(16, &"word ".repeat(30)), 90).unwrap(), many(10, &"word ".repeat(30)).trim_end());
+        let long = "word ".repeat(2000);
+        let s = start(&long, 90).unwrap();
+        assert!(s.ends_with("word…") && (1700..=1804).contains(&s.len()), "{}", s.len());
+        assert!(start(&"字".repeat(2000), 90).unwrap().chars().count() <= FIRST * 45 + 1);
+        let code = format!("Look:\n```rust\n{}\n```\nIs that right?", many(100, "let a = 1;"));
+        let s = start(&code, 90).unwrap();
+        assert_eq!(blocks(&s), [Block::Lines("Look:"), Block::Code(&many(FIRST - 2, "let a = 1;"))]);
+        // The code ends before the cut.
+        let code = format!("```\nlet a = 1;\n```\n{}", many(100, "one line"));
+        assert!(start(&code, 90).unwrap().ends_with("one line"));
+    }
+
     fn cut(text: &str) -> Vec<(&str, Piece)> {
         pieces(text, &["Carol".into(), "Carol Ann".into()]).into_iter().map(|(r, p)| (&text[r], p)).collect()
     }
@@ -334,6 +401,8 @@ mod tests {
             assert!(!is_empty(&mark("a", 0..1, a, b).0));
         }
         assert!(is_empty(" \n") && !is_empty("*") && !is_empty("~"));
+        assert!(is_empty("```\n```") && is_empty("``````") && is_empty("```\n \n``` ```\n```"));
+        assert!(!is_empty("```\n``` a") && !is_empty("```\na\n```") && !is_empty("```"));
     }
 
     #[test]

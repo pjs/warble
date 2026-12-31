@@ -498,6 +498,8 @@ pub enum Wait {
     Person(Hash),
     /// Others there have a version of Warble that this one can't share keys with.
     Versions,
+    /// It was said while this person's clock was far ahead. The others see it from this moment on.
+    Until(i64),
 }
 
 /// Where a file is.

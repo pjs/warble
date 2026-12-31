@@ -3,7 +3,6 @@
 
 //! Runs a program in the system's windows.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -229,6 +228,8 @@ enum Signal<W> {
     Wake(W),
     Paint,
     Reader(accesskit_winit::Event),
+    /// What the clipboard has, for the paste with this number.
+    Got(u64, Got),
     /// A character that came in two halves.
     #[cfg(windows)]
     Whole(WindowId, char),
@@ -238,6 +239,48 @@ impl<W> From<accesskit_winit::Event> for Signal<W> {
     fn from(e: accesskit_winit::Event) -> Self {
         Self::Reader(e)
     }
+}
+
+/// What the clipboard has.
+enum Got {
+    Text(String),
+    Other(Pasted),
+    Nothing,
+}
+
+impl From<&mut arboard::Clipboard> for Got {
+    fn from(c: &mut arboard::Clipboard) -> Self {
+        if let Ok(files) = c.get().file_list()
+            && !files.is_empty()
+        {
+            return Self::Other(Pasted::Files(files));
+        }
+        if let Ok(t) = c.get_text()
+            && !t.is_empty()
+        {
+            return Self::Text(t);
+        }
+        match c.get_image() {
+            Ok(i) => Self::Other(Pasted::Image {
+                width: i.width as u32,
+                height: i.height as u32,
+                rgba: i.bytes.into_owned(),
+            }),
+            Err(_) => Self::Nothing,
+        }
+    }
+}
+
+/// How long the clipboard may take, in seconds.
+const PATIENCE: f64 = 8.0;
+
+/// A window that waits for the clipboard, and what happened in it since.
+struct Waits {
+    window: String,
+    /// Which paste this is.
+    turn: u64,
+    until: f64,
+    then: Vec<Event>,
 }
 
 /// What a window is drawn to.
@@ -636,6 +679,8 @@ struct Runner<P: Program> {
     panes: HashMap<String, Pane<P>>,
     proxy: EventLoopProxy<Signal<P::Wake>>,
     clipboard: Option<arboard::Clipboard>,
+    waits: Option<Waits>,
+    pastes: u64,
     start: Instant,
     due: Option<f64>,
     /// When it last looked whether the windows are behind a game.
@@ -686,6 +731,8 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         panes: HashMap::new(),
         proxy,
         clipboard: None,
+        waits: None,
+        pastes: 0,
         start: Instant::now(),
         due: None,
         #[cfg(windows)]
@@ -1914,32 +1961,56 @@ impl<P: Program> Runner<P> {
         }
     }
 
+    /// The program that has it may be slow to give it, so another thread asks. Until then everything that happens in the
+    /// window waits, or Enter right after it would send a message without the picture.
     fn paste(&mut self, name: &str) {
-        let now = self.now();
-        let Some(c) = self.clipboard() else { return };
-        if let Ok(files) = c.get().file_list()
-            && !files.is_empty()
-        {
-            return self.program.pasted(name, Pasted::Files(files));
-        }
-        if let Ok(t) = c.get_text()
-            && !t.is_empty()
-        {
-            if let Some(p) = self.panes.get_mut(name) {
-                p.ui.type_text(&t, &mut self.program, now);
-            }
+        if self.waits.is_some() || self.clipboard().is_none() {
             return;
         }
-        if let Ok(i) = c.get_image() {
-            let rgba = match i.bytes {
-                Cow::Owned(b) => b,
-                Cow::Borrowed(b) => b.to_vec(),
+        self.pastes += 1;
+        let turn = self.pastes;
+        self.waits = Some(Waits { window: name.into(), turn, until: self.now() + PATIENCE, then: Vec::new() });
+        // A Mac wants to be asked here.
+        if !cfg!(target_os = "macos") {
+            let proxy = self.proxy.clone();
+            let ask = move || {
+                let got = arboard::Clipboard::new().map_or(Got::Nothing, |mut c| Got::from(&mut c));
+                let _ = proxy.send_event(Signal::Got(turn, got));
             };
-            self.program.pasted(name, Pasted::Image { width: i.width as u32, height: i.height as u32, rgba });
+            if std::thread::Builder::new().name("paste".into()).spawn(ask).is_ok() {
+                return;
+            }
+        }
+        let got = self.clipboard().map_or(Got::Nothing, Got::from);
+        self.got(turn, got);
+    }
+
+    fn got(&mut self, turn: u64, got: Got) {
+        let now = self.now();
+        let Some(w) = self.waits.take_if(|w| w.turn == turn) else { return };
+        match got {
+            Got::Text(t) => {
+                if let Some(p) = self.panes.get_mut(&w.window) {
+                    p.ui.type_text(&t, &mut self.program, now);
+                }
+            }
+            Got::Other(o) => self.program.pasted(&w.window, o),
+            Got::Nothing => {}
+        }
+        self.asks(&w.window);
+        self.refresh();
+        for e in w.then {
+            self.input(&w.window, e);
         }
     }
 
     fn input(&mut self, name: &str, e: Event) {
+        if let Some(w) = self.waits.as_mut().filter(|w| w.window == name) {
+            if matches!((&e, w.then.last()), (Event::Move(_), Some(Event::Move(_)))) {
+                w.then.pop();
+            }
+            return w.then.push(e);
+        }
         let now = self.now();
         // What is typed right after a key that moved the focus belongs to the new place, even before it is drawn.
         if matches!(e, Event::Press(_) | Event::Text(_)) {
@@ -2090,6 +2161,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
                 }
             }
+            Signal::Got(turn, got) => self.got(turn, got),
             #[cfg(windows)]
             Signal::Whole(id, c) => {
                 if let Some(name) = self.named(id) {
@@ -2309,6 +2381,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.draw_soon();
             }
         }
+        if let Some(w) = &self.waits
+            && w.until <= now
+        {
+            log::info!("the clipboard took too long");
+            self.got(w.turn, Got::Nothing);
+        }
         let mut c = Cx { now, ..Cx::default() };
         let due = self.program.tick(&mut c);
         self.due = due.next;
@@ -2339,7 +2417,8 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             .values()
             .filter(|p| p.in_sight())
             .filter_map(|p| p.ui.due(now).map(|d| if d <= now { now + 0.004 } else { d }));
-        let next = frames.chain(self.due).chain(self.again).fold(f64::INFINITY, f64::min).min(rests);
+        let waits = self.waits.as_ref().map(|w| w.until);
+        let next = frames.chain(self.due).chain(self.again).chain(waits).fold(f64::INFINITY, f64::min).min(rests);
         #[cfg(windows)]
         let next = if self.panes.values().any(|p| p.ui.still) { next.min(self.peeked + 1.0) } else { next };
         events.set_control_flow(if next.is_finite() {
