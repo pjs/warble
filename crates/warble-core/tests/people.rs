@@ -1104,3 +1104,51 @@ fn stays_offline(p: &mut Pc, who: warble_crypto::Hash) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// Someone takes a new recovery code while the only friend who shares a room with them is away. The friend knows them only
+/// under the keys that they had before the first of these changes.
+#[test]
+fn a_new_recovery_code_while_a_friend_is_away() {
+    common::log();
+    for changes in ["code", "code code", "address code", "code address"] {
+        let mut alice = Pc::person("Alice");
+        let mut bob = Pc::person("Bob");
+        let (first, his) = (alice.id(), bob.id());
+        let room = alice.make_room("Lounge");
+        bob.join(&alice.invite(room, true));
+        bob.until("he sees her", |p| p.people.get(&first).is_some_and(|a| a.online));
+        bob.send(Cmd::Direct(first));
+        bob.say(first, "psst");
+        alice.until("it comes in", |p| p.msg(his, "psst").is_some() || !p.requests.is_empty());
+        alice.send(Cmd::Request { who: his, yes: true });
+        alice.reads(his, "psst");
+        alice.say(his, "what?");
+        bob.reads(first, "what?");
+        let (name, dir) = bob.off();
+        for c in changes.split(' ') {
+            if c == "address" {
+                alice.send(Cmd::NewAddress);
+                alice = alice.again();
+                alice.until("she is back", |p| p.me.is_some());
+                continue;
+            }
+            let (old, code) = (alice.id(), words(&mut alice));
+            alice.send(Cmd::NewIdentity(common::secret(&code)));
+            alice.until("she is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+        }
+        let new = alice.id();
+        alice.say(room, "I have a new code");
+        alice.say(his, "and here");
+        let mut bob = Pc::at(&name, dir);
+        bob.reads(room, "I have a new code");
+        assert!(bob.rooms[&room].members.iter().any(|m| m.0 == new), "{changes}");
+        bob.reads(new, "and here");
+        bob.say(room, "found you");
+        bob.say(new, "good");
+        alice.reads(room, "found you");
+        alice.reads(his, "good");
+        // From now on he knows the new keys.
+        let mut bob = bob.again();
+        bob.until("he sees her again", |p| p.people.get(&new).is_some_and(|a| a.online));
+    }
+}

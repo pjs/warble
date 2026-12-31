@@ -143,13 +143,22 @@ struct Inner {
     lately: Mutex<Lately>,
 }
 
+/// The keys that a device had before.
+#[derive(Clone)]
+pub struct Former {
+    /// The secret half of the address key.
+    pub address: [u8; 32],
+    /// The device itself, if it was another one.
+    pub device: Option<(Hash, Arc<Key>)>,
+}
+
 /// Under which key this device made or took a call.
 #[derive(Clone, Copy, PartialEq)]
 enum Call {
     Usual,
     /// Someone who was removed was called back, in a way that doesn't show them an IP address.
     Back,
-    /// Someone was called who may know only an old address key of this device.
+    /// Someone was called who may know this device only under the keys it had before.
     Former,
 }
 
@@ -562,8 +571,8 @@ struct State {
     called: HashMap<[u8; 32], Instant>,
     /// Since when someone who was removed hears it, and whether they had all the time for it.
     told: HashMap<[u8; 32], (Instant, bool)>,
-    /// The devices that may know only an old address key of this one, and what finds them with it.
-    former: HashMap<[u8; 32], ([u8; 32], Names)>,
+    /// The devices that may know only the old keys of this one, and what finds them with those.
+    former: HashMap<[u8; 32], (Former, Names)>,
     dials: HashMap<[u8; 32], (JoinHandle<()>, Arc<Notify>)>,
     links: HashMap<Hash, Link>,
     hints: HashMap<[u8; 32], Here>,
@@ -844,16 +853,19 @@ impl Net {
         self.0.known.send_replace(known);
     }
 
-    /// Which devices may know only an old address key of this one, each with the secret half of that key. While they
-    /// don't answer to the new one, they are called under the old one, too. Nothing is left in the DHT for that key.
-    pub fn set_former(&self, all: &HashMap<Hash, [u8; 32]>) {
+    /// Which devices may know only the old keys of this one, each with those. While they don't answer to the new ones, they
+    /// are called under the old ones, too. Nothing is left in the DHT for those.
+    pub fn set_former(&self, all: &HashMap<Hash, Former>) {
         let mut s = self.state();
-        let mut names: HashMap<_, _> = s.former.values().cloned().collect();
-        let of = |p: &Peer| Some((p.address, *all.get(&p.device)?));
+        let mut names: HashMap<_, _> = s.former.values().map(|(f, n)| (f.address, n.clone())).collect();
+        let of = |p: &Peer| Some((p.address, all.get(&p.device)?.clone()));
         let want: Vec<_> = s.peers.values().filter_map(of).collect();
         s.former = want
             .into_iter()
-            .map(|(a, old)| (a, (old, names.entry(old).or_insert_with(|| Names::new(old)).clone())))
+            .map(|(a, f)| {
+                let n = names.entry(f.address).or_insert_with(|| Names::new(f.address)).clone();
+                (a, (f, n))
+            })
             .collect();
     }
 
@@ -1174,7 +1186,8 @@ impl Net {
     /// Calls someone who may have been away since this device got a new address key. They know only the old one, and the
     /// key that belongs to the two for such a case. Gives whether they are linked now, and hear about the new one.
     async fn call_as_before(&self, address: [u8; 32]) -> bool {
-        let Some((old, names)) = self.state().former.get(&address).cloned() else { return false };
+        let Some((former, names)) = self.state().former.get(&address).cloned() else { return false };
+        let old = former.address;
         let Some(pair) = Pair::new(&old, &address) else { return false };
         let Ok(_turn) = self.0.turns.acquire().await else { return false };
         names.share(&self.0.names);
@@ -1184,7 +1197,7 @@ impl Net {
         self.keep(tokio::spawn(async move {
             let (key, pins) = (pair.caller(&crate::address_of(&old)), net.0.pins.clone());
             let r = door::call(key, address, to, pins, |c| async move {
-                net.greet(c, Side::Caller, Call::Former).await?;
+                net.greet_as(former.device.as_ref(), c, Side::Caller, Call::Former).await?;
                 let _ = done.send(());
                 Ok(())
             });
@@ -1205,6 +1218,18 @@ impl Net {
     /// Both sides prove who they are. The one who was called says nothing before it knows who calls, or someone who was
     /// removed would hear from it, and might take the link for one that stands.
     async fn greet(&self, conn: Connection, side: Side, call: Call) -> Result<()> {
+        self.greet_as(None, conn, side, call).await
+    }
+
+    /// The same, as the device that this one was before.
+    async fn greet_as(
+        &self,
+        before: Option<&(Hash, Arc<Key>)>,
+        conn: Connection,
+        side: Side,
+        call: Call,
+    ) -> Result<()> {
+        let (me, key) = before.map_or((self.0.device, &self.0.key), |(d, k)| (*d, &**k));
         if !is_quantum_safe(&conn) {
             conn.close(1u32.into(), b"key exchange");
             return Err(Error::Stranger);
@@ -1215,8 +1240,8 @@ impl Net {
             Side::Answerer => conn.accept_bi().await.map_err(failed)?,
         };
         let _ = send.set_priority(MESSAGES);
-        let sig = pair::prove(&self.0.key, &exporter, side);
-        let hello = Hello { version: VERSION, device: self.0.device, run: self.0.run, sig };
+        let sig = pair::prove(key, &exporter, side);
+        let hello = Hello { version: VERSION, device: me, run: self.0.run, sig };
         if side == Side::Caller {
             write_frame(&mut send, &pack(&hello)).await?;
         }
@@ -1265,9 +1290,11 @@ impl Net {
         let old = {
             let mut s = self.state();
             let old = s.links.get(&peer.device).cloned();
-            // If both dialed at once, both keep the one from the lower address.
+            // If both dialed at once, both keep the one from the lower address. But once someone knows the keys that this
+            // device has now, the link under the old ones has done its work.
+            let done = |o: &Link| o.0.call == Call::Former && call != Call::Former;
             let keep = old.as_ref().is_some_and(|o| {
-                o.0.conn.close_reason().is_none() && o.0.run == theirs.run && o.0.dialer < link.0.dialer
+                o.0.conn.close_reason().is_none() && o.0.run == theirs.run && o.0.dialer < link.0.dialer && !done(o)
             });
             if keep {
                 drop(s);
@@ -1730,7 +1757,7 @@ mod tests {
         a.net.hint(&b.peer.device, Here { direct: vec![], relays: specs });
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(a.net.links().is_empty() && b.net.links().is_empty());
-        a.net.set_former(&HashMap::from([(b.peer.device, old)]));
+        a.net.set_former(&HashMap::from([(b.peer.device, Former { address: old, device: None })]));
         let (la, lb) = (a.link().await, b.link().await);
         assert!(la.is_former() && la.device() == b.peer.device && lb.device() == a.peer.device);
         // Once they have heard of the new one, they use that.

@@ -5,10 +5,12 @@
 //! small group of just those devices, and the newest value of each name counts.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use warble_crypto::hybrid::Use;
+use warble_crypto::hybrid::{Key, Seed, Use};
 use warble_crypto::{Hash, pack, unpack};
+use warble_net::Former;
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Icon, Kind};
@@ -16,17 +18,19 @@ use warble_sync::room::Room;
 use warble_sync::store::OpKind;
 
 use crate::api::{Event, Pick, Tell};
-use crate::node::{Node, cx, ticks};
+use crate::node::{Known, Node, cx, ticks};
 use crate::people::clean;
 use crate::{Res, files};
 
-/// Who may know only an address that this device had before.
-pub const FORMER: &str = "former addresses";
+/// Who may know this device only under the keys that it had before.
+pub const FORMER: &str = "former keys";
 
 #[derive(Serialize, Deserialize)]
-struct Former {
+pub struct Before {
     /// The secret half of the address key.
     secret: [u8; 32],
+    /// The device itself and its key, if that changed as well.
+    device: Option<(Hash, Seed)>,
     at: i64,
     who: Vec<Hash>,
 }
@@ -327,32 +331,40 @@ impl Node {
         self.off_in(room, device).filter(|o| !o.1).map(|o| o.0)
     }
 
-    /// Whoever is away while this device changes its address knows only the old one. This device keeps that until each of
-    /// them has heard of the new one, and calls them with it.
-    pub fn note_former(&mut self) -> Res {
-        let mut all = self.formers();
-        let who = self.known.iter().filter(|(_, k)| k.dial).map(|(d, _)| *d).collect();
-        all.push(Former { secret: self.account.address, at: self.now, who });
-        Ok(self.store.set(FORMER, &all)?)
+    /// Whoever is away while this device changes its address, or `all` of its keys, knows only the old ones. This device
+    /// keeps those, together with the ones from before, until each of them has heard of the new ones, and calls them with
+    /// the old ones until then.
+    pub fn formers_with(&self, all: bool, who: impl Fn(&Known) -> bool) -> Vec<Before> {
+        let mut list = self.formers();
+        let who = self.known.iter().filter(|(_, k)| k.dial && who(k)).map(|(d, _)| *d).collect();
+        let device = all.then(|| (self.me.device, self.account.device.clone()));
+        list.push(Before { secret: self.account.address, device, at: self.now, who });
+        list
     }
 
-    fn formers(&self) -> Vec<Former> {
+    fn formers(&self) -> Vec<Before> {
         self.store.get(FORMER).ok().flatten().unwrap_or_default()
     }
 
-    /// The devices that may not know the address of this one, each with the secret half of the one that they do know.
-    pub fn former(&self) -> HashMap<Hash, [u8; 32]> {
+    /// The devices that may not know the keys of this one, each with those that they do know.
+    pub fn former(&self) -> HashMap<Hash, Former> {
+        let all: Vec<_> = self.formers().into_iter().filter(|f| self.now - f.at < 30 * 86_400_000).collect();
+        // Someone who was away through more than one change knows the first of them. A device that only had another address
+        // then was still what it was until the next time that all of its keys changed.
         let mut out = HashMap::new();
-        // Someone who was away through more than one change knows the first of them.
-        for f in self.formers().into_iter().filter(|f| self.now - f.at < 30 * 86_400_000) {
-            for d in f.who {
-                out.entry(d).or_insert(f.secret);
+        let mut device = None;
+        for f in all.iter().rev() {
+            if let Some((d, s)) = &f.device {
+                device = Some((*d, Arc::new(Key::from_seed(s))));
+            }
+            for d in &f.who {
+                out.insert(*d, Former { address: f.secret, device: device.clone() });
             }
         }
         out
     }
 
-    /// A device has let this one in under its new address, so it knows that.
+    /// A device has let this one in under its new keys, so it knows those.
     pub fn knows_address(&mut self, device: &Hash) -> Res {
         let mut all = self.formers();
         if !all.iter().any(|f| f.who.contains(device)) {
