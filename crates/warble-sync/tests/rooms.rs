@@ -1691,6 +1691,50 @@ fn a_room_that_nobody_has_the_keys_of() {
     }
 }
 
+/// Ana took a new recovery code while Ben was away, and calls him as the device that she had before. He says nothing about
+/// the room's keys to that one, but that doesn't mean that he has none.
+#[test]
+fn whoever_talks_to_the_old_device_may_have_the_keys() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    w.run(3000);
+    w.cut(0, 1);
+    for i in [0, 1] {
+        w.with(i, |r, cx| r.begin_again(cx)).unwrap();
+    }
+    w.connect(0, 1);
+    let ben = w.pcs[1].me.device;
+    w.with(0, |r, _| r.knows_former(&ben));
+    w.run(8000);
+    assert!(!w.with(0, |r, _| r.is_in()));
+    // Now he knows her as who she is, and says the same.
+    w.cut(0, 1);
+    w.connect(0, 1);
+    w.run(8000);
+    assert!(w.with(0, |r, _| r.is_in()) && w.with(1, |r, _| r.is_in()));
+}
+
+/// The same, but he never lets the new one in, and the link comes and goes. That can't hold up the room forever.
+#[test]
+fn whoever_talks_to_the_old_device_for_too_long() {
+    let mut w = World::room(&["Ana", "Ben"]);
+    w.run(3000);
+    w.cut(0, 1);
+    for i in [0, 1] {
+        w.with(i, |r, cx| r.begin_again(cx)).unwrap();
+    }
+    for minute in 0..7 {
+        w.connect(0, 1);
+        for (i, other) in [(0, 1), (1, 0)] {
+            let d = w.pcs[other].me.device;
+            w.with(i, |r, _| r.knows_former(&d));
+        }
+        w.run(50_000);
+        assert_eq!(w.with(0, |r, _| r.is_in()), minute > 4, "minute {minute}");
+        w.cut(0, 1);
+        w.run(10_000);
+    }
+}
+
 /// Ben missed that Cy was removed, and both have no keys any more. They may begin with new ones, but once Ben hears of the
 /// removal, Cy reads nothing more.
 #[test]

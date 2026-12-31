@@ -701,6 +701,8 @@ pub enum Joining {
     In(Hash),
     /// Nobody let them in.
     Refused,
+    /// They have left the room again before the door has answered, so nobody waits for that any more.
+    Left,
     Off,
     Expired,
     Full,

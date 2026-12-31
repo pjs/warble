@@ -640,6 +640,13 @@ impl Live {
                     a.go(&self.ids.chat(&room));
                 }
             }
+            Joining::Left => {
+                self.join = None;
+                a.waiting = None;
+                if here {
+                    a.shut();
+                }
+            }
             Joining::Off => {
                 a.waiting = None;
                 if let Some(Dlg::JoinAs { step, .. }) = &mut a.dlg {

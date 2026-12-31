@@ -248,6 +248,8 @@ pub enum Out {
 }
 
 struct Peer {
+    /// They know this device only as the one that it was before, so what they say is meant for that one.
+    former: bool,
     /// Their last hello.
     hello: Option<Hello>,
     /// Their clock less the time for waiting here, as far as the hellos tell.
@@ -350,6 +352,9 @@ const UNKNOWN: i64 = 10 * 60 * 1000;
 const RACE: i64 = 10_000;
 /// How long those who are here wait for someone who may have the keys of the room, before they go on with new ones.
 const KEYLESS: i64 = 60_000;
+/// The same while someone is here who takes this device for the one that it was before. They hear of the new one, but may
+/// take a while to let it in.
+const FORMER: i64 = 5 * 60_000;
 /// How long the next device in line waits for the one before it.
 const TURN: i64 = 10_000;
 /// The most that a slow line adds to that when someone was removed.
@@ -476,6 +481,9 @@ pub struct Room {
     stuck: Option<i64>,
     /// Since when nobody here has had any keys of the room.
     keyless: Option<i64>,
+    /// Since when this device waits for someone who takes it for the one that it was before. Counts for the room, also
+    /// while the link to them is gone.
+    former: Option<i64>,
     /// Commits and welcomes that came before the changes they go with.
     early: Vec<(Hash, Commit)>,
     early_welcome: Option<(Line, Vec<u8>)>,
@@ -657,6 +665,7 @@ impl Room {
             lost: false,
             stuck: None,
             keyless: None,
+            former: None,
             early: vec![],
             early_welcome: None,
             due: None,
@@ -1207,6 +1216,7 @@ impl Room {
             *until = cx.tick;
         }
         let p = Peer {
+            former: false,
             hello: None,
             clock: None,
             lacking: None,
@@ -1234,6 +1244,13 @@ impl Room {
         self.peers.insert(device, p);
         self.greet(cx, device, true, true, false);
         self.hello_due.get_or_insert(cx.tick + 1000);
+    }
+
+    /// Someone was called as the device that this one was before, because they may not know of the new one.
+    pub fn knows_former(&mut self, device: &Hash) {
+        if let Some(p) = self.peers.get_mut(device) {
+            p.former = true;
+        }
     }
 
     pub fn link_down(&mut self, cx: Cx, device: &Hash) {
@@ -2594,10 +2611,15 @@ impl Room {
         let here: Vec<_> = self.peers.iter().filter(|(d, _)| list.device(d).is_some()).collect();
         let hello = |p: &Peer, what: fn(&Hello) -> bool| p.hello.as_ref().is_some_and(what);
         let (Some(me), false) = (me, here.iter().any(|(_, p)| hello(p, |h| !h.line.is_empty()))) else {
-            self.keyless = None;
+            (self.keyless, self.former) = (None, None);
             return Ok(());
         };
-        let none = here.iter().filter(|(_, p)| hello(p, |h| h.was.is_empty())).count();
+        // That one is out, so they don't say what they have.
+        if here.iter().any(|(_, p)| p.former) && cx.tick - *self.former.get_or_insert(cx.tick) < FORMER {
+            self.keyless = None;
+            return Ok(());
+        }
+        let none = here.iter().filter(|(_, p)| p.former || hello(p, |h| h.was.is_empty())).count();
         let all = none + 1 == list.devices().count();
         if none == 0 && !all {
             // Whoever comes next may have the keys, and until then nobody is here to talk to.

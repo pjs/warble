@@ -1267,6 +1267,34 @@ fn a_new_recovery_code_while_a_friend_is_away() {
     }
 }
 
+/// Two people take new recovery codes while the third is away, who is the only one left with the keys of the room.
+#[test]
+fn two_new_recovery_codes_while_a_friend_is_away() {
+    common::log();
+    let [mut alice, mut bob, mut carol] = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let room = alice.make_room("Lounge");
+    bob.join(&alice.invite(room, true));
+    carol.join(&alice.invite(room, true));
+    for p in [&mut alice, &mut bob, &mut carol] {
+        p.until("everyone is here", |p| p.people.values().filter(|p| p.online).count() == 3);
+    }
+    let (name, dir) = bob.off();
+    for p in [&mut alice, &mut carol] {
+        let (old, code) = (p.id(), words(p));
+        p.send(Cmd::NewIdentity(common::secret(&code)));
+        p.until("they are someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+    }
+    alice.say(room, "from Alice");
+    carol.say(room, "from Carol");
+    let mut bob = Pc::at(&name, dir);
+    bob.reads(room, "from Alice");
+    bob.reads(room, "from Carol");
+    bob.say(room, "found you both");
+    alice.reads(room, "found you both");
+    carol.reads(room, "found you both");
+    alice.reads(room, "from Carol");
+}
+
 /// Someone resets their identity while a friend is away, and the friend leaves the room and joins again before either has
 /// let the other in. Then nobody has the keys any more.
 #[test]
