@@ -4,8 +4,9 @@
 //! The H.264 encoder of a Mac, through VideoToolbox.
 
 use std::ffi::c_void;
-use std::ptr::{NonNull, null, null_mut};
+use std::ptr::{NonNull, null, null_mut, without_provenance_mut};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -20,7 +21,7 @@ use objc2_core_video::{
 };
 use objc2_video_toolbox as vt;
 
-use crate::code::{Encode, H264, Made, Plan};
+use crate::code::{Encode, H264, Later, Made, Plan};
 use crate::{Picture, Res};
 
 pub fn encoder(plan: Plan, codec: u8) -> Res<Box<dyn Encode>> {
@@ -34,9 +35,22 @@ struct Toolbox {
     it: CFRetained<vt::VTCompressionSession>,
     made: Receiver<Option<Made>>,
     /// The other end, which the callback uses.
-    to: *mut Sender<Option<Made>>,
+    to: *mut Out,
     fps: u32,
 }
+
+/// Where the frames go.
+struct Out {
+    made: Sender<Option<Made>>,
+    /// Takes them instead, once it is there.
+    later: Mutex<Option<Later>>,
+    /// How many pictures are being worked on.
+    count: Mutex<usize>,
+    less: Condvar,
+}
+
+/// The encoder works at several pictures at a time. With more of them it is too slow, and that has to show.
+const MOST: usize = 3;
 
 // SAFETY: a session may be used from any thread, one at a time.
 unsafe impl Send for Toolbox {}
@@ -48,9 +62,10 @@ fn ok(what: &str, code: i32) -> Res<()> {
 impl Toolbox {
     fn new(plan: Plan) -> Res<Self> {
         let (tx, made) = channel();
-        let to = Box::into_raw(Box::new(tx));
+        let out = Out { made: tx, later: Mutex::default(), count: Mutex::default(), less: Condvar::new() };
+        let to = Box::into_raw(Box::new(out));
         let mut it = null_mut();
-        // SAFETY: the callback gets a sender that lives until the session has ended.
+        // SAFETY: the callback gets something that lives until the session has ended.
         let code = unsafe {
             vt::VTCompressionSession::create(
                 None,
@@ -86,6 +101,11 @@ impl Toolbox {
         }
     }
 
+    fn out(&self) -> &Out {
+        // SAFETY: it lives as long as this, and nobody ever changes it as a whole.
+        unsafe { &*self.to }
+    }
+
     /// Changes a setting. An encoder that doesn't know it does without.
     fn set(&self, what: &CFString, to: &CFType) {
         // SAFETY: a session is what this function takes.
@@ -116,6 +136,17 @@ impl Encode for Toolbox {
     fn encode(&mut self, p: &Picture, key: bool, at: u32) -> Res<Option<Made>> {
         let (w, h) = (p.width as usize, p.height as usize);
         while self.made.try_recv().is_ok() {}
+        let waits = self.out().later.lock().unwrap_or_else(PoisonError::into_inner).is_none();
+        {
+            let count = self.out().count.lock().unwrap_or_else(PoisonError::into_inner);
+            let full = |n: &mut usize| *n >= MOST;
+            let wait = self.out().less.wait_timeout_while(count, Duration::from_secs(1), full);
+            let (mut count, late) = wait.unwrap_or_else(PoisonError::into_inner);
+            if late.timed_out() {
+                return Err("VideoToolbox takes too long".into());
+            }
+            *count += 1;
+        }
         // SAFETY: the buffer is written only while it is locked, within the lines it says it has.
         unsafe {
             let mut b: *mut CVPixelBuffer = null_mut();
@@ -138,10 +169,30 @@ impl Encode for Toolbox {
             let how = key.then(|| anew.as_opaque());
             let now = time(i64::from(at), 1000);
             let long = time(1, self.fps as i32);
-            ok("encode", self.it.encode_frame(&b, now, long, how, null_mut(), null_mut()))?;
+            // Only a number goes along with the picture.
+            let about = without_provenance_mut(at as usize | usize::from(key) << 32);
+            ok("encode", self.it.encode_frame(&b, now, long, how, about, null_mut()))?;
+            if !waits {
+                return Ok(None);
+            }
             ok("finish", self.it.complete_frames(now))?;
         }
         self.made.recv_timeout(Duration::from_millis(100)).map_err(|_| "VideoToolbox gave nothing".to_string())
+    }
+
+    fn hand_over(&mut self, to: Later) -> bool {
+        *self.out().later.lock().unwrap_or_else(PoisonError::into_inner) = Some(to);
+        true
+    }
+
+    fn finish(&mut self) -> Res<()> {
+        if *self.out().count.lock().unwrap_or_else(PoisonError::into_inner) == 0 {
+            return Ok(());
+        }
+        // SAFETY: a time that isn't valid stands for all of them.
+        ok("finish", unsafe {
+            self.it.complete_frames(CMTime { value: 0, timescale: 0, flags: CMTimeFlags(0), epoch: 0 })
+        })
     }
 
     fn rate(&mut self, kbps: u32) {
@@ -156,7 +207,7 @@ impl Encode for Toolbox {
 
 impl Drop for Toolbox {
     fn drop(&mut self) {
-        // SAFETY: after it is invalidated the session never calls back, so the sender can go.
+        // SAFETY: after it is invalidated the session never calls back, so this can go.
         unsafe {
             self.it.invalidate();
             drop(Box::from_raw(self.to));
@@ -167,16 +218,21 @@ impl Drop for Toolbox {
 /// Takes a frame from the encoder.
 unsafe extern "C-unwind" fn took(
     to: *mut c_void,
-    _: *mut c_void,
+    about: *mut c_void,
     code: i32,
     _: vt::VTEncodeInfoFlags,
     sample: *mut CMSampleBuffer,
 ) {
-    // SAFETY: `to` is the sender that was given when the session was made, and the sample lives through this call.
-    unsafe {
-        let to = &*to.cast::<Sender<Option<Made>>>();
-        let _ = to.send(sample.as_ref().filter(|_| code == 0).and_then(|s| unpack(s)));
+    // SAFETY: `to` was given when the session was made, and the sample lives through this call.
+    let (to, made) = unsafe { (&*to.cast::<Out>(), sample.as_ref().filter(|_| code == 0).and_then(|s| unpack(s))) };
+    let about = about.addr();
+    match &*to.later.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(later) => later(about as u32, about >> 32 != 0, made),
+        None => _ = to.made.send(made),
     }
+    let mut count = to.count.lock().unwrap_or_else(PoisonError::into_inner);
+    *count = count.saturating_sub(1);
+    to.less.notify_all();
 }
 
 /// The start of each part of a stream.
@@ -222,5 +278,32 @@ unsafe fn header(f: &CMFormatDescription, i: usize) -> Option<&[u8]> {
     unsafe {
         let code = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(f, i, &mut at, &mut n, null_mut(), null_mut());
         (code == 0 && !at.is_null()).then(|| std::slice::from_raw_parts(at, n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::drawn;
+
+    #[test]
+    fn it_hands_over_every_picture_with_its_own_time() {
+        let plan = Plan { size: (640, 360), fps: 60, kbps: 1500, text: false };
+        let mut e = Toolbox::new(plan).unwrap();
+        let (tx, rx) = channel();
+        assert!(e.hand_over(Box::new(move |at, whole, made| _ = tx.send((at, whole, made)))));
+        let mut p = Picture::default();
+        for t in 0..20 {
+            p.read(&drawn(640, 360, t)).unwrap();
+            assert!(e.encode(&p, t == 0 || t == 10, 1000 + t * 16).unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        e.finish().unwrap();
+        // Those that it left out are in there as well, so none is missing now.
+        let all: Vec<_> = rx.try_iter().collect();
+        assert_eq!(all.iter().map(|x| x.0).collect::<Vec<_>>(), (0..20).map(|t| 1000 + t * 16).collect::<Vec<_>>());
+        assert_eq!(all.iter().filter(|x| x.1).count(), 2);
+        assert!(all.iter().all(|x| !x.1 || x.2.as_ref().is_none_or(|m| m.0)), "it starts anew where it has to");
+        assert!(all.iter().filter(|x| x.2.is_some()).count() > 10);
     }
 }
