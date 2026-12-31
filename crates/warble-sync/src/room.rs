@@ -1691,6 +1691,8 @@ impl Room {
         let Some(mine) = self.epoch().filter(|_| self.is_in()) else { return self.ask_welcome(cx, peer) };
         if theirs == mine {
             self.peers.get_mut(&peer).expect("they are here").behind = None;
+            // They have the keys, so what they asked before is answered.
+            self.packages.remove(&peer);
             return self.have(Some(peer));
         }
         if let Some(i) = self.line.iter().position(|e| *e == theirs) {
@@ -2330,6 +2332,8 @@ impl Room {
             Ok(())
         })?;
         g.saved();
+        // Whoever is in there has the keys, too. An answer to what they asked before would only take them away again.
+        g.members().iter().for_each(|(_, d)| drop(self.packages.remove(d)));
         self.group = Some(g);
         self.before = None;
         self.lost = false;

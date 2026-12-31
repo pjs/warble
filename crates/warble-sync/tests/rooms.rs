@@ -760,6 +760,30 @@ fn a_removed_member_cannot_use_a_split() {
     assert!(!w.texts(0).contains(&"with me".to_owned()), "Mallory's don't count after the removal");
 }
 
+/// Two people who each had keys of their own meet everyone else. One of them asks the other for the keys at first, who has
+/// none that count either. Both get them from the others then, and that question must not take them away again later.
+#[test]
+fn nobody_loses_the_keys_to_an_old_question() {
+    for wait in [0, 60, 100, 140] {
+        let mut w = World::room(&["Carol", "Bob", "Alice", "Dave", "Erin"]);
+        w.run(12_000);
+        w.groups(&[&[0, 1, 2]]);
+        for i in [0, 3, 4] {
+            w.with(i, |r, cx| r.renew(cx)).unwrap();
+        }
+        w.run(20_000);
+        w.connect(3, 4);
+        w.run(wait);
+        w.groups(&[&[0, 1, 2, 3, 4]]);
+        w.run(15_000);
+        w.agree(&[0, 1, 2, 3, 4]);
+        let count = w.pcs[0].room.as_ref().unwrap().count();
+        w.run(80_000);
+        w.agree(&[0, 1, 2, 3, 4]);
+        assert_eq!(w.pcs[0].room.as_ref().unwrap().count(), count, "after {wait} ms the keys changed for nothing");
+    }
+}
+
 #[test]
 fn a_second_device_and_its_removal() {
     let mut w = World::room(&["Carol", "Bob"]);
