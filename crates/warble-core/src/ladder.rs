@@ -46,7 +46,8 @@ impl Node {
     /// Tells the others where this device is. Someone who was removed may still be linked, but doesn't learn it.
     pub fn say_where(&self, only: Option<&Hash>) {
         let w = Wire::Here { here: self.here(), open: self.ladder.open };
-        for l in self.net.links() {
+        // To someone who is called with old keys, this would be where the device is that they belonged to.
+        for l in self.net.links().into_iter().filter(|l| !l.is_former()) {
             let d = l.device();
             if only.is_none_or(|o| *o == d) && self.known.get(&d).is_some_and(|k| k.dial) {
                 l.send(pack(&w));

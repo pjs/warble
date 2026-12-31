@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::Pc;
-use warble_core::Cmd;
+use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_net::pretend::only_dht;
 use warble_sync::store::Store;
@@ -91,5 +91,14 @@ fn found_with_and_without_tags() {
     alice.until("he asks", |p| !p.rooms[&room].waiting.is_empty());
     alice.send(Cmd::LetIn { room, who: bob.id(), yes: true });
     bob.until("he is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready && r.members.len() == 2));
-    move_both(alice, bob, room, "back again");
+    let (mut alice, bob) = move_both(alice, bob, room, "back again");
+
+    // Alice takes a new recovery code while Bob is away. What he left for her is still for the device that she had before.
+    let (b, first) = (bob.off(), alice.id());
+    alice.send(Cmd::Words);
+    let code = alice.hear("24 words", |e| if let Event::Words(w) = e { Some(w.join(" ")) } else { None });
+    alice.send(Cmd::NewIdentity(common::secret(&code)));
+    alice.until("she is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != first && m.name == "Alice"));
+    let (alice, bob) = meet(alice.off(), b, room, "I have a new code");
+    move_both(alice, bob, room, "and now without the old one");
 }

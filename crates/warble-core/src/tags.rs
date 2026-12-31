@@ -54,6 +54,11 @@ impl Node {
         self.account.trace().finder.ties(d, &card.inbox, got, self.tags.known.contains(d))
     }
 
+    /// Whether another device has said that it has the tag from this one, back when this one was `me`.
+    pub fn gave_tag(&self, me: &Hash, d: &Hash) -> bool {
+        self.store.get(&known(me, &d.hex())).ok().flatten().unwrap_or(false)
+    }
+
     /// Whether this device leaves records for that one, and looks for its records. Nobody else gets a tag.
     fn looks_for(&self, d: &Hash) -> bool {
         self.known.get(d).is_some_and(|k| k.dial)

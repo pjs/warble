@@ -257,6 +257,12 @@ struct Pane<P> {
     /// It has no size, which is how a minimized window looks on Windows. Nothing says there that it is covered.
     flat: bool,
     shown: bool,
+    /// Whether it was in full screen at the last look.
+    #[cfg(target_os = "macos")]
+    full: bool,
+    /// It has to be drawn once more after the next time.
+    #[cfg(target_os = "macos")]
+    twice: bool,
     typing: bool,
     /// Where the system was told that the caret is, for the window of an input method.
     caret: Option<[f32; 4]>,
@@ -364,7 +370,32 @@ impl Blur {
     }
 }
 
-/// Makes the system's bar at the top as tall as Warble's own, so that its three buttons stand in the middle.
+/// Moves the system's three buttons to the height that Warble's own bar keeps for them, which counts from the top of the
+/// window. The system puts them back whenever it lays out its bar, such as when the window changes its size.
+#[cfg(target_os = "macos")]
+fn level_buttons(w: &Window, middle: f64) {
+    use objc2_app_kit::NSWindowButton;
+    let Ok(h) = w.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
+    // SAFETY: the view lives as long as its window, which is borrowed here.
+    let view = unsafe { h.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    // In full screen they belong to a bar that comes down from the top.
+    let Some(n) = view.window().filter(|_| w.fullscreen().is_none()) else { return };
+    for b in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+        let Some(b) = n.standardWindowButton(b) else { continue };
+        // SAFETY: it is only used here, while the window has it.
+        let Some(over) = (unsafe { b.superview() }) else { continue };
+        let at = b.convertRect_toView(b.bounds(), None);
+        let down = middle - (n.frame().size.height - at.origin.y - at.size.height / 2.0);
+        if down.abs() >= 0.5 {
+            let mut to = b.frame().origin;
+            to.y += if over.isFlipped() { down } else { -down };
+            b.setFrameOrigin(to);
+        }
+    }
+}
+
+/// Makes the system's bar at the top about as tall as Warble's own, so that its three buttons have room there.
 #[cfg(target_os = "macos")]
 fn tall_bar(w: &Window) {
     use objc2::MainThreadMarker;
@@ -1027,6 +1058,10 @@ impl<P: Program> Runner<P> {
             covered: false,
             flat: false,
             shown: false,
+            #[cfg(target_os = "macos")]
+            full: false,
+            #[cfg(target_os = "macos")]
+            twice: false,
             typing: false,
             caret: None,
             nudge: false,
@@ -1268,7 +1303,13 @@ impl<P: Program> Runner<P> {
         }
         p.ui.frame(now);
         #[cfg(target_os = "macos")]
-        hide_bar_when_full(&p.window);
+        {
+            hide_bar_when_full(&p.window);
+            // When the bar comes back, the system puts its buttons where it wants them, and they have to move once more.
+            if std::mem::take(&mut p.twice) {
+                p.draw_soon();
+            }
+        }
         let (Some(gpu), Some(Surface { on, config })) = (&mut self.gpu, &mut p.surface) else { return };
         if (config.width, config.height) != (px.width, px.height) {
             (config.width, config.height) = (px.width, px.height);
@@ -1276,6 +1317,11 @@ impl<P: Program> Runner<P> {
         }
         p.scene = Scene::new(scale);
         let holes = p.ui.draw(&mut p.scene, now);
+        #[cfg(target_os = "macos")]
+        // Their place has a width and no height, and neither of them while there is none.
+        if let Some(r) = p.ui.place_of("window-buttons").filter(|r| r.w > 0.0) {
+            level_buttons(&p.window, f64::from((r.y + r.h / 2.0) * zoom));
+        }
         use wgpu::CurrentSurfaceTexture as Got;
         let frame = match on.get_current_texture() {
             Got::Success(f) | Got::Suboptimal(f) => f,
@@ -1807,6 +1853,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             if !p.dropped.is_empty() {
                 self.program.files_dropped(name, std::mem::take(&mut p.dropped));
                 p.ui.stale = true;
+                p.draw_soon();
+            }
+            // A window that leaves full screen has its old size before it counts as back, and nothing else says that it is.
+            #[cfg(target_os = "macos")]
+            if p.full != p.window.fullscreen().is_some() {
+                (p.full, p.twice, p.ui.stale) = (!p.full, true, true);
                 p.draw_soon();
             }
         }

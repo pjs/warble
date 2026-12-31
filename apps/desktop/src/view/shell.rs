@@ -1042,7 +1042,7 @@ pub fn shell(a: &App) -> El<App> {
         )
     };
     // macOS draws its three buttons there.
-    let lights = mac.then(|| div("lights").css("width:81px"));
+    let lights = mac.then(|| div("lights").attr("id", "window-buttons").css("width:81px"));
     let lead = grip(div("lead")).cls_if(setup, "bare").kid(lights).kid(toggle).kid(word);
     let bare = setup || (a.view == View::App && &*a.cur == "home");
     let fill = setup || a.view != View::App || matches!(&*a.cur, "home" | "req");

@@ -3,6 +3,7 @@
 
 //! Doing what someone asks for, and how a room looks.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use warble_crypto::Hash;
@@ -16,7 +17,7 @@ use warble_sync::room::{Room, RoomError};
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
 use crate::node::{End, Leaves, Node, PAGE, Place, clock, cx};
-use crate::own::CODE_SAVED;
+use crate::own::{CODE_SAVED, FORMER};
 use crate::people::clean;
 use crate::wire::Want;
 use crate::{Fail, Res, files};
@@ -455,7 +456,7 @@ impl Node {
                 self.act(&id, Act::Device(Box::new(card.clone())))?;
             }
         }
-        self.note_former()?;
+        self.store.set(FORMER, &self.formers_with(false, |_| true))?;
         (self.account.address, self.account.card) = (secret, card);
         self.account.save(&self.store)?;
         self.again_soon();
@@ -514,6 +515,10 @@ impl Node {
             self.wake(&id)?;
         }
         let old_own = self.account.own;
+        // The other devices of this person may be in the hands of whoever made this necessary, and their bots may run there.
+        let mut bots: HashSet<Hash> = self.places.values().flat_map(|p| p.room.list().with_bots(&self.me.id)).collect();
+        bots.extend(self.bot_cards().iter().map(|c| c.person));
+        let former = self.formers_with(true, |k| k.person != self.me.id && !bots.contains(&k.person));
         // Either all of it happens or nothing does. With half of it, this person would be out of their own rooms.
         let done = self.store.together(|| {
             for (id, p) in &mut self.places {
@@ -536,7 +541,7 @@ impl Node {
                 self.store.set(&format!("copied {k}"), &(at, v))?;
             }
             self.store.set("me again", &mine)?;
-            self.store.unset(crate::own::FORMER)?;
+            self.store.set(FORMER, &former)?;
             Ok::<_, Fail>(self.store.set("begin again", &true)?)
         });
         if let Err(e) = done {
@@ -573,8 +578,7 @@ impl Node {
         // First of all the new key is kept. From here on the old one may go, also from this person's own list.
         self.store.together(|| {
             account.save(&self.store)?;
-            // Under the old address the others would look for the old key, too.
-            self.store.unset(crate::own::FORMER)?;
+            self.store.set(FORMER, &self.formers_with(true, |_| true))?;
             Ok::<_, Fail>(self.store.set("begin again", &true)?)
         })?;
         self.moved_on = true;
@@ -645,6 +649,9 @@ impl Node {
         }
         if let Err(e) = self.forget_ways_back() {
             tracing::warn!("old addresses stay for now: {e}");
+        }
+        if let Err(e) = self.tidy_formers() {
+            tracing::warn!("old keys stay for now: {e}");
         }
         // This device may have heard that it was removed, but not have got around to it.
         for id in self.places.keys().copied().collect::<Vec<_>>() {

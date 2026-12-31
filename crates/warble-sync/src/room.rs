@@ -348,6 +348,8 @@ const UNKNOWN: i64 = 10 * 60 * 1000;
 
 /// How long two changes for the same epoch count as a race.
 const RACE: i64 = 10_000;
+/// How long those who are here wait for someone who may have the keys of the room, before they go on with new ones.
+const KEYLESS: i64 = 60_000;
 /// How long the next device in line waits for the one before it.
 const TURN: i64 = 10_000;
 /// The most that a slow line adds to that when someone was removed.
@@ -470,6 +472,8 @@ pub struct Room {
     lost: bool,
     /// Since when nobody here has been in a half that won.
     stuck: Option<i64>,
+    /// Since when nobody here has had any keys of the room.
+    keyless: Option<i64>,
     /// Commits and welcomes that came before the changes they go with.
     early: Vec<(Hash, Commit)>,
     early_welcome: Option<(Line, Vec<u8>)>,
@@ -649,6 +653,7 @@ impl Room {
             wishes: vec![],
             lost: false,
             stuck: None,
+            keyless: None,
             early: vec![],
             early_welcome: None,
             due: None,
@@ -1977,6 +1982,7 @@ impl Room {
             }
         }
         self.unstick(cx)?;
+        self.start_if_nobody_can(cx)?;
         if self.have_due.is_none_or(|t| t <= now) {
             // Every now and then, in case something got lost on the way.
             let first = self.have_due.is_none();
@@ -2561,6 +2567,38 @@ impl Room {
         Ok(())
     }
 
+    /// Someone who goes on with new keys of their own waits for the others to let them in. If the last of those left or
+    /// starts over as well, nobody has the keys of the room any more, and everyone would wait forever. Then one of those
+    /// who are here begins with new ones. If someone who is away still has the old ones, the room has split, and mends as
+    /// soon as they are back.
+    fn start_if_nobody_can(&mut self, cx: Cx) -> Result<()> {
+        let list = self.list().clone();
+        let rank = |d: &Hash| list.owner_of(d).and_then(|w| list.role(w)).map(|r| (std::cmp::Reverse(r), *d));
+        let me = rank(&cx.me.device).filter(|_| !self.is_in() && !self.lost && !self.has_moved());
+        let here: Vec<_> = self.peers.iter().filter(|(d, _)| list.device(d).is_some()).collect();
+        let hello = |p: &Peer, what: fn(&Hello) -> bool| p.hello.as_ref().is_some_and(what);
+        let (Some(me), false) = (me, here.iter().any(|(_, p)| hello(p, |h| !h.line.is_empty()))) else {
+            self.keyless = None;
+            return Ok(());
+        };
+        let none = here.iter().filter(|(_, p)| hello(p, |h| h.was.is_empty())).count();
+        let all = none + 1 == list.devices().count();
+        if none == 0 && !all {
+            // Whoever comes next may have the keys, and until then nobody is here to talk to.
+            self.keyless = None;
+            return Ok(());
+        }
+        let ahead = here.iter().filter(|(d, _)| rank(d).is_some_and(|r| r < me)).count() as i64;
+        // Over a slow line, it can take a while until someone says whether they have the keys.
+        let wait = if all { 3000 } else { KEYLESS + 3 * self.slowest(cx) } + ahead * TURN;
+        if cx.tick - *self.keyless.get_or_insert(cx.tick) >= wait {
+            tracing::info!("room {}: nobody here has its keys, so it goes on with new ones", self.id.short());
+            self.keyless = None;
+            self.start_over(cx, true)?;
+        }
+        Ok(())
+    }
+
     // ---- step 3: the messages ----
 
     /// Reads a message for everyone. Gives back whether to pass it on.
@@ -2878,15 +2916,16 @@ impl Room {
     /// Lets go of the room's keys, for a device that goes on under a new name. Another device welcomes it again, or it
     /// starts over by itself if it is the only one there.
     pub fn begin_again(&mut self, cx: Cx) -> Result<()> {
-        self.awake(|r| r.start_over(cx))
+        let alone = self.list().devices().all(|(d, _)| *d == cx.me.device) && self.is_member(cx.me);
+        self.awake(|r| r.start_over(cx, alone))
     }
 
-    fn start_over(&mut self, cx: Cx) -> Result<()> {
-        let alone = self.list().devices().all(|(d, _)| *d == cx.me.device) && self.is_member(cx.me);
+    /// Lets go of the room's keys, and makes new ones if nobody else has any.
+    fn start_over(&mut self, cx: Cx, new: bool) -> Result<()> {
         // All of it or nothing, or the room could be left without keys and with nobody to ask for new ones.
         let group = cx.store.together(|| {
             cx.store.clear_group(self.n)?;
-            if !alone {
+            if !new {
                 return Ok::<_, RoomError>(None);
             }
             let mut g = Group::create(&cx.me.member, &self.id.0, Some(&self.list().fingerprint()))?;
