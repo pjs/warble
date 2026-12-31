@@ -3,7 +3,7 @@
 
 //! Encodes what is captured, at up to three sizes, each only while someone watches it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use fast_image_resize::Resizer;
 use warble_voice::{Kind, Sender as Voice, Sort, UNIT};
 
-use crate::code::{Encode, H264, Plan, Plays, best, broke, encoder, has_card, rate};
+use crate::code::{Encode, H264, Made, Plan, Plays, best, broke, encoder, has_card, rate};
 use crate::picture::{Slot, Took, fit};
 use crate::{Picture, Res, Shot, say};
 
@@ -280,13 +280,59 @@ struct Maker {
     encoder: fn(Plan, Plays, bool) -> Res<Box<dyn Encode>>,
 }
 
+/// Sends the frames of one encoder.
+struct Way {
+    line: Arc<dyn Line>,
+    codec: u8,
+    size: (u16, u16),
+    /// The number of the next frame.
+    seq: Arc<AtomicU32>,
+    /// Who gets them: one bit for each level.
+    levels: AtomicU8,
+    /// Whether any went out.
+    sent: AtomicBool,
+    /// One that had to stand by itself didn't come, so it has to be asked for again.
+    again: AtomicBool,
+    /// Nothing is of any use before one that stands by itself.
+    waits: AtomicBool,
+}
+
+impl Way {
+    /// Takes what became of a picture. `whole` says that it had to stand by itself.
+    fn take(&self, at: u32, whole: bool, made: Option<Made>) {
+        if whole && !made.as_ref().is_some_and(|m| m.0) {
+            self.waits.store(true, Relaxed);
+            self.again.store(true, Relaxed);
+        }
+        if let Some(m) = made {
+            self.send(at, m);
+        }
+    }
+
+    fn send(&self, at: u32, (key, data): Made) {
+        if self.waits.load(Relaxed) && !key {
+            return;
+        }
+        self.waits.store(false, Relaxed);
+        let seq = self.seq.fetch_add(1, Relaxed);
+        let levels = self.levels.load(Relaxed);
+        for level in (0..3).filter(|n| levels & 1 << n != 0) {
+            self.line.send(Packet { level, seq, key, codec: self.codec, size: self.size, at, data: data.clone() });
+        }
+        self.sent.store(true, Relaxed);
+    }
+}
+
 struct Size {
     plan: Plan,
     enc: Option<Box<dyn Encode>>,
+    way: Option<Arc<Way>>,
+    /// The encoder sends its frames by itself, once they are done.
+    by_itself: bool,
     /// The format that was best when the encoder was made. It may have come out as another one.
     meant: u8,
     small: Picture,
-    seq: u32,
+    seq: Arc<AtomicU32>,
     due: Instant,
     /// The last picture was taken when this one was already encoded.
     seen: u64,
@@ -415,13 +461,16 @@ impl Work {
             return;
         }
         self.made_for = Some((quality, from, fast));
-        let old: Vec<u32> = self.levels.iter().map(|l| l.seq).collect();
+        // The old encoders may still send something, so they go on counting together.
+        let old: Vec<_> = self.levels.iter().map(|l| l.seq.clone()).collect();
         let size = |(i, plan): (usize, Plan)| Size {
             plan,
             enc: None,
+            way: None,
+            by_itself: false,
             meant: H264,
             small: Picture::default(),
-            seq: old.get(i).copied().unwrap_or_else(|| first(200)),
+            seq: old.get(i).cloned().unwrap_or_else(|| Arc::new(AtomicU32::new(first(200)))),
             due: Instant::now(),
             seen: 0,
             key: true,
@@ -473,7 +522,21 @@ impl Work {
             if l.enc.is_none() {
                 l.due = now;
             }
-            if now + Duration::from_millis(1) < l.due || !(l.key || l.seen != shots || settle) {
+            if let Some(w) = &l.way {
+                l.key |= w.again.swap(false, Relaxed);
+                if w.sent.swap(false, Relaxed) {
+                    l.failed = 0;
+                }
+            }
+            if now + Duration::from_millis(1) < l.due {
+                continue;
+            }
+            if !(l.key || l.seen != shots || settle) {
+                // The last picture may still be in there, and no other one pushes it out.
+                if let Some(Err(e)) = l.enc.as_mut().map(|e| e.finish()) {
+                    tracing::info!("the last picture didn't come: {e}");
+                    (l.enc, l.failed) = (None, l.failed + 1);
+                }
                 continue;
             }
             let step = Duration::from_secs(1) / slower(l.plan.fps, self.slow);
@@ -492,12 +555,27 @@ impl Work {
             };
             if l.enc.is_none() {
                 l.meant = (self.maker.best)(plays);
-                let e = (self.maker.encoder)(l.plan, plays, l.failed > 0)?;
+                let mut e = (self.maker.encoder)(l.plan, plays, l.failed > 0)?;
                 tracing::info!("{} makes {:?}", e.name(), l.plan);
-                l.enc = Some(e);
+                let way = Arc::new(Way {
+                    line: self.line.clone(),
+                    codec: e.codec(),
+                    size: (p.width as u16, p.height as u16),
+                    seq: l.seq.clone(),
+                    levels: AtomicU8::new(0),
+                    sent: AtomicBool::new(false),
+                    again: AtomicBool::new(false),
+                    waits: AtomicBool::new(true),
+                });
+                let to = way.clone();
+                l.by_itself = e.hand_over(Box::new(move |at, whole, made| to.take(at, whole, made)));
+                (l.enc, l.way) = (Some(e), Some(way));
                 anew = true;
             }
-            let Some(e) = &mut l.enc else { continue };
+            let (Some(e), Some(way)) = (&mut l.enc, &l.way) else { continue };
+            // The levels that this picture has no size for get the same one.
+            let levels = (i..3).filter(|n| asked[*n].on && (*n == i || i + 1 == count)).fold(0, |all, n| all | 1 << n);
+            way.levels.store(levels, Relaxed);
             let at = (now - self.began).as_millis() as u32;
             let codec = e.codec();
             let made = match e.encode(p, l.key, at) {
@@ -518,16 +596,11 @@ impl Work {
                     continue;
                 }
             };
-            let Some((key, data)) = made else { continue };
-            l.key &= !key;
-            l.failed = 0;
-            let size = (p.width as u16, p.height as u16);
-            // The levels that this picture has no size for get the same one.
-            for level in (i..3).filter(|n| asked[*n].on && (*n == i || i + 1 == count)) {
-                let p = Packet { level: level as u8, seq: l.seq, key, codec, size, at, data: data.clone() };
-                self.line.send(p);
-            }
-            l.seq += 1;
+            // One that stands by itself is on its way then, or it says that there is none.
+            l.key &= !l.by_itself;
+            let Some(made) = made else { continue };
+            l.key &= !made.0;
+            way.send(at, made);
         }
         if anew {
             self.tell();
@@ -658,7 +731,7 @@ mod tests {
     use super::*;
     use crate::Player;
     use crate::av1::ball;
-    use crate::code::{AV1, Decode, Decoder, Made, PLAYS_AV1, drawn};
+    use crate::code::{AV1, Decode, Decoder, Later, PLAYS_AV1, drawn};
 
     #[test]
     fn plans_fit_the_screen() {
@@ -854,6 +927,66 @@ mod tests {
         fn name(&self) -> &'static str {
             "A ball"
         }
+    }
+
+    /// An encoder that takes longer for a picture than there is until the next one, but works at several at a time.
+    struct Slow(Option<std::sync::mpsc::Sender<(Instant, u32, bool)>>, Arc<AtomicU32>);
+
+    impl Encode for Slow {
+        fn encode(&mut self, _: &Picture, key: bool, at: u32) -> Res<Option<Made>> {
+            self.1.fetch_add(1, Relaxed);
+            let _ = self.0.as_ref().ok_or("nobody takes it")?.send((Instant::now(), at, key));
+            Ok(None)
+        }
+        fn hand_over(&mut self, to: Later) -> bool {
+            let (tx, rx) = channel::<(Instant, u32, bool)>();
+            let left = self.1.clone();
+            std::thread::spawn(move || {
+                let mut first = true;
+                for (t, at, key) in rx {
+                    std::thread::sleep((t + Duration::from_millis(25)).saturating_duration_since(Instant::now()));
+                    // It leaves out the very first one.
+                    to(at, key, (!std::mem::take(&mut first)).then(|| (key, at.to_be_bytes().to_vec())));
+                    left.fetch_sub(1, Relaxed);
+                }
+            });
+            self.0 = Some(tx);
+            true
+        }
+        fn finish(&mut self) -> Res<()> {
+            while self.1.load(Relaxed) > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+        fn rate(&mut self, _: u32) {}
+        fn name(&self) -> &'static str {
+            "A slow one"
+        }
+    }
+
+    #[test]
+    fn it_does_not_wait_for_a_card() {
+        let card = Maker { best: |_| H264, encoder: |_, _, _| Ok(Box::new(Slow(None, Arc::default()))) };
+        let line = Arc::new(Pretend::default());
+        let slot = Arc::new(Slot::default());
+        let (tx, rx) = channel();
+        let _share = Share::with(slot.clone(), true, Quality::Auto, line.clone(), tx, card).unwrap();
+        line.watched.lock().unwrap()[0] = Asked { on: true, key: true, plays: 0 };
+        for t in 0..90 {
+            slot.put(|s| *s = drawn(320, 180, t));
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        std::thread::sleep(SETTLE + Duration::from_millis(200));
+        let sent = std::mem::take(&mut *line.sent.lock().unwrap());
+        assert!(sent.len() > 40, "{}", sent.len());
+        assert!(sent.windows(2).all(|p| p[1].seq == p[0].seq + 1 && p[1].at > p[0].at), "they are in order");
+        assert!(sent.iter().all(|p| p.data == p.at.to_be_bytes()), "each has its own time");
+        assert_eq!(sent.iter().filter(|p| p.key).count(), 1, "the one that was left out is asked for again, once");
+        assert!(sent[0].key);
+        let fps: Vec<u32> =
+            rx.try_iter().filter_map(|n| if let News::Sizes(l) = n { Some(l[0].2) } else { None }).collect();
+        assert_eq!(fps, [60], "it never makes fewer of them");
     }
 
     #[test]

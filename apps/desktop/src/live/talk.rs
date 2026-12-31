@@ -184,8 +184,8 @@ impl Live {
                     a.toast(t!("Your mic works again")).icon = Some("mic");
                 }
             }
-            News::Fails(true) if a.voice.is_some() || a.call.is_some() => a.no_device(true),
-            News::Fails(_) => a.toasts.retain(|t| t.icon != Some("headphone-off")),
+            News::Fails { mic, yes: true } if a.voice.is_some() || a.call.is_some() => a.device_fails(mic),
+            News::Fails { .. } => a.toasts.retain(|t| t.icon != Some("headphone-off")),
             News::TalksMuted(yes) => {
                 a.talking_muted = yes && a.mute && !a.deaf && (a.voice.is_some() || a.call.is_some());
                 // Once is enough until they are muted anew.

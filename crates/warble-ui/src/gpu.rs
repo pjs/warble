@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use wgpu::util::DeviceExt;
 
@@ -15,7 +16,9 @@ use crate::svg::Svgs;
 use crate::text::Text;
 
 const ATLAS: u32 = 2048;
+/// What isn't drawn any more goes after so many frames, or after a while if there are hardly any.
 const UNUSED: u32 = 240;
+const STALE: Duration = Duration::from_secs(20);
 
 /// Drawings packed into one texture, row by row.
 struct Atlas {
@@ -101,6 +104,7 @@ struct Held {
     planes: Vec<wgpu::Texture>,
     serial: u64,
     used: u32,
+    seen: Instant,
 }
 
 /// The graphics card, shared by all windows.
@@ -122,6 +126,7 @@ pub struct Gpu {
     blank: wgpu::BindGroup,
     svgs: Svgs,
     frame: u32,
+    swept: Instant,
     lost: Arc<AtomicBool>,
 }
 
@@ -265,6 +270,7 @@ impl Gpu {
             blank,
             svgs: Svgs::default(),
             frame: 0,
+            swept: Instant::now(),
             lost,
         })
     }
@@ -404,7 +410,7 @@ impl Gpu {
             Source::Atlas => {}
             Source::Picture(p, [w, h]) => {
                 if let Some(held) = self.pictures.get_mut(&key) {
-                    held.used = frame;
+                    (held.used, held.seen) = (frame, Instant::now());
                     return Some(key);
                 }
                 let (w, h, data) = match p {
@@ -437,14 +443,15 @@ impl Gpu {
                 let t = texture(&self.device, w, h, wgpu::TextureFormat::Rgba8Unorm);
                 write(&self.queue, &t, (0, 0), (w, h), &data, w * 4);
                 let group = group(&self.device, &self.planes_layout, &[&t, &t, &t]);
-                self.pictures.insert(key.clone(), Held { group, planes: vec![t], serial: 0, used: frame });
+                self.pictures
+                    .insert(key.clone(), Held { group, planes: vec![t], serial: 0, used: frame, seen: Instant::now() });
             }
             Source::Video(v) => {
                 let serial = v.serial();
                 if let Some(held) = self.pictures.get_mut(&key)
                     && held.serial == serial
                 {
-                    held.used = frame;
+                    (held.used, held.seen) = (frame, Instant::now());
                     return Some(key);
                 }
                 let f = v.frame()?;
@@ -465,11 +472,11 @@ impl Gpu {
             let planes: Vec<_> =
                 sizes.iter().map(|(w, h)| texture(&self.device, *w, *h, wgpu::TextureFormat::R8Unorm)).collect();
             let group = group(&self.device, &self.planes_layout, &[&planes[0], &planes[1], &planes[2]]);
-            self.pictures.insert(key.clone(), Held { group, planes, serial, used: self.frame });
+            self.pictures.insert(key.clone(), Held { group, planes, serial, used: self.frame, seen: Instant::now() });
         }
         let Some(held) = self.pictures.get_mut(&key) else { return };
         held.serial = serial;
-        held.used = self.frame;
+        (held.used, held.seen) = (self.frame, Instant::now());
         for i in 0..3 {
             let (w, h) = sizes[i];
             if f.planes[i].len() >= (f.strides[i] * (h - 1) + w) as usize {
@@ -548,8 +555,9 @@ impl Gpu {
         }
         self.queue.submit([encoder.finish()]);
         let now = self.frame;
-        if now % 60 == 0 {
-            self.pictures.retain(|_, h| h.used + UNUSED > now);
+        if now % 60 == 0 || self.swept.elapsed() >= STALE {
+            self.swept = Instant::now();
+            self.pictures.retain(|_, h| h.used == now || h.used + UNUSED > now && h.seen.elapsed() < STALE);
         }
     }
 

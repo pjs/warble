@@ -3,11 +3,12 @@
 
 //! Everything about one person, and the lists of people.
 
+use warble_sync::plain::plain;
 use warble_ui::{Cx, El, Key, On};
 
 use super::art::{Look, face_with, ic};
 use super::bots;
-use super::parts::{btn, btn_i, ib_s, kbd, slide, sw};
+use super::parts::{btn, btn_i, hidden, ib_s, kbd, slide, sw};
 use super::tags::{button, div, input, p as para, span};
 use crate::app::{App, Item, Net, Open, Popup, dm};
 use crate::dialog::Dlg;
@@ -144,18 +145,21 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
         behind: Some("var(--pop)"),
         ..Look::default()
     };
-    let top = div("row").css("gap:12px;padding:9px 8px 10px").kid(face_with(a, u, look)).kid(
-        div("f1")
-            .kid(
-                div("row b6")
-                    .css("gap:5px;font-size:15px")
-                    .kid(span("el").kid(name))
-                    .kid(p.verified.then(|| span("okt").tip(t!("Verified")).kid(ic("shield-check", 16.0))))
-                    .kid(mark)
-                    .kid(bot_tag(a, u, false)),
-            )
-            .kid(div("xs t3 el").kid(status)),
-    );
+    let top =
+        div("row").css("gap:12px;padding:9px 8px 10px").kid(face_with(a, u, look)).kid(
+            div("f1")
+                .kid(
+                    div("row b6")
+                        .css("gap:5px;font-size:15px")
+                        .kid(span("el").kid(name))
+                        .kid(p.verified.then(|| {
+                            span("okt").tip(t!("Verified")).label(t!("Verified")).kid(ic("shield-check", 16.0))
+                        }))
+                        .kid(mark)
+                        .kid(bot_tag(a, u, false)),
+                )
+                .kid(div("xs t3 el").kid(status)),
+        );
     let mut e = div("").kid(top);
 
     if me {
@@ -335,7 +339,7 @@ pub fn room_items(a: &App, id: &Id) -> Vec<Item> {
     })
     .collect();
     let (i1, i2, i3, i4, i5, i6) = (i(), i(), i(), i(), i(), i());
-    let quiet = r.notify == Notify::Nothing;
+    let quiet = r.muted;
     out.extend([
         Item::new(t!("New side room"))
             .icon("corner-down-right")
@@ -364,13 +368,11 @@ const LONG: usize = 15;
 /// role. People first, whoever is around on top, then bots.
 pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
-    let want = find.trim().to_lowercase();
+    let want = plain(find.trim());
     let mut all: Vec<&(Id, Role)> = r
         .members
         .iter()
-        .filter(|(u, _)| {
-            want.is_empty() || format!(" {}", a.name_in(u, room).to_lowercase()).contains(&format!(" {want}"))
-        })
+        .filter(|(u, _)| want.is_empty() || format!(" {}", plain(&a.name_in(u, room))).contains(&format!(" {want}")))
         .collect();
     all.sort_by_key(|(u, _)| (a.is_bot(u), !a.up(u)));
     let bots_from = all.iter().position(|(u, _)| a.is_bot(u)).unwrap_or(all.len());
@@ -401,6 +403,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
                 Look { size: 24.0, room, presence: true, behind: Some("var(--pop)"), ..Look::default() },
             ))
             .kid(span("el mn").kid(a.name_in(u, room)).kid(me.then(|| span("t3").kid(format!(" {}", t!("(you)"))))))
+            .kid((up && p.bot.is_none()).then(|| hidden(t!("Online"))))
             .kid(span("el nt").kid(doing))
             .kid(role.map(|l| span("me").kid(l)))
             .click(move |a, c| open_person(a, c, &u1, Some(&r1), Open::default()))

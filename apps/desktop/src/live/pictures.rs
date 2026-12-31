@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use warble_core::Reader;
 use warble_media::{Fail, Image, Opener, Source, What};
@@ -60,10 +61,16 @@ type Job = Box<dyn FnOnce(&Opener) + Send>;
 
 /// The decoded pictures take no more memory than this, unless they are all on the screen.
 const MOST: usize = 256 << 20;
+/// Those that haven't been on the screen for a minute take no more than this.
+const IDLE: usize = 64 << 20;
 
 pub struct Pictures {
     all: HashMap<Key, Slot>,
     turn: u64,
+    /// The turn a minute ago.
+    old: u64,
+    /// When the window was last drawn after a few seconds, the turn before that, and the one before the time before.
+    drawn: (Instant, u64, u64),
     jobs: mpsc::Sender<Job>,
     wake: Waker<Wake>,
     dir: PathBuf,
@@ -125,6 +132,24 @@ fn weight(p: &Picture) -> usize {
     }
 }
 
+/// Which of these pictures go, if they take more than `most`. Each comes with its last turn and how large it is.
+fn too_much<K: Eq + std::hash::Hash>(mut all: Vec<(u64, usize, K)>, most: usize, until: u64) -> HashSet<K> {
+    let mut sum: usize = all.iter().map(|(_, b, _)| b).sum();
+    let mut gone = HashSet::new();
+    if sum <= most {
+        return gone;
+    }
+    all.sort_by_key(|(u, ..)| *u);
+    for (used, b, k) in all {
+        if sum <= most / 2 || used > until {
+            break;
+        }
+        sum -= b;
+        gone.insert(k);
+    }
+    gone
+}
+
 impl Pictures {
     pub fn new(dir: PathBuf, opener: Opener, wake: Waker<Wake>) -> Self {
         let (jobs, todo) = mpsc::channel::<Job>();
@@ -139,7 +164,17 @@ impl Pictures {
                 }
             });
         }
-        Self { all: HashMap::new(), turn: 0, jobs, wake, dir, opener, off: false }
+        Self {
+            all: HashMap::new(),
+            turn: 0,
+            old: 0,
+            drawn: (Instant::now(), 0, 0),
+            jobs,
+            wake,
+            dir,
+            opener,
+            off: false,
+        }
     }
 
     /// Does something with the helper on a thread that may wait for it.
@@ -148,6 +183,9 @@ impl Pictures {
     }
 
     fn find(&mut self, k: &Key, still: bool) -> Option<Option<Picture>> {
+        if self.drawn.0.elapsed() > Duration::from_secs(5) {
+            self.drawn = (Instant::now(), self.turn, self.drawn.1);
+        }
         self.turn += 1;
         match self.all.get_mut(k)? {
             Slot::There { of, first, used, .. } => {
@@ -237,32 +275,24 @@ impl Pictures {
             }
         };
         self.all.insert(k, slot);
+        // Never what is on the screen, or it would be opened again and again.
+        self.fit(MOST, self.drawn.2);
         true
     }
 
-    /// Lets go of what hasn't been shown for the longest time.
+    /// Once a minute: lets go of most of what isn't shown any more.
     pub fn sweep(&mut self) {
-        let mut all: Vec<(u64, usize, Key)> = self
-            .all
-            .iter()
-            .filter_map(|(k, s)| match s {
-                Slot::There { bytes, used, .. } => Some((*used, *bytes, k.clone())),
-                _ => None,
-            })
-            .collect();
-        let mut sum: usize = all.iter().map(|(_, b, _)| b).sum();
-        if sum <= MOST {
-            return;
-        }
-        all.sort_by_key(|(u, ..)| *u);
-        let mut gone = HashSet::new();
-        for (_, b, k) in all {
-            if sum <= MOST / 2 {
-                break;
-            }
-            sum -= b;
-            gone.insert(k);
-        }
+        let shown = std::mem::replace(&mut self.old, self.turn);
+        self.fit(IDLE, shown);
+    }
+
+    /// Lets go of what hasn't been shown for the longest time, if there is too much. What was shown after a turn stays.
+    fn fit(&mut self, most: usize, until: u64) {
+        let all = self.all.iter().filter_map(|(k, s)| match s {
+            Slot::There { bytes, used, .. } => Some((*used, *bytes, k.clone())),
+            _ => None,
+        });
+        let gone = too_much(all.collect(), most, until);
         self.all.retain(|k, _| !gone.contains(k));
     }
 
@@ -281,5 +311,24 @@ impl Pictures {
             Err(Fail::Gone) => None,
             r => Some(r.unwrap_or_default()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_that_nobody_sees_go() {
+        let all = || (0..10).map(|n| (n, 10, n)).collect::<Vec<_>>();
+        let gone = |most, until| {
+            let mut l: Vec<u64> = too_much(all(), most, until).into_iter().collect();
+            l.sort_unstable();
+            l
+        };
+        assert!(gone(100, u64::MAX).is_empty());
+        assert_eq!(gone(90, u64::MAX), [0, 1, 2, 3, 4, 5]);
+        // What was on the screen a moment ago stays, also if that is a lot.
+        assert_eq!(gone(20, 3), [0, 1, 2, 3]);
     }
 }

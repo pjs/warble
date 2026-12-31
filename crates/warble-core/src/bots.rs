@@ -179,6 +179,8 @@ pub struct Bots {
     /// The devices of the bots that run in this app.
     beside: HashSet<Hash>,
     running: HashMap<String, Core>,
+    /// Those that were told to stop and still have their database open, and what to do once it is closed.
+    closing: HashMap<String, Vec<Do>>,
     states: HashMap<String, State>,
     found: Vec<(String, PathBuf, Result<Toml, String>)>,
     looked: Option<Instant>,
@@ -217,6 +219,22 @@ fn yes_name(p: &Hash) -> String {
 fn gone_name(p: &Hash) -> String {
     format!("bot gone/{}", p.hex())
 }
+
+/// Set for a bot that got another name while it was away.
+fn renamed(p: &Hash) -> String {
+    format!("bot renamed {}", p.hex())
+}
+
+/// How the keys of the bots' databases are called here, with the bot's own folder after it.
+const KEY: &str = "bot key ";
+
+/// What the name of the place is kept under where a bot keeps its things.
+fn place_name(id: &str) -> String {
+    format!("bot place {id}")
+}
+
+/// How the folders begin that are only there until everything in them is deleted. No bot's own does.
+const GONE: &str = ".gone-";
 
 /// The name of a folder that goes with a bot's name.
 pub fn slug(name: &str) -> String {
@@ -269,16 +287,30 @@ impl Node {
     }
 
     pub fn bot_command(&mut self, d: Do) -> Res {
+        let starts = if let Do::On { id, on: true } | Do::Start { id, .. } = &d { Some(id.clone()) } else { None };
         let r = self.do_for_bots(d);
         if r.is_err() {
             // The app may already show what didn't work out.
             self.bots.shown.clear();
+        }
+        // What is wrong with its description is told in any case, for as long as it is.
+        if let Some(id) = starts.filter(|id| self.bots.found.iter().any(|f| f.0 == *id && f.2.is_ok())) {
+            self.bots.states.entry(id).or_default().broken = r.as_ref().err().map(ToString::to_string);
         }
         self.show_bots();
         r
     }
 
     fn do_for_bots(&mut self, d: Do) -> Res {
+        let id = match &d {
+            Do::On { id, .. } | Do::Start { id, .. } | Do::Rooms { id, .. } | Do::Name { id, .. } => Some(id),
+            Do::Remove(id) | Do::Restart(id) => Some(id),
+            _ => None,
+        };
+        if let Some(next) = id.and_then(|id| self.bots.closing.get_mut(id)) {
+            next.push(d);
+            return Ok(());
+        }
         match d {
             Do::List => self.look_for_bots(),
             Do::New { name, language } => {
@@ -300,7 +332,12 @@ impl Node {
                 let mut r = self.made_bot(&id)?;
                 r.name.clone_from(&name);
                 self.keep(&record_name(&r.person.id()), Some(&r))?;
-                self.to_bot(&r, Far::Name(name));
+                let here = r.folder.as_ref().is_some_and(|f| f.0 == self.me.device);
+                if here && !self.bots.running.contains_key(&id) || self.net.link(&r.device.what.id()).is_none() {
+                    self.store.set(&renamed(&r.person.id()), &true)?;
+                } else {
+                    self.to_bot(&r, Far::Name(name));
+                }
             }
             Do::Remove(id) => self.remove_bot(&id)?,
             Do::Restart(id) => {
@@ -348,7 +385,6 @@ impl Node {
         self.bots.found = found;
     }
 
-    /// Makes the keys of a bot that runs beside its owner. Its own folder holds everything about it.
     /// The bot of a folder, which gets its keys the first time something is done with it.
     fn made_bot(&mut self, id: &str) -> Res<Record> {
         if let Some(r) = self.record(id) {
@@ -374,9 +410,14 @@ impl Node {
         Some(Profile { name: r.name, face: toml.map_or(Icon::Letter, Toml::face), nick: false })
     }
 
-    /// A new bot, and its word that it belongs to this person.
+    /// A new bot that runs beside its owner, and its word that it belongs to this person. Its own folder holds everything
+    /// about it.
     fn make_bot(&self, id: &str, name: &str) -> Res<(Record, Signature)> {
         let secrets = self.secrets()?;
+        self.clear_bot(id)?;
+        if self.store.get::<[u8; 32]>(&format!("{KEY}{id}"))?.is_none() {
+            self.store.set(&place_name(id), &format!("{}-{}", slug(id), Hash(random()).short()))?;
+        }
         let (dir, key) = self.bot_place(id)?;
         std::fs::create_dir_all(crate::files::folder(&dir))?;
         let store = Store::open(&dir.join("warble.db"), &key)?;
@@ -400,9 +441,36 @@ impl Node {
         Ok((Record { person, card, device: a.card.clone(), name, folder, machine }, yes))
     }
 
-    /// Where a bot of this app keeps its things, and the key of its database.
+    /// Deletes what a bot kept that was removed.
+    fn clear_bot(&self, id: &str) -> Res {
+        let dir = self.bot_dir(id)?;
+        let kept = self.store.all::<[u8; 32]>(KEY)?;
+        let mut kept = kept.iter().filter_map(|(n, _)| n.strip_prefix(KEY));
+        // Another bot may have the same place.
+        if kept.any(|k| k == id || self.bot_dir(k).is_ok_and(|d| d == dir)) || !dir.exists() {
+            return Ok(());
+        }
+        // Its place is free at once, however long the rest takes.
+        let gone = dir.with_file_name(format!("{GONE}{}", Hash(random()).short()));
+        std::fs::rename(&dir, &gone)?;
+        self.store.unset(&place_name(id))?;
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = std::fs::remove_dir_all(&gone) {
+                tracing::warn!("what a removed bot kept is still there: {e}");
+            }
+        });
+        Ok(())
+    }
+
+    /// Where a bot of this app keeps its things. The older ones only have their name for that, which others can share.
+    fn bot_dir(&self, id: &str) -> Res<PathBuf> {
+        let at = self.store.get::<String>(&place_name(id))?.unwrap_or_else(|| slug(id));
+        Ok(self.dir.join("bots").join(at))
+    }
+
+    /// That, and the key of its database.
     fn bot_place(&self, id: &str) -> Res<(PathBuf, [u8; 32])> {
-        let name = format!("bot key {id}");
+        let name = format!("{KEY}{id}");
         let key = match self.store.get(&name)? {
             Some(k) => k,
             None => {
@@ -411,7 +479,7 @@ impl Node {
                 k
             }
         };
-        Ok((self.dir.join("bots").join(slug(id)), key))
+        Ok((self.bot_dir(id)?, key))
     }
 
     fn turn_bot(&mut self, id: &str, on: bool) -> Res {
@@ -426,11 +494,34 @@ impl Node {
         self.store.set(&format!("bot on {id}"), &on)?;
         if on {
             self.start_bot(id)?;
-        } else if let Some(c) = self.bots.running.remove(id) {
-            c.send(Cmd::Stop);
+        } else {
+            self.stop_bot(id);
         }
         self.bots.states.entry(id.to_owned()).or_default().on = on;
         Ok(())
+    }
+
+    fn stop_bot(&mut self, id: &str) {
+        if let Some(c) = self.bots.running.remove(id) {
+            c.send(Cmd::Stop);
+            self.bots.closing.insert(id.to_owned(), vec![]);
+        }
+    }
+
+    /// A bot beside its owner has stopped, and its database is closed.
+    fn bot_closed(&mut self, id: &str) {
+        self.bots.running.remove(id);
+        if let Some(next) = self.bots.closing.remove(id) {
+            if let Err(e) = self.clear_bot(id) {
+                tracing::warn!("what a removed bot kept is still there: {e}");
+            }
+            for d in next {
+                if let Err(e) = self.bot_command(d) {
+                    self.tell(Event::Refused(e.to_string()));
+                }
+            }
+        }
+        self.show_bots();
     }
 
     fn start_bot(&mut self, id: &str) -> Res {
@@ -457,16 +548,16 @@ impl Node {
         let (jobs, id2) = (self.jobs.clone(), id.to_owned());
         tokio::spawn(async move {
             while let Some(e) = events.recv().await {
-                let id = id2.clone();
                 match e {
-                    Event::Bots(Tell::Log(line)) => jobs.run(move |n| n.bot_said(&id, line)),
-                    Event::Stopped => jobs.run(move |n| {
-                        n.bots.running.remove(&id);
-                        n.show_bots();
-                    }),
+                    Event::Bots(Tell::Log(line)) => {
+                        let id = id2.clone();
+                        jobs.run(move |n| n.bot_said(&id, line));
+                    }
+                    Event::Stopped => break,
                     _ => {}
                 }
             }
+            jobs.run(move |n| n.bot_closed(&id2));
         });
         self.bots.running.insert(id.to_owned(), core);
         self.bots.states.entry(id.to_owned()).or_default().on = true;
@@ -486,6 +577,16 @@ impl Node {
             return;
         }
         self.look_for_bots();
+        // Warble may have been closed before all of a removed bot was deleted.
+        for id in self.bots.found.iter().map(|f| f.0.clone()).collect::<Vec<_>>() {
+            if let Err(e) = self.clear_bot(&id) {
+                tracing::warn!("what a removed bot kept is still there: {e}");
+            }
+        }
+        let old = std::fs::read_dir(self.dir.join("bots")).into_iter().flatten().flatten();
+        let old: Vec<PathBuf> =
+            old.filter(|e| e.file_name().to_string_lossy().starts_with(GONE)).map(|e| e.path()).collect();
+        tokio::task::spawn_blocking(move || old.iter().for_each(|d| drop(std::fs::remove_dir_all(d))));
         for r in self.records() {
             let id = r.id(&self.me.device);
             let here = r.folder.as_ref().is_some_and(|f| f.0 == self.me.device);
@@ -499,13 +600,16 @@ impl Node {
         self.show_bots();
     }
 
-    pub async fn stop_bots(&mut self) {
+    /// Stops all bots. What comes back is done once they have said goodbye and closed their databases.
+    pub async fn stop_bots(&mut self) -> tokio::task::JoinSet<()> {
         if let Some(p) = self.bots.program.take() {
             p.stop().await;
         }
+        let mut all = tokio::task::JoinSet::new();
         for (_, c) in self.bots.running.drain() {
-            c.send(Cmd::Stop);
+            all.spawn_blocking(move || c.close());
         }
+        all
     }
 
     /// Bots in this app go offline with it, so what only they have still waits for someone else.
@@ -553,12 +657,11 @@ impl Node {
 
     fn remove_bot(&mut self, id: &str) -> Res {
         self.set_bot_rooms(id, &[]).or_else(|e| if self.record(id).is_none() { Ok(()) } else { Err(e) })?;
-        if let Some(c) = self.bots.running.remove(id) {
-            c.send(Cmd::Stop);
-        }
+        self.stop_bot(id);
         if let Some(r) = self.record(id) {
             self.to_bot(&r, Far::Gone);
             let p = r.person.id();
+            self.store.unset(&renamed(&p))?;
             if r.folder.is_none() && self.net.link(&r.device.what.id()).is_none() {
                 self.keep(&gone_name(&p), Some(&(&r.device.what, self.now)))?;
             }
@@ -569,14 +672,12 @@ impl Node {
             self.keep::<Signature>(&yes_name(&p), None)?;
         }
         self.store.unset(&format!("bot on {id}"))?;
-        self.store.unset(&format!("bot key {id}"))?;
+        self.store.unset(&format!("{KEY}{id}"))?;
         self.bots.states.remove(id);
-        let dir = self.dir.join("bots").join(slug(id));
-        tokio::spawn(async move {
-            // The bot may still be closing its database.
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let _ = tokio::fs::remove_dir_all(dir).await;
-        });
+        // The bot may still have its database open.
+        if !self.bots.closing.contains_key(id) {
+            self.clear_bot(id)?;
+        }
         self.dirty.peers = true;
         Ok(())
     }
@@ -645,6 +746,12 @@ impl Node {
         }
         if self.account.bot.is_some() {
             self.tell_commands();
+        }
+        if let Some(r) = self.records().into_iter().find(|r| Some(r.person.id()) == who)
+            && let Ok(Some(true)) = self.store.get(&renamed(&r.person.id()))
+        {
+            self.to_bot(&r, Far::Name(r.name.clone()));
+            let _ = self.store.unset(&renamed(&r.person.id()));
         }
         if let Some(who) = who.filter(|_| self.gone_bots().any(|(c, _)| c.id() == *d)) {
             self.send(d, &Wire::Bot(Far::Gone));
@@ -914,9 +1021,13 @@ impl Node {
         }
     }
 
+    /// Whether this is a bot, also when it isn't in a room any more.
+    pub fn is_bot(&self, who: &Hash) -> bool {
+        self.places.values().any(|p| p.room.members().bot_of(who).is_some())
+    }
+
     pub fn on_commands(&mut self, who: &Hash, about: String, list: Vec<Command>) -> Res {
-        let is_bot = self.places.values().any(|p| p.room.list().members.get(who).is_some_and(|m| m.bot.is_some()));
-        if is_bot && list.len() <= 200 {
+        if self.is_bot(who) && list.len() <= 200 {
             self.store.set(&format!("commands {}", who.hex()), &list)?;
             self.store.set(&format!("about {}", who.hex()), &clean(&about, 200))?;
             self.dirty.people.insert(*who);

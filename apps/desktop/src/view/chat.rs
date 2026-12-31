@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use warble_sync::plain::plain;
 use warble_ui::el::Ink;
 use warble_ui::{Ask, Cx, El, Key, Kid, On, Picture};
 
@@ -209,7 +210,7 @@ fn attachment(a: &App, m: &Msg, chat: &Id, n: usize) -> El<App> {
     // What keeps its shape needs a box around it, or it stays as tall as it would be with enough room.
     let whole = |e: El<App>| div("").css("width:100%").kid(e);
     match &m.files[n] {
-        Att::Picture(f) => whole(picture(m, chat, n, f)),
+        Att::Picture(f) => whole(picture(a, m, chat, n, f)),
         Att::Clip(f) => whole(clip(a, m, chat, n, f)),
         Att::Link(l) => link(a, m, chat, n, l),
         Att::Ask(q) => bots::question(a, m, chat, n, q),
@@ -217,11 +218,46 @@ fn attachment(a: &App, m: &Msg, chat: &Id, n: usize) -> El<App> {
     }
 }
 
-fn picture(m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
+/// What stands in for a picture that isn't on this PC: how large it is, and whether it can come.
+pub fn missing(a: &App, f: &File) -> El<App> {
+    let (icon, words) = match &f.have {
+        Have::Coming(who, _) => (span("spin"), t!("Downloading from {name}", name = a.name(who))),
+        Have::Nowhere => {
+            (span("").kid(ic("clock", 16.0)), t!("{size}, not available right now", size = when::size(f.size)))
+        }
+        Have::There => (span("").kid(ic("download", 16.0)), when::size(f.size)),
+        // It is only being opened.
+        Have::Here | Have::Saved => return span("spin"),
+    };
+    span("away").kid(icon).kid(words)
+}
+
+fn picture(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     let (w, ratio) = shown(f.shape.unwrap_or((360, 203)));
     let (c1, m1, c2, m2) = (chat.clone(), m.id.clone(), chat.clone(), m.id.clone());
-    let e = button("img")
-        .css(format!("width:{w}px;max-width:100%;aspect-ratio:{ratio}"))
+    let e = button("img").css(format!("width:{w}px;max-width:100%;aspect-ratio:{ratio}"));
+    let here = f.picture.is_some() || matches!(f.have, Have::Here | Have::Saved);
+    if !here {
+        let coming = matches!(f.have, Have::Coming(..));
+        let e = if coming { e } else { e.click(move |a, _| a.get_file(&c1, &m1, n)) };
+        let l = match f.have {
+            Have::Coming(..) => f.name.clone(),
+            Have::Nowhere => {
+                format!("{}, {}", f.name, t!("{size}, not available right now", size = when::size(f.size)))
+            }
+            _ => t!("Download {name}", name = f.name),
+        };
+        return e.label(l).kid(missing(a, f)).menu(move |a, c| {
+            let (c, m, cx) = (c2.clone(), m2.clone(), c);
+            let item = if coming {
+                Item::new(t!("Stop download")).icon("x").on(move |a, _| a.stop_file(&c, &m, n))
+            } else {
+                Item::new(t!("Save as")).icon("download").on(move |a, _| a.save_file(&c, &m, n))
+            };
+            a.items(cx, vec![item], Open::default());
+        });
+    }
+    let e = e
         .label(t!("Open {name}", name = f.name))
         .click(move |a, c| a.ask(c, Dlg::Image { chat: c1.clone(), msg: m1.clone(), at: n }))
         .menu(move |a, c| {
@@ -338,6 +374,11 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     };
     let size = when::size(f.size);
     let line = match &f.have {
+        // A big one takes long enough to wonder how far it is.
+        Have::Coming(who, part) if f.size > 25_000_000 => {
+            let part = format!("{:.0}", (part * 100.0).floor());
+            t!("Downloading from {name}, {part}%", name = a.name(who), part = part)
+        }
         Have::Coming(who, _) => t!("Downloading from {name}", name = a.name(who)),
         Have::Nowhere => t!("{size}, not available right now", size = size),
         _ => f.length.map_or(size.clone(), |l| format!("{}, {size}", when::length(l))),
@@ -371,7 +412,8 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
             _ => div("xs t3").kid(line),
         }))
         .kid(end);
-    if !here {
+    let coming = matches!(f.have, Have::Coming(..));
+    if !here && !coming {
         return e;
     }
     let (c, m) = (chat.clone(), m.id.clone());
@@ -381,6 +423,11 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
             move |a: &mut App, _: &mut Cx| what(a, &c, &m, n)
         };
         let mut items = Vec::new();
+        if coming {
+            items.push(Item::new(t!("Stop download")).icon("x").on(act(App::stop_file)));
+            a.items(cx, items, Open::default());
+            return;
+        }
         if can {
             items.push(Item::new(t!("Open")).icon("external-link").on(act(App::open_file)));
         }
@@ -603,7 +650,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
                 (me && !m.text.is_empty())
                     .then(|| ib("pencil", t!("Edit")).click(move |a, c| a.edit_message(c, &c3, &m3))),
             )
-            .kid(ib("ellipsis", t!("More")).click(move |a, c| {
+            .kid(ib("ellipsis", t!("More")).attr("aria-haspopup", "menu").click(move |a, c| {
                 let Some(m) = a.chat(&c4).and_then(|x| x.msg(&m4)).cloned() else { return };
                 let items = message_menu(a, &m, &c4);
                 a.items(c, items, right);
@@ -639,7 +686,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
 fn spoken(m: &Msg, who: String, re: Option<String>) -> String {
     let mut all = vec![who, when::short(m.at)];
     all.extend(re.map(|r| t!("in reply to {name}", name = r)));
-    let mut said = format!("{}: {}", all.join(", "), format::line(m));
+    let mut said = format!("{}: {}", all.join(", "), format::aloud(m));
     let mut add = |s: String| {
         said.push_str(", ");
         said.push_str(&s);
@@ -953,7 +1000,9 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
                 end += &t!(" and cleared what they sent");
             }
             end += ".";
-            if *link {
+            // Once there is another one, nothing is left to do.
+            let link = *link && !a.invites.get(chat).is_some_and(|l| l.iter().any(|i| &*i.by == ME));
+            if link {
                 end += &format!(" {}", t!("Your invite link stopped working."));
             }
             words.push(Kid::Text(end.into()));
@@ -1380,7 +1429,7 @@ pub fn offer(a: &App, id: &Id) -> Offer {
                 .members
                 .iter()
                 .map(|(u, _)| u.clone())
-                .filter(|u| &**u != ME && a.name_in(u, id).to_lowercase().starts_with(&w))
+                .filter(|u| &**u != ME && plain(&a.name_in(u, id)).starts_with(&plain(&w)))
                 .collect();
             if !l.is_empty() {
                 return Offer::People(at, l);
@@ -1433,7 +1482,10 @@ fn offers(a: &App, id: &Id, o: &Offer) -> Option<El<App>> {
             .attr_if(on, "id", "picked")
             .cls_if(on, "hov")
             .on(On::Enter, move |a, _| a.hi = i)
-            .click(|a, c| a.take_offer(c))
+            .click(move |a, c| {
+                a.hi = i;
+                a.take_offer(c);
+            })
     };
     Some(match o {
         Offer::Nothing => return None,
@@ -1580,25 +1632,29 @@ fn composer(a: &App, id: &Id) -> El<App> {
         .on(On::Key, |a, c| a.compose_key(c));
     let line = div("line")
         .key("line")
-        .kid(ib_s("plus", 18.0, t!("Add a picture or file")).attr("data-plus", "1").attr("id", "add").click(
-            move |a, c| {
-                let mut items = vec![
-                    Item::new(t!("Picture or video")).icon("image").on(|a, _| a.pick_files(true)),
-                    Item::new(t!("File")).icon("paperclip").on(|a, _| a.pick_files(false)),
-                    Item::new(t!("Code block")).icon("square-code").on(|a, c| a.wrap(c, "```\n", "\n```")),
-                ];
-                if !bots::commands(a, &c1).is_empty() {
-                    items.push(Item::new(t!("Bot command")).icon("bot").key("/").on(|a, c| {
-                        let id = a.cur.clone();
-                        a.chat_mut(&id).draft = "/".into();
-                        a.caret = 1;
-                        a.shut = None;
-                        c.focus("composer");
-                    }));
-                }
-                a.items(c, items, Open { up: true, ..Open::default() });
-            },
-        ))
+        .kid(
+            ib_s("plus", 18.0, t!("Add a picture or file"))
+                .attr("data-plus", "1")
+                .attr("id", "add")
+                .attr("aria-haspopup", "menu")
+                .click(move |a, c| {
+                    let mut items = vec![
+                        Item::new(t!("Picture or video")).icon("image").on(|a, _| a.pick_files(true)),
+                        Item::new(t!("File")).icon("paperclip").on(|a, _| a.pick_files(false)),
+                        Item::new(t!("Code block")).icon("square-code").on(|a, c| a.wrap(c, "```\n", "\n```")),
+                    ];
+                    if !bots::commands(a, &c1).is_empty() {
+                        items.push(Item::new(t!("Bot command")).icon("bot").key("/").on(|a, c| {
+                            let id = a.cur.clone();
+                            a.chat_mut(&id).draft = "/".into();
+                            a.caret = 1;
+                            a.shut = None;
+                            c.focus("composer");
+                        }));
+                    }
+                    a.items(c, items, Open { up: true, ..Open::default() });
+                }),
+        )
         .kid(div("tx").kid(field))
         .kid(super::parts::pressed(ib_s("type", 18.0, t!("Formatting")), a.tools).attr("data-keep-focus", "").click(
             |a, c| {

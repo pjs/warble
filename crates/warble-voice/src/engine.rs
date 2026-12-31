@@ -64,8 +64,11 @@ pub enum News {
     },
     /// The system doesn't let the app use the microphone, or does again.
     Blocked(bool),
-    /// There is a microphone, but it can't be opened, or can again.
-    Fails(bool),
+    /// There is a device, but it can't be opened, or can again. Another program may have it to itself.
+    Fails {
+        mic: bool,
+        yes: bool,
+    },
     /// They talk, but nobody hears it, or they have stopped.
     TalksMuted(bool),
 }
@@ -251,7 +254,7 @@ struct Keeper {
     rings: Vec<(Sound, Instant)>,
     blocked: bool,
     /// How often in a row the microphone couldn't be opened.
-    failed: u8,
+    failed: [u8; 2],
     /// How often the others were told that it is quiet since there was a microphone.
     quiet: u8,
     used: [Used; 2],
@@ -262,6 +265,8 @@ struct Keeper {
     others: Others,
     /// The last speakers that played.
     played_on: String,
+    /// It plays to nothing at all, because there are no speakers.
+    unheard: bool,
 }
 
 /// A microphone that can't be opened this often in a row is worth a word.
@@ -327,13 +332,14 @@ impl Keeper {
             needed: Instant::now(),
             rings: vec![],
             blocked: false,
-            failed: 0,
+            failed: [0; 2],
             quiet: 2,
             fixed: [false; 2],
             used: Default::default(),
             moved: [false; 2],
             others: Others::new(keep),
             played_on: String::new(),
+            unheard: false,
         }
     }
 
@@ -360,10 +366,11 @@ impl Keeper {
             Msg::Set(set) => {
                 if set.mic != self.set.mic {
                     (self.mic, self.used[0]) = (None, Used::default());
-                    self.set_failing(false);
+                    self.set_failing(true, false);
                 }
                 if set.speakers != self.set.speakers {
                     (self.speakers, self.used[1]) = (None, Used::default());
+                    self.set_failing(false, false);
                 }
                 self.set = set;
                 self.retry = None;
@@ -411,11 +418,12 @@ impl Keeper {
         }
     }
 
-    fn set_failing(&mut self, yes: bool) {
-        let was = self.failed >= FAILS;
-        self.failed = if yes { self.failed.saturating_add(1) } else { 0 };
-        if was != (self.failed >= FAILS) {
-            self.tell(News::Fails(!was));
+    fn set_failing(&mut self, mic: bool, yes: bool) {
+        let failed = &mut self.failed[usize::from(!mic)];
+        let was = *failed >= FAILS;
+        *failed = if yes { failed.saturating_add(1) } else { 0 };
+        if was != (*failed >= FAILS) {
+            self.tell(News::Fails { mic, yes: !was });
         }
     }
 
@@ -447,7 +455,7 @@ impl Keeper {
         }
         if !active {
             self.mic = None;
-            self.set_failing(false);
+            self.set_failing(true, false);
         }
         if self.mic.is_some() {
             self.quiet = 0;
@@ -460,6 +468,7 @@ impl Keeper {
         }
         if self.needed.elapsed() > Duration::from_secs(5) {
             self.speakers = None;
+            self.set_failing(false, false);
         }
         let duck = self.set.duck.filter(|_| self.in_call && self.s.mixer.is_anyone_talking());
         self.others.duck(duck);
@@ -468,10 +477,15 @@ impl Keeper {
     fn look(&mut self) {
         self.looked = Some(Instant::now());
         let mut names = card::all(&self.host);
-        if names.0.is_empty() && names.1.is_empty() {
-            // The system's sound service may have started again, and what is left of the old one finds nothing any more.
-            self.host = card::host();
-            names = card::all(&self.host);
+        let blind = |h: &cpal::Host| card::find(h, "", false).is_none();
+        if names.0.is_empty() && names.1.is_empty() || blind(&self.host) {
+            // The system's sound service may have started again, and what is left of the old one finds nothing any more, or
+            // still lists what there is without knowing which speakers are the usual ones.
+            let h = card::host();
+            if !blind(&h) || names.0.is_empty() && names.1.is_empty() {
+                self.host = h;
+                names = card::all(&self.host);
+            }
         } else if let Some(h) = card::better(&self.host) {
             (self.host, self.mic, self.speakers) = (h, None, None);
             names = card::all(&self.host);
@@ -500,6 +514,10 @@ impl Keeper {
         if self.used[1].gone.is_some() && self.names.1.contains(&self.set.speakers) {
             self.speakers = None;
         }
+        // Nobody heard anything until now.
+        if self.unheard && !self.names.1.is_empty() {
+            (self.speakers, self.unheard) = (None, false);
+        }
         for (i, mic) in [true, false].into_iter().enumerate() {
             let used = if mic { self.mic.as_ref().map(|m| &m.name) } else { self.speakers.as_ref().map(|p| &p.name) };
             if self.fixed[i]
@@ -511,7 +529,8 @@ impl Keeper {
             if std::mem::take(&mut self.moved[i])
                 && let Some(d) = card::find(&self.host, "", mic)
             {
-                self.note(mic, &card::name(&d));
+                let name = if card::is_nothing(&d) { String::new() } else { card::name(&d) };
+                self.note(mic, &name);
             }
         }
     }
@@ -551,7 +570,7 @@ impl Keeper {
     fn open_mic(&mut self) {
         let Some(d) = card::find(&self.host, &self.set.mic, true) else {
             self.note(true, "");
-            self.set_failing(false);
+            self.set_failing(true, false);
             self.retry = Some(Instant::now() + Duration::from_secs(2));
             return;
         };
@@ -569,7 +588,7 @@ impl Keeper {
             Ok(l) => {
                 tracing::debug!("the microphone listens");
                 self.set_blocked(false);
-                self.set_failing(false);
+                self.set_failing(true, false);
                 self.note(true, &l.name);
                 self.mic = Some(l);
             }
@@ -577,7 +596,7 @@ impl Keeper {
                 tracing::debug!("no microphone: {e}");
                 let denied = card::denied(&e);
                 self.set_blocked(denied);
-                self.set_failing(!denied);
+                self.set_failing(true, !denied);
                 self.retry = Some(Instant::now() + Duration::from_secs(2));
             }
         }
@@ -594,6 +613,7 @@ impl Keeper {
     fn open_speakers(&mut self) {
         let Some(d) = card::find(&self.host, &self.set.speakers, false) else {
             self.note(false, "");
+            self.set_failing(false, false);
             self.retry = Some(Instant::now() + Duration::from_secs(2));
             return;
         };
@@ -608,7 +628,9 @@ impl Keeper {
         }
         match got {
             Ok(p) => {
-                self.note(false, &p.name);
+                self.set_failing(false, false);
+                self.unheard = card::is_nothing(&d);
+                self.note(false, if self.unheard { "" } else { &p.name });
                 if p.name != self.played_on {
                     p.name.clone_into(&mut self.played_on);
                     self.s.moves.fetch_add(1, Ordering::Relaxed);
@@ -617,6 +639,7 @@ impl Keeper {
             }
             Err(e) => {
                 tracing::debug!("no speakers: {e}");
+                self.set_failing(false, true);
                 self.retry = Some(Instant::now() + Duration::from_secs(2));
             }
         }

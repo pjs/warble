@@ -13,6 +13,42 @@ pub type Id = Arc<str>;
 /// The id of the person whose app this is.
 pub const ME: &str = "me";
 
+/// One of the three buttons of a window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Which of them a window has on Linux, on the left and on the right.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Buttons(pub Vec<Button>, pub Vec<Button>);
+
+impl Default for Buttons {
+    fn default() -> Self {
+        Self(vec![], vec![Button::Minimize, Button::Maximize, Button::Close])
+    }
+}
+
+impl Buttons {
+    /// Reads how GNOME writes it, like `appmenu:minimize,close`.
+    #[cfg(any(target_os = "linux", test, feature = "demo"))]
+    pub fn read(s: &str) -> Self {
+        let side = |s: &str| {
+            let one = |s: &str| match s.trim() {
+                "minimize" => Some(Button::Minimize),
+                "maximize" => Some(Button::Maximize),
+                "close" => Some(Button::Close),
+                _ => None,
+            };
+            s.split(',').filter_map(one).collect()
+        };
+        let (left, right) = s.split_once(':').unwrap_or((s, ""));
+        Self(side(left), side(right))
+    }
+}
+
 /// The picture that stands for a person or a room.
 #[derive(Clone, Default)]
 pub enum Art {
@@ -289,6 +325,8 @@ pub struct Room {
     /// The names and pictures people go by only here. Without a name, it is their usual one.
     pub nicks: Vec<(Id, String, Option<Art>)>,
     pub notify: Notify,
+    /// Nothing is wanted from this very room, whatever counts for the others.
+    pub muted: bool,
     /// Who is in voice: the room itself first, with no name, then its side rooms.
     pub voice: Vec<(Id, Vec<Id>)>,
     /// Who has the keys of its call without being in voice, mostly to watch a stream.
@@ -323,6 +361,7 @@ impl Default for Room {
             face: None,
             nicks: Vec::new(),
             notify: Notify::Mentions,
+            muted: false,
             voice: vec![("".into(), Vec::new())],
             watchers: Vec::new(),
             knocks: Vec::new(),

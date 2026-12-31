@@ -490,6 +490,8 @@ pub struct Room {
     packages: HashMap<Hash, (Signed<Package>, i64)>,
     /// When each device was last welcomed, so that an old request can't throw it out again.
     welcomed: HashMap<Hash, i64>,
+    /// The time in the last request of each device that was answered. The same one may still come by another way.
+    answered: HashMap<Hash, i64>,
     /// Until when a welcome may still be on its way to each device, and how often it was welcomed without coming in.
     on_its_way: HashMap<Hash, (i64, u32)>,
     /// When each device was let in lately.
@@ -701,6 +703,7 @@ impl Room {
             peers: BTreeMap::new(),
             packages: HashMap::new(),
             welcomed: HashMap::new(),
+            answered: HashMap::new(),
             on_its_way: HashMap::new(),
             answers: HashMap::new(),
             apart: None,
@@ -1251,8 +1254,10 @@ impl Room {
 
     /// Another device of this room proved itself on a link.
     pub fn link_up(&mut self, cx: Cx, device: Hash) {
-        // Whatever was on its way over an old link is gone.
+        // Whatever was on its way over an old link is gone. It asks for the keys again if it needs them, and may not have
+        // what goes with the old request any more, so an answer to that would be in vain and hold up the next one.
         self.on_its_way.remove(&device);
+        self.packages.remove(&device);
         // It may have a newer version of Warble now, so it gets one more chance.
         if let Some(all) = self.answers.get_mut(&device) {
             all.drain(..all.len().saturating_sub(ANSWERS - 1));
@@ -1795,6 +1800,11 @@ impl Room {
         self.let_go(cx)?;
         // Something else may count now.
         self.peers.values_mut().for_each(|p| p.vain.clear());
+        // Whoever left and is back has nothing that opens what they asked for before, and asks anew.
+        let out = new.iter().any(|c| matches!(c.change.act, Act::Leave | Act::Remove { .. } | Act::DeviceGone { .. }));
+        let stays = |d: &Hash| now.came(d).is_some_and(|c| !out || was.came(d) == Some(c));
+        self.packages.retain(|d, _| stays(d));
+        self.on_its_way.retain(|d, _| stays(d));
         self.due.get_or_insert(cx.tick + GATHER);
         if let Some(from) = from {
             self.brought.extend(new.iter().map(|c| (c.id(), (from, cx.tick))));
@@ -1826,6 +1836,7 @@ impl Room {
         self.event(Event::List);
         let is_in = self.is_member(cx.me);
         if self.was_in && !is_in {
+            self.wishes.clear();
             self.event(Event::Out);
         }
         self.was_in = is_in;
@@ -1848,6 +1859,10 @@ impl Room {
 
     /// Deletes what a removal cleared.
     fn clear(&mut self, cx: Cx, was: &List, now: &List) -> Result<()> {
+        // Whoever comes back after a flood doesn't have to wait until all of it would have been shown.
+        for who in was.members.keys().filter(|w| !now.members.contains_key(w)) {
+            self.devices_ever(who).iter().for_each(|d| drop(self.paces.remove(d)));
+        }
         let mut gone = vec![];
         for (who, from, to) in now.cleared.iter().filter(|c| !was.cleared.contains(c)) {
             for op in cx.store.said_by(self.n, &self.devices_ever(who), *from, i64::MAX)? {
@@ -2339,7 +2354,9 @@ impl Room {
 
     /// This change of the keys lets a device in.
     fn welcomes(&mut self, cx: Cx, d: Hash) {
-        self.packages.remove(&d);
+        if let Some((p, _)) = self.packages.remove(&d) {
+            self.answered.insert(d, p.what.time);
+        }
         self.welcomed.insert(d, cx.tick);
         let times = self.on_its_way.get(&d).map_or(0, |(_, times)| times + 1);
         let lag = self.peers.get(&d).map_or(0, |p| p.lag(cx.tick));
@@ -2488,7 +2505,8 @@ impl Room {
         let theirs = self.peers.get(&w.device).and_then(|p| p.clock).filter(|c| c.abs_diff(mine) >= 10_000);
         let made = w.time.saturating_sub(theirs.unwrap_or(mine));
         let known = self.packages.get(&w.device).is_some_and(|(o, at)| o.what.time == w.time || *at >= made)
-            || self.welcomed.get(&w.device).is_some_and(|t| *t >= made);
+            || self.welcomed.get(&w.device).is_some_and(|t| *t >= made)
+            || self.answered.get(&w.device) == Some(&w.time);
         let near = cx.tick.abs_diff(made) < 10 * 60 * 1000;
         if known || !near || w.room != self.id || w.device == cx.me.device || !self.is_in() {
             return;
@@ -3313,7 +3331,7 @@ impl Room {
             }
             // Old things show at once. What has just been said shows at the pace of someone who types fast.
             let said = l.said();
-            let shows = if said < cx.now - AHEAD {
+            let shows = if cleared || said < cx.now - AHEAD {
                 said
             } else if l.at.ms > cx.now + AHEAD {
                 l.at.ms - AHEAD

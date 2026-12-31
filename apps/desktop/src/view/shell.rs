@@ -6,14 +6,14 @@
 use warble_ui::{Ask, El, On};
 
 use super::art::{Look, face_with, faces, ic, ic_w, room_face, wave};
-use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, pressed, who, window_buttons, with_key};
+use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, left_buttons, pressed, who, window_buttons, with_key};
 use super::people::{bot_tag, note, open_person, reached, room_items};
 use super::tags::{Element, button, div, header, i as italic, main, nav, span};
 use super::{chat, settings, setup, streams};
 use crate::app::{App, Item, Net, Open, Os, Popup, Theme, VERSION, View, dm};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
-use crate::model::{Id, ME, Notify};
+use crate::model::{Id, ME};
 use crate::t;
 
 /// Watching a stream is one small icon at the end of the person's line. It turns green while you watch, and shows a
@@ -162,7 +162,7 @@ pub fn room(a: &App, id: &Id) -> El<App> {
     let can = !talkers.is_empty();
     let open = a.unfolded(id);
     let (unread, at) = a.unread(id);
-    let quiet = r.notify == Notify::Nothing;
+    let quiet = r.muted;
     let un = (unread > 0 || at > 0 || !r.knocks.is_empty()) && !quiet;
     let none: Id = "".into();
     let joins = a.net != Net::Off && !a.is_closed(id) && !a.here(id, "");
@@ -175,6 +175,7 @@ pub fn room(a: &App, id: &Id) -> El<App> {
         .cls_if((quiet || r.out.is_some()) && !sel, "mut")
         .cls_if(over.as_deref() == Some(""), "drop")
         .attr("data-room", id.to_string())
+        .attr("id", format!("chat {id}"))
         .attr_if(sel, "aria-current", "true")
         .click(move |a, c| a.look(&i1, c.now))
         .menu(move |a, c| {
@@ -219,7 +220,7 @@ pub fn room(a: &App, id: &Id) -> El<App> {
     for side in r.sides() {
         let (i4, i5, s5, i6, s6) = (id.clone(), id.clone(), side.clone(), id.clone(), side.clone());
         let more = if a.here(id, side) {
-            ib("ellipsis", t!("Side room menu")).click(move |a, c| {
+            ib("ellipsis", t!("Side room menu")).attr("aria-haspopup", "menu").click(move |a, c| {
                 let items = side_items(a, &i6, &s6);
                 a.items(c, items, Open::default());
             })
@@ -298,10 +299,11 @@ fn dm_row(a: &App, u: &Id) -> El<App> {
     let on_call = a.call.as_ref().is_some_and(|c| c.with == *u);
     let talk = on_call && a.call.as_ref().is_some_and(|c| c.since.is_some()) && a.talking(u);
     let calls = p.on && p.bot.is_none() && !p.asked && a.net != Net::Off && !on_call;
-    let (i1, u2, u3) = (id, u.clone(), u.clone());
+    let (i1, u2, u3) = (id.clone(), u.clone(), u.clone());
     let row = button("nr")
         .cls_if(sel, "sel")
         .cls_if(unread > 0 || at > 0, "un")
+        .attr("id", format!("chat {id}"))
         .attr_if(sel, "aria-current", "true")
         .click(move |a, _| a.go(&i1))
         .menu(move |a, c| open_person(a, c, &u2, None, Open::default()))
@@ -350,11 +352,14 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
     let v = a.voice.as_ref()?;
     let room = a.room(&v.room)?;
     let rec = a.net != Net::Ok;
-    let lost = room.channel(&v.side).iter().find(|u| a.person(u).lost).or(a.missing.as_ref());
+    let mut lost: Vec<&Id> = room.channel(&v.side).iter().filter(|u| a.person(u).lost).collect();
+    lost.extend(a.missing.iter().filter(|m| !lost.contains(m)).collect::<Vec<_>>());
     let bad = if rec {
         None
-    } else if let Some(u) = lost {
+    } else if let [u] = lost[..] {
         Some(t!("Can’t reach {name}", name = a.name(u)))
+    } else if !lost.is_empty() {
+        Some(t!("Can’t reach {n} people", n = lost.len()))
     } else {
         a.slow.then(|| t!("Slow connection"))
     };
@@ -422,12 +427,13 @@ fn mic_row(a: &App) -> Option<El<App>> {
 /// While you share, this button is the whole sign of it: it fills in, its tip names what is shared, and its menu stops it.
 pub fn share_button(a: &App) -> El<App> {
     match &a.share {
-        Some(s) => {
-            pressed(ib("monitor-up", t!("Sharing {title}", title = s.stream.title)), true).cls("live").click(|a, c| {
+        Some(s) => pressed(ib("monitor-up", t!("Sharing {title}", title = s.stream.title)), true)
+            .cls("live")
+            .attr("aria-haspopup", "menu")
+            .click(|a, c| {
                 let items = share_items(a);
                 a.items(c, items, Open { up: true, ..Open::default() });
-            })
-        }
+            }),
         None => with_key(a, ib("monitor-up", t!("Share screen")), a.key("Share screen")).click(|a, c| a.open_share(c)),
     }
 }
@@ -551,6 +557,7 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
             .label(t!("{name}, account", name = name))
             .tip(tip)
             .kid(face_with(a, ME, look))
+            .attr("aria-haspopup", "menu")
             .click(|a, c| account(a, c));
         return vec![mic, ear, gear, me];
     }
@@ -560,7 +567,14 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
         .kid((!a.me.note.is_empty()).then(|| span("el xs t3").css("display:block").kid(a.me.note.clone())));
     vec![
         div("mebar")
-            .kid(button("who").attr("id", "account").kid(face_with(a, ME, look)).kid(words).click(|a, c| account(a, c)))
+            .kid(
+                button("who")
+                    .attr("id", "account")
+                    .kid(face_with(a, ME, look))
+                    .kid(words)
+                    .attr("aria-haspopup", "menu")
+                    .click(|a, c| account(a, c)),
+            )
             .kid(mic)
             .kid(ear)
             .kid(gear),
@@ -634,6 +648,7 @@ fn tile(a: &App, x: Tile) -> El<App> {
     let id = x.id.clone();
     let new = (x.unread || x.at > 0).then(|| t!("New messages"));
     button("ri")
+        .attr("id", format!("chat {}", x.id))
         .key(x.id)
         .cls_if(sel, "sel")
         .attr_if(sel, "aria-current", "true")
@@ -688,7 +703,7 @@ fn rail(a: &App) -> Vec<El<App>> {
             id: id.clone(),
             face: room_face(a, id, 26.0),
             name: r.name.clone(),
-            unread: (unread > 0 || at > 0) && r.notify != Notify::Nothing,
+            unread: (unread > 0 || at > 0) && !r.muted,
             at,
             voice: !mine && r.talkers().next().is_some(),
         };
@@ -851,20 +866,25 @@ fn join_top(a: &App, id: &Id, sides: &[Id]) -> El<App> {
         .kid(words)
         .click(move |a, c| a.ask_join(c, &i, &"".into()));
     if sides.is_empty() {
-        return span("").key("voice").css("margin-left:4px").kid(b);
+        // Without its words, the button would otherwise stand on the line of a text that isn't there.
+        return span("").key("voice").css("display:flex;margin-left:4px").kid(b);
     }
     let (i, sides) = (id.clone(), sides.to_vec());
     span("split").key("voice").css("margin-left:4px").kid(b).kid(
-        button("btn s p").label(t!("Pick a side room")).kid(ic("chevron-down", 14.0)).click(move |a, c| {
-            let name = a.room(&i).map(|r| r.name.clone()).unwrap_or_default();
-            let r = i.clone();
-            let mut items = vec![Item::new(name).face(&i).on(move |a, c| a.ask_join(c, &r, &"".into()))];
-            items.extend(sides.iter().map(|s| {
-                let (r, s) = (i.clone(), s.clone());
-                Item::new(s.to_string()).icon("corner-down-right").on(move |a, c| a.ask_join(c, &r, &s))
-            }));
-            a.items(c, items, Open { right: true, ..Open::default() });
-        }),
+        button("btn s p")
+            .label(t!("Pick a side room"))
+            .attr("aria-haspopup", "menu")
+            .kid(ic("chevron-down", 14.0))
+            .click(move |a, c| {
+                let name = a.room(&i).map(|r| r.name.clone()).unwrap_or_default();
+                let r = i.clone();
+                let mut items = vec![Item::new(name).face(&i).on(move |a, c| a.ask_join(c, &r, &"".into()))];
+                items.extend(sides.iter().map(|s| {
+                    let (r, s) = (i.clone(), s.clone());
+                    Item::new(s.to_string()).icon("corner-down-right").on(move |a, c| a.ask_join(c, &r, &s))
+                }));
+                a.items(c, items, Open { right: true, ..Open::default() });
+            }),
     )
 }
 
@@ -872,6 +892,7 @@ fn title(a: &App, id: &Id) -> El<App> {
     let i = id.clone();
     button("title")
         .attr("id", "title")
+        .attr("aria-haspopup", "menu")
         .kid(room_face(a, id, 20.0))
         .kid(span("el b6").kid(a.room(id).map(|r| r.name.clone()).unwrap_or_default()))
         .kid(ic("chevron-down", 14.0))
@@ -962,7 +983,7 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
             .attr("id", "title")
             .kid(face_with(a, u, Look { size: 20.0, presence: !p.asked, behind: Some("var(--bg)"), ..Look::default() }))
             .kid(span("el b6").kid(p.name.clone()))
-            .kid(p.verified.then(|| span("okt").kid(ic("shield-check", 14.0))))
+            .kid(p.verified.then(|| span("okt").label(t!("Verified")).kid(ic("shield-check", 14.0))))
             .kid(bot_tag(a, u, false))
             .kid(ic("chevron-down", 14.0))
             .click(move |a, c| open_person(a, c, &who, None, Open::default())),
@@ -1009,9 +1030,13 @@ fn app_menu(a: &mut App, c: &warble_ui::Cx) {
 }
 
 /// Dragging an empty stretch of the top bar moves the window. A double click makes it larger or smaller.
-fn grip(e: El<App>) -> El<App> {
+pub fn grip(e: El<App>) -> El<App> {
     e.on(On::Down, |_, c| {
-        c.ask(if c.clicks == 2 { Ask::Maximize } else { Ask::MoveWindow });
+        c.ask(match c.clicks {
+            _ if c.right => Ask::WindowMenu,
+            2 => Ask::Maximize,
+            _ => Ask::MoveWindow,
+        });
     })
 }
 
@@ -1036,6 +1061,7 @@ pub fn shell(a: &App) -> El<App> {
             button("word")
                 .attr("id", "app-menu")
                 .label(t!("Warble menu"))
+                .attr("aria-haspopup", "menu")
                 .tip(t!("Menu"))
                 .kid(crate::os::NAME)
                 .click(|a, c| app_menu(a, c)),
@@ -1043,7 +1069,9 @@ pub fn shell(a: &App) -> El<App> {
     };
     // macOS draws its three buttons there.
     let lights = mac.then(|| div("lights").attr("id", "window-buttons").css("width:81px"));
-    let lead = grip(div("lead")).cls_if(setup, "bare").kid(lights).kid(toggle).kid(word);
+    let left = left_buttons(a, a.maximized);
+    let lead = grip(div("lead")).cls_if(setup, "bare").cls_if(left.is_some(), "wide");
+    let lead = lead.kid(lights).kid(left.map(|e| e.key("left"))).kid(toggle).kid(word);
     let bare = setup || (a.view == View::App && &*a.cur == "home");
     let fill = setup || a.view != View::App || matches!(&*a.cur, "home" | "req");
     let top = grip(div("head"))

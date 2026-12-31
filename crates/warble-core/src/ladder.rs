@@ -225,7 +225,8 @@ impl Node {
         for (id, p) in &self.places {
             let list = p.room.list();
             let others = list.devices().filter(|(d, _)| **d != self.me.device && !self.is_beside(d)).count();
-            if others == 0 || !p.room.is_member(&self.me) {
+            // Whoever is on their way into a direct chat isn't listed there yet.
+            if others == 0 && !list.is_direct() || !p.room.is_member(&self.me) {
                 continue;
             }
             // A device without any link stays where the next friend looks for it.

@@ -18,6 +18,7 @@ use warble_crypto::{Hash, pack, unpack};
 use crate::log::{Item, Link, Moment, What, read_body};
 use crate::members::{Last, SignedChange};
 use crate::pieces;
+use crate::plain::plain;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -114,7 +115,7 @@ fn target(w: &What) -> Option<Hash> {
 fn words(w: &What) -> Option<String> {
     let What::Say { text, files, .. } = w else { return None };
     let names = files.iter().map(|f| f.name.as_str());
-    Some(std::iter::once(text.as_str()).chain(names).collect::<Vec<_>>().join("\n").to_lowercase())
+    Some(plain(&std::iter::once(text.as_str()).chain(names).collect::<Vec<_>>().join("\n")))
 }
 
 /// A chain as far as it is here.
@@ -278,7 +279,30 @@ impl Store {
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
-        Ok(Self { db, keys: Cell::new(None) })
+        let s = Self { db, keys: Cell::new(None) };
+        s.make_plain()?;
+        Ok(s)
+    }
+
+    /// Messages from before the search left out accents are written down anew for it, once.
+    fn make_plain(&self) -> Result<()> {
+        if self.get("plain words")? == Some(true) {
+            return Ok(());
+        }
+        let all = self.db.unchecked_transaction()?;
+        {
+            let mut q = all.prepare("SELECT n, words FROM op WHERE words IS NOT NULL")?;
+            let mut to = all.prepare("UPDATE op SET words = ? WHERE n = ?")?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let was = r.get_ref(1)?.as_str().unwrap_or_default();
+                if !was.is_ascii() {
+                    to.execute(params![plain(was), r.get::<_, i64>(0)?])?;
+                }
+            }
+        }
+        all.commit()?;
+        self.set("plain words", &true)
     }
 
     /// Copies everything into another, empty database.
@@ -287,7 +311,7 @@ impl Store {
             let mut q = self.db.prepare(&format!("SELECT * FROM {t}"))?;
             let n = q.column_count();
             let marks = vec!["?"; n].join(", ");
-            let mut add = other.db.prepare(&format!("INSERT INTO {t} VALUES ({marks})"))?;
+            let mut add = other.db.prepare(&format!("REPLACE INTO {t} VALUES ({marks})"))?;
             let mut rows = q.query([])?;
             while let Some(r) = rows.next()? {
                 let row = (0..n).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()?;
@@ -924,7 +948,7 @@ impl Store {
 
     /// Finds messages that hold every one of the words, newest first.
     pub fn search(&self, text: &str, room: Option<i64>, now: i64, most: usize) -> Result<Vec<(i64, Op)>> {
-        let words: Vec<String> = text.to_lowercase().split_whitespace().map(ToOwned::to_owned).collect();
+        let words: Vec<String> = plain(text).split_whitespace().map(ToOwned::to_owned).collect();
         if words.is_empty() {
             return Ok(vec![]);
         }
@@ -1096,6 +1120,22 @@ mod tests {
         assert_eq!(s.unseen(r, 5).unwrap().len(), 2);
         s.drop_room(r).unwrap();
         assert!(s.rooms().unwrap().is_empty());
+    }
+
+    #[test]
+    fn accents_dont_matter_in_a_search() {
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        s.save_op(r, &item(0, 10, &What::text("Off to Köln")), 0, false, false).unwrap();
+        let finds = |s: &Store, w: &str| s.search(w, None, 20, 10).unwrap().len();
+        assert_eq!((finds(&s, "koln"), finds(&s, "KÖLN"), finds(&s, "bonn")), (1, 1, 0));
+
+        // One that was written down before accents were left out.
+        s.db.execute("UPDATE op SET words = 'off to köln'", []).unwrap();
+        assert_eq!(finds(&s, "Köln"), 0);
+        s.unset("plain words").unwrap();
+        s.make_plain().unwrap();
+        assert_eq!(finds(&s, "Köln"), 1);
     }
 
     #[test]

@@ -146,9 +146,11 @@ mod sys {
         // Notifications go by this name, and show it.
         let id = format!(r"Software\Classes\AppUserModelId\{}", crate::os::APP_ID);
         write(&id, Some("DisplayName"), NAME);
-        let icon = crate::os::data_dir().join("warble.png");
+        // Windows shows it 16 points wide, and a large picture made that small can't be made out any more.
+        let icon = crate::os::data_dir().join("small.png");
         if !icon.exists() {
-            let _ = std::fs::write(&icon, crate::os::ICON);
+            let _ = std::fs::write(&icon, crate::os::SMALL_ICON);
+            let _ = std::fs::remove_file(icon.with_file_name("warble.png"));
         }
         write(&id, Some("IconUri"), &icon.display().to_string());
     }

@@ -32,6 +32,36 @@ pub fn write(p: &Press) -> Option<String> {
     Some(out + &key)
 }
 
+/// Shortcuts that always do the same here, or in every text field.
+const OURS: [&str; 15] = [
+    "Ctrl+K",
+    "Ctrl+F",
+    "Ctrl+B",
+    "Ctrl+,",
+    "Alt+Up",
+    "Alt+Down",
+    "Ctrl+A",
+    "Ctrl+C",
+    "Ctrl+V",
+    "Ctrl+X",
+    "Ctrl+Z",
+    "Ctrl+Y",
+    "Ctrl+Shift+Z",
+    "Ctrl+Shift+V",
+    "Ctrl+Q",
+];
+
+pub fn is_ours(key: &str) -> bool {
+    OURS.contains(&key) || cfg!(target_os = "macos") && ["Ctrl+H", "Ctrl+M", "Ctrl+W"].contains(&key)
+}
+
+/// Whether a key is needed to write a message, so it can't do something else each time.
+pub fn types(key: &str) -> bool {
+    let key = key.strip_prefix("Shift+").unwrap_or(key);
+    let moves = ["Space", "Delete", "Home", "End", "Up", "Down", "Left", "Right"];
+    key.chars().count() == 1 || moves.contains(&key)
+}
+
 /// Whether a desktop means the same shortcut, which it writes in its own way, such as `Press <Control><Shift>m`.
 pub fn same(mine: &str, theirs: &str) -> bool {
     let parts = |s: &str| {
@@ -64,6 +94,17 @@ mod tests {
         assert!(p.is("Ctrl+Shift+M"));
         let p = Press { key: Key::Other, plain: None, mods, repeat: false, text: None };
         assert_eq!(write(&p), None);
+    }
+
+    #[test]
+    fn knows_what_is_typed() {
+        for k in ["M", "Shift+M", "5", ",", "+", "Shift++", "Space", "Left"] {
+            assert!(types(k), "{k}");
+        }
+        for k in ["", "F8", "Ctrl+M", "Alt+M", "Ctrl++", "Page Up", "Mouse 4", "Middle mouse"] {
+            assert!(!types(k), "{k}");
+        }
+        assert!(is_ours("Ctrl+K") && !is_ours("Ctrl+Shift+K"));
     }
 
     #[test]
