@@ -1318,7 +1318,8 @@ impl<P: Program> Runner<P> {
         p.scene = Scene::new(scale);
         let holes = p.ui.draw(&mut p.scene, now);
         #[cfg(target_os = "macos")]
-        if let Some(r) = p.ui.place_of("window-buttons").filter(|r| r.h > 0.0) {
+        // Their place has a width and no height, and neither of them while there is none.
+        if let Some(r) = p.ui.place_of("window-buttons").filter(|r| r.w > 0.0) {
             level_buttons(&p.window, f64::from((r.y + r.h / 2.0) * zoom));
         }
         use wgpu::CurrentSurfaceTexture as Got;
