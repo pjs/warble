@@ -876,6 +876,7 @@ start-warble-when-you-sign-in = Start Warble when you sign in
 start-when-this-pc-starts = Start when this { $pc } starts
 stay-quiet-in-full-screen-games = Stay quiet in full-screen games
 stay-within-reach = Stay within reach
+still-on-its-way = Still on its way
 stop = Stop
 stop-it = Stop it
 stop-running-name-here-question = Stop running { $name } here?
