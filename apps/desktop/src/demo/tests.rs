@@ -158,6 +158,35 @@ fn closing_the_window_in_voice_asks_first() {
     assert!(s.app.quit);
 }
 
+/// An empty box for the name in one room shows the usual name, and stands for it. One that only looks empty doesn't.
+#[test]
+fn an_empty_name_is_the_usual_one() {
+    use crate::dialog::Dlg;
+    let mut s = screen("joinas", SIZE, false).unwrap();
+    let join = |s: &mut super::Screen, typed: &str| {
+        let Some(Dlg::JoinAs { name, step, .. }) = &mut s.app.dlg else { panic!("it is another dialog") };
+        (*name, *step) = (typed.into(), 0);
+        s.show();
+        s.click("Join room");
+        s.show();
+        let Some(Dlg::JoinAs { name, step, .. }) = &s.app.dlg else { panic!("it is another dialog") };
+        (*step == 1).then(|| name.clone())
+    };
+    let own = s.app.name("me");
+    assert_eq!(join(&mut s, ""), Some(own.clone()));
+    assert_eq!(join(&mut s, "\u{2800}"), None);
+    assert_eq!(join(&mut s, "Caz"), Some("Caz".into()));
+
+    let room = s.app.cur.clone();
+    for (typed, kept) in [("Caz", "Caz"), ("\u{2800}", "Caz"), ("", "")] {
+        s.app.dlg = Some(Dlg::Nick { room: room.clone(), name: typed.into(), face: s.app.my_face.clone() });
+        s.show();
+        s.click("Save");
+        s.show();
+        assert_eq!(s.app.room(&room).unwrap().nick, kept, "{typed:?}");
+    }
+}
+
 /// While someone looks for a room, the one behind the dialog is out of reach.
 #[test]
 fn nobody_joins_the_old_room_by_mistake() {
