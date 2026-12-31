@@ -3,10 +3,12 @@
 
 mod common;
 
-use common::Pc;
+use std::collections::BTreeSet;
+
+use common::{Pc, config};
 use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, RoomSet, Safe, Tell};
 use warble_core::links::RoomLink;
-use warble_core::{Cmd, Event};
+use warble_core::{Cmd, Config, Core, Event};
 use warble_crypto::Hash;
 use warble_sync::log::{FileKind, What};
 use warble_sync::members::Role;
@@ -1133,4 +1135,36 @@ fn coming_back_before_anyone_knows() {
         bob.see();
         assert!(bob.rooms[&den].out.is_none(), "he stays in");
     }
+}
+
+/// The window shows up as soon as it knows the rooms and the chat that was open last.
+#[test]
+fn the_start_tells_of_the_open_chat_first() {
+    let mut ada = Pc::person("Ada");
+    let rooms: Vec<Hash> = ["One", "Two", "Three"].iter().map(|n| ada.make_room(n)).collect();
+    for r in &rooms {
+        ada.say(*r, "hi");
+        ada.reads(*r, "hi");
+    }
+    let (_, dir) = ada.off();
+    for first in &rooms {
+        let c = Config { first: Some(*first), ..config(dir.clone(), "Ada") };
+        let (core, mut events) = Core::start(c).unwrap();
+        let (mut before, mut chats, mut codes) = (None, vec![], BTreeSet::new());
+        let mut known = BTreeSet::new();
+        while chats.len() < 3 || codes.len() < 3 {
+            match events.blocking_recv().expect("it goes on") {
+                Event::Room(r) => {
+                    known.insert(r.id);
+                    codes.extend(r.code.is_some().then_some(r.id));
+                }
+                Event::Chat(c) => chats.push(c.id),
+                Event::Loaded => before = Some((known.len(), chats.clone())),
+                _ => {}
+            }
+        }
+        assert_eq!(before, Some((3, vec![*first])));
+        core.close();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

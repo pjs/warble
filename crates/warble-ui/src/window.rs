@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -27,7 +29,7 @@ use crate::geom::{Point, Rect};
 use crate::gpu::Gpu;
 use crate::paint::Scene;
 use crate::style::Cursor;
-use crate::text::Text;
+use crate::text::{Fonts, Text};
 use crate::ui::{Button, Event, Ui};
 
 /// Who draws the edge of a window.
@@ -204,6 +206,10 @@ pub trait Program: Sized + 'static {
         1.0
     }
     fn done(&self) -> bool;
+    /// Whether it knows what to show. The first window comes up with it, so that nobody sees an empty one before.
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 /// Wakes the program from another thread.
@@ -660,10 +666,51 @@ pub struct About {
     pub icon: Option<image::RgbaImage>,
 }
 
+/// How long the first window waits for the program to be [ready](Program::ready), and for the system's fonts if something
+/// in it needs them, in seconds.
+const EMPTY: f64 = 0.5;
+
+/// What takes a while and doesn't depend on the program: finding the system's fonts, and opening the graphics card. Each
+/// happens on a thread of its own, so that both are there by the time that there is something to draw.
+pub struct Ahead {
+    since: Instant,
+    fonts: Option<Receiver<Fonts>>,
+    gpu: Option<JoinHandle<Option<Gpu>>>,
+}
+
+impl Ahead {
+    pub fn start() -> Self {
+        let (to, fonts) = std::sync::mpsc::channel();
+        let find = move || drop(to.send(Fonts::find(true)));
+        let found = std::thread::Builder::new().name("fonts".into()).spawn(find);
+        let mut all = Self { since: Instant::now(), fonts: found.is_ok().then_some(fonts), gpu: None };
+        // Elsewhere, the way to the card leads through the desktop.
+        if cfg!(any(windows, target_os = "macos")) {
+            all.open(wgpu::InstanceDescriptor::new_without_display_handle());
+        }
+        all
+    }
+
+    fn open(&mut self, with: wgpu::InstanceDescriptor) {
+        // Windows takes long to go through every way to draw, and nearly every card has this one. The others are only looked
+        // at when it leads to no card.
+        let quick = || {
+            let d = wgpu::InstanceDescriptor::new_without_display_handle();
+            Gpu::ahead(instance(d, wgpu::Backends::VULKAN)).ok().filter(|g| !g.is_weak())
+        };
+        let any = || Gpu::ahead(instance(with, ALL)).inspect_err(|e| log::info!("{e}")).ok();
+        let open = move || cfg!(windows).then(quick).flatten().or_else(any);
+        self.gpu = std::thread::Builder::new().name("graphics".into()).spawn(open).ok();
+    }
+}
+
 struct Runner<P: Program> {
     program: P,
     sheet: Rc<Sheet>,
     text: Rc<RefCell<Text>>,
+    ahead: Ahead,
+    /// The first window isn't there yet.
+    begins: bool,
     display: Option<OwnedDisplayHandle>,
     instance: Option<wgpu::Instance>,
     gpu: Option<Gpu>,
@@ -699,7 +746,12 @@ struct Runner<P: Program> {
 
 /// Opens the windows and runs until the program is done, then gives it back. `make` gets the way to wake it from other
 /// threads.
-pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P::Wake>) -> P) -> Result<P, String> {
+pub fn run<P: Program>(
+    sheet: Rc<Sheet>,
+    about: About,
+    mut ahead: Ahead,
+    make: impl FnOnce(Waker<P::Wake>) -> P,
+) -> Result<P, String> {
     let mut builder = EventLoop::<Signal<P::Wake>>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -709,6 +761,9 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
     #[cfg(windows)]
     let wakes = wholes(&mut builder);
     let events = builder.build().map_err(|e| format!("no windows can be opened: {e}"))?;
+    if ahead.gpu.is_none() {
+        ahead.open(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle())));
+    }
     let proxy = events.create_proxy();
     #[cfg(windows)]
     let _ = wakes.set(proxy.clone());
@@ -719,7 +774,9 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
     let mut runner = Runner {
         program: make(Waker(proxy.clone())),
         sheet,
-        text: Rc::new(RefCell::new(Text::new(true))),
+        text: Rc::new(RefCell::new(Text::new(ahead.fonts.is_none()))),
+        ahead,
+        begins: true,
         display: None,
         instance: None,
         gpu: None,
@@ -752,9 +809,13 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
     }
 }
 
-fn instance(display: OwnedDisplayHandle) -> wgpu::Instance {
-    let mut d = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
-    d.backends = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+/// Every way to draw that could lead to a graphics card.
+const ALL: wgpu::Backends = wgpu::Backends::PRIMARY.union(wgpu::Backends::GL);
+
+fn instance(mut d: wgpu::InstanceDescriptor, ways: wgpu::Backends) -> wgpu::Instance {
+    d.backends = ways;
+    // Without this, DirectX draws black where a window is see-through.
+    d.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
     wgpu::Instance::new(d.with_env())
 }
 
@@ -1280,9 +1341,23 @@ impl<P: Program> Runner<P> {
             self.lose();
         }
         let display = self.display.clone().ok_or("there is no display")?;
-        let instance = self.instance.get_or_insert_with(|| instance(display));
-        let on = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
-        if self.gpu.is_none() {
+        let ahead = self.ahead.gpu.take().and_then(|t| t.join().ok()).flatten();
+        let mut on = None;
+        if let Some(gpu) = ahead.filter(|g| self.gpu.is_none() && !g.is_lost()) {
+            on = gpu.instance.create_surface(window.clone()).ok().filter(|on| gpu.adapter.is_surface_supported(on));
+            if on.is_some() {
+                (self.instance, self.gpu) = (Some(gpu.instance.clone()), Some(gpu));
+            }
+        }
+        let on = match on {
+            Some(on) => on,
+            None => {
+                let with = || wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+                let instance = self.instance.get_or_insert_with(|| instance(with(), ALL));
+                instance.create_surface(window.clone()).map_err(|e| e.to_string())?
+            }
+        };
+        if let (None, Some(instance)) = (&self.gpu, &self.instance) {
             // Whatever goes wrong with the card again and again, the processor can still draw.
             self.gpu = Some(Gpu::open(instance.clone(), Some(&on), self.losses.len() > 2)?);
         }
@@ -1337,7 +1412,10 @@ impl<P: Program> Runner<P> {
         let is_dark = |p: &Pane<P>| p.surface.is_none();
         if !self.panes.values().any(is_dark) {
             // The processor has been drawing since the card was lost. While a driver is replaced, there is no card.
-            if !self.display.clone().is_some_and(|d| Gpu::is_there(&instance(d))) {
+            if !self.display.clone().is_some_and(|d| {
+                let with = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d));
+                Gpu::is_there(&instance(with, ALL))
+            }) {
                 self.look_later();
                 return;
             }
@@ -1414,14 +1492,19 @@ impl<P: Program> Runner<P> {
             self.display = Some(events.owned_display_handle());
         }
         let had = self.gpu.is_some() || !self.losses.is_empty();
-        let surface = match self.surface(&window, &spec) {
-            Ok(s) => Some(s),
-            Err(e) if had => {
-                log::warn!("a new window can't be drawn to yet: {e}");
-                self.lose();
-                None
+        // The first one gets it with its first picture, so the card has until then to open.
+        let surface = if self.begins && spec.visible {
+            None
+        } else {
+            match self.surface(&window, &spec) {
+                Ok(s) => Some(s),
+                Err(e) if had => {
+                    log::warn!("a new window can't be drawn to yet: {e}");
+                    self.lose();
+                    None
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         let reader = accesskit_winit::Adapter::with_event_loop_proxy(events, &window, self.proxy.clone());
         if spec.through {
@@ -1478,6 +1561,48 @@ impl<P: Program> Runner<P> {
         self.panes.insert(name.to_owned(), pane);
         self.draw(name);
         Ok(())
+    }
+
+    /// Goes on with the system's fonts, if they are there by now.
+    fn take_fonts(&mut self) -> bool {
+        let Some(from) = &self.ahead.fonts else { return false };
+        match from.try_recv() {
+            Ok(all) => {
+                self.ahead.fonts = None;
+                let lacked = self.text.borrow().lacks();
+                self.text.borrow_mut().take(all);
+                for p in self.panes.values_mut().filter(|_| lacked) {
+                    (p.ui.stale, p.ui.dirty) = (true, true);
+                    p.draw_soon();
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.ahead.fonts = None;
+                false
+            }
+        }
+    }
+
+    /// Opens what the first window is drawn to, now that there is something to draw.
+    fn begin(&mut self, name: &str) {
+        let Some(p) = self.panes.get(name).filter(|p| p.surface.is_none() && self.losses.is_empty()) else { return };
+        let (window, spec) = (p.window.clone(), p.spec.clone());
+        let had = self.gpu.is_some();
+        match self.surface(&window, &spec) {
+            Ok(s) => {
+                let weak = self.gpu.as_ref().is_some_and(Gpu::is_weak);
+                if let Some(p) = self.panes.get_mut(name) {
+                    (p.surface, p.ui.weak) = (Some(s), weak);
+                }
+            }
+            Err(e) if had => {
+                log::warn!("a new window can't be drawn to yet: {e}");
+                self.lose();
+            }
+            Err(e) => self.failed = Some(e),
+        }
     }
 
     /// Opens, closes and changes windows until they are what the program wants.
@@ -1723,7 +1848,22 @@ impl<P: Program> Runner<P> {
             self.lose();
             return;
         }
-        let Some((px, scale)) = self.look(name, now) else { return };
+        // Nobody waits forever for a slow disk without seeing that Warble has started.
+        let early = self.begins && now < EMPTY;
+        if early && !self.program.ready() {
+            return;
+        }
+        let Some((mut px, mut scale)) = self.look(name, now) else { return };
+        if early && self.ahead.fonts.is_some() && self.text.borrow().lacks() {
+            if !self.take_fonts() {
+                return;
+            }
+            let Some(again) = self.look(name, now) else { return };
+            (px, scale) = again;
+        }
+        if self.begins {
+            self.begin(name);
+        }
         let all = self.program.windows();
         let Some(p) = self.panes.get_mut(name) else { return };
         // What is to stay hidden must not be seen even in the first frame.
@@ -1788,8 +1928,11 @@ impl<P: Program> Runner<P> {
         gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back);
         p.window.pre_present_notify();
         gpu.queue.present(frame);
+        if self.begins {
+            log::info!("the first window is there after {} ms", self.ahead.since.elapsed().as_millis());
+        }
         if !p.shown {
-            p.shown = true;
+            (p.shown, self.begins) = (true, false);
             #[cfg(windows)]
             if p.spec.hidden_from_capture {
                 p.window.set_content_protected(true);
@@ -2397,6 +2540,17 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             self.refresh();
         }
         self.sync(events);
+        self.take_fonts();
+        if self.begins {
+            // Systems don't ask to draw a window that isn't shown yet.
+            let new = self.panes.iter().filter(|(_, p)| !p.shown && p.spec.visible).map(|(n, _)| n.clone());
+            for name in new.collect::<Vec<_>>() {
+                self.draw(&name);
+            }
+            if self.failed.is_some() {
+                events.exit();
+            }
+        }
         if self.again.is_some_and(|t| t <= now) {
             self.reopen();
         }
@@ -2424,6 +2578,8 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         let next = frames.chain(self.due).chain(self.again).chain(waits).fold(f64::INFINITY, f64::min).min(rests);
         #[cfg(windows)]
         let next = if self.panes.values().any(|p| p.ui.still) { next.min(self.peeked + 1.0) } else { next };
+        let next = if self.begins && now < EMPTY { next.min(EMPTY) } else { next };
+        let next = if self.ahead.fonts.is_some() { next.min(now + 0.02) } else { next };
         events.set_control_flow(if next.is_finite() {
             ControlFlow::WaitUntil(self.start + Duration::from_secs_f64(next.max(now)))
         } else {

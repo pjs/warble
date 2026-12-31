@@ -102,6 +102,7 @@ fn start() -> i32 {
         port: s.port,
         beside: false,
         program: s.bot.as_ref().map(|b| s.bots.join(b)),
+        first: None,
     };
     let (core, events) = match Core::start(config) {
         Ok(c) => c,

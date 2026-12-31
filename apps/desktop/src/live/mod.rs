@@ -193,8 +193,6 @@ pub struct Live {
     lasted: Option<i64>,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
     sources_at: f64,
-    /// Until when the start waits for the chat that was open last.
-    lands: Option<f64>,
     health: talk::Health,
     camera: Option<os::Camera>,
     /// What happens with the file that is being chosen, and how many times that was asked.
@@ -314,7 +312,6 @@ impl App {
             loud: (0.0, 0.0),
             lasted: None,
             sources_at: f64::INFINITY,
-            lands: None,
             health: talk::Health::default(),
             camera: None,
             picking: None,
@@ -550,7 +547,6 @@ impl Live {
             self.next_beat(a),
             a.waiting.as_ref().map(|w| w.late).filter(|t| *t > a.now).unwrap_or(f64::INFINITY),
             self.sources_at,
-            self.lands.unwrap_or(f64::INFINITY),
         ];
         Due { next: soon.into_iter().reduce(f64::min), changed }
     }
@@ -719,6 +715,10 @@ macro_rules! live {
 
 impl Program for App {
     type Wake = Wake;
+
+    fn ready(&self) -> bool {
+        if self.view == View::Setup { self.step != view::setup::Step::Opening } else { self.told }
+    }
 
     fn windows(&self) -> Vec<(String, Spec)> {
         self.live.as_ref().map_or_else(|| vec![("main".into(), Spec::default())], |l| l.windows(self))

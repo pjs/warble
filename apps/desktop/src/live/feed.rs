@@ -393,18 +393,16 @@ impl Live {
     }
 
     /// Opens the chat that was open last, or the first room if that one is gone. The core tells of them one by one, so
-    /// it may take a moment.
+    /// it may still be on its way.
     pub fn land(&mut self, a: &mut App) -> bool {
         if a.view != crate::app::View::App || &*a.cur != "home" || a.rooms.is_empty() {
-            self.lands = None;
             return false;
         }
-        let by = *self.lands.get_or_insert(a.now + 0.5);
         let last: Id = self.kept.last.as_str().into();
         let inside = a.room(&last).is_some_and(|r| r.out.is_none());
         if inside || a.with(&last).is_some_and(|u| a.dms.contains(&u)) {
             a.go(&last);
-        } else if last.is_empty() || a.now >= by {
+        } else if last.is_empty() || a.told {
             a.go(&a.home());
         }
         &*a.cur != "home"

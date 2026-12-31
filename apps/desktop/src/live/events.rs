@@ -121,6 +121,11 @@ impl Live {
                     self.said.cant_save = Some(note.id);
                 }
             }
+            Event::Loaded => {
+                a.told = true;
+                // The first picture follows right after this, and is to have the chat in it.
+                self.land(a);
+            }
             Event::Me(v) => {
                 self.on_me(a, &v);
                 self.system.look_nearby();

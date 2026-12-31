@@ -61,6 +61,7 @@ pub fn config(dir: PathBuf, name: &str) -> Config {
         port: 0,
         beside: false,
         program: None,
+        first: None,
     }
 }
 

@@ -2366,6 +2366,7 @@ mod tests {
             port: 0,
             beside: false,
             program: None,
+            first: None,
         })
         .unwrap();
         let (bob, carol) = (someone(), someone());
