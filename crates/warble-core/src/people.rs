@@ -498,6 +498,7 @@ impl Node {
         if !early.is_empty() {
             self.take_names(id, early, None)?;
         }
+        self.friends_changed(id);
         let Some(p) = self.places.get_mut(id) else { return Ok(()) };
         // This person's devices are shown from all rooms together.
         self.dirty.me = true;

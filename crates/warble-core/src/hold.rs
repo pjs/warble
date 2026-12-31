@@ -70,6 +70,9 @@ struct Trail {
     sealed: Vec<u8>,
 }
 
+/// How many devices of others in each room are in a copy.
+const FRIENDS: usize = 5;
+
 const TRAIL: &[u8] = b"warble trail";
 /// What friends hold may be opened years later, by any version and with nothing but the recovery code. So the first byte
 /// says how the rest is written.
@@ -105,6 +108,8 @@ pub struct Hold {
     pub ring_due: bool,
     made: Option<Instant>,
     mine: Option<Copy>,
+    /// Which devices of others in each room are in the last copy, and whether it says where they are.
+    friends: HashMap<Hash, Vec<(Hash, bool)>>,
     /// Up to which operation each chat was left with the bot.
     given: HashMap<Hash, Hash>,
 }
@@ -180,6 +185,7 @@ impl Node {
         let mut cards: HashMap<Hash, (DeviceCard, Here)> = HashMap::new();
         cards.insert(self.me.device, (self.me.card.what.clone(), self.here()));
         let mut rooms = vec![];
+        let mut friends = HashMap::new();
         for (id, p) in &self.places {
             if p.kind == warble_sync::members::Kind::Own || !p.room.is_member(&self.me) {
                 continue;
@@ -188,11 +194,15 @@ impl Node {
             let list = p.room.list();
             let mut all: Vec<_> = list.devices().filter(|(_, c)| c.person != me).collect();
             all.sort_by_key(|(d, _)| (!self.is_near(d), !self.heard.get(d).is_some_and(|h| h.open)));
-            for (d, c) in all.into_iter().take(5) {
-                let at = self.store.get(&format!("at {}", d.hex()))?.unwrap_or_default();
-                cards.entry(*d).or_insert_with(|| (c.clone(), at));
+            let mut some = vec![];
+            for (d, c) in all.into_iter().take(FRIENDS) {
+                let at: Option<Here> = self.store.get(&format!("at {}", d.hex()))?;
+                some.push((*d, at.is_some()));
+                cards.entry(*d).or_insert_with(|| (c.clone(), at.unwrap_or_default()));
             }
+            friends.insert(*id, some);
         }
+        self.hold.friends = friends;
         let r = Record { keeps: self.keeps.snapshot(), rooms, cards: cards.into_values().collect() };
         let k = new_key();
         let sealed = Sealed {
@@ -213,6 +223,21 @@ impl Node {
         }
         self.hold.mine = Some(c);
         Ok(())
+    }
+
+    /// The members of a room changed. Without someone who is in it, a new device would never find its way back there, and
+    /// people make a room first and let others in afterwards.
+    pub fn friends_changed(&mut self, room: &Hash) {
+        let Some(p) = self.places.get(room).filter(|p| p.kind != warble_sync::members::Kind::Own) else { return };
+        let list = p.room.list();
+        let there = list.devices().filter(|(_, c)| c.person != self.me.id).count();
+        let some = self.hold.friends.get(room).map_or(&[][..], Vec::as_slice);
+        self.hold.due |= some.len() < there.min(FRIENDS) || some.iter().any(|(d, _)| list.device(d).is_none());
+    }
+
+    /// Somebody said where they are.
+    pub fn friend_is_somewhere(&mut self, d: &Hash) {
+        self.hold.due |= self.hold.friends.values().flatten().any(|(f, at)| f == d && !at);
     }
 
     /// Tells a device which copies there are of its person's lists.
@@ -324,7 +349,11 @@ impl Node {
             return Ok(());
         }
         let mut lost: Vec<Hash> = self.store.get("lost rooms")?.unwrap_or_default();
-        lost.extend(new.iter().filter(|r| !lost.contains(r)).copied().collect::<Vec<_>>());
+        let more: Vec<Hash> = new.into_iter().filter(|r| !lost.contains(r)).collect();
+        if !more.is_empty() {
+            self.look_again();
+        }
+        lost.extend(more);
         self.store.set("lost rooms", &lost)?;
         let mut old: Vec<DeviceCard> = self.store.get("lost cards")?.unwrap_or_default();
         for (c, at) in cards {

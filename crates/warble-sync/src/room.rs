@@ -819,6 +819,13 @@ impl Room {
         self.peers.contains_key(device)
     }
 
+    /// The linked members that haven't said anything about this room yet. One that stays like that may not know that this
+    /// device is in it.
+    pub fn silent(&self) -> impl Iterator<Item = &Hash> {
+        let l = self.list();
+        self.peers.iter().filter(|(d, p)| p.hello.is_none() && l.device(d).is_some()).map(|(d, _)| d)
+    }
+
     pub fn has_links(&self) -> bool {
         !self.peers.is_empty()
     }
