@@ -21,7 +21,7 @@ struct Loop {
 
 impl Line for Loop {
     fn watched(&self) -> [Asked; 3] {
-        let asked = |on, key| Asked { on, key, plays: self.player.plays() };
+        let asked = |on, key| Asked { on, key, plays: self.player.plays(), less: 0 };
         [asked(true, self.asked.swap(0, Relaxed) == 1), asked(false, false), asked(true, false)]
     }
     fn send(&self, p: Packet) {

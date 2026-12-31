@@ -1227,7 +1227,7 @@ fn connection(a: &App) -> El<App> {
             switch(
                 p.forward,
                 t!("Help friends connect through you"),
-                Some(t!("For when two of them can’t reach each other directly.")),
+                Some(t!("For when two of them can’t reach each other directly, or one shares a stream with many.")),
                 |p, v| p.forward = v,
             ),
             p.forward
