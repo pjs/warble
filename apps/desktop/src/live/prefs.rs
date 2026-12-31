@@ -37,6 +37,9 @@ pub struct Kept {
     pub panel: f32,
     /// Your own stream is shown to you.
     pub mirror: bool,
+    /// Whoever was muted when Warble ended still is when it starts, so that nobody is heard who doesn't expect it.
+    pub mute: bool,
+    pub deaf: bool,
     /// How see-through a pop-out is, in percent.
     pub opacity: u32,
     /// How loud the streams of people are.

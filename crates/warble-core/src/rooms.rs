@@ -15,7 +15,7 @@ use warble_sync::room::{Room, RoomError};
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
-use crate::node::{End, Node, PAGE, clock, cx};
+use crate::node::{End, Leaves, Node, PAGE, Place, clock, cx};
 use crate::own::CODE_SAVED;
 use crate::people::clean;
 use crate::wire::Want;
@@ -23,6 +23,8 @@ use crate::{Fail, Res, files};
 
 /// How long the identity keys stay open once the lock was opened. It covers the thing that asked for it, no more.
 const OPEN: Duration = Duration::from_secs(60);
+/// How long a device that goes on with other keys waits for the others to hear it.
+const LAST_WORDS: Duration = Duration::from_secs(10);
 
 impl Node {
     pub fn command(&mut self, c: Cmd) -> Res {
@@ -216,18 +218,14 @@ impl Node {
                 }
             }
             Cmd::Older(chat) => {
-                if let Some(id) = self.chat_room(&chat)
-                    && let Some(p) = self.places.get_mut(&id)
-                {
-                    p.loaded += PAGE;
+                if let Some(id) = self.chat_room(&chat) {
+                    self.load_older(&id)?;
                     self.dirty.chats.insert(id);
                 }
             }
             Cmd::Newer(chat) => {
-                if let Some(id) = self.chat_room(&chat)
-                    && let Some(p) = self.places.get_mut(&id)
-                {
-                    p.after += PAGE;
+                if let Some(id) = self.chat_room(&chat) {
+                    self.load_newer(&id)?;
                     self.reach_end(&id)?;
                     self.dirty.chats.insert(id);
                 }
@@ -337,6 +335,10 @@ impl Node {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 jobs.run(move |n| {
+                    // Someone may have let this person in again already.
+                    if n.places.get(&id).is_none_or(|p| p.room.is_member(&n.me)) {
+                        return;
+                    }
                     let at = n.now;
                     let _ = n.keep(&format!("left/{}", id.hex()), Some(&at));
                     let _ = n.drop_place(&id);
@@ -460,13 +462,33 @@ impl Node {
         Ok(())
     }
 
-    /// Starts over once what was just said had time to go out.
-    pub fn again_soon(&self) {
-        let jobs = self.jobs.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            jobs.run(|n| n.end = Some(End::Again));
+    /// Starts over once everyone who is here has heard what was just said. Someone who hasn't wouldn't know this device
+    /// under its new key.
+    pub fn again_soon(&mut self) {
+        let here = |d: &Hash| {
+            let lately = self.heard.get(d).is_some_and(|h| !h.bye && h.last.is_some_and(|t| t.elapsed() < LAST_WORDS));
+            *d != self.me.device && (lately || self.net.link(d).is_some())
+        };
+        let left = |p: &Place| p.room.list().devices().map(|(d, _)| *d).filter(here).collect();
+        let left = self.places.iter().map(|(id, p)| (*id, left(p))).collect();
+        self.leaves = Some(Leaves { since: Instant::now(), left });
+    }
+
+    pub fn leaves_tick(&mut self) {
+        let Some(l) = &mut self.leaves else { return };
+        l.left.retain(|id, who: &mut Vec<Hash>| {
+            let room = self.places.get(id).map(|p| &p.room);
+            who.retain(|d| room.is_some_and(|r| !r.knows_all(d)));
+            !who.is_empty()
         });
+        // Not everything that is on its way gets an answer.
+        let done = l.left.is_empty() && l.since.elapsed() >= Duration::from_millis(700);
+        if done || l.since.elapsed() >= LAST_WORDS {
+            if !done {
+                tracing::debug!("some didn't hear that this device goes on with other keys");
+            }
+            self.end = Some(End::Again);
+        }
     }
 
     /// Retires this identity and takes a new one, with the words that prove whose it is.
@@ -483,8 +505,10 @@ impl Node {
         let reset = Reset { old: self.me.id, new: person, sig };
         let turn = Act::Reset { reset: Box::new(reset), device: Box::new(account.card.clone()), yes };
         let (me, kept, mine) = (account.me()?, Kept::lock(&secrets, None)?, self.mine());
-        // The old link names the old identity, and the new code isn't saved yet. The old one opens nothing any more.
-        let stays = |k: &str| k != "link" && k != CODE_SAVED && !k.starts_with("read/") && !k.starts_with("trail/");
+        // The old link names the old identity, and the new code isn't saved yet. The old one opens nothing any more. The
+        // old devices know the key for the copy that friends hold, so there will be another.
+        let gone = ["link", "ring", CODE_SAVED];
+        let stays = |k: &str| !gone.contains(&k) && !k.starts_with("read/") && !k.starts_with("trail/");
         let carry: Vec<_> = self.keeps.snapshot().into_iter().filter(|(k, ..)| stays(k)).collect();
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             self.wake(&id)?;
@@ -618,6 +642,9 @@ impl Node {
         }
         if all || !some.is_empty() {
             self.note_again(true);
+        }
+        if let Err(e) = self.forget_ways_back() {
+            tracing::warn!("old addresses stay for now: {e}");
         }
         // This device may have heard that it was removed, but not have got around to it.
         for id in self.places.keys().copied().collect::<Vec<_>>() {

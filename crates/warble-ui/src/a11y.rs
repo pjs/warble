@@ -26,6 +26,7 @@ fn role<S>(n: &Node<S>) -> Role {
             "checkbox" => Role::CheckBox,
             "dialog" => Role::Dialog,
             "group" => Role::Group,
+            "heading" => Role::Heading,
             "img" => Role::Image,
             "link" => Role::Link,
             "list" => Role::List,
@@ -203,7 +204,7 @@ impl<S> Ui<S> {
                 while !self.tree.nodes[over].seen && self.tree.nodes[over].parent != NONE {
                     over = self.tree.nodes[over].parent as usize;
                 }
-                (said.id, said.rect) = (n.id, self.tree.nodes[over].rect);
+                (said.id, said.rect) = (n.id, self.in_sight(over));
             }
             said.text.push_str(text);
             if !flows {
@@ -226,7 +227,7 @@ impl<S> Ui<S> {
         }
         out.end(said, up);
         let mut t = Told::new(role);
-        t.set_bounds(out.bounds(n.rect));
+        t.set_bounds(out.bounds(self.in_sight(i)));
         let named = matches!(
             role,
             Role::Button

@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::Use;
 use warble_crypto::{Hash, pack, unpack};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
-use warble_sync::log::{Moment, Profile, What};
+use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Icon, Kind};
 use warble_sync::room::Room;
 use warble_sync::store::OpKind;
 
 use crate::api::{Event, Pick, Tell};
-use crate::node::{Node, cx};
+use crate::node::{Node, cx, ticks};
+use crate::people::clean;
 use crate::{Res, files};
 
 /// Who may know only an address that this device had before.
@@ -188,10 +189,9 @@ impl Node {
                 self.tell_holder()?;
             }
             "left" => {
-                // Another device left a room, so this one does too.
+                // Another device took a room off all of them.
                 if let Some(room) = hash(rest)
-                    && self.keeps.get::<bool>(name) == Some(true)
-                    && self.places.contains_key(&room)
+                    && self.keeps.get::<i64>(name).is_some()
                 {
                     self.drop_place(&room)?;
                 }
@@ -199,6 +199,15 @@ impl Node {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whoever came back with nothing but the recovery code is called what others know them by, until they say more.
+    pub fn recall_name(&mut self, p: &Named) -> Res {
+        if p.profile.nick || p.profile.name.is_empty() || self.keeps.has("me") {
+            return Ok(());
+        }
+        let mine = Mine { name: clean(&p.profile.name, 32), face: p.profile.face.clone() };
+        self.take_copied(vec![("me".into(), p.at, Some(pack(&mine)))])
     }
 
     pub fn mine(&self) -> Mine {
@@ -298,8 +307,10 @@ impl Node {
                 tracing::debug!("another device of this person can't be added: {e}");
             }
         }
-        // One that was taken off while nobody here knew of it.
-        for d in there.keys() {
+        // One that was taken off while nobody here knew of it, or before this person came here. Whoever has it could bring
+        // it in otherwise.
+        let own = self.list(&self.account.own).map(|l| l.off.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+        for d in own.iter().filter(|d| there.contains_key(d) || !list.off.contains_key(d)) {
             let Some(card) = self.off_in(&self.account.own, d).map(|(c, _)| c.clone()) else { continue };
             let _ = self.act(id, Act::DeviceGone { card, last: None });
         }
@@ -365,6 +376,15 @@ impl Node {
         self.places.keys().any(|id| self.removed_in(id, device).is_some())
     }
 
+    /// Whether someone took one of their devices away, as far as any of the rooms here knows. One that only goes on with a
+    /// new key doesn't count.
+    pub fn is_taken_off(&self, who: &Hash, device: &Hash) -> bool {
+        self.places.values().any(|p| {
+            let off = p.room.list().off.get(device).filter(|o| !o.moved);
+            off.and_then(|o| p.room.members().gone_card(&o.change)).is_some_and(|c| c.what.person == *who)
+        })
+    }
+
     /// Takes one of this person's devices off the list of a room, or makes sure that it never gets on it.
     pub fn take_off(&mut self, room: &Hash, card: Signed<DeviceGone>) -> Res {
         let done = self.removed_in(room, &card.what.device()).is_some();
@@ -410,6 +430,9 @@ impl Node {
 
     /// Takes a room off this device, with everything in it.
     pub fn drop_place(&mut self, id: &Hash) -> Res {
+        if self.calls.is_in(id) {
+            self.leave_voice();
+        }
         if let Some(p) = self.places.remove(id) {
             let who = p.with(&self.me.id);
             self.drop_files_of(p.room.n)?;
@@ -427,7 +450,7 @@ impl Node {
 
     /// Starts the group of this person's own devices.
     pub fn start_own(store: &warble_sync::store::Store, me: &warble_sync::room::Me, now: i64) -> Res<Hash> {
-        let cx = warble_sync::room::Cx { store, me, now };
+        let cx = warble_sync::room::Cx { store, me, now, tick: ticks() };
         Ok(Room::create(cx, Kind::Own)?.id)
     }
 

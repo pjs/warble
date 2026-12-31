@@ -7,7 +7,8 @@ use common::Pc;
 use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
-use warble_sync::log::FileKind;
+use warble_sync::log::{FileKind, Moment, What};
+use warble_sync::store::{Op, OpKind, Store};
 
 #[test]
 fn two_people_talk() {
@@ -311,6 +312,42 @@ fn watching_on_one_device_and_talking_on_another() {
     alice.until("he is there once", |p| p.rooms[&room].voice.iter().flat_map(|(_, t)| t).count() == 2);
 }
 
+/// The key that a person's devices share, as it is in their files.
+fn ring(dir: &std::path::Path) -> Option<Vec<u8>> {
+    let s = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    let kept = s.rooms().unwrap().into_iter().flat_map(|(n, _)| s.of_kind(n, OpKind::Keep).unwrap());
+    let one = |o: Op| match o.what {
+        Some(What::Keep { name, value }) if name == "ring" => Some((o.link.at, value)),
+        _ => None,
+    };
+    let copied = s.all::<(Moment, Option<Vec<u8>>)>("copied ").unwrap().into_iter();
+    let all = kept.filter_map(one).chain(copied.filter(|(name, _)| name.ends_with("ring")).map(|(_, v)| v));
+    all.max_by_key(|(at, _)| *at).and_then(|(_, v)| v)
+}
+
+/// Whoever has a stolen device knows that key, and could read the copies that friends hold.
+#[test]
+fn a_reset_changes_the_key_of_the_copies() {
+    common::log();
+    let wait = || std::thread::sleep(std::time::Duration::from_secs(5));
+    let mut bob = Pc::person("Bob");
+    bob.make_room("Lounge");
+    wait();
+    let (name, dir) = bob.off();
+    let before = ring(&dir).expect("there is one");
+    let mut bob = Pc::at(&name, dir);
+    bob.until("he is back", |p| p.me.is_some());
+    bob.send(Cmd::Words);
+    let code = bob.hear("24 words", |e| if let Event::Words(w) = e { Some(w.join(" ")) } else { None });
+    let old = bob.id();
+    bob.send(Cmd::NewIdentity(common::secret(&code)));
+    bob.until("he is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+    wait();
+    let (_, dir) = bob.off();
+    let after = ring(&dir).expect("there is another");
+    assert!(before != after);
+}
+
 /// Whoever was removed and comes back brings their other devices along.
 #[test]
 fn coming_back_with_two_devices() {
@@ -351,6 +388,67 @@ fn coming_back_with_two_devices() {
     }
 }
 
+/// Deleting a room means on every device of that person, as the app says.
+#[test]
+fn deleting_a_room_on_all_devices() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let mut laptop = link(&mut bob, "Laptop");
+    for keep in [true, false] {
+        let room = alice.make_room("Lounge");
+        let l = alice.invite(room, true);
+        bob.join(&l);
+        alice.say(room, "hello");
+        for p in [&mut bob, &mut laptop] {
+            p.reads(room, "hello");
+        }
+        bob.send(Cmd::LeaveRoom { room, delete: !keep });
+        alice.until("he is out", |p| p.rooms[&room].members.len() == 1);
+        if keep {
+            for p in [&mut bob, &mut laptop] {
+                p.until("he is out here", |p| p.rooms[&room].out.is_some());
+                p.reads(room, "hello");
+            }
+            bob.send(Cmd::DeleteRoom(room));
+        }
+        for p in [&mut bob, &mut laptop] {
+            p.until("the room is gone", |p| !p.rooms.contains_key(&room));
+        }
+        alice.reads(room, "hello");
+    }
+}
+
+/// A device that was off while its person left a room still has it, and doesn't bring it back to the others.
+#[test]
+fn a_deleted_room_stays_away() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let mut laptop = link(&mut bob, "Laptop");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    let (name, dir) = laptop.off();
+    bob.send(Cmd::LeaveRoom { room, delete: true });
+    alice.until("he is out", |p| p.rooms[&room].members.len() == 1);
+    bob.until("the room is gone", |p| !p.rooms.contains_key(&room));
+    // Nobody else can tell the laptop.
+    alice.off();
+    let mut laptop = Pc::at(&name, dir);
+    laptop.until("it starts", |p| p.me.is_some());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < end {
+        for p in [&mut bob, &mut laptop] {
+            p.see();
+        }
+        assert!(!bob.rooms.contains_key(&room), "it is back");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!laptop.rooms.contains_key(&room), "it is still there");
+}
+
 #[test]
 fn coming_back_with_the_words() {
     common::log();
@@ -384,6 +482,152 @@ fn coming_back_with_the_words() {
     back.say(room, "new PC, same me");
     let m = bob.reads(room, "new PC, same me");
     assert_eq!(m.who, id);
+}
+
+/// The recovery code brings back who someone is, but not what they are called. The first chat that comes back tells.
+#[test]
+fn a_name_comes_back_with_the_first_chat() {
+    common::log();
+    let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    alice.send(Cmd::MyLink);
+    let link = alice.hear("her link", |e| match e {
+        Event::DmLink(l) => Some(l.clone()),
+        _ => None,
+    });
+    let (her, him) = (alice.id(), bob.id());
+    bob.send(Cmd::Knock { link: link.clone(), text: "hello from Bob".into() });
+    alice.until("the request comes", |p| p.requests.iter().any(|r| r.text == "hello from Bob"));
+    alice.send(Cmd::Request { who: him, yes: true });
+    alice.say(him, "hi Bob");
+    bob.reads(her, "hi Bob");
+    let words = words(&mut bob);
+    bob.off();
+
+    let mut back = Pc::new("New PC");
+    back.until("nobody is here", |p| p.fresh);
+    back.send(Cmd::Recover(common::secret(&words)));
+    back.until("it is him again", |p| p.me.as_ref().is_some_and(|m| m.id == him));
+    assert_eq!(back.me.as_ref().unwrap().name, "");
+    back.send(Cmd::Knock { link, text: "it is me".into() });
+    alice.reads(him, "it is me");
+    back.until("he has his name", |p| p.me.as_ref().unwrap().name == "Bob");
+    // He is still called that after a restart, and what he says now counts more.
+    let mut back = back.again();
+    back.until("it starts", |p| p.me.as_ref().is_some_and(|m| m.name == "Bob"));
+    back.send(Cmd::Name("Rob".into()));
+    back.until("he has the new one", |p| p.me.as_ref().unwrap().name == "Rob");
+    alice.until("she sees it", |p| p.people.get(&him).is_some_and(|b| b.name == "Rob"));
+}
+
+/// With nothing but the recovery code, someone joins one room again, and all the others follow by themselves.
+#[test]
+fn every_room_comes_back_with_the_words() {
+    common::log();
+    let [mut alice, mut bob, mut carol] = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let [lounge, porch, yard, den] = ["Lounge", "Porch", "Yard", "Den"].map(|n| alice.make_room(n));
+    for room in [lounge, porch, yard] {
+        bob.join(&alice.invite(room, true));
+    }
+    // Someone who has left a room doesn't get it back.
+    alice.send(Cmd::LeaveRoom { room: yard, delete: true });
+    alice.until("she is out", |p| !p.rooms.contains_key(&yard));
+    let (words, id) = (words(&mut alice), alice.id());
+    // What friends hold is written right after the start, and then at most every 30 seconds. Nothing but Carol's coming
+    // changes it after that.
+    let mut alice = alice.again();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    carol.join(&alice.invite(den, true));
+    std::thread::sleep(std::time::Duration::from_secs(33));
+    drop(alice.off());
+
+    let mut new = come_back(&words, id, lounge, &mut bob);
+    // Bob is linked to the new device already, and Carol has never seen it.
+    new.until("the other room with Bob is back", |p| p.rooms.get(&porch).is_some_and(|r| r.ready));
+    new.until("the one with Carol, too", |p| p.rooms.get(&den).is_some_and(|r| r.ready));
+    for (friend, room) in [(&mut bob, porch), (&mut carol, den)] {
+        new.say(room, "same me");
+        assert_eq!(friend.reads(room, "same me").who, id);
+    }
+    assert!(!new.rooms.contains_key(&yard));
+}
+
+/// The first friend to answer was removed from one of the rooms while they were away, and doesn't know it. What they do
+/// there doesn't count, so the new device has to find someone else.
+#[test]
+fn back_through_someone_who_was_removed() {
+    common::log();
+    let [mut alice, mut bob, mut mallory] = ["Alice", "Bob", "Mallory"].map(Pc::person);
+    let [lounge, den] = ["Lounge", "Den"].map(|n| alice.make_room(n));
+    mallory.join(&alice.invite(lounge, true));
+    mallory.join(&alice.invite(den, true));
+    bob.join(&alice.invite(den, true));
+    let (words, id, m) = (words(&mut alice), alice.id(), mallory.id());
+    let friends = [bob.id(), m];
+    // What friends hold is written anew at most every 30 seconds, but always after the start.
+    let mut alice = alice.again();
+    alice.until("both are there", |p| friends.iter().all(|f| p.people.get(f).is_some_and(|f| f.online)));
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let mallory = mallory.off();
+    alice.send(Cmd::Remove { room: den, who: vec![m], since: None });
+    bob.until("she is out", |p| p.rooms[&den].members.len() == 2);
+    drop(alice.off());
+    let bob = bob.off();
+
+    let mut mallory = Pc::at(&mallory.0, mallory.1);
+    mallory.until("she has the room", |p| p.rooms.get(&lounge).is_some_and(|r| r.ready));
+    let mut new = come_back(&words, id, lounge, &mut mallory);
+    new.until("the other room is back", |p| p.rooms.contains_key(&den));
+    let mut bob = Pc::at(&bob.0, bob.1);
+    // The next time that everyone is asked can be a minute away.
+    new.within(90, "she hears who is out", |p| p.rooms.get(&den).is_some_and(|r| r.ready && r.members.len() == 2));
+    // For a moment she is on nobody's list, and can't write.
+    for _ in 0..30 {
+        new.say(den, "without her");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        bob.see();
+        if bob.msg(den, "without her").is_some() {
+            break;
+        }
+    }
+    assert_eq!(bob.reads(den, "without her").who, id);
+    mallory.see();
+    assert!(mallory.msg(den, "without her").is_none());
+}
+
+/// The first friend to answer is out of one of the rooms by then. Someone who is still in it has to put the device back.
+#[test]
+fn back_past_someone_who_is_out() {
+    common::log();
+    let [mut alice, mut cy, mut bill] = ["Alice", "Cy", "Bill"].map(Pc::person);
+    let (lounge, yard) = (alice.make_room("Lounge"), cy.make_room("Yard"));
+    bill.join(&alice.invite(lounge, true));
+    bill.join(&cy.invite(yard, true));
+    alice.join(&cy.invite(yard, true));
+    // Alice and Cy share another room, so they get a link even if he doesn't know that she is back in this one.
+    let shed = alice.make_room("Shed");
+    cy.join(&alice.invite(shed, true));
+    let (words, id, b) = (words(&mut alice), alice.id(), bill.id());
+    std::thread::sleep(std::time::Duration::from_secs(33));
+    drop(alice.off());
+    cy.send(Cmd::Remove { room: yard, who: vec![b], since: None });
+    bill.until("he hears it", |p| p.rooms.get(&yard).is_some_and(|r| r.out.is_some()));
+    let cy = cy.off();
+
+    let new = come_back(&words, id, lounge, &mut bill);
+    // Long enough for him to answer.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    new.say(yard, "too early");
+    drop(bill.off());
+    // With a new start, no try from before she was in goes on.
+    let new = new.off();
+    let mut cy = Pc::at(&cy.0, cy.1);
+    let mut new = Pc::at(&new.0, new.1);
+    let ready = |p: &Pc, r: &Hash| p.rooms.get(r).is_some_and(|r| r.ready && r.members.len() == 2);
+    new.within(90, "both are back", |p| ready(p, &yard) && ready(p, &shed));
+    new.say(yard, "from her");
+    cy.say(yard, "from him");
+    assert_eq!(cy.reads(yard, "from her").who, id);
+    new.reads(yard, "from him");
 }
 
 /// A lost PC comes back after its person went on with the recovery code on a new one and took it off the list. The new
@@ -452,6 +696,34 @@ fn a_lost_device_beside_one_that_does_not_know() {
     bob.reads(room, "both are left");
     new.reads(room, "both are left");
     assert!(all(&new) && all(&laptop));
+}
+
+/// A device that was taken off stays out of the rooms its person came into afterwards, too.
+#[test]
+fn a_lost_device_stays_out_of_later_rooms() {
+    common::log();
+    let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let laptop = link(&mut alice, "Laptop");
+    let device = laptop.me.as_ref().unwrap().device;
+    let laptop = laptop.off();
+    alice.send(Cmd::RemoveDevice(device));
+    alice.until("only one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    let den = bob.make_room("Den");
+    alice.join(&bob.invite(den, true));
+    alice.say(den, "here");
+    bob.reads(den, "here");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    drop(alice.off());
+
+    let mut laptop = Pc::at(&laptop.0, laptop.1);
+    laptop.until("it is itself", |p| p.me.is_some());
+    laptop.send(Cmd::Join { link: bob.invite(den, true), name: None });
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    bob.say(den, "not for the laptop");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    laptop.see();
+    assert!(!laptop.rooms.get(&den).is_some_and(|r| r.ready));
+    assert!(laptop.msg(den, "not for the laptop").is_none());
 }
 
 /// The backup is older than the move of a friend to another PC, so neither the new device nor the friend can find each
@@ -565,6 +837,11 @@ fn a_chat_outlives_a_new_recovery_code() {
         bob.reads(a, "hello");
         let code = words(&mut bob);
         bob.send(Cmd::NewIdentity(common::secret(&code)));
+        while bob.id() == old {
+            assert_eq!(bob.rooms[&room].out, None, "his room looks as if he had been taken out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            bob.see();
+        }
         bob.hear("the new words", |e| matches!(e, Event::Words(_)).then_some(()));
         // They are shown right away, which asks for them again.
         bob.send(Cmd::Words);
@@ -584,6 +861,34 @@ fn a_chat_outlives_a_new_recovery_code() {
         bob.see();
         assert!(!bob.chats.contains_key(&old) && !bob.chats.contains_key(&new), "nobody has a chat with themselves");
     }
+}
+
+/// Whatever the chat says about someone from before a new recovery code, or before several, is about who they are now.
+#[test]
+fn the_chat_knows_someone_after_two_new_codes() {
+    common::log();
+    let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let room = bob.make_room("Lounge");
+    alice.join(&bob.invite(room, true));
+    let first = bob.id();
+    for _ in 0..2 {
+        let (old, code) = (bob.id(), words(&mut bob));
+        bob.send(Cmd::NewIdentity(common::secret(&code)));
+        bob.until("he is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+        bob.until("he has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    }
+    assert_ne!(bob.id(), first);
+    let (a, b) = (alice.id(), bob.id());
+    for p in [&mut alice, &mut bob] {
+        p.until("every line is about who he is now", |p| {
+            let Some(c) = p.chats.get(&room) else { return false };
+            let made = Notice::Made { by: b };
+            let came = Notice::Joined { who: a, by: b, like: None, open: true };
+            let reset = Notice::Reset { who: b };
+            c.msgs.iter().filter_map(|m| m.notice.clone()).eq([made, came, reset.clone(), reset])
+        });
+    }
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::Refused(_))));
 }
 
 /// After a new recovery code this person is still in every room, whatever their other device does in that moment. That

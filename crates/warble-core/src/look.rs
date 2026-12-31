@@ -14,7 +14,7 @@ use warble_sync::store::Store;
 
 use crate::Res;
 use crate::account::Account;
-use crate::node::clock;
+use crate::node::{clock, ticks};
 
 /// The changes of the member lists of all rooms, for [`look`] on another computer.
 pub fn changes(dir: &Path, key: &[u8; 32]) -> Res<Vec<u8>> {
@@ -34,7 +34,7 @@ pub fn look(dir: &Path, key: &[u8; 32], others: Option<&[u8]>) -> Res<String> {
     say(format!("this is device {} of {}", short(&me.device), short(&me.id)));
     for (n, id) in store.rooms()? {
         let (stored, unread) = store.changes(n)?;
-        let r = match Room::open(Cx { store: &store, me: &me, now: clock() }, n, id) {
+        let r = match Room::open(Cx { store: &store, me: &me, now: clock(), tick: ticks() }, n, id) {
             Ok(r) => r,
             Err(e) => {
                 say(format!("\nroom {} can't be opened: {e}", short(&id)));

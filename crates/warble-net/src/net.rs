@@ -160,6 +160,8 @@ enum Call {
 const PACE: f32 = 30_000.0;
 /// This many may go out at once.
 const PIECE: usize = 4096;
+/// Someone who hasn't said anything for this long may still go on.
+const TALKS: Duration = Duration::from_secs(10);
 
 /// Lets out only so much at a time to public relays while this device is in a call. They don't take more, so everything
 /// else would have to queue behind it, voices as well.
@@ -167,9 +169,17 @@ const PIECE: usize = 4096;
 struct Pace {
     on: AtomicBool,
     next: Mutex<Option<Instant>>,
+    /// When a sound last went out, to anyone.
+    sound: Mutex<Option<Instant>>,
 }
 
 impl Pace {
+    /// Whether there are voices that have to get past everything else. Before anyone in a call can hear this device, there
+    /// are none, and the keys that it takes to hear someone should be there as soon as possible.
+    fn has_voices(&self) -> bool {
+        self.sound.lock().expect("nobody panics here").is_some_and(|t| t.elapsed() < TALKS)
+    }
+
     /// When this many bytes may begin to go out. What came first goes first, whoever it is for, so that nothing arrives
     /// late because all of it is on its way at once.
     fn slot(&self, conn: &Connection, bytes: usize) -> Option<Instant> {
@@ -385,6 +395,7 @@ impl Link {
         }
         l.sound = now;
         drop(l);
+        *self.0.pace.sound.lock().expect("nobody panics here") = Some(now);
         self.packet(b);
     }
 
@@ -1518,7 +1529,7 @@ async fn write_big(mut queue: mpsc::UnboundedReceiver<Vec<u8>>, conn: Connection
 async fn write(mut s: SendStream, mut queue: mpsc::UnboundedReceiver<Vec<u8>>, conn: Connection, pace: Arc<Pace>) {
     while let Some(b) = queue.recv().await {
         // The next one may be urgent, so nothing waits here. What can wait does so for longer then.
-        if b.len() > PIECE {
+        if b.len() > PIECE && pace.has_voices() {
             pace.slot(&conn, b.len());
         }
         if write_frame(&mut s, &b).await.is_err() {
@@ -1529,7 +1540,7 @@ async fn write(mut s: SendStream, mut queue: mpsc::UnboundedReceiver<Vec<u8>>, c
 
 async fn write_paced(s: &mut SendStream, b: &[u8], conn: &Connection, pace: &Pace) -> Result<()> {
     s.write_all(&(b.len() as u32).to_be_bytes()).await.map_err(failed)?;
-    let from = pace.slot(conn, b.len());
+    let from = pace.has_voices().then(|| pace.slot(conn, b.len())).flatten();
     for (i, piece) in b.chunks(PIECE).enumerate() {
         if let Some(from) = from {
             tokio::time::sleep_until((from + takes(i * PIECE)).into()).await;

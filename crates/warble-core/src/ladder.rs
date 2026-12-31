@@ -114,6 +114,7 @@ impl Node {
         }
         h.here = here.clone();
         let _ = self.store.set(&format!("at {}", d.hex()), &here);
+        self.friend_is_somewhere(d);
         self.net.hint(d, here);
         for l in self.net.links() {
             let other = l.device();

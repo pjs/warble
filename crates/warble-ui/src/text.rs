@@ -247,6 +247,37 @@ pub struct Bitmap {
     pub data: Vec<u8>,
 }
 
+/// A font of the system that has arrows as plain letters.
+const SIGNS: &str = if cfg!(target_os = "macos") {
+    "Apple Symbols"
+} else if cfg!(windows) {
+    "Segoe UI Symbol"
+} else {
+    "DejaVu Sans"
+};
+
+/// Splits off the arrows that fonts for emoji have, too, like the one on a Return key. They are letters unless the
+/// text asks for the picture. True for the pieces that are such arrows.
+fn arrows(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let is = |at: usize, c: char| {
+        matches!(c, '\u{2194}'..='\u{2199}' | '\u{21a9}' | '\u{21aa}')
+            && !text[at + c.len_utf8()..].starts_with('\u{fe0f}')
+    };
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let rest = &text[from..];
+        let first = rest.chars().next()?;
+        let arrow = is(from, first);
+        let len = if arrow {
+            first.len_utf8()
+        } else {
+            rest.char_indices().find(|&(i, c)| is(from + i, c)).map_or(rest.len(), |(i, _)| i)
+        };
+        from += len;
+        Some((&rest[..len], arrow))
+    })
+}
+
 /// Where to look for letters our own fonts don't have: emoji in colour before any font that has them in black.
 struct Others(Vec<&'static str>);
 
@@ -491,12 +522,14 @@ impl Text {
                 None => 0.0,
             })
             .collect();
-        let spans = runs.iter().enumerate().map(|(i, r)| {
+        let spans = runs.iter().enumerate().flat_map(|(i, r)| {
             let mut a = r.face.attrs().metadata(i);
             if r.space.is_some() {
                 a = a.letter_spacing(gaps[i]);
             }
-            (if r.space.is_some() { "\u{a0}" } else { &*r.text }, a)
+            arrows(if r.space.is_some() { "\u{a0}" } else { &r.text }).map(move |(text, arrow)| {
+                (text, if arrow { a.clone().family(cosmic_text::Family::Name(SIGNS)) } else { a.clone() })
+            })
         });
         buf.set_rich_text(spans, &first.face.attrs(), Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.fonts, false);
@@ -629,6 +662,20 @@ mod tests {
         assert!(cut.cut && cut.lines.len() == 1 && cut.width <= 120.0);
         let two = t.layout(&words, Fit { width: Some(120.0), wrap: true, lines: Some(2), ..Fit::default() });
         assert!(two.cut && two.lines.len() == 2);
+    }
+
+    #[test]
+    fn arrows_are_letters() {
+        let parts = |t| arrows(t).collect::<Vec<_>>();
+        assert_eq!(parts(""), []);
+        assert_eq!(parts("plain → text"), [("plain → text", false)]);
+        assert_eq!(parts("⇧↩ sends"), [("⇧", false), ("↩", true), (" sends", false)]);
+        assert_eq!(parts("↩↪"), [("↩", true), ("↪", true)]);
+        // Someone picked the emoji.
+        assert_eq!(parts("a ↩\u{fe0f} b"), [("a ↩\u{fe0f} b", false)]);
+        let mut t = Text::new(false);
+        let l = t.layout(&[run("a↩b")], Fit::default());
+        assert_eq!((l.text.as_str(), l.lines[0].glyphs.len()), ("a↩b", 3));
     }
 
     #[test]
