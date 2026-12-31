@@ -480,8 +480,8 @@ pub struct Room {
     /// Since when nobody here has had any keys of the room.
     keyless: Option<i64>,
     /// Since when this device waits for someone who takes it for the one that it was before. Counts for the room, also
-    /// while the link to them is gone.
-    former: Option<i64>,
+    /// while the link to them is gone for a while. The other is when they were last here.
+    former: Option<(i64, i64)>,
     /// Commits and welcomes that came before the changes they go with.
     early: Vec<(Hash, Commit)>,
     early_welcome: Option<(Line, Vec<u8>)>,
@@ -2611,9 +2611,13 @@ impl Room {
             return Ok(());
         };
         // That one is out, so they don't say what they have.
-        if here.iter().any(|(_, p)| p.former) && cx.tick - *self.former.get_or_insert(cx.tick) < FORMER {
-            self.keyless = None;
-            return Ok(());
+        if here.iter().any(|(_, p)| p.former) {
+            let (since, last) = self.former.filter(|(_, last)| cx.tick - last < 2 * FORMER).unwrap_or((cx.tick, 0));
+            self.former = Some((since, last.max(cx.tick)));
+            if cx.tick - since < FORMER {
+                self.keyless = None;
+                return Ok(());
+            }
         }
         let none = here.iter().filter(|(_, p)| p.former || hello(p, |h| h.was.is_empty())).count();
         let all = none + 1 == list.devices().count();
