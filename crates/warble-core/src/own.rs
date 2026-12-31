@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::Use;
 use warble_crypto::{Hash, pack, unpack};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
-use warble_sync::log::{Moment, Profile, What};
+use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Icon, Kind};
 use warble_sync::room::Room;
 use warble_sync::store::OpKind;
 
 use crate::api::{Event, Pick, Tell};
 use crate::node::{Node, cx};
+use crate::people::clean;
 use crate::{Res, files};
 
 /// Who may know only an address that this device had before.
@@ -188,10 +189,9 @@ impl Node {
                 self.tell_holder()?;
             }
             "left" => {
-                // Another device left a room, so this one does too.
+                // Another device took a room off all of them.
                 if let Some(room) = hash(rest)
-                    && self.keeps.get::<bool>(name) == Some(true)
-                    && self.places.contains_key(&room)
+                    && self.keeps.get::<i64>(name).is_some()
                 {
                     self.drop_place(&room)?;
                 }
@@ -199,6 +199,15 @@ impl Node {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whoever came back with nothing but the recovery code is called what others know them by, until they say more.
+    pub fn recall_name(&mut self, p: &Named) -> Res {
+        if p.profile.nick || p.profile.name.is_empty() || self.keeps.has("me") {
+            return Ok(());
+        }
+        let mine = Mine { name: clean(&p.profile.name, 32), face: p.profile.face.clone() };
+        self.take_copied(vec![("me".into(), p.at, Some(pack(&mine)))])
     }
 
     pub fn mine(&self) -> Mine {
@@ -410,6 +419,9 @@ impl Node {
 
     /// Takes a room off this device, with everything in it.
     pub fn drop_place(&mut self, id: &Hash) -> Res {
+        if self.calls.is_in(id) {
+            self.leave_voice();
+        }
         if let Some(p) = self.places.remove(id) {
             let who = p.with(&self.me.id);
             self.drop_files_of(p.room.n)?;

@@ -599,7 +599,8 @@ fn from_an_early_message_to_the_newest() {
     assert!(!alice.chats[&room].newest);
     alice.send(Cmd::Newer(room));
     alice.until("the newest come", |p| p.chats[&room].newest);
-    let said: Vec<String> = (1..=200).map(|i| format!("message {i}")).collect();
+    // The first ones are far away by now.
+    let said: Vec<String> = (24..=200).map(|i| format!("message {i}")).collect();
     assert_eq!(all(&alice), said, "also those of the same millisecond are in order");
     // From here on, new ones show as always.
     for i in 201..=300 {
@@ -615,6 +616,35 @@ fn from_an_early_message_to_the_newest() {
     let late = alice.reads(room, "message 280").id;
     alice.send(Cmd::Around { chat: room, msg: late });
     alice.until("it goes on to the end", |p| p.chats[&room].newest && p.msg(room, "message 220").is_some());
+}
+
+/// However far someone scrolls, only the part around them is loaded, and nothing is left out on the way.
+#[test]
+fn from_one_end_of_a_long_chat_to_the_other() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lounge");
+    for i in 1..=700 {
+        alice.say(room, &format!("{i}"));
+    }
+    alice.reads(room, "700");
+    let all = |p: &Pc| -> Vec<u32> { p.chats[&room].msgs.iter().filter_map(|m| m.text.parse().ok()).collect() };
+    for up in [true, false] {
+        let mut was = all(&alice);
+        while if up { was[0] > 1 } else { was[was.len() - 1] < 700 } {
+            alice.send(if up { Cmd::Older(room) } else { Cmd::Newer(room) });
+            alice.until("more of it comes", |p| all(p) != was);
+            let now = all(&alice);
+            assert!(now.windows(2).all(|w| w[0] + 1 == w[1]) && now.len() <= 180, "{now:?}");
+            // What is on the screen is far from the end that went.
+            let on = if up { was[0]..=was[0] + 50 } else { was[was.len() - 1] - 50..=was[was.len() - 1] };
+            assert!(on.into_iter().all(|i| now.contains(&i)), "{was:?} {now:?}");
+            was = now;
+        }
+        assert_eq!(alice.chats[&room].newest, !up);
+    }
+    alice.say(room, "701");
+    alice.reads(room, "701");
 }
 
 /// Alice turns on that newcomers wait while Bob is away, and Bob lets Carol in while Alice is.

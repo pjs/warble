@@ -216,18 +216,14 @@ impl Node {
                 }
             }
             Cmd::Older(chat) => {
-                if let Some(id) = self.chat_room(&chat)
-                    && let Some(p) = self.places.get_mut(&id)
-                {
-                    p.loaded += PAGE;
+                if let Some(id) = self.chat_room(&chat) {
+                    self.load_older(&id)?;
                     self.dirty.chats.insert(id);
                 }
             }
             Cmd::Newer(chat) => {
-                if let Some(id) = self.chat_room(&chat)
-                    && let Some(p) = self.places.get_mut(&id)
-                {
-                    p.after += PAGE;
+                if let Some(id) = self.chat_room(&chat) {
+                    self.load_newer(&id)?;
                     self.reach_end(&id)?;
                     self.dirty.chats.insert(id);
                 }
@@ -337,6 +333,10 @@ impl Node {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 jobs.run(move |n| {
+                    // Someone may have let this person in again already.
+                    if n.places.get(&id).is_none_or(|p| p.room.is_member(&n.me)) {
+                        return;
+                    }
                     let at = n.now;
                     let _ = n.keep(&format!("left/{}", id.hex()), Some(&at));
                     let _ = n.drop_place(&id);

@@ -777,6 +777,9 @@ impl Node {
         let others = from.map(|d| p.room.beyond(d)).unwrap_or_default();
         for (who, n) in &new {
             self.want_icon(&n.what.profile.face, who, room)?;
+            if *who == self.me.id {
+                self.recall_name(&n.what)?;
+            }
             self.dirty.people.insert(*who);
         }
         let names: Vec<_> = new.into_iter().map(|(_, n)| n).collect();
@@ -798,7 +801,7 @@ impl Node {
     }
 
     /// When this person left a room, or 0.
-    fn left_at(&self, room: &Hash) -> i64 {
+    pub fn left_at(&self, room: &Hash) -> i64 {
         let list = self.list(room);
         let here = list.as_ref().and_then(|l| l.gone.get(&self.me.id)).filter(|g| g.by == self.me.id).map(|g| g.at);
         self.keeps.get::<i64>(&format!("left/{}", room.hex())).max(here).unwrap_or(0)
@@ -809,14 +812,15 @@ impl Node {
         if w.changes.first().map(SignedChange::id) != Some(*room) {
             return Err("it is another room".into());
         }
-        if let Some(p) = self.places.get(room) {
-            // The room was here before, as after coming back.
-            let old = p.room.is_member(&self.me);
-            if !old {
-                self.drop_place(room)?;
-            }
+        // The room may have been here before, as after coming back.
+        if self.places.get(room).is_some_and(|p| !p.room.is_member(&self.me)) {
+            self.drop_place(room)?;
         }
-        if !self.places.contains_key(room) {
+        if self.places.contains_key(room) {
+            self.wake(room)?;
+            let cx = cx!(self);
+            self.places.get_mut(room).ok_or("there is no such room")?.room.learn(cx, w.changes)?;
+        } else {
             let r = Room::enter(cx!(self), w.changes)?;
             if r.id != *room {
                 return Err("it is another room".into());

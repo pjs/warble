@@ -388,6 +388,67 @@ fn coming_back_with_two_devices() {
     }
 }
 
+/// Deleting a room means on every device of that person, as the app says.
+#[test]
+fn deleting_a_room_on_all_devices() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let mut laptop = link(&mut bob, "Laptop");
+    for keep in [true, false] {
+        let room = alice.make_room("Lounge");
+        let l = alice.invite(room, true);
+        bob.join(&l);
+        alice.say(room, "hello");
+        for p in [&mut bob, &mut laptop] {
+            p.reads(room, "hello");
+        }
+        bob.send(Cmd::LeaveRoom { room, delete: !keep });
+        alice.until("he is out", |p| p.rooms[&room].members.len() == 1);
+        if keep {
+            for p in [&mut bob, &mut laptop] {
+                p.until("he is out here", |p| p.rooms[&room].out.is_some());
+                p.reads(room, "hello");
+            }
+            bob.send(Cmd::DeleteRoom(room));
+        }
+        for p in [&mut bob, &mut laptop] {
+            p.until("the room is gone", |p| !p.rooms.contains_key(&room));
+        }
+        alice.reads(room, "hello");
+    }
+}
+
+/// A device that was off while its person left a room still has it, and doesn't bring it back to the others.
+#[test]
+fn a_deleted_room_stays_away() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let mut laptop = link(&mut bob, "Laptop");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    let (name, dir) = laptop.off();
+    bob.send(Cmd::LeaveRoom { room, delete: true });
+    alice.until("he is out", |p| p.rooms[&room].members.len() == 1);
+    bob.until("the room is gone", |p| !p.rooms.contains_key(&room));
+    // Nobody else can tell the laptop.
+    alice.off();
+    let mut laptop = Pc::at(&name, dir);
+    laptop.until("it starts", |p| p.me.is_some());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < end {
+        for p in [&mut bob, &mut laptop] {
+            p.see();
+        }
+        assert!(!bob.rooms.contains_key(&room), "it is back");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!laptop.rooms.contains_key(&room), "it is still there");
+}
+
 #[test]
 fn coming_back_with_the_words() {
     common::log();
@@ -421,6 +482,41 @@ fn coming_back_with_the_words() {
     back.say(room, "new PC, same me");
     let m = bob.reads(room, "new PC, same me");
     assert_eq!(m.who, id);
+}
+
+/// The recovery code brings back who someone is, but not what they are called. The first chat that comes back tells.
+#[test]
+fn a_name_comes_back_with_the_first_chat() {
+    common::log();
+    let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    alice.send(Cmd::MyLink);
+    let link = alice.hear("her link", |e| match e {
+        Event::DmLink(l) => Some(l.clone()),
+        _ => None,
+    });
+    let (her, him) = (alice.id(), bob.id());
+    bob.send(Cmd::Knock { link: link.clone(), text: "hello from Bob".into() });
+    alice.until("the request comes", |p| p.requests.iter().any(|r| r.text == "hello from Bob"));
+    alice.send(Cmd::Request { who: him, yes: true });
+    alice.say(him, "hi Bob");
+    bob.reads(her, "hi Bob");
+    let words = words(&mut bob);
+    bob.off();
+
+    let mut back = Pc::new("New PC");
+    back.until("nobody is here", |p| p.fresh);
+    back.send(Cmd::Recover(common::secret(&words)));
+    back.until("it is him again", |p| p.me.as_ref().is_some_and(|m| m.id == him));
+    assert_eq!(back.me.as_ref().unwrap().name, "");
+    back.send(Cmd::Knock { link, text: "it is me".into() });
+    alice.reads(him, "it is me");
+    back.until("he has his name", |p| p.me.as_ref().unwrap().name == "Bob");
+    // He is still called that after a restart, and what he says now counts more.
+    let mut back = back.again();
+    back.until("it starts", |p| p.me.as_ref().is_some_and(|m| m.name == "Bob"));
+    back.send(Cmd::Name("Rob".into()));
+    back.until("he has the new one", |p| p.me.as_ref().unwrap().name == "Rob");
+    alice.until("she sees it", |p| p.people.get(&him).is_some_and(|b| b.name == "Rob"));
 }
 
 /// A lost PC comes back after its person went on with the recovery code on a new one and took it off the list. The new
@@ -621,6 +717,34 @@ fn a_chat_outlives_a_new_recovery_code() {
         bob.see();
         assert!(!bob.chats.contains_key(&old) && !bob.chats.contains_key(&new), "nobody has a chat with themselves");
     }
+}
+
+/// Whatever the chat says about someone from before a new recovery code, or before several, is about who they are now.
+#[test]
+fn the_chat_knows_someone_after_two_new_codes() {
+    common::log();
+    let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let room = bob.make_room("Lounge");
+    alice.join(&bob.invite(room, true));
+    let first = bob.id();
+    for _ in 0..2 {
+        let (old, code) = (bob.id(), words(&mut bob));
+        bob.send(Cmd::NewIdentity(common::secret(&code)));
+        bob.until("he is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+        bob.until("he has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    }
+    assert_ne!(bob.id(), first);
+    let (a, b) = (alice.id(), bob.id());
+    for p in [&mut alice, &mut bob] {
+        p.until("every line is about who he is now", |p| {
+            let Some(c) = p.chats.get(&room) else { return false };
+            let made = Notice::Made { by: b };
+            let came = Notice::Joined { who: a, by: b, like: None, open: true };
+            let reset = Notice::Reset { who: b };
+            c.msgs.iter().filter_map(|m| m.notice.clone()).eq([made, came, reset.clone(), reset])
+        });
+    }
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::Refused(_))));
 }
 
 /// After a new recovery code this person is still in every room, whatever their other device does in that moment. That
