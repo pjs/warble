@@ -202,6 +202,7 @@ impl Share {
             maker,
             game,
             began: Instant::now(),
+            at: 0,
             shot: None,
             held: None,
             whole: Picture::default(),
@@ -338,8 +339,6 @@ struct Size {
     due: Instant,
     /// The last picture was taken when this one was already encoded.
     seen: u64,
-    /// The time that the next picture has at least, because no two of them may have the same one.
-    next: u32,
     key: bool,
     failed: u32,
     /// By how much the encoder was told to stay below its rate.
@@ -355,6 +354,9 @@ struct Work {
     maker: Maker,
     game: bool,
     began: Instant,
+    /// The time of the last picture. Each has one of its own, also when two come within a millisecond because this computer
+    /// was busy: encoders and those who watch go by it.
+    at: u32,
     shot: Option<Shot>,
     /// The newest one that came while nothing may go out.
     held: Option<Shot>,
@@ -468,7 +470,7 @@ impl Work {
         }
         self.made_for = Some((quality, from, fast));
         // The old encoders may still send something, so they go on counting together.
-        let old: Vec<_> = self.levels.iter().map(|l| (l.seq.clone(), l.next)).collect();
+        let old: Vec<_> = self.levels.iter().map(|l| l.seq.clone()).collect();
         let size = |(i, plan): (usize, Plan)| Size {
             plan,
             enc: None,
@@ -476,8 +478,7 @@ impl Work {
             by_itself: false,
             meant: H264,
             small: Picture::default(),
-            seq: old.get(i).map_or_else(|| Arc::new(AtomicU32::new(first(200))), |o| o.0.clone()),
-            next: old.get(i).map_or(0, |o| o.1),
+            seq: old.get(i).cloned().unwrap_or_else(|| Arc::new(AtomicU32::new(first(200)))),
             due: Instant::now(),
             seen: 0,
             key: true,
@@ -514,6 +515,7 @@ impl Work {
         }
         let settle = now - self.changed < SETTLE;
         let count = self.levels.len();
+        let at = ((now - self.began).as_millis() as u32).max(self.at + 1);
         let mut anew = false;
         for i in 0..count {
             let l = &mut self.levels[i];
@@ -588,9 +590,7 @@ impl Work {
             // The levels that this picture has no size for get the same one.
             let levels = (i..3).filter(|n| asked[*n].on && (*n == i || i + 1 == count)).fold(0, |all, n| all | 1 << n);
             way.levels.store(levels, Relaxed);
-            // After a hold-up the next picture may be due at once.
-            let at = l.next.max((now - self.began).as_millis() as u32);
-            l.next = at + 1;
+            self.at = at;
             let codec = e.codec();
             let made = match e.encode(p, l.key, at) {
                 Ok(m) => m,
@@ -994,7 +994,8 @@ mod tests {
         std::thread::sleep(SETTLE + Duration::from_millis(200));
         let sent = std::mem::take(&mut *line.sent.lock().unwrap());
         assert!(sent.len() > 40, "{}", sent.len());
-        assert!(sent.windows(2).all(|p| p[1].seq == p[0].seq + 1 && p[1].at > p[0].at), "they are in order");
+        let wrong = sent.windows(2).find(|p| p[1].seq != p[0].seq + 1 || p[1].at <= p[0].at);
+        assert!(wrong.is_none(), "they are in order: {:?}", wrong.map(|p| [(p[0].seq, p[0].at), (p[1].seq, p[1].at)]));
         assert!(sent.iter().all(|p| p.data == p.at.to_be_bytes()), "each has its own time");
         assert_eq!(sent.iter().filter(|p| p.key).count(), 1, "the one that was left out is asked for again, once");
         assert!(sent[0].key);
