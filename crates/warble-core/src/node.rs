@@ -235,11 +235,14 @@ pub struct Node {
     read: Option<Instant>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
+    /// Messages that came faster than anyone types, and when each of them shows.
+    pub slowed: Vec<(i64, Hash, Hash)>,
     pub end: Option<End>,
     /// The rooms that still have to begin again, because there was no space on the disk for it.
     pub again: HashSet<Hash>,
-    /// This device got a new key. It starts over in a moment, and until then it still goes by the old one.
-    pub new_key: bool,
+    /// This device goes on with a new key or as someone new, and that is stored already. It starts over in a moment, and
+    /// until then it still goes by the old one, but nothing it hears counts any more.
+    pub moved_on: bool,
     ticks: u64,
     refused: VecDeque<String>,
 }
@@ -405,9 +408,10 @@ impl Node {
             stale: None,
             read: None,
             next_show: None,
+            slowed: vec![],
             end: None,
             again: HashSet::new(),
-            new_key: false,
+            moved_on: false,
             ticks: 0,
             refused: VecDeque::new(),
         };
@@ -465,7 +469,8 @@ impl Node {
                 j = work.recv() => if let Some(j) = j {
                     self.step(|n| { j(n); Ok(()) });
                 },
-                c = todo.recv() => match c {
+                // Whoever goes on as someone new does everything else as that.
+                c = todo.recv(), if !self.moved_on => match c {
                     Some(Cmd::Stop) | None => self.end = Some(End::Stop),
                     Some(c) => self.step(|n| n.command(c)),
                 },
@@ -489,9 +494,9 @@ impl Node {
             Ok(()) => {}
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
             Err(Fail::Version) => tracing::warn!("they use another version"),
-            Err(Fail::Said(s)) => {
-                debug!("refused: {s}");
-                self.refused.push_back(s);
+            Err(e @ (Fail::Old | Fail::Said(_))) => {
+                debug!("refused: {e}");
+                self.refused.push_back(e.to_string());
             }
         }
         for _ in 0..100 {
@@ -519,7 +524,7 @@ impl Node {
 
     /// Something couldn't be stored, for example because the disk is full. Every room goes back to what is, or it would
     /// go on as if it had the rest.
-    fn read_again(&mut self) {
+    pub fn read_again(&mut self) {
         warn!("something couldn't be stored, so the rooms are read again");
         (self.stale, self.read) = (None, Some(Instant::now()));
         for id in self.places.keys().copied().collect::<Vec<_>>() {
@@ -625,6 +630,13 @@ impl Node {
         }
     }
 
+    /// Sends something big, which others don't have to wait for.
+    pub fn send_big(&self, to: &Hash, w: &Wire) {
+        if let Some(l) = self.net.link(to) {
+            l.send_big(pack(w));
+        }
+    }
+
     pub fn list(&self, room: &Hash) -> Option<Arc<List>> {
         self.places.get(room).map(|p| p.room.list().clone())
     }
@@ -718,6 +730,9 @@ impl Node {
                 self.dirty.chats.insert(*id);
             }
             room::Event::SetBack => self.needs_new_key()?,
+            room::Event::Apart => {
+                self.dirty.chats.insert(*id);
+            }
         }
         Ok(())
     }
@@ -780,6 +795,9 @@ impl Node {
     }
 
     fn on_wire(&mut self, d: &Hash, w: Wire) -> Res {
+        if self.moved_on {
+            return Ok(());
+        }
         match w {
             Wire::Room { room, msg } => {
                 self.attach_to(&room, d);
@@ -1043,6 +1061,7 @@ impl Node {
             if self.next_show.is_some() {
                 self.dirty.chats.extend(self.places.keys());
             }
+            self.tell_slowed()?;
             self.next_show = Some(self.store.next_show(self.now)?.unwrap_or(self.now + 5000).min(self.now + 5000));
         }
         // The line that says who has a message appears after two seconds, and goes away by itself.

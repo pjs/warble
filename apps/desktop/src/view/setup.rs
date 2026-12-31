@@ -382,6 +382,14 @@ pub fn setup(a: &App) -> El<App> {
             ],
         ),
         Step::Bot => {
+            let connect = |a: &mut App| {
+                if a.filled.bot.len() < 14 || a.filled.asking {
+                    return;
+                }
+                (a.filled.asking, a.filled.found) = (true, false);
+                a.filled.wrong = None;
+                a.send(Cmd::RunBot(a.filled.bot.clone()));
+            };
             let field = input("in mono", f.bot.clone(), "XXXX-XXXX-XXXX")
                 .attr("id", "first")
                 .label(t!("Code"))
@@ -401,13 +409,11 @@ pub fn setup(a: &App) -> El<App> {
                 };
                 waiting(what).css("margin-top:30px;gap:8px")
             } else {
-                div("row").css("margin-top:30px;gap:8px").kid(back(Step::Back)).kid(span("f1")).kid(
-                    btn("p", t!("Connect")).disabled(f.bot.len() < 14).click(|a, _| {
-                        (a.filled.asking, a.filled.found) = (true, false);
-                        a.filled.wrong = None;
-                        a.send(Cmd::RunBot(a.filled.bot.clone()));
-                    }),
-                )
+                div("row")
+                    .css("margin-top:30px;gap:8px")
+                    .kid(back(Step::Back))
+                    .kid(span("f1"))
+                    .kid(btn("p", t!("Connect")).disabled(f.bot.len() < 14).click(move |a, _| connect(a)))
             };
             screen(
                 "bot",
@@ -418,7 +424,7 @@ pub fn setup(a: &App) -> El<App> {
                         t!("On your own {pc}, open Settings, Bots, New bot and pick Another computer.", pc = pc),
                         24.0,
                     ),
-                    div("").kid(label("lab").kid(t!("Code"))).kid(field),
+                    div("").kid(label("lab").kid(t!("Code"))).kid(enter(field, move |a, _| connect(a))),
                     // Nobody answers to a mistyped code, and looking for it takes as long as it takes.
                     if f.asking && !f.found {
                         let words =

@@ -20,8 +20,10 @@ use crate::{Error, Hash, Result, random};
 const SUITE: CipherSuite = CipherSuite::AesGcm256Sha512;
 /// A stream takes a new context after this many frames.
 const FRAMES: u64 = 1 << 24;
-/// How long the keys from before a change still count, so no word is cut off.
-const GRACE: Duration = Duration::from_secs(2);
+/// How long the keys from before a change still count, so no word is cut off. When it only lets people in, some may speak
+/// with those keys for a while longer, until everyone has the new ones.
+const GRACE: Duration = Duration::from_secs(8);
+const GRACE_OUT: Duration = Duration::from_secs(4);
 
 pub const LABEL: &str = "SFrame 1.0 Base Key";
 
@@ -101,11 +103,13 @@ pub struct Opened {
 }
 
 impl Receiver {
-    /// Takes the keys of a new epoch and who has which place in it. The ones before it count for two seconds more.
-    pub fn rekey(&mut self, base: Base, at: HashMap<u32, Hash>, now: Instant) {
+    /// Takes the keys of a new epoch and who has which place in it. The ones before it count for a few seconds more, which
+    /// are fewer if someone is `out` now.
+    pub fn rekey(&mut self, base: Base, at: HashMap<u32, Hash>, out: bool, now: Instant) {
         self.sweep(now);
+        let last = now + if out { GRACE_OUT } else { GRACE };
         for e in &mut self.epochs {
-            e.until.get_or_insert(now + GRACE);
+            e.until = Some(e.until.map_or(last, |t| t.min(last)));
         }
         self.count += 1;
         self.epochs.push(Epoch { number: self.count, base, at, until: None });
@@ -164,7 +168,7 @@ mod tests {
     fn frames_go_through() {
         let now = Instant::now();
         let (mut s, mut r) = (Sender::new(base(300), 5).unwrap(), Receiver::default());
-        r.rekey(base(300), who(0), now);
+        r.rekey(base(300), who(0), false, now);
         for n in 0..3 {
             let sealed = s.seal(b"voice").unwrap();
             assert!(sealed.len() <= 5 + 28);
@@ -178,16 +182,25 @@ mod tests {
     }
 
     #[test]
-    fn old_keys_stop_after_two_seconds() {
+    fn old_keys_stop_after_a_few_seconds() {
         let now = Instant::now();
+        let after = |s: u64| now + Duration::from_secs(s);
+        for (out, last) in [(false, 7), (true, 3)] {
+            let (mut s, mut r) = (Sender::new(base(1), 0).unwrap(), Receiver::default());
+            r.rekey(base(1), who(0), false, now);
+            r.rekey(base(2), who(0), out, now);
+            assert!(r.open(&s.seal(b"a").unwrap(), after(last)).is_ok());
+            assert_eq!(r.open(&s.seal(b"b").unwrap(), after(last + 2)), Err(Error::OtherEpoch));
+            s.rekey(base(2)).unwrap();
+            assert!(r.open(&s.seal(b"c").unwrap(), after(last + 2)).is_ok());
+        }
+        // Once someone is out, whatever they had a key for is over soon, too.
         let (mut s, mut r) = (Sender::new(base(1), 0).unwrap(), Receiver::default());
-        r.rekey(base(1), who(0), now);
-        r.rekey(base(2), who(0), now);
-        let old = s.seal(b"a").unwrap();
-        assert!(r.open(&old, now + Duration::from_secs(1)).is_ok());
-        assert_eq!(r.open(&s.seal(b"b").unwrap(), now + Duration::from_secs(3)), Err(Error::OtherEpoch));
-        s.rekey(base(2)).unwrap();
-        assert!(r.open(&s.seal(b"c").unwrap(), now + Duration::from_secs(3)).is_ok());
+        r.rekey(base(1), who(0), false, now);
+        r.rekey(base(2), who(0), false, now);
+        r.rekey(base(3), who(0), true, after(1));
+        assert!(r.open(&s.seal(b"a").unwrap(), after(4)).is_ok());
+        assert_eq!(r.open(&s.seal(b"b").unwrap(), after(6)), Err(Error::OtherEpoch));
     }
 
     /// Two devices changed the keys at once, so there are two epochs with the same number for a moment.
@@ -197,13 +210,13 @@ mod tests {
         let other = Base { epoch: 1, key: Zeroizing::new([9; 32]) };
         let (mut a, mut b) = (Sender::new(base(1), 2).unwrap(), Sender::new(other.clone(), 2).unwrap());
         let mut r = Receiver::default();
-        r.rekey(base(1), who(0), now);
-        r.rekey(other, who(10), now);
+        r.rekey(base(1), who(0), false, now);
+        r.rekey(other, who(10), false, now);
         for _ in 0..2 {
             assert_eq!(r.open(&a.seal(b"a").unwrap(), now).unwrap().from, Hash([2; 48]));
             assert_eq!(r.open(&b.seal(b"b").unwrap(), now).unwrap().from, Hash([12; 48]));
         }
-        let later = now + Duration::from_secs(3);
+        let later = now + Duration::from_secs(9);
         assert!(r.open(&a.seal(b"a").unwrap(), later).is_err());
         assert!(r.open(&b.seal(b"b").unwrap(), later).is_ok());
     }

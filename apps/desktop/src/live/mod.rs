@@ -218,7 +218,7 @@ impl App {
             }
         });
         let opener = warble_media::Opener::new(exe, vec![warble_media::HELPER.into()]);
-        forget_pasted(&dir);
+        forget_all_pasted(&dir);
         let mut pictures = Pictures::new(core.dir().to_owned(), opener, wake.clone());
         pictures.off = no_pictures;
         let todo = Rc::new(RefCell::new(vec![]));
@@ -313,6 +313,11 @@ impl App {
         l.settle(&mut a);
         if no_pictures {
             let t = a.toast(t!("Warble crashed twice while starting, so pictures are off until you open it again"));
+            (t.icon, t.until) = (Some("circle-alert"), None);
+        }
+        if os::login::is_in_passing() {
+            let t = a.toast(t!("Move Warble to your Applications folder"));
+            t.more = t!("Then open it there. From here it can’t update, or start when you sign in.");
             (t.icon, t.until) = (Some("circle-alert"), None);
         }
         a.live = Some(Box::new(l));
@@ -560,6 +565,8 @@ impl Live {
         let size = |s: Option<Spot>, usual: (f32, f32)| own(s).map_or(usual, |s| (s.w, s.h));
         let main = spot("main");
         let full = a.full.is_some() || a.tube.as_ref().is_some_and(|t| t.full);
+        let glass = if a.dark() { Glass::Dark } else { Glass::Light };
+        let look = (a.prefs.theme != crate::app::Theme::System).then_some(glass);
         let mut out = vec![(
             "main".to_owned(),
             Spec {
@@ -569,7 +576,8 @@ impl Live {
                 maximized: main.is_some_and(|s| s.maximized),
                 visible: !a.hidden,
                 full,
-                glass: Some(if a.dark() { Glass::Dark } else { Glass::Light }),
+                glass: Some(glass),
+                look,
                 hidden_from_capture: a.shows_secret(),
                 ..Spec::default()
             },
@@ -748,6 +756,9 @@ impl Program for App {
             if on && (self.view != View::Setup || self.step == view::setup::Step::Running) {
                 l.follow_login(self);
             }
+            if on {
+                l.system.look_at_notes();
+            }
         });
     }
 
@@ -778,6 +789,11 @@ impl Program for App {
         self.token.take_if(|_| window == "main")
     }
 
+    fn ending(&mut self) {
+        os::one::ending();
+        self.stop();
+    }
+
     fn done(&self) -> bool {
         if self.quit && self.live.is_some() {
             os::one::ending();
@@ -788,7 +804,7 @@ impl Program for App {
 
 impl App {
     /// Ends everything in order. The others see that you are gone.
-    pub fn stop(mut self) {
+    pub fn stop(&mut self) {
         if let Some(mut l) = self.live.take() {
             l.share = None;
             l.clips.clear();
@@ -796,12 +812,12 @@ impl App {
             if let Some(v) = &l.voice {
                 v.call(None, false);
             }
-            l.keep(&self);
+            l.keep(self);
             if let Some(t) = l.tries.take() {
                 t.done();
             }
             l.core.close();
-            forget_pasted(&l.dir);
+            forget_all_pasted(&l.dir);
             drop(l.system);
             os::forget_opened();
         }
@@ -819,6 +835,16 @@ fn pasted_dir(dir: &Path) -> PathBuf {
 }
 
 /// Whatever was pasted and never sent. The message boxes don't keep files either when Warble closes.
-fn forget_pasted(dir: &Path) {
+fn forget_all_pasted(dir: &Path) {
     let _ = std::fs::remove_dir_all(pasted_dir(dir));
+}
+
+/// One of them, with the folder of its own that it is in. Any other file belongs to the person and stays.
+fn forget_pasted(dir: &Path, file: &Path) {
+    let all = pasted_dir(dir);
+    if let Some(own) = file.parent().filter(|p| p.parent() == Some(&*all))
+        && let Err(e) = std::fs::remove_dir_all(own)
+    {
+        log::warn!("a pasted picture couldn't be deleted: {e}");
+    }
 }

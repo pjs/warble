@@ -81,6 +81,14 @@ impl Pins {
         !is_ip && !self.0.read().expect("nobody panics here").iter().any(|(p, _)| *p == h)
     }
 
+    /// A relay as someone would name it, with its certificate if that is pinned.
+    pub fn spec(&self, relay: &iroh::RelayUrl) -> RelaySpec {
+        let h = host(relay.as_str());
+        let cert =
+            self.0.read().expect("nobody panics here").iter().find(|(p, _)| Some(p) == h.as_ref()).map(|(_, c)| *c);
+        RelaySpec { url: relay.to_string(), cert }
+    }
+
     /// Trusts what the usual authorities signed, and what is pinned.
     pub fn trust(&self) -> CaTlsConfig {
         let pins = self.clone();

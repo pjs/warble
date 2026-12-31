@@ -3,13 +3,27 @@
 
 //! Starting together with the computer, and opening Warble's own links.
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
 /// Tells a start with the computer from one by hand. The window stays closed then.
 pub const QUIET: &str = "--quiet";
 
-/// The program to start. An `AppImage` runs from a temporary place, so its own file is what counts.
-fn exe() -> Option<std::path::PathBuf> {
-    let image = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(Into::into);
-    image.or_else(|| std::env::current_exe().ok())
+/// The program to start. An `AppImage` runs from a temporary place, so its own file is what counts. It is asked for once,
+/// as Warble starts, because the system gives another name for a program that was replaced since, as by an update.
+pub fn exe() -> Option<PathBuf> {
+    static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let ask = || {
+        let image = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(Into::into);
+        image.or_else(|| std::env::current_exe().ok())
+    };
+    EXE.get_or_init(ask).clone()
+}
+
+/// Whether macOS runs a copy of the app from a temporary place, because it was opened where it was downloaded. That place is
+/// gone after a restart, so nothing may lead there, and nothing can be replaced there.
+pub fn is_in_passing() -> bool {
+    cfg!(target_os = "macos") && exe().is_some_and(|e| e.components().any(|c| c.as_os_str() == "AppTranslocation"))
 }
 
 /// Whether the app runs from where it was built, or from a folder that a test made. Then it leaves the system alone.
@@ -73,10 +87,18 @@ mod sys {
         unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
     }
 
+    fn entry() -> Option<String> {
+        Some(format!("\"{}\" {QUIET}", exe()?.display()))
+    }
+
+    pub fn is_right() -> bool {
+        entry().is_none_or(|e| read(RUN, Some(NAME)) == e)
+    }
+
     pub fn set(on: bool) {
         if on {
-            if let Some(e) = exe() {
-                write(RUN, Some(NAME), &format!("\"{}\" {QUIET}", e.display()));
+            if let Some(e) = entry() {
+                write(RUN, Some(NAME), &e);
             }
         } else {
             let (key, name) = (HSTRING::from(RUN), HSTRING::from(NAME));
@@ -134,6 +156,7 @@ mod sys {
 
 #[cfg(target_os = "macos")]
 mod sys {
+    use std::io::ErrorKind;
     use std::path::PathBuf;
 
     use super::{QUIET, exe};
@@ -147,12 +170,10 @@ mod sys {
         file().exists()
     }
 
-    pub fn set(on: bool) {
-        let r = if on {
-            let Some(e) = exe() else { return };
-            let e = e.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
-            let text = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
+    fn entry() -> Option<String> {
+        let e = exe()?.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
+        Some(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>{APP_ID}</string>
@@ -161,12 +182,22 @@ mod sys {
 <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict></plist>
 "#
-            );
+        ))
+    }
+
+    pub fn is_right() -> bool {
+        entry().is_none_or(|e| std::fs::read_to_string(file()).is_ok_and(|t| t == e))
+    }
+
+    pub fn set(on: bool) {
+        let r = if on {
+            let Some(text) = entry() else { return };
             std::fs::create_dir_all(home().join("Library/LaunchAgents")).and_then(|()| std::fs::write(file(), text))
         } else {
             std::fs::remove_file(file())
         };
-        if let Err(e) = r {
+        // Nothing to take away is fine, too.
+        if let Err(e) = r.or_else(|e| if e.kind() == ErrorKind::NotFound && !on { Ok(()) } else { Err(e) }) {
             log::warn!("starting with the computer can't be changed: {e}");
         }
     }
@@ -177,6 +208,7 @@ mod sys {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod sys {
+    use std::io::ErrorKind;
     use std::path::PathBuf;
 
     use super::{QUIET, exe};
@@ -201,8 +233,23 @@ mod sys {
         format!("[Desktop Entry]\nType=Application\nName={NAME}\nExec={exec}\nIcon={SCHEME}\nTerminal=false\n{more}")
     }
 
+    /// Some desktops leave the file there and only write into it that it is off.
     pub fn is_on() -> bool {
-        file().exists()
+        std::fs::read_to_string(file()).is_ok_and(|t| !is_off(&t))
+    }
+
+    pub fn is_off(entry: &str) -> bool {
+        let is = |l: &str, name: &str, value: &str| {
+            l.split_once('=').is_some_and(|(n, v)| n.trim() == name && v.trim().eq_ignore_ascii_case(value))
+        };
+        entry.lines().any(|l| is(l, "Hidden", "true") || is(l, "X-GNOME-Autostart-enabled", "false"))
+    }
+
+    /// The desktop may have added something of its own, so only what it starts counts.
+    pub fn is_right() -> bool {
+        let Some(e) = exe() else { return true };
+        let line = format!("Exec={} {QUIET}", quoted(&e));
+        std::fs::read_to_string(file()).is_ok_and(|t| t.lines().any(|l| l == line))
     }
 
     pub fn set(on: bool) {
@@ -213,7 +260,8 @@ mod sys {
         } else {
             std::fs::remove_file(file())
         };
-        if let Err(e) = r {
+        // Nothing to take away is fine, too.
+        if let Err(e) = r.or_else(|e| if e.kind() == ErrorKind::NotFound && !on { Ok(()) } else { Err(e) }) {
             log::warn!("starting with the computer can't be changed: {e}");
         }
     }
@@ -254,9 +302,14 @@ pub fn is_on() -> bool {
 }
 
 pub fn set(on: bool) {
-    if !is_trial() {
+    if !is_trial() && !(on && is_in_passing()) {
         sys::set(on);
     }
+}
+
+/// Whether what starts with the computer is this copy, and where it is now. It may have been moved since.
+pub fn is_right() -> bool {
+    is_trial() || sys::is_right()
 }
 
 /// Leaves nothing behind that leads to a program that is gone. What people said and who they are stays where it is.
@@ -271,9 +324,23 @@ pub fn before_uninstall() {
     }
 }
 
-/// Lets other programs open Warble's links with Warble.
+/// Lets other programs open Warble's links with Warble. This runs as Warble starts, so it also asks what was started.
 pub fn links() {
+    exe();
     if !is_trial() {
         sys::links();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_desktop_may_turn_it_off_in_the_file() {
+        use super::sys::is_off;
+        let on = "[Desktop Entry]\nExec=\"/usr/bin/warble\" --quiet\nHidden=false\n";
+        assert!(!is_off(on));
+        assert!(is_off(&on.replace("false", "true")));
+        assert!(is_off(&format!("{on}X-GNOME-Autostart-enabled = False\n")));
     }
 }

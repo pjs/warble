@@ -241,7 +241,7 @@ pub struct CommandEvent {
     pub values: BTreeMap<String, Value>,
 }
 
-/// Someone answered a question of the bot, or changed their answer.
+/// Someone answered a question of the bot, changed their answer, or took it back.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct AnswerEvent {
     /// Where.
@@ -250,12 +250,15 @@ pub struct AnswerEvent {
     pub question: String,
     /// Who.
     pub by: Person,
-    /// The button they pressed, counted from 0, or nothing if they took it back.
+    /// The button they pressed, counted from 0, or nothing if they pressed none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub button: Option<i64>,
     /// What they filled in.
     #[serde(default)]
     pub values: BTreeMap<String, Value>,
+    /// They took their answer back if this is false.
+    #[serde(default)]
+    pub on: bool,
 }
 
 /// Someone fills in a field that suggests something. Answer with `suggest`.

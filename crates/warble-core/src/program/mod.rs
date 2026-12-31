@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use warble_crypto::Hash;
 use warble_sync::log::{Ask, Field, FieldKind, FileKind, FileRef, Given, What};
-use warble_sync::members::Kind;
+use warble_sync::members::{Kind, Member};
 use warble_sync::store::Op;
 
 use crate::api::{Attach, Pick};
@@ -96,6 +96,7 @@ fn text(e: Fail) -> String {
     match e {
         Fail::Locked => "Warble is locked".into(),
         Fail::Version => "They use another version of Warble".into(),
+        Fail::Old => Fail::Old.to_string(),
         Fail::Said(s) => s,
     }
 }
@@ -864,6 +865,7 @@ impl Node {
             return;
         }
         let Some(list) = self.list(room) else { return };
+        let r = &self.places[room].room;
         let member = |w: &Hash| list.members.get(w);
         // Two bots could answer each other forever, so they only hear each other if their owner wants it.
         if self.places[room].kind == Kind::Own || member(who).is_some_and(|m| m.bot.is_some()) && !p.toml.hears_bots {
@@ -872,7 +874,10 @@ impl Node {
         // What was said before it came in isn't for it. The clock of whoever let it in may be ahead, though, and what is
         // only just written comes after that in any case.
         let age = self.age(op);
-        if member(&self.me.id).is_none_or(|m| op.link.at.ms < m.joined && age > JUST_NOW) {
+        let before = |m: &Member| {
+            r.had(&self.store, &m.joined, &op.link) || r.is_before(&self.store, &m.joined, &op.link) && age > JUST_NOW
+        };
+        if member(&self.me.id).is_none_or(before) {
             tracing::debug!("something from before the bot came in isn't for it, {age} ms old");
             return;
         }
@@ -884,7 +889,7 @@ impl Node {
             self.talks.heard.pop_front();
         }
         let commands = p.commands.clone();
-        let (at, late) = (op.link.at.ms.min(op.shows), age > LATE);
+        let (at, late) = (op.link.said().min(op.shows), age > LATE);
         let (here, by, id) = (self.chat_of(room).hex(), self.program_person(room, who), op.hash.hex());
         let person = |h: &Hash| member(h).map(|_| self.program_person(room, h));
         let e = match what {
@@ -943,6 +948,7 @@ impl Node {
                         by,
                         button: choice.map(i64::from).filter(|c| (*c as usize) < ask.choices.len()),
                         values,
+                        on: choice.is_some() || !given.is_empty(),
                     }),
                     Err(e) => return self.log_bot(&format!("{} answered, but {e}", by.name)),
                 }

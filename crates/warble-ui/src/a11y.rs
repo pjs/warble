@@ -21,6 +21,7 @@ fn role<S>(n: &Node<S>) -> Role {
     if let Some(r) = n.attr("role") {
         return match r {
             "alert" => Role::Alert,
+            "alertdialog" => Role::AlertDialog,
             "button" => Role::Button,
             "checkbox" => Role::CheckBox,
             "dialog" => Role::Dialog,
@@ -290,7 +291,7 @@ impl<S> Ui<S> {
         }
         match role {
             Role::Status => t.set_live(Live::Polite),
-            Role::Alert => t.set_live(Live::Assertive),
+            Role::Alert | Role::AlertDialog => t.set_live(Live::Assertive),
             Role::Dialog => t.set_modal(),
             Role::Heading => t.set_level(n.tag.as_bytes().get(1).map_or(2, |c| usize::from(c.saturating_sub(b'0')))),
             _ => {}

@@ -75,7 +75,11 @@ struct Ready {
 
 enum Do {
     Show(Box<Ready>),
+    /// The same, unless someone has taken the old one away.
+    Change(Box<Ready>),
     Close(String),
+    #[cfg(target_os = "macos")]
+    Look,
 }
 
 /// Shows notifications from a thread of its own, because some desktops take their time.
@@ -88,8 +92,12 @@ impl Notes {
             let mut sys = sys::Sys::new(wake);
             while let Ok(d) = rx.recv() {
                 match d {
-                    Do::Show(r) => sys.show(*r),
+                    Do::Show(r) => sys.show(*r, false),
+                    Do::Change(r) if sys.has(&r.id) => sys.show(*r, true),
+                    Do::Change(_) => {}
                     Do::Close(id) => sys.close(&id),
+                    #[cfg(target_os = "macos")]
+                    Do::Look => sys.look(),
                 }
             }
         });
@@ -97,9 +105,12 @@ impl Notes {
     }
 
     pub fn show(&self, n: Note) {
-        let about = n.chat.map_or(About::Nothing, |c| About::Message(c, n.msg));
-        let r = Ready { id: n.id, title: n.title, text: n.text, face: png(&n.face), about };
-        let _ = self.0.send(Do::Show(Box::new(r)));
+        let _ = self.0.send(Do::Show(Box::new(ready(n))));
+    }
+
+    /// Shows this in place of the one with the same id, if that is still there.
+    pub fn change(&self, n: Note) {
+        let _ = self.0.send(Do::Change(Box::new(ready(n))));
     }
 
     pub fn call(&self, who: &Id, name: String, face: &Art) {
@@ -116,6 +127,37 @@ impl Notes {
     pub fn close(&self, id: String) {
         let _ = self.0.send(Do::Close(id));
     }
+
+    /// Finds out whether the system shows them.
+    #[cfg_attr(not(target_os = "macos"), expect(clippy::unused_self, reason = "only a Mac says so"))]
+    pub fn look(&self) {
+        #[cfg(target_os = "macos")]
+        let _ = self.0.send(Do::Look);
+    }
+}
+
+/// Text as it stands in XML, without the letters that can't.
+#[cfg(any(target_os = "windows", test))]
+fn escaped(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' | '\t' => out.push(c),
+            '\0'..=' ' if c != ' ' => {}
+            '\u{fffe}' | '\u{ffff}' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn ready(n: Note) -> Ready {
+    let about = n.chat.map_or(About::Nothing, |c| About::Message(c, n.msg));
+    Ready { id: n.id, title: n.title, text: n.text, face: png(&n.face), about }
 }
 
 /// A person's picture as a small file, if they have one.
@@ -214,7 +256,8 @@ mod sys {
             Ok(())
         }
 
-        pub fn show(&mut self, r: Ready) {
+        /// This one takes the place of the one before by itself, so it doesn't matter if it is shown again.
+        pub fn show(&mut self, r: Ready, _again: bool) {
             if self.bus.is_none()
                 && let Err(e) = self.connect()
             {
@@ -259,6 +302,10 @@ mod sys {
             }
         }
 
+        pub fn has(&self, id: &str) -> bool {
+            self.shown.lock().is_ok_and(|s| s.ids.contains_key(id))
+        }
+
         pub fn close(&mut self, id: &str) {
             let n = self.shown.lock().ok().and_then(|mut s| s.ids.remove(id));
             if let (Some(n), Some(bus)) = (n, &self.bus) {
@@ -270,63 +317,102 @@ mod sys {
 
 #[cfg(target_os = "windows")]
 mod sys {
-    use tauri_winrt_notification::{IconCrop, Scenario, Toast};
-    use windows::UI::Notifications::ToastNotificationManager;
-    use windows::core::HSTRING;
+    use std::collections::HashMap;
 
-    use super::{About, Ready, Wake, Waker, face_file, tell};
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
+    use windows::core::{HSTRING, IInspectable, Interface, Result};
+
+    use super::{About, Ready, Wake, Waker, escaped, face_file, tell};
+
+    /// Windows finds a notification again by its tag and its group.
+    const GROUP: &str = "warble";
 
     pub struct Sys {
         wake: Waker<Wake>,
         /// The ones that weren't taken away.
-        shown: std::collections::HashSet<String>,
+        shown: HashMap<String, ToastNotification>,
+    }
+
+    /// A tag has at most 64 letters.
+    fn tag(id: &str) -> HSTRING {
+        HSTRING::from(&warble_crypto::Hash::of("warble note", &[id.as_bytes()]).hex()[..32])
+    }
+
+    fn xml(r: &Ready) -> String {
+        let call = if matches!(r.about, About::Call(_)) { " scenario=\"incomingCall\"" } else { "" };
+        let face = r.face.as_deref().and_then(face_file).map(|f| {
+            let (f, alt) = (escaped(&f.display().to_string()), escaped(&r.title));
+            format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"file:///{f}\" alt=\"{alt}\"/>")
+        });
+        let buttons = r.about.buttons().into_iter();
+        let buttons: String =
+            buttons.map(|(id, l)| format!("<action content=\"{}\" arguments=\"{id}\"/>", escaped(&l))).collect();
+        format!(
+            "<toast{call}><visual><binding template=\"ToastGeneric\">{}<text>{}</text><text>{}</text></binding></visual>\
+             <audio silent=\"true\"/><actions>{buttons}</actions></toast>",
+            face.unwrap_or_default(),
+            escaped(&r.title),
+            escaped(&r.text),
+        )
     }
 
     impl Sys {
         pub fn new(wake: Waker<Wake>) -> Self {
             // Nobody answers to those of an earlier run any more, and what they say may be gone.
-            clear();
-            Self { wake, shown: Default::default() }
+            let all = || ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(crate::os::APP_ID));
+            if let Err(e) = all() {
+                log::debug!("no notification to take away: {e}");
+            }
+            Self { wake, shown: HashMap::new() }
         }
 
-        pub fn show(&mut self, r: Ready) {
-            let mut t = Toast::new(crate::os::APP_ID).title(&r.title).text1(&r.text).sound(None);
-            if let Some(f) = r.face.as_deref().and_then(face_file) {
-                t = t.icon(&f, IconCrop::Circular, &r.title);
+        fn make(&self, r: &Ready, again: bool) -> Result<ToastNotification> {
+            let x = XmlDocument::new()?;
+            x.LoadXml(&HSTRING::from(xml(r)))?;
+            let t = ToastNotification::CreateToastNotification(&x)?;
+            if !r.id.is_empty() {
+                t.SetTag(&tag(&r.id))?;
+                t.SetGroup(&HSTRING::from(GROUP))?;
             }
-            for (id, label) in r.about.buttons() {
-                t = t.add_button(&label, id);
-            }
-            if matches!(r.about, About::Call(_)) {
-                t = t.scenario(Scenario::IncomingCall);
-            }
-            let (wake, about) = (self.wake.clone(), r.about);
-            t = t.on_activated(move |b| {
-                tell(&wake, about.clicked(b.as_deref().unwrap_or_default()));
+            t.SetSuppressPopup(again)?;
+            let (wake, about) = (self.wake.clone(), r.about.clone());
+            t.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, what| {
+                let what = what.as_ref().and_then(|w| w.cast::<ToastActivatedEventArgs>().ok());
+                let button = what.and_then(|w| w.Arguments().ok()).map(|b| b.to_string());
+                tell(&wake, about.clicked(button.as_deref().unwrap_or_default()));
                 Ok(())
-            });
-            match t.show() {
-                Ok(()) if r.id.is_empty() => {}
-                Ok(()) => _ = self.shown.insert(r.id),
+            }))?;
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(crate::os::APP_ID))?.Show(&t)?;
+            Ok(t)
+        }
+
+        /// With `again`, it only takes the place of the one before and doesn't pop up another time.
+        pub fn show(&mut self, r: Ready, again: bool) {
+            match self.make(&r, again) {
+                Ok(_) if r.id.is_empty() => {}
+                Ok(t) => _ = self.shown.insert(r.id, t),
                 Err(e) => log::warn!("a notification can't be shown: {e}"),
             }
         }
 
-        /// They can only go all at once, so they wait until none is left that anyone would miss. A call stays until it
-        /// is taken away, so that can't wait.
-        pub fn close(&mut self, id: &str) {
-            if !self.shown.remove(id) || !(self.shown.is_empty() || id.starts_with("call ")) {
-                return;
-            }
-            self.shown.clear();
-            clear();
+        pub fn has(&self, id: &str) -> bool {
+            self.shown.contains_key(id)
         }
-    }
 
-    fn clear() {
-        let all = || ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(crate::os::APP_ID));
-        if let Err(e) = all() {
-            log::debug!("no notification to take away: {e}");
+        /// Takes it off the screen, and out of the list of those that nobody has looked at.
+        pub fn close(&mut self, id: &str) {
+            let Some(t) = self.shown.remove(id) else { return };
+            let app = HSTRING::from(crate::os::APP_ID);
+            let hide = || ToastNotificationManager::CreateToastNotifierWithId(&app)?.Hide(&t);
+            let forget =
+                || ToastNotificationManager::History()?.RemoveGroupedTagWithId(&tag(id), &HSTRING::from(GROUP), &app);
+            for r in [hide(), forget()] {
+                if let Err(e) = r {
+                    log::debug!("no notification to take away: {e}");
+                }
+            }
         }
     }
 }
@@ -335,6 +421,7 @@ mod sys {
 mod sys {
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use block2::{DynBlock, RcBlock};
@@ -343,10 +430,10 @@ mod sys {
     use objc2::{AnyThread, DefinedClass, define_class, msg_send};
     use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
     use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-        UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-        UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter,
-        UNUserNotificationCenterDelegate,
+        UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
+        UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+        UNNotificationInterruptionLevel, UNNotificationPresentationOptions, UNNotificationRequest,
+        UNNotificationResponse, UNNotificationSettings, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
     };
 
     use super::{About, Ready, Wake, Waker, tell};
@@ -400,15 +487,19 @@ mod sys {
     }
 
     pub struct Sys {
+        wake: Waker<Wake>,
         center: Option<(Retained<UNUserNotificationCenter>, Retained<Delegate>)>,
         shown: Shown,
         next: u64,
         asked: Cell<bool>,
+        /// The system said no when it was asked in this run. Until someone changes that, it may go on saying that nobody has
+        /// decided yet.
+        refused: Arc<AtomicBool>,
     }
 
     impl Sys {
         pub fn new(wake: Waker<Wake>) -> Self {
-            let shown = Shown::default();
+            let (shown, to) = (Shown::default(), wake.clone());
             // Outside of an app bundle there is no notification centre, and asking for it would end the program.
             let center = NSBundle::mainBundle().bundleIdentifier().map(|_| {
                 let c = UNUserNotificationCenter::currentNotificationCenter();
@@ -418,7 +509,7 @@ mod sys {
                 c.removeAllDeliveredNotifications();
                 (c, d)
             });
-            Self { center, shown, next: 0, asked: Cell::new(false) }
+            Self { wake: to, center, shown, next: 0, asked: Cell::new(false), refused: Arc::default() }
         }
 
         /// The system asks for leave with the first notification, not at the first start.
@@ -455,10 +546,18 @@ mod sys {
                 set("direct", &About::Message("@".into(), some())),
                 set("call", &About::Call("@".into())),
             ]));
-            let done = RcBlock::new(|yes: Bool, _: *mut NSError| {
+            let (wake, refused) = (self.wake.clone(), self.refused.clone());
+            let done = RcBlock::new(move |yes: Bool, e: *mut NSError| {
+                refused.store(!yes.as_bool(), Ordering::Relaxed);
                 if !yes.as_bool() {
-                    log::info!("the system shows no notifications of Warble");
+                    // SAFETY: the system hands over an error or nothing, and it lives through this call.
+                    let why = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
+                    log::info!(
+                        "the system shows no notifications of Warble: {}",
+                        why.as_deref().unwrap_or("not allowed")
+                    );
                 }
+                tell(&wake, crate::os::News::Notes(yes.as_bool()));
             });
             c.requestAuthorizationWithOptions_completionHandler(
                 UNAuthorizationOptions::Alert | UNAuthorizationOptions::Badge,
@@ -466,7 +565,24 @@ mod sys {
             );
         }
 
-        pub fn show(&mut self, r: Ready) {
+        /// Whoever said no once, or left while the system was asking, isn't asked again.
+        pub fn look(&self) {
+            let Some((c, _)) = &self.center else { return };
+            let (wake, refused) = (self.wake.clone(), self.refused.clone());
+            let done = RcBlock::new(move |s: std::ptr::NonNull<UNNotificationSettings>| {
+                // SAFETY: the system hands them over, and they live through this call.
+                let may = match unsafe { s.as_ref() }.authorizationStatus() {
+                    UNAuthorizationStatus::Denied => false,
+                    UNAuthorizationStatus::NotDetermined => !refused.load(Ordering::Relaxed),
+                    _ => true,
+                };
+                tell(&wake, crate::os::News::Notes(may));
+            });
+            c.getNotificationSettingsWithCompletionHandler(&done);
+        }
+
+        /// With `again`, it only takes the place of the one before and doesn't pop up another time.
+        pub fn show(&mut self, r: Ready, again: bool) {
             let Some((c, _)) = &self.center else { return };
             self.ask(c);
             let n = UNMutableNotificationContent::new();
@@ -479,6 +595,9 @@ mod sys {
                 About::Call(_) => "call",
             };
             n.setCategoryIdentifier(&NSString::from_str(kind));
+            if again {
+                n.setInterruptionLevel(UNNotificationInterruptionLevel::Passive);
+            }
             self.next += 1;
             let id = if r.id.is_empty() { format!("note {}", self.next) } else { r.id };
             if let Ok(mut s) = self.shown.lock() {
@@ -488,7 +607,14 @@ mod sys {
             c.addNotificationRequest_withCompletionHandler(&q, None);
         }
 
+        pub fn has(&self, id: &str) -> bool {
+            self.shown.lock().is_ok_and(|s| s.contains_key(id))
+        }
+
         pub fn close(&mut self, id: &str) {
+            if let Ok(mut s) = self.shown.lock() {
+                s.remove(id);
+            }
             let Some((c, _)) = &self.center else { return };
             c.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&[NSString::from_str(id)]));
         }
@@ -498,6 +624,11 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_someone_writes_is_only_text() {
+        assert_eq!(escaped("<b> & \"x\"\u{0}\u{1b}\n"), "&lt;b&gt; &amp; &quot;x&quot;\n");
+    }
 
     #[test]
     fn buttons() {

@@ -146,6 +146,8 @@ fn a_desktop_that_gives_out_shortcuts() {
     let mut s = screen("sptt", SIZE, false).unwrap();
     s.app.prefs.push = true;
     s.app.toasts.clear();
+    // Not every system has that from the start.
+    s.app.prefs.keys.iter_mut().filter(|k| k.0 == "Push to talk").for_each(|k| k.1 = "Mouse 4".into());
     assert_eq!(s.app.key("Push to talk"), "Mouse 4");
     s.app.desk_keys = Some(DeskKeys::default());
     assert_eq!(s.app.key("Push to talk"), "", "it takes no buttons of the mouse");
@@ -645,6 +647,7 @@ fn a_screen_reader_hears_all_of_it() {
     let mut mute = vec![];
     for name in boards::ALL {
         let s = screen(name, SIZE, false).unwrap();
+        each_is_told_once(&s);
         for (_, n) in s.stage.ui.told("Warble", 1.0).nodes {
             let kind = format!("{:?}", n.role());
             let named = ["Button", "Switch", "Slider", "TextInput", "Dialog", "MenuItem", "RadioButton", "Tab"];
@@ -654,6 +657,32 @@ fn a_screen_reader_hears_all_of_it() {
         }
     }
     assert!(mute.is_empty(), "{mute:#?}");
+}
+
+/// A screen reader can't take the same thing twice, and that would end the app.
+fn each_is_told_once(s: &super::Screen) {
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let mut seen = std::collections::HashSet::new();
+    assert!(all.iter().all(|(id, _)| seen.insert(*id)));
+    let mut under = std::collections::HashSet::new();
+    assert!(all.iter().flat_map(|(_, n)| n.children()).all(|k| seen.contains(k) && under.insert(*k)));
+}
+
+/// Someone's clock was wrong, so the days in a chat go back and forth.
+#[test]
+fn a_day_can_come_twice() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (now, day) = (s.app.clock, 86_400_000);
+    let msgs = &mut s.app.chat_mut("owls").msgs;
+    let from = msgs.len() - 4;
+    for (i, m) in msgs[from..].iter_mut().enumerate() {
+        m.at = now - day * (i as i64 % 2);
+    }
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let days = |x: &str| all.iter().filter(|(_, n)| n.value() == Some(x)).count();
+    assert!(days("Yesterday") >= 2 && days("Today") >= 2);
+    each_is_told_once(&s);
 }
 
 #[test]
@@ -1032,4 +1061,60 @@ fn a_double_click_is_not_a_click_first() {
         // It doesn't have to be drawn in between.
     }
     assert!(s.app.full.is_some() && s.app.wide);
+}
+
+/// An input method puts together what someone types in Japanese, Chinese or Korean.
+#[test]
+fn a_word_that_is_still_put_together_stays_where_it_was_begun() {
+    use warble_ui::{Event, Key, Mods, Press};
+    let press = |key, mods| Event::Press(Press { key, plain: None, mods, repeat: false, text: None });
+    let mut s = screen("main", SIZE, false).unwrap();
+    let room = s.app.cur.clone();
+    let draft = |s: &super::Screen| s.app.chat(&room).unwrap().draft.clone();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, Event::Pending("にほ".into()));
+    s.show();
+    assert_eq!(draft(&s), "");
+    // The method needs keys like Shift itself.
+    s.stage.event(&mut s.app, press(Key::Other, Mods { shift: true, ..Mods::default() }));
+    assert!(!s.stage.ui.has_finished());
+    s.stage.event(&mut s.app, press(Key::Down, Mods { alt: true, ..Mods::default() }));
+    s.show();
+    assert_ne!(s.app.cur, room);
+    assert_eq!(draft(&s), "にほ");
+    assert!(s.stage.ui.has_finished(), "the method hears of it");
+    // Also when the mouse takes the keyboard somewhere else.
+    let room = s.app.cur.clone();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, Event::Pending("하".into()));
+    assert!(s.click("[aria-label=Emoji]"));
+    assert!(s.app.chat(&room).unwrap().draft.ends_with('하'));
+}
+
+#[test]
+fn arrow_keys_go_through_the_emoji() {
+    use warble_ui::{Key, Mods, Press};
+    let press = |key| Press { key, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("main", SIZE, false).unwrap();
+    let at = |s: &super::Screen| {
+        let ui = &s.stage.ui;
+        ui.tree.nodes[ui.tree.index(ui.focus.unwrap()).unwrap()].rect.center()
+    };
+    assert!(s.click("[id=composer]"));
+    assert!(s.click("[aria-label=Emoji]"));
+    s.key(press(Key::Down));
+    let first = at(&s);
+    s.key(press(Key::Right));
+    let second = at(&s);
+    assert!(second.x > first.x && (second.y - first.y).abs() < 1.0);
+    // Below them comes the next group, whose rows are longer.
+    s.key(press(Key::Down));
+    let below = at(&s);
+    assert!(below.y > second.y && (below.x - second.x).abs() < 1.0, "{second:?} {below:?}");
+    s.key(press(Key::Up));
+    assert_eq!(at(&s), second);
+    // All of them together are one stop.
+    s.key(press(Key::Tab));
+    s.key(press(Key::Tab));
+    assert_eq!(at(&s), first);
 }

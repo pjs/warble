@@ -81,6 +81,14 @@ fn in_place(old: &[Shareable], new: Vec<Shareable>, dlg: Option<&mut Dlg>) -> Ve
     out
 }
 
+/// Leaves out what closed while nobody looked at the list.
+fn still_there(old: &mut Vec<Shareable>, new: &[Shareable], dlg: Option<&mut Dlg>) {
+    let Some(Dlg::Share { kind, at, .. }) = dlg else { return };
+    let picked = old.iter().filter(|s| s.kind == *kind).nth(*at).map(|s| s.id.clone());
+    old.retain(|o| new.iter().any(|n| n.id == o.id && n.kind == o.kind));
+    *at = old.iter().filter(|s| s.kind == *kind).position(|s| Some(&s.id) == picked.as_ref()).unwrap_or(0);
+}
+
 impl Live {
     // ---- the sound card ----
 
@@ -521,6 +529,7 @@ impl Live {
         }
         if a.now >= self.health.next {
             self.health.next = a.now + 4.0;
+            changed |= a.still_struggling();
             let all: Vec<_> = voice.mixer().health().into_iter().filter(|(_, h)| h.came + h.lost > 60).collect();
             let poor = |h: &warble_voice::jitter::Health| f64::from(h.lost) > f64::from(h.came + h.lost) * 0.12;
             let mut all: Vec<(Hash, bool)> = all.into_iter().map(|(d, h)| (Hash(d), poor(&h))).collect();
@@ -558,11 +567,20 @@ impl Live {
     // ---- sharing the screen ----
 
     pub fn find_sources(&mut self) {
-        self.away(warble_screen::find::list, |live, a, r| {
-            let l = r.unwrap_or_else(|e| {
-                log::warn!("nothing can be shared: {e}");
-                vec![]
-            });
+        // Without leave to see the screen, a Mac says that there is nothing, and asks for it once.
+        let list = || warble_screen::find::list().map_err(|e| (e, !warble_screen::find::allowed()));
+        self.away(list, |live, a, r| {
+            let l = match r {
+                Ok(l) => l,
+                Err((e, blocked)) => {
+                    log::warn!("nothing can be shared: {e}");
+                    if blocked && matches!(a.dlg, Some(Dlg::Share { .. })) {
+                        a.shut();
+                        return a.wishes.push(crate::app::act(App::screen_refused));
+                    }
+                    vec![]
+                }
+            };
             // Where the desktop shows its own list, there is nothing to look for again.
             if l.iter().any(|f| f.id != warble_screen::find::PICK) {
                 live.sources_at = a.now + LOOK;
@@ -597,6 +615,9 @@ impl Live {
                     }
                 })
                 .collect();
+            if std::mem::take(&mut a.sources_old) {
+                still_there(&mut a.sources, &new, a.dlg.as_mut());
+            }
             a.sources = in_place(&a.sources, new, a.dlg.as_mut());
             // The first list opens where there is something to pick.
             if was.is_empty()
@@ -883,6 +904,14 @@ mod tests {
         // Nothing else is picked when what was picked closes.
         assert_eq!(after(&["d", "c"]), ("(a) (b) c d".into(), None));
         assert_eq!(after(&["d", "c", "e", "a"]), ("a (b) c d e".into(), None));
+        // What closed until the list opens again isn't in it any more.
+        let mut old = list(&["a", "b", "c"]);
+        dlg = Dlg::Share { kind: Source::Window, at: 1, sound: false, quality: 0 };
+        still_there(&mut old, &list(&["c", "b"]), Some(&mut dlg));
+        assert!(old.iter().map(|s| &*s.id).eq(["b", "c"]) && matches!(dlg, Dlg::Share { at: 0, .. }));
+        dlg = Dlg::Share { kind: Source::Window, at: 0, sound: false, quality: 0 };
+        still_there(&mut old, &list(&["c"]), Some(&mut dlg));
+        assert!(old.iter().map(|s| &*s.id).eq(["c"]) && matches!(dlg, Dlg::Share { at: 0, .. }));
         // The next time, the list starts anew.
         assert!(in_place(&now, list(&["e", "d"]), None).iter().map(|s| &*s.id).eq(["e", "d"]));
     }

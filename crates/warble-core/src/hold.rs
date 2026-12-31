@@ -71,6 +71,10 @@ struct Trail {
 }
 
 const TRAIL: &[u8] = b"warble trail";
+/// What friends hold may be opened years later, by any version and with nothing but the recovery code. So the first byte
+/// says how the rest is written.
+const FORM: u8 = 1;
+
 /// What the devices whose place this one takes were found by.
 const OLD: &str = "old addresses";
 
@@ -157,7 +161,7 @@ impl Node {
         let address = warble_net::address_of(&self.account.address);
         let name = format!("trail/{}", self.me.device.hex());
         if self.keeps.get::<Trail>(&name).is_none_or(|t| t.address != address) {
-            let sealed = seal::seal_to(&self.account.copy, TRAIL, &self.account.address)?;
+            let sealed = seal::seal_to(&self.account.copy, TRAIL, &[&[FORM][..], &self.account.address].concat())?;
             self.keep(&name, Some(&Trail { address, sealed }))?;
         }
         let own: Vec<String> = self.own_cards().iter().map(|c| c.what.id().hex()).collect();
@@ -194,7 +198,7 @@ impl Node {
         let sealed = Sealed {
             ring: seal::seal(&ring, &me.0, &k),
             copy: seal::seal_to(&self.account.copy, &me.0, &k)?,
-            body: seal::seal(&k, &me.0, &pack(&r)),
+            body: seal::seal(&k, &me.0, &[&[FORM][..], &pack(&r)].concat()),
         };
         if sealed.body.len() > MOST {
             return Err("the copy for friends is too big".into());
@@ -290,7 +294,7 @@ impl Node {
         let me = self.me.id;
         let open = |k: Option<Vec<u8>>| -> Option<Record> {
             let k: [u8; 32] = k?.try_into().ok()?;
-            unpack(&seal::open(&k, &me.0, &c.sealed.body).ok()?).ok()
+            unpack(seal::open(&k, &me.0, &c.sealed.body).ok()?.strip_prefix(&[FORM])?).ok()
         };
         let ring = self.keeps.get::<[u8; 32]>("ring");
         let r = open(ring.and_then(|r| seal::open(&r, &me.0, &c.sealed.ring).ok()));
@@ -302,7 +306,8 @@ impl Node {
         for (name, _, v) in &r.keeps {
             if let (true, Some(b), Some(v)) = (name.starts_with("trail/"), &words, v)
                 && let Ok(t) = unpack::<Trail>(v)
-                && let Some(secret) = b.open(TRAIL, &t.sealed).ok().and_then(|s| s.try_into().ok())
+                && let Some(secret) =
+                    b.open(TRAIL, &t.sealed).ok().and_then(|s| s.strip_prefix(&[FORM])?.try_into().ok())
             {
                 note_old(&self.store, secret)?;
             }
@@ -313,7 +318,7 @@ impl Node {
 
     /// Notes rooms that this device still has to find its way back into.
     fn lost(&mut self, rooms: &[Hash], cards: Vec<(DeviceCard, Here)>) -> Res {
-        let left = |r: &Hash| self.keeps.get::<bool>(&format!("left/{}", r.hex())) == Some(true);
+        let left = |r: &Hash| self.keeps.get::<i64>(&format!("left/{}", r.hex())).is_some();
         let new: Vec<Hash> = rooms.iter().filter(|r| !self.places.contains_key(r) && !left(r)).copied().collect();
         if new.is_empty() {
             return Ok(());
@@ -535,15 +540,20 @@ impl Node {
         tokio::task::spawn_blocking(move || {
             let old = Opened::new(&dir, &path, &secret);
             jobs.run(move |n| {
-                let r = old.map_err(|e| (e, "secret")).and_then(|old| {
-                    let Ok(Some(b)) = old.store().get::<Backup>("backup") else {
-                        return Err(("that is not a backup of Warble".into(), "damaged"));
-                    };
-                    if b.person.id() != n.me.id {
-                        return Err(("it belongs to someone else".into(), "person"));
-                    }
-                    n.take_in(old.store()).map_err(|e| (e, "damaged"))
-                });
+                let r = old
+                    .map_err(|e| {
+                        let why = wrong(&e);
+                        (e, why)
+                    })
+                    .and_then(|old| {
+                        let Ok(Some(b)) = old.store().get::<Backup>("backup") else {
+                            return Err(("that is not a backup of Warble".into(), "damaged"));
+                        };
+                        if b.person.id() != n.me.id {
+                            return Err(("it belongs to someone else".into(), "person"));
+                        }
+                        n.take_in(old.store()).map_err(|e| (e, "damaged"))
+                    });
                 if let Err((e, _)) = &r {
                     tracing::warn!("the backup can't be taken in: {e}");
                 }
@@ -554,7 +564,7 @@ impl Node {
 
     fn take_in(&mut self, old: &Store) -> Res {
         let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
-        let left = |r: &Hash| self.keeps.get::<bool>(&format!("left/{}", r.hex())) == Some(true);
+        let left = |r: &Hash| self.keeps.get::<i64>(&format!("left/{}", r.hex())).is_some();
         let mut keeps: Vec<(String, Moment, Option<Vec<u8>>)> = vec![];
         for (name, (at, value)) in old.all::<(Moment, Option<Vec<u8>>)>("copied ")? {
             keeps.push((name.trim_start_matches("copied ").to_owned(), at, value));
@@ -693,6 +703,11 @@ impl Drop for Opened {
         self.store = None;
         let _ = std::fs::remove_file(&self.temp);
     }
+}
+
+/// Why a backup file doesn't open.
+pub fn wrong(e: &Fail) -> &'static str {
+    if matches!(e, Fail::Old) { "old" } else { "secret" }
 }
 
 /// Comes back from a backup file, with the recovery code or the passphrase.

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::ids::hex;
 use super::pictures::{Key, Pictures, Plain, Size};
-use super::{Join, Live, pasted_dir};
+use super::{Join, Live, forget_pasted, pasted_dir};
 use crate::app::{App, Choose};
 use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
 use crate::dialog::Dlg;
@@ -140,6 +140,7 @@ impl Live {
             Cmd::CheckUpdates => self.system.check_updates(),
             Cmd::FixClock => self.send(Do::TrustFriends(true)),
             Cmd::OpenSystemSettings(which) => os::open_settings(which),
+            Cmd::Unattach(p) => forget_pasted(&self.dir, &p),
             Cmd::AddWord(w) => self.add_word(w),
             Cmd::InstallTalkHelper => self.system.install_helper(),
             Cmd::RemoveTalkHelper => self.system.remove_helper(),
@@ -292,7 +293,7 @@ impl Live {
             }
             // Both come with the room by themselves.
             Cmd::TurnOff { room, invite } => {
-                self.on(h(&room).zip(super::ids::unhex(&invite)), |(room, invite)| Do::TurnOff { room, invite });
+                self.on(h(&room).zip(h(&invite)), |(room, invite)| Do::TurnOff { room, invite });
             }
             Cmd::LetIn { room, who, yes } => {
                 self.on(h(&room).zip(h(&who)), |(room, who)| Do::LetIn { room, who, yes });
