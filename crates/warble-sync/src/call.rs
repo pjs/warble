@@ -122,6 +122,8 @@ const TURN: i64 = 1000;
 /// Whoever wants to come in asks again after this long, or later when an answer takes long. Every question that is answered
 /// changes the keys for everyone.
 const AGAIN: i64 = 3000;
+/// After this long without trouble, it counts as over.
+const CALM: i64 = 60_000;
 /// Two may change the keys at once. This long afterwards it still counts which of the two changes everyone takes.
 const UNDO: i64 = 5000;
 /// What someone sent longer ago than this doesn't come any more.
@@ -167,6 +169,18 @@ struct Ask {
     /// Who told of it, and when this device doesn't wait for the package any more.
     from: Hash,
     due: Option<i64>,
+}
+
+/// A change of the keys that someone has promised.
+#[derive(Clone, Copy)]
+struct Soon {
+    count: u64,
+    /// When this device heard of it.
+    at: i64,
+    /// Until then this device leaves it to them.
+    until: i64,
+    /// How long it takes them to hand it out.
+    takes: i64,
 }
 
 /// How things were before the keys changed.
@@ -216,9 +230,13 @@ pub struct Call {
     /// The time when it was last used, and how much the clock was set back since the start. Without that, everything here
     /// would stand still until it is as late again.
     clock: (i64, i64),
-    /// Someone else is about to change the keys to this number. Until then this device leaves it to them. The last number is
-    /// how long it takes them to hand it out.
-    soon: Option<(u64, i64, i64)>,
+    /// Someone else is about to change the keys to these numbers, so this device leaves it to them for a while.
+    soon: Vec<Soon>,
+    /// The keys of the devices in here. Whoever was just removed from the room may have changed the keys before they knew,
+    /// and by then some of the others didn't know either.
+    known: HashMap<Hash, Public>,
+    /// Those whose change was taken although they had been removed. That happens once only.
+    last_word: HashSet<Hash>,
     /// What this device sent lately has left it by then.
     busy: i64,
     /// Who doesn't have the last keys yet as far as this device knows, and when it speaks with them in any case.
@@ -236,6 +254,8 @@ pub struct Call {
     apart: HashMap<Hash, (Hash, i64)>,
     /// Until then this device doesn't go over to the others.
     stay: i64,
+    /// How often it went over to them lately, and when it did last.
+    overs: (u32, i64),
     /// The names of the last few epochs.
     epochs: VecDeque<Hash>,
     seen: VecDeque<Hash>,
@@ -273,7 +293,9 @@ impl Call {
             due: None,
             beat: now,
             clock: (now, 0),
-            soon: None,
+            soon: vec![],
+            known: HashMap::new(),
+            last_word: HashSet::new(),
             busy: i64::MIN,
             waits: None,
             comes: HashMap::new(),
@@ -282,6 +304,7 @@ impl Call {
             said: HashMap::new(),
             apart: HashMap::new(),
             stay: i64::MIN,
+            overs: (0, now),
             epochs: VecDeque::new(),
             seen: VecDeque::new(),
             kept: VecDeque::new(),
@@ -484,7 +507,8 @@ impl Call {
                 if matches!(*m, CallMsg::Commit { .. } | CallMsg::Welcome { .. } | CallMsg::Package(_))
                     && !self.seen.contains(&m.name())
                 {
-                    self.hand_out(to.into_iter().filter(|d| cx.list.device(d).is_some()).collect(), &m, false);
+                    let to = to.into_iter().filter(|d| cx.list.device(d).is_some()).collect();
+                    self.hand_out(cx.now, to, &m, false);
                     self.receive(cx, from, *m)?;
                 }
                 return Ok(());
@@ -537,13 +561,19 @@ impl Call {
             CallMsg::Soon { by, count, adds, takes } => {
                 let takes = i64::from(takes).min(LONGEST);
                 let until = cx.now + ANSWER + self.patience() + takes;
-                match &self.group {
-                    // The next one for the same change doesn't put it off any further.
-                    Some(g) if g.count() + 1 == count && self.order.contains(&by) => {
-                        if self.soon.is_none_or(|(n, ..)| n != count) {
-                            self.soon = Some((count, until, takes));
-                        }
+                // The next one for the same change doesn't put it off any further. The change before it may still be on its
+                // way, and so may the answer that lets this device in.
+                let counts = match &self.group {
+                    Some(g) => (1..=3).contains(&count.saturating_sub(g.count())) && self.order.contains(&by),
+                    None => cx.list.device(&by).is_some(),
+                };
+                if counts && self.soon.iter().all(|s| s.count != count) {
+                    self.soon.push(Soon { count, at: cx.now, until, takes });
+                    if self.soon.len() > 4 {
+                        self.soon.remove(0);
                     }
+                }
+                match &self.group {
                     None if adds.contains(&cx.me.device) => {
                         (self.promised, self.alive) = (Some(until), Some(cx.now));
                         self.with_me = adds;
@@ -551,25 +581,14 @@ impl Call {
                     _ => {}
                 }
             }
-            CallMsg::Commit { count, order, bytes } => self.on_commit(cx, count, order, &bytes)?,
+            CallMsg::Commit { count, order, bytes } => {
+                self.on_commit(cx, count, order, &bytes)?;
+                self.catch_up(cx)?;
+            }
             CallMsg::Welcome { to, order, bytes } => {
                 if to.contains(&cx.me.device) {
                     self.on_welcome(cx, order, &bytes);
-                    // What changed since then may have come first.
-                    while let Some(g) = &self.group {
-                        let (was, next) = (g.count(), g.count() + 1);
-                        let found = self.kept.iter().rev().find_map(|(_, m)| match m {
-                            CallMsg::Commit { count, order, bytes } if *count == next => {
-                                Some((order.clone(), bytes.clone()))
-                            }
-                            _ => None,
-                        });
-                        let Some((order, bytes)) = found else { break };
-                        self.on_commit(cx, next, order, &bytes)?;
-                        if self.group.as_ref().is_none_or(|g| g.count() == was) {
-                            break;
-                        }
-                    }
+                    self.catch_up(cx)?;
                 }
             }
             CallMsg::Here { by, .. } if cx.list.device(&by).is_none() => {}
@@ -614,11 +633,16 @@ impl Call {
                     (*was, *since) = (epoch, cx.now);
                 }
                 let since = *since;
-                let wait = if self.order.len() > 1 { 2000 + self.patience() } else { 0 };
+                // Going over changes the keys for everyone once more. If that is needed again and again, the line is too slow
+                // for them to get here in time.
+                let often = if cx.now - self.overs.1 < CALM { self.overs.0.min(4) } else { 0 };
+                let wait = if self.order.len() > 1 { (2000 + self.patience()) << often } else { 0 };
+                let on_its_way = self.soon.iter().any(|s| s.count <= count && cx.now < s.until);
                 let theirs = (std::cmp::Reverse(size), std::cmp::Reverse(count), epoch);
                 let mine = (std::cmp::Reverse(self.order.len() as u32), std::cmp::Reverse(g.count()), g.epoch());
-                if cx.now - since >= wait && cx.now > self.stay && theirs < mine {
+                if cx.now - since >= wait && cx.now > self.stay && !on_its_way && theirs < mine {
                     info!("call {}: goes over to those with keys {count}", self.id.short());
+                    self.overs = (often + 1, cx.now);
                     self.apart.clear();
                     self.group = None;
                     self.order = vec![];
@@ -672,16 +696,35 @@ impl Call {
         Some(CallMsg::Here { by: cx.me.device, time: cx.now, count: g.count(), epoch: g.epoch(), size })
     }
 
+    /// Takes the changes that came before the one they follow.
+    fn catch_up(&mut self, cx: CallCx) -> Result<()> {
+        while let Some(g) = &self.group {
+            let (was, next) = (g.count(), g.count() + 1);
+            let found = self.kept.iter().rev().find_map(|(_, m)| match m {
+                CallMsg::Commit { count, order, bytes } if *count == next => Some((order.clone(), bytes.clone())),
+                _ => None,
+            });
+            let Some((order, bytes)) = found else { break };
+            self.on_commit(cx, next, order, &bytes)?;
+            if self.group.as_ref().is_none_or(|g| g.count() == was) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn on_commit(&mut self, cx: CallCx, count: u64, order: Vec<Hash>, bytes: &[u8]) -> Result<()> {
         let Some(g) = &mut self.group else { return Ok(()) };
         let (me, list) = (cx.me.device, cx.list);
-        let keys = |d: &Hash| -> Option<Public> { list.device(d).map(|c| c.key.clone()) };
+        let known = &self.known;
+        let keys = |d: &Hash| list.device(d).map(|c| &c.key).or_else(|| known.get(d)).cloned();
+        let is_out = |d: &Hash| list.device(d).is_none();
         if count == g.count() + 1 {
             let state = g.state();
             // Only devices of this room come in, and nobody is thrown out who is still here and belongs.
             let Ok(staged) = g.read_commit(bytes, &keys) else { return Ok(()) };
             let c = &staged.change;
-            if c.fingerprint.is_some() {
+            if c.fingerprint.is_some() || c.adds.iter().any(is_out) || is_out(&c.by) && !self.last_word.insert(c.by) {
                 return Ok(());
             }
             if c.removes.contains(&me) {
@@ -711,10 +754,10 @@ impl Call {
         let Ok(mut g) = Group::load(&self.id.0, b.state.clone()) else { return Ok(()) };
         let Ok(staged) = g.read_commit(bytes, &keys) else { return Ok(()) };
         let c = &staged.change;
-        if c.fingerprint.is_some() || c.removes.contains(&me) {
+        if c.fingerprint.is_some() || c.removes.contains(&me) || c.adds.iter().any(is_out) || is_out(&c.by) {
             return Ok(());
         }
-        if !is_before(&b.order, &c.by, &b.by) {
+        if !is_before(&b.order, &c.by, &b.by) && !is_out(&b.by) {
             // The others are about to come over, so this device doesn't go to them.
             self.stay = cx.now + UNDO;
             return Ok(());
@@ -784,7 +827,9 @@ impl Call {
         let Some(g) = &self.group else { return };
         (self.asks_since, self.question, self.anew) = (None, None, false);
         self.promised = None;
-        let takes = self.soon.take().map_or(0, |(.., t)| t);
+        let count = g.count();
+        let takes = self.soon.iter().find(|s| s.count == count).map_or(0, |s| s.takes);
+        self.soon.retain(|s| s.count > count);
         let inside: Vec<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
         // The order is only a matter of whose turn it is, so what the group itself says about who is in it counts.
         let mut new: Vec<Hash> = order.into_iter().filter(|d| inside.contains(d)).collect();
@@ -796,6 +841,9 @@ impl Call {
             }
             self.heard.entry(*d).or_insert(cx.now);
         }
+        self.known.retain(|d, _| new.contains(d));
+        self.known.extend(new.iter().filter_map(|d| Some((*d, cx.list.device(d)?.key.clone()))));
+        self.last_word.retain(|d| new.contains(d));
         self.heard.retain(|d, _| new.contains(d));
         self.gone.retain(|d| new.contains(d));
         self.asked.retain(|d, _| new.contains(d));
@@ -866,6 +914,8 @@ impl Call {
                 info!("call {}: {who}, so it is opened anew. {} more ask", self.id.short(), self.asks.len());
                 self.group = Some(Group::create(&cx.me.member, &self.id.0, None)?);
                 self.by = None;
+                // What someone promised was about the keys before.
+                self.soon.clear();
                 self.now_in(cx, vec![cx.me.device], false);
                 // Those who ask hear of it at once.
                 self.beat = cx.now - BEAT;
@@ -912,10 +962,10 @@ impl Call {
         let count = self.group.as_ref().map_or(0, Group::count);
         // Anyone in the room can say that a change is on its way, so that puts off a removal from the room by a moment only.
         let must = remove.iter().any(|d| cx.list.device(d).is_none());
-        let short = since + if self.slow.is_empty() { TURN } else { SLOW };
-        let others_turn = self
-            .soon
-            .is_some_and(|(n, until, _)| n == count + 1 && cx.now < if must { until.min(short) } else { until });
+        let others_turn = self.soon.iter().filter(|s| s.count == count + 1).any(|s| {
+            let short = if self.slow.is_empty() { TURN } else { SLOW + 2 * s.takes.min(SLOW) };
+            cx.now < if must { s.until.min(s.at + short) } else { s.until }
+        });
         if others_turn || cx.now < self.busy || cx.now < since + turn * (TURN + patience) {
             return Ok(());
         }
@@ -963,8 +1013,13 @@ impl Call {
     /// Gives something big to a few devices. Those behind a slow line help, so that nobody has to send it to all of them:
     /// everyone who has it gives it to half of those that are left. If this device has something else to send, the first one
     /// takes care of `all` the others.
-    fn hand_out(&mut self, to: Vec<Hash>, m: &CallMsg, all: bool) {
+    fn hand_out(&mut self, now: i64, to: Vec<Hash>, m: &CallMsg, all: bool) {
         let (mut slow, rest): (Vec<_>, Vec<_>) = to.into_iter().partition(|d| self.slow.contains(d));
+        // Whoever hasn't been heard from lately may be gone, and wouldn't hand it on.
+        slow.sort_by_key(|d| {
+            let late = self.late.get(d).copied().unwrap_or(0).min(LATEST);
+            self.heard.get(d).is_none_or(|t| now - t > 2 * BEAT + 2 * late)
+        });
         if !rest.is_empty() {
             self.out.push(CallOut::Share(rest, m.clone()));
         }
@@ -1013,6 +1068,8 @@ impl Call {
         let takes = self.takes(&inside) * size(Some(&made.commit)) + self.takes(&adds) * size(made.welcome.as_ref());
         let takes = (takes / PACE).min(LONGEST);
         self.busy = cx.now + takes.min(SLOW);
+        // The others are about to follow, so this device doesn't go over to where they still are.
+        self.stay = self.stay.max(cx.now + UNDO + self.patience() + 2 * takes);
         for d in &adds {
             if let Some((_, until)) = self.asked.get_mut(d) {
                 *until += takes;
@@ -1021,11 +1078,11 @@ impl Call {
         self.send(None, CallMsg::Soon { by: cx.me.device, count, adds: adds.clone(), takes: takes as u32 });
         let commit = CallMsg::Commit { count, order: order.clone(), bytes: made.commit };
         self.mark(&commit);
-        self.hand_out(inside, &commit, made.welcome.is_some());
+        self.hand_out(cx.now, inside, &commit, made.welcome.is_some());
         if let Some(bytes) = made.welcome {
             let welcome = CallMsg::Welcome { to: adds.clone(), order: order.clone(), bytes };
             self.mark(&welcome);
-            self.hand_out(adds, &welcome, false);
+            self.hand_out(cx.now, adds, &welcome, false);
         }
         for d in &remove {
             self.heard.remove(d);

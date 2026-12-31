@@ -3,7 +3,7 @@
 
 //! The keys of a call, between simulated PCs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warble_crypto::hybrid::{Key, Seed, Use};
 use warble_crypto::identity::Master;
@@ -22,8 +22,12 @@ struct World {
     until: Vec<i64>,
     pcs: Vec<Me>,
     list: List,
+    /// The list of those who don't know yet what changed in it.
+    behind: HashMap<usize, List>,
     calls: Vec<Option<Call>>,
     cut: BTreeSet<(usize, usize)>,
+    /// Those that stand still. The others only see that nothing comes from there.
+    hung: BTreeSet<usize>,
     /// How much longer everything takes from and to each one.
     slow: Vec<i64>,
     /// How many bytes everyone's line takes in a millisecond, and until when what they sent keeps it busy.
@@ -32,6 +36,9 @@ struct World {
     /// How many bytes went out.
     bytes: usize,
     wire: Vec<(i64, usize, usize, Hash, CallMsg)>,
+    /// The key that each one speaks with, and all that they have had.
+    speaks: Vec<Option<[u8; 32]>>,
+    knows: Vec<HashSet<[u8; 32]>>,
 }
 
 fn me() -> Me {
@@ -65,18 +72,22 @@ impl World {
             until: vec![0; n],
             pcs,
             list,
+            behind: HashMap::new(),
             calls: (0..n).map(|_| None).collect(),
             cut: BTreeSet::new(),
+            hung: BTreeSet::new(),
             slow: vec![0; n],
             rate: None,
             busy: vec![0; n],
             bytes: 0,
             wire: vec![],
+            speaks: vec![None; n],
+            knows: vec![HashSet::new(); n],
         }
     }
 
     fn cx(&self, i: usize) -> CallCx<'_> {
-        CallCx { me: &self.pcs[i], list: &self.list, now: self.now + self.off[i] }
+        CallCx { me: &self.pcs[i], list: self.behind.get(&i).unwrap_or(&self.list), now: self.now + self.off[i] }
     }
 
     fn start(&mut self, i: usize) {
@@ -128,7 +139,7 @@ impl World {
                 std::mem::take(&mut self.wire).into_iter().partition(|m| m.0 <= self.now);
             self.wire = later;
             for (_, from, to, id, m) in now {
-                if self.cut.contains(&(from.min(to), from.max(to))) {
+                if self.cut.contains(&(from.min(to), from.max(to))) || self.hung.contains(&to) {
                     continue;
                 }
                 if let Some(mut c) = self.calls[to].take() {
@@ -138,13 +149,20 @@ impl World {
                     self.calls[to] = Some(c);
                 }
             }
-            for i in 0..self.pcs.len() {
+            for i in (0..self.pcs.len()).filter(|i| !self.hung.contains(i)).collect::<Vec<_>>() {
                 let Some(mut c) = self.calls[i].take() else { continue };
                 if self.rate.is_some() {
                     c.set_late(HashMap::new(), self.pcs.iter().map(|p| p.device).collect());
                 }
                 c.tick(self.cx(i)).unwrap();
                 for o in c.take() {
+                    let key = c.media().map(|m| *m.1.key);
+                    if let (CallOut::Keys { .. }, Some(k)) = (&o, key) {
+                        self.knows[i].insert(k);
+                    }
+                    if matches!(o, CallOut::Speak | CallOut::Keys { wait: false, .. }) {
+                        self.speaks[i] = key;
+                    }
                     let (to, m) = match o {
                         CallOut::Send(to, m) => (to.map(|d| vec![d]), m),
                         CallOut::Share(to, m) => (Some(to), m),
@@ -726,4 +744,71 @@ fn everyone_knows_who_waits_for_the_keys() {
     for c in w.calls.iter().flatten() {
         assert!(w.pcs.iter().all(|p| !c.is_coming(&p.device)));
     }
+}
+
+/// One of them hangs, someone else is removed from the room, and not everyone knows that at once. All of it goes over a
+/// line that is nearly full of voices. The others mustn't lose each other for long.
+#[test]
+fn two_drop_out_over_a_full_line() {
+    let n = 5;
+    for after in [0, 2000, 10_000, 11_500] {
+        let mut w = World::new(n);
+        w.rate = Some(15);
+        w.slow = vec![300; n];
+        w.start(0);
+        for i in 1..n {
+            w.join(i, 0);
+            w.run(700);
+        }
+        w.run(40_000);
+        w.agree(&[0, 1, 2, 3, 4]);
+        w.hung.insert(0);
+        w.run(after);
+        w.behind = (0..n).map(|i| (i, w.list.clone())).collect();
+        let removed = w.pcs[4].id;
+        w.list.members.remove(&removed);
+        let rest = [1, 2, 3];
+        let (start, mut lost, mut last) = (w.now, 0, 0);
+        while w.now - start < 30_000 {
+            for (k, i) in rest.iter().enumerate() {
+                if w.now - start >= 1500 * k as i64 {
+                    w.behind.remove(i);
+                }
+            }
+            w.run(20);
+            let hears = |i: usize, j: usize| w.speaks[j].is_some_and(|k| w.knows[i].contains(&k));
+            if rest.iter().any(|i| rest.iter().any(|j| i != j && !hears(*i, *j))) {
+                lost += 20;
+            }
+            if w.apart(&rest).is_some() {
+                last = w.now - start;
+            }
+        }
+        println!("removed {after} ms after the other hung: {lost} ms without someone, at rest after {last} ms");
+        assert!(lost < 8000 && last < 20_000, "removed after {after} ms: {lost} ms lost, at rest after {last} ms");
+    }
+}
+
+/// The last one in the chain gets every change late. That is no reason to ask the others to be let in again, which would
+/// change the keys once more, and so on without an end.
+#[test]
+fn many_on_a_full_line_come_to_rest() {
+    let mut w = World::new(7);
+    w.rate = Some(30);
+    w.slow = vec![150; 7];
+    w.start(0);
+    for i in 1..7 {
+        w.join(i, 0);
+        w.run(700);
+    }
+    while w.apart(&[0, 1, 2, 3, 4, 5, 6]).is_some() && w.now < 60_000 {
+        w.run(20);
+    }
+    println!("seven are together after {} ms", w.now);
+    // Someone who asked twice may come in anew once more.
+    w.run(20_000);
+    let keys = w.speaks.clone();
+    w.run(30_000);
+    w.agree(&[0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(w.speaks, keys, "the keys changed for no reason");
 }
