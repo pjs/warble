@@ -556,7 +556,8 @@ mod tests {
         assert!(!called.is_finished());
         let at = SocketAddr::from(([127, 0, 0, 1], meet::port(&visitor)));
         let near = EndpointAddr::from_parts(visitor.id(), [TransportAddr::Ip(at)]);
-        let _conn = door.connect(near, DOOR).await.unwrap();
-        assert_eq!(called.await.unwrap(), door.id());
+        let soon = Duration::from_secs(20);
+        let _conn = timeout(soon, door.connect(near, DOOR)).await.expect("it gets there").unwrap();
+        assert_eq!(timeout(soon, called).await.expect("the visitor takes it").unwrap(), door.id());
     }
 }
