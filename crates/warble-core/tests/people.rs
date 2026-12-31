@@ -698,6 +698,11 @@ fn a_chat_outlives_a_new_recovery_code() {
         bob.reads(a, "hello");
         let code = words(&mut bob);
         bob.send(Cmd::NewIdentity(common::secret(&code)));
+        while bob.id() == old {
+            assert_eq!(bob.rooms[&room].out, None, "his room looks as if he had been taken out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            bob.see();
+        }
         bob.hear("the new words", |e| matches!(e, Event::Words(_)).then_some(()));
         // They are shown right away, which asks for them again.
         bob.send(Cmd::Words);

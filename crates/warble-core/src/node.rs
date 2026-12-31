@@ -1110,6 +1110,10 @@ impl Node {
 
     /// Shows what has changed.
     fn flush(&mut self) {
+        // The rooms know the new key or identity already, and to the old one they look as if it had been taken out.
+        if self.moved_on {
+            return;
+        }
         let mut d = std::mem::take(&mut self.dirty);
         if d.doors {
             self.refresh_doors();
