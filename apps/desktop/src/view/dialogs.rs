@@ -341,7 +341,9 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
     if step == 1 {
         let strange = a.waiting.as_ref().is_some_and(|w| w.strange);
+        // The room behind this is another one. Nobody should end up in its voice because they clicked too early.
         return d
+            .stays()
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
             .foot(span("spin"))
             .foot(span("t2 f1").kid(t!("Looking for someone in the room")))

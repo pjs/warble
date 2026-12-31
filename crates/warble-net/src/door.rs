@@ -102,13 +102,14 @@ impl Talk {
         self.conn.close(STRANGE.into(), b"version");
     }
 
-    /// Ends it once the other side has everything. If they are gone, the connection ends by itself.
+    /// Ends it once the other side has everything. If they are gone, the connection ends by itself. What this device used
+    /// only for this is taken down later, because that can take seconds and nobody has to wait for it.
     pub async fn end(mut self) {
         let _ = self.send.finish();
         let _ = timeout(SLACK + Duration::from_secs((self.said / SLOWEST) as u64), self.send.stopped()).await;
         self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = &self._own {
-            close(ep).await;
+        if let Some(ep) = self._own.take() {
+            tokio::spawn(async move { close(&ep).await });
         }
     }
 

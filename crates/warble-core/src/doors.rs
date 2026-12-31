@@ -1448,6 +1448,13 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
 
 // ---- talks, seen from outside ----
 
+/// Until when the other doors may still say something once one has answered. They were asked at the same moment, so whoever
+/// is there needs about as long as the first one.
+fn others(began: tokio::time::Instant) -> tokio::time::Instant {
+    let took = began.elapsed().clamp(Duration::from_millis(100), Duration::from_millis(1200));
+    tokio::time::Instant::now() + took
+}
+
 /// Tries every door of an invite. Gives how it ended, or nothing if it has to be tried again.
 ///
 /// With `not`, it says that this person doesn't want to come in any more.
@@ -1456,6 +1463,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
     // The room knows them already, so it doesn't matter any more whether the invite still counts.
     let known = not || jobs.ask(|n| n.doors.waits).await?;
     let mut tries = JoinSet::new();
+    let began = tokio::time::Instant::now();
     for (i, door) in l.doors.iter().copied().enumerate() {
         let (net, answer) = (net.clone(), l.answer);
         // Only the inviter's door says where it is. The others are behind the same relays.
@@ -1484,7 +1492,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
             Ok(Ok(Some((t, State::Good)))) => {
                 good.get_or_insert(t);
                 // Someone who says that the link was turned off outweighs someone who says welcome.
-                until.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1200));
+                until.get_or_insert_with(|| others(began));
             }
             Ok(Ok(Some((t, State::Off)))) if known => {
                 good.get_or_insert(t);
@@ -1499,7 +1507,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
                 if s == State::Off {
                     break;
                 }
-                until.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1200));
+                until.get_or_insert_with(|| others(began));
             }
             Ok(Ok(None)) => fake = true,
             Ok(Err(e)) => {
@@ -1556,7 +1564,8 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
         match hear::<Reply>(&mut t, BIG, wait).await? {
             Reply::In(w) => {
                 let r = jobs.ask(move |n| n.enter(&room, w)).await?;
-                t.end().await;
+                // The room is there, whether the other side has heard of it yet or not.
+                tokio::spawn(t.end());
                 return Ok(Some(match r {
                     Ok(()) => Joining::In(room),
                     Err(e) => {
