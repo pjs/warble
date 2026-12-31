@@ -122,7 +122,7 @@ enum Reply {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Welcome {
+pub struct Welcome {
     changes: Vec<SignedChange>,
     /// Where the others are.
     near: Vec<(Hash, Here)>,
@@ -826,6 +826,7 @@ impl Node {
         self.take_names(room, w.names, None)?;
         self.keep::<i64>(&format!("left/{}", room.hex()), None)?;
         self.keep(&format!("room/{}", room.hex()), Some(&true))?;
+        self.is_back_in(room)?;
         self.bring_devices(room);
         self.refresh_now();
         for (d, here) in w.near {
@@ -1132,8 +1133,10 @@ impl Node {
 
     /// Goes to the doors of the members of rooms that don't know this device.
     fn look_for_ways_back(&mut self) {
-        let Ok(rooms) = self.store.get::<Vec<Hash>>("lost rooms") else { return };
-        let Some(rooms) = rooms.filter(|r| !r.is_empty()) else { return };
+        let rooms = match self.lost_rooms() {
+            Ok(r) if !r.is_empty() => r,
+            _ => return,
+        };
         // Every time, many computers of strangers are asked where those people are, so the pauses grow.
         let n = match self.doors.back {
             Some((t, n)) if t.elapsed() < BACK * (1 << n.min(4)) => return,
@@ -1145,7 +1148,12 @@ impl Node {
         let old = self.old_addresses();
         for c in cards {
             let (d, me) = (c.id(), self.me.device);
-            if d == me || self.net.link(&d).is_some() {
+            if d == me {
+                continue;
+            }
+            // The two have met in another room already.
+            if self.net.link(&d).is_some() {
+                self.send(&d, &Wire::Back { card: Box::new(self.me.card.clone()), rooms: rooms.clone() });
                 continue;
             }
             let here = self.store.get::<Here>(&format!("at {}", d.hex())).ok().flatten().unwrap_or_default();
@@ -1164,41 +1172,104 @@ impl Node {
         }
     }
 
-    /// Someone's device comes back to rooms they are in.
-    fn take_back(&mut self, b: &Back) -> Res<Vec<Welcome>> {
-        let (who, d) = (b.person.id(), b.card.what.id());
-        if !check_device(&b.person, &b.card) {
-            return Err("it doesn't check out".into());
-        }
-        let mut out = vec![];
-        for id in b.rooms.iter().take(500) {
-            let Some(l) = self.list(id) else { continue };
-            // Someone who was removed is only told so.
-            if let Some(m) = l.members.get(&who) {
-                if !m.devices.contains_key(&d) {
-                    self.act(id, Act::Device(Box::new(b.card.clone())))?;
-                }
-                out.push(self.welcome(id));
-            }
-        }
-        self.refresh_now();
-        self.net.found(&d, b.here.clone());
-        Ok(out)
+    /// There is more to look for, so the next time comes at once.
+    pub fn look_again(&mut self) {
+        self.doors.back = None;
     }
 
-    fn came_back(&mut self, list: Vec<Welcome>) -> Res {
-        let mut lost: Vec<Hash> = self.store.get("lost rooms")?.unwrap_or_default();
-        for w in list {
-            let Some(id) = w.changes.first().map(SignedChange::id) else { continue };
-            if lost.contains(&id) {
-                self.enter(&id, w)?;
-                lost.retain(|r| *r != id);
-            }
+    /// The rooms that this device still has to find its way back into. After a backup, they may be here all the same,
+    /// while nobody else in them knows this device.
+    fn lost_rooms(&self) -> Res<Vec<Hash>> {
+        let left = |r: &Hash| self.keeps.get::<i64>(&format!("left/{}", r.hex())).is_some();
+        Ok(self.store.get::<Vec<Hash>>("lost rooms")?.unwrap_or_default().into_iter().filter(|r| !left(r)).collect())
+    }
+
+    /// Someone else has put this device into a room, in whatever way.
+    pub fn is_back_in(&self, room: &Hash) -> Res {
+        let mut lost = self.lost_rooms()?;
+        if !lost.contains(room) {
+            return Ok(());
         }
+        lost.retain(|r| r != room);
         if lost.is_empty() {
             self.forget_old_addresses()?;
         }
         Ok(self.store.set("lost rooms", &lost)?)
+    }
+
+    /// Whether a device belongs to someone who was in one of the lost rooms.
+    fn was_near(&self, d: &Hash) -> bool {
+        let Some(who) = self.known.get(d).map(|k| k.person) else { return false };
+        let cards: Vec<DeviceCard> = self.store.get("lost cards").ok().flatten().unwrap_or_default();
+        cards.iter().any(|c| c.person == who)
+    }
+
+    /// Asks a device that has just been linked for the lost rooms.
+    pub fn ask_back(&self, d: &Hash) -> Res {
+        let rooms = self.lost_rooms()?;
+        if !rooms.is_empty() && self.was_near(d) {
+            self.send(d, &Wire::Back { card: Box::new(self.me.card.clone()), rooms });
+        }
+        Ok(())
+    }
+
+    /// Someone's device comes back to rooms they are in.
+    fn take_back(&mut self, b: &Back) -> Res<Vec<Welcome>> {
+        if !check_device(&b.person, &b.card) {
+            return Err("it doesn't check out".into());
+        }
+        let out = self.put_back(&b.card, &b.rooms).iter().map(|r| self.welcome(r)).collect();
+        self.refresh_now();
+        self.net.found(&b.card.what.id(), b.here.clone());
+        Ok(out)
+    }
+
+    /// Adds a device to those of the rooms that its person is in. Gives the ones that it is in now.
+    fn put_back(&mut self, card: &Signed<DeviceCard>, rooms: &[Hash]) -> Vec<Hash> {
+        let (who, d) = (card.what.person, card.what.id());
+        let mut out = vec![];
+        for id in rooms.iter().take(500) {
+            // Someone who was removed is only told so.
+            let Some(there) = self.list(id).and_then(|l| Some(l.members.get(&who)?.devices.contains_key(&d))) else {
+                continue;
+            };
+            // One room may refuse it, as when it was taken off there. That says nothing about the others.
+            match if there { Ok(()) } else { self.act(id, Act::Device(Box::new(card.clone()))).map(|_| ()) } {
+                Ok(()) => out.push(*id),
+                Err(e) => debug!("a device can't come back to a room: {e}"),
+            }
+        }
+        out
+    }
+
+    /// The same for a device that is linked already, because it shares another room with this one.
+    pub fn on_back(&mut self, d: &Hash, card: &Signed<DeviceCard>, rooms: &[Hash]) {
+        if card.what.id() != *d || self.known.get(d).is_none_or(|k| k.person != card.what.person) {
+            return;
+        }
+        // Direct messages come by themselves once there is a link.
+        let rooms: Vec<Hash> =
+            rooms.iter().filter(|r| self.places.get(r).is_some_and(|p| p.is_room())).copied().collect();
+        for r in self.put_back(card, &rooms) {
+            self.send(d, &Wire::Welcome(Box::new(self.welcome(&r))));
+        }
+    }
+
+    pub fn on_welcome(&mut self, d: &Hash, w: Welcome) -> Res {
+        if self.was_near(d) { self.came_back(vec![w]) } else { Ok(()) }
+    }
+
+    fn came_back(&mut self, list: Vec<Welcome>) -> Res {
+        let lost = self.lost_rooms()?;
+        for w in list {
+            let Some(id) = w.changes.first().map(SignedChange::id) else { continue };
+            if lost.contains(&id)
+                && let Err(e) = self.enter(&id, w)
+            {
+                debug!("a room didn't come back: {e}");
+            }
+        }
+        Ok(())
     }
 
     // ---- codes for new devices and bots ----

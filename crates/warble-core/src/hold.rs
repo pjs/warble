@@ -324,7 +324,11 @@ impl Node {
             return Ok(());
         }
         let mut lost: Vec<Hash> = self.store.get("lost rooms")?.unwrap_or_default();
-        lost.extend(new.iter().filter(|r| !lost.contains(r)).copied().collect::<Vec<_>>());
+        let more: Vec<Hash> = new.into_iter().filter(|r| !lost.contains(r)).collect();
+        if !more.is_empty() {
+            self.look_again();
+        }
+        lost.extend(more);
         self.store.set("lost rooms", &lost)?;
         let mut old: Vec<DeviceCard> = self.store.get("lost cards")?.unwrap_or_default();
         for (c, at) in cards {

@@ -386,6 +386,38 @@ fn coming_back_with_the_words() {
     assert_eq!(m.who, id);
 }
 
+/// With nothing but the recovery code, someone joins one room again, and all the others follow by themselves.
+#[test]
+fn every_room_comes_back_with_the_words() {
+    common::log();
+    let [mut alice, mut bob, mut carol] = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let [lounge, porch, yard, den] = ["Lounge", "Porch", "Yard", "Den"].map(|n| alice.make_room(n));
+    for room in [lounge, porch, yard] {
+        bob.join(&alice.invite(room, true));
+    }
+    carol.join(&alice.invite(den, true));
+    // Someone who has left a room doesn't get it back.
+    alice.send(Cmd::LeaveRoom { room: yard, delete: true });
+    alice.until("she is out", |p| !p.rooms.contains_key(&yard));
+    let (words, id) = (words(&mut alice), alice.id());
+    // What friends hold is written anew at most every 30 seconds, but always after the start.
+    let mut alice = alice.again();
+    let friends = [bob.id(), carol.id()];
+    alice.until("her friends are there", |p| friends.iter().all(|f| p.people.get(f).is_some_and(|f| f.online)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    drop(alice.off());
+
+    let mut new = come_back(&words, id, lounge, &mut bob);
+    // Bob is linked to the new device already, and Carol has never seen it.
+    new.until("the other room with Bob is back", |p| p.rooms.get(&porch).is_some_and(|r| r.ready));
+    new.until("the one with Carol, too", |p| p.rooms.get(&den).is_some_and(|r| r.ready));
+    for (friend, room) in [(&mut bob, porch), (&mut carol, den)] {
+        new.say(room, "same me");
+        assert_eq!(friend.reads(room, "same me").who, id);
+    }
+    assert!(!new.rooms.contains_key(&yard));
+}
+
 /// A lost PC comes back after its person went on with the recovery code on a new one and took it off the list. The new
 /// device has a list of its own that never had the lost one on it.
 #[test]
