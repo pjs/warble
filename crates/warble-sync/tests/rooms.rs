@@ -1582,6 +1582,84 @@ fn a_room_begins_again_or_not_at_all() {
     assert!(w.with(0, |r, _| r.is_in()) && !w.pcs[0].store.group(n).unwrap().is_empty());
 }
 
+/// Everyone who is here lets go of the keys, as after new recovery codes, so nobody can let anyone in. Those who are here go
+/// on with new keys, and whoever still has the old ones finds back to them.
+#[test]
+fn a_room_that_nobody_has_the_keys_of() {
+    for away in [false, true] {
+        for slow in 0..4 {
+            let mut w = World::room(&["Ana", "Ben", "Cy"]);
+            w.slow = slow;
+            w.say(0, "before");
+            w.run(3000);
+            if away {
+                w.cut(0, 2);
+                w.cut(1, 2);
+            }
+            for i in 0..if away { 2 } else { 3 } {
+                w.with(i, |r, cx| r.begin_again(cx)).unwrap();
+            }
+            w.run(1000);
+            w.say(1, "with no keys");
+            let is_in = |w: &mut World, i: usize| w.with(i, |r, _| r.is_in());
+            w.run(if away { 40_000 } else { 25_000 });
+            assert_eq!((is_in(&mut w, 0), is_in(&mut w, 1)), (!away, !away), "slow {slow}");
+            if away {
+                // Someone who isn't here may have the keys, so it takes longer until they do without them.
+                w.run(50_000);
+                assert!(is_in(&mut w, 0) && is_in(&mut w, 1), "slow {slow}");
+                w.say(0, "with new keys");
+                w.say(2, "with old keys");
+                w.run(5000);
+                w.connect(0, 2);
+                w.run(60_000);
+            }
+            w.say(2, "after");
+            w.run(5000);
+            w.agree(&[0, 1, 2]);
+            let mut texts = vec!["after", "before", "with no keys"];
+            if away {
+                texts.extend(["with new keys", "with old keys"]);
+                texts.sort_unstable();
+            }
+            for i in 0..3 {
+                let mut got = w.texts(i);
+                got.sort();
+                assert_eq!(got, texts, "{i}, slow {slow}");
+            }
+        }
+    }
+}
+
+/// Ben missed that Cy was removed, and both have no keys any more. They may begin with new ones, but once Ben hears of the
+/// removal, Cy reads nothing more.
+#[test]
+fn new_keys_are_not_for_whoever_was_removed() {
+    for slow in 0..4 {
+        let mut w = World::room(&["Ana", "Ben", "Cy"]);
+        w.slow = slow;
+        w.run(3000);
+        w.cut(0, 1);
+        w.cut(0, 2);
+        w.remove(0, 2);
+        for i in [1, 2] {
+            w.with(i, |r, cx| r.begin_again(cx)).unwrap();
+        }
+        w.run(90_000);
+        assert!(w.with(1, |r, _| r.is_in()) && w.with(2, |r, _| r.is_in()), "slow {slow}");
+        w.say(1, "to both");
+        w.run(3000);
+        assert!(w.texts(2).contains(&"to both".into()), "slow {slow}");
+        w.connect(0, 1);
+        w.run(20_000);
+        w.say(1, "without Cy");
+        w.run(5000);
+        w.agree(&[0, 1]);
+        assert!(w.texts(0).contains(&"without Cy".into()), "slow {slow}");
+        assert!(!w.texts(2).contains(&"without Cy".into()), "slow {slow}");
+    }
+}
+
 /// Ben, Cy and Di lack the same of what Ana said, and ask each other for it before they ask her.
 #[test]
 fn whoever_lacks_it_too_says_so() {

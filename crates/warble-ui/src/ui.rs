@@ -673,6 +673,11 @@ impl<S> Ui<S> {
         self.tree.nodes.iter().rposition(|n| n.attr("id") == Some(id))
     }
 
+    /// Where the element with this id was drawn last.
+    pub fn place_of(&self, id: &str) -> Option<Rect> {
+        self.by_name(id).map(|i| self.tree.nodes[i].rect)
+    }
+
     pub fn focus_on(&mut self, id: &str, all: bool, now: f64) -> bool {
         let Some(i) = self.by_name(id) else {
             self.want_focus = Some((id.to_owned(), all));

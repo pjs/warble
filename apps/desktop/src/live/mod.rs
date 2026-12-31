@@ -684,9 +684,12 @@ impl Program for App {
                 // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read. In
                 // full screen there is only black behind it.
                 let glass = self.os == Os::Mac && !self.prefs.contrast && !s.full;
-                view::main(self).cls_if(glass, "glass")
+                view::main(self).cls_if(glass, "glass").cls_if(s.full, "full-screen")
             }
-            None => view::frame(self).kid(view::streams::window(self, s.maximized)).kid(view::menus(self, window)),
+            None => view::frame(self)
+                .cls_if(s.full, "full-screen")
+                .kid(view::streams::window(self, s.maximized))
+                .kid(view::menus(self, window)),
             Some(("pop", u)) => {
                 view::frame(self).kid(view::streams::pop(self, &u.into())).kid(view::menus(self, window))
             }
