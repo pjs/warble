@@ -14,7 +14,7 @@ use warble_crypto::hybrid::Key;
 use warble_crypto::{Hash, pack, unpack};
 use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
-use warble_sync::log::{Named, Profile, What};
+use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
 use warble_sync::room::{self, Me, Msg, Out, Room, To};
 use warble_sync::store::Store;
@@ -109,6 +109,12 @@ pub struct Place {
     pub spares_turn: Option<Hash>,
     /// For how many seconds there has been a link, until that is enough.
     pub linked: u32,
+    /// The names that others were asked for, and when.
+    pub names_asked: HashMap<u64, Instant>,
+    /// What others know, if some of it is about people whose coming isn't known here yet.
+    pub names_offered: HashMap<Hash, Vec<(u64, Moment)>>,
+    /// When to ask around for names that are still missing, and how many times this was in vain.
+    pub names_due: Option<(Instant, u32)>,
 }
 
 impl Place {
@@ -134,6 +140,9 @@ impl Place {
             early: vec![],
             spares_due: Some(Instant::now()),
             spares_turn: None,
+            names_asked: HashMap::new(),
+            names_offered: HashMap::new(),
+            names_due: None,
             linked: 0,
         }
     }
@@ -860,9 +869,9 @@ impl Node {
                 if !link.is_former() {
                     self.knows_address(&d)?;
                 }
+                self.ask_names(&d);
                 self.attach(&d);
                 self.introduce(&d);
-                self.tell_names(&d);
                 self.beat_due = Some(Instant::now() + Duration::from_millis(150));
                 self.offer_copies(&d);
                 self.ask_back(&d)?;
@@ -912,6 +921,9 @@ impl Node {
         if self.moved_on && !matches!(w, Wire::Room { msg: Msg::Hello(_) | Msg::Echo(_), .. }) {
             return Ok(());
         }
+        if matches!(w, Wire::Room { msg: Msg::Hello(_), .. }) {
+            self.names_the_old_way(d);
+        }
         match w {
             Wire::Room { room, msg } => {
                 self.attach_to(&room, d);
@@ -946,6 +958,9 @@ impl Node {
                     self.take_names(&room, names, Some(d))?;
                 }
             }
+            Wire::NamesHash(all) => self.on_names_hash(d, &all),
+            Wire::NamesKnown(room, all) => self.on_names_known(d, &room, all),
+            Wire::NamesWanted(room, which) => self.on_names_wanted(d, &room, which),
             Wire::Here { here, open } => self.on_here(d, here, open),
             Wire::Found { device, here } => self.on_found(d, &device, here),
             Wire::Call { room, call, msg } => self.on_call_msg(d, room, call, msg)?,

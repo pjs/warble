@@ -33,7 +33,7 @@ use crate::api::{Cmd, DmInfo, Event, InviteInfo, Joining, Linking, Pick};
 use crate::links::{DmLink, RoomLink, answer_print};
 use crate::node::{Jobs, Node, Place, clock, cx, ticks};
 use crate::own::Mine;
-use crate::people::clean;
+use crate::people::{AsksForNames, clean};
 use crate::wire::Wire;
 use crate::{Config, Fail, Res, files, parts};
 
@@ -73,6 +73,17 @@ const BIG: usize = 32 << 20;
 const TURN: Duration = Duration::from_secs(15);
 /// How long to wait before looking for a way back into a room once more, at first.
 const BACK: Duration = Duration::from_secs(60);
+/// How long to wait for a name before someone else is asked, at first.
+const NAMES_WAIT: Duration = Duration::from_secs(5);
+/// How many times to ask around for a name that nobody may have, and how many devices at once.
+const NAMES_TRIES: u32 = 5;
+const NAMES_FROM: usize = 3;
+/// Stands in place of a hash when someone still lacks names, so everything that is known helps.
+const ALL_NAMES: Hash = Hash([0; 48]);
+/// The most names that someone is remembered to have.
+const NAMES_MOST: usize = 4096;
+/// How many names go into one message.
+const NAMES_AT_ONCE: usize = 16;
 /// How many of the latest changes someone names who still has the room from before.
 const KNOWN: usize = 32;
 /// How long a linked member may say nothing about a room before they are asked.
@@ -355,6 +366,11 @@ impl Place {
     }
 }
 
+/// The same for everyone who knows the same names.
+fn names_hash(known: &[(u64, Moment)]) -> Hash {
+    Hash::of("known names", &[&pack(&known)])
+}
+
 impl Node {
     pub fn load_doors(&mut self) -> Res {
         for (_, l) in self.store.all::<Letter>("letter ")? {
@@ -572,6 +588,7 @@ impl Node {
     }
 
     pub fn doors_tick(&mut self) {
+        self.names_tick();
         while self.doors.talks.try_join_next().is_some() {}
         if self.doors.code.as_ref().is_some_and(|c| c.until < clock()) {
             self.doors.code = None;
@@ -1001,20 +1018,111 @@ impl Node {
             self.dirty.people.insert(*who);
         }
         let names: Vec<_> = new.into_iter().map(|(_, n)| n).collect();
+        // Whoever has a new name tells it. When others pass names on, most have them already, so they are only offered.
+        let told = from == Some(&self.me.device);
+        let theirs = self.places[room].room.known_among(&names);
         for d in others {
-            self.send(&d, &Wire::Names(*room, names.clone()));
+            match self.heard.get(&d).map(|h| h.names).unwrap_or_default() {
+                _ if told => self.send(&d, &Wire::Names(*room, names.clone())),
+                AsksForNames::No => self.send(&d, &Wire::Names(*room, names.clone())),
+                AsksForNames::Yes => self.send(&d, &Wire::NamesKnown(*room, theirs.clone())),
+                // They will say something soon, and then hear of all of them.
+                AsksForNames::Unsure => {}
+            }
         }
         Ok(())
     }
 
-    /// Tells a device that has just been linked what those are called who came while it was away, and haven't been able
-    /// to say it themselves.
-    pub fn tell_names(&self, d: &Hash) {
+    /// Says which names are known here, so that nobody has to be sent any that they have. Those that were said in the room
+    /// come with its messages. This comes first on every link.
+    pub fn ask_names(&mut self, d: &Hash) {
+        let mut all = vec![];
+        for (id, p) in &mut self.places {
+            if p.room.list().device(d).is_some() {
+                all.push((*id, names_hash(&p.room.known_names(false))));
+                p.names_due.get_or_insert((Instant::now() + NAMES_WAIT, 0)).1 = 0;
+            }
+        }
+        self.send(d, &Wire::NamesHash(all));
+    }
+
+    /// An older version doesn't ask for names, so it is sent those that it may have missed.
+    pub fn names_the_old_way(&mut self, d: &Hash) {
+        let Some(h) = self.heard.get_mut(d).filter(|h| h.names == AsksForNames::Unsure) else { return };
+        h.names = AsksForNames::No;
         for (id, p) in &self.places {
             let news = if p.room.list().device(d).is_some() { p.room.news(&self.me) } else { vec![] };
             if !news.is_empty() {
                 self.send(d, &Wire::Names(*id, news));
             }
+        }
+    }
+
+    pub fn on_names_hash(&mut self, d: &Hash, all: &[(Hash, Hash)]) {
+        self.heard.entry(*d).or_default().names = AsksForNames::Yes;
+        for (room, theirs) in all {
+            let Some(p) = self.places.get(room).filter(|p| p.room.list().device(d).is_some()) else { continue };
+            let known = p.room.known_names(*theirs == ALL_NAMES);
+            if names_hash(&known) != *theirs {
+                self.send(d, &Wire::NamesKnown(*room, known));
+            }
+        }
+    }
+
+    pub fn on_names_known(&mut self, d: &Hash, room: &Hash, theirs: Vec<(u64, Moment)>) {
+        if !self.relevant(room, d) {
+            return;
+        }
+        let Some(p) = self.places.get_mut(room) else { return };
+        // Many may say so at once, and one answer is enough.
+        p.names_asked.retain(|_, t| t.elapsed() < NAMES_WAIT);
+        let (mut lacks, strange) = p.room.lacks_names(&theirs);
+        if strange > 0 && theirs.len() <= NAMES_MOST {
+            p.names_offered.insert(*d, theirs);
+        }
+        lacks.retain(|k| !p.names_asked.contains_key(k));
+        if !lacks.is_empty() {
+            p.names_asked.extend(lacks.iter().map(|k| (*k, Instant::now())));
+            p.names_due.get_or_insert((Instant::now() + NAMES_WAIT, 0));
+            self.send(d, &Wire::NamesWanted(*room, lacks));
+        }
+    }
+
+    /// The list of a room has changed, so names that were offered before may belong to someone now.
+    pub fn look_at_offered_names(&mut self, room: &Hash) {
+        let Some(p) = self.places.get_mut(room) else { return };
+        let all = std::mem::take(&mut p.names_offered);
+        for (d, theirs) in all {
+            if self.net.link(&d).is_some() {
+                self.on_names_known(&d, room, theirs);
+            }
+        }
+    }
+
+    pub fn on_names_wanted(&mut self, d: &Hash, room: &Hash, which: Vec<u64>) {
+        let Some(p) = self.places.get(room).filter(|p| p.room.list().device(d).is_some()) else { return };
+        for some in p.room.names_for(&which.into_iter().collect()).chunks(NAMES_AT_ONCE) {
+            self.send_big(d, &Wire::Names(*room, some.to_vec()));
+        }
+    }
+
+    /// Asks around once more for names that never came, for example because whoever was asked is gone.
+    fn names_tick(&mut self) {
+        let mut ask = vec![];
+        for (id, p) in &mut self.places {
+            let Some((_, times)) = p.names_due.take_if(|(t, _)| *t <= Instant::now()) else { continue };
+            // Someone may have no name at all, so this ends after a while.
+            if times < NAMES_TRIES && p.room.lacks_a_name() {
+                p.names_due = Some((Instant::now() + NAMES_WAIT * 2u32.pow(times), times + 1));
+                let asks = |d: &&Hash| self.heard.get(d).is_some_and(|h| h.names == AsksForNames::Yes);
+                let mut who: Vec<_> = p.room.linked().filter(asks).copied().collect();
+                who.sort_by_key(|d| Hash::of("asked for names", &[&d.0, &times.to_le_bytes()]));
+                let all = vec![(*id, ALL_NAMES)];
+                ask.extend(who.into_iter().take(NAMES_FROM).map(|d| (d, all.clone())));
+            }
+        }
+        for (d, all) in ask {
+            self.send(&d, &Wire::NamesHash(all));
         }
     }
 
