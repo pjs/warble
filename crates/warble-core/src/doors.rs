@@ -56,6 +56,8 @@ const BIG: usize = 32 << 20;
 const TURN: Duration = Duration::from_secs(15);
 /// How long to wait before looking for a way back into a room once more, at first.
 const BACK: Duration = Duration::from_secs(60);
+/// How long a linked member may say nothing about a room before they are asked.
+const QUIET: Duration = Duration::from_secs(10);
 /// When the last of the lost rooms came back.
 const ALL_BACK: &str = "all back";
 /// For how long after that the addresses of old devices are kept.
@@ -300,6 +302,8 @@ pub struct Doors {
     writing: HashMap<Hash, AbortHandle>,
     /// When this device last looked for a way back into rooms that don't know it, and how often before that.
     back: Option<(Instant, u32)>,
+    /// Linked members who haven't said anything about a room, by room and device, and when to ask them about it.
+    quiet: HashMap<(Hash, Hash), Instant>,
 }
 
 impl Doors {
@@ -500,6 +504,7 @@ impl Node {
             let _ = self.store.unset(&format!("met {}", d.hex()));
         }
         self.look_for_ways_back();
+        self.ask_the_silent();
     }
 
     // ---- invites ----
@@ -1247,6 +1252,31 @@ impl Node {
         Ok(())
     }
 
+    /// Asks linked members who say nothing about a room to put this device into it. They may
+    /// not know yet that it is there, and then what it writes would wait forever.
+    fn ask_the_silent(&mut self) {
+        if self.account.bot.is_some() {
+            return;
+        }
+        let mut quiet = HashMap::new();
+        let mut ask: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        for (id, p) in self.places.iter().filter(|(_, p)| p.kind != Kind::Own && p.room.is_member(&self.me)) {
+            for d in p.room.silent() {
+                let mut due = self.doors.quiet.get(&(*id, *d)).copied().unwrap_or_else(|| Instant::now() + QUIET);
+                if due <= Instant::now() {
+                    ask.entry(*d).or_default().push(*id);
+                    due = Instant::now() + BACK;
+                }
+                quiet.insert((*id, *d), due);
+            }
+        }
+        self.doors.quiet = quiet;
+        for (d, rooms) in ask {
+            debug!("{} says nothing about {} rooms", d.short(), rooms.len());
+            self.send(&d, &Wire::Back { card: Box::new(self.me.card.clone()), rooms });
+        }
+    }
+
     /// Whether a device belongs to someone who was in one of the lost rooms.
     fn was_near(&self, d: &Hash) -> bool {
         let Some(who) = self.known.get(d).map(|k| k.person) else { return false };
@@ -1283,6 +1313,10 @@ impl Node {
             return out;
         }
         for id in rooms.iter().take(500) {
+            // Only someone who is in a room themselves puts others back into it.
+            if !self.places.get(id).is_some_and(|p| p.room.is_member(&self.me)) {
+                continue;
+            }
             // Someone who was removed is only told so.
             let Some(there) = self.list(id).and_then(|l| Some(l.members.get(&who)?.devices.contains_key(&d))) else {
                 continue;

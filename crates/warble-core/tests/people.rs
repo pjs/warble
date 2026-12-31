@@ -461,6 +461,42 @@ fn back_through_someone_who_was_removed() {
     assert!(mallory.msg(den, "without her").is_none());
 }
 
+/// The first friend to answer is out of one of the rooms by then. Someone who is still in it has to put the device back.
+#[test]
+fn back_past_someone_who_is_out() {
+    common::log();
+    let [mut alice, mut cy, mut bill] = ["Alice", "Cy", "Bill"].map(Pc::person);
+    let (lounge, yard) = (alice.make_room("Lounge"), cy.make_room("Yard"));
+    bill.join(&alice.invite(lounge, true));
+    bill.join(&cy.invite(yard, true));
+    alice.join(&cy.invite(yard, true));
+    // Alice and Cy share another room, so they get a link even if he doesn't know that she is back in this one.
+    let shed = alice.make_room("Shed");
+    cy.join(&alice.invite(shed, true));
+    let (words, id, b) = (words(&mut alice), alice.id(), bill.id());
+    std::thread::sleep(std::time::Duration::from_secs(33));
+    drop(alice.off());
+    cy.send(Cmd::Remove { room: yard, who: vec![b], since: None });
+    bill.until("he hears it", |p| p.rooms.get(&yard).is_some_and(|r| r.out.is_some()));
+    let cy = cy.off();
+
+    let new = come_back(&words, id, lounge, &mut bill);
+    // Long enough for him to answer.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    new.say(yard, "too early");
+    drop(bill.off());
+    // With a new start, no try from before she was in goes on.
+    let new = new.off();
+    let mut cy = Pc::at(&cy.0, cy.1);
+    let mut new = Pc::at(&new.0, new.1);
+    let ready = |p: &Pc, r: &Hash| p.rooms.get(r).is_some_and(|r| r.ready && r.members.len() == 2);
+    new.within(90, "both are back", |p| ready(p, &yard) && ready(p, &shed));
+    new.say(yard, "from her");
+    cy.say(yard, "from him");
+    assert_eq!(cy.reads(yard, "from her").who, id);
+    new.reads(yard, "from him");
+}
+
 /// A lost PC comes back after its person went on with the recovery code on a new one and took it off the list. The new
 /// device has a list of its own that never had the lost one on it.
 #[test]
