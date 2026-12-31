@@ -111,7 +111,7 @@ async fn a_long_welcome_through_a_slow_relay() {
     let all: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
     let want = all.clone();
     let come = tokio::spawn(async move {
-        let mut t = net.knock(key, &at, false, false, Duration::ZERO, Duration::from_secs(10)).await.unwrap();
+        let mut t = net.knock(key, &at, false, false, false, Duration::from_secs(10)).await.unwrap();
         t.say(b"knock").await.unwrap();
         let begun = Instant::now();
         let got = t.hear(1 << 20, Duration::from_secs(5)).await.unwrap();

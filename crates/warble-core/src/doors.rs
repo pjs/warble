@@ -54,13 +54,6 @@ const SMALL: usize = 256 << 10;
 const EARLY: usize = 32;
 const BIG: usize = 32 << 20;
 const TURN: Duration = Duration::from_secs(15);
-/// How long the first try to come in does without the public relays. An inviter who has just made the link looks for
-/// newcomers all the time, and it's worth waiting for that. Later they look only now and then, so there is just enough
-/// time to come in directly.
-const HELD: Duration = Duration::from_secs(8);
-const HELD_LATER: Duration = Duration::from_secs(4);
-/// How long a link counts as new.
-const NEW: i64 = 15 * 60_000;
 
 // ---- what is said at a door ----
 
@@ -705,7 +698,7 @@ impl Node {
         let task = tokio::spawn(async move {
             let mut wait = 3.0f32;
             while link.until > clock() {
-                match go_in(&net, &jobs, &link, public, Duration::ZERO, true).await {
+                match go_in(&net, &jobs, &link, public, true, true).await {
                     Ok(Some(Joining::In(room))) => {
                         // Someone was faster.
                         jobs.run(move |n| n.tell(Event::Joining(Joining::In(room))));
@@ -732,14 +725,13 @@ impl Node {
         self.tell(Event::Joining(Joining::Looking(link.name.clone())));
         let task = tokio::spawn(async move {
             let mut wait = 3.0f32;
-            let is_new = l.until - WEEK > clock() - NEW;
-            let mut held = if is_new { HELD } else { HELD_LATER };
+            let mut again = false;
             loop {
                 if l.until < clock() {
                     jobs.run(|n| n.joined(Joining::Expired));
                     return;
                 }
-                match go_in(&net, &jobs, &l, public, std::mem::take(&mut held), false).await {
+                match go_in(&net, &jobs, &l, public, std::mem::replace(&mut again, true), false).await {
                     Ok(Some(end)) => {
                         jobs.run(move |n| n.joined(end));
                         return;
@@ -1458,9 +1450,8 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
 
 /// Tries every door of an invite. Gives how it ended, or nothing if it has to be tried again.
 ///
-/// The public relays are the last resort: for as long as `held`, they aren't asked to help. With `not`, it says that this
-/// person doesn't want to come in any more.
-async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, held: Duration, not: bool) -> Res<Option<Joining>> {
+/// With `not`, it says that this person doesn't want to come in any more.
+async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, not: bool) -> Res<Option<Joining>> {
     let id = RoomLink::id(&l.secret);
     // The room knows them already, so it doesn't matter any more whether the invite still counts.
     let known = not || jobs.ask(|n| n.doors.waits).await?;
@@ -1470,7 +1461,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, held: Duratio
         // Only the inviter's door says where it is. The others are behind the same relays.
         let at = if i == 0 { l.here.clone() } else { Here { direct: vec![], relays: l.here.relays.clone() } };
         tries.spawn(async move {
-            let mut t = net.knock(door, &at, public, true, held, held + TURN).await?;
+            let mut t = net.knock(door, &at, public, true, again, TURN).await?;
             say(&mut t, &Knock::Invite(id)).await?;
             let g: Greeting = hear(&mut t, SMALL, TURN).await?;
             let Greeting::Room { state, key, proof } = g else { return Err(Fail::from("they don't know the invite")) };
@@ -1591,7 +1582,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, held: Duratio
 
 /// Brings a message request to someone's door. Gives whether they said yes.
 async fn knock_on(net: &Net, jobs: &Jobs, l: &DmLink, public: bool) -> Res<bool> {
-    let mut t = net.knock(l.door, &l.here, public, !public || !l.here.direct.is_empty(), Duration::ZERO, TURN).await?;
+    let mut t = net.knock(l.door, &l.here, public, !public || !l.here.direct.is_empty(), false, TURN).await?;
     say(&mut t, &Knock::Person).await?;
     let p: Prove = hear(&mut t, SMALL, TURN).await?;
     if p.person.id() != l.who || !p.check(&t) {

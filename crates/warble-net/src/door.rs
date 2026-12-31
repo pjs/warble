@@ -5,15 +5,15 @@
 //!
 //! A door has a key of its own that is in the link, never the key of a device, and a whole endpoint of its own. As long
 //! as a relay can be reached it has no direct paths, so it shows nobody's IP address. The one exception is the door of
-//! whoever made an invite: it says where it is, and calls back whoever can't get in (see [`crate::meet`]), so that a public
-//! relay is the last resort.
+//! whoever made an invite: it says where it is, and calls back whoever can't get in (see [`crate::meet`]), so that nobody
+//! depends on a relay.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iroh::address_lookup::{AddressLookupBuilder, DnsAddressLookup, PkarrPublisher};
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
 use iroh::{
@@ -298,7 +298,7 @@ pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Resul
         dht: outside.then(names::Way::default),
         dns: outside && !crate::only_dht(),
     };
-    knock(door, &crate::Here::default(), &w, true, Duration::ZERO, wait).await
+    knock(door, &crate::Here::default(), &w, true, false, wait).await
 }
 
 /// Where to call a device.
@@ -353,13 +353,14 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
     r
 }
 
-/// Knocks at a door, with a key that is used only this once. For as long as `held`, no public relay is asked to help.
+/// Knocks at a door, with a key that is used only this once. Every way is tried at the same time, and the first one that
+/// works counts. Whoever comes `again` first finds out where their port is seen, which takes a moment.
 pub(crate) async fn knock(
     door: [u8; 32],
     at: &crate::Here,
     w: &Ways,
     direct: bool,
-    held: Duration,
+    again: bool,
     wait: Duration,
 ) -> Result<Talk> {
     let key = warble_crypto::random();
@@ -368,44 +369,15 @@ pub(crate) async fn knock(
     if meets && !at.direct.is_empty() {
         names.is_shown();
     }
-    let asked = ask(w, meets && !at.direct.is_empty()).await;
-    let held = if w.dht.is_some() { held } else { Duration::ZERO };
-    let mut first = w.clone();
-    if !held.is_zero() {
-        names.hold_public(true);
-        first.dns = false;
-    }
-    let (ep, dht) = endpoint(key, &first, direct, false, names.clone(), asked.map(|a| a.0)).await?;
+    let asked = ask(w, again && meets).await;
+    let (ep, dht) = endpoint(key, w, direct, false, names.clone(), asked.map(|a| a.0)).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
-    let at = known(&door, at, w);
+    let addr = EndpointAddr::from_parts(id, known(&door, at, w).transports(direct));
     let far = async {
         if let Some(d) = dht {
             let _ = timeout(DHT, d).await;
         }
-        let straight = async {
-            let mut at = at.clone();
-            at.relays.retain(|r| !r.is_public());
-            let addr = EndpointAddr::from_parts(id, at.transports(direct));
-            loop {
-                if let Ok(c) = ep.connect(addr.clone(), DOOR).await {
-                    return c;
-                }
-                tokio::time::sleep(ONCE_MORE).await;
-            }
-        };
-        let any = async {
-            tokio::time::sleep(held).await;
-            let mut at = at.clone();
-            if !held.is_zero() {
-                at.relays.extend(names.hold_public(false));
-                if w.dns
-                    && let Ok(all) = ep.address_lookup()
-                    && let Ok(l) = DnsAddressLookup::n0_dns().into_address_lookup(&ep)
-                {
-                    all.add(l);
-                }
-            }
-            let addr = EndpointAddr::from_parts(id, at.transports(direct));
+        let come = async {
             loop {
                 match ep.connect(addr.clone(), DOOR).await {
                     // The door may still call.
@@ -415,8 +387,7 @@ pub(crate) async fn knock(
             }
         };
         tokio::select! {
-            c = straight, if !held.is_zero() => Ok(c),
-            r = any => r,
+            r = come => r,
             c = meet::called_by(&ep, id), if meets => Ok(c),
             () = meet::leave_notes(&names, &key, &door, &ep, asked.map(|a| a.1)), if meets => Err(Error::Closed),
         }

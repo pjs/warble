@@ -17,7 +17,6 @@
 //! for it, and nobody can tell which key it belongs to, or that two names belong to the same one.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -201,8 +200,6 @@ struct Shared {
     changed: Notify,
     looks: Mutex<HashMap<[u8; 32], Looks>>,
     door: Mutex<Known>,
-    /// Whether the public relays of others are kept back for now.
-    held: AtomicBool,
     /// How many seconds a test has set the clock forward.
     #[cfg(test)]
     ahead: std::sync::atomic::AtomicI64,
@@ -322,7 +319,6 @@ impl Names {
             changed: Notify::new(),
             looks: Mutex::default(),
             door: Mutex::default(),
-            held: AtomicBool::new(false),
             #[cfg(test)]
             ahead: Default::default(),
         }))
@@ -365,15 +361,6 @@ impl Names {
         }
     }
 
-    /// Whether to leave out the public relays of a door that is found. Once they aren't left out any more, this gives those
-    /// that were.
-    pub fn hold_public(&self, yes: bool) -> Vec<RelaySpec> {
-        self.0.held.store(yes, Ordering::Relaxed);
-        let mut all = self.known().found.as_ref().map(|f| f.2.relays.clone()).unwrap_or_default();
-        all.retain(|r| !yes && r.is_public());
-        all
-    }
-
     /// The day by this device's clock, and the one next to it when that has just begun or is about to.
     pub fn today(&self) -> Vec<u64> {
         let now = self.now();
@@ -385,8 +372,9 @@ impl Names {
     pub fn now(&self) -> Duration {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         #[cfg(test)]
-        let now =
-            Duration::from_micros((now.as_micros() as i64 + self.0.ahead.load(Ordering::Relaxed) * 1_000_000) as u64);
+        let now = Duration::from_micros(
+            (now.as_micros() as i64 + self.0.ahead.load(std::sync::atomic::Ordering::Relaxed) * 1_000_000) as u64,
+        );
         now
     }
 
@@ -520,13 +508,9 @@ impl AddressLookup for Names {
 
     fn resolve(&self, id: EndpointId) -> Option<BoxStream<'static, Result<Item, Error>>> {
         let found = self.look(*id.as_bytes())?;
-        let me = self.clone();
         Some(
             found
-                .map(move |(seq, mut here)| {
-                    if me.0.held.load(Ordering::Relaxed) {
-                        here.relays.retain(|r| !r.is_public());
-                    }
+                .map(move |(seq, here)| {
                     let data: EndpointData = here.transports(true).into_iter().collect();
                     Ok(Item::new(EndpointInfo::from_parts(id, data), "warble-dht", Some(seq as u64)))
                 })
@@ -661,7 +645,7 @@ mod tests {
             let (secret, visitor) = (random(), Names::door(random(), false));
             let (key, door) = (crate::address_of(&secret), Names::door(secret, direct));
             [&door, &visitor].into_iter().for_each(join);
-            door.0.ahead.store(days * DAY as i64, Ordering::Relaxed);
+            door.0.ahead.store(days * DAY as i64, std::sync::atomic::Ordering::Relaxed);
             let relay: TransportAddr = TransportAddr::Relay("https://relay.example.org".parse().unwrap());
             let all = [TransportAddr::Ip(([192, 0, 2, 1], 7).into()), relay];
             AddressLookup::publish(&door, &all.into_iter().collect());
@@ -685,7 +669,7 @@ mod tests {
         let (pa, pb) = (crate::address_of(&a), crate::address_of(&b));
         let join = |n: &Names| n.join(Dht::builder().bootstrap(&net.bootstrap).build().unwrap());
         let set = |n: &Names, days: f32| {
-            n.0.ahead.store((days * DAY as f32) as i64, Ordering::Relaxed);
+            n.0.ahead.store((days * DAY as f32) as i64, std::sync::atomic::Ordering::Relaxed);
             n.wake();
         };
         // How many looks it takes until the place is right.

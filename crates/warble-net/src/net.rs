@@ -887,18 +887,18 @@ impl Net {
         Door::open(secret, &self.ways(relays, public), direct, self.0.events.clone()).await
     }
 
-    /// Knocks at a door, without saying who this is. The public relays aren't asked to help before the other ways had the
-    /// time that is `held` for them.
+    /// Knocks at a door, without saying who this is. Whoever comes `again` takes a moment more, which helps behind routers
+    /// that change the port.
     pub async fn knock(
         &self,
         door: [u8; 32],
         at: &Here,
         public: bool,
         direct: bool,
-        held: Duration,
+        again: bool,
         wait: Duration,
     ) -> Result<Talk> {
-        door::knock(door, at, &self.ways(&at.relays, public), direct, held, wait).await
+        door::knock(door, at, &self.ways(&at.relays, public), direct, again, wait).await
     }
 
     /// Knocks at the front door of a member who doesn't know this device yet. If the address key of an old device that
