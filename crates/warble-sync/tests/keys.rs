@@ -245,8 +245,12 @@ fn a_crash_at_any_moment() {
             assert!(g.open(m).is_err());
         }
         next = last + 1;
-        if g.open(&messages[next]).is_err() {
+        if messages.get(next).is_some_and(|m| g.open(m).is_err()) {
             next += 1;
+        }
+        // A fast computer may get through all of them before the last round.
+        if next == messages.len() {
+            break;
         }
     }
     assert!(next >= 12);
