@@ -418,18 +418,13 @@ fn fetch(dir: &Path, f: &Found, web: Net) -> Res<bool> {
     };
     let name = &u.TargetFullRelease.FileName;
     let (file, path) = (f.list.file(name)?, packages.join(name));
-    let get = |u: &_| -> Res {
-        m.download_updates(u, None)?;
-        file.is(&path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&path);
-        })
-    };
-    // What changed since the version before doesn't fit this copy if it is even older.
-    if let Err(e) = get(&u) {
-        log::info!("the pieces of version {} don't fit: {e}", f.list.version);
-        u.DeltasToTarget.clear();
-        get(&u)?;
-    }
+    // Velopack can put a package together from the one before and what changed. It packs it anew, so that one is never the
+    // file that was signed.
+    u.DeltasToTarget.clear();
+    m.download_updates(&u, None)?;
+    file.is(&path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&path);
+    })?;
     Ok(true)
 }
 

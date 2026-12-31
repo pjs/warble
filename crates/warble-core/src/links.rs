@@ -11,6 +11,8 @@ use warble_net::Here;
 use warble_sync::members::invite_id;
 
 pub const PAGE: &str = "https://pjs.github.io/warble/";
+/// Stands before the links of Warble Dev, so that the page hands them to that one.
+const DEV: &str = "dev/";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RoomLink {
@@ -72,14 +74,16 @@ impl DmLink {
 fn write<T: Serialize>(kind: &str, t: &T) -> String {
     // The first byte is the version.
     let b = [&[1u8][..], &pack(t)].concat();
-    format!("{PAGE}#{kind}/{}", BASE64URL_NOPAD.encode(&b))
+    let dev = matches!(option_env!("WARBLE_CHANNEL"), Some(c) if c.eq_ignore_ascii_case("dev"));
+    format!("{PAGE}#{}{kind}/{}", if dev { DEV } else { "" }, BASE64URL_NOPAD.encode(&b))
 }
 
 fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<T> {
     let text = text.trim();
     let page = text.split_once('#').map(|(_, r)| r);
     let rest = page.or_else(|| text.strip_prefix("warble://")).or_else(|| text.strip_prefix("warble-dev://"))?;
-    let code = rest.trim_start_matches('/').strip_prefix(kind)?.strip_prefix('/')?;
+    let rest = rest.trim_start_matches('/');
+    let code = rest.strip_prefix(DEV).unwrap_or(rest).strip_prefix(kind)?.strip_prefix('/')?;
     let b = BASE64URL_NOPAD.decode(code.trim_end_matches('/').as_bytes()).ok()?;
     if b.len() > 4000 {
         return None;
@@ -98,6 +102,7 @@ mod tests {
         let t = l.write();
         assert!(t.starts_with("https://pjs.github.io/warble/#dm/"));
         assert_eq!(DmLink::read(&t), Some(l.clone()));
+        assert_eq!(DmLink::read(&t.replace('#', "#dev/")), Some(l.clone()));
         assert_eq!(DmLink::read(&t.replace(&format!("{PAGE}#"), "warble://")), Some(l));
         assert_eq!(RoomLink::read(&t), None);
         assert_eq!(DmLink::read("https://pjs.github.io/warble/#dm/AAAA"), None);

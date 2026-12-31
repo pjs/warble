@@ -26,7 +26,8 @@ def wrong(page, version):
         if found != version:
             yield f"offers {found}, but this is {version}"
     for name in re.findall(r"releases/download/v[^/]+/([^\"]+)", text):
-        if version not in name:
+        # An AppImage keeps its name when it updates itself, so that has no version.
+        if version not in name and not name.endswith(".AppImage"):
             yield f"offers {name}, which isn't from {version}"
     if "Content-Security-Policy" not in text:
         yield "doesn't say what it may load"

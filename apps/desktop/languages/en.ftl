@@ -935,6 +935,7 @@ switch-theme = Switch theme
 switch-to-name-question = Switch to { $name }?
 symbols = Symbols
 system = System
+takes-a-few-seconds-a-test-version-cant-always-open-what-an = Takes a few seconds. A test version can’t always open what an older one saved.
 takes-a-few-seconds-your-rooms-stay-as-they-are = Takes a few seconds. Your rooms stay as they are.
 talk-to-the-room = Talk to the room
 talk-to-the-whole-room = Talk to the whole room

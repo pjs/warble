@@ -47,7 +47,7 @@ fn main() {
             )
         }
         Some("--version" | "-V") => {
-            println!("Warble {}", env!("CARGO_PKG_VERSION"));
+            println!("Warble {VERSION}");
             0
         }
         Some("--help" | "-h" | "help") => {
@@ -113,7 +113,7 @@ fn start() -> i32 {
             return 1;
         }
     };
-    say(&format!("Warble {} on {}", env!("CARGO_PKG_VERSION"), s.name));
+    say(&format!("Warble {VERSION} on {}", s.name));
     let run = tokio::runtime::Builder::new_current_thread().enable_all().build();
     match run {
         Ok(rt) => rt.block_on(watch(&core, events, &s)),
@@ -139,6 +139,12 @@ async fn asked_to_stop() {
     }
     let _ = tokio::signal::ctrl_c().await;
 }
+
+/// The nightly adds the number of its build.
+const VERSION: &str = match option_env!("WARBLE_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 const WHERE: &str = "In Warble on your PC, go to Settings, Bots, New bot, Another computer.";
 

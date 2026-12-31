@@ -7,8 +7,6 @@
 `app` makes the installer and what updates need. It takes `vpk`, which is `dotnet tool install -g vpk --version 1.2.161`,
 and on Linux also `mksquashfs` and `dpkg-dev`. `headless` makes Warble without a window for a Linux server.
 
-The full package of the version before can be in the folder already. Then `zstd` finds what changed since, and an update
-only has to load that.
 WARBLE_CHANNEL=dev and WARBLE_VERSION=0.2.0-dev.7 make a nightly build. Without WARBLE_FROM=github, the app doesn't
 update itself.
 """
@@ -88,11 +86,12 @@ def vpk(system, folder, out, channel, *more):
     out.mkdir(parents=True, exist_ok=True)
     run("vpk", f"[{system}]", "pack", "--yes", "--skip-updates", "--packId", ID, "--packVersion", VERSION, "--packDir",
         folder, "--packTitle", TITLE, "--packAuthors", "The Warble Contributors", "--channel", channel,
-        "--outputDir", out, *more)
+        # What Velopack makes of the version before and the changes isn't the file that is signed, so nobody could use it.
+        "--delta", "None", "--outputDir", out, *more)
     # They are for other ways of updating.
     for name in [f"assets.{channel}.json", f"RELEASES-{channel}"]:
         (out / name).unlink(missing_ok=True)
-    # The version before was only there to compare with. It has a release of its own.
+    # Only this version is wanted, if there is another one in the folder.
     feed = out / f"releases.{channel}.json"
     assets = json.loads(feed.read_text(encoding="utf-8"))["Assets"]
     for a in assets:
@@ -210,7 +209,8 @@ def linux(work, out):
     start.write_text('#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/warble" "$@"\n')
     start.chmod(0o755)
     vpk("linux", folder, out, "linux-x64", "--mainExe", "warble", "--icon", largest)
-    (out / f"{ID}-linux-x64.AppImage").replace(out / f"{FILE}-linux-x86_64.AppImage")
+    # An update replaces the file and leaves its name as it is, so the name has no version.
+    (out / f"{ID}-linux-x64.AppImage").replace(out / f"{TITLE.replace(' ', '-')}-linux-x86_64.AppImage")
     # The nightly build is only offered as an AppImage, because a `.deb` can't update itself.
     if not DEV:
         deb(work / "deb", out, program, folder / f"usr/share/doc/{SHORT}")

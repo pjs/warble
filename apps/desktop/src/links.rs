@@ -33,7 +33,8 @@ pub fn kind(text: &str) -> Option<Kind> {
         .and_then(|t| t.strip_prefix(SITE)?.strip_prefix("/#"))
         .or_else(|| text.strip_prefix("warble://"))
         .or_else(|| text.strip_prefix("warble-dev://"))?;
-    let (kind, secret) = rest.split_once('/')?;
+    // Those of Warble Dev say so.
+    let (kind, secret) = rest.strip_prefix("dev/").unwrap_or(rest).split_once('/')?;
     let fits =
         secret.len() >= 8 && secret.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     match kind {
@@ -51,6 +52,7 @@ mod tests {
     fn knows_its_own_links() {
         assert_eq!(kind(" https://pjs.github.io/warble/#room/q7Zk2vXn9TfR "), Some(Kind::Room));
         assert_eq!(kind("warble://dm/q7Zk2vXn9TfR"), Some(Kind::Dm));
+        assert_eq!(kind("https://pjs.github.io/warble/#dev/room/q7Zk2vXn9TfR"), Some(Kind::Room));
         assert_eq!(kind("https://pjs.github.io/warble/#room/short"), None);
         assert_eq!(kind("https://example.com/#room/q7Zk2vXn9TfR"), None);
         assert_eq!(kind("https://pjs.github.io/warble/#room/q7Zk2v<b>9TfR"), None);
