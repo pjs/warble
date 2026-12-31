@@ -1285,6 +1285,8 @@ fn nobody_hears_of_what_could_not_be_stored() {
     w.cut(1, 2);
     w.run(3000);
     room::has_failed();
+    // There could be space inside the file otherwise.
+    w.pcs[1].store.shrink().unwrap();
     w.pcs[1].store.set_full(true).unwrap();
     w.say(0, &"word ".repeat(4000));
     w.now += 20;
