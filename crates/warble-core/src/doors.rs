@@ -1097,6 +1097,10 @@ impl Node {
                 self.on_names_known(&d, room, theirs);
             }
         }
+        // Someone new in the list may have been in an offer that a later one took the place of.
+        if let Some(p) = self.places.get_mut(room).filter(|p| p.room.lacks_a_name()) {
+            p.names_due.get_or_insert((Instant::now() + NAMES_WAIT, 0));
+        }
     }
 
     pub fn on_names_wanted(&mut self, d: &Hash, room: &Hash, which: Vec<u64>) {
