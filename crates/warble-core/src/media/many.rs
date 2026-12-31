@@ -360,7 +360,7 @@ impl World {
         for level in 0..LEVELS as u8 {
             let l = usize::from(level);
             let each = if level == 2 { 2 } else { 1 };
-            if s.tick % each != 0 {
+            if !s.tick.is_multiple_of(each) {
                 continue;
             }
             let wants = s.spread.wants(level, now);

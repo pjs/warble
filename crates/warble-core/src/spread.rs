@@ -291,6 +291,11 @@ impl Spread {
         true
     }
 
+    /// Whether there is anyone who can't pass it on to them.
+    fn parted(&self, to: &Hash) -> bool {
+        self.apart.iter().any(|([_, d], a)| d == to && a.now)
+    }
+
     fn is_apart(&self, from: &Hash, to: &Hash) -> bool {
         self.apart.get(&[*from, *to]).is_some_and(|a| a.now)
     }
@@ -302,18 +307,32 @@ impl Spread {
         if all <= self.own.can {
             return Some(levels.keys().map(|d| (*d, None)).collect());
         }
-        self.place_so(levels, true, false).or_else(|| self.place_so(levels, false, false).filter(|_| anew))
+        let found = self.place_first(levels, true);
+        if anew { found.or_else(|| self.place_first(levels, false)) } else { found }
     }
 
-    /// The same, one way: with `stay`, whoever has the stream from someone keeps it from them if that is possible, and
-    /// with `anyhow`, this device's own line takes those who fit nowhere.
-    fn place_so(&self, levels: &BTreeMap<Hash, u8>, stay: bool, anyhow: bool) -> Option<Ways> {
+    /// The same. Whoever nobody else can pass it on to gets it from here before anyone else does.
+    fn place_first(&self, levels: &BTreeMap<Hash, u8>, stay: bool) -> Option<Ways> {
+        let mut first = vec![];
+        loop {
+            match self.place_so(levels, &first, stay, false) {
+                Ok(w) => return Some(w),
+                Err(d) if first.len() < 10 && !first.contains(&d) && self.parted(&d) => first.push(d),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// The same, one way: those in `first` get it from here, with `stay`, whoever has the stream from someone keeps it from
+    /// them if that is possible, and with `anyhow`, this device's own line takes those who fit nowhere. If someone is left
+    /// over, that is the error.
+    fn place_so(&self, levels: &BTreeMap<Hash, u8>, first: &[Hash], stay: bool, anyhow: bool) -> Result<Ways, Hash> {
         let mut out = HashMap::new();
         let mut own = self.own.can;
         let rate = |l: u8| self.rate(l);
         for (d, l) in levels.iter().filter(|(d, _)| self.all[*d].seat.via.is_some()) {
             if own < rate(*l) && !anyhow {
-                return None;
+                return Err(*d);
             }
             own = own.saturating_sub(rate(*l));
             out.insert(*d, None);
@@ -332,6 +351,15 @@ impl Spread {
             let mut has: Vec<(Hash, u32, u8, usize)> = vec![];
             // How many get it through each of these.
             let mut under: Vec<u32> = vec![];
+            for (d, _) in group.extract_if(.., |(d, _)| first.contains(d)) {
+                if own < rate(*l) + kept && !anyhow {
+                    return Err(d);
+                }
+                own = own.saturating_sub(rate(*l));
+                out.insert(d, None);
+                has.push((d, can(&d), 1, under.len()));
+                under.push(0);
+            }
             if stay {
                 group.retain(|(d, from)| {
                     let stays = from.is_none() && own >= rate(*l) + kept;
@@ -372,7 +400,7 @@ impl Spread {
                 } else if anyhow {
                     (None, 1, under.len())
                 } else {
-                    return None;
+                    return Err(d);
                 };
                 if from.is_none() {
                     under.push(0);
@@ -383,7 +411,7 @@ impl Spread {
                 has.push((d, can(&d), hands, first));
             }
         }
-        Some(out)
+        Ok(out)
     }
 
     /// Works out who gets which size from whom.
@@ -409,7 +437,7 @@ impl Spread {
         }
         let (mut levels, mut from) = found.unwrap_or_else(|| {
             let l = at(last);
-            let p = self.place_so(&l, true, true).unwrap_or_default();
+            let p = self.place_so(&l, &[], true, true).unwrap_or_default();
             (l, p)
         });
         // What is left over goes to some of them. Whoever has the better size keeps it, and more get it only when that is
@@ -602,6 +630,9 @@ impl Spread {
     /// Those who were left out now need one that stands by itself.
     /// `full` says whether it is the whole line that is slow, if they can tell.
     pub fn late(&mut self, by: Option<&Tag>, who: &Tag, missed: bool, full: Option<bool>, now: Instant) {
+        if by.is_some_and(|by| !self.lines.keys().any(|d| tag(d) == *by)) {
+            return;
+        }
         if let Some(full) = full.filter(|_| now >= self.settle) {
             let line = by.and_then(|by| self.lines.iter_mut().find(|(d, _)| tag(d) == *by).map(|(_, l)| l));
             let line = line.unwrap_or(&mut self.own);
@@ -1235,6 +1266,36 @@ mod tests {
         assert!(s.is_apart(&f, &d));
         s.look(at(30_000));
         assert!(!s.is_apart(&f, &d));
+    }
+
+    #[test]
+    fn one_whom_only_this_device_reaches() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let sizes = |s: &mut Spread, now| {
+            let all = ways(s, now);
+            (all.len(), all.iter().filter(|x| x.2 == 1).count())
+        };
+        for n in [6u8, 10, 20] {
+            for alone in 1..=n {
+                let d = tag(&who(alone));
+                let mut s = spread(&(1..=n).map(|i| (who(i), seat(1, true))).collect(), start);
+                let before = sizes(&mut s, start);
+                for i in 0.. {
+                    assert!(i < 100, "it goes on and on");
+                    let Some(f) = ways(&mut s, start).iter().find(|x| x.1 == d).and_then(|x| x.0) else { break };
+                    s.no_way(&f, &d, start);
+                }
+                assert_eq!(sizes(&mut s, start), before, "nobody else gets less because of number {alone} of {n}");
+            }
+        }
+        // The same goes for someone who says all the time that nothing comes.
+        let mut s = spread(&(1..=10).map(|i| (who(i), seat(1, true))).collect(), start);
+        let before = sizes(&mut s, start);
+        for i in 0..40 {
+            s.nothing(&tag(&who(7)), None, at(1500 + i * 10));
+        }
+        assert_eq!(sizes(&mut s, at(2000)), before);
     }
 
     #[test]

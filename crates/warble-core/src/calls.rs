@@ -1161,9 +1161,12 @@ impl Node {
                 let via = if let Path::Via(f) = way { Some(f) } else { None };
                 seats.insert(d, Seat { want: *want, via, helps: self.may_pass(&d) });
             }
+            let straight = self.net.link(&d).is_some_and(|l| !l.is_relayed());
+            let between = self.places.get(&m.room).filter(|_| !straight);
             routes.push(Route {
                 to: d,
                 path,
+                between: between.map(|p| p.room.between(&d).copied().collect()).unwrap_or_default(),
                 voice: to[Kind::Voice as usize],
                 room: to[Kind::Room as usize],
                 hears: hears(&own, &v, &who),

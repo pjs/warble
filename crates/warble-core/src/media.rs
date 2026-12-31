@@ -103,6 +103,9 @@ pub enum Path {
 pub struct Route {
     pub to: Hash,
     pub path: Path,
+    /// Those who can pass things on between the two, if there is no straight link. The other one may go through another
+    /// one of them.
+    pub between: Vec<Hash>,
     /// They are in the same voice or side room and listen.
     pub voice: bool,
     /// They listen to the room itself.
@@ -499,7 +502,8 @@ impl State {
     fn is_from(&self, from: &Hash, by: &Tag) -> bool {
         tag(from) == *by
             || self.call.as_ref().is_some_and(|c| {
-                c.routes.iter().any(|r| tag(&r.to) == *by && r.path != Path::Direct && r.next() == from)
+                let next = |r: &Route| r.path != Path::Direct && r.next() == from || r.between.contains(from);
+                c.routes.iter().any(|r| tag(&r.to) == *by && next(r))
             })
     }
 
@@ -1044,7 +1048,7 @@ impl Hub {
     fn sound(&self, net: &Net, by: Hash, sealed: &[u8]) -> Option<Hash> {
         let (from, b) = self.open(sealed)?;
         let (kind, level, seq, data) = read_head(&b)?;
-        let stream = Some(from).filter(|_| kind == Kind::Sound);
+        let stream = (kind == Kind::Sound).then_some(from);
         let meant = self.state().call.as_ref().is_some_and(|c| {
             let r = c.routes.iter().find(|r| r.to == from);
             // Until the first beat came from them, it isn't known where they are.
@@ -1490,7 +1494,7 @@ mod tests {
         let [a, b, c, d] = [1, 2, 3, 4].map(|n| Hash([n; 48]));
         let call = [9; 8];
         let hears = HashMap::from([(tag(&a), [vec![b, c, d], vec![b]])]);
-        let mut s = State { fans: vec![Fan { call, hears, ..Fan::default() }], ..State::default() };
+        let mut s = State { fans: vec![Fan { call, hears }], ..State::default() };
         assert_eq!(s.listeners(call, &a, 0, 0), [b, c, d]);
         s.wishes.insert((c, tag(&a)), 2);
         // Nothing smaller comes yet, so it still gets what there is.
