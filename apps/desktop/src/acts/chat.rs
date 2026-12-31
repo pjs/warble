@@ -238,7 +238,7 @@ impl App {
 
     /// What a message to a chat has to wait for. In a room it waits only when nobody else is online to take it. A bot on
     /// another computer counts.
-    fn waits(&self, chat: &Id) -> Option<Wait> {
+    pub fn waits(&self, chat: &Id) -> Option<Wait> {
         if let Some(u) = self.with(chat) {
             return (!self.up(&u) || self.person(&u).asked).then_some(Wait::Person(u));
         }

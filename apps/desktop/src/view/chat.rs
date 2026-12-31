@@ -398,6 +398,8 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
 fn waits(a: &App, m: &Msg, w: &Wait) -> El<App> {
     let text = match w {
         Wait::Net => t!("Waiting for your connection"),
+        // Someone is there, so it only takes its time, as through a slow relay.
+        _ if a.waits(&a.cur).is_none() => t!("Still on its way"),
         Wait::Anyone => t!("Waiting for someone to come online"),
         Wait::Person(u) if a.person(u).asked => t!("Waiting for {name} to accept", name = a.name(u)),
         Wait::Person(u) => t!("Waiting for {name} to come online", name = a.name(u)),

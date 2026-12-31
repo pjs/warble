@@ -4,7 +4,7 @@
 //! Rooms on several simulated PCs that come and go. There is no network here: a list of links says who can reach whom,
 //! and messages take a moment to arrive.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use warble_crypto::hybrid::{Key, Seed, Single, Use};
 use warble_crypto::identity::{Master, Person};
@@ -77,13 +77,29 @@ struct World {
     sent: usize,
     /// Links are slow, each in its own way, which changes with this number.
     slow: usize,
+    /// How many bytes a second leave each PC, as through a public relay, or 0 for as many as there are.
+    rate: usize,
+    /// Until when each PC still sends what it has to.
+    busy: Vec<i64>,
+    /// How much of each kind was sent.
+    bytes: BTreeMap<String, (usize, usize)>,
 }
 
 impl World {
     /// A room made by the first, with everyone else let in and all links up.
     fn room(names: &[&'static str]) -> Self {
         let pcs = names.iter().map(|n| Pc::new(n)).collect();
-        let mut w = Self { now: START, pcs, links: BTreeSet::new(), wire: VecDeque::new(), sent: 0, slow: 0 };
+        let mut w = Self {
+            now: START,
+            pcs,
+            links: BTreeSet::new(),
+            wire: VecDeque::new(),
+            sent: 0,
+            slow: 0,
+            rate: 0,
+            busy: vec![],
+            bytes: BTreeMap::new(),
+        };
         let p = &mut w.pcs[0];
         p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START }, Kind::Room).unwrap());
         for i in 1..names.len() {
@@ -121,9 +137,18 @@ impl World {
                         }
                         self.sent += 1;
                         // Everything crosses the wire as bytes, as it would for real.
-                        let m = warble_crypto::unpack(&warble_crypto::pack(&m)).unwrap();
+                        let b = warble_crypto::pack(&m);
+                        let m = warble_crypto::unpack(&b).unwrap();
                         let lag = if self.slow > 0 { (i * 31 + j * 17 + i * j * self.slow) * 97 % 400 } else { 0 };
-                        let at = self.now + 20 + lag as i64;
+                        let mut at = self.now + 20 + lag as i64;
+                        if let Some(takes) = (b.len() * 1000).checked_div(self.rate) {
+                            self.busy.resize(self.pcs.len(), 0);
+                            self.busy[i] = self.busy[i].max(self.now) + takes as i64;
+                            at += self.busy[i] - self.now;
+                            let kind = format!("{m:?}").split(['(', ' ']).next().unwrap().to_owned();
+                            let e = self.bytes.entry(kind).or_default();
+                            *e = (e.0 + 1, e.1 + b.len());
+                        }
                         let place = self.wire.partition_point(|m| m.0 <= at);
                         self.wire.insert(place, (at, i, j, m));
                     }
@@ -1099,6 +1124,8 @@ fn nobody_hears_of_what_could_not_be_stored() {
     w.cut(1, 2);
     w.run(3000);
     room::has_failed();
+    // There could be space inside the file otherwise.
+    w.pcs[1].store.shrink().unwrap();
     w.pcs[1].store.set_full(true).unwrap();
     w.say(0, &"word ".repeat(4000));
     w.now += 20;
@@ -1318,4 +1345,84 @@ fn nobody_who_was_removed_stops_a_room() {
     w.say(0, "still here");
     w.run(2000);
     w.agree(&[0, 1]);
+}
+
+/// Everyone who comes back has other keys, and they only reach each other through a relay that takes so many bytes a
+/// second from each. Says after how many seconds they are together, how much was sent until it was quiet, and how much in
+/// the minute after that.
+fn come_together(people: usize, rate: usize) -> (i64, usize, usize) {
+    const NAMES: [&str; 7] = ["Rhea", "Sol", "Tess", "Uma", "Vic", "Wren", "Xia"];
+    // Two more are not there, as in most rooms.
+    let mut w = World::room(&NAMES[..people + 2]);
+    // There were many keys before.
+    for i in 0..30 {
+        w.with(i % (people + 2), |r, cx| r.renew(cx)).unwrap();
+        w.run(200);
+    }
+    w.run(12_000);
+    w.groups(&[]);
+    for i in 0..people {
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+    }
+    w.run(15_000);
+    (w.rate, w.busy) = (rate, vec![w.now; people + 2]);
+    let from = w.now;
+    w.groups(&[&(0..people).collect::<Vec<_>>()]);
+    for i in 0..people {
+        w.say(i, &format!("from {i}"));
+    }
+    let there = |w: &World| (0..people).all(|i| w.texts(i).len() == people);
+    while !there(&w) && w.now < from + 20 * 60 * 1000 {
+        w.run(1000);
+    }
+    let took = w.now - from;
+    let sent = |w: &mut World| std::mem::take(&mut w.bytes).values().map(|b| b.1).sum();
+    w.run(60_000);
+    let first = sent(&mut w);
+    w.run(60_000);
+    w.agree(&(0..people).collect::<Vec<_>>());
+    (took / 1000, first, sent(&mut w))
+}
+
+/// Five people come into a new room within seconds, and each says something.
+#[test]
+fn a_slow_relay_lets_many_in_at_once() {
+    let mut w = World::room(&["Nia"]);
+    (w.rate, w.busy) = (55_000, vec![w.now; 6]);
+    for (n, i) in ["Quin", "Rob", "Sia", "Tom", "Uli"].into_iter().zip(1..) {
+        w.pcs.push(Pc::new(n));
+        w.join(i, 0);
+        w.connect(i, 0);
+        w.run(1500);
+    }
+    // They find each other a bit later than the one who invited them.
+    for i in 1..6 {
+        (1..i).for_each(|j| w.connect(i, j));
+        w.run(500);
+    }
+    w.run(5000);
+    let from = w.now;
+    for i in 0..6 {
+        w.say(i, &format!("from {i}"));
+    }
+    while (0..6).any(|i| w.texts(i).len() < 6) && w.now < from + 5 * 60 * 1000 {
+        w.run(1000);
+    }
+    let took = (w.now - from) / 1000;
+    assert!(took < 60, "{took} s");
+    w.agree(&[0, 1, 2, 3, 4, 5]);
+}
+
+/// The answer to someone who asks for the keys can come long after they asked anew, and has to count.
+#[test]
+fn a_slow_relay_brings_everyone_together() {
+    let (took, sent, then) = come_together(5, 55_000);
+    assert!(took < 30 && sent < 2_500_000 && then < 200_000, "{took} s, {sent} bytes, then {then}");
+}
+
+/// Everything takes so long here that whoever is next in line could take the one before it for gone.
+#[test]
+fn a_very_slow_relay_brings_everyone_together() {
+    let (took, sent, then) = come_together(5, 12_000);
+    assert!(took < 150 && sent < 2_500_000 && then < 200_000, "{took} s, {sent} bytes, then {then}");
 }
