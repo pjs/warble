@@ -257,6 +257,12 @@ struct Pane<P> {
     /// It has no size, which is how a minimized window looks on Windows. Nothing says there that it is covered.
     flat: bool,
     shown: bool,
+    /// Whether it was in full screen at the last look.
+    #[cfg(target_os = "macos")]
+    full: bool,
+    /// It has to be drawn once more after the next time.
+    #[cfg(target_os = "macos")]
+    twice: bool,
     typing: bool,
     /// Where the system was told that the caret is, for the window of an input method.
     caret: Option<[f32; 4]>,
@@ -1052,6 +1058,10 @@ impl<P: Program> Runner<P> {
             covered: false,
             flat: false,
             shown: false,
+            #[cfg(target_os = "macos")]
+            full: false,
+            #[cfg(target_os = "macos")]
+            twice: false,
             typing: false,
             caret: None,
             nudge: false,
@@ -1293,7 +1303,13 @@ impl<P: Program> Runner<P> {
         }
         p.ui.frame(now);
         #[cfg(target_os = "macos")]
-        hide_bar_when_full(&p.window);
+        {
+            hide_bar_when_full(&p.window);
+            // When the bar comes back, the system puts its buttons where it wants them, and they have to move once more.
+            if std::mem::take(&mut p.twice) {
+                p.draw_soon();
+            }
+        }
         let (Some(gpu), Some(Surface { on, config })) = (&mut self.gpu, &mut p.surface) else { return };
         if (config.width, config.height) != (px.width, px.height) {
             (config.width, config.height) = (px.width, px.height);
@@ -1302,7 +1318,7 @@ impl<P: Program> Runner<P> {
         p.scene = Scene::new(scale);
         let holes = p.ui.draw(&mut p.scene, now);
         #[cfg(target_os = "macos")]
-        if let Some(r) = p.ui.place_of("window-buttons") {
+        if let Some(r) = p.ui.place_of("window-buttons").filter(|r| r.h > 0.0) {
             level_buttons(&p.window, f64::from((r.y + r.h / 2.0) * zoom));
         }
         use wgpu::CurrentSurfaceTexture as Got;
@@ -1836,6 +1852,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             if !p.dropped.is_empty() {
                 self.program.files_dropped(name, std::mem::take(&mut p.dropped));
                 p.ui.stale = true;
+                p.draw_soon();
+            }
+            // A window that leaves full screen has its old size before it counts as back, and nothing else says that it is.
+            #[cfg(target_os = "macos")]
+            if p.full != p.window.fullscreen().is_some() {
+                (p.full, p.twice, p.ui.stale) = (!p.full, true, true);
                 p.draw_soon();
             }
         }
