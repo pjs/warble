@@ -15,7 +15,7 @@ use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Icon, Kind};
 use warble_sync::room::Room;
-use warble_sync::store::OpKind;
+use warble_sync::store::{OpKind, StoreError};
 
 use crate::account::Trace;
 use crate::api::{Event, Pick, Tell};
@@ -362,9 +362,14 @@ impl Node {
         Ok(())
     }
 
-    /// Lets go of old keys that nobody needs any more, or that are too old.
+    /// Lets go of old keys that nobody needs any more, or that are too old, or that this version can't read.
     pub fn tidy_formers(&self) -> Res {
-        self.keep_formers(&self.formers())
+        match self.store.get::<Vec<Before>>(FORMER) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => self.keep_formers(&self.formers()),
+            Err(StoreError::Damaged) => Ok(self.store.unset(FORMER)?),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The devices that may not know the keys of this one, each with those that they do know.
