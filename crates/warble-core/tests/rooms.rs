@@ -5,6 +5,7 @@ mod common;
 
 use common::Pc;
 use warble_core::api::{Attach, Have, Joining, Notice, Opens, Pick, RoomSet, Safe, Tell};
+use warble_core::links::RoomLink;
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_sync::log::FileKind;
@@ -73,7 +74,7 @@ fn asking_for_an_invite_again_makes_no_other() {
     common::log();
     let mut alice = Pc::person("Alice");
     let room = alice.make_room("Lounge");
-    let secret = |l: &str| warble_core::links::RoomLink::read(l).map(|l| l.secret).unwrap();
+    let secret = |l: &str| RoomLink::read(l).map(|l| l.secret).unwrap();
     let first = secret(&alice.invite(room, false));
     assert_eq!(secret(&alice.invite(room, false)), first);
     assert_ne!(secret(&alice.invite(room, true)), first);
@@ -285,6 +286,30 @@ fn asking_to_come_in() {
     assert!(bob.msg(room, "from before").is_none(), "this was before his time");
     alice.send(Cmd::ShareHistory { room, who: bob.id(), from: 0 });
     bob.reads(room, "from before");
+}
+
+/// The link names the doors of others in the room, too. Someone who left still has the key to theirs.
+#[test]
+fn whoever_left_turns_no_invite_off() {
+    common::log();
+    let [mut ana, mut eli, mut pia, mut cem] = ["Ana", "Eli", "Pia", "Cem"].map(Pc::person);
+    let room = ana.make_room("Lounge");
+    let link = ana.invite(room, false);
+    eli.join(&link);
+    pia.join(&link);
+    // Each hands out keys to doors of its own first.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let doors = |l: &str| RoomLink::read(l).unwrap().doors.len();
+    assert_eq!((doors(&link), doors(&ana.invite(room, false))), (1, 3), "the new one names who has come since");
+    let link = eli.invite(room, false);
+    assert_eq!(doors(&link), 2, "Eli's and Pia's");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    pia.send(Cmd::LeaveRoom { room, delete: false });
+    eli.until("she is out", |p| p.rooms[&room].members.len() == 2);
+    assert_eq!(doors(&eli.invite(room, false)), 1, "a new one doesn't name Pia");
+    cem.join(&link);
+    pia.send(Cmd::Join { link, name: None });
+    pia.until("she is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready && r.members.len() == 4));
 }
 
 /// An invite with the history works only once, so it is off as soon as someone has asked with it.
@@ -722,4 +747,68 @@ fn someone_who_is_named_after_many_messages_hears_of_it() {
     // The others that had to wait are for nobody in particular, so they don't call anyone away.
     let quick = told(&bob, "quick").len();
     assert!(quick > 0 && quick < 13, "{quick}");
+}
+
+/// Someone who comes back into a room that is still here can hear from the others that they are in before the door that
+/// they knocked on has answered. If they leave again right then, the answer comes too late to count.
+#[test]
+fn leaving_before_the_door_answers() {
+    common::log();
+    let (mut ana, mut bob) = (Pc::person("Ana"), Pc::person("Bob"));
+    let shed = ana.make_room("Shed");
+    bob.join(&ana.invite(shed, true));
+    let him = bob.id();
+    let den = ana.make_room("Den");
+    let link = ana.invite(den, false);
+    bob.join(&link);
+    let out = |p: &Pc| p.rooms.get(&den).is_none_or(|r| r.out.is_some());
+    for n in 0..4 {
+        bob.send(Cmd::LeaveRoom { room: den, delete: false });
+        bob.until("he is out", out);
+        ana.until("she sees it", |p| p.rooms[&den].members.iter().all(|m| m.0 != him));
+        bob.send(Cmd::Join { link: link.clone(), name: None });
+        bob.until("he is in again", |p| !out(p));
+        bob.send(Cmd::LeaveRoom { room: den, delete: n % 2 == 1 });
+        bob.until("he is out again", out);
+        for _ in 0..100 {
+            bob.see();
+            assert!(out(&bob), "he stays out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ana.until("she sees that, too", |p| p.rooms[&den].members.iter().all(|m| m.0 != him));
+        bob.send(Cmd::Join { link: link.clone(), name: None });
+        bob.until("he is back", |p| !out(p));
+    }
+    // Whichever was faster, the window hears each time that nothing is going on any more.
+    bob.until("every way in has ended", |p| {
+        let count = |f: fn(&Joining) -> bool| p.rest.iter().filter(|e| matches!(e, Event::Joining(j) if f(j))).count();
+        count(|j| matches!(j, Joining::Looking(_))) == count(|j| matches!(j, Joining::In(_) | Joining::Left))
+    });
+}
+
+/// Someone leaves while nobody else is there to hear it, and comes back by the invite. Whoever lets them in may still take
+/// them for a member. They are only told that they are in once they are.
+#[test]
+fn coming_back_before_anyone_knows() {
+    common::log();
+    let (mut ana, mut bob) = (Pc::person("Ana"), Pc::person("Bob"));
+    let den = ana.make_room("Den");
+    let link = ana.invite(den, false);
+    bob.join(&link);
+    let him = bob.id();
+    for _ in 0..2 {
+        let (name, dir) = ana.off();
+        bob.send(Cmd::LeaveRoom { room: den, delete: false });
+        bob.until("he is out", |p| p.rooms[&den].out.is_some());
+        bob.see();
+        bob.rest.clear();
+        bob.send(Cmd::Join { link: link.clone(), name: None });
+        ana = Pc::at(&name, dir);
+        bob.hear("he is in", |e| matches!(e, Event::Joining(Joining::In(_))).then_some(()));
+        bob.until("he is really in", |p| p.rooms[&den].out.is_none());
+        ana.until("she sees him", |p| p.rooms.get(&den).is_some_and(|r| r.members.iter().any(|m| m.0 == him)));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        bob.see();
+        assert!(bob.rooms[&den].out.is_none(), "he stays in");
+    }
 }
