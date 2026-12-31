@@ -9,7 +9,7 @@
 //!
 //! The name that a note has in the DHT comes from the key of the door and changes every day. Whoever has the link can
 //! work it out, and leave notes, too. But only the door can read them, so people with the same link don't learn each
-//! other's IP address. A door that shows no address of its own looks for no notes, and nobody leaves any for it.
+//! other's IP address. They don't learn either under which key someone came, or they could call them, too. A door that shows no address of its own looks for no notes, and nobody leaves any for it.
 //!
 //! All notes for a door have the same name, and the DHT keeps only the last one. So they are left again and again until
 //! someone is in.
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use futures_util::StreamExt;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, IncomingAddr};
 use iroh::{Endpoint, EndpointAddr, PublicKey, TransportAddr};
 use n0_mainline::{Dht, MutableItem};
 use tokio::net::UdpSocket;
@@ -48,7 +48,7 @@ const AT_ONCE: usize = 8;
 /// How many addresses are in a note at most, so that nobody can make a door call half the internet.
 const MOST: usize = 4;
 /// All notes are this long, whatever is in them.
-const LENGTH: usize = 128;
+const LENGTH: usize = 160;
 const ABOUT: &[u8] = b"warble note at a door";
 /// How long the nodes of the DHT have to say where they see this device.
 const ASK: Duration = Duration::from_millis(1000);
@@ -63,7 +63,7 @@ fn is_good(a: &SocketAddr) -> bool {
 /// Where the notes for a door are on a day.
 struct Place {
     key: SigningKey,
-    /// Hides who a note is from. Whoever has the link knows this.
+    /// Hides that a note is for this door. Whoever has the link knows this.
     cover: [u8; 32],
 }
 
@@ -81,20 +81,24 @@ impl Place {
     /// A note from someone with this secret half of a key, which they use only for this door.
     fn write(&self, visitor: &[u8; 32], door: &[u8; 32], seq: i64, at: &[SocketAddr]) -> Option<MutableItem> {
         let at = pack(&at.iter().take(MOST).collect::<Vec<_>>());
-        let mut plain = vec![u8::try_from(at.len()).ok()?];
+        let mut plain = crate::address_of(visitor).to_vec();
+        plain.push(u8::try_from(at.len()).ok()?);
         plain.extend(at);
         plain.resize(LENGTH, 0);
-        let inner = seal::seal(&Pair::new(visitor, door)?.note(), ABOUT, &plain);
-        let whole = [&crate::address_of(visitor)[..], &inner].concat();
+        // Everyone with the link sees this key, so it is good for this note and nothing else.
+        let once = random();
+        let inner = seal::seal(&Pair::new(&once, door)?.note(), ABOUT, &plain);
+        let whole = [&crate::address_of(&once)[..], &inner].concat();
         Some(MutableItem::new(&self.key, &seal::seal(&self.cover, ABOUT, &whole), seq, None))
     }
 
     /// Who left a note, and where they are. Only the door's own secret half opens it.
     fn read(&self, door: &[u8; 32], note: &[u8]) -> Option<([u8; 32], Vec<SocketAddr>)> {
         let whole = seal::open(&self.cover, ABOUT, note).ok()?;
-        let (visitor, inner) = whole.split_first_chunk::<32>()?;
-        let plain = seal::open(&Pair::new(door, visitor)?.note(), ABOUT, inner).ok()?;
-        let (n, rest) = plain.split_first()?;
+        let (once, inner) = whole.split_first_chunk::<32>()?;
+        let plain = seal::open(&Pair::new(door, once)?.note(), ABOUT, inner).ok()?;
+        let (visitor, rest) = plain.split_first_chunk::<32>()?;
+        let (n, rest) = rest.split_first()?;
         let mut at: Vec<SocketAddr> = unpack(rest.get(..usize::from(*n))?).ok()?;
         at.retain(is_good);
         at.truncate(MOST);
@@ -204,12 +208,14 @@ pub(crate) async fn leave_notes(
     }
 }
 
-/// Waits until the door calls.
+/// Waits until the door calls. It only ever does so straight. Whoever comes through a relay is someone else, and once a
+/// connection stands, iroh would tell them the IP addresses of this device.
 pub(crate) async fn called_by(ep: &Endpoint, door: PublicKey) -> Connection {
     let mut calls = JoinSet::new();
     loop {
         tokio::select! {
             i = ep.accept() => match i {
+                Some(i) if !matches!(i.remote_addr(), IncomingAddr::Ip(_)) => i.ignore(),
                 Some(i) => _ = calls.spawn(async move { i.accept().ok()?.await.ok() }),
                 None => std::future::pending().await,
             },
@@ -289,13 +295,14 @@ impl Lookout {
                         seen.insert(who, i.seq());
                         let Ok(id) = PublicKey::from_bytes(&who) else { continue };
                         debug!("someone at a door is called");
-                        soon.go_on();
                         busy.insert(who);
-                        let (ep, to) = (ep.clone(), to.clone());
+                        let (ep, to, soon) = (ep.clone(), to.clone(), soon.clone());
                         calls.spawn(async move {
                             let at = EndpointAddr::from_parts(id, at.into_iter().map(TransportAddr::Ip));
                             // Even if nothing comes of this, their router lets them in now.
                             if let Ok(Ok(c)) = timeout(CALL, ep.connect(at, DOOR)).await {
+                                // A note alone can come from anyone with the link, and must not keep the door busy.
+                                soon.go_on();
                                 tokio::spawn(crate::door::greet(async { Ok(c) }, door, to));
                             }
                             who
@@ -342,6 +349,7 @@ mod tests {
         // Someone else with the link finds it, and learns nothing but that it is there.
         assert_eq!(place.read(&other, note.value()), None);
         let whole = seal::open(&place.cover, ABOUT, note.value()).unwrap();
+        assert!(!whole.windows(32).any(|w| w == who));
         for a in [&[198, 51, 100, 7][..], &[0x20, 0x01, 0x0d, 0xb8]] {
             assert!(!whole.windows(4).any(|w| w == a));
         }

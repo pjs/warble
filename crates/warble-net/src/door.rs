@@ -503,3 +503,47 @@ async fn begin(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use warble_crypto::random;
+
+    use super::*;
+    use crate::MemberRelay;
+
+    /// Whoever knocks takes a call from the door, but only one that comes straight. Someone who learns under which key they
+    /// came could otherwise call them through a relay, and would be told their IP addresses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_calls_a_visitor_through_a_relay() {
+        let relay = MemberRelay::start(0).await.unwrap();
+        let spec = relay.specs([[127, 0, 0, 1].into()]).remove(0);
+        let url = crate::relay::address(&spec.url).unwrap();
+        let w = Ways {
+            relays: vec![Arc::new(RelayConfig::new(url.clone(), None))],
+            pins: Pins::default(),
+            dht: None,
+            dns: false,
+        };
+        w.pins.add(&spec);
+        let (visitor, door): ([u8; 32], [u8; 32]) = (random(), random());
+        relay.allow([visitor, door].map(|s| crate::address_of(&s)));
+        let start = async |s| endpoint(s, &w, true, false, Names::door(s, false), None).await.unwrap().0;
+        let (visitor, door) = (start(visitor).await, start(door).await);
+        timeout(Duration::from_secs(20), async {
+            while !visitor.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the relay lets them in");
+        let (ep, who) = (visitor.clone(), door.id());
+        let called = tokio::spawn(async move { meet::called_by(&ep, who).await.remote_id() });
+        let far = EndpointAddr::from_parts(visitor.id(), [TransportAddr::Relay(url)]);
+        assert!(!matches!(timeout(Duration::from_secs(3), door.connect(far, DOOR)).await, Ok(Ok(_))));
+        assert!(!called.is_finished());
+        let at = SocketAddr::from(([127, 0, 0, 1], meet::port(&visitor)));
+        let near = EndpointAddr::from_parts(visitor.id(), [TransportAddr::Ip(at)]);
+        let _conn = door.connect(near, DOOR).await.unwrap();
+        assert_eq!(called.await.unwrap(), door.id());
+    }
+}
