@@ -1021,9 +1021,18 @@ impl Net {
         Door::open(secret, &self.ways(relays, public), direct, self.0.events.clone()).await
     }
 
-    /// Knocks at a door, without saying who this is.
-    pub async fn knock(&self, door: [u8; 32], at: &Here, public: bool, direct: bool, wait: Duration) -> Result<Talk> {
-        door::knock(door, at, &self.ways(&at.relays, public), direct, wait).await
+    /// Knocks at a door, without saying who this is. Whoever comes `again` takes a moment more, which helps behind routers
+    /// that change the port.
+    pub async fn knock(
+        &self,
+        door: [u8; 32],
+        at: &Here,
+        public: bool,
+        direct: bool,
+        again: bool,
+        wait: Duration,
+    ) -> Result<Talk> {
+        door::knock(door, at, &self.ways(&at.relays, public), direct, again, wait).await
     }
 
     /// Knocks at the front door of a member who doesn't know this device yet. If the address key of an old device that
@@ -1723,7 +1732,7 @@ mod tests {
             }
         });
         let a = dev().await;
-        let r = a.net.knock(door, &here, false, true, Duration::from_secs(10)).await;
+        let r = a.net.knock(door, &here, false, true, false, Duration::from_secs(10)).await;
         assert!(matches!(r, Err(Error::Version)));
         task.abort();
     }

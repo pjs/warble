@@ -110,6 +110,11 @@ impl Pair {
         derive(&self.0, whose, "warble caller")
     }
 
+    /// What someone who came to a door seals a note with that only the door may read.
+    pub fn note(&self) -> [u8; 32] {
+        derive(&self.0, b"", "warble note at a door")
+    }
+
     /// A record of the device with this secret half, for the other one.
     fn write(&self, secret: &[u8; 32], day: u64, seq: i64, here: &Here) -> Option<MutableItem> {
         let whose = crate::address_of(secret);
@@ -152,6 +157,11 @@ impl Pair {
 pub(crate) struct Way(Arc<OnceCell<Dht>>);
 
 impl Way {
+    /// It, if it was found already.
+    pub fn now(&self) -> Option<Dht> {
+        self.0.get().cloned()
+    }
+
     /// Finds it. This looks up a few names first, which takes half a minute when no name server answers, and nothing at
     /// home may wait for that.
     pub async fn join(self, ep: Endpoint, names: Names) {
@@ -189,9 +199,19 @@ struct Shared {
     here: Mutex<(Here, u64)>,
     changed: Notify,
     looks: Mutex<HashMap<[u8; 32], Looks>>,
+    door: Mutex<Known>,
     /// How many seconds a test has set the clock forward.
     #[cfg(test)]
     ahead: std::sync::atomic::AtomicI64,
+}
+
+/// What someone who comes to a door knows about it.
+#[derive(Default)]
+struct Known {
+    /// The link says where it is.
+    is_shown: bool,
+    /// The last record that was found: its number, the day it was under, and what it says.
+    found: Option<(i64, u64, Here)>,
 }
 
 /// How a device was looked for so far.
@@ -257,14 +277,24 @@ impl Left {
 
 /// Leaves a record in the DHT. The highest number wins there.
 async fn leave(dht: &Dht, pair: &Pair, secret: &[u8; 32], day: u64, seq: i64, here: &Here) -> Option<()> {
-    let r = dht.put_mutable(pair.write(secret, day, seq, here)?, None).await;
+    let name = pair.name(&crate::address_of(secret), day)?;
+    put(dht, &name, seq, |seq| pair.write(secret, day, seq, here)).await
+}
+
+/// Puts something under a name, with this number or a higher one if it takes that.
+pub(crate) async fn put(
+    dht: &Dht,
+    name: &[u8; 32],
+    seq: i64,
+    write: impl Fn(i64) -> Option<MutableItem>,
+) -> Option<()> {
+    let r = dht.put_mutable(write(seq)?, None).await;
     let r = match r {
         // The clock was set back, or this device had a record there before it was started again.
         Err(PutMutableError::Concurrency(_)) => {
-            let name = pair.name(&crate::address_of(secret), day)?;
-            let all = dht.get_mutable(&name, None, None).await.ok()?;
+            let all = dht.get_mutable(name, None, None).await.ok()?;
             let old = all.map(|i| i.seq()).fold(seq, |a, b| std::future::ready(a.max(b))).await;
-            dht.put_mutable(pair.write(secret, day, old.checked_add(1)?, here)?, None).await
+            dht.put_mutable(write(old.checked_add(1)?)?, None).await
         }
         r => r,
     };
@@ -288,6 +318,7 @@ impl Names {
             here: Mutex::default(),
             changed: Notify::new(),
             looks: Mutex::default(),
+            door: Mutex::default(),
             #[cfg(test)]
             ahead: Default::default(),
         }))
@@ -307,7 +338,38 @@ impl Names {
         }
     }
 
-    fn now(&self) -> Duration {
+    /// The way into the DHT, once there is one.
+    pub fn dht(&self) -> Option<Dht> {
+        self.0.dht.get().cloned()
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.0.door.lock().expect("nobody panics here")
+    }
+
+    /// Says that the link to a door has an address in it.
+    pub fn is_shown(&self) {
+        self.known().is_shown = true;
+    }
+
+    /// The day at a door that shows where it is, by its own clock if that is known. None for one that doesn't.
+    pub fn day_at_door(&self) -> Option<u64> {
+        let k = self.known();
+        match &k.found {
+            Some((_, day, here)) => (!here.direct.is_empty()).then_some(*day),
+            None => k.is_shown.then(|| self.now().as_secs() / DAY),
+        }
+    }
+
+    /// The day by this device's clock, and the one next to it when that has just begun or is about to.
+    pub fn today(&self) -> Vec<u64> {
+        let now = self.now();
+        let mut all = vec![now.as_secs() / DAY];
+        all.extend(is_midnight(now).then(|| aside(now, 0)));
+        all
+    }
+
+    pub fn now(&self) -> Duration {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         #[cfg(test)]
         let now = Duration::from_micros(
@@ -395,7 +457,10 @@ impl Names {
         let days = match self.0.of {
             For::Device => self.looks().entry(whose).or_default().days(now, Instant::now()),
             // Nobody knocks for long, so there is no time to take turns.
-            For::Door { .. } => (today.saturating_sub(DAYS)..=today + DAYS).collect(),
+            For::Door { .. } => match self.known().found {
+                Some((_, day, _)) => vec![day, day + 1],
+                None => (today.saturating_sub(DAYS)..=today + DAYS).collect(),
+            },
         };
         let all = days.into_iter().map(|day| {
             let (dht, me) = (dht.clone(), self.clone());
@@ -412,6 +477,12 @@ impl Names {
                         && let Some(l) = me.looks().get_mut(&whose)
                     {
                         l.off = (day != today).then(|| day as i64 - today as i64);
+                    }
+                    if let Some(h) = here.as_ref().filter(|_| matches!(me.0.of, For::Door { .. })) {
+                        let mut k = me.known();
+                        if k.found.as_ref().is_none_or(|f| f.0 < i.seq()) {
+                            k.found = Some((i.seq(), day, h.clone()));
+                        }
                     }
                     std::future::ready(here.map(|h| (i.seq(), h)))
                 }))

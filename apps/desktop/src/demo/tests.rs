@@ -117,6 +117,26 @@ fn closing_the_window_in_voice_asks_first() {
     assert!(s.app.quit);
 }
 
+/// While someone looks for a room, the one behind the dialog is out of reach.
+#[test]
+fn nobody_joins_the_old_room_by_mistake() {
+    use crate::dialog::Dlg;
+    let mut s = screen("joinas", SIZE, false).unwrap();
+    s.app.voice = None;
+    let Some(Dlg::JoinAs { step, .. }) = &mut s.app.dlg else { panic!("it is another dialog") };
+    *step = 1;
+    s.show();
+    for what in ["[aria-label=Join voice]", "[id=composer]"] {
+        s.click(what);
+    }
+    let old = warble_ui::Event::Text("not for here".into());
+    s.stage.event(&mut s.app, old);
+    s.show();
+    assert!(matches!(s.app.dlg, Some(Dlg::JoinAs { step: 1, .. })), "it is still looking");
+    assert!(s.app.voice.is_none());
+    assert_eq!(s.app.chat(&s.app.cur).unwrap().draft, "");
+}
+
 /// On Wayland the desktop has the last word about the shortcuts, and says so.
 #[test]
 fn a_desktop_that_gives_out_shortcuts() {
