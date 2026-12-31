@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::dns::DnsResolver;
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
+use iroh::endpoint::{
+    ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, SendStream, TransportErrorCode, presets,
+};
 use iroh::{
     Endpoint, EndpointAddr, NetReportConfig, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     TransportAddr, Watcher,
@@ -111,13 +113,14 @@ impl Talk {
         self.conn.close(STRANGE.into(), b"version");
     }
 
-    /// Ends it once the other side has everything. If they are gone, the connection ends by itself.
+    /// Ends it once the other side has everything. If they are gone, the connection ends by itself. What this device used
+    /// only for this is taken down later, because that can take seconds and nobody has to wait for it.
     pub async fn end(mut self) {
         let _ = self.send.finish();
         let _ = timeout(SLACK + Duration::from_secs((self.said / SLOWEST) as u64), self.send.stopped()).await;
         self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = &self._own {
-            close(ep).await;
+        if let Some(ep) = self._own.take() {
+            tokio::spawn(async move { close(&ep).await });
         }
     }
 
@@ -397,8 +400,10 @@ pub(crate) async fn knock(
             loop {
                 match ep.connect(addr.clone(), DOOR).await {
                     // The door may still call.
-                    Err(_) if meets && names.day_at_door().is_some() => tokio::time::sleep(ONCE_MORE).await,
-                    r => return r.map_err(failed),
+                    Err(e) if meets && !is_other_version(&e) && names.day_at_door().is_some() => {
+                        tokio::time::sleep(ONCE_MORE).await;
+                    }
+                    r => return r.map_err(why),
                 }
             }
         };
@@ -409,6 +414,27 @@ pub(crate) async fn knock(
         }
     };
     begin(door, &ep, w, direct, far, wait).await
+}
+
+/// Whether they turned this device away because they speak another version. That comes before anything else is said.
+fn is_other_version(e: &ConnectError) -> bool {
+    let e = match e {
+        ConnectError::Connection { source, .. } => source,
+        ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => source,
+        _ => return false,
+    };
+    let code = match e {
+        ConnectionError::ConnectionClosed(c) => c.error_code,
+        ConnectionError::TransportError(t) => t.code,
+        _ => return false,
+    };
+    // TLS calls this "no application protocol".
+    code == TransportErrorCode::crypto(120)
+}
+
+/// Why there is no connection.
+fn why(e: ConnectError) -> Error {
+    if is_other_version(&e) { Error::Version } else { failed(e) }
 }
 
 /// How long to wait before a door is tried once more.
@@ -444,7 +470,7 @@ pub(crate) async fn knock_as(
         if let Some(d) = dht {
             let _ = timeout(DHT, d).await;
         }
-        ep.connect(addr, DOOR).await.map_err(failed)
+        ep.connect(addr, DOOR).await.map_err(why)
     };
     begin(door, &ep, w, direct, far, wait).await
 }
@@ -462,21 +488,23 @@ async fn begin(
     let r = timeout(wait, async {
         let lan = direct && w.dht.is_some();
         let near = async {
-            if let Some(at) = lan::find(&door).await
-                && let Ok(c) =
-                    ep.connect(EndpointAddr::from_parts(id, at.into_iter().map(TransportAddr::Ip)), DOOR).await
-            {
-                return c;
+            if let Some(at) = lan::find(&door).await {
+                match ep.connect(EndpointAddr::from_parts(id, at.into_iter().map(TransportAddr::Ip)), DOOR).await {
+                    Ok(c) => return Ok(c),
+                    Err(e) if is_other_version(&e) => return Err(Error::Version),
+                    Err(_) => {}
+                }
             }
             std::future::pending().await
         };
         tokio::pin!(near);
         let conn = tokio::select! {
-            c = &mut near, if lan => c,
+            c = &mut near, if lan => c?,
             r = far => match r {
                 Ok(c) => c,
+                Err(e @ Error::Version) => return Err(e),
                 Err(e) if !lan => return Err(e),
-                Err(e) => timeout(NEARBY, near).await.map_err(|_| e)?,
+                Err(e) => timeout(NEARBY, near).await.map_err(|_| e)??,
             },
         };
         if !is_quantum_safe(&conn) {

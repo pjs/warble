@@ -42,7 +42,7 @@ impl Now {
     /// The lines of the menu. An empty one is a line between them.
     fn lines(&self) -> Vec<(&'static str, String)> {
         let mut l = vec![
-            ("open", t!("Open Warble")),
+            ("open", t!("Open {app}", app = super::NAME)),
             ("", String::new()),
             ("mute", if self.mute { t!("Unmute") } else { t!("Mute") }),
             ("deafen", if self.deaf { t!("Undeafen") } else { t!("Deafen") }),
@@ -53,7 +53,7 @@ impl Now {
         if self.voice {
             l.push(("leave", t!("Leave voice")));
         }
-        l.extend([("", String::new()), ("settings", t!("Settings")), ("quit", t!("Quit Warble"))]);
+        l.extend([("", String::new()), ("settings", t!("Settings")), ("quit", t!("Quit {app}", app = super::NAME))]);
         l
     }
 }
@@ -216,7 +216,10 @@ mod sys {
             let (w, h) = i.dimensions();
             let to = wake.clone();
             MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-                if let Some(n) = news(&e.id.0) {
+                let n = news(&e.id.0);
+                #[cfg(target_os = "macos")]
+                let n = n.or_else(|| crate::os::menu::line(&e.id.0).map(News::Menu));
+                if let Some(n) = n {
                     tell(&to, n);
                 }
             })));

@@ -4,7 +4,7 @@
 mod common;
 
 use common::Pc;
-use warble_core::api::{Attach, Have, Joining, Notice, Opens, Pick, RoomSet, Safe};
+use warble_core::api::{Attach, Have, Joining, Notice, Opens, Pick, RoomSet, Safe, Tell};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_sync::log::FileKind;
@@ -654,4 +654,42 @@ fn a_look_into_a_folder() {
     for s in ["Den", "Ada: owner", "Ben: member", "in it", " 0 can't be read", "they agree", "2 members"] {
         assert!(seen.contains(s), "{s} is missing in {seen}");
     }
+}
+
+#[test]
+fn nothing_goes_on_telling_what_was_deleted() {
+    let (mut alice, mut bob, room) = two(true);
+    alice.say(room, "@Bob the code is 1234");
+    let m = bob.hear("what she said", |e| match e {
+        Event::Told(t) if t.text == "@Bob the code is 1234" => Some(t.msg),
+        _ => None,
+    });
+    alice.reads(room, "@Bob the code is 1234");
+    alice.send(Cmd::Edit { chat: room, msg: m, text: "@Bob the code is secret".into() });
+    let new = bob.hear("what it says now", |e| match e {
+        Event::Retold { msg, text } if *msg == m => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(new, "@Bob the code is secret");
+    alice.send(Cmd::Delete { chat: room, msg: m });
+    bob.hear("that it is gone", |e| matches!(e, Event::Untold(l) if l.contains(&m)).then_some(()));
+}
+
+#[test]
+fn someone_who_is_named_after_many_messages_hears_of_it() {
+    let (alice, mut bob, room) = two(true);
+    bob.send(Cmd::Notify { room, what: Tell::All });
+    bob.until("he wants to hear of everything", |p| p.rooms[&room].tell == Tell::All);
+    for n in 0..13 {
+        alice.say(room, &format!("quick {n}"));
+    }
+    alice.say(room, "@Bob look at this");
+    let told = |p: &Pc, s: &str| -> Vec<bool> {
+        let all = p.rest.iter().filter_map(|e| if let Event::Told(t) = e { Some(t) } else { None });
+        all.filter(|t| t.text.contains(s)).map(|t| t.at_you).collect()
+    };
+    bob.until("he hears that she named him", |p| told(p, "look at this") == [true]);
+    // The others that had to wait are for nobody in particular, so they don't call anyone away.
+    let quick = told(&bob, "quick").len();
+    assert!(quick > 0 && quick < 13, "{quick}");
 }

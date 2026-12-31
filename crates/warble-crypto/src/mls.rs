@@ -92,10 +92,15 @@ struct Card {
     proof: Signature,
 }
 
+/// What a device signs for its member key.
+fn vouched(device: &Hash, key: &[u8]) -> Vec<u8> {
+    pack(&(device, key))
+}
+
 impl MemberKey {
     pub fn new(device: Hash, key: &Key) -> Self {
         let pair = SignatureKeyPair::new(SignatureScheme::MLDSA87).expect("the system's random generator works");
-        let credential = pack(&Card { device, proof: key.sign(Use::Member, pair.public()) });
+        let credential = pack(&Card { device, proof: key.sign(Use::Member, &vouched(&device, pair.public())) });
         Self { device, pair, credential }
     }
 
@@ -137,7 +142,7 @@ fn card(credential: &openmls::prelude::Credential) -> Result<Card> {
 fn check_card(credential: &openmls::prelude::Credential, signature_key: &[u8], devices: &dyn Devices) -> Result<Hash> {
     let c = card(credential)?;
     let key = devices.key(&c.device).ok_or(Error::Refused("a device that is not on the list"))?;
-    key.check(Use::Member, signature_key, &c.proof)?;
+    key.check(Use::Member, &vouched(&c.device, signature_key), &c.proof)?;
     Ok(c.device)
 }
 
@@ -632,7 +637,7 @@ mod tests {
 
     use super::*;
     use crate::hybrid::Seed;
-    use crate::identity::device_id;
+    use crate::identity::{device_id, key_print};
 
     struct Pc {
         id: Hash,
@@ -642,7 +647,7 @@ mod tests {
 
     fn pc(n: u8) -> Pc {
         let k = Key::from_seed(&Seed([n; 32]));
-        let id = device_id(k.public());
+        let id = device_id(&Hash::ZERO, &key_print(k.public()));
         Pc { id, public: k.public().clone(), key: MemberKey::new(id, &k) }
     }
 

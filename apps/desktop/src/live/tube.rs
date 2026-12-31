@@ -92,7 +92,7 @@ impl Live {
                 a.asks.push(warble_ui::Ask::Press(warble_ui::Press {
                     key: warble_ui::Key::Char(k.to_string()),
                     plain: Some(k),
-                    mods: warble_ui::Mods { ctrl: true, shift, ..Default::default() },
+                    mods: warble_ui::Mods::only_main(shift),
                     repeat: false,
                     text: None,
                 }));

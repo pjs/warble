@@ -341,7 +341,9 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
     if step == 1 {
         let strange = a.waiting.as_ref().is_some_and(|w| w.strange);
+        // The room behind this is another one. Nobody should end up in its voice because they clicked too early.
         return d
+            .stays()
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
             .foot(span("spin"))
             .foot(span("t2 f1").kid(t!("Looking for someone in the room")))
@@ -1634,7 +1636,7 @@ fn remove_device(a: &App, id: &Id) -> El<App> {
 
 fn reset(words: &[String]) -> El<App> {
     let d = dialog(t!("Reset your identity"), 560.0)
-        .sub(t!("Use this if a device was stolen. Your other devices are signed out, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
+        .sub(t!("Use this if a device was stolen. Your other devices are signed out as soon as they’re online, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
         .kid(span("lab").css("margin:6px 0 -8px").kid(t!("Enter your recovery code")))
         .kid(word_entry(words, 3, |a, f| dlg!(a, Dlg::Reset { words } => f(words))));
     Foot::new().danger().off(!full(words)).ok(d, t!("Reset identity"), |a, c| a.reset_identity(c))

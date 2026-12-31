@@ -19,6 +19,7 @@ pub mod tags;
 use warble_ui::{El, On};
 
 use crate::app::{App, Net, View};
+use crate::dialog::Dlg;
 use crate::t;
 use tags::{div, span};
 
@@ -38,9 +39,10 @@ pub fn frame(a: &App) -> El<App> {
 
 /// The main window.
 pub fn main(a: &App) -> El<App> {
+    let joins = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. }));
     frame(a)
         .on(On::Key, |a, c| a.pressed(c))
-        .kid(shell::shell(a))
+        .kid(shell::shell(a).inert(joins))
         .kid(streams::full(a).map(|e| e.key("full")))
         .kid(a.tube.as_ref().filter(|t| t.full).map(|_| {
             div("fullv")

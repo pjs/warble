@@ -216,7 +216,12 @@ fn lines<'a>(text: &'a str, out: &mut Vec<Block<'a>>) {
 /// A message on one line. Without any words, it is what came with it.
 pub fn line(m: &Msg) -> String {
     let text = plain(&m.text);
-    let Some(first) = m.files.first().filter(|_| text.is_empty()) else { return text };
+    if text.is_empty() { files(m) } else { text }
+}
+
+/// What came with a message, in a few words.
+pub fn files(m: &Msg) -> String {
+    let Some(first) = m.files.first() else { return String::new() };
     let name = match first {
         Att::File(f) | Att::Picture(f) | Att::Clip(f) => f.name.clone(),
         Att::Link(l) => l.url.clone(),

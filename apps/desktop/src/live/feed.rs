@@ -180,6 +180,7 @@ impl Live {
         was.verified = v.verified;
         was.fresh = v.fresh;
         let blocked = std::mem::replace(&mut was.blocked, v.blocked);
+        was.renewed = v.renewed;
         was.hush = v.hush;
         was.volume = v.volume;
         was.asked = waits;
@@ -330,7 +331,7 @@ impl Live {
             a.codes.insert(id.clone(), c.clone());
         }
         let invites = v.invites.iter().map(|i| Invite {
-            id: hex(&i.id),
+            id: hex(&i.id.0),
             by: self.ids.person(&i.by),
             left: left(i.until, a.clock),
             history: i.history,
@@ -578,6 +579,7 @@ impl Live {
         let wait = m.wait.map(|w| match w {
             api::Wait::Net => Wait::Net,
             api::Wait::Anyone => Wait::Anyone,
+            api::Wait::Versions => Wait::Versions,
             api::Wait::Person(h) => Wait::Person(self.ids.person(&h)),
         });
         let mut files: Vec<Att> = vec![];
@@ -704,13 +706,17 @@ impl Live {
             _ => fields.iter().map(|f| f.start.clone()).collect(),
         };
         let picture = q.picture.as_ref().filter(|_| load);
+        let sent = mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, chat, &self.filled(v))).collect());
+        // Whoever changes their answer goes on with that, unless they gave another one on another device meanwhile.
+        let was = old.and_then(|o| o.was.clone()).filter(|w| sent.as_ref() == Some(w));
         Question {
             title: q.title.clone(),
             text: q.text.clone(),
             picture: picture.and_then(|f| self.pictures.file(f, Size::Chat, true)),
             choices,
             draft,
-            sent: mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, chat, &self.filled(v))).collect()),
+            sent: sent.filter(|_| was.is_none()),
+            was,
             fields,
             only: !q.only.is_empty(),
             open: q.open,

@@ -332,8 +332,9 @@ impl<S> El<S> {
         self.attr("aria-label", text)
     }
 
-    /// What appears when the pointer rests on the element.
-    pub fn tip(self, text: impl Into<String>) -> Self {
+    /// What appears when the pointer rests on the element, in place of what was said before.
+    pub fn tip(mut self, text: impl Into<String>) -> Self {
+        self.attrs.retain(|(n, _)| *n != "data-tip");
         self.attr("data-tip", text)
     }
 

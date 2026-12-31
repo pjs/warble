@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Seed, Use};
-use warble_crypto::identity::{Master, Person, device_id};
+use warble_crypto::identity::{Master, Person};
 use warble_crypto::mls::MemberKey;
 use warble_crypto::vault::{self, Cost, Locked};
 use warble_crypto::{Hash, pack, random, seal, unpack};
@@ -133,24 +133,16 @@ impl Account {
         let device = Seed::new();
         let key = Key::from_seed(&device);
         let address: [u8; 32] = random();
-        let card = DeviceCard {
-            person: person.id(),
-            key: key.public().clone(),
-            address: warble_net::address_of(&address),
-            inbox: inbox(&device).public(),
-            // Every room gets the card, and what someone calls their computer is nobody's business there. Their own
-            // devices tell each other.
-            name: String::new(),
-            system: String::new(),
-            made: now,
-            version: 0,
-        };
+        // Every room gets the card, and what someone calls their computer is nobody's business there. Their own devices
+        // tell each other.
+        let card = DeviceCard::new(person.id(), key.public().clone(), &address, inbox(&device).public(), now);
+        let id = card.id();
         let badge = Badge { person: person.id(), key: key.public().clone() };
         Self {
             card: Signed::new(identity, Use::Device, card),
-            badge: Signed::new(identity, Use::Device, badge),
+            badge: Signed::new(identity, Use::Badge, badge),
             person,
-            member: pack(&MemberKey::new(device_id(key.public()), &key)),
+            member: pack(&MemberKey::new(id, &key)),
             device,
             address,
             copy,
@@ -164,7 +156,7 @@ impl Account {
         Ok(Me {
             person: self.person.clone(),
             id: self.person.id(),
-            device: device_id(key.public()),
+            device: self.card.what.id(),
             member: unpack(&self.member).map_err(|_| "the keys of this device are damaged")?,
             key,
             card: self.card.clone(),
@@ -197,11 +189,12 @@ pub fn kept(store: &Store) -> Res<Kept> {
 mod tests {
     use super::*;
 
-    /// Every member of a room gets the card of each device in it.
+    /// Whoever links to a device knows it by the address on its card.
     #[test]
-    fn a_card_says_nothing_about_the_computer() {
+    fn a_card_names_the_address_that_the_network_uses() {
         let m = Master::new();
         let a = Account::new(m.person(), &Secrets::of(&m, false).key(), m.copy().public(), 1);
-        assert_eq!((a.card.what.name.as_str(), a.card.what.system.as_str()), ("", ""));
+        assert_eq!(a.card.what.address, warble_net::address_of(&a.address));
+        assert!(warble_sync::cards::check_device(&a.person, &a.card));
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use warble_core::program::cli;
-use warble_core::{Config, Core};
+use warble_core::{Config, Core, Event};
 
 use crate::app::App;
 use crate::live::Start;
@@ -16,6 +16,8 @@ use crate::live::prefs::Kept;
 use crate::os::secret::Fail;
 use crate::os::{self, System};
 use crate::t;
+
+type Events = tokio::sync::mpsc::UnboundedReceiver<Event>;
 
 /// What someone wants from the command line.
 #[derive(Debug, PartialEq)]
@@ -161,6 +163,63 @@ fn say(text: &str) {
     rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_level(rfd::MessageLevel::Error).show();
 }
 
+/// Asks whether to start with nothing.
+fn fresh(why: &str) -> bool {
+    let yes = rfd::MessageDialog::new()
+        .set_title(os::NAME)
+        .set_description(why)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    yes == rfd::MessageDialogResult::Yes
+}
+
+/// A folder for what an older test version left, which is kept as it is.
+fn old_place(dir: &Path) -> PathBuf {
+    let free = |p: &PathBuf| !p.exists();
+    let more = (2..).map(|n| dir.join(format!("older version {n}")));
+    std::iter::once(dir.join("older version")).chain(more).find(free).expect("one of them is free")
+}
+
+/// Puts everything there that belongs to the old database. Its key stays the same, so it can still be opened.
+fn put_aside(dir: &Path, to: &Path) -> std::io::Result<()> {
+    const ALL: [&str; 5] = ["warble.db", "warble.db-wal", "warble.db-shm", "files", "bots"];
+    std::fs::create_dir(to)?;
+    let moved = ALL.iter().try_for_each(|f| match std::fs::rename(dir.join(f), to.join(f)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    });
+    if moved.is_err() {
+        // It stays together, wherever it is.
+        for f in ALL {
+            let _ = std::fs::rename(to.join(f), dir.join(f));
+        }
+        let _ = std::fs::remove_dir(to);
+    }
+    moved
+}
+
+/// Starts the core. What an older test version left can't be opened, so it is put aside if the person agrees.
+fn core(dir: &Path, config: impl Fn() -> Config) -> Result<(Core, Events), Option<warble_core::Fail>> {
+    match Core::start(config()) {
+        Err(warble_core::Fail::Old) => {
+            log::error!("the data here is from an older test version");
+            let to = old_place(dir);
+            let why = t!(
+                "Warble’s data on this computer is from an older test version, and this version can’t open it. Start fresh? The old data stays in {folder}.",
+                folder = to.display()
+            );
+            if !fresh(&why) {
+                return Err(None);
+            }
+            put_aside(dir, &to).map_err(|e| Some(e.into()))?;
+            log::info!("the old data is in {}", to.display());
+            Core::start(config()).map_err(Some)
+        }
+        r => r.map_err(Some),
+    }
+}
+
 /// Gets the key of the database. When it is gone for good, nothing can open the old database, so it is put aside.
 fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     match os::secret::key(dir) {
@@ -174,15 +233,9 @@ fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         }
         Err(Fail::Lost) => {
             log::error!("the key of the database is gone");
-            let yes = rfd::MessageDialog::new()
-                .set_title(os::NAME)
-                .set_description(t!(
-                    "The key to Warble’s data on this computer is gone, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
-                ))
-                .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if yes != rfd::MessageDialogResult::Yes {
+            if !fresh(&t!(
+                "The key to Warble’s data on this computer is gone, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
+            )) {
                 return None;
             }
             for f in ["warble.db", "warble.db-wal", "warble.db-shm"] {
@@ -191,6 +244,15 @@ fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
             os::secret::key(dir).ok()
         }
     }
+}
+
+/// Tells the Warble that runs, and says in the terminal if that didn't work out.
+fn tell_first(dir: &Path, what: &str) -> i32 {
+    let ok = os::one::hand_over(dir, what);
+    if !ok {
+        eprintln!("{}", t!("Warble isn’t running, or it doesn’t answer because a message waits for you."));
+    }
+    i32::from(!ok)
 }
 
 /// Runs the app until it is quit.
@@ -205,8 +267,8 @@ pub fn run(args: &[String]) -> i32 {
             println!("{HELP}");
             return 0;
         }
-        Want::Talk(what) => return i32::from(!os::one::hand_over(&dir, &format!("talk {what}"))),
-        Want::Quit => return i32::from(!os::one::hand_over(&dir, "quit")),
+        Want::Talk(what) => return tell_first(&dir, &format!("talk {what}")),
+        Want::Quit => return tell_first(&dir, "quit"),
         Want::Bot(args) => {
             let places =
                 cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir], called: "warble bot" };
@@ -214,7 +276,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         Want::Open { quiet, link } => (quiet, link),
     };
-    os::update::hooks();
+    os::update::hooks(&dir);
     // Started by the system, it may stand in one of the system's own folders, and that is where windows for choosing
     // files would open. A folder that something stands in also can't be replaced on Windows.
     if let Some(home) = std::env::home_dir() {
@@ -250,7 +312,7 @@ pub fn run(args: &[String]) -> i32 {
         tries.done();
         return 1;
     };
-    let config = Config {
+    let config = || Config {
         dir: dir.clone(),
         key: *key,
         machine: os::machine(),
@@ -261,9 +323,13 @@ pub fn run(args: &[String]) -> i32 {
         beside: false,
         program: None,
     };
-    let (core, events) = match Core::start(config) {
+    let (core, events) = match core(&dir, config) {
         Ok(c) => c,
-        Err(e) => {
+        Err(None) => {
+            tries.done();
+            return 1;
+        }
+        Err(Some(e)) => {
             log::error!("the core doesn't start: {e}");
             // Whoever opens Warble again while this is on the screen starts it anew.
             drop(one);
@@ -295,7 +361,7 @@ pub fn run(args: &[String]) -> i32 {
         a
     });
     match done {
-        Ok(app) => {
+        Ok(mut app) => {
             app.stop();
             0
         }
@@ -315,6 +381,28 @@ mod tests {
 
     fn want(s: &str) -> Want {
         read(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn old_data_is_put_aside_as_a_whole() {
+        let dir = std::env::temp_dir().join(format!("warble-aside-{}", std::process::id()));
+        let fill = || {
+            std::fs::create_dir_all(dir.join("files")).unwrap();
+            for f in ["warble.db", "files/a", "settings.json"] {
+                std::fs::write(dir.join(f), f).unwrap();
+            }
+        };
+        for name in ["older version", "older version 2"] {
+            fill();
+            let to = old_place(&dir);
+            assert_eq!(to, dir.join(name));
+            put_aside(&dir, &to).unwrap();
+            assert!(!dir.join("warble.db").exists() && !dir.join("files").exists());
+            assert!(dir.join("settings.json").exists(), "settings go on");
+            assert_eq!(std::fs::read_to_string(to.join("warble.db")).unwrap(), "warble.db");
+            assert_eq!(std::fs::read_to_string(to.join("files/a")).unwrap(), "files/a");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

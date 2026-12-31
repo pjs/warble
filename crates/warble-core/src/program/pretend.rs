@@ -362,7 +362,8 @@ impl Pretend {
             a.1 = values;
         }
         let (button, values) = a.clone();
-        let e = m::AnswerEvent { room: q.room.clone(), question: q.id.clone(), by: who.clone(), button, values };
+        let on = button.is_some() || !values.is_empty();
+        let e = m::AnswerEvent { room: q.room.clone(), question: q.id.clone(), by: who.clone(), button, values, on };
         self.program.hear(&Event::Answer(e));
     }
 

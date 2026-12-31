@@ -21,6 +21,8 @@ pub enum Cmd {
     FixClock,
     /// Opens the privacy settings of the system for the mic or the screen.
     OpenSystemSettings(&'static str),
+    /// A file was taken out of a message again. If it was made here for that, it goes away.
+    Unattach(std::path::PathBuf),
     /// Puts a word into the dictionary.
     AddWord(String),
     InstallTalkHelper,

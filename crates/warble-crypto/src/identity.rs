@@ -112,7 +112,8 @@ impl Recovery {
 }
 
 fn labelled(what: Use, data: &[u8]) -> Vec<u8> {
-    [&[what as u8], data].concat()
+    let c = what.context();
+    [&[c.len() as u8], c, data].concat()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -156,9 +157,15 @@ impl Person {
     }
 }
 
-/// A device is known by the hash of its public key.
-pub fn device_id(key: &Public) -> Hash {
-    Hash::of("warble device", &[&key.bytes()])
+/// The hash of a device's public key.
+pub fn key_print(key: &Public) -> Hash {
+    Hash::of("warble device key", &[&key.bytes()])
+}
+
+/// A device is known by whose it is and by its key, together. So nobody can say that someone else's device is theirs: with
+/// another person it is another device, and one that nobody can use.
+pub fn device_id(person: &Hash, key: &Hash) -> Hash {
+    Hash::of("warble device", &[&person.0, &key.0])
 }
 
 #[cfg(test)]

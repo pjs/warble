@@ -167,15 +167,31 @@ pub struct Dialog {
     pub foot: Vec<Kid<App>>,
     /// What closing it does.
     pub close: crate::app::Act,
+    /// Whether a click beside it leaves it open.
+    pub stays: bool,
 }
 
 impl Dialog {
     pub fn new(title: impl Into<String>, close: crate::app::Act) -> Self {
-        Self { title: title.into(), sub: None, width: 460.0, icon: None, body: Vec::new(), foot: Vec::new(), close }
+        Self {
+            title: title.into(),
+            sub: None,
+            width: 460.0,
+            icon: None,
+            body: Vec::new(),
+            foot: Vec::new(),
+            close,
+            stays: false,
+        }
     }
 
     pub fn sub(mut self, text: impl Into<String>) -> Self {
         self.sub = Some(text.into());
+        self
+    }
+
+    pub fn stays(mut self) -> Self {
+        self.stays = true;
         self
     }
 
@@ -200,7 +216,7 @@ impl Dialog {
     }
 
     pub fn show(self) -> El<App> {
-        let (shut, shut2) = (self.close.clone(), self.close);
+        let (shut, shut2, stays) = (self.close.clone(), self.close, self.stays);
         let head = div("hd")
             .kid(self.icon)
             .kid(
@@ -225,7 +241,7 @@ impl Dialog {
             .on(On::Down, move |a, c| {
                 // Only a click beside the window closes it.
                 let w = c.pointer;
-                if c.rect.has(w) {
+                if c.rect.has(w) && !stays {
                     shut2(a, c)
                 }
             })

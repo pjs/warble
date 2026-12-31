@@ -200,6 +200,8 @@ pub struct Person {
     pub verified: bool,
     pub fresh: bool,
     pub blocked: bool,
+    /// They go on with a new identity, which is blocked as well.
+    pub renewed: bool,
     /// You muted them for yourself.
     pub hush: bool,
     pub volume: u32,
@@ -229,6 +231,7 @@ impl Default for Person {
             verified: false,
             fresh: false,
             blocked: false,
+            renewed: false,
             hush: false,
             volume: 100,
             asked: false,
@@ -360,6 +363,8 @@ pub enum Wait {
     /// Anyone in the room, because nobody else is around.
     Anyone,
     Person(Id),
+    /// Others there have a version of Warble that doesn't fit this one.
+    Versions,
 }
 
 /// Where a file is.
@@ -446,6 +451,8 @@ pub struct Question {
     pub draft: Vec<String>,
     /// What you answered.
     pub sent: Option<Vec<String>>,
+    /// The same, while you change it.
+    pub was: Option<Vec<String>>,
     /// Nobody else sees the question.
     pub only: bool,
     /// Everyone sees who answered what. Otherwise, only the bot does.

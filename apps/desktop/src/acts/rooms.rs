@@ -596,12 +596,23 @@ impl App {
         t.until = None;
     }
 
+    fn struggle(&self) -> String {
+        t!("Voices may cut out with {n} people.", n = self.mates().iter().filter(|u| !self.is_bot(u)).count())
+    }
+
+    /// Someone may have come or gone while that shows. Returns whether it says something else now.
+    pub fn still_struggling(&mut self) -> bool {
+        let more = self.struggle();
+        let old = self.toasts.iter_mut().find(|t| t.icon == Some("signal") && t.more != more);
+        old.map(|t| t.more = more).is_some()
+    }
+
     /// Your internet can't keep up with this many people.
     pub fn struggling(&mut self) {
         self.slow = true;
-        let n = self.mates().iter().filter(|u| !self.is_bot(u)).count();
+        let more = self.struggle();
         let t = self.toast(t!("Your internet is struggling"));
-        t.more = t!("Voices may cut out with {n} people.", n = n);
+        t.more = more;
         t.icon = Some("signal");
         t.until = None;
         t.button = Some((t!("Leave voice"), act(|a, _| a.leave())));

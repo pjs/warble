@@ -9,6 +9,7 @@
 
 mod door;
 mod lan;
+mod line;
 mod meet;
 mod names;
 mod net;
@@ -32,8 +33,8 @@ use rustls::crypto::CryptoProvider;
 /// The version of what devices say to each other. This build also speaks the one before, once there is one.
 pub const VERSION: u16 = 1;
 
-const LINK: &[u8] = b"warble/1";
-const DOOR: &[u8] = b"warble/door/1";
+const LINK: &[u8] = b"warble/2";
+const DOOR: &[u8] = b"warble/door/2";
 
 /// The most one message may take. The longest one is a whole list of members with all its changes, for a new device.
 pub const MESSAGE: usize = 32 << 20;

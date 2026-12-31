@@ -237,6 +237,8 @@ pub struct Update {
     pub checking: bool,
     /// The last check didn't work out, for example because there is no internet.
     pub failed: bool,
+    /// It hasn't found out yet whether there is a newer one.
+    pub unsure: bool,
     /// A friend who already has a newer one, and which.
     pub seen: Option<(String, String)>,
 }
@@ -465,9 +467,11 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
+        // A MacBook has no mouse with more buttons.
+        let (talk, room) = if cfg!(target_os = "macos") { ("Alt+T", "Alt+Shift+T") } else { ("Mouse 4", "Mouse 5") };
         let keys = [
-            ("Push to talk", "Mouse 4"),
-            ("Talk to the room", "Mouse 5"),
+            ("Push to talk", talk),
+            ("Talk to the room", room),
             ("Mute", "Ctrl+Shift+M"),
             ("Deafen", "Ctrl+Shift+D"),
             ("Share screen", "Ctrl+Shift+S"),
@@ -552,6 +556,8 @@ pub struct App {
     pub mic_blocked: bool,
     /// The system keeps Warble off the local network.
     pub lan_blocked: bool,
+    /// The system shows no notifications of Warble, because it was told so. Only a Mac says that.
+    pub notes_blocked: bool,
     /// You talk while you are muted.
     pub talking_muted: bool,
     /// Your internet can't keep up.
@@ -658,6 +664,8 @@ pub struct App {
     /// The safety number with each person.
     pub safety: HashMap<Id, String>,
     pub sources: Vec<Shareable>,
+    /// They are from the last time that someone looked at them.
+    pub sources_old: bool,
     /// This system can't share the sound of one app.
     pub no_stream_sound: bool,
     /// This desktop gives apps no shortcuts, so Warble's own commands stand in.
@@ -791,6 +799,7 @@ impl Default for App {
             mute_before: false,
             mic_blocked: false,
             lan_blocked: false,
+            notes_blocked: false,
             talking_muted: false,
             slow: false,
             missing: None,
@@ -858,6 +867,7 @@ impl Default for App {
             codes: HashMap::new(),
             safety: HashMap::new(),
             sources: Vec::new(),
+            sources_old: false,
             no_stream_sound: false,
             talk_commands: false,
             desk_keys: None,

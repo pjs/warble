@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use warble_crypto::{Hash, pack, random};
+use warble_crypto::{Hash, pack};
 use warble_net::{Here, MemberRelay, RelaySpec, Way};
 
 use crate::api::Event;
@@ -15,6 +15,8 @@ use crate::node::{Node, clock};
 use crate::wire::Wire;
 
 const LOOK: Duration = Duration::from_secs(5);
+/// How often to see whether the relay of a room is back.
+const BACK: Duration = Duration::from_secs(60);
 const DAY: i64 = 86_400_000;
 
 #[derive(Default)]
@@ -26,6 +28,10 @@ pub struct Ladder {
     looked: Option<Instant>,
     /// Which relays this device waits at now, and whether the public ones too.
     at: (Vec<RelaySpec>, bool),
+    /// Since when none of the relays that rooms have of their own let this device in.
+    shut: Option<Instant>,
+    /// Which ones those were, once the public relays stand in for them, and when they were last asked.
+    stand_in: Option<(Vec<RelaySpec>, Instant)>,
     /// Since when this device has had no link at all.
     alone: Option<Instant>,
 }
@@ -65,6 +71,9 @@ impl Node {
         {
             self.ladder.open = true;
             self.beat_soon();
+        }
+        if self.net.link(d).is_some_and(|l| l.is_relayed()) {
+            self.ladder.looked = None;
         }
         self.say_where(Some(d));
         self.say_seen(d);
@@ -167,17 +176,7 @@ impl Node {
     pub fn test_relay(&self, url: String) {
         let (net, out) = (self.net.clone(), self.out.clone());
         tokio::spawn(async move {
-            let mut works = false;
-            if let Ok(door) = net.open_door(random(), random(), &[RelaySpec { url, cert: None }], false, false).await {
-                for _ in 0..40 {
-                    works = door.is_at_relay();
-                    if works {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                door.close().await;
-            }
+            let works = net.answers(RelaySpec { url, cert: None }).await;
             let _ = out.send(Event::RelayWorks(works));
         });
     }
@@ -194,6 +193,7 @@ impl Node {
         self.ladder.looked = Some(Instant::now());
         self.run_relay();
         let want = self.where_to_wait();
+        self.look_for_own();
         if want != self.ladder.at {
             self.ladder.at = want.clone();
             let net = self.net.clone();
@@ -218,7 +218,7 @@ impl Node {
         // A few seconds, because the local network and the last known addresses are faster than any relay.
         let alone = self.ladder.alone.is_some_and(|t| t.elapsed() > Duration::from_secs(4));
         let mut specs: Vec<RelaySpec> = vec![];
-        let mut public = false;
+        let (mut public, mut spare) = (false, false);
         for (id, p) in &self.places {
             let list = p.room.list();
             let others = list.devices().filter(|(d, _)| **d != self.me.device && !self.is_beside(d)).count();
@@ -230,17 +230,66 @@ impl Node {
                 continue;
             }
             let own = self.relays_of(id);
-            public |= own.is_empty() && self.may_use_public(id);
+            let may = self.may_use_public(id);
+            public |= own.is_empty() && may;
+            spare |= !own.is_empty() && may;
             for r in own {
                 if !specs.contains(&r) {
                     specs.push(r);
                 }
             }
         }
+        public |= self.needs_public(spare, &specs);
         // Someone who is linked only over a relay needs it to stay.
         public |= self.ladder.at.1 && self.net.links().iter().any(warble_net::Link::is_relayed);
+        // Both wait there, whoever's turn it is, because it tells them their addresses outside. As long as one of the two
+        // doesn't know its own, they get no straight link.
+        for r in self.net.relays_in_use() {
+            if !specs.contains(&r) {
+                specs.push(r);
+            }
+        }
         specs.sort_by(|a, b| a.url.cmp(&b.url));
         (specs, public)
+    }
+
+    /// Whether the public relays have to stand in for those that rooms have of their own, because none of them has let this
+    /// device in for a while. Only rooms that allow the public ones count, which `spare` says.
+    fn needs_public(&mut self, spare: bool, own: &[RelaySpec]) -> bool {
+        let mut own = own.to_vec();
+        own.sort_by(|a, b| a.url.cmp(&b.url));
+        // Others are tried first again.
+        self.ladder.stand_in.take_if(|(was, _)| !spare || *was != own);
+        if self.ladder.stand_in.is_some() {
+            return true;
+        }
+        if !spare || self.net.is_at_relay() {
+            self.ladder.shut = None;
+            return false;
+        }
+        let now = Instant::now();
+        let since = *self.ladder.shut.get_or_insert(self.ladder.looked.unwrap_or(now));
+        if since.elapsed() < LOOK {
+            return false;
+        }
+        tracing::info!("no relay of a room answers, so the public ones stand in");
+        self.ladder.stand_in = Some((own, now));
+        true
+    }
+
+    /// Goes back to the relays of the rooms once one of them answers. Those that members run don't let in someone under
+    /// another name, but they are gone from the list soon after such a member is.
+    fn look_for_own(&mut self) {
+        let Some((own, asked)) = self.ladder.stand_in.as_mut().filter(|(_, t)| t.elapsed() >= BACK) else { return };
+        *asked = Instant::now();
+        for r in own.iter().filter(|r| r.cert.is_none()).cloned() {
+            let (net, jobs) = (self.net.clone(), self.jobs.clone());
+            tokio::spawn(async move {
+                if net.answers(r).await {
+                    jobs.run(|n| (n.ladder.stand_in, n.ladder.shut) = (None, None));
+                }
+            });
+        }
     }
 
     /// Every app works out the same order from the member list and the date, so nobody holds on to the job.

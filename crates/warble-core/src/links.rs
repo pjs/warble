@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::Single;
 use warble_crypto::{Hash, derive, pack, unpack};
 use warble_net::{Here, Lead};
+use warble_sync::members::invite_id;
 
 pub const PAGE: &str = "https://pjs.github.io/warble/";
 
@@ -40,9 +41,9 @@ pub fn answer_print(public: &[u8]) -> [u8; 32] {
 }
 
 impl RoomLink {
-    /// The name the room knows this invite by. It doesn't give the secret away.
-    pub fn id(secret: &[u8; 32]) -> [u8; 16] {
-        derive(secret, b"", "warble invite id")
+    /// What the room knows this invite by. It doesn't give the secret away.
+    pub fn id(secret: &[u8; 32]) -> Hash {
+        invite_id(Self::key(secret).public())
     }
 
     pub fn key(secret: &[u8; 32]) -> Single {
@@ -50,8 +51,8 @@ impl RoomLink {
     }
 
     /// The word at the doors of an invite. Everyone who may answer there knows it, also without the link.
-    pub fn word(id: &[u8; 16], answer: &[u8; 32]) -> [u8; 32] {
-        derive(&[&id[..], answer].concat(), b"", "warble word at an invite")
+    pub fn word(id: &Hash, answer: &[u8; 32]) -> [u8; 32] {
+        derive(&[&id.0[..], answer].concat(), b"", "warble word at an invite")
     }
 
     /// What leads to its doors, the inviter's first.

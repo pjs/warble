@@ -260,8 +260,8 @@ impl Node {
         let Some(list) = self.list(&own) else { return Ok(()) };
         let Some(m) = list.members.get(&self.me.id) else { return Ok(()) };
         if !m.devices.contains_key(&self.me.device) {
-            // It goes on with a new key, or it isn't on the list yet.
-            if self.new_key || !list.last.contains_key(&self.me.device) {
+            // It isn't on the list yet.
+            if !list.last.contains_key(&self.me.device) {
                 return Ok(());
             }
             if self.is_retired(&own) {
@@ -282,7 +282,7 @@ impl Node {
     pub fn bring_devices(&mut self, id: &Hash) {
         let Some(list) = self.list(id) else { return };
         let there = list.members.get(&self.me.id).map(|m| &m.devices);
-        let Some(there) = there.filter(|d| d.contains_key(&self.me.device) && !self.new_key) else { return };
+        let Some(there) = there.filter(|d| d.contains_key(&self.me.device) && !self.moved_on) else { return };
         for mut c in self.own_cards() {
             let d = c.what.id();
             if there.get(&d).is_some_and(|o| o.version >= c.what.version) {
@@ -300,13 +300,7 @@ impl Node {
         }
         // One that was taken off while nobody here knew of it.
         for d in there.keys() {
-            let Some((card, moved)) = self.off_in(&self.account.own, d).map(|(c, m)| (c.clone(), m)) else { continue };
-            // Its own word that it goes on with a new key only counts from itself, unless the card says so.
-            let card = match self.secrets() {
-                _ if !moved || card.what.made < 0 => card,
-                Ok(s) => Signed::new(&s.key(), Use::Device, DeviceGone { made: -self.now, ..card.what }),
-                Err(_) => continue,
-            };
+            let Some(card) = self.off_in(&self.account.own, d).map(|(c, _)| c.clone()) else { continue };
             let _ = self.act(id, Act::DeviceGone { card, last: None });
         }
     }
@@ -373,17 +367,23 @@ impl Node {
 
     /// Takes one of this person's devices off the list of a room, or makes sure that it never gets on it.
     pub fn take_off(&mut self, room: &Hash, card: Signed<DeviceGone>) -> Res {
-        let done = self.removed_in(room, &card.what.device).is_some();
+        let done = self.removed_in(room, &card.what.device()).is_some();
         let Some(p) = self.places.get(room).filter(|_| !done) else { return Ok(()) };
-        let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == card.what.device);
+        let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == card.what.device());
         self.act(room, Act::DeviceGone { card, last }).map(|_| ())
     }
 
     /// A device that this person removed in one room is removed everywhere, and first of all from their own list. After a
     /// recovery the new device has a list of its own that never had the lost one on it, so the rooms have to tell. Says
-    /// whether it was this device, which is signed out then.
+    /// whether it was this device, which is signed out then. So it is when this person went on as someone new, because it
+    /// may be the one that was stolen.
     pub fn heed_removals(&mut self, room: &Hash) -> Res<bool> {
-        let Some(p) = self.places.get(room) else { return Ok(false) };
+        let Some(p) = self.places.get(room).filter(|_| !self.moved_on) else { return Ok(false) };
+        if p.room.list().resets.contains_key(&self.me.id) {
+            self.tell(Event::TakenOff);
+            self.signed_out()?;
+            return Ok(true);
+        }
         let off: Vec<Hash> = p.room.list().off.keys().copied().collect();
         let own = self.account.own;
         for d in off {
@@ -414,6 +414,7 @@ impl Node {
             let who = p.with(&self.me.id);
             self.drop_files_of(p.room.n)?;
             p.room.forget(cx!(self))?;
+            self.store.unset(&crate::chat::lines(id))?;
             self.sent_rooms.remove(id);
             self.tell(Event::RoomGone(who.unwrap_or(*id)));
             self.dirty.peers = true;
