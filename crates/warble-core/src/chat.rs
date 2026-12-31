@@ -163,10 +163,7 @@ impl Node {
                 n.send_message(&room, text, re, l.into_iter().chain(long).collect())?;
                 Ok(rest)
             });
-            let rest = first.map_err(|e| {
-                n.tell(Event::Unsaid { chat, text: was });
-                e
-            });
+            let rest = first.inspect_err(|_| n.tell(Event::Unsaid { chat, text: was }));
             let all = rest.and_then(|l| {
                 l.chunks(FILES).try_for_each(|l| n.send_message(&room, String::new(), None, l.to_vec()).map(|_| ()))
             });
