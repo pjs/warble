@@ -31,6 +31,9 @@ enum Want {
     Talk(&'static str),
     /// Ends the Warble that is running.
     Quit,
+    /// Shows what another Warble has to say or ask before it has a window.
+    #[cfg(target_os = "linux")]
+    Ask(String, bool),
     /// Making and trying bots.
     Bot(Vec<String>),
     Version,
@@ -63,6 +66,8 @@ fn read(args: &[String]) -> Want {
                 };
             }
             "quit" => return Want::Quit,
+            #[cfg(target_os = "linux")]
+            "--say" | "--ask" => return Want::Ask(args.next().unwrap_or_default().to_owned(), a == "--ask"),
             // Everything after it belongs to it.
             "bot" => return Want::Bot(args.map(str::to_owned).collect()),
             "--quiet" => quiet = true,
@@ -160,11 +165,22 @@ impl Tries {
 }
 
 fn say(text: &str) {
+    #[cfg(target_os = "linux")]
+    if os::ask::ask(text, false).is_some() {
+        return;
+    }
+    // Where even this can't show a window, the reason is in the terminal at least.
+    eprintln!("{text}");
     rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_level(rfd::MessageLevel::Error).show();
 }
 
 /// Asks whether to start with nothing.
 fn fresh(why: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(yes) = os::ask::ask(why, true) {
+        return yes;
+    }
+    eprintln!("{why}");
     let yes = rfd::MessageDialog::new()
         .set_title(os::NAME)
         .set_description(why)
@@ -269,6 +285,8 @@ pub fn run(args: &[String]) -> i32 {
         }
         Want::Talk(what) => return tell_first(&dir, &format!("talk {what}")),
         Want::Quit => return tell_first(&dir, "quit"),
+        #[cfg(target_os = "linux")]
+        Want::Ask(text, question) => return os::ask::show(text, question),
         Want::Bot(args) => {
             let places =
                 cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir], called: "warble bot" };
@@ -419,6 +437,11 @@ mod tests {
             Want::Bot(["test", "--in", "dice", "--help"].map(str::to_owned).into())
         );
         assert_eq!(want("--version"), Want::Version);
+        #[cfg(target_os = "linux")]
+        for (flag, question) in [("--say", false), ("--ask", true)] {
+            let words = "Warble can’t start.";
+            assert_eq!(read(&[flag.to_owned(), words.to_owned()]), Want::Ask(words.into(), question));
+        }
     }
 
     #[test]
