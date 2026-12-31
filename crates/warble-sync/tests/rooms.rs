@@ -68,6 +68,8 @@ struct World {
     links: BTreeSet<(usize, usize)>,
     wire: VecDeque<(i64, usize, usize, Msg)>,
     sent: usize,
+    /// How many member changes were sent, however many went in one message.
+    changes: usize,
     /// Links are slow, each in its own way, which changes with this number.
     slow: usize,
     /// How many bytes a second leave each PC, as through a public relay, or 0 for as many as there are.
@@ -99,6 +101,7 @@ impl World {
             links: BTreeSet::new(),
             wire: VecDeque::new(),
             sent: 0,
+            changes: 0,
             slow: 0,
             rate: 0,
             busy: vec![],
@@ -142,6 +145,9 @@ impl World {
                             continue;
                         }
                         self.sent += 1;
+                        if let Msg::Changes(c) = &m {
+                            self.changes += c.len();
+                        }
                         // Everything crosses the wire as bytes, as it would for real.
                         let b = warble_crypto::pack(&m);
                         let mut m = warble_crypto::unpack(&b).unwrap();
@@ -2484,4 +2490,89 @@ fn signals_with_the_keys_of_someone_removed_do_not_count() {
     w.wire.push_front((w.now, late.1, late.2, late.3));
     w.run(1000);
     assert!(w.signals(0).is_empty());
+}
+
+/// Everyone hears that someone new is there from whoever let them in. Until then, what the newcomer has looks strange, but
+/// that is no reason to send them, or each other, everything there is.
+#[test]
+fn nobody_sends_the_whole_list_because_of_someone_new() {
+    let names = ["Ana", "Ben", "Cy", "Di", "Eli", "Flo", "Gus", "New"];
+    let mut w = World::room(&names[..7]);
+    w.pcs.push(Pc::new(names[7]));
+    w.run(15_000);
+    let before = w.changes;
+    w.join(7, 0);
+    // The line of whoever let them in is busy, so they meet the others first.
+    w.wire.iter_mut().filter(|m| m.1 == 0 && m.2 != 7).for_each(|m| m.0 += 300);
+    w.wire.make_contiguous().sort_by_key(|m| m.0);
+    for i in 1..7 {
+        w.connect(7, i);
+    }
+    w.run(1000);
+    w.agree(&(0..8).collect::<Vec<_>>());
+    w.run(20_000);
+    // The invite and the join, a few times each. Everything there is would be 14 changes for each of them.
+    assert!(w.changes - before <= 40, "{} changes", w.changes - before);
+}
+
+/// Two halves of a room have each changed something, so neither knows the latest changes of the other.
+#[test]
+fn halves_with_changes_of_their_own_tell_each_other() {
+    let mut w = World::room(&["Ana", "Ben", "Cy", "Di"]);
+    let who = w.id(1);
+    w.act(0, Act::Role { who, role: Role::Admin });
+    w.run(15_000);
+    for (a, b) in [(0, 1), (0, 3), (2, 1), (2, 3)] {
+        w.cut(a, b);
+    }
+    w.act(0, Act::Set(Setting::Name("Here".into())));
+    let who = w.id(3);
+    w.act(1, Act::Role { who, role: Role::Admin });
+    w.run(5000);
+    for (a, b) in [(0, 1), (0, 3), (2, 1), (2, 3)] {
+        w.connect(a, b);
+    }
+    w.run(30_000);
+    w.agree(&[0, 1, 2, 3]);
+}
+
+/// In a big room, everyone only says a hash of what is there. Whoever lacks something still gets it, soon and from someone.
+#[test]
+fn what_got_lost_in_a_big_room_comes_back() {
+    let names: Vec<&'static str> = (0..20).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names);
+    for i in 0..20 {
+        w.say(i, &format!("I am {i}"));
+        w.run(50);
+    }
+    w.run(40_000);
+    let calm = w.sent;
+    w.run(60_000);
+    // Twice in a minute, to everyone.
+    assert!(w.sent - calm <= 20 * 19 * 2 + 40, "{} messages", w.sent - calm);
+    w.say(3, "lost");
+    w.wire.retain(|m| m.2 != 5 && m.2 != 6);
+    for i in 0..19 {
+        w.cut(19, i);
+    }
+    w.run(35_000);
+    for i in 0..19 {
+        assert!(w.texts(i).contains(&"lost".into()), "{i}");
+        assert_eq!(w.texts(i).len(), 21, "{i}");
+    }
+    w.say(4, "while away");
+    w.run(1000);
+    for i in 0..19 {
+        w.connect(19, i);
+    }
+    w.run(1000);
+    assert_eq!(w.texts(19).len(), 22);
+    w.run(2000);
+    // Everyone still knows who is linked to whom, although they only say what changed.
+    for i in 0..20 {
+        for j in (0..20).filter(|j| *j != i) {
+            let d = w.pcs[j].me.device;
+            assert_eq!(w.pcs[i].room.as_ref().unwrap().between(&d).count(), 18, "{i} about {j}");
+        }
+    }
 }
