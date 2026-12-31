@@ -925,10 +925,6 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 }
 .choice:hover { background: color-mix(in srgb,var(--raise),var(--t1) 4%) }
 
-@container (max-width:900px) {
-    .head [data-mem] { display: none }
-}
-
 .calm *, .calm *::before, .calm *::after { animation: none!important; transition: none!important }
 
 @media (prefers-reduced-motion:reduce) {
@@ -2021,6 +2017,7 @@ button.word:hover { background: var(--h) }
 /* open over the chat, not beside it, so nothing in the chat moves */
 .wb.nar { --sbw: 52px }
 .nar .side, .nar .lead:not(.bare) { transition: width 240ms var(--ez),margin-right 240ms var(--ez) }
+.nar.glass:not(.rail) .side, .nar.glass:not(.rail) .lead:not(.bare) { background: var(--side) }
 .nar:not(.rail) .side {
     margin-right: -212px;
     z-index: 21;

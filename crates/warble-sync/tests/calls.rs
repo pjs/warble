@@ -3,7 +3,7 @@
 
 //! The keys of a call, between simulated PCs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warble_crypto::hybrid::{Key, Seed, Use};
 use warble_crypto::identity::Master;
@@ -22,8 +22,12 @@ struct World {
     until: Vec<i64>,
     pcs: Vec<Me>,
     list: List,
+    /// The list of those who don't know yet what changed in it.
+    behind: HashMap<usize, List>,
     calls: Vec<Option<Call>>,
     cut: BTreeSet<(usize, usize)>,
+    /// Those that stand still. The others only see that nothing comes from there.
+    hung: BTreeSet<usize>,
     /// How much longer everything takes from and to each one.
     slow: Vec<i64>,
     /// How many bytes everyone's line takes in a millisecond, and until when what they sent keeps it busy.
@@ -32,6 +36,9 @@ struct World {
     /// How many bytes went out.
     bytes: usize,
     wire: Vec<(i64, usize, usize, Hash, CallMsg)>,
+    /// The key that each one speaks with, and all that they have had.
+    speaks: Vec<Option<[u8; 32]>>,
+    knows: Vec<HashSet<[u8; 32]>>,
 }
 
 fn me() -> Me {
@@ -65,18 +72,22 @@ impl World {
             until: vec![0; n],
             pcs,
             list,
+            behind: HashMap::new(),
             calls: (0..n).map(|_| None).collect(),
             cut: BTreeSet::new(),
+            hung: BTreeSet::new(),
             slow: vec![0; n],
             rate: None,
             busy: vec![0; n],
             bytes: 0,
             wire: vec![],
+            speaks: vec![None; n],
+            knows: vec![HashSet::new(); n],
         }
     }
 
     fn cx(&self, i: usize) -> CallCx<'_> {
-        CallCx { me: &self.pcs[i], list: &self.list, now: self.now + self.off[i] }
+        CallCx { me: &self.pcs[i], list: self.behind.get(&i).unwrap_or(&self.list), now: self.now + self.off[i] }
     }
 
     fn start(&mut self, i: usize) {
@@ -128,7 +139,7 @@ impl World {
                 std::mem::take(&mut self.wire).into_iter().partition(|m| m.0 <= self.now);
             self.wire = later;
             for (_, from, to, id, m) in now {
-                if self.cut.contains(&(from.min(to), from.max(to))) {
+                if self.cut.contains(&(from.min(to), from.max(to))) || self.hung.contains(&to) {
                     continue;
                 }
                 if let Some(mut c) = self.calls[to].take() {
@@ -138,13 +149,20 @@ impl World {
                     self.calls[to] = Some(c);
                 }
             }
-            for i in 0..self.pcs.len() {
+            for i in (0..self.pcs.len()).filter(|i| !self.hung.contains(i)).collect::<Vec<_>>() {
                 let Some(mut c) = self.calls[i].take() else { continue };
                 if self.rate.is_some() {
                     c.set_late(HashMap::new(), self.pcs.iter().map(|p| p.device).collect());
                 }
                 c.tick(self.cx(i)).unwrap();
                 for o in c.take() {
+                    let key = c.media().map(|m| *m.1.key);
+                    if let (CallOut::Keys { .. }, Some(k)) = (&o, key) {
+                        self.knows[i].insert(k);
+                    }
+                    if matches!(o, CallOut::Speak | CallOut::Keys { wait: false, .. }) {
+                        self.speaks[i] = key;
+                    }
                     let (to, m) = match o {
                         CallOut::Send(to, m) => (to.map(|d| vec![d]), m),
                         CallOut::Share(to, m) => (Some(to), m),
@@ -597,6 +615,51 @@ fn a_clock_that_is_set_back_puts_nobody_out() {
     }
 }
 
+/// The clock of a PC was behind and is put right while it is in a call.
+#[test]
+fn a_clock_that_is_set_forward_puts_nobody_out() {
+    for step in [2000, 8000, 20_000, 3_600_000, 86_400_000] {
+        let mut w = World::new(3);
+        w.start(0);
+        w.join(1, 0);
+        w.join(2, 0);
+        w.run(20_000);
+        w.agree(&[0, 1, 2]);
+        let key = |w: &World| w.calls[0].as_ref().unwrap().media().unwrap().1.key;
+        let before = key(&w);
+        w.off[2] += step;
+        for _ in 0..600 {
+            w.run(100);
+            w.agree(&[0, 1, 2]);
+        }
+        assert_eq!(key(&w), before, "{step}");
+        w.leave(2);
+        w.run(2000);
+        w.join(2, 0);
+        w.run(2500);
+        w.agree(&[0, 1, 2]);
+    }
+}
+
+/// A PC sleeps for a while in a call. The others go on without it, and it comes back in by itself.
+#[test]
+fn someone_who_slept_comes_back() {
+    for long in [4000, 15_000, 600_000] {
+        for who in [0, 2] {
+            let mut w = World::new(3);
+            w.start(0);
+            w.join(1, 0);
+            w.join(2, 0);
+            w.run(20_000);
+            let call = w.calls[who].take();
+            w.run(long);
+            w.calls[who] = call;
+            let took = w.time_to_agree(&[0, 1, 2]);
+            assert!(took < 6000, "{who} after {long} ms: {took} ms");
+        }
+    }
+}
+
 /// The same, but then they leave and come back. The others must not take that for a question from before.
 #[test]
 fn back_in_after_the_clock_was_set_back() {
@@ -625,8 +688,7 @@ fn back_in_after_the_clock_was_set_back() {
 }
 
 /// Mallory is in the room but not in the call, and says all the time that someone is about to change the keys.
-#[test]
-fn nobody_keeps_someone_in_who_was_removed() {
+fn with_mallory(goes: impl Fn(&mut World)) {
     let mut w = World::new(5);
     w.start(0);
     w.run(100);
@@ -637,9 +699,7 @@ fn nobody_keeps_someone_in_who_was_removed() {
     w.run(10_000);
     w.agree(&[0, 1, 2, 3]);
     let mallory = w.pcs[4].device;
-    let id = w.pcs[3].id;
-    w.list.members.remove(&id);
-    for n in 0..10u64 {
+    for n in 0..11u64 {
         for i in 0..3 {
             let mut c = w.calls[i].take().unwrap();
             for count in 0..12 {
@@ -649,7 +709,166 @@ fn nobody_keeps_someone_in_who_was_removed() {
             }
             w.calls[i] = Some(c);
         }
+        if n == 0 {
+            goes(&mut w);
+        }
         w.run(200);
     }
     w.agree(&[0, 1, 2]);
+}
+
+#[test]
+fn nobody_keeps_someone_in_who_was_removed() {
+    with_mallory(|w| {
+        let id = w.pcs[3].id;
+        w.list.members.remove(&id);
+    });
+}
+
+#[test]
+fn nobody_keeps_someone_in_who_said_goodbye() {
+    with_mallory(|w| w.leave(3));
+}
+
+/// To someone who has no keys yet, a voice is only noise that keeps the keys from getting there.
+#[test]
+fn everyone_knows_who_waits_for_the_keys() {
+    let mut w = World::new(5);
+    w.rate = Some(60);
+    w.start(0);
+    w.join(1, 0);
+    w.join(2, 0);
+    w.time_to_agree(&[0, 1, 2]);
+    w.join(3, 0);
+    w.join(4, 1);
+    let mut waited = 0;
+    for _ in 0..500 {
+        w.run(20);
+        for new in [3, 4] {
+            let (d, has) = (w.pcs[new].device, w.calls[new].as_ref().unwrap().is_in());
+            for c in w.calls[..3].iter().flatten().filter(|c| c.who().contains(&d)) {
+                assert!(has || c.is_coming(&d), "a voice goes to someone without keys at {}", w.now);
+                waited += i32::from(!has);
+            }
+        }
+    }
+    assert!(waited > 0);
+    w.agree(&[0, 1, 2, 3, 4]);
+    for c in w.calls.iter().flatten() {
+        assert!(w.pcs.iter().all(|p| !c.is_coming(&p.device)));
+    }
+}
+
+/// Someone comes back over a line that is nearly full of voices, or two do, one soon after the other. The keys get around
+/// slowly then, and until everyone has them, the others go on hearing each other with those from before.
+#[test]
+fn nobody_is_lost_while_someone_comes_in() {
+    // Warble gives the keys 30 bytes a millisecond over such a line.
+    for (rate, ways) in [(30, 4), (22, 2), (15, 1)] {
+        for two in [None, Some(3000), Some(500), Some(6000)].into_iter().take(ways) {
+            let n = 6;
+            let mut w = World::new(n);
+            w.rate = Some(rate);
+            w.slow = vec![150; n];
+            w.start(0);
+            for i in 1..n {
+                w.join(i, 0);
+                w.run(700);
+            }
+            w.run(50_000);
+            w.agree(&[0, 1, 2, 3, 4, 5]);
+            w.leave(5);
+            w.leave(4);
+            w.run(30_000);
+            w.agree(&[0, 1, 2, 3]);
+            let start = w.now;
+            w.join(4, 0);
+            let (mut all, old) = (None, w.speaks[0]);
+            while w.now - start < 40_000 {
+                if two.is_some_and(|t| w.now - start == t) {
+                    w.join(5, 0);
+                }
+                w.run(20);
+                for i in 0..4 {
+                    for j in (0..4).filter(|j| *j != i) {
+                        let k = w.speaks[j].unwrap();
+                        assert!(w.knows[i].contains(&k), "{i} lost {j} after {} ms, {rate}, {two:?}", w.now - start);
+                    }
+                }
+                if all.is_none() && w.speaks[..4].iter().all(|k| *k != old) {
+                    all = Some(w.now - start);
+                }
+            }
+            println!("at {rate} bytes a millisecond and {two:?}: the new keys count after {all:?} ms");
+            assert!(all.is_some_and(|t| t < 25_000));
+            w.agree(if two.is_some() { &[0, 1, 2, 3, 4, 5] } else { &[0, 1, 2, 3, 4] });
+        }
+    }
+}
+
+/// One of them hangs, someone else is removed from the room, and not everyone knows that at once. All of it goes over a
+/// line that is nearly full of voices. The others mustn't lose each other for long.
+#[test]
+fn two_drop_out_over_a_full_line() {
+    let n = 5;
+    for after in [0, 2000, 10_000, 11_500] {
+        let mut w = World::new(n);
+        w.rate = Some(15);
+        w.slow = vec![300; n];
+        w.start(0);
+        for i in 1..n {
+            w.join(i, 0);
+            w.run(700);
+        }
+        w.run(40_000);
+        w.agree(&[0, 1, 2, 3, 4]);
+        w.hung.insert(0);
+        w.run(after);
+        w.behind = (0..n).map(|i| (i, w.list.clone())).collect();
+        let removed = w.pcs[4].id;
+        w.list.members.remove(&removed);
+        let rest = [1, 2, 3];
+        let (start, mut lost, mut last) = (w.now, 0, 0);
+        while w.now - start < 30_000 {
+            for (k, i) in rest.iter().enumerate() {
+                if w.now - start >= 1500 * k as i64 {
+                    w.behind.remove(i);
+                }
+            }
+            w.run(20);
+            let hears = |i: usize, j: usize| w.speaks[j].is_some_and(|k| w.knows[i].contains(&k));
+            if rest.iter().any(|i| rest.iter().any(|j| i != j && !hears(*i, *j))) {
+                lost += 20;
+            }
+            if w.apart(&rest).is_some() {
+                last = w.now - start;
+            }
+        }
+        println!("removed {after} ms after the other hung: {lost} ms without someone, at rest after {last} ms");
+        assert!(lost < 8000 && last < 20_000, "removed after {after} ms: {lost} ms lost, at rest after {last} ms");
+    }
+}
+
+/// The last one in the chain gets every change late. That is no reason to ask the others to be let in again, which would
+/// change the keys once more, and so on without an end.
+#[test]
+fn many_on_a_full_line_come_to_rest() {
+    let mut w = World::new(7);
+    w.rate = Some(30);
+    w.slow = vec![150; 7];
+    w.start(0);
+    for i in 1..7 {
+        w.join(i, 0);
+        w.run(700);
+    }
+    while w.apart(&[0, 1, 2, 3, 4, 5, 6]).is_some() && w.now < 60_000 {
+        w.run(20);
+    }
+    println!("seven are together after {} ms", w.now);
+    // Someone who asked twice may come in anew once more.
+    w.run(20_000);
+    let keys = w.speaks.clone();
+    w.run(30_000);
+    w.agree(&[0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(w.speaks, keys, "the keys changed for no reason");
 }

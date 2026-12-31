@@ -770,6 +770,18 @@ impl<S> Ui<S> {
 
     // ---- finding things ----
 
+    /// The part of an element that can be seen. If it was scrolled away, it is a thin line at the edge there, so that it
+    /// doesn't lie over what is next to the list.
+    pub(crate) fn in_sight(&self, i: usize) -> Rect {
+        let (r, c) = (self.tree.nodes[i].rect, self.clip(i));
+        let within = |from: f32, to: f32, low: f32, high: f32| {
+            let from = from.clamp(low, (high - 1.0).max(low));
+            (from, to.clamp(from + 1.0, high.max(from + 1.0)) - from)
+        };
+        let ((x, w), (y, h)) = (within(r.x, r.right(), c.x, c.right()), within(r.y, r.bottom(), c.y, c.bottom()));
+        Rect::new(x, y, w, h)
+    }
+
     /// The part of the window an element can be seen in.
     fn clip(&self, i: usize) -> Rect {
         let mut r = Rect::new(0.0, 0.0, self.size.0, self.size.1);
@@ -1033,7 +1045,12 @@ impl<S> Ui<S> {
                 }
             }
             Ask::Type(t) => self.type_text(&t, state, now),
-            Ask::Press(p) => self.event(Event::Press(p), state, now),
+            Ask::Press(p) => {
+                // It stands for a line in a menu. Nobody holds these keys, so nobody lets them go.
+                let held = self.mods;
+                self.event(Event::Press(p), state, now);
+                self.mods = held;
+            }
             Ask::ScrollTo(id) => {
                 self.scroll_to(&id, true);
             }

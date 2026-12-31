@@ -167,10 +167,12 @@ impl App {
             self.full = None;
         } else if self.dlg.is_some() {
             if matches!(self.dlg, Some(crate::dialog::Dlg::Lock { .. })) { self.back_from_lock(c) } else { self.shut() }
-        } else if self.edit.is_some() || self.form.is_some() || self.chat(&id).is_some_and(|c| c.reply.is_some()) {
-            self.edit = None;
+        } else if self.view == View::App
+            && (self.form.is_some() || self.chat(&id).is_some_and(|c| c.edit.is_some() || c.reply.is_some()))
+        {
             self.form = None;
-            self.chat_mut(&id).reply = None;
+            let conv = self.chat_mut(&id);
+            (conv.edit, conv.reply) = (None, None);
             c.focus("composer");
         } else if self.wide {
             self.wide = false;

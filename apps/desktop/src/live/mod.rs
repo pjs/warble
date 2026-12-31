@@ -229,6 +229,9 @@ impl App {
             core: Some(Rc::new(move |c| list.borrow_mut().push(c))),
             rail: kept.rail,
             mirror: kept.mirror,
+            mute: kept.mute,
+            deaf: kept.deaf,
+            mute_before: kept.mute,
             system: os::name(),
             bots_folder: os::nice(&os::bots_folder(&kept)),
             admin: os::is_admin(),
@@ -402,6 +405,7 @@ impl Live {
         k.rail = a.rail && !a.narrow;
         k.panel = a.panel_width;
         k.mirror = a.mirror;
+        (k.mute, k.deaf) = (a.mute, a.deaf);
         k.often.clone_from(&a.often);
         k.save(&self.dir);
     }
@@ -415,6 +419,7 @@ impl Live {
             a.save_typed();
             changed = true;
         }
+        changed |= a.check_typed();
         loop {
             let todo = std::mem::take(&mut *self.todo.borrow_mut());
             if todo.is_empty() && a.choose.is_empty() && a.wishes.is_empty() {
@@ -448,6 +453,8 @@ impl Live {
         self.end_tube(a);
         c.asks.append(&mut a.asks);
         changed |= self.compare(a);
+        let giving = self.core.media().is_giving();
+        changed |= std::mem::replace(&mut a.giving, giving) != giving;
         self.check_spelling(a);
         changed |= self.listen(a);
         if a.now >= self.sources_at {
@@ -485,8 +492,9 @@ impl Live {
             self.kept.last = a.cur.to_string();
             self.kept.dirty = true;
         }
-        let seen = (a.rail && !a.narrow, a.panel_width, a.mirror);
-        if seen != (self.kept.rail, self.kept.panel, self.kept.mirror) || a.often != self.kept.often {
+        let seen = (a.rail && !a.narrow, a.panel_width, a.mirror, a.mute, a.deaf);
+        let k = &self.kept;
+        if seen != (k.rail, k.panel, k.mirror, k.mute, k.deaf) || a.often != k.often {
             self.kept.dirty = true;
         }
         if self.kept.dirty && a.now >= self.keep_at {
@@ -498,6 +506,7 @@ impl Live {
             a.toasts.iter().filter_map(|t| t.until).fold(f64::INFINITY, f64::min),
             a.hit.as_ref().map_or(f64::INFINITY, |h| h.1),
             a.typed.as_ref().and_then(|t| t.save).unwrap_or(f64::INFINITY),
+            a.typed.as_ref().and_then(|t| t.saved).map(|t| t + 1.0).filter(|t| *t > a.now).unwrap_or(f64::INFINITY),
             a.now + (60_000 - a.clock.rem_euclid(60_000)) as f64 / 1000.0 + 0.05,
             if self.kept.dirty { self.keep_at } else { f64::INFINITY },
             self.next_beat(a),

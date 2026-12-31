@@ -157,7 +157,11 @@ impl Live {
                 }
             }
             Event::Told(t) => self.on_told(a, &t),
-            Event::Untold(l) => self.system.unsay(&l.iter().map(Hash::hex).collect::<Vec<_>>()),
+            Event::Untold(l) => {
+                let gone: Vec<_> = l.iter().map(Hash::hex).collect();
+                self.system.unsay(&gone);
+                a.on_gone(&gone);
+            }
             Event::Retold { msg, text } => {
                 if a.prefs.show_text {
                     self.system.say_anew(&msg.hex(), crate::format::plain(&text));

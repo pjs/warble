@@ -21,6 +21,8 @@ pub mod jitter;
 #[cfg(feature = "devices")]
 mod mic;
 mod mix;
+#[cfg(feature = "devices")]
+mod near;
 mod send;
 #[cfg(feature = "devices")]
 mod sounds;

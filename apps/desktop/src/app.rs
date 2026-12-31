@@ -383,6 +383,8 @@ pub struct Typed {
     pub text: String,
     /// When to save it, unless you type on.
     pub save: Option<f64>,
+    /// When it was saved. If it is called something else a moment later, someone else had the last word.
+    pub saved: Option<f64>,
 }
 
 /// A short message in the corner.
@@ -562,6 +564,8 @@ pub struct App {
     pub talking_muted: bool,
     /// Your internet can't keep up.
     pub slow: bool,
+    /// Someone gets a file from you right now.
+    pub giving: bool,
     /// The only other one in voice, once they are out of reach.
     pub missing: Option<Id>,
     pub share: Option<Share>,
@@ -616,8 +620,6 @@ pub struct App {
     pub asks: Vec<Ask>,
 
     pub dlg: Option<Dlg>,
-    /// The message you are changing, and its text.
-    pub edit: Option<(Id, String)>,
     /// Where a chat goes once that is loaded: to one message, or to its end.
     pub seek: Option<(Id, Option<Id>)>,
     /// A message that was jumped to, and until when it is lit.
@@ -802,6 +804,7 @@ impl Default for App {
             notes_blocked: false,
             talking_muted: false,
             slow: false,
+            giving: false,
             missing: None,
             share: None,
             token: None,
@@ -839,7 +842,6 @@ impl Default for App {
             code_later: false,
             asks: Vec::new(),
             dlg: None,
-            edit: None,
             seek: None,
             hit: None,
             hover: None,
@@ -1232,7 +1234,7 @@ impl App {
         if *id != self.cur {
             (self.shown, self.seek) = (SHOWN, None);
             // Whoever comes back to the chat that is left here wants to see its end, not where a jump had led.
-            if self.chat(&self.cur).is_some_and(|c| c.later) {
+            if self.chat(&self.cur).is_some_and(|c| c.later || c.msgs.len() > SHOWN) {
                 self.send(Cmd::Newest(self.cur.clone()));
             }
         }
@@ -1240,7 +1242,6 @@ impl App {
         self.newest(id);
         self.wide = false;
         self.menu = None;
-        self.edit = None;
         self.form = None;
         self.request = None;
         if let Some(c) = self.chats.get_mut(id) {

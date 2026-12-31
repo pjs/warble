@@ -260,6 +260,10 @@ struct Pane<P> {
     typing: bool,
     /// Where the system was told that the caret is, for the window of an input method.
     caret: Option<[f32; 4]>,
+    /// It has to hear of that again, although nothing changed.
+    nudge: bool,
+    /// Whether an input method is at a word that isn't done.
+    composes: bool,
     /// The window's list of what is on it is behind.
     untold: bool,
     /// When it has come to rest after it was moved or resized.
@@ -1025,6 +1029,8 @@ impl<P: Program> Runner<P> {
             shown: false,
             typing: false,
             caret: None,
+            nudge: false,
+            composes: false,
             untold: true,
             rests: None,
             rescaled: false,
@@ -1328,7 +1334,12 @@ impl<P: Program> Runner<P> {
             p.caret = Some(c);
             // X11 only gets to know a point, and the list of words opens right below it.
             let top = if is_x11(&p.window) { c[1] + c[3] } else { c[1] };
-            p.window.set_ime_cursor_area(LogicalPosition::new(c[0], top), LogicalSize::new(c[2], c[3]));
+            let size = LogicalSize::new(c[2], c[3]);
+            if std::mem::take(&mut p.nudge) {
+                // The same place twice in a row isn't passed on.
+                p.window.set_ime_cursor_area(LogicalPosition::new(c[0] + 2.0, top), size);
+            }
+            p.window.set_ime_cursor_area(LogicalPosition::new(c[0], top), size);
         }
         if p.ui.cursor != p.cursor {
             p.cursor = p.ui.cursor;
@@ -1754,7 +1765,15 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             // What an input method still says about a word that was finished without it.
             WindowEvent::Ime(Ime::Commit(_) | Ime::Preedit(..)) if !p.typing => {}
             WindowEvent::Ime(Ime::Commit(t)) => self.input(&name, Event::Text(t)),
-            WindowEvent::Ime(Ime::Preedit(t, _)) => self.input(&name, Event::Pending(t)),
+            WindowEvent::Ime(Ime::Preedit(t, _)) => {
+                if t.is_empty() {
+                    p.composes = false;
+                } else if !std::mem::replace(&mut p.composes, true) && is_x11(&p.window) {
+                    // Until here the input method may not have known that this field has the focus, and so not where it is.
+                    (p.caret, p.nudge) = (None, true);
+                }
+                self.input(&name, Event::Pending(t));
+            }
             WindowEvent::HoveredFile(f) => {
                 p.files.push(f);
                 let files = p.files.clone();

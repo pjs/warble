@@ -17,7 +17,7 @@ pub enum Fail {
     Lost,
 }
 
-const FILE: &str = "database.key";
+pub const FILE: &str = "database.key";
 
 /// Gets the key, or makes one when nothing is here yet.
 pub fn key(dir: &Path) -> Result<Zeroizing<[u8; 32]>, Fail> {

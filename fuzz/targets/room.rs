@@ -51,12 +51,12 @@ fuzz_target!(|b: &[u8]| {
             (*p, *rooms) = (pc(), 1);
         }
         let mut now = START;
-        let mut room = Room::create(Cx { store: &p.store, me: &p.me, now }, Kind::Room).unwrap();
+        let mut room = Room::create(Cx { store: &p.store, me: &p.me, now, tick: now }, Kind::Room).unwrap();
         let other = Hash::of("another device", &[]);
-        room.link_up(Cx { store: &p.store, me: &p.me, now }, other);
+        room.link_up(Cx { store: &p.store, me: &p.me, now, tick: now }, other);
         for (own, m) in list {
             now += 1000;
-            let cx = Cx { store: &p.store, me: &p.me, now };
+            let cx = Cx { store: &p.store, me: &p.me, now, tick: now };
             let _ = room.receive(cx, if own { p.me.device } else { other }, m);
             let _ = room.tick(cx);
             room.take();

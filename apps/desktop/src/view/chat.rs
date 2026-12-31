@@ -471,7 +471,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
     let re = m.re.as_ref().and_then(|r| conv.msg(r));
     let to_me = !me && (a.names_me(chat, &m.text) || re.is_some_and(|r| &*r.who == ME));
     let name = |u: &str| room.as_ref().map_or_else(|| a.name(u), |r| a.name_in(u, r));
-    let editing = a.edit.as_ref().filter(|(i, _)| *i == m.id).map(|(_, t)| t);
+    let editing = conv.edit.as_ref().filter(|(i, _)| *i == m.id).map(|(_, t)| t);
     let person = |u: &Id| {
         let (u, r) = (u.clone(), room.clone());
         move |a: &mut App, c: &mut Cx| open_person(a, c, &u, r.as_ref(), Open::default())
@@ -720,7 +720,8 @@ fn edit_box(a: &App, text: &str, chat: &Id) -> El<App> {
                 .field(|f| f.ink = marks)
                 .menu(move |a, c| box_menu(a, c, "edit", &t2))
                 .on(On::Input, |a, c| {
-                    if let Some((_, t)) = &mut a.edit {
+                    let chat = a.cur.clone();
+                    if let Some((_, t)) = &mut a.chat_mut(&chat).edit {
                         t.clone_from(&c.text);
                     }
                 })
@@ -1024,6 +1025,10 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
 
 // ---- the whole chat ----
 
+/// How much there can be above the end of a chat before the oldest of it goes again. It is far more than any window shows,
+/// so what is left always fills it.
+const FULL: f32 = 5000.0;
+
 /// How far apart two messages can be and still belong together, in milliseconds.
 const APART: i64 = 7 * 60_000;
 
@@ -1132,7 +1137,7 @@ pub fn chat(a: &App) -> El<App> {
         };
         div("sys").key("reads").kid(span("gi").kid(ic("eye", 18.0))).kid(span("f1").kids(words))
     });
-    let c2 = id.clone();
+    let (c2, c3) = (id.clone(), id.clone());
     let list = div("msgs sc")
         .key(format!("msgs {id}"))
         .attr("id", "messages")
@@ -1146,7 +1151,14 @@ pub fn chat(a: &App) -> El<App> {
                 a.newer(&c2);
             }
         })
-        .on(On::End, |a, c| a.far = if c.scroll.y > warble_ui::ui::NEAR { a.far.max(1) } else { 0 })
+        .on(On::End, move |a, c| {
+            let near = c.scroll.y <= warble_ui::ui::NEAR;
+            a.far = if near { 0 } else { a.far.max(1) };
+            // Everything that is loaded costs time with every letter that someone types.
+            if near && c.scroll.x > FULL && a.chat(&c3).is_some_and(|c| !c.later && c.edit.is_none()) {
+                a.newest(&c3);
+            }
+        })
         .kid(
             div("in3")
                 .role("log")
