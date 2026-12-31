@@ -429,12 +429,12 @@ impl Node {
         let runs = self.runs(room, &self.me.id);
         let Some(p) = self.places.get_mut(room) else { return };
         let said = op.link.said();
-        if op.shows - said < 5000 {
+        if op.shows - said < LATE {
             p.flood.remove(who);
             return;
         }
-        let since = *p.flood.entry(*who).or_insert(said);
-        if said - since > 600_000 && runs && *who != self.me.id {
+        let long = p.flood.entry(*who).or_insert(Flood { since: said, count: 0 }).goes_on(said);
+        if long && runs && *who != self.me.id {
             p.flooder = Some(*who);
         }
     }
@@ -912,6 +912,25 @@ pub fn blank(id: Hash, who: Hash, at: i64) -> MsgView {
     }
 }
 
+/// Whatever shows this much later than it was said was held back.
+const LATE: i64 = 5000;
+
+/// Someone who says more than can show.
+pub struct Flood {
+    since: i64,
+    count: i64,
+}
+
+impl Flood {
+    /// Counts one more message, and says whether this has gone on for ten minutes. After a clock that was ahead, a few
+    /// messages show late as well, but whoever floods a room says something every second or so.
+    fn goes_on(&mut self, said: i64) -> bool {
+        self.count += 1;
+        let long = said - self.since;
+        long > 600_000 && self.count * 2000 > long
+    }
+}
+
 /// Where the line for a change of the member list goes. After someone's clock was ahead, messages are dated later than they
 /// were said, for a day at most. The line comes after those that were there before it.
 fn line_at(time: i64, said: i64, ahead: &[(i64, i64)]) -> i64 {
@@ -920,7 +939,32 @@ fn line_at(time: i64, said: i64, ahead: &[(i64, i64)]) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use warble_sync::log::Pace;
+
     use super::*;
+
+    #[test]
+    fn a_wrong_clock_is_no_flood() {
+        // It all comes in at once, long after it was said.
+        let floods = |said: &[i64]| {
+            let (mut pace, mut flood) = (Pace::default(), None);
+            said.iter().any(|at| {
+                if pace.show(*at) - at < LATE {
+                    flood = None;
+                    return false;
+                }
+                flood.get_or_insert(Flood { since: *at, count: 0 }).goes_on(*at)
+            })
+        };
+        let start = 1_800_000_000_000;
+        // One message is dated half an hour ahead, and the next ones are right again.
+        let mut said = vec![start, start + 30 * 60_000];
+        said.extend((1..8).map(|i| start + i * 110_000));
+        assert!(!floods(&said));
+        let many = |every: i64| (0..12 * 60_000 / every).map(|i| start + i * every).collect::<Vec<_>>();
+        assert!(!floods(&many(1500)));
+        assert!(floods(&many(300)));
+    }
 
     #[test]
     fn lines_stay_where_they_were_said() {

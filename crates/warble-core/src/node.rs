@@ -22,6 +22,7 @@ use warble_sync::store::Store;
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, PersonView, RoomView, Talker};
 use crate::calls::{Calls, Offer};
+use crate::chat::Flood;
 use crate::doors::Doors;
 use crate::files::Files;
 use crate::ladder::Ladder;
@@ -87,8 +88,8 @@ pub struct Place {
     pub late: Option<(u32, Vec<Hash>, Hash)>,
     /// How many member changes were looked at.
     pub events: usize,
-    /// When each person sent things lately, for telling the admins about a flood.
-    pub flood: HashMap<Hash, i64>,
+    /// Who has been slowed down lately, for telling the admins about a flood.
+    pub flood: HashMap<Hash, Flood>,
     pub flooder: Option<Hash>,
     /// Who still has to be told what the room's name and picture of this person are.
     pub greeted: bool,
