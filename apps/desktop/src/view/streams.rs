@@ -562,7 +562,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
     });
     let bar = div("tb")
         .on(On::Down, |_, c| c.ask(if c.clicks == 2 { Ask::Maximize } else { Ask::MoveWindow }))
-        .kid(if mac { div("lights").css("width:58px") } else { app_icon(20.0) })
+        .kid(if mac { div("lights").attr("id", "window-buttons").css("width:58px") } else { app_icon(20.0) })
         .kid(span("el").kid(title))
         .kid(span("sm").css("opacity:.6").kid(if n == 1 { t!("1 stream") } else { t!("{n} streams", n = n) }))
         .kid(span("f1"))

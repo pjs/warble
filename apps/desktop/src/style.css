@@ -959,8 +959,10 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .lights button:nth-child(2) { background: #febc2e }
 .lights button:nth-child(3) { background: #28c840 }
 .lights:hover button { color: rgba(0,0,0,.55) }
+/* in full screen they come down with the menu bar, on top of everything */
+.full-screen .lights { display: none }
 .os-mac .lead.bare { padding-left: 10px }
-.os-mac.rail .lead {
+.os-mac.rail:not(.full-screen) .lead {
     width: 121px;
     justify-content: flex-start;
     padding: 0 0 0 10px;

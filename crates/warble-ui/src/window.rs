@@ -364,7 +364,32 @@ impl Blur {
     }
 }
 
-/// Makes the system's bar at the top as tall as Warble's own, so that its three buttons stand in the middle.
+/// Moves the system's three buttons to the height that Warble's own bar keeps for them, which counts from the top of the
+/// window. The system puts them back whenever it lays out its bar, such as when the window changes its size.
+#[cfg(target_os = "macos")]
+fn level_buttons(w: &Window, middle: f64) {
+    use objc2_app_kit::NSWindowButton;
+    let Ok(h) = w.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
+    // SAFETY: the view lives as long as its window, which is borrowed here.
+    let view = unsafe { h.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    // In full screen they belong to a bar that comes down from the top.
+    let Some(n) = view.window().filter(|_| w.fullscreen().is_none()) else { return };
+    for b in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+        let Some(b) = n.standardWindowButton(b) else { continue };
+        // SAFETY: it is only used here, while the window has it.
+        let Some(over) = (unsafe { b.superview() }) else { continue };
+        let at = b.convertRect_toView(b.bounds(), None);
+        let down = middle - (n.frame().size.height - at.origin.y - at.size.height / 2.0);
+        if down.abs() >= 0.5 {
+            let mut to = b.frame().origin;
+            to.y += if over.isFlipped() { down } else { -down };
+            b.setFrameOrigin(to);
+        }
+    }
+}
+
+/// Makes the system's bar at the top about as tall as Warble's own, so that its three buttons have room there.
 #[cfg(target_os = "macos")]
 fn tall_bar(w: &Window) {
     use objc2::MainThreadMarker;
@@ -1276,6 +1301,10 @@ impl<P: Program> Runner<P> {
         }
         p.scene = Scene::new(scale);
         let holes = p.ui.draw(&mut p.scene, now);
+        #[cfg(target_os = "macos")]
+        if let Some(r) = p.ui.place_of("window-buttons") {
+            level_buttons(&p.window, f64::from((r.y + r.h / 2.0) * zoom));
+        }
         use wgpu::CurrentSurfaceTexture as Got;
         let frame = match on.get_current_texture() {
             Got::Success(f) | Got::Suboptimal(f) => f,
