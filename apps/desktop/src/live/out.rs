@@ -241,11 +241,11 @@ impl Live {
                 self.send(Do::StopJoining);
             }
             Cmd::LeaveRoom { room, delete } => {
-                self.going.extend(h(&room).filter(|_| delete));
+                self.going.extend(h(&room).filter(|_| delete).map(|r| (r, Instant::now())));
                 self.on(h(&room), |room| Do::LeaveRoom { room, delete });
             }
             Cmd::DeleteRoom(r) => {
-                self.going.extend(h(&r));
+                self.going.extend(h(&r).map(|r| (r, Instant::now())));
                 self.on(h(&r), Do::DeleteRoom);
             }
             Cmd::Room { room, what } => {

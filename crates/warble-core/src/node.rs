@@ -653,12 +653,8 @@ impl Node {
         // After it was signed out, nothing about anyone may be left here.
         if matches!(self.end, Some(End::Stop)) {
             self.note_seen();
-            for (_, c) in std::mem::take(&mut self.unsent) {
-                if let Cmd::Say { chat, text, .. } = c
-                    && let Err(e) = self.store.set_draft(&chat, &text, None)
-                {
-                    warn!("something that wasn't sent yet is lost: {e}");
-                }
+            if let Err(e) = self.keep_unsent() {
+                warn!("something that wasn't sent yet is lost: {e}");
             }
         }
         self.stop_bots().await;

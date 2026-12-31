@@ -110,6 +110,22 @@ impl Node {
         }
     }
 
+    /// Puts what still waits for that back where it was written, before whatever is there by now.
+    pub fn keep_unsent(&mut self) -> Res {
+        let mut drafts = self.store.drafts()?;
+        for (_, c) in std::mem::take(&mut self.unsent).into_iter().rev() {
+            let Cmd::Say { chat, text, .. } = c else { continue };
+            if !drafts.iter().any(|(c, ..)| *c == chat) {
+                drafts.push((chat, String::new(), None));
+            }
+            let (_, was, re) = drafts.iter_mut().find(|(c, ..)| *c == chat).expect("it is there now");
+            let parts = [text.trim(), was.trim()];
+            *was = parts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+            self.store.set_draft(&chat, was, re.as_ref())?;
+        }
+        Ok(())
+    }
+
     fn post_it(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
         let room = match self.chat_room(chat) {
             Some(r) => r,

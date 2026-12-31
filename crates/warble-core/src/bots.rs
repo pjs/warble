@@ -225,6 +225,14 @@ fn renamed(p: &Hash) -> String {
     format!("bot renamed {}", p.hex())
 }
 
+/// How the keys of the bots' databases are called here, with the bot's own folder after it.
+const KEY: &str = "bot key ";
+
+/// What the name of the place is kept under where a bot keeps its things.
+fn place_name(id: &str) -> String {
+    format!("bot place {id}")
+}
+
 /// How the folders begin that are only there until everything in them is deleted. No bot's own does.
 const GONE: &str = ".gone-";
 
@@ -407,6 +415,9 @@ impl Node {
     fn make_bot(&self, id: &str, name: &str) -> Res<(Record, Signature)> {
         let secrets = self.secrets()?;
         self.clear_bot(id)?;
+        if self.store.get::<[u8; 32]>(&format!("{KEY}{id}"))?.is_none() {
+            self.store.set(&place_name(id), &format!("{}-{}", slug(id), Hash(random()).short()))?;
+        }
         let (dir, key) = self.bot_place(id)?;
         std::fs::create_dir_all(crate::files::folder(&dir))?;
         let store = Store::open(&dir.join("warble.db"), &key)?;
@@ -432,13 +443,17 @@ impl Node {
 
     /// Deletes what a bot kept that was removed.
     fn clear_bot(&self, id: &str) -> Res {
-        let dir = self.dir.join("bots").join(slug(id));
-        if self.store.get::<[u8; 32]>(&format!("bot key {id}"))?.is_some() || !dir.exists() {
+        let dir = self.bot_dir(id)?;
+        let kept = self.store.all::<[u8; 32]>(KEY)?;
+        let mut kept = kept.iter().filter_map(|(n, _)| n.strip_prefix(KEY));
+        // Another bot may have the same place.
+        if kept.any(|k| k == id || self.bot_dir(k).is_ok_and(|d| d == dir)) || !dir.exists() {
             return Ok(());
         }
         // Its place is free at once, however long the rest takes.
         let gone = dir.with_file_name(format!("{GONE}{}", Hash(random()).short()));
         std::fs::rename(&dir, &gone)?;
+        self.store.unset(&place_name(id))?;
         tokio::task::spawn_blocking(move || {
             if let Err(e) = std::fs::remove_dir_all(&gone) {
                 tracing::warn!("what a removed bot kept is still there: {e}");
@@ -447,9 +462,15 @@ impl Node {
         Ok(())
     }
 
-    /// Where a bot of this app keeps its things, and the key of its database.
+    /// Where a bot of this app keeps its things. The older ones only have their name for that, which others can share.
+    fn bot_dir(&self, id: &str) -> Res<PathBuf> {
+        let at = self.store.get::<String>(&place_name(id))?.unwrap_or_else(|| slug(id));
+        Ok(self.dir.join("bots").join(at))
+    }
+
+    /// That, and the key of its database.
     fn bot_place(&self, id: &str) -> Res<(PathBuf, [u8; 32])> {
-        let name = format!("bot key {id}");
+        let name = format!("{KEY}{id}");
         let key = match self.store.get(&name)? {
             Some(k) => k,
             None => {
@@ -458,7 +479,7 @@ impl Node {
                 k
             }
         };
-        Ok((self.dir.join("bots").join(slug(id)), key))
+        Ok((self.bot_dir(id)?, key))
     }
 
     fn turn_bot(&mut self, id: &str, on: bool) -> Res {
@@ -648,7 +669,7 @@ impl Node {
             self.keep::<Signature>(&yes_name(&p), None)?;
         }
         self.store.unset(&format!("bot on {id}"))?;
-        self.store.unset(&format!("bot key {id}"))?;
+        self.store.unset(&format!("{KEY}{id}"))?;
         self.bots.states.remove(id);
         // The bot may still have its database open.
         if !self.bots.closing.contains_key(id) {

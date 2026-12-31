@@ -287,6 +287,45 @@ fn a_bot_is_turned_on_again() {
     alice.until("nothing is left of the old one", |p| folders(p) == 1);
 }
 
+/// Names that only differ in a space or a capital are still two bots, and a folder that is only there does nothing to
+/// another one.
+#[test]
+fn bots_with_nearly_the_same_name() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = "from warble import Bot\n\nBot().run()\n";
+    let bot = |p: &mut Pc, id: &str| {
+        p.send(Cmd::Bots(Do::List));
+        let id = p.hear("the bot in the folder", |e| list(e, |b| b.id == id)).id;
+        p.send(Cmd::Bots(Do::Start { id: id.clone(), rooms: vec![room] }));
+        let who = p.hear("it has an identity", |e| list(e, |b| b.id == id && b.on).and_then(|b| b.person));
+        p.until("it is there", |p| p.people.get(&who).is_some_and(|p| p.online));
+        who
+    };
+    write(alice.core.dir(), "Dice bot", code);
+    let first = bot(&mut alice, "dice bot");
+
+    // It kept its things in a folder with nothing but its name before.
+    let (name, dir) = alice.off();
+    let at = std::fs::read_dir(dir.join("bots")).unwrap().next().unwrap().unwrap().path();
+    std::fs::rename(at, dir.join("bots/dice-bot")).unwrap();
+    warble_sync::store::Store::open(&dir.join("warble.db"), &[7; 32]).unwrap().unset("bot place dice bot").unwrap();
+    write(&dir, "Dice-bot", code);
+    let mut alice = Pc::at(&name, dir);
+    alice.until("it comes back", |p| p.people.get(&first).is_some_and(|p| p.online));
+    let second = bot(&mut alice, "dice-bot");
+    assert_ne!(first, second);
+    let mut alice = alice.again();
+    alice.until("both come back", |p| [first, second].iter().all(|b| p.people.get(b).is_some_and(|p| p.online)));
+
+    alice.send(Cmd::Bots(Do::Remove("dice-bot".into())));
+    alice.until("it leaves", |p| p.rooms[&room].members.len() == 2);
+    let mut alice = alice.again();
+    alice.until("the other one stays", |p| p.people.get(&first).is_some_and(|p| p.online));
+    assert_eq!(std::fs::read_dir(alice.core.dir().join("bots")).unwrap().count(), 1);
+}
+
 /// What another bot said isn't for a bot, also when that one has left before it hears of it.
 #[test]
 fn a_bot_does_not_hear_one_that_left() {

@@ -10,9 +10,9 @@ use warble_net::Way;
 use warble_sync::log::{Field, FieldKind, FileKind, FileRef, Given};
 use warble_sync::members::{Icon, Role as CoreRole};
 
-use super::Live;
 use super::ids::{Ids, hex};
 use super::pictures::Size;
+use super::{GOING, Live};
 use crate::app::{App, Call, Net, Place, View};
 use crate::dialog::Dlg;
 use crate::model::{
@@ -276,7 +276,7 @@ impl Live {
 
     pub fn on_room(&mut self, a: &mut App, v: &RoomView) {
         // Its last word on the way out would only bring it back for a moment.
-        if v.out.is_some() && self.going.contains(&v.id) {
+        if v.out.is_some() && self.going.get(&v.id).is_some_and(|t| t.elapsed() < GOING) {
             return;
         }
         let new = self.ids.rooms.insert(v.id);

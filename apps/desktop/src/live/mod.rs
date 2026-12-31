@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use raw_window_handle::RawWindowHandle;
 use warble_core::api::{self, ChatView, PersonView, RoomView, Talker};
@@ -73,6 +73,8 @@ pub enum Wake {
 
 /// How long after an update Warble goes back to the voice it was in, in milliseconds.
 const REJOIN: i64 = 3 * 60_000;
+/// How long a room that is being deleted stays out of sight although it is still there.
+const GOING: Duration = Duration::from_secs(10);
 /// How long the pointer has to rest over a stream that fills the screen until it goes away, in seconds.
 const STILL: f64 = 3.0;
 
@@ -206,8 +208,8 @@ pub struct Live {
     tube_types: bool,
     /// The identity is being reset, and new words are to come.
     renewing: bool,
-    /// Rooms that are being deleted and don't show any more.
-    going: HashSet<Hash>,
+    /// Rooms that are being deleted and don't show any more, and since when. It takes a moment, unless it goes wrong.
+    going: HashMap<Hash, Instant>,
     /// How it was with the talk key helper before Windows asked about it, once that is known.
     helper_was: Option<warble_keys::Help>,
     spelling: spelling::Spelling,
@@ -315,7 +317,7 @@ impl App {
             tube: None,
             tube_types: false,
             renewing: false,
-            going: HashSet::new(),
+            going: HashMap::new(),
             helper_was: None,
             spelling: spelling::Spelling::default(),
             core,
