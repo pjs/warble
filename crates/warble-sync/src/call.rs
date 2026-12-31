@@ -403,6 +403,11 @@ impl Call {
         &self.order
     }
 
+    /// Whether someone in the call has said goodbye. The keys change without them in a moment.
+    pub fn is_leaving(&self, device: &Hash) -> bool {
+        self.gone.contains(device)
+    }
+
     /// Whether a device was let in just now and doesn't have the keys yet.
     pub fn is_coming(&self, device: &Hash) -> bool {
         self.comes.contains_key(device)
