@@ -11,7 +11,7 @@ use crate::dialog::{Dlg, Search};
 use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Unsent, Wait};
 use crate::view::bots::{self, fill, said};
 use crate::view::chat::{Offer, offer, opens};
-use crate::{emoji, t, when};
+use crate::{emoji, format, t, when};
 
 /// The files in a message that can be saved.
 fn file(m: &Msg, at: usize) -> Option<&File> {
@@ -41,7 +41,7 @@ impl App {
     pub fn typed(&mut self, c: &mut Cx) {
         let id = self.cur.clone();
         let was = self.chat(&id).map_or(0, |c| c.draft.len());
-        self.caret = c.sel.end;
+        (self.caret, self.selected) = (c.sel.end, c.sel.clone());
         self.hi = 0;
         self.shut = None;
         // A command finished with a space opens its form.
@@ -61,25 +61,18 @@ impl App {
         self.draft(c.text.clone());
     }
 
-    /// Puts marks around what is selected.
+    /// Puts marks around what is selected, or takes them away if they are there.
     pub fn wrap(&mut self, c: &mut Cx, a: &str, b: &str) {
         let id = self.cur.clone();
         let text = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
         // The buttons are not part of the box, so its selection comes from what is known here.
-        let r = if c.sel.is_empty() && self.sel { self.selected.clone() } else { c.sel.clone() };
-        let (i, j) = if r.end <= text.len() && r.start <= r.end { (r.start, r.end) } else { (text.len(), text.len()) };
-        if b.is_empty() {
-            // A quote marks its whole line.
-            let start = text[..i].rfind('\n').map_or(0, |n| n + 1);
-            self.draft(format!("{}{a}{}", &text[..start], &text[start..]));
-            c.focus("composer");
-            c.ask(Ask::Select("composer".into(), i + a.len()..j + a.len()));
-            return;
-        }
-        self.draft(format!("{}{a}{}{b}{}", &text[..i], &text[i..j], &text[j..]));
-        self.sel = j > i;
+        let r = if c.sel.is_empty() { self.selected.clone() } else { c.sel.clone() };
+        let r = if text.get(r.clone()).is_some() { r } else { text.len()..text.len() };
+        let (new, r) = format::mark(&text, r, a, b);
+        self.draft(new);
+        (self.sel, self.selected) = (!r.is_empty(), r.clone());
         c.focus("composer");
-        c.ask(Ask::Select("composer".into(), i + a.len()..j + a.len()));
+        c.ask(Ask::Select("composer".into(), r));
     }
 
     pub fn compose_key(&mut self, c: &mut Cx) {

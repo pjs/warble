@@ -74,6 +74,9 @@ pub struct Spec {
     pub visible: bool,
     /// Takes the keyboard when it opens, and shows up among the open windows.
     pub active: bool,
+    /// Doesn't even take the keyboard when it is clicked. That would take it from a game, and some let go of the screen
+    /// then. Only Windows can do that so far.
+    pub aloof: bool,
     /// Lets what is behind it show through.
     pub clear: bool,
     /// Lets a blurred picture of what is behind it show through wherever nothing is drawn, the way the Mac's own windows
@@ -103,6 +106,7 @@ impl Default for Spec {
             maximized: false,
             visible: true,
             active: true,
+            aloof: false,
             clear: false,
             glass: None,
             look: None,
@@ -369,13 +373,31 @@ fn over_all(w: &Window) {
     }
 }
 
-/// What fills the screen has neither round corners nor an edge, or the desktop would shine through there.
+/// What fills the screen has neither round corners nor an edge, or the desktop would shine through there. What lets the
+/// desktop show through draws its own.
 #[cfg(windows)]
 fn fill_corners(w: &Window, full: bool, clear: bool) {
     use winit::platform::windows::{Color, CornerPreference, WindowExtWindows};
-    w.set_corner_preference(if full { CornerPreference::DoNotRound } else { CornerPreference::Round });
-    w.set_border_color((!full).then_some(Color::SYSTEM_DEFAULT));
-    w.set_undecorated_shadow(!full && !clear);
+    let plain = full || clear;
+    w.set_corner_preference(if plain { CornerPreference::DoNotRound } else { CornerPreference::Round });
+    w.set_border_color((!plain).then_some(Color::SYSTEM_DEFAULT));
+    w.set_undecorated_shadow(!plain);
+}
+
+/// Keeps a window from taking the keyboard when it is clicked.
+#[cfg(windows)]
+fn stay_aloof(w: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE,
+    };
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    let of = HWND(h.hwnd.get() as *mut std::ffi::c_void);
+    // SAFETY: the window is open, and only one more bit of its style is set.
+    unsafe {
+        let style = GetWindowLongPtrW(of, GWL_EXSTYLE);
+        SetWindowLongPtrW(of, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+    }
 }
 
 /// Whether a window fills the screen.
@@ -676,10 +698,14 @@ fn veil(w: &Window, on: bool) {
     }
 }
 
-/// On X11, whoever manages the windows only hears of it once a window can be seen.
-fn stay_on_top(w: &Window, spec: &Spec) {
+/// Asks for what only counts once a window can be seen. On X11, whoever manages the windows doesn't hear of it before.
+fn in_sight(w: &Window, spec: &Spec) {
     if cfg!(all(unix, not(target_os = "macos"))) && spec.top {
         w.set_window_level(WindowLevel::AlwaysOnTop);
+    }
+    #[cfg(windows)]
+    if spec.aloof {
+        stay_aloof(w);
     }
 }
 
@@ -887,6 +913,19 @@ impl<P: Program> Runner<P> {
         self.start.elapsed().as_secs_f64()
     }
 
+    /// The next place from here on where no other floating window is, or it would lie exactly on top of that.
+    fn beside_others(&self, mut x: f32, mut y: f32) -> (f32, f32) {
+        let at = |p: &Pane<P>| {
+            let at = p.window.outer_position().ok()?.to_logical::<f32>(p.window.scale_factor());
+            Some((at.x, at.y))
+        };
+        let others: Vec<_> = self.panes.values().filter(|p| p.spec.floats).filter_map(at).collect();
+        while others.iter().any(|o| (o.0 - x).abs() < 20.0 && (o.1 - y).abs() < 20.0) {
+            (x, y) = (x + 28.0, y + 28.0);
+        }
+        (x, y)
+    }
+
     fn attributes(&self, spec: &Spec, events: &ActiveEventLoop) -> WindowAttributes {
         // The size may be from a larger screen, or from before the display scale changed.
         let mut size = spec.size;
@@ -920,6 +959,7 @@ impl<P: Program> Runner<P> {
         match spec.place {
             Place::Any => {}
             Place::At(x, y) => {
+                let (x, y) = if spec.floats { self.beside_others(x, y) } else { (x, y) };
                 // A place on a screen that is gone would put the window out of reach.
                 let there = events.available_monitors().any(|m| {
                     let k = m.scale_factor() as f32;
@@ -952,11 +992,16 @@ impl<P: Program> Runner<P> {
         }
         #[cfg(target_os = "windows")]
         {
-            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            use winit::platform::windows::{Color, CornerPreference, WindowAttributesExtWindows};
             a = a
                 .with_decorations(false)
                 .with_undecorated_shadow(!spec.clear)
-                .with_corner_preference(if spec.full { CornerPreference::DoNotRound } else { CornerPreference::Round })
+                .with_corner_preference(if spec.full || spec.clear {
+                    CornerPreference::DoNotRound
+                } else {
+                    CornerPreference::Round
+                })
+                .with_border_color((!spec.clear).then_some(Color::SYSTEM_DEFAULT))
                 .with_skip_taskbar(!spec.active)
                 .with_transparent(spec.clear);
         }
@@ -1192,10 +1237,10 @@ impl<P: Program> Runner<P> {
         let want = self.program.windows();
         // Wayland can't hide a window. It is closed instead, and opened again when it should be seen.
         #[cfg(all(unix, not(target_os = "macos")))]
-        let want = {
-            let wayland = winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(events);
-            want.into_iter().filter(|(_, spec)| spec.visible || !wayland).collect::<Vec<_>>()
-        };
+        let wayland = winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(events);
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let wayland = false;
+        let want: Vec<_> = want.into_iter().filter(|(_, spec)| spec.visible || !wayland).collect();
         for (name, p) in self.panes.extract_if(|name, _| !want.iter().any(|(n, _)| n == name)) {
             // Nothing more is heard of a window that is gone.
             if p.focused {
@@ -1205,6 +1250,8 @@ impl<P: Program> Runner<P> {
         let keyboard = self.panes.iter().find(|(_, p)| p.focused).map(|(n, _)| n.clone());
         // The window that should be in front once all of them are what they should be.
         let mut front = None;
+        // The one that has just stopped to fill the screen.
+        let mut filled = None;
         for (name, spec) in want {
             let Some(p) = self.panes.get_mut(&name) else {
                 if let Err(e) = self.open(&name, spec, events) {
@@ -1239,7 +1286,10 @@ impl<P: Program> Runner<P> {
                     self.under = keyboard.clone().filter(|n| *n != name);
                     front = Some(name);
                 } else {
-                    front = self.under.take().filter(|_| keyboard.as_ref() == Some(&name));
+                    // On Wayland, it may have kept the keyboard all along.
+                    let kept = |n: &String| wayland && keyboard.as_ref() == Some(n);
+                    front = self.under.take().filter(|n| keyboard.as_ref() == Some(&name) || kept(n));
+                    filled = Some(name);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -1256,7 +1306,7 @@ impl<P: Program> Runner<P> {
             if was.visible != now.visible {
                 w.set_visible(now.visible);
                 if now.visible {
-                    stay_on_top(w, now);
+                    in_sight(w, now);
                     if now.active {
                         w.set_minimized(false);
                         w.focus_window();
@@ -1265,7 +1315,29 @@ impl<P: Program> Runner<P> {
                 }
             }
         }
-        if let Some(p) = front.and_then(|n| self.panes.get(&n)) {
+        let Some(name) = front else { return };
+        // Nobody can put a window in front on Wayland, but one that opens is there. The other one filled the same screen, so
+        // nobody saw this one meanwhile.
+        if wayland {
+            let screen = |p: &Pane<P>| p.window.current_monitor();
+            let (Some(p), Some(was)) = (self.panes.get(&name), filled.and_then(|n| self.panes.get(&n))) else { return };
+            if screen(p).is_some_and(|m| Some(m) == screen(was)) {
+                let mut spec = p.spec.clone();
+                let size: LogicalSize<f32> = p.window.inner_size().to_logical(p.window.scale_factor());
+                if !is_max(&p.window) {
+                    spec.size = size.into();
+                }
+                if p.focused {
+                    self.program.focused(&name, false);
+                }
+                self.panes.remove(&name);
+                if let Err(e) = self.open(&name, spec, events) {
+                    log::error!("a window could not be opened again: {e}");
+                }
+            }
+            return;
+        }
+        if let Some(p) = self.panes.get(&name) {
             to_top(&p.window);
         }
     }
@@ -1463,7 +1535,7 @@ impl<P: Program> Runner<P> {
                 p.veiled = Some(now + 0.1);
             }
             p.window.set_visible(true);
-            stay_on_top(&p.window, &p.spec);
+            in_sight(&p.window, &p.spec);
             if p.spec.active {
                 p.window.focus_window();
             }

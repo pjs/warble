@@ -200,7 +200,7 @@ impl<S> Tree<S> {
         let mut edit_text = None;
         if let Body::Field(f) = &el.body {
             match &mut keep.edit {
-                Some(e) => e.sync(&f.value),
+                Some(e) => e.sync(&f.value, f.secret),
                 None => keep.edit = Some(Edit::new(&f.value)),
             }
             let text = keep.edit.as_ref().map(|e| {

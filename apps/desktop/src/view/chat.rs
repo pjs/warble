@@ -1354,7 +1354,8 @@ fn dock(a: &App, id: &Id) -> El<App> {
         };
         return e.kid(div("cmp row gone").key("gone").kid(span("f1 t2").kid(text)).kid(update));
     }
-    e.kid(composer(a, id).key("composer"))
+    // Each chat has a box of its own, so nothing that was typed in another one can be brought back here.
+    e.kid(composer(a, id).key(format!("composer {id}")))
 }
 
 // ---- writing ----

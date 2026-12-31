@@ -28,6 +28,10 @@ use crate::view::streams::At;
 const BEAT: f64 = 1.0 / 15.0;
 /// How long it may take to get into a call.
 const ENTER: f64 = 12.0;
+/// How long it takes until everyone who was there already is known.
+const KNOWN: f64 = 3.0;
+/// Among more people than this, nobody hears who comes and goes.
+const CROWD: usize = 25;
 
 /// How well the voices arrive.
 #[derive(Default)]
@@ -200,7 +204,8 @@ impl Live {
 
     /// Tells the core and the sound card what is different from what they know. Says whether the screens change by it.
     pub fn compare(&mut self, a: &mut App) -> bool {
-        let mut changed = self.compare_place(a);
+        let mut changed = self.compare_place(a) | a.end_mic_test();
+        self.compare_mates(a);
         let mute = (a.mute || a.deaf, a.deaf);
         if self.said.mute != mute {
             let was = std::mem::replace(&mut self.said.mute, mute);
@@ -304,6 +309,21 @@ impl Live {
             return true;
         }
         false
+    }
+
+    /// Says with a sound that someone else came into the same voice or left it.
+    fn compare_mates(&mut self, a: &App) {
+        let now: HashSet<Id> = a.mates().into_iter().filter(|u| &**u != ME).collect();
+        let was = std::mem::replace(&mut self.said.mates.0, now.clone());
+        if was == now || a.voice.is_none() {
+            return;
+        }
+        // Where many come and go it would never stop, and several at once are one sound.
+        let quiet = now.len() > CROWD || a.now - self.said.asked_at < KNOWN || a.now - self.said.mates.1 < 0.5;
+        self.said.mates.1 = a.now;
+        if !quiet {
+            self.play(if now.is_subset(&was) { Sound::Leave } else { Sound::Join });
+        }
     }
 
     /// The core is in no call any more, and nobody here asked for that.

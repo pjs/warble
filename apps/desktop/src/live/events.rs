@@ -69,7 +69,10 @@ impl Live {
                 let until = Some(a.now + 20.0);
                 let pc = a.os.pc();
                 let note = a.toast(t!("Some of your rooms and chats can’t be opened"));
-                note.more = t!("They come from another version of Warble, and are still on this {pc}.", pc = pc);
+                note.more = t!(
+                    "They come from another version of Warble, or their data is damaged. They’re still on this {pc}.",
+                    pc = pc
+                );
                 (note.bad, note.until) = (true, until);
             }
             Event::CantSave(yes) => {

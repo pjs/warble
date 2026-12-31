@@ -528,7 +528,9 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
     let Some(s) = a.stream(u) else { return div("") };
     let see = p.opacity as f32 / 100.0;
     let frame = |e: El<App>| {
-        div("popw").css("position:absolute;inset:0").kid(div("").css(format!("opacity:{see};height:100%")).kid(e))
+        // The window ends where the picture does, so of a shadow only the corners would be left.
+        let around = div("popw").css("position:absolute;inset:0;box-shadow:none");
+        around.kid(div("").css(format!("opacity:{see};height:100%")).kid(e))
     };
     if p.through {
         return frame(div("vid").css("aspect-ratio:auto;background:none").kid(picture(s, true, s.title.clone())));
@@ -609,7 +611,9 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
     let mac = a.os == Os::Mac;
     let title = a.title_of(&w.room).unwrap_or_else(|| t!("Streams"));
     let n = every.len();
+    let buttons = window_buttons(a, maximized);
     let bar = super::shell::grip(div("tb"))
+        .cls_if(buttons.is_none(), "free")
         .kid(left_buttons(a, maximized))
         .kid(if mac { div("lights").attr("id", "window-buttons").css("width:81px") } else { app_icon(20.0) })
         .kid(span("el").kid(title))
@@ -624,7 +628,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
         }))
         .kid(on_top(a, w.top))
         .kid(vb("undo-2", t!("Move back to Warble")).click(|a, _| a.streams_back()))
-        .kid(window_buttons(a, maximized));
+        .kid(buttons);
     let mut e =
         section("swin").cls_if(maximized, "max").label(t!("Streams window")).css("position:absolute;inset:0").kid(bar);
     let look = |u: Option<Id>| {

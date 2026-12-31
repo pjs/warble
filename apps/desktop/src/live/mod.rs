@@ -96,6 +96,9 @@ struct Said {
     posts: HashMap<Id, Vec<(String, Unsent)>>,
     voice: Option<Place>,
     call: Option<Id>,
+    /// Who was in the same voice at the last look, and when that last changed. Nobody is new right after coming in, because
+    /// it takes a moment until everyone is known.
+    mates: (HashSet<Id>, f64),
     /// The call that was asked for is there.
     in_call: Option<Hash>,
     /// The note that says which device you are in voice on now.
@@ -642,6 +645,7 @@ impl Live {
                 edges: Edges::Bare,
                 top: true,
                 active: false,
+                aloof: true,
                 clear: true,
                 ..Spec::default()
             };

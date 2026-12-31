@@ -172,6 +172,21 @@ impl App {
 
     // ---- the mic ----
 
+    /// The microphone is only open for the test while the page with the test is there. Says whether it was stopped.
+    pub fn end_mic_test(&mut self) -> bool {
+        let there = !self.hidden
+            && match self.view {
+                View::Settings => self.tab == "voice",
+                View::Setup => self.step == Step::Mic,
+                _ => false,
+            };
+        let ends = self.mic_test.is_some() && !there;
+        if ends {
+            self.toggle_mic_test();
+        }
+        ends
+    }
+
     pub fn toggle_mic_test(&mut self) {
         let on = self.mic_test.is_none();
         self.mic_test = on.then_some(0.0);

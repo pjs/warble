@@ -816,7 +816,19 @@ fn menus_open_when_they_are_told_to() {
     #[cfg(not(target_os = "macos"))]
     assert!(opens.iter().all(|(_, n)| n.is_expanded() == Some(false)));
     assert!(s.stage.open_told(&mut s.app, "[id=title]"));
-    assert!(s.app.menu.is_some());
+    let was = s.app.menu.as_ref().unwrap().serial;
+    s.show();
+    // Only this one says that it is open, and opening it once more changes nothing.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let all = s.stage.ui.told("Warble", 1.0).nodes;
+        assert_eq!(all.iter().filter(|(_, n)| n.has_popup().is_some() && n.is_expanded() == Some(true)).count(), 1);
+        s.stage.open_told(&mut s.app, "[id=title]");
+        assert_eq!(s.app.menu.as_ref().unwrap().serial, was);
+        s.stage.close_told(&mut s.app, "[id=title]");
+        assert!(s.app.menu.is_none());
+    }
+    let _ = was;
 }
 
 /// Words that stand apart on the screen aren't read as one.
@@ -846,6 +858,58 @@ fn shortcuts_leave_room_to_type() {
     a.capture = Some("Push to talk");
     a.captured("T");
     assert_eq!(a.key("Push to talk"), "T");
+}
+
+/// A button puts marks around the words that are picked, a second click takes them away, and each step can be undone. What
+/// was typed in one chat never comes back in another one.
+#[test]
+fn marks_come_and_go() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let press = |c: char| {
+        let mods = warble_ui::Mods { ctrl: true, ..warble_ui::Mods::default() };
+        warble_ui::Press { key: warble_ui::Key::Char(c.into()), plain: Some(c), mods, repeat: false, text: None }
+    };
+    let draft = |s: &super::Screen| s.app.chat(&s.app.cur).unwrap().draft.clone();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, warble_ui::Event::Text("two words".into()));
+    s.show();
+    s.key(press('a'));
+    for want in ["**two words**", "two words", "**two words**"] {
+        assert!(s.click("[aria-label=Bold]"));
+        assert_eq!(draft(&s), want);
+    }
+    // The same through a screen reader, which moves the focus to the button.
+    assert!(s.stage.press_told(&mut s.app, "[aria-label=Italic]"));
+    s.show();
+    assert_eq!(draft(&s), "***two words***");
+    s.click("[id=composer]");
+    for want in ["**two words**", "two words"] {
+        s.key(press('z'));
+        assert_eq!(draft(&s), want);
+    }
+
+    let other = s.app.rooms.iter().map(|(id, _)| id.clone()).find(|id| *id != s.app.cur).unwrap();
+    s.app.go(&other);
+    s.show();
+    s.show();
+    let was = draft(&s);
+    s.key(press('z'));
+    assert_eq!(draft(&s), was);
+}
+
+/// The microphone isn't open any longer than the page that shows it.
+#[test]
+fn the_mic_test_ends_with_its_page() {
+    let mut a = screen("main", SIZE, false).unwrap().app;
+    a.settings("voice");
+    a.toggle_mic_test();
+    assert!(!a.end_mic_test() && a.mic_test.is_some());
+    a.settings("profile");
+    assert!(a.end_mic_test() && a.mic_test.is_none());
+    a.settings("voice");
+    a.toggle_mic_test();
+    a.go(&a.cur.clone());
+    assert!(a.end_mic_test() && !a.end_mic_test());
 }
 
 /// Return presses the button that a dialog is about. A red one takes a click or the Tab key first.

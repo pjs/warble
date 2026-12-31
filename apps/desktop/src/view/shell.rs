@@ -981,6 +981,7 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
     let mut out = vec![
         button("title")
             .attr("id", "title")
+            .attr("aria-haspopup", "dialog")
             .kid(face_with(a, u, Look { size: 20.0, presence: !p.asked, behind: Some("var(--bg)"), ..Look::default() }))
             .kid(span("el b6").kid(p.name.clone()))
             .kid(p.verified.then(|| span("okt").label(t!("Verified")).kid(ic("shield-check", 14.0))))
@@ -1074,11 +1075,13 @@ pub fn shell(a: &App) -> El<App> {
     let lead = lead.kid(lights).kid(left.map(|e| e.key("left"))).kid(toggle).kid(word);
     let bare = setup || (a.view == View::App && &*a.cur == "home");
     let fill = setup || a.view != View::App || matches!(&*a.cur, "home" | "req");
+    let buttons = window_buttons(a, a.maximized);
     let top = grip(div("head"))
         .cls_if(bare, "bare")
+        .cls_if(buttons.is_none(), "free")
         .kids(head(a))
         .kid(fill.then(|| span("f1").key("fill")))
-        .kid(window_buttons(a, a.maximized).map(|e| e.key("buttons")));
+        .kid(buttons.map(|e| e.key("buttons")));
 
     let mut body = div("body");
     if setup {

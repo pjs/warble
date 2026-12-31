@@ -660,7 +660,8 @@ fn look(a: &App) -> El<App> {
 fn voice(a: &App) -> El<App> {
     let p = &a.prefs;
     let test = a.mic_test.is_some();
-    let level = a.mic_test.unwrap_or(a.mic_level).clamp(0.0, 1.0) * 100.0;
+    let live = test || a.voice.is_some() || a.call.is_some();
+    let level = if live { a.mic_test.unwrap_or(a.mic_level).clamp(0.0, 1.0) * 100.0 } else { 0.0 };
     let meter =
         |on: bool, css: &str| {
             div("meter").css(css).kid(on.then(|| {
@@ -669,7 +670,6 @@ fn voice(a: &App) -> El<App> {
         };
     // It keeps its width, so that a second click in the same place stops it again.
     let hear = btn("", if test { t!("Stop") } else { t!("Hear yourself") }).css("min-width:112px");
-    let live = test || a.voice.is_some() || a.call.is_some();
     let mic_test = div("li")
         .kid(
             div("lt")
@@ -728,7 +728,11 @@ fn voice(a: &App) -> El<App> {
                         .kid(
                             div("ld")
                                 .css("margin-top:6px")
-                                .kid(t!("Friends hear you when the green passes the handle.")),
+                                .kid(if live {
+                                    t!("Friends hear you when the green passes the handle.")
+                                } else {
+                                    t!("Press Hear yourself to see how loud you are. Friends hear you when the green passes the handle.")
+                                }),
                         ),
                 ),
             ));

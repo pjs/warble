@@ -34,6 +34,45 @@ impl Piece {
     }
 }
 
+/// Puts marks around a part of a text, or takes them away if they are there. Without a second one, the first marks a whole
+/// line. Gives the new text, and where the part is in it.
+pub fn mark(text: &str, r: Range<usize>, a: &str, b: &str) -> (String, Range<usize>) {
+    let (mut head, mut part, mut tail) = (&text[..r.start], &text[r.clone()], &text[r.end..]);
+    if b.is_empty() {
+        let start = head.rfind('\n').map_or(0, |n| n + 1);
+        let (before, line) = text.split_at(start);
+        return match line.strip_prefix(a) {
+            Some(rest) => {
+                let back = |at: usize| at.saturating_sub(a.len()).max(start);
+                (format!("{before}{rest}"), back(r.start)..back(r.end))
+            }
+            None => (format!("{before}{a}{line}"), r.start + a.len()..r.end + a.len()),
+        };
+    }
+    // How many letters of a mark are next to the part. Two stars are bold and not twice italic, and three are both.
+    let first = a.as_bytes()[0];
+    let count = |s: &mut dyn Iterator<Item = u8>| s.take_while(|x| *x == first).count();
+    let is_there = |n: usize| match a {
+        "*" => n % 2 == 1,
+        "`" => n == 1,
+        _ => true,
+    };
+    let within = part.len() >= a.len() + b.len() && part.starts_with(a) && part.ends_with(b);
+    if within && is_there(count(&mut part.bytes())) && is_there(count(&mut part.bytes().rev())) {
+        part = &part[a.len()..part.len() - b.len()];
+    } else if head.ends_with(a)
+        && tail.starts_with(b)
+        && is_there(count(&mut head.bytes().rev()))
+        && is_there(count(&mut tail.bytes()))
+    {
+        (head, tail) = (&head[..head.len() - a.len()], &tail[b.len()..]);
+    } else {
+        let at = head.len() + a.len();
+        return (format!("{head}{a}{part}{b}{tail}"), at..at + part.len());
+    }
+    (format!("{head}{part}{tail}"), head.len()..head.len() + part.len())
+}
+
 /// The length of a stretch between two marks, marks included.
 fn between(s: &str, mark: &str) -> Option<usize> {
     let rest = s.strip_prefix(mark)?;
@@ -270,6 +309,27 @@ mod tests {
 
     fn cut(text: &str) -> Vec<(&str, Piece)> {
         pieces(text, &["Carol".into(), "Carol Ann".into()]).into_iter().map(|(r, p)| (&text[r], p)).collect()
+    }
+
+    #[test]
+    fn marks_and_unmarks() {
+        let twice = |text: &str, r: Range<usize>, a: &str, b: &str, want: &str| {
+            let (one, at) = mark(text, r.clone(), a, b);
+            assert_eq!(one, want);
+            assert_eq!(one[at.clone()], text[r.clone()]);
+            assert_eq!(mark(&one, at, a, b), (text.to_owned(), r));
+        };
+        twice("say two words", 4..13, "**", "**", "say **two words**");
+        twice("say two words", 4..13, "*", "*", "say *two words*");
+        twice("a **b** c", 4..5, "*", "*", "a ***b*** c");
+        twice("a *b* c", 3..4, "**", "**", "a ***b*** c");
+        twice("a", 1..1, "~~", "~~", "a~~~~");
+        twice("let x", 0..5, "```\n", "\n```", "```\nlet x\n```");
+        twice("one\ntwo", 5..6, "> ", "", "one\n> two");
+        // The marks can be picked, too.
+        assert_eq!(mark("a **b** c", 2..7, "**", "**"), ("a b c".into(), 2..3));
+        assert_eq!(mark("**b**", 0..5, "*", "*"), ("***b***".into(), 1..6));
+        assert_eq!(mark("> two", 0..1, "> ", ""), ("two".into(), 0..0));
     }
 
     #[test]

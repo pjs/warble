@@ -248,12 +248,13 @@ impl<S> Ui<S> {
             return;
         }
         out.end(said, up);
-        let opens = n.attr("aria-haspopup").is_some();
+        let opens = n.attr("aria-haspopup");
         // On a Mac, only this one says that it opens a menu.
-        let mut t = Told::new(if MAC && opens && role == Role::Button { Role::ComboBox } else { role });
+        let menu = opens == Some("menu");
+        let mut t = Told::new(if MAC && menu && role == Role::Button { Role::ComboBox } else { role });
         t.set_bounds(out.bounds(self.in_sight(i)));
-        if opens {
-            t.set_has_popup(HasPopup::Menu);
+        if opens.is_some() {
+            t.set_has_popup(if menu { HasPopup::Menu } else { HasPopup::Dialog });
         }
         let named = matches!(
             role,
@@ -313,11 +314,10 @@ impl<S> Ui<S> {
         if let Some(i) = n.attr("aria-activedescendant").and_then(|id| self.by_name(id)) {
             t.set_active_descendant(NodeId(self.tree.nodes[i].id));
         }
-        // While a menu is open, nothing else can be reached, so whoever finds its button finds it closed. Windows has no other
-        // way to press one that says that it opens a menu.
-        if let Some(v) = n.attr("aria-expanded").or((opens && !MAC).then_some("false")) {
-            t.set_expanded(v == "true");
-            t.add_action(if v == "true" { Action::Collapse } else { Action::Expand });
+        // Windows has no other way to press something that says that it opens a menu.
+        if let Some(open) = self.is_open(i) {
+            t.set_expanded(open);
+            t.add_action(if open { Action::Collapse } else { Action::Expand });
         }
         if n.attr("aria-invalid").is_some() {
             t.set_invalid(Invalid::True);
@@ -419,6 +419,13 @@ impl<S> Ui<S> {
         }
     }
 
+    /// Whether something that opens and closes is open. A Mac doesn't want to know that of a button with a menu.
+    fn is_open(&self, i: usize) -> Option<bool> {
+        let n = &self.tree.nodes[i];
+        let menu = (n.attr("aria-haspopup").is_some() && !MAC).then(|| n.attr("data-open").is_some());
+        n.attr("aria-expanded").map(|v| v == "true").or(menu)
+    }
+
     /// Does what a screen reader asks for.
     pub fn asked(&mut self, r: &ActionRequest, state: &mut S, now: f64) {
         let id = r.target_node.0;
@@ -432,10 +439,17 @@ impl<S> Ui<S> {
                 }
                 self.tell(i, On::Click, cx, state);
             }
-            // What opens and closes does both with a click.
             Action::Expand | Action::Collapse => {
-                let open = self.tree.nodes[i].attr("aria-expanded") == Some("true");
-                if open != (r.action == Action::Expand) {
+                let n = &self.tree.nodes[i];
+                if self.is_open(i) == Some(r.action == Action::Expand) {
+                    return;
+                }
+                // What opens and closes does both with a click, but a menu closes with one beside it.
+                if n.attr("data-open").is_some() {
+                    if let Some(under) = self.tree.nodes.iter().position(|n| n.attr("data-under").is_some()) {
+                        self.tell(under, On::Down, cx, state);
+                    }
+                } else {
                     self.tell(i, On::Click, cx, state);
                 }
             }

@@ -1280,6 +1280,9 @@ impl App {
             if self.chat(&self.cur).is_some_and(|c| c.later || c.msgs.len() > SHOWN) {
                 self.send(Cmd::Newest(self.cur.clone()));
             }
+            // The message box comes with the text that was left in it.
+            self.caret = self.chat(id).map_or(0, |c| c.draft.len());
+            self.selected = self.caret..self.caret;
         }
         self.cur = id.clone();
         self.asks.push(Ask::Show(format!("chat {id}")));
