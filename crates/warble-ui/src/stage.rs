@@ -51,6 +51,13 @@ impl<S> Stage<S> {
         self.ui.frame(self.now);
     }
 
+    /// Does what was asked for while nothing was on the screen yet, as a window does it: with the next picture.
+    pub fn wish(&mut self, state: &mut S, asks: Vec<crate::cx::Ask>) {
+        self.ui.stale = true;
+        self.ui.asks.extend(asks);
+        self.asks(state);
+    }
+
     fn asks(&mut self, state: &mut S) {
         for a in std::mem::take(&mut self.ui.asks) {
             if let Some(a) = self.ui.grant(a, state, self.now) {
@@ -114,6 +121,23 @@ impl<S> Stage<S> {
             self.event(state, Event::Up(button));
         }
         there
+    }
+
+    /// Presses it the way a screen reader does, without the pointer.
+    pub fn press_told(&mut self, state: &mut S, what: &str) -> bool {
+        let nodes = &self.ui.tree.nodes;
+        let up = |i: &usize| Some(nodes[*i].parent as usize).filter(|p| *p != NONE as usize);
+        let mut around = std::iter::successors(self.find(what), up);
+        let Some(i) = around.find(|i| nodes[*i].handler(On::Click).is_some()) else { return false };
+        let ask = accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(nodes[i].id),
+            data: None,
+        };
+        self.ui.asked(&ask, state, self.now);
+        self.asks(state);
+        true
     }
 
     /// Whether anything on the screen reacts to a click there.
