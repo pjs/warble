@@ -33,7 +33,7 @@ impl Default for Buttons {
 
 impl Buttons {
     /// Reads how GNOME writes it, like `appmenu:minimize,close`.
-    #[cfg(any(target_os = "linux", feature = "demo"))]
+    #[cfg(any(target_os = "linux", test, feature = "demo"))]
     pub fn read(s: &str) -> Self {
         let side = |s: &str| {
             let one = |s: &str| match s.trim() {
