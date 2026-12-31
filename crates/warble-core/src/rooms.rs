@@ -204,7 +204,12 @@ impl Node {
                 self.say(&room, &What::Preview { of: msg, preview })?;
             }
             Cmd::Look(chat) => self.look(chat)?,
-            Cmd::Draft { chat, text, re } => self.store.set_draft(&chat, &text, re.as_ref())?,
+            Cmd::Draft { chat, text, re } => {
+                // It is still in the box. With every letter comes another one, so nobody has to hear of each that fails.
+                if let Err(e) = self.store.set_draft(&chat, &text, re.as_ref()) {
+                    tracing::warn!("what is in the message box isn't kept: {e}");
+                }
+            }
             Cmd::Older(chat) => {
                 if let Some(id) = self.chat_room(&chat)
                     && let Some(p) = self.places.get_mut(&id)
@@ -557,6 +562,27 @@ impl Node {
         Ok(())
     }
 
+    /// Keeps which rooms still have to begin again. Until this is stored, all of them do the next time.
+    pub fn note_again(&self, all: bool) {
+        // Others may have been noted since, for when everything starts anew in a moment.
+        if self.end.is_some() {
+            return;
+        }
+        let done = self.store.together(|| {
+            if all {
+                self.store.unset("begin again")?;
+            }
+            if self.again.is_empty() {
+                self.store.unset("begin again in")
+            } else {
+                self.store.set("begin again in", &self.again)
+            }
+        });
+        if let Err(e) = done {
+            tracing::warn!("the rooms begin again once more the next time: {e}");
+        }
+    }
+
     /// Things that can only be done once everything is running.
     pub fn bring_to_life(&mut self) {
         let all = self.store.get::<bool>("begin again").ok().flatten() == Some(true);
@@ -564,10 +590,11 @@ impl Node {
         for id in self.places.keys().copied().filter(|id| all || some.contains(id)).collect::<Vec<_>>() {
             if let Err(e) = self.begin_again(&id) {
                 tracing::warn!("a room can't start over: {e}");
+                self.again.insert(id);
             }
         }
-        for name in ["begin again", "begin again in"] {
-            let _ = self.store.unset(name);
+        if all || !some.is_empty() {
+            self.note_again(true);
         }
         // This device may have heard that it was removed, but not have got around to it.
         for id in self.places.keys().copied().collect::<Vec<_>>() {

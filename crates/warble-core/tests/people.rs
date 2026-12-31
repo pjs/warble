@@ -194,9 +194,19 @@ fn a_second_device() {
     alice.send(Cmd::Look(Some(room)));
     alice.until("she read it", |p| p.chats[&room].unread == 0);
     alice.send(Cmd::Look(None));
+    let files = |p: &Pc| std::fs::read_dir(p.dir.join("files")).map_or(0, |d| d.flatten().count());
+    let attach = |p: &Pc, name: &str| {
+        let path = p.dir.join(name);
+        std::fs::write(&path, format!("a few words in {name}")).unwrap();
+        vec![Attach { path, name: name.into(), kind: FileKind::Other }]
+    };
+    let list = attach(&alice, "list.txt");
+    alice.send(Cmd::Say { chat: room, text: "a list".into(), re: None, files: list });
+    alice.reads(room, "a list");
     let mut laptop = link(&mut alice, "Laptop");
     laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     laptop.reads(room, "before the laptop");
+    laptop.until("the file from before is there, too", |p| files(p) == 1);
     laptop.reads(room, "read on the PC");
     laptop.until("nothing is new there either", |p| p.chats[&room].unread == 0);
     laptop.say(room, "from the laptop");
@@ -221,13 +231,11 @@ fn a_second_device() {
     assert_eq!(alice.chats[&bob.id()].unread, 0);
 
     // One is taken off the list again.
-    let files = |p: &Pc| std::fs::read_dir(p.dir.join("files")).map_or(0, |d| d.flatten().count());
-    let notes = laptop.dir.join("notes.txt");
-    std::fs::write(&notes, "a few words").unwrap();
-    let notes = Attach { path: notes, name: "notes.txt".into(), kind: FileKind::Other };
-    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: vec![notes] });
+    let notes = attach(&laptop, "notes.txt");
+    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: notes });
     laptop.reads(room, "for later");
-    assert_eq!(files(&laptop), 1);
+    assert_eq!(files(&laptop), 2);
+    alice.until("what the laptop sent comes to the PC", |p| files(p) == 2);
     let gone = laptop.me.as_ref().unwrap().device;
     alice.send(Cmd::RemoveDevice(gone));
     alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);

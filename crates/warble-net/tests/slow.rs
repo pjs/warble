@@ -95,3 +95,34 @@ async fn through_a_slow_relay() {
     assert!(most < Duration::from_secs(6), "{most:?}");
     assert!(last.len() > 100 && *late < Duration::from_millis(300), "{} after {late:?}", last.len());
 }
+
+/// Everything about a room takes a while over a busy relay. Whoever comes in gets all of it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_welcome_through_a_slow_relay() {
+    warble_net::pretend::set_slow(16_000);
+    let (mut a, b) = (dev().await, dev().await);
+    let relay = MemberRelay::start(0).await.unwrap();
+    let specs = relay.specs([[127, 0, 0, 1].into()]);
+    let door = a.net.open_door(random(), &specs, false, false).await.unwrap();
+    while !door.is_at_relay() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (net, key, at) = (b.net.clone(), door.key, Here { direct: vec![], relays: specs });
+    let all: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+    let want = all.clone();
+    let come = tokio::spawn(async move {
+        let mut t = net.knock(key, &at, false, false, Duration::from_secs(10)).await.unwrap();
+        t.say(b"knock").await.unwrap();
+        let begun = Instant::now();
+        let got = t.hear(1 << 20, Duration::from_secs(5)).await.unwrap();
+        t.end().await;
+        (got, begun.elapsed())
+    });
+    let mut t = a.next("knock", |e| if let Event::Knock(t) = e { Some(t) } else { None }).await;
+    t.hear(100, Duration::from_secs(5)).await.unwrap();
+    t.say(&all).await.unwrap();
+    t.end().await;
+    let (got, long) = come.await.unwrap();
+    println!("it took {long:?}");
+    assert!(got == want && long > Duration::from_secs(6), "{} after {long:?}", got.len());
+}

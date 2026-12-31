@@ -44,7 +44,7 @@ use self::sound::Phone;
 use crate::app::{App, Net, Os, Place, Update, View, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door};
-use crate::model::{Id, Pending, Portrait};
+use crate::model::{Id, Portrait, Unsent};
 use crate::os::{self, System};
 use crate::start::Tries;
 use crate::{t, view, when};
@@ -88,8 +88,8 @@ struct Views {
 struct Said {
     look: Option<Hash>,
     drafts: HashMap<Id, (String, Option<Id>)>,
-    /// What was last sent in each chat, until it really is.
-    posts: HashMap<Id, (String, Vec<Pending>, Option<Id>)>,
+    /// What was sent in each chat, until it really is: the text, and what was in the message box.
+    posts: HashMap<Id, Vec<(String, Unsent)>>,
     voice: Option<Place>,
     call: Option<Id>,
     /// The call that was asked for is there.

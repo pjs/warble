@@ -3,7 +3,7 @@
 
 //! The one thread that everything goes through. Slow work runs elsewhere and hands its result back as a job.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -236,6 +236,8 @@ pub struct Node {
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     pub end: Option<End>,
+    /// The rooms that still have to begin again, because there was no space on the disk for it.
+    pub again: HashSet<Hash>,
     /// This device got a new key. It starts over in a moment, and until then it still goes by the old one.
     pub new_key: bool,
     ticks: u64,
@@ -404,6 +406,7 @@ impl Node {
             read: None,
             next_show: None,
             end: None,
+            again: HashSet::new(),
             new_key: false,
             ticks: 0,
             refused: VecDeque::new(),
@@ -519,22 +522,37 @@ impl Node {
     fn read_again(&mut self) {
         warn!("something couldn't be stored, so the rooms are read again");
         (self.stale, self.read) = (None, Some(Instant::now()));
-        for (id, p) in &mut self.places {
-            let cx = cx!(self);
-            match p.room.read_again(cx) {
-                Ok(()) => p.events = p.events.min(p.room.list().events.len()),
-                Err(e) => {
-                    warn!("a room can't be read again: {e}");
-                    self.stale = Some(Instant::now() + Duration::from_secs(5));
-                }
+        for id in self.places.keys().copied().collect::<Vec<_>>() {
+            if let Err(e) = self.read_room(&id) {
+                warn!("a room can't be read again: {e}");
+                self.stale = Some(Instant::now() + Duration::from_secs(5));
             }
-            p.rests = Some(Instant::now() + Duration::from_secs(5));
-            self.dirty.chats.insert(*id);
-            self.dirty.rooms.insert(*id);
         }
-        self.dirty.peers = true;
         // If this failed as well, it is tried again anyway.
         room::has_failed();
+    }
+
+    fn read_room(&mut self, id: &Hash) -> Res {
+        let cx = cx!(self);
+        let p = self.places.get_mut(id).ok_or("there is no such room")?;
+        p.rests = Some(Instant::now() + Duration::from_secs(5));
+        self.dirty.chats.insert(*id);
+        self.dirty.rooms.insert(*id);
+        self.dirty.peers = true;
+        p.room.read_again(cx)?;
+        p.events = p.events.min(p.room.list().events.len());
+        if self.again.contains(id) {
+            self.begin_again(id)?;
+            self.again.remove(id);
+            self.note_again(false);
+        }
+        Ok(())
+    }
+
+    /// Before something is done in a room. If it couldn't store something before, it is read again now, so that whoever
+    /// writes there hears of it only if there is still no space on the disk.
+    pub fn wake(&mut self, id: &Hash) -> Res {
+        if self.places.get(id).is_some_and(|p| p.room.rests()) { self.read_room(id) } else { Ok(()) }
     }
 
     async fn close(&mut self) {
@@ -559,6 +577,7 @@ impl Node {
     // ---- doing things in rooms ----
 
     pub fn act(&mut self, room: &Hash, a: Act) -> Res<Hash> {
+        self.wake(room)?;
         let cx = cx!(self);
         let p = self.places.get_mut(room).ok_or("there is no such room")?;
         let done = p.room.act(cx, a);
@@ -571,6 +590,7 @@ impl Node {
     }
 
     pub fn say(&mut self, room: &Hash, what: &What) -> Res<Hash> {
+        self.wake(room)?;
         let cx = cx!(self);
         let p = self.places.get_mut(room).ok_or("there is no such chat")?;
         let h = p.room.say(cx, what)?;
@@ -583,6 +603,7 @@ impl Node {
 
     /// Tells a room what this person is called there.
     pub fn go_by(&mut self, room: &Hash, p: Profile) -> Res {
+        self.wake(room)?;
         let cx = cx!(self);
         self.places.get_mut(room).ok_or("there is no such chat")?.room.introduce(cx, p)?;
         self.dirty.chats.insert(*room);
@@ -668,15 +689,12 @@ impl Node {
             room::Event::Epoch => {
                 self.dirty.rooms.insert(*id);
                 self.greet(id)?;
-                // Whoever has just come in learns at once that this device is in voice, or calls them.
-                if self.calls.is_in(id) {
-                    let soon = Instant::now() + Duration::from_millis(300);
-                    self.beat_due = Some(self.beat_due.map_or(soon, |t| t.min(soon)));
-                }
+                self.beat_for_new(id);
                 if *id == self.account.own && std::mem::take(&mut self.hold.ring_due) {
                     self.new_ring()?;
                 }
             }
+            room::Event::Beside(_) => self.beat_for_new(id),
             room::Event::Ops(new) => {
                 self.dirty.chats.insert(*id);
                 self.on_ops(id, &new)?;
@@ -998,6 +1016,7 @@ impl Node {
             self.bots_tick()?;
             self.doors_tick();
             self.look_at_host();
+            self.store.forget(Duration::from_secs(10)).unwrap_or_else(|e| warn!("used keys stay for now: {e}"));
         }
         if self.ticks.is_multiple_of(1200) {
             self.store.set(CLOCK, &self.now).unwrap_or_else(|e| warn!("the time isn't noted: {e}"));

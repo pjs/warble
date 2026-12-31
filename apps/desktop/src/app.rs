@@ -1192,6 +1192,15 @@ impl App {
         &mut self.toasts[last]
     }
 
+    /// Says why something didn't work. When the same is in the way of one thing after the other, that is said once.
+    pub fn didnt_work(&mut self, why: String) {
+        let until = Some(self.now + 4.2);
+        match self.toasts.iter_mut().find(|t| t.text == why) {
+            Some(t) => t.until = until,
+            None => self.toast(why).icon = Some("circle-alert"),
+        }
+    }
+
     pub fn untoast(&mut self, id: u32) {
         self.toasts.retain(|t| t.id != id);
     }

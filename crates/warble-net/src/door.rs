@@ -26,13 +26,21 @@ use warble_crypto::pair::Side;
 use crate::names::{self, Names, Pair};
 use crate::quiet::Quiet;
 use crate::relay::Pins;
-use crate::{DOOR, Error, LINK, Result, close, exporter, failed, is_quantum_safe, lan, read_frame, write_frame};
+use crate::{
+    DOOR, Error, LINK, Result, close, exporter, failed, is_quantum_safe, lan, read_rest, read_size, write_frame,
+};
 
 /// How long the local network still has to answer once the internet had nothing to say.
 const NEARBY: Duration = Duration::from_secs(3);
 
 /// How long someone who knocks waits for the DHT before they try without it.
 const DHT: Duration = Duration::from_secs(3);
+
+/// Everything about a room can be a lot for a busy relay. This many bytes a second are worth waiting for.
+const SLOWEST: usize = 4096;
+
+/// How long the way there and back may take besides.
+const SLACK: Duration = Duration::from_secs(10);
 
 /// What a connection closes with when one side doesn't understand the other.
 const STRANGE: u32 = 3;
@@ -47,6 +55,8 @@ pub struct Talk {
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
+    /// How many bytes were said on this side.
+    said: usize,
     /// Closes with the conversation.
     _own: Option<Endpoint>,
 }
@@ -58,10 +68,11 @@ impl Talk {
             return Err(Error::Stranger);
         }
         let (send, recv) = conn.accept_bi().await.map_err(failed)?;
-        Ok(Self { door, side: Side::Answerer, exporter: exporter(&conn)?, conn, send, recv, _own: None })
+        Ok(Self { door, side: Side::Answerer, exporter: exporter(&conn)?, conn, send, recv, said: 0, _own: None })
     }
 
     pub async fn say(&mut self, b: &[u8]) -> Result<()> {
+        self.said += b.len();
         #[cfg(feature = "pretend")]
         if crate::pretend::is_strange() && matches!(self.side, Side::Caller) {
             return write_frame(&mut self.send, &[b, b"more"].concat()).await;
@@ -69,10 +80,15 @@ impl Talk {
         write_frame(&mut self.send, b).await
     }
 
-    /// The next thing they say. People may have to think, so the caller sets how long to wait.
+    /// The next thing they say. People may have to think, so the caller sets how long to wait until it begins. How long it
+    /// may take from there depends on how much it is.
     pub async fn hear(&mut self, most: usize, wait: Duration) -> Result<Vec<u8>> {
-        let r = timeout(wait, read_frame(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)?;
-        r.map_err(|e| match self.conn.close_reason() {
+        let r = async {
+            let n = timeout(wait, read_size(&mut self.recv, most)).await.map_err(|_| Error::TooSlow)??;
+            let long = SLACK + Duration::from_secs((n / SLOWEST) as u64);
+            timeout(long, read_rest(&mut self.recv, n)).await.map_err(|_| Error::TooSlow)?
+        };
+        r.await.map_err(|e| match self.conn.close_reason() {
             Some(ConnectionError::ApplicationClosed(c)) if c.error_code == STRANGE.into() => Error::Version,
             _ => e,
         })
@@ -83,10 +99,10 @@ impl Talk {
         self.conn.close(STRANGE.into(), b"version");
     }
 
-    /// Ends it once the other side has everything.
+    /// Ends it once the other side has everything. If they are gone, the connection ends by itself.
     pub async fn end(mut self) {
         let _ = self.send.finish();
-        let _ = timeout(Duration::from_secs(5), self.send.stopped()).await;
+        let _ = timeout(SLACK + Duration::from_secs((self.said / SLOWEST) as u64), self.send.stopped()).await;
         self.conn.close(0u32.into(), b"done");
         if let Some(ep) = &self._own {
             close(ep).await;
@@ -316,7 +332,8 @@ pub(crate) async fn knock_as(
     let names = pair.map_or_else(|| Names::door(key, false), |(o, _)| Names::new(o));
     let (ep, dht) = endpoint(key, w, direct, false, names).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
-    let at = if w.dht.is_some() { None } else { near(|n| n.get(&door).cloned()) }.unwrap_or_else(|| at.clone());
+    let near_by = if w.dht.is_some() { None } else { near(|n| n.get(&door).cloned()) };
+    let at = near_by.filter(|h| !h.direct.is_empty()).unwrap_or_else(|| at.clone());
     let addr = EndpointAddr::from_parts(id, at.transports(direct));
     let r = timeout(wait, async {
         let far = async {
@@ -349,7 +366,7 @@ pub(crate) async fn knock_as(
         }
         let (send, recv) = conn.open_bi().await.map_err(failed)?;
         let exporter = exporter(&conn)?;
-        Ok(Talk { door, side: Side::Caller, exporter, conn, send, recv, _own: Some(ep.clone()) })
+        Ok(Talk { door, side: Side::Caller, exporter, conn, send, recv, said: 0, _own: Some(ep.clone()) })
     });
     match r.await {
         Ok(Ok(t)) => Ok(t),

@@ -765,6 +765,7 @@ impl Node {
 
     /// Notes what people in a room are called, and tells those who have no link to the device it came from.
     pub fn take_names(&mut self, room: &Hash, names: Vec<Signed<Named>>, from: Option<&Hash>) -> Res {
+        self.wake(room)?;
         let cx = cx!(self);
         let p = self.places.get_mut(room).ok_or("there is no such chat")?;
         // The change that lets someone in can still be on its way.
@@ -1063,6 +1064,7 @@ impl Node {
         let Some(a) = self.doors.asking.remove(who) else { return Ok(()) };
         self.store.unset(&format!("asking {}", who.hex()))?;
         // They keep the time they were written at, and stand before whatever the other one has said since.
+        self.wake(room)?;
         let cx = cx!(self);
         let p = self.places.get_mut(room).ok_or("there is no such chat")?;
         for (at, text) in a.texts {

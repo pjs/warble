@@ -538,6 +538,38 @@ fn a_linked_device_asks_about_its_start() {
     assert!(s.app.view == crate::app::View::App && !has(&mut s, "Finish"));
 }
 
+/// What can't be said goes back into the message box, and the reason is given once.
+#[test]
+fn what_cant_be_said_comes_back() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let id = s.app.cur.clone();
+    let draft = |s: &super::Screen| s.app.chat(&id).unwrap().draft.clone();
+    let mut was = vec![];
+    for text in ["  first :) ", "second"] {
+        s.app.chat_mut(&id).draft = text.into();
+        s.app.chat_mut(&id).reply = Some("m1".into());
+        assert!(s.click("[id=composer]"));
+        s.key(Press { key: Key::Enter, plain: None, mods: Mods::default(), repeat: false, text: None });
+        assert_eq!(draft(&s), "");
+        let Some(crate::cmd::Cmd::Post { was: w, .. }) = sent.borrow_mut().pop() else { panic!("it wasn't sent") };
+        was.push(w);
+    }
+    for w in was.into_iter().rev() {
+        s.app.chat_mut(&id).take_back(w);
+    }
+    assert_eq!(draft(&s), "  first :) \nsecond");
+    assert_eq!(s.app.chat(&id).unwrap().reply.as_deref(), Some("m1"));
+    let before = s.app.toasts.len();
+    for _ in 0..3 {
+        s.app.didnt_work("There isn’t enough free space on this disk".into());
+    }
+    assert_eq!(s.app.toasts.len(), before + 1);
+}
+
 /// A question can't be answered any more once you are out of the room, or the bot is.
 #[test]
 fn nobody_answers_a_bot_that_is_gone() {

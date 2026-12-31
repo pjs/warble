@@ -56,6 +56,9 @@ pub enum RoomError {
     Crypto(#[from] warble_crypto::Error),
     #[error("not allowed: {0}")]
     NotAllowed(&'static str),
+    /// Something couldn't be stored before, and the room wasn't [read again](Room::read_again) since.
+    #[error("the room rests until it is read again")]
+    Rests,
 }
 
 pub type Result<T> = std::result::Result<T, RoomError>;
@@ -203,6 +206,8 @@ pub enum Event {
     List,
     /// This device came into the group, or the group has new keys.
     Epoch,
+    /// Another device came into the epoch that this one is in, so it can read from now on what isn't sent twice.
+    Beside(Hash),
     /// Something was said, changed or deleted.
     Ops(Vec<Hash>),
     /// Messages that had been waiting have reached someone.
@@ -232,6 +237,10 @@ struct Peer {
     asked: HashMap<Hash, i64>,
     /// What they were asked for in vain: they sent it, but it doesn't count here. Asking again would never end.
     vain: HashMap<Hash, (u64, u64)>,
+    /// What they said they don't have either, until they next tell what they have.
+    lacks: HashMap<Hash, (u64, u64)>,
+    /// The epoch they last said they are in.
+    epoch: Option<Hash>,
     notes: bool,
     behind: Option<i64>,
 }
@@ -328,6 +337,9 @@ pub struct Room {
     was_in: bool,
     /// So many of the stored changes come from another version.
     unread: usize,
+    /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
+    /// message could be missing for good, or the others could think that this device has it.
+    rests: bool,
     out: Vec<Out>,
 }
 
@@ -350,7 +362,8 @@ impl Room {
         let mut room = Self::enter(cx, vec![first])?;
         let print = room.members.list().fingerprint();
         let mut group = Group::create(&me.member, &room.id.0, Some(&print))?;
-        cx.store.save_group(room.n, &group.changes())?;
+        cx.store.save_group(room.n, &group.changes()?)?;
+        group.saved();
         room.line = vec![group.epoch()];
         room.save_epoch(cx, group.epoch(), None, None)?;
         room.group = Some(group);
@@ -427,6 +440,7 @@ impl Room {
         for p in r.peers.values_mut() {
             p.asked.clear();
             p.vain.clear();
+            p.lacks.clear();
         }
         std::mem::swap(&mut r.near, &mut self.near);
         std::mem::swap(&mut r.out, &mut self.out);
@@ -474,6 +488,7 @@ impl Room {
             near: HashSet::new(),
             was_in: false,
             unread: 0,
+            rests: false,
             out: vec![],
         }
     }
@@ -516,6 +531,24 @@ impl Room {
     /// What to send and what happened since the last call.
     pub fn take(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.out)
+    }
+
+    /// Whether the room does nothing until it is [read again](Self::read_again).
+    pub fn rests(&self) -> bool {
+        self.rests
+    }
+
+    /// Does something that may write to the database. If that fails, the room rests from then on.
+    fn awake<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.rests {
+            FAILED.set(true);
+            return Err(RoomError::Rests);
+        }
+        let before = FAILED.replace(false);
+        let done = f(self);
+        self.rests |= FAILED.get();
+        FAILED.set(before || self.rests);
+        done
     }
 
     fn event(&mut self, e: Event) {
@@ -607,6 +640,10 @@ impl Room {
 
     /// Takes in what [`Self::names`] gave, and returns those that are right and new here.
     pub fn take_names(&mut self, cx: Cx, list: Vec<Signed<Named>>) -> Result<Vec<(Hash, Signed<Named>)>> {
+        self.awake(|r| r.keep_names(cx, list))
+    }
+
+    fn keep_names(&mut self, cx: Cx, list: Vec<Signed<Named>>) -> Result<Vec<(Hash, Signed<Named>)>> {
         let mut out = vec![];
         for p in list {
             if self.is_signed(&p)
@@ -705,6 +742,10 @@ impl Room {
 
     /// Changes the member list or the settings.
     pub fn act(&mut self, cx: Cx, act: Act) -> Result<Hash> {
+        self.awake(|r| r.change(cx, act))
+    }
+
+    fn change(&mut self, cx: Cx, act: Act) -> Result<Hash> {
         self.tidy(cx)?;
         if !self.members.would_count(&cx.me.device, &act, cx.now) {
             return Err(RoomError::NotAllowed("the room would not accept this change"));
@@ -751,6 +792,7 @@ impl Room {
     fn may_send(&self) -> bool {
         let list = self.list();
         !self.has_moved()
+            && !self.rests
             && self.is_in()
             && self.group.as_ref().is_some_and(|g| g.members().iter().all(|(_, d)| list.device(d).is_some()))
     }
@@ -776,6 +818,10 @@ impl Room {
     }
 
     fn say_at(&mut self, cx: Cx, what: &What, at: Moment) -> Result<Hash> {
+        self.awake(|r| r.write(cx, what, at))
+    }
+
+    fn write(&mut self, cx: Cx, what: &What, at: Moment) -> Result<Hash> {
         if !self.is_member(cx.me) {
             return Err(RoomError::NotAllowed("only members write here"));
         }
@@ -806,8 +852,12 @@ impl Room {
         let hash = item.link.hash();
         // It is on disk before it goes anywhere, so a crash never loses a place in the chain.
         cx.store.together(|| self.keep(cx, &item, Some(&sig), cx.now, true, false))?;
-        if self.may_send() && !self.peers.is_empty() {
-            self.send_live(cx, &Live::Op { item, sig })?;
+        if self.may_send()
+            && !self.peers.is_empty()
+            && let Err(e) = self.send_live(cx, &Live::Op { item, sig })
+        {
+            // It is said already. The others get it when they next hear what this device has.
+            tracing::warn!("a message goes out later: {e}");
         }
         Ok(hash)
     }
@@ -833,7 +883,7 @@ impl Room {
             return Ok(());
         }
         if signed {
-            return self.send_live(cx, &Live::Signal(bytes));
+            return self.awake(|r| r.send_live(cx, &Live::Signal(bytes)));
         }
         let Some(k) = self.secret("warble blip") else { return Ok(()) };
         let epoch = self.epoch().unwrap_or(Hash::ZERO);
@@ -846,10 +896,27 @@ impl Room {
     fn send_live(&mut self, cx: Cx, live: &Live) -> Result<()> {
         let Some(g) = &mut self.group else { return Ok(()) };
         let bytes = g.seal(&cx.me.member, b"", &pack(live))?;
-        cx.store.save_group(self.n, &g.changes())?;
-        let m = Msg::Live { epoch: g.epoch(), by: cx.me.device, bytes };
+        let epoch = g.epoch();
+        self.keep_group(cx, |_| Ok(()))?;
+        let m = Msg::Live { epoch, by: cx.me.device, bytes };
         self.flood(&m, None, cx.me.device);
         Ok(())
+    }
+
+    /// Stores what changed in the keys, together with what belongs to it. Unless all of it can be stored, the keys rest
+    /// until the room was [read again](Room::read_again).
+    fn keep_group(&mut self, cx: Cx, also: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
+        let Some(g) = &mut self.group else { return Ok(()) };
+        let changes = g.changes()?;
+        let kept = cx.store.together(|| {
+            cx.store.save_group(self.n, &changes)?;
+            also(self)
+        });
+        match (&kept, &mut self.group) {
+            (Ok(()), Some(g)) => g.saved(),
+            _ => FAILED.set(true),
+        }
+        kept
     }
 
     /// Passes something on to everyone who won't get it from whoever sent it.
@@ -918,6 +985,8 @@ impl Room {
             lacking: None,
             asked: HashMap::new(),
             vain: HashMap::new(),
+            lacks: HashMap::new(),
+            epoch: None,
             notes: false,
             behind: None,
         };
@@ -933,6 +1002,10 @@ impl Room {
     }
 
     fn hello(&mut self, cx: Cx, to: Option<Hash>) {
+        // They are greeted once it is certain what is here.
+        if self.rests {
+            return;
+        }
         let list = self.list().clone();
         let to: Vec<Hash> = match to {
             Some(d) => vec![d],
@@ -984,9 +1057,18 @@ impl Room {
 
     /// Takes what another device sent over a link that it proved itself on.
     pub fn receive(&mut self, cx: Cx, from: Hash, m: Msg) -> Result<()> {
-        if !self.peers.contains_key(&from) {
+        let Some(p) = self.peers.get_mut(&from) else { return Ok(()) };
+        if self.rests {
+            // Whatever comes now is asked for again later. Only this is said once.
+            if let Msg::Hello(h) = m {
+                p.hello = Some(h);
+            }
             return Ok(());
         }
+        self.awake(|r| r.on_msg(cx, from, m))
+    }
+
+    fn on_msg(&mut self, cx: Cx, from: Hash, m: Msg) -> Result<()> {
         match m {
             Msg::Hello(h) => return self.on_hello(cx, from, h),
             Msg::Changes(c) if self.members.may_bring(&from, &c) => {
@@ -1089,7 +1171,12 @@ impl Room {
         } else if p.hello.as_ref().is_none_or(|old| old.heads != h.heads) {
             p.lacking = Some(cx.now + 2000);
         }
+        let came = h.line.first().filter(|e| p.epoch != Some(**e)).copied();
+        p.epoch = h.line.first().copied();
         p.hello = Some(h);
+        if came.is_some() && came == self.epoch() {
+            self.event(Event::Beside(from));
+        }
         if same { self.on_agreed(cx, from) } else { Ok(()) }
     }
 
@@ -1271,6 +1358,15 @@ impl Room {
 
     /// Does what has become due. Call it a few times a second, or when [`Room::next`] says so.
     pub fn tick(&mut self, cx: Cx) -> Result<()> {
+        if self.rests {
+            // Whoever runs this room may have missed it.
+            FAILED.set(true);
+            return Ok(());
+        }
+        self.awake(|r| r.look_around(cx))
+    }
+
+    fn look_around(&mut self, cx: Cx) -> Result<()> {
         let now = cx.now;
         if self.hello_due.is_some_and(|t| t <= now) {
             self.hello_due = None;
@@ -1331,7 +1427,7 @@ impl Room {
     /// Gives the room new keys although nobody came or went. After this, keys that leaked before are worth nothing.
     pub fn renew(&mut self, cx: Cx) -> Result<()> {
         let may = self.is_in() && self.is_member(cx.me) && !self.has_moved();
-        if may { self.commit(cx) } else { Ok(()) }
+        if may { self.awake(|r| r.commit(cx)) } else { Ok(()) }
     }
 
     fn commit(&mut self, cx: Cx) -> Result<()> {
@@ -1356,11 +1452,7 @@ impl Room {
         let (to, heads) = (g.epoch(), self.members.heads());
         let role = list.role(&cx.me.id);
         self.before = Some(Before { state, epoch: from, role, commit: Hash::of("warble commit", &[&made.commit]) });
-        cx.store.together(|| -> Result<()> {
-            let g = self.group.as_mut().expect("it was here a moment ago");
-            cx.store.save_group(self.n, &g.changes())?;
-            self.save_epoch(cx, to, Some(from), Some(made.commit.clone()))
-        })?;
+        self.keep_group(cx, |r| r.save_epoch(cx, to, Some(from), Some(made.commit.clone())))?;
         let c = Commit { from, to, heads, at: cx.now, bytes: made.commit };
         self.flood(&Msg::Commits(vec![c]), None, cx.me.device);
         self.entered(cx, to);
@@ -1490,12 +1582,10 @@ impl Room {
         let role = list.role(&members.device(&ch.by).map_or(Hash::ZERO, |d| d.person));
         let bytes = Some(c.bytes.clone());
         self.before = Some(Before { state, epoch, role, commit: Hash::of("warble commit", &[&c.bytes]) });
-        cx.store.together(|| -> Result<()> {
-            let g = self.group.as_mut().expect("it was here a moment ago");
-            cx.store.save_group(self.n, &g.changes())?;
+        self.keep_group(cx, |r| {
             let e =
                 Epoch { name: c.to, prev: Some(c.from), at: c.at.min(cx.now), heads: c.heads.clone(), commit: bytes };
-            Ok(cx.store.save_epoch(self.n, &e)?)
+            Ok(cx.store.save_epoch(r.n, &e)?)
         })?;
         for d in &ch.adds {
             self.packages.remove(d);
@@ -1507,6 +1597,9 @@ impl Room {
 
     /// Two devices changed the keys at the same moment. Everyone picks the same one.
     fn race(&mut self, cx: Cx, from: Hash, c: Commit) -> Result<()> {
+        if let Some(g) = &self.group {
+            g.sure()?;
+        }
         let Some(b) = self.before.take() else { return Ok(()) };
         let list = self.members.list_at(&c.heads);
         let members = &self.members;
@@ -1616,7 +1709,7 @@ impl Room {
         }
         cx.store.together(|| -> Result<()> {
             cx.store.clear_group(self.n)?;
-            cx.store.save_group(self.n, &g.changes())?;
+            cx.store.save_group(self.n, &g.changes()?)?;
             for (i, (name, heads)) in line.iter().enumerate().rev() {
                 let prev = line.get(i + 1).map(|(e, _)| *e);
                 let e = Epoch { name: *name, prev, at: cx.now, heads: heads.clone(), commit: None };
@@ -1624,6 +1717,7 @@ impl Room {
             }
             Ok(())
         })?;
+        g.saved();
         self.group = Some(g);
         self.before = None;
         self.lost = false;
@@ -1771,7 +1865,7 @@ impl Room {
         }
         let Some(g) = &mut self.group else { return Ok(false) };
         let Ok(m) = g.open(bytes) else { return Ok(false) };
-        cx.store.save_group(self.n, &g.changes())?;
+        self.keep_group(cx, |_| Ok(()))?;
         if self.list().device(&m.from).is_none() {
             return Ok(false);
         }
@@ -1847,6 +1941,9 @@ impl Room {
                     if own {
                         self.reached(cx, from, place)?;
                     }
+                    if let Some(p) = self.peers.get_mut(&from) {
+                        p.lacks.remove(&device);
+                    }
                     let c = self.chains.entry(device).or_default();
                     let (end, clash) = (c.end(), c.clash.is_some());
                     if let Some((lo, hi)) = self.gap(device, place) {
@@ -1885,9 +1982,10 @@ impl Room {
             History::Want(list) => {
                 let Some(since) = self.sees(from) else { return Ok(()) };
                 for (device, lo, hi) in list.into_iter().take(5000) {
-                    if let Some(s) = self.stretch(cx, device, lo, hi, since)? {
-                        self.send_history(from, &History::Run(Box::new(s)))?;
-                    }
+                    // Without an answer they would wait for it, and ask nobody else meanwhile.
+                    let nothing = Stretch { device, items: vec![], sig: None, floor: false, top: hi };
+                    let s = self.stretch(cx, device, lo, hi, since)?.unwrap_or(nothing);
+                    self.send_history(from, &History::Run(Box::new(s)))?;
                 }
             }
             History::Run(s) => self.on_run(cx, from, *s)?,
@@ -1962,6 +2060,8 @@ impl Room {
             let floor = self.chains.get(&s.device).map_or(0, |c| c.floor);
             if s.floor && asked && s.top >= floor && s.top < i64::MAX as u64 {
                 self.set_floor(cx, s.device, s.top + 1)?;
+            } else if !s.floor && asked {
+                self.ask_another(cx, from, s.device, s.top)?;
             }
             return Ok(());
         }
@@ -1997,6 +2097,23 @@ impl Room {
         self.fill(cx, from, s.device, top)
     }
 
+    /// They don't have what is missing in a chain, so someone else is asked who hasn't said that. Whoever it is from comes
+    /// first.
+    fn ask_another(&mut self, cx: Cx, from: Hash, device: Hash, top: u64) -> Result<()> {
+        let Some(gap) = self.gap(device, top) else { return Ok(()) };
+        if let Some(p) = self.peers.get_mut(&from) {
+            p.lacks.insert(device, gap);
+        }
+        let mine = self.epoch();
+        let may = |(d, p): &(&Hash, &Peer)| {
+            self.list().device(d).is_some()
+                && p.hello.as_ref().is_some_and(|h| h.line.first() == mine.as_ref())
+                && ![p.lacks.get(&device), p.vain.get(&device)].contains(&Some(&gap))
+        };
+        let next = self.peers.iter().filter(may).map(|(d, _)| *d).max_by_key(|d| *d == device);
+        next.map_or(Ok(()), |d| self.want(cx, d, vec![(device, gap.0, gap.1)]))
+    }
+
     fn set_floor(&mut self, cx: Cx, device: Hash, place: u64) -> Result<()> {
         let c = self.chains.entry(device).or_default();
         c.floor = place;
@@ -2006,16 +2123,27 @@ impl Room {
     /// Lets go of the room's keys, for a device that goes on under a new name. Another device welcomes it again, or it
     /// starts over by itself if it is the only one there.
     pub fn begin_again(&mut self, cx: Cx) -> Result<()> {
-        cx.store.clear_group(self.n)?;
-        (self.group, self.before, self.lost, self.wish) = (None, None, false, None);
-        self.line.clear();
-        if self.list().devices().all(|(d, _)| *d == cx.me.device) && self.is_member(cx.me) {
-            let print = self.list().fingerprint();
-            let mut g = Group::create(&cx.me.member, &self.id.0, Some(&print))?;
-            cx.store.save_group(self.n, &g.changes())?;
+        self.awake(|r| r.start_over(cx))
+    }
+
+    fn start_over(&mut self, cx: Cx) -> Result<()> {
+        let alone = self.list().devices().all(|(d, _)| *d == cx.me.device) && self.is_member(cx.me);
+        // All of it or nothing, or the room could be left without keys and with nobody to ask for new ones.
+        let group = cx.store.together(|| {
+            cx.store.clear_group(self.n)?;
+            if !alone {
+                return Ok::<_, RoomError>(None);
+            }
+            let mut g = Group::create(&cx.me.member, &self.id.0, Some(&self.list().fingerprint()))?;
+            cx.store.save_group(self.n, &g.changes()?)?;
+            g.saved();
             self.save_epoch(cx, g.epoch(), None, None)?;
-            let epoch = g.epoch();
-            self.group = Some(g);
+            Ok(Some(g))
+        })?;
+        let epoch = group.as_ref().map(Group::epoch);
+        (self.group, self.before, self.lost, self.wish) = (group, None, false, None);
+        self.line.clear();
+        if let Some(epoch) = epoch {
             self.entered(cx, epoch);
         }
         self.hello(cx, None);
@@ -2045,12 +2173,16 @@ impl Room {
         if s.items.is_empty() || !self.sound(cx, &card.key, &s)? {
             return Err(warble_crypto::Error::Forged.into());
         }
-        cx.store.together(|| self.fit(cx, &s.items, s.sig.as_ref(), false))?;
+        self.awake(|r| cx.store.together(|| r.fit(cx, &s.items, s.sig.as_ref(), false)))?;
         Ok(s.items.iter().map(|i| i.link.hash()).collect())
     }
 
     /// This person may see further back now, so what was out of reach is asked for again.
     pub fn look_back(&mut self, cx: Cx) -> Result<()> {
+        self.awake(|r| r.lower_floors(cx))
+    }
+
+    fn lower_floors(&mut self, cx: Cx) -> Result<()> {
         for (d, c) in &mut self.chains {
             if c.floor > 0 {
                 c.floor = 0;
@@ -2062,6 +2194,7 @@ impl Room {
         for p in self.peers.values_mut() {
             p.asked.clear();
             p.vain.clear();
+            p.lacks.clear();
         }
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             self.hello(cx, Some(d));
@@ -2069,7 +2202,8 @@ impl Room {
         Ok(())
     }
 
-    /// Whether a stretch holds together, and something vouches for its end.
+    /// Whether a stretch holds together, and something vouches for its end. The times in it may go back, because a clock
+    /// that was wrong may have been put right in between.
     fn sound(&self, cx: Cx, key: &Public, s: &Stretch) -> Result<bool> {
         let mut prev: Option<(&Link, Hash)> = None;
         for i in &s.items {
@@ -2078,7 +2212,7 @@ impl Room {
                 return Ok(false);
             }
             if let Some((p, h)) = &prev
-                && (l.prev != *h || l.place != p.place + 1 || l.at < p.at)
+                && (l.prev != *h || l.place != p.place + 1)
             {
                 return Ok(false);
             }
@@ -2266,7 +2400,7 @@ impl Room {
     /// from here on isn't dated after the time that was wrong.
     pub fn clock_went_back(&mut self, cx: Cx) -> Result<()> {
         self.paces.clear();
-        self.trust_clock(cx, true)
+        self.awake(|r| r.trust_clock(cx, true))
     }
 
     fn trust_clock(&mut self, cx: Cx, all: bool) -> Result<()> {

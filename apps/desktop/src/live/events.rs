@@ -139,16 +139,21 @@ impl Live {
             }
             Event::DmLink(l) => a.my_link = l,
             Event::Sent { chat, msg, text } => {
-                self.said.posts.remove(&self.ids.chat(&chat));
+                if let Some(l) = self.said.posts.get_mut(&self.ids.chat(&chat)) {
+                    // Of a very long text, only the start is in the message.
+                    let start = text.trim_end_matches('…').trim();
+                    if let Some(i) = l.iter().position(|(t, _)| t.trim_start().starts_with(start)) {
+                        l.remove(i);
+                    }
+                }
                 self.show_link(a, chat, msg, &text);
             }
-            Event::Unsaid(chat) => {
+            Event::Unsaid { chat, text } => {
                 let chat = self.ids.chat(&chat);
-                if let Some((draft, files, reply)) = self.said.posts.remove(&chat) {
-                    let c = a.chat_mut(&chat);
-                    if c.draft.is_empty() && c.files.is_empty() {
-                        (c.draft, c.files, c.reply) = (draft, files, reply);
-                    }
+                let posts = self.said.posts.entry(chat.clone()).or_default();
+                if let Some(i) = posts.iter().position(|(t, _)| *t == text) {
+                    let (_, was) = posts.remove(i);
+                    a.chat_mut(&chat).take_back(was);
                 }
             }
             Event::Told(t) => self.on_told(a, &t),
@@ -261,7 +266,7 @@ impl Live {
                 self.renewing = false;
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 log::warn!("refused: {why}");
-                a.toast(plain(&why)).icon = Some("circle-alert");
+                a.didnt_work(plain(&why));
             }
             Event::Stopped => {}
         }

@@ -36,6 +36,8 @@ pub enum Error {
     OtherEpoch,
     #[error("the encryption group failed: {0}")]
     Group(String),
+    #[error("the last change to the group is not saved")]
+    Unsaved,
     #[error("the words are not a recovery code")]
     Words,
     #[error("the passphrase is too weak")]
