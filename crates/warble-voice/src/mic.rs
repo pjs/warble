@@ -45,6 +45,8 @@ impl Cleanup {
 const LATE: usize = 430;
 /// How many units before the first word go out with it, so that it isn't cut off.
 const BEFORE: usize = 3;
+/// By how many dB everyone is turned down before their volume is evened out, which is how much quieter the loudest get.
+const DOWN: f32 = 12.0;
 /// How long the microphone stays open between words, in units.
 const HANG: u32 = 32;
 
@@ -101,10 +103,13 @@ impl Parts {
                 .build()
         };
         let build = |config: Config| build_with(AudioProcessing::builder(), config);
+        // It gets the sound already turned down, because by itself it only makes voices louder, never quieter.
         let gain = GainController2 {
             adaptive_digital: Some(AdaptiveDigital {
-                max_gain_db: 30.0,
-                initial_gain_db: 8.0,
+                max_gain_db: 30.0 + DOWN,
+                initial_gain_db: 3.0 + DOWN,
+                max_gain_change_db_per_second: 12.0,
+                max_output_noise_level_dbfs: -46.0,
                 ..AdaptiveDigital::default()
             }),
             ..GainController2::default()
@@ -202,7 +207,11 @@ impl Mic {
             self.echo.hears(&parts[0]);
             self.take_echo(&mut parts);
         }
-        work(&mut self.parts.gain, &mut parts);
+        if self.set.gain {
+            let k = 10f32.powf(-DOWN / 20.0);
+            parts.iter_mut().flatten().for_each(|s| *s *= k);
+            work(&mut self.parts.gain, &mut parts);
+        }
 
         let mut voice = 0f32;
         for (p, d) in parts.iter_mut().zip(&mut self.noise) {
@@ -326,6 +335,24 @@ mod tests {
         assert_eq!(got[24], Gate::Open);
         assert_eq!(got[25], Gate::Last);
         assert_eq!(got[26], Gate::Shut);
+    }
+
+    /// Whether someone is loud or quiet, the others hear them about the same after a few seconds.
+    #[test]
+    fn evens_out_the_volume() {
+        let voice = hum(800, 1);
+        let ends = [0.05, 0.25, 1.5].map(|k| {
+            let mut m = Mic::new(Cleanup { noise: false, echo: false, ..Cleanup::default() });
+            let mut out = vec![];
+            for c in voice.chunks(UNIT) {
+                let mut pcm: Vec<f32> = c.iter().map(|s| (s * k).clamp(-1.0, 1.0)).collect();
+                m.run(&mut pcm, false);
+                out.extend(pcm);
+            }
+            10.0 * power(&out[500 * UNIT..]).log10()
+        });
+        let (low, high) = ends.iter().fold((f32::MAX, f32::MIN), |(l, h), x| (l.min(*x), h.max(*x)));
+        assert!(high - low < 5.0 && high < -18.0, "{ends:?} dB");
     }
 
     #[test]
