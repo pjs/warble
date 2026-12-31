@@ -133,6 +133,9 @@ pub enum News {
     /// The desktop is set to dark, or not. Elsewhere, the windows know that themselves.
     #[cfg(target_os = "linux")]
     Dark(bool),
+    /// Where the desktop puts the buttons of a window.
+    #[cfg(target_os = "linux")]
+    Buttons(crate::model::Buttons),
     /// The camera shows nothing, and why.
     NoCamera(NoCamera),
     /// What a code in front of the camera says.

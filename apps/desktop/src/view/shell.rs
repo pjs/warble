@@ -6,7 +6,7 @@
 use warble_ui::{Ask, El, On};
 
 use super::art::{Look, face_with, faces, ic, ic_w, room_face, wave};
-use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, pressed, who, window_buttons, with_key};
+use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, left_buttons, pressed, who, window_buttons, with_key};
 use super::people::{bot_tag, note, open_person, reached, room_items};
 use super::tags::{Element, button, div, header, i as italic, main, nav, span};
 use super::{chat, settings, setup, streams};
@@ -1069,7 +1069,9 @@ pub fn shell(a: &App) -> El<App> {
     };
     // macOS draws its three buttons there.
     let lights = mac.then(|| div("lights").attr("id", "window-buttons").css("width:81px"));
-    let lead = grip(div("lead")).cls_if(setup, "bare").kid(lights).kid(toggle).kid(word);
+    let left = left_buttons(a, a.maximized);
+    let lead = grip(div("lead")).cls_if(setup, "bare").cls_if(left.is_some(), "wide");
+    let lead = lead.kid(lights).kid(left.map(|e| e.key("left"))).kid(toggle).kid(word);
     let bare = setup || (a.view == View::App && &*a.cur == "home");
     let fill = setup || a.view != View::App || matches!(&*a.cur, "home" | "req");
     let top = grip(div("head"))

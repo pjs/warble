@@ -1028,6 +1028,8 @@ impl Live {
             }
             #[cfg(target_os = "linux")]
             os::News::Dark(yes) => a.dark_system = yes,
+            #[cfg(target_os = "linux")]
+            os::News::Buttons(b) => a.buttons = b,
             #[cfg(target_os = "macos")]
             os::News::Nearby(yes) => a.lan_blocked = !yes,
             #[cfg(target_os = "macos")]

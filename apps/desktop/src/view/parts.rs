@@ -11,6 +11,7 @@ use super::art::{face, ic, ic_w, room_face};
 use super::people;
 use super::tags::{Element, button, div, h2, span};
 use crate::app::{App, Item, Line, Menu, Open, Os, Popup};
+use crate::model::Button;
 use crate::t;
 
 /// An icon-only button. The label doubles as the tooltip and the name a screen reader says.
@@ -394,22 +395,39 @@ fn unfold(a: &mut App, depth: usize, which: Option<(usize, warble_ui::Rect)>) {
 
 /// The buttons of the window, drawn the way each system draws them: right on Windows and Linux. A Mac draws its own.
 pub fn window_buttons(a: &App, big: bool) -> Option<El<App>> {
+    match a.os {
+        Os::Mac => None,
+        Os::Linux => linux_buttons(&a.buttons.1, big),
+        Os::Windows => {
+            let three = [Button::Minimize, Button::Maximize, Button::Close];
+            Some(div("wctl").kids(three.map(|b| window_button(b, big, [(16.0, 1.4), (14.0, 1.7), (16.0, 1.5)]))))
+        }
+    }
+}
+
+/// The ones that some Linux desktops have on the left.
+pub fn left_buttons(a: &App, big: bool) -> Option<El<App>> {
+    if a.os == Os::Linux { linux_buttons(&a.buttons.0, big).map(|e| e.cls("left")) } else { None }
+}
+
+fn linux_buttons(b: &[Button], big: bool) -> Option<El<App>> {
+    let one = |b: &Button| window_button(*b, big, [(14.0, 2.0), (12.0, 2.4), (14.0, 2.0)]);
+    (!b.is_empty()).then(|| div("lctl").kids(b.iter().map(one)))
+}
+
+fn window_button(b: Button, big: bool, [min, max, close]: [(f32, f32); 3]) -> El<App> {
     use warble_ui::Ask;
-    let max = if big { t!("Restore") } else { t!("Maximize") };
-    let b = |label: String, icon: El<App>, ask: Ask| {
-        button("").label(label).kid(icon).attr("data-keep-focus", "").click(move |_, c| c.ask(ask.clone()))
+    let (label, icon, (size, width), ask) = match b {
+        Button::Minimize => (t!("Minimize"), "minus", min, Ask::Minimize),
+        Button::Maximize if big => (t!("Restore"), "copy", max, Ask::Maximize),
+        Button::Maximize => (t!("Maximize"), "square", max, Ask::Maximize),
+        Button::Close => (t!("Close"), "x", close, Ask::Close),
     };
-    Some(match a.os {
-        Os::Mac => return None,
-        Os::Linux => div("lctl")
-            .kid(b(t!("Minimize"), ic_w("minus", 14.0, 2.0), Ask::Minimize))
-            .kid(b(max, ic_w(if big { "copy" } else { "square" }, 12.0, 2.4), Ask::Maximize))
-            .kid(b(t!("Close"), ic_w("x", 14.0, 2.0), Ask::Close)),
-        Os::Windows => div("wctl")
-            .kid(b(t!("Minimize"), ic_w("minus", 16.0, 1.4), Ask::Minimize))
-            .kid(b(max, ic_w(if big { "copy" } else { "square" }, 14.0, 1.7), Ask::Maximize))
-            .kid(b(t!("Close"), ic_w("x", 16.0, 1.5), Ask::Close)),
-    })
+    button("")
+        .label(label)
+        .kid(ic_w(icon, size, width))
+        .attr("data-keep-focus", "")
+        .click(move |_, c| c.ask(ask.clone()))
 }
 
 /// The number on a badge. Big ones stop, so a count never covers what it counts.

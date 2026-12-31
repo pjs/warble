@@ -9,7 +9,7 @@ use super::{INVITE, NOW, OLD_INVITE, at, backup, friday, ids, knock, notice, rus
 use crate::app::{App, Call, ClockOff, Form, Grid, Net, Os, Pop, Share, Theme, View, Waiting, act};
 use crate::dialog::{Dlg, Door, Find, NewBot, Scan, Search};
 use crate::model::{
-    Art, Att, Choice, Have, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Tube, Wait,
+    Art, Att, Buttons, Choice, Have, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Tube, Wait,
 };
 use crate::view::setup::Step;
 
@@ -57,6 +57,8 @@ pub const ALL: &[&str] = &[
     "macrail",
     "linux",
     "linuxrail",
+    "linuxclose",
+    "linuxleft",
     "live",
     "watch",
     "two",
@@ -462,6 +464,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "linux" | "linuxrail" => {
             a.os = Os::Linux;
             a.rail = name == "linuxrail";
+        }
+        "linuxclose" | "linuxleft" => {
+            a.os = Os::Linux;
+            a.buttons = Buttons::read(if name == "linuxclose" { "appmenu:close" } else { "close,minimize,maximize:" });
         }
         "live" => a.panel = true,
         "watch" => {

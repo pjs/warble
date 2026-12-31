@@ -8,7 +8,7 @@ use std::rc::Rc;
 use warble_ui::{Ask, Cx, El, Key, On};
 
 use super::art::{Look, app_icon, face_in, face_with, ic};
-use super::parts::{btn, ib, slide, window_buttons, with_key};
+use super::parts::{btn, ib, left_buttons, slide, window_buttons, with_key};
 use super::shell::watchers;
 use super::tags::{Body, Element, aside, button, div, section, span};
 use crate::app::{App, Item, Open, Os};
@@ -610,6 +610,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
     let title = a.title_of(&w.room).unwrap_or_else(|| t!("Streams"));
     let n = every.len();
     let bar = super::shell::grip(div("tb"))
+        .kid(left_buttons(a, maximized))
         .kid(if mac { div("lights").attr("id", "window-buttons").css("width:81px") } else { app_icon(20.0) })
         .kid(span("el").kid(title))
         .kid(span("sm").css("opacity:.6").kid(if n == 1 { t!("1 stream") } else { t!("{n} streams", n = n) }))

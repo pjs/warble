@@ -16,8 +16,8 @@ use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::live::Live;
 use crate::model::{
-    Art, Chat, Command, Device, Id, Invite, ME, Msg, MyBot, Notify, Person, Play, Portrait, Role, Room, Shareable,
-    Stream, Tube,
+    Art, Buttons, Chat, Command, Device, Id, Invite, ME, Msg, MyBot, Notify, Person, Play, Portrait, Role, Room,
+    Shareable, Stream, Tube,
 };
 use crate::os::NoCamera;
 use crate::t;
@@ -554,6 +554,8 @@ pub struct App {
     pub os: Os,
     /// The system is set to dark.
     pub dark_system: bool,
+    /// Where the desktop puts the buttons of a window, on Linux.
+    pub buttons: Buttons,
     pub maximized: bool,
     pub size: (f32, f32),
     pub now: f64,
@@ -810,6 +812,7 @@ impl Default for App {
         Self {
             os: Os::here(),
             dark_system: false,
+            buttons: Buttons::default(),
             maximized: false,
             size: (1200.0, 800.0),
             now: 0.0,
