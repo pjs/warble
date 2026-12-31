@@ -240,8 +240,14 @@ impl Live {
                 a.waiting = None;
                 self.send(Do::StopJoining);
             }
-            Cmd::LeaveRoom { room, delete } => self.on(h(&room), |room| Do::LeaveRoom { room, delete }),
-            Cmd::DeleteRoom(r) => self.on(h(&r), Do::DeleteRoom),
+            Cmd::LeaveRoom { room, delete } => {
+                self.going.extend(h(&room).filter(|_| delete));
+                self.on(h(&room), |room| Do::LeaveRoom { room, delete });
+            }
+            Cmd::DeleteRoom(r) => {
+                self.going.extend(h(&r));
+                self.on(h(&r), Do::DeleteRoom);
+            }
             Cmd::Room { room, what } => {
                 let Some(room) = h(&room) else { return };
                 let what = match what {
@@ -363,6 +369,11 @@ impl Live {
                     self.send(Do::Search { text, chat: chat.and_then(|i| h(&i)) });
                 }
             }
+            Cmd::StopFile { chat, msg, at } => {
+                if let Some((_, f, _)) = self.file_ref(&chat, &msg, at) {
+                    self.send(Do::StopFile(f.id));
+                }
+            }
             Cmd::GetFile { chat, msg, at } => {
                 if let Some((chat, f, have)) = self.file_ref(&chat, &msg, at) {
                     if have == Have::Here {
@@ -376,7 +387,14 @@ impl Live {
             Cmd::OpenFile { chat, msg, at } => self.open_or_show(a, &chat, &msg, at, Then::Open),
             Cmd::ShowFile { chat, msg, at } => self.open_or_show(a, &chat, &msg, at, Then::Show),
             Cmd::SaveFile { chat, msg, at, to } => {
-                if let Some((chat, f, _)) = self.file_ref(&chat, &msg, at) {
+                if let Some((chat, f, have)) = self.file_ref(&chat, &msg, at) {
+                    if have == Have::Nowhere {
+                        let l = t!(
+                            "Nobody who has {name} is online right now. It’s saved as soon as someone is.",
+                            name = f.name
+                        );
+                        a.toast(l).icon = Some("clock");
+                    }
                     self.send(Do::SaveFile { chat, file: f.id, to });
                 }
             }
@@ -391,8 +409,8 @@ impl Live {
             }
             Cmd::Play { chat, msg, at, on } => self.play_clip(a, &chat, &msg, at, on),
             Cmd::ClearSpace { by, what } => {
-                let of: Vec<[u8; 32]> =
-                    self.used.iter().filter(|f| self.part(by, f) == what).map(|f| f.file.id).collect();
+                let of = self.used.iter().filter(|f| self.part(by, f) == what && !self.is_mine(f));
+                let of: Vec<[u8; 32]> = of.map(|f| f.file.id).collect();
                 for id in of {
                     self.send(Do::ClearFile(id));
                 }

@@ -3,6 +3,7 @@
 
 //! The search: chats, messages, files, links, and things to do.
 
+use warble_sync::plain::{letters, plain};
 use warble_ui::{Ask, Cx, El, IntoKid, Key, Kid, On};
 
 use super::art::{Look, face_with, ic, room_face};
@@ -64,28 +65,29 @@ fn chat_face(a: &App, id: &Id, size: f32) -> El<App> {
 
 /// The start of any word counts.
 fn starts(text: &str, want: &str) -> bool {
-    want.is_empty() || format!(" {}", text.to_lowercase()).contains(&format!(" {want}"))
+    want.is_empty() || format!(" {}", plain(text)).contains(&format!(" {want}"))
 }
 
 /// The text around what was found, which is marked.
 fn mark(text: &str, want: &str) -> Vec<Kid<App>> {
-    let lower = text.to_lowercase();
-    let at = if want.is_empty() || lower.len() != text.len() { None } else { lower.find(want) };
-    let Some(at) = at.filter(|at| text.is_char_boundary(*at) && text.is_char_boundary(at + want.len())) else {
-        return vec![text.into_kid()];
-    };
+    let (from, letters): (Vec<usize>, Vec<char>) = letters(text).unzip();
+    let want: Vec<char> = want.chars().collect();
+    let Some(n) = letters.windows(want.len().max(1)).position(|w| w == want) else { return vec![text.into_kid()] };
+    // One letter of the text can stand for two, and is marked as a whole.
+    // So is an accent that is a letter of its own in the text.
+    let (at, last) = (from[n], from[n + want.len() - 1]);
+    let end = from[n + want.len()..].iter().find(|f| **f > last).copied().unwrap_or(text.len());
     let mut from = 0;
     if at > 56 {
         let near = (at - 40..at).find(|i| text.is_char_boundary(*i)).unwrap_or(at);
         from = text[near..at].find(' ').map_or(near, |i| near + i + 1);
     }
     let before = format!("{}{}", if from > 0 { "…" } else { "" }, &text[from..at]);
-    let end = at + want.len();
     vec![before.into_kid(), Element::new("mark", "").kid(&text[at..end]).into_kid(), text[end..].into_kid()]
 }
 
 fn has(text: &str, want: &str) -> bool {
-    text.to_lowercase().contains(want)
+    plain(text).contains(want)
 }
 
 fn icon(name: &'static str) -> El<App> {
@@ -102,10 +104,10 @@ fn time(a: &App, at: i64) -> String {
 }
 
 fn found(a: &App, s: &Search) -> Vec<Row> {
-    let want = s.text.trim().to_lowercase();
+    let want = plain(s.text.trim());
     let all = s.kind == Find::All;
     let one = s.one.as_ref();
-    let lead = |n: &str| !want.is_empty() && n.to_lowercase().starts_with(&want);
+    let lead = |n: &str| !want.is_empty() && plain(n).starts_with(&want);
     // Someone who only has your link stays out of search until you accept them.
     let met = |id: &Id| a.with(id).is_none_or(|u| !a.requests.contains(&u) && a.met(&u) && !a.person(&u).blocked);
     let inside =
@@ -120,7 +122,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
 
     let mut names: Vec<Id> = a.rooms.iter().map(|(r, _)| r.clone()).collect();
     let mut people: Vec<Id> = a.people.keys().filter(|u| &***u != ME).map(|u| dm(u)).filter(met).collect();
-    people.sort_by_key(|id| called(a, id));
+    people.sort_by_cached_key(|id| warble_core::by_name(&called(a, id)));
     names.extend(people);
     names.retain(|id| starts(&called(a, id), &want));
 
@@ -568,5 +570,25 @@ mod tests {
         assert!(starts("Night Owls", "ow"));
         assert!(starts("Night Owls", "night o"));
         assert!(!starts("Night Owls", "wls"));
+        assert!(starts("Zum Köln-Treffen", "koln"));
+    }
+
+    #[test]
+    fn what_was_found_is_marked() {
+        let marked = |text: &str, want: &str| {
+            mark(text, want).into_iter().find_map(|k| match k {
+                Kid::El(e) => {
+                    e.kids.into_iter().find_map(|k| if let Kid::Text(t) = k { Some(t.to_string()) } else { None })
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(marked("Off to Köln!", "koln").as_deref(), Some("Köln"));
+        assert_eq!(marked("Große Straße", "strass").as_deref(), Some("Straß"));
+        assert_eq!(marked("Ko\u{308}ln", "koln").as_deref(), Some("Ko\u{308}ln"));
+        assert_eq!(marked("Cafe\u{301} Olé", "cafe").as_deref(), Some("Cafe\u{301}"));
+        assert_eq!(marked("Off to I\u{307}stanbul", "istan").as_deref(), Some("I\u{307}stan"));
+        assert_eq!(marked("Köln", "bonn"), None);
+        assert_eq!(marked("Köln", ""), None);
     }
 }

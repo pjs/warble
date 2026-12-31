@@ -16,11 +16,11 @@ use warble_voice::Sound;
 
 use super::{Join, Live, door};
 
-use crate::app::{App, ClockOff, Net, View, Waiting, act, dm};
+use crate::app::{App, ClockOff, Net, Used, View, Waiting, act, dm};
 use crate::cmd::Picked;
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};
-use crate::os::{self, Note};
+use crate::os::{self, Look, Note};
 use crate::view::setup::Step;
 use crate::{dlg, t, when};
 
@@ -55,7 +55,8 @@ fn trouble(why: &str) -> String {
     } else if let Some(n) = why.strip_prefix("It crashed ").and_then(|w| w.split(' ').next()) {
         t!("It crashed {n} times in a row. Its log says why.", n = n)
     } else {
-        why.to_owned()
+        let known = plain(why);
+        if known == t!("That didn’t work") { why.to_owned() } else { known }
     }
 }
 
@@ -70,6 +71,26 @@ impl Live {
                 let note = a.toast(t!("Some of your rooms and chats can’t be opened"));
                 note.more = t!("They come from another version of Warble, and are still on this {pc}.", pc = pc);
                 (note.bad, note.until) = (true, until);
+            }
+            Event::CantSave(yes) => {
+                if let Some(id) = self.said.cant_save.take() {
+                    a.untoast(id);
+                }
+                if yes {
+                    let (text, more) = if os::is_full(&self.dir) {
+                        (t!("This disk is full"), t!("New messages and files come once there is space again."))
+                    } else {
+                        let folder = os::nice(&self.dir);
+                        let more = t!(
+                            "Check that it may write to {folder}. Until then, new messages and files don’t come.",
+                            folder = folder
+                        );
+                        (t!("Warble can’t save anything"), more)
+                    };
+                    let note = a.toast(text);
+                    (note.more, note.icon, note.bad, note.until) = (more, Some("circle-alert"), true, None);
+                    self.said.cant_save = Some(note.id);
+                }
             }
             Event::Me(v) => {
                 self.on_me(a, &v);
@@ -169,7 +190,9 @@ impl Live {
             }
             Event::Found { text, chat, hits } => {
                 let asked = match &a.dlg {
-                    Some(Dlg::Search(s)) => s.text == text && s.one.as_ref().and_then(|c| self.ids.hash(c)) == chat,
+                    Some(Dlg::Search(s)) => {
+                        s.text.trim() == text && s.one.as_ref().and_then(|c| self.ids.hash(c)) == chat
+                    }
                     _ => false,
                 };
                 if asked {
@@ -192,6 +215,8 @@ impl Live {
                 let u = self.ids.person(&who);
                 if on && a.ringing.as_ref() == Some(&u) {
                     let away = a.hidden || !self.in_front();
+                    // Windows only keeps its own in a list there, and everywhere else they come up.
+                    a.over_game = cfg!(windows) && away && os::is_game_in_front();
                     self.system.call(a, &u, away);
                 } else if !on {
                     self.system.call(a, &u, false);
@@ -268,9 +293,16 @@ impl Live {
             Event::Bots(t) => self.on_bots(a, t),
             Event::Offered(yes) => a.offered(yes),
             Event::CantStart => {
-                let note = a.toast(t!("Warble couldn’t open what is saved here"));
-                note.more = t!("Nothing was deleted. Restart Warble to try again.");
-                (note.bad, note.until) = (true, None);
+                (a.view, a.step) = (View::Setup, Step::Shut);
+                (a.dlg, a.menu) = (None, None);
+                a.filled.wrong = Some(if os::is_full(&self.dir) {
+                    t!("Nothing was deleted, but this disk is full. Free some space, then try again.")
+                } else {
+                    let folder = os::nice(&self.dir);
+                    t!("Nothing was deleted. Check that Warble may write to {folder}, then try again.", folder = folder)
+                });
+                // Started with the computer, it would seem to run.
+                self.show_main(a);
             }
             Event::Refused(why) => {
                 self.renewing = false;
@@ -321,7 +353,11 @@ impl Live {
             update: a.update.clone(),
             view: View::Setup,
             filled: a.filled.clone(),
-            step: if matches!(step, Step::Running) { Step::Back } else { step },
+            step: match step {
+                Step::Running => Step::Back,
+                Step::Opening => Step::Start,
+                _ => step,
+            },
             hidden: a.hidden,
             ..App::default()
         };
@@ -337,6 +373,7 @@ impl Live {
 
     fn on_room_gone(&mut self, a: &mut App, h: &Hash) {
         let id = self.ids.chat(h);
+        self.going.remove(h);
         self.ids.rooms.remove(h);
         self.count_rooms(a);
         self.views.rooms.remove(h);
@@ -596,14 +633,6 @@ impl Live {
                         move |l, _, face| l.send(Do::Nick { room, name, face }),
                     );
                 }
-                let what = match a.prefs.notify {
-                    Notify::All => Some(api::Tell::All),
-                    Notify::Nothing => Some(api::Tell::Nothing),
-                    Notify::Mentions => None,
-                };
-                if let Some(what) = what {
-                    self.send(Do::Notify { room, what });
-                }
                 if here && self.ids.rooms.contains(&room) {
                     self.goto = None;
                     a.shut();
@@ -618,6 +647,7 @@ impl Live {
                     failed(a, t!("The invite to {room} was turned off", room = name));
                 }
             }
+            Joining::Refused => failed(a, t!("You weren’t let in to {room}", room = name)),
             Joining::Expired => failed(a, t!("The invite to {room} has expired. Ask for a new one.", room = name)),
             Joining::Full => failed(a, t!("{room} is full", room = name)),
             Joining::Fake => failed(a, t!("That invite doesn’t lead to the room it names, so Warble didn’t join.")),
@@ -648,7 +678,7 @@ impl Live {
             None => who,
         };
         let text = if a.prefs.show_text { crate::format::plain(&t.text) } else { t!("New message") };
-        let face = a.person(&u).art.clone();
+        let face = Look::of(a, &u, &chat);
         self.system.note(Note { id: chat.to_string(), title, text, chat: Some(chat), msg: Some(t.msg.hex()), face });
     }
 
@@ -673,7 +703,7 @@ impl Live {
             text: t!("{name} would like to join", name = a.name_in(who, room)),
             chat: Some(room.clone()),
             msg: None,
-            face: a.person(who).art.clone(),
+            face: Look::of(a, who, room),
         });
     }
 
@@ -688,7 +718,7 @@ impl Live {
             text: t!("Missed call"),
             chat: Some(dm(u)),
             msg: None,
-            face: a.person(u).art.clone(),
+            face: Look::of(a, u, &dm(u)),
         });
     }
 
@@ -718,22 +748,29 @@ impl Live {
     // ---- files ----
 
     pub fn count_space(&mut self, a: &mut App) {
-        let mut parts: [BTreeMap<Id, u64>; 3] = Default::default();
+        let mut parts: [BTreeMap<Id, Used>; 3] = Default::default();
         let mut total = 0;
         for f in &self.used {
             total += f.file.size;
             for (by, p) in parts.iter_mut().enumerate() {
-                *p.entry(self.part(by, f)).or_default() += f.file.size;
+                let u = p.entry(self.part(by, f)).or_default();
+                u.all += f.file.size;
+                u.others += if self.is_mine(f) { 0 } else { f.file.size };
             }
         }
-        let sorted = |p: BTreeMap<Id, u64>| {
+        let sorted = |p: BTreeMap<Id, Used>| {
             let mut l: Vec<_> = p.into_iter().collect();
-            l.sort_by_key(|x| std::cmp::Reverse(x.1));
+            l.sort_by_key(|x| std::cmp::Reverse(x.1.all));
             l
         };
         a.usage.total = total;
         a.usage.free = os::free_space(self.core.dir());
         a.usage.parts = parts.map(sorted);
+    }
+
+    /// Whether this person sent it. The others may still want to get it from here.
+    pub fn is_mine(&self, f: &api::FileUse) -> bool {
+        self.ids.me == Some(f.by)
     }
 
     /// Which line of the list a file belongs to: the chat, the person or the kind.
@@ -945,7 +982,10 @@ impl Live {
             os::News::Answer(u, yes) => {
                 if a.ringing.as_ref() == Some(&u) {
                     if yes {
-                        self.show_main(a);
+                        // A game stays in front.
+                        if !os::is_game_in_front() {
+                            self.show_main(a);
+                        }
                         a.answer(&u);
                     } else {
                         a.decline(&u);
@@ -959,9 +999,9 @@ impl Live {
                     a.pending = None;
                 }
             },
-            os::News::Hidden(game) => a.wishes.push(act(move |a, c| {
-                if a.dlg.is_none() {
-                    a.ask(c, Dlg::TalkHelper { game: game.clone() });
+            os::News::Hidden(game, program) => a.wishes.push(act(move |a, c| {
+                if a.dlg.is_none() && !a.prefs.no_helper.contains(&program) {
+                    a.ask(c, Dlg::TalkHelper { game: Some((game.clone(), program.clone())) });
                 }
             })),
             os::News::Helper(is) => {

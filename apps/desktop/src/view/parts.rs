@@ -374,7 +374,9 @@ fn items(a: &App, list: &[Item], open: &[(usize, warble_ui::Rect)], depth: usize
                             }
                         })
                 });
-                div("").css("position:relative").kid(b).kid(sub).on(On::Enter, move |a, c| {
+                // In a narrow window it lies over the rows below.
+                let over = sub.is_some();
+                div("").css("position:relative").css_if(over, "z-index:1").kid(b).kid(sub).on(On::Enter, move |a, c| {
                     unfold(a, depth, more.then_some((i, c.rect)));
                 })
             }

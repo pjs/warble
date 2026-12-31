@@ -27,7 +27,9 @@ use tags::{div, span};
 pub fn frame(a: &App) -> El<App> {
     let p = &a.prefs;
     let open = a.view != View::Setup;
+    let by = a.menu.as_ref().map(|m| m.by.to_string()).unwrap_or_default();
     div("wb")
+        .attr("data-opener", by)
         .cls(a.os.class())
         .cls_if(a.dark(), "dark")
         .cls_if(a.net == Net::Off, "netoff")

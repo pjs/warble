@@ -237,6 +237,11 @@ pub enum Cmd {
         msg: Id,
         at: usize,
     },
+    StopFile {
+        chat: Id,
+        msg: Id,
+        at: usize,
+    },
     OpenFile {
         chat: Id,
         msg: Id,

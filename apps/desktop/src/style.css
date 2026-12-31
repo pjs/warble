@@ -537,6 +537,18 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .sys .tm { margin-left: 8px }
 .sys b { font-weight: 500; color: var(--t1) }
 .att { margin: 6px 0 4px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start }
+.img .away {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 8px;
+    color: var(--t2);
+    font: 500 13px/18px var(--sans);
+}
+.scrim .img .away { color: rgba(255,255,255,.75) }
 .img { position: relative; box-shadow: 0 0 0 1px var(--line); display: block; background: var(--fill) }
 .file { display: flex; gap: 12px; padding: 10px 10px 10px 12px; background: var(--raise); font-size: 14px }
 .lkc { background: var(--raise); font-size: 14px; line-height: 19px }
@@ -642,6 +654,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     padding: 32px;
     animation: fd 140ms;
     grid-template-columns: minmax(0,1fr);
+    grid-template-rows: minmax(0,1fr);
 }
 .dlg {
     background: var(--pop);
@@ -781,6 +794,9 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     padding-bottom: 34px;
 }
 .vid:hover .ov, .vid:focus-within .ov, .vid.show .ov { opacity: 1 }
+.still .vid { cursor: none }
+.still .vid .ov { opacity: 0 }
+.still .vid:has(:focus-visible) .ov, .still .vid.show .ov { opacity: 1 }
 .vb { border-radius: var(--r2); color: #fff; font: 500 12.5px/18px var(--sans) }
 .vb:hover, .vb.on { background: rgba(255,255,255,.2) }
 .vb:disabled { opacity: .38; background: none }
@@ -985,6 +1001,8 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .wb.glass, .glass .win { background: none }
 .glass .lead.bare { background: var(--bg) }
 .glass .side, .glass:not(.rail) .lead:not(.bare) { background: color-mix(in srgb,var(--side) 70%,transparent) }
+/* What is behind the window makes the sidebar darker, so the line you are at has to go by that. */
+.glass:not(.dark) .nr.sel { background: rgba(31,30,27,.06) }
 .glass.dark .side, .glass.dark:not(.rail) .lead:not(.bare) { background: color-mix(in srgb,var(--side) 95%,transparent) }
 /* ---- status text ---- */
 .nt { font-size: 12.5px; color: var(--t3); text-align: left; font-weight: 400; padding-left: 1px }
@@ -1400,6 +1418,8 @@ button.word:hover { background: var(--h) }
 .swin.max { border-radius: 0 }
 .swin .tb .vb { width: 32px; height: 28px; padding: 0; justify-content: center }
 .swin .tb .lights, .swin .tb .lctl { flex: none }
+.swin .tb .lctl button { background: rgba(255,255,255,.12); color: rgba(255,255,255,.85) }
+.swin .tb .lctl button:hover { background: rgba(255,255,255,.22) }
 .swin .tb .wctl { margin-left: 2px }
 .thumbs { padding: 0 8px 8px }
 .thumbs::before, .thumbs::after { content: ""; margin: auto }
@@ -1681,6 +1701,10 @@ button.word:hover { background: var(--h) }
 .rpl button:hover { background: var(--h) }
 .rpl .off .av { opacity: .5 }
 .rpl .more { font: 500 12px/16px var(--sans); color: var(--t3) }
+.vlab .nmx { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
+.vlab .ttl { opacity: .75; flex-shrink: 1000 }
+.vlab.low { left: 4px; bottom: 4px; max-width: calc(100% - 8px); padding: 2px 6px 2px 4px; gap: 5px }
+.vid .over { position: absolute; inset: 0; border-radius: inherit; background: none }
 .vlab.hide { transition: opacity 140ms,bottom 140ms }
 .vid:hover .vlab.hide, .vid.show .vlab.hide { opacity: 1; bottom: 46px; z-index: 3; pointer-events: none }
 .fullv .vid:hover .vlab.hide, .popw .vid:hover .vlab.hide, .popw .vid.show .vlab.hide { opacity: 0 }
@@ -1949,7 +1973,6 @@ button.word:hover { background: var(--h) }
 /* under a picture the button always shows its shape, so its edge lines up with the picture's */
 .btn.g.soft { background: var(--h) }
 .btn.g.soft:hover { background: color-mix(in srgb,var(--h),var(--t1) 6%) }
-.scrim:has(>.kpal) { grid-template-rows: minmax(0,1fr) }
 /* member list: name, what they are up to beside it, and a role at the right edge */
 .mlist .sc { max-height: min(560px,62vh) }
 .mlist .mi { min-height: 34px; gap: 10px }

@@ -8,7 +8,9 @@ use warble_ui::Cx;
 use super::{INVITE, NOW, OLD_INVITE, at, backup, friday, ids, knock, notice, rush, say, scene, stream};
 use crate::app::{App, Call, ClockOff, Form, Grid, Net, Os, Pop, Share, Theme, View, Waiting, act};
 use crate::dialog::{Dlg, Door, Find, NewBot, Scan, Search};
-use crate::model::{Art, Att, Choice, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Tube, Wait};
+use crate::model::{
+    Art, Att, Choice, Have, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Tube, Wait,
+};
 use crate::view::setup::Step;
 
 /// What to do once the first picture is there.
@@ -32,6 +34,7 @@ pub const ALL: &[&str] = &[
     "person",
     "pblocked",
     "people",
+    "crowd",
     "roommenu",
     "account",
     "status",
@@ -76,6 +79,7 @@ pub const ALL: &[&str] = &[
     "youtube",
     "format",
     "image",
+    "imgaway",
     "drop",
     "roomwait",
     "late",
@@ -92,6 +96,7 @@ pub const ALL: &[&str] = &[
     "del",
     "dm",
     "ring",
+    "ringgame",
     "incall",
     "noans",
     "missed",
@@ -165,6 +170,7 @@ pub const ALL: &[&str] = &[
     "export",
     "import",
     "first",
+    "shut",
     "name",
     "mic",
     "stay",
@@ -359,6 +365,14 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "friendnote" => then = Some(Click("Dave")),
         "people" => then = Some(Click("[id=members]")),
+        "crowd" => {
+            for n in 1..=28 {
+                let id = format!("guest{n}");
+                (a.edit(&id).name, a.edit(&id).on) = (format!("Guest {n}"), true);
+                members(a, "owls", &[&id]);
+            }
+            then = Some(Click("[id=members]"));
+        }
         "conn" => then = Some(Click("[data-conn=1]")),
         "roommenu" => then = Some(Click("[id=title]")),
         "account" => then = Some(Click("[id=account]")),
@@ -465,7 +479,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "popped" => {
             a.watch = ids(&["bob"]);
-            a.pops = vec![("bob".into(), Pop { opacity: 100, through: false })];
+            a.pops = vec![("bob".into(), Pop { opacity: 100, through: false, place: 0 })];
         }
         "grid" => grid(a, None),
         "focus" => grid(a, Some("bob")),
@@ -532,6 +546,13 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.sel = true;
         }
         "image" => show(a, Dlg::Image { chat: owls, msg: "o9".into(), at: 0 }),
+        "imgaway" => {
+            for m in &mut a.chat_mut(&owls).msgs {
+                if let Some(Att::Picture(f)) = m.files.first_mut() {
+                    (f.picture, f.have) = (None, Have::There);
+                }
+            }
+        }
         "drop" => a.files_over = true,
         "roomwait" => {
             open(a, "build");
@@ -604,7 +625,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             unread(a, &[("build", 1, 0), ("dice", 1, 2)]);
         }
         "dmwait" => open(a, "@grace"),
-        "ring" => {
+        "ring" | "ringgame" => {
+            a.over_game = name == "ringgame";
             gone(a, &["alice"]);
             a.ringing = Some("alice".into());
         }
@@ -833,7 +855,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "helper" => {
             a.prefs.push = true;
-            show(a, Dlg::TalkHelper { game: Some("Hollow Crown".into()) });
+            show(a, Dlg::TalkHelper { game: Some((Some("Hollow Crown".into()), String::new())) });
         }
         "recovery" | "recheck" | "lockit" => {
             settings(a, "recovery");
@@ -864,6 +886,11 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             show(a, Dlg::Import { path, size, saved, locked: false, pass: String::new(), bad: false });
         }
         "first" => setup(a, Step::Start),
+        "shut" => {
+            setup(a, Step::Shut);
+            let why = "Nothing was deleted. Check that Warble may write to ~/.local/share/warble, then try again.";
+            a.filled.wrong = Some(why.into());
+        }
         "name" => {
             setup(a, Step::Name);
             a.filled.name = "Carol".into();

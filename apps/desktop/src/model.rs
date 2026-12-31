@@ -289,6 +289,8 @@ pub struct Room {
     /// The names and pictures people go by only here. Without a name, it is their usual one.
     pub nicks: Vec<(Id, String, Option<Art>)>,
     pub notify: Notify,
+    /// Nothing is wanted from this very room, whatever counts for the others.
+    pub muted: bool,
     /// Who is in voice: the room itself first, with no name, then its side rooms.
     pub voice: Vec<(Id, Vec<Id>)>,
     /// Who has the keys of its call without being in voice, mostly to watch a stream.
@@ -323,6 +325,7 @@ impl Default for Room {
             face: None,
             nicks: Vec::new(),
             notify: Notify::Mentions,
+            muted: false,
             voice: vec![("".into(), Vec::new())],
             watchers: Vec::new(),
             knocks: Vec::new(),

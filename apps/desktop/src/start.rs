@@ -393,7 +393,16 @@ pub fn run(args: &[String]) -> i32 {
     });
     match done {
         Ok(mut app) => {
+            let again = app.again;
             app.stop();
+            if again && let Some(exe) = os::login::exe() {
+                // It waits until this one is gone.
+                os::one::ending();
+                if let Err(e) = std::process::Command::new(exe).spawn() {
+                    log::error!("Warble can't start again: {e}");
+                    return 1;
+                }
+            }
             0
         }
         Err(e) => {
