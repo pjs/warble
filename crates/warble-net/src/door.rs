@@ -72,7 +72,22 @@ pub struct Talk {
     /// How many bytes were said on this side.
     said: usize,
     /// Closes with the conversation.
-    _own: Option<Endpoint>,
+    _own: Option<Own>,
+}
+
+/// An endpoint for a single conversation. It is closed in the background once nobody needs it any more, also when the way in
+/// was given up, so that the other side and the relays hear of it at once.
+struct Own(Endpoint);
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        let ep = self.0.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current()
+            && !ep.is_closed()
+        {
+            rt.spawn(async move { close(&ep).await });
+        }
+    }
 }
 
 impl Talk {
@@ -119,9 +134,6 @@ impl Talk {
         let _ = self.send.finish();
         let _ = timeout(SLACK + Duration::from_secs((self.said / SLOWEST) as u64), self.send.stopped()).await;
         self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = self._own.take() {
-            tokio::spawn(async move { close(&ep).await });
-        }
     }
 
     /// Completes once the other side is gone.
@@ -484,6 +496,7 @@ async fn begin(
     far: impl Future<Output = Result<Connection>>,
     wait: Duration,
 ) -> Result<Talk> {
+    let own = Own(ep.clone());
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
     let r = timeout(wait, async {
         let lan = direct && w.dht.is_some();
@@ -512,10 +525,10 @@ async fn begin(
         }
         let (send, recv) = conn.open_bi().await.map_err(failed)?;
         let exporter = exporter(&conn)?;
-        Ok(Talk { door, side: Side::Caller, exporter, conn, send, recv, said: 0, _own: Some(ep.clone()) })
+        Ok(Talk { door, side: Side::Caller, exporter, conn, send, recv, said: 0, _own: None })
     });
     match r.await {
-        Ok(Ok(t)) => Ok(t),
+        Ok(Ok(t)) => Ok(Talk { _own: Some(own), ..t }),
         other => {
             close(ep).await;
             other.map_err(|_| Error::TooSlow)?

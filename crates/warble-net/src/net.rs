@@ -1531,12 +1531,14 @@ impl Net {
 
     async fn look_around(self) {
         let (to, mut found) = mpsc::channel(64);
-        let task = tokio::spawn(lan::run(self.0.address, self.port(), self.0.known.subscribe(), to));
-        while let Some((address, direct)) = found.recv().await {
-            let mut s = self.state();
-            self.found_at(&mut s, address, Here { direct, relays: vec![] });
-        }
-        task.abort();
+        let take = async {
+            while let Some((address, direct)) = found.recv().await {
+                let mut s = self.state();
+                self.found_at(&mut s, address, Here { direct, relays: vec![] });
+            }
+        };
+        // Both end together, so that the others hear of it as soon as this device stops.
+        tokio::join!(lan::run(self.0.address, self.port(), self.0.known.subscribe(), to), take);
     }
 }
 

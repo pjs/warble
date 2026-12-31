@@ -16,6 +16,13 @@ use tokio::sync::{mpsc, watch};
 
 const SERVICE: &str = "_warble._udp.local.";
 
+/// For how many seconds the others remember a name and where it is. Shortly before that, each of them asks for it once more.
+/// With the usual two minutes for the address, that is a flood in a network with many people. Someone who has another address
+/// says so at once.
+const LASTS: u32 = 3600;
+/// Each name lasts up to this much longer, or everyone would ask for all of them in the same second.
+const SPREAD: u32 = 900;
+
 fn today() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400)
 }
@@ -31,7 +38,10 @@ fn announce(daemon: &ServiceDaemon, address: &[u8; 32], port: u16, day: u64) -> 
     let n = name(address, day);
     // The host has a name of the same kind, never the PC's own.
     let host = format!("{}.local.", &n[16..]);
-    let s = ServiceInfo::new(SERVICE, &n[..16], &host, "", port, None::<HashMap<String, String>>).ok()?;
+    let mut s = ServiceInfo::new(SERVICE, &n[..16], &host, "", port, None::<HashMap<String, String>>).ok()?;
+    // Both parts last equally long. Otherwise everyone keeps asking where someone is who is gone but still has a name.
+    let lasts = LASTS + u32::from_le_bytes(warble_crypto::random()) % SPREAD;
+    s.set_host_ttl(lasts).and_then(|()| s.set_other_ttl(lasts)).ok()?;
     let full = s.get_fullname().to_owned();
     daemon.register(s.enable_addr_auto()).ok()?;
     Some(full)
@@ -42,16 +52,12 @@ fn read(s: &ResolvedService) -> (String, Vec<SocketAddr>) {
     (n, s.get_addresses().iter().map(|ip| SocketAddr::new(ip.to_ip_addr(), s.get_port())).collect())
 }
 
-/// Speaks on the local network for as long as this exists.
+/// Speaks on the local network for as long as this exists, and then says goodbye there.
 struct Voice(ServiceDaemon);
-
-fn daemon() -> Option<ServiceDaemon> {
-    if crate::only_dht() { None } else { ServiceDaemon::new().ok() }
-}
 
 impl Voice {
     fn new() -> Option<Self> {
-        daemon().map(Self)
+        if crate::only_dht() { None } else { ServiceDaemon::new().ok().map(Self) }
     }
 }
 
@@ -156,7 +162,8 @@ pub(crate) async fn run(
     mut known: watch::Receiver<Vec<[u8; 32]>>,
     found: mpsc::Sender<([u8; 32], Vec<SocketAddr>)>,
 ) {
-    let Some(daemon) = daemon() else { return };
+    let Some(voice) = Voice::new() else { return };
+    let daemon = &voice.0;
     let Ok(events) = daemon.browse(SERVICE) else { return };
     let mut day = 0;
     let mut ours: Vec<String> = vec![];
@@ -172,14 +179,13 @@ pub(crate) async fn run(
                     for old in ours.drain(..) {
                         let _ = daemon.unregister(&old);
                     }
-                    ours.extend(announce(&daemon, &me, port, day));
+                    ours.extend(announce(daemon, &me, port, day));
                     doors().rename(day);
                     names = table(&known.borrow_and_update(), day);
                 }
             }
             r = known.changed() => {
                 if r.is_err() {
-                    let _ = daemon.shutdown();
                     return;
                 }
                 names = table(&known.borrow_and_update(), day);
@@ -245,5 +251,34 @@ mod tests {
         assert_eq!((port(&three).await, port(&two).await), (Some(4004), Some(4002)));
         drop((second, old));
         assert!(doors().by.is_none());
+    }
+
+    /// Whoever stops says so, and the others don't ask for them any more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saying_goodbye() {
+        let Some(other) = Voice::new() else { return };
+        let events = other.0.browse(SERVICE).unwrap();
+        let (_known, rx) = watch::channel(vec![]);
+        let (to, _found) = mpsc::channel(1);
+        let task = tokio::spawn(run([7; 32], 4007, rx, to));
+        let ours = name(&[7; 32], today())[..16].to_owned();
+        let sees = async |there: bool| {
+            let wait = async {
+                while let Ok(e) = events.recv_async().await {
+                    match e {
+                        ServiceEvent::ServiceResolved(s) if there && s.get_fullname().starts_with(&ours) => return,
+                        ServiceEvent::ServiceRemoved(_, n) if !there && n.starts_with(&ours) => return,
+                        _ => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(6), wait).await.is_ok()
+        };
+        // Some computers that only build have no network that carries this.
+        if !sees(true).await {
+            return;
+        }
+        task.abort();
+        assert!(sees(false).await);
     }
 }

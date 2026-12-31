@@ -98,6 +98,10 @@ pub struct Place {
     pub rests: Option<Instant>,
     /// What people are called whose coming isn't known yet.
     pub early: Vec<Signed<Named>>,
+    /// When to look whether the others need new spare addresses of this device.
+    pub spares_due: Option<Instant>,
+    /// The epoch in which this device has let others go first with theirs.
+    pub spares_turn: Option<Hash>,
     /// For how many seconds there has been a link, until that is enough.
     pub linked: u32,
 }
@@ -123,6 +127,8 @@ impl Place {
             greeted: false,
             rests: None,
             early: vec![],
+            spares_due: Some(Instant::now()),
+            spares_turn: None,
             linked: 0,
         }
     }
