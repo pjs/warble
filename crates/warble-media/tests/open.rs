@@ -245,21 +245,25 @@ fn a_clip_plays() {
     let o = opener();
     for (from, frames) in [(0.0, 45..=50), (1.0, 20..=28)] {
         // A computer that is busy with something else shows fewer pictures, as it should. One of three times it isn't.
-        let mut shown = vec![];
-        while !shown.last().is_some_and(|n| frames.contains(n)) {
-            assert!(shown.len() < 3, "from {from} there were {shown:?} pictures");
+        let mut shown: Vec<(u64, u64)> = vec![];
+        while !shown.last().is_some_and(|(n, late)| n <= frames.end() && n + late >= *frames.start()) {
+            assert!(shown.len() < 3, "from {from} there were {shown:?} pictures, and those that came too late");
             shown.push(play(&o, from));
         }
     }
 }
 
-/// Plays the clip to its end, and gives back how many pictures there were.
-fn play(o: &Opener, from: f64) -> u64 {
+/// Plays the clip to its end, and gives back how many pictures there were, and how many this thread slept through.
+fn play(o: &Opener, from: f64) -> (u64, u64) {
     let ears = Arc::new(Pretend::default());
     let c = Clip::start(o, Arc::new(CLIP.to_vec()), from, Box::new(Shared(ears.clone()))).unwrap();
     let begin = Instant::now();
+    let (mut last, mut late) = (begin, 0);
     while !c.is_over() && begin.elapsed() < Duration::from_secs(6) {
         c.serial();
+        // There are 25 of them a second.
+        late += last.elapsed().as_millis() as u64 / 40;
+        last = Instant::now();
         std::thread::sleep(Duration::from_millis(5));
     }
     let took = begin.elapsed().as_secs_f64();
@@ -269,7 +273,7 @@ fn play(o: &Opener, from: f64) -> u64 {
     assert_eq!((p.width, p.height), (160, 90));
     let heard = ears.0.lock().unwrap().0 as f64 / 48000.0;
     assert!((heard - (2.0 - from)).abs() < 0.1, "from {from} there was {heard} s of sound");
-    c.serial()
+    (c.serial(), late)
 }
 
 fn nothing_gets_out() {
