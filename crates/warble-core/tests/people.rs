@@ -62,6 +62,52 @@ fn a_message_request() {
     bob.reads(alice.id(), "hi Bob");
 }
 
+/// Two people have each other's links and write at nearly the same time, before either has heard of the other.
+#[test]
+fn both_write_first() {
+    common::log();
+    for wait in [false, true] {
+        let mut all = [Pc::person("Alice"), Pc::person("Bob")];
+        let ids = [all[1].id(), all[0].id()];
+        let links = all.each_mut().map(|p| {
+            p.send(Cmd::MyLink);
+            p.hear("the link", |e| match e {
+                Event::DmLink(l) => Some(l.clone()),
+                _ => None,
+            })
+        });
+        let [a, b] = &mut all;
+        a.send(Cmd::Knock { link: links[1].clone(), text: "cross by Alice".into() });
+        if wait {
+            b.until("the request comes", |p| !p.requests.is_empty());
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        b.send(Cmd::Knock { link: links[0].clone(), text: "cross by Bob".into() });
+        let both = |p: &Pc, who| ["cross by Alice", "cross by Bob"].iter().all(|t| p.msg(who, t).is_some());
+        for (p, who) in all.iter_mut().zip(ids) {
+            p.until("both messages are there", |p| both(p, who) && p.requests.is_empty());
+            p.until("nobody waits for an answer", |p| p.people.get(&who).is_some_and(|x| !x.asked));
+        }
+        // Each of them once, and in the order in which they were written.
+        for (p, who) in all.iter_mut().zip(ids) {
+            p.say(who, &format!("{who:?}"));
+        }
+        for (p, who) in all.iter_mut().zip(ids) {
+            let theirs = format!("{:?}", if who == ids[0] { ids[1] } else { ids[0] });
+            p.reads(who, &theirs);
+            assert!(both(p, who), "{wait}: something is gone again");
+            let texts: Vec<_> =
+                p.chats[&who].msgs.iter().filter(|m| m.text.contains("cross")).map(|m| &*m.text).collect();
+            assert_eq!(texts, ["cross by Alice", "cross by Bob"]);
+        }
+        for (p, who) in all.into_iter().zip(ids) {
+            let mut p = p.again();
+            p.until("both are still there", |p| both(p, who) && p.requests.is_empty());
+        }
+    }
+}
+
 #[test]
 fn what_a_request_said_keeps_its_time_and_place() {
     common::log();
@@ -271,6 +317,42 @@ fn a_second_device_knows_the_names() {
     laptop.until("it still does", knows);
 }
 
+/// Whoever turned a call down on one device didn't miss it on another one that was off.
+#[test]
+fn a_call_turned_down_on_another_device() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let (a, b) = (alice.id(), bob.id());
+    alice.until("he is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    alice.send(Cmd::Direct(b));
+    alice.say(b, "got a minute?");
+    bob.until("it comes in", |p| p.msg(a, "got a minute?").is_some() || !p.requests.is_empty());
+    if !bob.requests.is_empty() {
+        bob.send(Cmd::Request { who: a, yes: true });
+    }
+    bob.reads(a, "got a minute?");
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.reads(a, "got a minute?");
+    let laptop = laptop.off();
+    let calls = |p: &Pc| -> Vec<Notice> { p.chats[&a].msgs.iter().filter_map(|m| m.notice.clone()).collect() };
+    let turned_down = |p: &Pc| calls(p).iter().filter(|n| matches!(n, Notice::TurnedDown { .. })).count();
+    alice.send(Cmd::Call(b));
+    bob.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+    bob.send(Cmd::PickUp { who: a, yes: false });
+    alice.hear("he doesn't want to", |e| matches!(e, Event::Missed { out: true, .. }).then_some(()));
+    bob.until("the chat says so", |p| turned_down(p) == 1);
+    alice.say(b, "later then");
+    bob.reads(a, "later then");
+    let mut laptop = Pc::at(&laptop.0, laptop.1);
+    laptop.reads(a, "later then");
+    laptop.until("it says so too", |p| turned_down(p) == 1);
+    assert!(!calls(&laptop).iter().any(|n| matches!(n, Notice::Call { .. } | Notice::HungUp { .. })));
+}
+
 /// A device that only shows a stream isn't in the way of the one that someone talks on.
 #[test]
 fn watching_on_one_device_and_talking_on_another() {
@@ -376,6 +458,10 @@ fn coming_back_with_two_devices() {
             alice.until("he asks", |p| !p.rooms[&room].waiting.is_empty());
             alice.send(Cmd::LetIn { room, who: bob.id(), yes: true });
         }
+        // What is written on the other one at once waits until that is let in as well.
+        laptop.until("it hears of it", |p| p.rooms.get(&room).is_some_and(|r| r.out.is_none() && r.members.len() == 2));
+        laptop.say(room, &format!("early after {by}"));
+        alice.reads(room, &format!("early after {by}"));
         bob.until("he is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready && r.members.len() == 2));
         for (p, text) in [(&laptop, "from the laptop"), (&bob, "from the PC")] {
             std::thread::sleep(std::time::Duration::from_secs(3));

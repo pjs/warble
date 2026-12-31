@@ -142,6 +142,8 @@ pub enum Ask {
     Raise(String),
     MoveWindow,
     ResizeWindow(Edge),
+    /// Opens the desktop's own menu for this window. Only a few have one to give, and only while a button is down.
+    WindowMenu,
     /// Opens a link in the browser.
     Open(String),
     Cursor(Cursor),
@@ -156,6 +158,8 @@ pub struct Cx {
     pub around: Rect,
     /// The number of that element, to mark it as the one that opened something.
     pub id: u64,
+    /// What a screen reader calls it, for a click or a menu.
+    pub name: String,
     /// That element and everything around it, by class.
     pub boxes: Vec<(Vec<Atom>, Rect)>,
     /// The name of the window it is in, and how large that is.
@@ -176,6 +180,8 @@ pub struct Cx {
     pub value: f32,
     /// How many clicks in a row this makes.
     pub clicks: u8,
+    /// It is the right button that went down.
+    pub right: bool,
     /// Seconds since the program started.
     pub now: f64,
     /// Whether the event came from the keyboard.

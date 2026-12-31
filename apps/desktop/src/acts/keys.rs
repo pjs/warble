@@ -8,7 +8,7 @@ use warble_ui::{Cx, Key};
 use crate::app::{Act, App, DeskKeys, View, act, dm};
 use crate::cmd::Cmd;
 use crate::model::Id;
-use crate::t;
+use crate::{keys, t};
 
 impl App {
     /// What a shortcut is set to.
@@ -71,7 +71,22 @@ impl App {
 
     /// A key was pressed for the shortcut that is being recorded.
     pub fn captured(&mut self, key: &str) {
-        let Some(which) = self.capture.take() else { return };
+        let Some(which) = self.capture else { return };
+        let held = matches!(which, "Push to talk" | "Talk to the room");
+        let no = if keys::is_ours(key) {
+            Some(t!("Warble uses {keys} for something else already", keys = self.keys(key)))
+        } else if !held && keys::types(key) {
+            let more = self.keys("Ctrl+").replace('+', "");
+            Some(t!("You need that key to type. Hold {key} with it, or pick another.", key = more))
+        } else {
+            None
+        };
+        if let Some(no) = no {
+            // It goes on waiting for a better one.
+            self.toast(no).icon = Some("keyboard");
+            return;
+        }
+        self.capture = None;
         if !key.is_empty() && key == self.key(which) && self.desk_gave(which) == Some("") {
             // The same key again means that the desktop should think again.
             self.send(Cmd::AskKeys);

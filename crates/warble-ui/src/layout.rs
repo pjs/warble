@@ -134,7 +134,19 @@ impl<'a, S> Boxes<'a, S> {
         CalcHandle::from_bits((self.calcs.len() as u64) << 3)
     }
 
+    /// What doesn't depend on the element around it is settled here. Taffy only works out the rest once it knows how
+    /// large that element is, and leaves it open where its height follows from what is in it.
+    fn settled(&self, l: &Len, node: u32) -> Option<f32> {
+        match l {
+            Len::Calc(c) if !c.has_share() => Some(c.eval(0.0, &self.basis(node))),
+            _ => None,
+        }
+    }
+
     fn lp(&mut self, l: &Len, node: u32) -> LengthPercentage {
+        if let Some(v) = self.settled(l, node) {
+            return LengthPercentage::length(v);
+        }
         match l {
             Len::Px(v) => LengthPercentage::length(*v),
             Len::Pct(p) => LengthPercentage::percent(*p),
@@ -144,6 +156,9 @@ impl<'a, S> Boxes<'a, S> {
     }
 
     fn lpa(&mut self, l: &Len, node: u32) -> LengthPercentageAuto {
+        if let Some(v) = self.settled(l, node) {
+            return LengthPercentageAuto::length(v);
+        }
         match l {
             Len::Px(v) => LengthPercentageAuto::length(*v),
             Len::Pct(p) => LengthPercentageAuto::percent(*p),
@@ -153,6 +168,9 @@ impl<'a, S> Boxes<'a, S> {
     }
 
     fn dim(&mut self, l: &Len, node: u32) -> Dimension {
+        if let Some(v) = self.settled(l, node) {
+            return Dimension::length(v);
+        }
         match l {
             Len::Px(v) => Dimension::length(*v),
             Len::Pct(p) => Dimension::percent(*p),

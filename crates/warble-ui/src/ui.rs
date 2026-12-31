@@ -63,6 +63,9 @@ struct Pressed {
 /// A place in the text of the page: which paragraph, and where in it.
 type Spot = (u64, usize, usize);
 
+/// The elements around a place, from the inside out, and which child of each leads there.
+type Trail = Vec<(u64, usize)>;
+
 pub struct Ui<S> {
     pub tree: Tree<S>,
     pub text: Rc<RefCell<Text>>,
@@ -99,7 +102,9 @@ pub struct Ui<S> {
     pub carried: Option<String>,
     want_focus: Option<(String, bool)>,
     /// The windows and menus that are open inside this one, and what had the keyboard before each of them.
-    over_all: Vec<(u64, (Vec<u64>, bool))>,
+    over_all: Vec<(u64, (Vec<u64>, bool, Trail))>,
+    /// Where the keyboard was when what it was on went away. The next Tab goes on from there.
+    trail: Trail,
     /// The text field that the mouse took the keyboard from.
     wrote: Option<u64>,
     /// Where lists stood that another screen took the place of.
@@ -142,6 +147,7 @@ impl<S> Ui<S> {
             carried: None,
             want_focus: None,
             over_all: Vec::new(),
+            trail: Trail::new(),
             wrote: None,
             rests: Vec::new(),
             want_scroll: None,
@@ -156,6 +162,7 @@ impl<S> Ui<S> {
         let mut held = self.hold_scroll();
         let opener = root.attrs.iter().find(|(n, _)| *n == "data-opener").and_then(|(_, v)| v.parse().ok());
         let root = self.with_tip(root);
+        let trail = self.focus.and_then(|f| self.tree.index(f)).map(|i| self.trail_of(i));
         self.tree.build(root);
         // Whatever opened a menu stays lit until the menu closes.
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
@@ -167,6 +174,7 @@ impl<S> Ui<S> {
         let lost = self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus()));
         if lost {
             self.focus = None;
+            self.trail = trail.unwrap_or_default();
         }
         self.settle(now);
         if self.let_go(&held) {
@@ -183,6 +191,27 @@ impl<S> Ui<S> {
         }
     }
 
+    /// What an element is in, from the inside out, and which of the children leads there.
+    fn trail_of(&self, i: usize) -> Trail {
+        let nodes = &self.tree.nodes;
+        let (mut at, mut out) = (i as u32, Trail::new());
+        while nodes[at as usize].parent != NONE {
+            let p = &nodes[nodes[at as usize].parent as usize];
+            out.push((p.id, p.kids.iter().position(|k| *k == at).unwrap_or(0)));
+            at = nodes[at as usize].parent;
+        }
+        out
+    }
+
+    /// The first element that comes after the place where something was that had the keyboard.
+    fn after_trail(&self) -> Option<usize> {
+        let (i, n) = self.trail.iter().find_map(|(id, n)| Some((self.tree.index(*id)?, *n)))?;
+        let kids = &self.tree.nodes[i].kids;
+        // What is there now took its place. If nothing did, it is whatever comes after all of what it was in.
+        let after = || (i + 1..self.tree.nodes.len()).find(|k| !self.is_in(*k, i));
+        kids.get(n).map(|k| *k as usize).or_else(after)
+    }
+
     /// When a window or a menu closes, what had the keyboard before gets it back, or what that was in, because some
     /// buttons only show while the mouse or the keyboard is there. Gives back the windows and menus that are open.
     fn take_back(&mut self) -> Vec<(usize, u64)> {
@@ -196,7 +225,7 @@ impl<S> Ui<S> {
             if open.iter().any(|(_, id)| *id == self.over_all[n].0) {
                 continue;
             }
-            let (_, (back, ring)) = self.over_all.remove(n);
+            let (_, (back, ring, trail)) = self.over_all.remove(n);
             let takes = |id: &u64| {
                 self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].seen && self.tree.nodes[i].takes_focus())
             };
@@ -205,6 +234,8 @@ impl<S> Ui<S> {
             {
                 (self.focus, self.ring) = (Some(id), ring);
                 self.dirty = true;
+            } else if self.focus.is_none() {
+                self.trail = trail;
             }
         }
         open
@@ -227,8 +258,9 @@ impl<S> Ui<S> {
                 back.extend(n.takes_focus().then_some(n.id));
                 at = n.parent;
             }
-            self.over_all.push((id, (back, ring)));
-            if self.focus.and_then(|f| self.tree.index(f)).is_some_and(|f| self.is_in(f, i)) {
+            let trail = was.map(|i| self.trail_of(i)).unwrap_or_default();
+            self.over_all.push((id, (back, ring, trail)));
+            if self.focus.and_then(|f| self.tree.index(f)).is_some_and(|f| f != i && self.is_in(f, i)) {
                 continue;
             }
             let first = (i..self.tree.nodes.len())
@@ -985,6 +1017,10 @@ impl<S> Ui<S> {
                 cx.pass = what == On::Key;
                 cx.id = n.id;
                 cx.context = what == On::Menu && !cx.keyboard;
+                cx.name.clear();
+                if matches!(what, On::Click | On::Menu) {
+                    self.words(at as usize, true, &mut cx.name);
+                }
                 if what == On::Menu && n.is_field() {
                     let caret = || self.tree.keep.get(&n.id)?.edit.as_ref().map(|e| e.caret);
                     cx.letter = if cx.keyboard { caret() } else { Some(self.field_at(at as usize, cx.pointer)) };
@@ -1274,7 +1310,7 @@ impl<S> Ui<S> {
         if let Some(s) = slider {
             self.slide(s, p, state, now);
         }
-        self.tell(hit, On::Down, self.cx(now), state);
+        self.tell(hit, On::Down, Cx { right: button == Button::Right, ..self.cx(now) }, state);
     }
 
     fn up(&mut self, button: Button, state: &mut S, now: f64) {
@@ -1310,6 +1346,13 @@ impl<S> Ui<S> {
             }
             Button::Middle => {}
         }
+    }
+
+    /// The press goes on somewhere else, such as when the system moves the window along with the mouse. Nothing here comes
+    /// of it any more.
+    pub fn moved_away(&mut self) {
+        (self.pressed, self.carried, self.over) = (None, None, None);
+        self.dirty = true;
     }
 
     fn wheel(&mut self, by: Point, glide: bool, state: &mut S, now: f64) {
@@ -1385,6 +1428,7 @@ impl<S> Ui<S> {
             self.finish(state, now);
         }
         let was = std::mem::replace(&mut self.focus, id);
+        self.trail.clear();
         self.ring = ring;
         self.dirty = true;
         if was != id {
@@ -1955,12 +1999,13 @@ impl<S> Ui<S> {
         if all.is_empty() {
             return;
         }
-        let at = self.focus.and_then(|f| self.tree.index(f)).and_then(|i| all.iter().position(|a| *a == i));
+        let at = here.and_then(|i| all.iter().position(|a| *a == i));
+        let from = here.or_else(|| self.after_trail()).unwrap_or(0);
         let next = match (at, back) {
             (Some(i), false) => (i + 1) % all.len(),
             (Some(i), true) => (i + all.len() - 1) % all.len(),
-            (None, false) => 0,
-            (None, true) => all.len() - 1,
+            (None, false) => all.iter().position(|a| *a >= from).unwrap_or(0),
+            (None, true) => all.iter().rposition(|a| *a < from).unwrap_or(all.len() - 1),
         };
         let mut i = all[next];
         // On the way back into a long list, the entry as a whole comes before whatever is in it.

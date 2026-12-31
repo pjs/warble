@@ -22,7 +22,8 @@ name = "Dice"
 description = "Rolls dice"      # A few words for the bot's profile.
 icon = "dices"                  # A name from the list at the end, or a picture in this folder (PNG, JPEG or GIF).
 run = "python bot.py"           # The command that starts the bot, run in this folder.
-hears_bots = false              # Set it to true if the bot should also hear what other bots say.
+hears_bots = false              # Set it to true if the bot should also hear what other bots say. Two bots that answer
+                                # each other never stop, so answer only what is meant for this one.
 ```
 
 `python` finds a virtual environment in `.venv` by itself. For a program with spaces in its name, `run` can be a list:
@@ -156,7 +157,8 @@ Every action is a struct of the same name for `bot.act(…)`. `bot` can be clone
 - Text can have `**bold**`, `*italic*`, `` `code` ``, code blocks, `> quotes` and links. `@Name` mentions someone.
   Everything after 4,000 characters goes along as a file.
 - A room shows at most ten messages in ten seconds from everyone who writes, and from a bot as well. What comes faster
-  isn't lost but shows later, so put what belongs together into one message and edit it when something changes.
+  isn't lost but shows later, so put what belongs together into one message and edit it when something changes. When a
+  hundred of a bot's messages wait, `say` fails until some of them show.
 - What people fill in has been checked already: numbers are within their limits and nothing that is needed is missing. A
   field without a default that is optional can be empty: `None`, `null`, or missing.
 - A time is the number of milliseconds since 1970, in UTC.

@@ -177,6 +177,7 @@ impl Node {
                     self.dirty.chats.insert(room);
                 }
             }
+            "declined" => hash(rest).map_or(Ok(()), |room| self.turn_down(&room))?,
             "block" => {
                 self.dirty.peers = true;
                 self.dirty.everyone = true;
@@ -263,9 +264,14 @@ impl Node {
         Ok(())
     }
 
+    /// What someone has chosen to be told about in a room.
+    pub fn told(&self, room: &Hash) -> Option<Tell> {
+        self.keeps.get(&format!("tell/{}", room.hex()))
+    }
+
     /// What someone is told about in a room.
     pub fn tells(&self, room: &Hash) -> Tell {
-        self.keeps.get(&format!("tell/{}", room.hex())).unwrap_or_default()
+        self.told(room).unwrap_or(self.usual)
     }
 
     /// Makes sure that every device of this person is in every place.

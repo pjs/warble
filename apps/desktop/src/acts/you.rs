@@ -100,13 +100,15 @@ impl App {
             return match hour {
                 5..12 => t!("Good morning"),
                 12..18 => t!("Good afternoon"),
-                _ => t!("Good evening"),
+                18.. => t!("Good evening"),
+                _ => t!("Hello"),
             };
         };
         match hour {
             5..12 => t!("Good morning, {name}", name = name),
             12..18 => t!("Good afternoon, {name}", name = name),
-            _ => t!("Good evening, {name}", name = name),
+            18.. => t!("Good evening, {name}", name = name),
+            _ => t!("Hello, {name}", name = name),
         }
     }
 
@@ -314,10 +316,11 @@ impl App {
         self.send(cmd);
     }
 
-    pub fn clear_space(&mut self, by: usize, what: &Id, size: u64) {
-        if let Some(x) = self.usage.parts[by].iter_mut().find(|(w, _)| w == what) {
-            x.1 = 0;
-        }
+    /// Clears what others sent. Files that this person sent stay, because the others may still want them.
+    pub fn clear_space(&mut self, by: usize, what: &Id) {
+        let Some((_, x)) = self.usage.parts[by].iter_mut().find(|(w, _)| w == what) else { return };
+        let size = std::mem::take(&mut x.others);
+        x.all -= size;
         self.usage.total = self.usage.total.saturating_sub(size);
         self.send(Cmd::ClearSpace { by, what: what.clone() });
         self.toast(t!("{size} cleared", size = crate::when::size(size)));

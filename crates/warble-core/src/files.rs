@@ -540,6 +540,16 @@ impl Node {
         self.want(&s.file, &s.by, &room, true)
     }
 
+    /// The person doesn't want it any more.
+    pub fn leave_file(&mut self, id: &FileId) -> Res {
+        self.stop_file(id);
+        self.files.saves.remove(id);
+        self.show_file(id);
+        self.unwant(id)?;
+        self.look_for_files(None);
+        Ok(())
+    }
+
     pub fn save_file(&mut self, chat: &Hash, id: &FileId, to: PathBuf) -> Res {
         let s = self.store.file(id)?.ok_or("there is no such file")?;
         if !s.here {
@@ -576,20 +586,21 @@ impl Node {
         let mut wants: Vec<(FileId, Want)> = self.files.wants.iter().map(|(i, w)| (*i, w.clone())).collect();
         wants.sort_by_key(|(_, w)| !w.asked);
         for (id, w) in wants {
-            if self.files.coming.len() >= AT_ONCE {
+            // They go on by themselves once things can be saved again.
+            if self.cant_save.is_some() || self.files.coming.len() >= AT_ONCE {
                 return;
             }
             if self.files.coming.contains_key(&id) {
                 continue;
             }
-            let mut from = self.holders(&id, &w.room);
+            let from = self.holders(&id, &w.room);
             // Whoever sent it is the likeliest to have it, and a short way is better than a long one.
-            from.sort_by_key(|d| {
+            let best = from.into_iter().min_by_key(|d| {
                 let l = self.net.link(d);
                 let sender = self.known.get(d).is_some_and(|k| k.person == w.by);
                 (!sender, l.as_ref().is_some_and(warble_net::Link::is_relayed), l.map(|l| l.rtt()))
             });
-            let Some(d) = from.first().copied() else { continue };
+            let Some(d) = best else { continue };
             let big = self.store.file(&id).ok().flatten().is_none_or(|s| s.file.size > SMALL);
             let Some(l) = self.net.link(&d) else { continue };
             if big && l.is_relayed() && !self.may_carry(&d) {
@@ -655,6 +666,11 @@ impl Node {
             }
             Ok(Came::NotThere) => {
                 self.files.without.insert((*id, *d), Instant::now());
+                self.show_file(id);
+            }
+            Ok(Came::NotSaved(e)) => {
+                tracing::warn!("a file can't be saved: {e}");
+                self.not_saved();
                 self.show_file(id);
             }
             Err(e) => {
@@ -939,6 +955,8 @@ fn attach(dir: &Path, a: Attach) -> Res<FileRef> {
 enum Came {
     All,
     NotThere,
+    /// It can't be saved here.
+    NotSaved(io::Error),
 }
 
 /// Loads a file from another device, going on where an earlier try stopped.
@@ -959,9 +977,16 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
     if there != [1] {
         return Ok(Came::NotThere);
     }
-    let mut file = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).await?;
-    file.set_len(got).await?;
-    file.seek(SeekFrom::Start(got)).await?;
+    let open = async {
+        let mut file = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).await?;
+        file.set_len(got).await?;
+        file.seek(SeekFrom::Start(got)).await?;
+        Ok(file)
+    };
+    let mut file = match open.await {
+        Ok(f) => f,
+        Err(e) => return Ok(Came::NotSaved(e)),
+    };
     let mut told = Instant::now();
     let mut b = vec![0; 64 * 1024];
     while got < size {
@@ -969,14 +994,18 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
         let n = tokio::time::timeout(Duration::from_secs(60), r.recv.read(&mut b[..most])).await;
         let n = n.map_err(|_| slow())?.map_err(io::Error::other)?;
         let Some(n) = n.filter(|n| *n > 0) else { break };
-        file.write_all(&b[..n]).await?;
+        if let Err(e) = file.write_all(&b[..n]).await {
+            return Ok(Came::NotSaved(e));
+        }
         got += n as u64;
         if told.elapsed() > Duration::from_millis(200) {
             told = Instant::now();
             tell(got);
         }
     }
-    file.flush().await?;
+    if let Err(e) = file.flush().await {
+        return Ok(Came::NotSaved(e));
+    }
     drop(file);
     if got < size {
         return Err("the other side stopped halfway".into());
