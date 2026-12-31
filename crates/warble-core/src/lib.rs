@@ -22,6 +22,7 @@ pub mod media;
 mod node;
 mod own;
 pub mod papers;
+mod parts;
 mod people;
 pub mod program;
 mod rooms;

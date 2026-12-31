@@ -47,6 +47,12 @@ pub type Job = Box<dyn FnOnce(&mut Node) + Send>;
 pub struct Jobs(mpsc::UnboundedSender<Job>);
 
 impl Jobs {
+    /// For tests of what only reports something.
+    #[cfg(test)]
+    pub fn nowhere() -> Self {
+        Self(mpsc::unbounded_channel().0)
+    }
+
     pub fn run(&self, f: impl FnOnce(&mut Node) + Send + 'static) {
         let _ = self.0.send(Box::new(f));
     }
