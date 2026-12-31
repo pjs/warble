@@ -118,9 +118,11 @@ impl Notebook {
 
 impl log::Log for Notebook {
     fn enabled(&self, m: &log::Metadata<'_>) -> bool {
-        // Other libraries may write down addresses, so only their errors count.
+        // Other libraries may write down addresses, so only their errors count, and what a relay has to say.
         let most = if m.target().starts_with("warble") {
             if self.loud { log::Level::Debug } else { log::Level::Info }
+        } else if m.target().starts_with("iroh::socket::transports::relay") {
+            log::Level::Warn
         } else {
             log::Level::Error
         };
@@ -131,8 +133,14 @@ impl log::Log for Notebook {
         if !self.enabled(r.metadata()) {
             return;
         }
-        let line =
-            format!("{} {:5} {}: {}\n", jiff::Timestamp::now().strftime("%F %T"), r.level(), r.target(), r.args());
+        let mut what = r.args().to_string();
+        if r.level() == log::Level::Warn && !r.target().starts_with("warble") {
+            if !what.contains("rate-limiting") {
+                return;
+            }
+            what = "the relay lets less through than it is given".into();
+        }
+        let line = format!("{} {:5} {}: {what}\n", jiff::Timestamp::now().strftime("%F %T"), r.level(), r.target());
         if let Ok(mut f) = self.file.lock()
             && let Some(f) = f.as_mut()
         {
@@ -197,7 +205,8 @@ fn old_place(dir: &Path) -> PathBuf {
     std::iter::once(dir.join("older version")).chain(more).find(free).expect("one of them is free")
 }
 
-/// Puts everything there that belongs to the old database. Its key stays the same, so it can still be opened.
+/// Puts everything there that belongs to the old database. The new one has the same key, so where a file keeps that, the
+/// old one gets a copy and can still be opened on its own.
 fn put_aside(dir: &Path, to: &Path) -> std::io::Result<()> {
     const ALL: [&str; 5] = ["warble.db", "warble.db-wal", "warble.db-shm", "files", "bots"];
     std::fs::create_dir(to)?;
@@ -211,6 +220,10 @@ fn put_aside(dir: &Path, to: &Path) -> std::io::Result<()> {
             let _ = std::fs::rename(to.join(f), dir.join(f));
         }
         let _ = std::fs::remove_dir(to);
+    } else if let Err(e) = std::fs::copy(dir.join(os::secret::FILE), to.join(os::secret::FILE))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("the old data has no copy of its key: {e}");
     }
     moved
 }
@@ -406,7 +419,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("warble-aside-{}", std::process::id()));
         let fill = || {
             std::fs::create_dir_all(dir.join("files")).unwrap();
-            for f in ["warble.db", "files/a", "settings.json"] {
+            for f in ["warble.db", "files/a", "settings.json", "database.key"] {
                 std::fs::write(dir.join(f), f).unwrap();
             }
         };
@@ -417,6 +430,7 @@ mod tests {
             put_aside(&dir, &to).unwrap();
             assert!(!dir.join("warble.db").exists() && !dir.join("files").exists());
             assert!(dir.join("settings.json").exists(), "settings go on");
+            assert!(dir.join("database.key").exists() && to.join("database.key").exists(), "both have the key");
             assert_eq!(std::fs::read_to_string(to.join("warble.db")).unwrap(), "warble.db");
             assert_eq!(std::fs::read_to_string(to.join("files/a")).unwrap(), "files/a");
         }

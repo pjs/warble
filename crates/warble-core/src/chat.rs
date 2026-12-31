@@ -545,7 +545,12 @@ impl Node {
             }
         }
         if let Some((_, text, re)) = self.store.drafts()?.into_iter().find(|(c, ..)| *c == id) {
-            (v.draft, v.reply) = (text, re);
+            // What it answers may have been deleted while Warble wasn't running.
+            let there = |h: &Hash| {
+                let op = |r| self.store.op(self.places[r].room.n, h).ok().flatten();
+                rooms.iter().filter_map(op).any(|o| o.what.is_some())
+            };
+            (v.draft, v.reply) = (text, re.filter(there));
         }
         v.old = self.too_old(room)?;
         v.moved = rooms.iter().any(|r| self.places[r].room.has_moved());

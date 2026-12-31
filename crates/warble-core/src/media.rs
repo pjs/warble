@@ -8,7 +8,7 @@
 //! whoever passes it on, a member or a relay, can't open it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -405,6 +405,8 @@ pub struct Hub {
     keys: Mutex<Receiver>,
     sink: RwLock<Option<Arc<dyn Sink>>>,
     busy: AtomicBool,
+    /// How many files are on their way to someone else right now.
+    pub(crate) gives: AtomicUsize,
 }
 
 impl Hub {
@@ -432,6 +434,11 @@ impl Hub {
     /// Whether this device is in a call or carries one, so that everything else has to wait.
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
+    }
+
+    /// Whether someone else gets a file from this device right now.
+    pub fn is_giving(&self) -> bool {
+        self.gives.load(Ordering::Relaxed) > 0
     }
 
     /// Whether this device sends a call on to everyone in it.

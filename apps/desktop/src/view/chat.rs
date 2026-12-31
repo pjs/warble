@@ -1024,6 +1024,10 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
 
 // ---- the whole chat ----
 
+/// How much there can be above the end of a chat before the oldest of it goes again. It is far more than any window shows,
+/// so what is left always fills it.
+const FULL: f32 = 5000.0;
+
 /// How far apart two messages can be and still belong together, in milliseconds.
 const APART: i64 = 7 * 60_000;
 
@@ -1132,7 +1136,7 @@ pub fn chat(a: &App) -> El<App> {
         };
         div("sys").key("reads").kid(span("gi").kid(ic("eye", 18.0))).kid(span("f1").kids(words))
     });
-    let c2 = id.clone();
+    let (c2, c3) = (id.clone(), id.clone());
     let list = div("msgs sc")
         .key(format!("msgs {id}"))
         .attr("id", "messages")
@@ -1146,7 +1150,14 @@ pub fn chat(a: &App) -> El<App> {
                 a.newer(&c2);
             }
         })
-        .on(On::End, |a, c| a.far = if c.scroll.y > warble_ui::ui::NEAR { a.far.max(1) } else { 0 })
+        .on(On::End, move |a, c| {
+            let near = c.scroll.y <= warble_ui::ui::NEAR;
+            a.far = if near { 0 } else { a.far.max(1) };
+            // Everything that is loaded costs time with every letter that someone types.
+            if near && c.scroll.x > FULL && a.edit.is_none() && a.chat(&c3).is_some_and(|c| !c.later) {
+                a.newest(&c3);
+            }
+        })
         .kid(
             div("in3")
                 .role("log")

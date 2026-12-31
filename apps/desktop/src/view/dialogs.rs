@@ -640,9 +640,9 @@ fn leave(a: &App, room: &Id, delete: bool, own: bool) -> El<App> {
     let mut text = if last {
         t!("Nobody else is in it, so the room ends for good.")
     } else if own && r.members.iter().any(|(_, role)| *role == Role::Admin) {
-        t!("Nobody will be the owner. The admins keep running the room.")
+        t!("Nobody will be the owner until you come back. The admins keep running the room.")
     } else if own {
-        t!("Nobody will be the owner, and there are no admins to run the room.")
+        t!("Nobody will be the owner until you come back, and there are no admins to run the room.")
     } else {
         t!("You’ll need a new invite to come back.")
     };
@@ -1634,7 +1634,7 @@ fn remove_device(a: &App, id: &Id) -> El<App> {
 
 fn reset(words: &[String]) -> El<App> {
     let d = dialog(t!("Reset your identity"), 560.0)
-        .sub(t!("Use this if a device was stolen. Your other devices are signed out as soon as they’re online, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
+        .sub(t!("Use this if a device was stolen. Your other devices are signed out once they reach someone you share a room with, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
         .kid(span("lab").css("margin:6px 0 -8px").kid(t!("Enter your recovery code")))
         .kid(word_entry(words, 3, |a, f| dlg!(a, Dlg::Reset { words } => f(words))));
     Foot::new().danger().off(!full(words)).ok(d, t!("Reset identity"), |a, c| a.reset_identity(c))
@@ -1833,12 +1833,13 @@ fn quit(a: &App) -> El<App> {
     } else {
         t!("Friends can’t reach you until you open it again.")
     };
+    let file = a.giving.then(|| t!("You’re still sending a file. It goes on once you open Warble again."));
     let keep = match a.os {
         Os::Windows => t!("Keep it in the tray"),
         Os::Mac => t!("Keep it in the menu bar"),
         Os::Linux => t!("Keep it running"),
     };
-    let d = dialog(t!("Quit Warble?"), 400.0).sub(text);
+    let d = dialog(t!("Quit Warble?"), 400.0).sub(text).kid(file.map(|f| div("t2").css("margin-top:8px").kid(f)));
     Foot::new().left(Some(btn("g", keep).click(|a, _| a.hide()))).ok(d, t!("Quit"), |a, _| {
         a.shut();
         a.leave();

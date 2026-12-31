@@ -859,6 +859,28 @@ fn an_early_message_and_the_way_back() {
     grant(&mut s);
     assert!(inside(&s, "[id=m-n1000]"));
     assert!(!sent.borrow().iter().any(|c| matches!(c, Cmd::Newest(_))));
+
+    // Further up, what is far below goes when more is put in above, and nothing moves for that either.
+    put(&mut s, 821..1001, false);
+    s.app.shown = 180;
+    s.show();
+    sent.borrow_mut().clear();
+    wheel(&mut s, -50_000.0);
+    assert!(matches!(&sent.borrow()[..], [Cmd::Older(_)]));
+    let was = at(&s, "[id=m-n821]").y;
+    put(&mut s, 761..941, true);
+    assert!((at(&s, "[id=m-n821]").y - was).abs() < 1.0);
+
+    // Every message that is loaded costs time with each letter, so the many above the end go once it is reached.
+    put(&mut s, 700..1001, false);
+    s.app.shown = 301;
+    s.show();
+    sent.borrow_mut().clear();
+    wheel(&mut s, 50_000.0);
+    assert!(matches!(&sent.borrow()[..], [Cmd::Newest(_)]), "{}", sent.borrow().len());
+    put(&mut s, 941..1001, false);
+    assert!(inside(&s, "[id=m-n1000]"));
+    assert_eq!(s.app.shown, crate::app::SHOWN);
 }
 
 /// Names can have more than one word, and what comes after a name isn't part of it.
@@ -1097,4 +1119,91 @@ fn arrow_keys_go_through_the_emoji() {
     s.key(press(Key::Tab));
     s.key(press(Key::Tab));
     assert_eq!(at(&s), first);
+}
+
+/// Two change the name of a room at the same moment. Whoever comes second reads what it is called now, and not what they
+/// typed.
+#[test]
+fn a_name_that_did_not_last() {
+    use crate::app::Field;
+    let mut a = screen("main", SIZE, false).unwrap().app;
+    let field = Field::Room("owls".into());
+    a.type_in(field.clone(), "Mine");
+    a.now += 2.0;
+    a.save_typed();
+    // It takes a moment until the others have it.
+    a.room_mut("owls").unwrap().name = "Before".into();
+    assert!(!a.check_typed() && a.being_typed(&field) == Some("Mine"));
+    a.room_mut("owls").unwrap().name = "Mine".into();
+    a.now += 5.0;
+    assert!(!a.check_typed() && a.being_typed(&field) == Some("Mine"));
+    a.room_mut("owls").unwrap().name = "Theirs".into();
+    assert!(a.check_typed() && a.being_typed(&field).is_none());
+    // Nobody loses what they are typing right now.
+    a.type_in(field.clone(), "Mine again");
+    a.now += 1.5;
+    assert!(!a.check_typed() && a.being_typed(&field) == Some("Mine again"));
+    // An empty name isn't saved, and the field stays empty until it is left.
+    a.type_in(field.clone(), "");
+    a.now += 2.0;
+    a.save_typed();
+    a.now += 5.0;
+    assert!(!a.check_typed() && a.being_typed(&field) == Some(""));
+}
+
+/// Someone deletes a message while another is answering it, or while its author is changing it on another device.
+#[test]
+fn a_message_that_went_away() {
+    let mut a = screen("main", SIZE, false).unwrap().app;
+    let chat = a.cur.clone();
+    let msg = a.chat(&chat).unwrap().msgs.iter().rfind(|m| m.notice.is_none()).unwrap().clone();
+    a.chat_mut(&chat).reply = Some(msg.id.clone());
+    a.chat_mut(&chat).draft = "typed before".into();
+    a.on_gone(&["another".into()]);
+    assert_eq!(a.chat(&chat).unwrap().reply, Some(msg.id.clone()));
+    a.on_gone(&[msg.id.to_string()]);
+    assert_eq!(a.chat(&chat).unwrap().reply, None);
+    // What wasn't changed is gone like the message.
+    a.edit = Some((msg.id.clone(), msg.text.clone()));
+    a.on_gone(&[msg.id.to_string()]);
+    assert!(a.edit.is_none() && a.chat(&chat).unwrap().draft == "typed before");
+    a.edit = Some((msg.id.clone(), "something better".into()));
+    a.on_gone(&[msg.id.to_string()]);
+    assert!(a.edit.is_none());
+    assert_eq!(a.chat(&chat).unwrap().draft, "something better\ntyped before");
+}
+
+/// Whatever finds things by their place, such as a screen reader that follows the mouse, must not find messages that were
+/// scrolled away where the title bar is.
+#[test]
+fn messages_out_of_sight_lie_over_nothing() {
+    let mut s = screen("main", (1100.0, 500.0), false).unwrap();
+    s.show();
+    let told = s.stage.ui.told("Warble", 1.0).nodes;
+    let (_, log) = told.iter().find(|(_, n)| n.label() == Some("Messages")).unwrap();
+    let seen = log.bounds().unwrap();
+    assert!(log.children().len() > 5);
+    let mut all = log.children().to_vec();
+    while let Some(id) = all.pop() {
+        let (_, n) = told.iter().find(|(i, _)| *i == id).unwrap();
+        all.extend(n.children());
+        let Some(b) = n.bounds() else { continue };
+        assert!(b.y0 >= seen.y0 && b.y1 <= seen.y1 + 1.0 && b.y1 > b.y0, "{b:?} of {n:?} in {seen:?}");
+    }
+}
+
+/// A line in the menu bar of a Mac stands for a shortcut. Afterwards nobody holds Cmd, and letters are letters again.
+#[test]
+fn a_menu_line_holds_no_key() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let press = warble_ui::Press {
+        key: warble_ui::Key::Char("k".into()),
+        plain: Some('k'),
+        mods: warble_ui::Mods::only_main(false),
+        repeat: false,
+        text: None,
+    };
+    s.stage.ui.grant(warble_ui::Ask::Press(press), &mut s.app, 0.0);
+    assert_eq!(s.stage.ui.mods, warble_ui::Mods::default());
+    assert!(matches!(s.app.dlg, Some(crate::dialog::Dlg::Search(_))));
 }

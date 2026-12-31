@@ -291,6 +291,8 @@ pub struct Room {
     pub notify: Notify,
     /// Who is in voice: the room itself first, with no name, then its side rooms.
     pub voice: Vec<(Id, Vec<Id>)>,
+    /// Who has the keys of its call without being in voice, mostly to watch a stream.
+    pub watchers: Vec<Id>,
     pub knocks: Vec<Knock>,
     /// Who removed you, once you are out.
     pub out: Option<Id>,
@@ -322,6 +324,7 @@ impl Default for Room {
             nicks: Vec::new(),
             notify: Notify::Mentions,
             voice: vec![("".into(), Vec::new())],
+            watchers: Vec::new(),
             knocks: Vec::new(),
             out: None,
             offer: None,

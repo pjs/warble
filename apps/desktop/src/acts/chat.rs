@@ -353,6 +353,22 @@ impl App {
         }
     }
 
+    /// Messages were deleted. An answer to one becomes a message like any other, and what someone was making of one of
+    /// their own isn't lost.
+    pub fn on_gone(&mut self, gone: &[String]) {
+        let is_gone = |id: &Id| gone.iter().any(|g| **g == **id);
+        for c in self.chats.values_mut().filter(|c| c.reply.as_ref().is_some_and(is_gone)) {
+            c.reply = None;
+        }
+        let Some((msg, text)) = self.edit.take_if(|(id, _)| is_gone(id)) else { return };
+        let conv = self.chats.entry(self.cur.clone()).or_default();
+        if text.trim().is_empty() || conv.msg(&msg).is_some_and(|m| m.text == text) {
+            return;
+        }
+        conv.take_back(Unsent { draft: text, ..Unsent::default() });
+        self.toast(t!("This message was deleted. What you wrote is in the message box now."));
+    }
+
     pub fn stop_edit(&mut self, c: &mut Cx) {
         self.edit = None;
         c.focus("composer");
@@ -424,7 +440,7 @@ impl App {
     /// Whether a text names you.
     pub fn names_me(&self, chat: &Id, text: &str) -> bool {
         let nick = self.room(chat).map(|r| r.nick.clone()).filter(|n| !n.is_empty());
-        let names: Vec<String> = [self.name(ME)].into_iter().chain(nick).filter(|n| !n.is_empty()).collect();
+        let names: Vec<String> = self.own_name().into_iter().chain(nick).collect();
         crate::format::pieces(text, &names).iter().any(|(_, p)| *p == crate::format::Piece::Name)
     }
 
@@ -473,12 +489,16 @@ impl App {
         }
     }
 
-    /// Brings the newest messages back after a jump to earlier ones.
+    /// Brings the newest messages back after a jump to earlier ones, and lets go of the many that were read before them.
     pub fn newest(&mut self, chat: &Id) {
-        if self.chat(chat).is_some_and(|c| c.later) {
-            (self.shown, self.seek) = (SHOWN, Some((chat.clone(), None)));
-            self.send(Cmd::Newest(chat.clone()));
+        let Some(c) = self.chat(chat) else { return };
+        if c.later {
+            self.seek = Some((chat.clone(), None));
+        } else if c.msgs.len() <= SHOWN {
+            return;
         }
+        self.shown = SHOWN;
+        self.send(Cmd::Newest(chat.clone()));
     }
 
     /// What was loaded has come, so the chat can go to where it was meant to.

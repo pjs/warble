@@ -7,7 +7,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use data_encoding::HEXLOWER;
@@ -22,6 +23,7 @@ use warble_sync::store::Store;
 
 use crate::api::{Attach, Event, FileUse, Have, Put};
 use crate::hidden;
+use crate::media::Hub;
 use crate::node::{Node, clock};
 use crate::{Fail, Res};
 
@@ -332,6 +334,22 @@ pub fn files_in(what: &What) -> Vec<&FileRef> {
         What::Answer { values, .. } => values.iter().filter_map(file).collect(),
         What::Command { values, .. } => values.iter().map(|(_, g)| g).filter_map(file).collect(),
         _ => vec![],
+    }
+}
+
+/// Counts a file that goes to someone for as long as it does.
+struct Giving(Arc<Hub>);
+
+impl Giving {
+    fn new(hub: Arc<Hub>) -> Self {
+        hub.gives.fetch_add(1, Ordering::Relaxed);
+        Self(hub)
+    }
+}
+
+impl Drop for Giving {
+    fn drop(&mut self) {
+        self.0.gives.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -688,6 +706,7 @@ impl Node {
         let (net, hub, jobs, link) = (self.net.clone(), self.hub.clone(), self.jobs.clone(), self.net.link(d));
         tokio::spawn(async move {
             let Request { mut send, .. } = r;
+            let _gives = (!own).then(|| Giving::new(hub.clone()));
             let file = match path {
                 Some(p) => tokio::fs::File::open(p).await.ok(),
                 None => None,
@@ -852,7 +871,8 @@ impl Node {
             // A file that was just opened doesn't vanish because something else fills the disk.
             files.retain(|f| self.now - f.used > 60 * 60_000);
         }
-        files.retain(|f| f.by != self.me.id && f.file.size > 0 && f.room != self.places[&self.account.own].room.n);
+        let own = self.places.get(&self.account.own).map(|p| p.room.n);
+        files.retain(|f| f.by != self.me.id && f.file.size > 0 && Some(f.room) != own);
         files.sort_by_key(|f| std::cmp::Reverse(f.used));
         let mut each: HashMap<Hash, u64> = HashMap::new();
         for f in &files {
