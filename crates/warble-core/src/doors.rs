@@ -1851,6 +1851,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
                 return Ok(None);
             }
             check_single(&key, Use::Answer, &pack(&(t.exporter, state)), &proof)?;
+            debug!("a door answered after {} ms", began.elapsed().as_millis());
             Ok(Some((t, state)))
         });
     }
@@ -1938,12 +1939,14 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
     });
     let (asks, left) = asks.await?;
     let some = !asks.known.is_empty();
+    debug!("asking to come in after {} ms", began.elapsed().as_millis());
     say(&mut t, &asks).await?;
     let mut waits = known && !not;
     let mut wait = Duration::from_secs(30);
     loop {
         match hear::<Reply>(&mut t, BIG, wait).await? {
             Reply::In(mut w) => {
+                debug!("let in after {} ms", began.elapsed().as_millis());
                 let r = jobs.ask(move |n| {
                     if some {
                         // Everything is checked anew, together with what is here already.
@@ -1962,6 +1965,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
                     Some(r.map(|()| inside))
                 });
                 let Some(r) = r.await? else { return Err("this person or the room has left since".into()) };
+                debug!("in the room after {} ms", began.elapsed().as_millis());
                 // The room is there, whether the other side has heard of it yet or not.
                 tokio::spawn(t.end());
                 return Ok(Some(match r {
