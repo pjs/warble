@@ -198,7 +198,8 @@ impl Node {
             rooms.push(*id);
             let list = p.room.list();
             let mut all: Vec<_> = list.devices().filter(|(_, c)| c.person != me).collect();
-            all.sort_by_key(|(d, _)| (!self.is_near(d), !self.heard.get(d).is_some_and(|h| h.open)));
+            // Once for each, because links come and go meanwhile.
+            all.sort_by_cached_key(|(d, _)| (!self.is_near(d), !self.heard.get(d).is_some_and(|h| h.open)));
             let mut some = vec![];
             for (d, c) in all.into_iter().take(FRIENDS) {
                 let at: Option<Here> = self.store.get(&format!("at {}", d.hex()))?;

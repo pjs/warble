@@ -16,8 +16,8 @@ use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::live::Live;
 use crate::model::{
-    Art, Chat, Command, Device, Id, Invite, ME, Msg, MyBot, Notify, Person, Play, Portrait, Role, Room, Shareable,
-    Stream, Tube,
+    Art, Buttons, Chat, Command, Device, Id, Invite, ME, Msg, MyBot, Notify, Person, Play, Portrait, Role, Room,
+    Shareable, Stream, Tube,
 };
 use crate::os::NoCamera;
 use crate::t;
@@ -139,6 +139,8 @@ pub struct Pop {
     pub opacity: u32,
     /// Clicks go to whatever is behind it.
     pub through: bool,
+    /// Its place in the line of these windows. A place that was given up is taken again.
+    pub place: usize,
 }
 
 /// All streams in a window of their own.
@@ -193,7 +195,15 @@ pub struct Usage {
     pub total: u64,
     pub free: u64,
     /// By chat, by person and by type, the biggest first.
-    pub parts: [Vec<(Id, u64)>; 3],
+    pub parts: [Vec<(Id, Used)>; 3],
+}
+
+/// The space that some of the files take up, in bytes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Used {
+    pub all: u64,
+    /// What others sent. It can be cleared, because it can be had again.
+    pub others: u64,
 }
 
 /// A file to choose with the system's own window.
@@ -351,6 +361,8 @@ pub struct Menu {
     pub width: Option<f32>,
     pub label: String,
     pub what: Popup,
+    /// What it was opened from, which stays lit as long as it is open.
+    pub by: u64,
     /// The submenus that are open: which line, and where that line is.
     pub sub: Vec<(usize, Rect)>,
     pub serial: u32,
@@ -465,6 +477,10 @@ pub struct Prefs {
     pub show_talkers: bool,
     /// Asks the router to let friends in.
     pub open_port: bool,
+    /// The games that hide the shortcuts and that nobody wants the helper for, by their programs.
+    pub no_helper: Vec<String>,
+    /// The desktop may be asked for the usual shortcuts, too.
+    pub ask_desk: bool,
 }
 
 impl Default for Prefs {
@@ -527,6 +543,8 @@ impl Default for Prefs {
             say_speaking: false,
             show_talkers: true,
             open_port: true,
+            no_helper: vec![],
+            ask_desk: false,
         }
     }
 }
@@ -536,6 +554,8 @@ pub struct App {
     pub os: Os,
     /// The system is set to dark.
     pub dark_system: bool,
+    /// Where the desktop puts the buttons of a window, on Linux.
+    pub buttons: Buttons,
     pub maximized: bool,
     pub size: (f32, f32),
     pub now: f64,
@@ -674,12 +694,16 @@ pub struct App {
     pub talk_commands: bool,
     /// The desktop gives out the shortcuts that work everywhere.
     pub desk_keys: Option<DeskKeys>,
+    /// A window can ask to stay above others.
+    pub tops: bool,
     pub my_link: String,
     pub camera: Option<Arc<dyn Video>>,
     /// Why the camera shows nothing.
     pub no_camera: Option<NoCamera>,
     /// Who is calling.
     pub ringing: Option<Id>,
+    /// A game fills the screen while it rings, and the card lies on top of that.
+    pub over_game: bool,
     /// Your 24 words, only while they are on the screen.
     pub seed: Vec<String>,
     /// The words are locked on this computer.
@@ -695,6 +719,8 @@ pub struct App {
     /// How big the history would be in a backup.
     pub history_size: u64,
     pub quit: bool,
+    /// It starts anew once it has ended.
+    pub again: bool,
     pub waiting: Option<Waiting>,
     pub mics: Vec<String>,
     pub speakers: Vec<String>,
@@ -719,6 +745,9 @@ pub struct App {
     pub missed: u32,
     /// How streams were laid out before the last click on one: `wide`, `large` and what the streams window showed.
     pub unclicked: Option<(bool, Option<Id>, Option<Id>)>,
+    /// When the pointer was last moved over a stream that fills the screen, and whether that was long enough ago for
+    /// everything that lies over the stream to go away.
+    pub still: (f64, bool),
     pub panel_width: f32,
     /// How wide the panel was when its edge was grabbed.
     pub grabbed: f32,
@@ -783,6 +812,7 @@ impl Default for App {
         Self {
             os: Os::here(),
             dark_system: false,
+            buttons: Buttons::default(),
             maximized: false,
             size: (1200.0, 800.0),
             now: 0.0,
@@ -873,10 +903,12 @@ impl Default for App {
             no_stream_sound: false,
             talk_commands: false,
             desk_keys: None,
+            tops: true,
             my_link: String::new(),
             camera: None,
             no_camera: None,
             ringing: None,
+            over_game: false,
             seed: Vec::new(),
             locked: false,
             no_lock: false,
@@ -886,6 +918,7 @@ impl Default for App {
             devices: Vec::new(),
             history_size: 0,
             quit: false,
+            again: false,
             waiting: None,
             mics: Vec::new(),
             speakers: Vec::new(),
@@ -900,6 +933,7 @@ impl Default for App {
             large: None,
             missed: 0,
             unclicked: None,
+            still: (0.0, false),
             panel_width: 404.0,
             grabbed: 0.0,
             sizes: HashMap::new(),
@@ -1176,12 +1210,21 @@ impl App {
         self.menus += 1;
         let main = cx.win.is_empty() || &*cx.win == "main";
         let (win, serial) = (if main { "main".into() } else { cx.win.clone() }, self.menus);
-        self.menu = Some(Menu { win, room: cx.window.y, at, width: o.width, label, what, sub: Vec::new(), serial });
+        // What opens from a menu takes its place, and still belongs to what that one was opened from.
+        let inside = cx.boxes.iter().any(|(k, _)| k.contains(&warble_ui::css::atom("menu")));
+        let by = self.menu.as_ref().filter(|_| inside).map_or(cx.id, |m| m.by);
+        let (room, width, sub) = (cx.window.y, o.width, Vec::new());
+        self.menu = Some(Menu { win, room, at, width, label, what, by, sub, serial });
         self.note.clone_from(&self.me.note);
     }
 
     pub fn items(&mut self, cx: &Cx, items: Vec<Item>, o: Open) {
-        self.open(cx, Popup::Items(items), o);
+        // A menu is called like what it belongs to.
+        let mut name: String = cx.name.trim().chars().take(60).collect();
+        if name.len() < cx.name.trim().len() {
+            name.push('…');
+        }
+        self.open_named(cx, Popup::Items(items), o, name);
     }
 
     pub fn toast(&mut self, text: impl Into<String>) -> &mut Toast {
@@ -1239,6 +1282,7 @@ impl App {
             }
         }
         self.cur = id.clone();
+        self.asks.push(Ask::Show(format!("chat {id}")));
         self.newest(id);
         self.wide = false;
         self.menu = None;

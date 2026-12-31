@@ -3327,21 +3327,19 @@ dependencies = [
 
 [[package]]
 name = "n0-mainline"
-version = "0.7.2"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b46bd27a3729d0e94ca0ce610f72d0d71e5955d66e4f3d37241c56693fe41587"
+checksum = "07057caa12abfa1c0cd0b8eb4fe80611c6f353d42b015dde1bc48994aef56d2b"
 dependencies = [
  "crc",
  "dyn-clone",
  "ed25519-dalek",
  "futures-core",
+ "hex",
  "lru 0.19.2",
  "n0-error",
  "noq-udp",
  "rand",
- "serde",
- "serde_bencode",
- "serde_bytes",
  "sha1_smol",
  "tokio",
  "tracing",
@@ -5225,16 +5223,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_bencode"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b10865519581b717f198a89998b9aa53fc1d9834f50facb4f327bb5947deba29"
-dependencies = [
- "serde",
- "serde_bytes",
-]
-
-[[package]]
 name = "serde_bytes"
 version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6739,6 +6727,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.27",
  "tracing",
+ "unicode-normalization",
  "warble-crypto",
  "zeroize",
 ]

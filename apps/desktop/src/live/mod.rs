@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use raw_window_handle::RawWindowHandle;
 use warble_core::api::{self, ChatView, PersonView, RoomView, Talker};
@@ -34,7 +34,7 @@ use warble_crypto::Hash;
 use warble_media::{Clip, Fail, Image};
 use warble_sync::log::{FileKind, FileRef};
 use warble_ui::window::{Due, Edges, Glass, Pasted, Place as At, Program, Spec, State, Waker};
-use warble_ui::{Color, Cx, El, Hole};
+use warble_ui::{Color, Cx, El, Hole, On};
 use warble_voice::Voice;
 
 use self::ids::Ids;
@@ -44,7 +44,7 @@ use self::sound::Phone;
 use crate::app::{App, Net, Os, Place, Update, View, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door};
-use crate::model::{Id, Portrait, Unsent};
+use crate::model::{Id, Notify, Portrait, Unsent};
 use crate::os::{self, System};
 use crate::start::Tries;
 use crate::{t, view, when};
@@ -73,6 +73,10 @@ pub enum Wake {
 
 /// How long after an update Warble goes back to the voice it was in, in milliseconds.
 const REJOIN: i64 = 3 * 60_000;
+/// How long a room that is being deleted stays out of sight although it is still there.
+const GOING: Duration = Duration::from_secs(10);
+/// How long the pointer has to rest over a stream that fills the screen until it goes away, in seconds.
+const STILL: f64 = 3.0;
 
 /// What the core said last, as it said it.
 #[derive(Default)]
@@ -96,6 +100,8 @@ struct Said {
     in_call: Option<Hash>,
     /// The note that says which device you are in voice on now.
     call_on: Option<u32>,
+    /// The notice that nothing can be saved.
+    cant_save: Option<u32>,
     asked_at: f64,
     /// Another device of yours signed this one out.
     taken_off: bool,
@@ -202,6 +208,8 @@ pub struct Live {
     tube_types: bool,
     /// The identity is being reset, and new words are to come.
     renewing: bool,
+    /// Rooms that are being deleted and don't show any more, and since when. It takes a moment, unless it goes wrong.
+    going: HashMap<Hash, Instant>,
     /// How it was with the talk key helper before Windows asked about it, once that is known.
     helper_was: Option<warble_keys::Help>,
     spelling: spelling::Spelling,
@@ -226,6 +234,7 @@ impl App {
         let mut a = Self {
             prefs: kept.prefs.clone(),
             view: View::Setup,
+            step: view::setup::Step::Opening,
             core: Some(Rc::new(move |c| list.borrow_mut().push(c))),
             rail: kept.rail,
             mirror: kept.mirror,
@@ -308,12 +317,14 @@ impl App {
             tube: None,
             tube_types: false,
             renewing: false,
+            going: HashMap::new(),
             helper_was: None,
             spelling: spelling::Spelling::default(),
             core,
         };
         l.start_sound();
         l.settle(&mut a);
+        a.tops = !os::is_wayland();
         if no_pictures {
             let t = a.toast(t!("Warble crashed twice while starting, so pictures are off until you open it again"));
             (t.icon, t.until) = (Some("circle-alert"), None);
@@ -383,6 +394,11 @@ impl Live {
         self.send(warble_core::Cmd::Space { most: bytes(&p.disk), daily: bytes(&p.daily).unwrap_or(u64::MAX), each });
         let most = p.upload.split(' ').next().and_then(|n| n.parse::<u32>().ok()).map_or(0, |n| n * 1000);
         self.send(warble_core::Cmd::Helps(warble_core::Helping { forward: p.forward, most }));
+        self.send(warble_core::Cmd::Usually(match p.notify {
+            Notify::All => api::Tell::All,
+            Notify::Mentions => api::Tell::Mentions,
+            Notify::Nothing => api::Tell::Nothing,
+        }));
         self.send(warble_core::Cmd::HearRoom(p.under));
         self.send(warble_core::Cmd::OpenPort(p.open_port));
     }
@@ -471,6 +487,14 @@ impl Live {
             a.hit = None;
             changed = true;
         }
+        if a.full.is_none() {
+            a.still.0 = a.now;
+        }
+        let still = a.full.is_some() && a.now - a.still.0 >= STILL;
+        if still != a.still.1 {
+            a.still.1 = still;
+            changed = true;
+        }
         if a.now > 20.0
             && let Some(t) = self.tries.take()
         {
@@ -505,6 +529,7 @@ impl Live {
         let soon = [
             a.toasts.iter().filter_map(|t| t.until).fold(f64::INFINITY, f64::min),
             a.hit.as_ref().map_or(f64::INFINITY, |h| h.1),
+            if a.full.is_some() && !still { a.still.0 + STILL } else { f64::INFINITY },
             a.typed.as_ref().and_then(|t| t.save).unwrap_or(f64::INFINITY),
             a.typed.as_ref().and_then(|t| t.saved).map(|t| t + 1.0).filter(|t| *t > a.now).unwrap_or(f64::INFINITY),
             a.now + (60_000 - a.clock.rem_euclid(60_000)) as f64 / 1000.0 + 0.05,
@@ -606,16 +631,32 @@ impl Live {
             };
             out.push(("streams".to_owned(), spec));
         }
-        for (i, (u, p)) in a.pops.iter().enumerate() {
+        if let Some(u) = a.ringing.as_ref().filter(|_| a.over_game) {
+            let size = view::dialogs::RING;
+            let size = (size.0 * a.zoom(), size.1 * a.zoom());
+            let spec = Spec {
+                title: t!("{name} is calling", name = a.name(u)),
+                size,
+                min: size,
+                place: At::Low,
+                edges: Edges::Bare,
+                top: true,
+                active: false,
+                clear: true,
+                ..Spec::default()
+            };
+            out.push(("ring".to_owned(), spec));
+        }
+        for (u, p) in &a.pops {
             let name = format!("pop {u}");
             let s = spot(&name);
             // The first time, they line up below each other in the corner.
-            let corner = At::Corner(16.0, 92.0 + i as f32 * 262.0);
+            let line = |by| At::Line { n: p.place, room: (454.0, 262.0), by };
             let spec = Spec {
                 title: format!("{} · {}", a.name_here(u), os::NAME),
                 size: size(s, (440.0, 248.0)),
                 min: (300.0, 169.0),
-                place: own(s).map_or(corner, |s| At::At(s.x, s.y)),
+                place: own(s).map_or_else(|| line((14.0, 0.0)), |s| At::At(s.x, s.y)),
                 edges: Edges::Bare,
                 top: true,
                 through: p.through,
@@ -627,7 +668,7 @@ impl Live {
                 ..Spec::default()
             };
             if p.through {
-                let at = s.map_or(At::Corner(196.0, 100.0 + i as f32 * 262.0), |s| At::At(s.x + 8.0, s.y + 8.0));
+                let at = s.map_or_else(|| line((22.0, 8.0)), |s| At::At(s.x + 8.0, s.y + 8.0));
                 let back = Spec {
                     title: os::NAME.into(),
                     size: (252.0, 40.0),
@@ -686,14 +727,17 @@ impl Program for App {
                 let glass = self.os == Os::Mac && !self.prefs.contrast && !s.full;
                 view::main(self).cls_if(glass, "glass").cls_if(s.full, "full-screen")
             }
+            None if window == "ring" => view::frame(self).css("background:none").kid(view::dialogs::ring_alone(self)),
             None => view::frame(self)
+                .on(On::Key, view::streams::leave_full)
                 .cls_if(s.full, "full-screen")
                 .kid(view::streams::window(self, s.maximized))
                 .kid(view::menus(self, window)),
             Some(("pop", u)) => {
-                view::frame(self).kid(view::streams::pop(self, &u.into())).kid(view::menus(self, window))
+                let e = view::frame(self).css("background:none").on(On::Key, view::streams::leave_full);
+                e.kid(view::streams::pop(self, &u.into())).kid(view::menus(self, window))
             }
-            Some((_, u)) => view::frame(self).kid(view::streams::pass_through(&u.into())),
+            Some((_, u)) => view::frame(self).css("background:none").kid(view::streams::pass_through(&u.into())),
         }
     }
 
@@ -730,6 +774,7 @@ impl Program for App {
                     self.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
                 }
             }
+            None if window == "ring" => self.over_game = false,
             None => self.streams_back(),
             Some((_, u)) => self.unwatch(&u.into()),
         }
@@ -765,6 +810,13 @@ impl Program for App {
     fn focused(&mut self, window: &str, on: bool) {
         live!(self, l => {
             if on { l.focused.insert(window.to_owned()) } else { l.focused.remove(window) };
+            // The window that comes up has the same card.
+            if on && window == "main" {
+                self.over_game = false;
+                if let Some(u) = self.ringing.clone() {
+                    l.system.call(self, &u, false);
+                }
+            }
             if on && (self.view != View::Setup || self.step == view::setup::Step::Running) {
                 l.follow_login(self);
             }

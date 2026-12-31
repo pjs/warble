@@ -10,9 +10,9 @@ use warble_net::Way;
 use warble_sync::log::{Field, FieldKind, FileKind, FileRef, Given};
 use warble_sync::members::{Icon, Role as CoreRole};
 
-use super::Live;
 use super::ids::{Ids, hex};
 use super::pictures::Size;
+use super::{GOING, Live};
 use crate::app::{App, Call, Net, Place, View};
 use crate::dialog::Dlg;
 use crate::model::{
@@ -212,7 +212,12 @@ impl Live {
         a.me.note.clone_from(&v.status);
         a.me.clear = match v.until {
             _ if v.status.is_empty() => String::new(),
-            Some(t) => t!("Until {time}", time = when::clock(t)),
+            // It never takes longer than a day.
+            Some(t) => {
+                let time = when::clock(t);
+                let time = if when::days(t, a.clock) < 0 { t!("tomorrow, {time}", time = time) } else { time };
+                t!("Until {time}", time = time)
+            }
             None => t!("Never"),
         };
         a.code_saved = v.code_saved;
@@ -222,6 +227,7 @@ impl Live {
         a.holder = v.holds.as_ref().map(|h| self.ids.person(h));
         let now = a.clock;
         a.devices = v.devices.iter().map(|d| device(d, now)).collect();
+        a.devices.sort_by_key(|d| !d.here);
         let old = a.devices.iter().find(|d| d.old && !self.said.old.contains(&d.id));
         if let Some((id, name)) = old.map(|d| (d.id.clone(), d.name.clone()))
             && a.view != crate::app::View::Setup
@@ -269,6 +275,10 @@ impl Live {
     }
 
     pub fn on_room(&mut self, a: &mut App, v: &RoomView) {
+        // Its last word on the way out would only bring it back for a moment.
+        if v.out.is_some() && self.going.get(&v.id).is_some_and(|t| t.elapsed() < GOING) {
+            return;
+        }
         let new = self.ids.rooms.insert(v.id);
         self.count_rooms(a);
         // The room itself takes the place of the line that waits for it.
@@ -320,6 +330,7 @@ impl Live {
                 Tell::Mentions => Notify::Mentions,
                 Tell::Nothing => Notify::Nothing,
             },
+            muted: v.muted,
             voice,
             watchers,
             knocks,

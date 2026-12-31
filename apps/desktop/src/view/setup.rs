@@ -19,6 +19,10 @@ use crate::t;
 pub enum Step {
     #[default]
     Start,
+    /// What is saved here is being opened, so whether anyone is signed in isn't known yet.
+    Opening,
+    /// It can't be opened. Someone may well be signed in, so nobody can start anew here.
+    Shut,
     Name,
     Mic,
     Reach,
@@ -103,14 +107,33 @@ fn row(title: String, about: Option<String>, end: impl IntoKid<App>) -> El<App> 
     div("li").kid(div("lt").kid(div("").kid(title)).kid(about.map(|d| div("ld").kid(d)))).kid(end)
 }
 
+/// Warble's mark, with everything else in the middle below it.
+fn welcome() -> El<App> {
+    div("st")
+        .css("text-align:center")
+        .kid(div("").css("display:grid;place-items:center;margin-bottom:26px").kid(mark(104.0)))
+}
+
 pub fn setup(a: &App) -> El<App> {
     let f = &a.filled;
     let pc = a.os.pc();
     match a.step {
+        Step::Opening => div("setup").kid(welcome()),
+        Step::Shut => div("setup").kid(
+            welcome()
+                .kid(title(t!("Warble couldn’t open what is saved here")))
+                .kid(
+                    para("t2")
+                        .css("font-size:16px;line-height:24px;margin:8px 0 30px;text-wrap:balance")
+                        .role("alert")
+                        .kid(f.wrong.clone()),
+                )
+                .kid(btn("p lg", t!("Try again")).css("width:260px").click(|a, _| {
+                    (a.again, a.quit) = (true, true);
+                })),
+        ),
         Step::Start => div("setup").kid(
-            div("st")
-                .css("text-align:center")
-                .kid(div("").css("display:grid;place-items:center;margin-bottom:26px").kid(mark(104.0)))
+            welcome()
                 .kid(title(t!("Talk with your friends")))
                 .kid(
                     para("t2")

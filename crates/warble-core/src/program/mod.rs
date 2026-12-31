@@ -15,7 +15,7 @@ use data_encoding::{BASE64, HEXLOWER};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use warble_crypto::Hash;
-use warble_sync::log::{Ask, Field, FieldKind, FileKind, FileRef, Given, What};
+use warble_sync::log::{Ask, Field, FieldKind, FileKind, FileRef, Given, Pace, What};
 use warble_sync::members::{Kind, Member};
 use warble_sync::store::Op;
 
@@ -49,6 +49,9 @@ pub use run::{FILE, Program, Toml, read_toml};
 const LATE: i64 = 3 * 60_000;
 /// Something this young has been written while the bot was there.
 const JUST_NOW: i64 = 10_000;
+/// A program that is this far ahead of what its room shows has to stop for a while. Two bots that answer each other would
+/// fill the room otherwise.
+const AHEAD: i64 = 100_000;
 
 /// How often a machine without a program looks for one.
 const LOOK: Duration = Duration::from_secs(5);
@@ -90,6 +93,8 @@ pub struct Talks {
     /// It was said that there are too many programs to choose from.
     unsure: bool,
     looked: Option<Instant>,
+    /// How fast each room shows what the program writes.
+    paces: HashMap<Hash, Pace>,
 }
 
 fn text(e: Fail) -> String {
@@ -447,6 +452,18 @@ impl Node {
     // ---- what the program does ----
 
     fn program_does(&mut self, n: Option<i64>, a: Action) -> Res {
+        if let Action::Say(m::Say { room, .. })
+        | Action::Ask(m::Ask { room, .. })
+        | Action::Edit(m::Edit { room, .. })
+        | Action::React(m::React { room, .. }) = &a
+        {
+            let (pace, now) = (self.talks.paces.entry(hash(room)?).or_default(), self.now);
+            let mut next = pace.clone();
+            if next.show(now) > now + AHEAD {
+                return Err("the room shows ten messages in ten seconds, and a hundred of this bot's still wait".into());
+            }
+            *pace = next;
+        }
         match a {
             Action::Ready(a) => {
                 self.program_ready(a.commands);
@@ -744,10 +761,8 @@ impl Node {
     // ---- what the program hears ----
 
     fn program_person(&self, room: &Hash, who: &Hash) -> m::Person {
-        let list = self.places.get(room).map(|p| p.room.list().clone());
-        let bot = list.is_some_and(|l| l.members.get(who).is_some_and(|m| m.bot.is_some()));
         let name = self.profile(who, Some(room)).map(|p| p.name).filter(|n| !n.is_empty());
-        m::Person { id: who.hex(), name: name.unwrap_or_else(|| self.name_of(who)), bot }
+        m::Person { id: who.hex(), name: name.unwrap_or_else(|| self.name_of(who)), bot: self.is_bot(who) }
     }
 
     fn program_room(&self, id: &Hash) -> Option<m::Room> {
@@ -867,8 +882,9 @@ impl Node {
         let Some(list) = self.list(room) else { return };
         let r = &self.places[room].room;
         let member = |w: &Hash| list.members.get(w);
-        // Two bots could answer each other forever, so they only hear each other if their owner wants it.
-        if self.places[room].kind == Kind::Own || member(who).is_some_and(|m| m.bot.is_some()) && !p.toml.hears_bots {
+        // Two bots could answer each other forever, so they only hear each other if their owner wants it. What one said
+        // may come when it has left already.
+        if self.places[room].kind == Kind::Own || !p.toml.hears_bots && self.is_bot(who) {
             return;
         }
         // What was said before it came in isn't for it. The clock of whoever let it in may be ahead, though, and what is

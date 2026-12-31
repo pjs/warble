@@ -237,7 +237,7 @@ impl App {
 
     pub fn set_notify(&mut self, room: &Id, what: Notify) {
         if let Some(r) = self.room_mut(room) {
-            r.notify = what;
+            (r.notify, r.muted) = (what, what == Notify::Nothing);
         }
         self.send(Cmd::Notify { room: room.clone(), what });
     }
@@ -585,11 +585,23 @@ impl App {
 
     /// There is nothing left to speak into, or to hear with.
     pub fn no_device(&mut self, mic: bool) {
-        let (title, more) = if mic {
+        self.silence(if mic {
             (t!("No microphone"), t!("Nobody can hear you until you plug one in."))
         } else {
             (t!("No speakers"), t!("You can’t hear anyone until you plug some in."))
-        };
+        });
+    }
+
+    /// The device is there, but it doesn't open.
+    pub fn device_fails(&mut self, mic: bool) {
+        self.silence(if mic {
+            (t!("Your microphone isn’t working"), t!("Nobody can hear you. Another app may be using it."))
+        } else {
+            (t!("Your speakers aren’t working"), t!("You can’t hear anyone. Another app may be using them."))
+        });
+    }
+
+    fn silence(&mut self, (title, more): (String, String)) {
         let t = self.toast(title);
         t.more = more;
         t.icon = Some("headphone-off");

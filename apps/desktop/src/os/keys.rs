@@ -15,6 +15,24 @@ const EVERYWHERE: [&str; 4] = ["Push to talk", "Talk to the room", "Mute", "Deaf
 
 pub struct Keys(warble_keys::Keys);
 
+/// A shortcut that is watched everywhere, and whether it does something right now.
+fn wanted(p: &Prefs, name: &str) -> (String, bool) {
+    let k = p.keys.iter().find(|k| k.0 == name).map(|k| k.1.clone()).unwrap_or_default();
+    // Without it, nobody waits for the talk key.
+    let on = name != EVERYWHERE[0] || p.push;
+    (if by_desktop() && Combo::read(&k).is_mouse() { String::new() } else { k }, on)
+}
+
+/// Whether the system may ask about the shortcuts. Nobody is asked about the usual ones, which few people know of.
+pub fn may_ask(p: &Prefs) -> bool {
+    let usual = Prefs::default();
+    let chosen = EVERYWHERE.iter().any(|n| {
+        let (now, on) = wanted(p, n);
+        on && now != wanted(&usual, n).0
+    });
+    p.push || p.ask_desk || chosen
+}
+
 impl Keys {
     pub fn start(wake: Waker<Wake>) -> Self {
         Self(warble_keys::Keys::start(move |h| {
@@ -26,7 +44,7 @@ impl Keys {
                     let name = |i: usize| EVERYWHERE.get(i).copied().unwrap_or_default();
                     News::Given(keys.into_iter().map(|(i, k)| (name(i), k)).collect(), opens)
                 }
-                Heard::Hidden(game) => News::Hidden(game),
+                Heard::Hidden(game, program) => News::Hidden(game, program),
                 Heard::Helper(h) => News::Helper(h),
             };
             tell(&wake, n);
@@ -34,16 +52,7 @@ impl Keys {
     }
 
     pub fn set(&mut self, p: &Prefs) {
-        let get = |p: &Prefs, name: &str| {
-            let k = p.keys.iter().find(|k| k.0 == name).map(|k| k.1.clone()).unwrap_or_default();
-            // Without it, nobody waits for the talk key.
-            let on = name != EVERYWHERE[0] || p.push;
-            (if by_desktop() && Combo::read(&k).is_mouse() { String::new() } else { k }, on)
-        };
-        let want = EVERYWHERE.map(|n| get(p, n));
-        let usual = EVERYWHERE.map(|n| get(&Prefs::default(), n));
-        let chosen = want.iter().zip(&usual).any(|(w, u)| w.1 && w.0 != u.0);
-        self.0.set(&want, p.push || chosen);
+        self.0.set(&EVERYWHERE.map(|n| wanted(p, n)), may_ask(p));
     }
 
     pub fn busy(&mut self, in_voice: bool) {

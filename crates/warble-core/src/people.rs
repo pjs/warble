@@ -29,6 +29,8 @@ const SETTLED: u32 = 15;
 
 /// Someone counts as online for this long after the last sign of them.
 const AROUND: Duration = Duration::from_secs(70);
+/// A link that breaks is usually back within this long. Whoever isn't, and isn't heard of by another way, is gone.
+const MISSED: Duration = Duration::from_secs(15);
 /// A clock that is off by less than this wasn't set, but only ran a little slower or faster.
 const MOVED: i64 = 2000;
 pub const BEAT: Duration = Duration::from_secs(30);
@@ -180,7 +182,11 @@ impl Node {
 
     pub fn is_near(&self, d: &Hash) -> bool {
         self.net.link(d).is_some()
-            || self.heard.get(d).is_some_and(|h| !h.bye && h.last.is_some_and(|t| t.elapsed() < AROUND))
+            || self.heard.get(d).is_some_and(|h| {
+                let broke = h.lost.filter(|t| h.last.is_none_or(|l| l < *t));
+                let around = |l: Instant| broke.map_or(l.elapsed() < AROUND, |t| t.elapsed() < MISSED);
+                !h.bye && h.last.is_some_and(around)
+            })
     }
 
     pub fn is_online(&self, who: &Hash) -> bool {
@@ -367,6 +373,12 @@ impl Node {
         }
         if v.bot.is_none() && self.bot_profile(who).is_some() {
             v.bot = Some(self.bot_view(who, self.me.id));
+        }
+        // What a bot wrote stays, also when it has left.
+        if v.bot.is_none()
+            && let Some(owner) = self.places.values().find_map(|p| p.room.members().bot_of(who))
+        {
+            v.bot = Some(self.bot_view(who, *owner));
         }
         v
     }
@@ -664,6 +676,24 @@ pub fn clean(s: &str, most: usize) -> String {
     s.trim().chars().filter(ok).take(most).collect::<String>().trim().to_owned()
 }
 
+/// What names are sorted by: `guest 2` comes before `Guest 10`.
+pub fn by_name(s: &str) -> Vec<(bool, usize, String)> {
+    let mut parts: Vec<(bool, usize, String)> = vec![];
+    for c in s.to_lowercase().chars() {
+        let text = !c.is_ascii_digit();
+        match parts.last_mut() {
+            Some(p) if p.0 == text => p.2.push(c),
+            _ => parts.push((text, 0, c.into())),
+        }
+    }
+    // The longer number is the larger one.
+    for p in parts.iter_mut().filter(|p| !p.0) {
+        p.2 = p.2.trim_start_matches('0').into();
+        p.1 = p.2.len();
+    }
+    parts
+}
+
 /// A name as someone reads it at a glance: `Аlice` with a Cyrillic А, `A1ice` and `ALICE ` all look like `alice`.
 pub fn plain(s: &str) -> String {
     let like = |c: char| match c {
@@ -693,6 +723,13 @@ pub fn plain(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_in_names_count() {
+        let mut names = ["Guest 14", "guest 2", "Zoe", "Guest 1", "guest", "7up", "Guest 02b", "Guest 13", "Ana 3"];
+        names.sort_by_key(|n| by_name(n));
+        assert_eq!(names, ["7up", "Ana 3", "guest", "Guest 1", "guest 2", "Guest 02b", "Guest 13", "Guest 14", "Zoe"]);
+    }
 
     #[test]
     fn names_that_look_alike() {

@@ -81,7 +81,7 @@ fn game_mode() -> bool {
 fn full_screen() -> Option<bool> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty()) {
+    if super::is_wayland() {
         return None;
     }
     let (c, screen) = x11rb::connect(None).ok()?;

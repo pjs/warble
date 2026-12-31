@@ -71,12 +71,8 @@ fn news(id: &str) -> Option<News> {
     })
 }
 
-/// The icon, 32 pixels wide. A Mac has one of its own for its menu bar.
-const TRAY: &[u8] = if super::DEV {
-    include_bytes!("../../assets/app/dev/tray-32.png")
-} else {
-    include_bytes!("../../assets/app/tray-32.png")
-};
+/// A Mac has an icon of its own for its menu bar.
+const TRAY: &[u8] = super::SMALL_ICON;
 
 fn pixels(png: &[u8]) -> Option<image::RgbaImage> {
     Some(image::load_from_memory(png).ok()?.to_rgba8())

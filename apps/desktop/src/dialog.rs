@@ -160,9 +160,9 @@ pub enum Dlg {
     MicBlocked,
     /// This desktop has no way for an app to get shortcuts.
     TalkCommands,
-    /// The game that hides the talk key.
+    /// The game that hides the talk key: what its window says, and which program it is.
     TalkHelper {
-        game: Option<String>,
+        game: Option<(Option<String>, String)>,
     },
     NewDm {
         text: String,
