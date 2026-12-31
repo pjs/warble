@@ -592,7 +592,8 @@ impl Node {
         // The others that are named are those who are around the most, one device each.
         let mut others = self.spares(room)?;
         others.retain(|c| c.device != self.me.device);
-        others.sort_by_key(|c| (!self.is_near(&c.device), Hash::of("warble pick", &[&id.0, &c.address])));
+        // Once for each, because links come and go meanwhile.
+        others.sort_by_cached_key(|c| (!self.is_near(&c.device), Hash::of("warble pick", &[&id.0, &c.address])));
         let mut people = HashSet::new();
         let list = p.room.list().clone();
         others.retain(|c| list.owner_of(&c.device).is_some_and(|w| *w != self.me.id && people.insert(*w)));
@@ -950,7 +951,8 @@ impl Node {
     fn who_lets_in(&self, room: &Hash) -> Vec<String> {
         let Some(l) = self.list(room) else { return vec![] };
         let mut all: Vec<_> = l.members.iter().filter(|(w, _)| self.runs(room, w)).map(|(w, m)| (*w, m.role)).collect();
-        all.sort_by_key(|(w, role)| (*w != self.me.id && !self.is_online(w), std::cmp::Reverse(*role), *w));
+        // Here, too.
+        all.sort_by_cached_key(|(w, role)| (*w != self.me.id && !self.is_online(w), std::cmp::Reverse(*role), *w));
         let name = |w: &Hash| self.profile(w, Some(room)).map(|p| clean(&p.name, 32)).filter(|n| !n.is_empty());
         // Three are enough to say that there are others, too.
         all.iter().filter_map(|(w, _)| name(w)).take(3).collect()

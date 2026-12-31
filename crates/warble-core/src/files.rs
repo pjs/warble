@@ -593,14 +593,14 @@ impl Node {
             if self.files.coming.contains_key(&id) {
                 continue;
             }
-            let mut from = self.holders(&id, &w.room);
+            let from = self.holders(&id, &w.room);
             // Whoever sent it is the likeliest to have it, and a short way is better than a long one.
-            from.sort_by_key(|d| {
+            let best = from.into_iter().min_by_key(|d| {
                 let l = self.net.link(d);
                 let sender = self.known.get(d).is_some_and(|k| k.person == w.by);
                 (!sender, l.as_ref().is_some_and(warble_net::Link::is_relayed), l.map(|l| l.rtt()))
             });
-            let Some(d) = from.first().copied() else { continue };
+            let Some(d) = best else { continue };
             let big = self.store.file(&id).ok().flatten().is_none_or(|s| s.file.size > SMALL);
             let Some(l) = self.net.link(&d) else { continue };
             if big && l.is_relayed() && !self.may_carry(&d) {

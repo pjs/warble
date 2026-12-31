@@ -124,5 +124,6 @@ function show() {
 sort();
 arm();
 show();
-// Another link was opened in the same tab.
+// Another link was opened in the same tab, or someone went back to the one before.
 addEventListener("hashchange", show);
+addEventListener("popstate", show);
