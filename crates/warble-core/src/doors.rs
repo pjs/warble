@@ -57,6 +57,12 @@ const ENOUGH: usize = 5;
 const TURNS: Duration = Duration::from_secs(4);
 /// Spare contacts from before the keys have changed this often aren't looked at any more.
 const EPOCHS: usize = 16;
+/// For how long the door of an invite stays open that was just used up or turned off.
+const LATE: Duration = Duration::from_secs(600);
+/// How often to look whether that is over.
+const LOOK: Duration = Duration::from_secs(300);
+/// How many doors of invites that are spent stay open after that, for telling whoever still comes with one.
+const SPENT: usize = 3;
 /// How many others an invite names, besides whoever made it.
 const OTHERS: usize = 4;
 /// The most anyone says before they are let in.
@@ -320,6 +326,10 @@ pub struct Doors {
     back: Option<(Instant, u32)>,
     /// Linked members who haven't said anything about a room, by room and device, and when to ask them about it.
     quiet: HashMap<(Hash, Hash), Instant>,
+    /// The invites that have worked since this device started, and since when they don't any more.
+    worked: HashMap<Hash, Option<Instant>>,
+    /// When it was last decided which doors are open.
+    looked: Option<Instant>,
 }
 
 impl Doors {
@@ -392,7 +402,9 @@ impl Node {
     }
 
     fn set_doors(&mut self) -> Res {
+        self.doors.looked = Some(Instant::now());
         let mut want: HashMap<[u8; 32], (For, [u8; 32], Option<Hash>, bool)> = HashMap::new();
+        let (mut invites, mut spent) = (vec![], vec![]);
         for (name, k) in self.store.all::<Keys>("invite ")? {
             let live =
                 self.list(&k.room).and_then(|l| l.invites.get(&crate::own::hash(name.rsplit(' ').next()?)?).cloned());
@@ -421,10 +433,28 @@ impl Node {
             if i.off.is_some() && !public && !warble_net::is_address(&set) {
                 continue;
             }
+            // Only the inviter's own door shows where it is.
+            let direct = i.by == self.me.id && i.off.is_none();
+            let id = i.card.id();
+            if !i.is_spent() || self.is_awaited(&k.room, &id) {
+                self.doors.worked.insert(id, None);
+                invites.push((k, direct));
+                continue;
+            }
+            // Whoever used it may not have the answer yet.
+            let since = self.doors.worked.get_mut(&id).map(|t| *t.get_or_insert_with(Instant::now));
+            if since.is_some_and(|t| t.elapsed() < LATE) {
+                invites.push((k, direct));
+            } else {
+                spent.push((i.made, k, direct));
+            }
+        }
+        // Each door costs a connection of its own, all the time. The last few still say that their invite is spent.
+        spent.sort_by_key(|(made, ..)| std::cmp::Reverse(*made));
+        invites.extend(spent.into_iter().take(SPENT).map(|(_, k, direct)| (k, direct)));
+        for (k, direct) in invites {
             for c in k.contacts.iter().filter(|c| c.device == self.me.device) {
                 if let Some(secret) = self.store.get::<[u8; 32]>(&format!("spare {}", hex(&c.address)))? {
-                    // Only the inviter's own door shows where it is.
-                    let direct = i.by == self.me.id && i.off.is_none();
                     want.insert(c.address, (For::Invite, secret, Some(k.room), direct));
                 }
             }
@@ -451,6 +481,14 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// Whether someone has come with an invite who waits to be let in, or who may not know yet that they are in.
+    fn is_awaited(&self, room: &Hash, invite: &Hash) -> bool {
+        let Some(p) = self.places.get(room) else { return false };
+        let l = p.room.list();
+        l.waiting.values().any(|w| w.member.invite == Some(*invite))
+            || l.members.iter().any(|(who, m)| m.invite == Some(*invite) && !p.room.has_keys(who))
     }
 
     fn rules(&self, room: Option<Hash>, direct: bool) -> Rules {
@@ -511,6 +549,9 @@ impl Node {
         if self.doors.code.as_ref().is_some_and(|c| c.until < clock()) {
             self.doors.code = None;
             self.tell(Event::Linking(Linking::Failed));
+            self.dirty.doors = true;
+        }
+        if self.doors.looked.is_some_and(|t| t.elapsed() >= LOOK) {
             self.dirty.doors = true;
         }
         if self.doors.new_key_due && self.secrets().is_ok() {
@@ -656,7 +697,7 @@ impl Node {
         if !all_here || k.contacts.len() <= OTHERS && self.spares(room).ok()?.iter().any(is_new) {
             return None;
         }
-        (mine && fresh && i.off.is_none() && !(i.card.once && i.used > 0)).then_some(l)
+        (mine && fresh && !i.is_spent()).then_some(l)
     }
 
     /// Makes an invite. Whoever asks again a little later gets the same one.

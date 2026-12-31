@@ -346,6 +346,8 @@ pub struct Member {
     pub joined: Since,
     /// Who let them in.
     pub by: Hash,
+    /// The invite they came with.
+    pub invite: Option<Hash>,
 }
 
 impl Member {
@@ -380,6 +382,13 @@ pub struct Invite {
     pub used: u32,
     /// The change that turned it off.
     pub off: Option<Hash>,
+}
+
+impl Invite {
+    /// Whether nobody can come in with it any more.
+    pub fn is_spent(&self) -> bool {
+        self.off.is_some() || self.card.once && self.used > 0
+    }
 }
 
 /// What a change did, for the lines in the chat.
@@ -1360,6 +1369,7 @@ impl Members {
                 from: Since::of(h, c),
                 joined: Since::of(h, c),
                 by: me,
+                invite: None,
             };
             let role = if matches!(kind, Kind::Direct(_)) { Role::Member } else { Role::Owner };
             let devices = BTreeMap::from([(device.what.id(), device.what.clone())]);
@@ -1525,6 +1535,7 @@ impl Members {
                 from,
                 joined,
                 by,
+                invite: Some(j.invite),
             };
             let back = l.gone.get(&who).filter(|g| g.by != who).map(|g| (g.by, g.at));
             if !owner && (shaky || l.settings.approve || back.is_some()) {
@@ -1698,6 +1709,7 @@ impl Members {
                     from: my.from,
                     joined: Since::of(h, c),
                     by: me,
+                    invite: None,
                 };
                 l.members.insert(who, m);
                 Ok(Some(Did::Bot { who, by: me }))

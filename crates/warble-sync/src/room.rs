@@ -919,6 +919,12 @@ impl Room {
         self.members.device(device).map(|d| d.person)
     }
 
+    /// Whether someone has the room's keys on any device, as far as this one can tell.
+    pub fn has_keys(&self, person: &Hash) -> bool {
+        let members = self.group.iter().flat_map(|g| g.members());
+        members.into_iter().any(|(_, d)| self.person_of(&d) == Some(*person))
+    }
+
     pub fn is_linked(&self, device: &Hash) -> bool {
         self.peers.contains_key(device)
     }

@@ -396,6 +396,41 @@ fn whoever_waits_gets_in_with_an_invite_that_is_off() {
     bob.until("he is in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
 }
 
+/// Each open door costs a connection, so only the last few invites that were used up still say so. One that still works is
+/// open, however old it is.
+#[test]
+fn doors_of_spent_invites() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lounge");
+    let good = alice.invite(room, false);
+    let mut spent = vec![];
+    for i in 0..5 {
+        let link = alice.invite(room, true);
+        let mut p = Pc::person(&format!("Guest {i}"));
+        p.join(&link);
+        p.until("they are in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+        let _ = std::fs::remove_dir_all(p.off().1);
+        spent.push(link);
+    }
+    // Until now, the door of the first one could still have an answer to give.
+    let mut alice = alice.again();
+    alice.until("she is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    let mut bob = Pc::person("Bob");
+    bob.send(Cmd::Join { link: spent[4].clone(), name: None });
+    bob.hear("it is off", |e| matches!(e, Event::Joining(Joining::Off)).then_some(()));
+    bob.rest.clear();
+    bob.send(Cmd::Join { link: spent[0].clone(), name: None });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < end {
+        bob.see();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::Joining(Joining::Off))), "its door is shut");
+    bob.send(Cmd::StopJoining);
+    bob.join(&good);
+}
+
 #[test]
 fn taking_someone_out() {
     let (mut alice, mut bob, room) = two(true);
