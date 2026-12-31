@@ -1075,7 +1075,7 @@ impl Room {
 
     fn on_hello(&mut self, cx: Cx, from: Hash, h: Hello) -> Result<()> {
         // What they lack, as far as their heads tell.
-        let missing = self.members.pieces(&h.heads, 50);
+        let missing = self.members.pieces_for(&from, &h.heads, 50);
         let same = missing.is_empty() && h.heads.iter().all(|x| self.members.has(x));
         for part in missing {
             self.send(from, Msg::Changes(part));
@@ -1113,8 +1113,16 @@ impl Room {
             // Whoever is linked to the sender gets it from there.
             let theirs = self.peers[&d].hello.as_ref();
             let knows = from.is_some_and(|f| theirs.is_some_and(|h| h.links.contains(&f)));
-            if Some(d) != from && !knows {
+            if Some(d) == from || knows {
+                continue;
+            }
+            if now.device(&d).is_some() && was.device(&d).is_some() {
                 self.send(d, Msg::Changes(new.clone()));
+            } else if let Some(heads) = theirs.map(|h| h.heads.clone()) {
+                // Whoever is let back in lacks what came in between, and whoever is out only gets what says so.
+                for part in self.members.pieces_for(&d, &heads, 50) {
+                    self.send(d, Msg::Changes(part));
+                }
             }
         }
         self.hello(cx, None);
