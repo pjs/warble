@@ -247,6 +247,8 @@ pub struct Me {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Update {
     pub ready: Option<String>,
+    /// Putting it in place didn't work out the last time.
+    pub again: bool,
     /// There is a newer version that isn't here yet.
     pub newer: Option<String>,
     /// It is on its way.

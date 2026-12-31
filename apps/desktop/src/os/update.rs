@@ -30,6 +30,10 @@ const FROM: Option<&str> = option_env!("WARBLE_FROM");
 /// How often to look, and how soon after the start.
 const EVERY: Duration = Duration::from_secs(3 * 60 * 60);
 const FIRST: Duration = Duration::from_secs(15);
+/// How soon to try again when that didn't work, which is four times as long after each time.
+const AGAIN: Duration = Duration::from_secs(60);
+/// How long nothing may come.
+const SILENT: Duration = Duration::from_secs(60);
 
 /// Whether this copy can come from GitHub's releases, which is where updates are, and is where it can be replaced.
 pub fn can() -> bool {
@@ -130,7 +134,7 @@ pub fn hooks(dir: &Path) {
     }
 }
 
-/// Installs what was downloaded the last time, if this copy hasn't tried that before. Then this program has to end.
+/// Installs what was downloaded the last time, unless that failed just now or too often. Then this program has to end.
 pub fn at_start(dir: &Path, args: &[String]) -> bool {
     if !can() {
         return false;
@@ -141,7 +145,7 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
         log::info!("there is too little space to install the update");
         return false;
     }
-    book.try_ready().is_some_and(|l| install(dir, &mut book, &l, args).is_ok())
+    book.try_ready(when::now()).is_some_and(|l| install(dir, &mut book, &l, args).is_ok())
 }
 
 fn open(dir: &Path) -> Res<Book> {
@@ -181,10 +185,16 @@ struct Work {
 
 impl Work {
     fn run(mut self, from: &Receiver<Do>) {
+        // The installer takes away a package that it can't unpack.
+        let is_gone = |l: List| whole(&self.dir, &l).is_ok_and(|(.., path)| !path.exists());
+        if self.book.ready().is_some_and(is_gone) {
+            self.book.lose_ready();
+        }
         tidy(&self.dir, self.book.ready().as_ref(), true);
         self.tell_friends();
         self.show(false);
         let mut next = Instant::now() + FIRST;
+        let mut wait = AGAIN;
         loop {
             match from.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Do::On(on)) => {
@@ -223,6 +233,10 @@ impl Work {
                         continue;
                     };
                     let r = install(&self.dir, &mut self.book, &l, &args);
+                    if r.is_ok() {
+                        // If it fails, this copy starts again, and isn't to try the same once more right away.
+                        self.book.tries(&l, when::now());
+                    }
                     let _ = to.send(r);
                     if self.book.ready().is_none() {
                         // It can still be downloaded by hand, and a whole one may be here in a moment.
@@ -234,10 +248,12 @@ impl Work {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            next = Instant::now() + EVERY;
             if self.on || self.asked {
                 self.look();
             }
+            let broke = self.now.failed || self.now.stop == Some(Stop::Other);
+            next = Instant::now() + if broke { wait } else { EVERY };
+            wait = if broke { (wait * 4).min(EVERY) } else { AGAIN };
         }
     }
 
@@ -245,7 +261,7 @@ impl Work {
         // Whatever was in the way the last time may be gone.
         self.now.stop = None;
         self.show(true);
-        let web = match Net::new() {
+        let web = match Net::new(SILENT, true) {
             Ok(w) => w,
             Err(e) => {
                 log::warn!("updates can't be looked for: {e}");
@@ -281,6 +297,7 @@ impl Work {
     fn show(&mut self, checking: bool) {
         let u = Update {
             ready: self.book.ready().map(|l| l.version.to_string()),
+            again: self.book.has_failed(),
             newer: self.now.newer.clone(),
             coming: self.now.coming,
             stop: self.now.stop,
@@ -312,11 +329,13 @@ impl Work {
 struct Net(reqwest::blocking::Client);
 
 impl Net {
-    fn new() -> Res<Self> {
+    /// Slow connections get as long as they need, but not one that has been silent for this long.
+    fn new(silent: Duration, https: bool) -> Res<Self> {
         let c = reqwest::blocking::Client::builder()
-            .https_only(true)
+            .https_only(https)
             .connect_timeout(Duration::from_secs(20))
-            .timeout(None)
+            // This is about each piece that comes, and not about all of it.
+            .timeout(silent)
             .user_agent("Warble")
             .build()?;
         Ok(Self(c))
@@ -477,6 +496,13 @@ fn tidy(dir: &Path, ready: Option<&List>, with_own: bool) {
             let _ = std::fs::remove_file(f.path()).inspect_err(|e| log::info!("an old package stays: {e}"));
         }
     }
+    // An installer that was stopped halfway leaves what it had unpacked. One may be at work right now.
+    for f in std::fs::read_dir(packages.join("VelopackTemp")).into_iter().flatten().flatten() {
+        let long = |m: std::fs::Metadata| m.modified().ok()?.elapsed().ok();
+        if f.metadata().ok().and_then(long).is_some_and(|t| t > Duration::from_hours(24)) {
+            let _ = std::fs::remove_dir_all(f.path()).inspect_err(|e| log::info!("what was unpacked stays: {e}"));
+        }
+    }
 }
 
 fn is_left(name: &str, own: Option<&str>, next: Option<&str>) -> bool {
@@ -603,6 +629,37 @@ mod tests {
             assert_eq!(is_left(name, own, next), goes, "{name}");
         }
         assert!(is_left("Warble-1.0.0-linux-x64-full.nupkg", None, next), "it goes when there is no other space");
+    }
+
+    #[test]
+    fn a_slow_download_goes_on_and_a_silent_one_ends() {
+        let dir = std::env::temp_dir().join(format!("warble-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let web = Net::new(Duration::from_millis(600), false).unwrap();
+        // How many bytes come, one every tenth of a second, out of twelve.
+        let get = |come: usize| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let to = format!("http://{}/file", l.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let mut s = l.accept().unwrap().0;
+                let _ = s.read(&mut [0; 4096]).unwrap();
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n").unwrap();
+                for _ in 0..come {
+                    s.write_all(b"x").unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // Until the other side hangs up.
+                let _ = s.read(&mut [0; 1]);
+            });
+            let r = web.save(&to, 100, &dir.join("file"));
+            drop(server);
+            r.map(|()| std::fs::read(dir.join("file")).unwrap())
+        };
+        assert_eq!(get(12).unwrap(), b"xxxxxxxxxxxx");
+        let began = Instant::now();
+        assert!(get(5).is_err());
+        assert!(began.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

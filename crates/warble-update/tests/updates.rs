@@ -136,12 +136,26 @@ fn it_finds_what_the_website_offers() {
     b.set_ready(&f.list);
     let mut b = open("0.1.0", 3);
     assert_eq!(b.ready().unwrap().version.to_string(), "0.1.1");
-    assert!(b.try_ready().is_some() && open("0.1.0", 3).try_ready().is_none());
+    assert!(!b.has_failed() && b.try_ready(3).is_some());
+    // It failed, for example because another program had a file open.
+    let mut b = open("0.1.0", 4);
+    assert!(b.has_failed() && b.try_ready(5).is_none());
+    let later = |n: i64| 3 + n * 11 * 60_000;
+    assert!(b.try_ready(later(1)).is_some() && b.try_ready(later(2)).is_some() && b.try_ready(later(3)).is_none());
+    // The installer took it away because it is no good. When it comes once more, that is still known.
+    b.lose_ready();
+    assert!(!b.has_failed() && b.ready().is_none());
+    b.set_ready(&f.list);
+    assert!(b.has_failed() && b.try_ready(later(4)).is_none());
     // If what was downloaded is damaged, it comes once more, and gets another try.
     b.drop_ready();
     assert!(open("0.1.0", 3).ready().is_none());
     b.set_ready(&f.list);
-    assert!(open("0.1.0", 3).try_ready().is_some());
+    let mut b = open("0.1.0", 3);
+    assert!(!b.has_failed());
+    // Someone pressed the button, so the next start doesn't do the same again.
+    b.tries(&f.list, 4);
+    assert!(open("0.1.0", 5).try_ready(5).is_none());
     let b = open("0.1.1", 4);
     assert!(b.ready().is_none() && b.own().unwrap().contains("version 0.1.1"));
 

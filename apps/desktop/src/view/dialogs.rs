@@ -1345,7 +1345,7 @@ fn scan(a: &App) -> El<App> {
         },
     );
     let mut view = div("").css(
-        "aspect-ratio:4/3;border-radius:var(--r3);background:#1d1d1c;position:relative;overflow:hidden;display:grid;place-items:center;margin-top:6px",
+        "aspect-ratio:4/3;flex-shrink:0;border-radius:var(--r3);background:#1d1d1c;position:relative;overflow:hidden;display:grid;place-items:center;margin-top:6px",
     );
     if let Some(v) = &a.camera {
         view = view.kid(div("").css("position:absolute;inset:0").body(Body::Video { of: v.clone(), cover: true }));

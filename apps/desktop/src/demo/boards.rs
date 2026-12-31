@@ -177,6 +177,8 @@ pub const ALL: &[&str] = &[
     "updcome",
     "updfull",
     "updshut",
+    "updbroke",
+    "updagain",
     "schats",
     "sconn",
     "lanblocked",
@@ -919,15 +921,20 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.update.stale = true;
             a.update.seen = Some(("Bob".into(), "0.1.1".into()));
         }
-        "updcome" | "updfull" | "updshut" => {
+        "updcome" | "updfull" | "updshut" | "updbroke" => {
             settings(a, "general");
             a.update.newer = Some("0.1.1".into());
             a.update.coming = name == "updcome";
             a.update.stop = match name {
                 "updfull" => Some(Stop::Full),
                 "updshut" => Some(Stop::Shut),
+                "updbroke" => Some(Stop::Other),
                 _ => None,
             };
+        }
+        "updagain" => {
+            settings(a, "general");
+            (a.update.ready, a.update.again) = (Some("0.1.1".into()), true);
         }
         "slook" => settings(a, "look"),
         "svoice" => settings(a, "voice"),

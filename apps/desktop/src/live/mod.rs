@@ -620,6 +620,8 @@ impl Live {
             Spec {
                 title: os::NAME.into(),
                 size: size(main, (1200.0, 800.0)),
+                // Larger text needs more room.
+                min: (480.0 * a.zoom(), 480.0),
                 place: place(main),
                 maximized: main.is_some_and(|s| s.maximized),
                 visible: !a.hidden,

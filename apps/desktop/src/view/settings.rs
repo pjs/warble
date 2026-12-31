@@ -562,13 +562,18 @@ fn general(a: &App) -> El<App> {
             (available(), t!("It’s being downloaded."), span("spin"))
         }
         None if let (Some(_), Some(why)) = (&a.update.newer, a.update.stop) => {
+            let broke = if p.updates {
+                t!("It couldn’t be downloaded. Warble tries again later")
+            } else {
+                t!("The download didn’t work")
+            };
             let again = btn("", t!("Try again")).disabled(a.update.checking).click(|a, _| a.check_updates());
             let end = if why == Stop::Shut {
                 span("row").css("gap:8px").kid(again).kid(web(t!("Download it"), LATEST))
             } else {
                 again
             };
-            (available(), format!("{}.", no_update(why, t!("It couldn’t be downloaded"))), end)
+            (available(), format!("{}.", no_update(why, broke)), end)
         }
         None if a.update.newer.is_some() => (
             available(),
@@ -582,7 +587,11 @@ fn general(a: &App) -> El<App> {
         ),
         Some(v) => (
             t!("Warble {version} is ready", version = v),
-            t!("Installs when you restart Warble."),
+            if a.update.again {
+                t!("The last try didn’t work. Another program may be using Warble’s files.")
+            } else {
+                t!("Installs when you restart Warble.")
+            },
             btn("p", t!("Restart to update")).click(|a, _| {
                 a.send(Cmd::Restart);
             }),
