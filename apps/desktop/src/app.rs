@@ -719,6 +719,10 @@ pub struct App {
     pub locked: bool,
     /// The system has no lock of its own for them that works here, so it takes a passphrase.
     pub no_lock: bool,
+    /// The graphics card may be used for streams, but it doesn't work.
+    pub card_fails: bool,
+    /// Whether the mouse pointer is in the stream can't be changed before the next one.
+    pub pointer_waits: bool,
     /// The system was asked to lock them and didn't.
     pub lock_failed: bool,
     /// What another device has to type to link.
@@ -921,6 +925,8 @@ impl Default for App {
             seed: Vec::new(),
             locked: false,
             no_lock: false,
+            card_fails: false,
+            pointer_waits: false,
             lock_failed: false,
             link_words: Vec::new(),
             link_minutes: 10,

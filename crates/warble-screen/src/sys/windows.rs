@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Devices::Display as disp;
@@ -377,6 +377,65 @@ where
     Err(last)
 }
 
+/// A capture that can change whether the mouse pointer is in it. Windows only takes that at the start, so it starts anew.
+struct Following(Arc<Mutex<Now>>);
+
+struct Now {
+    /// Nothing once the share has ended.
+    video: Option<Watching>,
+    pointer: bool,
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).video = None;
+    }
+}
+
+fn follow<T>(item: T, white: Option<f32>, cursor: bool, slot: &Arc<Slot>) -> Res<Following>
+where
+    T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static,
+{
+    let video = Some(watch(item.clone(), white, cursor, slot)?);
+    let now = Arc::new(Mutex::new(Now { video, pointer: cursor }));
+    let (held, to, wanted) = (Arc::downgrade(&now), Arc::downgrade(slot), Arc::new(AtomicBool::new(cursor)));
+    let set = move |yes| {
+        wanted.store(yes, Relaxed);
+        let (Some(held), Some(to)) = (held.upgrade(), to.upgrade()) else { return };
+        let (item, wanted) = (item.clone(), wanted.clone());
+        // It takes a moment, and whoever flipped the switch shouldn't wait for it.
+        let end = to.clone();
+        let anew = move || {
+            let mut now = held.lock().unwrap_or_else(PoisonError::into_inner);
+            let yes = wanted.load(Relaxed);
+            if now.video.is_none() || now.pointer == yes {
+                return;
+            }
+            // The old one ends first, or its last picture could come after the first new one and stay.
+            now.video = None;
+            match watch(item.clone(), white, yes, &to) {
+                Ok(v) => (now.video, now.pointer) = (Some(v), yes),
+                // Without the pointer, the stream can go on. With one that is to be hidden, it can't.
+                Err(e) if yes => {
+                    tracing::warn!("the pointer can't be shown: {e}");
+                    match watch(item, white, false, &to) {
+                        Ok(v) => (now.video, now.pointer) = (Some(v), false),
+                        Err(e) => to.end(e),
+                    }
+                }
+                Err(e) => to.end(e),
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("pointer".into()).spawn(anew)
+            && !yes
+        {
+            end.end(e.to_string());
+        }
+    };
+    slot.has_pointer(cursor, Some(Box::new(set)));
+    Ok(Following(now))
+}
+
 pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
     let (kind, n) = what.id.split_once(':').ok_or("no such window")?;
     let n: usize = n.parse().map_err(|_| "no such window")?;
@@ -388,10 +447,10 @@ pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
         let m = unsafe { gdi::MonitorFromWindow(hwnd(&w), gdi::MONITOR_DEFAULTTONEAREST) };
         // SAFETY: it only looks at the window, and one that is gone counts as not minimized.
         slot.tell_small(move || unsafe { wm::IsIconic(HWND(n as *mut c_void)) }.as_bool());
-        (watch(w, hdr(m), what.cursor, &slot)?, pid, true)
+        (follow(w, hdr(m), what.cursor, &slot)?, pid, true)
     } else {
         let m = Monitor::from_raw_hmonitor(n as *mut c_void);
-        (watch(m, hdr(gdi::HMONITOR(n as *mut c_void)), what.cursor, &slot)?, own, false)
+        (follow(m, hdr(gdi::HMONITOR(n as *mut c_void)), what.cursor, &slot)?, own, false)
     };
     let sound = listen(pid, only, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();
     Ok(Box::new((video, sound)))

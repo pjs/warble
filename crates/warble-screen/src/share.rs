@@ -251,6 +251,12 @@ impl Share {
         }
     }
 
+    /// Whether the mouse pointer is in the picture. Returns whether that is so now, because some desktops only let it be
+    /// chosen before a stream starts.
+    pub fn show_pointer(&self, yes: bool) -> bool {
+        self.slot.show_pointer(yes)
+    }
+
     /// What it shows, for the one who shares.
     pub fn look(&self) -> Arc<Look> {
         self.look.clone()
