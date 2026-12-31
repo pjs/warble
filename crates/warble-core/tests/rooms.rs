@@ -691,6 +691,9 @@ fn new_ones_while_reading_early_ones() {
     alice.send(Cmd::Around { chat: room, msg: early });
     alice.until("it is there again", |p| !p.chats[&room].newest);
     alice.send(Cmd::Look(None));
+    // What comes while she still looks counts as read, so she has to be through with that first.
+    alice.send(Cmd::Search { text: "message 5".into(), chat: Some(room) });
+    alice.hear("what was found", |e| matches!(e, Event::Found { .. }).then_some(()));
     bob.say(room, "hello?");
     alice.until("he wrote", |p| p.chats[&room].unread > 0);
     alice.send(Cmd::Look(Some(room)));

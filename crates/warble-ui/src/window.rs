@@ -75,7 +75,7 @@ pub struct Spec {
     /// Takes the keyboard when it opens, and shows up among the open windows.
     pub active: bool,
     /// Doesn't even take the keyboard when it is clicked. That would take it from a game, and some let go of the screen
-    /// then. Only Windows can do that so far.
+    /// then. Only Windows and a Mac can do that so far.
     pub aloof: bool,
     /// Lets what is behind it show through.
     pub clear: bool,
@@ -363,14 +363,46 @@ fn is_max(w: &Window) -> bool {
     w.is_maximized()
 }
 
-/// A small window that floats stays in sight on every desktop. Over another program that fills the screen, a Mac shows only
-/// panels, which winit doesn't make.
 #[cfg(target_os = "macos")]
-fn over_all(w: &Window) {
-    use objc2_app_kit::NSWindowCollectionBehavior as As;
-    if let Some(n) = mac(w) {
-        n.setCollectionBehavior(As::CanJoinAllSpaces | As::FullScreenAuxiliary);
+objc2::define_class!(
+    /// A panel that takes the keyboard as winit's windows do.
+    // SAFETY: a panel asks nothing of what is built on it, and this one adds neither variables nor anything to clean up.
+    #[unsafe(super(objc2_app_kit::NSPanel))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "WarblePanel"]
+    struct Panel;
+
+    impl Panel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_be_key(&self) -> bool {
+            true
+        }
     }
+);
+
+/// A small window that floats stays in sight on every desktop. Over another program that fills the screen, a Mac shows only
+/// panels. Winit doesn't make those, so its window becomes one.
+#[cfg(target_os = "macos")]
+fn over_all(w: &Window, spec: &Spec) {
+    use objc2::ClassType;
+    use objc2_app_kit::{NSPanel, NSWindow, NSWindowCollectionBehavior as As, NSWindowStyleMask as Mask};
+    let Some(n) = mac(w) else { return };
+    let (was, new) = (n.class(), Panel::class());
+    // Anything else than winit's own kind of window means that the system watches it, and then it has to stay what it is.
+    let is_plain = was.superclass() == Some(NSWindow::class()) && was.instance_size() == new.instance_size();
+    if is_plain {
+        // SAFETY: both are windows of the same size in memory, and the new one takes every call that winit makes: those are
+        // the ones of a window, and winit's kind only adds that it can have the keyboard.
+        unsafe { objc2::runtime::AnyObject::set_class(&n, new) };
+        n.setStyleMask(n.styleMask() | Mask::NonactivatingPanel);
+        // SAFETY: it is a panel now.
+        let panel: &NSPanel = unsafe { &*std::ptr::from_ref::<NSWindow>(&n).cast() };
+        panel.setBecomesKeyOnlyIfNeeded(spec.aloof);
+        n.setHidesOnDeactivate(false);
+    } else {
+        log::warn!("a small window can't be shown over a program that fills the screen");
+    }
+    n.setCollectionBehavior(As::CanJoinAllSpaces | As::FullScreenAuxiliary);
 }
 
 /// What fills the screen has neither round corners nor an edge, or the desktop would shine through there. What lets the
@@ -1154,7 +1186,7 @@ impl<P: Program> Runner<P> {
         }
         #[cfg(target_os = "macos")]
         if spec.top && spec.edges == Edges::Bare {
-            over_all(&window);
+            over_all(&window, &spec);
         }
         #[cfg(target_os = "macos")]
         let blur = spec.glass.and_then(|g| Blur::new(&window, g));

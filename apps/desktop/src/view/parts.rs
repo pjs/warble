@@ -145,7 +145,8 @@ pub fn caps(a: &App, combo: &str) -> El<App> {
             (Os::Mac, "Ctrl") => "⌘",
             (Os::Mac, "Shift") => "⇧",
             (Os::Mac, "Alt") => "⌥",
-            (Os::Mac, "Enter") => "↩",
+            // The sign for it is much smaller than the others in the Mac's font.
+            (Os::Mac, "Enter") => return span("key").label("↩").kid(ic("corner-down-left", 13.0)),
             (_, k) => k,
         };
         span("key").kid(k.to_owned())
