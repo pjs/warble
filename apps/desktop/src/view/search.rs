@@ -68,11 +68,21 @@ fn starts(text: &str, want: &str) -> bool {
     want.is_empty() || format!(" {}", plain(text)).contains(&format!(" {want}"))
 }
 
-/// The text around what was found, which is marked.
+/// What someone looks for, with one space between the words however many they typed.
+pub fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The text around what was found, which is marked. If the words aren't next to each other, that is the first one.
 fn mark(text: &str, want: &str) -> Vec<Kid<App>> {
     let (from, letters): (Vec<usize>, Vec<char>) = letters(text).unzip();
-    let want: Vec<char> = want.chars().collect();
-    let Some(n) = letters.windows(want.len().max(1)).position(|w| w == want) else { return vec![text.into_kid()] };
+    let place = |want: &str| {
+        let want: Vec<char> = want.chars().collect();
+        letters.windows(want.len().max(1)).position(|w| w == want).map(|n| (n, want))
+    };
+    let Some((n, want)) = place(want).or_else(|| want.split(' ').find_map(place)) else {
+        return vec![text.into_kid()];
+    };
     // One letter of the text can stand for two, and is marked as a whole.
     // So is an accent that is a letter of its own in the text.
     let (at, last) = (from[n], from[n + want.len() - 1]);
@@ -87,7 +97,8 @@ fn mark(text: &str, want: &str) -> Vec<Kid<App>> {
 }
 
 fn has(text: &str, want: &str) -> bool {
-    plain(text).contains(want)
+    let text = plain(text);
+    want.split(' ').all(|w| text.contains(w))
 }
 
 fn icon(name: &'static str) -> El<App> {
@@ -104,7 +115,7 @@ fn time(a: &App, at: i64) -> String {
 }
 
 fn found(a: &App, s: &Search) -> Vec<Row> {
-    let want = plain(s.text.trim());
+    let want = plain(&words(&s.text));
     let all = s.kind == Find::All;
     let one = s.one.as_ref();
     let lead = |n: &str| !want.is_empty() && plain(n).starts_with(&want);
@@ -365,7 +376,7 @@ fn turn(a: &mut App, c: &mut Cx, kind: Find) {
 /// Asks for what is not loaded here.
 fn look(a: &mut App) {
     if let Some(Dlg::Search(s)) = &a.dlg {
-        let (text, one) = (s.text.trim().to_owned(), s.one.clone());
+        let (text, one) = (words(&s.text), s.one.clone());
         a.found.clear();
         a.send(Cmd::Search { text, chat: one });
     }
@@ -574,6 +585,14 @@ mod tests {
     }
 
     #[test]
+    fn spaces_between_words_do_not_count() {
+        assert_eq!(words("  bring   the map "), "bring the map");
+        assert!(has("Bring the\nbig map", "bring the map"));
+        assert!(!has("Bring the big map", "bring your map"));
+        assert!(has("Anything", ""));
+    }
+
+    #[test]
     fn what_was_found_is_marked() {
         let marked = |text: &str, want: &str| {
             mark(text, want).into_iter().find_map(|k| match k {
@@ -585,6 +604,8 @@ mod tests {
         };
         assert_eq!(marked("Off to Köln!", "koln").as_deref(), Some("Köln"));
         assert_eq!(marked("Große Straße", "strass").as_deref(), Some("Straß"));
+        assert_eq!(marked("Bring the big map", "map bring").as_deref(), Some("map"));
+        assert_eq!(marked("Nothing here", "map bring"), None);
         assert_eq!(marked("Ko\u{308}ln", "koln").as_deref(), Some("Ko\u{308}ln"));
         assert_eq!(marked("Cafe\u{301} Olé", "cafe").as_deref(), Some("Cafe\u{301}"));
         assert_eq!(marked("Off to I\u{307}stanbul", "istan").as_deref(), Some("I\u{307}stan"));

@@ -552,7 +552,8 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .img { position: relative; box-shadow: 0 0 0 1px var(--line); display: block; background: var(--fill) }
 .file { display: flex; gap: 12px; padding: 10px 10px 10px 12px; background: var(--raise); font-size: 14px }
 .lkc { background: var(--raise); font-size: 14px; line-height: 19px }
-.lkc .cap { padding: 10px 14px 12px }
+.lkc .cap { padding: 10px 14px 12px; overflow-wrap: anywhere }
+.lkc .cap>.b6 { display: block; max-width: 100% }
 .play .ic { fill: currentColor; margin-left: 3px }
 .play {
     position: absolute;

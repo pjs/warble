@@ -805,6 +805,20 @@ fn menus_have_names() {
     assert_eq!(menu.label(), Some(s.app.room(&s.app.cur).unwrap().name.as_str()));
 }
 
+/// A button that opens a menu can be pressed without the mouse. On Windows, one that says so only offers to be opened.
+#[test]
+fn menus_open_when_they_are_told_to() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let opens: Vec<_> = all.iter().filter(|(_, n)| n.has_popup().is_some()).collect();
+    assert!(opens.len() > 3);
+    #[cfg(not(target_os = "macos"))]
+    assert!(opens.iter().all(|(_, n)| n.is_expanded() == Some(false)));
+    assert!(s.stage.open_told(&mut s.app, "[id=title]"));
+    assert!(s.app.menu.is_some());
+}
+
 /// Words that stand apart on the screen aren't read as one.
 #[test]
 fn lines_are_read_with_their_gaps() {

@@ -240,7 +240,13 @@ fn picture(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     if !here {
         let coming = matches!(f.have, Have::Coming(..));
         let e = if coming { e } else { e.click(move |a, _| a.get_file(&c1, &m1, n)) };
-        let l = if coming { f.name.clone() } else { t!("Download {name}", name = f.name) };
+        let l = match f.have {
+            Have::Coming(..) => f.name.clone(),
+            Have::Nowhere => {
+                format!("{}, {}", f.name, t!("{size}, not available right now", size = when::size(f.size)))
+            }
+            _ => t!("Download {name}", name = f.name),
+        };
         return e.label(l).kid(missing(a, f)).menu(move |a, c| {
             let (c, m, cx) = (c2.clone(), m2.clone(), c);
             let item = if coming {

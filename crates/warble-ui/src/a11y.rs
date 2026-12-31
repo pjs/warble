@@ -313,7 +313,9 @@ impl<S> Ui<S> {
         if let Some(i) = n.attr("aria-activedescendant").and_then(|id| self.by_name(id)) {
             t.set_active_descendant(NodeId(self.tree.nodes[i].id));
         }
-        if let Some(v) = n.attr("aria-expanded") {
+        // While a menu is open, nothing else can be reached, so whoever finds its button finds it closed. Windows has no other
+        // way to press one that says that it opens a menu.
+        if let Some(v) = n.attr("aria-expanded").or((opens && !MAC).then_some("false")) {
             t.set_expanded(v == "true");
             t.add_action(if v == "true" { Action::Collapse } else { Action::Expand });
         }

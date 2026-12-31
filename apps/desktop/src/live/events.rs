@@ -191,7 +191,8 @@ impl Live {
             Event::Found { text, chat, hits } => {
                 let asked = match &a.dlg {
                     Some(Dlg::Search(s)) => {
-                        s.text.trim() == text && s.one.as_ref().and_then(|c| self.ids.hash(c)) == chat
+                        crate::view::search::words(&s.text) == text
+                            && s.one.as_ref().and_then(|c| self.ids.hash(c)) == chat
                     }
                     _ => false,
                 };

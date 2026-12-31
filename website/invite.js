@@ -74,15 +74,23 @@ async function arm() {
   $("chip").hidden = !/^linux/i.test(system);
 }
 
+/** The invite that this tab has open, as it was in the address. */
+let mine = "";
+
 function show() {
-  // Once it is out of the address, the tab still knows it, so that the page can be loaded again.
-  const hash = location.hash || history.state?.invite || "";
-  const m = /^#(room|dm)\/([\w-]{8,8000})\/?$/.exec(hash);
+  const invite = /^#(room|dm)\/([\w-]{8,8000})\/?$/;
+  // Once it is out of the address, the tab still knows it, so that the page can be loaded again. That goes for every place
+  // on the page that a link leads to as well.
+  const here = invite.test(location.hash);
+  const hash = here ? location.hash : history.state?.invite || mine;
+  const m = invite.exec(hash);
   if (!m) return;
   const [, kind, code] = m;
   const link = location.href.split("#")[0] + hash;
   // Whoever looks at the screen later doesn't get in with it. The browser may still have it in its list of visited pages.
-  history.replaceState({ invite: hash }, "", location.pathname);
+  history.replaceState({ invite: hash }, "", here ? location.pathname : location.href);
+  if (hash === mine) return;
+  mine = hash;
   let says = {};
   try {
     says = read(kind, code);
