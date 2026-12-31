@@ -330,6 +330,7 @@ impl Node {
         }
         let id = *room;
         self.act(room, Act::Leave)?;
+        self.give_up_on(room);
         if delete {
             // The others have to hear of it before the room is gone from here.
             let jobs = self.jobs.clone();

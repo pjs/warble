@@ -28,7 +28,7 @@ fn doors_come_and_go() {
             let wait = Duration::from_secs(20);
             // The door may not have left its record yet.
             let mut talk = loop {
-                match b.knock(door.key, &Here::default(), false, true, wait).await {
+                match b.knock(door.key, &Here::default(), false, true, false, wait).await {
                     Ok(t) => break t,
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 }

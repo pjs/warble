@@ -577,6 +577,7 @@ impl Live {
                 // After a restart only the room itself knows what it is called.
                 let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
                 if here {
+                    // The dialog stays until the room can be opened, so that nobody uses the old one by mistake.
                     self.goto = Some(room);
                 } else if !self.making && !name.is_empty() {
                     // Whoever let you in took a while, and you are doing something else by now.
@@ -603,12 +604,17 @@ impl Live {
                 if let Some(what) = what {
                     self.send(Do::Notify { room, what });
                 }
-                if here {
-                    a.shut();
-                }
                 if here && self.ids.rooms.contains(&room) {
                     self.goto = None;
+                    a.shut();
                     a.go(&self.ids.chat(&room));
+                }
+            }
+            Joining::Left => {
+                self.join = None;
+                a.waiting = None;
+                if here {
+                    a.shut();
                 }
             }
             Joining::Off => {

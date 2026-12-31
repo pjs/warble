@@ -4,10 +4,12 @@
 //! Where people come in who aren't linked yet: with an invite, through a direct message link, or with a new device.
 //!
 //! A door has a key of its own that is in the link, never the key of a device, and a whole endpoint of its own. As long
-//! as a relay can be reached it has no direct paths, so it shows nobody's IP address.
+//! as a relay can be reached it has no direct paths, so it shows nobody's IP address. The one exception is the door of
+//! whoever made an invite: it says where it is, and calls back whoever can't get in (see [`crate::meet`]), so that nobody
+//! depends on a relay.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
+use crate::meet::{self, Soon};
 use crate::names::{self, Names, Pair};
 use crate::quiet::Quiet;
 use crate::relay::Pins;
@@ -101,13 +104,14 @@ impl Talk {
         self.conn.close(STRANGE.into(), b"version");
     }
 
-    /// Ends it once the other side has everything. If they are gone, the connection ends by itself.
+    /// Ends it once the other side has everything. If they are gone, the connection ends by itself. What this device used
+    /// only for this is taken down later, because that can take seconds and nobody has to wait for it.
     pub async fn end(mut self) {
         let _ = self.send.finish();
         let _ = timeout(SLACK + Duration::from_secs((self.said / SLOWEST) as u64), self.send.stopped()).await;
         self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = &self._own {
-            close(ep).await;
+        if let Some(ep) = self._own.take() {
+            tokio::spawn(async move { close(&ep).await });
         }
     }
 
@@ -149,6 +153,7 @@ async fn endpoint(
     direct: bool,
     shown: bool,
     names: Names,
+    port: Option<u16>,
 ) -> Result<(Endpoint, Option<JoinHandle<()>>)> {
     let map = RelayMap::empty();
     for r in &w.relays {
@@ -172,11 +177,15 @@ async fn endpoint(
         b = b.dns_resolver(DnsResolver::custom(q.clone())).net_report_config(once());
     }
     b = if direct {
-        b.bind_addr(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(failed)?
+        b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port.unwrap_or(0)))).map_err(failed)?
     } else {
         b.clear_ip_transports()
     };
-    let ep = b.bind().await.map_err(failed)?;
+    let ep = match b.bind().await {
+        // Someone else took the port in the meantime.
+        Err(_) if port.is_some() => return Box::pin(endpoint(key, w, direct, shown, names, None)).await,
+        r => r.map_err(failed)?,
+    };
     if let Some(q) = quiet {
         q.watch(&ep);
     }
@@ -189,7 +198,25 @@ pub struct Door {
     pub key: [u8; 32],
     endpoint: Endpoint,
     tasks: Vec<JoinHandle<()>>,
+    soon: Soon,
     _near: Option<lan::Shown>,
+}
+
+/// Where the DHT sees a port that is still free, for a device that says where it is.
+async fn ask(w: &Ways, direct: bool) -> Option<(u16, SocketAddrV4)> {
+    meet::ask(&w.dht.as_ref().filter(|_| direct)?.now()?).await
+}
+
+/// Lets someone speak who came to a door, or who answered when it called.
+pub(crate) async fn greet(
+    conn: impl Future<Output = Result<Connection>>,
+    door: [u8; 32],
+    to: mpsc::Sender<crate::Event>,
+) {
+    let talk = timeout(Duration::from_secs(15), async { Talk::answer(conn.await?, door).await });
+    if let Ok(Ok(t)) = talk.await {
+        let _ = to.send(crate::Event::Knock(t)).await;
+    }
 }
 
 impl Door {
@@ -203,33 +230,49 @@ impl Door {
         if hides {
             w.relays.retain(|r| w.pins.is_nobodys(&r.url));
         }
-        let (endpoint, dht) = endpoint(secret, &w, direct, true, names.clone()).await?;
+        let asked = ask(&w, direct).await;
+        let (endpoint, dht) = endpoint(secret, &w, direct, true, names.clone(), asked.map(|a| a.0)).await?;
         let key = *endpoint.id().as_bytes();
+        let port = meet::port(&endpoint);
         let mut tasks: Vec<_> = dht.into_iter().collect();
+        let soon = Soon::default();
+        if let Some(way) = w.dht.as_ref().filter(|_| direct) {
+            // The link should have this in it already, if it is known by now.
+            let at = match way.now() {
+                Some(d) => meet::outer(&d, port, asked.map(|a| a.1)).await,
+                None => None,
+            };
+            if let Some(a) = at {
+                endpoint.add_external_addr(a).await;
+            }
+            let look = meet::Lookout { names: names.clone(), secret, asked: asked.map(|a| a.1), told: at };
+            tasks.push(tokio::spawn(look.run(endpoint.clone(), soon.clone(), to.clone())));
+        }
         if w.dht.is_none() {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
         }
         if w.dht.is_some() && !hides {
             tasks.push(tokio::spawn(names.publish(move || vec![key])));
         }
-        let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
-        let near = port.filter(|_| direct && w.dht.is_some()).and_then(|p| lan::show(&key, p));
+        let near = if direct && w.dht.is_some() { lan::show(&key, port) } else { None };
         let ep = endpoint.clone();
         tasks.push(tokio::spawn(async move {
             while let Some(i) = ep.accept().await {
-                let to = to.clone();
-                tokio::spawn(async move {
-                    let talk = timeout(Duration::from_secs(15), async {
-                        let conn = i.accept().map_err(failed)?.await.map_err(failed)?;
-                        Talk::answer(conn, key).await
-                    });
-                    if let Ok(Ok(t)) = talk.await {
-                        let _ = to.send(crate::Event::Knock(t)).await;
-                    }
-                });
+                #[cfg(feature = "pretend")]
+                if crate::pretend::is_shut() && matches!(i.remote_addr(), iroh::endpoint::IncomingAddr::Ip(_)) {
+                    i.ignore();
+                    continue;
+                }
+                let conn = async { i.accept().map_err(failed)?.await.map_err(failed) };
+                tokio::spawn(greet(conn, key, to.clone()));
             }
         }));
-        Ok(Self { key, endpoint, tasks, _near: near })
+        Ok(Self { key, endpoint, tasks, soon, _near: near })
+    }
+
+    /// Someone has just been given the link, so they may come at any moment.
+    pub fn expect(&self) {
+        self.soon.expect();
     }
 
     /// Where it can be found right now.
@@ -258,7 +301,7 @@ pub async fn knock_early(door: [u8; 32], outside: bool, wait: Duration) -> Resul
         dht: outside.then(names::Way::default),
         dns: outside && !crate::only_dht(),
     };
-    knock(door, &crate::Here::default(), &w, true, wait).await
+    knock(door, &crate::Here::default(), &w, true, false, wait).await
 }
 
 /// Where to call a device.
@@ -313,9 +356,48 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
     r
 }
 
-/// Knocks at a door, with a key that is used only this once.
-pub(crate) async fn knock(door: [u8; 32], at: &crate::Here, w: &Ways, direct: bool, wait: Duration) -> Result<Talk> {
-    knock_as(None, door, at, w, direct, wait).await
+/// Knocks at a door, with a key that is used only this once. Every way is tried at the same time, and the first one that
+/// works counts. Whoever comes `again` first finds out where their port is seen, which takes a moment.
+pub(crate) async fn knock(
+    door: [u8; 32],
+    at: &crate::Here,
+    w: &Ways,
+    direct: bool,
+    again: bool,
+    wait: Duration,
+) -> Result<Talk> {
+    let key = warble_crypto::random();
+    let meets = direct && w.dht.is_some();
+    let names = Names::door(key, false);
+    if meets && !at.direct.is_empty() {
+        names.is_shown();
+    }
+    let asked = ask(w, again && meets).await;
+    let (ep, dht) = endpoint(key, w, direct, false, names.clone(), asked.map(|a| a.0)).await?;
+    let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
+    let addr = EndpointAddr::from_parts(id, known(&door, at, w).transports(direct));
+    let far = async {
+        if let Some(d) = dht {
+            let _ = timeout(DHT, d).await;
+        }
+        let come = async {
+            loop {
+                match ep.connect(addr.clone(), DOOR).await {
+                    // The door may still call.
+                    Err(e) if meets && !is_other_version(&e) && names.day_at_door().is_some() => {
+                        tokio::time::sleep(ONCE_MORE).await;
+                    }
+                    r => return r.map_err(why),
+                }
+            }
+        };
+        tokio::select! {
+            r = come => r,
+            c = meet::called_by(&ep, id), if meets => Ok(c),
+            () = meet::leave_notes(&names, &key, &door, &ep, asked.map(|a| a.1)), if meets => Err(Error::Closed),
+        }
+    };
+    begin(door, &ep, w, direct, far, wait).await
 }
 
 /// Whether they turned this device away because they speak another version. That comes before anything else is said.
@@ -334,7 +416,21 @@ fn is_other_version(e: &ConnectError) -> bool {
     code == TransportErrorCode::crypto(120)
 }
 
-/// The same, or in the name of an old device whose address key is still there.
+/// Why there is no connection.
+fn why(e: ConnectError) -> Error {
+    if is_other_version(&e) { Error::Version } else { failed(e) }
+}
+
+/// How long to wait before a door is tried once more.
+const ONCE_MORE: Duration = Duration::from_secs(1);
+
+/// Where a door is, as the link has it. Without the outside, this program may know better.
+fn known(door: &[u8; 32], at: &crate::Here, w: &Ways) -> crate::Here {
+    let near_by = if w.dht.is_some() { None } else { near(|n| n.get(door).cloned()) };
+    near_by.filter(|h| !h.direct.is_empty()).unwrap_or_else(|| at.clone())
+}
+
+/// Knocks at the front door of a member, or does so in the name of an old device whose address key is still there.
 pub(crate) async fn knock_as(
     old: Option<[u8; 32]>,
     door: [u8; 32],
@@ -348,18 +444,29 @@ pub(crate) async fn knock_as(
     // A member leaves no record in the DHT that everyone could find, so whoever looks for one needs the address key of the
     // old device that it was left for.
     let names = pair.map_or_else(|| Names::door(key, false), |(o, _)| Names::new(o));
-    let (ep, dht) = endpoint(key, w, direct, false, names).await?;
+    let (ep, dht) = endpoint(key, w, direct, false, names, None).await?;
     let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
-    let near_by = if w.dht.is_some() { None } else { near(|n| n.get(&door).cloned()) };
-    let at = near_by.filter(|h| !h.direct.is_empty()).unwrap_or_else(|| at.clone());
-    let addr = EndpointAddr::from_parts(id, at.transports(direct));
+    let addr = EndpointAddr::from_parts(id, known(&door, at, w).transports(direct));
+    let far = async {
+        if let Some(d) = dht {
+            let _ = timeout(DHT, d).await;
+        }
+        ep.connect(addr, DOOR).await.map_err(why)
+    };
+    begin(door, &ep, w, direct, far, wait).await
+}
+
+/// Begins a conversation over the first connection there is, whether from afar or on the same network.
+async fn begin(
+    door: [u8; 32],
+    ep: &Endpoint,
+    w: &Ways,
+    direct: bool,
+    far: impl Future<Output = Result<Connection>>,
+    wait: Duration,
+) -> Result<Talk> {
+    let id = PublicKey::from_bytes(&door).map_err(|_| Error::Nonsense)?;
     let r = timeout(wait, async {
-        let far = async {
-            if let Some(d) = dht {
-                let _ = timeout(DHT, d).await;
-            }
-            ep.connect(addr, DOOR).await
-        };
         let lan = direct && w.dht.is_some();
         let near = async {
             if let Some(at) = lan::find(&door).await {
@@ -376,9 +483,9 @@ pub(crate) async fn knock_as(
             c = &mut near, if lan => c?,
             r = far => match r {
                 Ok(c) => c,
-                Err(e) if is_other_version(&e) => return Err(Error::Version),
-                Err(e) if !lan => return Err(failed(e)),
-                Err(e) => timeout(NEARBY, near).await.map_err(|_| failed(e))??,
+                Err(e @ Error::Version) => return Err(e),
+                Err(e) if !lan => return Err(e),
+                Err(e) => timeout(NEARBY, near).await.map_err(|_| e)??,
             },
         };
         if !is_quantum_safe(&conn) {
@@ -391,8 +498,52 @@ pub(crate) async fn knock_as(
     match r.await {
         Ok(Ok(t)) => Ok(t),
         other => {
-            close(&ep).await;
+            close(ep).await;
             other.map_err(|_| Error::TooSlow)?
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use warble_crypto::random;
+
+    use super::*;
+    use crate::MemberRelay;
+
+    /// Whoever knocks takes a call from the door, but only one that comes straight. Someone who learns under which key they
+    /// came could otherwise call them through a relay, and would be told their IP addresses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_calls_a_visitor_through_a_relay() {
+        let relay = MemberRelay::start(0).await.unwrap();
+        let spec = relay.specs([[127, 0, 0, 1].into()]).remove(0);
+        let url = crate::relay::address(&spec.url).unwrap();
+        let w = Ways {
+            relays: vec![Arc::new(RelayConfig::new(url.clone(), None))],
+            pins: Pins::default(),
+            dht: None,
+            dns: false,
+        };
+        w.pins.add(&spec);
+        let (visitor, door): ([u8; 32], [u8; 32]) = (random(), random());
+        relay.allow([visitor, door].map(|s| crate::address_of(&s)));
+        let start = async |s| endpoint(s, &w, true, false, Names::door(s, false), None).await.unwrap().0;
+        let (visitor, door) = (start(visitor).await, start(door).await);
+        timeout(Duration::from_secs(20), async {
+            while !visitor.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the relay lets them in");
+        let (ep, who) = (visitor.clone(), door.id());
+        let called = tokio::spawn(async move { meet::called_by(&ep, who).await.remote_id() });
+        let far = EndpointAddr::from_parts(visitor.id(), [TransportAddr::Relay(url)]);
+        assert!(!matches!(timeout(Duration::from_secs(3), door.connect(far, DOOR)).await, Ok(Ok(_))));
+        assert!(!called.is_finished());
+        let at = SocketAddr::from(([127, 0, 0, 1], meet::port(&visitor)));
+        let near = EndpointAddr::from_parts(visitor.id(), [TransportAddr::Ip(at)]);
+        let _conn = door.connect(near, DOOR).await.unwrap();
+        assert_eq!(called.await.unwrap(), door.id());
     }
 }

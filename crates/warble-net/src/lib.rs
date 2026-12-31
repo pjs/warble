@@ -10,6 +10,7 @@
 mod door;
 mod lan;
 mod line;
+mod meet;
 mod names;
 mod net;
 mod place;
@@ -193,6 +194,17 @@ pub mod pretend {
 
     pub(crate) fn dht() -> Option<Vec<String>> {
         DHT.lock().expect("nobody panics here").clone()
+    }
+
+    static SHUT: AtomicBool = AtomicBool::new(false);
+
+    /// Nobody gets in at a door by coming straight to it, as behind a router. The doors can still call others.
+    pub fn set_shut(yes: bool) {
+        SHUT.store(yes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_shut() -> bool {
+        SHUT.load(Ordering::Relaxed)
     }
 
     static STRANGE: AtomicBool = AtomicBool::new(false);

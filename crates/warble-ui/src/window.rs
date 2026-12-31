@@ -299,6 +299,28 @@ impl<P> Pane<P> {
     }
 }
 
+/// The system's own window.
+#[cfg(target_os = "macos")]
+fn mac(w: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    let RawWindowHandle::AppKit(h) = w.window_handle().ok()?.as_raw() else { return None };
+    // SAFETY: the view lives as long as its window, which is borrowed here.
+    unsafe { h.ns_view.cast::<objc2_app_kit::NSView>().as_ref() }.window()
+}
+
+/// Whether a window is as large as the screen lets it be.
+fn is_max(w: &Window) -> bool {
+    // A Mac only knows it of a window with a bar at the top. For any other, winit would give it one for a moment, and the
+    // window would be drawn again each time, without end.
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWindowStyleMask as Mask;
+        if !mac(w).is_some_and(|n| n.styleMask().contains(Mask::Titled | Mask::Resizable)) {
+            return false;
+        }
+    }
+    w.is_maximized()
+}
+
 /// In full screen, the system's bar would cover the top of what Warble draws on newer systems.
 #[cfg(target_os = "macos")]
 fn hide_bar_when_full(w: &Window) {
@@ -1190,7 +1212,7 @@ impl<P: Program> Runner<P> {
             let size: LogicalSize<f32> = p.window.inner_size().to_logical(k);
             // Windows moves a minimized window far away and makes it tiny.
             let there = size.width > 0.0 && size.height > 0.0 && p.window.is_minimized() != Some(true);
-            let free = there && !p.window.is_maximized() && p.window.fullscreen().is_none();
+            let free = there && !is_max(&p.window) && p.window.fullscreen().is_none();
             if std::mem::take(&mut p.rescaled)
                 && free
                 && let Some(m) = p.window.current_monitor()
@@ -1219,7 +1241,7 @@ impl<P: Program> Runner<P> {
             }
             if there && !p.spec.full && p.window.fullscreen().is_none() {
                 let at = p.window.outer_position().map_or((0.0, 0.0), |a| a.to_logical::<f32>(k).into());
-                self.program.moved(name, at, (size.width, size.height), p.window.is_maximized());
+                self.program.moved(name, at, (size.width, size.height), is_max(&p.window));
             }
             if !p.spec.floats || !there {
                 continue;
@@ -1271,7 +1293,7 @@ impl<P: Program> Runner<P> {
             }
             let state = State {
                 size,
-                maximized: p.window.is_maximized(),
+                maximized: is_max(&p.window),
                 focused: p.focused,
                 full: p.window.fullscreen().is_some(),
                 dark: p.window.theme() == Some(Theme::Dark),
@@ -1461,7 +1483,7 @@ impl<P: Program> Runner<P> {
                             to_top(&p.window);
                         }
                     }
-                    Ask::Maximize => p.window.set_maximized(!p.window.is_maximized()),
+                    Ask::Maximize => p.window.set_maximized(!is_max(&p.window)),
                     Ask::Close => self.program.close(name),
                     Ask::MoveWindow => p.pull = Some((p.ui.pointer.unwrap_or_default(), None)),
                     Ask::ResizeWindow(e) => p.pull = Some((p.ui.pointer.unwrap_or_default(), Some(edge(e)))),
@@ -1569,7 +1591,7 @@ impl<P: Program> Runner<P> {
         let pulls = !cfg!(target_os = "macos")
             && p.spec.edges == Edges::Own
             && !p.down
-            && !p.window.is_maximized()
+            && !is_max(&p.window)
             && p.window.fullscreen().is_none();
         let edge = pulls.then(|| edge_at(to, p.window.inner_size(), p.window.scale_factor())).flatten();
         if edge != p.edge {
