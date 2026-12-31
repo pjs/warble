@@ -62,7 +62,7 @@ CREATE TABLE file (id BLOB PRIMARY KEY, data BLOB NOT NULL, by BLOB NOT NULL, ro
     size INTEGER NOT NULL, here INTEGER NOT NULL, used INTEGER NOT NULL);
 CREATE TABLE dead (room INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY (room, hash)) WITHOUT ROWID;
 CREATE TABLE draft (room BLOB PRIMARY KEY, text TEXT NOT NULL, re BLOB);
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 ";
 
 /// What an operation is, for finding it again quickly.
@@ -270,7 +270,10 @@ impl Store {
         db.set_prepared_statement_cache_capacity(100);
         match version {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
-            2 => {}
+            // Before this one, the keys of each message were kept in another form. An older version can't read them as they
+            // are now, and would lose them, so it isn't to open this any more.
+            2 => db.pragma_update(None, "user_version", 3)?,
+            3 => {}
             _ => return Err(StoreError::Damaged),
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
@@ -1168,6 +1171,24 @@ mod tests {
         assert!([&path, &wal].map(|f| std::fs::read(f).unwrap()) == was, "it isn't tidied up either");
         drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn older_versions_can_tell_that_this_is_newer() {
+        let path = std::env::temp_dir().join(format!("warble-newer-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let version = |s: &Store| s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        assert_eq!(version(&s), 3);
+        s.set("a", &5u8).unwrap();
+        s.db.pragma_update(None, "user_version", 2).unwrap();
+        drop(s);
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        assert_eq!((version(&s), s.get::<u8>("a").unwrap()), (3, Some(5)));
+        s.db.pragma_update(None, "user_version", 4).unwrap();
+        drop(s);
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Damaged)));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
