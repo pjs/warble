@@ -623,6 +623,8 @@ pub struct Chat {
     pub draft: String,
     pub files: Vec<Pending>,
     pub reply: Option<Id>,
+    /// The message you are changing, and its text.
+    pub edit: Option<(Id, String)>,
     /// You jumped to the late messages that begin with this one, so they aren't offered again.
     pub jumped: Option<Id>,
     /// Someone has been flooding this room.

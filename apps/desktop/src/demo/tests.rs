@@ -1164,13 +1164,19 @@ fn a_message_that_went_away() {
     a.on_gone(&[msg.id.to_string()]);
     assert_eq!(a.chat(&chat).unwrap().reply, None);
     // What wasn't changed is gone like the message.
-    a.edit = Some((msg.id.clone(), msg.text.clone()));
+    a.chat_mut(&chat).edit = Some((msg.id.clone(), msg.text.clone()));
     a.on_gone(&[msg.id.to_string()]);
-    assert!(a.edit.is_none() && a.chat(&chat).unwrap().draft == "typed before");
-    a.edit = Some((msg.id.clone(), "something better".into()));
+    let c = a.chat(&chat).unwrap();
+    assert!(c.edit.is_none() && c.draft == "typed before");
+    // It waits in its chat while another one is open.
+    let other = a.dms[0].clone();
+    a.chat_mut(&chat).edit = Some((msg.id.clone(), "something better".into()));
+    a.dm(&other);
+    assert!(a.cur != chat && a.chat(&chat).unwrap().edit.is_some());
     a.on_gone(&[msg.id.to_string()]);
-    assert!(a.edit.is_none());
-    assert_eq!(a.chat(&chat).unwrap().draft, "something better\ntyped before");
+    let c = a.chat(&chat).unwrap();
+    assert!(c.edit.is_none());
+    assert_eq!(c.draft, "something better\ntyped before");
 }
 
 /// Whatever finds things by their place, such as a screen reader that follows the mouse, must not find messages that were

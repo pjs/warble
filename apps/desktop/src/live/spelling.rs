@@ -40,7 +40,7 @@ impl Live {
             return;
         }
         let draft = a.chat(&a.cur).map(|c| c.draft.as_str()).unwrap_or_default();
-        let edit = a.edit.as_ref().map(|(_, t)| t.as_str()).unwrap_or_default();
+        let edit = a.chat(&a.cur).and_then(|c| c.edit.as_ref()).map_or("", |(_, t)| t);
         if (draft, edit) == (self.spelling.seen.0.as_str(), self.spelling.seen.1.as_str()) {
             return;
         }

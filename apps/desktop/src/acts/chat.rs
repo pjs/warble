@@ -318,15 +318,15 @@ impl App {
     // ---- a message that is there ----
 
     pub fn reply(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
-        self.chat_mut(chat).reply = Some(msg.clone());
-        self.edit = None;
+        let conv = self.chat_mut(chat);
+        (conv.reply, conv.edit) = (Some(msg.clone()), None);
         c.focus("composer");
     }
 
     pub fn edit_message(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
         let Some(text) = self.chat(chat).and_then(|x| x.msg(msg)).map(|m| m.text.clone()) else { return };
         let end = text.len();
-        self.edit = Some((msg.clone(), text));
+        self.chat_mut(chat).edit = Some((msg.clone(), text));
         c.focus("edit");
         c.ask(Ask::Select("edit".into(), end..end));
     }
@@ -337,8 +337,8 @@ impl App {
     }
 
     pub fn save_edit(&mut self, c: &mut Cx) {
-        let Some((msg, text)) = self.edit.take() else { return };
         let chat = self.cur.clone();
+        let Some((msg, text)) = self.chat_mut(&chat).edit.take() else { return };
         let text = emoji::fill(text.trim(), &self.own_emoji(&chat));
         c.focus("composer");
         if text.is_empty() {
@@ -357,20 +357,23 @@ impl App {
     /// their own isn't lost.
     pub fn on_gone(&mut self, gone: &[String]) {
         let is_gone = |id: &Id| gone.iter().any(|g| **g == **id);
-        for c in self.chats.values_mut().filter(|c| c.reply.as_ref().is_some_and(is_gone)) {
-            c.reply = None;
+        let mut kept = false;
+        for (id, c) in &mut self.chats {
+            c.reply.take_if(|r| is_gone(r));
+            let Some((msg, text)) = c.edit.take_if(|(m, _)| is_gone(m)) else { continue };
+            if !text.trim().is_empty() && c.msg(&msg).is_none_or(|m| m.text != text) {
+                c.take_back(Unsent { draft: text, ..Unsent::default() });
+                kept |= *id == self.cur;
+            }
         }
-        let Some((msg, text)) = self.edit.take_if(|(id, _)| is_gone(id)) else { return };
-        let conv = self.chats.entry(self.cur.clone()).or_default();
-        if text.trim().is_empty() || conv.msg(&msg).is_some_and(|m| m.text == text) {
-            return;
+        if kept {
+            self.toast(t!("This message was deleted. What you wrote is in the message box now."));
         }
-        conv.take_back(Unsent { draft: text, ..Unsent::default() });
-        self.toast(t!("This message was deleted. What you wrote is in the message box now."));
     }
 
     pub fn stop_edit(&mut self, c: &mut Cx) {
-        self.edit = None;
+        let chat = self.cur.clone();
+        self.chat_mut(&chat).edit = None;
         c.focus("composer");
     }
 

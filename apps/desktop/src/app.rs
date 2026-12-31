@@ -620,8 +620,6 @@ pub struct App {
     pub asks: Vec<Ask>,
 
     pub dlg: Option<Dlg>,
-    /// The message you are changing, and its text.
-    pub edit: Option<(Id, String)>,
     /// Where a chat goes once that is loaded: to one message, or to its end.
     pub seek: Option<(Id, Option<Id>)>,
     /// A message that was jumped to, and until when it is lit.
@@ -844,7 +842,6 @@ impl Default for App {
             code_later: false,
             asks: Vec::new(),
             dlg: None,
-            edit: None,
             seek: None,
             hit: None,
             hover: None,
@@ -1245,7 +1242,6 @@ impl App {
         self.newest(id);
         self.wide = false;
         self.menu = None;
-        self.edit = None;
         self.form = None;
         self.request = None;
         if let Some(c) = self.chats.get_mut(id) {

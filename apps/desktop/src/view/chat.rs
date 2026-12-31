@@ -471,7 +471,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
     let re = m.re.as_ref().and_then(|r| conv.msg(r));
     let to_me = !me && (a.names_me(chat, &m.text) || re.is_some_and(|r| &*r.who == ME));
     let name = |u: &str| room.as_ref().map_or_else(|| a.name(u), |r| a.name_in(u, r));
-    let editing = a.edit.as_ref().filter(|(i, _)| *i == m.id).map(|(_, t)| t);
+    let editing = conv.edit.as_ref().filter(|(i, _)| *i == m.id).map(|(_, t)| t);
     let person = |u: &Id| {
         let (u, r) = (u.clone(), room.clone());
         move |a: &mut App, c: &mut Cx| open_person(a, c, &u, r.as_ref(), Open::default())
@@ -720,7 +720,8 @@ fn edit_box(a: &App, text: &str, chat: &Id) -> El<App> {
                 .field(|f| f.ink = marks)
                 .menu(move |a, c| box_menu(a, c, "edit", &t2))
                 .on(On::Input, |a, c| {
-                    if let Some((_, t)) = &mut a.edit {
+                    let chat = a.cur.clone();
+                    if let Some((_, t)) = &mut a.chat_mut(&chat).edit {
                         t.clone_from(&c.text);
                     }
                 })
@@ -1154,7 +1155,7 @@ pub fn chat(a: &App) -> El<App> {
             let near = c.scroll.y <= warble_ui::ui::NEAR;
             a.far = if near { 0 } else { a.far.max(1) };
             // Everything that is loaded costs time with every letter that someone types.
-            if near && c.scroll.x > FULL && a.edit.is_none() && a.chat(&c3).is_some_and(|c| !c.later) {
+            if near && c.scroll.x > FULL && a.chat(&c3).is_some_and(|c| !c.later && c.edit.is_none()) {
                 a.newest(&c3);
             }
         })
