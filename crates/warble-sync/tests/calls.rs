@@ -688,8 +688,7 @@ fn back_in_after_the_clock_was_set_back() {
 }
 
 /// Mallory is in the room but not in the call, and says all the time that someone is about to change the keys.
-#[test]
-fn nobody_keeps_someone_in_who_was_removed() {
+fn with_mallory(goes: impl Fn(&mut World)) {
     let mut w = World::new(5);
     w.start(0);
     w.run(100);
@@ -700,9 +699,7 @@ fn nobody_keeps_someone_in_who_was_removed() {
     w.run(10_000);
     w.agree(&[0, 1, 2, 3]);
     let mallory = w.pcs[4].device;
-    let id = w.pcs[3].id;
-    w.list.members.remove(&id);
-    for n in 0..10u64 {
+    for n in 0..11u64 {
         for i in 0..3 {
             let mut c = w.calls[i].take().unwrap();
             for count in 0..12 {
@@ -712,9 +709,25 @@ fn nobody_keeps_someone_in_who_was_removed() {
             }
             w.calls[i] = Some(c);
         }
+        if n == 0 {
+            goes(&mut w);
+        }
         w.run(200);
     }
     w.agree(&[0, 1, 2]);
+}
+
+#[test]
+fn nobody_keeps_someone_in_who_was_removed() {
+    with_mallory(|w| {
+        let id = w.pcs[3].id;
+        w.list.members.remove(&id);
+    });
+}
+
+#[test]
+fn nobody_keeps_someone_in_who_said_goodbye() {
+    with_mallory(|w| w.leave(3));
 }
 
 /// To someone who has no keys yet, a voice is only noise that keeps the keys from getting there.

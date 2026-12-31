@@ -965,8 +965,9 @@ impl Call {
         // The one who came first does it, then the next.
         let turn = self.order.iter().filter(|d| !remove.contains(d)).position(|d| *d == me).unwrap_or(0) as i64;
         let count = self.group.as_ref().map_or(0, Group::count);
-        // Anyone in the room can say that a change is on its way, so that puts off a removal from the room by a moment only.
-        let must = remove.iter().any(|d| cx.list.device(d).is_none());
+        // Anyone in the room can say that a change is on its way, so that puts off a removal from the room by a moment only,
+        // or the end of a goodbye. Until then, that device could still listen.
+        let must = remove.iter().any(|d| cx.list.device(d).is_none() || self.is_leaving(d));
         let others_turn = self.soon.iter().filter(|s| s.count == count + 1).any(|s| {
             let short = if self.slow.is_empty() { TURN } else { SLOW + 2 * s.takes.min(SLOW) };
             cx.now < if must { s.until.min(s.at + short) } else { s.until }

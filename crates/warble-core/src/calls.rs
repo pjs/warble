@@ -904,7 +904,7 @@ impl Node {
     /// Whether a device tells that it is in this call.
     fn says_in(&self, room: &Hash, d: &Hash, call: &Hash) -> bool {
         let beat = self.places.get(room).and_then(|p| p.beats.get(d));
-        beat.is_some_and(|(b, _)| b.voice.as_ref().is_some_and(|v| v.call == *call))
+        beat.is_some_and(|(b, t)| t.elapsed() < STALE && b.voice.as_ref().is_some_and(|v| v.call == *call))
     }
 
     // ---- which way ----
