@@ -28,11 +28,11 @@ use warble_crypto::hybrid::{Key, Public, Signature};
 use warble_crypto::pair::{self, Side};
 use warble_crypto::{Hash, pack, unpack};
 
-use crate::door::{self, Door, Talk, To, Ways};
+use crate::door::{self, Door, Lead, Talk, To, Ways};
 use crate::names::{self, Names, Pair};
 use crate::relay::{Pins, RelaySpec};
 use crate::{
-    DOOR, Error, LINK, MESSAGE, Result, VERSION, exporter, failed, is_quantum_safe, lan, read_frame, write_frame,
+    DOOR, Error, LINK, MESSAGE, Result, Ties, VERSION, exporter, failed, is_quantum_safe, lan, read_frame, write_frame,
 };
 
 /// A device to keep a link to.
@@ -43,6 +43,8 @@ pub struct Peer {
     pub address: [u8; 32],
     /// Whether to look for it. Without this it only gets in when it comes by itself.
     pub dial: bool,
+    /// What the two leave records for each other in the DHT under, next to the address keys.
+    pub ties: Ties,
 }
 
 pub struct Options {
@@ -152,6 +154,8 @@ pub struct Former {
     pub address: [u8; 32],
     /// The device itself, if it was another one.
     pub device: Option<(Hash, Arc<Key>)>,
+    /// What it shared then with the one that is called.
+    pub ties: Ties,
 }
 
 /// Under which key this device made or took a call.
@@ -603,6 +607,10 @@ struct Outer {
 }
 
 impl State {
+    fn ties(&self) -> HashMap<[u8; 32], Ties> {
+        self.peers.values().filter(|p| p.dial).map(|p| (p.address, p.ties)).collect()
+    }
+
     /// Whether someone was removed and knows it. If they saw every time that this device is online, they would learn
     /// when that is.
     fn has_heard(&self, address: &[u8; 32]) -> bool {
@@ -855,8 +863,9 @@ impl Net {
         }
         s.callers = callers;
         s.peers = new;
+        let ties = s.ties();
         drop(s);
-        self.0.names.wake();
+        self.0.names.set_ties(ties);
         self.0.known.send_replace(known);
     }
 
@@ -874,6 +883,13 @@ impl Net {
                 (a, (f, n))
             })
             .collect();
+        let mut ties: HashMap<[u8; 32], HashMap<_, _>> = HashMap::new();
+        for (a, (f, _)) in &s.former {
+            ties.entry(f.address).or_default().insert(*a, f.ties);
+        }
+        for (f, names) in s.former.values() {
+            names.set_ties(ties[&f.address].clone());
+        }
     }
 
     /// The addresses that this device has for itself, without those that only others see.
@@ -984,7 +1000,10 @@ impl Net {
 
     /// Whether a relay that is for everyone lets devices in. It is asked under a name that is used only for this.
     pub async fn answers(&self, relay: RelaySpec) -> bool {
-        let Ok(door) = self.open_door(warble_crypto::random(), &[relay], false, false).await else { return false };
+        let Ok(door) = self.open_door(warble_crypto::random(), warble_crypto::random(), &[relay], false, false).await
+        else {
+            return false;
+        };
         let mut works = false;
         for _ in 0..40 {
             works = door.is_at_relay();
@@ -1024,15 +1043,23 @@ impl Net {
     }
 
     /// Opens a door that strangers can find with its key. It shows no IP address unless `direct`.
-    pub async fn open_door(&self, secret: [u8; 32], relays: &[RelaySpec], public: bool, direct: bool) -> Result<Door> {
-        Door::open(secret, &self.ways(relays, public), direct, self.0.events.clone()).await
+    /// The word is that of the [`Lead`] to it.
+    pub async fn open_door(
+        &self,
+        secret: [u8; 32],
+        word: [u8; 32],
+        relays: &[RelaySpec],
+        public: bool,
+        direct: bool,
+    ) -> Result<Door> {
+        Door::open(secret, word, &self.ways(relays, public), direct, self.0.events.clone()).await
     }
 
     /// Knocks at a door, without saying who this is. Whoever comes `again` takes a moment more, which helps behind routers
     /// that change the port.
     pub async fn knock(
         &self,
-        door: [u8; 32],
+        door: &Lead,
         at: &Here,
         public: bool,
         direct: bool,
@@ -1042,14 +1069,14 @@ impl Net {
         door::knock(door, at, &self.ways(&at.relays, public), direct, again, wait).await
     }
 
-    /// Knocks at the front door of a member who doesn't know this device yet. If the address key of an old device that
-    /// they do know is still there, it helps to find them and to be let through a relay.
+    /// Knocks at the front door of a member who doesn't know this device yet. If what an old device that they do know found
+    /// others by is still there, it helps to find them and to be let through a relay.
     pub async fn knock_again(
         &self,
         member: [u8; 32],
         at: &Here,
         public: bool,
-        old: Option<[u8; 32]>,
+        old: Option<([u8; 32], Ties)>,
         wait: Duration,
     ) -> Result<Talk> {
         door::knock_as(old, member, at, &self.ways(&at.relays, public), true, wait).await
@@ -1614,7 +1641,8 @@ mod tests {
         let secret: [u8; 32] = warble_crypto::random();
         let key = Key::from_seed(&warble_crypto::hybrid::Seed::new());
         let device = Hash(warble_crypto::random());
-        let peer = Peer { device, key: key.public().clone(), address: crate::address_of(&secret), dial: true };
+        let ties = crate::Finder::new(&secret, b"").ties(&device, b"", None, false);
+        let peer = Peer { device, key: key.public().clone(), address: crate::address_of(&secret), dial: true, ties };
         let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
         Dev { net, inc, peer }
     }
@@ -1701,7 +1729,8 @@ mod tests {
         let at = Here { direct: vec![], relays: specs };
         let wait = Duration::from_secs(10);
         let to = a.peer.address;
-        let come = |old| new.net.knock_again(to, &at, false, old, wait);
+        let ties = a.peer.ties;
+        let come = |old: Option<[u8; 32]>| new.net.knock_again(to, &at, false, old.map(|o| (o, ties)), wait);
         let mut t = come(Some(old)).await.expect("they are let in");
         t.say(b"it's me again").await.unwrap();
         a.next(|e| matches!(e, Event::Knock(_)).then_some(())).await;
@@ -1749,7 +1778,10 @@ mod tests {
             }
         });
         let a = dev().await;
-        let r = a.net.knock(door, &here, false, true, false, Duration::from_secs(10)).await;
+        let r = a
+            .net
+            .knock(&Lead { door, word: warble_crypto::random() }, &here, false, true, false, Duration::from_secs(10))
+            .await;
         assert!(matches!(r, Err(Error::Version)));
         task.abort();
     }
@@ -1783,7 +1815,7 @@ mod tests {
         a.net.hint(&b.peer.device, Here { direct: vec![], relays: specs });
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(a.net.links().is_empty() && b.net.links().is_empty());
-        a.net.set_former(&HashMap::from([(b.peer.device, Former { address: old, device: None })]));
+        a.net.set_former(&HashMap::from([(b.peer.device, Former { address: old, device: None, ties: b.peer.ties })]));
         let (la, lb) = (a.link().await, b.link().await);
         assert!(la.is_former() && la.device() == b.peer.device && lb.device() == a.peer.device);
         // Once they have heard of the new one, they use that.
@@ -1802,10 +1834,11 @@ mod tests {
         let secret: [u8; 32] = warble_crypto::random();
         let key = Arc::new(Key::from_seed(&warble_crypto::hybrid::Seed::new()));
         let device = Hash(warble_crypto::random());
-        let was = Peer { device, key: key.public().clone(), address: crate::address_of(&secret), dial: true };
+        let (ties, address) = (a.peer.ties, crate::address_of(&secret));
+        let was = Peer { device, key: key.public().clone(), address, dial: true, ties };
         b.net.set_peers(vec![was.clone()]);
         a.net.set_peers(vec![b.peer.clone()]);
-        let former = Former { address: secret, device: Some((device, key)) };
+        let former = Former { address: secret, device: Some((device, key)), ties: b.peer.ties };
         a.net.set_former(&HashMap::from([(b.peer.device, former)]));
         let direct = vec![([127, 0, 0, 1], b.net.port()).into()];
         a.net.hint(&b.peer.device, Here { direct, relays: vec![] });

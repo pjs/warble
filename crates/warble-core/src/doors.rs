@@ -19,7 +19,7 @@ use warble_crypto::hybrid::{Signature, Single, Use, check_single};
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::pair::{self, Linking as Pairing, Side};
 use warble_crypto::{Hash, pack, random, seal, unpack};
-use warble_net::{Door, Here, Net, Talk};
+use warble_net::{Door, Here, Lead, Net, Talk, Ties};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
 use warble_sync::log::{Contact, Moment, Named, Profile, What};
 use warble_sync::members::{
@@ -287,6 +287,12 @@ enum For {
     Code,
 }
 
+/// What a door is opened with: the secret half of its key, and the word of the [`warble_net::Lead`] to it.
+struct Opens {
+    secret: [u8; 32],
+    word: [u8; 32],
+}
+
 struct Code {
     secret: LinkSecret,
     /// What to type, for a bot's code.
@@ -403,7 +409,7 @@ impl Node {
 
     fn set_doors(&mut self) -> Res {
         self.doors.looked = Some(Instant::now());
-        let mut want: HashMap<[u8; 32], (For, [u8; 32], Option<Hash>, bool)> = HashMap::new();
+        let mut want: HashMap<[u8; 32], (For, Opens, Option<Hash>, bool)> = HashMap::new();
         let (mut invites, mut spent) = (vec![], vec![]);
         for (name, k) in self.store.all::<Keys>("invite ")? {
             let live =
@@ -439,37 +445,39 @@ impl Node {
             // Only the inviter's own door shows where it is.
             let direct = i.by == self.me.id && i.off.is_none();
             let id = i.card.id();
+            let word = RoomLink::word(&id, &answer_print(&i.card.answer));
             if !i.is_spent() || self.is_awaited(&k.room, &id) {
                 self.doors.worked.insert(id, None);
-                invites.push((k, direct));
+                invites.push((k, direct, word));
                 continue;
             }
             // Whoever used it may not have the answer yet.
             let since = self.doors.worked.get_mut(&id).map(|t| *t.get_or_insert_with(Instant::now));
             if since.is_some_and(|t| t.elapsed() < LATE) {
-                invites.push((k, direct));
+                invites.push((k, direct, word));
             } else {
-                spent.push((i.made, k, direct));
+                spent.push((i.made, (k, direct, word)));
             }
         }
         // Each door costs a connection of its own, all the time. The last few still say that their invite is spent.
         spent.sort_by_key(|(made, ..)| std::cmp::Reverse(*made));
-        invites.extend(spent.into_iter().take(SPENT).map(|(_, k, direct)| (k, direct)));
-        for (k, direct) in invites {
+        invites.extend(spent.into_iter().take(SPENT).map(|(_, i)| i));
+        for (k, direct, word) in invites {
             for c in k.contacts.iter().filter(|c| c.device == self.me.device) {
                 if let Some(secret) = self.store.get::<[u8; 32]>(&format!("spare {}", hex(&c.address)))? {
-                    want.insert(c.address, (For::Invite, secret, Some(k.room), direct));
+                    want.insert(c.address, (For::Invite, Opens { secret, word }, Some(k.room), direct));
                 }
             }
         }
         if self.account.bot.is_none()
             && let Some(secret) = self.keeps.get::<[u8; 32]>("link")
         {
-            want.insert(warble_net::address_of(&secret), (For::Person, secret, None, false));
+            let opens = Opens { secret, word: DmLink::word(&self.me.id) };
+            want.insert(warble_net::address_of(&secret), (For::Person, opens, None, false));
         }
         if let Some(c) = &self.doors.code {
-            let secret = c.secret.address();
-            want.insert(warble_net::address_of(&secret), (For::Code, secret, None, true));
+            let opens = Opens { secret: c.secret.address(), word: c.secret.word() };
+            want.insert(warble_net::address_of(&opens.secret), (For::Code, opens, None, true));
         }
         for a in self.doors.open.keys().copied().collect::<Vec<_>>() {
             // One for which something else counts by now is opened again.
@@ -478,9 +486,9 @@ impl Node {
                 tokio::spawn(d.close());
             }
         }
-        for (a, (what, secret, room, direct)) in want {
+        for (a, (what, opens, room, direct)) in want {
             if !self.doors.open.contains_key(&a) && self.doors.opening.insert(a) {
-                self.open_door(a, what, secret, room, direct);
+                self.open_door(a, what, opens, room, direct);
             }
         }
         Ok(())
@@ -501,7 +509,7 @@ impl Node {
         room.map_or((String::new(), self.outside, direct), |r| (set(r), self.may_use_public(&r), direct))
     }
 
-    fn open_door(&self, address: [u8; 32], what: For, secret: [u8; 32], room: Option<Hash>, direct: bool) {
+    fn open_door(&self, address: [u8; 32], what: For, opens: Opens, room: Option<Hash>, direct: bool) {
         let rules = self.rules(room, direct);
         let (relays, public) = (room.map_or(vec![], |r| self.relays_for_strangers(&r)), rules.1);
         let (net, jobs) = (self.net.clone(), self.jobs.clone());
@@ -509,7 +517,7 @@ impl Node {
             // Where a room allows no relay, the door has to say where it is, or nobody could come. Whoever makes a link is
             // told so. It never does that because a relay can't be reached: the network may only not be up yet.
             let hides = !direct && (public || !relays.is_empty());
-            let r = net.open_door(secret, &relays, public, !hides).await;
+            let r = net.open_door(opens.secret, opens.word, &relays, public, !hides).await;
             if let Ok(d) = &r
                 && hides
             {
@@ -1397,7 +1405,7 @@ impl Node {
         };
         self.doors.back = Some((Instant::now(), n));
         let cards: Vec<DeviceCard> = self.store.get("lost cards").ok().flatten().unwrap_or_default();
-        let old = self.old_addresses();
+        let old = self.old_traces();
         for c in cards {
             let (d, me) = (c.id(), self.me.device);
             if d == me {
@@ -1409,7 +1417,9 @@ impl Node {
                 continue;
             }
             let here = self.store.get::<Here>(&format!("at {}", d.hex())).ok().flatten().unwrap_or_default();
-            let (net, jobs, rooms, old) = (self.net.clone(), self.jobs.clone(), rooms.clone(), old.clone());
+            let (net, jobs, rooms) = (self.net.clone(), self.jobs.clone(), rooms.clone());
+            // It may have the tag of the old device or not.
+            let old: Vec<_> = old.iter().map(|t| (t.address, t.finder.ties(&d, &c.inbox, None, false))).collect();
             let public = self.outside;
             self.doors.talks.spawn(async move {
                 // Nobody can say which of the old devices this member knows. Without any, only a direct way works.
@@ -1453,7 +1463,7 @@ impl Node {
     /// may still turn up who says that this device was let in by nobody who could.
     pub fn forget_ways_back(&self) -> Res {
         if self.store.get::<i64>(ALL_BACK)?.is_some_and(|at| clock() - at > KEEPS) && self.lost_rooms()?.is_empty() {
-            self.forget_old_addresses()?;
+            self.forget_old_traces()?;
             self.store.unset(ALL_BACK)?;
         }
         Ok(())
@@ -1837,12 +1847,12 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
     let known = not || jobs.ask(|n| n.doors.waits).await?;
     let mut tries = JoinSet::new();
     let began = tokio::time::Instant::now();
-    for (i, door) in l.doors.iter().copied().enumerate() {
+    for (i, door) in l.leads().into_iter().enumerate() {
         let (net, answer) = (net.clone(), l.answer);
         // Only the inviter's door says where it is. The others are behind the same relays.
         let at = if i == 0 { l.here.clone() } else { Here { direct: vec![], relays: l.here.relays.clone() } };
         tries.spawn(async move {
-            let mut t = net.knock(door, &at, public, true, again, TURN).await?;
+            let mut t = net.knock(&door, &at, public, true, again, TURN).await?;
             say(&mut t, &Knock::Invite(id)).await?;
             let g: Greeting = hear(&mut t, SMALL, TURN).await?;
             let Greeting::Room { state, key, proof } = g else { return Err(Fail::from("they don't know the invite")) };
@@ -1993,7 +2003,7 @@ async fn go_in(net: &Net, jobs: &Jobs, l: &RoomLink, public: bool, again: bool, 
 
 /// Brings a message request to someone's door. Gives whether they said yes.
 async fn knock_on(net: &Net, jobs: &Jobs, l: &DmLink, public: bool) -> Res<bool> {
-    let mut t = net.knock(l.door, &l.here, public, !public || !l.here.direct.is_empty(), false, TURN).await?;
+    let mut t = net.knock(&l.lead(), &l.here, public, !public || !l.here.direct.is_empty(), false, TURN).await?;
     say(&mut t, &Knock::Person).await?;
     let p: Prove = hear(&mut t, SMALL, TURN).await?;
     if p.person.id() != l.who || !p.check(&t) {
@@ -2042,7 +2052,7 @@ async fn come_back(
     here: Here,
     rooms: Vec<Hash>,
     public: bool,
-    old: Option<[u8; 32]>,
+    old: Option<([u8; 32], Ties)>,
 ) -> Res {
     let mut t = net.knock_again(member, &here, public, old, TURN).await?;
     let exporter = t.exporter;
@@ -2215,10 +2225,10 @@ impl Found {
 }
 
 async fn meet_at(secret: &LinkSecret, outside: bool, patience: Duration) -> Res<Talk> {
-    let door = warble_net::address_of(&secret.address());
+    let door = Lead { door: warble_net::address_of(&secret.address()), word: secret.word() };
     let until = Instant::now() + patience;
     loop {
-        match warble_net::knock_early(door, outside, TURN).await {
+        match warble_net::knock_early(&door, outside, TURN).await {
             Ok(mut t) => {
                 say(&mut t, &Knock::Code).await?;
                 return Ok(t);
@@ -2301,7 +2311,7 @@ mod tests {
     /// Asks to come in as `who`, with a proof by `key`.
     async fn ask(l: &RoomLink, who: &Someone, key: &Key, known: Vec<Hash>) -> Res<Reply> {
         let id = RoomLink::id(&l.secret);
-        let mut t = warble_net::knock_early(l.doors[0], false, TURN).await?;
+        let mut t = warble_net::knock_early(&l.leads()[0], false, TURN).await?;
         say(&mut t, &Knock::Invite(id)).await?;
         let Greeting::Room { .. } = hear(&mut t, SMALL, TURN).await? else { return Err("no room".into()) };
         let made = clock();
