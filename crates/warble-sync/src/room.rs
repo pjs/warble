@@ -277,6 +277,8 @@ struct Peer {
     summed: Option<(Hash, Hash, Vec<Hash>)>,
     /// They have other messages than this device, and haven't been asked which ones yet.
     other: Option<Hash>,
+    /// When they were last asked.
+    compared: i64,
     /// They have others, but none that this device wants: a hash of theirs, and one of those that are here.
     fine: Option<(Hash, Hash)>,
     /// The next one has to say everything, and that nothing they sent before is known here.
@@ -386,6 +388,8 @@ const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
 /// Stands before the links in a hello if they are only those that changed.
 const CHANGED: Hash = Hash::ZERO;
+/// Nobody has more of them.
+const LINKS: usize = 5000;
 /// Asks for the last messages of everyone even if they are the same there.
 const ANY: Hash = Hash::ZERO;
 /// Up to so many devices, a room is small enough that everyone tells everyone everything at once.
@@ -1257,6 +1261,7 @@ impl Room {
             had: vec![],
             summed: None,
             other: None,
+            compared: 0,
             fine: None,
             anew: false,
             notes: HashMap::new(),
@@ -1423,6 +1428,9 @@ impl Room {
                     links.insert(d);
                 }
             }
+            if links.len() > LINKS {
+                return None;
+            }
             h.links.extend(links);
         }
         h.line.truncate(LINE);
@@ -1484,7 +1492,9 @@ impl Room {
         }
         self.comparing = None;
         let here = self.peers.iter().filter(|(_, p)| p.other.is_some());
-        let Some(d) = here.min_by_key(|(d, p)| (p.lag(cx.tick), **d)).map(|(d, _)| *d) else { return Ok(()) };
+        // Whoever says something new all the time and never answers doesn't keep the others from being asked.
+        let turn = |(d, p): &(&Hash, &Peer)| (p.compared, p.lag(cx.tick), **d);
+        let Some(d) = here.min_by_key(turn).map(|(d, _)| *d) else { return Ok(()) };
         let mine = sum(&self.tops());
         let p = self.peers.get_mut(&d).expect("they are here");
         let other = p.other.take();
@@ -1492,6 +1502,7 @@ impl Room {
             return self.compare(cx);
         }
         let mine = if other == Some(ANY) { ANY } else { mine };
+        p.compared = cx.tick;
         self.comparing = Some(cx.tick + 1000 + 3 * p.lag(cx.tick));
         self.send_history(d, &History::Which(mine))
     }
@@ -1697,8 +1708,14 @@ impl Room {
         // asks for it, once.
         if !knows_more {
             p.lacking = None;
-        } else if h.first || p.hello.as_ref().is_none_or(|old| old.heads != h.heads) {
-            p.lacking = Some(cx.tick + 2000 + 3 * p.lag(cx.tick));
+        } else {
+            let soon = cx.tick + 2000 + 3 * p.lag(cx.tick);
+            if h.first {
+                p.lacking = Some(soon);
+            } else if p.hello.as_ref().is_none_or(|old| old.heads != h.heads) {
+                // Someone who changes something all the time doesn't put this off.
+                p.lacking.get_or_insert(soon);
+            }
         }
         let came = h.line.first().filter(|e| p.epoch != Some(**e)).copied();
         p.epoch = h.line.first().copied();

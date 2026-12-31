@@ -2576,3 +2576,38 @@ fn what_got_lost_in_a_big_room_comes_back() {
         }
     }
 }
+
+/// A member whose app says all the time that it has other messages, and never which ones, doesn't keep anyone from getting
+/// theirs from the others.
+#[test]
+fn nobody_keeps_the_others_from_being_asked() {
+    let names: Vec<&'static str> = (0..18).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names);
+    for i in 0..18 {
+        w.say(i, &format!("I am {i}"));
+        w.run(50);
+    }
+    w.run(20_000);
+    let away = 17;
+    for i in 0..17 {
+        w.cut(away, i);
+    }
+    w.run(2000);
+    w.say(3, "while away");
+    w.run(1000);
+    // The one who would be asked first, as the lowest name among equals.
+    let bad = (0..17).filter(|i| *i != 3).min_by_key(|i| w.pcs[*i].me.device).unwrap();
+    for i in 0..17 {
+        w.connect(away, i);
+    }
+    for n in 0..200u8 {
+        // Each time something else, and no answer to any question.
+        w.wire.retain(|m| (m.1, m.2) != (away, bad) || !matches!(m.3, Msg::History { .. }));
+        let (r, to) = (w.pcs[bad].room.as_ref().unwrap(), w.pcs[away].me.device);
+        let sum = (4u8, Hash::of("something else", &[&[n]]));
+        let bytes = warble_crypto::seal::seal(&r.secret("warble history").unwrap(), &to.0, &warble_crypto::pack(&sum));
+        w.wire.push_front((w.now, bad, away, Msg::History { epoch: r.epoch().unwrap(), bytes }));
+        w.run(20);
+    }
+    assert!(w.texts(away).contains(&"while away".into()));
+}
