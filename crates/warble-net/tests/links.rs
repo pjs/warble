@@ -22,7 +22,7 @@ async fn dev() -> Dev {
     let key = Key::from_seed(&Seed::new());
     let device = Hash(random());
     let address = *iroh::SecretKey::from_bytes(&secret).public().as_bytes();
-    let peer = Peer { device, key: key.public().clone(), address, dial: true };
+    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true };
     let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
     Dev { net, inc, peer }
 }
