@@ -141,13 +141,15 @@ async fn serve(
     mut orders: mpsc::UnboundedReceiver<Order>,
     on: &std::sync::atomic::AtomicBool,
 ) -> ashpd::Result<()> {
+    // The line that ashpd keeps for everybody would stop working with this thread, so this one has its own.
+    let line = ashpd::zbus::Connection::session().await?;
     // A program that isn't in a sandbox says who it is, so that the desktop can remember what was allowed.
     if let Ok(id) = ashpd::AppID::try_from(app_id())
-        && let Err(e) = ashpd::register_host_app(id).await
+        && let Err(e) = ashpd::register_host_app_with_connection(line.clone(), id).await
     {
         log::debug!("the desktop doesn't take the app's name: {e}");
     }
-    let portal = GlobalShortcuts::new().await?;
+    let portal = GlobalShortcuts::with_connection(line).await?;
     if portal.version() == 0 {
         return Err(ashpd::Error::PortalNotFound("org.freedesktop.portal.GlobalShortcuts".try_into()?));
     }

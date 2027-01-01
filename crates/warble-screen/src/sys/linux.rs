@@ -79,6 +79,21 @@ impl Drop for Session {
     }
 }
 
+/// A line to the desktop for one share. The one that ashpd keeps for everybody only works as long as the thread that first
+/// used it, and after that nobody would get an answer.
+async fn line() -> ashpd::Result<ashpd::zbus::Connection> {
+    let line = ashpd::zbus::Connection::session().await?;
+    // A program that isn't in a sandbox says who it is, so that the desktop can name it.
+    let dev = option_env!("WARBLE_CHANNEL").is_some_and(|c| c.eq_ignore_ascii_case("dev"));
+    let id = if dev { "io.github.pjs.warble.dev" } else { "io.github.pjs.warble" };
+    if let Ok(id) = ashpd::AppID::try_from(id)
+        && let Err(e) = ashpd::register_host_app_with_connection(line.clone(), id).await
+    {
+        tracing::debug!("the desktop doesn't take the app's name: {e}");
+    }
+    Ok(line)
+}
+
 /// Asks the desktop to let the person pick something. It answers when they have.
 fn pick(cursor: bool, slot: Arc<Slot>) -> Res<Picked> {
     let (tx, rx) = mpsc::channel();
@@ -92,7 +107,7 @@ fn pick(cursor: bool, slot: Arc<Slot>) -> Res<Picked> {
             };
             rt.block_on(async {
                 let ask = async {
-                    let p = Screencast::new().await?;
+                    let p = Screencast::with_connection(line().await?).await?;
                     let session = p.create_session(Default::default()).await?;
                     let modes = p.available_cursor_modes().await.unwrap_or(CursorMode::HIDDEN);
                     let cursor = if cursor && modes.contains(CursorMode::EMBEDDED) {
