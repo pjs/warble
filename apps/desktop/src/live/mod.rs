@@ -250,6 +250,8 @@ pub struct Live {
     rejoin: Option<(Id, Id)>,
     /// Until the start has gone well.
     tries: Option<Tries>,
+    /// It has run long enough for a newer version to come, if there is one.
+    settled: bool,
     minute: i64,
     focused: HashSet<String>,
     tube: Option<tube::Playing>,
@@ -370,6 +372,7 @@ impl App {
             commanded: false,
             rejoin,
             tries: Some(tries),
+            settled: false,
             minute: 0,
             focused: HashSet::new(),
             tube: None,
@@ -563,6 +566,9 @@ impl Live {
             && let Some(t) = self.tries.take()
         {
             t.done();
+        }
+        if a.now > 300.0 && !std::mem::replace(&mut self.settled, true) {
+            crate::start::settled(&self.dir);
         }
         let minute = a.clock / 60_000;
         if minute != self.minute {

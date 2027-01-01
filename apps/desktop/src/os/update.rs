@@ -43,6 +43,8 @@ const AGAIN: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(10 * 60);
 /// How long nothing may come, and how long a small file may take.
 const SILENT: Duration = Duration::from_secs(60);
+/// The same while someone waits for Warble to start.
+const HURRY: Duration = Duration::from_secs(5);
 /// How often a download goes on without getting anywhere, and the pause before that.
 const STUCK: u32 = 3;
 const BREATH: Duration = Duration::from_secs(2);
@@ -186,6 +188,41 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
         return false;
     }
     book.try_ready(when::now()).is_some_and(|l| install(dir, &mut book, &l, args).is_ok()) && finish(true)
+}
+
+/// Looks for a newer version at once, and installs it. This is for when this one doesn't get far enough to do that in the
+/// background, so that a broken version can always be replaced. `any` also takes one that can't open data of this version.
+/// `comes` runs when there is one, until it is here. Returns whether one is being installed, and then this program has to
+/// end. It is an error if nobody could be asked.
+pub fn mend<T>(dir: &Path, args: &[String], any: bool, comes: impl FnOnce() -> T) -> Res<bool> {
+    if !can() {
+        return Ok(false);
+    }
+    log::info!("Warble looks for a newer version before anything else");
+    let look = || -> Res<bool> {
+        let mut book = open(dir)?;
+        if any {
+            // A newer one has written the data, so the newest is what opens it.
+            book.is_on(super::system(), u32::MAX, &format!("releases.{}.json", kind()));
+        }
+        let fits = |l: &List| any || l.keeps(LAYOUT) != Some(false);
+        let found = book.check(&Net::new(HURRY, true, Arc::default())?, when::now())?;
+        if let Some(f) = found.filter(|f| fits(&f.list))
+            && book.is_better(&f)
+        {
+            let _shown = comes();
+            // Warble opens as usual after about a minute in which nothing comes.
+            let web = Net::new(SILENT / 3, true, Arc::default())?;
+            if fetch(dir, &f, web, book.ready().as_ref()) == Ok(true) {
+                book.set_ready(&f.list);
+            }
+        }
+        if !book.ready().is_some_and(|l| fits(&l)) {
+            return Ok(false);
+        }
+        Ok(book.try_ready(when::now()).is_some_and(|l| install(dir, &mut book, &l, args).is_ok()))
+    };
+    Ok(look().inspect_err(|e| log::info!("no newer version was found: {e}"))? && finish(true))
 }
 
 /// Puts the new version in the place of this one and starts it. This comes last, when nothing of this one is needed any
@@ -387,6 +424,10 @@ impl Work {
             Ok(Some(_)) => {}
             Ok(None) => self.now.newer = None,
             Err(e) => log::info!("no update was found: {e}"),
+        }
+        if !self.now.failed && self.now.stop.is_none() {
+            // Even if this version breaks now, the next one is found.
+            crate::start::settled(&self.dir);
         }
         self.tell_friends();
         self.asked = false;

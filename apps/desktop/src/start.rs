@@ -33,7 +33,7 @@ enum Want {
     Quit,
     /// Shows what another Warble has to say or ask before it has a window.
     #[cfg(not(windows))]
-    Ask(String, bool),
+    Ask(String, Option<String>),
     /// An update was cut off, and there is no Warble in its place.
     #[cfg(windows)]
     PutBack(String),
@@ -82,7 +82,10 @@ fn read(args: &[String]) -> Want {
             }
             "quit" => return Want::Quit,
             #[cfg(not(windows))]
-            "--say" | "--ask" => return Want::Ask(args.next().unwrap_or_default().to_owned(), a == "--ask"),
+            "--say" | "--ask" | "--offer" => {
+                let (text, yes) = (args.next().unwrap_or_default().to_owned(), args.next().map(str::to_owned));
+                return Want::Ask(text, if a == "--offer" { yes } else { (a == "--ask").then(|| t!("Yes")) });
+            }
             #[cfg(windows)]
             os::rescue::PUT_BACK => return Want::PutBack(args.next().unwrap_or_default().to_owned()),
             // Everything after it belongs to it.
@@ -189,6 +192,103 @@ impl Tries {
     }
 }
 
+/// Counts starts that were not ended in order, and got neither as far as a look for updates that worked nor ran for five
+/// minutes. After two of them,
+/// this version may be one that always breaks, and only a newer one helps.
+const UNSETTLED: &str = "unsettled";
+
+fn unsettled(dir: &Path) -> u32 {
+    let file = dir.join(UNSETTLED);
+    let n = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(0);
+    let _ = std::fs::write(file, n.saturating_add(1).to_string());
+    n
+}
+
+/// This version can be replaced, or nothing is wrong with it.
+pub fn settled(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(UNSETTLED));
+}
+
+/// Says that a newer version is being downloaded, for as long as this is there.
+struct Comes(#[cfg(not(windows))] Option<std::process::Child>);
+
+impl Comes {
+    fn show() -> Self {
+        let text = t!("Warble didn’t open properly the last time. A newer version is on its way, and opens by itself.");
+        #[cfg(not(windows))]
+        return Self(os::ask::begin(&text));
+        #[cfg(windows)]
+        {
+            std::thread::spawn(move || {
+                rfd::MessageDialog::new().set_title(os::NAME).set_description(text).show();
+            });
+            Self()
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Comes {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.0 {
+            // That tells it to take its text off the screen and to end.
+            drop(c.stdin.take());
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Looks for a newer version first if the last starts came to nothing. Returns whether one is being installed.
+fn mend(dir: &Path, args: &[String]) -> bool {
+    let n = unsettled(dir);
+    if n < 2 || !os::update::can() {
+        return false;
+    }
+    // Whoever switched updates off is asked, but not each time.
+    let on = Kept::load(dir).prefs.updates;
+    if !on
+        && (n % 2 == 1
+            || !agrees(&t!(
+                "Warble didn’t open properly the last times. Look for a newer version? That shows your IP address to GitHub."
+            )))
+    {
+        return false;
+    }
+    os::update::mend(dir, args, false, Comes::show).unwrap_or(false)
+}
+
+/// Says why Warble can't start, and offers to look for a version that can. Returns whether one is being installed.
+fn stuck(dir: &Path, args: &[String], text: &str, any: bool) -> bool {
+    if !os::update::can() {
+        say(text);
+        return false;
+    }
+    let look = t!("Look for an update");
+    #[cfg(not(windows))]
+    let yes = os::ask::offer(text, &look);
+    #[cfg(windows)]
+    let yes: Option<bool> = None;
+    let yes = yes.unwrap_or_else(|| {
+        eprintln!("{text}");
+        let all = rfd::MessageButtons::OkCancelCustom(look.clone(), t!("Close"));
+        let r = rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_buttons(all).show();
+        r == rfd::MessageDialogResult::Ok || r == rfd::MessageDialogResult::Custom(look)
+    });
+    if !yes {
+        return false;
+    }
+    let address = crate::view::settings::LATEST.trim_start_matches("https://");
+    match os::update::mend(dir, args, any, Comes::show) {
+        Ok(true) => {
+            started_anew(dir);
+            return true;
+        }
+        Ok(false) => say(&t!("There is no newer version yet. You can also look at {address}.", address = address)),
+        Err(_) => say(&t!("Warble couldn’t check for updates. You can also look at {address}.", address = address)),
+    }
+    false
+}
+
 fn say(text: &str) {
     #[cfg(not(windows))]
     if os::ask::ask(text, false).is_some() {
@@ -267,15 +367,6 @@ fn core(dir: &Path, config: impl Fn() -> Config) -> Result<(Core, Events), Optio
             log::info!("the old data is in {}", to.display());
             Core::start(config()).map_err(Some)
         }
-        Err(warble_core::Fail::Newer) => {
-            log::error!("the data here is from a newer version");
-            if agrees(&t!(
-                "Warble’s data on this computer is from a newer version of Warble, so this one can’t open it. Nothing is lost. Go to the page with the newest version?"
-            )) {
-                warble_ui::window::open_link("https://github.com/pjs/warble/releases");
-            }
-            Err(None)
-        }
         r => r.map_err(Some),
     }
 }
@@ -294,12 +385,12 @@ fn unopened(dir: &Path, e: &warble_core::Fail) -> String {
 }
 
 /// Gets the key of the database. When it is gone for good, nothing can open the old database, so it is put aside.
-fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+fn key(dir: &Path, args: &[String]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     match os::secret::key(dir) {
         Ok(k) => Some(k),
         Err(Fail::Shut(e)) => {
             log::error!("the password store doesn't open: {e}");
-            say(&if cfg!(target_os = "macos") {
+            let why = if cfg!(target_os = "macos") {
                 t!(
                     "Warble needs its key from the Keychain to open your messages. Open Warble again, enter your Mac’s password and choose Always Allow. Nothing is lost."
                 )
@@ -307,7 +398,8 @@ fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
                 t!(
                     "Warble can’t get its key from your system’s password store. Unlock the store, then open Warble again."
                 )
-            });
+            };
+            stuck(dir, args, &why, false);
             None
         }
         Err(Fail::Lost) => {
@@ -375,6 +467,12 @@ fn tell_first(dir: &Path, what: &str) -> i32 {
     i32::from(!ok)
 }
 
+/// Another version starts now, and what happened to this one says nothing about it.
+fn started_anew(dir: &Path) {
+    settled(dir);
+    Tries(dir.join("starting")).done();
+}
+
 /// Runs the app until it is quit.
 pub fn run(args: &[String]) -> i32 {
     let dir = os::data_dir();
@@ -431,6 +529,11 @@ pub fn run(args: &[String]) -> i32 {
     log::info!("{} {}{} on {}", os::NAME, crate::app::VERSION, crate::app::commit(), os::name());
     if os::update::at_start(&dir, args) {
         log::info!("an update is being installed");
+        started_anew(&dir);
+        return 0;
+    }
+    if mend(&dir, args) {
+        started_anew(&dir);
         return 0;
     }
     let ahead = warble_ui::window::Ahead::start();
@@ -463,7 +566,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     let done = loop {
         let was_handed = handed.is_some();
-        let Some(key) = handed.take().or_else(|| key(&dir)) else {
+        let Some(key) = handed.take().or_else(|| key(&dir, args)) else {
             tries.done();
             return 1;
         };
@@ -507,15 +610,15 @@ pub fn run(args: &[String]) -> i32 {
             log::error!("the core doesn't start: {e}");
             // Whoever opens Warble again while this is on the screen starts it anew.
             drop(one);
-            say(&unopened(&dir, &e));
-            return 1;
+            let begins = stuck(&dir, args, &unopened(&dir, &e), matches!(e, warble_core::Fail::Newer));
+            return i32::from(!begins);
         }
     };
     let Ok(exe) = std::env::current_exe() else { return 1 };
     os::links();
     let icon = image::load_from_memory(os::ICON).ok().map(|i| i.to_rgba8());
     let about = warble_ui::window::About { id: os::APP_ID, name: os::SCHEME, icon };
-    let to_end = core.clone();
+    let (to_end, place) = (core.clone(), dir.clone());
     #[cfg(windows)]
     os::end::watch(core.clone());
     let done = warble_ui::window::run(crate::sheet(), about, ahead, move |wake| {
@@ -525,6 +628,7 @@ pub fn run(args: &[String]) -> i32 {
         if !link.is_empty() {
             os::tell(&wake, os::News::Link(link));
         }
+        let dir = place;
         let system = System::start(wake.clone(), &dir);
         let mut a =
             App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake);
@@ -535,6 +639,7 @@ pub fn run(args: &[String]) -> i32 {
         Ok(mut app) => {
             let again = app.again;
             app.stop();
+            settled(&dir);
             os::update::finish(false);
             if again && let Some(exe) = os::login::exe() {
                 // It waits until this one is gone.
@@ -550,8 +655,9 @@ pub fn run(args: &[String]) -> i32 {
             // The database wants to be closed before the program ends, whatever happened to the windows.
             to_end.close();
             log::error!("{e}");
-            say(&t!("Warble can’t draw its window: {error}", error = e));
-            1
+            // The next one waits until this one is gone.
+            os::one::ending();
+            i32::from(!stuck(&dir, args, &t!("Warble can’t draw its window: {error}", error = e), false))
         }
     }
 }
@@ -630,8 +736,26 @@ mod tests {
         #[cfg(not(windows))]
         for (flag, question) in [("--say", false), ("--ask", true)] {
             let words = "Warble can’t start.";
-            assert_eq!(read(&[flag.to_owned(), words.to_owned()]), Want::Ask(words.into(), question));
+            assert_eq!(
+                read(&[flag.to_owned(), words.to_owned()]),
+                Want::Ask(words.into(), question.then(|| "Yes".into()))
+            );
         }
+        #[cfg(target_os = "linux")]
+        assert_eq!(read(&["--offer", "Why", "Look"].map(str::to_owned)), Want::Ask("Why".into(), Some("Look".into())));
+    }
+
+    #[test]
+    fn two_starts_that_came_to_nothing() {
+        let dir = std::env::temp_dir().join(format!("warble-unsettled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!([0; 3].map(|_| unsettled(&dir)), [0, 1, 2]);
+        settled(&dir);
+        assert_eq!(unsettled(&dir), 0);
+        std::fs::write(dir.join(UNSETTLED), "junk").unwrap();
+        assert_eq!(unsettled(&dir), 0);
+        assert!(!mend(&dir, &[]), "a copy that doesn't update itself never looks");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

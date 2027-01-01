@@ -7,7 +7,9 @@
 //! that, and takes its question away.
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+
+use crate::t;
 
 /// What the other Warble ends with. Anything else means that it couldn't show anything.
 const YES: i32 = 10;
@@ -15,10 +17,26 @@ const NO: i32 = 11;
 
 /// Shows a text, and gets a yes or no if it is a question. Returns nothing if that isn't possible.
 pub fn ask(text: &str, question: bool) -> Option<bool> {
-    let exe = std::env::current_exe().ok()?;
-    let what = if question { "--ask" } else { "--say" };
-    let mut other = Command::new(exe).args([what, text]).stdin(Stdio::piped()).spawn().ok()?;
-    // It closes together with this Warble, however that ends.
+    answer(&[if question { "--ask" } else { "--say" }, text])
+}
+
+/// Shows a text with a button for what can be done about it, and one that closes it.
+pub fn offer(text: &str, button: &str) -> Option<bool> {
+    answer(&["--offer", text, button])
+}
+
+/// Shows a text until this is ended.
+pub fn begin(text: &str) -> Option<Child> {
+    start(&["--say", text])
+}
+
+/// It closes together with this Warble, however that ends, or once what it gets from here does.
+fn start(args: &[&str]) -> Option<Child> {
+    Command::new(std::env::current_exe().ok()?).args(args).stdin(Stdio::piped()).spawn().ok()
+}
+
+fn answer(args: &[&str]) -> Option<bool> {
+    let mut other = start(args)?;
     let _here = other.stdin.take();
     match other.wait().ok()?.code()? {
         YES => Some(true),
@@ -33,6 +51,11 @@ fn when_alone(mut asker: impl Read + Send + 'static, then: impl FnOnce() + Send 
         let _ = std::io::copy(&mut asker, &mut std::io::sink());
         then();
     });
+}
+
+/// What the other button says.
+fn no(yes: &str) -> String {
+    if yes == t!("Yes") { t!("No") } else { t!("Close") }
 }
 
 pub use sys::show;
@@ -62,14 +85,13 @@ mod sys {
     }
 }
 
-    use super::{NO, YES, when_alone};
-    use crate::t;
+    use super::{NO, YES, no, when_alone};
 
     /// How often it looks whether anyone still waits for the answer, in seconds.
     const LOOK: f64 = 0.2;
 
     /// This is the other Warble.
-    pub fn show(text: String, question: bool) -> i32 {
+    pub fn show(text: String, question: Option<String>) -> i32 {
         let alone = Arc::new(AtomicBool::new(false));
         let gone = alone.clone();
         when_alone(std::io::stdin(), move || gone.store(true, Ordering::Relaxed));
@@ -86,10 +108,11 @@ mod sys {
             return 1;
         };
         let mut says = vec![(header, CFString::from_str(super::super::NAME)), (message, CFString::from_str(&text))];
-        if question {
-            says.push((first, CFString::from_str(&t!("Yes"))));
-            says.push((second, CFString::from_str(&t!("No"))));
+        if let Some(yes) = &question {
+            says.push((first, CFString::from_str(yes)));
+            says.push((second, CFString::from_str(&no(yes))));
         }
+        let question = question.is_some();
         let (keys, values): (Vec<&CFString>, Vec<&CFString>) = says.iter().map(|(k, v)| (*k, &**v)).unzip();
         let says: CFRetained<CFDictionary<CFString, CFString>> = CFDictionary::from_slices(&keys, &values);
         let level = if question { kCFUserNotificationCautionAlertLevel } else { kCFUserNotificationStopAlertLevel };
@@ -120,14 +143,14 @@ mod sys {
     use warble_ui::{Color, Cx, El, Key, On, el};
 
     use super::super as os;
-    use super::{NO, YES, when_alone};
+    use super::{NO, YES, no, when_alone};
     use crate::live::prefs::Kept;
     use crate::t;
 
     const WIDTH: f32 = 460.0;
 
     /// This is the other Warble.
-    pub fn show(text: String, question: bool) -> i32 {
+    pub fn show(text: String, question: Option<String>) -> i32 {
         let kept = Kept::load(&os::data_dir());
         let dark = match kept.prefs.theme {
             crate::app::Theme::System => os::look::is_dark(),
@@ -149,7 +172,8 @@ mod sys {
 
     struct Asking {
         text: String,
-        question: bool,
+        /// What agrees to it.
+        question: Option<String>,
         dark: bool,
         begun: bool,
         answer: Option<bool>,
@@ -181,8 +205,8 @@ mod sys {
         }
 
         fn view(&mut self, _: &str, _: State) -> El<Self> {
-            let foot = el::div("ft").kids(if self.question {
-                vec![self.button("no", "g", t!("No"), false), self.button("ok", "p", t!("Yes"), true)]
+            let foot = el::div("ft").kids(if let Some(yes) = &self.question {
+                vec![self.button("no", "g", no(yes), false), self.button("ok", "p", yes.clone(), true)]
             } else {
                 vec![self.button("ok", "p", t!("Close"), false)]
             });
