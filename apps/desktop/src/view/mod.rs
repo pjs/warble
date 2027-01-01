@@ -42,16 +42,22 @@ pub fn frame(a: &App) -> El<App> {
 /// The main window.
 pub fn main(a: &App) -> El<App> {
     let joins = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. }));
+    let dialog = dialogs::show(a);
+    let mut shell = shell::shell(a).inert(joins);
+    if dialog.is_some() {
+        // Nobody can press anything behind a dialog, so a screen reader doesn't get there either.
+        shell = shell.attr("aria-hidden", "true");
+    }
     frame(a)
         .on(On::Key, |a, c| a.pressed(c))
-        .kid(shell::shell(a).inert(joins))
+        .kid(shell)
         .kid(streams::full(a).map(|e| e.key("full")))
         .kid(a.tube.as_ref().filter(|t| t.full).map(|_| {
             div("fullv")
                 .key("tube")
                 .kid(div("").css("position:absolute;inset:0").body(warble_ui::Body::Hole("tube".into())))
         }))
-        .kid(dialogs::show(a).map(|e| e.key("dialog")))
+        .kid(dialog.map(|e| e.key("dialog")))
         .kid(dialogs::ring(a).map(|e| e.key("ring")))
         .kid(toasts(a))
         .kid(menus(a, "main"))

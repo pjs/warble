@@ -316,8 +316,13 @@ pub fn is_right() -> bool {
 
 /// Leaves nothing behind that leads to a program that is gone. What people said and who they are stays where it is.
 #[cfg(target_os = "windows")]
-pub fn before_uninstall() {
+pub fn before_uninstall(dir: &std::path::Path) {
     sys::forget();
+    // If Warble is installed again, nobody has taken it out of the programs that start with the computer.
+    let mut kept = crate::live::prefs::Kept::load(dir);
+    if std::mem::take(&mut kept.starts) {
+        kept.save(dir);
+    }
     // Only an administrator can take this one away, so Windows asks. Warble goes either way.
     if warble_keys::helper::is_there()
         && let Err(e) = warble_keys::helper::ask_to_remove()

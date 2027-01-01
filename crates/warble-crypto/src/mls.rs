@@ -453,7 +453,8 @@ impl Group {
         read_context(self.group.extensions()).ok().flatten()
     }
 
-    /// Changes who is in the group. It also renews this device's own keys. Nothing counts until [`Group::keep`].
+    /// Changes who is in the group. It also renews this device's own keys, which takes about as many bytes again. Nothing
+    /// counts until [`Group::keep`].
     pub fn change(
         &mut self,
         me: &MemberKey,
@@ -461,18 +462,37 @@ impl Group {
         remove: &[Hash],
         fingerprint: Option<&Hash>,
     ) -> Result<Made> {
+        self.change_with(me, add, remove, fingerprint, true)
+    }
+
+    /// Lets devices in and leaves this device's own keys as they are.
+    pub fn let_more_in(&mut self, me: &MemberKey, add: &[Vec<u8>]) -> Result<Made> {
+        self.change_with(me, add, &[], self.fingerprint().as_ref(), false)
+    }
+
+    fn change_with(
+        &mut self,
+        me: &MemberKey,
+        add: &[Vec<u8>],
+        remove: &[Hash],
+        fingerprint: Option<&Hash>,
+        renew: bool,
+    ) -> Result<Made> {
         self.sure()?;
         self.drop_change()?;
         let adds = add.iter().map(|p| read_package(p)).collect::<Result<Vec<_>>>()?;
         let removes: Vec<_> = remove.iter().filter_map(|d| self.place(d)).collect();
         let context = (fingerprint.copied() != self.fingerprint()).then(|| context(fingerprint));
         let p = &self.provider;
+        // Saying anything about this device's own place renews its keys, too.
+        let own = LeafNodeParameters::builder();
+        let own = if renew { own.with_capabilities(capabilities()) } else { own };
         let mut b = self
             .group
             .commit_builder()
             .consume_proposal_store(false)
-            .force_self_update(true)
-            .leaf_node_parameters(LeafNodeParameters::builder().with_capabilities(capabilities()).build())
+            .force_self_update(renew)
+            .leaf_node_parameters(own.build())
             .propose_adds(adds)
             .propose_removals(removes);
         if let Some(c) = context {
@@ -726,6 +746,38 @@ mod tests {
         let m = ga.seal(&a.key, b"", b"secret").unwrap();
         assert_eq!(gc.open(&m).unwrap().text, b"secret");
         assert!(gb.open(&m).is_err());
+    }
+
+    /// In a call, those who come in are most of what changes, and nobody is to wait for them.
+    #[test]
+    fn letting_in_is_small_and_taking_out_still_works() {
+        let (all, devices): ([Pc; 11], _) = pcs();
+        let mut groups = vec![Group::create(&all[0].key, b"room", None).unwrap()];
+        for (i, new) in all.iter().enumerate().skip(1) {
+            let t = Ticket::new(&new.key).unwrap();
+            let by = i / 2;
+            let made = groups[by].let_more_in(&all[by].key, &[t.package().to_vec()]).unwrap();
+            groups[by].keep().unwrap();
+            assert!(made.commit.len() < t.package().len() + 6000, "{}", made.commit.len());
+            for (_, g) in groups.iter_mut().enumerate().filter(|(n, _)| *n != by) {
+                let staged = g.read_commit(&made.commit, &devices).unwrap();
+                assert_eq!((staged.change.by, staged.change.adds.as_slice()), (all[by].id, &[new.id][..]));
+                g.apply(staged).unwrap();
+            }
+            groups.push(Group::join(b"room", t, &made.welcome.unwrap(), &devices, |_, _| Ok(())).unwrap());
+        }
+        // Whoever goes can't read what comes after, though nobody's keys were renewed until now.
+        let made = groups[3].change(&all[3].key, &[], &[all[7].id], None).unwrap();
+        println!("the change that takes one of eleven out has {} bytes", made.commit.len());
+        groups[3].keep().unwrap();
+        for (_, g) in groups.iter_mut().enumerate().filter(|(n, _)| *n != 3) {
+            let staged = g.read_commit(&made.commit, &devices).unwrap();
+            g.apply(staged).unwrap();
+        }
+        let m = groups[3].seal(&all[3].key, b"", b"secret").unwrap();
+        for (i, g) in groups.iter_mut().enumerate().filter(|(n, _)| *n != 3) {
+            assert_eq!(g.open(&m).is_ok(), i != 7, "{i}");
+        }
     }
 
     #[test]

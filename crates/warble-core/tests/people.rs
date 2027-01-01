@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::Pc;
+use common::{Pc, link};
 use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
@@ -146,10 +146,15 @@ fn what_a_request_said_keeps_its_time_and_place() {
         assert_eq!(all[..2], [("hello from Bob", first), ("it is about the trip", second)], "{all:?}");
         assert_eq!(all[2].0, "welcome", "{all:?}");
     }
-    // She has read it all before.
+    // She has read it all before, and that counts on a device that comes later, too.
     assert_eq!(alice.chats[&who].unread, 0);
+    let mut laptop = self::link(&mut alice, "Laptop");
+    laptop.reads(who, "welcome");
+    laptop.reads(who, "hello from Bob");
+    laptop.until("nothing is new there", |p| p.chats[&who].unread == 0);
     bob.say(known, "hello from Bob");
     alice.until("a new message is new", |p| p.chats[&who].unread == 1);
+    laptop.until("there as well", |p| p.chats[&who].unread == 1);
 }
 
 #[test]
@@ -170,36 +175,6 @@ fn a_direct_message_from_a_room() {
     alice.reads(bob.id(), "psst");
     alice.say(bob.id(), "what?");
     bob.reads(alice.id(), "what?");
-}
-
-/// Signs a new device in with the code that another one shows.
-fn link(old: &mut Pc, name: &str) -> Pc {
-    let mut new = Pc::new(name);
-    new.until("nobody is here", |p| p.fresh);
-    old.send(Cmd::LinkOther);
-    let words = old.hear("a code", |e| match e {
-        Event::Linking(Linking::Code { words, .. }) => Some(words.join(" ")),
-        _ => None,
-    });
-    new.send(Cmd::LinkHere(words));
-    let digits = new.hear("six digits", |e| match e {
-        Event::Linking(Linking::Show(d)) => Some(d.clone()),
-        _ => None,
-    });
-    old.hear("the other device is there", |e| matches!(e, Event::Linking(Linking::Digits)).then_some(()));
-    old.send(Cmd::LinkDigits(digits));
-    let its = format!("{name}'s PC");
-    old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(n)) if *n == its).then_some(()));
-    let id = old.id();
-    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == 2));
-    // Only a person's own devices know what each of them is called.
-    for p in [&mut new, old] {
-        p.until("each has its name", |p| {
-            let l = &p.me.as_ref().unwrap().devices;
-            l.iter().all(|d| d.name.ends_with("'s PC") && d.system == "Linux") && l.iter().any(|d| d.name == its)
-        });
-    }
-    new
 }
 
 #[test]
@@ -283,13 +258,28 @@ fn a_second_device() {
     laptop.reads(room, "for later");
     assert_eq!(files(&laptop), 2);
     alice.until("what the laptop sent comes to the PC", |p| files(p) == 2);
+    // What was being written there goes as well, also if it is said once more while the laptop is signed out.
+    let write = |p: &Pc, text: &str| {
+        for chat in [room, bob.id()] {
+            p.send(Cmd::Draft { chat, text: text.into(), re: None });
+        }
+    };
+    write(&laptop, "never sent");
     let gone = laptop.me.as_ref().unwrap().device;
     alice.send(Cmd::RemoveDevice(gone));
-    alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
     laptop.hear("it is signed out", |e| matches!(e, Event::TakenOff).then_some(()));
-    laptop.until("nothing of it stays there", |p| files(p) == 0);
+    write(&laptop, "never sent either");
+    laptop.until("nothing of it stays there", |p| p.fresh && files(p) == 0);
+    alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
     alice.say(room, "without the laptop");
     bob.reads(room, "without the laptop");
+    let (_, dir) = laptop.off();
+    let store = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    // The first one says how the search works, and is written whenever a database is opened.
+    assert_eq!(store.names().unwrap(), ["plain words", "port"]);
+    assert!(store.drafts().unwrap().is_empty() && store.rooms().unwrap().is_empty());
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Whoever can't read what was said before they came gets the names from the one who let them in. A second device gets
@@ -351,6 +341,152 @@ fn a_call_turned_down_on_another_device() {
     laptop.reads(a, "later then");
     laptop.until("it says so too", |p| turned_down(p) == 1);
     assert!(!calls(&laptop).iter().any(|n| matches!(n, Notice::Call { .. } | Notice::HungUp { .. })));
+}
+
+/// A call between two goes on when one of them takes it over on another device, and it is over soon after that device was
+/// taken off.
+#[test]
+fn a_call_moves_to_another_device() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let (a, b) = (alice.id(), bob.id());
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it knows Alice", |p| p.people.get(&a).is_some_and(|a| a.online));
+    alice.until("Bob is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    alice.send(Cmd::Call(b));
+    for p in [&mut bob, &mut laptop] {
+        p.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+    }
+    bob.send(Cmd::PickUp { who: a, yes: true });
+    bob.hear("Bob is in", |e| matches!(e, Event::InCall(Some(_))).then_some(()));
+    laptop.hear("it rings no more", |e| matches!(e, Event::Ringing { on: false, .. }).then_some(()));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    alice.see();
+    laptop.send(Cmd::Call(a));
+    laptop.hear("it is in", |e| matches!(e, Event::InCall(Some(_))).then_some(()));
+    bob.hear("the first device hears where the call is now", |e| matches!(e, Event::InCallOn(_)).then_some(()));
+    bob.hear("it isn't here any more", |e| matches!(e, Event::InCall(None)).then_some(()));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let over = |e: &Event| matches!(e, Event::InCall(None) | Event::Ringing { on: true, .. });
+    for p in [&mut alice, &mut laptop] {
+        p.see();
+        assert!(!p.rest.iter().any(over), "{} is still in the call", p.name);
+    }
+    let gone = laptop.me.as_ref().unwrap().devices.iter().find(|d| d.name == "Laptop's PC").unwrap().id;
+    let start = std::time::Instant::now();
+    bob.send(Cmd::RemoveDevice(gone));
+    alice.hear("nobody is left in it", |e| matches!(e, Event::InCall(None)).then_some(()));
+    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+}
+
+/// When someone answers on two devices at once, the call goes on with one of them, and the other one knows it at once.
+#[test]
+fn a_call_answered_on_two_devices() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let (a, b) = (alice.id(), bob.id());
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it knows Alice", |p| p.people.get(&a).is_some_and(|a| a.online));
+    alice.until("Bob is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let is_in = |p: &mut Pc| {
+        p.see();
+        let last = |e: &Event| if let Event::InCall(c) = e { Some(c.is_some()) } else { None };
+        p.rest.iter().rev().find_map(last).unwrap_or_default()
+    };
+    for wait in [0, 0, 5, 30, 200, 1000] {
+        for p in [&mut alice, &mut bob, &mut laptop] {
+            p.see();
+            p.rest.clear();
+        }
+        alice.send(Cmd::Call(b));
+        for p in [&mut bob, &mut laptop] {
+            p.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+        }
+        bob.send(Cmd::PickUp { who: a, yes: true });
+        sleep(wait);
+        laptop.send(Cmd::Call(a));
+        sleep(1500);
+        for _ in 0..25 {
+            let (one, other) = (is_in(&mut bob), is_in(&mut laptop));
+            assert!(one != other, "after {wait} ms, he is in it with {}", if one { "both" } else { "none" });
+            assert!(is_in(&mut alice), "after {wait} ms, it is over for her");
+            sleep(100);
+        }
+        alice.send(Cmd::LeaveVoice);
+        for p in [&mut bob, &mut laptop] {
+            p.until("it is over", |p| {
+                let last = |e: &Event| if let Event::InCall(c) = e { Some(c.is_some()) } else { None };
+                !p.rest.iter().rev().find_map(last).unwrap_or_default()
+            });
+        }
+        sleep(1500);
+    }
+}
+
+/// "Answer" is pressed on two devices at nearly the same moment. One of them goes into the call, and the other one learns
+/// within a second that it doesn't, also if it heard of the first one just before.
+#[test]
+fn two_devices_answer_at_the_same_instant() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let (a, b) = (alice.id(), bob.id());
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it knows Alice", |p| p.people.get(&a).is_some_and(|a| a.online));
+    alice.until("Bob is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    // What the device shows: it is in the call as soon as "Answer" was pressed, until it hears something else.
+    let shows = |p: &mut Pc| {
+        p.see();
+        let last = |e: &Event| match e {
+            Event::InCall(c) => Some(c.is_some()),
+            Event::CallGone(_) => Some(false),
+            _ => None,
+        };
+        p.rest.iter().rev().find_map(last).unwrap_or(true)
+    };
+    for wait in [0, 1, 2, 3, 5, 10, 20, 50] {
+        alice.send(Cmd::Call(b));
+        for p in [&mut bob, &mut laptop] {
+            p.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+            p.rest.clear();
+        }
+        bob.send(Cmd::PickUp { who: a, yes: true });
+        sleep(wait);
+        laptop.send(Cmd::PickUp { who: a, yes: true });
+        sleep(1000);
+        for _ in 0..10 {
+            let (one, other) = (shows(&mut bob), shows(&mut laptop));
+            assert!(one != other, "after {wait} ms, {} of them shows the call", if one { "each" } else { "none" });
+            sleep(100);
+        }
+        let out = if shows(&mut bob) { &laptop } else { &bob };
+        assert!(out.rest.iter().any(|e| matches!(e, Event::InCallOn(_))), "after {wait} ms, it doesn't say where");
+        alice.send(Cmd::LeaveVoice);
+        for p in [&mut bob, &mut laptop] {
+            p.until("it is over", |p| {
+                let last = |e: &Event| match e {
+                    Event::InCall(c) => Some(c.is_some()),
+                    Event::CallGone(_) => Some(false),
+                    _ => None,
+                };
+                !p.rest.iter().rev().find_map(last).unwrap_or(true)
+            });
+        }
+        sleep(1500);
+    }
 }
 
 /// A device that only shows a stream isn't in the way of the one that someone talks on.

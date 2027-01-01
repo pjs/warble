@@ -23,6 +23,8 @@ pub enum Cmd {
     OpenSystemSettings(&'static str),
     /// A file was taken out of a message again. If it was made here for that, it goes away.
     Unattach(std::path::PathBuf),
+    /// Puts a text that is too long for the message box into it as a file.
+    AttachText(Id, String),
     /// Puts a word into the dictionary.
     AddWord(String),
     InstallTalkHelper,
@@ -82,6 +84,8 @@ pub enum Cmd {
     },
     /// Reads what an invite link says, without talking to anyone.
     ReadInvite(String),
+    /// Keeps an invite over a restart, or forgets it.
+    HoldInvite(Option<String>),
     Join {
         link: String,
         name: String,
@@ -347,8 +351,7 @@ pub enum Cmd {
         what: BotSet,
     },
     OpenBotsFolder(Option<Id>),
-    /// Signs you out, so that this computer can run a bot.
-    BecomeBot,
+    /// Runs the bot with this code here. Whoever is signed in is signed out once the code has worked.
     RunBot(String),
     StopBeingBot,
 }

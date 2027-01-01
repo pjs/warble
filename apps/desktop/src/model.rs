@@ -142,6 +142,8 @@ pub struct MyBot {
     /// It stopped by itself, and why.
     pub broken: Option<String>,
     pub log: Vec<(String, String)>,
+    /// The computer it runs on can't be reached.
+    pub away: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -336,6 +338,10 @@ pub struct Room {
     pub out: Option<Id>,
     /// Who wants to hand the room over to you.
     pub offer: Option<Id>,
+    /// When you made it or joined it.
+    pub since: i64,
+    /// Whom you want to hand it over to, until they answer.
+    pub offered: Option<Id>,
     pub emoji: Vec<Emoji>,
     /// New members can be given what was said before they came.
     pub history: bool,
@@ -367,6 +373,8 @@ impl Default for Room {
             knocks: Vec::new(),
             out: None,
             offer: None,
+            since: 0,
+            offered: None,
             emoji: Vec::new(),
             history: true,
             rate: 64,
@@ -407,6 +415,8 @@ pub enum Wait {
     Person(Id),
     /// Others there have a version of Warble that doesn't fit this one.
     Versions,
+    /// The day it is dated, because this PC's clock was far ahead.
+    Until(i64),
 }
 
 /// Where a file is.
@@ -424,6 +434,15 @@ pub enum Have {
     Saved,
 }
 
+/// Why a picture that is here doesn't show.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shut {
+    /// It is so large that someone has to ask for it.
+    Huge,
+    /// It isn't whole, or Warble can't read it.
+    Broken,
+}
+
 /// A file someone sent.
 #[derive(Clone, Default)]
 pub struct File {
@@ -432,6 +451,7 @@ pub struct File {
     pub have: Have,
     /// The picture itself, or a still of a clip.
     pub picture: Option<Picture>,
+    pub shut: Option<Shut>,
     /// How wide and high it is, for pictures and clips.
     pub shape: Option<(u32, u32)>,
     /// How long it plays, in seconds.
@@ -543,6 +563,12 @@ pub enum Notice {
     Left {
         who: Id,
     },
+    /// They took another name.
+    Named {
+        who: Id,
+        old: String,
+        new: String,
+    },
     Removed {
         who: Vec<Id>,
         by: Id,
@@ -631,6 +657,8 @@ pub struct Pending {
     pub size: u64,
     pub path: std::path::PathBuf,
     pub picture: Option<Picture>,
+    /// It has its place, but it wasn't looked at yet.
+    pub opening: bool,
 }
 
 /// What was in a message box.
@@ -657,6 +685,8 @@ pub struct Chat {
     /// The first message you had not read when you last looked.
     pub new: Option<Id>,
     /// Older messages that came in late: how many, from whom, and the first of them.
+    /// How many there are from there on, until someone gets there.
+    pub missed: u32,
     pub late: Option<(u32, Vec<Id>, Id)>,
     /// What you are writing.
     pub draft: String,
@@ -686,6 +716,13 @@ impl Chat {
         }
         self.files.splice(..0, was.files);
         self.reply = self.reply.take().or(was.reply);
+    }
+
+    /// Shows what became of a file that is in the message box. It may have been taken out or sent meanwhile.
+    pub fn opened(&mut self, file: &Pending) {
+        for f in self.files.iter_mut().filter(|f| f.path == file.path) {
+            f.clone_from(file);
+        }
     }
 
     pub fn has_words(&self) -> bool {

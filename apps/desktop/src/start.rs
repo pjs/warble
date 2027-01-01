@@ -73,7 +73,8 @@ fn read(args: &[String]) -> Want {
             "--quiet" => quiet = true,
             "--version" | "-V" => return Want::Version,
             "--help" | "-h" => return Want::Help,
-            l if crate::links::kind(l).is_some() => l.clone_into(&mut link),
+            // One that is broken gets an answer, too. No real link is this long.
+            l if crate::links::is_own(l) => link = l.chars().take(8000).collect(),
             // The copy that runs already may be in another folder.
             f if f.ends_with(crate::links::NOTICE) => {
                 link = std::path::absolute(f).unwrap_or_else(|_| f.into()).to_string_lossy().into_owned();
@@ -378,6 +379,8 @@ pub fn run(args: &[String]) -> i32 {
     let icon = image::load_from_memory(os::ICON).ok().map(|i| i.to_rgba8());
     let about = warble_ui::window::About { id: os::APP_ID, name: os::SCHEME, icon };
     let to_end = core.clone();
+    #[cfg(windows)]
+    os::end::watch(core.clone());
     let done = warble_ui::window::run(crate::sheet(), about, move |wake| {
         one.listen(wake.clone());
         #[cfg(unix)]
@@ -455,6 +458,11 @@ mod tests {
         assert_eq!(want("quit"), Want::Quit);
         let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
         assert_eq!(want(&format!("--unknown {link}")), Want::Open { quiet: false, link: link.into() });
+        for broken in ["warble://room/abc", "warble://"] {
+            assert_eq!(want(broken), Want::Open { quiet: false, link: broken.into() });
+        }
+        let Want::Open { link, .. } = want(&format!("warble://room/{}", "a".repeat(20_000))) else { panic!() };
+        assert_eq!(link.len(), 8000);
         assert_eq!(
             want("bot test --in dice --help"),
             Want::Bot(["test", "--in", "dice", "--help"].map(str::to_owned).into())

@@ -121,6 +121,9 @@ pub enum Cmd {
         icon: Pick,
     },
     ReadInvite(String),
+    /// Keeps an invite until someone comes in with it, or forgets it. That also works before anyone is signed in, and the
+    /// next start gives it back with [`Event::Invited`].
+    HoldInvite(Option<String>),
     Join {
         link: String,
         /// What to be called there, if it is something else than everywhere.
@@ -470,6 +473,8 @@ pub struct InviteView {
 pub struct RoomView {
     pub id: Hash,
     pub settings: warble_sync::members::Settings,
+    /// When this person made it or joined it.
+    pub since: i64,
     pub members: Vec<(Hash, Role)>,
     /// The names and pictures people go by only here.
     pub nicks: Vec<(Hash, String, Icon)>,
@@ -480,7 +485,10 @@ pub struct RoomView {
     pub voice: Vec<(String, Vec<Talker>)>,
     pub waiting: Vec<(Hash, Hash, i64, Option<(Hash, i64)>)>,
     pub out: Option<Hash>,
+    /// Who wants to hand this person the room.
     pub offer: Option<Hash>,
+    /// Whom this person wants to hand it to.
+    pub offered: Option<Hash>,
     pub emoji: Vec<(String, FileRef, Hash)>,
     pub invites: Vec<InviteView>,
     pub code: Option<String>,
@@ -495,6 +503,8 @@ pub enum Wait {
     Person(Hash),
     /// Others there have a version of Warble that this one can't share keys with.
     Versions,
+    /// It was said while this person's clock was far ahead. The others see it from this moment on.
+    Until(i64),
 }
 
 /// Where a file is.
@@ -542,6 +552,12 @@ pub enum Notice {
     },
     Owner {
         who: Hash,
+    },
+    /// They took another name.
+    Named {
+        who: Hash,
+        old: String,
+        new: String,
     },
     /// While the room was split, `by` removed these people or gave them another role, and that no longer counts.
     Overruled {
@@ -603,7 +619,8 @@ pub struct ChatView {
     pub unread: u32,
     /// How many of them name you.
     pub at: u32,
-    pub new: Option<Hash>,
+    /// The first message that was new when someone last looked, and how many were.
+    pub new: Option<(Hash, u32)>,
     pub late: Option<(u32, Vec<Hash>, Hash)>,
     pub draft: String,
     pub reply: Option<Hash>,
@@ -690,6 +707,7 @@ pub struct DmInfo {
 pub enum Joining {
     /// The doors to a room are being tried.
     Looking {
+        room: Hash,
         name: String,
         /// They have asked to come in before, and nobody has decided yet as far as they know.
         asked: bool,
@@ -767,6 +785,8 @@ pub enum Event {
     /// The code for another device, and its digits once it is there.
     Linking(Linking),
     InviteInfo(Result<InviteInfo, &'static str>),
+    /// An invite was kept that nobody came in with yet.
+    Invited(String),
     DmInfo(Result<DmInfo, &'static str>),
     Joining(Joining),
     /// A new invite link, and whether it shows this PC's address.
@@ -816,6 +836,9 @@ pub enum Event {
     InCall(Option<Hash>),
     /// This person joined voice with another of their devices, so this one leaves it.
     InCallOn(Hash),
+    /// This person wanted to take a call that isn't there to take any more: it is over, or another of their devices was
+    /// first.
+    CallGone(Hash),
     Missed {
         who: Hash,
         out: bool,
@@ -849,6 +872,11 @@ pub enum Event {
     CantStart,
     /// Something was refused, and why. These words are for the log.
     Refused(String),
+    /// Nothing was sent, because a file of that name can't be read. Why is in the words of the system.
+    Unread {
+        name: String,
+        why: String,
+    },
     /// Whether the words were the right ones to offer a room to someone else.
     Offered(bool),
     Stopped,

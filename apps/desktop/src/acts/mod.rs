@@ -3,7 +3,7 @@
 
 //! What happens when something on the screen is used.
 
-mod chat;
+pub mod chat;
 mod keys;
 mod rooms;
 mod streams;
@@ -150,7 +150,7 @@ impl App {
         let Some(Dlg::Scan(what)) = self.dlg.clone() else { return };
         match what {
             Scan::Link => {
-                if links::kind(text).is_some() {
+                if links::find(text).is_some() {
                     self.shut();
                     self.open_link(c, text);
                 }

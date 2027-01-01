@@ -13,6 +13,8 @@ pub fn down() -> Result<(), String> {
         SeccompRule,
     };
 
+    // Where memory runs out, a picture that doesn't open is better than a Warble that is gone.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "800");
     let limit = |what, n| {
         let l = libc::rlimit { rlim_cur: n, rlim_max: n };
         // SAFETY: it reads the structure and nothing else.

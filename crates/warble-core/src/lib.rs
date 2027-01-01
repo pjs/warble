@@ -19,6 +19,7 @@ mod ladder;
 pub mod links;
 pub mod look;
 pub mod media;
+mod names;
 mod node;
 mod own;
 pub mod papers;
@@ -60,6 +61,7 @@ use std::sync::{Arc, Mutex};
 
 pub use account::Machine;
 pub use api::{Cmd, Event};
+pub use chat::is_blank;
 pub use files::{PASTED, Reader, open_file, open_file_to};
 pub use hold::asks_for_passphrase;
 pub use people::{by_name, plain};
@@ -76,6 +78,8 @@ pub enum Fail {
     Version,
     /// The data is from one of the first test versions. Nothing was changed about it.
     Old,
+    /// A file that was to be sent, and why it can't be read.
+    Unread(String, String),
     Said(String),
 }
 
@@ -87,6 +91,7 @@ impl std::fmt::Display for Fail {
             Self::Locked => f.write_str("the identity lock is closed"),
             Self::Version => f.write_str("they use a version of Warble that doesn't fit this one"),
             Self::Old => f.write_str("it is from an older test version of Warble, and this one can't open it"),
+            Self::Unread(name, why) => write!(f, "{name:?} can't be read: {why}"),
             Self::Said(s) => f.write_str(s),
         }
     }

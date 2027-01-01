@@ -17,7 +17,7 @@ use warble_voice::Sound;
 use super::{Join, Live, door};
 
 use crate::app::{App, ClockOff, Net, Used, View, Waiting, act, dm};
-use crate::cmd::Picked;
+use crate::cmd::{Cmd, Picked};
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};
 use crate::os::{self, Look, Note};
@@ -37,6 +37,9 @@ fn plain(why: &str) -> String {
         t!("The file changed while Warble was reading it")
     } else if has(&["an admin removed this bot"]) {
         t!("An admin removed this bot, so only an admin can let it back in")
+    } else if has(&["not allowed to"]) {
+        // The buttons for it go away with the role, so it was taken from them at this moment.
+        t!("Only the owner and admins can do that")
     } else if has(&["you share no room with them"]) {
         t!("You don’t share a room with them any more")
     } else if has(&["this bot is from an early version"]) {
@@ -60,6 +63,29 @@ fn trouble(why: &str) -> String {
     }
 }
 
+/// Why a file wasn't sent.
+fn unread(name: &str, why: &str) -> String {
+    let has = |l: &[&str]| l.iter().any(|w| why.contains(w));
+    let (gone, used, shut): (&[&str], &[&str], &str) = if cfg!(windows) {
+        (&["(os error 2)", "(os error 3)"], &["(os error 32)", "(os error 33)"], "(os error 5)")
+    } else {
+        (&["(os error 2)", "(os error 20)"], &[], "(os error 13)")
+    };
+    if has(gone) {
+        t!("Nothing was sent, because {name} isn’t there any more", name = name)
+    } else if has(used) {
+        t!("Nothing was sent, because another program is using {name}", name = name)
+    } else if has(&[shut]) {
+        t!("Nothing was sent, because Warble isn’t allowed to read {name}", name = name)
+    } else if has(&["the file changed while"]) {
+        t!("Nothing was sent, because {name} changed while Warble was reading it", name = name)
+    } else {
+        let known = plain(why);
+        let sorry = t!("Nothing was sent, because {name} can’t be read", name = name);
+        if known == t!("That didn’t work") { sorry } else { known }
+    }
+}
+
 impl Live {
     pub fn heard(&mut self, a: &mut App, e: Event) {
         match e {
@@ -69,7 +95,10 @@ impl Live {
                 let until = Some(a.now + 20.0);
                 let pc = a.os.pc();
                 let note = a.toast(t!("Some of your rooms and chats can’t be opened"));
-                note.more = t!("They come from another version of Warble, and are still on this {pc}.", pc = pc);
+                note.more = t!(
+                    "They come from another version of Warble, or their data is damaged. They’re still on this {pc}.",
+                    pc = pc
+                );
                 (note.bad, note.until) = (true, until);
             }
             Event::CantSave(yes) => {
@@ -144,13 +173,15 @@ impl Live {
                     Err(why) => {
                         let expired = why.contains("expired");
                         a.bad_invite(if expired {
-                            t!("This invite has expired. Ask for a new one.")
+                            let pc = a.os.pc();
+                            t!("This invite has expired. Ask for a new one. If that doesn’t work either, check your {pc}’s date.", pc = pc)
                         } else {
                             t!("That isn’t a Warble invite.")
                         });
                     }
                 }
             }
+            Event::Invited(l) => self.link = self.link.take().or(Some(l)),
             Event::DmInfo(r) => self.on_dm_info(a, r),
             Event::Joining(j) => self.on_joining(a, j),
             Event::InviteLink { room, link, history, .. } => {
@@ -174,7 +205,7 @@ impl Live {
                 let posts = self.said.posts.entry(chat.clone()).or_default();
                 if let Some(i) = posts.iter().position(|(t, _)| *t == text) {
                     let (_, was) = posts.remove(i);
-                    a.chat_mut(&chat).take_back(was);
+                    self.take_back(a, &chat, was);
                 }
             }
             Event::Told(t) => self.on_told(a, &t),
@@ -244,6 +275,14 @@ impl Live {
                     self.gone_from_call(a);
                 }
             }
+            Event::CallGone(who) => {
+                // It was shown as soon as it was taken.
+                let who = self.ids.person(&who);
+                if self.said.in_call.is_none() && a.call.as_ref().is_some_and(|c| c.with == who) {
+                    self.play(Sound::Leave);
+                    self.gone_from_call(a);
+                }
+            }
             Event::InCallOn(d) => {
                 let id = d.hex();
                 let text = match a.devices.iter().find(|x| *x.id == *id) {
@@ -285,7 +324,7 @@ impl Live {
                 if yes {
                     a.toast(t!("Your relay works")).icon = Some("circle-check");
                 } else {
-                    a.toast(t!("That relay didn’t answer")).icon = Some("circle-alert");
+                    a.fault(t!("That relay didn’t answer"));
                 }
             }
             Event::SafetyNumber { who, number } => {
@@ -309,7 +348,13 @@ impl Live {
                 self.renewing = false;
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 log::warn!("refused: {why}");
+                // The page before anyone is signed in waits for an answer, too.
+                a.filled.asking = false;
                 a.didnt_work(plain(&why));
+            }
+            Event::Unread { name, why } => {
+                log::warn!("a file can't be sent: {why}");
+                a.didnt_work(unread(&name, &why));
             }
             Event::Stopped => {}
         }
@@ -328,10 +373,23 @@ impl Live {
         self.views = super::Views::default();
         self.said.voice = None;
         self.said.call = None;
+        self.said.drafts.clear();
+        self.said.posts.clear();
+        self.held.clear();
         self.people.clear();
         self.strangers.clear();
-        self.kept.order.clear();
-        self.kept.last.clear();
+        self.saved.clear();
+        // Nothing about whoever was signed in here stays with the settings, nor what they pasted or were told.
+        let k = &mut self.kept;
+        k.order.clear();
+        k.last.clear();
+        k.saved.clear();
+        k.streams.clear();
+        k.spots.retain(|w, _| !w.starts_with("pop "));
+        k.rejoin = None;
+        k.dirty = true;
+        super::forget_all_pasted(&self.dir);
+        self.system.unsay_all();
         let step = a.step;
         *a = App {
             os: a.os,
@@ -353,7 +411,7 @@ impl Live {
             admin: a.admin,
             update: a.update.clone(),
             view: View::Setup,
-            filled: a.filled.clone(),
+            filled: crate::view::setup::Filled { signed: false, ..a.filled.clone() },
             step: match step {
                 Step::Running => Step::Back,
                 Step::Opening => Step::Start,
@@ -479,7 +537,10 @@ impl Live {
                 a.filled.wrong = Some(if matches!(l, Linking::Unlike) {
                     t!("Those digits don’t match. Get a new code and try again.")
                 } else if a.step == Step::Words {
-                    t!("Your other device can’t be found. Check the words, or get a new code there.")
+                    t!(
+                        "Your other device can’t be found. Check the words and this {pc}’s date, or get a new code there.",
+                        pc = a.os.pc()
+                    )
                 } else {
                     t!("Your other device can’t be reached. Get a new code and try again.")
                 });
@@ -494,7 +555,7 @@ impl Live {
             Linking::Failed | Linking::Unlike => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
                     a.shut();
-                    a.toast(t!("The other device went away")).icon = Some("circle-alert");
+                    a.fault(t!("The other device went away"));
                 }
             }
         }
@@ -524,7 +585,7 @@ impl Live {
                     "old" => t!("That backup is from an older test version, and this version can’t open it"),
                     _ => t!("That backup is damaged"),
                 };
-                a.toast(text).icon = Some("circle-alert");
+                a.fault(text);
             }
             Err(_) => {
                 if let Some(Dlg::Import { bad, .. }) = &mut a.dlg {
@@ -533,8 +594,10 @@ impl Live {
                 } else {
                     a.filled.wrong = Some(if r == Err("old") {
                         t!("This backup is from an older test version, and this version can’t open it.")
-                    } else {
+                    } else if self.said.file {
                         t!("Those words don’t open this file.")
+                    } else {
+                        t!("Those words aren’t a recovery code. Check them again.")
                     });
                 }
             }
@@ -581,9 +644,10 @@ impl Live {
             (t.icon, t.until) = (Some("link"), None);
         };
         match j {
-            Joining::Looking { name: room, asked } => {
+            Joining::Looking { room, name: called, asked } => {
                 a.waiting = Some(Waiting {
-                    room: if name.is_empty() { room } else { name },
+                    room: if name.is_empty() { called } else { name },
+                    id: self.ids.chat(&room),
                     art: Art::Letter,
                     names: vec![],
                     admin: false,
@@ -604,8 +668,11 @@ impl Live {
                 }
             }
             Joining::Waiting { names, since } => {
+                let known = info.as_ref().map(|i| self.ids.chat(&i.room));
+                let id = known.or(a.waiting.as_ref().map(|w| w.id.clone())).unwrap_or_default();
                 a.waiting = Some(Waiting {
                     room: name.clone(),
+                    id,
                     art: Art::Letter,
                     names,
                     admin: true,
@@ -842,6 +909,7 @@ impl Live {
                         fresh: b.fresh,
                         broken: b.broken.as_deref().map(trouble),
                         log: b.log.into_iter().map(|(at, text)| (when::clock(at), text)).collect(),
+                        away: b.away,
                         id,
                     });
                 }
@@ -993,6 +1061,10 @@ impl Live {
                 if l.ends_with(crate::links::NOTICE) {
                     self.open_notice(a, l.into());
                 } else if !l.is_empty() {
+                    if a.view == View::Setup && crate::links::find(&l).is_some() {
+                        // The setup may be left for later.
+                        a.send(Cmd::HoldInvite(Some(l.clone())));
+                    }
                     self.link = Some(l);
                 }
             }
@@ -1064,7 +1136,7 @@ impl Live {
                 a.update = u;
                 let done = was && !a.update.checking && a.update.ready.is_none();
                 if done && a.update.failed {
-                    a.toast(t!("Warble couldn’t check for updates")).icon = Some("circle-alert");
+                    a.fault(t!("Warble couldn’t check for updates"));
                 } else if done && !a.update.stale && a.update.newer.is_none() {
                     a.toast(t!("You have the latest version")).icon = Some("circle-check");
                 }
@@ -1084,7 +1156,7 @@ impl Live {
             Ok(t) => self.system.notice(t, true),
             Err(e) => {
                 log::warn!("a notice can't be read: {e}");
-                a.toast(t!("The file couldn’t be opened")).icon = Some("circle-alert");
+                a.fault(t!("The file couldn’t be opened"));
             }
         }
     }
@@ -1122,5 +1194,19 @@ impl Live {
                 x.seen = when::ago(p.seen, a.clock);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_says_which_file_and_why() {
+        let gone = std::fs::File::open("/nothing here/at all").unwrap_err().to_string();
+        assert_eq!(unread("a.txt", &gone), "Nothing was sent, because a.txt isn’t there any more");
+        let changed = "the file changed while it was read";
+        assert_eq!(unread("a.txt", changed), "Nothing was sent, because a.txt changed while Warble was reading it");
+        assert_eq!(unread("a.txt", "something else"), "Nothing was sent, because a.txt can’t be read");
     }
 }

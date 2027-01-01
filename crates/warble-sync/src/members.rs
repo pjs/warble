@@ -209,7 +209,7 @@ pub enum Act {
         to: Hash,
         sig: Box<RecoverySignature>,
     },
-    /// The new owner takes the room, or doesn't.
+    /// The new owner takes the room, or doesn't. With a no, it also takes the offer back.
     TakeOver {
         offer: Hash,
         yes: bool,
@@ -254,6 +254,13 @@ pub enum Act {
         /// The bot's own signature under whose it is. Otherwise, anyone could be brought in as someone's bot.
         yes: Box<Signature>,
     },
+}
+
+impl Act {
+    /// Whether someone or one of their devices may not hear what is said after this.
+    pub fn takes_out(&self) -> bool {
+        matches!(self, Self::Remove { .. } | Self::DeviceGone { .. } | Self::Leave | Self::Reset { .. })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -322,6 +329,9 @@ pub struct Since {
     /// Where the chains of some devices ended then, and what stands there. Everything up to that was there before, whatever
     /// its date says.
     pub ends: Arc<BTreeMap<Hash, (u64, Hash)>>,
+    /// Set when neither the dates nor the ends can tell, because the clock of this computer was far ahead then. From these
+    /// places on, what a device says is for them for certain. What others say isn't, as far as this device knows.
+    pub from: Option<Arc<BTreeMap<Hash, u64>>>,
 }
 
 impl Since {
@@ -331,6 +341,7 @@ impl Since {
             ms: c.time,
             said: c.said(),
             ends: Arc::new(c.past.iter().map(|l| (l.device, (l.place, l.hash))).collect()),
+            from: None,
         }
     }
 }
@@ -1101,6 +1112,18 @@ impl Members {
         }
     }
 
+    /// How many bytes a change has.
+    pub fn size_of(&self, id: &Hash) -> Option<usize> {
+        self.changes.get(id).map(|e| pack(&e.signed).len())
+    }
+
+    /// These changes, earliest first.
+    pub fn in_order(&self, ids: &[Hash]) -> Vec<SignedChange> {
+        let mut all: Vec<_> = ids.iter().filter_map(|h| self.changes.get_key_value(h)).collect();
+        all.sort_by_key(|(h, e)| (e.depth, **h));
+        all.into_iter().map(|(_, e)| e.signed.clone()).collect()
+    }
+
     /// Everything a change knew of, directly or not.
     pub fn before(&self, from: &[Hash]) -> HashSet<Hash> {
         let mut seen = HashSet::new();
@@ -1710,7 +1733,7 @@ impl Members {
             }
             Act::TakeOver { offer, yes } => {
                 let (id, from, to) = l.offer.ok_or("nothing was offered")?;
-                may(id == *offer && to == me && !bot)?;
+                may(id == *offer && !bot && (to == me || from == me && !yes))?;
                 l.offer = None;
                 if !yes {
                     return Ok(None);
@@ -2083,7 +2106,15 @@ pub(crate) mod tests {
         let sig = Box::new(o.master.recovery().sign(Use::Handover, &said));
         assert!(act(&mut m, &o, 20, Act::HandOver { to: a.id(), sig }));
         assert_eq!(m.list().role(&a.id()), Some(Role::Member), "not before A takes it");
+        let old = m.list().offer.unwrap().0;
+        assert!(!act(&mut m, &o, 22, Act::TakeOver { offer: old, yes: true }), "nobody takes it in A's place");
+        assert!(act(&mut m, &o, 24, Act::TakeOver { offer: old, yes: false }), "the owner thinks again");
+        assert_eq!(m.list().offer, None);
+        assert!(!act(&mut m, &a, 26, Act::TakeOver { offer: old, yes: true }));
+        let sig = Box::new(o.master.recovery().sign(Use::Handover, &said));
+        assert!(act(&mut m, &o, 28, Act::HandOver { to: a.id(), sig }));
         let offer = m.list().offer.unwrap().0;
+        assert!(!act(&mut m, &a, 29, Act::TakeOver { offer: old, yes: true }), "that one is over");
         assert!(act(&mut m, &a, 30, Act::TakeOver { offer, yes: true }));
         assert_eq!((m.list().role(&a.id()), m.list().role(&o.id())), (Some(Role::Owner), Some(Role::Admin)));
     }

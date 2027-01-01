@@ -157,6 +157,8 @@ pub struct Grid {
 #[derive(Clone)]
 pub struct Waiting {
     pub room: String,
+    /// What the room is called in the list. It is there already if you were in it before.
+    pub id: Id,
     pub art: Art,
     /// Who can let you in.
     pub names: Vec<String>,
@@ -247,8 +249,14 @@ pub struct Me {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Update {
     pub ready: Option<String>,
-    /// There is a newer version, but this copy can't put it in place by itself.
+    /// Putting it in place didn't work out the last time.
+    pub again: bool,
+    /// There is a newer version that isn't here yet.
     pub newer: Option<String>,
+    /// It is on its way.
+    pub coming: bool,
+    /// Why it can't be. If there is nothing here either, this copy doesn't put new versions in place by itself.
+    pub stop: Option<crate::os::update::Stop>,
     /// This copy didn't come from GitHub's releases, so it isn't updated from there.
     pub own: bool,
     /// Updates have not been found for a long time.
@@ -653,6 +661,8 @@ pub struct App {
     pub seek: Option<(Id, Option<Id>)>,
     /// A message that was jumped to, and until when it is lit.
     pub hit: Option<(Id, f64)>,
+    /// The very tall messages that show in full.
+    pub unfolded: HashSet<Id>,
     /// The message under the pointer or the keyboard.
     pub hover: Option<Id>,
     pub playing: HashMap<(Id, usize), Play>,
@@ -665,6 +675,10 @@ pub struct App {
     pub shown: usize,
     /// 1 when the chat is scrolled up, 2 when something new came in meanwhile.
     pub far: u8,
+    /// How many that is, if it is known.
+    pub below: u32,
+    /// The first new message is out of sight over the top.
+    pub above: bool,
     pub files_over: bool,
     /// Text in the message box is selected.
     pub sel: bool,
@@ -806,6 +820,8 @@ pub struct App {
     pub wishes: Vec<Act>,
     /// The main window is closed, and Warble keeps running.
     pub hidden: bool,
+    /// The main window is open, but minimized or all behind others.
+    pub covered: bool,
     /// What is selected in the message box.
     pub selected: std::ops::Range<usize>,
     pub(crate) made: u32,
@@ -883,6 +899,7 @@ impl Default for App {
             dlg: None,
             seek: None,
             hit: None,
+            unfolded: HashSet::new(),
             hover: None,
             playing: HashMap::new(),
             tube: None,
@@ -890,6 +907,8 @@ impl Default for App {
             clock_off: None,
             shown: SHOWN,
             far: 0,
+            below: 0,
+            above: false,
             files_over: false,
             sel: false,
             tools: false,
@@ -974,6 +993,7 @@ impl Default for App {
             pending: None,
             wishes: Vec::new(),
             hidden: false,
+            covered: false,
             selected: 0..0,
             made: 0,
             picked: -1.0,
@@ -1127,6 +1147,16 @@ impl App {
         self.room(&v.room).map(|r| r.channel(&v.side).to_vec()).unwrap_or_default()
     }
 
+    /// Whether you were in this room before and wait to be let in again.
+    pub fn comes_back(&self, room: &str) -> bool {
+        self.waiting.as_ref().is_some_and(|w| *w.id == *room) && self.room(room).is_some_and(|r| r.out.is_some())
+    }
+
+    /// The room you wait for, unless it has a line of its own already.
+    pub fn waits_for(&self) -> Option<&Waiting> {
+        self.waiting.as_ref().filter(|w| !self.comes_back(&w.id))
+    }
+
     pub fn anyone_talking(&self) -> bool {
         self.mates().iter().any(|u| self.talking(u))
     }
@@ -1256,12 +1286,22 @@ impl App {
         &mut self.toasts[last]
     }
 
+    /// Something went wrong. Nobody waits for such a line, so it stays for longer.
+    pub fn fault(&mut self, text: impl Into<String>) -> &mut Toast {
+        let until = Some(self.now + 8.0);
+        let t = self.toast(text);
+        (t.icon, t.until) = (Some("circle-alert"), until);
+        t
+    }
+
     /// Says why something didn't work. When the same is in the way of one thing after the other, that is said once.
     pub fn didnt_work(&mut self, why: String) {
-        let until = Some(self.now + 4.2);
+        let until = Some(self.now + 8.0);
         match self.toasts.iter_mut().find(|t| t.text == why) {
             Some(t) => t.until = until,
-            None => self.toast(why).icon = Some("circle-alert"),
+            None => {
+                self.fault(why);
+            }
         }
     }
 
@@ -1285,10 +1325,14 @@ impl App {
         }
         if *id != self.cur {
             (self.shown, self.seek) = (SHOWN, None);
+            (self.far, self.below, self.above) = (0, 0, false);
             // Whoever comes back to the chat that is left here wants to see its end, not where a jump had led.
             if self.chat(&self.cur).is_some_and(|c| c.later || c.msgs.len() > SHOWN) {
                 self.send(Cmd::Newest(self.cur.clone()));
             }
+            // The message box comes with the text that was left in it.
+            self.caret = self.chat(id).map_or(0, |c| c.draft.len());
+            self.selected = self.caret..self.caret;
         }
         self.cur = id.clone();
         self.asks.push(Ask::Show(format!("chat {id}")));

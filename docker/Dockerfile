@@ -9,7 +9,7 @@ FROM rust:1.101-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a947
 RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ make perl
 WORKDIR /src
 COPY . .
-ARG TARGETARCH WARBLE_CHANNEL WARBLE_BUILD WARBLE_VERSION
+ARG TARGETARCH WARBLE_CHANNEL WARBLE_VERSION
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/target \
     CARGO_TARGET_DIR=/target cargo build --release --locked -p warble-headless \
     && install -D -s /target/release/warble-headless /out/$TARGETARCH/warble-headless

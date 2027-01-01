@@ -38,6 +38,8 @@ pub struct Edit {
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
     typing: bool,
+    /// The app hasn't seen the last change yet.
+    fresh: bool,
 }
 
 impl Edit {
@@ -45,9 +47,13 @@ impl Edit {
         Self { text: text.to_owned(), caret: text.len(), anchor: text.len(), ..Self::default() }
     }
 
-    /// Takes over a value the app set.
-    pub fn sync(&mut self, text: &str) {
+    /// Takes over a value the app set. That can be undone, unless it is only what the app made of something typed just now.
+    pub fn sync(&mut self, text: &str, secret: bool) {
+        let typed = std::mem::take(&mut self.fresh);
         if self.text != text {
+            if !typed && !secret {
+                self.save(false);
+            }
             text.clone_into(&mut self.text);
             self.caret = text.len();
             self.anchor = text.len();
@@ -99,6 +105,7 @@ impl Edit {
         let typing =
             clean.graphemes(true).count() == 1 && !clean.contains(char::is_whitespace) && self.caret == self.anchor;
         self.save(typing);
+        self.fresh = true;
         let r = self.range();
         self.text.replace_range(r.clone(), &clean);
         self.caret = r.start + clean.len();
@@ -114,6 +121,7 @@ impl Edit {
             }
         }
         self.save(false);
+        self.fresh = true;
         let r = self.range();
         self.text.replace_range(r.clone(), "");
         self.caret = r.start;
@@ -128,6 +136,7 @@ impl Edit {
         self.caret = caret.min(self.text.len());
         self.anchor = self.caret;
         self.typing = false;
+        self.fresh = true;
         true
     }
 
@@ -241,6 +250,27 @@ mod tests {
         assert_eq!(e.text, "hello wow");
         assert!(e.delete(true, Step::Word));
         assert_eq!(e.text, "hello ");
+    }
+
+    #[test]
+    fn undoes_what_the_app_did() {
+        let mut e = Edit::new("two words");
+        e.sync("**two words**", false);
+        assert!(e.undo());
+        assert_eq!(e.text, "two words");
+        e.sync("two words", false);
+        assert!(e.redo());
+        assert_eq!(e.text, "**two words**");
+        e.sync("**two words**", false);
+        // What is typed and changed by the app on the way is one step.
+        e.insert("a", false, None);
+        e.sync("**two words**A", false);
+        assert!(e.undo());
+        assert_eq!(e.text, "**two words**");
+        // A secret that the app takes away doesn't come back.
+        let mut e = Edit::new("secret");
+        e.sync("", true);
+        assert!(!e.undo());
     }
 
     #[test]

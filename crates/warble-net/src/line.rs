@@ -17,8 +17,9 @@ use noq::congestion::{Controller, ControllerFactory, ControllerMetrics, CubicCon
 
 /// How long something may wait on the line.
 const QUEUE: Duration = Duration::from_millis(120);
-/// This many bytes may always be on their way, which is enough for a voice.
+/// This many bytes may always be on their way, and at least what a voice needs each second.
 const LEAST: u64 = 4 * 1200;
+const VOICE: f64 = 16_000.0;
 /// How long the shortest time that an answer took counts. The way to the other side may have changed since.
 const FRESH: Duration = Duration::from_secs(60);
 /// When it is someone else who fills the line, slowing down doesn't help. Then it isn't tried again for this long.
@@ -105,6 +106,8 @@ impl Line {
             return;
         }
         let had = self.window();
+        // It goes no further down than this, which is more when answers take long.
+        let floor = LEAST.max((VOICE * least.as_secs_f64()) as u64);
         match self.more {
             // What was sent first didn't have to wait behind the rest yet, and the round after that still has some of it.
             Some((w, n)) if n < 2 => {
@@ -117,11 +120,11 @@ impl Line {
                 return;
             }
             Some(_) => (self.low, self.more) = (None, None),
-            None if had > LEAST => self.low = None,
+            None if had > floor + floor / 4 => self.low = None,
             None => {
                 let low = *self.low.get_or_insert(now);
                 if all_used && now.saturating_duration_since(low) > LONG {
-                    (self.most, self.more, self.cut) = (Some(2 * LEAST), Some((waits, 0)), now);
+                    (self.most, self.more, self.cut) = (Some(2 * had), Some((waits, 0)), now);
                     return;
                 }
             }
@@ -133,7 +136,7 @@ impl Line {
             return;
         }
         let share = (best + QUEUE / 2).as_secs_f64() / least.as_secs_f64();
-        self.most = Some(((had as f64 * share.max(0.5)) as u64).max(LEAST));
+        self.most = Some(((had as f64 * share.max(0.5)) as u64).max(floor));
         self.cut = now;
     }
 }

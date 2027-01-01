@@ -32,7 +32,7 @@ use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 
 /// The version of what devices say to each other. This build also speaks the one before, once there is one.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 const LINK: &[u8] = b"warble/2";
 const DOOR: &[u8] = b"warble/door/2";
@@ -112,10 +112,17 @@ fn free_port() -> u16 {
     s.and_then(|s| s.local_addr()).map_or(0, |a| a.port())
 }
 
-/// A value that only the two ends of this connection know.
+/// A value that only the two ends of this connection know, for proving who they are.
 fn exporter(c: &Connection) -> Result<[u8; 32]> {
     let mut out = [0; 32];
     c.export_keying_material(&mut out, b"EXPORTER-warble", b"").map_err(|_| Error::Closed)?;
+    Ok(out)
+}
+
+/// Another one, which voices between the two are sealed with.
+fn voices(c: &Connection) -> Result<[u8; 32]> {
+    let mut out = [0; 32];
+    c.export_keying_material(&mut out, b"EXPORTER-warble-voices", b"").map_err(|_| Error::Closed)?;
     Ok(out)
 }
 
@@ -162,6 +169,7 @@ pub mod pretend {
 
     static FAR: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
     static CUT: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
+    static SMALL: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
     static DELAY: Mutex<BTreeMap<[Hash; 2], Duration>> = Mutex::new(BTreeMap::new());
 
     fn both(a: Hash, b: Hash) -> [[Hash; 2]; 2] {
@@ -188,10 +196,70 @@ pub mod pretend {
         set(&CUT, a, b, yes);
     }
 
+    /// Big messages between them get lost.
+    pub fn set_small(a: Hash, b: Hash, yes: bool) {
+        set(&SMALL, a, b, yes);
+    }
+
+    pub(crate) fn is_small(a: &Hash, b: &Hash) -> bool {
+        SMALL.lock().expect("nobody panics here").contains(&[*a, *b])
+    }
+
+    static HELD: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+
+    /// Big messages from a device don't get on their way until this is over, and what is behind them waits as well.
+    pub fn set_held(a: Hash, yes: bool) {
+        let mut all = HELD.lock().expect("nobody panics here");
+        if yes {
+            all.insert(a)
+        } else {
+            all.remove(&a)
+        };
+    }
+
+    pub(crate) async fn hold(a: Option<&Hash>, bytes: usize) {
+        while bytes > 10_000 && a.is_some_and(|a| HELD.lock().expect("nobody panics here").contains(a)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    static OLD: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+
+    /// From its next link on, a device is one with version 1 of what devices say to each other.
+    pub fn set_old(a: Hash) {
+        OLD.lock().expect("nobody panics here").insert(a);
+    }
+
+    pub(crate) fn is_old(a: &Hash) -> bool {
+        OLD.lock().expect("nobody panics here").contains(a)
+    }
+
     static DHT: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
     /// A DHT on this computer, for as long as this exists.
-    pub struct Dht(#[allow(dead_code)] n0_mainline::Testnet);
+    pub struct Dht(n0_mainline::Testnet);
+
+    impl Dht {
+        /// From now on nobody answers there, for as long as what this gives back exists. Otherwise another program could
+        /// get one of the ports, and one of its own DHTs would answer in place of this one.
+        pub async fn hush(self) -> Vec<std::net::UdpSocket> {
+            let all = self.0.bootstrap.clone();
+            drop(self);
+            let mut held = vec![];
+            for a in all {
+                let port = a.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).expect("a port");
+                // They end a moment later.
+                for _ in 0..200 {
+                    if let Ok(s) = std::net::UdpSocket::bind(("0.0.0.0", port)) {
+                        held.push(s);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            held
+        }
+    }
 
     /// From now on, everyone in this program who looks outside has nothing but a DHT of their own: no relays, no name
     /// server and nobody in the same network.
@@ -203,6 +271,12 @@ pub mod pretend {
 
     pub(crate) fn dht() -> Option<Vec<String>> {
         DHT.lock().expect("nobody panics here").clone()
+    }
+
+    /// Leaves out the nodes of other programs, which may have come in under a port that was one of ours before.
+    pub(crate) fn only_ours(nodes: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+        let Some(ours) = dht() else { return nodes };
+        nodes.into_iter().filter(|n| ours.contains(&n.to_string())).collect()
     }
 
     static SHUT: AtomicBool = AtomicBool::new(false);
@@ -218,7 +292,7 @@ pub mod pretend {
 
     static APART: AtomicBool = AtomicBool::new(false);
 
-    /// The doors don't call anyone. If nobody gets in by coming straight to them either, only a relay is left.
+    /// The doors don't call anyone, and whoever knocks from now on has only a relay.
     pub fn set_apart(yes: bool) {
         APART.store(yes, Ordering::Relaxed);
     }

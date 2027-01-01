@@ -138,6 +138,15 @@ impl World {
         for o in out {
             match o {
                 Out::Event(e) => self.pcs[i].events.push(e),
+                Out::Ahead(to, m) => {
+                    let Some(j) = (0..self.pcs.len()).find(|j| self.pcs[*j].me.device == to) else { continue };
+                    if self.linked(i, j) {
+                        let takes = (warble_crypto::pack(&m).len() * 1000).checked_div(self.rate).unwrap_or(0);
+                        let at = self.now + 20 + takes as i64;
+                        let place = self.wire.partition_point(|m| m.0 <= at);
+                        self.wire.insert(place, (at, i, j, m));
+                    }
+                }
                 Out::Send(to, m) => {
                     let to: Vec<usize> = match to {
                         To::One(d) => (0..self.pcs.len()).filter(|j| self.pcs[*j].me.device == d).collect(),
@@ -269,7 +278,7 @@ impl World {
 
     fn invite(&mut self, by: usize, history: bool) -> (Hash, Single) {
         let key = Single::from_seed(&random());
-        let until = self.now + 7 * 86_400_000;
+        let until = self.now + self.pcs[by].off.max(0) + 7 * 86_400_000;
         let card = InviteCard { key: key.public().to_vec(), answer: vec![], until, history, once: false };
         let id = card.id();
         self.act(by, Act::Invite(card));
@@ -1347,6 +1356,143 @@ fn a_clock_that_is_ahead_shows_newcomers_nothing_old() {
     }
 }
 
+/// Someone whose clock is wrong by days or years makes a room. Whatever the others say there gets to them, and once the
+/// clock is right, whatever they say gets to the others, also after a while without a link.
+#[test]
+fn a_room_made_by_a_clock_that_is_far_off_loses_nothing() {
+    const DAY: i64 = 86_400_000;
+    for days in [-730, -3, 3, 8, 730] {
+        for (closed, quiet) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("{days} days, closed: {closed}, quiet: {quiet}");
+            let mut w = World::room(&["Eve"]);
+            w.pcs[0].off = days * DAY;
+            let p = &mut w.pcs[0];
+            let cx = Cx { store: &p.store, me: &p.me, now: w.now + p.off, tick: w.now };
+            p.room = Some(Room::create(cx, Kind::Room).unwrap());
+            w.say(0, "nobody else is here yet");
+            w.pcs.push(Pc::new("Dan"));
+            w.pcs.push(Pc::new("Fay"));
+            w.run(1000);
+            w.join(1, 0);
+            w.run(3000);
+            w.say(1, "Dan, live");
+            w.run(1000);
+            w.cut(0, 1);
+            w.say(1, "Dan, apart");
+            if !quiet {
+                w.say(0, "Eve, apart");
+            }
+            w.run(1000);
+            w.connect(0, 1);
+            w.run(3000);
+            let has = |w: &World, i: usize, x: &str| w.texts(i).iter().any(|t| t == x);
+            for text in ["Dan, live", "Dan, apart"] {
+                assert!(has(&w, 0, text) || days < 0, "{what}: Eve lacks {text}");
+            }
+            w.cut(0, 1);
+            w.pcs[0].off = 0;
+            if closed {
+                let p = &mut w.pcs[0];
+                let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
+                p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+            } else if days > 0 {
+                w.with(0, |r, cx| r.clock_went_back(cx)).unwrap();
+            }
+            w.say(0, "Eve, put right");
+            w.say(1, "Dan, still apart");
+            w.run(1000);
+            w.connect(0, 1);
+            w.run(3000);
+            // Nobody who comes now gets what was said before.
+            w.join(2, 0);
+            w.run(3000);
+            w.cut(0, 2);
+            w.say(0, "Eve, to both");
+            w.run(1000);
+            w.connect(0, 2);
+            w.run(3000);
+            for i in [0, 1] {
+                for text in ["Dan, live", "Dan, apart", "Eve, put right", "Dan, still apart", "Eve, to both"] {
+                    assert!(has(&w, i, text), "{what}: {} lacks {text}", w.pcs[i].name);
+                }
+            }
+            assert!(!has(&w, 1, "nobody else is here yet"), "{what}");
+            assert_eq!(w.texts(2), ["Eve, to both"], "{what}");
+        }
+    }
+}
+
+/// Someone whose clock was far ahead lets a newcomer in, and only hears later what somebody else, whose clock was just as
+/// far ahead, had said before that. The newcomer doesn't get it, but does get what that person says from then on.
+#[test]
+fn nobody_gets_the_past_through_a_clock_that_was_far_ahead() {
+    const DAY: i64 = 86_400_000;
+    for (days, closed) in [(3, false), (3, true), (730, false), (730, true)] {
+        let what = format!("{days} days, closed: {closed}");
+        let mut w = World::room(&["Eve"]);
+        let p = &mut w.pcs[0];
+        p.off = days * DAY;
+        let cx = Cx { store: &p.store, me: &p.me, now: w.now + p.off, tick: w.now };
+        p.room = Some(Room::create(cx, Kind::Room).unwrap());
+        for name in ["Carl", "Gil", "Dan"] {
+            w.pcs.push(Pc::new(name));
+        }
+        w.pcs[1].off = days * DAY + 1000;
+        w.run(1000);
+        w.join(1, 0);
+        w.run(1000);
+        w.join(2, 0);
+        w.run(3000);
+        w.say(1, "Carl, known");
+        w.run(1000);
+        for i in [1, 2] {
+            w.cut(i, 0);
+        }
+        w.cut(1, 2);
+        w.say(1, "Carl, before Dan");
+        w.say(2, "Gil, before Dan");
+        w.run(1000);
+        w.join(3, 0);
+        for i in [1, 2] {
+            w.cut(i, 3);
+        }
+        w.run(3000);
+        w.cut(3, 0);
+        for i in [0, 1] {
+            w.pcs[i].off = 0;
+        }
+        if closed {
+            let p = &mut w.pcs[0];
+            let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
+            p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+        } else {
+            w.with(0, |r, cx| r.clock_went_back(cx)).unwrap();
+        }
+        w.run(100_000);
+        for i in [1, 2] {
+            w.connect(i, 0);
+        }
+        w.run(3000);
+        let (eve, carl) = (&w.pcs[0], &w.pcs[1].me.device);
+        let has =
+            |o: warble_sync::store::Op| matches!(o.what, Some(What::Say { text, .. }) if text == "Carl, before Dan");
+        let all = eve.store.said_by(eve.room.as_ref().unwrap().n, &[*carl], 0, i64::MAX).unwrap();
+        assert!(all.into_iter().any(has), "{what}");
+        w.with(1, |r, cx| r.clock_went_back(cx)).unwrap();
+        w.say(1, "Carl, later");
+        w.say(2, "Gil, later");
+        w.run(1000);
+        for i in [1, 2] {
+            w.cut(i, 0);
+        }
+        w.connect(3, 0);
+        w.run(3000);
+        let mut has = all_texts(&w, 3);
+        has.sort();
+        assert_eq!(has, ["Carl, later", "Gil, later"], "{what}");
+    }
+}
+
 /// Someone whose clock was days off for a while still has a past for those who weren't there.
 #[test]
 fn a_clock_that_was_wrong_keeps_nobody_from_the_past() {
@@ -1904,6 +2050,28 @@ fn whoever_talks_to_the_old_device_after_a_long_time() {
     }
 }
 
+/// Someone is removed. Over a slow line, the others hear of it long before they have everything that was ahead of it.
+#[test]
+fn a_removal_goes_ahead_of_everything_else() {
+    let mut w = World::room(&["Ana", "Ben", "Cy", "Dan"]);
+    w.run(20_000);
+    w.rate = 10_000;
+    w.with(0, |r, cx| r.renew(cx)).unwrap();
+    w.run(100);
+    w.remove(0, 3);
+    let removal = w.with(0, |r, _| r.members().heads());
+    let (from, queue) = (w.now, w.busy[0] - w.now);
+    let knows = |w: &World, i: usize| removal.iter().all(|h| w.pcs[i].room.as_ref().unwrap().members().has(h));
+    while !(1..3).all(|i| knows(&w, i)) {
+        w.run(20);
+        assert!(w.now - from < 60_000, "they never hear of it");
+    }
+    let took = w.now - from;
+    assert!(queue > 3000 && took < 2500 && took < queue / 2, "{took} ms, and {queue} ms were ahead of it");
+    w.run(60_000);
+    w.agree(&[0, 1, 2]);
+}
+
 /// Ben missed that Cy was removed, and both have no keys any more. They may begin with new ones, but once Ben hears of the
 /// removal, Cy reads nothing more.
 #[test]
@@ -2074,6 +2242,25 @@ fn a_newcomer_does_not_wait_for_a_link_that_just_came_up() {
         w.run(3000);
         assert!(w.pcs[2].room.as_ref().unwrap().is_in(), "after {ms} ms");
     }
+}
+
+/// Whoever lets someone in may greet them before they have the room, and then nothing of that gets there.
+#[test]
+fn a_newcomer_is_greeted_again_once_they_have_the_room() {
+    let mut w = World::room(&["Alice"]);
+    w.pcs.push(Pc::new("Bob"));
+    let i = w.invite(0, false);
+    w.let_in(1, 0, &i);
+    let (alice, bob) = (w.pcs[0].me.device, w.pcs[1].me.device);
+    w.with(0, |r, cx| r.link_up(cx, bob));
+    // By then she has new keys and nothing more to say.
+    w.run(8000);
+    w.with(0, |r, _| r.is_unknown_to(&bob));
+    w.links.insert((0, 1));
+    w.learn(1, 0);
+    w.with(1, |r, cx| r.link_up(cx, alice));
+    w.run(3000);
+    assert!(w.pcs[1].room.as_ref().unwrap().is_in(), "Bob waits");
 }
 
 /// Someone who was removed and still has a link can't fill the room's list, or keep the others from changing it.
@@ -2757,6 +2944,96 @@ fn signals_with_the_keys_of_someone_removed_do_not_count() {
     w.wire.push_front((w.now, late.1, late.2, late.3));
     w.run(1000);
     assert!(w.signals(0).is_empty());
+}
+
+/// Gil was let in by Carl, apart from Eve, by a clock further ahead, and spoke before Dan came.
+#[test]
+fn a_later_date_does_not_make_someone_come_later() {
+    const DAY: i64 = 86_400_000;
+    let mut w = World::room(&["Eve"]);
+    let p = &mut w.pcs[0];
+    p.off = 3 * DAY;
+    let cx = Cx { store: &p.store, me: &p.me, now: w.now + p.off, tick: w.now };
+    p.room = Some(Room::create(cx, Kind::Room).unwrap());
+    for name in ["Carl", "Gil", "Dan"] {
+        w.pcs.push(Pc::new(name));
+    }
+    w.pcs[1].off = 3 * DAY + 20 * 3_600_000;
+    w.run(1000);
+    w.join(1, 0);
+    w.run(3000);
+    w.cut(0, 1);
+    w.join(2, 1);
+    w.run(3000);
+    w.say(2, "Gil, before Dan");
+    w.run(60_000);
+    w.join(3, 0);
+    for i in [1, 2] {
+        w.cut(i, 3);
+    }
+    w.run(3000);
+    w.cut(3, 0);
+    for i in [0, 1] {
+        w.pcs[i].off = 0;
+        w.with(i, |r, cx| r.clock_went_back(cx)).unwrap();
+    }
+    w.run(100_000);
+    for i in [1, 2] {
+        w.connect(i, 0);
+    }
+    w.run(60_000);
+    assert_eq!(all_texts(&w, 0), ["Gil, before Dan"]);
+    for i in [1, 2] {
+        w.cut(i, 0);
+    }
+    w.connect(3, 0);
+    w.run(60_000);
+    assert!(all_texts(&w, 3).is_empty());
+}
+
+/// Eve's clock was put right in two steps, and Dan came between them.
+#[test]
+fn a_clock_put_right_in_two_steps_shows_nobody_the_past() {
+    const DAY: i64 = 86_400_000;
+    for late in [false, true] {
+        let mut w = World::room(&["Eve"]);
+        let p = &mut w.pcs[0];
+        p.off = 730 * DAY;
+        let cx = Cx { store: &p.store, me: &p.me, now: w.now + p.off, tick: w.now };
+        p.room = Some(Room::create(cx, Kind::Room).unwrap());
+        w.pcs.push(Pc::new("Dan"));
+        w.say(0, "Eve, before Dan");
+        w.run(1000);
+        w.pcs[0].off = 5 * DAY;
+        w.with(0, |r, cx| r.clock_went_back(cx)).unwrap();
+        w.run(1000);
+        w.join(1, 0);
+        if late {
+            w.run(3000);
+        }
+        w.cut(0, 1);
+        w.run(1000);
+        w.pcs[0].off = 0;
+        w.with(0, |r, cx| r.clock_went_back(cx)).unwrap();
+        w.say(0, "Eve, after");
+        w.run(1000);
+        w.connect(0, 1);
+        w.run(100_000);
+        assert_eq!(all_texts(&w, 1), ["Eve, after"], "late: {late}");
+    }
+}
+
+/// Also what is dated ahead and doesn't show yet.
+fn all_texts(w: &World, i: usize) -> Vec<String> {
+    let p = &w.pcs[i];
+    let who: Vec<Hash> = w.pcs.iter().map(|p| p.me.device).collect();
+    let all = p.store.said_by(p.room.as_ref().unwrap().n, &who, 0, i64::MAX).unwrap();
+    all.into_iter()
+        .filter_map(|o| match o.what {
+            Some(What::Say { text, .. }) => Some(text),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Everyone hears that someone new is there from whoever let them in. Until then, what the newcomer has looks strange, but

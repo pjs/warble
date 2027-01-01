@@ -28,6 +28,10 @@ use crate::view::streams::At;
 const BEAT: f64 = 1.0 / 15.0;
 /// How long it may take to get into a call.
 const ENTER: f64 = 12.0;
+/// How long it takes until everyone who was there already is known.
+const KNOWN: f64 = 3.0;
+/// Among more people than this, nobody hears who comes and goes.
+const CROWD: usize = 25;
 
 /// How well the voices arrive.
 #[derive(Default)]
@@ -127,6 +131,7 @@ impl Live {
             volume: p.speaker_volume as f32 / 100.0,
             sounds: p.sounds,
             duck: p.duck.then_some(p.duck_by as f32 / 100.0),
+            seen: a.sees_devices(),
         };
         if let Some(v) = self.voice.as_ref().filter(|_| self.said.sound.as_ref() != Some(&now)) {
             v.set(now.clone());
@@ -200,7 +205,8 @@ impl Live {
 
     /// Tells the core and the sound card what is different from what they know. Says whether the screens change by it.
     pub fn compare(&mut self, a: &mut App) -> bool {
-        let mut changed = self.compare_place(a);
+        let mut changed = self.compare_place(a) | a.end_mic_test();
+        self.compare_mates(a);
         let mute = (a.mute || a.deaf, a.deaf);
         if self.said.mute != mute {
             let was = std::mem::replace(&mut self.said.mute, mute);
@@ -304,6 +310,21 @@ impl Live {
             return true;
         }
         false
+    }
+
+    /// Says with a sound that someone else came into the same voice or left it.
+    fn compare_mates(&mut self, a: &App) {
+        let now: HashSet<Id> = a.mates().into_iter().filter(|u| &**u != ME).collect();
+        let was = std::mem::replace(&mut self.said.mates.0, now.clone());
+        if was == now || a.voice.is_none() {
+            return;
+        }
+        // Where many come and go it would never stop, and several at once are one sound.
+        let quiet = now.len() > CROWD || a.now - self.said.asked_at < KNOWN || a.now - self.said.mates.1 < 0.5;
+        self.said.mates.1 = a.now;
+        if !quiet {
+            self.play(if now.is_subset(&was) { Sound::Leave } else { Sound::Join });
+        }
     }
 
     /// The core is in no call any more, and nobody here asked for that.
@@ -495,8 +516,12 @@ impl Live {
         let (Some(voice), Some(phone)) = (&self.voice, &self.phone) else { return changed };
         let level = voice.level();
         if a.mic_test.is_some() {
-            // Some microphones crackle when they start.
-            a.mic_heard |= level > 0.25 && a.now - a.mic_since > 0.4;
+            // Some microphones crackle when they start, and a single bang isn't a voice.
+            let gone = (a.now - self.loud.0).clamp(0.0, 0.1);
+            let loud =
+                if a.now - a.mic_since < 0.4 { 0.0 } else { self.loud.1 + if level > 0.25 { gone } else { 0.0 } };
+            self.loud = (a.now, loud);
+            a.mic_heard |= loud > 0.4;
             changed |= a.mic_test.is_some_and(|l| (l - level).abs() > 0.01);
             a.mic_test = Some(level);
             let silent = a.mic_silent().is_some();
@@ -514,10 +539,10 @@ impl Live {
             changed |= p.talk != on;
             p.talk = on;
         }
-        // People in other parts of the room can be heard, too.
+        // People in other parts of the room can be heard, too, and those who talk to the whole room always are.
         let beside: Vec<Id> = self.said.under.iter().flat_map(|u| &u.0).map(|h| self.ids.person(h)).collect();
         for u in beside {
-            let on = a.prefs.under && self.ids.hash(&u).is_some_and(|h| talking.contains(&h));
+            let on = self.ids.hash(&u).is_some_and(|h| talking.contains(&h));
             let p = a.edit(&u);
             changed |= p.talk != on;
             p.talk = on;
@@ -812,7 +837,7 @@ impl Live {
             move |l, a, c| {
                 let Some(c) = c else {
                     a.playing.remove(&key);
-                    a.toast(t!("This file can’t be played")).icon = Some("circle-alert");
+                    a.fault(t!("This file can’t be played"));
                     return;
                 };
                 if let Some(p) = a.playing.get_mut(&key) {

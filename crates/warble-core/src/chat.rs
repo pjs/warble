@@ -10,6 +10,7 @@ use warble_crypto::file::new_key;
 use warble_crypto::{Hash, pack, seal, unpack_open};
 use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
 use warble_sync::members::{Bot, Did, Invite, Kind, Member};
+use warble_sync::room::AHEAD;
 use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
@@ -26,6 +27,21 @@ const SLOWED: (i64, usize) = (600_000, 500);
 /// How long a message waits for this device to be let into its room.
 const LET_IN: Duration = Duration::from_secs(30);
 
+/// Whether nobody would see anything of this text.
+pub fn is_blank(text: &str) -> bool {
+    let unseen = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180e}' | '\u{200b}'..='\u{200f}')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+            || matches!(c, '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    text.chars().all(unseen)
+}
+
+/// This many empty lines in a row stay in a message. More of them would only push the others out of sight.
+const EMPTY: usize = 3;
+
 /// The text of a message without what could confuse the eye.
 pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
@@ -37,7 +53,13 @@ pub fn tidy(text: &str) -> String {
         pile = if accent(c) { pile + 1 } else { 0 };
         pile <= 4
     };
-    text.chars().filter(|c| ok(c) && !hidden(*c) && fits(*c)).collect()
+    let text: String = text.chars().filter(|c| ok(c) && !hidden(*c) && fits(*c)).collect();
+    let mut empty = 0;
+    let lines = text.split('\n').filter(|l| {
+        empty = if is_blank(l) { empty + 1 } else { 0 };
+        empty <= EMPTY
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Whether a text names someone, as in `@Alice`.
@@ -67,6 +89,9 @@ pub fn lines(room: &Hash) -> String {
 fn turned_down(call: &Hash) -> String {
     format!("turned down {}", call.hex())
 }
+
+/// This many files fit into one message, whatever their names are.
+const FILES: usize = 50;
 
 /// Under which name the last call in a chat that this person turned down is kept for their other devices.
 fn declined(room: &Hash) -> String {
@@ -138,8 +163,11 @@ impl Node {
         };
         let was = text.clone();
         let mut text = tidy(text.trim_end()).trim_start_matches('\n').to_owned();
-        if text.is_empty() && files.is_empty() {
-            return Ok(());
+        if is_blank(&text) {
+            if files.is_empty() {
+                return Ok(());
+            }
+            text.clear();
         }
         let mut long = None;
         if text.chars().count() > TEXT {
@@ -154,10 +182,18 @@ impl Node {
         }
         let chat = *chat;
         self.try_files(files, move |n, list| {
-            let list = list.map(|l| l.into_iter().chain(long).collect());
-            if let Err(e) = list.and_then(|l| n.send_message(&room, text, re, l)) {
-                n.tell(Event::Unsaid { chat, text: was });
-                n.tell(Event::Refused(e.to_string()));
+            let first = list.and_then(|mut l| {
+                // More than fit into one message go out in the ones after it.
+                let rest = l.split_off(l.len().min(FILES));
+                n.send_message(&room, text, re, l.into_iter().chain(long).collect())?;
+                Ok(rest)
+            });
+            let rest = first.inspect_err(|_| n.tell(Event::Unsaid { chat, text: was }));
+            let all = rest.and_then(|l| {
+                l.chunks(FILES).try_for_each(|l| n.send_message(&room, String::new(), None, l.to_vec()).map(|_| ()))
+            });
+            if let Err(e) = all {
+                n.refuse(e);
             }
         });
         Ok(())
@@ -344,12 +380,16 @@ impl Node {
                 let had = joined.is_some_and(|(r, j)| r.had(&self.store, j, &op.link));
                 // Of what was said before a direct message was here, only the message request has been read, which let it begin.
                 let old = if self.places[room].is_direct() {
-                    before && self.was_asked(room, text)?
+                    joined.is_some_and(|(_, j)| op.link.at.ms < j.ms) && self.was_asked(room, text)?
                 } else {
                     before && (had || !new)
                 };
                 if old || op.link.said() < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                    // Only this device knows what the request said.
+                    if old && self.places[room].is_direct() {
+                        self.read_until(room, op.link.at)?;
+                    }
                 } else if op.shows <= self.now {
                     self.on_shown(room, who, op, what, false)?;
                 } else if op.shows < self.now + SLOWED.0 && self.slowed.len() < SLOWED.1 {
@@ -552,7 +592,7 @@ impl Node {
             let bar = late.first().map(|o| (late.len() as u32, from, o.hash));
             let first_new = new.iter().find(|o| mark.is_none_or(|m| o.link.at > m)).unwrap_or(first).hash;
             if let Some(p) = self.places.get_mut(&room) {
-                (p.new, p.late) = (Some(first_new), bar);
+                (p.new, p.late) = (Some((first_new, (new.len() - late.len()) as u32)), bar);
             }
             for id in self.directs_beside(&room) {
                 let n = self.places[&id].room.n;
@@ -748,16 +788,26 @@ impl Node {
         let lines: Vec<(Hash, i64)> = self.store.get(&lines(room))?.unwrap_or_default();
         let ahead: Vec<(i64, i64)> =
             ops.iter().map(|o| (o.link.at.ms, o.link.said())).filter(|(at, said)| at > said).collect();
-        for e in &p.room.list().events {
-            let came = || lines.iter().find(|(id, _)| *id == e.id).map_or(e.said, |l| l.1);
-            let at = if ahead.is_empty() { e.time } else { line_at(e.time, came().min(e.said), &ahead) };
+        let events = &p.room.list().events;
+        // Nothing comes before the room was made, whatever the clocks said then.
+        let start = events.iter().map(|e| e.time).chain(ops.first().map(|o| o.link.at.ms)).min().unwrap_or(0);
+        for e in events {
+            // One that was dated later than it came here is where it came.
+            let early = lines.iter().find(|(id, _)| *id == e.id).map(|l| l.1);
+            let came = early.unwrap_or(e.said);
+            let at = match &e.did {
+                Did::Made { .. } if more => continue,
+                Did::Made { .. } if e.time > start => start - 1,
+                _ => line_at(early.map_or(e.time, |c| c.min(e.said)), came.min(e.said), &ahead),
+            };
             if (first..=last).contains(&at)
                 && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
-                let time = came().min(self.now);
+                let time = came.min(self.now);
                 v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, at) });
             }
         }
+        v.msgs.extend(self.name_lines(room, first..=last));
         for (d, place) in p.room.clashes() {
             if let Some(who) = p.room.person_of(d)
                 && let Some((_, l)) = self.store.at_place(n, d, place)?
@@ -904,8 +954,13 @@ impl Node {
         (f, have)
     }
 
-    /// What a message of this person is still waiting for.
+    /// What a message of this person is still waiting for. Without friends who have the same time, it may be the present
+    /// clock that is wrong and not the one it was written by.
     fn waits(&self, p: &Place, op: &Op, m: &MsgView) -> Option<Wait> {
+        let there = op.link.at.ms - AHEAD;
+        if there > self.now && self.clock_fits {
+            return Some(Wait::Until(there));
+        }
         let files = m.files.iter().any(|(f, _)| f.size <= SMALL && self.files.is_unsent(&f.id));
         // Another device of this person has it, but only this one knows if anyone else does.
         let elsewhere = op.link.by != self.me.device;
@@ -928,9 +983,17 @@ impl Node {
         Some(p.with(&self.me.id).map_or(Wait::Anyone, Wait::Person))
     }
 
-    /// This PC has no network at all.
+    /// Whether there is a link to someone else in this room.
+    pub fn meets_someone(&self, room: &Hash) -> bool {
+        let Some(l) = self.list(room) else { return false };
+        let other = |d: &Hash| l.device(d).is_some_and(|c| c.person != self.me.id);
+        self.net.links().iter().any(|l| other(&l.device()))
+    }
+
+    /// This PC has no network at all, or one that lets nobody through.
     pub fn is_cut_off(&self) -> bool {
-        self.outside && self.net.links().is_empty() && self.net.here().direct.iter().all(|a| a.ip().is_loopback())
+        let alone = || self.net.here().direct.iter().all(|a| a.ip().is_loopback());
+        self.outside && self.net.links().is_empty() && (self.sent_online == Some(false) || alone())
     }
 
     /// Looks at messages again once they have waited long enough to say so.
@@ -1071,8 +1134,23 @@ mod tests {
     }
 
     #[test]
+    fn nothing_to_see_is_blank() {
+        for t in ["", " \n\t", "\u{200b}\u{200d}", "\u{2800} \u{3164}", "\u{feff}\u{fe0f}", "\u{ad}\u{2060}"] {
+            assert!(is_blank(t), "{t:?}");
+        }
+        for t in ["a", "\u{200b}a", "👩\u{200d}🚀", "❤\u{fe0f}", ".", "\u{301}"] {
+            assert!(!is_blank(t), "{t:?}");
+        }
+    }
+
+    #[test]
     fn text_is_tidied() {
         assert_eq!(tidy("a\u{202e}b\nc\u{7}"), "ab\nc");
+        assert_eq!(tidy("a\n\n\n\nb\n\nc\n"), "a\n\n\n\nb\n\nc\n");
+        assert_eq!(
+            tidy(&format!("a{}\nb\n\nc", "\n\u{200b} ".repeat(800))),
+            "a\n\u{200b} \n\u{200b} \n\u{200b} \nb\n\nc"
+        );
         assert_eq!(tidy(&format!("a{}b", "\u{301}".repeat(30))), format!("a{}b", "\u{301}".repeat(4)));
     }
 }

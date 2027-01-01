@@ -28,6 +28,8 @@ pub struct Settings {
     pub sounds: bool,
     /// How much of their loudness other apps lose while someone talks, from 0 to 1.
     pub duck: Option<f32>,
+    /// Whether someone looks at the list of devices, so what changes there has to show soon.
+    pub seen: bool,
 }
 
 impl Default for Settings {
@@ -39,6 +41,7 @@ impl Default for Settings {
             volume: 1.0,
             sounds: true,
             duck: None,
+            seen: false,
         }
     }
 }
@@ -372,6 +375,9 @@ impl Keeper {
                     (self.speakers, self.used[1]) = (None, Used::default());
                     self.set_failing(false, false);
                 }
+                if set.seen && !self.set.seen {
+                    self.looked = None;
+                }
                 self.set = set;
                 self.retry = None;
             }
@@ -438,7 +444,7 @@ impl Keeper {
         if active || self.in_call || self.s.mixer.has_clips() || !self.rings.is_empty() {
             self.needed = Instant::now();
         }
-        let often = active || self.in_call;
+        let often = active || self.in_call || self.set.seen;
         if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(if often { 3 } else { 30 })) {
             self.look();
         }

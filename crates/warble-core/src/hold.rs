@@ -241,7 +241,7 @@ impl Node {
             let next = last.map_or(Instant::now() + COPY_WAITS, |t| t + COPY_EACH);
             self.hold.owed.entry(d).or_insert(next);
         } else if let Some(c) = &self.hold.mine {
-            self.send_big(&d, &Wire::Copy(Box::new(c.clone())));
+            self.send(&d, &Wire::Copy(Box::new(c.clone())));
         }
     }
 
@@ -250,7 +250,7 @@ impl Node {
         for d in due {
             self.hold.owed.remove(&d);
             if let Some(c) = &self.hold.mine {
-                self.send_big(&d, &Wire::Copy(Box::new(c.clone())));
+                self.send(&d, &Wire::Copy(Box::new(c.clone())));
             }
         }
     }
@@ -305,7 +305,7 @@ impl Node {
             let mut all = self.copies(&who);
             all.extend(self.hold.mine.clone().filter(|c| c.who == who));
             if let Some(c) = all.into_iter().find(|c| c.number == number) {
-                self.send_big(d, &Wire::Copy(Box::new(c)));
+                self.send(d, &Wire::Copy(Box::new(c)));
             }
         }
         Ok(())
@@ -705,17 +705,24 @@ pub fn asks_for_passphrase(path: &Path) -> Option<bool> {
     read().ok()
 }
 
+/// Writes a backup. When this is done, it is on the disk or the stick for good, and an older one of the same name was
+/// there until then.
 fn write_backup(path: &Path, db: &Path, key: &[u8; 32], lock: &Lock) -> Res {
     let half = path.with_extension("part");
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&half)?);
-    let head = pack(lock);
-    out.write_all(MAGIC)?;
-    out.write_all(&(head.len() as u32).to_be_bytes())?;
-    out.write_all(&head)?;
-    warble_crypto::file::seal(key, std::io::BufReader::new(std::fs::File::open(db)?), &mut out)?;
-    out.flush()?;
-    drop(out);
-    Ok(std::fs::rename(&half, path)?)
+    let write = || -> Res {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&half)?);
+        let head = pack(lock);
+        out.write_all(MAGIC)?;
+        out.write_all(&(head.len() as u32).to_be_bytes())?;
+        out.write_all(&head)?;
+        warble_crypto::file::seal(key, std::io::BufReader::new(std::fs::File::open(db)?), &mut out)?;
+        out.flush()?;
+        drop(out);
+        Ok(crate::files::put(&half, path)?)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&half);
+    })
 }
 
 /// The database out of a backup file. The copy it is read from goes away with it.

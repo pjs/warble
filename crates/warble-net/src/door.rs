@@ -220,6 +220,9 @@ async fn endpoint(
         b = b.dns_resolver(DnsResolver::custom(q.clone())).net_report_config(once());
     }
     b = b.clear_ip_transports();
+    // Two that met over a relay would find the way around it a moment later.
+    #[cfg(feature = "pretend")]
+    let direct = direct && (shown || !crate::pretend::is_apart());
     if direct {
         b = bind(b, port.unwrap_or_else(crate::free_port))?;
     }

@@ -56,8 +56,8 @@ function sort() {
 /** Once the download has started, the page says what comes next. */
 function got(button) {
   $("new").textContent = "Installed it?";
-  $("then").textContent = "Come back to this page and press Open in Warble.";
-  button.lastChild.textContent = "Download again";
+  $("then").textContent = `Come back to this page and press ${$("open").textContent}.`;
+  if (!dev) button.lastChild.textContent = "Download again";
 }
 
 /**
@@ -68,7 +68,7 @@ async function arm() {
   const about = await navigator.userAgentData?.getHighEntropyValues(["architecture"]);
   if (about?.architecture !== "arm" && !/arm|aarch64/i.test(navigator.platform)) return;
   const system = about?.platform || navigator.platform;
-  if (/^win/i.test(system)) {
+  if (/^win/i.test(system) && !dev) {
     for (const b of document.querySelectorAll('a[data-for="windows"]')) b.href = $("arm").href;
   }
   $("chip").hidden = !/^linux/i.test(system);
@@ -76,16 +76,18 @@ async function arm() {
 
 /** The invite that this tab has open, as it was in the address. */
 let mine = "";
+/** Whether it is from the nightly, which has links of its own and is on GitHub's list of releases. */
+let dev = false;
 
 function show() {
-  const invite = /^#(room|dm)\/([\w-]{8,8000})\/?$/;
+  const invite = /^#(dev\/)?(room|dm)\/([\w-]{8,8000})\/?$/;
   // Once it is out of the address, the tab still knows it, so that the page can be loaded again. That goes for every place
   // on the page that a link leads to as well.
   const here = invite.test(location.hash);
   const hash = here ? location.hash : history.state?.invite || mine;
   const m = invite.exec(hash);
   if (!m) return;
-  const [, kind, code] = m;
+  const [, nightly, kind, code] = m;
   const link = location.href.split("#")[0] + hash;
   // Whoever looks at the screen later doesn't get in with it. The browser may still have it in its list of visited pages.
   history.replaceState({ invite: hash }, "", here ? location.pathname : location.href);
@@ -106,8 +108,14 @@ function show() {
     $("who").textContent = by ? `${by} uses Warble for messages and calls.` : "They use Warble for messages and calls.";
   }
   document.title = `${$("what").textContent} · Warble`;
-  const open = `warble://${kind}/${code}`;
-  $("open").href = open;
+  dev = Boolean(nightly);
+  $("open").href = `${dev ? "warble-dev" : "warble"}://${kind}/${code}`;
+  $("open").textContent = dev ? "Open in Warble Dev" : "Open in Warble";
+  for (const b of dev ? document.querySelectorAll("#invite a[data-only]:not(.note a)") : []) {
+    b.href = "https://github.com/pjs/warble/releases";
+    b.target = "_blank";
+    b.lastChild.textContent = "Get Warble Dev";
+  }
   $("copy").textContent = "Copy it";
   $("copy").onclick = async () => {
     try {

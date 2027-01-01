@@ -133,6 +133,11 @@ impl<S> Stage<S> {
         self.told_to(state, what, accesskit::Action::Expand)
     }
 
+    /// Closes what that opened, the same way.
+    pub fn close_told(&mut self, state: &mut S, what: &str) -> bool {
+        self.told_to(state, what, accesskit::Action::Collapse)
+    }
+
     fn told_to(&mut self, state: &mut S, what: &str, action: accesskit::Action) -> bool {
         let nodes = &self.ui.tree.nodes;
         let up = |i: &usize| Some(nodes[*i].parent as usize).filter(|p| *p != NONE as usize);

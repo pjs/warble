@@ -464,6 +464,11 @@ impl<'a, S> Boxes<'a, S> {
         match &n.body {
             Body::Field(f) => {
                 let line = s.line_px();
+                // What is known is the width with the padding, and the room is without it.
+                let width = match room.width {
+                    AvailableSpace::Definite(w) => Some(w.max(0.0)),
+                    _ => width,
+                };
                 let height = if f.multiline {
                     let shown = n.edit_text.as_deref().unwrap_or(&f.value);
                     let text: Arc<str> = if shown.is_empty() { "\u{a0}".into() } else { shown.into() };

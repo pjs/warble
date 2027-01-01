@@ -7,6 +7,8 @@
 #[cfg(target_os = "linux")]
 pub mod ask;
 mod camera;
+#[cfg(windows)]
+pub mod end;
 mod files;
 mod game;
 mod keys;
@@ -252,6 +254,12 @@ impl System {
         }
     }
 
+    /// Nobody is signed in here any more, so nothing that was written to them is shown.
+    pub fn unsay_all(&mut self) {
+        self.noted.clear();
+        self.notes.clear();
+    }
+
     /// A message was changed. If a notification still shows it, that says the new text.
     pub fn say_anew(&mut self, msg: &str, text: String) {
         if let Some(n) = self.noted.values_mut().find(|n| n.msg.as_deref() == Some(msg)) {
@@ -363,8 +371,8 @@ impl System {
         self.update.notice(text, opened);
     }
 
-    /// Installs the update that is ready, to start again with it. Says whether there is one.
-    pub fn install(&mut self, args: Vec<String>) -> bool {
+    /// Installs the update that is ready, to start again with it.
+    pub fn install(&mut self, args: Vec<String>) -> Result<(), update::Stop> {
         self.update.install(args)
     }
 }
