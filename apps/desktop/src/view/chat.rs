@@ -22,6 +22,7 @@ use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::format::{self, Block, EVERYONE, Piece};
 use crate::model::{Att, File, Have, Id, Link, ME, Msg, Notice, Play, Shut, Wait};
+use crate::text::apart;
 use crate::{emoji, t, when};
 
 // ---- the text of a message ----
@@ -1049,8 +1050,8 @@ pub fn bold(text: &str, names: &[(&str, String)]) -> Vec<Kid<App>> {
         }
         let key = &rest[i + 1..i + j];
         match names.iter().find(|(k, _)| k.trim_start_matches('=') == key) {
-            Some((k, v)) if k.starts_with('=') => out.push(Kid::Text(v.as_str().into())),
-            Some((_, v)) => out.push(Kid::El(Element::new("b", "").kid(v.clone()))),
+            Some((k, v)) if k.starts_with('=') => out.push(Kid::Text((*apart(v)).into())),
+            Some((_, v)) => out.push(Kid::El(Element::new("b", "").kid(&*apart(v)))),
             None => {}
         }
         rest = &rest[i + j + 1..];

@@ -15,6 +15,7 @@ use crate::app::{Act, App, Os, Theme, act, dm};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Find, Search};
 use crate::model::{Att, Id, ME, Msg};
+use crate::text::apart;
 use crate::{dlg, format, t, when};
 
 const KINDS: [Find; 4] = [Find::All, Find::Messages, Find::Files, Find::Links];
@@ -233,7 +234,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
                 who: None,
                 into: None,
                 text: Some((
-                    vec![format!("{}, {}", from(id, m), when::size(f.size)).into_kid()],
+                    vec![format!("{}, {}", apart(&from(id, m)), when::size(f.size)).into_kid()],
                     String::new(),
                     time(a, m.at),
                 )),
@@ -257,7 +258,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             title: mark(&title, &want),
             who: None,
             into: None,
-            text: Some((vec![format!("{}, {site}", from(id, m)).into_kid()], String::new(), time(a, m.at))),
+            text: Some((vec![format!("{}, {site}", apart(&from(id, m))).into_kid()], String::new(), time(a, m.at))),
             on: jump(id, m),
         });
     }
