@@ -3365,3 +3365,73 @@ fn what_was_scrolled_is_told_again() {
     assert_eq!(places.due(), f64::INFINITY);
     assert!((1..6).contains(&times), "{times} times");
 }
+
+/// What comes over the window stands in the middle of what is beside the sidebar, and of the window where there is none.
+#[test]
+fn notices_stand_in_the_middle() {
+    let all = [("main", 264.0), ("rail", 52.0), ("slook", 264.0), ("watch", 0.0), ("share", 0.0), ("first", 0.0)];
+    for size in [SIZE, (480.0, 480.0)] {
+        for (name, side) in all {
+            let mut s = screen(name, size, false).unwrap_or_else(|| panic!("{name}"));
+            s.app.toast("This PC was signed out").until = None;
+            if name == "watch" {
+                s.app.full = Some("bob".into());
+            }
+            if name != "first" {
+                s.app.ringing = Some("bob".into());
+            }
+            s.show();
+            let side = if size == SIZE { side } else { f32::min(side, 52.0) };
+            let middle = (side + size.0) / 2.0;
+            for what in [".toast", ".toasts >> .toast"] {
+                let i = s.stage.find(what).unwrap_or_else(|| panic!("{name} has no {what}"));
+                let r = s.stage.ui.tree.nodes[i].rect;
+                assert!((r.center().x - middle).abs() <= 1.0, "{name} at {size:?}: {what} {r:?}, not {middle}");
+            }
+        }
+    }
+}
+
+/// A notice keeps its place when a dialog under it closes. The next one stands where it belongs by then.
+#[test]
+fn a_notice_does_not_jump() {
+    let mut s = screen("share", SIZE, false).unwrap();
+    let middle = |s: &super::Screen| s.stage.ui.tree.nodes[s.stage.find(".toast").unwrap()].rect.center().x;
+    s.app.toast("Copied");
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0);
+    s.app.dlg = None;
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0, "it jumped");
+    s.app.toggle_rail();
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0, "it jumped");
+    s.app.toggle_rail();
+    s.app.toasts.clear();
+    s.show();
+    s.app.toast("Copied");
+    s.show();
+    assert!((middle(&s) - (SIZE.0 + 264.0) / 2.0).abs() <= 1.0, "the next one");
+    s.stage.ui.size = (480.0, 480.0);
+    s.show();
+    assert!((middle(&s) - (480.0 + 52.0) / 2.0).abs() <= 1.0, "it goes along with the window");
+}
+
+/// The list of what can be picked lines up with its button, and stays in the window.
+#[test]
+fn a_list_hangs_on_its_button() {
+    for size in [SIZE, (480.0, 480.0)] {
+        for (name, left) in [("share", true), ("botyou", true), ("svoice", false)] {
+            let mut s = screen(name, size, false).unwrap();
+            let rect = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect("it")].rect;
+            let b = rect(&s, ".pick");
+            assert!(s.click(".pick"));
+            s.show();
+            let m = rect(&s, ".menu");
+            let off = if left { m.x - b.x } else { m.right() - b.right() };
+            assert!(off.abs() <= 1.0, "{name} at {size:?}: {m:?} at {b:?}");
+            assert!((m.y - b.bottom() - 6.0).abs() <= 1.0 || (b.y - m.bottom() - 6.0).abs() <= 1.0, "{m:?} at {b:?}");
+            assert!(m.x >= 8.0 && m.y >= 8.0 && m.right() <= size.0 - 8.0 && m.bottom() <= size.1 - 8.0, "{m:?}");
+        }
+    }
+}

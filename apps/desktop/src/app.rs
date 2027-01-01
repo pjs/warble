@@ -667,6 +667,8 @@ pub struct App {
     pub toasts: Vec<Toast>,
     /// The note that the mouse or the keyboard is at. It stays until they leave it.
     pub held: Option<u32>,
+    /// Where the notices that are there now begin, from the left edge. They keep that place until the last one is gone.
+    pub notices_from: Option<f32>,
     pub(crate) toast: u32,
     pub note: String,
     pub update: Update,
@@ -934,6 +936,7 @@ impl Default for App {
             menus: 0,
             toasts: Vec::new(),
             held: None,
+            notices_from: None,
             toast: 0,
             note: String::new(),
             update: Update::default(),
@@ -1483,6 +1486,18 @@ impl App {
 
     /// Follows the size of the window: folds the sidebar when it gets narrow, and lets chat and streams take turns.
     pub fn fit(&mut self, size: (f32, f32)) {
+        let was = self.narrow;
+        self.arrange(size);
+        // What stands there doesn't jump when something else opens or closes, unless the window itself has another shape.
+        if was != self.narrow || self.toasts.is_empty() && self.ringing.is_none() {
+            self.notices_from = None;
+        }
+        if !self.toasts.is_empty() || self.ringing.is_some() {
+            self.notices_from.get_or_insert(self.covered());
+        }
+    }
+
+    fn arrange(&mut self, size: (f32, f32)) {
         self.size = size;
         if self.view == View::Setup {
             return;

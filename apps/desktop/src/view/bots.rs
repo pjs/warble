@@ -11,7 +11,7 @@ use warble_ui::{El, Key, On};
 use super::art::{face, ic, ic_w, room_face, still};
 use super::chat::{Called, text};
 use super::dialogs::{Foot, copy, copy_secret, dialog, enter, secret};
-use super::parts::{btn, btn_i, ib, pick_named, seg, with_key};
+use super::parts::{btn, btn_i, ib, pick_at, seg, with_key};
 use super::setup::Step;
 use super::tags::{button, div, input, label, p as para, span};
 use crate::app::{App, Choose, Form, Item, Os};
@@ -119,7 +119,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
             // What may be left out can also be taken back.
             let none = (f.optional && f.start.is_empty()).then(|| (String::new(), t!("None")));
             let all = none.into_iter().chain(f.options.iter().map(|o| (o.clone(), o.clone())));
-            pick_named(v, all.collect(), v, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
+            pick_at(v, all.collect(), v, &f.name, false, move |a, v| s(a, v.to_owned())).attr("id", id)
         }
         Kind::Switch => {
             let l = vec![("yes".to_owned(), t!("Yes"), None), ("no".to_owned(), t!("No"), None)];
@@ -127,7 +127,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
         }
         Kind::Person => {
             let hint = if f.hint.is_empty() { t!("Choose") } else { f.hint.clone() };
-            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
+            pick_at(v, people(a, chat), &hint, &f.name, false, move |a, v| s(a, v.to_owned())).attr("id", id)
         }
         Kind::File => {
             let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().into_owned());

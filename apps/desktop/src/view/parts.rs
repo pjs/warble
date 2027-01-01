@@ -103,8 +103,16 @@ pub fn slide(
 
 /// A button that opens a list to pick from. `-` stands for a line between the choices.
 pub fn pick(now: &str, choices: &[String], label: &str, set: impl Fn(&mut App, &str) + 'static) -> El<App> {
-    let choices = choices.iter().map(|c| (c.clone(), c.clone())).collect();
-    pick_named(now, choices, now, label, set)
+    pick_named(now, named(choices), now, label, set)
+}
+
+/// The same where something else stands to its right, so that the list lines up with its left edge.
+pub fn pick_left(now: &str, choices: &[String], label: &str, set: impl Fn(&mut App, &str) + 'static) -> El<App> {
+    pick_at(now, named(choices), now, label, false, set)
+}
+
+fn named(choices: &[String]) -> Vec<(String, String)> {
+    choices.iter().map(|c| (c.clone(), c.clone())).collect()
 }
 
 /// A field to pick from a list, where every choice has a name. `hint` shows while nothing is picked.
@@ -115,8 +123,20 @@ pub fn pick_named(
     label: &str,
     set: impl Fn(&mut App, &str) + 'static,
 ) -> El<App> {
+    pick_at(now, choices, hint, label, true, set)
+}
+
+/// The same, lined up with the right or the left edge.
+pub fn pick_at(
+    now: &str,
+    choices: Vec<(String, String)>,
+    hint: &str,
+    label: &str,
+    right: bool,
+    set: impl Fn(&mut App, &str) + 'static,
+) -> El<App> {
     let shown = choices.iter().find(|c| c.0 == now).map_or_else(|| hint.to_owned(), |c| c.1.clone());
-    pick_shown(now, choices, shown, label, set)
+    pick_shown(now, choices, shown, label, right, set)
 }
 
 /// A microphone or speakers to pick, or whatever the system uses. The field says which one that is right now.
@@ -125,7 +145,7 @@ pub fn pick_device(a: &App, mic: bool) -> El<App> {
         if mic { (&a.prefs.mic, &a.mics, t!("Microphone")) } else { (&a.prefs.speakers, &a.speakers, t!("Speakers")) };
     let choices =
         std::iter::once((String::new(), t!("System default"))).chain(all.iter().map(|d| (d.clone(), d.clone())));
-    pick_shown(now, choices.collect(), a.device_name(mic), &label, move |a, v| {
+    pick_shown(now, choices.collect(), a.device_name(mic), &label, true, move |a, v| {
         a.set(|p| v.clone_into(if mic { &mut p.mic } else { &mut p.speakers }));
     })
 }
@@ -135,6 +155,7 @@ fn pick_shown(
     choices: Vec<(String, String)>,
     shown: String,
     label: &str,
+    right: bool,
     set: impl Fn(&mut App, &str) + 'static,
 ) -> El<App> {
     let (now, set) = (now.to_owned(), Rc::new(set));
@@ -154,7 +175,7 @@ fn pick_shown(
                     Item::new(name.clone()).check(*x == now).on(move |a, _| set(a, &v))
                 })
                 .collect();
-            a.items(c, items, Open { right: true, ..Open::default() });
+            a.items(c, items, Open { right, ..Open::default() });
         })
 }
 

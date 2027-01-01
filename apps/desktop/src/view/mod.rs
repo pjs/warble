@@ -100,5 +100,9 @@ fn toasts(a: &App) -> El<App> {
             .kid(button)
             .kid(shut)
     });
-    div("toasts").role("status").css_if(a.ringing.is_some(), "top:148px").kids(list)
+    div("toasts")
+        .role("status")
+        .css(format!("left:{}px", a.notices_from.unwrap_or_else(|| a.covered())))
+        .css_if(a.ringing.is_some(), "top:148px")
+        .kids(list)
 }

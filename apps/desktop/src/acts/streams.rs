@@ -272,6 +272,13 @@ impl App {
         if self.rail || self.narrow { 52.0 } else { 264.0 }
     }
 
+    /// How much of the window the sidebar takes away from what is beside it. What comes over that stands in its middle.
+    pub fn covered(&self) -> f32 {
+        let over = self.dlg.is_some() || self.full.is_some() || self.tube.as_ref().is_some_and(|t| t.full);
+        let whole = over || self.view == crate::app::View::Setup;
+        if whole { 0.0 } else { self.sidebar_width() }
+    }
+
     pub fn toggle_rail(&mut self) {
         self.rail = !self.rail;
         self.slid = true;

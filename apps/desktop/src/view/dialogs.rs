@@ -12,7 +12,7 @@ use warble_ui::{Cx, El, Key, Kid, On};
 use super::art::{Look, face, face_with, ic, ic_w, qr, room_art, still};
 use super::bots;
 use super::chat::{file_icon, own_emoji};
-use super::parts::{Dialog, btn, btn_i, ck, ib, pick, seg, sw, who as list_names};
+use super::parts::{Dialog, btn, btn_i, ck, ib, pick, pick_left, seg, sw, who as list_names};
 use super::people::{bot_tag, new_tag};
 use super::tags::{Body, Element, button, div, input, label, p as para, span};
 use crate::app::{App, Net, Os, Place, act};
@@ -1122,7 +1122,7 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
             .kid(span("").kid(if kind == Source::Screen { t!("Share computer sound") } else { t!("Share sound") }))
     };
     let choices = all.clone();
-    let how = span("").tip(names[quality.min(3)].1.clone()).kid(pick(
+    let how = span("").tip(names[quality.min(3)].1.clone()).kid(pick_left(
         &all[quality.min(3)],
         &all,
         &t!("Quality"),
@@ -1393,7 +1393,7 @@ fn scan(a: &App) -> El<App> {
 /// The same card rings inside the window and, when that is closed, as the system's own notification. Over a game it has a
 /// window of its own.
 pub fn ring(a: &App) -> Option<El<App>> {
-    ring_at(a, "left:calc(50% + var(--sbw) / 2 - 192px);top:60px")
+    ring_at(a, &format!("left:calc(50% + {}px);top:60px", a.notices_from.unwrap_or_else(|| a.covered()) / 2.0 - 192.0))
 }
 
 /// How large the window is that has only this card in it, with room for its shadow.
