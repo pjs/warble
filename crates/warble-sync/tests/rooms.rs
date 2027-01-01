@@ -2790,6 +2790,61 @@ fn old_keys_are_renewed() {
     w.agree_on(&[0, 1, 2], &["still here"]);
 }
 
+/// Someone sleeps while many join and leave, and writes something without a link. When they are back, only a plain member is
+/// there. They get in, and everyone has every message.
+#[test]
+fn back_after_many_came_and_went() {
+    const NEW: [&str; 15] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o"];
+    let mut w = World::room(&["Owner", "Ben", "Sleeper"]);
+    w.run(10_000);
+    w.groups(&[&[0, 1]]);
+    w.say(2, "from the sleeper");
+    let mut all = vec!["from the sleeper".to_owned()];
+    for (n, name) in NEW.into_iter().enumerate() {
+        w.pcs.push(Pc::new(name));
+        let i = w.pcs.len() - 1;
+        w.join(i, 0);
+        w.connect(1, i);
+        w.run(3000);
+        for by in [1, i] {
+            let text = format!("{n} from {by}");
+            w.say(by, &text);
+            all.push(text);
+        }
+        w.run(1000);
+        w.remove(0, i);
+        w.run(2000);
+        w.cut(0, i);
+        w.cut(1, i);
+    }
+    w.run(5000);
+    w.agree(&[0, 1]);
+    let missed: usize = {
+        let r = w.pcs[1].room.as_ref().unwrap();
+        let p = &w.pcs[1].store;
+        let line = p.line(r.n, &r.epoch().unwrap(), 200).unwrap();
+        line.iter().filter_map(|e| p.epoch(r.n, e).unwrap()?.commit).map(|b| b.len()).sum()
+    };
+    (w.rate, w.busy) = (200_000, vec![w.now; w.pcs.len()]);
+    w.groups(&[&[1, 2]]);
+    w.pcs[2].events.clear();
+    let from = w.now;
+    all.sort();
+    let has = |w: &World, i: usize| {
+        let mut t = w.texts(i);
+        t.sort();
+        t
+    };
+    while w.now < from + 120_000 && (has(&w, 2) != all || has(&w, 1) != all) {
+        w.run(100);
+    }
+    assert!(missed > 300_000, "{missed} bytes are little enough to be handed over");
+    assert!(w.bytes.contains_key("Welcome"), "let in anew");
+    assert!(w.now - from < 15_000, "{} ms", w.now - from);
+    assert_eq!((has(&w, 1), has(&w, 2)), (all.clone(), all));
+    w.agree(&[1, 2]);
+}
+
 /// Nobody can keep the others from it by never being quiet or by changing the keys all the time.
 #[test]
 fn old_keys_are_renewed_in_a_busy_room() {
