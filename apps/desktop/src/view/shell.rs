@@ -1151,7 +1151,7 @@ fn update_row(a: &App, rail: bool) -> Option<El<App>> {
             button("nr").kid(ic("circle-alert", 18.0)).kid(span("nm").kid(l)).click(|a, _| a.settings("general"))
         });
     }
-    if a.update.ready.is_none() && a.update.newer.is_some() {
+    if a.update.ready.is_none() && a.update.newer.is_some() && !a.update.coming {
         let l = t!("Update available");
         return Some(if rail {
             button("ri").label(l.clone()).tip(l).kid(ic("download", 18.0)).click(|a, _| a.settings("general"))

@@ -1647,6 +1647,15 @@ impl<P: Program> Runner<P> {
             if was.title != now.title {
                 w.set_title(&now.title);
             }
+            if was.min != now.min {
+                w.set_min_inner_size(Some(LogicalSize::new(now.min.0, now.min.1)));
+                let size: LogicalSize<f32> = w.inner_size().to_logical(w.scale_factor());
+                let small = size.width < now.min.0 || size.height < now.min.1;
+                if small && w.is_minimized() != Some(true) && !is_max(w) && !is_full(w) {
+                    let least = LogicalSize::new(size.width.max(now.min.0), size.height.max(now.min.1));
+                    let _ = w.request_inner_size(least);
+                }
+            }
             if was.top != now.top {
                 w.set_window_level(if now.top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
             }

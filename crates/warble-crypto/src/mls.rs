@@ -21,13 +21,13 @@ use openmls::prelude::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
-use openmls_memory_storage::MemoryStorage;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::types::SignatureScheme;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::hybrid::{Key, Public, Signature, Use};
+use crate::storage::{SECRETS, Storage};
 use crate::{Error, Hash, Result, media, pack, unpack};
 
 const SUITE: Ciphersuite = Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87;
@@ -47,23 +47,22 @@ fn failed(e: impl fmt::Debug) -> Error {
 /// The cryptography of one group, with its state in memory. [`Group::changes`] says what to write to disk.
 struct Provider {
     crypto: CryptoProvider,
-    storage: MemoryStorage,
+    storage: Storage,
 }
 
 impl Provider {
     fn new(values: State) -> Self {
-        let storage = MemoryStorage::default();
-        *storage.values.write().expect("nothing panicked while holding it") = values;
-        Self { crypto: CryptoProvider::new().expect("the system's random generator works"), storage }
+        let crypto = CryptoProvider::new().expect("the system's random generator works");
+        Self { crypto, storage: Storage::new(values) }
     }
 }
 
 impl OpenMlsProvider for Provider {
     type CryptoProvider = CryptoProvider;
     type RandProvider = CryptoProvider;
-    type StorageProvider = MemoryStorage;
+    type StorageProvider = Storage;
 
-    fn storage(&self) -> &MemoryStorage {
+    fn storage(&self) -> &Storage {
         &self.storage
     }
     fn crypto(&self) -> &CryptoProvider {
@@ -193,7 +192,7 @@ impl Ticket {
             .build(SUITE, &p, &me.pair.signer(&p.crypto), me.credential())
             .map_err(failed)?;
         let package = openmls::prelude::MlsMessageOut::from(bundle.key_package().clone());
-        let state = p.storage.values.read().expect("nothing panicked while holding it").clone();
+        let state = p.storage.state();
         Ok(Self { package: package.to_bytes().map_err(failed)?, state })
     }
 
@@ -265,13 +264,20 @@ pub struct Staged {
     pub change: Change,
 }
 
+/// What is about to be on disk.
+enum Next {
+    All(State),
+    /// Nothing but the message secrets has changed.
+    Secrets(Vec<u8>),
+}
+
 pub struct Group {
     provider: Provider,
     group: MlsGroup,
     /// What is on disk.
     saved: State,
     /// What [`Group::changes`] handed out, until it is on disk as well.
-    next: Option<State>,
+    next: Option<Next>,
     epoch: Hash,
     let_in: Option<Hash>,
 }
@@ -377,7 +383,7 @@ impl Group {
 
     /// The whole state, for going back to it.
     pub fn state(&self) -> State {
-        self.provider.storage.values.read().expect("nothing panicked while holding it").clone()
+        self.provider.storage.state()
     }
 
     /// What changed since it was last [saved](Group::saved). `None` means the key is gone. If it can't be written, the
@@ -385,6 +391,13 @@ impl Group {
     /// nothing any more until it is loaded again.
     pub fn changes(&mut self) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
         self.sure()?;
+        if self.provider.storage.only_secrets() {
+            let Some(now) = self.provider.storage.secrets() else { return Ok(vec![]) };
+            let same = self.saved.get(SECRETS) == Some(&now);
+            let out = if same { vec![] } else { vec![(SECRETS.to_vec(), Some(now.clone()))] };
+            self.next = Some(Next::Secrets(now));
+            return Ok(out);
+        }
         let now = self.state();
         let mut out: Vec<_> = now
             .iter()
@@ -392,14 +405,18 @@ impl Group {
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .collect();
         out.extend(self.saved.keys().filter(|k| !now.contains_key(*k)).map(|k| (k.clone(), None)));
-        self.next = Some(now);
+        self.next = Some(Next::All(now));
         Ok(out)
     }
 
     /// Everything from [`Group::changes`] is on disk.
     pub fn saved(&mut self) {
-        if let Some(s) = self.next.take() {
-            self.saved = s;
+        match self.next.take() {
+            Some(Next::All(s)) => self.saved = s,
+            Some(Next::Secrets(s)) => {
+                self.saved.insert(SECRETS.to_vec(), s);
+            }
+            None => {}
         }
     }
 
@@ -410,6 +427,7 @@ impl Group {
 
     /// Says what is on disk already, so that [`Group::changes`] gives the difference to it.
     pub fn assume_saved(&mut self, state: State) {
+        self.provider.storage.touch();
         self.saved = state;
     }
 
@@ -738,6 +756,75 @@ mod tests {
         let m = ga.seal(&a.key, b"", b"two").unwrap();
         assert_eq!(gb.open(&m).unwrap().text, b"two");
         assert_eq!(gb.epoch(), ga.epoch());
+    }
+
+    /// Everything else is only written when the keys change, however big the room is.
+    #[test]
+    fn a_message_changes_one_value() {
+        let ([a, b], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
+        for g in [&mut ga, &mut gb] {
+            assert!(g.changes().unwrap().len() > 1);
+            g.saved();
+        }
+        let m = ga.seal(&a.key, b"", b"one").unwrap();
+        gb.open(&m).unwrap();
+        for g in [&mut ga, &mut gb] {
+            let changes = g.changes().unwrap();
+            assert!(matches!(&changes[..], [(k, Some(_))] if k == SECRETS));
+            g.saved();
+            assert_eq!(g.saved, g.state());
+        }
+    }
+
+    /// The message secrets were kept as JSON at first, by OpenMLS itself.
+    #[test]
+    fn a_group_from_an_older_version_goes_on() {
+        struct Old(CryptoProvider, openmls_memory_storage::MemoryStorage);
+        impl OpenMlsProvider for Old {
+            type CryptoProvider = CryptoProvider;
+            type RandProvider = CryptoProvider;
+            type StorageProvider = openmls_memory_storage::MemoryStorage;
+            fn storage(&self) -> &Self::StorageProvider {
+                &self.1
+            }
+            fn crypto(&self) -> &CryptoProvider {
+                &self.0
+            }
+            fn rand(&self) -> &CryptoProvider {
+                &self.0
+            }
+        }
+        let ([a, b], devices) = pcs();
+        let old = Old(CryptoProvider::new().unwrap(), Default::default());
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(SUITE)
+            .capabilities(capabilities())
+            .lifetime(lifetime())
+            .wire_format_policy(wire())
+            .use_ratchet_tree_extension(true)
+            .max_past_epochs(PAST_EPOCHS)
+            .sender_ratchet_configuration(ratchet())
+            .with_group_context_extensions(context(Some(&list(1))))
+            .build();
+        let (signer, id) = (a.key.pair.signer(&old.0), GroupId::from_slice(b"room"));
+        MlsGroup::new_with_group_id(&old, &signer, &config, id, a.key.credential()).unwrap();
+        let before = old.1.values.read().unwrap().clone();
+        let mut ga = Group::load(b"room", before.clone()).unwrap();
+        let sealed = ga.seal(&a.key, b"", b"alone").unwrap();
+        let changes = ga.changes().unwrap();
+        assert_eq!(
+            changes.iter().filter(|(k, v)| before.contains_key(k) && v.is_none()).count(),
+            1,
+            "the JSON is gone"
+        );
+        ga.saved();
+        let mut ga = Group::load(b"room", ga.state()).unwrap();
+        let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
+        assert!(gb.open(&sealed).is_err());
+        let m = gb.seal(&b.key, b"", b"hello").unwrap();
+        assert_eq!(ga.open(&m).unwrap().text, b"hello");
     }
 
     #[test]

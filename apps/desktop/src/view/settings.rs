@@ -13,10 +13,11 @@ use super::dialogs::{copy, enter, invites, portraits};
 use super::parts::{btn, btn_i, caps, hidden, ib, ib_s, pick, pick_device, seg, slide, sw, with_key};
 use super::people::open_person;
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
-use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View, commit};
+use crate::app::{App, Field, Net, Open, Os, Prefs, Theme, VERSION, View, commit};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::model::{Id, ME, Notify, Person, Role};
+use crate::os::update::Stop;
 use crate::{t, when};
 
 const HOME: &str = "https://github.com/pjs/warble";
@@ -523,6 +524,15 @@ fn blocked(a: &App) -> El<App> {
     .show()
 }
 
+/// Why there is no new version here, or what to say if that isn't known.
+pub fn no_update(why: Stop, else_: String) -> String {
+    match why {
+        Stop::Full => t!("There isn’t enough free space to install the update"),
+        Stop::Shut => t!("Warble isn’t allowed to replace itself in its folder"),
+        Stop::Other => else_,
+    }
+}
+
 fn general(a: &App) -> El<App> {
     let p = &a.prefs;
     let languages = crate::text::languages();
@@ -545,10 +555,28 @@ fn general(a: &App) -> El<App> {
         )
     });
     let here = t!("Warble {version} beta", version = VERSION);
+    let available = || t!("Warble {version} is available", version = a.update.newer.clone().unwrap_or_default());
     let (title, about, end) = match &a.update.ready {
         _ if a.update.own => (here, t!("This copy doesn’t update by itself."), span("")),
+        None if a.update.newer.is_some() && a.update.coming => {
+            (available(), t!("It’s being downloaded."), span("spin"))
+        }
+        None if let (Some(_), Some(why)) = (&a.update.newer, a.update.stop) => {
+            let broke = if p.updates {
+                t!("It couldn’t be downloaded. Warble tries again later")
+            } else {
+                t!("The download didn’t work")
+            };
+            let again = btn("", t!("Try again")).disabled(a.update.checking).click(|a, _| a.check_updates());
+            let end = if why == Stop::Shut {
+                span("row").css("gap:8px").kid(again).kid(web(t!("Download it"), LATEST))
+            } else {
+                again
+            };
+            (available(), format!("{}.", no_update(why, broke)), end)
+        }
         None if a.update.newer.is_some() => (
-            t!("Warble {version} is available", version = a.update.newer.clone().unwrap_or_default()),
+            available(),
             // On Linux it is a package. Elsewhere this copy lies somewhere by itself, and the installer has its own place.
             if cfg!(target_os = "linux") {
                 t!("Install it over this one. Everything stays as it is.")
@@ -559,14 +587,20 @@ fn general(a: &App) -> El<App> {
         ),
         Some(v) => (
             t!("Warble {version} is ready", version = v),
-            t!("Installs when you restart Warble."),
+            if a.update.again {
+                t!("The last try didn’t work. Another program may be using Warble’s files.")
+            } else {
+                t!("Installs when you restart Warble.")
+            },
             btn("p", t!("Restart to update")).click(|a, _| {
                 a.send(Cmd::Restart);
             }),
         ),
         None => (
             here,
-            if a.update.failed {
+            if a.update.checking {
+                t!("Looking for a newer version.")
+            } else if a.update.failed {
                 format!("{}.", t!("Warble couldn’t check for updates"))
             } else if a.update.stale {
                 t!("Last checked today.")
@@ -1504,10 +1538,16 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
     let title = t!("Notifications");
     let hand = own.then(|| {
         if let Some(u) = &r.offered {
+            let alone = a.net == Net::Off || !r.members.iter().any(|(u, _)| &**u != ME && a.person(u).on);
+            let mut back = btn("", t!("Take back")).disabled(alone).click(move |a, _| a.take_back(&i6));
+            // It may have been accepted long ago, and nobody has told this PC yet.
+            if alone {
+                back = back.tip(t!("Nobody from this room is online yet."));
+            }
             return line(
                 t!("Hand over the room"),
                 Some(t!("{name} still has to accept.", name = a.name_in(u, id))),
-                btn("", t!("Take back")).click(move |a, _| a.take_back(&i6)),
+                back,
             );
         }
         line(

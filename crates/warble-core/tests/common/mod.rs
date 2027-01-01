@@ -10,11 +10,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedReceiver;
-use warble_core::api::{ChatView, Joining, Linking, MeView, MsgView, PersonView, Pick, RequestView, RoomView};
+use warble_core::api::{ChatView, Joining, Linking, MeView, MsgView, PersonView, Pick, Reach, RequestView, RoomView};
 use warble_core::bots::Tell;
 use warble_core::{Cmd, Config, Core, Event, Machine};
 use warble_crypto::Hash;
 use zeroize::Zeroizing;
+
+/// What `see` calls news about the time to someone and back.
+pub const DELAY: &str = "the time to a person";
 
 /// One PC, and what its window would show.
 pub struct Pc {
@@ -37,10 +40,14 @@ pub fn folder(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("warble-{}-{name}-{:x}", std::process::id(), rand()))
 }
 
-/// Copies a folder with everything in it.
+/// Copies a folder with everything in it. A database that is open has a file in which SQLite only keeps its locks and an
+/// index. Windows lets nobody read that one meanwhile, and SQLite makes it anew.
 pub fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for f in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        if f.file_name().to_string_lossy().ends_with("-shm") {
+            continue;
+        }
         let to = to.join(f.file_name());
         if f.file_type().unwrap().is_dir() {
             copy(&f.path(), &to);
@@ -171,12 +178,24 @@ impl Pc {
         }
     }
 
+    /// Whether only the time to them and back has changed. It does by itself on a busy computer.
+    fn is_only_slower(&self, new: &PersonView) -> bool {
+        let Some(old) = self.people.get(&new.id) else { return false };
+        match (old.reach, new.reach) {
+            (Reach::Linked(a, _), Reach::Linked(b, _)) => {
+                a == b && PersonView { reach: old.reach, ..new.clone() } == *old
+            }
+            _ => false,
+        }
+    }
+
     /// Takes in what has happened, and says how much that was.
     pub fn see(&mut self) -> Vec<&'static str> {
         let mut all = vec![];
         while let Ok(e) = self.events.try_recv() {
-            all.push(match e {
+            all.push(match &e {
                 Event::Me(_) => "me",
+                Event::Person(p) if self.is_only_slower(p) => DELAY,
                 Event::Person(_) => "a person",
                 Event::Room(_) => "a room",
                 Event::Chat(_) => "a chat",

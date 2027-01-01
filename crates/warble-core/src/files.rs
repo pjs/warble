@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,20 @@ struct Coming {
     from: Hash,
     got: u64,
     task: tokio::task::AbortHandle,
+    /// Set by whoever is first: the task once all of the file has come, or whoever stops it before that.
+    over: Arc<AtomicBool>,
+}
+
+impl Coming {
+    /// Stops it, unless all of the file is here and only has to be put in its place. Nobody can stop that half-way, and
+    /// another download at the same time would write into the finished file.
+    fn stop(&self) -> bool {
+        let first = !self.over.swap(true, Ordering::SeqCst);
+        if first {
+            self.task.abort();
+        }
+        first
+    }
 }
 
 pub struct Files {
@@ -146,22 +160,46 @@ impl<W: Write> Write for Hashing<W> {
 /// Gives a finished file its name once all of it is on the disk. Otherwise the name may be there after a power cut or on
 /// a stick that was pulled out, and nothing behind it. This waits for the disk, so it isn't for the core's own thread.
 pub fn put(half: &Path, to: &Path) -> io::Result<()> {
-    let sync = |p: &Path| std::fs::File::options().write(true).open(p)?.sync_all();
-    sync(half)?;
+    settle(&std::fs::File::options().write(true).open(half)?)?;
     std::fs::rename(half, to)?;
-    if cfg!(windows) {
-        return sync(to);
-    }
-    let folder = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    match std::fs::File::open(folder)?.sync_all() {
-        // Some network folders can't do that.
-        Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => Ok(()),
+    settle_name(to);
+    Ok(())
+}
+
+/// Waits until a file is on the disk.
+fn settle(f: &std::fs::File) -> io::Result<()> {
+    let r = f.sync_all();
+    // Folders in the network can't do all of it there.
+    #[cfg(target_os = "macos")]
+    let r = r.or_else(|_| Ok(rustix::fs::fsync(f)?));
+    let unknown = |e: &io::Error| {
+        matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported)
+            || cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50))
+            || cfg!(target_os = "macos") && matches!(e.raw_os_error(), Some(25 | 45 | 102))
+    };
+    match r {
+        Err(e) if unknown(&e) => {
+            tracing::debug!("this disk doesn't say when a file is on it: {e}");
+            Ok(())
+        }
         r => r,
     }
 }
 
-/// Encrypts something into the folder of files.
-fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind) -> Res<FileRef> {
+/// The same for the name that a file has now. It is there in any case, so nobody has to know if this doesn't work.
+fn settle_name(of: &Path) {
+    let there = if cfg!(windows) {
+        std::fs::File::options().write(true).open(of)
+    } else {
+        std::fs::File::open(of.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
+    };
+    if let Err(e) = there.and_then(|f| settle(&f)) {
+        tracing::debug!("a file may lose its name if the power goes now: {e}");
+    }
+}
+
+/// Encrypts something into the folder of files. What `waits` is on the disk afterwards, and the rest a moment later.
+fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind, waits: bool) -> Res<FileRef> {
     let key = new_key();
     let temp = folder(dir).join(format!("{}.new", HEXLOWER.encode(&warble_crypto::random::<16>())));
     let mut counted = Counted(from, 0);
@@ -177,9 +215,17 @@ fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind)
         let _ = std::fs::remove_file(&temp);
         return Err("the file changed while it was read".into());
     }
-    if let Err(e) = put(&temp, &place(dir, &id)) {
+    let to = place(dir, &id);
+    if let Err(e) = if waits { put(&temp, &to) } else { std::fs::rename(&temp, &to) } {
         let _ = std::fs::remove_file(&temp);
         return Err(e.into());
+    }
+    if !waits {
+        std::thread::spawn(move || {
+            let done = std::fs::File::options().write(true).open(&to).and_then(|f| settle(&f));
+            done.unwrap_or_else(|e| tracing::debug!("a file may be gone if the power goes now: {e}"));
+            settle_name(&to);
+        });
     }
     Ok(FileRef { id, key, size, name: name.to_owned(), kind })
 }
@@ -194,8 +240,9 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
+/// Something small, for the core's own thread.
 pub fn seal_bytes(dir: &Path, b: &[u8], name: &str) -> Res<FileRef> {
-    seal_from(dir, b, b.len() as u64, name, FileKind::default())
+    seal_from(dir, b, b.len() as u64, name, FileKind::default(), false)
 }
 
 /// The same for a picture, without what its file hides.
@@ -549,9 +596,10 @@ impl Node {
     }
 
     fn stop_file(&mut self, id: &FileId) {
-        if let Some(c) = self.files.coming.remove(id) {
-            c.task.abort();
+        if self.files.coming.get(id).is_some_and(|c| !c.stop()) {
+            return;
         }
+        self.files.coming.remove(id);
         let _ = std::fs::remove_file(half(&self.dir, id));
     }
 
@@ -640,10 +688,11 @@ impl Node {
                 continue;
             }
             let Ok(Some(s)) = self.store.file(&id) else { continue };
-            let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
+            let (dir, jobs, over) = (self.dir.clone(), self.jobs.clone(), Arc::new(AtomicBool::new(false)));
+            let ends = over.clone();
             let task = tokio::spawn(async move {
                 let (j, by) = (jobs.clone(), tokio::task::id());
-                let r = fetch(&dir, &l, &s.file, move |got| {
+                let r = fetch(&dir, &l, &s.file, &ends, move |got| {
                     j.run(move |n| {
                         if let Some(c) = n.files.coming.get_mut(&id) {
                             c.got = got;
@@ -658,7 +707,7 @@ impl Node {
                     }
                 });
             });
-            self.files.coming.insert(id, Coming { from: d, got: 0, task: task.abort_handle() });
+            self.files.coming.insert(id, Coming { from: d, got: 0, task: task.abort_handle(), over });
             self.show_file(&id);
         }
     }
@@ -686,6 +735,10 @@ impl Node {
         self.files.coming.remove(id);
         let want = self.files.wants.get(id).cloned();
         match r {
+            // The message that it belongs to was deleted while it was put in its place.
+            Ok(Came::All) if self.store.file(id)?.is_none() => {
+                let _ = std::fs::remove_file(place(&self.dir, id));
+            }
             Ok(Came::All) => {
                 self.store.set_file_here(id, true, self.now)?;
                 self.show_file(id);
@@ -725,8 +778,8 @@ impl Node {
         self.files.without.retain(|(_, w), _| w != d);
         let lost: Vec<FileId> = self.files.coming.iter().filter(|(_, c)| c.from == *d).map(|(i, _)| *i).collect();
         for id in lost {
-            if let Some(c) = self.files.coming.remove(&id) {
-                c.task.abort();
+            if self.files.coming.get(&id).is_some_and(Coming::stop) {
+                self.files.coming.remove(&id);
             }
             self.show_file(&id);
         }
@@ -991,7 +1044,7 @@ fn attach(dir: &Path, a: Attach) -> Res<FileRef> {
     let f = std::fs::File::open(&a.path)?;
     let size = f.metadata()?.len();
     let (f, size) = hidden::without(f, size)?;
-    let done = seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind)?;
+    let done = seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind, true)?;
     // Only Warble has this one, and from here on it is kept encrypted.
     if a.path.starts_with(dir.join(PASTED)) {
         let _ = std::fs::remove_file(&a.path);
@@ -1008,7 +1061,7 @@ enum Came {
 }
 
 /// Loads a file from another device, going on where an earlier try stopped.
-async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)) -> Res<Came> {
+async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, over: &AtomicBool, tell: impl Fn(u64)) -> Res<Came> {
     let size = sealed_size(f.size);
     let part = half(dir, &f.id);
     let mut got = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
@@ -1057,6 +1110,9 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
     drop(file);
     if got < size {
         return Err("the other side stopped halfway".into());
+    }
+    if over.swap(true, Ordering::SeqCst) {
+        return Err("it was stopped".into());
     }
     let (to, id) = (place(dir, &f.id), f.id);
     tokio::task::spawn_blocking(move || {
