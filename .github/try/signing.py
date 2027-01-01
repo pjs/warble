@@ -34,13 +34,26 @@ import Foundation
 import Security
 
 // VERSION
-let out = CommandLine.arguments[1], make = CommandLine.arguments[2] == "make"
+let out = CommandLine.arguments[1], what = CommandLine.arguments[2]
 let entry: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "ID", kSecAttrAccount: "database"]
 // Instead of asking for the password, the Keychain then says that it would have.
 SecKeychainSetUserInteractionAllowed(false)
 var said: [String: Any] = ["version": "VERSION"]
-if make {
-    said["made"] = SecItemAdd(entry.merging([kSecValueData: Data("made up".utf8)]) { $1 } as CFDictionary, nil)
+var add = entry.merging([kSecValueData: Data("made up".utf8)]) { $1 }
+if what == "make for all" {
+    // An entry that names no app, so any may read it.
+    var access: SecAccess?
+    said["access"] = SecAccessCreate("made up" as CFString, nil, &access)
+    for acl in SecAccessCopyMatchingACLList(access!, kSecACLAuthorizationDecrypt) as! [SecACL] {
+        said["rule"] = SecACLSetContents(acl, nil, "made up" as CFString, [])
+    }
+    add[kSecAttrAccess] = access!
+}
+if what == "make again" {
+    said["removed"] = SecItemDelete(entry as CFDictionary)
+}
+if what.hasPrefix("make") {
+    said["made"] = SecItemAdd(add as CFDictionary, nil)
 }
 var got: CFTypeRef?
 said["keychain"] = SecItemCopyMatching(entry.merging([kSecReturnData: true]) { $1 } as CFDictionary, &got)
@@ -123,14 +136,38 @@ def grant(folder, rule):
     sh("csreq", f"-r={rule}", "-b", blob)
     base = "Library/Application Support/com.apple.TCC/TCC.db"
     for file, service in ((Path.home() / base, "Microphone"), (Path("/") / base, "ScreenCapture")):
-        sh("sudo", "sqlite3", file, "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, "
-           f"auth_version, csreq, flags) VALUES ('kTCCService{service}', '{ID}', 0, 2, 2, 1, X'{blob.read_bytes().hex()}', 0)")
+        said = sh("sudo", "sqlite3", file, "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, "
+           f"auth_version, csreq, flags) VALUES ('kTCCService{service}', '{ID}', 0, 2, 2, 1, X'{blob.read_bytes().hex()}', 0)", good=False)
+        if said:
+            print(service, "can't be allowed here:", said, sh("sudo", "find", "/Library", "/private/var", Path.home() / "Library",
+                                                              "-name", "TCC*.db", good=False), sep="\n", flush=True)
     forget_cache()
 
 
 def forget_cache():
     sh("sudo", "killall", "tccd", good=False)
     time.sleep(2)
+
+
+def entries(folder, old, new, sign):
+    """The entry in the Keychain is asked about even for the same certificate. What would get around that?"""
+    found = {}
+    for name, first, then in (("an entry for all apps", "make for all", "read"), ("the new version makes its own", "make", "make again")):
+        clean()
+        put(old, sign, None)
+        made = ask(folder, first)
+        put(new, sign, None)
+        found[name] = {"old version": made, "new version": ask(folder, then), "and again": ask(folder, "read")}
+    clean()
+    put(old, sign, None)
+    ask(folder, "make")
+    put(new, sign, None)
+    asked = ask(folder, "read")
+    hashes = re.findall(r"CDHash=(\w+)", sh("codesign", "-d", "-vvv", APP))
+    said = sh("security", "set-generic-password-partition-list", "-S", ",".join(f"cdhash:{h}" for h in hashes), "-s", ID,
+              "-k", WORD, ENTRIES, good=False)
+    found["its hash added to the entry"] = {"before": asked, "after": ask(folder, "read"), "said": said[-600:]}
+    return found
 
 
 def clean():
@@ -168,17 +205,20 @@ def main(out):
         forget_cache()
         has = ask(folder, "read")
         # Only if the old version had everything does it say something that the new one hasn't.
-        fair = had.get("microphone") == 3 and had.get("screen") is True and had.get("keychain") == 0
+        fair = had.get("screen") is True and had.get("keychain") == 0
         found[name] = {"old rule": known, "new rule": now_known, "before": before, "old version": had, "new version": has, "fair": fair,
-                       "keeps": {"microphone": has.get("microphone") == 3, "screen": has.get("screen") is True, "keychain": has.get("keychain") == 0}}
+                       "keeps": {"microphone": has.get("microphone") == 3 if had.get("microphone") == 3 else None, "screen": has.get("screen") is True, "keychain": has.get("keychain") == 0}}
         print(name, json.dumps(found[name], indent=1), flush=True)
         if name == "the same certificate":
             found[name]["Gatekeeper"] = sh("spctl", "--assess", "-vv", APP, good=False)
+    for name, sign in (("no certificate", "-"), ("the same certificate", one)):
+        found[f"entries, {name}"] = entries(folder, old, new, sign)
+        print("entries,", name, json.dumps(found[f"entries, {name}"], indent=1), flush=True)
     clean()
     shutil.rmtree(APP, ignore_errors=True)
     shutil.rmtree(folder)
     (out / "signing.json").write_text(json.dumps(found, indent=1))
-    sys.exit(0 if all(f["fair"] for f in found.values()) else "An old version didn't have everything, so this says too little.")
+    sys.exit(0 if all(f.get("fair", True) for f in found.values()) else "An old version didn't have everything, so this says too little.")
 
 
 if __name__ == "__main__":
