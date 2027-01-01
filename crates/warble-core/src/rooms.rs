@@ -310,6 +310,7 @@ impl Node {
             }
             Cmd::Helps(h) => {
                 self.helps = h;
+                self.calls.over = None;
                 self.store.set("helps", &h)?;
                 self.beat_soon();
             }

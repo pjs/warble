@@ -902,6 +902,45 @@ impl Count {
     }
 }
 
+/// How much the voices take that this device passes on for others. They always go out, and what else it does for others gets
+/// what they leave of its limit. That is the most they took lately, so that nothing else comes and goes with every word.
+pub struct Voices {
+    count: Count,
+    most: [u32; 2],
+    turn: Instant,
+}
+
+impl Voices {
+    const TURN: Duration = Duration::from_secs(10);
+    /// What the network puts around each packet, which is a good part of a small one.
+    const HEAD: usize = 50;
+
+    pub fn new(now: Instant) -> Self {
+        Self { count: Count::new(now), most: [0; 2], turn: now }
+    }
+
+    pub fn add(&mut self, bytes: usize, now: Instant) {
+        let kbps = self.count.add(bytes + Self::HEAD, now);
+        self.kbps(now);
+        self.most[0] = self.most[0].max(kbps);
+    }
+
+    pub fn kbps(&mut self, now: Instant) -> u32 {
+        let time = now.duration_since(self.turn);
+        if time >= Self::TURN {
+            (self.most, self.turn) = ([0, if time < Self::TURN * 2 { self.most[0] } else { 0 }], now);
+        }
+        self.most[0].max(self.most[1])
+    }
+}
+
+/// How much of a limit is left for streams beside the voices and what the relay on this device carries. The relay can't tell
+/// what is a voice, so it keeps up to half of it.
+pub fn left(most: u32, voices: u32, relayed: u32) -> u32 {
+    // The network needs a little more than what is counted.
+    (most / 16 * 15).saturating_sub(voices).saturating_sub(relayed.min(most / 2))
+}
+
 /// What this device passes on for others. It only takes on what its line can carry, and says so when that is too much.
 pub struct Passing {
     line: Line,
@@ -937,7 +976,8 @@ impl Passing {
         }
     }
 
-    fn load(&mut self, now: Instant) -> u32 {
+    /// How much the streams take that are passed on, in kbps.
+    pub fn load(&mut self, now: Instant) -> u32 {
         self.all.retain(|_, (_, last, _)| now.duration_since(*last) < Duration::from_secs(1));
         for all in [&mut self.pictures, &mut self.sounds] {
             all.retain(|_, c| now.duration_since(c.since) < Count::TIME * 2);
@@ -982,6 +1022,11 @@ impl Passing {
         let before = self.all.get(&what).map_or(0, |x| x.0);
         let all = self.load(now).saturating_sub(self.all.get(&what).map_or(0, |x| x.0)).saturating_add(rate);
         let is_new = before == 0 || !self.all.contains_key(&what);
+        if !is_new && most.is_some_and(|m| all > m) {
+            // Something more important needs a part of it by now.
+            self.all.remove(&what);
+            return false;
+        }
         if is_new || rate > before {
             // Now and then it tries whether the line takes one more by now.
             let more = rate.max(self.line.can / 4).min(self.line.can.max(THEIRS));
@@ -1216,6 +1261,41 @@ mod tests {
         // But when everything takes longer for a while, they stop.
         let i = (200..300).find(|i| !at(i * 20, 95).is_empty()).expect("it is noticed");
         assert!((i - 200) * 20 < 600, "after {} ms", (i - 200) * 20);
+    }
+
+    /// Voices come first, and streams get what is left.
+    #[test]
+    fn a_limit_counts_for_everything() {
+        let mut now = Instant::now();
+        let mut v = Voices::new(now);
+        let mut p = Passing::new(100_000, now);
+        let mut run = |v: &mut Voices, p: &mut Passing, voices: u32, relayed: u32| {
+            let mut got = [0; 3];
+            for _ in 0..500 {
+                now += Duration::from_millis(20);
+                (0..voices).for_each(|_| v.add(200, now));
+                for (i, n) in got.iter_mut().enumerate() {
+                    let most = left(5000, v.kbps(now), relayed);
+                    *n += u32::from(p.takes(
+                        ([1; 8], who(i as u8)),
+                        (1500, 1500 / 8 * 20),
+                        Own::default(),
+                        Some(most),
+                        now,
+                    ));
+                }
+            }
+            got.iter().filter(|n| **n > 400).count()
+        };
+        assert_eq!(run(&mut v, &mut p, 1, 0), 3);
+        // Ten voices take 1000 kbps.
+        assert_eq!(run(&mut v, &mut p, 10, 0), 2);
+        assert_eq!(run(&mut v, &mut p, 10, 2000), 1);
+        assert_eq!(run(&mut v, &mut p, 50, 0), 0);
+        // Those who were silent for a while leave their part to the streams again.
+        run(&mut v, &mut p, 0, 0);
+        run(&mut v, &mut p, 0, 0);
+        assert_eq!(run(&mut v, &mut p, 0, 0), 3);
     }
 
     #[test]

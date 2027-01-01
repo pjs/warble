@@ -22,6 +22,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Socket, Type};
 
+use crate::gate::Gate;
 use crate::{Result, failed};
 
 /// A relay to use: its address, and the fingerprint of its certificate if no authority vouches for it.
@@ -177,6 +178,7 @@ fn both(port: u16) -> std::io::Result<TcpListener> {
 pub struct MemberRelay {
     guests: Guests,
     server: Server,
+    gate: Option<Gate>,
     pub cert: [u8; 32],
     pub port: u16,
 }
@@ -184,6 +186,11 @@ pub struct MemberRelay {
 impl MemberRelay {
     /// Starts it on a port, or on any that is free if that one is taken.
     pub async fn start(port: u16) -> Result<Self> {
+        Self::start_with(port, None).await
+    }
+
+    /// The same, for one that sends no more than `most` to others, in kbps, all of them together.
+    pub async fn start_with(port: u16, most: Option<u32>) -> Result<Self> {
         let made = rcgen::generate_simple_self_signed(vec!["warble".into()]).map_err(failed)?;
         let cert = made.cert.der().clone();
         let print = *blake3::hash(&cert).as_bytes();
@@ -201,6 +208,13 @@ impl MemberRelay {
         // The plain one is only for checks that relays run, so nobody outside this PC can reach it.
         let mut relay = RelayConfig::new(([127, 0, 0, 1], 0));
         let cert = CertConfig::Manual { server_config: tls };
+        let (listener, gate) = if let Some(most) = most {
+            let inside = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+            let at = inside.local_addr()?;
+            (inside, Some(Gate::open(listener, at, most)?))
+        } else {
+            (listener, None)
+        };
         relay.tls = Some(TlsConfig::from_https_listener(listener, cert)?);
         relay.access = Arc::new(guests.clone());
         #[cfg(feature = "pretend")]
@@ -211,12 +225,26 @@ impl MemberRelay {
         let mut config = ServerConfig::default();
         config.relay = Some(relay);
         let server = Server::spawn(config).await.map_err(failed)?;
-        Ok(Self { guests, server, cert: print, port })
+        Ok(Self { guests, server, gate, cert: print, port })
     }
 
     /// Says who may use it. Everyone else is turned away.
     pub fn allow(&self, who: impl IntoIterator<Item = [u8; 32]>) {
         *self.guests.0.write().expect("nobody panics here") = who.into_iter().collect();
+    }
+
+    /// Whether it was started with a limit. Only then it can get another one.
+    pub fn is_limited(&self) -> bool {
+        self.gate.is_some()
+    }
+
+    pub fn set_most(&self, kbps: u32) {
+        self.gate.iter().for_each(|g| g.set_most(kbps));
+    }
+
+    /// How many bytes went out to others so far, if there is a limit.
+    pub fn sent(&self) -> u64 {
+        self.gate.as_ref().map_or(0, Gate::sent)
     }
 
     /// What to tell the others, for each address this device can be reached at.
