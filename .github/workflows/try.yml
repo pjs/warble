@@ -316,6 +316,9 @@ jobs:
     if: always() && contains(needs.plan.outputs.what, 'arm')
     runs-on: windows-11-arm
     timeout-minutes: 120
+    env:
+      # The newest nightly instead of a build, to try the test itself.
+      QUICK: ${{ contains(needs.plan.outputs.what, 'quick') }}
     defaults:
       run:
         shell: bash
@@ -332,19 +335,31 @@ jobs:
       - working-directory: warble
         run: |
           cp -R ../own/.github/try .github/
-          .github/setup.sh
+          [ $QUICK = true ] || .github/setup.sh
       # What it sets is there from the next step on.
       - working-directory: warble
         run: |
+          if [ $QUICK = true ]; then
+            v=0.1.0-dev.4
+            curl -sSfLo n.zip "https://github.com/pjs/warble/releases/download/v$v/io.github.pjs.warble.dev-$v-windows-arm64-full.nupkg"
+            mkdir -p n target/release
+            unzip -q n.zip -d n
+            ls n/lib/app
+            cp -R n/lib/app/. target/release/
+            [ -e target/release/warble.exe ] || cp "$(find target/release -maxdepth 1 -iname 'warble*.exe' | head -1)" target/release/warble.exe
+            exit
+          fi
           cargo build --release --locked -p warble --features demo --bins
       - working-directory: warble
         run: |
           mkdir -p ../found
           [ ! -x target/release/pace.exe ] || target/release/pace.exe | tee ../found/pace.txt
-          SCALE=2 target/release/pictures.exe ../found/screens
+          [ ! -x target/release/pictures.exe ] || SCALE=2 target/release/pictures.exe ../found/screens
       - if: always()
         working-directory: warble
-        run: python .github/try/use.py target/release/warble.exe ../found powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/windows.ps1
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/welcome.ps1
+          python .github/try/use.py target/release/warble.exe ../found powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/windows.ps1
       - if: always()
         working-directory: warble
         run: |

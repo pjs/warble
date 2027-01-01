@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 MAC = sys.platform == "darwin"
+WINDOWS = sys.platform == "win32"
 
 
 class Hands:
@@ -153,7 +154,9 @@ def files(a, b, step):
     f.write_text("Only for a test.\n" * 2000)
     a.front()
     a.press("Message Den", role="field")
-    if MAC:
+    if WINDOWS:
+        a.do("files", path=str(f))
+    elif MAC:
         subprocess.run(["osascript", "-e", f'set the clipboard to POSIX file "{f}"'], check=True)
     else:
         subprocess.run(["xclip", "-selection", "clipboard", "-t", "text/uri-list"], input=f.as_uri(), text=True, check=True,
@@ -305,6 +308,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     if MAC:
         print("leave to control:", hands("may"), flush=True)
+    # They take a while to get ready, which isn't to count for the app.
+    print("the hands are ready after", hands("clip").get("ms"), "ms", flush=True)
     a, b = (Person(n, program, hands, out) for n in ("Ada", "Ben"))
     step = Steps(out, [a, b])
     try:
@@ -325,6 +330,10 @@ def main():
         for p in (a, b):
             if p.p and p.p.poll() is None:
                 p.p.kill()
+            log = out / f"{p.name}.log"
+            for line in log.read_text(errors="replace").splitlines() if log.exists() else ():
+                if "first window" in line or "draws the windows" in line or "ERROR" in line or "panic" in line:
+                    print(f"  {p.name}: {line}", flush=True)
     bad = [s["step"] for s in step.all if not s["ok"]]
     print(f"{len(step.all) - len(bad)} of {len(step.all)} steps worked")
     sys.exit(bool(bad))

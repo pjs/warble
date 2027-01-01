@@ -134,6 +134,12 @@ function Answer($c) {
             $w = @([Hand]::Windows($script:other.Id))
             return @{ ok = $w.Count -gt 0 -and [Hand]::Front($w[0]) }
         }
+        'files' {
+            $list = New-Object System.Collections.Specialized.StringCollection
+            [void]$list.Add($c.path)
+            [System.Windows.Forms.Clipboard]::SetFileDropList($list)
+            return @{ ok = $true }
+        }
         'clip' { return @{ text = [System.Windows.Forms.Clipboard]::GetText() } }
         'shot' {
             $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
