@@ -130,6 +130,12 @@ impl Parts {
     }
 }
 
+/// Some drivers send a sample that is no number now and then. Everything here remembers what it heard, so a single one
+/// would stay in it for good.
+fn sane(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
 /// Lets one part work on each channel in place.
 fn work(part: &mut AudioProcessing, channels: &mut [Vec<f32>]) {
     let from = channels.to_vec();
@@ -196,7 +202,7 @@ impl Mic {
     pub fn run(&mut self, pcm: &mut [f32], key: bool) -> Gate {
         let n = self.channels();
         assert_eq!(pcm.len(), UNIT * n);
-        pcm.iter_mut().for_each(|s| *s *= self.set.volume);
+        pcm.iter_mut().for_each(|s| *s = sane(*s * self.set.volume));
         let peak = pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
         self.level = peak.max(self.level * 0.85);
 
@@ -294,6 +300,11 @@ impl Mic {
             (true, true) => Gate::Open,
             (true, false) => Gate::Last,
         }
+    }
+
+    /// Nobody gets to hear what was heard until now.
+    pub fn forget_before(&mut self) {
+        self.before.clear();
     }
 
     /// What was heard right before the microphone opened.

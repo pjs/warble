@@ -17,6 +17,8 @@ const END: u8 = 1;
 const SAMPLES: usize = 400;
 /// Nobody waits longer than this for a late packet, in milliseconds.
 const MOST: f64 = 250.0;
+/// How long everyone waits at least, in milliseconds.
+const LEAST: f64 = 2.0;
 /// What was heard right before the first word goes out together with it. This many units at the most are late for no other
 /// reason, and come this close together, in milliseconds.
 const OPENING: u32 = 3;
@@ -24,7 +26,11 @@ const TOGETHER: f64 = 5.0;
 /// How long nothing may be missing until it isn't expected any more, in milliseconds.
 const CLEAN: f64 = 20_000.0;
 /// How much longer than it has to a sound may wait before a part of a unit is left out, in milliseconds.
-const SPARE: f64 = 2.0;
+const SPARE: f64 = 1.0;
+/// How many packets wait at the most, while the speakers stand still.
+const MOST_EARLY: usize = 300;
+/// For how many units to come it has to fit together with what the speakers take at once.
+const AHEAD: u32 = 100;
 const STEREO: usize = 2;
 
 /// Puts the byte in front that every packet starts with.
@@ -63,7 +69,8 @@ pub struct Incoming {
     transit: VecDeque<f64>,
     base: f64,
     wait: f64,
-    /// How late the slowest of them was, compared with the quickest.
+    /// How late nearly all of them were at the most, and the slowest, compared with the quickest.
+    slow: f64,
     slowest: f64,
     /// When they last began to talk: the first unit of it, and the time and the unit after the last packet of the opening.
     opening: Option<(u32, f64, u32)>,
@@ -78,8 +85,30 @@ pub struct Incoming {
     skipped: f64,
     health: Health,
     loud: f32,
-    /// How many samples the speakers take right now.
-    want: usize,
+    /// How many samples of each side are asked for at once, when that was, and how it goes on from there.
+    bit: usize,
+    began: f64,
+    turn: Turn,
+}
+
+/// The speakers take a lot at once, and right after that all of it is mixed anew, in bits. So those bits belong to
+/// different times, but what is in them has to have come at the same one. This says where among them a bit is, in samples
+/// of each side.
+#[derive(Clone, Copy, Debug)]
+pub struct Turn {
+    /// How much the speakers take at once.
+    pub takes: f64,
+    /// How much of what they take next is mixed already. From `takes` on, a bit is only mixed after they took that.
+    pub done: f64,
+    /// How many milliseconds later than usual it is mixed. The next turns won't be.
+    pub late: f64,
+}
+
+impl Turn {
+    /// For one who asks for all of it at once.
+    pub fn whole(takes: usize) -> Self {
+        Self { takes: takes as f64, done: 0.0, late: 0.0 }
+    }
 }
 
 impl Incoming {
@@ -92,6 +121,7 @@ impl Incoming {
             transit: VecDeque::new(),
             base: 0.0,
             wait: 0.0,
+            slow: 0.0,
             slowest: 0.0,
             opening: None,
             empty: 0,
@@ -102,7 +132,9 @@ impl Incoming {
             skipped: f64::NEG_INFINITY,
             health: Health::default(),
             loud: 0.0,
-            want: 0,
+            bit: UNIT,
+            began: 0.0,
+            turn: Turn::whole(UNIT),
         })
     }
 
@@ -154,8 +186,16 @@ impl Incoming {
         self.health.came += units as u32;
         let p = Packet { data: data.to_vec(), units: units as u32, end: head & END != 0 };
         self.early.insert(seq, p);
-        while self.early.len() > 300 {
+        if self.early.len() > MOST_EARLY {
             self.early.pop_first();
+            // It has to go on with what is left. Otherwise it would make up one unit after the other for what is gone,
+            // while each new packet pushes out one more.
+            if let (Some(n), Some((first, _))) = (self.next, self.early.first_key_value())
+                && *first > n
+            {
+                self.health.lost += first - n;
+                self.next = Some(*first);
+            }
         }
     }
 
@@ -163,7 +203,7 @@ impl Incoming {
         let mut all: Vec<f64> = self.transit.iter().copied().collect();
         all.sort_by(f64::total_cmp);
         self.base = all[0];
-        let slow = all[(all.len() - 1) * 985 / 1000];
+        self.slow = all[(all.len() - 1) * 985 / 1000] - self.base;
         self.slowest = all[all.len() - 1] - self.base;
         // Repair data comes with the packets after, so there has to be time for one of those. The small ones also go over
         // relays, where nothing gets lost and there is nothing to wait for.
@@ -173,7 +213,7 @@ impl Incoming {
             Level::Light if now - self.skipped > CLEAN => 0.0,
             Level::Light => 40.0,
         };
-        self.wait = (slow - self.base + repair).clamp(2.0, MOST);
+        self.wait = (self.slow + repair).clamp(LEAST, MOST);
     }
 
     /// How long a sound waits here, in milliseconds.
@@ -198,9 +238,14 @@ impl Incoming {
 
     /// Fills `out` with stereo sound for the time `now`. Gives `false` if it is silent.
     pub fn take(&mut self, out: &mut [f32], now: f64) -> bool {
-        self.want = out.len();
+        self.take_in(Turn::whole(out.len() / STEREO), out, now)
+    }
+
+    /// The same for one bit of a turn. `now` is when it is mixed, not when it is heard.
+    pub fn take_in(&mut self, turn: Turn, out: &mut [f32], now: f64) -> bool {
+        (self.bit, self.began, self.turn) = ((out.len() / STEREO).max(1), now - turn.late, turn);
         while self.pcm.len() < out.len() {
-            if !self.step(now + self.pcm.len() as f64 / (STEREO * 48) as f64) {
+            if !self.step() {
                 break;
             }
         }
@@ -223,12 +268,13 @@ impl Incoming {
     }
 
     /// Makes the next bit of sound. Gives `false` if there is nothing to make.
-    fn step(&mut self, now: f64) -> bool {
+    fn step(&mut self) -> bool {
         let next = match self.next {
             Some(n) => n,
             None => {
                 let Some(first) = self.early.keys().next().copied() else { return false };
-                if now < self.due(first) {
+                // On an even line the least wait is more than it needs, so the first word may use most of it.
+                if self.needed(first, -0.75 * (LEAST - self.slow).max(0.0)) > (self.pcm.len() / STEREO) as i64 {
                     return false;
                 }
                 (self.ended, self.empty) = (false, 0);
@@ -249,24 +295,25 @@ impl Incoming {
             }
             self.go_on(p.units, p.end);
             // The sound has waited longer than it needs to.
-            let ahead = now - self.due(next);
-            if ahead > 12.0
+            if self.too_much(fresh.len(), 0.0) >= UNIT / 2
                 && let Some(q) = self.next.and_then(|n| self.early.remove(&n))
             {
                 let whole = self.dec.decode(&q.data, &mut fresh).is_ok();
                 self.go_on(q.units, q.end);
                 if whole {
-                    let most = self.too_much(now, fresh.len(), 0.0);
-                    squeeze(&mut fresh, most.min(UNIT), 0.5);
+                    let most = self.too_much(fresh.len(), 0.0);
+                    let same = alike(self.too_late(fresh.len(), 0.0)).min(0.5);
+                    squeeze(&mut fresh, most.min(UNIT), same);
                 }
             } else {
                 // Less than a unit can go as well, but only what even the slowest packet wouldn't have needed.
-                let most = self.too_much(now, fresh.len(), (self.slowest - self.wait).max(0.0));
-                squeeze(&mut fresh, most, 0.8);
+                let most = self.too_much(fresh.len(), (self.slowest - self.wait).max(0.0));
+                let same = alike(self.too_late(fresh.len(), 0.0));
+                squeeze(&mut fresh, most, same);
             }
         } else if self.ended {
             self.next = None;
-            return self.step(now);
+            return self.step();
         } else {
             return self.fill_gap(next);
         }
@@ -274,16 +321,34 @@ impl Incoming {
         true
     }
 
-    /// How many samples of each side can go when `fresh` follows what is decoded already. The speakers take a lot at once,
-    /// so they need the next unit when they begin to take, not when it is heard. It has to have come by then, also if it
-    /// takes `longer` than most.
-    fn too_much(&self, now: f64, fresh: usize, longer: f64) -> usize {
+    /// How many samples of each side can go when `fresh` follows what is decoded already, so that all that comes after is
+    /// still there in time, also if it takes `longer` than most.
+    fn too_much(&self, fresh: usize, longer: f64) -> usize {
+        let there = (self.pcm.len() + fresh) / STEREO;
+        self.too_late(fresh, longer).min(there)
+    }
+
+    /// The same, but with all that waits to be decoded.
+    fn too_late(&self, fresh: usize, longer: f64) -> usize {
         let Some(next) = self.next else { return 0 };
-        let want = (self.want / STEREO).max(1);
-        let began = now - (self.pcm.len() / STEREO) as f64 / 48.0;
-        let until = (self.due(next) + longer + SPARE - began) * 48.0;
-        let takes = (until / want as f64).ceil().max(1.0) as usize;
-        ((self.pcm.len() + fresh) / STEREO).saturating_sub(takes * want)
+        let there = (self.pcm.len() + fresh) / STEREO;
+        (there as i64 - self.needed(next, longer + SPARE)).max(0) as usize
+    }
+
+    /// How many samples of each side have to come before the unit `next`, counted from the bit that is mixed now. Less than
+    /// none means that the sound is late. It and
+    /// those after it have to be here when the bit they begin in is mixed, and have `spare` milliseconds left then.
+    fn needed(&self, next: u32, spare: f64) -> i64 {
+        let Turn { takes, done, .. } = self.turn;
+        let bit = self.bit as f64;
+        let first = (self.due(next) + spare - self.began) * 48.0;
+        let unit = UNIT as f64;
+        let before = (0..AHEAD).map(|k| {
+            let k = f64::from(k) * unit;
+            let turns = ((first + k) / takes).ceil();
+            ((turns * takes - done) / bit).ceil() * bit - k
+        });
+        before.fold(f64::MIN, f64::max) as i64
     }
 
     fn go_on(&mut self, units: u32, end: bool) {
@@ -332,6 +397,13 @@ impl Incoming {
     }
 }
 
+/// How much two waves have to be alike, from 0 to 1, so that one can go when the sound is `late` by so many
+/// samples. Noise never repeats
+/// itself, so the later it is, the less matters that.
+fn alike(late: usize) -> f32 {
+    (1.0 - late as f32 / (4 * UNIT) as f32).clamp(0.0, 0.8)
+}
+
 /// Leaves out one wave of a voice, where it repeats itself the most. It is never longer than `most` samples,
 /// and nothing happens if no wave is at least this much like the next, from 0 to 1.
 fn squeeze(pcm: &mut Vec<f32>, most: usize, same: f32) {
@@ -369,8 +441,9 @@ fn squeeze(pcm: &mut Vec<f32>, most: usize, same: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card::{Beat, Takes};
     use crate::codec::tests::{hum, power};
-    use crate::codec::{Encoder, Sort};
+    use crate::codec::{Encoder, RATE, Sort};
 
     /// A few random numbers that are the same every time.
     struct Dice(u64);
@@ -492,6 +565,36 @@ mod tests {
     }
 
     #[test]
+    fn voices_come_back_after_the_speakers_stood_still() {
+        let pcm = hum(100, 1);
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let mut packets = vec![];
+        for c in pcm.chunks(UNIT) {
+            let mut p = vec![wrap(Level::Full, false)];
+            e.encode(c, &mut p).unwrap();
+            packets.push(p);
+        }
+        for still in [100, 290, 301, 305, 320, 329, 331, 1000] {
+            let mut b = Incoming::new().unwrap();
+            let mut heard = vec![];
+            // Someone talks all the time, without a single pause.
+            for i in 0..3000 {
+                let now = f64::from(i) * 10.0;
+                b.put(i, &packets[i as usize % 100], now);
+                let mut out = [0.0; UNIT * 2];
+                if !(200..200 + still).contains(&i) {
+                    b.take(&mut out, now);
+                }
+                if i >= 2000 {
+                    heard.extend(out);
+                }
+            }
+            let r = power(&heard) / power(&hum(1000, 2));
+            assert!(r > 0.5, "after {still} units, it is {r} as loud");
+        }
+    }
+
+    #[test]
     fn numbers_nobody_gets_to_are_ignored() {
         let mut p = vec![wrap(Level::Full, false)];
         Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap().encode(&hum(1, 1), &mut p).unwrap();
@@ -538,5 +641,129 @@ mod tests {
             let ratio = power(&r.heard) / power(&hum(1000, 2));
             assert!((0.6..1.4).contains(&ratio), "{level:?} is {ratio} as loud");
         }
+    }
+
+    /// The microphone is a little quicker than the speakers, so all the time something has to be left out.
+    #[test]
+    fn what_never_repeats_itself_is_not_late_either() {
+        let mut dice = Dice(5);
+        let noise: Vec<f32> = (0..RATE * 3).map(|_| dice.roll() as f32 * 0.4 - 0.2).collect();
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let pack = |c: &[f32]| {
+            let mut p = vec![wrap(Level::Full, false)];
+            e.encode(c, &mut p).unwrap();
+            p
+        };
+        let packets: Vec<_> = noise.chunks(UNIT).map(pack).collect();
+        let mut b = Incoming::new().unwrap();
+        let said = |n: u32| f64::from(n) * 9.98;
+        let (mut n, mut most, mut heard, mut out) = (0, 0f64, vec![], [0.0; UNIT * 2]);
+        for i in 0..12_000 {
+            let now = f64::from(i) * 10.0;
+            while said(n) <= now {
+                b.put(n, &packets[n as usize % packets.len()], said(n));
+                n += 1;
+            }
+            b.take(&mut out, now);
+            heard.extend(out);
+            most = most.max(now - said(b.next.unwrap_or(0)) + b.pcm.len() as f64 / 96.0);
+        }
+        assert!(most < 50.0, "it came {most} ms late");
+        // No dip is left where something went.
+        let loud: Vec<f32> = heard[9600..].chunks(480).map(power).collect();
+        let usual = loud.iter().sum::<f32>() / loud.len() as f32;
+        let least = loud.iter().copied().fold(f32::MAX, f32::min);
+        assert!(least > usual * 0.2, "it is {} as loud at one place", least / usual);
+    }
+
+    /// How the speakers take sound.
+    struct Device {
+        takes: usize,
+        /// The first time it takes more.
+        first: usize,
+        /// Now and then it takes twice as much.
+        double: bool,
+        /// Now and then it is late, and the next time it isn't, so that both come close together.
+        uneven: bool,
+    }
+
+    /// Someone talks without a pause for 10 s, over a line that is uneven by up to this many milliseconds. Returns how many
+    /// bits have something made up in them, and how late they are heard at the end, in milliseconds.
+    fn on(d: &Device, packets: &[Vec<u8>], begin: f64, shaky: f64) -> (u32, f64) {
+        let mut b = Incoming::new().unwrap();
+        let (mut dice, mut takes, mut beat) = (Dice(7), Takes::new(128), Beat::new(RATE, 60));
+        let mut way: Vec<_> = (0..1000u32).map(|i| (f64::from(i) * 10.0 + 100.0 + dice.roll() * shaky, i)).collect();
+        way.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut way = way.into_iter().peekable();
+        let (mut ready, mut taken, mut made_up, mut late) = (0usize, 0, 0, 0.0);
+        for i in 0.. {
+            let n = match i {
+                0 => d.first,
+                _ if d.double && i % 7 == 3 => d.takes * 2,
+                _ => d.takes,
+            };
+            let behind = if d.uneven && dice.roll() < 0.06 { 4.0 + dice.roll() * 5.6 } else { dice.roll() * 0.3 };
+            let now = begin + taken as f64 / 48.0 + behind;
+            if now > 9_900.0 {
+                break;
+            }
+            // What it takes more the first time lasts it all along.
+            taken += if i == 0 { d.takes } else { n };
+            while let Some((at, seq)) = way.next_if(|w| w.0 <= now) {
+                b.put(seq, &packets[seq as usize % packets.len()], at);
+            }
+            ready = ready.saturating_sub(n);
+            let asked = takes.takes(n);
+            while let Some(turn) = beat.turn(ready, asked, n, now) {
+                let was = b.empty;
+                b.take_in(turn, &mut [0.0; 240], now);
+                made_up += u32::from(b.empty > was);
+                beat.mixed(120);
+                ready += 120;
+                late = now - 100.0 - f64::from(b.next.unwrap_or(0)) * 10.0 + (b.pcm.len() / 2 + ready) as f64 / 48.0;
+            }
+        }
+        (made_up, late)
+    }
+
+    #[test]
+    fn nothing_is_made_up_whatever_the_speakers_take_at_once() {
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let pack = |c: &[f32]| {
+            let mut p = vec![wrap(Level::Full, false)];
+            e.encode(c, &mut p).unwrap();
+            p
+        };
+        let packets: Vec<_> = hum(100, 1).chunks(UNIT).map(pack).collect();
+        let plain = |takes| Device { takes, first: takes, double: false, uneven: false };
+        let all = [
+            (plain(128), 12.0),
+            (plain(441), 20.0),
+            (plain(480), 17.0),
+            (Device { first: 1440, uneven: true, ..plain(480) }, 20.0),
+            (Device { double: true, ..plain(480) }, 35.0),
+            (Device { uneven: true, ..plain(512) }, 22.0),
+            (plain(960), 27.0),
+            (plain(1056), 32.0),
+        ];
+        std::thread::scope(|s| {
+            for (d, most) in &all {
+                let packets = &packets;
+                s.spawn(move || {
+                    // How the beat of the speakers lies to the one of the packets is decided when they begin.
+                    for begin in 0..7 {
+                        for shaky in [0.0, 2.0] {
+                            let (made_up, late) = on(d, packets, 1.05 + f64::from(begin) * 1.5, shaky);
+                            let Device { takes, first, double, uneven } = d;
+                            let what =
+                                format!("{takes}, {first} first, double {double}, uneven {uneven}, {begin}, {shaky}");
+                            // Before a line is known to be uneven, one unit may come too late.
+                            assert!(made_up <= u32::from(shaky > 0.0), "{made_up} made up with {what}");
+                            assert!(late < *most, "{late} ms with {what}");
+                        }
+                    }
+                });
+            }
+        });
     }
 }
