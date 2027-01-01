@@ -1168,6 +1168,7 @@ impl Node {
                 self.beat_due = Some(Instant::now() + Duration::from_millis(150));
                 self.offer_copies(&d);
                 self.ask_back(&d)?;
+                self.no_stranger(&d)?;
                 self.hand_over_held(&d)?;
                 self.look_for_files(Some(&d));
                 if self.known.get(&d).is_some_and(|k| k.person == self.me.id) {
@@ -1460,6 +1461,9 @@ impl Node {
             let _ = self.act(&id, Act::Device(Box::new(card)));
         }
         self.is_back_in(&id)?;
+        if from == self.me.id {
+            self.note_strangers(&id)?;
+        }
         self.attach(d);
         if direct {
             self.keep_dm(&from)?;

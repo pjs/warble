@@ -2068,3 +2068,56 @@ fn what_came_while_away_is_new() {
     bob.reads(room, "welcome back");
     assert_eq!(bob.chats[&room].new, Some((first, 5)));
 }
+
+/// A device that was linked from another one has the secret of its address. Once it is taken off, the other one goes on
+/// under a new address, and friends find it there.
+#[test]
+fn a_lost_laptop_knows_no_address() {
+    common::log();
+    let [mut alice, mut bob] = ["Alice", "Bob"].map(Pc::person);
+    let room = alice.make_room("Lounge");
+    bob.join(&alice.invite(room, true));
+    let laptop = link(&mut alice, "Laptop");
+    let lost = laptop.me.as_ref().unwrap().device;
+    drop(laptop.off());
+    alice.send(Cmd::RemoveDevice(lost));
+    alice.until("it is off", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    alice.say(room, "it was stolen");
+    bob.reads(room, "it was stolen");
+    let (name, dir) = alice.off();
+    let traced: Option<Vec<Hash>> = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap().get("gave trace").unwrap();
+    assert_eq!(traced, Some(vec![]));
+    let alice = Pc::at(&name, dir);
+    alice.say(room, "I moved");
+    bob.reads(room, "I moved");
+}
+
+/// Someone moves to a new computer while all of their friends are away, and never turns the old one on again. It makes no
+/// difference whether they take it off their list.
+#[test]
+fn a_new_computer_while_everyone_is_away() {
+    common::log();
+    for taken_off in [false, true] {
+        let [mut alice, mut bob] = ["Alice", "Bob"].map(Pc::person);
+        let room = alice.make_room("Lounge");
+        bob.join(&alice.invite(room, true));
+        bob.say(room, "see you later");
+        alice.reads(room, "see you later");
+        let away = bob.off();
+        let mut new = link(&mut alice, "New");
+        new.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+        new.reads(room, "see you later");
+        let old = alice.me.as_ref().unwrap().device;
+        drop(alice.off());
+        if taken_off {
+            new.send(Cmd::RemoveDevice(old));
+            new.until("the old one is off", |p| p.me.as_ref().unwrap().devices.len() == 1);
+        }
+        new.say(room, "I have a new computer");
+        let mut bob = Pc::at(&away.0, away.1);
+        bob.within(90, "he hears from the new one", |p| p.msg(room, "I have a new computer").is_some());
+        bob.say(room, "nice");
+        new.reads(room, "nice");
+    }
+}

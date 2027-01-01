@@ -515,7 +515,7 @@ impl Node {
         done
     }
 
-    fn new_address(&mut self) -> Res {
+    pub fn new_address(&mut self) -> Res {
         let s = self.secrets()?;
         let secret: [u8; 32] = warble_crypto::random();
         let mut card = self.me.card.what.clone();

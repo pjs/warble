@@ -29,7 +29,7 @@ use warble_sync::members::{
 use warble_sync::room::{self, Package, Room};
 use warble_sync::store::{OpKind, Store};
 
-use crate::account::{self, Account, Badge, Kept, Secrets};
+use crate::account::{self, Account, Badge, Kept, Secrets, Trace};
 use crate::api::{Cmd, DmInfo, Event, InviteInfo, Joining, Linking, Pick};
 use crate::bots::Tell;
 use crate::links::{DmLink, RoomLink, answer_print};
@@ -111,6 +111,18 @@ const QUIET: Duration = Duration::from_secs(10);
 const ALL_BACK: &str = "all back";
 /// For how long after that the addresses of old devices are kept.
 const KEEPS: i64 = 30 * 86_400_000;
+/// How many devices of friends a new device hears the last place of.
+const NEAR: usize = 500;
+/// The device that this one was linked with at first, and what that one finds others by.
+pub const BEFORE: &str = "linked by";
+/// The devices of others that may not have heard of this one, and since when.
+pub const STRANGE: &str = "strange to";
+/// The devices that this one gave its [`Trace`].
+pub const TRACED: &str = "gave trace";
+/// A new device needs the trace of the one before for so long at least, as its rooms may not all be here at once.
+const FIRST_DAY: i64 = DAY;
+/// For how long a new device goes to the doors of someone who doesn't know it.
+const STRANGERS: i64 = 180 * 86_400_000;
 
 // ---- what is said at a door ----
 
@@ -283,6 +295,15 @@ struct Bundle {
     own: Welcome,
 }
 
+/// Comes behind a [`Bundle`]. Friends who are away at the moment only know the device that gives it. If that one is never
+/// turned on again, the new device needs this to find them.
+#[derive(Serialize, Deserialize)]
+pub struct Before {
+    device: Hash,
+    trace: Trace,
+    near: Vec<(Hash, Here)>,
+}
+
 /// What a bot's machine brings, and what it gets.
 #[derive(Serialize, Deserialize)]
 struct BotAsks {
@@ -407,6 +428,10 @@ pub struct Doors {
     writing: HashMap<Hash, AbortHandle>,
     /// When this device last looked for a way back into rooms that don't know it, and how often before that.
     back: Option<(Instant, u32)>,
+    /// When this device last went to those who don't know it, and how often before that.
+    greeted: Option<(Instant, u32)>,
+    /// When it last looked whether there is anyone like that.
+    new_looked: Option<Instant>,
     /// Linked members who haven't said anything about a room, by room and device, and when to ask them about it.
     quiet: HashMap<(Hash, Hash), Instant>,
     /// The invites that have worked since this device started, and since when they don't any more.
@@ -708,6 +733,15 @@ impl Node {
             let _ = self.store.unset(&format!("met {}", d.hex()));
         }
         self.look_for_ways_back();
+        if self.doors.new_looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.doors.new_looked = Some(Instant::now());
+            if let Err(e) = self.greet_strangers() {
+                warn!("nobody can be told of this device: {e}");
+            }
+            if let Err(e) = self.leave_old_address() {
+                warn!("this device stays at an address that a lost one knows: {e}");
+            }
+        }
         self.ask_the_silent();
         let due = |p: &Place| p.spares_due.is_some_and(|t| t <= Instant::now());
         for id in self.places.iter().filter(|(_, p)| due(p)).map(|(id, _)| *id).collect::<Vec<_>>() {
@@ -1864,6 +1898,91 @@ impl Node {
         }
     }
 
+    /// A room came from another device of this person. Those of its members who are away only know that one.
+    pub fn note_strangers(&mut self, room: &Hash) -> Res {
+        let Some(p) = self.places.get(room).filter(|p| p.kind != Kind::Own) else { return Ok(()) };
+        let mut all = self.strangers();
+        let others = p.room.list().devices().filter(|(d, c)| c.person != self.me.id && self.net.link(d).is_none());
+        for (d, _) in others {
+            all.entry(*d).or_insert_with(clock);
+        }
+        self.doors.greeted = None;
+        Ok(self.store.set(STRANGE, &all)?)
+    }
+
+    fn strangers(&self) -> HashMap<Hash, i64> {
+        self.store.get(STRANGE).ok().flatten().unwrap_or_default()
+    }
+
+    /// Whoever takes a link knows this device.
+    pub fn no_stranger(&self, d: &Hash) -> Res {
+        let mut all = self.strangers();
+        if all.remove(d).is_some() {
+            self.store.set(STRANGE, &all)?;
+        }
+        Ok(())
+    }
+
+    /// Goes to the doors of those who were away when this device was linked. Usually the other device tells them of it. But
+    /// it may be the old computer, and never be turned on again.
+    fn greet_strangers(&mut self) -> Res {
+        if self.account.bot.is_some() || self.doors.greeted.is_some_and(|(t, n)| t.elapsed() < BACK * (1 << n.min(4))) {
+            return Ok(());
+        }
+        let was = self.strangers();
+        let before = self.store.get::<(Hash, Trace)>(BEFORE)?;
+        if was.is_empty() {
+            if before.is_some() && clock() - self.me.card.what.made > FIRST_DAY {
+                self.store.unset(BEFORE)?;
+            }
+            return Ok(());
+        }
+        // While the other device is there, it does this better. Both can't go by the same address either.
+        if before.as_ref().is_some_and(|(d, _)| self.net.link(d).is_some()) {
+            self.doors.greeted = None;
+            return Ok(());
+        }
+        self.doors.greeted = Some((Instant::now(), self.doors.greeted.map_or(0, |(_, n)| n + 1)));
+        let mut cards: HashMap<Hash, (DeviceCard, Vec<Hash>)> = HashMap::new();
+        for (id, p) in self.places.iter().filter(|(_, p)| p.kind != Kind::Own && p.room.is_member(&self.me)) {
+            for (d, c) in p.room.list().devices().filter(|(d, _)| was.contains_key(d)) {
+                cards.entry(*d).or_insert_with(|| (c.clone(), vec![])).1.push(*id);
+            }
+        }
+        let late = clock() - STRANGERS;
+        let left: HashMap<Hash, i64> =
+            was.iter().filter(|(d, at)| cards.contains_key(d) && **at > late).map(|(d, at)| (*d, *at)).collect();
+        if left.len() != was.len() {
+            self.store.set(STRANGE, &left)?;
+        }
+        for (d, (c, rooms)) in cards {
+            if !left.contains_key(&d) || self.net.link(&d).is_some() || self.is_blocked(&c.person) {
+                continue;
+            }
+            let here = self.store.get::<Here>(&format!("at {}", d.hex())).ok().flatten().unwrap_or_default();
+            let old = before.as_ref().map(|(_, t)| (t.address, t.finder.ties(&d, &c.inbox, None, false)));
+            let (net, jobs, public) = (self.net.clone(), self.jobs.clone(), self.outside);
+            self.doors.talks.spawn(async move {
+                if let Err(e) = come_back(&net, &jobs, c.address, here, rooms, public, old).await {
+                    debug!("{} can't hear of this device yet: {e}", d.short());
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// A device that was linked from this one and is taken off now still has the secret of this one's address. It opens no
+    /// room, but shows where friends look for this device, so it has to change.
+    pub fn leave_old_address(&mut self) -> Res {
+        let all: Vec<Hash> = self.store.get(TRACED)?.unwrap_or_default();
+        let (off, on): (Vec<Hash>, Vec<Hash>) = all.into_iter().partition(|d| self.is_off(d));
+        if off.is_empty() || self.leaves.is_some() || self.calls.room().is_some() || self.secrets().is_err() {
+            return Ok(());
+        }
+        self.new_address()?;
+        Ok(self.store.set(TRACED, &on)?)
+    }
+
     /// There is more to look for, so the next time comes at once.
     pub fn look_again(&mut self) {
         self.doors.back = None;
@@ -2102,12 +2221,30 @@ impl Node {
         Ok(Bundle { secrets, person, copy, own: self.welcome(&self.account.own) })
     }
 
-    fn device_came(&mut self, card: Signed<DeviceCard>, here: Here, name: &str, code: &[u8; 32]) -> Res {
+    fn before(&self) -> Before {
+        let all: HashSet<Hash> = self
+            .places
+            .values()
+            .filter(|p| p.room.is_member(&self.me))
+            .flat_map(|p| p.room.list().devices().filter(|(_, c)| c.person != self.me.id).map(|(d, _)| *d))
+            .collect();
+        let at = |d: Hash| Some((d, self.store.get::<Here>(&format!("at {}", d.hex())).ok()??));
+        Before {
+            device: self.me.device,
+            trace: self.account.trace(),
+            near: all.into_iter().filter_map(at).take(NEAR).collect(),
+        }
+    }
+
+    fn device_came(&mut self, card: Signed<DeviceCard>, here: Here, name: &str) -> Res {
         if !check_device(&self.me.person, &card) {
             return Err("it doesn't check out".into());
         }
         let d = card.what.id();
         let own = self.account.own;
+        let mut traced: Vec<Hash> = self.store.get(TRACED)?.unwrap_or_default();
+        traced.push(d);
+        self.store.set(TRACED, &traced)?;
         self.act(&own, Act::Device(Box::new(card)))?;
         self.stop_code(code);
         self.dirty.doors = true;
@@ -2375,8 +2512,8 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
         });
         return Err("the digits were wrong".into());
     }
-    let b = jobs.ask(|n| n.bundle()).await??;
-    t.say(&seal::seal(&key, b"warble link", &pack(&b))).await?;
+    let b = jobs.ask(|n| Ok::<_, Fail>([pack(&n.bundle()?), pack(&n.before())].concat())).await??;
+    t.say(&seal::seal(&key, b"warble link", &b)).await?;
     let c = t.hear(SMALL, TURN).await?;
     let (card, here, name): (Signed<DeviceCard>, Here, String) = unpack_open(&seal::open(&key, b"warble card", &c)?)?;
     jobs.ask(move |n| n.device_came(card, here, &name, &secret)).await??;
@@ -2896,17 +3033,23 @@ pub fn settle_in(store: &Store, person: Person, s: &Secrets, copy: Vec<u8>) -> R
 /// What came of a code.
 #[derive(Serialize, Deserialize)]
 pub enum Found {
-    Device(Box<Account>, Box<Secrets>, Welcome),
+    Device(Box<Account>, Box<Secrets>, Welcome, Option<Box<Before>>),
     Bot(Box<Account>, Box<Secrets>, Box<BotGets>),
 }
 
 impl Found {
     pub fn settle(self, store: &Store) -> Res {
         match self {
-            Self::Device(mut a, s, w) => {
+            Self::Device(mut a, s, w, before) => {
                 let me = a.me()?;
                 let cx = warble_sync::room::Cx { store, me: &me, now: clock(), tick: ticks() };
                 a.own = Room::enter(cx, w.changes)?.id;
+                if let Some(b) = before {
+                    store.set(BEFORE, &(b.device, b.trace))?;
+                    for (d, h) in b.near.iter().take(NEAR) {
+                        store.set(&format!("at {}", d.hex()), h)?;
+                    }
+                }
                 for (d, h) in w.near {
                     store.set(&format!("at {}", d.hex()), &h)?;
                 }
@@ -2970,7 +3113,10 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
     if b.is_empty() {
         return Err(UNLIKE.into());
     }
-    let b: Bundle = unpack_open(&seal::open(&key, b"warble link", &b)?)?;
+    let b = seal::open(&key, b"warble link", &b)?;
+    let (b, more): (Bundle, _) = unpack_start(&b)?;
+    // An older version says nothing of it.
+    let before = unpack_open::<Before>(more).ok().map(Box::new);
     if b.secrets.key().public() != &b.person.identity {
         return Err("it doesn't check out".into());
     }
@@ -2978,7 +3124,7 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
     let card = (a.card.clone(), Here::default(), m.name);
     t.say(&seal::seal(&key, b"warble card", &pack(&card))).await?;
     t.end().await;
-    Ok(Found::Device(Box::new(a), Box::new(b.secrets), b.own))
+    Ok(Found::Device(Box::new(a), Box::new(b.secrets), b.own, before))
 }
 
 pub async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {

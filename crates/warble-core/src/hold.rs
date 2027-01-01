@@ -899,6 +899,10 @@ impl Node {
         other.set("backup", &Backup { secrets: s, person: self.me.person.clone() })?;
         other.set(&format!("at {}", self.me.device.hex()), &self.here())?;
         other.unset("kept")?;
+        // Nor the secret of another device's address, and who lacks this one.
+        for k in [crate::doors::BEFORE, crate::doors::STRANGE, crate::doors::TRACED] {
+            other.unset(k)?;
+        }
         if !history {
             other.forget_history()?;
         }
