@@ -7,8 +7,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use warble_core::api::Pick;
 use warble_core::program::cli;
-use warble_core::{Config, Core, Event};
+use warble_core::{Cmd, Config, Core, Event};
 
 use crate::app::App;
 use crate::live::Start;
@@ -27,6 +28,8 @@ enum Want {
         /// It starts together with the computer, so no window opens.
         quiet: bool,
         link: String,
+        /// Whoever isn't signed in here yet becomes a new person with this name, if there is one.
+        name: String,
     },
     /// The talk command, for desktops that give apps no shortcuts.
     Talk(&'static str),
@@ -59,7 +62,7 @@ Warble, peer-to-peer voice and text chat for groups
 
 fn read(args: &[String]) -> Want {
     let mut quiet = false;
-    let mut link = String::new();
+    let (mut link, mut name) = (String::new(), String::new());
     // Only a plain word in the first place was meant as a command. The updater and some desktops add arguments of their own.
     if let Some(a) = args.first().filter(|a| a.chars().all(|c| c.is_ascii_alphabetic()) && !a.is_empty()) {
         match a.as_str() {
@@ -92,6 +95,8 @@ fn read(args: &[String]) -> Want {
             // Everything after it belongs to it.
             "bot" => return Want::Bot(args.map(str::to_owned).collect()),
             "--quiet" => quiet = true,
+            // For tests of updates, which start with a new Warble that nobody clicks through the setup of.
+            "--set-up" => name = args.next().unwrap_or_default().to_owned(),
             "--version" | "-V" => return Want::Version,
             "--help" | "-h" => return Want::Help,
             // One that is broken gets an answer, too. No real link is this long.
@@ -103,7 +108,7 @@ fn read(args: &[String]) -> Want {
             _ => {}
         }
     }
-    Want::Open { quiet, link }
+    Want::Open { quiet, link, name }
 }
 
 /// Writes what goes wrong to a file next to the database. It names no people, rooms or addresses.
@@ -246,9 +251,9 @@ fn mend(dir: &Path, args: &[String]) -> bool {
     if n < 2 || !os::update::can() {
         return false;
     }
-    // Whoever switched updates off is asked, but not each time.
-    let on = Kept::load(dir).prefs.updates;
-    if !on
+    let kept = Kept::load(dir);
+    // Everyone else is asked, but not each time.
+    if !may_look(kept.signed, kept.prefs.updates)
         && (n % 2 == 1
             || !agrees(&t!(
                 "Warble didn’t open properly the last times. Look for a newer version? That shows your IP address to GitHub."
@@ -257,6 +262,12 @@ fn mend(dir: &Path, args: &[String]) -> bool {
         return false;
     }
     os::update::mend(dir, args, false, Comes::show).is_ok_and(|m| m == Mend::Comes)
+}
+
+/// Whether Warble may look for a newer version without a question. Until it is set up, it contacts nobody by
+/// itself.
+fn may_look(set_up: bool, updates: bool) -> bool {
+    set_up && updates
 }
 
 /// Shows a text with a button for what can be done about it, and returns whether that was pressed.
@@ -527,7 +538,7 @@ fn started_anew(dir: &Path) {
 /// Runs the app until it is quit.
 pub fn run(args: &[String]) -> i32 {
     let dir = os::data_dir();
-    let (quiet, link) = match read(args) {
+    let (quiet, link, name) = match read(args) {
         Want::Version => {
             println!("{} {}{}", os::NAME, crate::app::VERSION, crate::app::commit());
             return 0;
@@ -551,7 +562,7 @@ pub fn run(args: &[String]) -> i32 {
                 cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir], called: "warble bot" };
             return cli::run(args, &places);
         }
-        Want::Open { quiet, link } => (quiet, link),
+        Want::Open { quiet, link, name } => (quiet, link, name),
     };
     #[cfg(target_os = "linux")]
     os::update::let_go_at_end();
@@ -674,6 +685,9 @@ pub fn run(args: &[String]) -> i32 {
             return i32::from(!begins);
         }
     };
+    if !name.is_empty() && !kept.signed {
+        core.send(Cmd::Finish { name, face: Pick::Letter });
+    }
     let Ok(exe) = std::env::current_exe() else { return 1 };
     os::links();
     let icon = image::load_from_memory(os::ICON).ok().map(|i| i.to_rgba8());
@@ -809,19 +823,26 @@ mod tests {
 
     #[test]
     fn arguments() {
-        assert_eq!(want(""), Want::Open { quiet: false, link: String::new() });
-        assert_eq!(want("--quiet"), Want::Open { quiet: true, link: String::new() });
+        assert_eq!(want(""), Want::Open { quiet: false, link: String::new(), name: String::new() });
+        assert_eq!(want("--quiet"), Want::Open { quiet: true, link: String::new(), name: String::new() });
         assert_eq!(want("talk toggle"), Want::Talk("toggle"));
         assert_eq!(want("talk"), Want::Unknown("talk".into()));
         assert_eq!(want("talk loud"), Want::Unknown("talk loud".into()));
         assert_eq!(want("nonsense"), Want::Unknown("nonsense".into()));
         assert_eq!(want("help"), Want::Help);
-        assert_eq!(want("--updated 1.2.3"), Want::Open { quiet: false, link: String::new() });
+        assert_eq!(
+            want("--quiet --set-up Alice"),
+            Want::Open { quiet: true, link: String::new(), name: "Alice".into() }
+        );
+        assert_eq!(want("--updated 1.2.3"), Want::Open { quiet: false, link: String::new(), name: String::new() });
         assert_eq!(want("quit"), Want::Quit);
         let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
-        assert_eq!(want(&format!("--unknown {link}")), Want::Open { quiet: false, link: link.into() });
+        assert_eq!(
+            want(&format!("--unknown {link}")),
+            Want::Open { quiet: false, link: link.into(), name: String::new() }
+        );
         for broken in ["warble://room/abc", "warble://"] {
-            assert_eq!(want(broken), Want::Open { quiet: false, link: broken.into() });
+            assert_eq!(want(broken), Want::Open { quiet: false, link: broken.into(), name: String::new() });
         }
         let Want::Open { link, .. } = want(&format!("warble://room/{}", "a".repeat(20_000))) else { panic!() };
         assert_eq!(link.len(), 8000);
@@ -840,6 +861,13 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert_eq!(read(&["--offer", "Why", "Look"].map(str::to_owned)), Want::Ask("Why".into(), Some("Look".into())));
+    }
+
+    #[test]
+    fn nobody_is_contacted_before_the_setup() {
+        assert!(may_look(true, true));
+        assert!(!may_look(false, true), "it isn't set up");
+        assert!(!may_look(true, false), "updates are off");
     }
 
     #[test]

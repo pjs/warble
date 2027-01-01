@@ -8,6 +8,8 @@ The old one is what people download: an AppImage, an installer for Windows or a 
 signed files of the new version, and the site what the website will say about updates. If the old one is of the new
 version already, this only tries whether it can be installed, starts, looks for updates and trusts its own signed list.
 
+Until it is set up, Warble contacts nobody. So this first tries whether that is true, and then sets it up as a new person.
+
 The old version isn't changed in any way, and loads the new one by itself as it does for everyone. Nothing of this is on the
 web yet, so it reaches a web of this script's own. That one cuts the download off twice. With `public`, the files are at
 GitHub already, and only the website doesn't name them yet. Then they come from there.
@@ -36,6 +38,8 @@ from pathlib import Path
 WEBSITE, FILES = "pjs.github.io", "github.com"
 HOSTS = [FILES, WEBSITE]
 MINUTES = 6
+# It would look for updates after 15 seconds.
+SILENT = 40
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 
 
@@ -101,8 +105,8 @@ class Package:
             sys.exit(f"it didn't go on with what it had: it asked from {self.asked}")
 
 
-def web(folder, files, site, version, package, public):
-    """Starts a proxy that answers for those hosts by itself. If the files are public, it only answers for the website, and
+def web(folder, files, site, version, package, public, asked):
+    """Starts a proxy that answers for those hosts by itself, and notes which ones were asked for. If the files are public, it only answers for the website, and
     passes on what goes to GitHub."""
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     tls.load_cert_chain(folder / "web.pem", folder / "web.key")
@@ -112,6 +116,7 @@ def web(folder, files, site, version, package, public):
 
         def do_CONNECT(self):
             host = self.path.split(":")[0]
+            asked.append(host)
             if public and (host == FILES or host.endswith(".githubusercontent.com")):
                 return self.pass_on(host)
             if host not in HOSTS:
@@ -201,6 +206,16 @@ def wait_for(what, found):
     sys.exit(f"it took more than {MINUTES} minutes until {what}")
 
 
+def silent(here, asked):
+    end = time.monotonic() + SILENT
+    while time.monotonic() < end:
+        if found := [*asked, *here.sockets()]:
+            sys.exit(f"it isn't set up, and contacts somebody: {found}")
+        time.sleep(0.2)
+    if not (here.data / "warble.db").exists():
+        sys.exit("it didn't even start")
+
+
 class Linux:
     """Everything is in a folder of its own, so this can run on any computer."""
 
@@ -216,14 +231,35 @@ class Linux:
         shutil.copy(old, self.app)
         self.app.chmod(0o755)
 
-    def stop(self):
-        """Ends every copy that this test has started, also those that the update has."""
+    def own(self):
+        """Every copy that this test has started, also those that the update has."""
         mark = f"HOME={self.home}\0".encode()
         for p in Path("/proc").glob("[0-9]*"):
             try:
                 if mark in (p / "environ").read_bytes():
-                    os.kill(int(p.name), signal.SIGTERM)
-            except (OSError, ValueError):
+                    yield p
+            except OSError:
+                pass
+
+    def sockets(self):
+        """What it has open to the network, also what goes past the proxy."""
+        # Without IPv6, two of these aren't there.
+        kinds = [k for name in ["tcp", "tcp6", "udp", "udp6"] if (k := Path("/proc/net", name)).exists()]
+        lines = [line.split() for k in kinds for line in k.read_text().splitlines()[1:]]
+        open_ones = {f"socket:[{line[9]}]": f"{line[1]} to {line[2]}" for line in lines}
+        for p in self.own():
+            try:
+                for f in (p / "fd").iterdir():
+                    if there := open_ones.get(os.readlink(f)):
+                        yield there
+            except OSError:
+                pass
+
+    def stop(self):
+        for p in self.own():
+            try:
+                os.kill(int(p.name), signal.SIGTERM)
+            except OSError:
                 pass
 
 
@@ -236,6 +272,9 @@ class Windows:
         self.data = local / "Warble"
         self.env = {}
         run("certutil", "-addstore", "Root", folder / "ca.pem")
+
+    def sockets(self):
+        return []
 
     def install(self, old):
         run(old, "--silent")
@@ -251,10 +290,11 @@ class Mac:
         self.console = self.app
         self.data = Path.home() / "Library/Application Support/Warble"
         self.env = {}
-        # Otherwise a window would ask for a password.
-        run("sudo", "security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow")
         run("sudo", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k",
             "/Library/Keychains/System.keychain", folder / "ca.pem")
+
+    def sockets(self):
+        return []
 
     def install(self, old):
         disk = self.folder / "disk"
@@ -278,7 +318,8 @@ def main():
         folder = Path(t).resolve()
         certificates(folder)
         package = Package()
-        port = web(folder, files, site, version, package, public)
+        asked = []
+        port = web(folder, files, site, version, package, public, asked)
         here = (Windows if WINDOWS else Mac if MAC else Linux)(folder)
         if here.app.exists() or here.data.exists():
             sys.exit("there is a Warble on this computer already")
@@ -307,8 +348,17 @@ def main():
                 return None
 
         try:
-            start = lambda: subprocess.Popen([here.app, "--quiet"], env=env, start_new_session=True)
-            start()
+            def start(*more):
+                subprocess.Popen([here.app, "--quiet", *more], env=env, start_new_session=True)
+
+            if not public:
+                start()
+                print(f"waiting for {SILENT} seconds, in which it contacts nobody", flush=True)
+                silent(here, asked)
+                here.stop()
+                time.sleep(5)
+            # Later starts find that somebody is there.
+            start("--set-up", "Test")
             if not before.endswith(f" {version}"):
                 if not public:
                     wait_for("it has a part of the new version", package.half.is_set)
