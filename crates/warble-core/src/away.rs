@@ -20,7 +20,7 @@ use crate::own::hash;
 
 /// How long it stays, in milliseconds.
 const STAYS: i64 = 7 * 86_400_000;
-const AWAY: &str = "put away ";
+pub const AWAY: &str = "put away ";
 
 /// Who says so.
 #[derive(Clone, Copy, Debug)]

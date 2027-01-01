@@ -1026,6 +1026,26 @@ pub fn asks_for_passphrase(path: &Path) -> Option<bool> {
     read().ok()
 }
 
+/// Copies what belongs in a backup. The keys of the rooms, the secret of another device's address and who lacks the one of
+/// this device are of use to nobody but this device, or to a thief.
+fn copy_for_backup(store: &Store, other: &Store, history: bool) -> Res {
+    store.copy_without_keys(other, history)?;
+    for k in ["kept", crate::doors::BEFORE, crate::doors::STRANGE, crate::doors::TRACED] {
+        other.unset(k)?;
+    }
+    // What was put away isn't in it, so the keys for that stay here, too.
+    for name in other.names()?.iter().filter(|n| n.starts_with(crate::away::AWAY)) {
+        other.unset(name)?;
+    }
+    if !history {
+        // The messages come back in other rows.
+        for (name, _) in other.all::<(i64, i64)>(crate::chat::READING)? {
+            other.unset(&name)?;
+        }
+    }
+    Ok(())
+}
+
 /// A copy of the database that only lasts as long as a backup is written or read, however that ends.
 struct Temp(PathBuf);
 
@@ -1184,6 +1204,27 @@ fn take_over(store: &Store, old: &Store) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_holds_no_secrets_of_this_device() {
+        let here = Store::in_memory().unwrap();
+        let n = here.add_room(&Hash([1; 48])).unwrap();
+        here.save_group(n, &[(b"a name".to_vec(), Some(b"a key".to_vec()))]).unwrap();
+        let secret = ["kept", "linked by", "strange to", "gave trace", "put away 01"];
+        secret.iter().for_each(|k| here.set(k, &7u8).unwrap());
+        here.set("theme", &7u8).unwrap();
+        for history in [true, false] {
+            let other = Store::in_memory().unwrap();
+            copy_for_backup(&here, &other, history).unwrap();
+            assert!(other.group(n).unwrap().is_empty(), "the keys of a room are in the backup");
+            for k in secret {
+                assert_eq!(other.get::<u8>(k).unwrap(), None, "{k}");
+            }
+            assert_eq!(other.get::<u8>("theme").unwrap(), Some(7));
+            assert_eq!(other.rooms().unwrap().len(), 1);
+        }
+        assert!(!here.group(n).unwrap().is_empty());
+    }
 
     #[test]
     fn nothing_stays_of_a_copy_that_fails() {
