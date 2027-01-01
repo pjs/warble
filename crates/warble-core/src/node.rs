@@ -538,6 +538,10 @@ fn cant_start(dir: &Path, why: &Fail, out: &mpsc::UnboundedSender<Event>) {
     let _ = out.send(Event::CantStart);
 }
 
+/// Something new shows at once. While more and more comes, it is gathered for this long, so that showing it takes no time
+/// from the rest.
+const GATHER: Duration = Duration::from_millis(30);
+
 /// How often to try whether things can be saved again.
 const SAVES: Duration = Duration::from_secs(10);
 
@@ -770,6 +774,7 @@ impl Node {
             }
         });
         let mut last = Instant::now();
+        let mut shown = Instant::now();
         self.step(|_| Ok(()));
         // The other chats follow right after the one that shows, and so do the codes of the rooms.
         let first = self.first.take().and_then(|c| self.chat_room(&c)).filter(|r| self.dirty.chats.contains(r));
@@ -795,11 +800,20 @@ impl Node {
                     Some(Cmd::Stop) | None => self.end = Some(End::Stop),
                     Some(c) => self.step(|n| n.command(c)),
                 },
+                // The next step of the clock may be further away than that.
+                () = tokio::time::sleep_until((shown + GATHER).into()), if self.dirty != Dirty::default() => {}
                 () = tokio::time::sleep_until((last + STEP * self.steps()).into()) => {
                     last = Instant::now();
                     self.step(Self::tick);
+                    if self.dirty != Dirty::default() {
+                        shown = Instant::now();
+                    }
                     self.flush();
                 }
+            }
+            if shown.elapsed() >= GATHER && self.dirty != Dirty::default() {
+                shown = Instant::now();
+                self.flush();
             }
         }
         let _ = self.store.set(CLOCK, &self.now);
