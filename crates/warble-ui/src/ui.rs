@@ -345,7 +345,7 @@ impl<S> Ui<S> {
         let mut all = changed.is_none() || self.laid != Some(self.size);
         let changed = changed.unwrap_or_default();
         for _ in 0..3 {
-            self.tree.style(now, self.size, Some(&*changed).filter(|_| !all));
+            self.tree.style(now, self.size, (!all).then_some(&*changed));
             if !self.tree.reshaped {
                 break;
             }
