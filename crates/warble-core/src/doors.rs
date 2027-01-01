@@ -34,7 +34,7 @@ use crate::bots::Tell;
 use crate::links::{DmLink, RoomLink, answer_print};
 use crate::node::{Jobs, Node, Place, clock, cx, ticks};
 use crate::own::Mine;
-use crate::people::{AsksForNames, clean};
+use crate::people::{AsksForNames, clean, room_name};
 use crate::wire::Wire;
 use crate::{Config, Fail, Res, files, parts};
 
@@ -798,7 +798,7 @@ impl Node {
         self.note_invite(room, &id, &answer, &contacts)?;
         let link = RoomLink {
             room: *room,
-            name: list.settings.name.clone(),
+            name: room_name(&list),
             by: self.name_of(&self.me.id),
             secret,
             until,

@@ -10,7 +10,7 @@ use warble_crypto::Hash;
 use warble_crypto::codes::safety_number;
 use warble_net::Here;
 use warble_sync::log::{Moment, Profile};
-use warble_sync::members::{Act, Did, Icon, Kind, Role};
+use warble_sync::members::{Act, Did, Icon, Kind, List, Role};
 use warble_sync::room::{AHEAD, Room};
 use warble_sync::store::Op;
 
@@ -721,6 +721,12 @@ pub fn clean(s: &str, most: usize) -> String {
     if crate::is_blank(&name) { String::new() } else { name }
 }
 
+/// What a room is called here. An admin's device picked its name, so it may hide something, or show nothing at all.
+pub fn room_name(l: &List) -> String {
+    let name = clean(&l.settings.name, 48);
+    if name.is_empty() && !l.is_direct() { "Room".into() } else { name }
+}
+
 /// What names are sorted by: `guest 2` comes before `Guest 10`.
 pub fn by_name(s: &str) -> Vec<(bool, usize, String)> {
     let mut parts: Vec<(bool, usize, String)> = vec![];
@@ -774,6 +780,15 @@ mod tests {
         let mut names = ["Guest 14", "guest 2", "Zoe", "Guest 1", "guest", "7up", "Guest 02b", "Guest 13", "Ana 3"];
         names.sort_by_key(|n| by_name(n));
         assert_eq!(names, ["7up", "Ana 3", "guest", "Guest 1", "guest 2", "Guest 02b", "Guest 13", "Guest 14", "Zoe"]);
+    }
+
+    #[test]
+    fn a_room_always_has_a_name() {
+        let mut l = List { kind: Some(Kind::Room), ..List::default() };
+        for (from, to) in [("Den", "Den"), ("\u{3164}", "Room"), ("\u{200b}\u{200d}", "Room"), ("\u{202e}neD", "neD")] {
+            l.settings.name = from.into();
+            assert_eq!(room_name(&l), to);
+        }
     }
 
     #[test]
