@@ -3,6 +3,8 @@
 
 //! Turns what the core says into what the screens show.
 
+use std::collections::HashSet;
+
 use warble_core::api::{self, ChatView, MsgView, PersonView, Reach, RoomView, Talker, Tell};
 use warble_crypto::Hash;
 use warble_embed::Video;
@@ -11,9 +13,9 @@ use warble_sync::log::{Field, FieldKind, FileKind, FileRef, Given};
 use warble_sync::members::{Icon, Role as CoreRole};
 
 use super::ids::{Ids, hex};
-use super::pictures::Size;
+use super::pictures::{Size, number};
 use super::{GOING, Live};
-use crate::app::{App, Call, Net, Place, View};
+use crate::app::{App, Call, FileAt, Net, Place, View};
 use crate::dialog::Dlg;
 use crate::model::{
     Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
@@ -581,7 +583,7 @@ impl Live {
             .map(|m| {
                 let mid: Id = m.id.hex().into();
                 let old = was.iter().find(|x| x.id == mid);
-                self.message(a, id, m, mid, old, load)
+                self.message(a, id, m, mid, old, false)
             })
             .collect();
         let looked = self.said.look == self.ids.hash(id) && self.said.look.is_some();
@@ -619,7 +621,52 @@ impl Live {
         self.views.chats.insert(id.clone(), v);
     }
 
-    pub fn message(&mut self, a: &App, chat: &Id, m: &MsgView, id: Id, old: Option<&Msg>, load: bool) -> Msg {
+    /// Opens the pictures that have come close to the screen, or the one that someone looks at by itself.
+    /// Says whether anything looks different now.
+    pub fn open_pictures(&mut self, a: &mut App) -> bool {
+        self.pictures.begin();
+        let mut changed = false;
+        let of: HashSet<&Id> = a.near.iter().map(|(c, ..)| c).chain(self.viewed.iter().map(|(c, ..)| c)).collect();
+        for id in of.into_iter().cloned().collect::<Vec<Id>>() {
+            let Some(v) = self.views.chats.remove(&id) else { continue };
+            let mut msgs = std::mem::take(&mut a.chat_mut(&id).msgs);
+            // The newest are usually what someone looks at, so they come first.
+            for (old, m) in msgs.iter_mut().zip(&v.msgs).rev() {
+                let has = |k: &FileAt| k.0 == id && k.1 == old.id;
+                if (a.near.iter().any(has) || self.viewed.iter().any(has)) && *old.id == *m.id.hex() {
+                    let new = self.message(a, &id, m, old.id.clone(), Some(old), false);
+                    changed |= !new.files.iter().map(Att::picture).eq(old.files.iter().map(Att::picture));
+                    *old = new;
+                }
+            }
+            a.chat_mut(&id).msgs = msgs;
+            self.views.chats.insert(id, v);
+        }
+        self.pictures.end();
+        changed
+    }
+
+    /// Takes the pictures that were let go out of the chats, or they would still be in memory.
+    pub fn drop_pictures(&self, a: &mut App) -> bool {
+        let open = self.pictures.open_ones();
+        let mut dropped = false;
+        for f in a.chats.values_mut().flat_map(|c| &mut c.msgs).flat_map(|m| &mut m.files) {
+            let p = match f {
+                Att::File(f) | Att::Picture(f) | Att::Clip(f) => &mut f.picture,
+                Att::Link(l) => &mut l.still,
+                Att::Ask(q) => &mut q.picture,
+            };
+            if p.as_ref().and_then(number).is_some_and(|n| !open.contains(&n)) {
+                *p = None;
+                dropped = true;
+            }
+        }
+        dropped
+    }
+
+    /// `near` opens all its pictures, wherever it is shown.
+    pub fn message(&mut self, a: &App, chat: &Id, m: &MsgView, id: Id, old: Option<&Msg>, near: bool) -> Msg {
+        let close = |n: usize| near || a.near.contains(&(chat.clone(), id.clone(), n));
         let wait = m.wait.map(|w| match w {
             api::Wait::Net => Wait::Net,
             api::Wait::Anyone => Wait::Anyone,
@@ -630,15 +677,18 @@ impl Live {
         let mut files: Vec<Att> = vec![];
         for (i, (f, have)) in m.files.iter().enumerate() {
             let was = old.and_then(|o| o.files.get(i));
-            files.push(self.file(a, f, have, was, load));
+            let view = self.viewed.iter().any(|v| *v == (chat.clone(), id.clone(), i));
+            files.push(self.file(a, f, have, was, close(i), view));
         }
-        let shown = m.preview.as_deref().map(|p| Link {
+        let shown = m.preview.as_deref().map(|p| (p, self.pictures.bytes(&p.still, close(files.len()))));
+        let shown = shown.map(|(p, (still, pictured))| Link {
             url: p.url.clone(),
             // The card names the site that the link really leads to.
             site: crate::links::site(&p.url),
             title: p.title.clone(),
             text: p.text.clone(),
-            still: if load { self.pictures.bytes(&p.still) } else { None },
+            still,
+            pictured,
             length: (p.ms > 0).then(|| f64::from(p.ms) / 1000.0),
             plays: Video::read(&p.url).is_some(),
         });
@@ -662,7 +712,8 @@ impl Live {
                     _ => None,
                 })
             });
-            files.push(Att::Ask(self.question(a, chat, q, was, load)));
+            let near = close(files.len());
+            files.push(Att::Ask(self.question(a, chat, q, was, near)));
         }
         Msg {
             got: old.is_some_and(|o| o.got || o.wait.is_some() && wait.is_none()),
@@ -686,7 +737,7 @@ impl Live {
         }
     }
 
-    fn file(&mut self, a: &App, f: &FileRef, have: &api::Have, old: Option<&Att>, load: bool) -> Att {
+    fn file(&mut self, a: &App, f: &FileRef, have: &api::Have, old: Option<&Att>, near: bool, view: bool) -> Att {
         let was = match old {
             Some(Att::File(x) | Att::Picture(x) | Att::Clip(x)) => Some(x),
             _ => None,
@@ -699,17 +750,17 @@ impl Live {
             api::Have::Here => Have::Here,
         };
         let here = matches!(have, Have::Here | Have::Saved);
-        let full = here && self.full.as_ref() == Some(&f.id);
         let mut x = File { name: f.name.clone(), size: f.size, have, ..File::default() };
         let still = a.prefs.calm;
         let kept = was.and_then(|w| w.picture.clone());
         match &f.kind {
             FileKind::Picture { w, h } => {
                 x.shape = Some((*w, *h));
-                if here && load {
-                    let small = self.pictures.file(f, Size::Chat, still);
+                if here {
+                    let small =
+                        if near { self.pictures.file(f, Size::Chat, still) } else { self.pictures.open_file(f, still) };
                     x.picture = small.or(kept);
-                    if full {
+                    if view {
                         x.picture = self.pictures.file(f, Size::Full, still).or(x.picture);
                         // Someone has asked for it already.
                         if x.picture.is_some() && self.pictures.shut(f, Size::Full) == Some(Shut::Huge) {
@@ -717,14 +768,14 @@ impl Live {
                         }
                     }
                     if x.picture.is_none() {
-                        x.shut = self.pictures.shut(f, Size::Chat);
+                        x.shut = self.pictures.shut(f, if view { Size::Full } else { Size::Chat });
                     }
                 }
                 Att::Picture(x)
             }
             FileKind::Clip { w, h, ms, still } => {
                 (x.shape, x.length) = (Some((*w, *h)), Some(f64::from(*ms) / 1000.0));
-                x.picture = if load { self.pictures.bytes(still) } else { None };
+                x.picture = self.pictures.bytes(still, near).0;
                 Att::Clip(x)
             }
             FileKind::Sound { ms } => {
@@ -735,13 +786,16 @@ impl Live {
         }
     }
 
-    fn question(&mut self, a: &App, chat: &Id, v: &api::AskView, old: Option<&Question>, load: bool) -> Question {
+    fn question(&mut self, a: &App, chat: &Id, v: &api::AskView, old: Option<&Question>, near: bool) -> Question {
         let q = &v.ask;
         let choices = q.choices.iter().enumerate().map(|(i, text)| {
             let picked = v.answers.iter().filter(|(_, c, _)| *c == Some(i as u32));
             Choice { text: text.clone(), who: picked.map(|(w, ..)| self.ids.person(w)).collect() }
         });
         let choices: Vec<Choice> = choices.collect();
+        let picture = q.picture.as_ref().and_then(|f| {
+            if near { self.pictures.file(f, Size::Chat, true) } else { self.pictures.open_file(f, true) }
+        });
         let mine = v.answers.iter().find(|(w, ..)| Some(w) == self.ids.me.as_ref()).map(|(.., values)| values);
         let fields: Vec<Param> = q.fields.iter().map(param).collect();
         let draft = match (old, mine) {
@@ -757,14 +811,14 @@ impl Live {
                 .collect(),
             _ => fields.iter().map(|f| f.start.clone()).collect(),
         };
-        let picture = q.picture.as_ref().filter(|_| load);
         let sent = mine.filter(|l| !l.is_empty()).map(|l| l.iter().map(|v| said(a, chat, &self.filled(v))).collect());
         // Whoever changes their answer goes on with that, unless they gave another one on another device meanwhile.
         let was = old.and_then(|o| o.was.clone()).filter(|w| sent.as_ref() == Some(w));
         Question {
             title: q.title.clone(),
             text: q.text.clone(),
-            picture: picture.and_then(|f| self.pictures.file(f, Size::Chat, true)),
+            pictured: picture.is_some() || old.is_some_and(|o| o.pictured),
+            picture,
             choices,
             draft,
             sent: sent.filter(|_| was.is_none()),

@@ -97,7 +97,8 @@ impl In {
         if len == 0 || len > MOST {
             return Err(wrong());
         }
-        let mut b = Vec::new();
+        // All of it at once, or what is kept of it would take twice the memory. It costs nothing until it is filled.
+        let mut b = Vec::with_capacity(len);
         from.take(len as u64).read_to_end(&mut b)?;
         if b.len() == len { Ok(Self(b, 1)) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
     }

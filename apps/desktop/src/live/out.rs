@@ -8,15 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use warble_core::api::{self, Attach, Have, Opens, Pick, Put, Tell};
-use warble_core::{Cmd as Do, bots};
+use warble_core::{Cmd as Do, Reader, bots};
 use warble_media::{Opener, STILL, What};
 use warble_sync::log::{FileKind, FileRef, Given};
 use warble_sync::members::Role as CoreRole;
 use warble_ui::{Ask, Cx};
 
 use super::ids::hex;
-use super::pictures::{Key, Pictures, Plain, Size};
-use super::{Join, Live, forget_pasted, pasted_file};
+use super::pictures::{Key, Pictures, Plain, Sealed, Size, shown};
+use super::{Join, Live, Wake, forget_pasted, pasted_file};
 use crate::app::{App, Choose, act};
 use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
 use crate::dialog::Dlg;
@@ -133,7 +133,7 @@ impl Live {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub fn act(&mut self, a: &mut App, c: &mut Cx, x: Cmd) {
+    pub fn act(&mut self, a: &mut App, x: Cmd) {
         let ids = self.ids.clone();
         let h = |i: &Id| ids.hash(i);
         match x {
@@ -422,13 +422,21 @@ impl Live {
                 }
             }
             Cmd::CopyPicture { chat, msg, at } => {
-                let of = a.chat(&chat).and_then(|c| c.msg(&msg)).and_then(|m| match m.files.get(at)? {
-                    crate::model::Att::Picture(f) => f.picture.clone(),
-                    _ => None,
+                let Some((_, f, _)) = self.file_ref(&chat, &msg, at) else { return };
+                // The one in the chat is only as large as it is shown there.
+                let (dir, wake) = (self.core.dir().to_owned(), self.wake.clone());
+                self.pictures.run(move |o| {
+                    let all = Reader::open(&dir, &f).ok().and_then(|r| o.look(&Sealed(r), (3840, 2160), true).ok());
+                    wake.wake(Wake::Do(Box::new(move |_, a| match all.and_then(shown) {
+                        Some(p) => {
+                            a.asks.push(Ask::CopyPicture(p));
+                            a.toast(t!("Copied")).icon = Some("check");
+                        }
+                        None => {
+                            a.fault(t!("That picture can’t be opened"));
+                        }
+                    })));
                 });
-                if let Some(p) = of {
-                    c.ask(Ask::CopyPicture(p));
-                }
             }
             Cmd::Play { chat, msg, at, on } => self.play_clip(a, &chat, &msg, at, on),
             Cmd::ClearSpace { by, what } => {

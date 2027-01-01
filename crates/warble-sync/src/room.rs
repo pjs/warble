@@ -1137,7 +1137,7 @@ impl Room {
     /// Whether someone has the room's keys on any device, as far as this one can tell.
     pub fn has_keys(&self, person: &Hash) -> bool {
         let members = self.group.iter().flat_map(|g| g.members());
-        members.into_iter().any(|(_, d)| self.person_of(&d) == Some(*person))
+        members.into_iter().any(|(_, d)| self.person_of(d) == Some(*person))
     }
 
     /// The devices of this room that are linked.
@@ -1680,8 +1680,8 @@ impl Room {
 
     /// How long things take with the slowest of the devices in this room that are linked.
     fn slowest(&self, cx: Cx) -> i64 {
-        let list = self.list();
-        self.peers.iter().filter(|(d, _)| list.device(d).is_some()).map(|(_, p)| p.lag(cx.tick)).max().unwrap_or(0)
+        let known: HashSet<&Hash> = self.list().devices().map(|(d, _)| d).collect();
+        self.peers.iter().filter(|(d, _)| known.contains(d)).map(|(_, p)| p.lag(cx.tick)).max().unwrap_or(0)
     }
 
     /// Puts back what a hello left out because it was in the one before. It says nothing if that one never came.
@@ -2294,8 +2294,9 @@ impl Room {
     fn due(&self, cx: Cx) -> Option<(Vec<Hash>, Vec<Hash>)> {
         let g = self.group.as_ref()?;
         let list = self.list();
-        let inside: HashSet<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
-        let mut remove: Vec<Hash> = inside.iter().filter(|d| list.device(d).is_none()).copied().collect();
+        let inside: HashSet<Hash> = g.members().iter().map(|(_, d)| *d).collect();
+        let known: HashSet<&Hash> = list.devices().map(|(d, _)| d).collect();
+        let mut remove: Vec<Hash> = inside.iter().filter(|d| !known.contains(d)).copied().collect();
         let mut add = vec![];
         for (d, (_, made)) in &self.packages {
             let fresh = self.welcomed.get(d).is_none_or(|t| made > t);
@@ -2315,7 +2316,7 @@ impl Room {
     /// Whether a device is on the list that has no keys and hasn't asked for them yet.
     fn expects_someone(&self) -> bool {
         let inside: HashSet<Hash> =
-            self.group.iter().flat_map(|g| g.members()).map(|(_, d)| d).chain(self.packages.keys().copied()).collect();
+            self.group.iter().flat_map(|g| g.members()).map(|(_, d)| *d).chain(self.packages.keys().copied()).collect();
         self.peers.keys().any(|d| !inside.contains(d) && self.list().device(d).is_some())
     }
 
@@ -2334,7 +2335,7 @@ impl Room {
     /// The devices that come before this one when it is about who makes the next commit.
     fn ahead(&self, cx: Cx) -> Option<Vec<Hash>> {
         let (list, g) = (self.list(), self.group.as_ref()?);
-        let places: HashMap<Hash, u32> = g.members().into_iter().map(|(i, d)| (d, i)).collect();
+        let places: HashMap<Hash, u32> = g.members().iter().map(|(i, d)| (*d, *i)).collect();
         let mine = g.epoch();
         let rank = |d: &Hash| {
             let who = list.owner_of(d)?;
@@ -2677,7 +2678,7 @@ impl Room {
         let (state, epoch) = (g.state(), g.epoch());
         let Ok(staged) = g.read_commit(&c.bytes, &devices) else { return Ok(false) };
         let ch = staged.change.clone();
-        let inside: HashSet<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
+        let inside: HashSet<Hash> = g.members().iter().map(|(_, d)| *d).collect();
         let allowed = list_devices(&list);
         let fair = ch.fingerprint == Some(list.fingerprint())
             && members.list().device(&ch.by).is_some()
@@ -2735,7 +2736,7 @@ impl Room {
         }
         let (mine, line) = (self.group.take(), self.line.clone());
         let mut old = Group::load(&self.id.0, b.state.clone())?;
-        old.assume_saved(mine.as_ref().map(Group::state).unwrap_or_default());
+        old.assume_saved(&mine.as_ref().map(Group::state).unwrap_or_default());
         self.group = Some(old);
         self.line.remove(0);
         if self.apply(cx, &c)? {
@@ -3070,12 +3071,16 @@ impl Room {
         let list = self.list().clone();
         let rank = |d: &Hash| list.owner_of(d).and_then(|w| list.role(w)).map(|r| (std::cmp::Reverse(r), *d));
         let me = rank(&cx.me.device).filter(|_| !self.is_in() && !self.lost && !self.has_moved());
-        let here: Vec<_> = self.peers.iter().filter(|(d, _)| list.device(d).is_some()).collect();
-        let hello = |p: &Peer, what: fn(&Hello) -> bool| p.hello.as_ref().is_some_and(what);
-        let (Some(me), false) = (me, here.iter().any(|(_, p)| hello(p, |h| !h.line.is_empty()))) else {
+        let Some(me) = me else {
             (self.keyless, self.former) = (None, None);
             return Ok(());
         };
+        let here: Vec<_> = self.peers.iter().filter(|(d, _)| list.device(d).is_some()).collect();
+        let hello = |p: &Peer, what: fn(&Hello) -> bool| p.hello.as_ref().is_some_and(what);
+        if here.iter().any(|(_, p)| hello(p, |h| !h.line.is_empty())) {
+            (self.keyless, self.former) = (None, None);
+            return Ok(());
+        }
         // That one is out, so they don't say what they have.
         if here.iter().any(|(_, p)| p.former) {
             let (since, last) = self.former.filter(|(_, last)| cx.tick - last < 2 * FORMER).unwrap_or((cx.tick, 0));

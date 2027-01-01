@@ -172,8 +172,10 @@ async fn watch(core: &Core, mut events: tokio::sync::mpsc::UnboundedReceiver<Eve
     let stop = asked_to_stop();
     tokio::pin!(stop);
     let mut wants = false;
+    let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         tokio::select! {
+            _ = minute.tick() => warble_core::spare::give_back(),
             () = &mut stop => {
                 say("Stopping");
                 return;

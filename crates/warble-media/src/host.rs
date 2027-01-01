@@ -185,19 +185,27 @@ impl Opener {
                     out.iter().filter_map(Weak::upgrade).filter(|k| k.is_due()).collect()
                 };
                 due.iter().for_each(|k| k.now());
-                let mut idle = me.idle.lock().unwrap_or_else(PoisonError::into_inner);
-                idle.retain(|(_, since)| since.elapsed() < IDLE);
+                me.idle.lock().unwrap_or_else(PoisonError::into_inner).retain(|(_, since)| since.elapsed() < IDLE);
+                // With no helper left there is nothing to watch. The next one that starts is watched again.
+                let mut on = me.watched.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut out = me.out.lock().unwrap_or_else(PoisonError::into_inner);
+                out.retain(|k| k.strong_count() > 0);
+                if out.is_empty() {
+                    *on = false;
+                    return;
+                }
             }
         });
     }
 
     fn run(&self, of: &dyn Source, j: &Job, mut each: impl FnMut(Say)) -> Result<(), Fail> {
-        self.watch();
         let kept = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
         let mut h = match kept {
             Some((h, _)) => h,
             None => self.start()?,
         };
+        // Only once it is there, or the thread that watches could find nothing to do and end.
+        self.watch();
         h.kill.due(Some(Instant::now() + Duration::from_secs(20)));
         h.send(j)?;
         let r = loop {

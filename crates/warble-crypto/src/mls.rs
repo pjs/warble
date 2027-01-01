@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::OnceLock;
 
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
@@ -266,20 +268,32 @@ pub struct Staged {
 
 /// What is about to be on disk.
 enum Next {
-    All(State),
+    All(Prints),
     /// Nothing but the message secrets has changed.
-    Secrets(Vec<u8>),
+    Secrets,
 }
+
+/// Enough to tell whether a value is still the same. The values of a big room take megabytes, so they aren't kept twice.
+/// For the message secrets there is `None` once they change, because with each message they are others again.
+type Prints = HashMap<Vec<u8>, Option<(usize, u64)>>;
 
 pub struct Group {
     provider: Provider,
     group: MlsGroup,
     /// What is on disk.
-    saved: State,
+    saved: Prints,
+    /// Makes the prints. Nobody else knows its key, so nobody can come up with two values that have the same one.
+    print: RandomState,
     /// What [`Group::changes`] handed out, until it is on disk as well.
     next: Option<Next>,
     epoch: Hash,
+    /// Everyone in the group, each with its place, once someone has asked. It stays the same for a whole epoch.
+    members: OnceLock<Vec<(u32, Hash)>>,
     let_in: Option<Hash>,
+}
+
+fn prints(by: &RandomState, state: &State) -> Prints {
+    state.iter().map(|(k, v)| (k.clone(), Some((v.len(), by.hash_one(v.as_slice()))))).collect()
 }
 
 impl Group {
@@ -344,15 +358,25 @@ impl Group {
 
     /// Opens a group from what was saved.
     pub fn load(id: &[u8], state: State) -> Result<Self> {
-        let provider = Provider::new(state.clone());
+        let provider = Provider::new(state);
         let group = MlsGroup::load(&provider.storage, &GroupId::from_slice(id)).map_err(failed)?;
         let mut g = Self::wrap(provider, group.ok_or(Error::Damaged)?)?;
-        g.saved = state;
+        g.saved = g.provider.storage.with(|s| prints(&g.print, s));
         Ok(g)
     }
 
     fn wrap(provider: Provider, group: MlsGroup) -> Result<Self> {
-        let mut g = Self { provider, group, saved: State::new(), next: None, epoch: Hash::ZERO, let_in: None };
+        let (saved, print) = (Prints::new(), RandomState::new());
+        let mut g = Self {
+            provider,
+            group,
+            saved,
+            print,
+            next: None,
+            epoch: Hash::ZERO,
+            members: OnceLock::new(),
+            let_in: None,
+        };
         g.epoch = g.name()?;
         Ok(g)
     }
@@ -393,17 +417,17 @@ impl Group {
         self.sure()?;
         if self.provider.storage.only_secrets() {
             let Some(now) = self.provider.storage.secrets() else { return Ok(vec![]) };
-            let same = self.saved.get(SECRETS) == Some(&now);
-            let out = if same { vec![] } else { vec![(SECRETS.to_vec(), Some(now.clone()))] };
-            self.next = Some(Next::Secrets(now));
-            return Ok(out);
+            self.next = Some(Next::Secrets);
+            let new = self.provider.storage.new_secrets();
+            return Ok(if new { vec![(SECRETS.to_vec(), Some(now))] } else { vec![] });
         }
-        let now = self.state();
-        let mut out: Vec<_> = now
-            .iter()
-            .filter(|(k, v)| self.saved.get(*k) != Some(*v))
-            .map(|(k, v)| (k.clone(), Some(v.clone())))
-            .collect();
+        self.provider.storage.new_secrets();
+        let (now, mut out) = self.provider.storage.with(|s| {
+            let now = prints(&self.print, s);
+            let new = s.iter().filter(|(k, _)| self.saved.get(*k).copied().flatten() != now[*k]);
+            let out: Vec<_> = new.map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
+            (now, out)
+        });
         out.extend(self.saved.keys().filter(|k| !now.contains_key(*k)).map(|k| (k.clone(), None)));
         self.next = Some(Next::All(now));
         Ok(out)
@@ -412,9 +436,12 @@ impl Group {
     /// Everything from [`Group::changes`] is on disk.
     pub fn saved(&mut self) {
         match self.next.take() {
-            Some(Next::All(s)) => self.saved = s,
-            Some(Next::Secrets(s)) => {
-                self.saved.insert(SECRETS.to_vec(), s);
+            Some(Next::All(s)) => {
+                self.saved = s;
+                self.provider.storage.tidy();
+            }
+            Some(Next::Secrets) => {
+                self.saved.insert(SECRETS.to_vec(), None);
             }
             None => {}
         }
@@ -426,14 +453,14 @@ impl Group {
     }
 
     /// Says what is on disk already, so that [`Group::changes`] gives the difference to it.
-    pub fn assume_saved(&mut self, state: State) {
+    pub fn assume_saved(&mut self, state: &State) {
         self.provider.storage.touch();
-        self.saved = state;
+        self.saved = prints(&self.print, state);
     }
 
     /// Everyone in the group, each with its place.
-    pub fn members(&self) -> Vec<(u32, Hash)> {
-        self.group.members().filter_map(|m| Some((m.index.u32(), device(&m)?))).collect()
+    pub fn members(&self) -> &[(u32, Hash)] {
+        self.members.get_or_init(|| self.group.members().filter_map(|m| Some((m.index.u32(), device(&m)?))).collect())
     }
 
     /// This device's own place.
@@ -514,6 +541,7 @@ impl Group {
 
     /// Makes the change from [`Group::change`] count.
     pub fn keep(&mut self) -> Result<()> {
+        self.members.take();
         self.group.merge_pending_commit(&self.provider).map_err(failed)?;
         self.epoch = self.name()?;
         Ok(())
@@ -579,6 +607,7 @@ impl Group {
     }
 
     pub fn apply(&mut self, staged: Staged) -> Result<()> {
+        self.members.take();
         self.drop_change()?;
         self.group.merge_staged_commit(&self.provider, *staged.commit).map_err(failed)?;
         if self.is_member() {
@@ -670,6 +699,8 @@ fn read_context(e: &Extensions<GroupContext>) -> Result<Option<Hash>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use openmls::prelude::{MlsMessageOut, PreSharedKeyId, PreSharedKeyProposal, Psk, ReInitProposal};
     use openmls::schedule::psk::ExternalPsk;
 
@@ -826,7 +857,8 @@ mod tests {
             let changes = g.changes().unwrap();
             assert!(matches!(&changes[..], [(k, Some(_))] if k == SECRETS));
             g.saved();
-            assert_eq!(g.saved, g.state());
+            let there: HashSet<Vec<u8>> = g.state().into_keys().collect();
+            assert_eq!(g.saved.keys().cloned().collect::<HashSet<_>>(), there);
         }
     }
 

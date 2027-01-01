@@ -395,6 +395,7 @@ fn chats(a: &mut App) {
         title: "The big box, taught in 14 minutes".into(),
         text: "Slow Lantern".into(),
         still: Some(scene("camp")),
+        pictured: true,
         length: Some(872.0),
         plays: true,
     };

@@ -24,17 +24,29 @@ pub struct Storage {
     values: MemoryStorage,
     /// Whether anything but the message secrets was written since [`Storage::only_secrets`] was last asked.
     others: AtomicBool,
+    /// Whether the message secrets were written since [`Storage::new_secrets`] was last asked.
+    secrets: AtomicBool,
 }
 
 impl Storage {
     pub fn new(values: State) -> Self {
         let storage = MemoryStorage::default();
         *storage.values.write().expect(HELD) = values;
-        Self { values: storage, others: AtomicBool::new(true) }
+        Self { values: storage, others: AtomicBool::new(true), secrets: AtomicBool::new(true) }
     }
 
     pub fn state(&self) -> State {
         self.values.values.read().expect(HELD).clone()
+    }
+
+    /// Does something with all of it, without a copy.
+    pub fn with<T>(&self, f: impl FnOnce(&State) -> T) -> T {
+        f(&self.values.values.read().expect(HELD))
+    }
+
+    /// Gives back the room that was left over when the values were written.
+    pub fn tidy(&self) {
+        self.values.values.write().expect(HELD).values_mut().for_each(Vec::shrink_to_fit);
     }
 
     /// Whether only the message secrets may have changed since this was last asked.
@@ -47,11 +59,17 @@ impl Storage {
         self.others.store(true, Ordering::Relaxed);
     }
 
+    /// Whether the message secrets were written since this was last asked.
+    pub fn new_secrets(&self) -> bool {
+        self.secrets.swap(false, Ordering::Relaxed)
+    }
+
     pub fn secrets(&self) -> Option<Vec<u8>> {
         self.values.values.read().expect(HELD).get(SECRETS).cloned()
     }
 
     fn write(&self, secrets: &impl Serialize) {
+        self.secrets.store(true, Ordering::Relaxed);
         let mut values = self.values.values.write().expect(HELD);
         let old = values.remove(SECRETS);
         // It is about as long as the last time, and it goes much faster if the place for it is there already.

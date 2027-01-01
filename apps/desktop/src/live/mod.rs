@@ -41,7 +41,7 @@ use self::ids::Ids;
 use self::pictures::{Key, Pictures};
 use self::prefs::{Kept, Spot};
 use self::sound::Phone;
-use crate::app::{App, Net, Os, Place, Update, View, act};
+use crate::app::{App, FileAt, Net, Os, Place, Update, View, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door};
 use crate::model::{Id, Notify, Portrait, Unsent};
@@ -60,7 +60,7 @@ pub enum Wake {
     Core(Event),
     /// The helper has opened a picture, or couldn't.
     /// Without a reason why it failed, its file isn't here.
-    Picture(Key, Result<Vec<Image>, Option<Fail>>),
+    Picture(Key, Result<Vec<Image>, Option<Fail>>, f32),
     Sound(warble_voice::News),
     /// The stream from this computer.
     /// The number says which of the streams it is about.
@@ -150,8 +150,8 @@ pub struct Live {
     bots: HashMap<Id, String>,
     people: HashMap<Hash, PersonView>,
     saved: HashMap<[u8; 32], PathBuf>,
-    /// The picture that is open over everything.
-    full: Option<[u8; 32]>,
+    /// The picture that is open over everything, and those before and after it.
+    viewed: Vec<FileAt>,
     /// The links of people who have no way to you yet.
     strangers: HashMap<Id, String>,
     /// The rooms and kinds that invites were asked for, and when.
@@ -293,7 +293,7 @@ impl App {
             bots: HashMap::new(),
             people: HashMap::new(),
             saved,
-            full: None,
+            viewed: vec![],
             strangers: HashMap::new(),
             invites: HashMap::new(),
             join: None,
@@ -532,7 +532,12 @@ impl Live {
             }
             self.minute = minute;
             self.pictures.sweep();
+            self.drop_pictures(a);
             self.each_minute(a);
+            // While someone uses Warble, it could hold up a picture.
+            if cfg!(target_os = "linux") && a.call.is_none() && (a.hidden || !self.in_front()) {
+                let _ = std::thread::Builder::new().name("spare".into()).spawn(warble_core::spare::give_back);
+            }
             changed = true;
         }
         changed |= self.land(a);
@@ -568,9 +573,12 @@ impl Live {
     fn woken(&mut self, a: &mut App, w: Wake) {
         match w {
             Wake::Core(e) => self.heard(a, e),
-            Wake::Picture(k, r) => {
-                if self.pictures.done(k.clone(), r) {
+            Wake::Picture(k, r, fine) => {
+                if self.pictures.done(k.clone(), r, fine) {
                     self.fresh_picture(a, &k);
+                }
+                if self.pictures.let_go() {
+                    self.drop_pictures(a);
                 }
             }
             Wake::Sound(n) => self.on_sound(a, n),
@@ -608,8 +616,7 @@ impl Live {
                 self.on_room(a, &r);
             }
         } else {
-            let id = a.cur.clone();
-            self.show_chat(a, &id);
+            self.open_pictures(a);
         }
     }
 
@@ -750,6 +757,7 @@ impl Program for App {
         match window.split_once(' ') {
             None if window == "main" => {
                 self.maximized = s.maximized;
+                self.fine = s.scale;
                 self.fit(s.size);
                 // Before it is drawn, so that nobody sees it even for a moment.
                 if let Some(l) = &self.live {

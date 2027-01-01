@@ -467,6 +467,13 @@ pub struct File {
     pub length: Option<f64>,
 }
 
+impl File {
+    /// Its picture is open, or will be as soon as someone gets close to it.
+    pub fn can_show(&self) -> bool {
+        self.picture.is_some() || self.shut.is_none() && matches!(self.have, Have::Here | Have::Saved)
+    }
+}
+
 /// A clip or a sound that is playing in the chat.
 #[derive(Clone, Default)]
 pub struct Play {
@@ -498,6 +505,8 @@ pub struct Link {
     pub title: String,
     pub text: String,
     pub still: Option<Picture>,
+    /// It has a picture, which may not be open yet.
+    pub pictured: bool,
     pub length: Option<f64>,
     /// Whether Warble has a player for it.
     pub plays: bool,
@@ -516,6 +525,8 @@ pub struct Question {
     pub title: String,
     pub text: String,
     pub picture: Option<Picture>,
+    /// It has a picture, which may not be open right now.
+    pub pictured: bool,
     pub choices: Vec<Choice>,
     pub fields: Vec<Param>,
     /// What you are filling in.
@@ -544,6 +555,17 @@ pub enum Att {
     Clip(File),
     Link(Link),
     Ask(Question),
+}
+
+impl Att {
+    /// The picture of it that is open, or why there is none.
+    pub fn picture(&self) -> (Option<&Picture>, Option<Shut>, bool) {
+        match self {
+            Self::File(f) | Self::Picture(f) | Self::Clip(f) => (f.picture.as_ref(), f.shut, false),
+            Self::Link(l) => (l.still.as_ref(), None, l.pictured),
+            Self::Ask(q) => (q.picture.as_ref(), None, q.pictured),
+        }
+    }
 }
 
 /// A line in the chat about something that happened.

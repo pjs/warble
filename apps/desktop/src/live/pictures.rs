@@ -5,12 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
 
 use warble_core::Reader;
 use warble_media::{Fail, Image, Opener, Source, What};
-use warble_sync::log::FileRef;
+use warble_sync::log::{FileKind, FileRef};
 use warble_ui::Picture;
 use warble_ui::window::Waker;
 
@@ -30,14 +30,29 @@ pub enum Size {
 }
 
 impl Size {
-    fn fit(self) -> (u32, u32) {
-        match self {
-            Self::Small => (256, 256),
-            Self::Chat => (1000, 1000),
-            Self::Full => (3840, 2160),
+    /// How many pixels are enough, where one point is `fine` pixels wide. `shape` is the size of the picture itself, as
+    /// far as it is known.
+    fn fit(self, fine: f32, shape: Option<(u32, u32)>) -> (u32, u32) {
+        let side = |points: f32, most: f32| (points * fine).ceil().clamp(1.0, most) as u32;
+        match (self, shape) {
+            (Self::Small, _) => (256, 256),
+            (Self::Chat, Some((w, h))) => {
+                let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+                let (wide, ratio) = crate::view::chat::shown((w as u32, h as u32));
+                // It fills its place, and what doesn't fit in there is cut off.
+                let by = (wide / w).max(wide / ratio / h);
+                (side((w * by).max(CHAT.0), 1000.0), side((h * by).max(CHAT.1), 1000.0))
+            }
+            (Self::Chat, None) => (1000, 1000),
+            (Self::Full, _) => (side(FULL.0, 3840.0), side(FULL.1, 3840.0)),
         }
     }
 }
+
+/// The largest place for a picture in the chat.
+const CHAT: (f32, f32) = (432.0, 324.0);
+/// The largest place for a picture by itself. A high one is as high as the window.
+const FULL: (f32, f32) = (1080.0, 1400.0);
 
 /// What a picture is known by.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -45,9 +60,13 @@ pub struct Key(pub String, pub Size);
 
 enum Slot {
     /// It is being opened.
-    Asked,
-    /// Its file came while it was being opened, which may have been too early.
-    Again,
+    Asked {
+        used: u64,
+        /// Nobody waits for it any more.
+        off: Arc<AtomicBool>,
+        /// Its file came meanwhile, which may have been too late for this time.
+        again: bool,
+    },
     There {
         of: Picture,
         first: Picture,
@@ -60,18 +79,21 @@ enum Slot {
 
 type Job = Box<dyn FnOnce(&Opener) + Send>;
 
-/// The decoded pictures take no more memory than this, unless they are all on the screen.
-const MOST: usize = 256 << 20;
-/// Those that haven't been on the screen for a minute take no more than this.
-const IDLE: usize = 64 << 20;
+/// The pictures from chats take no more memory than this, unless they are all close to what is on the screen.
+const MOST: usize = 64 << 20;
+/// Once nobody scrolls around any more, they take no more than this.
+const IDLE: usize = 32 << 20;
 
 pub struct Pictures {
     all: HashMap<Key, Slot>,
+    /// Goes up each time it is looked at anew what is close to the screen.
     turn: u64,
     /// The turn a minute ago.
     old: u64,
-    /// When the window was last drawn after a few seconds, the turn before that, and the one before the time before.
-    drawn: (Instant, u64, u64),
+    /// How many pixels wide one point is.
+    fine: f32,
+    /// Some were let go since this was last asked.
+    gone: bool,
     jobs: mpsc::Sender<Job>,
     wake: Waker<Wake>,
     dir: PathBuf,
@@ -133,7 +155,29 @@ fn weight(p: &Picture) -> usize {
     }
 }
 
-/// Which of these pictures go, if they take more than `most`. Each comes with its last turn and how large it is.
+/// What tells a picture from all others.
+pub fn number(p: &Picture) -> Option<u64> {
+    match p {
+        Picture::Pixels { id, .. } => Some(*id),
+        Picture::Moving(l) => number(&l.first()?.0),
+        Picture::Svg(_) => None,
+    }
+}
+
+/// Whether anyone but this place here still has the picture.
+fn is_held(of: &Picture, first: &Picture) -> bool {
+    let also = |p: &Picture| match p {
+        Picture::Pixels { data, .. } => Arc::strong_count(data) > 2,
+        _ => false,
+    };
+    match of {
+        Picture::Moving(l) => Arc::strong_count(l) > 1 || also(first),
+        p => also(p),
+    }
+}
+
+/// Which of these pictures go, if they take more than `most`. Each comes with its last turn and how large it is. Those
+/// of the turn `until` and later ones stay.
 fn too_much<K: Eq + std::hash::Hash>(mut all: Vec<(u64, usize, K)>, most: usize, until: u64) -> HashSet<K> {
     let mut sum: usize = all.iter().map(|(_, b, _)| b).sum();
     let mut gone = HashSet::new();
@@ -142,13 +186,39 @@ fn too_much<K: Eq + std::hash::Hash>(mut all: Vec<(u64, usize, K)>, most: usize,
     }
     all.sort_by_key(|(u, ..)| *u);
     for (used, b, k) in all {
-        if sum <= most / 2 || used > until {
+        if sum <= most / 2 || used >= until {
             break;
         }
         sum -= b;
         gone.insert(k);
     }
     gone
+}
+
+/// Calls off what is still waiting to be opened and wasn't asked for in this turn. Faces and emoji aren't asked for each
+/// time.
+fn call_off(all: &mut HashMap<Key, Slot>, now: u64) {
+    all.retain(|k, s| match s {
+        Slot::Asked { used, off, .. } if k.1 != Size::Small && *used < now => {
+            off.store(true, Ordering::Relaxed);
+            false
+        }
+        _ => true,
+    });
+}
+
+/// Lets go of all that was opened for a less sharp screen, and calls off what is on its way for one. What can't be opened
+/// stays that way, and faces and emoji are always large enough.
+fn too_soft(all: &mut HashMap<Key, Slot>) {
+    all.retain(|k, s| match s {
+        _ if k.1 == Size::Small => true,
+        Slot::There { .. } => false,
+        Slot::Asked { off, .. } => {
+            off.store(true, Ordering::Relaxed);
+            false
+        }
+        Slot::Bad(_) => true,
+    });
 }
 
 impl Pictures {
@@ -165,17 +235,7 @@ impl Pictures {
                 }
             });
         }
-        Self {
-            all: HashMap::new(),
-            turn: 0,
-            old: 0,
-            drawn: (Instant::now(), 0, 0),
-            jobs,
-            wake,
-            dir,
-            opener,
-            off: false,
-        }
+        Self { all: HashMap::new(), turn: 0, old: 0, fine: 1.0, gone: false, jobs, wake, dir, opener, off: false }
     }
 
     /// Does something with the helper on a thread that may wait for it.
@@ -184,32 +244,52 @@ impl Pictures {
     }
 
     fn find(&mut self, k: &Key, still: bool) -> Option<Option<Picture>> {
-        if self.drawn.0.elapsed() > Duration::from_secs(5) {
-            self.drawn = (Instant::now(), self.turn, self.drawn.1);
-        }
-        self.turn += 1;
+        let now = self.turn;
         match self.all.get_mut(k)? {
             Slot::There { of, first, used, .. } => {
-                *used = self.turn;
+                *used = now;
                 Some(Some(if still { first.clone() } else { of.clone() }))
             }
-            Slot::Asked | Slot::Again | Slot::Bad(_) => Some(None),
+            Slot::Asked { used, .. } => {
+                *used = now;
+                Some(None)
+            }
+            Slot::Bad(_) => Some(None),
         }
     }
 
-    fn ask(&mut self, k: Key, huge: bool, open: impl FnOnce() -> Option<Box<dyn Source>> + Send + 'static) {
+    fn ask(
+        &mut self,
+        k: Key,
+        fit: (u32, u32),
+        huge: bool,
+        open: impl FnOnce() -> Option<Box<dyn Source>> + Send + 'static,
+    ) {
         if self.off {
             return;
         }
-        self.all.insert(k.clone(), Slot::Asked);
-        let wake = self.wake.clone();
+        let off = Arc::new(AtomicBool::new(false));
+        self.all.insert(k.clone(), Slot::Asked { used: self.turn, off: off.clone(), again: false });
+        let (wake, fine) = (self.wake.clone(), self.fine);
         self.run(move |o| {
+            if off.load(Ordering::Relaxed) {
+                return;
+            }
             let r = match open() {
-                Some(s) => o.look(&*s, k.1.fit(), huge).map_err(Some),
+                Some(s) => o.look(&*s, fit, huge).map_err(Some),
                 None => Err(None),
             };
-            wake.wake(Wake::Picture(k, r));
+            wake.wake(Wake::Picture(k, r, fine));
         });
+    }
+
+    fn open(&mut self, k: Key, f: &FileRef, huge: bool) {
+        let shape = match f.kind {
+            FileKind::Picture { w, h } => Some((w, h)),
+            _ => None,
+        };
+        let (fit, dir, f) = (k.1.fit(self.fine, shape), self.dir.clone(), f.clone());
+        self.ask(k, fit, huge, move || Some(Box::new(Sealed(Reader::open(&dir, &f).ok()?)) as Box<dyn Source>));
     }
 
     /// The picture in a file that is here. It comes later if it hasn't been opened yet.
@@ -218,16 +298,29 @@ impl Pictures {
         if let Some(p) = self.find(&k, still) {
             return p;
         }
-        let (dir, f) = (self.dir.clone(), f.clone());
-        self.ask(k, false, move || Some(Box::new(Sealed(Reader::open(&dir, &f).ok()?)) as Box<dyn Source>));
+        self.open(k, f, false);
         None
     }
 
     /// The same, for a picture so large that someone had to ask for it, or one that didn't open the first time.
     pub fn again(&mut self, f: &FileRef, size: Size) {
-        let k = Key(hex(&f.id).to_string(), size);
-        let (dir, f) = (self.dir.clone(), f.clone());
-        self.ask(k, true, move || Some(Box::new(Sealed(Reader::open(&dir, &f).ok()?)) as Box<dyn Source>));
+        self.open(Key(hex(&f.id).to_string(), size), f, true);
+    }
+
+    /// The picture in a file if it is open already.
+    pub fn open_file(&self, f: &FileRef, still: bool) -> Option<Picture> {
+        self.peek(&Key(hex(&f.id).to_string(), Size::Chat), still)
+    }
+
+    fn peek(&self, k: &Key, still: bool) -> Option<Picture> {
+        match self.all.get(k)? {
+            Slot::There { of, first, .. } => Some(if still { first.clone() } else { of.clone() }),
+            _ => None,
+        }
+    }
+
+    fn is_bad(&self, k: &Key) -> bool {
+        matches!(self.all.get(k), Some(Slot::Bad(_)))
     }
 
     /// Why a picture that is here doesn't show.
@@ -238,18 +331,22 @@ impl Pictures {
         }
     }
 
-    /// A small picture that came inside a message.
-    pub fn bytes(&mut self, b: &[u8]) -> Option<Picture> {
+    /// A small picture that came inside a message. One that isn't close to the screen shows only if it is open already.
+    /// Also says whether there is one at all, as far as anyone knows.
+    pub fn bytes(&mut self, b: &[u8], near: bool) -> (Option<Picture>, bool) {
         if b.is_empty() {
-            return None;
+            return (None, false);
         }
         let k = Key(warble_crypto::Hash::of("picture", &[b]).hex(), Size::Chat);
+        if !near {
+            return (self.peek(&k, true), !self.is_bad(&k));
+        }
         if let Some(p) = self.find(&k, true) {
-            return p;
+            return (p, !self.is_bad(&k));
         }
         let b = b.to_vec();
-        self.ask(k, false, move || Some(Box::new(b) as Box<dyn Source>));
-        None
+        self.ask(k, Size::Chat.fit(self.fine, None), false, move || Some(Box::new(b) as Box<dyn Source>));
+        (None, true)
     }
 
     /// A file has come. What didn't open before may do so now.
@@ -257,52 +354,105 @@ impl Pictures {
         for size in [Size::Small, Size::Chat, Size::Full] {
             let k = Key(hex(id).to_string(), size);
             match self.all.get_mut(&k) {
-                Some(s @ Slot::Asked) => *s = Slot::Again,
+                Some(Slot::Asked { again, .. }) => *again = true,
                 Some(Slot::Bad(_)) => drop(self.all.remove(&k)),
                 _ => {}
             }
         }
     }
 
-    /// The helper is done with one, or its file isn't here. Says whether there is something new to show.
-    pub fn done(&mut self, k: Key, r: Result<Vec<Image>, Option<Fail>>) -> bool {
-        self.turn += 1;
+    /// The helper is done with one, or its file isn't here. `fine` is how wide a point was when it was asked. Says whether
+    /// there is something new to show.
+    pub fn done(&mut self, k: Key, r: Result<Vec<Image>, Option<Fail>>, fine: f32) -> bool {
+        // It was asked for before the window moved to a sharper screen, and has been asked for anew since.
+        if k.1 != Size::Small && fine < self.fine {
+            return false;
+        }
+        let used = match self.all.get(&k) {
+            Some(Slot::Asked { used, .. }) => *used,
+            // It went out of sight while it was being opened.
+            _ => 0,
+        };
         let slot = match r.map(shown) {
             Ok(Some(of)) => {
                 let first = match &of {
                     Picture::Moving(l) => l[0].0.clone(),
                     p => p.clone(),
                 };
-                Slot::There { bytes: weight(&of), of, first, used: self.turn }
+                Slot::There { bytes: weight(&of), of, first, used }
             }
             Ok(None) => Slot::Bad(Shut::Broken),
             // It is asked for anew once the file is here.
-            Err(None) => return matches!(self.all.remove(&k), Some(Slot::Again)),
+            Err(None) => return matches!(self.all.remove(&k), Some(Slot::Asked { again: true, .. })),
             Err(Some(e)) => {
                 log::debug!("a picture doesn't open: {e:?}, {:?}", k.1);
                 Slot::Bad(if e == Fail::Huge { Shut::Huge } else { Shut::Broken })
             }
         };
         self.all.insert(k, slot);
-        // Never what is on the screen, or it would be opened again and again.
-        self.fit(MOST, self.drawn.2);
+        self.fit(MOST, self.turn);
+        true
+    }
+
+    /// From here on it is asked anew for everything that is close to the screen.
+    pub fn begin(&mut self) {
+        self.turn += 1;
+    }
+
+    /// Everything close to the screen has been asked for. What is still waiting to be opened and isn't among that
+    /// doesn't have to be opened any more.
+    pub fn end(&mut self) {
+        call_off(&mut self.all, self.turn);
+    }
+
+    /// One point is so many pixels wide now. Says whether pictures have to be opened anew for that. Those that are open
+    /// stay on the screen until then.
+    pub fn sharpen(&mut self, fine: f32) -> bool {
+        // Fewer pixels than there are never look worse.
+        if fine <= self.fine * 1.01 {
+            return false;
+        }
+        self.fine = fine;
+        too_soft(&mut self.all);
         true
     }
 
     /// Once a minute: lets go of most of what isn't shown any more.
     pub fn sweep(&mut self) {
         let shown = std::mem::replace(&mut self.old, self.turn);
-        self.fit(IDLE, shown);
+        self.all.retain(|k, s| match s {
+            Slot::There { of, first, .. } if k.1 == Size::Small => is_held(of, first),
+            // Whoever looks at a picture by itself rarely comes back to it.
+            Slot::There { used, .. } if k.1 == Size::Full => *used == self.turn,
+            _ => true,
+        });
+        self.fit(IDLE, shown.max(1));
     }
 
-    /// Lets go of what hasn't been shown for the longest time, if there is too much. What was shown after a turn stays.
+    /// Lets go of what hasn't been close to the screen for the longest time, if there is too much. What was there in
+    /// this turn or after it stays, and so do faces and emoji, which are small and held by whoever shows them.
     fn fit(&mut self, most: usize, until: u64) {
         let all = self.all.iter().filter_map(|(k, s)| match s {
-            Slot::There { bytes, used, .. } => Some((*used, *bytes, k.clone())),
+            Slot::There { bytes, used, .. } if k.1 != Size::Small => Some((*used, *bytes, k.clone())),
             _ => None,
         });
         let gone = too_much(all.collect(), most, until);
+        self.gone |= !gone.is_empty();
         self.all.retain(|k, _| !gone.contains(k));
+    }
+
+    /// Whether pictures were let go since this was last asked.
+    pub fn let_go(&mut self) -> bool {
+        std::mem::take(&mut self.gone)
+    }
+
+    /// The pictures that are open.
+    pub fn open_ones(&self) -> HashSet<u64> {
+        let all = self.all.values().filter_map(|s| match s {
+            Slot::There { first, .. } => number(first),
+            _ => None,
+        });
+        all.collect()
     }
 
     /// Looks at a file on this computer that someone wants to send. Gives nothing when the helper doesn't run.
@@ -338,6 +488,57 @@ mod tests {
         assert!(gone(100, u64::MAX).is_empty());
         assert_eq!(gone(90, u64::MAX), [0, 1, 2, 3, 4, 5]);
         // What was on the screen a moment ago stays, also if that is a lot.
-        assert_eq!(gone(20, 3), [0, 1, 2, 3]);
+        assert_eq!(gone(20, 4), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn pictures_open_as_large_as_they_show() {
+        let chat = |fine, w, h| Size::Chat.fit(fine, Some((w, h)));
+        assert_eq!(chat(1.0, 4000, 3000), (432, 324));
+        assert_eq!(chat(2.0, 4000, 3000), (864, 648));
+        // A very high one fills its place from side to side, and its ends are cut off.
+        let (w, h) = chat(1.0, 300, 3000);
+        assert!(w >= 48 && h >= 480, "{w} {h}");
+        // Nothing gets larger than it ever was before.
+        assert_eq!(chat(4.0, 4000, 3000), (1000, 1000));
+        assert_eq!(Size::Chat.fit(1.0, None), (1000, 1000));
+        assert_eq!(Size::Full.fit(1.5, None), (1620, 2100));
+        assert_eq!(Size::Small.fit(3.0, Some((9, 9))), (256, 256));
+    }
+
+    #[test]
+    fn what_went_out_of_sight_is_not_opened() {
+        let mut all = HashMap::new();
+        let mut ask = |name: &str, size, used| {
+            let off = Arc::new(AtomicBool::new(false));
+            all.insert(Key(name.into(), size), Slot::Asked { used, off: off.clone(), again: false });
+            off
+        };
+        let l = [ask("gone", Size::Chat, 1), ask("near", Size::Chat, 2), ask("face", Size::Small, 1)];
+        call_off(&mut all, 2);
+        assert_eq!(l.map(|off| off.load(Ordering::Relaxed)), [true, false, false]);
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn a_sharper_screen_asks_anew_for_everything() {
+        let mut all = HashMap::new();
+        let mut ask = |name: &str, size| {
+            let off = Arc::new(AtomicBool::new(false));
+            all.insert(Key(name.into(), size), Slot::Asked { used: 1, off: off.clone(), again: false });
+            off
+        };
+        let l = [ask("chat", Size::Chat), ask("full", Size::Full), ask("face", Size::Small)];
+        let p = Picture::pixels(1, 1, vec![0; 4]);
+        for size in [Size::Chat, Size::Small] {
+            let there = Slot::There { of: p.clone(), first: p.clone(), bytes: 4, used: 1 };
+            all.insert(Key("there".into(), size), there);
+        }
+        all.insert(Key("bad".into(), Size::Chat), Slot::Bad(Shut::Broken));
+        too_soft(&mut all);
+        assert_eq!(l.map(|off| off.load(Ordering::Relaxed)), [true, true, false]);
+        let mut left: Vec<_> = all.keys().map(|k| (k.0.as_str(), k.1)).collect();
+        left.sort_unstable();
+        assert_eq!(left, [("bad", Size::Chat), ("face", Size::Small), ("there", Size::Small)]);
     }
 }

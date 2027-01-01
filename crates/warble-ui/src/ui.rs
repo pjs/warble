@@ -12,7 +12,7 @@ use std::rc::Rc;
 use crate::css::Sheet;
 use crate::cx::{Ask, Cx, Key, Mods, Press};
 use crate::edit::{Edit, Step};
-use crate::el::{Anchor, Body, El, On};
+use crate::el::{Anchor, Body, El, Handler, On};
 use crate::geom::{Point, Rect};
 use crate::layout::{Boxes, Kept, shift};
 use crate::style::{Cursor, Len, Move, Overflow, Position};
@@ -91,6 +91,8 @@ pub struct Ui<S> {
     /// What took the last click.
     clicked: Option<u64>,
     pub asks: Vec<Ask>,
+    /// What was close to the screen and isn't there at all any more, until it is told.
+    parted: Vec<(u64, Handler<S>)>,
     pub cursor: Cursor,
     /// The state changed, so the screen has to be described again.
     pub stale: bool,
@@ -159,6 +161,7 @@ impl<S> Ui<S> {
             pressed: None,
             clicked: None,
             asks: Vec::new(),
+            parted: Vec::new(),
             cursor: Cursor::Default,
             stale: true,
             dirty: true,
@@ -197,7 +200,15 @@ impl<S> Ui<S> {
         let opener = root.attrs.iter().find(|(n, _)| *n == "data-opener").and_then(|(_, v)| v.parse().ok());
         let root = self.with_tip(root);
         let trail = self.focus.and_then(|f| self.tree.index(f)).map(|i| self.trail_of(i));
+        let close = |n: &&Node<S>| self.tree.keep.get(&n.id).is_some_and(|k| k.close);
+        let close = self.tree.nodes.iter().filter(close).filter_map(|n| Some((n.id, n.handler(On::Soon)?)));
+        self.parted.extend(close);
         self.tree.build(root);
+        // One that went away and came back between two looks has forgotten that it was close, so it is told as well.
+        self.parted.retain(|(id, _)| {
+            let there = self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].handler(On::Soon).is_some());
+            !(there && self.tree.keep.get(id).is_some_and(|k| k.close))
+        });
         // Whatever opened a menu stays lit until the menu closes.
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
             self.tree.nodes[i].attrs.push(("data-open", String::new()));
@@ -549,9 +560,21 @@ impl<S> Ui<S> {
         next.is_finite().then_some(next)
     }
 
+    /// Whether anything that moves on and on can be seen. What is scrolled out of sight needs no new frames.
+    fn turns_in_sight(&self) -> bool {
+        let window = Rect::new(0.0, 0.0, self.size.0, self.size.1);
+        self.tree.turning
+            && self.tree.turners.iter().filter_map(|(i, ..)| self.tree.nodes.get(*i)).any(|n| {
+                // It may be drawn larger or beside its place while it moves.
+                let r = n.rect.grow(n.rect.w.max(n.rect.h));
+                let list = self.list_of(n).map_or(window, |l| l.rect);
+                !r.cross(&window).cross(&list).is_empty()
+            })
+    }
+
     /// Whether something in it moves on and on.
     pub fn goes_on(&self) -> bool {
-        self.tree.turning || self.next.get().is_finite()
+        self.turns_in_sight() || self.next.get().is_finite()
     }
 
     /// Notes on every element what the pointer and the keyboard have to do with it. Gives back the elements for which that

@@ -132,6 +132,8 @@ pub struct Keep {
     pub near: Option<bool>,
     /// Whether its handler knows it as out of sight over the top.
     pub above: Option<bool>,
+    /// Whether its handler knows it as close to what is in sight.
+    pub close: bool,
     pub edit: Option<Edit>,
     /// Where a window that opened in the middle has its top edge.
     pub held: Option<(f32, f32)>,
