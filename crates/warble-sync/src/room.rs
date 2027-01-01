@@ -2691,13 +2691,14 @@ impl Room {
     /// they are one, and another admin stands by it when they left. Whoever demotes or removes them does that first.
     fn settle_deletes(&mut self, cx: Cx) -> Result<()> {
         let Some((new, left)) = cx.store.room_get::<Settle>(self.n, SETTLE)? else { return Ok(()) };
-        for op in self.deletes(cx)?.into_iter().filter(|(by, ..)| new.contains(by)) {
-            self.carry_out(cx, &op.1, &What::Delete { of: op.2 })?;
+        if !new.is_empty() {
+            for op in self.deletes(cx)?.into_iter().filter(|(by, ..)| new.contains(by)) {
+                self.carry_out(cx, &op.1, &What::Delete { of: op.2 })?;
+            }
         }
         let alone = !self.list().members.keys().any(|p| *p != cx.me.id && runs(self.list(), p));
         let left = if alone { self.stand_by_left(cx, &left).map(|()| vec![])? } else { left };
-        cx.store.room_set(self.n, SETTLE, &(Vec::<Hash>::new(), left))?;
-        Ok(())
+        self.keep_settle(cx, vec![], left)
     }
 
     /// Notes what [`Room::settle_deletes`] has to do after a change, so that it is done even if Warble ends before.
@@ -2711,7 +2712,14 @@ impl Room {
         let (mut all, mut gone) = cx.store.room_get::<Settle>(self.n, SETTLE)?.unwrap_or_default();
         all.extend(new);
         gone.extend(left);
-        Ok(cx.store.room_set(self.n, SETTLE, &(all, gone))?)
+        self.keep_settle(cx, all, gone)
+    }
+
+    fn keep_settle(&self, cx: Cx, new: Vec<Hash>, left: Vec<Hash>) -> Result<()> {
+        if new.is_empty() && left.is_empty() {
+            return Ok(cx.store.room_unset(self.n, SETTLE)?);
+        }
+        Ok(cx.store.room_set(self.n, SETTLE, &(new, left))?)
     }
 
     /// Stands by what those who left had deleted, unless someone had taken the role from them. This device may hear of that
@@ -2795,7 +2803,7 @@ impl Room {
             && !left.is_empty()
         {
             self.stand_by_left(cx, &left)?;
-            cx.store.room_set(self.n, SETTLE, &(new, Vec::<Hash>::new()))?;
+            self.keep_settle(cx, new, vec![])?;
         }
         let Some(hello) = self.peers.get(&peer).and_then(|p| p.hello.clone()) else { return Ok(()) };
         if self.lost || !hello.was.is_empty() {

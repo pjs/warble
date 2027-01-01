@@ -575,6 +575,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn room_unset(&self, room: i64, name: &str) -> Result<()> {
+        self.db.prepare_cached("DELETE FROM room_kv WHERE room = ? AND name = ?")?.execute(params![room, name])?;
+        Ok(())
+    }
+
     // ---- who is in a room, and its keys ----
 
     pub fn save_change(&self, room: i64, c: &SignedChange) -> Result<()> {
