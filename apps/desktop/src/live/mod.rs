@@ -587,6 +587,10 @@ impl Live {
             changed = true;
         }
         changed |= self.land(a);
+        // What was plugged in has to show soon on the page that lists it, and no preference changes when that is opened.
+        if self.said.sound.as_ref().is_some_and(|s| s.seen != a.sees_devices()) {
+            self.set_sound(a);
+        }
         if a.view == View::App && *a.cur != *self.kept.last && (a.room(&a.cur).is_some() || a.with(&a.cur).is_some()) {
             self.kept.last = a.cur.to_string();
             self.kept.dirty = true;
