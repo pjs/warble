@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 use warble_crypto::hybrid::Key;
 use warble_crypto::{Hash, pack, unpack_open};
-use warble_net::{Here, Net, Options, Peer};
+use warble_net::{Here, MESSAGE, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
@@ -34,7 +34,7 @@ use crate::papers::Papers;
 use crate::people::Heard;
 use crate::spots::Spots;
 use crate::tags::Tags;
-use crate::wire::{Beat, Signal, Wire};
+use crate::wire::{Beat, Pieces, Signal, Wire, pieces};
 use crate::{Config, Fail, Helping, Machine, Res, media};
 
 /// What a room needs from outside for each step. A macro, so that the parts can be borrowed one by one.
@@ -351,6 +351,8 @@ pub struct Node {
     /// This device goes on with a new key or as someone new, and that is stored already. It starts over in a moment, and
     /// until then it still goes by the old one, but nothing it hears counts any more.
     pub moved_on: bool,
+    /// What comes in parts at the moment, from each device.
+    pub pieces: HashMap<Hash, Pieces>,
     pub leaves: Option<Leaves>,
     /// It has just started, so the rooms go out without what takes long to work out. That follows right after.
     pub brief: bool,
@@ -752,6 +754,7 @@ impl Node {
             end: None,
             again: HashSet::new(),
             moved_on: false,
+            pieces: HashMap::new(),
             leaves: None,
             turning: None,
             turns: false,
@@ -1167,6 +1170,9 @@ impl Node {
     pub fn send(&self, to: &Hash, w: &Wire) {
         let Some(l) = self.net.link(to) else { return };
         let b = pack(w);
+        if let Some(all) = pieces(&b, MESSAGE) {
+            return all.for_each(|(left, p)| l.send(pack(&Wire::Piece(left, p.to_vec()))));
+        }
         match w {
             Wire::Call { msg, .. } if msg.is_big() => l.send_keys(b),
             Wire::Call { .. } => l.send_first(b),
@@ -1330,6 +1336,7 @@ impl Node {
                     p.room.link_down(cx, &d);
                 }
                 self.hub.linked(&d, false);
+                self.pieces.remove(&d);
                 if let Some(h) = self.heard.get_mut(&d) {
                     // What it said about that in a room may have been for keys that this device doesn't have yet.
                     h.bye |= left;
@@ -1420,6 +1427,18 @@ impl Node {
             }
             Wire::NamesHash(all) => self.on_names_hash(d, &all),
             Wire::NamesKnown(room, all) => self.on_names_known(d, &room, all),
+            Wire::Piece(left, p) => {
+                // Only this person's own devices, and those that are asked for lost rooms, have that much to say.
+                let who = self.known.get(d).map(|k| k.person);
+                let own = who.is_some_and(|p| p == self.me.id || self.account.bot == Some(p));
+                if (own || self.was_near(d))
+                    && let Some(b) = self.pieces.entry(*d).or_default().add(left, p)
+                    && let Ok(w) = unpack_open::<Wire>(&b)
+                    && !matches!(w, Wire::Piece(..))
+                {
+                    self.on_wire(d, w)?;
+                }
+            }
             Wire::NamesWanted(room, which) => self.on_names_wanted(d, &room, which),
             Wire::Here { here, open } => self.on_here(d, here, open),
             Wire::Found { device, here } => self.on_found(d, &device, here),

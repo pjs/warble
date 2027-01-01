@@ -457,15 +457,15 @@ fn a_room_that_moved_on_stands_still() {
 
 /// A later version should never send anything that an earlier one can't read, but one that does has to be noticed.
 #[test]
-fn changes_that_can_not_be_read_ask_for_an_update() {
+fn changes_that_can_not_be_read_are_noticed() {
     let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan"]);
     w.cuts = Some(1);
-    let needs = |w: &mut World| w.with(1, |r, _| r.needs_update());
+    let needs = |w: &mut World| w.with(1, |r, _| r.newer().is_some());
     // Only one person sends such a thing, and that could be anything.
     w.groups(&[&[0, 1, 2], &[1, 3]]);
     w.act(3, Act::Later { kind: NEW, what: vec![] });
     w.run(5000);
-    assert!(!needs(&mut w), "one person is enough to stop everyone");
+    assert!(!needs(&mut w), "one person is enough to worry everyone");
     // Nobody else is here who could tell.
     w.groups(&[&[1, 3]]);
     w.run(5000);
@@ -5086,7 +5086,7 @@ fn an_old_copy_goes_on_with_a_new_key_many_times() {
             let adds = change(&w, base.clone(), Act::Device(Box::new(new.clone())));
             let gone = Act::DeviceGone { card: off(&w.pcs[1].me.card.what, -w.now), last: None };
             let goes = change(&w, vec![adds.id()], gone);
-            w.with(0, |r, cx| r.receive(cx, old, Msg::Changes(vec![adds, goes])).unwrap());
+            w.with(0, |r, cx| r.receive(cx, old, Msg::Changes(vec![adds, goes].into())).unwrap());
             let d = new.what.id();
             if stolen && i == 13 {
                 assert!(!has(&w, &d).0, "whoever has the old key brings nobody in any more");

@@ -749,6 +749,8 @@ pub struct Chat {
     pub old: Option<Id>,
     /// It needs a newer Warble than this one.
     pub moved: bool,
+    /// Whose newer Warble sends something that this one can't follow.
+    pub newer: Option<Id>,
 }
 
 impl Chat {

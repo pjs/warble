@@ -240,6 +240,7 @@ fn of_logs() -> Vec<(&'static str, Vec<u8>)> {
         ),
         ("what has spare doors", pack(&What::Spares(contacts()))),
         ("what hung up", pack(&What::HungUp)),
+        ("what later", pack(&What::Later { kind: 300, what: vec![7; 3] })),
     ]
 }
 
@@ -280,6 +281,12 @@ fn of_lists() -> Vec<(&'static str, Vec<u8>)> {
         ("act no emoji", pack(&Act::NoEmoji("cat".into()))),
         ("act formats", pack(&Act::Formats(vec![1, 2]))),
         ("act format", pack(&Act::Format(2))),
+        ("act later", pack(&Act::Later { kind: 300, what: vec![7; 3] })),
+        ("act later icon", pack(&Act::Set(Setting::Icon(Icon::Later { kind: 300, what: vec![7; 3] })))),
+        (
+            "act later file",
+            pack(&Act::Set(Setting::Icon(Icon::File(file(FileKind::Later { kind: 300, what: vec![7; 3] }))))),
+        ),
         ("act take back", pack(&Act::TakeBack { who: ID, device: ID, made: 5, sig: sig() })),
         ("act reset", { pack(&Act::Reset { reset: Box::new(reset), device: Box::new(card()), yes: Box::new(sig()) }) }),
         ("act bot", {
@@ -456,6 +463,7 @@ fn of_doors() -> Vec<(&'static str, Vec<u8>)> {
         ("wire suggest", pack(&Wire::Aside(ID, suggest))),
         ("signal title", pack(&Signal::Title { call: ID, sealed: vec![7; 9] })),
         ("signal aside", pack(&Signal::Aside { to: ID, sealed: vec![7; 9] })),
+        ("wire piece", pack(&Wire::Piece(2, vec![7; 3]))),
         ("signal beat", pack(&Signal::Beat(beat))),
         ("signal far", pack(&Signal::Far(vec![ID]))),
         ("link to a room", pack(&room_link)),
@@ -524,7 +532,7 @@ fn messages_of_other_versions() {
         assert!(read(name, &more).as_ref() == Some(&b), "a newer version's {name:?} can't be read");
         // Of changes, those count that come before whatever can't be read.
         assert!(
-            name == "wire start" || b.len() < 3 || read(name, &b[..b.len() - 1]).is_none(),
+            ["wire start", "msg changes"].contains(&name) || b.len() < 3 || read(name, &b[..b.len() - 1]).is_none(),
             "half of {name:?} counts"
         );
     }

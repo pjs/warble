@@ -493,10 +493,11 @@ const LONGEST_REST: u64 = 1000;
 const IN_TURN: usize = 16;
 /// So many in one message are taken in at once.
 const TOGETHER: usize = 128;
-/// So many of one device can wait. If it isn't on the list, that and the requests for the keys that it sent can have so
-/// many bytes.
+/// So many of one device can wait, and that and the requests for the keys that it sent can have so many bytes, or fewer if
+/// it isn't on the list.
 const WAITING: usize = 2000;
-const WAITING_BYTES: usize = 1 << 20;
+const WAITING_BYTES: usize = 16 << 20;
+const STRANGERS_BYTES: usize = 1 << 20;
 /// So many people confirm that someone reset their identity, and how long each leaves it to the one before.
 const WITNESSES: usize = 3;
 const WITNESS_TURN: i64 = 2000;
@@ -862,7 +863,7 @@ pub struct Room {
     /// So many of the stored changes come from another version.
     unread: usize,
     /// Others have changes that this version can't read.
-    behind: bool,
+    ahead: Option<Hash>,
     /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
     /// message could be missing for good, or the others could think that this device has it.
     rests: bool,
@@ -1221,7 +1222,7 @@ impl Room {
             look_at_resets: 0,
             worked: (0, 0),
             unread: 0,
-            behind: false,
+            ahead: None,
             rests: false,
             out: vec![],
         }
@@ -1238,28 +1239,28 @@ impl Room {
         self.unread > 0 || self.list().has_moved()
     }
 
-    /// Whether this version has to be updated to go on here. Besides a room that has [moved](Self::has_moved), that is when
-    /// others send changes that it can't read. Anyone can send such a thing, so one person isn't enough for that as long as
-    /// this device agrees with someone else, and it only asks for an update. Everything that still works goes on.
-    pub fn needs_update(&self) -> bool {
-        self.has_moved() || self.behind
+    /// Someone who sends changes that this version can't read. Anyone can send such a thing, so one person isn't enough for
+    /// that as long as this device agrees with someone else. It is only there to be shown: whoever it is, they must not be
+    /// able to keep anyone from going on here.
+    pub fn newer(&self) -> Option<Hash> {
+        self.ahead
     }
 
-    fn look_behind(&mut self) {
-        if !self.behind && !self.peers.values().any(|p| p.newer) {
+    fn look_ahead(&mut self) {
+        if self.ahead.is_none() && !self.peers.values().any(|p| p.newer) {
             return;
         }
-        let (mut newer, mut same) = (HashSet::new(), HashSet::new());
+        let (mut newer, mut same) = (BTreeSet::new(), false);
         for (d, p) in &self.peers {
             let (Some(who), Some(h)) = (self.list().owner_of(d), &p.hello) else { continue };
             if h.heads.iter().all(|x| self.members.has(x)) {
-                same.insert(*who);
+                same = true;
             } else if p.newer {
                 newer.insert(*who);
             }
         }
-        let behind = newer.len() > 1 || !newer.is_empty() && same.is_empty();
-        if std::mem::replace(&mut self.behind, behind) != behind {
+        let ahead = newer.first().copied().filter(|_| newer.len() > 1 || !same);
+        if std::mem::replace(&mut self.ahead, ahead) != ahead {
             self.event(Event::List);
         }
     }
@@ -2258,7 +2259,7 @@ impl Room {
             // Whoever was asked for the keys may not answer any more.
             self.asks_in_vain(device);
             self.hello_due.get_or_insert(cx.tick + 1000);
-            self.look_behind();
+            self.look_ahead();
         }
     }
 
@@ -2731,14 +2732,14 @@ impl Room {
     fn on_msg(&mut self, cx: Cx, from: Hash, m: Msg) -> Result<()> {
         if let Msg::Hello(h) = m {
             self.on_hello(cx, from, h)?;
-            self.look_behind();
+            self.look_ahead();
             return Ok(());
         }
         if matches!(&m, Msg::Changes(c) if c.cut)
             && let Some(p) = self.peers.get_mut(&from)
         {
             p.newer = true;
-            self.look_behind();
+            self.look_ahead();
         }
         // A newcomer says so before the change that let them in is here.
         if let Msg::Tree(Tree::Can) = m {
@@ -3075,9 +3076,9 @@ impl Room {
             _ => return,
         };
         let size = |m: &Msg| pack(m).len();
-        let known = self.list().device(&from).is_some();
+        let most = if self.list().device(&from).is_some() { WAITING_BYTES } else { STRANGERS_BYTES };
         let theirs = self.waiting.iter().filter(|(d, _)| *d == from);
-        if !full && (known || theirs.map(|(_, m)| size(m)).sum::<usize>() + size(&m) <= WAITING_BYTES) {
+        if !full && theirs.map(|(_, m)| size(m)).sum::<usize>() + size(&m) <= most {
             self.waiting.push((from, m));
         } else if let Some(p) = self.peers.get_mut(&from) {
             p.lacking.get_or_insert(cx.tick + 2000 + 3 * p.lag(cx.tick));

@@ -313,12 +313,21 @@ impl Node {
     /// What they lack and may have.
     fn lacks(&self, w: &Who, stands: Stands) -> Res<Pieces> {
         let m = self.members(&w.room)?;
-        Ok(match stands {
+        let mut all = match stands {
             Stands::In => m.pieces(&w.shown.heads, PIECE),
             // Only what says that they are out, as over a link.
             Stands::Out => m.pieces_for(&w.shown.device, &w.shown.heads, PIECE),
             Stands::New => vec![],
-        })
+        };
+        // Each piece is of use without the next one. What doesn't fit into a message comes over the link.
+        let mut size = 0;
+        let fits = all.iter().take_while(|p| {
+            size += warble_crypto::pack(*p).len();
+            size <= BIG / 2
+        });
+        let n = fits.count();
+        all.truncate(n);
+        Ok(all)
     }
 
     /// Takes one piece of what someone brought, or gives it back if that has to wait.

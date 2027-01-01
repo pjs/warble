@@ -668,6 +668,8 @@ pub struct ChatView {
     pub old: Option<Hash>,
     /// It needs a newer version of Warble than this one.
     pub moved: bool,
+    /// Someone whose newer version sends what this one can't read. Everything else goes on.
+    pub newer: Option<Hash>,
     /// There are older messages in the database.
     pub more: bool,
     /// The newest message is in the list.

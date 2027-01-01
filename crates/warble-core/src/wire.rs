@@ -17,7 +17,8 @@
 //!    because it says nothing about builds in between.
 //! 3. Everyone has to follow all changes to the member list. So [`Act`](warble_sync::members::Act) and everything in it
 //!    never get a new kind or a new field. Whatever is new there is an
-//!    [`Act::Later`](warble_sync::members::Act::Later), which older versions keep and pass on. What is new about a known
+//!    [`Act::Later`](warble_sync::members::Act::Later), which older versions keep and pass on. One person can say 2 MB with
+//!    them in all, and no version may ever take more, or others would lack what comes after. What is new about a known
 //!    kind goes into one right before it. If it has a say in who is in the room or in what anyone may do, it only counts
 //!    once the room has moved to a new format. Older versions then say that they need an update.
 //! 4. Something new that is said for good, a [`What`](warble_sync::log::What), is kept by versions that don't know it. They
@@ -121,6 +122,50 @@ pub enum Wire {
     NamesWanted(Hash, Vec<u64>),
     /// Something in a room that is only for this device.
     Aside(Hash, Aside),
+    /// What leads to the place in the DHT where the members of a big room find each other, and what stands for everyone who
+    /// had been taken off the list when it was made.
+    Spot {
+        room: Hash,
+        mark: Hash,
+        secret: [u8; 32],
+    },
+    /// A part of one of these that is too big for a single message, and how many more parts follow. See [`Pieces`].
+    Piece(u32, Vec<u8>),
+}
+
+/// The most of something big that goes into one message.
+const PIECE: usize = 8 << 20;
+/// How big something in parts can be.
+const ALL: usize = 256 << 20;
+
+/// Cuts up what is longer than `most`.
+pub fn pieces(b: &[u8], most: usize) -> Option<impl Iterator<Item = (u32, &[u8])>> {
+    let all = b.chunks(PIECE.min(most));
+    let n = all.len() as u32;
+    (b.len() > most).then(|| all.enumerate().map(move |(i, p)| (n - 1 - i as u32, p)))
+}
+
+/// What has come so far of something in parts.
+#[derive(Default)]
+pub struct Pieces {
+    left: u32,
+    so_far: Vec<u8>,
+}
+
+impl Pieces {
+    /// Gives all of it with the last part. If it goes on with something else, or gets too big, it begins anew.
+    pub fn add(&mut self, left: u32, piece: Vec<u8>) -> Option<Vec<u8>> {
+        if !self.so_far.is_empty() && self.left.checked_sub(1) != Some(left) {
+            *self = Self::default();
+        }
+        if piece.is_empty() || self.so_far.len() + piece.len() > ALL || left as usize > ALL / PIECE {
+            *self = Self::default();
+            return None;
+        }
+        self.left = left;
+        self.so_far.extend(piece);
+        (left == 0).then(|| std::mem::take(self).so_far)
+    }
 }
 
 /// Something in a room that only one device is told.
@@ -297,6 +342,24 @@ mod tests {
             let mut again = v.clone();
             again.tidy();
             assert!(again == v);
+        }
+    }
+
+    #[test]
+    fn something_big_comes_in_parts() {
+        let b: Vec<u8> = (0..100_u8).collect();
+        assert!(pieces(&b, 100).is_none());
+        let all: Vec<(u32, Vec<u8>)> = pieces(&b, 30).unwrap().map(|(n, p)| (n, p.to_vec())).collect();
+        assert_eq!(all.iter().map(|(n, p)| (*n, p.len())).collect::<Vec<_>>(), [(3, 30), (2, 30), (1, 30), (0, 10)]);
+        let mut p = Pieces::default();
+        // The link broke off after the first two, and it begins anew on the next one.
+        let came: Vec<_> = all[..2].iter().chain(&all).filter_map(|(n, x)| p.add(*n, x.clone())).collect();
+        assert_eq!(came, [b]);
+        assert!(p.so_far.is_empty());
+        assert!(p.add(u32::MAX, vec![1]).is_none() && p.so_far.is_empty(), "nobody waits for that much");
+        for n in (0..=32).rev() {
+            assert!(p.add(n, vec![0; PIECE]).is_none());
+            assert!(p.so_far.len() <= ALL);
         }
     }
 }

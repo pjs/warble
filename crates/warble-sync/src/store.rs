@@ -2136,7 +2136,7 @@ mod tests {
         full.set_full(true).unwrap();
         assert!(from.copy_to(&full, true).is_err());
         full.set_full(false).unwrap();
-        assert_eq!(full.names().unwrap(), ["plain words"], "all of it or nothing");
+        assert_eq!(full.names().unwrap(), ["kinds", "plainer words"], "all of it or nothing");
         drop(full);
         std::fs::remove_dir_all(dir).unwrap();
     }

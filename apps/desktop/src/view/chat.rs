@@ -1535,6 +1535,10 @@ fn dock(a: &App, id: &Id) -> El<App> {
                 .kid(btn("s", t!("What’s this?")).click(move |a, c| a.ask(c, Dlg::OldWarble { room: r.clone() }))),
         );
     }
+    if let Some(u) = conv.filter(|c| !c.moved).and_then(|c| c.newer.as_ref()) {
+        let text = t!("{name} uses a newer version of Warble. Update to see everything.", name = a.name_in(u, id));
+        e = e.kid(bar(false, "download", one(text)).key("newer").kid(update_button(a, "s")));
+    }
     if a.comes_back(id) {
         let room = id.clone();
         return e.kid(
@@ -1559,26 +1563,29 @@ fn dock(a: &App, id: &Id) -> El<App> {
         );
     }
     if conv.is_some_and(|c| c.moved) {
-        // One that can't open what is here says so in the settings first.
-        let update = if a.update.ready.is_some() && a.update.keeps != Some(false) {
-            btn("p", t!("Restart to update")).click(|a, _| {
-                a.send(Cmd::Restart);
-            })
-        } else {
-            btn("p", t!("Update")).click(|a, _| {
-                a.settings("general");
-                a.check_updates();
-            })
-        };
         let text = if room.is_some() {
             t!("This room has moved to a newer version of Warble. Update to rejoin.")
         } else {
             t!("This chat has moved to a newer version of Warble. Update to go on.")
         };
-        return e.kid(div("cmp row gone").key("gone").kid(span("f1 t2").kid(text)).kid(update));
+        return e.kid(div("cmp row gone").key("gone").kid(span("f1 t2").kid(text)).kid(update_button(a, "p")));
     }
     // Each chat has a box of its own, so nothing that was typed in another one can be brought back here.
     e.kid(composer(a, id).key(format!("composer {id}")))
+}
+
+fn update_button(a: &App, look: &'static str) -> El<App> {
+    // One that can't open what is here says so in the settings first.
+    if a.update.ready.is_some() && a.update.keeps != Some(false) {
+        btn(look, t!("Restart to update")).click(|a, _| {
+            a.send(Cmd::Restart);
+        })
+    } else {
+        btn(look, t!("Update")).click(|a, _| {
+            a.settings("general");
+            a.check_updates();
+        })
+    }
 }
 
 // ---- writing ----

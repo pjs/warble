@@ -595,6 +595,7 @@ name-removed = { $name } removed
 name-removed-you-from-this-room-you-can-still-read-what-was = { $name } removed you from this room. You can still read what was sent before.
 name-stays-only-an-admin-can-let-the-bot-back-in = { $name } stays. Only an admin can let the bot back in.
 name-still-has-to-accept = { $name } still has to accept.
+name-uses-a-newer-version-of-warble-update-to-see-everything = { $name } uses a newer version of Warble. Update to see everything.
 name-wants-to-message-you = { $name } wants to message you
 name-wasnt-let-in = { $name } wasn’t let in
 name-will-be-able-to-read-everything-sent-before-joining-you = { $name } will be able to read everything sent before joining. You can’t undo this.

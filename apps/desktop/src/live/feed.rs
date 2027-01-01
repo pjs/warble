@@ -641,6 +641,7 @@ impl Live {
         c.flood = v.flood.as_ref().map(|h| self.ids.person(h)).filter(|f| c.ignored.as_ref() != Some(f));
         c.old = v.old.as_ref().map(|h| self.ids.person(h));
         (c.moved, c.waiting) = (v.moved, v.waiting);
+        c.newer = v.newer.as_ref().map(|h| self.ids.person(h));
         a.arrive(id);
         self.views.chats.insert(id.clone(), v);
     }

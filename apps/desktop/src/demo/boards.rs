@@ -158,6 +158,7 @@ pub const ALL: &[&str] = &[
     "out",
     "askedback",
     "toonew",
+    "newer",
     "sprofile",
     "sdevices",
     "srecovery",
@@ -923,6 +924,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             open(a, "build");
             place(a, "build", "", &[]);
             a.chat_mut("build").moved = true;
+        }
+        "newer" => {
+            open(a, "build");
+            a.chat_mut("build").newer = Some("bob".into());
         }
         "sprofile" => settings(a, "profile"),
         "sdevices" => settings(a, "devices"),

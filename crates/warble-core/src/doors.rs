@@ -36,7 +36,7 @@ use crate::links::{DmLink, RoomLink, answer_print};
 use crate::node::{Jobs, Node, Place, clock, cx, ticks};
 use crate::own::Mine;
 use crate::people::{AsksForNames, clean, room_name};
-use crate::wire::Wire;
+use crate::wire::{Pieces, Wire, pieces};
 use crate::{Config, Fail, Res, files, parts};
 
 /// An invite works for a week.
@@ -345,6 +345,38 @@ pub async fn hear_start<T: DeserializeOwned>(t: &mut Talk, most: usize, wait: Du
         Fail::Version
     })?;
     Ok((x, more.to_vec()))
+}
+
+/// Says what may be too big for one message, if the other side `can` take it in parts.
+async fn say_all(t: &mut Talk, list: &[Welcome], can: bool) -> Res {
+    let b = pack(&list);
+    let Some(all) = pieces(&b, BIG).filter(|_| can) else { return Ok(t.say(&b).await?) };
+    // An empty list, and behind it that the real one follows.
+    let mut first = pack(&Vec::<Welcome>::new());
+    first.extend(pack(&true));
+    t.say(&first).await?;
+    for (left, p) in all {
+        say(t, &(left, p)).await?;
+    }
+    Ok(())
+}
+
+async fn hear_all(t: &mut Talk) -> Res<Vec<Welcome>> {
+    let (list, more): (Vec<Welcome>, _) = hear_start(t, BIG, Duration::from_secs(60)).await?;
+    if !unpack_open(&more).unwrap_or(false) {
+        return Ok(list);
+    }
+    let (mut so_far, mut most) = (Pieces::default(), u32::MAX);
+    loop {
+        let (left, p): (u32, Vec<u8>) = hear(t, BIG, TURN).await?;
+        if let Some(b) = so_far.add(left, p) {
+            return Ok(unpack_open(&b)?);
+        }
+        if left == 0 || left >= most {
+            return Err("it is too big, or something is missing".into());
+        }
+        most = left;
+    }
 }
 
 #[cfg(fuzzing)]
@@ -2188,7 +2220,7 @@ impl Node {
     }
 
     /// Whether a device belongs to someone who was in one of the lost rooms.
-    fn was_near(&self, d: &Hash) -> bool {
+    pub fn was_near(&self, d: &Hash) -> bool {
         let Some(who) = self.known.get(d).map(|k| k.person) else { return false };
         let cards: Vec<DeviceCard> = self.store.get("lost cards").ok().flatten().unwrap_or_default();
         cards.iter().any(|c| c.person == who)
@@ -2423,8 +2455,18 @@ impl Node {
             return Err("it doesn't check out".into());
         }
         let card = self.new_bot(&name, &a.machine, a.person.clone(), a.card.clone(), &a.yes, &rooms)?;
-        let rooms = rooms.iter().filter(|r| self.places.contains_key(r)).map(|r| self.welcome(r)).collect();
-        Ok(BotGets { name, owner: self.me.person.clone(), card, rooms, devices: vec![self.myself()] })
+        let rooms: Vec<Welcome> =
+            rooms.iter().filter(|r| self.places.contains_key(r)).map(|r| self.welcome(r)).collect();
+        // The bot is in all of them by now, so it gets the others from this device as soon as they are linked.
+        let mut left = BIG / 2;
+        let rooms = rooms.into_iter().filter(|w| {
+            let size = pack(w).len();
+            let fits = size <= left;
+            left -= if fits { size } else { 0 };
+            fits
+        });
+        let (owner, devices, rooms) = (self.me.person.clone(), vec![self.myself()], rooms.collect());
+        Ok(BotGets { name, owner, card, rooms, devices })
     }
 }
 
@@ -2440,7 +2482,7 @@ fn hex(b: &[u8]) -> String {
 // ---- talks, seen from inside ----
 
 async fn serve(mut t: Talk, what: Option<For>, jobs: &Jobs) -> Res {
-    let k: Knock = hear(&mut t, SMALL, TURN).await?;
+    let (k, more): (Knock, _) = hear_start(&mut t, SMALL, TURN).await?;
     let able = matches!(k, Knock::Able(_));
     match (what, k) {
         (Some(For::Invite), Knock::Invite(id) | Knock::Able(id)) => {
@@ -2459,7 +2501,7 @@ async fn serve(mut t: Talk, what: Option<For>, jobs: &Jobs) -> Res {
         (None, Knock::Back(b)) => {
             pair::check(&b.card.what.key, &t.exporter, Side::Caller, &b.proof)?;
             let list = jobs.ask(move |n| n.take_back(&b)).await??;
-            say(&mut t, &list).await?;
+            say_all(&mut t, &list, unpack_open(&more).unwrap_or(false)).await?;
             t.end().await;
             Ok(())
         }
@@ -3091,8 +3133,11 @@ async fn come_back(
         here: n.here(),
     });
     let b = b.await?;
-    say(&mut t, &Knock::Back(Box::new(b))).await?;
-    let list: Vec<Welcome> = hear(&mut t, BIG, Duration::from_secs(60)).await?;
+    // Behind it stands that the answer can come in parts.
+    let mut b = pack(&Knock::Back(Box::new(b)));
+    b.extend(pack(&true));
+    t.say(&b).await?;
+    let list = hear_all(&mut t).await?;
     jobs.ask(move |n| n.came_back(list)).await??;
     t.end().await;
     Ok(())

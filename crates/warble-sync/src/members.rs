@@ -288,6 +288,9 @@ pub enum Act {
 
 /// The most that a [later](Act::Later) change may say.
 const LATER: usize = 64 << 10;
+/// The most that all later changes of one person may say together, as far as the next one of them knows of those. All
+/// versions work it out in the same way, so nobody lacks a change that others have, and none may ever change it.
+const LATER_ALL: usize = 2 << 20;
 
 impl Act {
     /// Whether someone or one of their devices may not hear what is said after this.
@@ -752,6 +755,8 @@ pub struct Members {
     devices: HashMap<Hash, Signed<DeviceCard>>,
     /// The bots that ever were here, and who brought each.
     bots: HashMap<Hash, Hash>,
+    /// How much the later changes of each device say.
+    later: HashMap<Hash, usize>,
     list: Arc<List>,
     /// The list goes with the changes as they are now.
     settled: bool,
@@ -1639,9 +1644,17 @@ impl Members {
         {
             return Err(Bad::NotAllowed);
         }
+        if !even_idle && self.is_beyond(&c.by, depth, &id) {
+            return Err(Bad::NotAllowed);
+        }
         if let Err(e) = self.check(&id, &signed, ask) {
             self.work += IN_VAIN;
             return Err(e);
+        }
+        // Nobody ever takes it, and so nobody honest builds on it.
+        if self.says_too_much(&c) {
+            self.work += IN_VAIN;
+            return Err(Bad::Nonsense);
         }
         // What nobody could have been allowed to do is not kept, so a removed member can't fill the list with it.
         let (mut idle, mut next, mut out) = (false, None, vec![]);
@@ -1707,6 +1720,9 @@ impl Members {
             self.bots.insert(card.what.bot, card.what.owner);
         }
         self.vain.take();
+        if let Act::Later { what, .. } = &c.act {
+            *self.later.entry(c.by).or_default() += what.len();
+        }
         self.changes.insert(id, Entry { signed, depth, idle, out, waited, came });
         Ok(true)
     }
@@ -1738,6 +1754,7 @@ impl Members {
     /// the changes, so everyone keeps the same ones, in whatever order they arrive.
     fn trim(&mut self, new: &mut Vec<SignedChange>) {
         loop {
+            self.trim_later(new);
             let mut ends: HashMap<Hash, Vec<(u32, Hash)>> = HashMap::new();
             if self.heads.len() <= FORKS {
                 return;
@@ -1755,14 +1772,105 @@ impl Members {
                 all.sort();
                 out.extend(all[FORKS..].iter().map(|(_, h)| *h));
             }
-            let after: Vec<Hash> =
-                out.iter().filter_map(|h| self.changes.remove(h)).flat_map(|e| e.signed.change.after.clone()).collect();
-            self.heads.retain(|h| !out.contains(h));
-            let named: HashSet<Hash> = self.changes.values().flat_map(|e| e.signed.change.after.clone()).collect();
-            self.heads.extend(after.into_iter().filter(|h| !named.contains(h) && !out.contains(h)));
-            new.retain(|c| !out.contains(&c.id()));
-            self.settled = false;
+            self.cut_off(&out, new);
         }
+    }
+
+    /// Takes out changes that nothing else comes after.
+    fn cut_off(&mut self, out: &HashSet<Hash>, new: &mut Vec<SignedChange>) {
+        let mut after = vec![];
+        for e in out.iter().filter_map(|h| self.changes.remove(h)) {
+            let c = &e.signed.change;
+            if let (Act::Later { what, .. }, Some(n)) = (&c.act, self.later.get_mut(&c.by)) {
+                *n -= what.len();
+            }
+            after.extend(c.after.iter().copied());
+        }
+        self.heads.retain(|h| !out.contains(h));
+        let named: HashSet<Hash> = self.changes.values().flat_map(|e| e.signed.change.after.clone()).collect();
+        self.heads.extend(after.into_iter().filter(|h| !named.contains(h) && !out.contains(h)));
+        new.retain(|c| !out.contains(&c.id()));
+        self.settled = false;
+    }
+
+    /// What one change knows of has [a limit](LATER_ALL), but a changed app can start anew from an old one again and again.
+    /// So of a device whose later changes say more than that in all, only what goes first stays, and whatever someone else
+    /// has built on. What goes first has to reach the limit by itself. So it makes no difference whether the rest was ever
+    /// here, and everyone keeps the same.
+    fn trim_later(&mut self, new: &mut Vec<SignedChange>) {
+        let much: HashSet<Hash> = self.later.iter().filter(|(_, n)| **n > LATER_ALL).map(|(d, _)| *d).collect();
+        if much.is_empty() {
+            return;
+        }
+        self.work += self.changes.len() as u64;
+        let mut beyond = vec![];
+        for d in &much {
+            let mut size = 0;
+            for (depth, h, n) in self.in_turn(d) {
+                if size > LATER_ALL {
+                    beyond.push((depth, h));
+                }
+                size += n;
+            }
+        }
+        let mut named: HashMap<Hash, usize> = HashMap::new();
+        for h in self.changes.values().flat_map(|e| &e.signed.change.after) {
+            *named.entry(*h).or_default() += 1;
+        }
+        beyond.sort_unstable();
+        let mut out = HashSet::new();
+        for (_, h) in beyond.into_iter().rev() {
+            if named.get(&h).is_none_or(|n| *n == 0) {
+                for a in &self.changes[&h].signed.change.after {
+                    named.entry(*a).and_modify(|n| *n -= 1);
+                }
+                out.insert(h);
+            }
+        }
+        if !out.is_empty() {
+            self.cut_off(&out, new);
+        }
+    }
+
+    /// The changes of a device in the order in which they would be kept, and how much each says as a later one.
+    fn in_turn(&self, by: &Hash) -> Vec<(u32, Hash, usize)> {
+        let size = |c: &Change| if let Act::Later { what, .. } = &c.act { what.len() } else { 0 };
+        let theirs = self.changes.iter().filter(|(_, e)| e.signed.change.by == *by);
+        let mut all: Vec<_> = theirs.map(|(h, e)| (e.depth, *h, size(&e.signed.change))).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Whether this one would be [taken out](Self::trim_later) again, unless something else comes after it.
+    fn is_beyond(&mut self, by: &Hash, depth: u32, id: &Hash) -> bool {
+        if self.later.get(by).is_none_or(|n| *n <= LATER_ALL) {
+            return false;
+        }
+        self.work += 1;
+        let before = self.in_turn(by).into_iter().filter(|(d, h, _)| (*d, *h) < (depth, *id));
+        before.map(|(.., n)| n).sum::<usize>() > LATER_ALL
+    }
+
+    /// Whether a later change goes beyond [what its person may say](LATER_ALL) in all that it knows of.
+    fn says_too_much(&mut self, c: &Change) -> bool {
+        let (Act::Later { what, .. }, Some(who)) = (&c.act, self.person_of(&c.by)) else { return false };
+        let all: usize = self.later.iter().filter(|(d, _)| self.person_of(d) == Some(who)).map(|(_, n)| n).sum();
+        if all + what.len() <= LATER_ALL {
+            return false;
+        }
+        self.work += self.changes.len() as u64;
+        let known = self.before(&c.after);
+        let size = |h: &Hash| match &self.changes[h].signed.change {
+            c if self.person_of(&c.by) != Some(who) => 0,
+            c => {
+                if let Act::Later { what, .. } = &c.act {
+                    what.len()
+                } else {
+                    0
+                }
+            }
+        };
+        known.iter().map(size).sum::<usize>() + what.len() > LATER_ALL
     }
 
     /// Whether a device has so many loose ends already that this one would be [taken out](Self::trim) again.
@@ -4530,6 +4638,70 @@ pub(crate) mod tests {
         assert_eq!(old.heads(), m.heads());
         assert!(old.list().role(&x.id()).is_none(), "they still see who was removed");
         assert!(!act(&mut m, &x, 50, later(1)), "someone who is out fills the list");
+    }
+
+    /// Nobody can fill the list with what a later version may say, whatever way they take, and everyone keeps the same.
+    #[test]
+    fn later_changes_have_a_limit_for_each_person() {
+        let (o, a, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &x, 10);
+        bring(&mut m, &o, &a, 12);
+        let old = m.heads();
+        let big = |i: usize| Act::Later { kind: 500, what: vec![i as u8; LATER] };
+        let most = LATER_ALL / LATER;
+        // One after the other, also from another device of theirs.
+        let mut line = m.clone();
+        let phone = Pal::device(&x.master, &x.person);
+        assert!(act(&mut line, &x, 20, Act::Device(Box::new(phone.card.clone()))));
+        for i in 0..most {
+            assert!(act(&mut line, if i % 2 == 0 { &x } else { &phone }, 30 + i as i64, big(i)));
+        }
+        let over = claim(&line, &phone, &line.heads(), 90, Act::Later { kind: 500, what: vec![1] });
+        let next = claim(&line, &phone, &[over.id()], 91, Act::Formats(vec![1]));
+        assert!(line.add_all(vec![over, next]).is_empty(), "something behind it brings it in");
+        assert!(act(&mut line, &a, 92, big(0)), "the others can still say something");
+        assert!(act(&mut line, &x, 93, Act::Formats(vec![1])) && act(&mut line, &o, 94, put_out(&x)));
+
+        // From an old one, again and again, with something small here and there.
+        let mut all = vec![];
+        for i in 0..3 {
+            let mut after = old.clone();
+            for j in 0..most {
+                let c = claim(&m, &x, &after, 100 + (i * most + j) as i64, big(i * most + j));
+                let small = claim(&m, &x, &[c.id()], 100, Act::Formats(vec![1]));
+                after = vec![if j % 3 == 0 { small.id() } else { c.id() }];
+                all.extend([c, small]);
+            }
+        }
+        let mut alone = m.clone();
+        alone.add_all(all.clone());
+        assert!(alone.later[&x.dev()] <= LATER_ALL + LATER);
+        // Someone honest builds on one of them before hearing of the rest.
+        let mut away = m.clone();
+        away.add_all(all[..60].to_vec());
+        assert!(act(&mut away, &a, 200, Act::Formats(vec![1])));
+        let fair = away.heads();
+        all.extend(away.missing(&m.heads()).into_iter().filter(|c| c.change.by == a.dev()));
+        let mut ends = vec![];
+        for round in 0..6 {
+            let mut n = m.clone();
+            mix(&mut all);
+            for piece in all.chunks([1, 7, 400][round % 3]) {
+                n.add_all(piece.to_vec());
+            }
+            for _ in 0..all.len() {
+                let before = n.heads();
+                n.add_all(all.clone());
+                if n.heads() == before {
+                    break;
+                }
+            }
+            assert!(n.has(&fair[0]), "what an honest device did is there");
+            assert!(n.later[&x.dev()] <= 2 * LATER_ALL, "what they built on, and as much again");
+            ends.push((n.heads(), n.len(), format!("{:?}", n.list())));
+        }
+        assert!(ends.iter().all(|e| *e == ends[0]));
     }
 
     /// A known kind never gets a new field. What is new about it goes right before it.

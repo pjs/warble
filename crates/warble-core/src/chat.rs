@@ -1116,7 +1116,8 @@ impl Node {
         }
         v.quoted = self.quoted(&rooms, &v)?;
         v.old = self.too_old(room)?;
-        v.moved = rooms.iter().any(|r| self.places[r].room.needs_update());
+        v.moved = rooms.iter().any(|r| self.places[r].room.has_moved());
+        v.newer = rooms.iter().find_map(|r| self.places[r].room.newer());
         Ok(Some(v))
     }
 
