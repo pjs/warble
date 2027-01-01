@@ -10,6 +10,7 @@ use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use futures_util::StreamExt as _;
 
+use super::gnome;
 use super::pipes::{self, From};
 use super::x11;
 use crate::find::{Found, Kind, PICK, What};
@@ -111,11 +112,12 @@ fn pick(cursor: bool, slot: Arc<Slot>) -> Res<Picked> {
                         slot.tell_window();
                     }
                     let node = first.map(|s| s.pipe_wire_node_id());
+                    let at = first.filter(|s| s.source_type() == Some(SourceType::MONITOR)).and_then(|s| s.position());
                     let remote = p.open_pipe_wire_remote(&session, Default::default()).await?;
-                    Ok::<_, ashpd::Error>((session, node, remote))
+                    Ok::<_, ashpd::Error>((session, node, remote, at))
                 };
                 match ask.await {
-                    Ok((session, Some(node), remote)) => {
+                    Ok((session, Some(node), remote, at)) => {
                         let _ = tx.send(Ok((node, remote)));
                         // The desktop has a button of its own to stop it, and it ends when the shared window closes.
                         let closed = async {
@@ -127,12 +129,22 @@ fn pick(cursor: bool, slot: Arc<Slot>) -> Res<Picked> {
                                 }
                             }
                         };
+                        let off = async {
+                            match at {
+                                Some(at) => gnome::off(at).await,
+                                None => std::future::pending().await,
+                            }
+                        };
                         tokio::select! {
                             _ = ended => drop(session.close().await),
                             () = closed => slot.end("the desktop stopped it"),
+                            () = off => {
+                                slot.end("the screen is gone");
+                                drop(session.close().await);
+                            }
                         }
                     }
-                    Ok((_, None, _)) => drop(tx.send(Err("nothing was picked".into()))),
+                    Ok((_, None, ..)) => drop(tx.send(Err("nothing was picked".into()))),
                     Err(e) => drop(tx.send(Err(e.to_string()))),
                 }
             });

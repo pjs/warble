@@ -32,6 +32,7 @@ use warble_crypto::{Hash, pack, unpack_open};
 use zeroize::Zeroizing;
 
 use crate::door::{self, Door, Lead, Talk, To, Ways};
+use crate::gap;
 use crate::meet;
 use crate::names::{self, Names, Pair};
 use crate::relay::{Pins, RelaySpec};
@@ -197,6 +198,8 @@ struct Inner {
     came: Mutex<Came>,
     /// What voices between the two ends can be sealed with, once someone has asked for it.
     voices: OnceLock<Zeroizing<[u8; 32]>>,
+    /// A message went out.
+    wrote: Arc<Notify>,
 }
 
 /// The keys that a device had before.
@@ -412,6 +415,8 @@ fn goes_public(conn: &Connection) -> bool {
 
 /// What a device says when it closes a link on purpose.
 const BYE: &[u8] = b"bye";
+/// The same for a link that is about to be followed by another one.
+const AGAIN: &[u8] = b"again";
 
 /// What a link closes with. The numbers have to stay the same in all versions.
 const WEAK: u32 = 1;
@@ -445,7 +450,7 @@ impl Few {
 }
 
 /// Without some small messages a call falls apart, so nothing that goes on a stream comes before them.
-const FIRST: i32 = 32;
+pub(crate) const FIRST: i32 = 32;
 /// The keys of a call, so that everyone in it can hear the others.
 const KEYS: i32 = 31;
 /// Everything about rooms and people.
@@ -1016,6 +1021,8 @@ struct State {
     wanted: HashSet<Hash>,
     /// When one of those that others have links to was last tried because of that.
     stirred: HashMap<Hash, Instant>,
+    /// How many links in a row were given up for a new one without any use.
+    vain: HashMap<Hash, u32>,
     outer: Outer,
 }
 
@@ -2271,6 +2278,7 @@ impl Net {
             began: Instant::now(),
             lately: Mutex::new(Lately::new()),
             voices: OnceLock::new(),
+            wrote: Arc::default(),
         }));
         let old = {
             let mut s = self.state();
@@ -2300,13 +2308,18 @@ impl Net {
             let _ = self.0.events.send(Event::Down(peer.device, false)).await;
         }
         let _ = self.0.events.send(Event::Up(link.clone())).await;
-        #[cfg(feature = "pretend")]
-        self.0.pace.own.get_or_init(|| link.0.own);
-        tokio::spawn(write(send, queue, link.0.conn.clone(), self.0.pace.clone()));
+        tokio::spawn(write(send, queue, link.0.conn.clone(), self.0.pace.clone(), link.0.wrote.clone()));
         for (queue, priority, rank) in
             [(first_queue, FIRST, None), (keys_queue, KEYS, Some(Rank::Keys)), (big_queue, BIG, Some(Rank::Big))]
         {
-            tokio::spawn(write_beside(queue, priority, rank, link.0.conn.clone(), self.0.pace.clone()));
+            tokio::spawn(write_beside(
+                queue,
+                priority,
+                rank,
+                link.0.conn.clone(),
+                self.0.pace.clone(),
+                link.0.wrote.clone(),
+            ));
         }
         tokio::spawn(self.clone().serve(link, recv));
         Ok(())
@@ -2369,6 +2382,27 @@ impl Net {
                 });
             }
         };
+        // When nothing gets through any more, a new link is quicker than waiting for this one.
+        let again = async {
+            loop {
+                let vain = self.state().vain.get(&device).copied().unwrap_or(0);
+                gap::is_stuck(&conn, &link.0.wrote, || link.rtt(), gap::young(vain)).await;
+                let n = self.state().links.len();
+                tokio::time::sleep(gap::pause(n, u64::from_le_bytes(warble_crypto::random()))).await;
+                // Someone who was removed wouldn't be called again.
+                let mut s = self.state();
+                if s.peers.values().any(|p| p.device == device && p.dial) {
+                    match gap::vain(vain, link.age()) {
+                        0 => s.vain.remove(&device),
+                        n => s.vain.insert(device, n),
+                    };
+                    drop(s);
+                    debug!("a link begins again, because something is stuck on it");
+                    conn.close(0u32.into(), AGAIN);
+                    return;
+                }
+            }
+        };
         let ways = async {
             let (mut out, mut strays): (Option<Instant>, Option<Instant>) = (None, None);
             loop {
@@ -2427,6 +2461,7 @@ impl Net {
             _ = streams => {}
             _ = asked => {}
             () = ways => {}
+            () = again => {}
         }
         let left = matches!(conn.close_reason(), Some(ConnectionError::ApplicationClosed(c)) if c.reason == BYE);
         conn.close(0u32.into(), BYE);
@@ -2562,6 +2597,7 @@ async fn write_beside(
     rank: Option<Rank>,
     conn: Connection,
     pace: Arc<Pace>,
+    wrote: Arc<Notify>,
 ) {
     let Some(b) = queue.recv().await else { return };
     let Ok(mut s) = conn.open_uni().await else { return };
@@ -2576,11 +2612,21 @@ async fn write_beside(
         if write_paced(&mut s, &b, rank, &conn, &pace).await.is_err() {
             return;
         }
+        // What is big takes its time on a slow line, which doesn't mean that anything is stuck.
+        if priority != BIG {
+            wrote.notify_one();
+        }
         next = queue.recv().await;
     }
 }
 
-async fn write(mut s: SendStream, mut queue: mpsc::UnboundedReceiver<Vec<u8>>, conn: Connection, pace: Arc<Pace>) {
+async fn write(
+    mut s: SendStream,
+    mut queue: mpsc::UnboundedReceiver<Vec<u8>>,
+    conn: Connection,
+    pace: Arc<Pace>,
+    wrote: Arc<Notify>,
+) {
     while let Some(b) = queue.recv().await {
         #[cfg(feature = "pretend")]
         crate::pretend::hold(pace.own.get(), b.len()).await;
@@ -2589,6 +2635,7 @@ async fn write(mut s: SendStream, mut queue: mpsc::UnboundedReceiver<Vec<u8>>, c
         if write_paced(&mut s, &b, rank, &conn, &pace).await.is_err() {
             return;
         }
+        wrote.notify_one();
     }
 }
 

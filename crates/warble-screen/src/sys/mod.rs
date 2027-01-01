@@ -5,6 +5,8 @@
 //! an `encoder` that uses the graphics card.
 
 #[cfg(target_os = "linux")]
+mod gnome;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod pipes;

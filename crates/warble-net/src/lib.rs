@@ -10,6 +10,7 @@
 mod bencode;
 mod dht;
 mod door;
+mod gap;
 mod gate;
 mod gather;
 mod lan;
