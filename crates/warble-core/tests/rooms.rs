@@ -13,7 +13,7 @@ use warble_crypto::Hash;
 use warble_net::pretend::{set_cut, set_delay};
 use warble_sync::log::{FileKind, What};
 use warble_sync::members::Role;
-use warble_sync::store::{OpKind, Store};
+use warble_sync::store::{OpKind, Store, StoreError};
 
 fn two(history: bool) -> (Pc, Pc, Hash) {
     common::log();
@@ -302,6 +302,54 @@ fn a_file_that_cannot_be_saved() {
     bob.hear("it works again", |e| matches!(e, Event::CantSave(false)).then_some(()));
     bob.until("it is here", |p| matches!(p.msg(room, "for you"), Some(m) if m.files[0].1 == Have::Here));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What is in a message box while nothing can be saved is saved once that works, also when Warble ends right after it.
+#[test]
+fn a_text_that_cannot_be_saved() {
+    let mut bob = Pc::person("Bob");
+    let room = bob.make_room("Lounge");
+    for text in ["waits for a while", "waits until the end"] {
+        // As long as someone else writes to it, nobody can. That is refused just like writing to a full disk.
+        let other = Store::open(&bob.dir.join("warble.db"), &[7; 32]).unwrap();
+        other
+            .together(|| {
+                other.set("busy", &true)?;
+                bob.send(Cmd::Draft { chat: room, text: text.into(), re: None });
+                bob.hear("nothing can be saved", |e| matches!(e, Event::CantSave(true)).then_some(()));
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        if text == "waits for a while" {
+            bob.hear("it works again", |e| matches!(e, Event::CantSave(false)).then_some(()));
+        }
+        drop(other);
+        bob = bob.again();
+        bob.until("the text is there", |p| p.chats.get(&room).is_some_and(|c| c.draft == text));
+    }
+}
+
+/// Once it is sent, it doesn't come back into the box, although it waited there while nothing could be saved.
+#[test]
+fn a_text_that_was_sent_after_all() {
+    let mut bob = Pc::person("Bob");
+    let room = bob.make_room("Lounge");
+    let other = Store::open(&bob.dir.join("warble.db"), &[7; 32]).unwrap();
+    other
+        .together(|| {
+            other.set("busy", &true)?;
+            bob.send(Cmd::Draft { chat: room, text: "hello".into(), re: None });
+            bob.hear("nothing can be saved", |e| matches!(e, Event::CantSave(true)).then_some(()));
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    bob.say(room, "hello");
+    bob.reads(room, "hello");
+    drop(other);
+    let mut bob = bob.again();
+    bob.until("the chat is there", |p| p.chats.contains_key(&room));
+    bob.reads(room, "hello");
+    assert_eq!(bob.chats[&room].draft, "");
 }
 
 /// A file never takes the space that the messages need. It waits, and comes by itself once there is enough.

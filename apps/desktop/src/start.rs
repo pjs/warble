@@ -308,6 +308,43 @@ fn say(text: &str) {
     rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_level(rfd::MessageLevel::Error).show();
 }
 
+/// What the person can do about a folder that can't be used, where that is known.
+fn trouble(dir: &Path) -> Option<String> {
+    // SQLite takes no longer ones, and wants to put more files next to the database.
+    const LONGEST: usize = 490;
+    if os::is_full(dir) {
+        let why = t!("There isn’t enough free space on this disk");
+        return Some(t!("Warble can’t open its data: {error}", error = why));
+    }
+    if !may_use(dir) {
+        return Some(t!(
+            "Warble can’t open its data. Check that it may read and write in {folder}, then open Warble again.",
+            folder = os::nice(dir)
+        ));
+    }
+    let path = dir.display().to_string();
+    (path.len() > LONGEST).then(|| {
+        let start: String = path.chars().take(60).collect();
+        t!(
+            "Warble can’t open its data, because the path to its folder is too long. Use a folder with a shorter path than {folder}",
+            folder = format!("{start}…")
+        )
+    })
+}
+
+/// Whether the system lets Warble read and write what is in its folder.
+fn may_use(dir: &Path) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    let refused = |r: std::io::Result<()>| r.is_err_and(|e| matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem));
+    let new = |dir: &Path| {
+        let file = dir.join("try.part");
+        std::fs::write(&file, "").and_then(|()| std::fs::remove_file(file))
+    };
+    let old = |name| std::fs::OpenOptions::new().read(true).write(true).open(dir.join(name)).map(drop);
+    let all = ["warble.db", "warble.db-wal", "warble.db-shm", os::secret::FILE];
+    !refused(new(dir)) && !refused(new(&dir.join("files"))) && !all.into_iter().any(|f| refused(old(f)))
+}
+
 /// Asks something that a yes or no answers.
 fn agrees(why: &str) -> bool {
     #[cfg(not(windows))]
@@ -388,15 +425,7 @@ fn unopened(dir: &Path, e: &warble_core::Fail) -> String {
             address = crate::view::settings::LATEST.trim_start_matches("https://")
         );
     }
-    if !os::update::may_write(dir) {
-        return t!(
-            "Warble can’t open its data. Check that it may write to {folder}, then open Warble again.",
-            folder = os::nice(dir)
-        );
-    }
-    let why =
-        if os::is_full(dir) { t!("There isn’t enough free space on this disk").to_string() } else { e.to_string() };
-    t!("Warble can’t open its data: {error}", error = why)
+    trouble(dir).unwrap_or_else(|| t!("Warble can’t open its data: {error}", error = e))
 }
 
 /// Gets the key of the database. When it is gone for good, nothing can open the old database, so it is put aside.
@@ -405,7 +434,7 @@ fn key(dir: &Path, args: &[String]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         Ok(k) => Some(k),
         Err(Fail::Shut(e)) => {
             log::error!("the password store doesn't open: {e}");
-            let why = if cfg!(target_os = "macos") {
+            let why = trouble(dir).unwrap_or_else(|| if cfg!(target_os = "macos") {
                 t!(
                     "Warble needs its key from the Keychain to open your messages. Open Warble again, enter your Mac’s password and choose Always Allow. Nothing is lost."
                 )
@@ -413,7 +442,7 @@ fn key(dir: &Path, args: &[String]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
                 t!(
                     "Warble can’t get its key from your system’s password store. Unlock the store, then open Warble again."
                 )
-            };
+            });
             stuck(dir, args, &why, false);
             None
         }
@@ -520,13 +549,18 @@ pub fn run(args: &[String]) -> i32 {
     #[cfg(target_os = "linux")]
     os::update::let_go_at_end();
     os::update::hooks(&dir);
+    if std::time::SystemTime::now() < std::time::UNIX_EPOCH {
+        say(&t!("This computer’s clock is set to a time before 1970. Set it right, then open Warble again."));
+        return 1;
+    }
     // Started by the system, it may stand in one of the system's own folders, and that is where windows for choosing
     // files would open. A folder that something stands in also can't be replaced on Windows.
     if let Some(home) = std::env::home_dir() {
         let _ = std::env::set_current_dir(home);
     }
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        say(&t!("Warble can’t use its folder {folder}: {error}", folder = dir.display(), error = e));
+        let other = || t!("Warble can’t use its folder {folder}: {error}", folder = dir.display(), error = e);
+        say(&trouble(&dir).unwrap_or_else(other));
         return 1;
     }
     #[cfg(unix)]
@@ -733,6 +767,33 @@ mod tests {
             assert!(dir.join("database.key").exists() && to.join("database.key").exists(), "both have the key");
             assert_eq!(std::fs::read_to_string(to.join("warble.db")).unwrap(), "warble.db");
             assert_eq!(std::fs::read_to_string(to.join("files/a")).unwrap(), "files/a");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folders_that_cannot_be_used() {
+        let dir = std::env::temp_dir().join(format!("warble-trouble-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::write(dir.join("warble.db"), "").unwrap();
+        assert_eq!(trouble(&dir), None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing is left of trying it");
+        let long = dir.join("long/".repeat(100));
+        assert!(trouble(&long).is_some_and(|t| t.contains("too long") && t.len() < 300));
+        #[cfg(unix)]
+        for (place, mode) in [("warble.db", 0o400), ("files", 0o500), ("", 0o500)] {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| std::fs::set_permissions(dir.join(place), std::fs::Permissions::from_mode(mode)).unwrap();
+            set(mode);
+            // Whoever is root may do everything.
+            let root =
+                std::fs::OpenOptions::new().write(true).open(dir.join("warble.db")).is_ok() && place == "warble.db";
+            if root {
+                set(0o700);
+                break;
+            }
+            assert!(trouble(&dir).is_some_and(|t| t.contains("read and write")), "{place}");
+            set(0o700);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

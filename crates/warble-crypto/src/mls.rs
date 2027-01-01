@@ -12,6 +12,7 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _, Size as _, VLBytes};
 use openmls::prelude::{
@@ -178,9 +179,11 @@ fn capabilities() -> Capabilities {
     )
 }
 
-/// Three months, and an hour before now. MLS wants one in every package, but [`ANY_TIME`] says why nobody checks it.
+/// Three months, and an hour before now. A computer whose clock lost the time may think that it is 1970, where there is no
+/// hour before. MLS wants one in every package, but [`ANY_TIME`] says why nobody checks it.
 fn lifetime() -> Lifetime {
-    Lifetime::new(60 * 60 * 24 * 84)
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    Lifetime::init(now.saturating_sub(60 * 60), now.saturating_add(60 * 60 * 24 * 84))
 }
 
 /// Nobody's clock decides who gets the keys. Someone whose clock is a few hours ahead of the one who lets them in could never
@@ -330,6 +333,10 @@ fn prints(by: &RandomState, state: &State) -> Prints {
 impl Group {
     /// Starts a group with only this device in it.
     pub fn create(me: &MemberKey, id: &[u8], fingerprint: Option<&Hash>) -> Result<Self> {
+        // OpenMLS ends the program there.
+        if SystemTime::now() < UNIX_EPOCH {
+            return Err(Error::Refused("the clock of this computer is before 1970"));
+        }
         let provider = Provider::new(State::new());
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(SUITE)

@@ -682,9 +682,9 @@ impl Node {
         self.treat_alike(old, new)?;
         if self.places[from].is_direct() && *old != self.me.id {
             // The chat with them goes on, and so does what was being written there.
-            if let Some((_, text, re)) = self.store.drafts()?.into_iter().find(|(c, ..)| c == old) {
-                self.store.set_draft(new, &text, re.as_ref())?;
-                self.store.set_draft(old, "", None)?;
+            if let Some((_, text, re)) = self.drafts()?.into_iter().find(|(c, ..)| c == old) {
+                self.set_draft(new, &text, re.as_ref())?;
+                self.set_draft(old, "", None)?;
             }
             self.tell(Event::Renewed { old: *old, new: *new });
             self.dirty.chats.insert(*from);

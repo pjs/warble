@@ -943,14 +943,28 @@ impl Live {
         let n = self.asked;
         self.away(
             move || os::choose(want),
-            move |l, a, c| {
+            move |l, a, (c, window)| {
                 if n == l.asked
                     && let Some(then) = l.picking.take()
                 {
+                    if !window {
+                        no_window(a, c.first());
+                    }
                     then(l, a, c);
                 }
             },
         );
+    }
+}
+
+/// This system has no window for choosing files. What is saved goes to `to`.
+fn no_window(a: &mut App, to: Option<&PathBuf>) {
+    if let Some(folder) = to.and_then(|p| p.parent()) {
+        let note = a.toast(t!("Saving to {folder}", folder = os::nice(folder)));
+        note.more = t!("This system has no window for choosing another place.");
+    } else {
+        let note = a.toast(t!("This system has no window for choosing files"));
+        (note.more, note.bad) = (t!("Install zenity, then try again."), true);
     }
 }
 

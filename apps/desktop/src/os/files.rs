@@ -18,8 +18,34 @@ pub enum Want {
     Save { name: String },
 }
 
-/// Lets someone choose. It waits for them, so it runs on a thread of its own.
-pub fn choose(w: Want) -> Chosen {
+/// Lets someone choose. It waits for them, so it runs on a thread of its own. Also says whether there was a window for
+/// it. Without one, a file to save goes to where downloads go.
+pub fn choose(w: Want) -> (Chosen, bool) {
+    #[cfg(target_os = "linux")]
+    if !has_window() {
+        log::warn!("there is neither a desktop portal nor zenity to choose files with");
+        return match w {
+            Want::Save { name } => (vec![free_name(&downloads(), &name)], false),
+            _ => (vec![], false),
+        };
+    }
+    (ask(w), true)
+}
+
+/// Whether something here shows a window for choosing files: the desktop's portal, or else zenity.
+#[cfg(target_os = "linux")]
+fn has_window() -> bool {
+    let portal = || {
+        let bus = zbus::blocking::Connection::session()?;
+        let (to, at) = ("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop");
+        let what = ("org.freedesktop.portal.FileChooser", "version");
+        bus.call_method(Some(to), at, Some("org.freedesktop.DBus.Properties"), "Get", &what)
+    };
+    let zenity = |p: std::ffi::OsString| std::env::split_paths(&p).any(|d| d.join("zenity").is_file());
+    std::env::var_os("PATH").is_some_and(zenity) || portal().is_ok()
+}
+
+fn ask(w: Want) -> Chosen {
     let d = rfd::FileDialog::new();
     #[cfg(windows)]
     let d = match above::window() {

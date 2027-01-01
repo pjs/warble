@@ -313,6 +313,10 @@ pub struct Node {
     read: Option<Instant>,
     /// Nothing can be saved here at the moment, and this is when to try again whether that is over.
     pub cant_save: Option<Instant>,
+    /// What is in the message boxes and couldn't be saved yet.
+    pub unkept: HashMap<Hash, (String, Option<Hash>)>,
+    /// Which file the database is.
+    db: Option<FileMark>,
     /// The file of the database is damaged.
     broken: bool,
     /// When something may have to appear that waits for its time.
@@ -690,6 +694,7 @@ impl Node {
             stale: None,
             read: None,
             cant_save: None,
+            unkept: HashMap::new(),
             db: None,
             broken: false,
             counted: Default::default(),
@@ -881,6 +886,38 @@ impl Node {
         self.db.is_none() || mark_of(&self.dir) == self.db
     }
 
+    /// What is in the message boxes, also where it couldn't be saved yet.
+    pub fn drafts(&self) -> Res<Vec<(Hash, String, Option<Hash>)>> {
+        let mut all = self.store.drafts()?;
+        all.retain(|(c, ..)| !self.unkept.contains_key(c));
+        all.extend(self.unkept.iter().map(|(c, (text, re))| (*c, text.clone(), *re)));
+        Ok(all)
+    }
+
+    /// Puts something into a message box or empties it. What couldn't be saved there before doesn't count any more.
+    pub fn set_draft(&mut self, chat: &Hash, text: &str, re: Option<&Hash>) -> Res {
+        self.store.set_draft(chat, text, re)?;
+        self.unkept.remove(chat);
+        Ok(())
+    }
+
+    /// Saves what is in the message boxes. That also holds what couldn't be sent, and the boxes don't say it a second
+    /// time, so what fails is tried again once there is space.
+    pub fn keep_drafts(&mut self) {
+        let store = &self.store;
+        self.unkept.retain(|chat, (text, re)| match store.set_draft(chat, text, re.as_ref()) {
+            Ok(()) => false,
+            Err(e) => {
+                warn!("what is in a message box isn't kept yet: {e}");
+                true
+            }
+        });
+        // With every letter comes another one, which isn't to put off the next look.
+        if !self.unkept.is_empty() && self.cant_save.is_none() {
+            self.not_saved();
+        }
+    }
+
     /// Looks whether things can be saved again.
     fn saves_tick(&mut self) {
         if self.cant_save.is_none_or(|t| t > Instant::now()) {
@@ -894,6 +931,7 @@ impl Node {
         if there {
             self.cant_save = None;
             self.tell(Event::CantSave(false));
+            self.keep_drafts();
             self.look_for_files_anew();
         } else {
             self.cant_save = Some(Instant::now() + SAVES);
@@ -941,6 +979,7 @@ impl Node {
         self.stop_turning();
         if !self.moved_on && !matches!(self.end, Some(End::Out)) {
             self.tell_marks(|_| true);
+            self.keep_drafts();
         }
         if matches!(self.end, Some(End::Stop)) {
             self.note_seen();

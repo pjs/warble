@@ -613,9 +613,9 @@ impl Node {
     /// Whether this person is themselves in a given side of the call in a room, going by the voice others can see.
     fn in_side(&self, room: &Hash, who: &Hash, side: &str) -> bool {
         let side = clean(side, 32);
-        self.voices(room).iter().any(|(d, v)| {
-            self.known.get(d).map(|k| k.person).as_ref() == Some(who) && clean(&v.side, 32) == side
-        })
+        self.voices(room)
+            .iter()
+            .any(|(d, v)| self.known.get(d).map(|k| k.person).as_ref() == Some(who) && clean(&v.side, 32) == side)
     }
 
     pub fn on_renamed(&mut self, room: &Hash, by: &Hash, side: &str, name: &str, by_me: bool) -> Res {

@@ -168,7 +168,7 @@ impl Node {
 
     /// Puts what still waits for that back where it was written, before whatever is there by now.
     pub fn keep_unsent(&mut self) -> Res {
-        let mut drafts = self.store.drafts()?;
+        let mut drafts = self.drafts()?;
         for (_, c) in std::mem::take(&mut self.unsent).into_iter().rev() {
             let Cmd::Say { chat, text, .. } = c else { continue };
             if !drafts.iter().any(|(c, ..)| *c == chat) {
@@ -177,7 +177,7 @@ impl Node {
             let (_, was, re) = drafts.iter_mut().find(|(c, ..)| *c == chat).expect("it is there now");
             let parts = [text.trim(), was.trim()];
             *was = parts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
-            self.store.set_draft(&chat, was, re.as_ref())?;
+            self.set_draft(&chat, was, re.as_ref())?;
         }
         Ok(())
     }
@@ -207,7 +207,7 @@ impl Node {
             let start: String = text.lines().take(8).collect::<Vec<_>>().join("\n").chars().take(600).collect();
             text = format!("{start}…");
         }
-        self.store.set_draft(chat, "", None)?;
+        self.set_draft(chat, "", None)?;
         if files.is_empty() {
             return self.send_message(&room, text, re, long.into_iter().collect(), post).map(|_| ());
         }
@@ -1095,7 +1095,7 @@ impl Node {
                 v.msgs[i - 1].wait = None;
             }
         }
-        if let Some((_, text, re)) = self.store.drafts()?.into_iter().find(|(c, ..)| *c == id) {
+        if let Some((_, text, re)) = self.drafts()?.into_iter().find(|(c, ..)| *c == id) {
             // What it answers may have been deleted while Warble wasn't running.
             let there = |h: &Hash| {
                 let op = |r| self.store.op(self.places[r].room.n, h).ok().flatten();

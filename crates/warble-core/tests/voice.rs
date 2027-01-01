@@ -456,7 +456,9 @@ fn only_someone_in_a_side_may_rename_it() {
 
     // Bob, who is in the side, renames it. Alice moves with him and is told who did it.
     bob.send(Cmd::RenameSide { room, side: "Private".into(), name: "Studio".into() });
-    alice.hear("she learns the side was renamed", |e| matches!(e, Event::Moved { by, side } if *by == b && side == "Studio").then_some(()));
+    alice.hear("she learns the side was renamed", |e| {
+        matches!(e, Event::Moved { by, side } if *by == b && side == "Studio").then_some(())
+    });
     for p in [&mut alice, &mut bob, &mut carol] {
         in_voice(p, room, "Studio", &[a, b]);
     }
