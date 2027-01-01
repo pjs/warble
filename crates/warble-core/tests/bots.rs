@@ -623,6 +623,33 @@ fn a_device_becomes_a_bot_after_all() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The machine takes a while to start as the bot. Its owner takes another address because a device of theirs is gone, but
+/// only once the bot has come, as it knows no other way to them.
+#[test]
+fn a_device_takes_a_while_to_become_a_bot() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let mut tower = link(&mut alice, "Tower");
+    helper(tower.core.dir());
+    tower.until("the room is there", |p| p.rooms.contains_key(&room));
+    alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
+    let code = alice.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    tower.send(Cmd::RunBot(code));
+    alice.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    alice.send(Cmd::Bots(Do::Allow(true)));
+    alice.until("the device is gone", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 1));
+    let (name, off) = tower.off();
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    let mut tower = Pc::at(&name, off);
+    tower.until("it is the bot", |p| p.me.as_ref().is_some_and(|m| m.name == "Helper"));
+    let bot = tower.id();
+    alice.until("it is online", |p| p.people.get(&bot).is_some_and(|b| b.online));
+}
+
 /// A bot's machine may be the reason for a new identity, so nobody goes there with the old keys afterwards.
 #[test]
 fn a_reset_stays_away_from_bots() {

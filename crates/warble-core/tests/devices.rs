@@ -22,6 +22,42 @@ fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+/// A new laptop is turned off in the moment it is signed in, while a lost tablet makes the PC take another address. They
+/// find each other all the same once the laptop is back.
+#[test]
+fn a_laptop_comes_late_for_the_first_time() {
+    common::log();
+    let mut ann = Pc::person("Ann");
+    let tablet = link(&mut ann, "Tablet");
+    let gone = tablet.me.as_ref().unwrap().device;
+    let phone = link(&mut ann, "Phone");
+    let mut laptop = Pc::new("Laptop");
+    laptop.until("nobody is here", |p| p.fresh);
+    ann.send(Cmd::LinkOther);
+    let words = ann.hear("a code", |e| match e {
+        Event::Linking(Linking::Code { words, .. }) => Some(words.join(" ")),
+        _ => None,
+    });
+    laptop.send(Cmd::LinkHere(words));
+    let digits = laptop.hear("six digits", |e| match e {
+        Event::Linking(Linking::Show(d)) => Some(d.clone()),
+        _ => None,
+    });
+    ann.hear("the laptop is there", |e| matches!(e, Event::Linking(Linking::Digits)).then_some(()));
+    ann.send(Cmd::RemoveDevice(gone));
+    ann.send(Cmd::LinkDigits(digits));
+    laptop.until("it is signed in", |p| p.me.is_some());
+    let (name, off) = laptop.off();
+    pause(14_000);
+    let _phone = phone.off();
+    let mut laptop = Pc::at(&name, off);
+    let here = |p: &Pc, name: &str| {
+        p.me.as_ref().is_some_and(|m| m.devices.iter().any(|d| d.name == format!("{name}'s PC") && d.online))
+    };
+    ann.until("the laptop is online", |p| here(p, "Laptop"));
+    laptop.until("the PC is online", |p| here(p, "Ann"));
+}
+
 /// Ann with a PC and a laptop, and Ben, in a room.
 fn ann_and_ben() -> (Pc, Pc, Pc, Hash) {
     common::log();

@@ -119,6 +119,8 @@ pub const STRANGE: &str = "strange to";
 pub const TRACED: &str = "gave trace";
 /// A device that was taken off loses sight of this one after this long, even if no other device has heard of it.
 const HEARD_BY: i64 = 86_400_000;
+/// A new device or bot has this long to come for the first time before the address it was told changes.
+const FIRST_VISIT: i64 = 60_000;
 /// A new device needs the trace of the one before for so long at least, as its rooms may not all be here at once.
 const FIRST_DAY: i64 = DAY;
 /// The requests to come in that were answered with a no.
@@ -2158,8 +2160,19 @@ impl Node {
         if off.is_empty() || self.leaves.is_some() || self.calls.room().is_some() || self.secrets().is_err() {
             return Ok(());
         }
+        // Whoever was just told of this address knows no other way here, and this device doesn't know where they are.
+        let waits =
+            |(d, at): (Hash, i64)| (0..FIRST_VISIT).contains(&(clock() - at)) && !self.is_off(&d) && !self.has_come(&d);
+        if on.iter().copied().chain(self.new_bots()).any(waits) {
+            return Ok(());
+        }
         self.new_address()?;
         Ok(self.store.set(TRACED, &on)?)
+    }
+
+    /// Whether a device has been here since the start, for long enough to say where it is. This one finds it again then.
+    fn has_come(&self, d: &Hash) -> bool {
+        self.heard.get(d).is_some_and(|h| h.here != Here::default())
     }
 
     /// There is more to look for, so the next time comes at once.

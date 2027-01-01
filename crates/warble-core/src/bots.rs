@@ -275,6 +275,11 @@ impl Node {
         self.keeps.all("bot/").filter_map(|(_, b)| warble_crypto::unpack_open(b).ok()).collect()
     }
 
+    /// The bots on other machines, and since when they belong to this person.
+    pub fn new_bots(&self) -> impl Iterator<Item = (Hash, i64)> {
+        self.records().into_iter().filter(|r| r.folder.is_none()).map(|r| (r.device.what.id(), r.card.what.made))
+    }
+
     fn record(&self, id: &str) -> Option<Record> {
         self.records().into_iter().find(|r| r.id(&self.me.device) == id)
     }
