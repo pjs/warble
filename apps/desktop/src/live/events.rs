@@ -1127,7 +1127,7 @@ impl Live {
             os::News::Buttons(b) => a.buttons = b,
             #[cfg(target_os = "macos")]
             os::News::Nearby(yes) => a.lan_blocked = !yes,
-            #[cfg(target_os = "macos")]
+            #[cfg(not(windows))]
             os::News::Notes(yes) => a.notes_blocked = !yes,
             os::News::Notice(new) => {
                 let (text, icon) = match new {

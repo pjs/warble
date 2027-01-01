@@ -126,8 +126,8 @@ pub enum News {
     Pressed(String),
     /// Warble's talk command was run: on, off, or the other way around.
     Talk(Option<bool>),
-    /// The system shows Warble's notifications, or not. Only a Mac says so.
-    #[cfg(target_os = "macos")]
+    /// The system shows Warble's notifications, or not. Windows doesn't say so.
+    #[cfg(not(windows))]
     Notes(bool),
     /// The system lets Warble look for friends on the local network, or not. Only a Mac asks before that.
     #[cfg(target_os = "macos")]

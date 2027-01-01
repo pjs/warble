@@ -174,6 +174,7 @@ pub const ALL: &[&str] = &[
     "helper",
     "slook",
     "snotif",
+    "nonotes",
     "sgeneral",
     "stale",
     "updcome",
@@ -956,6 +957,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "sshare" => settings(a, "share"),
         "skeys" => settings(a, "keys"),
         "snotif" => settings(a, "notify"),
+        "nonotes" => {
+            (a.os, a.notes_blocked) = (Os::Linux, true);
+            settings(a, "notify");
+        }
         "schats" => settings(a, "chats"),
         "sconn" => settings(a, "connection"),
         "lanblocked" => {
