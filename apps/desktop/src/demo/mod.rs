@@ -5,6 +5,7 @@
 
 pub mod boards;
 pub mod pace;
+pub mod smooth;
 #[cfg(test)]
 mod tests;
 pub mod tiles;

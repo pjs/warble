@@ -504,7 +504,8 @@ impl App {
         let shown = self.shown;
         let Some(c) = self.chats.get_mut(chat) else { return false };
         if shown < c.msgs.len() {
-            self.shown += SHOWN;
+            // Only a few at a time, as all of them would take longer than one picture stays on the screen.
+            self.shown += 24;
             return true;
         } else if c.more && !std::mem::replace(&mut c.asked, true) {
             self.send(Cmd::Older(chat.clone()));

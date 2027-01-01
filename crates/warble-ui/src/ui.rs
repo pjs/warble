@@ -64,6 +64,9 @@ struct Pressed {
 /// A place in the text of the page: which paragraph, and where in it.
 type Spot = (u64, usize, usize);
 
+/// How many seconds something turns as smoothly as the screen can show it.
+const LONG: f64 = 20.0;
+
 /// The elements around a place, from the inside out, and which child of each leads there.
 type Trail = Vec<(u64, usize)>;
 
@@ -105,7 +108,17 @@ pub struct Ui<S> {
     pub weak: bool,
     /// Nobody can see it at the moment, so what moves on and on can stand still.
     pub still: bool,
+    /// Something reads the whole screen, so nothing may be left out because it is far away.
+    pub(crate) read: std::cell::Cell<bool>,
+    /// When to look for what is far away now.
+    tidy: f64,
     turned: f64,
+    /// Since when something in it moves on and on.
+    turns: f64,
+    /// When lists that glide were moved last, and how long the screen shows each picture.
+    glided: f64,
+    glides: bool,
+    pub period: f64,
     /// When a moving picture shows its next frame.
     pub(crate) next: std::cell::Cell<f64>,
     /// Text dragged along with the pointer.
@@ -157,7 +170,13 @@ impl<S> Ui<S> {
             name: "main".into(),
             weak: false,
             still: false,
+            read: std::cell::Cell::new(false),
+            tidy: f64::INFINITY,
             turned: 0.0,
+            turns: 0.0,
+            glided: 0.0,
+            glides: false,
+            period: 1.0 / 60.0,
             next: std::cell::Cell::new(f64::INFINITY),
             carried: None,
             want_focus: None,
@@ -187,6 +206,7 @@ impl<S> Ui<S> {
         self.stale = false;
         self.dirty = true;
         self.laid = None;
+        self.tidy = now + 0.2;
         let lost = self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus()));
         if lost {
             self.focus = None;
@@ -367,11 +387,14 @@ impl<S> Ui<S> {
 
     /// Brings the screen up to the present. Call before drawing.
     pub fn frame(&mut self, now: f64) {
-        let gliding = self.glide();
+        let gliding = self.glide(now);
         if self.dirty || self.tree.moving || gliding || self.tree.turning && !self.tree.turn(now) {
             self.settle(now);
         }
         if self.tree.turning {
+            if now - self.turned > 1.0 {
+                self.turns = now;
+            }
             self.turned = now;
         }
         self.watch_tip(now);
@@ -418,10 +441,66 @@ impl<S> Ui<S> {
                 gone.push((i, above));
             }
         }
+        let near = self.near(now);
+        for (i, on) in &near {
+            let cx = Cx { value: f32::from(u8::from(*on)), ..self.cx(now) };
+            self.tell(*i, On::Near, cx, state);
+        }
         for (i, above) in &gone {
             self.tell(*i, On::Above, Cx { value: f32::from(u8::from(*above)), ..self.cx(now) }, state);
         }
-        !(changed.is_empty() && moved.is_empty() && gone.is_empty())
+        self.stale
+    }
+
+    /// What of the long lists got close to what can be seen, or far away from it. As the screen has to be described again
+    /// for it, that is only looked into when something is about to come into sight, and once after everything came to rest.
+    fn near(&mut self, now: f64) -> Vec<(usize, bool)> {
+        let nodes = &self.tree.nodes;
+        let all: Vec<usize> =
+            (0..nodes.len()).filter(|i| nodes[*i].seen && nodes[*i].handler(On::Near).is_some()).collect();
+        let mut at = (NONE, (0.0, 0.0), 1.0);
+        let mut away = Vec::with_capacity(all.len());
+        for i in &all {
+            let n = &nodes[*i];
+            if at.0 != n.parent {
+                let Some(l) = self.list_of(n) else { return vec![] };
+                let k = self.tree.keep.get(&l.id);
+                // The boxes may still stand where they were before the last bit of scrolling, and the next one is close.
+                let since = k.map_or(0.0, |k| k.scroll.1 - k.placed);
+                let soon = k.and_then(|k| Some((k.goal? - k.scroll.1) * 0.7)).unwrap_or(0.0);
+                let (top, bottom) = (l.rect.y + since, l.rect.bottom() + since);
+                at = (n.parent, (top + soon.min(0.0), bottom + soon.max(0.0)), l.rect.h.max(1.0));
+            }
+            let (_, (top, bottom), h) = at;
+            away.push((top - n.rect.bottom()).max(n.rect.y - bottom).max(0.0) / h);
+        }
+        let whole = self.read.get();
+        let far = |i: usize| nodes[i].far;
+        let comes = all.iter().zip(&away).any(|(i, d)| far(*i) && (whole || *d < 0.7));
+        if !comes && now < self.tidy {
+            return vec![];
+        }
+        self.tidy = f64::INFINITY;
+        let busy = |i: usize| {
+            let id = nodes[i].id;
+            let inside = |id: u64| self.tree.index(id).is_some_and(|k| k == i || self.is_in(k, i));
+            self.focus.is_some_and(inside)
+                || self.hover.contains(&id)
+                || self.pressed.as_ref().is_some_and(|p| p.path.contains(&id))
+        };
+        let picks = self.pick.is_some();
+        let mut out = vec![];
+        for (i, d) in all.into_iter().zip(away) {
+            if far(i) && (whole || d < 1.5) {
+                out.push((i, true));
+            } else if !far(i) && d > 2.0 && !whole && !picks && !busy(i) {
+                out.push((i, false));
+            }
+        }
+        if !comes && out.len() < 8 {
+            return vec![];
+        }
+        out
     }
 
     /// The list that an element scrolls with.
@@ -452,10 +531,17 @@ impl<S> Ui<S> {
         let tip = self.rest.filter(|_| self.tip.is_none()).map(|(_, since)| since + 0.38);
         let edit = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref());
         let caret = edit.filter(|_| self.awake).and_then(|e| e.blinks(now).1);
-        // What turns for as long as it takes may turn for hours, and every frame of it is work.
-        let turn = self.tree.turning.then_some(self.turned + if self.weak { 0.1 } else { 0.03 });
+        // What turns for as long as it takes may turn for hours, and every frame of it is work. So it only gets every
+        // picture of the screen for a while.
+        let wait = match self.weak {
+            true => 0.1,
+            false if self.awake && now - self.turns < LONG => 0.0,
+            false => 0.03,
+        };
+        let turn = self.tree.turning.then_some(self.turned + wait);
         let on = turn.into_iter().chain([self.next.get()]).filter(|_| !self.still);
-        let next = tip.into_iter().chain(caret).chain(on).fold(f64::INFINITY, f64::min);
+        let tidy = Some(self.tidy).filter(|t| t.is_finite());
+        let next = tip.into_iter().chain(caret).chain(on).chain(tidy).fold(f64::INFINITY, f64::min);
         next.is_finite().then_some(next)
     }
 
@@ -871,8 +957,14 @@ impl<S> Ui<S> {
         }
     }
 
-    fn glide(&mut self) -> bool {
+    /// Moves lists on that are on their way. In each 60th of a second they get 28 % closer, however many pictures the
+    /// screen shows in that time.
+    fn glide(&mut self, now: f64) -> bool {
         let mut any = false;
+        let by = now - std::mem::replace(&mut self.glided, now);
+        // The first picture shows the start of the way.
+        let by = if self.glides { by.clamp(0.0, 0.1) } else { self.period };
+        let part = 1.0 - 0.72f32.powf((by * 60.0) as f32);
         for k in self.tree.keep.values_mut() {
             if let Some(goal) = k.goal {
                 let left = goal - k.scroll.1;
@@ -880,11 +972,12 @@ impl<S> Ui<S> {
                     k.scroll.1 = goal;
                     k.goal = None;
                 } else {
-                    k.scroll.1 += left * 0.28;
+                    k.scroll.1 += left * part;
                 }
                 any = true;
             }
         }
+        self.glides = any;
         any
     }
 

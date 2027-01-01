@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Theme, Window, WindowAttributes, WindowId, WindowLevel};
 
+use crate::clock::Clock;
 use crate::color::Color;
 use crate::css::Sheet;
 use crate::cx::{Ask, Cx, Edge, Key, Mods, Press};
@@ -359,6 +360,11 @@ struct Pane<P> {
     veiled: Option<f64>,
     /// Since when it waits to be drawn.
     waits: Option<Instant>,
+    clock: Clock,
+    /// When it is drawn next, if that can't be at once.
+    later: Option<f64>,
+    /// When it was drawn last.
+    drew: Instant,
     #[cfg(target_os = "macos")]
     blur: Option<Blur>,
 }
@@ -373,6 +379,11 @@ impl<P> Pane<P> {
         self.waits.get_or_insert_with(Instant::now);
         self.window.request_redraw();
     }
+}
+
+/// How many pictures the screen shows that the window is on, in a thousand seconds.
+fn rate(w: &Window) -> Option<u32> {
+    w.current_monitor().or_else(|| w.primary_monitor())?.refresh_rate_millihertz()
 }
 
 /// Where the `n`th window goes that takes this much room, on a screen of this size. Once the screen is full, they start over
@@ -704,7 +715,38 @@ impl Ahead {
     }
 }
 
+/// What one picture took, in milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Took {
+    /// When the work on it began, in seconds, and the time that it shows.
+    pub began: f64,
+    pub shows: f64,
+    /// The work of the processor, from what came in to the handing over.
+    pub work: f64,
+    /// How long the screen wasn't ready to take it.
+    pub wait: f64,
+}
+
+/// Drives the first window in place of a person, and notes what every picture took.
+pub trait Probe<P> {
+    /// What happens before the next picture, or nothing once it's done.
+    fn before(&mut self, program: &mut P, ui: &mut Ui<P>, now: f64, rate: f64) -> Option<Vec<Event>>;
+    fn after(&mut self, took: Took);
+    /// The graphics card has finished a picture, so many milliseconds after the work on it began.
+    fn done(&mut self, after: f64);
+    /// Whether to go on without waiting for the screen.
+    fn free(&self) -> bool;
+}
+
+/// A probe, and the pictures that the graphics card has finished since the last look.
+struct Probing<P> {
+    by: Box<dyn Probe<P>>,
+    done: Arc<Mutex<Vec<f64>>>,
+    over: bool,
+}
+
 struct Runner<P: Program> {
+    probe: Option<Probing<P>>,
     program: P,
     sheet: Rc<Sheet>,
     text: Rc<RefCell<Text>>,
@@ -749,8 +791,19 @@ struct Runner<P: Program> {
 pub fn run<P: Program>(
     sheet: Rc<Sheet>,
     about: About,
+    ahead: Ahead,
+    make: impl FnOnce(Waker<P::Wake>) -> P,
+) -> Result<P, String> {
+    run_with(sheet, about, ahead, make, None)
+}
+
+/// The same with someone who drives it and watches, for measuring.
+pub fn run_with<P: Program>(
+    sheet: Rc<Sheet>,
+    about: About,
     mut ahead: Ahead,
     make: impl FnOnce(Waker<P::Wake>) -> P,
+    probe: Option<Box<dyn Probe<P>>>,
 ) -> Result<P, String> {
     let mut builder = EventLoop::<Signal<P::Wake>>::with_user_event();
     #[cfg(target_os = "macos")]
@@ -772,6 +825,7 @@ pub fn run<P: Program>(
         winit::window::Icon::from_rgba(i.into_raw(), w, h).ok()
     });
     let mut runner = Runner {
+        probe: probe.map(|by| Probing { by, done: Arc::default(), over: false }),
         program: make(Waker(proxy.clone())),
         sheet,
         text: Rc::new(RefCell::new(Text::new(ahead.fonts.is_none()))),
@@ -1382,7 +1436,11 @@ impl<P: Program> Runner<P> {
             color_space: Default::default(),
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: if self.probe.as_ref().is_some_and(|p| p.by.free()) {
+                wgpu::PresentMode::AutoNoVsync
+            } else {
+                wgpu::PresentMode::AutoVsync
+            },
             desired_maximum_frame_latency: 2,
             alpha_mode: alpha.unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: if plain == format { vec![] } else { vec![plain] },
@@ -1513,6 +1571,8 @@ impl<P: Program> Runner<P> {
         let mut ui = Ui::new(self.sheet.clone(), self.text.clone());
         ui.name = name.into();
         ui.weak = self.gpu.as_ref().is_some_and(Gpu::is_weak);
+        let mut clock = Clock::default();
+        clock.screen(rate(&window));
         let pane = Pane {
             surface,
             refused: 0,
@@ -1554,6 +1614,9 @@ impl<P: Program> Runner<P> {
             #[cfg(windows)]
             veiled: None,
             waits: None,
+            clock,
+            later: None,
+            drew: Instant::now(),
             #[cfg(target_os = "macos")]
             blur,
             window,
@@ -1750,6 +1813,7 @@ impl<P: Program> Runner<P> {
                 continue;
             }
             p.rests = None;
+            p.clock.screen(rate(&p.window));
             let k = p.window.scale_factor();
             let size: LogicalSize<f32> = p.window.inner_size().to_logical(k);
             // Windows moves a minimized window far away and makes it tiny.
@@ -1848,11 +1912,15 @@ impl<P: Program> Runner<P> {
     }
 
     fn draw(&mut self, name: &str) {
-        let now = self.now();
+        let mut now = self.now();
         let zoom = self.program.zoom();
         if let Some(p) = self.panes.get_mut(name) {
-            p.waits = None;
+            (p.waits, p.later, p.drew) = (None, None, Instant::now());
+            now = p.clock.tick(now);
+            p.ui.period = p.clock.period();
         }
+        let (began, began_at) = (Instant::now(), self.now());
+        let probing = self.probe_before(name, now);
         if self.gpu.as_ref().is_some_and(Gpu::is_lost) {
             self.lose();
             return;
@@ -1910,14 +1978,20 @@ impl<P: Program> Runner<P> {
             level_buttons(&p.window, f64::from((r.y + r.h / 2.0) * zoom));
         }
         use wgpu::CurrentSurfaceTexture as Got;
-        let frame = match on.get_current_texture() {
+        let asked = Instant::now();
+        let got = on.get_current_texture();
+        let wait = asked.elapsed();
+        let frame = match got {
             Got::Success(f) | Got::Suboptimal(f) => f,
             Got::Outdated => {
                 on.configure(&gpu.device, config);
                 p.draw_soon();
                 return;
             }
-            Got::Timeout | Got::Occluded => return,
+            Got::Timeout | Got::Occluded => {
+                p.later = Some(now + 0.016);
+                return;
+            }
             bad @ (Got::Lost | Got::Validation) => {
                 p.refused += 1;
                 if p.refused > 3 || gpu.is_lost() {
@@ -1936,7 +2010,20 @@ impl<P: Program> Runner<P> {
         let back = if p.spec.sees_through() { Color::CLEAR } else { self.program.back(name) };
         gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back);
         p.window.pre_present_notify();
+        if let Some(done) = self.probe.as_ref().filter(|_| probing).map(|p| p.done.clone()) {
+            gpu.queue.on_submitted_work_done(move || {
+                if let Ok(mut d) = done.lock() {
+                    d.push(began.elapsed().as_secs_f64() * 1000.0);
+                }
+            });
+        }
         gpu.queue.present(frame);
+        if let Some(probe) = self.probe.as_mut().filter(|_| probing) {
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            let (all, wait) = (ms(began.elapsed()), ms(wait));
+            probe.by.after(Took { began: began_at, shows: now, work: all - wait, wait });
+        }
         if self.begins {
             log::info!("the first window is there after {} ms", self.ahead.since.elapsed().as_millis());
         }
@@ -1992,6 +2079,51 @@ impl<P: Program> Runner<P> {
             if let Ok(h) = p.window.window_handle() {
                 self.program.holes(name, h.as_raw(), &holes, scale);
             }
+        }
+        self.follow(name, now);
+    }
+
+    /// Lets the probe do what it does before a picture of the first window. Tells whether it's at work.
+    fn probe_before(&mut self, name: &str, now: f64) -> bool {
+        let first = self.program.windows().first().is_some_and(|(n, _)| n == name);
+        let Some(mut probe) = self.probe.take_if(|p| first && !p.over) else { return false };
+        let mut events = None;
+        if let Some(p) = self.panes.get_mut(name).filter(|p| p.shown) {
+            for d in probe.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default() {
+                probe.by.done(d);
+            }
+            events = probe.by.before(&mut self.program, &mut p.ui, now, 1.0 / p.clock.period());
+            probe.over = events.is_none();
+        }
+        let on = events.is_some();
+        self.probe = Some(probe);
+        for e in events.into_iter().flatten() {
+            self.input(name, e);
+        }
+        on
+    }
+
+    /// Asks for the next picture at once if something still moves. Handing one over waits until the screen takes it, so this
+    /// goes at the rate of the screen, whatever that is. A timer would come too late for the fast ones.
+    fn follow(&mut self, name: &str, now: f64) {
+        if self.probe.as_ref().is_some_and(|p| !p.over)
+            && let Some(p) = self.panes.get_mut(name)
+        {
+            return p.draw_soon();
+        }
+        let real = self.now();
+        let others = self.panes.iter().filter(|(n, p)| *n != name && p.in_sight());
+        let fastest = others.map(|(_, p)| p.clock.period()).fold(f64::INFINITY, f64::min);
+        let Some(p) = self.panes.get_mut(name) else { return };
+        if !p.in_sight() || p.ui.due(now).is_none_or(|d| d > now) {
+            return;
+        }
+        // Waiting for a slow screen would hold up the windows on a fast one.
+        let at = if fastest < p.clock.period() * 0.95 { p.clock.free() } else { p.clock.next() };
+        if at <= real {
+            p.draw_soon();
+        } else {
+            p.later = Some(at);
         }
     }
 
@@ -2278,7 +2410,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         let now = self.now();
         self.program.at(now);
         for p in self.panes.values_mut() {
-            if p.in_sight() && p.ui.due(now).is_some_and(|d| d <= now) {
+            if p.in_sight() && p.later.is_none_or(|t| t <= now) && p.ui.due(now).is_some_and(|d| d <= now) {
                 p.draw_soon();
             }
         }
@@ -2334,11 +2466,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         let scale = p.window.scale_factor() * f64::from(zoom);
         match e {
             WindowEvent::RedrawRequested => {
+                let before = p.drew;
                 self.draw(&name);
                 self.asks(&name);
-                // Windows asks for the topmost window first, every time. With a video in it that takes long to draw, the
-                // others would never get their turn.
-                let late = |p: &Pane<P>| p.waits.is_some_and(|t| t.elapsed() > LATE);
+                // Windows asks for the topmost window first, every time. While something moves in it, the others would
+                // never get their turn. So whoever has waited since before its last picture comes right after it.
+                let late = |p: &Pane<P>| p.waits.is_some_and(|t| t < before || t.elapsed() > LATE);
                 let other = self.panes.iter().filter(|(_, p)| late(p)).min_by_key(|(_, p)| p.waits);
                 if let Some(name) = other.map(|(n, _)| n.clone()) {
                     self.draw(&name);
@@ -2379,6 +2512,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     self.program.seen(&name, true);
                 }
                 p.ui.awake = on;
+                p.clock.screen(rate(&p.window));
                 p.ui.still &= !on;
                 p.caret = None;
                 if !on {
@@ -2563,6 +2697,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         if self.again.is_some_and(|t| t <= now) {
             self.reopen();
         }
+        if self.probe.as_ref().is_some_and(|p| p.over) {
+            events.exit();
+        }
         let first = self.program.windows().first().map(|(n, _)| n.clone());
         if let Some(name) = first.filter(|_| !c.asks.is_empty())
             && let Some(p) = self.panes.get_mut(&name)
@@ -2578,11 +2715,16 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.ui.still = p.in_sight() && !p.spec.top && p.ui.goes_on() && is_behind(&p.window);
             }
         }
-        let frames = self
-            .panes
-            .values()
-            .filter(|p| p.in_sight())
-            .filter_map(|p| p.ui.due(now).map(|d| if d <= now { now + 0.004 } else { d }));
+        let frames = self.panes.values().filter(|p| p.in_sight()).filter_map(|p| {
+            let due = p.ui.due(now)?;
+            Some(match p.later {
+                _ if due > now => due,
+                // The system was asked to have it drawn already. This is only in case it forgets.
+                _ if p.waits.is_some() => now + 0.1,
+                Some(t) => t.max(now),
+                None => now + 0.004,
+            })
+        });
         let waits = self.waits.as_ref().map(|w| w.until);
         let next = frames.chain(self.due).chain(self.again).chain(waits).fold(f64::INFINITY, f64::min).min(rests);
         #[cfg(windows)]

@@ -588,6 +588,36 @@ pub fn message(m: &Msg, called: &Called, first: bool, last: bool) -> Option<El<A
     let gone = a.is_closed(chat);
     let re = m.re.as_ref().and_then(|r| conv.msg(r));
     let to_me = !me && (called.is_me(&m.text) || re.is_some_and(|r| &*r.who == ME));
+    let (c, id, of) = (chat.clone(), m.id.clone(), m.id.clone());
+    let outer = Element::new("article", "m")
+        .key(m.id.clone())
+        .attr("id", format!("m-{}", m.id))
+        .attr("data-hold", "")
+        .attr("tabindex", "0")
+        .attr("data-roam", "")
+        .cls_if(first, "first")
+        .cls_if(to_me, "men")
+        .cls_if(a.hit.as_ref().is_some_and(|(h, _)| *h == m.id), "hit")
+        .cls_if(re.is_some(), "hasrp")
+        .cls_if(a.hover.as_ref() == Some(&m.id), "hov")
+        .menu(move |a, cx| {
+            let Some(m) = a.chat(&c).and_then(|x| x.msg(&id)).cloned() else { return };
+            let items = message_menu(a, &m, &c);
+            a.items(cx, items, Open::default());
+        })
+        .on(On::Near, move |a, c| {
+            if c.value > 0.0 {
+                a.away.remove(&of);
+            } else {
+                a.away.insert(of.clone(), c.rect.h);
+            }
+        });
+    // All that counts of one that is far away is the room it takes, and how it stands to the next one.
+    let wanted = a.hit.as_ref().is_some_and(|(h, _)| *h == m.id) || conv.edit.as_ref().is_some_and(|(i, _)| *i == m.id);
+    if let Some(h) = a.away.get(&m.id).filter(|_| !wanted) {
+        let marks = (!m.reactions.is_empty()).then(|| div("rx").css("display:none"));
+        return Some(outer.far().css(format!("height:{h}px")).kid(marks));
+    }
     let name = |u: &str| room.as_ref().map_or_else(|| a.name(u), |r| a.name_in(u, r));
     let editing = conv.edit.as_ref().filter(|(i, _)| *i == m.id).map(|(_, t)| t);
     let person = |u: &Id| {
@@ -749,29 +779,7 @@ pub fn message(m: &Msg, called: &Called, first: bool, last: bool) -> Option<El<A
             }))
     });
 
-    let (c, id) = (chat.clone(), m.id.clone());
-    Some(
-        Element::new("article", "m")
-            .key(m.id.clone())
-            .attr("id", format!("m-{}", m.id))
-            .label(spoken(a, m, name(&m.who), re.map(|r| name(&r.who))))
-            .attr("data-hold", "")
-            .attr("tabindex", "0")
-            .attr("data-roam", "")
-            .cls_if(first, "first")
-            .cls_if(to_me, "men")
-            .cls_if(a.hit.as_ref().is_some_and(|(h, _)| *h == m.id), "hit")
-            .cls_if(re.is_some(), "hasrp")
-            .cls_if(a.hover.as_ref() == Some(&m.id), "hov")
-            .menu(move |a, cx| {
-                let Some(m) = a.chat(&c).and_then(|x| x.msg(&id)).cloned() else { return };
-                let items = message_menu(a, &m, &c);
-                a.items(cx, items, Open::default());
-            })
-            .kid(gutter)
-            .kid(inner)
-            .kid(bar),
-    )
+    Some(outer.label(spoken(a, m, name(&m.who), re.map(|r| name(&r.who)))).kid(gutter).kid(inner).kid(bar))
 }
 
 /// A message as a screen reader says it, with what others see around the words.
@@ -1333,20 +1341,23 @@ pub fn chat(a: &App) -> El<App> {
         .open_if(a.chat(&id).is_some_and(|c| c.later))
         .on(On::Scroll, move |a, c| {
             // Hardly any turn of the wheel changes more than where things are.
-            c.same = !(c.scroll.x < 400.0 && a.older(&c2));
+            c.same = !(c.scroll.x < 1200.0 && a.older(&c2));
             if c.scroll.y < 400.0 {
                 a.newer(&c2);
             }
         })
         .on(On::End, move |a, c| {
             let near = c.scroll.y <= warble_ui::ui::NEAR;
+            let was = (a.far, a.below);
             a.far = if near { 0 } else { a.far.max(1) };
             if near {
                 a.below = 0;
             }
+            c.same = was == (a.far, a.below);
             // Everything that is loaded costs time with every letter that someone types.
             if near && c.scroll.x > FULL && a.chat(&c3).is_some_and(|c| !c.later && c.edit.is_none()) {
                 a.newest(&c3);
+                c.same = false;
             }
         })
         .kid(

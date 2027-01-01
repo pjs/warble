@@ -48,6 +48,8 @@ pub struct Node<S> {
     /// A bit for every class and for the tag, and those of everything it is in. See [`bit`].
     own: u64,
     above: u64,
+    /// Stands for all that rules which only look at an element and what it is in can see.
+    line: u64,
     pub attrs: Vec<(&'static str, String)>,
     pub css: Vec<Rc<Vec<Decl>>>,
     pub size: Option<(f32, f32)>,
@@ -56,6 +58,8 @@ pub struct Node<S> {
     pub on: Vec<(On, Handler<S>)>,
     pub flags: u16,
     pub stick: bool,
+    /// See [`El::far`].
+    pub far: bool,
     pub open: bool,
     pub text: Option<Arc<str>>,
     pub style: Rc<Style>,
@@ -151,6 +155,8 @@ pub struct Tree<S> {
     /// The number of nodes that came from the screen itself.
     real: usize,
     cache: Map<(u64, u64), Look>,
+    /// The rules that match an element, by its [`Node::line`], and what of it they are for.
+    lines: Map<(u64, usize), Rc<[u32]>>,
     next: u64,
     pass: u32,
     /// Something is moving, so another frame is due.
@@ -183,6 +189,7 @@ impl<S> Tree<S> {
             sheet,
             real: 0,
             cache: Map::default(),
+            lines: Map::default(),
             next: 1,
             pass: 0,
             moving: false,
@@ -214,9 +221,13 @@ impl<S> Tree<S> {
         if self.cache.len() > 20_000 {
             self.cache.clear();
         }
+        if self.lines.len() > 20_000 {
+            self.lines.clear();
+        }
     }
 
     fn add(&mut self, el: El<S>, parent: u32, parent_id: u64, index: usize, down: u16) -> u32 {
+        let el = el.open_up();
         let mut h = Quick::default();
         parent_id.hash(&mut h);
         el.tag.hash(&mut h);
@@ -271,6 +282,7 @@ impl<S> Tree<S> {
             classes,
             own: bits | bit(tag_atom),
             above,
+            line: 0,
             attrs: el.attrs,
             css: el.css,
             size: el.size,
@@ -279,6 +291,7 @@ impl<S> Tree<S> {
             on: el.on,
             flags,
             stick: el.stick,
+            far: el.far,
             open: el.open,
             text: None,
             style: GONE.with(Rc::clone),
@@ -334,6 +347,7 @@ impl<S> Tree<S> {
             classes: Rc::default(),
             own: 0,
             above: 0,
+            line: 0,
             attrs: Vec::new(),
             css: Vec::new(),
             size: None,
@@ -342,6 +356,7 @@ impl<S> Tree<S> {
             on: Vec::new(),
             flags,
             stick: false,
+            far: false,
             open: false,
             text,
             style: GONE.with(Rc::clone),
@@ -476,10 +491,60 @@ impl<S> Tree<S> {
         }
     }
 
-    fn gather(&self, i: usize, pseudo: Option<PseudoEl>, starting: bool, view: (f32, f32), out: &mut Vec<(u32, u32)>) {
-        out.clear();
+    /// Works out an element's [`Node::line`].
+    fn line(&self, i: usize) -> u64 {
+        const SEEN: u16 = flag::HOVER
+            | flag::ACTIVE
+            | flag::FOCUS
+            | flag::RING
+            | flag::FOCUS_IN
+            | flag::RING_IN
+            | flag::DISABLED
+            | flag::HINT;
         let n = &self.nodes[i];
-        let list = &self.sheet.lists[pseudo.map_or(0, |p| p as usize + 1)];
+        let mut h = Quick::default();
+        if n.parent != NONE {
+            self.nodes[n.parent as usize].line.hash(&mut h);
+        }
+        (n.tag_atom, n.flags & SEEN, &n.classes).hash(&mut h);
+        for (k, v) in n.attrs.iter().filter(|(k, _)| self.sheet.asks.iter().any(|a| a == k)) {
+            (k, v).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn gather(
+        &mut self,
+        i: usize,
+        pseudo: Option<PseudoEl>,
+        starting: bool,
+        view: (f32, f32),
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        out.clear();
+        let part = pseudo.map_or(0, |p| p as usize + 1);
+        let key = (self.nodes[i].line, part);
+        let known = self.lines.get(&key).cloned().unwrap_or_else(|| {
+            let n = &self.nodes[i];
+            let all = self.sheet.plain[part].of(&n.classes, n.tag_atom);
+            let all = all.filter(|m| m.own & !n.own == 0 && m.above & !n.above == 0).map(|m| m.rule);
+            let all: Rc<[u32]> = all.filter(|r| self.matches(i, &self.sheet.rules[*r as usize].sel)).collect();
+            self.lines.insert(key, all.clone());
+            all
+        });
+        for r in &*known {
+            let rule = &self.sheet.rules[*r as usize];
+            let ok = match rule.cond.as_deref() {
+                None => true,
+                Some(Cond::Starting) => starting,
+                Some(c) => self.holds(i, c, view),
+            };
+            if ok {
+                out.push((rule.sel.weight, rule.order));
+            }
+        }
+        let n = &self.nodes[i];
+        let list = &self.sheet.lists[part];
         for m in list.of(&n.classes, n.tag_atom) {
             if m.own & !n.own != 0 || m.above & !n.above != 0 {
                 continue;
@@ -648,6 +713,7 @@ impl<S> Tree<S> {
                 self.reshaped |= n.shape != before.1;
                 continue;
             }
+            self.nodes[i].line = self.line(i);
             let css = self.nodes[i].css.clone();
             let (size, tag, id) = (self.nodes[i].size, self.nodes[i].tag, self.nodes[i].id);
             self.gather(i, None, false, view, &mut rules);

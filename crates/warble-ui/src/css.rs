@@ -435,13 +435,47 @@ impl Lists {
 pub struct Sheet {
     pub rules: Vec<Rule>,
     /// Those for elements, and those for what comes before and after what is in them.
+    /// Here are the rules that look at what is beside an element or in it, and in `plain` all others.
     pub lists: [Lists; 3],
+    pub plain: [Lists; 3],
+    /// The attributes that any rule asks about.
+    pub asks: Vec<String>,
     pub frames: HashMap<String, Rc<Vec<Keyframe>>>,
     /// What the pointer is on also decides how something looks that isn't inside it.
     pub far: bool,
 }
 
 impl Selector {
+    /// Whether it only looks at the element and at what that is in.
+    fn is_plain(&self) -> bool {
+        self.around.iter().all(|(c, _)| matches!(c, Comb::Descendant | Comb::Child))
+            && self.parts().all(|c| {
+                c.pseudos.iter().all(|p| match p {
+                    Pseudo::FirstChild | Pseudo::LastChild | Pseudo::NthChild(_) | Pseudo::Has(_) => false,
+                    Pseudo::Any(l) | Pseudo::Not(l) => l.iter().all(Self::is_plain),
+                    _ => true,
+                })
+            })
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &Compound> {
+        std::iter::once(&self.subject).chain(self.around.iter().map(|(_, c)| c))
+    }
+
+    /// Notes the attributes it asks about.
+    fn asks(&self, out: &mut Vec<String>) {
+        for c in self.parts() {
+            out.extend(c.attrs.iter().map(|(k, _)| k.clone()));
+            for p in &c.pseudos {
+                match p {
+                    Pseudo::Any(l) | Pseudo::Not(l) => l.iter().for_each(|s| s.asks(out)),
+                    Pseudo::Has(l) => l.iter().for_each(|(_, s)| s.asks(out)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// Whether it asks about the pointer anywhere.
     fn points(&self) -> bool {
         self.subject.points() || self.around.iter().any(|(_, c)| c.points())
@@ -469,8 +503,12 @@ impl Sheet {
         sheet.block(&clean, None);
         for (i, r) in sheet.rules.iter().enumerate() {
             sheet.far |= r.sel.reaches();
-            sheet.lists[r.sel.pseudo_el.map_or(0, |p| p as usize + 1)].add(i as u32, &r.sel);
+            let lists = if r.sel.is_plain() { &mut sheet.plain } else { &mut sheet.lists };
+            lists[r.sel.pseudo_el.map_or(0, |p| p as usize + 1)].add(i as u32, &r.sel);
+            r.sel.asks(&mut sheet.asks);
         }
+        sheet.asks.sort();
+        sheet.asks.dedup();
         sheet
     }
 

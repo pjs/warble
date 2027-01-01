@@ -6,6 +6,7 @@
 //! screen readers.
 
 pub mod a11y;
+mod clock;
 pub mod color;
 pub mod css;
 pub mod cx;

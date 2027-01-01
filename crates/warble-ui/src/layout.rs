@@ -24,7 +24,8 @@ use crate::tree::{NONE, Node, flag};
 
 type TStyle = taffy::Style;
 
-/// How many elements a part has that is worth keeping, and how many at most, so that little is lost when one changes.
+/// How many elements a part has that is worth keeping. One with more than `MOST` is only kept once it was the same twice in
+/// a row, because something changes in most of these every time.
 const LEAST: u32 = 6;
 const MOST: u32 = 400;
 
@@ -75,6 +76,8 @@ struct Part {
 #[derive(Default)]
 pub struct Kept {
     parts: Map<u64, (Rc<Part>, u32)>,
+    /// The large parts of the last time.
+    large: Vec<u64>,
     pass: u32,
 }
 
@@ -162,6 +165,7 @@ impl<'a, S> Boxes<'a, S> {
     /// Finds out what every element comes to, with all that is in it.
     fn sum_up(&mut self) {
         self.sums = vec![Sum::default(); self.nodes.len()];
+        let mut large = vec![];
         // Whatever is in an element comes after it.
         for i in (0..self.nodes.len()).rev() {
             let n = &self.nodes[i];
@@ -198,11 +202,15 @@ impl<'a, S> Boxes<'a, S> {
                     n.flow.len().hash(&mut h);
                 }
             }
-            // One that isn't placed by itself could have something in it that is placed by what is around it.
-            let own = n.style.position != style::Position::Static && matches!(n.body, Body::None);
-            let part = own && n.style.display != style::Display::None && (LEAST..=MOST).contains(&count);
-            self.sums[i] = Sum { hash: h.finish(), count, part };
+            let shows = matches!(n.body, Body::None) && n.style.display != style::Display::None;
+            let hash = h.finish();
+            if shows && count > MOST {
+                large.push(hash);
+            }
+            let part = shows && count >= LEAST && (count <= MOST || self.kept.large.contains(&hash));
+            self.sums[i] = Sum { hash, count, part };
         }
+        self.kept.large = large;
     }
 
     /// An element with everything in it that is laid out, always in the same order.
