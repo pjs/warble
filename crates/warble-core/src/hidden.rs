@@ -638,6 +638,7 @@ fn nothing(len: u64) -> Part {
 }
 
 fn movie<R: Read + Seek>(f: &mut Src<R>, moov: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+    cut_off(f, moov, over)?;
     for b in boxes(f, moov.inside..moov.end)? {
         match &b.name {
             b"udta" | b"meta" => blank(&b, over),
@@ -647,6 +648,367 @@ fn movie<R: Read + Seek>(f: &mut Src<R>, moov: &Box4, over: &mut Vec<(u64, Part)
         }
     }
     Ok(())
+}
+
+/// Writes over what was cut off. Phones and editors only note down which part plays, and leave the rest in the file.
+fn cut_off<R: Read + Seek>(f: &mut Src<R>, moov: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+    let inside = boxes(f, moov.inside..moov.end)?;
+    // A film in fragments has most of its lists elsewhere, and nobody cuts those this way.
+    if inside.iter().any(|b| b.name == *b"mvex") {
+        return Ok(());
+    }
+    let Some(head) = inside.iter().find(|b| b.name == *b"mvhd") else { return Ok(()) };
+    let film = unit(f, head)?;
+    let (mut out, mut stays) = (vec![], vec![]);
+    for b in inside.iter().filter(|b| b.name == *b"trak") {
+        // Without knowing where everything in it is, something that plays could be hit.
+        let Some(all) = pieces(f, b, film)? else { return Ok(()) };
+        for p in all {
+            if p.plays { stays.push((p.at, p.at + p.len)) } else { out.push((p.at, p.at + p.len, p.empty)) }
+        }
+    }
+    // Two tracks can share a piece.
+    stays.sort_unstable();
+    let mut until = 0;
+    for s in &mut stays {
+        until = until.max(s.1);
+        s.1 = until;
+    }
+    out.sort_unstable();
+    let mut done = 0;
+    for (from, to, empty) in out {
+        let i = stays.partition_point(|s| s.0 < to);
+        if from < done || i > 0 && stays[i - 1].1 > from {
+            continue;
+        }
+        done = to;
+        let mut at = from;
+        for part in empty.fill(to - from) {
+            let len = part.len();
+            over.push((at, part));
+            at += len;
+        }
+    }
+    Ok(())
+}
+
+/// What an empty piece looks like. Players still read it, and some give up at one that is broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Empty {
+    /// Sound or text that is only zeros.
+    Zeros,
+    /// A filler unit of H.264 or H.265, with so many bytes for its length.
+    Filler(u8, bool),
+    /// The padding of AV1.
+    Padding,
+    /// Silence in AAC, with one channel or two.
+    Silence(bool),
+}
+
+impl Empty {
+    fn fill(self, len: u64) -> Vec<Part> {
+        let (head, with, end) = match self {
+            Self::Zeros => (vec![], 0, vec![]),
+            Self::Filler(wide, new) => {
+                let wide = usize::from(wide);
+                let size = |n: u64| n.to_be_bytes()[8 - wide..].to_vec();
+                // Some take a piece without a picture only when it says that the pictures end here.
+                let (name, last): (&[u8], &[u8]) =
+                    if new { (&[0x4c, 0x01], &[0x4a, 0x01]) } else { (&[0x0c], &[0x0a]) };
+                let end = [&[0x80], &size(last.len() as u64)[..], last].concat();
+                let unit = len.saturating_sub((wide + end.len() - 1) as u64);
+                ([&size(unit), name].concat(), 0xff, end)
+            }
+            Self::Padding => (vec![0x78], 0, vec![0x80]),
+            Self::Silence(false) => (vec![0, 0, 0, 7], 0, vec![]),
+            Self::Silence(true) => (vec![0x20, 0, 0, 0, 0, 0, 0x0e], 0, vec![]),
+        };
+        // There is nothing to see or hear in one this small.
+        let Some(rest) = len.checked_sub((head.len() + end.len()) as u64) else { return vec![] };
+        let all = [Part::New(head), Part::Fill(with, rest), Part::New(end)];
+        all.into_iter().filter(|p| p.len() > 0).collect()
+    }
+
+    /// Finds it for a track, from the box that says how it is packed.
+    fn of<R: Read + Seek>(f: &mut Src<R>, stsd: &Box4) -> io::Result<Option<Self>> {
+        let all = boxes(f, stsd.inside + 8..stsd.end)?;
+        let [kind] = &all[..] else { return Ok(None) };
+        let b = f.all(kind.inside..kind.end)?;
+        let after = |name: &[u8; 4]| b.windows(4).position(|w| w == name).map(|i| &b[i + 4..]);
+        let wide = |name, at: usize| after(name).and_then(|b| b.get(at)).map(|b| (b & 3) + 1).filter(|n| *n != 3);
+        Ok(match &kind.name {
+            b"avc1" | b"avc3" => wide(b"avcC", 4).map(|n| Self::Filler(n, false)),
+            b"hvc1" | b"hev1" => wide(b"hvcC", 21).map(|n| Self::Filler(n, true)),
+            b"av01" => Some(Self::Padding),
+            b"mp4a" => after(b"esds").and_then(aac).map(Self::Silence),
+            b"sowt" | b"twos" | b"lpcm" | b"ipcm" | b"in24" | b"in32" | b"tx3g" | b"text" => Some(Self::Zeros),
+            _ => None,
+        })
+    }
+}
+
+/// Whether AAC has two channels. Nothing for more of them, and for anything that isn't AAC.
+fn aac(b: &[u8]) -> Option<bool> {
+    // Each part has a kind and a length, and is inside the one before it.
+    let part = |b: &mut &[u8], kind: u8| {
+        let rest = b.strip_prefix(&[kind])?;
+        let long = rest.iter().take(3).take_while(|b| **b & 0x80 != 0).count();
+        *b = rest.get(long + 1..)?;
+        Some(())
+    };
+    let mut b = b.get(4..)?;
+    part(&mut b, 3)?;
+    if b.get(2)? & 0xe0 != 0 {
+        return None;
+    }
+    b = &b[3..];
+    part(&mut b, 4)?;
+    if *b.first()? != 0x40 {
+        return None;
+    }
+    b = b.get(13..)?;
+    part(&mut b, 5)?;
+    let all = num(b.get(..2)?, true);
+    let (kind, rate, channels) = (all >> 11, all >> 7 & 15, all >> 3 & 15);
+    (matches!(kind, 2 | 5 | 29) && rate != 15 && matches!(channels, 1 | 2)).then_some(channels == 2)
+}
+
+/// How many units a second has, for a film or a track.
+fn unit<R: Read + Seek>(f: &mut Src<R>, b: &Box4) -> io::Result<u64> {
+    let long = f.get(b.inside)? == Some([1]);
+    Ok(f.get(b.inside + if long { 20 } else { 12 })?.map_or(0, u32::from_be_bytes).into())
+}
+
+/// One picture, or a bit of sound.
+struct Piece {
+    at: u64,
+    len: u64,
+    plays: bool,
+    empty: Empty,
+}
+
+/// Everything in a track, and whether it is needed. Nothing if its lists don't fit together.
+fn pieces<R: Read + Seek>(f: &mut Src<R>, trak: &Box4, film: u64) -> io::Result<Option<Vec<Piece>>> {
+    let find = |all: Vec<Box4>, name: &[u8; 4]| all.into_iter().find(|b| b.name == *name);
+    let (mut list, mut table, mut own, mut sounds) = (vec![], vec![], 0, false);
+    for b in boxes(f, trak.inside..trak.end)? {
+        match &b.name {
+            b"edts" => {
+                if let Some(e) = find(boxes(f, b.inside..b.end)?, b"elst") {
+                    list = f.all(e.inside..e.end)?;
+                }
+            }
+            b"mdia" => {
+                for m in boxes(f, b.inside..b.end)? {
+                    match &m.name {
+                        b"mdhd" => own = unit(f, &m)?,
+                        b"hdlr" => sounds = f.get(m.inside + 8)? == Some(*b"soun"),
+                        b"minf" => {
+                            for s in boxes(f, m.inside..m.end)? {
+                                match &s.name {
+                                    b"stbl" => table = boxes(f, s.inside..s.end)?,
+                                    b"dinf" => {
+                                        let d = find(boxes(f, s.inside..s.end)?, b"dref");
+                                        // What is in another file can't be found in this one.
+                                        let here = d.map(|d| f.get::<4>(d.inside + 16)).transpose()?.flatten();
+                                        if here.is_some_and(|flags| flags[3] & 1 == 0) {
+                                            return Ok(None);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut read = |name: &[u8; 4], n: usize, wide: usize| -> io::Result<Vec<Vec<u64>>> {
+        let Some(b) = table.iter().find(|b| b.name == *name) else { return Ok(vec![]) };
+        let all = f.all(b.inside..b.end)?;
+        let many = all.get(4..8).map_or(0, |b| num(b, true) as usize);
+        let each = |b: &[u8]| b.chunks_exact(wide).map(|b| num(b, true)).collect();
+        Ok(all.get(8..).unwrap_or_default().chunks_exact(n).take(many).map(each).collect())
+    };
+    let (times, shifts, syncs) = (read(b"stts", 8, 4)?, read(b"ctts", 8, 4)?, read(b"stss", 4, 4)?);
+    let (groups, mut places) = (read(b"stsc", 12, 4)?, read(b"stco", 4, 4)?);
+    if places.is_empty() {
+        places = read(b"co64", 8, 8)?;
+    }
+    let empty = table.iter().find(|b| b.name == *b"stsd").map(|b| Empty::of(f, b)).transpose()?.flatten();
+    let has_syncs = table.iter().any(|b| b.name == *b"stss");
+    let Some(sizes) = table.iter().find(|b| b.name == *b"stsz") else { return Ok(None) };
+    let sizes = f.all(sizes.inside..sizes.end)?;
+    let size = |at: usize| sizes.get(at..at + 4).map(|b| num(b, true));
+    let (Some(same), Some(count)) = (size(4), size(8)) else { return Ok(None) };
+    if count > 4 << 20 || same == 0 && sizes.len() as u64 != 12 + count * 4 {
+        return Ok(None);
+    }
+    Ok(fit_together(
+        &Lists { list, times, shifts, syncs: has_syncs.then_some(syncs), groups, places, sounds, empty },
+        count,
+        film,
+        own,
+        |i| {
+            if same > 0 { same } else { size(12 + i * 4).unwrap_or(0) }
+        },
+        |p| match empty {
+            Some(Empty::Filler(wide, false)) => is_fresh(f, p, wide.into()).unwrap_or(false),
+            _ => true,
+        },
+    ))
+}
+
+/// Whether a decoder can begin with this piece of H.264. Some can't with every picture that stands for itself.
+fn is_fresh<R: Read + Seek>(f: &mut Src<R>, p: &Piece, wide: usize) -> io::Result<bool> {
+    let mut at = p.at;
+    // The picture comes after a few short units at most.
+    for _ in 0..20 {
+        if at >= p.at + p.len {
+            break;
+        }
+        let Some(head) = f.get::<5>(at)? else { break };
+        match head[wide] & 31 {
+            5 => return Ok(true),
+            1..=4 => break,
+            _ => at += wide as u64 + num(&head[..wide], true),
+        }
+    }
+    Ok(false)
+}
+
+/// What a track says about its pieces. Two numbers that belong together are next to each other.
+struct Lists {
+    list: Vec<u8>,
+    times: Vec<Vec<u64>>,
+    shifts: Vec<Vec<u64>>,
+    syncs: Option<Vec<Vec<u64>>>,
+    groups: Vec<Vec<u64>>,
+    places: Vec<Vec<u64>>,
+    sounds: bool,
+    empty: Option<Empty>,
+}
+
+/// Shorter pieces that don't play are there in every file, as sound begins a bit early.
+const SHORT: f64 = 0.1;
+
+fn fit_together(
+    l: &Lists,
+    count: u64,
+    film: u64,
+    own: u64,
+    size: impl Fn(usize) -> u64,
+    mut begins: impl FnMut(&Piece) -> bool,
+) -> Option<Vec<Piece>> {
+    let count = count as usize;
+    // Where each piece is.
+    let mut all = Vec::with_capacity(count);
+    let mut group = 0;
+    for (i, at) in l.places.iter().enumerate() {
+        while l.groups.get(group + 1).is_some_and(|g| g[0] <= i as u64 + 1) {
+            group += 1;
+        }
+        let mut at = at[0];
+        for _ in 0..l.groups.get(group)?[1] {
+            if all.len() == count {
+                return None;
+            }
+            let len = size(all.len());
+            all.push(Piece { at, len, plays: true, empty: l.empty.unwrap_or(Empty::Zeros) });
+            at = at.checked_add(len)?;
+        }
+    }
+    if all.len() != count {
+        return None;
+    }
+    let plays = stretches(&l.list, film, own);
+    let Some(plays) = plays.filter(|p| !p.is_empty() && l.empty.is_some()) else { return Some(all) };
+    // When each one shows, and for how long.
+    let repeat = |l: &[Vec<u64>]| -> Vec<u64> {
+        let room = count + 1;
+        l.iter().flat_map(|x| std::iter::repeat_n(x[1], (x[0] as usize).min(room))).take(room).collect()
+    };
+    let (long, shift) = (repeat(&l.times), repeat(&l.shifts));
+    if long.len() != count || !shift.is_empty() && shift.len() != count {
+        return None;
+    }
+    let mut now = 0i64;
+    let mut shows = Vec::with_capacity(count);
+    for (i, long) in long.iter().enumerate() {
+        let at = now.checked_add(shift.get(i).map_or(0, |s| (*s as u32 as i32).into()))?;
+        shows.push((at, at + (*long as i64).max(1)));
+        now += *long as i64;
+    }
+    let mut needed: Vec<bool> = shows.iter().map(|(a, b)| plays.iter().any(|p| *a < p.1 && p.0 < *b)).collect();
+    if let Some(syncs) = &l.syncs {
+        // A picture needs the ones before it, back to one that stands for itself.
+        let mut starts: Vec<usize> =
+            syncs.iter().map(|s| (s[0] as usize).saturating_sub(1)).filter(|s| *s < count).collect();
+        starts.retain(|s| begins(&all[*s]));
+        starts.insert(0, 0);
+        starts.dedup();
+        if !starts.is_sorted() {
+            return None;
+        }
+        let mut all_before = false;
+        for g in (0..starts.len()).rev() {
+            let (from, to) = (starts[g], starts.get(g + 1).map_or(count, |n| *n));
+            let last =
+                if all_before { Some(to) } else { needed[from..to].iter().rposition(|n| *n).map(|n| from + n + 1) };
+            // Some show before the one that they come after in the file, and these need what is in front of it, too.
+            all_before = last.is_some_and(|last| (from..last).any(|i| needed[i] && shows[i].0 < shows[from].0));
+            if let Some(last) = last {
+                needed[from..last].fill(true);
+            }
+        }
+    } else if l.sounds {
+        // A bit of sound fades over from the one before it.
+        for i in 1..count {
+            needed[i - 1] |= needed[i];
+        }
+    }
+    let mut i = 0;
+    while i < count {
+        let run = needed[i..].iter().take_while(|n| !**n).count();
+        let sum: u64 = long[i..i + run].iter().sum();
+        if sum as f64 >= SHORT * own as f64 {
+            all[i..i + run].iter_mut().for_each(|p| p.plays = false);
+        }
+        i += run + 1;
+    }
+    Some(all)
+}
+
+/// The stretches of a track that play, in its own units. Nothing if that isn't clear.
+fn stretches(b: &[u8], film: u64, own: u64) -> Option<Vec<(i64, i64)>> {
+    let long = b.first() == Some(&1);
+    let n = num(b.get(4..8)?, true) as usize;
+    let each = if long { 20 } else { 12 };
+    if film == 0 || own == 0 || n > 1000 || b.len() < 8 + n * each {
+        return None;
+    }
+    let mut out = vec![];
+    for e in b[8..].chunks_exact(each).take(n) {
+        let (len, from) = if long {
+            (num(&e[..8], true), num(&e[8..16], true) as i64)
+        } else {
+            (num(&e[..4], true), (num(&e[4..8], true) as u32 as i32).into())
+        };
+        if from < 0 {
+            continue;
+        }
+        // It plays to the end, or nobody knows yet.
+        if len == 0 {
+            return None;
+        }
+        // Rounded up, as the two count differently.
+        let len = i64::try_from(u128::from(len) * u128::from(own) / u128::from(film) + 1).ok()?;
+        out.push((from, from.checked_add(len)?));
+    }
+    Some(out)
 }
 
 /// Writes over when something was made and changed.
@@ -1289,6 +1651,124 @@ mod tests {
         // The pictures of a recording that broke off are still there.
         let b = with_track(b"vide", b"PICTURE", b"\0\x01\0\0mdatMORE PICTURES");
         assert!(has(&cleaned(&b), b"mdatMORE PICTURES"));
+    }
+
+    /// Twelve pictures and as many bits of sound, a tenth of a second each. From these to those of them play.
+    fn cut(
+        codec: &[u8; 4],
+        setup: &[u8],
+        plays: Range<u32>,
+        shift: [u32; 12],
+        piece: impl Fn(u32) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let full =
+            |all: &[u32]| [&[0; 4], all.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<_>>().as_slice()].concat();
+        let pieces: Vec<u8> = (0..12).flat_map(&piece).collect();
+        let size = piece(0).len() as u32;
+        let track = |kind: &[u8; 4], name: &[u8; 4], setup: &[u8], from: u32| {
+            let mut table = vec![
+                boxed(b"stsd", &[full(&[1]), boxed(name, &[&[0; 78], setup].concat())].concat()),
+                boxed(b"stts", &full(&[1, 12, 1])),
+                boxed(b"stsz", &full(&[size, 12])),
+                boxed(b"stsc", &full(&[2, 1, 8, 1, 2, 4, 1])),
+                boxed(b"stco", &full(&[2, from, from + 8 * size])),
+            ];
+            if kind == b"vide" {
+                table.push(boxed(b"stss", &full(&[3, 1, 5, 9])));
+                table.push(boxed(b"ctts", &full(&[&[12], &shift.map(|n| [1, n]).concat()[..]].concat())));
+            }
+            let media = [
+                boxed(b"mdhd", &full(&[0, 0, 10, 12, 0])),
+                boxed(b"hdlr", &[&full(&[0]), kind.as_slice(), &[0; 13]].concat()),
+                boxed(b"minf", &boxed(b"stbl", &table.concat())),
+            ];
+            let list = boxed(b"elst", &full(&[1, plays.end - plays.start, plays.start, 1 << 16]));
+            boxed(b"trak", &[boxed(b"edts", &list), boxed(b"mdia", &media.concat())].concat())
+        };
+        let aac = b"\0\0\0\0\x03\x19\0\0\0\x04\x11\x40\x15\0\0\0\0\0\0\0\0\0\0\0\x05\x02\x12\x10";
+        let top = boxed(b"ftyp", b"mp42\0\0\0\0");
+        let moov = |at: u32| {
+            let sound = track(b"soun", b"mp4a", &boxed(b"esds", aac), at + 12 * size);
+            let all = [boxed(b"mvhd", &full(&[0, 0, 10, 2])), track(b"vide", codec, setup, at), sound];
+            boxed(b"moov", &all.concat())
+        };
+        let at = top.len() + moov(0).len() + 8;
+        [top, moov(at as u32), boxed(b"mdat", &pieces.repeat(2))].concat()
+    }
+
+    #[test]
+    fn what_was_cut_off_a_video() {
+        let avc = boxed(b"avcC", &[1, 66, 0, 30, 0xff]);
+        let hevc = boxed(b"hvcC", &[[1; 21].as_slice(), &[0xff]].concat());
+        let as_shown = [0; 12];
+        // The fifth is whole, and the sixth and seventh are changes to it. One more plays as times are rounded.
+        let piece = |stays: Range<u32>| {
+            move |i: u32| {
+                [
+                    b"\0\0\0\x1c",
+                    if stays.contains(&i) { b"ePICTUR " } else { b"eSECRET " }.repeat(3).as_slice(),
+                    b"last",
+                ]
+                .concat()
+            }
+        };
+        let avc_empty = b"\0\0\0\x17\x0c\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x80\0\0\0\x01\x0a";
+        for (codec, setup) in [(b"avc1", &avc), (b"hvc1", &hevc), (b"av01", &avc)] {
+            let b = cut(codec, setup, 5..7, as_shown, piece(4..8));
+            let out = cleaned(&b);
+            assert_eq!(out.len(), b.len());
+            let (pictures, sound) = out[out.len() - 24 * 32..].split_at(12 * 32);
+            for (i, (p, s)) in pictures.chunks(32).zip(sound.chunks(32)).enumerate() {
+                let i = i as u32;
+                if (4..8).contains(&i) {
+                    assert_eq!((p, s), (&piece(4..8)(i)[..], &piece(4..8)(i)[..]));
+                    continue;
+                }
+                assert_eq!(s, [&[0x20, 0, 0, 0, 0, 0, 0x0e][..], &[0; 25]].concat(), "silence");
+                match codec {
+                    b"avc1" => assert_eq!(p, avc_empty),
+                    b"hvc1" => {
+                        assert_eq!((&p[..6], &p[25..]), (&b"\0\0\0\x16\x4c\x01"[..], &b"\x80\0\0\0\x02\x4a\x01"[..]))
+                    }
+                    _ => assert_eq!((p[0], p[31]), (0x78, 0x80)),
+                }
+            }
+            assert_eq!(bytes_without(&out), out, "there is nothing more to take out");
+        }
+        // The sixth shows before the fifth, so it needs the ones in front of that.
+        let mut shift = as_shown;
+        (shift[4], shift[5]) = (2, 0);
+        let out = bytes_without(&cut(b"avc1", &avc, 5..7, shift, piece(4..8)));
+        let pictures = &out[out.len() - 24 * 32..][..12 * 32];
+        assert_eq!(
+            pictures.chunks(32).map(|p| p[4] != 0x0c).collect::<Vec<_>>(),
+            [vec![true; 8], vec![false; 4]].concat()
+        );
+        // Without a fresh start at the fifth, everything in front of it stays as well.
+        let later = |i: u32| {
+            [b"\0\0\0\x1c", if i == 0 { b"ePICTUR " } else { b"APICTUR " }.repeat(3).as_slice(), b"last"].concat()
+        };
+        let out = bytes_without(&cut(b"avc1", &avc, 5..7, as_shown, later));
+        let pictures = &out[out.len() - 24 * 32..][..12 * 32];
+        assert_eq!(
+            pictures.chunks(32).map(|p| p[4] != 0x0c).collect::<Vec<_>>(),
+            [vec![true; 8], vec![false; 4]].concat()
+        );
+        // Nobody knows what an empty one of these looks like, so they stay, and the sound doesn't.
+        let out = bytes_without(&cut(b"vp09", &avc, 5..7, as_shown, piece(4..8)));
+        assert!(out[out.len() - 24 * 32..][..12 * 32].chunks(32).enumerate().all(|(i, p)| p == piece(4..8)(i as u32)));
+        // All of it plays.
+        let b = cut(b"avc1", &avc, 0..12, as_shown, piece(0..12));
+        assert_eq!(bytes_without(&b), b);
+        // No list in it can make this fail, whatever number it holds.
+        let b = cut(b"avc1", &avc, 5..7, as_shown, piece(4..8));
+        for at in 0..b.len() - 24 * 32 {
+            for with in [0, 1, 0x7f, 0xff] {
+                let mut b = b.clone();
+                b[at] = with;
+                assert_eq!(bytes_without(&b).len(), b.len());
+            }
+        }
     }
 
     fn element_of(name: &[u8], b: &[u8]) -> Vec<u8> {

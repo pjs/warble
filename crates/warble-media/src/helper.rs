@@ -768,6 +768,10 @@ impl Film {
             };
             let at = when(&**from, &p);
             if let Some(e) = self.eyes.as_mut().filter(|e| e.id == p.track_id && !apart) {
+                // Nothing is left of what someone cut off.
+                if e.parts(&p.data).all(|p| matches!(p.first().map(|t| t & 31), None | Some(0 | 9..=12))) {
+                    continue;
+                }
                 let at = at + e.shift;
                 // Nothing after the end is needed. Pictures don't come in the order they show, so it looks a bit further.
                 if e.cuts.last().is_some_and(|l| at > l + 2_000_000) {
