@@ -634,6 +634,10 @@ impl Link {
 
     /// Sends a message. They arrive in order.
     pub fn send(&self, b: Vec<u8>) {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_silent(&self.0.own, &self.0.device) {
+            return;
+        }
         let _ = self.0.out.send(b);
     }
 
