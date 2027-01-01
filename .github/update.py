@@ -366,6 +366,10 @@ def main():
                     here.stop()
                     time.sleep(5)
                     package.ended.set()
+                    # Warble takes the two that were stopped here for starts that came to nothing. It would load and install
+                    # the new version before anything else then, and be stopped in the middle of that. This is to try what it
+                    # does for everyone.
+                    (here.data / "unsettled").unlink(missing_ok=True)
                     start()
                 wait_for("it has the new version", lambda: knows("ready"))
                 if not public:
