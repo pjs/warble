@@ -1022,6 +1022,7 @@ the-other-device-went-away = The other device went away
 the-room-is-ready-to-move-to-a-newer-version-but-name-hasnt = The room is ready to move to a newer version, but { $name } hasn’t updated for 30 days. If you move now, { $name } has to update before coming back. Nothing is lost.
 the-site-sees-your-ip-address-but-not-your-friends = The site sees your IP address, but not your friends’.
 the-site-sees-your-ip-address-when-you-press-play = The site sees your IP address when you press play.
+the-sound-of-this-video-cant-be-played = The sound of this video can’t be played
 the-update-couldnt-be-installed = The update couldn’t be installed
 the-video-cant-be-played-here = The video can’t be played here
 their-bots-are-blocked-too = Their bots are blocked, too.
