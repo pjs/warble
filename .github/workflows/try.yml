@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) The Warble Contributors
+
+# Tries the real app on Macs, above all updating it. It only runs when `.github/try/go` changes on its own branch. The first
+# line there says what to run, and the second one which commit to try. Nothing here knows a secret or publishes anything.
+name: Try it
+
+on:
+  push:
+    branches: [claude/project-thread-nxx6j5]
+    paths: [.github/try/go]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTUP_TOOLCHAIN: "1.101.0"
+
+jobs:
+  plan:
+    name: What to try
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      what: ${{ steps.plan.outputs.what }}
+      ref: ${{ steps.plan.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        run: |
+          what=$(sed -n 1p .github/try/go)
+          ref=$(sed -n 2p .github/try/go)
+          [[ $what =~ ^[a-z\ ]+$ && $ref =~ ^[0-9a-f]{40}$ ]]
+          printf 'what=%s\nref=%s\n' "$what" "$ref" | tee -a "$GITHUB_OUTPUT"
+
+  updates:
+    name: Updates on a Mac
+    needs: plan
+    if: contains(needs.plan.outputs.what, 'updates')
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_ROLL_FORWARD: Major
+      WARBLE_FROM: github
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: own
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          path: warble
+          persist-credentials: false
+      - run: |
+          cp -R own/.github/try warble/.github/
+          warble/.github/setup.sh
+          dotnet tool install --global vpk --version 1.2.161
+          DOTNET_ROOT=$(dotnet --list-runtimes | sed -nE 's|^Microsoft\.NETCore\.App .*\[(.*)/shared/.*|\1|p' | tail -1)
+          echo "DOTNET_ROOT=$DOTNET_ROOT" >>"$GITHUB_ENV"
+          brew list openssl@3 >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
+          echo "OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >>"$GITHUB_ENV"
+      - name: Build two versions of the test app
+        working-directory: warble
+        run: |
+          "$OPENSSL" version
+          python3 .github/try/prepare.py "$RUNNER_TEMP/keys"
+          for v in 0.1.1 0.1.2; do
+            WARBLE_VERSION=$v python3 apps/desktop/pack/pack.py "$RUNNER_TEMP/builds/$v" app
+            python3 .github/release.py list "$RUNNER_TEMP/builds/$v" stable $v
+            UPDATE_KEYS=$(cat "$RUNNER_TEMP/keys/stable.pem") python3 .github/release.py sign "$RUNNER_TEMP/builds/$v" stable
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: only-for-tests
+          path: ${{ runner.temp }}/builds/0.1.1/*.dmg
+          retention-days: 1
+          compression-level: 0
+      - name: Update it in every way
+        working-directory: warble
+        run: |
+          UPDATE_KEYS=$(cat "$RUNNER_TEMP/keys/stable.pem")
+          export UPDATE_KEYS
+          python3 .github/try/updates.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/found"
+      - if: always()
+        run: rm -rf "$RUNNER_TEMP/keys" "$RUNNER_TEMP"/found/*.dmg "$RUNNER_TEMP/found/site"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates
+          path: ${{ runner.temp }}/found
+          retention-days: 7
+
+  opening:
+    name: Opening it on ${{ matrix.os }}
+    needs: [plan, updates]
+    if: always() && contains(needs.plan.outputs.what, 'opening') && needs.updates.result != 'skipped'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        os: [macos-26, macos-26-intel, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: only-for-tests
+          path: download
+      - run: .github/try/opening.sh download/*.dmg found 2>&1 | tee -a said.txt && mv said.txt found/
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opening-${{ matrix.os }}
+          path: found
+          retention-days: 7
+
+  use:
+    name: Using it on a Mac
+    needs: [plan, opening]
+    if: always() && contains(needs.plan.outputs.what, 'use')
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: own
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          path: warble
+          persist-credentials: false
+      - run: |
+          cp -R own/.github/try warble/.github/
+          warble/.github/setup.sh
+          swiftc -O -o "$RUNNER_TEMP/hands" warble/.github/try/mac.swift
+      - working-directory: warble
+        run: cargo build --release --locked -p warble --features demo --bins
+      - working-directory: warble
+        run: |
+          target/release/pace | tee "$RUNNER_TEMP/pace.txt"
+          for dark in "" 1; do
+            env SCALE=2 ${dark:+DARK=1} target/release/pictures "$RUNNER_TEMP/found/screens${dark:+-dark}"
+          done
+          mv "$RUNNER_TEMP/pace.txt" "$RUNNER_TEMP/found/"
+      - working-directory: warble
+        run: python3 .github/try/use.py target/release/warble "$RUNNER_TEMP/found" "$RUNNER_TEMP/hands"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: use
+          path: ${{ runner.temp }}/found
+          retention-days: 7

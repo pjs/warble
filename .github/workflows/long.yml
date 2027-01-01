@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) The Warble Contributors
+
+# Runs all tests again and again on many machines at once, and throws junk at everything for longer. It is started by hand.
+# Everyone can read what it prints, so it only names what failed. Nothing here can write to the repository or knows a secret.
+name: Long tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long each part runs
+        type: number
+        default: 60
+
+permissions:
+  contents: read
+
+concurrency:
+  group: long
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # GitHub gives a project 20 machines at once. Half of them stay free for pull requests, so these two together take 8.
+  tests:
+    name: Tests, part ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        part: [0, 1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      RUSTUP_TOOLCHAIN: "1.101.0"
+      MINUTES: ${{ inputs.minutes }}
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/setup.sh
+      - run: python3 .github/try/long.py tests "$MINUTES" "$PART" 5
+
+  junk:
+    name: Junk for ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        target: [files, messages, room, stream, texts, voice]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-15
+      MINUTES: ${{ inputs.minutes }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/setup.sh
+      - run: cargo install --locked cargo-fuzz@0.13.2
+      - run: cargo fuzz build "$TARGET" >/dev/null
+      - run: python3 .github/try/long.py junk "$MINUTES" "$TARGET"
