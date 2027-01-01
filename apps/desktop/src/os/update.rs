@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant, SystemTime};
 
-use velopack::locator::{LocationContext, VelopackLocatorConfig, auto_locate_app_manifest};
+use velopack::locator::{LocationContext, VelopackLocator, VelopackLocatorConfig, auto_locate_app_manifest};
 use velopack::sources::UpdateSource;
 use velopack::{UpdateCheck, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset, VelopackAssetFeed};
 use warble_core::LAYOUT;
@@ -343,12 +343,7 @@ impl Work {
         if self.book.ready().is_some_and(is_gone) {
             self.book.lose_ready();
         }
-        // This version runs, so its package has done its work, unless Warble still has to be able to come back.
-        #[cfg(windows)]
-        let keep = if super::rescue::is_there() { Keep::Own } else { Keep::Halves };
-        #[cfg(not(windows))]
-        let keep = Keep::Halves;
-        tidy(&self.dir, self.book.ready().as_ref(), keep);
+        self.tidy();
         #[cfg(target_os = "linux")]
         if let Ok(to) = image()
             && let Ok(_mine) = alone(&to)
@@ -436,6 +431,15 @@ impl Work {
         }
     }
 
+    fn tidy(&self) {
+        // This version runs, so its package has done its work, unless Warble still has to be able to come back.
+        #[cfg(windows)]
+        let keep = if super::rescue::is_there() { Keep::Own } else { Keep::Halves };
+        #[cfg(not(windows))]
+        let keep = Keep::Halves;
+        tidy(&self.dir, self.book.ready().as_ref(), keep);
+    }
+
     /// Whatever goes wrong in here, Warble looks again later.
     fn look(&mut self) {
         if catch_unwind(AssertUnwindSafe(|| self.look_now())).is_err() {
@@ -467,7 +471,11 @@ impl Work {
                 self.now.keeps = f.list.keeps(LAYOUT);
                 self.show(true);
                 match fetch(&self.dir, &f, web, &mut self.book) {
-                    Ok(true) => self.book.set_ready(&f.list),
+                    Ok(true) => {
+                        self.book.set_ready(&f.list);
+                        // The one that was ready before was only kept until this one is.
+                        self.tidy();
+                    }
                     // It was installed some other way, which is how it has to be updated too.
                     Ok(false) => {}
                     Err(why) => {
@@ -985,7 +993,7 @@ fn fetch(dir: &Path, f: &Found, web: Net, book: &mut Book) -> Result<bool, Stop>
     #[cfg(any(windows, target_os = "linux"))]
     let hurry = web.stop.clone();
     let from = Source { of: f.clone(), web };
-    let (m, packages) = match place(dir).and_then(|(p, to)| Ok((manager(Some(from), p)?, to))) {
+    let (m, packages) = match place(dir).and_then(|(p, to)| Ok((manager(Some(from.clone()), p)?, to))) {
         Ok(m) => m,
         Err(e) => {
             log::info!("this copy isn't updated by itself: {e}");
@@ -999,7 +1007,7 @@ fn fetch(dir: &Path, f: &Found, web: Net, book: &mut Book) -> Result<bool, Stop>
     if !may_replace() {
         return stop(Stop::Shut, &"nothing may be changed in the folder of this copy");
     }
-    match download(&m, &packages, dir, f, book) {
+    let r = match download(&m, &from, &packages, dir, f, book) {
         // The package stays, so that the next try doesn't download it again.
         #[cfg(any(windows, target_os = "linux"))]
         Ok(None) => match whole(dir, &f.list).map(|(.., p)| tried(&p, &f.list, &hurry)) {
@@ -1027,19 +1035,39 @@ fn fetch(dir: &Path, f: &Found, web: Net, book: &mut Book) -> Result<bool, Stop>
             stop(Stop::Full, &e)
         }
         Err(e) => stop(Stop::Other, &e),
+    };
+    #[cfg(windows)]
+    if r == Ok(true)
+        && let Err(e) = whole(dir, &f.list).and_then(|(.., p)| renew_installer(&p))
+    {
+        log::warn!("the installer stays as it is: {e}");
     }
+    r
+}
+
+/// Takes the program that installs updates from this package, which runs here. That program is whole at every moment.
+#[cfg(windows)]
+fn renew_installer(package: &Path) -> Res {
+    let to = auto_locate_app_manifest(LocationContext::FromCurrentExe)?.get_update_path();
+    let new = to.with_extension("new");
+    let write = || -> Res {
+        velopack::bundle::load_bundle_from_file(package)?
+            .extract_zip_predicate_to_path(|n| n.ends_with("Squirrel.exe"), &new)?;
+        std::fs::File::options().write(true).open(&new)?.sync_all()?;
+        Ok(std::fs::rename(&new, &to)?)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })
 }
 
 /// Returns how much space it takes if there is less than that.
-fn download(m: &UpdateManager, packages: &Path, dir: &Path, f: &Found, book: &Book) -> Res<Option<u64>> {
-    let UpdateCheck::UpdateAvailable(mut u) = m.check_for_updates()? else {
+fn download(m: &UpdateManager, from: &Source, packages: &Path, dir: &Path, f: &Found, book: &Book) -> Res<Option<u64>> {
+    let UpdateCheck::UpdateAvailable(u) = m.check_for_updates()? else {
         return Err("the release has nothing for this computer".into());
     };
     let name = &u.TargetFullRelease.FileName;
     let (file, path) = (f.list.file(name)?, packages.join(name));
-    // Velopack can put a package together from the one before and what changed. It packs it anew, so that one is never the
-    // file that was signed.
-    u.DeltasToTarget.clear();
     // The package, and what it takes to install it. Nobody is to lose their last space to an update.
     // If that kept it out for days, the space may be counted wrong, so the download only needs a little more than itself.
     let need = u.TargetFullRelease.Size * if book.insists(when::now()) { 2 } else { 4 };
@@ -1049,11 +1077,29 @@ fn download(m: &UpdateManager, packages: &Path, dir: &Path, f: &Found, book: &Bo
             return Ok(Some(need));
         }
     }
-    m.download_updates(&u, None)?;
+    // Another copy, or the installer, may be using this folder.
+    let here = match place(dir)?.0 {
+        Some(p) => VelopackLocator::new(&p)?,
+        None => auto_locate_app_manifest(LocationContext::FromCurrentExe)?,
+    };
+    let _mine = here.try_get_exclusive_lock()?;
+    load(packages, name, |to| Ok(from.download_release_entry(&u.TargetFullRelease, to, None)?))?;
     file.is(&path).inspect_err(|_| {
         let _ = std::fs::remove_file(&path);
     })?;
     Ok(None)
+}
+
+/// Gets a package, unless it is here already. Velopack would take away all others as soon as this one is here, and then
+/// nothing would be ready until this one has been tried, or at all if it doesn't run.
+fn load(packages: &Path, name: &str, get: impl FnOnce(&Path) -> Res) -> Res {
+    let to = packages.join(name);
+    if to.exists() {
+        return Ok(());
+    }
+    let half = to.with_extension("partial");
+    get(&half)?;
+    Ok(std::fs::rename(half, to)?)
 }
 
 /// Starts the installer, which waits until this program ends, unless it is clear already that it can't work. What isn't as
@@ -1544,6 +1590,26 @@ mod tests {
         web.stop.store(true, Ordering::Relaxed);
         assert!(web.save(&from, most, &to).is_err());
         assert_eq!(std::fs::metadata(&to).unwrap().len(), 30_030);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_ready_stays_while_the_next_one_comes() {
+        let dir = std::env::temp_dir().join(format!("warble-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ready, next) = (dir.join("a-1.1.0-full.nupkg"), dir.join("a-1.2.0-full.nupkg"));
+        std::fs::write(&ready, "ready").unwrap();
+        let name = "a-1.2.0-full.nupkg";
+        let cut = |to: &Path| -> Res {
+            std::fs::write(to, "ha")?;
+            Err("the line was cut".into())
+        };
+        assert!(load(&dir, name, cut).is_err());
+        assert!(!next.exists() && dir.join("a-1.2.0-full.partial").exists());
+        load(&dir, name, |to| Ok(std::fs::write(to, "whole")?)).unwrap();
+        assert_eq!(std::fs::read(&next).unwrap(), b"whole");
+        load(&dir, name, |_| Err("it is here already".into())).unwrap();
+        assert_eq!(std::fs::read(&ready).unwrap(), b"ready");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
