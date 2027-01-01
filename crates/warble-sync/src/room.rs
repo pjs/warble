@@ -1502,6 +1502,20 @@ impl Room {
         self.awake(|r| r.take_changes(cx, changes, None).map(|_| ()))
     }
 
+    /// Takes in what someone brought to a door, as if it had come over a link. Gives it back while the list isn't worked out
+    /// again, and then it can be tried later.
+    pub fn take_at_door(
+        &mut self,
+        cx: Cx,
+        from: Hash,
+        changes: Vec<SignedChange>,
+    ) -> Result<Option<Vec<SignedChange>>> {
+        if self.worked.1 > cx.tick {
+            return Ok(Some(changes));
+        }
+        self.awake(|r| r.bring(cx, changes, Some(from)).map(|()| None))
+    }
+
     /// Nothing can come after more changes than [`HEADS`] at once. If there are more loose ends than that, this ties them
     /// together first, by saying once more what this device can speak.
     fn tidy(&mut self, cx: Cx) -> Result<()> {

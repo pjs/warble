@@ -83,7 +83,7 @@ impl Here {
     }
 
     /// The same without the public relays, for someone who may not be called over one.
-    pub(crate) fn without_public(mut self) -> Self {
+    pub fn without_public(mut self) -> Self {
         self.relays.retain(|r| crate::relay::address(&r.url).is_none_or(|u| !crate::relay::is_public(&u)));
         self
     }

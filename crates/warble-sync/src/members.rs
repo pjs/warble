@@ -703,6 +703,8 @@ struct Entry {
     out: Vec<Hash>,
     /// Whoever asked to join with it had to wait where it was made.
     waited: bool,
+    /// The devices that it let in, as far as whoever made it knew.
+    came: Vec<Hash>,
 }
 
 /// What people lost without knowing of it, and what that does to their changes.
@@ -1241,6 +1243,19 @@ fn is_first(c: &Change, card: &DeviceGone) -> bool {
     c.said() == card.made.saturating_abs() && c.by != card.device()
 }
 
+/// Whom a change lets in, if this is the list right after it.
+fn let_in(act: &Act, then: &List) -> Vec<Hash> {
+    let is_in = |d: Hash| then.device(&d).map(|_| d).into_iter().collect();
+    match act {
+        Act::Join(j) => is_in(j.device.what.id()),
+        Act::Bot { device, .. } | Act::Reset { device, .. } => is_in(device.what.id()),
+        Act::LetIn { who, yes: true } => {
+            then.members.get(who).map(|m| m.devices.keys().copied().collect()).unwrap_or_default()
+        }
+        _ => vec![],
+    }
+}
+
 /// A change and everything that comes after it, directly or not.
 fn onwards(next: &HashMap<Hash, Vec<Hash>>, id: &Hash) -> HashSet<Hash> {
     let (mut seen, mut todo) = (HashSet::new(), vec![*id]);
@@ -1460,7 +1475,7 @@ impl Members {
         }
         // What nobody could have been allowed to do is not kept, so a removed member can't fill the list with it.
         let (mut idle, mut next, mut out) = (false, None, vec![]);
-        let mut waited = false;
+        let (mut waited, mut came) = (false, vec![]);
         if depth > 0 {
             let same = c.after.len() == self.heads.len() && c.after.iter().all(|a| self.heads.contains(a));
             if same && !self.settled {
@@ -1478,6 +1493,9 @@ impl Members {
                 self.work += IN_VAIN;
                 self.forget(known);
                 return Err(Bad::NotAllowed);
+            }
+            if !idle {
+                came = let_in(&c.act, &then);
             }
             // It comes after everything that is here, so it can only add to the list and never change what counted before.
             // Only where others crossed can it have a say in that, and whether a removal of a device counts can depend on
@@ -1504,7 +1522,7 @@ impl Members {
             self.bots.insert(card.what.bot, card.what.owner);
         }
         self.vain.take();
-        self.changes.insert(id, Entry { signed, depth, idle, out, waited });
+        self.changes.insert(id, Entry { signed, depth, idle, out, waited, came });
         Ok(true)
     }
 
@@ -1980,6 +1998,35 @@ impl Members {
             if out(&with(half)) { enough = half } else { few = half }
         }
         Reach::Until(with(enough))
+    }
+
+    /// The changes that let a device in which isn't on the list now, such as that of someone who was turned away elsewhere at
+    /// the same time. That device was a member for some of the others. Only those by someone who was in themselves count, or
+    /// whoever was removed could go on making new ones.
+    pub fn fallen(&self) -> BTreeSet<Hash> {
+        let l = &self.list;
+        let on: HashSet<&Hash> = l.devices().map(|(d, _)| d).collect();
+        let end = |d: &Hash| l.off.get(d).map(|o| o.change).or_else(|| l.ends.get(d).copied());
+        let mut until: HashMap<Hash, HashSet<Hash>> = HashMap::new();
+        let mut out = BTreeSet::new();
+        for (h, e) in self.changes.iter().filter(|(_, e)| e.came.iter().any(|d| !on.contains(d))) {
+            let by = e.signed.change.by;
+            let had = until.entry(by).or_insert_with(|| end(&by).map(|e| self.before(&[e])).unwrap_or_default());
+            if on.contains(&by) || had.contains(h) {
+                out.insert(*h);
+            }
+        }
+        out
+    }
+
+    /// What shows to someone with everything up to `heads` that a device is in the room, and no more than that. In pieces
+    /// like the [others](Members::pieces).
+    pub fn way_in(&self, device: &Hash, heads: &[Hash], size: usize) -> Vec<Vec<SignedChange>> {
+        let own = |c: &SignedChange| matches!(&c.change.act, Act::Device(d) if d.what.id() == *device);
+        let mut why: Vec<Hash> =
+            self.changes.iter().filter(|(_, e)| !e.idle && own(&e.signed)).map(|(h, _)| *h).collect();
+        why.extend(self.list.came(device));
+        self.pieces_in(Some(&self.before(&why)), heads, size)
     }
 
     /// Everything that was done by someone who knew of this change.
@@ -3060,6 +3107,52 @@ pub(crate) mod tests {
         assert!(l.waiting.contains_key(&y.id()), "and so does whoever came through them");
         assert!(act(&mut m, &b, 200, Act::LetIn { who: x.id(), yes: true }));
         assert_eq!(m.list().role(&x.id()), Some(Role::Member));
+    }
+
+    #[test]
+    fn whoever_was_in_only_elsewhere_is_known() {
+        let (o, a, x, y) = (Pal::new(), Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let mut n = m.clone();
+        assert!(act(&mut m, &o, 20, Act::Set(Setting::Approve(true))));
+        bring(&mut n, &a, &x, 25);
+        assert!(m.fallen().is_empty() && n.fallen().is_empty(), "nobody is out");
+        let cut = n.clone();
+        merge(&mut m, &mut n);
+        assert!(m.list().waiting.contains_key(&x.id()));
+        assert_eq!(m.fallen().len(), 1);
+        assert!(act(&mut m, &o, 30, Act::LetIn { who: x.id(), yes: false }));
+        assert_eq!(m.fallen().len(), 1, "it stays like that after the answer");
+        // Whoever was out all along can't add to it, whether they were removed or never counted.
+        assert!(act(&mut m, &o, 40, Act::Remove { who: vec![a.id()], last: vec![], since: None }));
+        let was = m.fallen();
+        let (mut by_a, mut by_x) = (cut.clone(), cut);
+        bring(&mut by_a, &a, &y, 50);
+        bring(&mut by_x, &x, &y, 50);
+        merge(&mut m, &mut by_a);
+        merge(&mut m, &mut by_x);
+        assert_eq!(m.fallen(), was);
+        // The same changes give the same in any order.
+        let mut again = Members::default();
+        again.add_all(m.missing(&[]).into_iter().rev().collect());
+        assert_eq!(again.fallen(), m.fallen());
+    }
+
+    #[test]
+    fn a_member_shows_only_how_they_came_in() {
+        let (o, a, b, c) = (Pal::new(), Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let old = m.clone();
+        bring(&mut m, &o, &b, 20);
+        bring(&mut m, &o, &c, 30);
+        let mut n = old.clone();
+        for p in m.way_in(&b.dev(), &old.heads(), 50) {
+            n.add_all(p);
+        }
+        assert!(n.list().device(&b.dev()).is_some());
+        assert!(n.list().device(&c.dev()).is_none() && n.device(&c.dev()).is_none());
     }
 
     #[test]

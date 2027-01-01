@@ -9,6 +9,7 @@
 //! records that two devices leave for each other bring them together, only slower.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -17,14 +18,14 @@ use warble_crypto::hybrid::Signature;
 use warble_crypto::pair::{self, Side};
 use warble_crypto::{Hash, derive, random};
 use warble_net::{Here, Net, Talk, Visit};
-use warble_sync::members::{List, SignedChange};
+use warble_sync::members::{List, Members, SignedChange};
 use warble_sync::store::Store;
 
-use crate::Res;
 use crate::doors::{BIG, Knock, SMALL, TURN, hear, say};
-use crate::node::{FEW, Jobs, Node};
+use crate::node::{FEW, Jobs, Node, cx};
 use crate::own::hash;
 use crate::wire::Wire;
+use crate::{Fail, Res};
 
 /// How often someone without any link in a room looks there, at first and later.
 const FIRST: [u64; 3] = [6, 12, 25];
@@ -80,10 +81,11 @@ fn name(room: &Hash) -> String {
     format!("spot {}", room.hex())
 }
 
-/// Stands for all changes that took a device off the list. Nobody can know it before those are made, so nobody can hand out
-/// a secret that outlasts their own removal.
-fn mark(l: &List) -> Hash {
-    let all: BTreeSet<&Hash> = l.ends.values().chain(l.off.values().map(|o| &o.change)).collect();
+/// Stands for all changes that took a device off the list, and for those that let one in who came to nothing once the others
+/// heard of it. Nobody can know it before those are made, so nobody can hand out a secret that outlasts their own removal.
+fn mark(m: &Members) -> Hash {
+    let (l, fallen) = (m.list(), m.fallen());
+    let all: BTreeSet<&Hash> = l.ends.values().chain(l.off.values().map(|o| &o.change)).chain(&fallen).collect();
     Hash::of("warble who was taken off", &all.iter().map(|h| &h.0[..]).collect::<Vec<_>>())
 }
 
@@ -126,7 +128,7 @@ impl Node {
             return Ok(());
         }
         let new = Spot { mark: mark_of, secret };
-        if mark_of != mark(l) {
+        if mark_of != mark(p.room.members()) {
             self.spots.other.insert(*room, new);
             return Ok(());
         }
@@ -159,7 +161,7 @@ impl Node {
             if !p.is_room() || !l.members.contains_key(&self.me.id) {
                 continue;
             }
-            let (linked, mark) = (self.others_in(l), mark(l));
+            let (linked, mark) = (self.others_in(l), mark(p.room.members()));
             let before = linked.iter().filter(|d| **d < self.me.device).count();
             let counts = |s: &&Spot| s.mark == mark;
             let Some(s) = self.spots.all.get(room).filter(counts).copied() else {
@@ -246,6 +248,8 @@ impl Node {
         let was_called = |a: &[u8; 32], h: &Here| self.spots.called.get(a).is_some_and(|(_, was)| was == h);
         let all: Vec<_> = all.into_iter().filter(|(a, h)| !is_linked(a) && !was_called(a, h)).collect();
         for (address, here) in all.into_iter().take(CALLED) {
+            // Any member can name any relay there.
+            let here = if public { here } else { here.without_public() };
             self.spots.called.insert(address, (Instant::now(), here.clone()));
             let device = of.get(&address).copied();
             match &device {
@@ -268,74 +272,107 @@ impl Node {
         }
     }
 
-    /// What this device says at the front door of a member who may not know it.
-    fn meets(&self, room: &Hash, exporter: &[u8; 32]) -> Res<Meets> {
-        let (Some(p), Some(s)) = (self.places.get(room), self.spots.all.get(room)) else {
-            return Err("there is no such room".into());
-        };
-        Ok(Meets {
-            room: *room,
+    /// What shows at a front door that this device is in on the secret of a room, and who it is.
+    fn shown(&self, room: &Hash, exporter: &[u8; 32], side: Side) -> Res<Shown> {
+        let p = self.places.get(room).filter(|p| p.room.is_member(&self.me)).ok_or("there is no such room")?;
+        let counts = |s: &&Spot| s.mark == mark(p.room.members());
+        let s = self.spots.all.get(room).filter(counts).ok_or("there is no secret")?;
+        Ok(Shown {
+            word: s.word(exporter, side),
             device: self.me.device,
-            word: s.word(exporter, "warble member at a front door"),
             heads: p.room.members().heads(),
-            proof: pair::prove(&self.me.key, exporter, Side::Caller),
-            here: self.here(),
+            proof: pair::prove(&self.me.key, exporter, side),
         })
     }
 
-    /// What this device knows of a room, for someone who shows that they are in on its secret.
-    fn met(&self, m: &Meets, exporter: &[u8; 32]) -> Res<Met> {
-        let p = self.places.get(&m.room).filter(|p| p.room.is_member(&self.me)).ok_or("there is no such room")?;
-        let s = self.spots.all.get(&m.room).filter(|s| s.mark == mark(p.room.list())).ok_or("there is no secret")?;
-        if s.word(exporter, "warble member at a front door") != m.word {
+    fn members(&self, room: &Hash) -> Res<&Members> {
+        Ok(self.places.get(room).filter(|p| p.room.is_member(&self.me)).ok_or("there is no such room")?.room.members())
+    }
+
+    /// Who that is. The secret alone is not enough, because someone may have had it who was turned away.
+    fn stands(&self, w: &Who) -> Res<Stands> {
+        let m = self.members(&w.room)?;
+        let (stands, card) = match (m.list().device(&w.shown.device), m.device(&w.shown.device)) {
+            (Some(c), _) => (Stands::In, c),
+            (None, Some(c)) => (Stands::Out, c),
+            (None, None) => return Ok(Stands::New),
+        };
+        pair::check(&card.key, &w.exporter, w.side, &w.shown.proof)?;
+        Ok(stands)
+    }
+
+    fn is_told(&self, w: &Who) -> Res<Stands> {
+        let counts = |s: &&Spot| self.members(&w.room).is_ok_and(|m| s.mark == mark(m));
+        let s = self.spots.all.get(&w.room).filter(counts).ok_or("there is no secret")?;
+        if s.word(&w.exporter, w.side) != w.shown.word {
             return Err("they don't know the secret of the room".into());
         }
-        Ok(Met {
-            word: s.word(exporter, "warble member behind a front door"),
-            heads: p.room.members().heads(),
-            changes: p.room.members().missing(&m.heads),
+        self.stands(w)
+    }
+
+    /// What they lack and may have.
+    fn lacks(&self, w: &Who, stands: Stands) -> Res<Pieces> {
+        let m = self.members(&w.room)?;
+        Ok(match stands {
+            Stands::In => m.pieces(&w.shown.heads, PIECE),
+            // Only what says that they are out, as over a link.
+            Stands::Out => m.pieces_for(&w.shown.device, &w.shown.heads, PIECE),
+            Stands::New => vec![],
         })
     }
 
-    /// Takes what someone at the front door brought, if they are in the room by that.
-    fn met_by(&mut self, m: &Meets, exporter: &[u8; 32], changes: Vec<SignedChange>) -> Res {
-        let mut then = self.places.get(&m.room).ok_or("there is no such room")?.room.members().clone();
-        then.add_all(changes.clone());
-        let card = then.list().device(&m.device).ok_or("they aren't in the room")?;
-        pair::check(&card.key, exporter, Side::Caller, &m.proof)?;
-        if !changes.is_empty() {
-            self.learn(&m.room, changes)?;
-        }
-        self.refresh_now();
-        self.net.found(&m.device, m.here.clone());
-        Ok(())
+    /// Takes one piece of what someone brought, or gives it back if that has to wait.
+    fn take_piece(&mut self, w: &Who, piece: Vec<SignedChange>) -> Res<Option<Vec<SignedChange>>> {
+        self.members(&w.room)?;
+        self.wake(&w.room)?;
+        let cx = cx!(self);
+        let p = self.places.get_mut(&w.room).ok_or("there is no such room")?;
+        Ok(p.room.take_at_door(cx, w.shown.device, piece)?)
     }
 
-    /// Takes what the one behind a front door knew, and gives what they lack.
-    fn met_them(
-        &mut self,
-        room: &Hash,
-        address: &[u8; 32],
-        here: Here,
-        m: Met,
-        exporter: &[u8; 32],
-    ) -> Res<Vec<SignedChange>> {
-        let s = self.spots.all.get(room).ok_or("there is no secret")?;
-        if s.word(exporter, "warble member behind a front door") != m.word {
-            return Err("they don't know the secret of the room".into());
-        }
-        let p = self.places.get(room).ok_or("there is no such room")?;
-        let lacks = p.room.members().missing(&m.heads);
-        if !m.changes.is_empty() {
-            self.learn(room, m.changes)?;
-        }
+    /// Someone at a front door is in the room, and can be called now.
+    fn met(&mut self, w: &Who, here: Here) {
         self.refresh_now();
-        let l = self.places.get(room).ok_or("there is no such room")?.room.list();
-        if let Some(d) = l.devices().find(|(_, c)| c.address == *address).map(|(d, _)| *d) {
-            self.net.found(&d, here);
-        }
-        Ok(lacks)
+        let here = if self.may_use_public(&w.room) { here } else { here.without_public() };
+        self.net.found(&w.shown.device, here);
     }
+}
+
+/// How many changes are taken in at once. Something else can have its turn in between.
+const PIECE: usize = 50;
+/// What comes to nothing comes in the same piece as what builds on it, so one can be larger.
+const PIECE_MOST: usize = 1000;
+
+type Pieces = Vec<Vec<SignedChange>>;
+
+/// What someone is to a room, as far as this device knows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    In,
+    /// They were in it, or others thought so.
+    Out,
+    /// Nobody here has heard of them yet.
+    New,
+}
+
+/// Each side says this at a front door.
+#[derive(Serialize, Deserialize)]
+pub struct Shown {
+    /// Shows that they know the secret of the room's place, over this very connection.
+    word: [u8; 32],
+    device: Hash,
+    /// The latest changes of the member list that they have.
+    heads: Vec<Hash>,
+    proof: Signature,
+}
+
+/// Someone at the other end of such a connection.
+struct Who {
+    room: Hash,
+    exporter: [u8; 32],
+    /// Which end is theirs.
+    side: Side,
+    shown: Shown,
 }
 
 /// What a member says at another one's front door who may not know them yet: they came into the room while the other one was
@@ -343,39 +380,109 @@ impl Node {
 #[derive(Serialize, Deserialize)]
 pub struct Meets {
     room: Hash,
-    device: Hash,
-    /// Shows that they know the secret of the room's place, over this very connection.
-    word: [u8; 32],
-    /// The latest changes of the member list that they have.
-    heads: Vec<Hash>,
-    proof: Signature,
+    shown: Shown,
     here: Here,
 }
 
-/// The answer to that. After it, the one who came says what the other one lacks.
+/// The answer to that, with what the one who came lacks. If they aren't known here yet, that only comes after what they
+/// bring shows that they are in.
 #[derive(Serialize, Deserialize)]
 pub struct Met {
-    word: [u8; 32],
-    heads: Vec<Hash>,
-    changes: Vec<SignedChange>,
+    shown: Shown,
+    changes: Pieces,
 }
 
 impl Spot {
-    fn word(&self, exporter: &[u8; 32], what: &str) -> [u8; 32] {
+    fn word(&self, exporter: &[u8; 32], side: Side) -> [u8; 32] {
+        let what = match side {
+            Side::Caller => "warble member at a front door",
+            Side::Answerer => "warble member behind a front door",
+        };
         derive(&self.secret, exporter, what)
     }
 }
 
-/// Tells a member about everything in a room's list that they lack, and hears the same from them.
+/// Takes in what someone brought. Whoever isn't known here has to be in the room by that, or nothing of it is kept.
+async fn take(jobs: &Jobs, w: &Arc<Who>, pieces: Pieces) -> Res {
+    if pieces.iter().any(|p| p.len() > PIECE_MOST) {
+        return Err("they bring too much at once".into());
+    }
+    if pieces.is_empty() {
+        return Ok(());
+    }
+    let who = w.clone();
+    let new = jobs
+        .ask(move |n| Ok::<_, Fail>((n.stands(&who)? == Stands::New).then(|| n.members(&who.room).cloned())))
+        .await??;
+    let pieces = match new.transpose()? {
+        None => pieces,
+        Some(mut then) => {
+            let who = w.clone();
+            let looked = tokio::task::spawn_blocking(move || {
+                for p in &pieces {
+                    then.add_all(p.clone());
+                }
+                let card = then.list().device(&who.shown.device).ok_or("they aren't in the room")?;
+                pair::check(&card.key, &who.exporter, who.side, &who.shown.proof)?;
+                Ok::<_, Fail>(pieces)
+            });
+            looked.await.map_err(|_| "looking at it failed")??
+        }
+    };
+    for mut p in pieces {
+        loop {
+            let who = w.clone();
+            match jobs.ask(move |n| n.take_piece(&who, p)).await?? {
+                None => break,
+                Some(back) => p = back,
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Tells a member about everything in a room's list that they lack, and hears the same from them. Neither says anything about
+/// the others in the room to someone who isn't shown to be in it. Of two who don't know each other, the one who came goes
+/// first, with nothing but the changes that let them in.
 async fn meet(net: &Net, jobs: &Jobs, room: Hash, address: [u8; 32], here: &Here, public: bool) -> Res {
     let mut t = net.knock_as_member(address, here, public, TURN).await?;
     let exporter = t.exporter;
-    let m = jobs.ask(move |n| n.meets(&room, &exporter)).await??;
+    let m = jobs
+        .ask(move |n| n.shown(&room, &exporter, Side::Caller).map(|shown| Meets { room, shown, here: n.here() }))
+        .await??;
     say(&mut t, &Knock::Member(Box::new(m))).await?;
     let m: Met = hear(&mut t, BIG, LONG).await?;
-    let here = here.clone();
-    let lacks = jobs.ask(move |n| n.met_them(&room, &address, here, m, &exporter)).await??;
-    say(&mut t, &lacks).await?;
+    let w = Arc::new(Who { room, exporter, side: Side::Answerer, shown: m.shown });
+    let who = w.clone();
+    jobs.ask(move |n| n.is_told(&who)).await??;
+    take(jobs, &w, m.changes).await?;
+    let who = w.clone();
+    let (stands, gives) = jobs
+        .ask(move |n| {
+            let stands = n.stands(&who)?;
+            let gives = match stands {
+                Stands::New => n.members(&who.room)?.way_in(&n.me.device, &who.shown.heads, PIECE),
+                _ => n.lacks(&who, stands)?,
+            };
+            Ok::<_, Fail>((stands, gives))
+        })
+        .await??;
+    say(&mut t, &gives).await?;
+    let rest: Pieces = hear(&mut t, BIG, LONG).await?;
+    take(jobs, &w, rest).await?;
+    let (who, here) = (w.clone(), here.clone());
+    let gives = jobs
+        .ask(move |n| {
+            if n.stands(&who)? != Stands::In {
+                return Err(Fail::from("they aren't in the room"));
+            }
+            let gives = if stands == Stands::In { vec![] } else { n.lacks(&who, Stands::In)? };
+            n.met(&who, here);
+            Ok(gives)
+        })
+        .await??;
+    say(&mut t, &gives).await?;
     // They say so once they have all of it.
     hear::<()>(&mut t, SMALL, LONG).await
 }
@@ -383,10 +490,33 @@ async fn meet(net: &Net, jobs: &Jobs, room: Hash, address: [u8; 32], here: &Here
 /// The same from the other side.
 pub async fn serve(mut t: Talk, jobs: &Jobs, m: Meets) -> Res {
     let exporter = t.exporter;
-    let (m, met) = jobs.ask(move |n| n.met(&m, &exporter).map(|a| (m, a))).await??;
+    let Meets { room, shown, here } = m;
+    let w = Arc::new(Who { room, exporter, side: Side::Caller, shown });
+    let who = w.clone();
+    let (stands, met) = jobs
+        .ask(move |n| {
+            let stands = n.is_told(&who)?;
+            let shown = n.shown(&room, &exporter, Side::Answerer)?;
+            Ok::<_, Fail>((stands, Met { shown, changes: n.lacks(&who, stands)? }))
+        })
+        .await??;
     say(&mut t, &met).await?;
-    let changes: Vec<SignedChange> = hear(&mut t, BIG, LONG).await?;
-    jobs.ask(move |n| n.met_by(&m, &exporter, changes)).await??;
+    let brought: Pieces = hear(&mut t, BIG, LONG).await?;
+    take(jobs, &w, brought).await?;
+    let who = w.clone();
+    let rest = jobs
+        .ask(move |n| {
+            if n.stands(&who)? != Stands::In {
+                return Err(Fail::from("they aren't in the room"));
+            }
+            let rest = if stands == Stands::In { vec![] } else { n.lacks(&who, Stands::In)? };
+            n.met(&who, here);
+            Ok(rest)
+        })
+        .await??;
+    say(&mut t, &rest).await?;
+    let brought: Pieces = hear(&mut t, BIG, LONG).await?;
+    take(jobs, &w, brought).await?;
     say(&mut t, &()).await?;
     t.end().await;
     Ok(())
