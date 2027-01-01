@@ -396,11 +396,7 @@ impl Node {
                     .get(room)
                     .and_then(|p| Some((&p.room, &p.room.list().members.get(&self.me.id)?.joined)));
                 // What another device of yours has read before this one was linked isn't new here either.
-                // What was only read here so far doesn't count, because of several that come at once, all are there already when
-                // the first is looked at.
-                // An older version only notes the date, and what is dated before that may still have come after it.
-                let linked = op.link.said() < self.me.card.what.made;
-                let read = self.keeps.mark(room).is_some_and(|m| m.has(&op.link) && (linked || m.ends.is_some()));
+                let read = || self.read_to(room).is_some_and(|m| op.link.at <= m);
                 let before = joined.is_some_and(|(r, j)| r.is_before(&self.store, j, &op.link));
                 let had = joined.is_some_and(|(r, j)| r.had(&self.store, j, &op.link));
                 // Of what was said before a direct message was here, only the message request has been read, which let it begin.

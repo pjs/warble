@@ -62,11 +62,6 @@ impl Keeps {
             .filter_map(|(k, v)| Some((k, v.as_deref()?)))
     }
 
-    /// What this person has read in a room, on any device.
-    pub fn mark(&self, room: &Hash) -> Option<ReadMark> {
-        ReadMark::read(self.0.get(&read_name(room))?.1.as_ref()?)
-    }
-
     /// When something was noted last.
     fn at(&self, name: &str) -> Option<Moment> {
         self.0.get(name).map(|(t, _)| *t)
@@ -173,28 +168,13 @@ impl Node {
         let Some(p) = self.places.get(&own) else { return Ok(()) };
         // Which note says how things are, and which ones it has replaced.
         let mut last: HashMap<String, Hash> = HashMap::new();
-        let mut marks: HashMap<String, (Vec<Hash>, Option<Vec<u8>>)> = HashMap::new();
         for op in self.store.of_kind(p.room.n, OpKind::Keep)? {
             if let Some(What::Keep { name, value }) = op.what {
-                if name.starts_with("read/") {
-                    let all = marks.entry(name.clone()).or_default();
-                    all.0.push(op.hash);
-                    all.1.clone_from(&value);
-                    self.keeps.put(&name, op.link.at, value);
-                    continue;
-                }
                 if self.keeps.put(&name, op.link.at, value) {
                     self.outdated.extend(last.insert(name, op.hash));
                 } else if self.keeps.at(&name) > Some(op.link.at) {
                     self.outdated.push(op.hash);
                 }
-            }
-        }
-        // What was read adds up, so the older notes go only if the newest one says all of it by itself.
-        for (name, (mut all, newest)) in marks {
-            all.pop();
-            if self.keeps.0.get(&name).is_some_and(|(_, v)| *v == newest) {
-                self.outdated.extend(all);
             }
         }
         // What came from a friend's copy is kept beside it, because it was never said here.

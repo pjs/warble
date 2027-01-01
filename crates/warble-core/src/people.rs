@@ -79,7 +79,7 @@ const MARK_LATER: Duration = Duration::from_secs(60);
 /// How many old notes are put aside at once.
 const OUTDATE: usize = 500;
 
-const TO_MARK: &str = "read here ";
+const TO_MARK: &str = "to mark ";
 
 /// Where it is kept how far this person has read, until their other devices hear of it.
 pub fn to_mark(room: &Hash) -> String {
@@ -798,7 +798,86 @@ impl Node {
 
     /// How far this person has read in a room, here or on another device.
     pub fn read_to(&self, room: &Hash) -> Option<Moment> {
-        self.mark(room).map(|m| m.at)
+        let told = self.keeps.get(&format!("read/{}", room.hex()));
+        told.max(self.to_mark.get(room).map(|(at, _)| *at))
+    }
+
+    /// Everything that is in a room now has been read. What is `done` with it is on the disk together with that, or
+    /// neither is.
+    ///
+    /// The other devices of this person hear of it with a note that stays for good, so there is one for a while of reading
+    /// and not one for each message.
+    pub fn read_mark<T>(&mut self, room: &Hash, done: impl FnOnce(&Store) -> warble_sync::store::Result<T>) -> Res<T> {
+        let at: Moment = self.places.get(room).map(|p| p.room.newest()).unwrap_or_default();
+        let new = self.read_to(room).is_none_or(|m| m < at);
+        let out = self.store.together(|| {
+            let out = done(&self.store)?;
+            if new {
+                self.store.set(&to_mark(room), &at)?;
+            }
+            Ok::<_, warble_sync::store::StoreError>(out)
+        })?;
+        if new {
+            let now = Instant::now();
+            let due = if self.own_near().is_empty() {
+                now + MARK_LATER
+            } else {
+                // The first one right away, because they still show it as new.
+                (now + MARK_SOON).max(self.marked.map_or(now, |t| t + MARK_AGAIN))
+            };
+            let m = self.to_mark.entry(*room).or_insert((at, due));
+            *m = (at, m.1.min(due));
+        }
+        Ok(out)
+    }
+
+    /// What this person had read before Warble ended without telling their other devices.
+    pub fn load_marks(&mut self) -> Res {
+        for (name, at) in self.store.all::<Moment>(TO_MARK)? {
+            if let Some(room) = crate::own::hash(&name[TO_MARK.len()..]) {
+                self.to_mark.insert(room, (at, Instant::now()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells this person's other devices how far they have read in some of the rooms.
+    pub fn tell_marks(&mut self, of: impl Fn(&Hash) -> bool) {
+        for room in self.to_mark.keys().filter(|r| of(r)).copied().collect::<Vec<_>>() {
+            let Some((at, _)) = self.to_mark.get(&room).copied() else { continue };
+            let there = self.places.contains_key(&room);
+            match if there { self.read_until(&room, at) } else { Ok(()) } {
+                Ok(()) => {
+                    self.to_mark.remove(&room);
+                    self.marked = Some(Instant::now());
+                    if let Err(e) = self.store.unset(&to_mark(&room)) {
+                        tracing::debug!("a note of what was read stays: {e}");
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("the other devices don't hear yet what was read: {e}");
+                    self.to_mark.insert(room, (at, Instant::now() + MARK_LATER));
+                }
+            }
+        }
+    }
+
+    pub fn marks_tick(&mut self) {
+        let now = Instant::now();
+        let due: Vec<Hash> = self.to_mark.iter().filter(|(_, (_, t))| *t <= now).map(|(r, _)| *r).collect();
+        if !due.is_empty() {
+            self.tell_marks(|r| due.contains(r));
+        }
+        if !self.outdated.is_empty()
+            && let Some(p) = self.places.get(&self.account.own)
+        {
+            // There can be thousands from older versions. A few at a time, nobody notices.
+            let some: Vec<Hash> = self.outdated.drain(..self.outdated.len().min(OUTDATE)).collect();
+            if let Err(e) = self.store.outdate(p.room.n, &some) {
+                tracing::debug!("old notes are read again at the next start: {e}");
+                self.outdated.clear();
+            }
+        }
     }
 
     /// The same, with what their other devices weren't told yet.

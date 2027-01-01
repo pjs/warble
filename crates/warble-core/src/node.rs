@@ -285,7 +285,7 @@ pub struct Node {
     /// When this person came back to Warble. What was said before that and only comes now is new to them.
     pub here_since: i64,
     /// How far this person has read where their other devices don't know it yet, and when to tell them.
-    pub to_mark: BTreeMap<Hash, (crate::own::ReadMark, Instant)>,
+    pub to_mark: BTreeMap<Hash, (Moment, Instant)>,
     /// When their other devices were told last.
     pub marked: Option<Instant>,
     /// Notes of this person that newer ones have replaced.
@@ -720,10 +720,6 @@ impl Node {
             n.tell(Event::CantOpen(closed));
         }
         n.load_keeps()?;
-        n.status_told = n.status().map(|s| s.0).unwrap_or_default();
-        for who in n.keeps.all("hush/").filter_map(|(w, _)| crate::own::hash(w)) {
-            n.hub.hush(&who, true);
-        }
         n.load_marks()?;
         n.turn_after_all()?;
         for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
@@ -1173,6 +1169,9 @@ impl Node {
                 self.ask_back(&d)?;
                 self.hand_over_held(&d)?;
                 self.look_for_files(Some(&d));
+                if self.known.get(&d).is_some_and(|k| k.person == self.me.id) {
+                    self.tell_marks(|_| true);
+                }
                 self.hub.linked(&d, true);
                 self.dirty_person_of(&d);
                 self.on_link_for_bots(&d);

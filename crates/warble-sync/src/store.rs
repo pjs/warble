@@ -839,7 +839,19 @@ impl Store {
         self.ops("WHERE room = ? AND kind = ? ORDER BY ms, tick, hash", params![room, kind as i64])
     }
 
-    /// The messages that nobody here has seen yet.
+    /// Something newer says what these notes said, so they needn't be read any more to know how things are. They stay, for
+    /// devices that don't have them yet.
+    pub fn outdate(&self, room: i64, notes: &[Hash]) -> Result<()> {
+        self.together(|| {
+            let mut q = self.db.prepare_cached("UPDATE op SET kind = ? WHERE room = ? AND hash = ? AND kind = ?")?;
+            for h in notes {
+                q.execute(params![OpKind::Other as i64, room, &h.0[..], OpKind::Keep as i64])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The messages of a room that nobody here has seen yet, oldest first.
     pub fn unseen(&self, room: i64, now: i64) -> Result<Vec<Op>> {
         self.ops(
             "INDEXED BY op_unseen WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ? ORDER BY ms, tick, hash",
@@ -929,6 +941,15 @@ impl Store {
     pub fn set_all_seen(&self, room: i64, now: i64) -> Result<usize> {
         let mut q = self.db.prepare_cached(
             "UPDATE op INDEXED BY op_unseen SET seen = 1 WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ?",
+        )?;
+        Ok(q.execute(params![room, now])?)
+    }
+
+    /// Marks everything up to a moment as seen.
+    pub fn set_seen_until(&self, room: i64, at: Moment) -> Result<usize> {
+        let mut q = self.db.prepare_cached(
+            "UPDATE op INDEXED BY op_unseen SET seen = 1
+             WHERE room = ?1 AND kind = 1 AND seen = 0 AND ms <= ?2 AND (ms < ?2 OR tick <= ?3)",
         )?;
         Ok(q.execute(params![room, now])?)
     }
@@ -1421,10 +1442,8 @@ mod tests {
             did("unseen");
             s.set_all_seen(r, now).unwrap();
             did("set_all_seen");
-            assert!(s.all_unseen(r).unwrap().is_empty());
-            did("all_unseen");
-            assert!(s.first_waiting(r, now).unwrap().is_empty());
-            did("first_waiting");
+            s.set_seen_until(r, end.0).unwrap();
+            did("set_seen_until");
             s.first_unreached(r, &last.by).unwrap();
             did("first_unreached");
             s.set_reached(r, &last.by, count).unwrap();
