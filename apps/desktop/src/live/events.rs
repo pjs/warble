@@ -3,7 +3,7 @@
 
 //! What the core says, one thing at a time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use warble_core::api::{self, Event, Joining, Linking};
 use warble_core::bots::Tell;
@@ -15,7 +15,7 @@ use warble_ui::Ask;
 use warble_voice::Sound;
 
 use super::ids::Ids;
-use super::{Live, door};
+use super::{Join, Live, door};
 
 use crate::app::{App, ClockOff, Net, Used, View, Waiting, act, dm};
 use crate::cmd::{Cmd, Picked};
@@ -707,131 +707,25 @@ impl Live {
     }
 
     fn on_joining(&mut self, a: &mut App, to: Hash, j: Joining) {
-        let id = Ids::room(&to);
-        // After a restart, only the core still knows what the room is called.
-        let name =
-            self.joins.get(&to).map(|j| &j.name).or(a.waits_for(&id).map(|w| &w.room)).cloned().unwrap_or_default();
-        let here = a.shows_invite_to(&id);
-        // Each room has one entry, which stays where it is.
-        let show = |a: &mut App, w: Waiting| match a.waits_for_mut(&w.id) {
-            Some(was) => *was = w,
-            None => a.waiting.push(w),
-        };
-        // Nothing of it is left in the sidebar once it has ended.
-        let ends = matches!(
-            j,
-            Joining::In(_)
-                | Joining::Left
-                | Joining::Off
-                | Joining::Refused
-                | Joining::Expired
-                | Joining::Full
-                | Joining::Fake
-        );
-        // After a no, the room may still turn out to have let them in, and then the name and the picture count.
-        let was = if ends && j != Joining::Refused { self.joins.remove(&to) } else { None };
-        if ends {
-            a.waiting.retain(|w| w.id != id);
+        let Some(In { room, here, nick }) = joining(a, &mut self.joins, self.making, to, j) else { return };
+        if here {
+            // The dialog stays until the room can be opened, so that nobody uses the old one by mistake.
+            self.goto = Some(room);
         }
-        let failed = |a: &mut App, why: String| {
-            if here {
-                a.shut();
-            }
-            a.didnt_join(&id, why);
-        };
-        match j {
-            Joining::Looking { name: called, asked } => {
-                a.joins_anew(&id);
-                show(
-                    a,
-                    Waiting {
-                        id,
-                        room: if name.is_empty() { called } else { name },
-                        art: Art::Letter,
-                        names: vec![],
-                        admin: false,
-                        since: None,
-                        strange: false,
-                        late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
-                        got: None,
-                    },
-                );
-            }
-            Joining::Getting(percent) => {
-                if let Some(w) = a.waits_for_mut(&id) {
-                    (w.got, w.late, w.strange) = (Some(percent), f64::INFINITY, false);
-                }
-            }
-            Joining::Strange => {
-                if let Some(w) = a.waits_for_mut(&id) {
-                    w.strange = true;
-                }
-            }
-            Joining::Waiting { names, since } => {
-                show(
-                    a,
-                    Waiting {
-                        id: id.clone(),
-                        room: name.clone(),
-                        art: Art::Letter,
-                        names,
-                        admin: true,
-                        since: Some(since),
-                        strange: false,
-                        late: f64::INFINITY,
-                        got: None,
-                    },
-                );
-                if here {
-                    a.wishes.push(act(move |a, c| a.ask_waiting(c, &id)));
-                }
-            }
-            Joining::In(room) => {
-                a.joins_anew(&id);
-                // After a restart only the room itself knows what it is called.
-                let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
-                if here {
-                    // The dialog stays until the room can be opened, so that nobody uses the old one by mistake.
-                    self.goto = Some(room);
-                } else if !self.making && !name.is_empty() {
-                    // Whoever let you in took a while, and you are doing something else by now.
-                    let t = a.toast(t!("You’re in {room} now", room = name));
-                    t.icon = Some("circle-check");
-                    t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
-                }
-                // The name for this room alone is set already.
-                let nick = was.and_then(|j| j.nick).filter(|(_, f)| !matches!(f, Picked::Same));
-                if let Some((name, face)) = nick {
-                    self.away(
-                        {
-                            let opener = self.pictures.opener.clone();
-                            move || super::out::pick(&opener, &face)
-                        },
-                        move |l, _, face| l.send(Do::Nick { room, name, face }),
-                    );
-                }
-                if here && self.ids.rooms.contains(&room) {
-                    self.goto = None;
-                    a.shut();
-                    a.go(&self.ids.chat(&room));
-                }
-            }
-            Joining::Left => {
-                if here {
-                    a.shut();
-                }
-            }
-            Joining::Off => {
-                if here && let Some(Dlg::JoinAs { step, .. }) = &mut a.dlg {
-                    *step = 2;
-                } else {
-                    failed(a, t!("The invite to {room} was turned off", room = name));
-                }
-            }
-            Joining::Refused => failed(a, t!("You weren’t let in to {room}", room = name)),
-            Joining::Expired => failed(a, t!("The invite to {room} has expired. Ask for a new one.", room = name)),
-            Joining::Full => failed(a, t!("{room} is full", room = name)),
-            Joining::Fake => failed(a, t!("That invite doesn’t lead to the room it names, so Warble didn’t join.")),
+        // The name for this room alone is set already.
+        if let Some((name, face)) = nick.filter(|(_, f)| !matches!(f, Picked::Same)) {
+            self.away(
+                {
+                    let opener = self.pictures.opener.clone();
+                    move || super::out::pick(&opener, &face)
+                },
+                move |l, _, face| l.send(Do::Nick { room, name, face }),
+            );
+        }
+        if here && self.ids.rooms.contains(&room) {
+            self.goto = None;
+            a.shut();
+            a.go(&self.ids.chat(&room));
         }
     }
 
@@ -1322,6 +1216,127 @@ fn first_step(view: View, step: Step, linked: bool) -> Step {
     }
 }
 
+/// Someone is in a room that they have used an invite to.
+struct In {
+    room: Hash,
+    /// The dialog about it is still in front.
+    here: bool,
+    /// The name and picture to have there.
+    nick: Option<(String, Picked)>,
+}
+
+/// Shows how far joining a room has come, in the sidebar and in the dialog in front.
+fn joining(a: &mut App, joins: &mut HashMap<Hash, Join>, making: bool, to: Hash, j: Joining) -> Option<In> {
+    let id = Ids::room(&to);
+    // After a restart, only the core still knows what the room is called.
+    let name = joins.get(&to).map(|j| &j.name).or(a.waits_for(&id).map(|w| &w.room)).cloned().unwrap_or_default();
+    let here = a.shows_invite_to(&id);
+    // Each room has one entry, which stays where it is.
+    let show = |a: &mut App, w: Waiting| match a.waits_for_mut(&w.id) {
+        Some(was) => *was = w,
+        None => a.waiting.push(w),
+    };
+    // Nothing of it is left in the sidebar once it has ended.
+    let ends = matches!(
+        j,
+        Joining::In(_)
+            | Joining::Left
+            | Joining::Off
+            | Joining::Refused
+            | Joining::Expired
+            | Joining::Full
+            | Joining::Fake
+    );
+    // After a no, the room may still turn out to have let them in, and then the name and the picture count.
+    let was = if ends && j != Joining::Refused { joins.remove(&to) } else { None };
+    if ends {
+        a.waiting.retain(|w| w.id != id);
+    }
+    let failed = |a: &mut App, why: String| {
+        if here {
+            a.shut();
+        }
+        a.didnt_join(&id, why);
+    };
+    match j {
+        Joining::Looking { name: called, asked } => {
+            a.joins_anew(&id);
+            show(
+                a,
+                Waiting {
+                    id,
+                    room: if name.is_empty() { called } else { name },
+                    art: Art::Letter,
+                    names: vec![],
+                    admin: false,
+                    since: None,
+                    strange: false,
+                    late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
+                    got: None,
+                },
+            );
+        }
+        Joining::Getting(percent) => {
+            if let Some(w) = a.waits_for_mut(&id) {
+                (w.got, w.late, w.strange) = (Some(percent), f64::INFINITY, false);
+            }
+        }
+        Joining::Strange => {
+            if let Some(w) = a.waits_for_mut(&id) {
+                w.strange = true;
+            }
+        }
+        Joining::Waiting { names, since } => {
+            show(
+                a,
+                Waiting {
+                    id: id.clone(),
+                    room: name.clone(),
+                    art: Art::Letter,
+                    names,
+                    admin: true,
+                    since: Some(since),
+                    strange: false,
+                    late: f64::INFINITY,
+                    got: None,
+                },
+            );
+            if here {
+                a.wishes.push(act(move |a, c| a.ask_waiting(c, &id)));
+            }
+        }
+        Joining::In(room) => {
+            a.joins_anew(&id);
+            // After a restart only the room itself knows what it is called.
+            let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
+            if !here && !making && !name.is_empty() {
+                // Whoever let you in took a while, and you are doing something else by now.
+                let t = a.toast(t!("You’re in {room} now", room = name));
+                t.icon = Some("circle-check");
+                t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
+            }
+            return Some(In { room, here, nick: was.and_then(|j| j.nick) });
+        }
+        Joining::Left => {
+            if here {
+                a.shut();
+            }
+        }
+        Joining::Off => {
+            if here && let Some(Dlg::JoinAs { step, .. }) = &mut a.dlg {
+                *step = 2;
+            } else {
+                failed(a, t!("The invite to {room} was turned off", room = name));
+            }
+        }
+        Joining::Refused => failed(a, t!("You weren’t let in to {room}", room = name)),
+        Joining::Expired => failed(a, t!("The invite to {room} has expired. Ask for a new one.", room = name)),
+        Joining::Full => failed(a, t!("{room} is full", room = name)),
+        Joining::Fake => failed(a, t!("That invite doesn’t lead to the room it names, so Warble didn’t join.")),
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,5 +1369,78 @@ mod tests {
         let all = ["a", "b", "c", "d"].map(String::from);
         assert_eq!(gone(&all[..2]), "Nothing was sent, because these files aren’t there any more: a, b");
         assert_eq!(gone(&all), "Nothing was sent, because these files aren’t there any more: a, b, c, …");
+    }
+
+    /// The whole way from a click on an invite to the room, and everywhere else that it can end. While someone isn't in the
+    /// room yet, a line waits for it in the sidebar, and nothing of that is left afterwards.
+    #[test]
+    fn an_invite_leads_into_the_room_and_leaves_no_line() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        const LINE: &str = "[aria-label=Waiting to join Den]";
+        let den = Hash([7; 48]);
+        let id: Id = den.hex().into();
+        let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
+        let looking = || Joining::Looking { name: "Den".into(), asked: false };
+        let waiting = || Joining::Waiting { names: vec!["Alice".into()], since: when::now() };
+        let steps = [
+            vec![Joining::In(den)],
+            vec![Joining::Getting(40), Joining::In(den)],
+            vec![Joining::Strange, waiting(), Joining::In(den)],
+            vec![waiting(), Joining::Refused],
+            vec![Joining::Left],
+            vec![Joining::Off],
+            vec![Joining::Expired],
+            vec![Joining::Full],
+            vec![Joining::Fake],
+        ];
+        // Some wait in front of the dialog, and some do something else meanwhile.
+        for (rest, stays) in steps.into_iter().flat_map(|l| [(l.clone(), true), (l, false)]) {
+            let what = format!("{rest:?}, {}", if stays { "waited for" } else { "left alone" });
+            let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
+            let sent = Rc::new(RefCell::new(vec![]));
+            let into = sent.clone();
+            s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+            let cur = s.app.cur.clone();
+            s.app.chat_mut(&cur).msgs.push(crate::demo::say("link", "alice", when::now(), link));
+            s.show();
+            assert!(s.click(link), "{what}");
+            let reads = sent.borrow().iter().any(|c| matches!(c, Cmd::ReadInvite(l) if l == link));
+            assert!(reads, "{what}");
+
+            let info = api::InviteInfo { room: den, name: "Den".into(), by: "Alice".into(), until: 0 };
+            s.app.at_door(&mut warble_ui::Cx::default(), door(link, &info));
+            s.show();
+            assert!(s.click("Join room"), "{what}");
+            let joins = sent.borrow().iter().any(|c| matches!(c, Cmd::Join { link: l, .. } if l == link));
+            assert!(joins, "{what}");
+
+            let mut all = HashMap::from([(den, Join { name: "Den".into(), nick: None })]);
+            assert!(joining(&mut s.app, &mut all, false, den, looking()).is_none());
+            if !stays {
+                s.app.shut();
+            }
+            s.show();
+            assert!(s.stage.find(LINE).is_some(), "{what}");
+            let mut last = None;
+            for j in rest {
+                assert!(last.is_none(), "{what}");
+                last = joining(&mut s.app, &mut all, false, den, j.clone());
+                s.show();
+                let ends = !matches!(j, Joining::Getting(_) | Joining::Strange | Joining::Waiting { .. });
+                assert_eq!(s.stage.find(LINE).is_none(), ends, "{what}: after {j:?}");
+                assert_eq!(s.app.waiting.len(), usize::from(!ends), "{what}: after {j:?}");
+                if ends {
+                    let off = j == Joining::Off && stays;
+                    let (stood, hint) = (s.app.shows_invite_to(&id), s.app.toasts.iter().any(|t| t.not_in.is_some()));
+                    let said =
+                        matches!(j, Joining::Refused | Joining::Expired | Joining::Full | Joining::Fake | Joining::Off);
+                    assert_eq!(stood, stays && matches!(j, Joining::In(_)), "{what}");
+                    assert_eq!(hint, said && !off, "{what}");
+                    assert_eq!(s.stage.find("This invite was turned off").is_some(), off, "{what}");
+                    assert_eq!(last.as_ref().map(|i| i.here), matches!(j, Joining::In(_)).then_some(stays), "{what}");
+                }
+            }
+        }
     }
 }
