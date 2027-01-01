@@ -782,6 +782,17 @@ impl Node {
         Ok(ReadMark { at: p.room.newest(), ends: Some(ends) })
     }
 
+    /// What was seen in a room, here or on another device: each chain up to the first message that is still new.
+    pub fn seen_of(&self, room: &Hash) -> Res<ReadMark> {
+        let mut mark = self.all_of(room)?;
+        if let (Some(p), Some(ends)) = (self.places.get(room), &mut mark.ends) {
+            for o in self.store.all_unseen(p.room.n)? {
+                ends.entry(ReadMark::short(&o.link.by)).and_modify(|e| *e = o.link.place.min(*e));
+            }
+        }
+        Ok(mark)
+    }
+
     /// Everything that is in a room now has been read. What is `done` with it is on the disk together with that, or
     /// neither is.
     ///

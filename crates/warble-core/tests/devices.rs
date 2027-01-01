@@ -11,7 +11,8 @@ use std::time::Duration;
 use common::{Pc, link};
 use warble_core::api::{Linking, MsgView, Pick, Showing, Talker, Tell};
 use warble_core::{Cmd, Event};
-use warble_crypto::Hash;
+use warble_crypto::{Hash, pack};
+use warble_sync::log::Moment;
 use warble_sync::store::Store;
 
 /// A laptop that is closed.
@@ -616,6 +617,48 @@ fn a_new_device_gets_the_marks_as_they_are() {
     agree(&mut [&mut ann, &mut laptop], rooms[0]);
 }
 
+/// A new device hears what was read and who is blocked before any message, so it never shows or tells what it shouldn't.
+#[test]
+fn a_new_device_never_shows_too_much() {
+    common::log();
+    let mut ann = Pc::person("Ann");
+    let mut ben = Pc::person("Ben");
+    let mut carl = Pc::person("Carl");
+    let rooms: Vec<Hash> = (0..8).map(|i| ann.make_room(&format!("Room {i}"))).collect();
+    for r in &rooms {
+        for p in [&mut ben, &mut carl] {
+            let l = ann.invite(*r, true);
+            p.join(&l);
+        }
+        for i in 0..5 {
+            ben.say(*r, &format!("@Ann {i}"));
+            pause(250);
+        }
+        ann.reads(*r, "@Ann 4");
+        read_all(&mut ann, *r);
+    }
+    ann.send(Cmd::Block { who: carl.id(), yes: true });
+    for r in &rooms {
+        carl.say(*r, "@Ann look at me");
+        ben.reads(*r, "@Ann look at me");
+    }
+    ben.say(rooms[0], "@Ann the last one");
+    ann.reads(rooms[0], "@Ann the last one");
+    let mut laptop = link(&mut ann, "Laptop");
+    for r in &rooms {
+        laptop.reads(*r, "@Ann 4");
+    }
+    laptop.reads(rooms[0], "@Ann the last one");
+    // What is told late is held for a while first.
+    pause(6000);
+    laptop.see();
+    let most: Vec<u32> = rooms.iter().map(|r| laptop.most_new.get(r).copied().unwrap_or(0)).collect();
+    assert_eq!(most, [1, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(told(&laptop).iter().all(|t| t == "@Ann the last one"), "{:?}", told(&laptop));
+    let c = carl.id();
+    assert!(rooms.iter().all(|r| laptop.chats[r].msgs.iter().all(|m| m.who != c || m.notice.is_some())));
+}
+
 /// The same person watches their own stream on another device, calls ring and stop on all of them, and one that is closed
 /// in a call doesn't stay in it.
 #[test]
@@ -812,6 +855,36 @@ fn what_an_earlier_version_kept_gets_to_the_others() {
     laptop.until("there, too", none);
     let mut ann = ann.again();
     ann.until("it is over for good", |p| p.people.contains_key(&b) && none(p));
+}
+
+/// An earlier version only noted the date up to which a room was read. That was no help to a device that was off meanwhile.
+#[test]
+fn what_an_earlier_version_read_is_not_new() {
+    let (mut ann, laptop, ben, room) = ann_and_ben();
+    let laptop = laptop.off();
+    for i in 0..5 {
+        ben.say(room, &format!("@Ann {i}"));
+        pause(250);
+    }
+    ann.reads(room, "@Ann 4");
+    let at = ann.msg(room, "@Ann 3").unwrap().at;
+    let ann = ann.off();
+    let store = Store::open(&ann.1.join("warble.db"), &[7; 32]).unwrap();
+    let (n, _) = store.rooms().unwrap().into_iter().find(|(_, id)| *id == room).unwrap();
+    let read: Vec<Hash> = store.all_unseen(n).unwrap().iter().filter(|o| o.link.at.ms <= at).map(|o| o.hash).collect();
+    assert_eq!(read.len(), 4);
+    store.set_seen(n, &read).unwrap();
+    let date = Moment { ms: at, tick: u32::MAX };
+    store.set(&format!("copied read/{}", room.hex()), &(date, Some(pack(&date)))).unwrap();
+    drop(store);
+    let mut ann = open(ann);
+    ann.until("one is new", |p| p.chats.get(&room).is_some_and(|c| c.unread == 1));
+    let mut laptop = open(laptop);
+    laptop.reads(room, "@Ann 4");
+    laptop.until("one is new there, too", |p| p.chats[&room].unread == 1);
+    pause(6000);
+    laptop.see();
+    assert_eq!((laptop.chats[&room].unread, told(&laptop)), (1, vec!["@Ann 4".to_owned()]));
 }
 
 /// Someone wrote something and changed it while the laptop was off. It tells of what the message says now, and only if that

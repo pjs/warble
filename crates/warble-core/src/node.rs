@@ -1002,6 +1002,9 @@ impl Node {
                 if !link.is_former() {
                     self.knows_address(&d)?;
                 }
+                if let Err(e) = self.give_notes(&d) {
+                    debug!("another device gets the notes with the history only: {e}");
+                }
                 self.ask_names(&d);
                 self.attach(&d);
                 self.introduce(&d);
@@ -1011,9 +1014,6 @@ impl Node {
                 self.ask_back(&d)?;
                 self.hand_over_held(&d)?;
                 self.look_for_files(Some(&d));
-                if self.known.get(&d).is_some_and(|k| k.person == self.me.id) {
-                    self.tell_marks(|_| true);
-                }
                 self.hub.linked(&d, true);
                 self.dirty_person_of(&d);
                 self.on_link_for_bots(&d);
