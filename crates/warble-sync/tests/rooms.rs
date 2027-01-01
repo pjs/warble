@@ -386,6 +386,12 @@ impl World {
         self.act(by, Act::Remove { who, last, since: None });
     }
 
+    fn remove_and_clear(&mut self, by: usize, who: usize) {
+        let who = vec![self.id(who)];
+        let last = self.pcs[by].room.as_ref().unwrap().last_of(&self.pcs[by].me, &who);
+        self.act(by, Act::Remove { who, last, since: Some(0) });
+    }
+
     fn saw(&mut self, i: usize, e: &Event) -> bool {
         self.pcs[i].events.contains(e)
     }
@@ -5049,5 +5055,134 @@ fn an_old_copy_goes_on_with_a_new_key_many_times() {
                 w.act(0, Act::DeviceGone { card, last: None });
             }
         }
+    }
+}
+
+/// Cleo removes Dave and clears what Dave said, while Ana takes away Cleo's rights. Nobody was removed in the end, so what
+/// Dave said is there again for everyone, also for those who heard Cleo first, and after a restart.
+#[test]
+fn what_was_cleared_for_nothing_comes_back() {
+    for restarts in [false, true] {
+        let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+        w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+        let m = w.say(3, "holiday photos");
+        w.say(3, "deleted anyway");
+        w.run(5000);
+        w.groups(&[&[1, 2, 3], &[0]]);
+        w.with(1, |r, cx| r.say(cx, &What::React { of: m, emoji: "x".into(), on: true })).unwrap();
+        w.run(1000);
+        w.remove_and_clear(2, 3);
+        w.act(0, Act::Role { who: w.id(2), role: Role::Member });
+        w.run(5000);
+        assert!(w.texts(1).is_empty() && w.texts(2).is_empty(), "it is gone at once");
+        let copy = Store::in_memory().unwrap();
+        w.pcs[1].store.copy_to(&copy, true).unwrap();
+        let n = w.pcs[1].room.as_ref().unwrap().n;
+        assert!(copy.is_hidden(n, &m).unwrap() && !copy.is_set_aside(n, &m).unwrap(), "no copy has the text");
+        if restarts {
+            w.with(1, |r, cx| r.read_again(cx)).unwrap();
+        }
+        w.groups(&[&[0, 1, 2, 3]]);
+        w.run(60_000);
+        for i in 0..4 {
+            assert_eq!(w.texts(i), ["holiday photos", "deleted anyway"], "{}", w.pcs[i].name);
+            let r = w.pcs[i].room.as_ref().unwrap();
+            assert_eq!(
+                w.pcs[i].store.about(r.n, &m).unwrap().len(),
+                1,
+                "the reaction as well, restarts {restarts}, {}",
+                w.pcs[i].name
+            );
+        }
+    }
+}
+
+/// Two admins remove Dave at the same time, and one of them clears what he said. That counts, whichever goes first, and
+/// once everyone knows, nothing of it is left.
+#[test]
+fn whoever_clears_is_heard_beside_another_removal() {
+    for (first, second) in [(0, 2), (2, 0)] {
+        for clears in [0, 2] {
+            let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+            w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+            let m = w.say(3, "spam");
+            w.say(1, "hello");
+            w.run(5000);
+            w.groups(&[&[0, 1], &[2, 3]]);
+            for by in [first, second] {
+                if by == clears {
+                    w.remove_and_clear(by, 3)
+                } else {
+                    w.remove(by, 3)
+                }
+                w.run(1500);
+            }
+            w.groups(&[&[0, 1, 2]]);
+            w.run(60_000);
+            w.agree_on(&[0, 1, 2], &["hello"]);
+            for p in &w.pcs[..3] {
+                let n = p.room.as_ref().unwrap().n;
+                assert!(!p.store.is_set_aside(n, &m).unwrap(), "{} still has it", p.name);
+            }
+        }
+    }
+}
+
+/// While someone is away, what was cleared stays hidden, for a month at most.
+#[test]
+fn what_was_cleared_is_wiped_after_a_month() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    let m = w.say(3, "spam");
+    w.run(5000);
+    w.groups(&[&[0, 1, 3]]);
+    w.remove_and_clear(0, 3);
+    w.run(20_000);
+    let kept = |w: &World| w.pcs[1].store.is_set_aside(w.pcs[1].room.as_ref().unwrap().n, &m).unwrap();
+    assert!(w.texts(1).is_empty() && kept(&w), "Cleo doesn't know yet");
+    w.now += 31 * 86_400_000;
+    w.run(5000);
+    assert!(w.texts(1).is_empty() && !kept(&w));
+}
+
+/// What someone deletes by itself while it is hidden stays deleted if the removal comes to nothing.
+#[test]
+fn what_was_deleted_while_it_was_hidden_stays_gone() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+    let m = w.say(3, "spam");
+    w.say(3, "not so bad");
+    w.run(5000);
+    w.groups(&[&[1, 2], &[0, 3]]);
+    w.remove_and_clear(2, 3);
+    w.act(0, Act::Role { who: w.id(2), role: Role::Member });
+    w.with(3, |r, cx| r.say(cx, &What::Delete { of: vec![m] })).unwrap();
+    w.run(5000);
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(60_000);
+    for i in 0..4 {
+        assert_eq!(w.texts(i), ["not so bad"], "{}", w.pcs[i].name);
+    }
+}
+
+/// Cleo has something by Dave that nobody else got before Dave was removed and cleared. It comes here hidden, and nothing
+/// of it stays either.
+#[test]
+fn what_comes_after_it_was_cleared_is_wiped_too() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.groups(&[&[2, 3], &[0, 1]]);
+    let m = w.say(3, "spam");
+    w.run(3000);
+    w.say(3, "more spam");
+    w.groups(&[&[0, 3]]);
+    w.run(5000);
+    w.groups(&[&[0, 1]]);
+    w.remove_and_clear(0, 3);
+    w.run(5000);
+    w.groups(&[&[0, 1, 2]]);
+    w.run(60_000);
+    for p in &w.pcs[..3] {
+        let n = p.room.as_ref().unwrap().n;
+        let left = p.store.hidden(n).unwrap().iter().any(|(h, _)| p.store.is_set_aside(n, h).unwrap());
+        assert!(!left && p.store.op(n, &m).unwrap().is_none_or(|o| o.what.is_none()), "{}", p.name);
     }
 }

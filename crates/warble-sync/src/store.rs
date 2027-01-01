@@ -89,6 +89,9 @@ PRAGMA user_version = 3;
 /// The version of all this. It gets higher when an older Warble couldn't read what is written now.
 const VERSION: i64 = 3;
 
+/// Set when what another copy had was taken in, and what is cleared has to be looked at anew.
+pub(crate) const LOOK_AGAIN: &str = "look again";
+
 /// What an operation is, for finding it again quickly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i64)]
@@ -107,7 +110,12 @@ pub enum OpKind {
 }
 
 impl OpKind {
-    fn of(w: &What) -> Self {
+    /// Whether a removal clears it, if it clears what someone said.
+    pub(crate) fn is_said(self) -> bool {
+        matches!(self, Self::Message | Self::About)
+    }
+
+    pub(crate) fn of(w: &What) -> Self {
         match w {
             What::Say { .. } | What::Command { .. } => Self::Message,
             What::Edit { .. }
@@ -334,6 +342,11 @@ impl Store {
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
+        // What a removal cleared is kept apart for a while, where nothing else finds it, in case the removal comes to nothing.
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hidden (room INTEGER NOT NULL, hash BLOB NOT NULL, body BLOB, of BLOB, \
+             shows INTEGER NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY (room, hash)) WITHOUT ROWID",
+        )?;
         // What a search goes through. It holds all it needs, see there.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_words ON op (ms, tick, room, shows, words) WHERE kind = 1")?;
         // The same goes for how many are new.
@@ -435,6 +448,18 @@ impl Store {
                     add.raw_execute()?;
                 }
             }
+            if history {
+                // No copy brings out what was cleared, but it knows that it was.
+                let mut q = self.db.prepare("SELECT room, hash, of, shows FROM hidden")?;
+                let mut add = other.db.prepare("REPLACE INTO hidden VALUES (?, ?, NULL, ?, ?, 1)")?;
+                let mut rows = q.query([])?;
+                while let Some(r) = rows.next()? {
+                    for i in 0..4 {
+                        add.raw_bind_parameter(i + 1, rusqlite::types::ToSqlOutput::Borrowed(r.get_ref(i)?))?;
+                    }
+                    add.raw_execute()?;
+                }
+            }
             Ok(())
         });
         other.db.pragma_update(None, "cache_size", usual)?;
@@ -455,7 +480,12 @@ impl Store {
             None => &["room_kv", "change", "epoch", "note", "chain", "op", "dead", "file"],
         };
         for t in tables {
-            let mut q = other.db.prepare(&format!("SELECT * FROM {t} WHERE room = ?"))?;
+            // Whether something is cleared is known better here as well.
+            let but = match (*t, here) {
+                ("dead", Some(_)) => "AND hash NOT IN (SELECT hash FROM hidden WHERE hidden.room = dead.room)",
+                _ => "",
+            };
+            let mut q = other.db.prepare(&format!("SELECT * FROM {t} WHERE room = ? {but}"))?;
             let all: Vec<String> = q.column_names().map(str::to_owned).collect();
             // Both count their rows for themselves.
             let columns: Vec<(usize, &String)> = all.iter().enumerate().filter(|(_, c)| *c != "n").collect();
@@ -476,7 +506,22 @@ impl Store {
                 ))?;
             }
         }
+        let mut q = other.db.prepare("SELECT hash, of, shows FROM hidden WHERE room = ?")?;
+        let mut rows = q.query([from])?;
+        while let Some(r) = rows.next()? {
+            let h = hash(r, 0)?;
+            if self.ops("WHERE room = ? AND hash = ?", params![n, &h.0[..]])?.iter().any(|o| o.what.is_some()) {
+                continue;
+            }
+            self.db.execute("INSERT OR IGNORE INTO dead VALUES (?, ?)", params![n, &h.0[..]])?;
+            self.db.execute(
+                "INSERT OR IGNORE INTO hidden VALUES (?, ?, NULL, ?, ?, 1)",
+                params![n, &h.0[..], r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, i64>(2)?],
+            )?;
+            self.room_set(n, LOOK_AGAIN, &true)?;
+        }
         if here.is_some() {
+            self.room_set(n, LOOK_AGAIN, &true)?;
             let mut mine = self.chains(n)?;
             for (device, old) in other.chains(from)? {
                 let c = mine.entry(device).or_insert_with(|| Chain { floor: old.floor, ..Chain::default() });
@@ -589,7 +634,9 @@ impl Store {
             for name in self.names()?.iter().filter(|n| !keep.contains(&n.as_str())) {
                 self.unset(name)?;
             }
-            for t in ["room", "room_kv", "change", "mls", "epoch", "note", "chain", "op", "file", "dead", "draft"] {
+            for t in
+                ["room", "room_kv", "change", "mls", "epoch", "note", "chain", "op", "file", "dead", "hidden", "draft"]
+            {
                 self.db.execute(&format!("DELETE FROM {t}"), [])?;
             }
             self.set(CLEARED, &true)
@@ -630,7 +677,7 @@ impl Store {
 
     /// Forgets a room with everything in it.
     pub fn drop_room(&self, room: i64) -> Result<()> {
-        for t in ["room_kv", "change", "mls", "epoch", "note", "chain", "op", "dead"] {
+        for t in ["room_kv", "change", "mls", "epoch", "note", "chain", "op", "dead", "hidden"] {
             self.db.execute(&format!("DELETE FROM {t} WHERE room = ?"), [room])?;
         }
         self.db.execute("DELETE FROM draft WHERE room = (SELECT id FROM room WHERE n = ?)", [room])?;
@@ -1223,7 +1270,94 @@ impl Store {
                 gone.push(h);
             }
         }
+        // That goes for what was only hidden as well.
+        let mut q = self.db.prepare_cached("DELETE FROM hidden WHERE room = ?1 AND (hash = ?2 OR of = ?2)")?;
+        q.execute(params![room, &hash.0[..]])?;
         Ok(gone)
+    }
+
+    /// A removal cleared it. It and what was said about it is gone for everything that looks for it, and set aside until the
+    /// removal can't come to nothing any more. Gives back what was here of all that.
+    pub fn hide(&self, room: i64, hash: &Hash) -> Result<Vec<Hash>> {
+        let mut gone = vec![];
+        let about = self.about(room, hash)?.into_iter().map(|o| o.hash);
+        for h in std::iter::once(*hash).chain(about) {
+            // What was deleted by itself is gone for good.
+            if self.is_dead(room, &h)? {
+                continue;
+            }
+            self.db
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO hidden SELECT room, hash, body, target, shows, seen FROM op
+                     WHERE room = ? AND hash = ?",
+                )?
+                .execute(params![room, &h.0[..]])?;
+            self.db.prepare_cached("INSERT OR IGNORE INTO dead VALUES (?, ?)")?.execute(params![room, &h.0[..]])?;
+            self.db
+                .prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND hash = ? AND body IS NULL")?
+                .execute(params![room, &h.0[..]])?;
+            if self.delete_op(room, &h)? {
+                gone.push(h);
+            }
+        }
+        Ok(gone)
+    }
+
+    /// What is hidden in a room, and what each of them is about.
+    pub fn hidden(&self, room: i64) -> Result<Vec<(Hash, Option<Hash>)>> {
+        let mut q = self.db.prepare_cached("SELECT hash, of FROM hidden WHERE room = ? ORDER BY of IS NOT NULL")?;
+        let rows = q.query_map([room], |r| {
+            let of = if r.get_ref(1)? == rusqlite::types::ValueRef::Null { None } else { Some(hash(r, 1)?) };
+            Ok((hash(r, 0)?, of))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn is_hidden(&self, room: i64, hash: &Hash) -> Result<bool> {
+        let mut q = self.db.prepare_cached("SELECT 1 FROM hidden WHERE room = ? AND hash = ?")?;
+        Ok(q.exists(params![room, &hash.0[..]])?)
+    }
+
+    /// Whether it changes something that is hidden.
+    pub fn is_about_hidden(&self, room: i64, item: &Item) -> Result<bool> {
+        let of = item.body.as_ref().and_then(|b| read_body(b)).as_ref().and_then(target);
+        of.map_or(Ok(false), |of| self.is_hidden(room, &of))
+    }
+
+    /// Whether the text of something hidden is still here.
+    pub fn is_set_aside(&self, room: i64, hash: &Hash) -> Result<bool> {
+        let mut q = self.db.prepare_cached("SELECT 1 FROM hidden WHERE room = ? AND hash = ? AND body IS NOT NULL")?;
+        Ok(q.exists(params![room, &hash.0[..]])?)
+    }
+
+    /// It isn't cleared after all. If its text was wiped, it is missing until someone hands it over.
+    pub fn show_again(&self, room: i64, hash: &Hash) -> Result<()> {
+        let mut q = self.db.prepare_cached("SELECT body, shows, seen FROM hidden WHERE room = ? AND hash = ?")?;
+        let row = q.query_row(params![room, &hash.0[..]], |r| {
+            Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))
+        });
+        let Some((body, shows, seen)) = row.optional()? else { return Ok(()) };
+        for t in ["hidden", "dead"] {
+            self.db
+                .prepare_cached(&format!("DELETE FROM {t} WHERE room = ? AND hash = ?"))?
+                .execute(params![room, &hash.0[..]])?;
+        }
+        let (Some(body), Some(op)) = (body, self.op(room, hash)?) else {
+            self.db
+                .prepare_cached("UPDATE op SET seen = 0 WHERE room = ? AND hash = ? AND body IS NULL")?
+                .execute(params![room, &hash.0[..]])?;
+            return Ok(());
+        };
+        self.save_op(room, &Item { link: op.link, body: Some(Arc::new(body)) }, shows, seen, op.reached)?;
+        Ok(())
+    }
+
+    /// Deletes the text of everything that is hidden, for good. Gives back what that was.
+    pub fn wipe_hidden(&self, room: i64) -> Result<Vec<Hash>> {
+        let mut q = self.db.prepare_cached("SELECT hash FROM hidden WHERE room = ? AND body IS NOT NULL")?;
+        let all = q.query_map([room], |r| hash(r, 0))?.collect::<rusqlite::Result<_>>()?;
+        self.db.prepare_cached("UPDATE hidden SET body = NULL, seen = 1 WHERE room = ?")?.execute([room])?;
+        Ok(all)
     }
 
     /// Deletes what is still here about messages that were deleted. Older versions left it.

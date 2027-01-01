@@ -16,7 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_has
 use crate::members::{
     Act, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since, side_by_side,
 };
-use crate::store::{CHECKED, Chain, Epoch, Op, OpKind, Store, StoreError};
+use crate::store::{CHECKED, Chain, Epoch, LOOK_AGAIN, Op, OpKind, Store, StoreError};
 use crate::tree::{self, Loads, Node, Pool, Tree};
 
 /// So many of the first stored changes of a room had good signatures, each of them. The hash covers them as they are stored,
@@ -738,6 +738,8 @@ pub struct Room {
     notes: HashMap<Hash, Signed<Note>>,
     line: Vec<Hash>,
     chains: HashMap<Hash, Chain>,
+    /// What was cleared lately is only hidden until everyone has heard of the removal.
+    hiding: Option<Hiding>,
     /// The other ways that chains went.
     ways: Vec<Way>,
     /// The ends of chains that went two ways, where all of the one that is the chain here has come.
@@ -907,6 +909,20 @@ enum Back {
 
 const WAYS_KEPT: &str = "other ways";
 
+/// What is known of who has heard of the latest removals that cleared something.
+#[derive(Clone, Serialize, Deserialize)]
+struct Hiding {
+    since: i64,
+    /// The latest changes then.
+    heads: Vec<Hash>,
+    heard: BTreeSet<Hash>,
+}
+
+/// Under what name [`Room::hiding`] is kept.
+const HIDING: &str = "hiding";
+/// What was cleared is wiped after this long, even if someone hasn't been here since.
+const HIDE: i64 = 30 * 86_400_000;
+
 fn list_devices(list: &List) -> HashSet<Hash> {
     list.devices().map(|(d, _)| *d).collect()
 }
@@ -1074,6 +1090,12 @@ impl Room {
         for p in cx.store.room_get::<Vec<Signed<Named>>>(n, NAMES)?.unwrap_or_default() {
             r.note_profile(p);
         }
+        r.hiding = cx.store.room_get(n, HIDING)?.flatten();
+        if cx.store.room_get::<bool>(n, LOOK_AGAIN)? == Some(true) {
+            let now = r.list().clone();
+            r.clear(cx, &List::default(), &now)?;
+            cx.store.room_set(n, LOOK_AGAIN, &false)?;
+        }
         // What was said just before Warble was closed may still be held back by the others.
         let mut last = cx.store.said_by(n, &[cx.me.device], cx.now - LATELY_SAID, cx.now)?;
         last.sort_by_key(|o| o.link.place);
@@ -1134,6 +1156,7 @@ impl Room {
             stood: VecDeque::new(),
             notes: HashMap::new(),
             line: vec![],
+            hiding: None,
             chains: HashMap::new(),
             paces: HashMap::new(),
             slowed: HashMap::new(),
@@ -3199,19 +3222,42 @@ impl Room {
         Ok(true)
     }
 
-    /// Deletes what a removal cleared.
+    /// Hides what a removal cleared, and shows what none does any more.
     fn clear(&mut self, cx: Cx, was: &List, now: &List) -> Result<()> {
         // Whoever comes back after a flood doesn't have to wait until all of it would have been shown.
         for who in was.members.keys().filter(|w| !now.members.contains_key(w)) {
             self.devices_ever(who).iter().for_each(|d| drop(self.paces.remove(d)));
         }
         let mut gone = vec![];
-        for (who, from, to) in now.cleared.iter().filter(|c| !was.cleared.contains(c)) {
-            for op in cx.store.said_by(self.n, &self.devices_ever(who), *from, i64::MAX)? {
+        let ends = |l: &List, d: &Hash| l.last.get(d).copied();
+        for (who, from, to) in &now.cleared {
+            let all = self.devices_ever(who);
+            if was.cleared.contains(&(*who, *from, *to)) && all.iter().all(|d| ends(was, d) == ends(now, d)) {
+                continue;
+            }
+            for op in cx.store.said_by(self.n, &all, *from, i64::MAX)? {
                 if op.link.at.ms <= *to || is_before(now, &op.link, *to) {
-                    gone.extend(cx.store.bury(self.n, &op.hash)?);
+                    gone.extend(cx.store.hide(self.n, &op.hash)?);
                 }
             }
+        }
+        if !gone.is_empty() {
+            self.start_hiding(cx)?;
+        }
+        if was.cleared != now.cleared || was.last != now.last {
+            // The messages come first, and then what is about them.
+            let mut again = vec![];
+            for (h, of) in cx.store.hidden(self.n)? {
+                let Some(l) = cx.store.op(self.n, &h)?.map(|o| o.link) else { continue };
+                let goes = is_cleared(now, self.person_of(&l.by), &l);
+                if goes || of.is_some_and(|of| cx.store.is_dead(self.n, &of).unwrap_or(true)) {
+                    continue;
+                }
+                cx.store.show_again(self.n, &h)?;
+                again.push(of.unwrap_or(h));
+                gone.push(h);
+            }
+            again.iter().try_for_each(|h| self.reword(cx, h))?;
         }
         if !gone.is_empty() {
             self.event(Event::Ops(gone));
@@ -3316,6 +3362,47 @@ impl Room {
             _ => None,
         };
         Ok(all.into_iter().filter_map(delete).collect())
+    }
+
+    fn start_hiding(&mut self, cx: Cx) -> Result<()> {
+        self.hiding = Some(Hiding { since: cx.now, heads: self.members.heads(), heard: BTreeSet::new() });
+        Ok(cx.store.room_set(self.n, HIDING, &self.hiding)?)
+    }
+
+    /// Wipes what was cleared once every device here knows of the removal. Nothing that they do from then on can overturn it.
+    fn wipe(&mut self, cx: Cx) -> Result<()> {
+        let Some(hiding) = self.hiding.as_ref() else { return Ok(()) };
+        let mut h = hiding.clone();
+        let heads: BTreeSet<Hash> = self.members.heads().into_iter().collect();
+        for (d, p) in self.peers.iter().filter(|(d, _)| !hiding.heard.contains(*d)) {
+            // What they did before they heard of it may still overturn it, so that has to be here as well.
+            let Some(hello) = p.hello.as_ref().filter(|h| h.heads.iter().all(|x| self.members.has(x))) else {
+                continue;
+            };
+            let theirs: BTreeSet<Hash> = hello.heads.iter().copied().collect();
+            if theirs == heads || hiding.heads.iter().all(|x| theirs.contains(x)) {
+                h.heard.insert(*d);
+            }
+        }
+        let list = self.list().clone();
+        let all = list.devices().all(|(d, _)| *d == cx.me.device || h.heard.contains(d));
+        if !all && cx.now.abs_diff(h.since) < HIDE as u64 {
+            if h.heard.len() > hiding.heard.len() {
+                cx.store.room_set(self.n, HIDING, &Some(&h))?;
+                self.hiding = Some(h);
+            }
+            return Ok(());
+        }
+        let gone = cx.store.together(|| {
+            cx.store.room_set(self.n, HIDING, &None::<Hiding>)?;
+            cx.store.wipe_hidden(self.n)
+        })?;
+        self.hiding = None;
+        if !gone.is_empty() {
+            // Their files go as well now.
+            self.event(Event::Ops(gone));
+        }
+        Ok(())
     }
 
     fn devices_ever(&self, who: &Hash) -> Vec<Hash> {
@@ -3628,6 +3715,10 @@ impl Room {
         }
         if !self.waiting.is_empty() && self.worked.1 <= now {
             self.go_through_waiting(cx)?;
+        }
+        self.wipe(cx)?;
+        if !self.resets.is_empty() && self.look_at_resets <= now {
+            self.confirm_resets(cx)?;
         }
         let rest = if self.crowded(cx) { self.peers.len() as i64 * EACH_HELLO } else { 0 };
         if self.hello_due.is_some_and(|t| t <= now) && now - self.told_all >= rest {
@@ -5022,6 +5113,14 @@ impl Room {
                         && body_hash(&body) == op.link.body
                     {
                         let item = Item { link: op.link, body: Some(body) };
+                        if cx.store.is_hidden(self.n, &h)? {
+                            continue;
+                        }
+                        if cx.store.is_about_hidden(self.n, &item)? {
+                            self.keep(cx, &item, None, item.link.at.ms, false, true)?;
+                            cx.store.hide(self.n, &h)?;
+                            continue;
+                        }
                         if cx.store.is_gone(self.n, &item)? {
                             cx.store.bury(self.n, &h)?;
                             continue;
@@ -5672,9 +5771,12 @@ impl Room {
                 new.push(hash);
                 break;
             }
-            let cleared = between || is_cleared(&list, who, l);
+            // What they deleted stays deleted, and so on. Only what they said is cleared.
+            let says = || i.body.as_ref().and_then(|b| read_body(b)).is_none_or(|w| OpKind::of(&w).is_said());
+            let cleared = between || is_cleared(&list, who, l) && says();
             let mut i = i.clone();
-            if cleared || (i.body.is_some() && cx.store.is_gone(self.n, &i)?) {
+            let hides = !between && (cleared || cx.store.is_about_hidden(self.n, &i)?);
+            if between || (i.body.is_some() && !hides && cx.store.is_gone(self.n, &i)?) {
                 i.body = None;
                 cx.store.bury(self.n, &hash)?;
             }
@@ -5690,6 +5792,12 @@ impl Room {
                 self.paces.entry(device).or_default().show(said.min(cx.now))
             };
             self.keep(cx, &i, sig, shows, device == cx.me.device, true)?;
+            if hides {
+                cx.store.hide(self.n, &hash)?;
+                if self.hiding.is_none() {
+                    self.start_hiding(cx)?;
+                }
+            }
             self.note_from(cx, l)?;
             new.push(hash);
         }

@@ -1603,3 +1603,97 @@ fn days_of_twelve() {
 fn seed(usual: u64) -> u64 {
     std::env::var("WARBLE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(usual)
 }
+
+// ---- what a removal clears is the same for everyone ----
+
+fn has(p: &mut Pc, room: Hash, text: &str) -> bool {
+    p.see();
+    p.msg(room, text).is_some()
+}
+
+/// Waits until everyone shows it or nobody does, as it has to be.
+fn all_have(what: &str, all: &mut [&mut Pc], room: Hash, text: &str, yes: bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let v: Vec<_> = all.iter_mut().map(|p| (p.name.clone(), has(p, room, text))).collect();
+        if v.iter().all(|x| x.1 == yes) {
+            return;
+        }
+        assert!(Instant::now() < end, "{what}: {text:?} has to be there: {yes}, but {v:?}");
+        pause(100);
+    }
+}
+
+fn two_admins(text: &str) -> ([Pc; 4], Hash) {
+    let (mut all, room) = group(["Ann", "Ben", "Cleo", "Dov"]);
+    admin(&mut all, room, 1);
+    admin(&mut all, room, 2);
+    all[3].say(room, text);
+    all.iter_mut().for_each(|p| drop(p.reads(room, text)));
+    (all, room)
+}
+
+/// Two admins remove someone at the same moment, and one of them clears what they said. It is cleared for everyone.
+#[test]
+fn two_remove_and_one_clears() {
+    for clears_first in [false, true] {
+        let (mut all, room) = two_admins("spam");
+        let who = vec![all[3].id()];
+        let clear = Cmd::Remove { room, who: who.clone(), since: Some(0) };
+        let plain = Cmd::Remove { room, who, since: None };
+        if clears_first {
+            all[1].send(clear);
+            all[2].send(plain);
+        } else {
+            all[2].send(plain);
+            all[1].send(clear);
+        }
+        pause(3000);
+        let [a, b, c, _] = &mut all;
+        all_have(&format!("clears first {clears_first}"), &mut [a, b, c], room, "spam", false);
+    }
+}
+
+/// The same while the room is in two halves, in both orders.
+#[test]
+fn two_remove_and_one_clears_apart() {
+    for first in [1, 2] {
+        let (mut all, room) = two_admins("spam");
+        {
+            let [a, b, c, d] = &mut all;
+            apart(&mut [a, b], &mut [c, d]);
+        }
+        let who = all[3].id();
+        for i in [first, 3 - first] {
+            all[i].send(Cmd::Remove { room, who: vec![who], since: (i == 1).then_some(0) });
+            pause(1500);
+        }
+        split(&[&all[0], &all[1]], &[&all[2], &all[3]], false);
+        pause(15_000);
+        let [a, b, c, _] = &mut all;
+        all_have(&format!("{first} is first"), &mut [a, b, c], room, "spam", false);
+    }
+}
+
+/// An admin removes someone with all they said, and the owner takes that admin's rights away before hearing of it. So
+/// nobody was removed, and what they said is there for everyone again.
+#[test]
+fn what_was_cleared_for_nothing_comes_back() {
+    let (mut all, room) = two_admins("holiday photos");
+    {
+        let [a, b, c, d] = &mut all;
+        apart(&mut [a], &mut [b, c, d]);
+    }
+    let (c, d) = (all[2].id(), all[3].id());
+    all[2].send(Cmd::Remove { room, who: vec![d], since: Some(0) });
+    all[0].send(Cmd::SetRole { room, who: c, role: Role::Member });
+    pause(3000);
+    split(&[&all[0]], &[&all[1], &all[2], &all[3]], false);
+    for p in &mut all {
+        p.within(60, "nobody was removed", |p| {
+            let m = &p.rooms[&room].members;
+            m.len() == 4 && m.iter().any(|m| m.0 == c && m.1 == Role::Member)
+        });
+    }
+    all_have("the removal came to nothing", &mut refs(&mut all), room, "holiday photos", true);
+}

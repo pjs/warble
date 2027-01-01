@@ -617,6 +617,10 @@ impl Node {
         let Some(n) = self.places.get(room).map(|p| p.room.n) else { return Ok(()) };
         let mut ids = vec![];
         for h in gone {
+            // It may still come back.
+            if self.store.is_set_aside(n, h)? {
+                continue;
+            }
             let name = brought_name(n, h);
             let Some(more) = self.store.get::<Vec<FileId>>(&name)? else { continue };
             let Some(op) = self.store.op(n, h)?.filter(|o| o.what.is_none()) else { continue };

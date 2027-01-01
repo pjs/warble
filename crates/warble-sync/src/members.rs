@@ -2936,6 +2936,22 @@ impl Members {
                         out.extend(l.with_bots(w));
                     }
                 }
+                // Someone else removed some of them at the same time. Clearing what they said still counts.
+                if let Some(s) = since.filter(|_| runs) {
+                    let known = self.before(&c.after);
+                    let apart = |w: &Hash| {
+                        let mut ends = l.ends.iter().filter(|(d, _)| self.person_of(d) == Some(*w)).peekable();
+                        ends.peek().is_some() && ends.all(|(_, x)| !known.contains(x))
+                    };
+                    // Whom it removed where it was made, so its author had more say than they.
+                    let all = self.changes.get(h).map(|e| e.out.as_slice()).unwrap_or_default();
+                    let gone = |w: &&Hash| !l.members.contains_key(*w) && apart(w);
+                    let gone: Vec<Hash> = all.iter().filter(gone).copied().collect();
+                    l.cleared.extend(gone.iter().map(|w| (*w, s, c.time)));
+                    if out.is_empty() && !gone.is_empty() {
+                        return Ok(None);
+                    }
+                }
                 may(!out.is_empty())?;
                 // Someone who was removed may still hold any link they ever saw, so all of them stop working.
                 if out.iter().any(|w| l.members[w].bot.is_none()) {
@@ -4003,6 +4019,43 @@ pub(crate) mod tests {
         assert_eq!(m.list().role(&o.id()), None);
         assert!(!act(&mut m, &o, 30, Act::Set(Setting::Name("mine".into()))));
         assert!(act(&mut m, &new, 30, Act::Set(Setting::Name("still mine".into()))));
+    }
+
+    /// Two admins remove the same people at the same time, one pair after the other, and one of them clears what they said.
+    /// Going through all of it stays quick.
+    #[test]
+    fn many_removed_twice_are_quick_to_go_through() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 1);
+        assert!(act(&mut m, &o, 2, give(&a, Role::Admin)));
+        for i in 0..40 {
+            let (at, w) = (10 + 10 * i, Pal::new());
+            bring(&mut m, &o, &w, at);
+            let mut n = m.clone();
+            assert!(act(&mut m, &o, at + 5, Act::Remove { who: vec![w.id()], last: vec![], since: None }));
+            assert!(act(&mut n, &a, at + 5, Act::Remove { who: vec![w.id()], last: vec![], since: Some(0) }));
+            merge(&mut m, &mut n);
+            assert_eq!(m.list().cleared.len() as i64, i + 1);
+        }
+    }
+
+    /// One admin removes someone while another removes the same and one more, and clears what both said.
+    #[test]
+    fn what_both_said_is_cleared_if_one_was_removed_elsewhere() {
+        let (o, a, d, e) = (Pal::new(), Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 1);
+        assert!(act(&mut m, &o, 2, give(&a, Role::Admin)));
+        bring(&mut m, &o, &d, 3);
+        bring(&mut m, &o, &e, 4);
+        let mut n = m.clone();
+        assert!(act(&mut m, &o, 5, Act::Remove { who: vec![d.id()], last: vec![], since: None }));
+        assert!(act(&mut n, &a, 5, Act::Remove { who: vec![d.id(), e.id()], last: vec![], since: Some(0) }));
+        merge(&mut m, &mut n);
+        for w in [&d, &e] {
+            assert!(m.list().cleared.iter().any(|c| c.0 == w.id()));
+        }
     }
 
     /// An old copy of a device's files is put back after the device had gone on with a new key and was taken off.
