@@ -1,0 +1,17 @@
+[package]
+name = "warble-late"
+description = "Loads the Linux libraries that Warble can do without when they are first used"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+log = "0.4"
+
+[lints]
+workspace = true

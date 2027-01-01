@@ -9768,6 +9768,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "warble-late"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+]
+
+[[package]]
 name = "warble-media"
 version = "0.1.0"
 dependencies = [
@@ -9838,6 +9846,7 @@ dependencies = [
  "rav1d",
  "tokio",
  "tracing",
+ "warble-late",
  "warble-voice",
  "windows",
  "windows-capture",

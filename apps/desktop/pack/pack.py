@@ -210,9 +210,21 @@ def icons(to):
     shutil.copytree(ICONS / ("dev/hicolor" if DEV else "hicolor"), to, dirs_exist_ok=True)
 
 
+# The libraries that Warble opens without, and the packages that have them on Ubuntu and Debian.
+LATE = {
+    "libasound.so.2": "libasound2t64 | libasound2",
+    "libdbus-1.so.3": "libdbus-1-3",
+    "libpipewire-0.3.so.0": "libpipewire-0.3-0t64 | libpipewire-0.3-0",
+    "libudev.so.1": "libudev1",
+}
+
+
 def linux(work, out):
     target = "x86_64-unknown-linux-gnu"
     program = cargo(None, "-p", "warble", "--bin", "warble") / "warble"
+    needs = run("objdump", "-p", program, capture_output=True, text=True).stdout
+    if early := [lib for lib in LATE if lib in needs]:
+        raise SystemExit(f"Warble wouldn't start without {', '.join(early)}. See crates/warble-late.")
 
     folder = work / "Warble.AppDir"
     (folder / "usr/bin").mkdir(parents=True)
@@ -244,7 +256,7 @@ def deb(folder, out, program, docs):
     entry = folder / f"usr/share/applications/{ID}.desktop"
     entry.parent.mkdir(parents=True)
     entry.write_text(desktop_file("warble"))
-    # What the program is linked to. The others are only looked for once it runs.
+    # What the program is linked to. The others are only looked for once it runs, and LATE has the packages of some.
     (work := folder / "debian").mkdir()
     (work / "control").write_text("Source: warble\n")
     found = run("dpkg-shlibdeps", "-O", "--ignore-missing-info", "usr/bin/warble", cwd=folder, capture_output=True, text=True)
@@ -257,7 +269,7 @@ Version: {VERSION}
 Architecture: amd64
 Maintainer: The Warble Contributors <1572227+pjs@users.noreply.github.com>
 Installed-Size: {size}
-Depends: {linked}, libxkbcommon0, libxkbcommon-x11-0, libvulkan1 | libgl1
+Depends: {linked}, {", ".join(LATE.values())}, libxkbcommon0, libxkbcommon-x11-0, libvulkan1 | libgl1
 Recommends: mesa-vulkan-drivers, fonts-noto-color-emoji, xdg-desktop-portal, xdg-utils, gnome-keyring | kwalletmanager
 Section: net
 Priority: optional

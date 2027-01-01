@@ -9,6 +9,7 @@ use std::sync::{Arc, mpsc};
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use futures_util::StreamExt as _;
+use warble_late::{Lib, has};
 
 use super::gnome;
 use super::pipes::{self, From};
@@ -25,7 +26,7 @@ pub fn system_picks() -> bool {
 /// Only PipeWire can take the sound of one program.
 pub fn shares_sound() -> bool {
     let dirs = ["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR"].into_iter().filter_map(std::env::var_os);
-    dirs.map(std::path::PathBuf::from).any(|d| d.join("pipewire-0").exists())
+    dirs.map(std::path::PathBuf::from).any(|d| d.join("pipewire-0").exists()) && has(Lib::PipeWire)
 }
 
 pub fn allowed() -> bool {
@@ -96,6 +97,10 @@ async fn line() -> ashpd::Result<ashpd::zbus::Connection> {
 
 /// Asks the desktop to let the person pick something. It answers when they have.
 fn pick(cursor: bool, slot: Arc<Slot>) -> Res<Picked> {
+    // Nobody should pick something that can't be shown then.
+    if !has(Lib::PipeWire) {
+        return Err("libpipewire is missing".into());
+    }
     let (tx, rx) = mpsc::channel();
     let (end, ended) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
