@@ -14,7 +14,6 @@ use crate::app::App;
 use crate::live::Start;
 use crate::live::prefs::Kept;
 use crate::os::secret::Fail;
-use crate::os::update::Mend;
 use crate::os::{self, System};
 use crate::t;
 
@@ -34,10 +33,7 @@ enum Want {
     Quit,
     /// Shows what another Warble has to say or ask before it has a window.
     #[cfg(target_os = "linux")]
-    Ask(String, Option<String>),
-    /// An update was cut off, and there is no Warble in its place.
-    #[cfg(windows)]
-    PutBack(String),
+    Ask(String, bool),
     /// Making and trying bots.
     Bot(Vec<String>),
     Version,
@@ -71,12 +67,7 @@ fn read(args: &[String]) -> Want {
             }
             "quit" => return Want::Quit,
             #[cfg(target_os = "linux")]
-            "--say" | "--ask" | "--offer" => {
-                let (text, yes) = (args.next().unwrap_or_default().to_owned(), args.next().map(str::to_owned));
-                return Want::Ask(text, if a == "--offer" { yes } else { (a == "--ask").then(|| t!("Yes")) });
-            }
-            #[cfg(windows)]
-            os::rescue::PUT_BACK => return Want::PutBack(args.next().unwrap_or_default().to_owned()),
+            "--say" | "--ask" => return Want::Ask(args.next().unwrap_or_default().to_owned(), a == "--ask"),
             // Everything after it belongs to it.
             "bot" => return Want::Bot(args.map(str::to_owned).collect()),
             "--quiet" => quiet = true,
@@ -182,114 +173,6 @@ impl Tries {
     }
 }
 
-/// Counts starts that were not ended in order, and got neither as far as a look for updates that worked nor ran for five
-/// minutes. After two of them,
-/// this version may be one that always breaks, and only a newer one helps.
-const UNSETTLED: &str = "unsettled";
-
-fn unsettled(dir: &Path) -> u32 {
-    let file = dir.join(UNSETTLED);
-    let n = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(0);
-    let _ = std::fs::write(file, n.saturating_add(1).to_string());
-    n
-}
-
-/// This version can be replaced, or nothing is wrong with it.
-pub fn settled(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(UNSETTLED));
-}
-
-/// Says that a newer version is being downloaded, for as long as this is there.
-struct Comes(#[cfg(target_os = "linux")] Option<std::process::Child>);
-
-impl Comes {
-    fn show() -> Self {
-        let text = t!("Warble didn’t open properly the last time. A newer version is on its way, and opens by itself.");
-        #[cfg(target_os = "linux")]
-        return Self(os::ask::begin(&text));
-        #[cfg(not(target_os = "linux"))]
-        {
-            // A Mac only shows boxes from its first thread, which is busy.
-            #[cfg(windows)]
-            std::thread::spawn(move || {
-                rfd::MessageDialog::new().set_title(os::NAME).set_description(text).show();
-            });
-            #[cfg(not(windows))]
-            log::info!("{text}");
-            Self()
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Comes {
-    fn drop(&mut self) {
-        if let Some(c) = &mut self.0 {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-/// Looks for a newer version first if the last starts came to nothing. Returns whether one is being installed.
-/// Only this can replace a version that always breaks, so as little as possible may come before it in `run`.
-fn mend(dir: &Path, args: &[String]) -> bool {
-    let n = unsettled(dir);
-    if n < 2 || !os::update::can() {
-        return false;
-    }
-    // Whoever switched updates off is asked, but not each time.
-    let on = Kept::load(dir).prefs.updates;
-    if !on
-        && (n % 2 == 1
-            || !fresh(&t!(
-                "Warble didn’t open properly the last times. Look for a newer version? That shows your IP address to GitHub."
-            )))
-    {
-        return false;
-    }
-    os::update::mend(dir, args, false, Comes::show).is_ok_and(|m| m == Mend::Comes)
-}
-
-/// Shows a text with a button for what can be done about it, and returns whether that was pressed.
-fn offer(text: &str, button: String) -> bool {
-    #[cfg(target_os = "linux")]
-    if let Some(yes) = os::ask::offer(text, &button) {
-        return yes;
-    }
-    eprintln!("{text}");
-    let all = rfd::MessageButtons::OkCancelCustom(button.clone(), t!("Close"));
-    let r = rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_buttons(all).show();
-    r == rfd::MessageDialogResult::Ok || r == rfd::MessageDialogResult::Custom(button)
-}
-
-/// Says why Warble can't start, and offers to look for a version that can. Returns whether one is being installed.
-fn stuck(dir: &Path, args: &[String], text: &str, any: bool) -> bool {
-    if !os::update::can() {
-        say(text);
-        return false;
-    }
-    if !offer(text, t!("Look for an update")) {
-        return false;
-    }
-    let address = crate::view::settings::LATEST.trim_start_matches("https://");
-    match os::update::mend(dir, args, any, Comes::show) {
-        Ok(Mend::Comes) => {
-            started_anew(dir);
-            return true;
-        }
-        Ok(Mend::Fails(why)) => {
-            let why = crate::view::settings::no_update(why, t!("The update couldn’t be installed"));
-            say(&t!("{why}. You can also look at {address}.", why = why, address = address));
-        }
-        Ok(Mend::Nothing) => {
-            say(&t!("There is no newer version yet. You can also look at {address}.", address = address))
-        }
-        Err(_) => say(&t!("Warble couldn’t check for updates. You can also look at {address}.", address = address)),
-    }
-    false
-}
-
 fn say(text: &str) {
     #[cfg(target_os = "linux")]
     if os::ask::ask(text, false).is_some() {
@@ -367,35 +250,15 @@ fn core(dir: &Path, config: impl Fn() -> Config) -> Result<(Core, Events), Optio
     }
 }
 
-/// Why the data here doesn't open.
-fn unopened(dir: &Path, e: &warble_core::Fail) -> String {
-    if matches!(e, warble_core::Fail::Newer) {
-        return t!(
-            "Your rooms and messages on this computer were last opened by a newer Warble, and this one can’t open them. Get the newest version at {address}. Everything is still there.",
-            address = crate::view::settings::LATEST.trim_start_matches("https://")
-        );
-    }
-    if !os::update::may_write(dir) {
-        return t!(
-            "Warble can’t open its data. Check that it may write to {folder}, then open Warble again.",
-            folder = os::nice(dir)
-        );
-    }
-    let why =
-        if os::is_full(dir) { t!("There isn’t enough free space on this disk").to_string() } else { e.to_string() };
-    t!("Warble can’t open its data: {error}", error = why)
-}
-
 /// Gets the key of the database. When it is gone for good, nothing can open the old database, so it is put aside.
-fn key(dir: &Path, args: &[String]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     match os::secret::key(dir) {
         Ok(k) => Some(k),
         Err(Fail::Shut(e)) => {
             log::error!("the password store doesn't open: {e}");
-            let why = t!(
+            say(&t!(
                 "Warble can’t get its key from your system’s password store. Unlock the store, then open Warble again."
-            );
-            stuck(dir, args, &why, false);
+            ));
             None
         }
         Err(Fail::Lost) => {
@@ -422,12 +285,6 @@ fn tell_first(dir: &Path, what: &str) -> i32 {
     i32::from(!ok)
 }
 
-/// Another version starts now, and what happened to this one says nothing about it.
-fn started_anew(dir: &Path) {
-    settled(dir);
-    Tries(dir.join("starting")).done();
-}
-
 /// Runs the app until it is quit.
 pub fn run(args: &[String]) -> i32 {
     let dir = os::data_dir();
@@ -444,8 +301,6 @@ pub fn run(args: &[String]) -> i32 {
         Want::Quit => return tell_first(&dir, "quit"),
         #[cfg(target_os = "linux")]
         Want::Ask(text, question) => return os::ask::show(text, question),
-        #[cfg(windows)]
-        Want::PutBack(old) => return os::rescue::run(&old),
         Want::Bot(args) => {
             let places =
                 cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir], called: "warble bot" };
@@ -453,8 +308,6 @@ pub fn run(args: &[String]) -> i32 {
         }
         Want::Open { quiet, link } => (quiet, link),
     };
-    #[cfg(target_os = "linux")]
-    os::update::let_go_at_end();
     os::update::hooks(&dir);
     // Started by the system, it may stand in one of the system's own folders, and that is where windows for choosing
     // files would open. A folder that something stands in also can't be replaced on Windows.
@@ -482,17 +335,12 @@ pub fn run(args: &[String]) -> i32 {
     log::info!("{} {}{} on {}", os::NAME, crate::app::VERSION, crate::app::commit(), os::name());
     if os::update::at_start(&dir, args) {
         log::info!("an update is being installed");
-        started_anew(&dir);
-        return 0;
-    }
-    if mend(&dir, args) {
-        started_anew(&dir);
         return 0;
     }
     let (tries, crashed) = Tries::begin(&dir);
     os::forget_opened();
     let kept = Kept::load(&dir);
-    let Some(key) = key(&dir, args) else {
+    let Some(key) = key(&dir) else {
         tries.done();
         return 1;
     };
@@ -517,15 +365,20 @@ pub fn run(args: &[String]) -> i32 {
             log::error!("the core doesn't start: {e}");
             // Whoever opens Warble again while this is on the screen starts it anew.
             drop(one);
-            let begins = stuck(&dir, args, &unopened(&dir, &e), matches!(e, warble_core::Fail::Newer));
-            return i32::from(!begins);
+            let why = if os::is_full(&dir) {
+                t!("There isn’t enough free space on this disk").to_string()
+            } else {
+                e.to_string()
+            };
+            say(&t!("Warble can’t open its data: {error}", error = why));
+            return 1;
         }
     };
     let Ok(exe) = std::env::current_exe() else { return 1 };
     os::links();
     let icon = image::load_from_memory(os::ICON).ok().map(|i| i.to_rgba8());
     let about = warble_ui::window::About { id: os::APP_ID, name: os::SCHEME, icon };
-    let (to_end, place) = (core.clone(), dir.clone());
+    let to_end = core.clone();
     #[cfg(windows)]
     os::end::watch(core.clone());
     let done = warble_ui::window::run(crate::sheet(), about, move |wake| {
@@ -535,7 +388,6 @@ pub fn run(args: &[String]) -> i32 {
         if !link.is_empty() {
             os::tell(&wake, os::News::Link(link));
         }
-        let dir = place;
         let system = System::start(wake.clone(), &dir);
         let mut a =
             App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake);
@@ -546,8 +398,6 @@ pub fn run(args: &[String]) -> i32 {
         Ok(mut app) => {
             let again = app.again;
             app.stop();
-            settled(&dir);
-            os::update::finish(false);
             if again && let Some(exe) = os::login::exe() {
                 // It waits until this one is gone.
                 os::one::ending();
@@ -562,9 +412,8 @@ pub fn run(args: &[String]) -> i32 {
             // The database wants to be closed before the program ends, whatever happened to the windows.
             to_end.close();
             log::error!("{e}");
-            // The next one waits until this one is gone.
-            os::one::ending();
-            i32::from(!stuck(&dir, args, &t!("Warble can’t draw its window: {error}", error = e), false))
+            say(&t!("Warble can’t draw its window: {error}", error = e));
+            1
         }
     }
 }
@@ -575,16 +424,6 @@ mod tests {
 
     fn want(s: &str) -> Want {
         read(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
-    }
-
-    /// Nobody may make a file there.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_folder_that_cant_be_written_is_named() {
-        let why = unopened(Path::new("/sys"), &std::io::Error::other("no").into());
-        assert!(why.contains("/sys"), "{why}");
-        let fine = unopened(&std::env::temp_dir(), &std::io::Error::other("no").into());
-        assert!(!fine.contains("may write"), "{fine}");
     }
 
     #[test]
@@ -632,26 +471,8 @@ mod tests {
         #[cfg(target_os = "linux")]
         for (flag, question) in [("--say", false), ("--ask", true)] {
             let words = "Warble can’t start.";
-            assert_eq!(
-                read(&[flag.to_owned(), words.to_owned()]),
-                Want::Ask(words.into(), question.then(|| "Yes".into()))
-            );
+            assert_eq!(read(&[flag.to_owned(), words.to_owned()]), Want::Ask(words.into(), question));
         }
-        #[cfg(target_os = "linux")]
-        assert_eq!(read(&["--offer", "Why", "Look"].map(str::to_owned)), Want::Ask("Why".into(), Some("Look".into())));
-    }
-
-    #[test]
-    fn two_starts_that_came_to_nothing() {
-        let dir = std::env::temp_dir().join(format!("warble-unsettled-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!([0; 3].map(|_| unsettled(&dir)), [0, 1, 2]);
-        settled(&dir);
-        assert_eq!(unsettled(&dir), 0);
-        std::fs::write(dir.join(UNSETTLED), "junk").unwrap();
-        assert_eq!(unsettled(&dir), 0);
-        assert!(!mend(&dir, &[]), "a copy that doesn't update itself never looks");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

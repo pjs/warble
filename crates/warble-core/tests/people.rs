@@ -432,6 +432,63 @@ fn a_call_answered_on_two_devices() {
     }
 }
 
+/// "Answer" is pressed on two devices at nearly the same moment. One of them goes into the call, and the other one learns
+/// within a second that it doesn't, also if it heard of the first one just before.
+#[test]
+fn two_devices_answer_at_the_same_instant() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    let (a, b) = (alice.id(), bob.id());
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it knows Alice", |p| p.people.get(&a).is_some_and(|a| a.online));
+    alice.until("Bob is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    // What the device shows: it is in the call as soon as "Answer" was pressed, until it hears something else.
+    let shows = |p: &mut Pc| {
+        p.see();
+        let last = |e: &Event| match e {
+            Event::InCall(c) => Some(c.is_some()),
+            Event::CallGone(_) => Some(false),
+            _ => None,
+        };
+        p.rest.iter().rev().find_map(last).unwrap_or(true)
+    };
+    for wait in [0, 1, 2, 3, 5, 10, 20, 50] {
+        alice.send(Cmd::Call(b));
+        for p in [&mut bob, &mut laptop] {
+            p.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+            p.rest.clear();
+        }
+        bob.send(Cmd::PickUp { who: a, yes: true });
+        sleep(wait);
+        laptop.send(Cmd::PickUp { who: a, yes: true });
+        sleep(1000);
+        for _ in 0..10 {
+            let (one, other) = (shows(&mut bob), shows(&mut laptop));
+            assert!(one != other, "after {wait} ms, {} of them shows the call", if one { "each" } else { "none" });
+            sleep(100);
+        }
+        let out = if shows(&mut bob) { &laptop } else { &bob };
+        assert!(out.rest.iter().any(|e| matches!(e, Event::InCallOn(_))), "after {wait} ms, it doesn't say where");
+        alice.send(Cmd::LeaveVoice);
+        for p in [&mut bob, &mut laptop] {
+            p.until("it is over", |p| {
+                let last = |e: &Event| match e {
+                    Event::InCall(c) => Some(c.is_some()),
+                    Event::CallGone(_) => Some(false),
+                    _ => None,
+                };
+                !p.rest.iter().rev().find_map(last).unwrap_or(true)
+            });
+        }
+        sleep(1500);
+    }
+}
+
 /// A device that only shows a stream isn't in the way of the one that someone talks on.
 #[test]
 fn watching_on_one_device_and_talking_on_another() {

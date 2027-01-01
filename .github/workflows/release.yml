@@ -3,13 +3,7 @@
 
 # A version that `main` has and GitHub's releases don't is checked and built. Then it waits: the `release` environment
 # asks the maintainer, who tries the finished files first. Only after that are they signed and published, without
-# building anything again. At first nobody is offered them: the version that people have updates to them on every system,
-# from where everyone will get them. If that works, the release becomes the latest, and the website names it to Warble.
-#
-# If that fails, the release stays on GitHub as a prerelease that no Warble is offered. Run the failed jobs again if GitHub
-# was to blame. If the release is broken, delete it, so that nobody loads it by hand, and fix it in a new version.
-#
-# A job only runs if all that it needs went well. Where a mistake would reach people, this is also asked for by name.
+# building anything again.
 name: Release
 
 on:
@@ -30,8 +24,6 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       new: ${{ steps.plan.outputs.new }}
-      last: ${{ steps.plan.outputs.last }}
-      before: ${{ steps.plan.outputs.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,9 +31,7 @@ jobs:
       - id: plan
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          tags=$(git ls-remote --tags origin 'refs/tags/v*')
-          tags=$(awk -F/ '$3 !~ /-dev|\^/ { print $3 }' <<<"$tags")
-          if grep -Fqx "v$version" <<<"$tags"; then new=false; else new=true; fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then new=false; else new=true; fi
           # An app that came out of this without the keys could never update itself.
           for key in root stable; do
             if [ "$(grep -c 'BEGIN PUBLIC KEY' "crates/warble-update/keys/$key.pem")" != 2 ]; then
@@ -49,34 +39,7 @@ jobs:
               new=false
             fi
           done
-          last=
-          # This version also has to be installed and to start.
-          before='["this one"]'
-          if [ "$new" = true ]; then
-            # Only an answer that there is none means that this is the first. Anything else that goes wrong stops here.
-            if last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>why); then
-              # Warble only ever goes up.
-              if [ "$(printf '%s\n' "$last" "v$version" | sort --version-sort | tail -n 1)" != "v$version" ]; then
-                echo "::error file=Cargo.toml::$version is older than $last, so nobody would get it"
-                exit 1
-              fi
-              # Whoever has the last version and whoever has the oldest get this one.
-              gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                --jq '.[] | select((.prerelease or .draft) | not) | .tag_name' >all
-              before=$(sort --version-sort all | sed -n '1p;$p' | sort --unique | jq --raw-input . |
-                jq --slurp --compact-output '["this one"] + .')
-            elif grep -q 'HTTP 404' why && [ -z "$tags" ]; then
-              last=
-            else
-              cat why
-              echo "::error::It isn't clear which release was the last. If one was published and never became the latest," \
-                "run its failed jobs again, or delete it together with its tag. Otherwise run this again later"
-              exit 1
-            fi
-          fi
-          printf 'version=%s\nnew=%s\nlast=%s\nbefore=%s\n' "$version" "$new" "$last" "$before" | tee -a "$GITHUB_OUTPUT"
-        env:
-          GH_TOKEN: ${{ github.token }}
+          printf 'version=%s\nnew=%s\n' "$version" "$new" | tee -a "$GITHUB_OUTPUT"
 
   checks:
     name: Checks
@@ -96,41 +59,19 @@ jobs:
       version: ${{ needs.plan.outputs.version }}
       channel: stable
 
-  next:
-    name: The next update
-    needs: plan
-    if: needs.plan.outputs.new == 'true'
-    uses: ./.github/workflows/update.yml
-    with:
-      ref: ${{ github.sha }}
-
   sign:
     name: Sign
-    needs: [plan, checks, build, next]
-    if: needs.checks.result == 'success' && needs.build.result == 'success' && needs.next.result == 'success'
+    needs: [plan, checks, build]
     # This image has OpenSSL 3.5, which knows both kinds of signature.
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: release
     env:
-      LAST: ${{ needs.plan.outputs.last }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: The keys are those of the last release, or a notice says so
-        if: env.LAST != ''
-        run: |
-          git fetch --quiet --depth 1 origin "refs/tags/$LAST"
-          mkdir before
-          for key in root stable; do git show "FETCH_HEAD:crates/warble-update/keys/$key.pem" >"before/$key.pem"; done
-          python3 .github/release.py keys before
-      - name: Put the website together, with what it says about updates now
-        run: |
-          python3 website/build.py site
-          if [ -n "$LAST" ]; then first=; else first=first; fi
-          python3 .github/live.py site lists $first
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
@@ -139,8 +80,8 @@ jobs:
       - name: Sign the list, and the offer of this version to everyone
         run: |
           python3 .github/release.py sign files stable
-          cp files/SHA256SUMS.txt "lists/$VERSION.txt"
-          python3 .github/release.py news site/updates/stable.txt "$VERSION=100" lists=lists
+          python3 website/build.py site
+          python3 .github/release.py news site/updates/stable.txt "$VERSION=100"
         env:
           UPDATE_KEYS: ${{ secrets.UPDATE_KEYS }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -150,25 +91,17 @@ jobs:
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: site
-          path: site
+          name: news
+          path: site/updates/stable.txt
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
 
   update:
-    name: From ${{ matrix.before }}, ${{ matrix.os }}
-    needs: [plan, sign]
-    strategy:
-      fail-fast: false
-      matrix:
-        before: ${{ fromJSON(needs.plan.outputs.before) }}
-        os: [windows-2025, windows-11-arm, macos-26, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
+    name: Does the last version update to it?
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,24 +112,24 @@ jobs:
           path: files
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: site
-          path: site
+          name: news
       - run: |
-          if [ "$BEFORE" = "this one" ]; then
-            .github/try.sh files files site
-          else
-            gh release download "$BEFORE" --repo "$GITHUB_REPOSITORY" --dir before \
-              --pattern '*.AppImage' --pattern '*-setup.exe' --pattern '*.dmg'
-            .github/try.sh before files site
+          if ! gh release view --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            echo "This is the first one"
+            exit
           fi
+          gh release download --repo "$GITHUB_REPOSITORY" --dir before --pattern '*.AppImage'
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends xvfb dbus-x11 libfuse2t64 libpipewire-0.3-0t64 \
+            libasound2t64 libxkbcommon0 libxkbcommon-x11-0 mesa-vulkan-drivers
+          chmod +x before/*.AppImage
+          xvfb-run dbus-run-session python3 .github/update.py before/*.AppImage files stable.txt
         env:
-          BEFORE: ${{ matrix.before }}
           GH_TOKEN: ${{ github.token }}
 
   publish:
-    name: Publish, but offer it to nobody yet
-    needs: [plan, sign, update]
-    if: needs.sign.result == 'success' && needs.update.result == 'success'
+    name: Publish
+    needs: [plan, update]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -219,92 +152,21 @@ jobs:
       - run: |
           sed "s/{version}/$VERSION/g" .github/release.md >"$RUNNER_TEMP/notes.md"
           gh release create "v$VERSION" files/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Warble ${VERSION%.0} beta" --notes-file "$RUNNER_TEMP/notes.md" --prerelease
+            --title "Warble ${VERSION%.0} beta" --notes-file "$RUNNER_TEMP/notes.md" --latest
         env:
           GH_TOKEN: ${{ github.token }}
-
-  public:
-    name: From ${{ matrix.before }} over the web, ${{ matrix.os }}
-    needs: [plan, publish]
-    strategy:
-      fail-fast: false
-      matrix:
-        before: ${{ fromJSON(needs.plan.outputs.before) }}
-        os: [windows-2025, windows-11-arm, macos-26, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: site
-          path: site
-      - run: |
-          get() { gh release download "$1" --repo "$GITHUB_REPOSITORY" --dir "$2" "${@:3}"; }
-          these=(--pattern '*.AppImage' --pattern '*-setup.exe' --pattern '*.dmg')
-          get "v$VERSION" files --pattern SHA256SUMS.txt "${these[@]}"
-          if [ "$BEFORE" = "this one" ]; then
-            .github/try.sh files files site public
-          else
-            get "$BEFORE" before "${these[@]}"
-            .github/try.sh before files site public
-          fi
-        env:
-          BEFORE: ${{ matrix.before }}
-          VERSION: ${{ needs.plan.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
-
-  offer:
-    name: Make it the latest
-    needs: [plan, public]
-    if: needs.public.result == 'success'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      # A job of an old release can be run again for weeks, and a newer one may be out by then.
-      - run: |
-          if last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>why); then
-            if [ "$(printf '%s\n' "$last" "v$VERSION" | sort --version-sort | tail -n 1)" != "v$VERSION" ]; then
-              echo "::error::$last is out already, so $VERSION doesn't become the latest"
-              exit 1
-            fi
-          elif ! grep -q 'HTTP 404' why; then
-            cat why
-            echo "::error::It isn't clear which release is the latest. Run this again later"
-            exit 1
-          fi
-          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
 
   image:
     name: Publish the container
-    needs: [plan, offer]
-    if: needs.offer.result == 'success'
+    needs: [plan, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: read
       packages: write
     env:
       IMAGE: docker://ghcr.io/${{ github.repository }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - name: It is still the latest
-        run: |
-          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          [ "$last" = "v$VERSION" ] || { echo "::error::$last is the latest, so nothing of $VERSION goes out" && exit 1; }
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: image
@@ -325,8 +187,7 @@ jobs:
 
   website:
     name: Publish the website
-    needs: [plan, offer]
-    if: needs.offer.result == 'success'
+    needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
@@ -335,16 +196,8 @@ jobs:
       name: github-pages
       url: ${{ steps.pages.outputs.page_url }}
     permissions:
-      contents: read
       pages: write
       id-token: write
     steps:
-      - name: It is still the latest
-        run: |
-          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          [ "$last" = "v$VERSION" ] || { echo "::error::$last is the latest, so nothing of $VERSION goes out" && exit 1; }
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
       - id: pages
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

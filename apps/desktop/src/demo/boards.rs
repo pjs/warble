@@ -176,7 +176,6 @@ pub const ALL: &[&str] = &[
     "sgeneral",
     "stale",
     "updcome",
-    "updfresh",
     "updfull",
     "updshut",
     "updbroke",
@@ -466,7 +465,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "update" => a.update.ready = Some("0.1.1".into()),
         "updmenu" => {
-            (a.update.ready, a.update.keeps) = (Some("0.1.1".into()), Some(true));
+            a.update.ready = Some("0.1.1".into());
             then = Some(Click("[id=update]"));
         }
         "updrail" => {
@@ -927,7 +926,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.update.stale = true;
             a.update.seen = Some(("Bob".into(), "0.1.1".into()));
         }
-        "updcome" | "updfull" | "updshut" | "updbroke" | "updunfit" => {
+        "updcome" | "updfull" | "updshut" | "updbroke" => {
             settings(a, "general");
             a.update.newer = Some("0.1.1".into());
             a.update.coming = name == "updcome";
@@ -935,13 +934,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 "updfull" => Some(Stop::Full),
                 "updshut" => Some(Stop::Shut),
                 "updbroke" => Some(Stop::Other),
-                "updunfit" => Some(Stop::Unfit),
                 _ => None,
             };
-        }
-        "updfresh" => {
-            settings(a, "general");
-            (a.update.ready, a.update.keeps) = (Some("0.1.1".into()), Some(false));
         }
         "updagain" => {
             settings(a, "general");

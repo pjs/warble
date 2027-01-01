@@ -110,9 +110,6 @@ fn start() -> i32 {
             if matches!(e, Fail::Old) {
                 say("Nothing was changed there. To start fresh, move that data away, or use another folder.");
             }
-            if matches!(e, Fail::Newer) {
-                say("Nothing was changed there. Use the newest version of Warble.");
-            }
             return 1;
         }
     };

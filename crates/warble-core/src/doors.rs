@@ -1123,7 +1123,7 @@ impl Node {
     pub fn on_names_wanted(&mut self, d: &Hash, room: &Hash, which: Vec<u64>) {
         let Some(p) = self.places.get(room).filter(|p| p.room.list().device(d).is_some()) else { return };
         for some in p.room.names_for(&which.into_iter().collect()).chunks(NAMES_AT_ONCE) {
-            self.send_big(d, &Wire::Names(*room, some.to_vec()));
+            self.send(d, &Wire::Names(*room, some.to_vec()));
         }
     }
 

@@ -12,6 +12,7 @@ use x11rb::protocol::xproto::{ConnectionExt as _, Keysym, Window};
 use x11rb::rust_connection::RustConnection;
 
 use crate::keys::{Plan, Shared};
+use crate::{LATIN, latin};
 
 /// Every main keyboard and mouse. The devices behind them would tell everything twice.
 const ALL_MAIN: u16 = 1;
@@ -40,7 +41,11 @@ impl Names {
 
     fn name(&self, code: u32) -> Option<String> {
         let at = (code.checked_sub(self.first.into())? as usize) * self.per;
-        name(*self.all.get(at)?)
+        let k = *self.all.get(at)?;
+        match name(k) {
+            Some(n) if n.chars().count() > 1 || n.starts_with(|c| c <= LATIN) => Some(n),
+            n => code.checked_sub(8).and_then(latin).map(String::from).or(n),
+        }
     }
 }
 
@@ -175,6 +180,16 @@ impl X11 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_on_other_layouts() {
+        // Russian, where the key for M has a letter with a number from before Unicode, and one for German.
+        let names = |k| Names { first: 58, per: 1, all: vec![k] };
+        assert_eq!(names(0x06d8).name(58).as_deref(), Some("M"));
+        assert_eq!(names(0x0100_044c).name(58).as_deref(), Some("M"));
+        assert_eq!(names(0xe4).name(58).as_deref(), Some("Ä"));
+        assert_eq!(names(0xffc9).name(58).as_deref(), Some("F12"));
+    }
 
     #[test]
     fn names() {

@@ -23,7 +23,6 @@ on:
       - .cargo/**
       - .github/release.py
       - .github/setup.sh
-      - .github/vpk.sh
       - .github/workflows/build.yml
       - Cargo.lock
       - apps/desktop/build.rs
@@ -74,7 +73,7 @@ jobs:
       - run: .github/setup.sh
       - name: Get vpk, and see that it runs
         run: |
-          .github/vpk.sh
+          dotnet tool install --global vpk --version 1.2.161
           # On a Mac it doesn't find .NET by itself.
           if [ "$RUNNER_OS" = macOS ]; then
             DOTNET_ROOT=$(dotnet --list-runtimes | sed -nE 's|^Microsoft\.NETCore\.App .*\[(.*)/shared/.*|\1|p' | tail -1)

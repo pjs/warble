@@ -1456,8 +1456,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
         );
     }
     if conv.is_some_and(|c| c.moved) {
-        // One that can't open what is here says so in the settings first.
-        let update = if a.update.ready.is_some() && a.update.keeps != Some(false) {
+        let update = if a.update.ready.is_some() {
             btn("p", t!("Restart to update")).click(|a, _| {
                 a.send(Cmd::Restart);
             })

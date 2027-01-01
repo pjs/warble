@@ -650,7 +650,7 @@ impl Node {
             Err(e) if over => debug!("left undone: {e}"),
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
             Err(Fail::Version) => tracing::warn!("they use another version"),
-            Err(e @ (Fail::Old | Fail::Newer | Fail::Unread(..) | Fail::Said(_))) => {
+            Err(e @ (Fail::Old | Fail::Unread(..) | Fail::Said(_))) => {
                 debug!("refused: {e}");
                 self.refused.push_back(e.to_string());
             }
@@ -835,15 +835,14 @@ impl Node {
     }
 
     pub fn send(&self, to: &Hash, w: &Wire) {
-        if let Some(l) = self.net.link(to) {
-            l.send(pack(w));
-        }
-    }
-
-    /// Sends something big, which others don't have to wait for.
-    pub fn send_big(&self, to: &Hash, w: &Wire) {
-        if let Some(l) = self.net.link(to) {
-            l.send_big(pack(w));
+        let Some(l) = self.net.link(to) else { return };
+        let b = pack(w);
+        match w {
+            Wire::Call { msg, .. } if msg.is_big() => l.send_keys(b),
+            Wire::Call { .. } => l.send_first(b),
+            // Others don't have to wait for this.
+            Wire::Copy(_) | Wire::Names(..) => l.send_big(b),
+            _ => l.send(b),
         }
     }
 
@@ -874,6 +873,11 @@ impl Node {
                     any = true;
                     match o {
                         Out::Send(To::One(d), msg) => self.send(&d, &Wire::Room { room: id, msg }),
+                        Out::Ahead(d, msg) => {
+                            if let Some(l) = self.net.link(&d) {
+                                l.send_ahead(pack(&Wire::Room { room: id, msg }));
+                            }
+                        }
                         Out::Send(To::All, msg) => {
                             let w = Wire::Room { room: id, msg };
                             let to: Vec<Hash> = self.linked_in(&id);
@@ -912,11 +916,20 @@ impl Node {
                 self.dirty.rooms.insert(*id);
                 self.greet(id)?;
                 self.beat_for_new(id);
+                if self.calls.is_in(id) {
+                    // Voices between two are sealed with something of the room's keys.
+                    self.set_routes();
+                }
                 if *id == self.account.own && std::mem::take(&mut self.hold.ring_due) {
                     self.new_ring()?;
                 }
             }
-            room::Event::Beside(_) => self.beat_for_new(id),
+            room::Event::Beside(_) => {
+                self.beat_for_new(id);
+                if self.calls.is_in(id) {
+                    self.set_routes();
+                }
+            }
             room::Event::Ops(new) => {
                 self.dirty.chats.insert(*id);
                 self.on_ops(id, &new)?;
@@ -1035,6 +1048,9 @@ impl Node {
                 }
             }
             Wire::Unknown(room) => {
+                if let Some(p) = self.places.get_mut(&room) {
+                    p.room.is_unknown_to(d);
+                }
                 // Someone who isn't in it any more has nothing to begin with here.
                 if self.relevant(&room, d) && self.places[&room].room.members().reach(d) == Reach::All {
                     let all = self.places[&room].room.members().missing(&[]);

@@ -17,9 +17,10 @@ use iroh::endpoint::RecvStream;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Handle;
-use warble_crypto::media::{Base, Receiver, Sender};
+use warble_crypto::media::{Base, Receiver, Sender, between};
 use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::{Link, Net};
+use zeroize::Zeroizing;
 
 use crate::spread::{Copy, Own, Passing, Seat, Spread, Voices, left, next_hands};
 
@@ -114,6 +115,9 @@ pub struct Route {
     pub hears: [bool; 3],
     /// This device watches them.
     pub shown: bool,
+    /// They don't have the keys of the call that this device speaks with. Until they do, its voice goes straight to them,
+    /// under a key of the two that is made with this epoch of the room.
+    pub apart: Option<Hash>,
 }
 
 /// A call that this device passes on for others.
@@ -142,6 +146,8 @@ const WISH: u8 = 4;
 const KEY: u8 = 5;
 /// Like `PASS_ON`, for the sound of a stream. It doesn't go over a public relay, and only this tells that it is one.
 const PASS_STREAM: u8 = 6;
+/// A voice under a key of the two devices, straight from one to the other: the call, then what is sealed.
+const BETWEEN: u8 = 7;
 /// The sound of a stream for whoever gets it, and for those they pass it on to: whose stream it is, how many are in the
 /// list, and the list.
 const SPREAD: u8 = 8;
@@ -436,19 +442,38 @@ pub fn mostly(all: usize, bad: usize) -> bool {
     all > 1 && bad * 3 >= all * 2
 }
 
+/// What it takes for voices to and from a device that doesn't have the call's keys, or while this one doesn't.
+struct Pair {
+    /// What only the ends of the link know. If a link was made anew just now, the other device may still use the one
+    /// before for a moment.
+    links: Vec<Zeroizing<[u8; 32]>>,
+    /// The epoch of the room that this device's own voice is sealed with.
+    epoch: Hash,
+    sounds: HashMap<Kind, Sender>,
+    ears: Option<Receiver>,
+}
+
 struct InCall {
     id: Hash,
     tag: Tag,
     at: HashMap<u32, Hash>,
     routes: Vec<Route>,
+    /// Who still has the keys and isn't in the room any more.
+    out: HashSet<Hash>,
     /// The level each listener gets of this device's voice.
     levels: HashMap<Hash, u8>,
     /// When this device last saw that only little fits through to someone.
     narrow: HashMap<Hash, Instant>,
     sounds: HashMap<Kind, Sender>,
     video: Option<Sender>,
-    base: Base,
+    /// The keys that this device speaks with. While it asks to come in, it has none.
+    base: Option<Base>,
     place: u32,
+    pairs: HashMap<Hash, Pair>,
+    /// Everyone who can be heard, with the call's keys or without.
+    who: HashSet<Hash>,
+    /// The last epochs of the room, with a secret of each.
+    rooms: Vec<(Hash, Zeroizing<[u8; 32]>)>,
     /// The keys that this device speaks with once everyone has them.
     next: Option<Base>,
     ears: HashMap<Hash, Ear>,
@@ -582,48 +607,53 @@ impl Hub {
         !self.state().fans.is_empty()
     }
 
-    /// The keys of a call: this device's own place in it, and who has the others. If someone is `out` now, the keys before
-    /// that don't count for long. As long as some don't have these, this device has to `wait` before it speaks with them.
-    pub fn set_call(&self, id: Hash, place: u32, base: Base, at: HashMap<u32, Hash>, wait: bool, out: bool) {
-        self.keys.lock().expect("nobody panics here").rekey(base.clone(), at.clone(), out, Instant::now());
+    /// This device is in a call from now on. Until it has the keys, voices go from one device to another.
+    pub fn enter(&self, id: Hash) {
         let mut s = self.state();
-        let who: Vec<Hash> = at.values().copied().collect();
-        match &mut s.call {
-            Some(c) if c.id == id => {
-                c.at = at;
-                c.next = Some(base.clone());
-                if c.place != place {
-                    c.sounds.clear();
-                    c.video = None;
-                    (c.base, c.place) = (base, place);
-                }
-                if !wait {
-                    c.speak();
-                }
-            }
-            c => {
-                *c = Some(InCall {
-                    id,
-                    tag: tag(&id),
-                    at,
-                    routes: vec![],
-                    levels: HashMap::new(),
-                    narrow: HashMap::new(),
-                    sounds: HashMap::new(),
-                    video: None,
-                    base,
-                    place,
-                    next: None,
-                    ears: HashMap::new(),
-                    pads: [0; LEVELS],
-                    orders: HashMap::new(),
-                });
-            }
+        if s.call.as_ref().is_none_or(|c| c.id != id) {
+            s.call = Some(InCall::new(id));
         }
         self.busy.store(true, Ordering::Relaxed);
+    }
+
+    /// The keys of a call: this device's own place in it, and who has the others. If someone was `removed`, the keys
+    /// before that don't count for long. As long as some don't have these, this device has to `wait` before it speaks with them.
+    pub fn set_call(&self, id: Hash, place: u32, base: Base, at: HashMap<u32, Hash>, wait: bool, removed: bool) {
+        self.keys.lock().expect("nobody panics here").rekey(base.clone(), at.clone(), removed, Instant::now());
+        self.enter(id);
+        let mut s = self.state();
+        if let Some(c) = &mut s.call {
+            c.at = at;
+            c.next = Some(base.clone());
+            if c.place != place || c.base.is_none() {
+                c.sounds.clear();
+                c.video = None;
+                (c.base, c.place) = (Some(base), place);
+            }
+            if !wait {
+                c.speak();
+            }
+        }
+        self.tell_who(s, true);
+    }
+
+    /// If someone was removed only after the keys changed, those from before don't count for long any more.
+    pub fn cut_old(&self, is_out: impl Fn(&Hash) -> bool) {
+        self.keys.lock().expect("nobody panics here").cut(is_out, Instant::now());
+    }
+
+    /// Says who can be heard now, if that changed or if `anyway`.
+    fn tell_who(&self, mut s: MutexGuard<'_, State>, anyway: bool) {
+        let Some(c) = &mut s.call else { return };
+        let who: HashSet<Hash> = c.at.values().copied().chain(c.routes.iter().map(|r| r.to)).collect();
+        if who == c.who && !anyway {
+            return;
+        }
+        let all: Vec<Hash> = who.iter().copied().collect();
+        c.who = who;
         drop(s);
         if let Some(k) = self.sink() {
-            k.call(&who);
+            k.call(&all);
         }
     }
 
@@ -646,12 +676,23 @@ impl Hub {
         }
     }
 
-    pub fn set_routes(&self, routes: Vec<Route>) {
+    /// Who is in the call, and which way leads to each of them. `rooms` has what [`warble_sync::room::Room::voices`] gives,
+    /// for those who don't have the keys of the call. Nobody hears those who are `out`, though they still have them.
+    pub fn set_routes(&self, routes: Vec<Route>, rooms: Vec<(Hash, Zeroizing<[u8; 32]>)>, out: HashSet<Hash>) {
         let mut s = self.state();
         let Some(c) = &mut s.call else { return };
+        c.out = out;
+        if c.rooms != rooms {
+            c.rooms = rooms;
+            // Someone may be out of the room, so nothing counts any more that isn't among these.
+            c.pairs.clear();
+        }
+        // What they say between two may still be on its way when they have the keys, so that stays open while they are here.
+        c.pairs.retain(|d, _| routes.iter().any(|r| r.to == *d));
         // Whoever isn't watched any more may show something else the next time.
         c.orders.retain(|d, _| routes.iter().any(|r| r.to == *d && r.shown));
         c.routes = routes;
+        self.tell_who(s, false);
     }
 
     /// Who watches this device's stream, what each size of it takes in kbps, and the most that this device is known to
@@ -795,13 +836,12 @@ impl Hub {
     /// Sends one piece of sound at one level to whoever gets that level.
     pub fn send_sound(&self, kind: Kind, level: u8, seq: u32, data: &[u8]) {
         let mut s = self.state();
-        let Some(net) = s.net.clone() else { return };
-        let mine = tag(&s.me.unwrap_or(Hash::ZERO));
+        let (Some(me), Some(net)) = (s.me, s.net.clone()) else { return };
         let State { call: Some(c), show, .. } = &mut *s else { return };
         if kind == Kind::Sound {
             let mut all = show.as_ref().map(|x| x.spread.sounds()).unwrap_or_default();
             all.retain(|x| c.level_of(Some(&net), x) == level);
-            c.spread_sound(&net, &mine, &all, level, seq, data);
+            c.spread_sound(&net, &tag(&me), &all, level, seq, data);
             return;
         }
         let mut to: Vec<Route> = c.routes.iter().filter(|r| r.hears(kind)).cloned().collect();
@@ -810,6 +850,15 @@ impl Hub {
             return;
         }
         let call = c.tag;
+        let pad = c.pad(level, data.len());
+        for r in to.extract_if(.., |r| r.apart.is_some()) {
+            let Some(link) = net.link(&r.to) else { continue };
+            let pad = if link.is_relayed() { pad } else { 0 };
+            let sealed = c.seal_for(me, &r, &link, kind, &head(kind, level, seq, data, pad));
+            if let Some(b) = sealed {
+                link.sound([&[BETWEEN][..], &call, &b].concat().into());
+            }
+        }
         let Some((seal, pad)) = c.seal(kind, level, data.len()) else { return };
         // The same bytes go to everyone, except that the ones for a relay are all equally long.
         let mut plain: Option<Vec<u8>> = None;
@@ -931,7 +980,7 @@ impl Hub {
             return;
         }
         if c.video.is_none() {
-            c.video = Sender::new(c.base.clone(), c.place).ok();
+            c.video = c.base.clone().and_then(|b| Sender::new(b, c.place).ok());
         }
         let Some(b) = c.video.as_mut().and_then(|x| x.seal(&f.write()).ok()) else { return };
         let b = Bytes::from(b);
@@ -954,8 +1003,26 @@ impl Hub {
 
     /// A packet came in.
     pub fn packet(&self, net: &Net, from: Hash, b: Bytes) {
+        if self.is_out(&from) {
+            return;
+        }
         match b.first() {
-            Some(&FOR_YOU) => _ = self.sound(net, from, &b[1..]),
+            Some(&FOR_YOU) => {
+                if let Some((by, b)) = self.open(&b[1..]) {
+                    _ = self.sound(net, from, by, &b);
+                }
+            }
+            Some(&BETWEEN) if b.len() > 9 => {
+                let Some(link) = net.link(&from) else { return };
+                let mut s = self.state();
+                let Some(me) = s.me else { return };
+                let Some(c) = s.call.as_mut().filter(|c| c.tag == b[1..9]) else { return };
+                let Some(b) = c.open_from(me, from, &link, &b[9..]) else { return };
+                drop(s);
+                if matches!(b.first(), Some(&k) if k == Kind::Voice as u8 || k == Kind::Room as u8) {
+                    self.sound(net, from, from, &b);
+                }
+            }
             Some(&how @ (PASS_ON | PASS_STREAM)) if b.len() > 9 => {
                 let to: Tag = b[1..9].try_into().expect("it is eight long");
                 if let Some(&[WISH, .., level]) = b.get(9..19).filter(|_| b.len() == 19) {
@@ -981,8 +1048,8 @@ impl Hub {
                 let ([level, kind, too], rest) = ([b[9], b[10], b[11]], &b[12..]);
                 let Some(k) = Kind::of(kind).filter(|_| usize::from(level) < LEVELS) else { return };
                 let to = self.state().listeners(call, &from, kind, level);
-                if too == 1 {
-                    self.sound(net, from, rest);
+                if let Some((by, b)) = (too == 1).then(|| self.open(rest)).flatten() {
+                    self.sound(net, from, by, &b);
                 }
                 let p: Bytes = [&[FOR_YOU][..], rest].concat().into();
                 for l in to.iter().filter_map(|d| net.link(d)).filter(|l| may_carry(l, k)) {
@@ -994,7 +1061,7 @@ impl Hub {
                 let who: Tag = b[1..9].try_into().expect("it is eight long");
                 let mut s = self.state();
                 if let Some(c) = &mut s.call
-                    && let Some(d) = c.at.values().find(|d| tag(d) == who).copied()
+                    && let Some(d) = c.routes.iter().map(|r| r.to).find(|d| tag(d) == who)
                 {
                     c.levels.insert(d, b[9].min(LEVELS as u8 - 1));
                 }
@@ -1045,7 +1112,8 @@ impl Hub {
                     on.chunks_exact(9).map(|c| (c[..8].try_into().expect("it is eight long"), c[8])).collect();
                 let sealed = &b[10 + n * 9..];
                 // Only what is really theirs goes on.
-                if self.sound(net, from, sealed).is_none_or(|d| tag(&d) != by) {
+                let whose = self.open(sealed).and_then(|(d, b)| self.sound(net, from, d, &b));
+                if whose.is_none_or(|d| tag(&d) != by) {
                     return;
                 }
                 let mut s = self.state();
@@ -1066,6 +1134,12 @@ impl Hub {
         }
     }
 
+    /// Whether a device was taken out of the room and still has the keys of the call. Until there are new ones, it could speak
+    /// for anyone in there.
+    fn is_out(&self, d: &Hash) -> bool {
+        self.state().call.as_ref().is_some_and(|c| c.out.contains(d))
+    }
+
     /// A voice goes on to someone else.
     fn count(&self, bytes: usize) {
         let now = Instant::now();
@@ -1077,20 +1151,26 @@ impl Hub {
         Some((o.from, o.frame))
     }
 
-    /// Plays a sound that came in, if it is meant for this device. Returns whose stream it belongs to, if it does to one.
-    fn sound(&self, net: &Net, by: Hash, sealed: &[u8]) -> Option<Hash> {
-        let (from, b) = self.open(sealed)?;
-        let (kind, level, seq, data) = read_head(&b)?;
+    /// Plays someone's sound, which another device may have handed over, if it is meant for this one. Returns whose stream it
+    /// belongs to, if it does to one.
+    fn sound(&self, net: &Net, by: Hash, from: Hash, b: &[u8]) -> Option<Hash> {
+        let (kind, level, seq, data) = read_head(b)?;
         let stream = (kind == Kind::Sound).then_some(from);
         let meant = self.state().call.as_ref().is_some_and(|c| {
             let r = c.routes.iter().find(|r| r.to == from);
             // Until the first beat came from them, it isn't known where they are.
-            r.is_none_or(|r| r.hears.get(kind as usize) == Some(&true))
+            r.is_none_or(|r| r.hears.get(kind as usize) == Some(&true)) && !c.out.contains(&from)
         });
         if kind == Kind::Video || !meant {
             return stream;
         }
         if kind == Kind::Voice {
+            // A piece is ten milliseconds long.
+            if by == from
+                && let Some(l) = net.link(&by)
+            {
+                l.heard(u64::from(seq) * 10);
+            }
             self.judge(net, by, from, level, seq, warble_voice::jitter::ends(data));
         }
         if let Some(k) = self.sink() {
@@ -1141,6 +1221,9 @@ impl Hub {
     /// A stream came in: one picture of what someone shows, for this device or to be passed on.
     pub fn stream(self: Arc<Self>, net: Net, from: Hash, about: Vec<u8>, mut r: RecvStream) {
         let Ok(a) = unpack_open::<About>(&about) else { return };
+        if self.is_out(&from) {
+            return;
+        }
         tokio::spawn(async move {
             let mut b = vec![];
             let all = tokio::time::timeout(Duration::from_secs(3), (&mut r).take(16 << 20).read_to_end(&mut b)).await;
@@ -1252,7 +1335,7 @@ impl Hub {
         let mut s = self.state();
         let Some(me) = s.me else { return };
         let Some(c) = &mut s.call else { return };
-        if c.routes.iter().any(|r| r.to == from && !r.shown) {
+        if c.out.contains(&from) || c.routes.iter().any(|r| r.to == from && !r.shown) {
             return;
         }
         let level = f.level;
@@ -1313,11 +1396,11 @@ fn is_slow(l: &Link) -> bool {
 }
 
 impl Route {
-    /// The device that packets to them go to first.
+    /// The device that voices for them go to first.
     fn next(&self) -> &Hash {
         match &self.path {
-            Path::Direct => &self.to,
-            Path::Via(d) | Path::Host(d) => d,
+            Path::Via(d) | Path::Host(d) if self.apart.is_none() => d,
+            _ => &self.to,
         }
     }
 
@@ -1343,14 +1426,97 @@ fn spread_packet(by: &Tag, on: &[(Tag, u8)], sealed: &[u8]) -> Bytes {
     p.into()
 }
 
+impl Pair {
+    /// Brings it up to date with the link that is there now.
+    fn meet(&mut self, link: &Link) -> Option<&Zeroizing<[u8; 32]>> {
+        let secret = link.secret()?;
+        if self.links.first().is_none_or(|l| **l != *secret) {
+            self.links.insert(0, Zeroizing::new(*secret));
+            self.links.truncate(2);
+            self.sounds.clear();
+            self.ears = None;
+        }
+        self.links.first()
+    }
+}
+
 impl InCall {
-    /// What seals a kind of sound, and how long the ones for a relay are.
-    fn seal(&mut self, kind: Kind, level: u8, len: usize) -> Option<(&mut Sender, usize)> {
+    fn new(id: Hash) -> Self {
+        Self {
+            id,
+            tag: tag(&id),
+            at: HashMap::new(),
+            routes: vec![],
+            out: HashSet::new(),
+            levels: HashMap::new(),
+            narrow: HashMap::new(),
+            sounds: HashMap::new(),
+            video: None,
+            base: None,
+            place: 0,
+            pairs: HashMap::new(),
+            who: HashSet::new(),
+            rooms: vec![],
+            next: None,
+            ears: HashMap::new(),
+            pads: [0; LEVELS],
+            orders: HashMap::new(),
+        }
+    }
+
+    fn pair(&mut self, d: Hash) -> &mut Pair {
+        let new = || Pair { links: vec![], epoch: Hash::ZERO, sounds: HashMap::new(), ears: None };
+        self.pairs.entry(d).or_insert_with(new)
+    }
+
+    /// Seals a voice for one device that doesn't have the call's keys.
+    fn seal_for(&mut self, me: Hash, r: &Route, link: &Link, kind: Kind, b: &[u8]) -> Option<Vec<u8>> {
+        let epoch = r.apart?;
+        let room = self.rooms.iter().find(|(e, _)| *e == epoch)?.1.clone();
+        let call = self.id;
+        let p = self.pair(r.to);
+        let secret = p.meet(link)?.clone();
+        if p.epoch != epoch {
+            p.epoch = epoch;
+            p.sounds.clear();
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = p.sounds.entry(kind) {
+            e.insert(Sender::new(between(&secret, (&epoch, &room), &call, &me, &r.to), 0).ok()?);
+        }
+        p.sounds.get_mut(&kind)?.seal(b).ok()
+    }
+
+    /// Opens what a device sealed only for this one. It has to be in the call, as far as everyone can see.
+    fn open_from(&mut self, me: Hash, from: Hash, link: &Link, b: &[u8]) -> Option<Vec<u8>> {
+        if !self.routes.iter().any(|r| r.to == from) {
+            return None;
+        }
+        let (rooms, call) = (self.rooms.clone(), self.id);
+        let p = self.pair(from);
+        p.meet(link)?;
+        let Pair { links, ears, .. } = p;
+        let ears = ears.get_or_insert_with(|| {
+            let of = |l: &Zeroizing<[u8; 32]>| {
+                rooms.iter().map(|(e, k)| between(l, (e, k), &call, &from, &me)).collect::<Vec<_>>()
+            };
+            Receiver::of(from, links.iter().flat_map(of))
+        });
+        ears.open(b, Instant::now()).ok().map(|o| o.frame)
+    }
+
+    /// How long the sounds are that go through a relay, now that there is one of this length.
+    fn pad(&mut self, level: u8, len: usize) -> usize {
         let pad = &mut self.pads[usize::from(level)];
         *pad = (*pad).max(len).max(64);
-        let pad = *pad;
+        *pad
+    }
+
+    /// What seals a kind of sound, and how long the ones for a relay are.
+    fn seal(&mut self, kind: Kind, level: u8, len: usize) -> Option<(&mut Sender, usize)> {
+        let pad = self.pad(level, len);
+        let base = self.base.clone()?;
         if let std::collections::hash_map::Entry::Vacant(e) = self.sounds.entry(kind)
-            && let Ok(x) = Sender::new(self.base.clone(), self.place)
+            && let Ok(x) = Sender::new(base, self.place)
         {
             e.insert(x);
         }
@@ -1399,7 +1565,7 @@ impl InCall {
         for x in self.sounds.values_mut().chain(&mut self.video) {
             let _ = x.rekey(base.clone());
         }
-        self.base = base;
+        self.base = Some(base);
     }
 
     /// The level that the way to someone can carry. Whoever hosts picks it for each of them from all that are sent.
@@ -1583,17 +1749,28 @@ mod tests {
         hub.start(pb.device, b);
         let base = Base { epoch: 1, key: random::<32>().into() };
         hub.set_call(Hash([9; 48]), 0, base, HashMap::from([(0, pb.device), (1, pa.device)]), false, false);
-        hub.set_routes(vec![Route {
-            to: pa.device,
-            path: Path::Host(Hash([7; 48])),
-            between: vec![],
-            voice: true,
-            room: false,
-            hears: [true; 3],
-            shown: true,
-        }]);
-        hub.broken(&pa.device);
-        let (from, b) = tokio::time::timeout(wait, to_a.packets.recv()).await.unwrap().unwrap();
+        hub.set_routes(
+            vec![Route {
+                to: pa.device,
+                path: Path::Host(Hash([7; 48])),
+                between: vec![],
+                voice: true,
+                room: false,
+                hears: [true; 3],
+                shown: true,
+                apart: None,
+            }],
+            vec![],
+            HashSet::new(),
+        );
+        // It can get lost, so it is said again and again, as in a call.
+        let (from, b) = loop {
+            hub.broken(&pa.device);
+            if let Ok(p) = tokio::time::timeout(Duration::from_millis(500), to_a.packets.recv()).await {
+                break p.unwrap();
+            }
+            assert!(start.elapsed() < 2 * wait);
+        };
         assert_eq!((from, &b[..9]), (pb.device, &[&[KEY][..], &tag(&pb.device)].concat()[..]));
     }
 

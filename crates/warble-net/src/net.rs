@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -28,6 +28,7 @@ use tracing::{debug, trace};
 use warble_crypto::hybrid::{Key, Public, Signature};
 use warble_crypto::pair::{self, Side};
 use warble_crypto::{Hash, pack, unpack_open};
+use zeroize::Zeroizing;
 
 use crate::door::{self, Door, Lead, Talk, To, Ways};
 use crate::names::{self, Names, Pair};
@@ -146,11 +147,18 @@ struct Inner {
     unasked: bool,
     run: u64,
     out: mpsc::UnboundedSender<Vec<u8>>,
+    first: mpsc::UnboundedSender<Vec<u8>>,
+    keys: mpsc::UnboundedSender<Vec<u8>>,
+    /// Version 1 takes only one stream beside the usual one.
+    is_old: bool,
     /// The same for the big ones, on a stream of their own.
     big: mpsc::UnboundedSender<Vec<u8>>,
     pace: Arc<Pace>,
     began: Instant,
     lately: Mutex<Lately>,
+    came: Mutex<Came>,
+    /// What voices between the two ends can be sealed with, once someone has asked for it.
+    voices: OnceLock<Zeroizing<[u8; 32]>>,
 }
 
 /// The keys that a device had before.
@@ -174,46 +182,187 @@ enum Call {
     Former,
 }
 
-/// How many bytes each second leave room for the voices of a few people, over a relay that takes about half a megabit each
-/// second from every device.
-const PACE: f32 = 30_000.0;
+/// How many bytes each second a public relay takes from every device, about, without what goes on beside the voices and the
+/// big messages of a call.
+const LINE: f32 = 58_000.0;
+/// What is big gets what the voices leave of that, but no more than the first of these, and never less than the second.
+const PACE: (f32, f32) = (45_000.0, 6_000.0);
+/// When everything on the way there takes this much longer than usual, the line is full, and what is big waits.
+const FULL: Duration = Duration::from_millis(100);
+/// It never waits longer than this for that, because the line may be full of what someone else sends.
+const FULL_FOR: Duration = Duration::from_secs(1);
+/// Then the line is taken to be slower by so many bytes each second, and as time goes by, by fewer and fewer.
+const SLOWER: (f32, f32) = (8_000.0, 1_000.0);
+/// What each packet with a sound in it takes on top on the way over a relay.
+const AROUND: usize = 80;
 /// This many may go out at once.
 const PIECE: usize = 4096;
 /// Someone who hasn't said anything for this long may still go on.
 const TALKS: Duration = Duration::from_secs(10);
+
+/// Something as small as this goes out at once, such as that someone was removed.
+const AT_ONCE: usize = 8192;
 
 /// Lets out only so much at a time to public relays while this device is in a call. They don't take more, so everything
 /// else would have to queue behind it, voices as well.
 #[derive(Default)]
 struct Pace {
     on: AtomicBool,
-    next: Mutex<Option<Instant>>,
-    /// When a sound last went out, to anyone.
-    sound: Mutex<Option<Instant>>,
+    line: Mutex<Line>,
+    sounds: Mutex<Sounds>,
+    /// Whose it is.
+    #[cfg(feature = "pretend")]
+    own: std::sync::OnceLock<Hash>,
+}
+
+#[derive(Default)]
+struct Line {
+    /// When it is free again.
+    next: Option<Instant>,
+    /// What waits for that.
+    waits: BTreeSet<Turn>,
+    count: u64,
+    /// How much longer than usual it lately took to get to each device.
+    late: HashMap<Hash, (Duration, Instant)>,
+    /// Since when it is full, and by how many bytes each second it seemed slower than usual then.
+    full: Option<Instant>,
+    slower: Option<(f32, Instant)>,
+}
+
+impl Line {
+    /// How much longer than usual everything takes. Where only one device is far away, that isn't due to this line.
+    fn late(&self, now: Instant) -> Duration {
+        let new = self.late.values().filter(|(_, t)| now.saturating_duration_since(*t) < Duration::from_secs(1));
+        new.map(|(l, _)| *l).min().unwrap_or_default()
+    }
+
+    /// Whether what is big has to wait until there is less on the line.
+    fn is_full(&mut self, now: Instant) -> bool {
+        if self.late(now) < FULL {
+            self.full = None;
+            return false;
+        }
+        let since = *self.full.get_or_insert(now);
+        if since == now {
+            self.slower = Some(((self.slower(now) + SLOWER.0).min(LINE / 2.0), now));
+        }
+        now - since < FULL_FOR
+    }
+
+    fn slower(&self, now: Instant) -> f32 {
+        self.slower.map_or(0.0, |(s, t)| (s - SLOWER.1 * (now - t).as_secs_f32()).max(0.0))
+    }
+}
+
+/// What goes out first, and among the same, what came first. It doesn't matter who that is for: if all of it were on its
+/// way at once, all of it would be late.
+type Turn = (Rank, u64);
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Rank {
+    /// The keys of a call.
+    Keys,
+    Usual,
+    /// What others don't have to wait for.
+    Big,
+}
+
+/// Something that waits for its turn, until it no longer does.
+struct Waits<'a>(&'a Pace, Turn);
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.line().waits.remove(&self.1);
+    }
+}
+
+/// The sounds that went out lately.
+#[derive(Default)]
+struct Sounds {
+    /// When the last one did, to anyone.
+    last: Option<Instant>,
+    /// How many bytes of them went over a public relay since a moment ago, and how many each second before that.
+    since: Option<(Instant, usize)>,
+    rate: f32,
+}
+
+impl Sounds {
+    fn note(&mut self, public: usize, now: Instant) {
+        self.last = Some(now);
+        let (from, bytes) = self.since.get_or_insert((now, 0));
+        *bytes += public;
+        let took = now - *from;
+        if took >= Duration::from_millis(400) {
+            self.rate = *bytes as f32 / took.as_secs_f32();
+            self.since = None;
+        }
+    }
 }
 
 impl Pace {
     /// Whether there are voices that have to get past everything else. Before anyone in a call can hear this device, there
     /// are none, and the keys that it takes to hear someone should be there as soon as possible.
     fn has_voices(&self) -> bool {
-        self.sound.lock().expect("nobody panics here").is_some_and(|t| t.elapsed() < TALKS)
+        self.sounds.lock().expect("nobody panics here").last.is_some_and(|t| t.elapsed() < TALKS)
     }
 
-    /// When this many bytes may begin to go out. What came first goes first, whoever it is for, so that nothing arrives
-    /// late because all of it is on its way at once.
-    fn slot(&self, conn: &Connection, bytes: usize) -> Option<Instant> {
-        if !self.on.load(Ordering::Relaxed) || !goes_public(conn) {
-            return None;
+    /// How long this many bytes take beside the voices, on a line that is slower than usual by so much.
+    fn takes(&self, bytes: usize, slower: f32) -> Duration {
+        let s = self.sounds.lock().expect("nobody panics here");
+        // Someone who has just stopped may go on.
+        let voices = if s.last.is_some_and(|t| t.elapsed() < TALKS) { s.rate } else { 0.0 };
+        Duration::from_secs_f32(bytes as f32 / (LINE - slower - voices).clamp(PACE.1, PACE.0))
+    }
+
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().expect("nobody panics here")
+    }
+
+    fn holds(&self, conn: &Connection) -> bool {
+        self.on.load(Ordering::Relaxed) && goes_public(conn)
+    }
+
+    fn turn(&self, rank: Rank) -> Turn {
+        let mut l = self.line();
+        l.count += 1;
+        (rank, l.count)
+    }
+
+    /// These bytes go out now, so everything that waits does so for longer.
+    fn note(&self, conn: &Connection, bytes: usize) {
+        if self.holds(conn) {
+            let (mut l, now) = (self.line(), Instant::now());
+            l.next = Some(l.next.map_or(now, |t| t.max(now)) + self.takes(bytes, l.slower(now)));
         }
-        let mut next = self.next.lock().expect("nobody panics here");
-        let at = next.map_or_else(Instant::now, |t| t.max(Instant::now()));
-        *next = Some(at + takes(bytes));
-        Some(at)
     }
-}
 
-fn takes(bytes: usize) -> Duration {
-    Duration::from_secs_f32(bytes as f32 / PACE)
+    /// Waits until this many bytes may go out.
+    async fn wait(&self, conn: &Connection, turn: Turn, bytes: usize) {
+        if self.holds(conn) {
+            self.in_turn(turn, bytes).await;
+        }
+    }
+
+    /// Whatever is stuck on a dead line meanwhile doesn't wait here, so it holds up nobody else.
+    async fn in_turn(&self, turn: Turn, bytes: usize) {
+        self.line().waits.insert(turn);
+        let _waits = Waits(self, turn);
+        while self.on.load(Ordering::Relaxed) {
+            let at = {
+                let (mut l, now) = (self.line(), Instant::now());
+                // Being woken a little late doesn't make it slower.
+                let next = l.next.map_or(now, |t| t.max(now - LATE));
+                if next <= now && l.waits.first() == Some(&turn) && !l.is_full(now) {
+                    // If it is still full, the next one waits just as long.
+                    l.full = None;
+                    l.next = Some(next + self.takes(bytes, l.slower(now)));
+                    return;
+                }
+                next.max(now + Duration::from_millis(5))
+            };
+            tokio::time::sleep_until(at.into()).await;
+        }
+    }
 }
 
 /// Whether a connection goes over one of the public relays.
@@ -232,10 +381,16 @@ const UNKNOWN: u32 = 2;
 const DOUBLE: u32 = 3;
 const STRANGE: u32 = 4;
 
-/// Messages are small, and without some of them a call falls apart, so nothing that goes on a stream comes before them.
+/// Without some small messages a call falls apart, so nothing that goes on a stream comes before them.
+const FIRST: i32 = 32;
+/// The keys of a call, so that everyone in it can hear the others.
+const KEYS: i32 = 31;
+/// Everything about rooms and people.
 const MESSAGES: i32 = 30;
-/// Big messages, which the small ones needn't wait for.
+/// Big messages, which the others needn't wait for.
 const BIG: i32 = 25;
+/// Being woken this much too late is normal.
+const LATE: Duration = Duration::from_millis(50);
 /// After this long without a packet that way, a router no longer lets an answer in.
 const SHUT: Duration = Duration::from_secs(90);
 /// How often a link looks at itself.
@@ -284,7 +439,7 @@ const JAMMED: Duration = Duration::from_millis(400);
 const WAITING: usize = 64 << 10;
 /// When some have waited for this long without a break, there are more of them than the line takes. From then on, only
 /// this many bytes may wait.
-const STANDS: (Duration, usize) = (Duration::from_millis(100), 1200);
+const STANDS: (Duration, usize) = (Duration::from_millis(250), 2000);
 
 /// How a link has been doing in the last few seconds.
 struct Lately {
@@ -303,6 +458,43 @@ struct Lately {
     sound: Instant,
     /// Since when packets have been waiting without a break.
     waits: Option<Instant>,
+}
+
+/// How long sounds from the other device are on their way, compared to the fastest ones. Answers only tell how long both
+/// ways take together.
+#[derive(Default)]
+struct Came {
+    /// When the first one came. The times are counted from there.
+    first: Option<Instant>,
+    /// By how much the clock here was ahead of the one there for the fastest one, in this stretch of time and in the one
+    /// before.
+    best: [Option<i64>; 2],
+    turn: Option<Instant>,
+    last: Option<(i64, Instant)>,
+}
+
+impl Came {
+    fn note(&mut self, made: u64, now: Instant) {
+        let first = *self.first.get_or_insert(now);
+        let ahead = (now - first).as_millis() as i64 - made as i64;
+        // They count from the beginning again after a long time, or with a new microphone.
+        if self.last.is_some_and(|(l, _)| (l - ahead).abs() > 5000) {
+            self.best = [None; 2];
+        }
+        // The two clocks don't go equally fast, and the way may have changed.
+        if self.turn.is_none_or(|t| now - t > Duration::from_secs(60)) {
+            (self.best, self.turn) = ([None, self.best[0]], Some(now));
+        }
+        self.best[0] = Some(self.best[0].map_or(ahead, |b| b.min(ahead)));
+        self.last = Some((ahead, now));
+    }
+
+    /// How much longer the last one was on its way than the fastest, unless that was a while ago.
+    fn late(&self, now: Instant) -> Duration {
+        let last = self.last.filter(|(_, t)| now.saturating_duration_since(*t) < Duration::from_millis(500));
+        let best = self.best.iter().flatten().min();
+        last.zip(best).map_or(Duration::ZERO, |((l, _), b)| Duration::from_millis((l - b).max(0) as u64))
+    }
 }
 
 impl Lately {
@@ -368,6 +560,15 @@ impl Link {
         self.way() == Way::Relay
     }
 
+    /// A secret that only the two ends of this very link know, for voices between them. Both have proved who they are, so
+    /// nobody in between has it.
+    pub fn secret(&self) -> Option<&[u8; 32]> {
+        if self.0.voices.get().is_none() {
+            let _ = self.0.voices.set(Zeroizing::new(crate::voices(&self.0.conn).ok()?));
+        }
+        self.0.voices.get().map(|s| &**s)
+    }
+
     /// How many bytes this device has sent over it.
     pub fn sent(&self) -> u64 {
         self.0.conn.stats().udp_tx.bytes
@@ -392,9 +593,8 @@ impl Link {
 
     /// Waits until this many bytes may go out without holding up the voices of a call.
     pub async fn pace(&self, bytes: usize) {
-        if let Some(at) = self.0.pace.slot(&self.0.conn, bytes) {
-            tokio::time::sleep_until(at.into()).await;
-        }
+        let turn = self.0.pace.turn(Rank::Big);
+        self.0.pace.wait(&self.0.conn, turn, bytes).await;
     }
 
     /// Whether the other device came in by itself, so that this one can be reached from outside. After an introduction
@@ -417,14 +617,44 @@ impl Link {
         self.0.began.elapsed()
     }
 
+    /// Whether they have version 1, which doesn't know voices for a single device.
+    pub fn is_old(&self) -> bool {
+        self.0.is_old
+    }
+
     /// Sends a message. They arrive in order.
     pub fn send(&self, b: Vec<u8>) {
         let _ = self.0.out.send(b);
     }
 
-    /// Sends a message that takes a while on a slow line, so that others don't have to wait for it. These arrive in order
-    /// among themselves.
+    /// Sends a small message that doesn't wait for any other. These arrive in order among themselves, as with the next two.
+    pub fn send_first(&self, b: Vec<u8>) {
+        let _ = if self.0.is_old { &self.0.out } else { &self.0.first }.send(b);
+    }
+
+    /// Sends what comes once more in its place among the others, ahead of them. A version 1 only gets it there. What is
+    /// big goes with the keys, or it would hold up the voices of a call.
+    pub fn send_ahead(&self, b: Vec<u8>) {
+        if !self.0.is_old {
+            let _ = if b.len() <= AT_ONCE { &self.0.first } else { &self.0.keys }.send(b);
+        }
+    }
+
+    /// Sends the keys of a call, which go ahead of everything else that takes a while.
+    pub fn send_keys(&self, b: Vec<u8>) {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_small(&self.0.own, &self.0.device) {
+            return;
+        }
+        let _ = if self.0.is_old { &self.0.big } else { &self.0.keys }.send(b);
+    }
+
+    /// Sends a message that takes a while on a slow line, so that others don't have to wait for it.
     pub fn send_big(&self, b: Vec<u8>) {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_small(&self.0.own, &self.0.device) {
+            return;
+        }
         let _ = self.0.big.send(b);
     }
 
@@ -437,18 +667,24 @@ impl Link {
     /// All of them would only keep it jammed, and be heard long after they were said. The same goes for what waits here for
     /// a line that takes less than what is said.
     pub fn sound(&self, b: Bytes) {
-        let (jammed, now) = (self.is_jammed(), Instant::now());
+        let (late, now) = (self.delay_there(), Instant::now());
+        // The later everything is, the less may go on top of it.
+        let apart = Duration::from_millis(if late > JAMMED * 2 { 100 } else { 60 });
+        if self.is_public() {
+            self.0.pace.line().late.insert(self.0.device, (late, now));
+        }
         let waiting = WAITING.saturating_sub(self.0.conn.datagram_send_buffer_space());
         let mut l = self.lately();
         // A few bytes are always taken, and every packet is longer than that.
         l.waits = if waiting < 64 { None } else { l.waits.or(Some(now)) };
         let stands = waiting > STANDS.1 && l.waits.is_some_and(|w| now.duration_since(w) > STANDS.0);
-        if stands || jammed && now.duration_since(l.sound) < Duration::from_millis(100) {
+        if stands || late > JAMMED && now.duration_since(l.sound) < apart {
             return;
         }
         l.sound = now;
         drop(l);
-        *self.0.pace.sound.lock().expect("nobody panics here") = Some(now);
+        let public = if self.is_public() { b.len() + AROUND } else { 0 };
+        self.0.pace.sounds.lock().expect("nobody panics here").note(public, now);
         self.packet(b);
     }
 
@@ -507,9 +743,24 @@ impl Link {
         now - l.best
     }
 
+    /// How much longer packets take to the other device than usual. If it is the way back that takes longer, this device
+    /// can go on talking to them.
+    fn delay_there(&self) -> Duration {
+        self.delay().saturating_sub(self.came().late(Instant::now()))
+    }
+
     /// Whether so much waits to be sent that nobody could talk over it.
     pub fn is_jammed(&self) -> bool {
-        self.delay() > JAMMED
+        self.delay_there() > JAMMED
+    }
+
+    fn came(&self) -> MutexGuard<'_, Came> {
+        self.0.came.lock().expect("nobody panics here")
+    }
+
+    /// A sound of the other device came straight from it, which was made at this time by its own clock, in milliseconds.
+    pub fn heard(&self, made: u64) {
+        self.came().note(made, Instant::now());
     }
 
     /// The part of the packets that got lost in the last few seconds.
@@ -672,7 +923,9 @@ impl State {
     /// order is another one on each device.
     fn in_turn(&self) -> Vec<&Peer> {
         let mut all: Vec<_> = self.peers.values().filter(|p| p.dial).collect();
-        let mix = |p: &Peer| -> [u8; 32] { std::array::from_fn(|i| p.address[i] ^ self.me[i]) };
+        // Every bit of both addresses' beginnings counts, or devices whose own begins alike would have the same order.
+        let begin = |a: &[u8; 32]| a.first_chunk().map_or(0, |b| u64::from_be_bytes(*b));
+        let mix = |p: &Peer| ((begin(&p.address) ^ begin(&self.me)).wrapping_mul(0x9E37_79B9_7F4A_7C15), p.address);
         all.sort_by_cached_key(|p| (!p.close, Reverse(p.seen / SAME), mix(p)));
         all
     }
@@ -1547,8 +1800,12 @@ impl Net {
             let s = self.state();
             s.outer.mapped.is_some() || s.dialed.get(&peer.address).is_none_or(|t| t.elapsed() > SHUT)
         };
-        let ((out, queue), (big, big_queue)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let ((out, queue), (first, first_queue)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let ((keys, keys_queue), (big, big_queue)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
         let dialer = if side == Side::Caller { self.0.address } else { peer.address };
+        let is_old = theirs.version < 2;
+        #[cfg(feature = "pretend")]
+        let is_old = is_old || crate::pretend::is_old(&self.0.device) || crate::pretend::is_old(&peer.device);
         let link = Link(Arc::new(Inner {
             device: peer.device,
             #[cfg(feature = "pretend")]
@@ -1561,10 +1818,15 @@ impl Net {
             unasked,
             run: theirs.run,
             out,
+            first,
+            keys,
+            is_old,
             big,
             pace: self.0.pace.clone(),
+            came: Mutex::default(),
             began: Instant::now(),
             lately: Mutex::new(Lately::new()),
+            voices: OnceLock::new(),
         }));
         let old = {
             let mut s = self.state();
@@ -1594,8 +1856,14 @@ impl Net {
             let _ = self.0.events.send(Event::Down(peer.device, false)).await;
         }
         let _ = self.0.events.send(Event::Up(link.clone())).await;
+        #[cfg(feature = "pretend")]
+        self.0.pace.own.get_or_init(|| link.0.own);
         tokio::spawn(write(send, queue, link.0.conn.clone(), self.0.pace.clone()));
-        tokio::spawn(write_big(big_queue, link.0.conn.clone(), self.0.pace.clone()));
+        for (queue, priority, rank) in
+            [(first_queue, FIRST, None), (keys_queue, KEYS, Some(Rank::Keys)), (big_queue, BIG, Some(Rank::Big))]
+        {
+            tokio::spawn(write_beside(queue, priority, rank, link.0.conn.clone(), self.0.pace.clone()));
+        }
         tokio::spawn(self.clone().serve(link, recv));
         Ok(())
     }
@@ -1617,14 +1885,17 @@ impl Net {
             }
         };
         let streams = async {
-            // One stream brings the big messages.
-            let one = Arc::new(Semaphore::new(1));
+            // Besides the usual stream, these bring messages.
+            let most = 3;
+            #[cfg(feature = "pretend")]
+            let most = if crate::pretend::is_old(&me.device) { 1 } else { most };
+            let beside = Arc::new(Semaphore::new(most));
             while let Ok(mut r) = conn.accept_uni().await {
-                let (to, events, one) = (me.streams.clone(), me.events.clone(), one.clone());
+                let (to, events, beside) = (me.streams.clone(), me.events.clone(), beside.clone());
                 tokio::spawn(async move {
                     match timeout(Duration::from_secs(10), read_frame(&mut r, 64 << 10)).await {
                         Ok(Ok(about)) if about.is_empty() => {
-                            let Ok(_only) = one.try_acquire() else { return };
+                            let Ok(_one) = beside.try_acquire() else { return };
                             while let Ok(b) = read_frame(&mut r, MESSAGE).await {
                                 if events.send(Event::Message(device, b)).await.is_err() {
                                     break;
@@ -1786,17 +2057,25 @@ fn way(c: &Connection) -> Option<Way> {
     })
 }
 
-/// Opens the stream for big messages with the first one, and writes them.
-async fn write_big(mut queue: mpsc::UnboundedReceiver<Vec<u8>>, conn: Connection, pace: Arc<Pace>) {
+/// Opens a stream beside the usual one with the first message for it, and writes them.
+async fn write_beside(
+    mut queue: mpsc::UnboundedReceiver<Vec<u8>>,
+    priority: i32,
+    rank: Option<Rank>,
+    conn: Connection,
+    pace: Arc<Pace>,
+) {
     let Some(b) = queue.recv().await else { return };
     let Ok(mut s) = conn.open_uni().await else { return };
-    let _ = s.set_priority(BIG);
+    let _ = s.set_priority(priority);
     if write_frame(&mut s, &[]).await.is_err() {
         return;
     }
     let mut next = Some(b);
     while let Some(b) = next {
-        if write_paced(&mut s, &b, &conn, &pace).await.is_err() {
+        #[cfg(feature = "pretend")]
+        crate::pretend::hold(pace.own.get(), b.len()).await;
+        if write_paced(&mut s, &b, rank, &conn, &pace).await.is_err() {
             return;
         }
         next = queue.recv().await;
@@ -1805,23 +2084,28 @@ async fn write_big(mut queue: mpsc::UnboundedReceiver<Vec<u8>>, conn: Connection
 
 async fn write(mut s: SendStream, mut queue: mpsc::UnboundedReceiver<Vec<u8>>, conn: Connection, pace: Arc<Pace>) {
     while let Some(b) = queue.recv().await {
-        // The next one may be urgent, so nothing waits here. What can wait does so for longer then.
-        if b.len() > PIECE && pace.has_voices() {
-            pace.slot(&conn, b.len());
-        }
-        if write_frame(&mut s, &b).await.is_err() {
+        #[cfg(feature = "pretend")]
+        crate::pretend::hold(pace.own.get(), b.len()).await;
+        // What a call needs at once goes on another stream, and the voices of it come before anything here.
+        let rank = (b.len() > AT_ONCE).then_some(Rank::Usual);
+        if write_paced(&mut s, &b, rank, &conn, &pace).await.is_err() {
             return;
         }
     }
 }
 
-async fn write_paced(s: &mut SendStream, b: &[u8], conn: &Connection, pace: &Pace) -> Result<()> {
-    s.write_all(&(b.len() as u32).to_be_bytes()).await.map_err(failed)?;
-    let from = pace.has_voices().then(|| pace.slot(conn, b.len())).flatten();
-    for (i, piece) in b.chunks(PIECE).enumerate() {
-        if let Some(from) = from {
-            tokio::time::sleep_until((from + takes(i * PIECE)).into()).await;
+/// Writes a message, in turn with all the others that have a rank.
+async fn write_paced(s: &mut SendStream, b: &[u8], rank: Option<Rank>, conn: &Connection, pace: &Pace) -> Result<()> {
+    let Some(rank) = rank.filter(|_| pace.has_voices()) else {
+        if b.len() > PIECE && pace.has_voices() {
+            pace.note(conn, b.len());
         }
+        return write_frame(s, b).await;
+    };
+    s.write_all(&(b.len() as u32).to_be_bytes()).await.map_err(failed)?;
+    let turn = pace.turn(rank);
+    for piece in b.chunks(PIECE) {
+        pace.wait(conn, turn, piece.len()).await;
         s.write_all(piece).await.map_err(failed)?;
     }
     Ok(())
@@ -1830,6 +2114,91 @@ async fn write_paced(s: &mut SendStream, b: &[u8], conn: &Connection, pace: &Pac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_keys_of_a_call_go_first() {
+        let pace = Arc::new(Pace::default());
+        pace.on.store(true, Ordering::Relaxed);
+        let done = Arc::new(Mutex::new(vec![]));
+        let send = |name: &'static str, rank: Rank| {
+            let (pace, done, turn) = (pace.clone(), done.clone(), pace.turn(rank));
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    pace.in_turn(turn, PIECE).await;
+                    tokio::task::yield_now().await;
+                }
+                done.lock().unwrap().push(name);
+            })
+        };
+        let from = Instant::now();
+        let mut all = vec![send("file", Rank::Big), send("room", Rank::Usual), send("room too", Rank::Usual)];
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        all.push(send("keys", Rank::Keys));
+        for t in all {
+            t.await.unwrap();
+        }
+        assert_eq!(*done.lock().unwrap(), ["keys", "room", "room too", "file"]);
+        // All of them together take as long as one would.
+        let (took, all) = (from.elapsed().as_secs_f32(), 15.0 * PIECE as f32 / PACE.0);
+        assert!((all..all + 0.5).contains(&took), "{took} instead of {all}");
+        assert!(pace.line().waits.is_empty());
+        // Outside of a call, nothing waits.
+        pace.on.store(false, Ordering::Relaxed);
+        let from = Instant::now();
+        pace.in_turn(pace.turn(Rank::Big), 1 << 20).await;
+        pace.in_turn(pace.turn(Rank::Big), 1).await;
+        assert!(from.elapsed() < Duration::from_millis(100));
+    }
+
+    /// Once everyone gets everything late, big things wait, but not for ever, and then they go more slowly for a while.
+    #[test]
+    fn a_full_line_gets_a_break() {
+        let (ms, from) = (Duration::from_millis, Instant::now());
+        let mut l = Line::default();
+        let (ann, ben) = (Hash([1; 48]), Hash([2; 48]));
+        assert!(!l.is_full(from), "nothing is known yet");
+        l.late.insert(ann, (ms(900), from));
+        l.late.insert(ben, (ms(10), from));
+        assert!(!l.is_full(from), "only Ann is hard to reach");
+        l.late.insert(ben, (ms(300), from));
+        assert!(l.is_full(from) && l.is_full(from + ms(900)));
+        assert_eq!(l.slower(from), SLOWER.0);
+        for d in [ann, ben] {
+            l.late.insert(d, (ms(300), from + ms(900)));
+        }
+        assert!(!l.is_full(from + ms(1100)), "something gets through all the same");
+        l.full = None;
+        assert!(l.is_full(from + ms(1100)));
+        assert!(l.slower(from + ms(1100)) > SLOWER.0);
+        l.late.insert(ben, (ms(20), from + ms(1200)));
+        assert!(!l.is_full(from + ms(1200)));
+        assert_eq!(l.slower(from + ms(60_000)), 0.0);
+        assert!(!l.is_full(from + ms(60_000)), "what was long ago doesn't count");
+    }
+
+    /// The clocks of two devices have nothing to do with each other.
+    #[test]
+    fn a_slow_way_back_is_told_from_a_slow_way_there() {
+        let (ms, from) = (Duration::from_millis, Instant::now());
+        let mut c = Came::default();
+        assert_eq!(c.late(from), Duration::ZERO);
+        for i in 0..50 {
+            c.note(7_000_000 + i * 40, from + ms(i * 40 + i % 3));
+        }
+        let now = from + ms(2000);
+        assert!(c.late(now) <= ms(2));
+        c.note(7_002_000, now + ms(700));
+        assert_eq!(c.late(now + ms(700)), ms(700));
+        assert_eq!(c.late(now + ms(1300)), Duration::ZERO, "that was a while ago");
+        // They start again.
+        c.note(0, now + ms(1400));
+        assert_eq!(c.late(now + ms(1400)), Duration::ZERO);
+        // Their clock is a little slower, which counts for nothing in the long run.
+        for i in 0..10_000 {
+            c.note(i * 40, now + ms(1400 + i * 40 + i / 250));
+        }
+        assert!(c.late(now + ms(1400 + 400_000)) < ms(15));
+    }
 
     #[test]
     fn a_longer_way_becomes_the_usual_one() {
@@ -1983,11 +2352,7 @@ mod tests {
     /// Those who were here at the same time come in another order on each device.
     #[tokio::test]
     async fn not_everyone_begins_with_the_same_ones() {
-        let (a, mut b, c) = (dev().await, dev().await, dev().await);
-        // Two that are almost the same begin almost the same.
-        while (a.peer.address[0] ^ b.peer.address[0]) < 128 {
-            b = dev().await;
-        }
+        let (a, b, c) = (dev().await, dev().await, dev().await);
         let one = |_| Peer {
             device: Hash(warble_crypto::random()),
             address: crate::address_of(&warble_crypto::random()),

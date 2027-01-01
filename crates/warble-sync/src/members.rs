@@ -256,6 +256,13 @@ pub enum Act {
     },
 }
 
+impl Act {
+    /// Whether someone or one of their devices may not hear what is said after this.
+    pub fn takes_out(&self) -> bool {
+        matches!(self, Self::Remove { .. } | Self::DeviceGone { .. } | Self::Leave | Self::Reset { .. })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Change {
     /// The room, or zero in its first entry.
@@ -1103,6 +1110,18 @@ impl Members {
                 None => self.devices.remove(&id),
             };
         }
+    }
+
+    /// How many bytes a change has.
+    pub fn size_of(&self, id: &Hash) -> Option<usize> {
+        self.changes.get(id).map(|e| pack(&e.signed).len())
+    }
+
+    /// These changes, earliest first.
+    pub fn in_order(&self, ids: &[Hash]) -> Vec<SignedChange> {
+        let mut all: Vec<_> = ids.iter().filter_map(|h| self.changes.get_key_value(h)).collect();
+        all.sort_by_key(|(h, e)| (e.depth, **h));
+        all.into_iter().map(|(_, e)| e.signed.clone()).collect()
     }
 
     /// Everything a change knew of, directly or not.

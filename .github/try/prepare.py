@@ -46,7 +46,7 @@ def main():
            ("https://pjs.github.io/warble/updates", f"{SITE}/updates"),
            ("https://github.com/pjs/warble/releases/download", f"{SITE}/files"))
     change("apps/desktop/src/os/update.rs",
-           ("Net::new(SILENT, true)", "Net::new(SILENT, false)"),
+           ("Net::new(SILENT, true", "Net::new(SILENT, false"),
            ("const FIRST: Duration = Duration::from_secs(15);", "const FIRST: Duration = Duration::from_secs(1);"))
     change("apps/desktop/src/os/mod.rs",
            ('"io.github.pjs.warble" }', '"io.github.pjs.warble.updatetest" }'),

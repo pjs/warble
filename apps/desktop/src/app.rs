@@ -253,8 +253,6 @@ pub struct Update {
     pub again: bool,
     /// There is a newer version that isn't here yet.
     pub newer: Option<String>,
-    /// Whether the newer one opens what this one saved, if that is known.
-    pub keeps: Option<bool>,
     /// It is on its way.
     pub coming: bool,
     /// Why it can't be. If there is nothing here either, this copy doesn't put new versions in place by itself.
@@ -266,14 +264,8 @@ pub struct Update {
     pub checking: bool,
     /// The last check didn't work out, for example because there is no internet.
     pub failed: bool,
-    /// That was because of this computer's clock.
-    pub clock: bool,
-    /// The last check that worked was days ago.
-    pub old: bool,
     /// It hasn't found out yet whether there is a newer one.
     pub unsure: bool,
-    /// The newest one, if this system is too old for it.
-    pub above: Option<warble_update::Above>,
     /// A friend who already has a newer one, and which.
     pub seen: Option<(String, String)>,
 }

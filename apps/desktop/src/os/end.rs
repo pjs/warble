@@ -56,7 +56,6 @@ unsafe extern "system" fn on_message(window: HWND, m: u32, w: WPARAM, l: LPARAM)
         if let Some(core) = unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *const Core).as_ref() } {
             log::info!("Windows ends Warble");
             core.close();
-            crate::start::settled(&super::data_dir());
         }
         return LRESULT(0);
     }

@@ -524,40 +524,11 @@ fn blocked(a: &App) -> El<App> {
     .show()
 }
 
-/// What to know before an update that can't open what is here.
-pub fn starts_fresh() -> String {
-    t!("It can’t open the rooms and messages you have here, so you’d start fresh. The old data stays on this computer.")
-}
-
-/// Why the newest version isn't for this computer.
-fn needs(above: &warble_update::Above) -> String {
-    let version = above.version.clone();
-    if cfg!(target_os = "macos") {
-        // Every version of macOS has a name of its own number, and the rest says little.
-        let system = format!("macOS {}", above.needs.trim_end_matches(".0"));
-        t!("Warble {version} needs {system} or later.", version = version, system = system)
-    } else if cfg!(windows) {
-        t!("Warble {version} needs a newer Windows. Install what Windows Update offers.", version = version)
-    } else {
-        t!("Warble {version} needs a newer Linux than this one.", version = version)
-    }
-}
-
-/// What to say after an update that couldn't be put in place.
-fn held() -> String {
-    if cfg!(target_os = "linux") {
-        return t!("The last try didn’t work. This version stays until one comes that runs on this computer.");
-    }
-    t!("The last try didn’t work. Another program may be using Warble’s files.")
-}
-
 /// Why there is no new version here, or what to say if that isn't known.
 pub fn no_update(why: Stop, else_: String) -> String {
     match why {
         Stop::Full => t!("There isn’t enough free space to install the update"),
         Stop::Shut => t!("Warble isn’t allowed to replace itself in its folder"),
-        Stop::Unfit => t!("It doesn’t start on this computer, so this version stays"),
-        Stop::Held => held().trim_end_matches('.').to_owned(),
         Stop::Other => else_,
     }
 }
@@ -597,8 +568,7 @@ fn general(a: &App) -> El<App> {
                 t!("The download didn’t work")
             };
             let again = btn("", t!("Try again")).disabled(a.update.checking).click(|a, _| a.check_updates());
-            // If it doesn't work from here, the website still has it.
-            let end = if matches!(why, Stop::Shut | Stop::Other) {
+            let end = if why == Stop::Shut {
                 span("row").css("gap:8px").kid(again).kid(web(t!("Download it"), LATEST))
             } else {
                 again
@@ -608,9 +578,7 @@ fn general(a: &App) -> El<App> {
         None if a.update.newer.is_some() => (
             available(),
             // On Linux it is a package. Elsewhere this copy lies somewhere by itself, and the installer has its own place.
-            if a.update.keeps == Some(false) {
-                starts_fresh()
-            } else if cfg!(target_os = "linux") {
+            if cfg!(target_os = "linux") {
                 t!("Install it over this one. Everything stays as it is.")
             } else {
                 t!("Everything stays as it is, and you can delete this copy once the new one is installed.")
@@ -619,41 +587,25 @@ fn general(a: &App) -> El<App> {
         ),
         Some(v) => (
             t!("Warble {version} is ready", version = v),
-            if a.update.keeps == Some(false) {
-                starts_fresh()
-            } else if a.update.again {
-                held()
+            if a.update.again {
+                t!("The last try didn’t work. Another program may be using Warble’s files.")
             } else {
                 t!("Installs when you restart Warble.")
             },
-            {
-                let now = btn("p", t!("Restart to update")).click(|a, _| {
-                    a.send(Cmd::Restart);
-                });
-                // If it doesn't work from here, the website still has it.
-                if a.update.again {
-                    span("row").css("gap:8px").kid(web(t!("Download it"), LATEST)).kid(now)
-                } else {
-                    now
-                }
-            },
+            btn("p", t!("Restart to update")).click(|a, _| {
+                a.send(Cmd::Restart);
+            }),
         ),
         None => (
             here,
             if a.update.checking {
                 t!("Looking for a newer version.")
-            } else if a.update.failed && a.update.clock {
-                t!("Warble couldn’t check for updates. Look at the date and time of this computer.")
             } else if a.update.failed {
                 format!("{}.", t!("Warble couldn’t check for updates"))
-            } else if a.update.unsure {
-                t!("Warble hasn’t checked for updates yet.")
-            } else if let Some(above) = &a.update.above {
-                needs(above)
-            } else if a.update.old {
-                t!("Warble hasn’t checked for updates in the last days.")
             } else if a.update.stale {
                 t!("Last checked today.")
+            } else if a.update.unsure {
+                t!("Warble hasn’t checked for updates yet.")
             } else {
                 format!("{}.", t!("You have the latest version"))
             },

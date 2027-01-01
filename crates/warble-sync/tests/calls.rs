@@ -33,11 +33,15 @@ struct World {
     /// How many bytes everyone's line takes in a millisecond, and until when what they sent keeps it busy.
     rate: Option<i64>,
     busy: Vec<i64>,
+    /// Nothing big gets anywhere before this moment.
+    held: i64,
     /// How many bytes went out.
     bytes: usize,
     wire: Vec<(i64, usize, usize, Hash, CallMsg)>,
     /// The key that each one speaks with, and all that they have had.
     speaks: Vec<Option<[u8; 32]>>,
+    /// The last key that each one got, which it may not speak with yet.
+    next: Vec<Option<[u8; 32]>>,
     knows: Vec<HashSet<[u8; 32]>>,
 }
 
@@ -80,9 +84,11 @@ impl World {
             slow: vec![0; n],
             rate: None,
             busy: vec![0; n],
+            held: 0,
             bytes: 0,
             wire: vec![],
             speaks: vec![None; n],
+            next: vec![None; n],
             knows: vec![HashSet::new(); n],
         }
     }
@@ -117,6 +123,9 @@ impl World {
             self.busy[i] = self.busy[i].max(self.now) + size as i64 / rate;
             at = self.busy[i];
         }
+        if m.is_big() {
+            at = at.max(self.held);
+        }
         self.wire.push((at + 20 + self.slow[i] + self.slow[j], i, j, call, m.clone()));
     }
 
@@ -146,6 +155,8 @@ impl World {
                 if let Some(mut c) = self.calls[to].take() {
                     if c.id == id {
                         c.receive(self.cx(to), &self.pcs[from].device, m).unwrap();
+                        // Another message right after this one may change them again.
+                        self.knows[to].extend(c.media().map(|m| *m.1.key));
                     }
                     self.calls[to] = Some(c);
                 }
@@ -158,11 +169,12 @@ impl World {
                 c.tick(self.cx(i)).unwrap();
                 for o in c.take() {
                     let key = c.media().map(|m| *m.1.key);
-                    if let (CallOut::Keys { .. }, Some(k)) = (&o, key) {
-                        self.knows[i].insert(k);
+                    if matches!(o, CallOut::Keys { .. }) {
+                        self.knows[i].extend(key);
+                        self.next[i] = key;
                     }
                     if matches!(o, CallOut::Speak | CallOut::Keys { wait: false, .. }) {
-                        self.speaks[i] = key;
+                        self.speaks[i] = self.next[i];
                     }
                     let (to, m) = match o {
                         CallOut::Send(to, m) => (to.map(|d| vec![d]), m),
@@ -188,6 +200,18 @@ impl World {
                     }
                 }
                 self.calls[i] = Some(c);
+            }
+            self.check_who_hears();
+        }
+    }
+
+    /// Nobody takes someone for having keys that they never had. They would hear nothing until they get others.
+    fn check_who_hears(&self) {
+        let calls = || self.calls.iter().enumerate().filter_map(|(i, c)| Some((i, c.as_ref()?)));
+        for (i, c) in calls() {
+            for (j, _) in calls().filter(|(j, x)| *j != i && x.id == c.id && c.hears(&self.pcs[*j].device)) {
+                let has = self.speaks[i].is_some_and(|k| self.knows[j].contains(&k));
+                assert!(has, "{i} speaks with keys that {j} never had, at {}", self.now);
             }
         }
     }
@@ -731,6 +755,89 @@ fn nobody_keeps_someone_in_who_said_goodbye() {
     with_mallory(|w| w.leave(3));
 }
 
+/// Someone is removed from the room while they come into the call. Those who hear of that first still take the change that
+/// lets them in, as the next one builds on it, and whoever comes in at the same moment gets in as well.
+#[test]
+fn someone_is_removed_while_they_come_in() {
+    for after in (0..4000).step_by(200) {
+        for two in [false, true] {
+            let mut w = World::new(5);
+            w.rate = Some(60);
+            w.start(0);
+            w.join(1, 0);
+            w.join(2, 0);
+            w.time_to_agree(&[0, 1, 2]);
+            w.join(3, 0);
+            if two {
+                w.join(4, 0);
+            }
+            w.run(after);
+            let id = w.pcs[3].id;
+            w.list.members.remove(&id);
+            w.calls[3] = None;
+            let took = w.time_to_agree(if two { &[0, 1, 2, 4] } else { &[0, 1, 2] });
+            assert!(took < 7000, "{took} ms when it was {after} ms after they asked, two: {two}");
+        }
+    }
+}
+
+/// Someone is removed from the room while they are in the call, and the keys change before the others hear of the removal.
+/// Whoever is taken out asks to come in again at once, and someone who doesn't know better may let them in.
+#[test]
+fn someone_is_removed_before_the_others_hear_of_it() {
+    // The one who has let in everyone so far does it, or someone else.
+    for (by, later) in [0, 2].into_iter().flat_map(|by| [0, 200, 600, 1000, 2000, 3000].map(|l| (by, l))) {
+        let about = format!("{by} removes them, and the others hear of it after {later} ms");
+        let mut w = World::new(4);
+        w.rate = Some(60);
+        w.start(0);
+        for i in 1..4 {
+            w.join(i, 0);
+            w.run(700);
+        }
+        w.time_to_agree(&[0, 1, 2, 3]);
+        let had = w.knows[0].len();
+        w.behind = (0..4).filter(|i| *i != by).map(|i| (i, w.list.clone())).collect();
+        let id = w.pcs[3].id;
+        w.list.members.remove(&id);
+        w.cut.insert((by, 3));
+        w.run(later);
+        // Now they know as well, and nobody has a link to the one who was removed any more.
+        (0..3).for_each(|i| _ = w.behind.remove(&i));
+        w.cut.extend([(0, 3), (1, 3), (2, 3)]);
+        let took = w.time_to_agree(&[0, 1, 2]);
+        let changes = w.knows[0].len() - had;
+        println!("{about}: {took} ms, {changes} changes");
+        assert!(took < 5000, "{took} ms: {about}");
+        assert!(changes < 4, "{changes} changes: {about}");
+        assert!(!w.knows[3].contains(&w.speaks[0].unwrap()), "they have the last key: {about}");
+        assert!((1..3).all(|i| w.speaks[i] == w.speaks[0]));
+    }
+}
+
+/// The new keys get stuck for longer than anyone waits for them, so everyone makes their own, and some give theirs up again.
+/// Whoever was outside meanwhile didn't note who was still there, and must not take that for silence.
+#[test]
+fn nobody_is_put_out_after_a_long_wait_for_the_keys() {
+    for held in (4000..24_000).step_by(500) {
+        let mut w = World::new(4);
+        w.start(0);
+        for i in 1..4 {
+            w.join(i, 0);
+            w.run(700);
+        }
+        w.time_to_agree(&[0, 1, 2, 3]);
+        let id = w.pcs[3].id;
+        w.list.members.remove(&id);
+        w.cut.extend([(0, 3), (1, 3), (2, 3)]);
+        w.held = w.now + held;
+        w.run(held);
+        let took = w.time_to_agree(&[0, 1, 2]);
+        println!("held {held}: {took} ms");
+        assert!(took < 2500, "{took} ms after {held}");
+    }
+}
+
 /// To someone who has no keys yet, a voice is only noise that keeps the keys from getting there.
 #[test]
 fn everyone_knows_who_waits_for_the_keys() {
@@ -872,4 +979,175 @@ fn many_on_a_full_line_come_to_rest() {
     w.run(30_000);
     w.agree(&[0, 1, 2, 3, 4, 5, 6]);
     assert_eq!(w.speaks, keys, "the keys changed for no reason");
+}
+
+/// Someone's goodbye comes back to them after they have come in again, and must not go on to a newcomer who doesn't know
+/// when that was.
+#[test]
+fn a_goodbye_comes_back() {
+    let mut w = World::new(6);
+    w.slow = vec![31, 269, 482, 430, 44, 1354];
+    w.start(0);
+    let events = [
+        (1100, 2, true),
+        (1360, 5, true),
+        (1560, 4, true),
+        (1840, 3, true),
+        (2480, 5, false),
+        (3100, 5, true),
+        (3220, 5, false),
+        (3500, 5, true),
+        (4680, 4, false),
+        (6200, 1, true),
+        (8300, 4, true),
+    ];
+    for (at, i, comes) in events {
+        w.run(at - w.now);
+        if comes { w.join(i, 0) } else { w.leave(i) }
+    }
+    w.run(200);
+    let took = w.time_to_settle(&[0, 1, 2, 3, 4, 5], "");
+    assert!(took < 3000, "it took {took} ms");
+}
+
+/// The goodbye from the time before gets to a newcomer, who has only seen them since they are back.
+#[test]
+fn a_goodbye_comes_too_late() {
+    let mut w = World::new(3);
+    w.start(0);
+    w.join(1, 0);
+    w.run(5000);
+    let time = w.now;
+    w.leave(1);
+    w.run(100);
+    w.join(1, 0);
+    w.run(5000);
+    w.join(2, 0);
+    w.run(5000);
+    w.leave(0);
+    w.run(5000);
+    w.agree(&[1, 2]);
+    let c = w.calls[2].as_ref().unwrap();
+    let (id, before) = (c.id, c.media().map(|m| *m.1.key));
+    for n in 1..10 {
+        w.put(1, 2, id, &CallMsg::Bye { by: w.pcs[1].device, time: time - n });
+        w.run(1700);
+        w.agree(&[1, 2]);
+        let now = w.calls[2].as_ref().unwrap().media().map(|m| *m.1.key);
+        assert!(now == before, "nobody was taken out, so the keys are the same");
+    }
+}
+
+/// Someone who stood still for a while, and is far away, still sees the larger call when they are back. The others don't
+/// follow them there.
+#[test]
+fn nobody_goes_back_to_the_one_who_stood_still() {
+    for slow in [0, 300, 700, 1400] {
+        let mut w = World::new(5);
+        w.slow[4] = slow;
+        w.start(0);
+        (1..5).for_each(|i| w.join(i, 0));
+        w.run(9000);
+        w.agree(&[0, 1, 2, 3, 4]);
+        w.hung.insert(4);
+        w.run(12_000 + 2 * slow);
+        w.agree(&[0, 1, 2, 3]);
+        w.hung.remove(&4);
+        let start = w.now;
+        let mut back = None;
+        while w.now - start < 20_000 {
+            w.run(20);
+            let inside = |c: &Option<Call>| c.as_ref().is_some_and(Call::is_in);
+            assert!(w.calls[..4].iter().all(inside), "someone is out of it, with {slow}");
+            let fine = w.apart(&[0, 1, 2, 3, 4]).is_none();
+            back = if fine { back.or(Some(w.now - start)) } else { None };
+        }
+        println!("back after {back:?} with {slow}");
+        assert!(back.is_some_and(|t| t < 6000 + 6 * slow), "back after {back:?} with {slow}");
+    }
+}
+
+/// Someone comes and goes again within a second, over a line that takes longer than that, while others change the keys.
+#[test]
+fn back_before_the_goodbye_is_through() {
+    let mut w = World::new(6);
+    w.slow = vec![4, 50, 802, 232, 1335, 1209];
+    w.start(0);
+    let events = [
+        (1100, 5, true),
+        (1120, 2, true),
+        (1480, 4, true),
+        (1580, 5, false),
+        (1840, 2, false),
+        (1920, 5, true),
+        (2760, 1, true),
+        (3680, 1, false),
+        (4180, 4, false),
+        (5600, 1, true),
+        (5940, 4, true),
+        (6660, 2, true),
+        (7160, 4, false),
+    ];
+    for (at, i, comes) in events {
+        w.run(at - w.now);
+        if comes { w.join(i, 0) } else { w.leave(i) }
+    }
+    w.run(8660 - w.now);
+    let took = w.time_to_settle(&[0, 1, 2, 5], "");
+    assert!(took < 8000, "it took {took} ms");
+}
+
+/// Two calls in which someone hears a goodbye from before they came themselves, of someone who is back by now.
+#[test]
+fn a_goodbye_from_before_takes_nobody_out() {
+    type Case<'a> = (Vec<i64>, &'a [(i64, usize, bool)], i64, &'a [usize]);
+    let cases: [Case; 2] = [
+        (
+            vec![20, 41, 46, 418, 938, 229],
+            &[
+                (1100, 4, true),
+                (3140, 2, true),
+                (4700, 3, true),
+                (5520, 5, true),
+                (7140, 3, false),
+                (8300, 2, false),
+                (9060, 4, false),
+                (10_020, 4, true),
+                (11_700, 1, true),
+                (12_020, 3, true),
+            ],
+            12_980,
+            &[0, 1, 3, 4, 5],
+        ),
+        (
+            vec![36, 974, 16, 30, 915, 48],
+            &[
+                (1100, 4, true),
+                (1880, 5, true),
+                (2060, 3, true),
+                (2920, 2, true),
+                (2940, 2, false),
+                (5100, 4, false),
+                (6340, 4, true),
+                (7700, 2, true),
+                (8500, 1, true),
+                (9620, 5, false),
+            ],
+            12_380,
+            &[0, 1, 2, 3, 4],
+        ),
+    ];
+    for (slow, events, end, all) in cases {
+        let mut w = World::new(6);
+        w.slow = slow;
+        w.start(0);
+        for &(at, i, comes) in events {
+            w.run(at - w.now);
+            if comes { w.join(i, 0) } else { w.leave(i) }
+        }
+        w.run(end - w.now);
+        let took = w.time_to_settle(all, "");
+        println!("took {took} ms");
+        assert!(took < 4000, "it took {took} ms");
+    }
 }

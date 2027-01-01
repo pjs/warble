@@ -24,12 +24,8 @@ mod notes;
 pub mod one;
 #[cfg(target_os = "macos")]
 mod opened;
-#[cfg(any(windows, test))]
-pub mod rescue;
 pub mod secret;
 mod tray;
-#[cfg(windows)]
-mod trial;
 pub mod update;
 
 use std::collections::HashMap;
@@ -431,30 +427,6 @@ pub fn name() -> String {
             _ => "Linux".into(),
         }
     }
-}
-
-/// The same for the signed lists of releases, which say what a version needs.
-pub fn system() -> warble_update::System {
-    #[cfg(target_os = "windows")]
-    let (name, version) = ("windows", windows_version::OsVersion::current().build.to_string());
-    #[cfg(target_os = "macos")]
-    let (name, version) = {
-        let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
-        ("macos", format!("{}.{}", v.majorVersion, v.minorVersion))
-    };
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let (name, version) = {
-        // SAFETY: it is there in every glibc, takes nothing, and changes nothing.
-        unsafe extern "C" {
-            safe fn gnu_get_libc_version() -> *const std::ffi::c_char;
-        }
-        // SAFETY: the text belongs to the library and stays.
-        let v = unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) };
-        ("glibc", v.to_string_lossy().into_owned())
-    };
-    #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-    let (name, version) = ("", String::new());
-    warble_update::System { name, version }
 }
 
 /// What this computer is called on a list of devices.

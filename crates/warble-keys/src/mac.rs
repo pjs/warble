@@ -7,15 +7,20 @@
 //! It keeps quiet about the keyboard while someone types a password. What is held then would seem to be held forever, so
 //! as long as something is, the system is also asked about it.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
+use objc2_core_foundation::{
+    CFDictionary, CFMachPort, CFNotificationCenter, CFNotificationName, CFNotificationSuspensionBehavior, CFRetained,
+    CFRunLoop, kCFRunLoopCommonModes,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
     CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton, CGPreflightListenEventAccess,
@@ -24,71 +29,334 @@ use objc2_core_graphics::{
 
 use crate::Combo;
 use crate::keys::{Plan, Shared};
+use crate::places::Places;
 
 pub struct Sys {
-    manager: Option<GlobalHotKeyManager>,
-    set: Vec<HotKey>,
+    /// It goes first, so that nobody calls for the rest any more.
+    _ear: Ear,
+    system: Rc<RefCell<System>>,
     tap: Option<Tap>,
     look: Option<Look>,
     asked: bool,
 }
 
-/// What a key is called for the system, if it can watch a shortcut by itself.
+/// The name of a place for the library that hands a shortcut to the system. It has its own names for them, which are the
+/// ones of a keyboard for English.
+fn code(at: u16) -> Option<Code> {
+    use Code::*;
+    const LOW: [Code; 50] = [
+        KeyA,
+        KeyS,
+        KeyD,
+        KeyF,
+        KeyH,
+        KeyG,
+        KeyZ,
+        KeyX,
+        KeyC,
+        KeyV,
+        IntlBackslash,
+        KeyB,
+        KeyQ,
+        KeyW,
+        KeyE,
+        KeyR,
+        KeyY,
+        KeyT,
+        Digit1,
+        Digit2,
+        Digit3,
+        Digit4,
+        Digit6,
+        Digit5,
+        Equal,
+        Digit9,
+        Digit7,
+        Minus,
+        Digit8,
+        Digit0,
+        BracketRight,
+        KeyO,
+        KeyU,
+        BracketLeft,
+        KeyI,
+        KeyP,
+        Enter,
+        KeyL,
+        KeyJ,
+        Quote,
+        KeyK,
+        Semicolon,
+        Backslash,
+        Comma,
+        Slash,
+        KeyN,
+        KeyM,
+        Period,
+        Tab,
+        Space,
+    ];
+    Some(match at {
+        0x32 => Backquote,
+        0x60 => F5,
+        0x61 => F6,
+        0x62 => F7,
+        0x63 => F3,
+        0x64 => F8,
+        0x65 => F9,
+        0x67 => F11,
+        0x69 => F13,
+        0x6a => F16,
+        0x6b => F14,
+        0x6d => F10,
+        0x6f => F12,
+        0x71 => F15,
+        0x73 => Home,
+        0x74 => PageUp,
+        0x75 => Delete,
+        0x76 => F4,
+        0x77 => End,
+        0x78 => F2,
+        0x79 => PageDown,
+        0x7a => F1,
+        0x7b => ArrowLeft,
+        0x7c => ArrowRight,
+        0x7d => ArrowDown,
+        0x7e => ArrowUp,
+        _ => *LOW.get(usize::from(at))?,
+    })
+}
+
+/// Whether the system watches a shortcut by itself. Without a modifier, it would take the key from everyone.
+fn is_watched(c: &Combo) -> bool {
+    let f = c.key.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
+    c.is_keyboard() && (f || c.ctrl || c.alt) && place(&c.key).and_then(code).is_some()
+}
+
+/// A shortcut for the system, if it can watch it by itself.
 fn hotkey(c: &Combo) -> Option<HotKey> {
-    let mut chars = c.key.chars();
-    let f = c.key.strip_prefix('F').and_then(|n| n.parse::<u8>().ok());
-    let code = match (chars.next(), chars.next()) {
-        (Some(k), None) if k.is_ascii_alphabetic() => format!("Key{k}"),
-        (Some(k), None) if k.is_ascii_digit() => format!("Digit{k}"),
-        _ if f.is_some() => c.key.clone(),
-        _ => match &*c.key {
-            "Up" | "Down" | "Left" | "Right" => format!("Arrow{}", c.key),
-            "Page Up" => "PageUp".into(),
-            "Page Down" => "PageDown".into(),
-            "Space" | "Home" | "End" | "Delete" => c.key.clone(),
-            _ => return None,
-        },
-    };
-    if f.is_none() && !c.ctrl && !c.alt {
+    if !is_watched(c) {
         return None;
     }
     let mut m = Modifiers::empty();
     m.set(Modifiers::META, c.ctrl);
     m.set(Modifiers::ALT, c.alt);
     m.set(Modifiers::SHIFT, c.shift);
-    Some(HotKey::new(Some(m), code.parse::<Code>().ok()?))
+    Some(HotKey::new(Some(m), place(&c.key).and_then(code)?))
+}
+
+/// The layout that is on. Only the thread of the windows may ask the system for it, and others need it too.
+static PLACES: RwLock<Option<Places>> = RwLock::new(None);
+
+fn with<T>(f: impl FnOnce(&Places) -> T) -> T {
+    match &*PLACES.read().unwrap_or_else(PoisonError::into_inner) {
+        Some(p) => f(p),
+        None => f(&Places::new(|_| None)),
+    }
+}
+
+fn place(key: &str) -> Option<u16> {
+    with(|p| p.find(key))
+}
+
+/// Looks which layout is on, and returns whether that is news. Has to be called on the thread of the windows.
+fn look_again() -> bool {
+    let new = Some(layout::places());
+    let mut p = PLACES.write().unwrap_or_else(PoisonError::into_inner);
+    std::mem::replace(&mut *p, new.clone()) != new
+}
+
+/// What the system says about the layout of the keyboard.
+mod layout {
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+
+    use objc2_core_foundation::{CFData, CFRetained, CFString, CFType};
+
+    use crate::places::Places;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        static kTISPropertyUnicodeKeyLayoutData: &'static CFString;
+        pub static kTISNotifySelectedKeyboardInputSourceChanged: &'static CFString;
+        fn TISCopyCurrentKeyboardLayoutInputSource() -> Option<NonNull<CFType>>;
+        fn TISGetInputSourceProperty(source: &CFType, key: &CFString) -> *const CFData;
+        fn LMGetKbdType() -> u8;
+        fn UCKeyTranslate(
+            layout: *const c_void,
+            code: u16,
+            action: u16,
+            modifiers: u32,
+            keyboard: u32,
+            options: u32,
+            dead: *mut u32,
+            most: usize,
+            len: *mut usize,
+            out: *mut u16,
+        ) -> i32;
+    }
+
+    /// For showing a key, and not for writing with it.
+    const DISPLAY: u16 = 3;
+    /// A key that waits for the next one, such as an accent, says what it is at once.
+    const NO_DEAD_KEYS: u32 = 1;
+
+    /// Has to be called on the thread of the windows.
+    pub fn places() -> Places {
+        // SAFETY: this is the thread for it, and what it returns is ours to release.
+        let source = unsafe { TISCopyCurrentKeyboardLayoutInputSource().map(|s| CFRetained::from_raw(s)) };
+        // SAFETY: it belongs to the source, which lives until the end of this function.
+        let data = source
+            .as_ref()
+            .and_then(|s| unsafe { TISGetInputSourceProperty(s, kTISPropertyUnicodeKeyLayoutData).as_ref() });
+        let Some(data) = data else {
+            log::warn!("the system doesn't say which keyboard layout is on");
+            return Places::new(|_| None);
+        };
+        // SAFETY: a plain question.
+        let keyboard = unsafe { LMGetKbdType() };
+        Places::new(|code| {
+            let (mut dead, mut len, mut out) = (0, 0, [0u16; 8]);
+            // SAFETY: the layout lives as long as its source, and the sizes are those of the buffer.
+            let r = unsafe {
+                UCKeyTranslate(
+                    data.byte_ptr().cast(),
+                    code,
+                    DISPLAY,
+                    0,
+                    keyboard.into(),
+                    NO_DEAD_KEYS,
+                    &mut dead,
+                    out.len(),
+                    &mut len,
+                    out.as_mut_ptr(),
+                )
+            };
+            (r == 0).then(|| char::decode_utf16(out.into_iter().take(len)).next()?.ok())?
+        })
+    }
+}
+
+/// A shortcut that the system watches, and who wants to know when it is used.
+struct Given {
+    id: u32,
+    number: usize,
+    to: Arc<Shared>,
+}
+
+/// All of them as they are right now. Only the first function that [`GlobalHotKeyEvent`] gets is ever called, so that one
+/// has to look here each time.
+static GIVEN: Mutex<Vec<Given>> = Mutex::new(vec![]);
+
+/// The system says that the shortcut with this id went down or up.
+fn used(id: u32, down: bool) {
+    let found = {
+        let all = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter().find(|g| g.id == id).map(|g| (g.to.clone(), g.number))
+    };
+    if let Some((to, number)) = found {
+        to.shortcut(number, down);
+    }
+}
+
+/// The shortcuts that the system watches.
+struct System {
+    shared: Arc<Shared>,
+    manager: Option<GlobalHotKeyManager>,
+    want: Vec<Combo>,
+    set: Vec<HotKey>,
+}
+
+impl System {
+    /// Gives the system all of them anew, each at the place where its key is now.
+    fn give(&mut self) {
+        let Some(m) = &self.manager else { return };
+        let _ = m.unregister_all(&std::mem::take(&mut self.set));
+        let mut ids = vec![];
+        for (i, k) in self.want.iter().enumerate().filter_map(|(i, c)| Some((i, hotkey(c)?))) {
+            match m.register(k) {
+                Ok(()) => {
+                    ids.push(Given { id: k.id(), number: i, to: self.shared.clone() });
+                    self.set.push(k);
+                }
+                Err(e) => log::warn!("another app has this shortcut: {e}"),
+            }
+        }
+        *GIVEN.lock().unwrap_or_else(PoisonError::into_inner) = ids;
+    }
+}
+
+/// Hears when someone switches to another layout, until this is dropped.
+struct Ear(Rc<RefCell<System>>);
+
+impl Ear {
+    fn start(system: Rc<RefCell<System>>) -> Self {
+        let me = Self(system);
+        if let Some(c) = CFNotificationCenter::distributed_center() {
+            // SAFETY: the function has the type the system wants, and what it gets is there until `drop` ends this.
+            unsafe {
+                c.add_observer(
+                    me.at(),
+                    Some(switched),
+                    Some(layout::kTISNotifySelectedKeyboardInputSourceChanged),
+                    std::ptr::null(),
+                    CFNotificationSuspensionBehavior::DeliverImmediately,
+                );
+            }
+        }
+        me
+    }
+
+    fn at(&self) -> *const c_void {
+        Rc::as_ptr(&self.0).cast()
+    }
+}
+
+impl Drop for Ear {
+    fn drop(&mut self) {
+        if let Some(c) = CFNotificationCenter::distributed_center() {
+            // SAFETY: the same pointer as in `start`, and it is only compared.
+            unsafe { c.remove_every_observer(self.at()) };
+        }
+    }
+}
+
+/// The system calls this on the thread of the windows, where the observer was added.
+unsafe extern "C-unwind" fn switched(
+    _: *mut CFNotificationCenter,
+    me: *mut c_void,
+    _: *const CFNotificationName,
+    _: *const c_void,
+    _: *const CFDictionary,
+) {
+    // SAFETY: `Ear` holds it, and takes the observer away before it lets go.
+    let me = unsafe { &*me.cast::<RefCell<System>>().cast_const() };
+    if look_again()
+        && let Ok(mut s) = me.try_borrow_mut()
+    {
+        // What is held had another name until now.
+        s.shared.let_go();
+        s.give();
+    }
 }
 
 impl Sys {
-    pub fn start(_: &Arc<Shared>) -> Self {
+    pub fn start(shared: &Arc<Shared>) -> Self {
+        look_again();
+        GlobalHotKeyEvent::set_event_handler(Some(|e: GlobalHotKeyEvent| used(e.id, e.state == HotKeyState::Pressed)));
         let manager =
             GlobalHotKeyManager::new().map_err(|e| log::warn!("no shortcuts outside of the window: {e}")).ok();
-        Self { manager, set: vec![], tap: None, look: None, asked: false }
+        let system = Rc::new(RefCell::new(System { shared: shared.clone(), manager, want: vec![], set: vec![] }));
+        Self { _ear: Ear::start(system.clone()), system, tap: None, look: None, asked: false }
     }
 
     pub fn plan(&mut self, shared: &Arc<Shared>, p: &Plan) {
-        if let Some(m) = &self.manager {
-            let _ = m.unregister_all(&std::mem::take(&mut self.set));
-            if p.on && !p.record {
-                let mut ids = vec![];
-                for (i, k) in p.want.iter().enumerate().filter_map(|(i, c)| Some((i, hotkey(c)?))) {
-                    match m.register(k) {
-                        Ok(()) => {
-                            ids.push((k.id(), i));
-                            self.set.push(k);
-                        }
-                        Err(e) => log::warn!("another app has this shortcut: {e}"),
-                    }
-                }
-                let to = shared.clone();
-                GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-                    if let Some((_, i)) = ids.iter().find(|x| x.0 == e.id) {
-                        to.shortcut(*i, e.state == HotKeyState::Pressed);
-                    }
-                }));
-            }
+        {
+            let mut s = self.system.borrow_mut();
+            s.want = if p.on && !p.record { p.want.clone() } else { vec![] };
+            s.give();
         }
-        let single = p.on && p.want.iter().any(|c| c.is_keyboard() && hotkey(c).is_none());
+        let single = p.on && p.want.iter().any(|c| c.is_keyboard() && !is_watched(c));
         let mut keys = single || p.record && p.keyboard();
         if keys && !CGPreflightListenEventAccess() {
             if single && p.may_ask && !self.asked {
@@ -168,7 +436,7 @@ fn codes(key: &str) -> impl Iterator<Item = u16> {
         ("Right Alt", 0x3d),
     ];
     let sides = SIDES.into_iter().filter(move |(n, _)| *n == key || n.split_once(' ').is_some_and(|n| n.1 == key));
-    sides.map(|s| s.1).chain((0..0x80).filter(move |c| name(i64::from(*c)) == Some(key)))
+    sides.map(|s| s.1).chain(place(key))
 }
 
 struct Tap {
@@ -262,8 +530,9 @@ unsafe extern "C-unwind" fn heard(
         }
         CGEventType::KeyDown | CGEventType::KeyUp => {
             let code = CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeycode);
-            if let Some(n) = name(code) {
-                me.shared.key(n, kind == CGEventType::KeyDown);
+            let name = with(|p| p.name(u16::try_from(code).ok()?).map(str::to_owned));
+            if let Some(n) = name {
+                me.shared.key(&n, kind == CGEventType::KeyDown);
             }
         }
         CGEventType::FlagsChanged => {
@@ -295,70 +564,43 @@ unsafe extern "C-unwind" fn heard(
     event.as_ptr()
 }
 
-/// What the settings call a key, by its place on the keyboard.
-fn name(code: i64) -> Option<&'static str> {
-    const LOW: [&str; 48] = [
-        "A", "S", "D", "F", "H", "G", "Z", "X", "C", "V", "§", "B", "Q", "W", "E", "R", "Y", "T", "1", "2", "3", "4",
-        "6", "5", "=", "9", "7", "-", "8", "0", "]", "O", "U", "[", "I", "P", "Enter", "L", "J", "'", "K", ";", "\\",
-        ",", "/", "N", "M", ".",
-    ];
-    if let Some(n) = usize::try_from(code).ok().and_then(|c| LOW.get(c)) {
-        return Some(n);
-    }
-    Some(match code {
-        0x30 => "Tab",
-        0x31 => "Space",
-        0x32 => "`",
-        0x33 => "Backspace",
-        0x35 => "Escape",
-        0x41 => "Num .",
-        0x43 => "Num *",
-        0x45 => "Num +",
-        0x4b => "Num /",
-        0x4c => "Num Enter",
-        0x4e => "Num -",
-        0x52 => "Num 0",
-        0x53 => "Num 1",
-        0x54 => "Num 2",
-        0x55 => "Num 3",
-        0x56 => "Num 4",
-        0x57 => "Num 5",
-        0x58 => "Num 6",
-        0x59 => "Num 7",
-        0x5b => "Num 8",
-        0x5c => "Num 9",
-        0x60 => "F5",
-        0x61 => "F6",
-        0x62 => "F7",
-        0x63 => "F3",
-        0x64 => "F8",
-        0x65 => "F9",
-        0x67 => "F11",
-        0x69 => "F13",
-        0x6a => "F16",
-        0x6b => "F14",
-        0x6d => "F10",
-        0x6f => "F12",
-        0x71 => "F15",
-        0x73 => "Home",
-        0x74 => "Page Up",
-        0x75 => "Delete",
-        0x76 => "F4",
-        0x77 => "End",
-        0x78 => "F2",
-        0x79 => "Page Down",
-        0x7a => "F1",
-        0x7b => "Left",
-        0x7c => "Right",
-        0x7d => "Down",
-        0x7e => "Up",
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::Heard;
+
+    #[test]
+    fn a_changed_shortcut_counts_at_once() {
+        let (tx, heard) = std::sync::mpsc::channel();
+        let to = Arc::new(Shared::new(move |h| tx.send(h).unwrap()));
+        let give = |all: &[(u32, usize)]| {
+            *GIVEN.lock().unwrap() =
+                all.iter().map(|(id, number)| Given { id: *id, number: *number, to: to.clone() }).collect();
+        };
+        // Nothing is given before someone is in voice.
+        give(&[]);
+        used(7, true);
+        give(&[(7, 0), (8, 1)]);
+        used(8, true);
+        used(8, false);
+        give(&[(9, 1), (7, 0)]);
+        used(8, true);
+        used(9, true);
+        let all: Vec<_> = heard.try_iter().collect();
+        assert_eq!(all, [Heard::Key(1, true), Heard::Key(1, false), Heard::Key(1, true)]);
+    }
+
+    #[test]
+    fn every_place_has_the_right_code() {
+        for at in (0..=0x32).chain(0x60..0x80) {
+            if let (Some(c), Some(name)) = (code(at), with(|p| p.name(at).map(str::to_owned))) {
+                let c = c.to_string();
+                let same =
+                    [format!("Key{name}"), format!("Digit{name}"), format!("Arrow{name}"), name.replace(' ', "")];
+                assert!(same.contains(&c) || name.chars().all(|c| !c.is_ascii_alphanumeric()), "{at:#x}: {c}, {name}");
+            }
+        }
+    }
 
     #[test]
     fn who_watches() {
@@ -369,7 +611,5 @@ mod tests {
         assert_eq!(codes("M").collect::<Vec<_>>(), [0x2e]);
         assert_eq!(codes("Shift").collect::<Vec<_>>(), [0x38, 0x3c]);
         assert_eq!(codes("Right Ctrl").collect::<Vec<_>>(), [0x36]);
-        assert_eq!(name(0x2e), Some("M"));
-        assert_eq!(name(9), Some("V"));
     }
 }

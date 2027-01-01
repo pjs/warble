@@ -9,12 +9,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use interprocess::local_socket::GenericFilePath;
-#[cfg(windows)]
-use interprocess::local_socket::GenericNamespaced;
 use interprocess::local_socket::prelude::*;
-use interprocess::local_socket::{Listener, ListenerOptions, Name, Stream};
+use interprocess::local_socket::{GenericFilePath, GenericNamespaced, Listener, ListenerOptions, Name, Stream};
 use warble_ui::window::Waker;
 
 use super::{News, tell};
@@ -48,30 +44,15 @@ pub enum Start {
     Stuck,
 }
 
-/// Where the one with this data can be reached, the best place first. Each data folder has places of its own.
-#[cfg(windows)]
-fn names(dir: &Path) -> Vec<Name<'static>> {
-    // Pipes are shared by everyone at this computer, so the name has to be one that nobody else picks.
-    let name = format!("warble-{}", mark(dir)).to_ns_name::<GenericNamespaced>();
-    name.into_iter().collect()
-}
-
-#[cfg(unix)]
-fn names(dir: &Path) -> Vec<Name<'static>> {
-    // Some homes that are on another computer hold no sockets, and a socket's path can't be long. Both of these folders
-    // are this user's alone.
-    let own = if cfg!(target_os = "macos") {
-        Some(std::env::temp_dir())
+/// Each data folder has one of its own.
+fn name(dir: &Path) -> std::io::Result<Name<'static>> {
+    if cfg!(windows) {
+        // Pipes are shared by everyone at this computer, so the name has to be one that nobody else picks.
+        let of = warble_crypto::Hash::of("warble one", &[dir.to_string_lossy().as_bytes()]);
+        format!("warble-{}", of.short()).to_ns_name::<GenericNamespaced>()
     } else {
-        std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|d| d.is_absolute())
-    };
-    let other = own.map(|d| d.join(format!("warble-{}.sock", mark(dir))));
-    let all = [Some(dir.join("open.sock")), other].into_iter().flatten();
-    all.filter_map(|p| p.to_fs_name::<GenericFilePath>().map(Name::into_owned).ok()).collect()
-}
-
-fn mark(dir: &Path) -> String {
-    warble_crypto::Hash::of("warble one", &[dir.to_string_lossy().as_bytes()]).short().to_string()
+        dir.join("open.sock").to_fs_name::<GenericFilePath>().map(Name::into_owned)
+    }
 }
 
 /// What the desktop gave to the program that it started, which lets it come to the front.
@@ -83,7 +64,7 @@ pub fn token() -> Option<String> {
 
 /// Says something to the one that already runs. Returns whether there is one that answers.
 pub fn hand_over(dir: &Path, what: &str) -> bool {
-    let Some(mut s) = names(dir).into_iter().find_map(|n| Stream::connect(n).ok()) else { return false };
+    let Some(mut s) = name(dir).ok().and_then(|n| Stream::connect(n).ok()) else { return false };
     let what = what.replace(['\n', '\r', '\t'], "");
     let (tell, told) = std::sync::mpsc::channel();
     // One that is still starting, or that shows a question instead, doesn't answer until that is over.
@@ -145,16 +126,16 @@ pub fn start(dir: &Path, link: &str) -> Start {
         }
     };
     // What is left of one that crashed is no hindrance.
-    let open = |n| {
+    let door = name(dir).and_then(|n| {
         let o = ListenerOptions::new().name(n).try_overwrite(true);
         #[cfg(windows)]
         let o = for_this_user(o)?;
         o.create_sync()
-    };
-    let door = names(dir).into_iter().find_map(|n| {
-        open(n).inspect_err(|e: &std::io::Error| log::warn!("a second Warble won't find this one here: {e}")).ok()
     });
-    Start::First(One { door, _data: data })
+    if let Err(e) = &door {
+        log::warn!("a second Warble won't find this one: {e}");
+    }
+    Start::First(One { door: door.ok(), _data: data })
 }
 
 impl One {
@@ -255,29 +236,5 @@ mod tests {
         drop(one);
         assert!(first("").is_some());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Some homes on another computer hold no sockets, and neither does a folder with a long path.
-    #[cfg(unix)]
-    #[test]
-    fn a_folder_without_sockets() {
-        if cfg!(target_os = "linux") && std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|d| !Path::new(&d).is_dir()) {
-            return;
-        }
-        let top = std::env::temp_dir().join(format!("warble-far-{}", std::process::id()));
-        let dir = top.join("a".repeat(120));
-        std::fs::create_dir_all(&dir).unwrap();
-        let Start::First(one) = start(&dir, "") else { panic!("there is no other one") };
-        assert!(one.door.is_some());
-        let heard = std::thread::spawn(move || {
-            let mut r = BufReader::new(one.door.as_ref().unwrap().accept().unwrap());
-            let mut l = String::new();
-            r.read_line(&mut l).unwrap();
-            r.get_mut().write_all(b"!").unwrap();
-            l
-        });
-        assert!(hand_over(&dir, "quit"));
-        assert!(heard.join().unwrap().starts_with("quit\t"));
-        std::fs::remove_dir_all(&top).unwrap();
     }
 }

@@ -37,7 +37,7 @@ The other files are for Warble itself, which updates with them, and for [bots](h
 Every file was built on GitHub from this tag. You can confirm that yourself:
 
 ```
-gh attestation verify Warble-{version}-windows-x64-setup.exe --repo pjs/warble --signer-workflow pjs/warble/.github/workflows/release.yml --source-ref refs/heads/main
+gh attestation verify Warble-{version}-windows-x64-setup.exe --repo pjs/warble
 ```
 
 Everything that changed: [commits/v{version}](https://github.com/pjs/warble/commits/v{version})

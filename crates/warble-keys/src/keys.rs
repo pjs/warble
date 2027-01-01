@@ -57,7 +57,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn new(tell: impl Fn(Heard) + Send + Sync + 'static) -> Self {
+    pub fn new(tell: impl Fn(Heard) + Send + Sync + 'static) -> Self {
         Self {
             watch: Mutex::default(),
             recording: AtomicBool::new(false),

@@ -580,6 +580,10 @@ impl Node {
         }
         self.dirty.doors = true;
         self.note_names(id)?;
+        if self.calls.room() == Some(*id) {
+            // Whoever is out now gets no more voices, even before the room has new keys.
+            self.set_routes();
+        }
         self.after_list_for_bots(id)?;
         if self.is_retired(id) {
             self.needs_new_key()?;

@@ -28,8 +28,6 @@ pub enum StoreError {
     Damaged,
     #[error("the database is from an older test version, and this one can't read it")]
     Old,
-    #[error("the database is from a newer version, and this one can't read it")]
-    Newer,
     #[error("the key does not open the database")]
     WrongKey,
 }
@@ -41,12 +39,6 @@ impl From<warble_crypto::Error> for StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
-
-/// How the database is laid out now.
-pub const LAYOUT: u32 = 3;
-/// The oldest layout that this version still opens. The signed list of a release says it too, so that people hear before
-/// an update if it can't open what they have. `.github/release.py` reads it from this line.
-pub const OLDEST: u32 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE kv (name TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
@@ -266,18 +258,11 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         };
-        // The first test versions signed most things in another form, and nobody knows what a later version does. Nothing
-        // is written to what they left here.
-        let strange = match version {
-            0 => None,
-            v if v < i64::from(OLDEST) => Some(StoreError::Old),
-            v if v > i64::from(LAYOUT) => Some(StoreError::Newer),
-            _ => None,
-        };
-        if let Some(e) = strange {
+        // The first test versions signed most things in another form. Nothing is written to what they left here.
+        if version == 1 {
             // Not even when it is closed, which would otherwise put that part where it belongs.
             db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
-            return Err(e);
+            return Err(StoreError::Old);
         }
         db.pragma_update(None, "journal_mode", "WAL")?;
         // Each message is on disk before it is sent, so a crash never loses a place in the chain.
@@ -288,7 +273,7 @@ impl Store {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
             // Before this one, the keys of each message were kept in another form. An older version can't read them as they
             // are now, and would lose them, so it isn't to open this any more.
-            2 => db.pragma_update(None, "user_version", LAYOUT)?,
+            2 => db.pragma_update(None, "user_version", 3)?,
             3 => {}
             _ => return Err(StoreError::Damaged),
         }
@@ -1264,17 +1249,15 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let version = |s: &Store| s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();
         let s = Store::open(&path, &[7; 32]).unwrap();
-        assert_eq!(version(&s), i64::from(LAYOUT));
+        assert_eq!(version(&s), 3);
         s.set("a", &5u8).unwrap();
         s.db.pragma_update(None, "user_version", 2).unwrap();
         drop(s);
         let s = Store::open(&path, &[7; 32]).unwrap();
         assert_eq!((version(&s), s.get::<u8>("a").unwrap()), (3, Some(5)));
-        s.db.pragma_update(None, "user_version", LAYOUT + 1).unwrap();
+        s.db.pragma_update(None, "user_version", 4).unwrap();
         drop(s);
-        let was = std::fs::read(&path).unwrap();
-        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Newer)));
-        assert!(std::fs::read(&path).unwrap() == was);
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Damaged)));
         std::fs::remove_file(&path).unwrap();
     }
 

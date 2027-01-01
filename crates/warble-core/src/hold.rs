@@ -241,7 +241,7 @@ impl Node {
             let next = last.map_or(Instant::now() + COPY_WAITS, |t| t + COPY_EACH);
             self.hold.owed.entry(d).or_insert(next);
         } else if let Some(c) = &self.hold.mine {
-            self.send_big(&d, &Wire::Copy(Box::new(c.clone())));
+            self.send(&d, &Wire::Copy(Box::new(c.clone())));
         }
     }
 
@@ -250,7 +250,7 @@ impl Node {
         for d in due {
             self.hold.owed.remove(&d);
             if let Some(c) = &self.hold.mine {
-                self.send_big(&d, &Wire::Copy(Box::new(c.clone())));
+                self.send(&d, &Wire::Copy(Box::new(c.clone())));
             }
         }
     }
@@ -305,7 +305,7 @@ impl Node {
             let mut all = self.copies(&who);
             all.extend(self.hold.mine.clone().filter(|c| c.who == who));
             if let Some(c) = all.into_iter().find(|c| c.number == number) {
-                self.send_big(d, &Wire::Copy(Box::new(c)));
+                self.send(d, &Wire::Copy(Box::new(c)));
             }
         }
         Ok(())
@@ -774,11 +774,7 @@ impl Drop for Opened {
 
 /// Why a backup file doesn't open.
 pub fn wrong(e: &Fail) -> &'static str {
-    match e {
-        Fail::Old => "old",
-        Fail::Newer => "newer",
-        _ => "secret",
-    }
+    if matches!(e, Fail::Old) { "old" } else { "secret" }
 }
 
 /// Comes back from a backup file, with the recovery code or the passphrase.

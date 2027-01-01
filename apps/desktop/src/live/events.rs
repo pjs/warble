@@ -275,6 +275,14 @@ impl Live {
                     self.gone_from_call(a);
                 }
             }
+            Event::CallGone(who) => {
+                // It was shown as soon as it was taken.
+                let who = self.ids.person(&who);
+                if self.said.in_call.is_none() && a.call.as_ref().is_some_and(|c| c.with == who) {
+                    self.play(Sound::Leave);
+                    self.gone_from_call(a);
+                }
+            }
             Event::InCallOn(d) => {
                 let id = d.hex();
                 let text = match a.devices.iter().find(|x| *x.id == *id) {
@@ -570,12 +578,11 @@ impl Live {
                     t.button = Some((t!("See your devices"), act(|a, _| a.settings("devices"))));
                 }
             }
-            Err(why @ ("person" | "damaged" | "old" | "newer")) if dialog => {
+            Err(why @ ("person" | "damaged" | "old")) if dialog => {
                 a.shut();
                 let text = match why {
                     "person" => t!("That backup belongs to someone else"),
                     "old" => t!("That backup is from an older test version, and this version can’t open it"),
-                    "newer" => t!("That backup is from a newer Warble. Update this one first"),
                     _ => t!("That backup is damaged"),
                 };
                 a.fault(text);
@@ -587,8 +594,6 @@ impl Live {
                 } else {
                     a.filled.wrong = Some(if r == Err("old") {
                         t!("This backup is from an older test version, and this version can’t open it.")
-                    } else if r == Err("newer") {
-                        t!("This backup is from a newer Warble. Update this one first.")
                     } else if self.said.file {
                         t!("Those words don’t open this file.")
                     } else {
