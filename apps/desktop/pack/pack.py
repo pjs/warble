@@ -187,8 +187,12 @@ def macos(work, out):
     starts(disk / f"{TITLE}.app/Contents/MacOS/Warble")
     (disk / "Applications").symlink_to("/Applications")
     # It fills a disk that it can't let go of while macOS still looks through the new files on it.
-    again(10, "hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-format", "ULMO", "-ov",
-          out / f"{FILE}-macos-arm64.dmg")
+    # Left to itself, it counts only what the files take on this disk, and a file whose empty parts aren't stored takes less
+    # here than in there. What stays free in there costs nothing, as it is packed.
+    size = sum(f.stat().st_size for f in disk.rglob("*") if f.is_file() and not f.is_symlink())
+    print(f"{size >> 20} MB go in, and {shutil.disk_usage(work).free >> 20} MB are free here", flush=True)
+    again(10, "hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-size", f"{(size >> 20) * 5 // 4 + 50}m",
+          "-format", "ULMO", "-ov", out / f"{FILE}-macos-arm64.dmg")
 
 
 def desktop_file(command):
