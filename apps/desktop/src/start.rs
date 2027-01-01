@@ -548,6 +548,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     #[cfg(target_os = "linux")]
     os::update::let_go_at_end();
+    os::early::read(dir.join("warble.db"));
     os::update::hooks(&dir);
     if std::time::SystemTime::now() < std::time::UNIX_EPOCH {
         say(&t!("This computer’s clock is set to a time before 1970. Set it right, then open Warble again."));

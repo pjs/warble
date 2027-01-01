@@ -76,6 +76,7 @@ warble-voice = { path = "../../crates/warble-voice" }
 zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 tokio = { version = "1", features = ["net", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -103,6 +104,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
@@ -112,7 +115,6 @@ windows-version = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
-libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 objc2-core-foundation = { version = "0.3", features = ["CFDate", "CFDictionary", "CFString", "CFURL", "CFUserNotification"] }

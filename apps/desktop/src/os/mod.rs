@@ -7,6 +7,7 @@
 #[cfg(not(windows))]
 pub mod ask;
 mod camera;
+pub mod early;
 #[cfg(windows)]
 pub mod end;
 mod files;
