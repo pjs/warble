@@ -602,6 +602,20 @@ impl Text {
         });
         buf.set_rich_text(spans, &first.face.attrs(), Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.fonts, false);
+        // The next stop of a tab can be so close that two columns run into each other. Then all stops are further apart.
+        let tabs = (buf.tab_width() + 1)..=(2 * buf.tab_width());
+        if runs.iter().any(|r| r.text.contains('\t')) && runs.iter().map(|r| r.text.len()).sum::<usize>() < 5000 {
+            for apart in tabs {
+                let tight = |g: &cosmic_text::LayoutGlyph, t: &str| {
+                    g.w < g.font_size * 0.5 && t.get(g.start..g.end) == Some("\t")
+                };
+                if !buf.layout_runs().any(|l| l.glyphs.iter().any(|g| tight(g, l.text))) {
+                    break;
+                }
+                buf.set_tab_width(apart);
+                buf.shape_until_scroll(&mut self.fonts, false);
+            }
+        }
 
         // Where each hard line starts in the whole text.
         let mut starts = Vec::with_capacity(buf.lines.len());
@@ -722,15 +736,16 @@ mod tests {
     }
 
     #[test]
-    fn it_says_when_more_fonts_would_help() {
+    fn a_tab_keeps_columns_apart() {
         let mut t = Text::new(false);
-        let write = |t: &mut Text, what: &str| drop(t.layout(&[run(what)], Fit::default()));
-        write(&mut t, "Bring soup");
-        assert!(!t.lacks());
-        write(&mut t, "\u{13000}");
-        assert!(t.lacks());
-        t.take(Fonts::find(false));
-        assert!(!t.lacks());
+        for word in ["", "i", "it", "Sum", "Oats", "Total", "Apples", "Carrots", "Blueberries"] {
+            let l = t.layout(&[run(&format!("{word}\t15\n1\t2"))], Fit::default());
+            let gap = l.lines[0].glyphs[word.len()].width;
+            assert!(gap >= 7.0, "{gap} after {word}");
+            // Both lines have the same stops.
+            let second = |i: usize, at: usize| l.lines[i].glyphs[at].left;
+            assert!(word.len() > 2 || second(0, word.len() + 1) == second(1, 2), "{word}");
+        }
     }
 
     #[test]

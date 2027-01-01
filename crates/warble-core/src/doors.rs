@@ -2531,7 +2531,7 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
 
 pub async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
     let secret = LinkSecret::from_code(&code)?;
-    let mut t = meet_at(&secret, outside, Duration::from_millis(CODE as u64)).await?;
+    let mut t = meet_at(&secret, outside, FIND).await?;
     let (_, key) = pair_up(&mut t, secret.key()).await?;
     let _ = out.send(Event::Bots(Tell::Waiting));
     let master = Master::new();
@@ -2618,6 +2618,7 @@ mod tests {
             bots: dir.join("bots"),
             dir: dir.clone(),
             key: [7; 32],
+            new_key: None,
             machine: crate::Machine { name: "PC".into(), system: "Linux".into() },
             outside: false,
             crowd: crate::CROWD,

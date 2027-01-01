@@ -55,6 +55,8 @@ pub struct Kept {
     /// The room and side room to go back to after an update, and when that was.
     pub rejoin: Option<(String, String, i64)>,
     pub talk_commands: bool,
+    /// Someone is signed in here, so there has to be a database.
+    pub signed: bool,
     #[serde(skip)]
     pub dirty: bool,
     /// The newest ones couldn't be read, so the ones before are the only ones for now.

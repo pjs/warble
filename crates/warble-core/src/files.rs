@@ -186,8 +186,7 @@ impl<W: Write> Write for Hashing<W> {
 pub fn put(half: &Path, to: &Path) -> io::Result<()> {
     settle(&std::fs::File::options().write(true).open(half)?)?;
     std::fs::rename(half, to)?;
-    settle_name(to);
-    Ok(())
+    settle_named(to)
 }
 
 /// Waits until a file is on the disk.
@@ -210,16 +209,21 @@ fn settle(f: &std::fs::File) -> io::Result<()> {
     }
 }
 
-/// The same for the name that a file has now. It is there in any case, so nobody has to know if this doesn't work.
-fn settle_name(of: &Path) {
-    let there = if cfg!(windows) {
-        std::fs::File::options().write(true).open(of)
-    } else {
-        std::fs::File::open(of.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
-    };
-    if let Err(e) = there.and_then(|f| settle(&f)) {
-        tracing::debug!("a file may lose its name if the power goes now: {e}");
+/// The same for a file that has just got its name. On a FAT stick, the size of a file and where it starts are beside its
+/// name, and Linux writes them to the new name only with the file itself.
+fn settle_named(to: &Path) -> io::Result<()> {
+    settle(&std::fs::File::options().write(true).open(to)?)?;
+    #[cfg(unix)]
+    {
+        let dir = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        match std::fs::File::open(dir) {
+            Ok(f) => settle(&f)?,
+            // Someone may write into a folder without being allowed to look into it.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => tracing::debug!("a folder can't be opened: {e}"),
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
 /// Does the same with each of them, several at a time, and gives what came out in their order. Most of it is waiting for the
@@ -271,9 +275,7 @@ fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind,
     }
     if !waits {
         std::thread::spawn(move || {
-            let done = std::fs::File::options().write(true).open(&to).and_then(|f| settle(&f));
-            done.unwrap_or_else(|e| tracing::debug!("a file may be gone if the power goes now: {e}"));
-            settle_name(&to);
+            settle_named(&to).unwrap_or_else(|e| tracing::debug!("a file may be gone if the power goes now: {e}"));
         });
     }
     Ok(FileRef { id, key, size, name: name.to_owned(), kind })
@@ -984,6 +986,7 @@ impl Node {
     pub fn refuse(&self, e: Fail) {
         self.tell(match e {
             Fail::Unread(name, why) => Event::Unread { name, why },
+            Fail::Gone(names) => Event::Gone(names),
             e => Event::Refused(e.to_string()),
         });
     }
@@ -996,7 +999,9 @@ impl Node {
                 let name = a.name.clone();
                 attach(&dir, a).map_err(|e| Fail::Unread(name, e.to_string()))
             };
-            let done: Res<Vec<FileRef>> = each(files, seal);
+            let is_gone = |a: &&Attach| a.path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            let gone: Vec<String> = files.iter().filter(is_gone).map(|a| a.name.clone()).collect();
+            let done: Res<Vec<FileRef>> = if gone.len() > 1 { Err(Fail::Gone(gone)) } else { each(files, seal) };
             jobs.run(move |n| {
                 let list = done.and_then(|list| {
                     list.iter().try_for_each(|f| n.own_file(f))?;

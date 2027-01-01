@@ -714,8 +714,15 @@ fn apply(dir: &Path, l: &List, (name, _): (&str, &Path), args: &[String]) -> Res
         FileName: name.to_owned(),
         ..VelopackAsset::default()
     };
-    manager(None, place(dir)?.0)?.wait_exit_then_apply_updates(&asset, true, true, args)?;
-    Ok(())
+    let m = manager(None, place(dir)?.0)?;
+    #[cfg(target_os = "macos")]
+    super::secret::hand_over(dir, &asset.Version);
+    let r = m.wait_exit_then_apply_updates(&asset, true, true, args);
+    #[cfg(target_os = "macos")]
+    if r.is_err() {
+        super::secret::take_back();
+    }
+    Ok(r?)
 }
 
 #[cfg(test)]

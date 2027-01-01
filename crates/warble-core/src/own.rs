@@ -453,6 +453,10 @@ impl Node {
     pub fn take_off(&mut self, room: &Hash, card: Signed<DeviceGone>) -> Res {
         let done = self.removed_in(room, &card.what.device()).is_some();
         let Some(p) = self.places.get(room).filter(|_| !done) else { return Ok(()) };
+        // It came too late for this person's own list, and never counts there.
+        if *room == self.account.own && !p.room.members().brought(&card.what).is_empty() {
+            return Ok(());
+        }
         let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == card.what.device());
         self.act(room, Act::DeviceGone { card, last }).map(|_| ())
     }
@@ -468,11 +472,22 @@ impl Node {
             self.signed_out()?;
             return Ok(true);
         }
-        let off: Vec<Hash> = p.room.list().off.keys().copied().collect();
+        let stays = self.was_off_too_late();
+        // With a locked identity, this waits until it is open, and asks for that only once.
+        if stays && !self.doors.new_key_due {
+            self.needs_new_key()?;
+            if self.moved_on {
+                return Ok(true);
+            }
+        }
+        let off: Vec<Hash> = self.places[room].room.list().off.keys().copied().collect();
         let own = self.account.own;
         for d in off {
             let Some(card) = self.removed_in(room, &d).cloned() else { continue };
             if d == self.me.device {
+                if stays || self.own_list_tells(room, &card.what) {
+                    continue;
+                }
                 self.tell(Event::TakenOff);
                 self.signed_out()?;
                 return Ok(true);
@@ -482,6 +497,26 @@ impl Node {
             }
         }
         Ok(false)
+    }
+
+    /// Whether this device is off the list of a room because of a removal that came too late for this person's own list.
+    /// There, two devices had taken each other off, and this is the one that stays. Nobody comes back to a list with the
+    /// same key, so this device needs a new one.
+    fn was_off_too_late(&self) -> bool {
+        let (me, own) = (self.me.device, self.account.own);
+        let Some(mine) = self.places.get(&own).filter(|p| p.room.list().device(&me).is_some()) else { return false };
+        let knows = |c: &Signed<DeviceGone>| !mine.room.members().brought(&c.what).is_empty();
+        self.places.keys().any(|id| *id != own && self.removed_in(id, &me).is_some_and(knows))
+    }
+
+    /// Another device of this person has only passed on that this one was removed. It knows that from their own list, so
+    /// this one hears it there as well, and only there whether it counts.
+    fn own_list_tells(&self, room: &Hash, card: &DeviceGone) -> bool {
+        let Some(mine) = self.list(&self.account.own) else { return false };
+        let all = self.places[room].room.members().brought(card);
+        *room != self.account.own
+            && mine.device(&self.me.device).is_some()
+            && all.iter().all(|(by, first)| !first && mine.device(by).is_some())
     }
 
     /// Whether this device's own key took itself off the list of a room. This device didn't, or it would have another key

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -57,11 +58,21 @@ pub fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// The key of a folder, which changes when its device is signed out.
+pub fn key(dir: &Path) -> [u8; 32] {
+    std::fs::read(dir.join("key")).map_or([7; 32], |k| k.try_into().unwrap())
+}
+
 pub fn config(dir: PathBuf, name: &str) -> Config {
+    let place = dir.join("key");
     Config {
         bots: dir.join("bots-here"),
+        key: key(&dir),
+        new_key: Some(Arc::new(move || {
+            let k = warble_crypto::random::<32>();
+            std::fs::write(&place, k).ok().map(|()| k)
+        })),
         dir,
-        key: [7; 32],
         machine: Machine { name: format!("{name}'s PC"), system: "Linux".into() },
         outside: false,
         crowd: warble_core::CROWD,
@@ -326,6 +337,7 @@ impl Drop for Pc {
 pub fn link(old: &mut Pc, name: &str) -> Pc {
     let mut new = Pc::new(name);
     new.until("nobody is here", |p| p.fresh);
+    let all = old.me.as_ref().unwrap().devices.len() + 1;
     old.send(Cmd::LinkOther);
     let words = old.hear("a code", |e| match e {
         Event::Linking(Linking::Code { words, .. }) => Some(words.join(" ")),
@@ -341,7 +353,7 @@ pub fn link(old: &mut Pc, name: &str) -> Pc {
     let its = format!("{name}'s PC");
     old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(n)) if *n == its).then_some(()));
     let id = old.id();
-    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == 2));
+    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == all));
     // Only a person's own devices know what each of them is called.
     for p in [&mut new, old] {
         p.until("each has its name", |p| {

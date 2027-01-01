@@ -116,6 +116,13 @@ fn look_at_net(a: &mut App) {
     a.missing = missing;
 }
 
+/// This computer lost its network, or has it back. What came in about the others while it seemed gone counts from now on,
+/// because nobody tells it again.
+pub fn online(a: &mut App, yes: bool) {
+    a.net = if yes { Net::Ok } else { Net::Off };
+    look_at_net(a);
+}
+
 /// Your own picture, the way it is picked.
 fn portrait(face: &Icon, art: &Art) -> Portrait {
     match face {
@@ -1010,6 +1017,27 @@ mod tests {
         assert_eq!(a.missing.as_ref(), Some(&all[0]));
         a.edit(&all[1]).how = t!("Direct");
         look_at_net(a);
+        assert_eq!(a.missing, None);
+    }
+
+    #[test]
+    fn a_line_that_comes_back_while_nobody_talks() {
+        let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
+        let a = &mut s.app;
+        let owls = a.voice.clone().unwrap().room;
+        let all: Vec<Id> = a.room(&owls).unwrap().channel("").iter().filter(|u| &***u != ME).cloned().collect();
+        a.room_mut(&owls).unwrap().voice[0].1.retain(|u| &**u == ME || *u == all[0]);
+        a.edit(&all[0]).lost = true;
+        a.net = Net::Ok;
+        look_at_net(a);
+        assert_eq!(a.missing.as_ref(), Some(&all[0]));
+        // They can be reached again a moment before the computer counts as online, and then nothing changes any more.
+        online(a, false);
+        a.edit(&all[0]).lost = false;
+        look_at_net(a);
+        assert!(a.net == Net::Off);
+        online(a, true);
+        assert!(a.net == Net::Ok);
         assert_eq!(a.missing, None);
     }
 

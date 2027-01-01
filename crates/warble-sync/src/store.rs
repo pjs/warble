@@ -23,13 +23,26 @@ use crate::plain::plain;
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("the database: {0}")]
-    Db(#[from] rusqlite::Error),
+    Db(rusqlite::Error),
+    /// Parts of the file aren't what was written there.
+    #[error("the file of the database is damaged")]
+    Broken,
     #[error("the database holds something this version can't read")]
     Damaged,
     #[error("the database is from an older test version, and this one can't read it")]
     Old,
     #[error("the key does not open the database")]
     WrongKey,
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+        match e.sqlite_error_code() {
+            Some(DatabaseCorrupt | NotADatabase) => Self::Broken,
+            _ => Self::Db(e),
+        }
+    }
 }
 
 impl From<warble_crypto::Error> for StoreError {
@@ -292,6 +305,31 @@ impl Store {
         let s = Self { db, keys: Cell::new(None) };
         s.make_plain()?;
         Ok(s)
+    }
+
+    /// Reads what everything else rests on, which is all but the messages and files. Whatever is damaged there has to show
+    /// before anything is made of the rest.
+    pub fn check(&self) -> Result<()> {
+        ["kv", "room", "room_kv", "change", "mls", "epoch", "note", "chain"].iter().try_for_each(|t| self.read_all(t))
+    }
+
+    fn read_all(&self, table: &str) -> Result<()> {
+        let mut q = self.db.prepare(&format!("SELECT * FROM {table}"))?;
+        let n = q.column_count();
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            for i in 0..n {
+                r.get_ref(i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks at every page of the file, which takes a while.
+    pub fn check_all(&self) -> Result<()> {
+        let bad = self.db.prepare("PRAGMA cipher_integrity_check")?.exists([])?;
+        let fine = !bad && self.db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))? == "ok";
+        if fine { Ok(()) } else { Err(StoreError::Broken) }
     }
 
     /// Messages from before the search left out accents are written down anew for it, once.

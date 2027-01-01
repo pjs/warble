@@ -122,7 +122,9 @@ Warble isn’t signed by Microsoft or Apple, so your system checks with you the 
   window that opens the small arrow beside **Delete** and **Keep anyway**. If a blue SmartScreen window comes when you
   open the file, choose **More info**, then **Run anyway**. Smart App Control blocks it completely on some PCs.
 - **macOS:** drag Warble into Applications and open it once. macOS says that it wasn’t opened, so choose **Done**, not
-  **Move to Trash**. Then go to **System Settings**, **Privacy & Security** and choose **Open Anyway**.
+  **Move to Trash**. Then go to **System Settings**, **Privacy & Security** and choose **Open Anyway**. Warble updates
+  itself from then on. If you put a new version in place yourself instead, macOS asks once for your Mac’s password, so
+  that Warble can open its data. Choose **Always Allow**.
 - **Linux:** an AppImage only opens once it is allowed to run. Right-click it, choose **Properties** and turn on
   **Executable as Program**, or install the `.deb` instead. Warble needs an Intel or AMD processor, and Ubuntu 24.04,
   Debian 13, or another system from 2024 or later.

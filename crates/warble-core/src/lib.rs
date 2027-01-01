@@ -82,6 +82,12 @@ pub enum Fail {
     Old,
     /// A file that was to be sent, and why it can't be read.
     Unread(String, String),
+    /// Several files that were to be sent aren't there any more.
+    Gone(Vec<String>),
+    /// The database has another key.
+    Key,
+    /// The file of the database is damaged. Nothing was changed about it.
+    Broken,
     Said(String),
 }
 
@@ -94,6 +100,9 @@ impl std::fmt::Display for Fail {
             Self::Version => f.write_str("they use a version of Warble that doesn't fit this one"),
             Self::Old => f.write_str("it is from an older test version of Warble, and this one can't open it"),
             Self::Unread(name, why) => write!(f, "{name:?} can't be read: {why}"),
+            Self::Gone(names) => write!(f, "{names:?} aren't there any more"),
+            Self::Key => f.write_str("the key does not open the database"),
+            Self::Broken => f.write_str("the file of the database is damaged"),
             Self::Said(s) => f.write_str(s),
         }
     }
@@ -116,11 +125,22 @@ macro_rules! fails {
         }
     )*};
 }
-fails!(RoomError, warble_crypto::Error, std::io::Error, serde_json::Error);
+fails!(warble_crypto::Error, std::io::Error, serde_json::Error);
+
+impl From<RoomError> for Fail {
+    fn from(e: RoomError) -> Self {
+        if matches!(e, RoomError::Store(StoreError::Broken)) { Self::Broken } else { Self::Said(e.to_string()) }
+    }
+}
 
 impl From<StoreError> for Fail {
     fn from(e: StoreError) -> Self {
-        if matches!(e, StoreError::Old) { Self::Old } else { Self::Said(e.to_string()) }
+        match e {
+            StoreError::Old => Self::Old,
+            StoreError::WrongKey => Self::Key,
+            StoreError::Broken => Self::Broken,
+            e => Self::Said(e.to_string()),
+        }
     }
 }
 
@@ -145,11 +165,26 @@ impl Default for Helping {
     }
 }
 
+/// Makes sure that a file which was deleted or got another name stays that way if the power goes. Windows does that itself.
+pub fn settle(dir: &std::path::Path) {
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::warn!("the folder can't be written to the disk: {e}");
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Stores a new key for the database in place of the one before, and returns the one that is stored afterwards.
+pub type NewKey = Arc<dyn Fn() -> Option<[u8; 32]> + Send + Sync>;
+
 pub struct Config {
     /// Where everything is kept.
     pub dir: PathBuf,
     /// The key of the database, which the system's password store holds.
     pub key: [u8; 32],
+    /// Asked for once this device was signed out and nothing is left in the database.
+    pub new_key: Option<NewKey>,
     pub machine: Machine,
     /// Where the folders of bots are.
     pub bots: PathBuf,
@@ -189,8 +224,14 @@ impl Core {
         // that one is needed, that is over.
         let _ = std::thread::Builder::new().name("random".into()).spawn(|| _ = warble_crypto::random::<1>());
         std::fs::create_dir_all(files::folder(&c.dir))?;
-        files::clear_halves(&c.dir);
+        node::clear_old(&c.dir);
         let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
+        store.check()?;
+        let noted = c.dir.join(node::BROKEN);
+        if noted.exists() {
+            store.check_all()?;
+            std::fs::remove_file(noted)?;
+        }
         if let Err(e) = store.give_back() {
             tracing::warn!("the database stays larger than it has to be: {e}");
         }

@@ -11,6 +11,8 @@ mod camera;
 pub mod end;
 mod files;
 mod game;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod hand;
 mod keys;
 mod lock;
 pub mod login;

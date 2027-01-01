@@ -91,6 +91,8 @@ struct Views {
 #[derive(Default)]
 struct Said {
     look: Option<Hash>,
+    /// The chat that is open, looked at or not.
+    open: Id,
     drafts: HashMap<Id, (String, Option<Id>)>,
     voice: Option<Place>,
     call: Option<Id>,
