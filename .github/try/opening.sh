@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) The Warble Contributors
 
-# What a Mac says when someone opens the download: `opening.sh <disk image> <folder>`. It may be one that Warble isn't for.
+# What a Mac says when someone opens the download: `opening.sh <disk image> <folder> <hands>`. It may be one that Warble isn't for.
 set -uo pipefail
 out=$2
 mkdir -p "$out" "$HOME/Downloads"
@@ -32,6 +32,32 @@ echo "open ended with $?"
 sleep 12
 screencapture -x "$out/2-app.png"
 pgrep -fl "$(basename "$new")/Contents/MacOS"
+echo "== the way that the download page describes"
+hands() { python3 - "$3" "$1" "$2" <<'END'
+import json, subprocess, sys
+print(subprocess.run([sys.argv[1]], input=json.dumps({"do": sys.argv[2], **json.loads(sys.argv[3])}), capture_output=True, text=True).stdout.strip())
+END
+}
+press() {
+    for p in $(pgrep -x "$1"); do hands press "{\"pid\": $p, \"name\": \"$2\"}" "$hands"; done
+}
+hands=$3
+# The window that says it wasn't opened belongs to one of these. Its words are in the picture too.
+for who in CoreServicesUIAgent syspolicyd UserNotificationCenter; do
+    for p in $(pgrep -x "$who"); do echo "$who: $(hands tree "{\"pid\": $p}" "$hands")"; done
+done
+press CoreServicesUIAgent Done
+open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Security"
+sleep 8
+for p in $(pgrep -x "System Settings"); do hands tree "{\"pid\": $p}" "$hands"; done
+screencapture -x "$out/2-settings.png"
+press "System Settings" "Open Anyway"
+sleep 4
+screencapture -x "$out/2-really.png"
+press CoreServicesUIAgent "Open Anyway"
+sleep 4
+screencapture -x "$out/2-password.png"
+pkill -x "System Settings"
 echo "== allowed by hand, so without the mark"
 xattr -dr com.apple.quarantine "$new"
 open "$new"
