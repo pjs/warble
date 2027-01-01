@@ -440,6 +440,12 @@ impl Call {
         self.gone.contains(device)
     }
 
+    /// Whether a device said goodbye lately and hasn't come back, in the call or not.
+    pub fn has_left(&self, device: &Hash) -> bool {
+        let here = self.asks.get(device).map(|a| a.time).max(self.said.get(device).copied());
+        self.is_leaving(device) || self.left.get(device).is_some_and(|(t, _)| here.is_none_or(|h| h <= *t))
+    }
+
     /// Whether a device was let in just now and doesn't have the keys yet.
     pub fn is_coming(&self, device: &Hash) -> bool {
         self.comes.contains_key(device)
@@ -673,7 +679,10 @@ impl Call {
                     if self.group.as_ref().is_some_and(|g| was == Some(g.epoch()) && epoch != g.epoch()) {
                         self.ahead.insert(by);
                     }
-                    let now = self.group.as_ref().is_some_and(|g| count > g.count() || epoch == g.epoch());
+                    // Someone who is further on has these keys too if they were with this device before. Otherwise they
+                    // may come from other keys with the same number.
+                    let further = |g: &Group| count > g.count() && was == Some(g.epoch());
+                    let now = self.group.as_ref().is_some_and(|g| epoch == g.epoch() || further(g));
                     if now && self.have.insert(by) && self.waits.is_none() {
                         self.out.push(CallOut::There);
                     }

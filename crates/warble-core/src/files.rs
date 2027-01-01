@@ -1157,20 +1157,24 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, over: &AtomicBool,
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[test]
     fn many_at_once_stay_in_order() {
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let slow = |n: u64| {
+            most.fetch_max(now.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(50 + n % 3 * 10));
+            now.fetch_sub(1, Ordering::Relaxed);
             if n == 50 { Err("no".into()) } else { Ok(n) }
         };
-        let start = Instant::now();
         let out = each((0..48).collect(), slow).ok().unwrap();
         assert!(out.into_iter().eq(0..48));
-        assert!(start.elapsed() < Duration::from_millis(48 * 50 / 2), "{:?}", start.elapsed());
+        assert!((2..=6).contains(&most.load(Ordering::Relaxed)), "{most:?} at once");
         assert!(each(vec![], slow).is_ok_and(|l| l.is_empty()));
-        let begun = std::sync::atomic::AtomicUsize::new(0);
+        let begun = AtomicUsize::new(0);
         let r = each((50..1000).collect(), |n| {
             begun.fetch_add(1, Ordering::Relaxed);
             slow(n)

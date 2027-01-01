@@ -91,6 +91,8 @@ pub struct Calls {
     /// Whose voices go between two because one of them doesn't have the call's keys yet, since when, and whether that has
     /// ended because it took too long.
     apart: HashMap<Hash, (Instant, bool)>,
+    /// When someone last had the keys of this device's call.
+    inside: HashMap<Hash, Instant>,
     /// Who has the keys of this device's call without saying that they are in it.
     unsaid: Unsaid,
     /// Who is ringing, in which chat, since when.
@@ -240,6 +242,7 @@ impl Node {
         let first = there.is_none();
         self.hub.enter(call.id);
         self.calls.apart.clear();
+        self.calls.inside.clear();
         self.calls.mine = Some(Mine {
             room,
             call,
@@ -361,6 +364,7 @@ impl Node {
         (m.met, m.first, m.old) = (true, false, false);
         self.hub.enter(best);
         self.calls.apart.clear();
+        self.calls.inside.clear();
         // Whoever is in the other one has to know that this device isn't any more.
         old.leave(cx);
         for o in old.take() {
@@ -914,8 +918,11 @@ impl Node {
         let mut out = self.voices_with_time(room);
         // For the call this device is in, only the keys say who is there, or that they are on the way.
         if let Some(m) = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.is_in()) {
+            // If two changed the keys at once, some may be without others for a moment whom they still hear.
+            let was_in =
+                |d: &Hash| self.calls.inside.get(d).is_some_and(|t| t.elapsed() < APART) && !m.call.has_left(d);
             let waits = |d: &Hash| {
-                self.calls.apart.get(d).is_some_and(|(_, over)| !over)
+                (self.calls.apart.get(d).is_some_and(|(_, over)| !over) || was_in(d))
                     && self.net.link(d).is_some_and(|l| !l.is_silent())
             };
             let comes = |d: &Hash, ago: i64| ago < 5000 || m.call.is_asking(d) || waits(d);
@@ -1258,6 +1265,9 @@ impl Node {
             None => return,
         };
         let Some(m) = &self.calls.mine else { return };
+        let now = Instant::now();
+        self.calls.inside.extend(m.call.who().iter().map(|d| (*d, now)));
+        self.calls.inside.retain(|d, _| !m.call.has_left(d));
         let Some(own) = self.my_voice(&m.room) else { return };
         let host = self.host_for(m);
         if host != self.calls.through {

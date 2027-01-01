@@ -40,6 +40,8 @@ struct World {
     wire: Vec<(i64, usize, usize, Hash, CallMsg)>,
     /// The key that each one speaks with, and all that they have had.
     speaks: Vec<Option<[u8; 32]>>,
+    /// The last key that each one got, which it may not speak with yet.
+    next: Vec<Option<[u8; 32]>>,
     knows: Vec<HashSet<[u8; 32]>>,
 }
 
@@ -86,6 +88,7 @@ impl World {
             bytes: 0,
             wire: vec![],
             speaks: vec![None; n],
+            next: vec![None; n],
             knows: vec![HashSet::new(); n],
         }
     }
@@ -152,6 +155,8 @@ impl World {
                 if let Some(mut c) = self.calls[to].take() {
                     if c.id == id {
                         c.receive(self.cx(to), &self.pcs[from].device, m).unwrap();
+                        // Another message right after this one may change them again.
+                        self.knows[to].extend(c.media().map(|m| *m.1.key));
                     }
                     self.calls[to] = Some(c);
                 }
@@ -164,11 +169,12 @@ impl World {
                 c.tick(self.cx(i)).unwrap();
                 for o in c.take() {
                     let key = c.media().map(|m| *m.1.key);
-                    if let (CallOut::Keys { .. }, Some(k)) = (&o, key) {
-                        self.knows[i].insert(k);
+                    if matches!(o, CallOut::Keys { .. }) {
+                        self.knows[i].extend(key);
+                        self.next[i] = key;
                     }
                     if matches!(o, CallOut::Speak | CallOut::Keys { wait: false, .. }) {
-                        self.speaks[i] = key;
+                        self.speaks[i] = self.next[i];
                     }
                     let (to, m) = match o {
                         CallOut::Send(to, m) => (to.map(|d| vec![d]), m),
@@ -194,6 +200,18 @@ impl World {
                     }
                 }
                 self.calls[i] = Some(c);
+            }
+            self.check_who_hears();
+        }
+    }
+
+    /// Nobody takes someone for having keys that they never had. They would hear nothing until they get others.
+    fn check_who_hears(&self) {
+        let calls = || self.calls.iter().enumerate().filter_map(|(i, c)| Some((i, c.as_ref()?)));
+        for (i, c) in calls() {
+            for (j, _) in calls().filter(|(j, x)| *j != i && x.id == c.id && c.hears(&self.pcs[*j].device)) {
+                let has = self.speaks[i].is_some_and(|k| self.knows[j].contains(&k));
+                assert!(has, "{i} speaks with keys that {j} never had, at {}", self.now);
             }
         }
     }
