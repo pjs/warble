@@ -2374,6 +2374,55 @@ fn nobody_who_was_removed_stops_a_room() {
     w.agree(&[0, 1]);
 }
 
+/// Changes that start from an old point make everyone work out the list again. Someone who sends many of them can't keep
+/// the others busy, or keep them from hearing of a removal and letting someone in.
+#[test]
+fn nobody_keeps_the_others_busy_with_changes() {
+    let mut w = World::room(&["Ana", "Ben", "Xen"]);
+    w.pcs.push(Pc::new("Cleo"));
+    let old = w.pcs[0].room.as_ref().unwrap().members().heads();
+    for _ in 0..150 {
+        w.act(0, Act::Formats(vec![1]));
+    }
+    w.run(5000);
+    w.agree(&[0, 1, 2]);
+    let (room, d) = (w.pcs[0].room.as_ref().unwrap().id, w.pcs[2].me.device);
+    let work = |w: &World| w.pcs[1].room.as_ref().unwrap().members().work();
+    // Each comes after the one before and another change of Ana's.
+    let all = w.pcs[0].room.as_ref().unwrap().members().missing(&old);
+    let (mut last, mut junk) = (old[0], vec![]);
+    for (i, c) in all.iter().take(140).enumerate() {
+        let (me, act) = (&w.pcs[2].me, Act::Formats(vec![1]));
+        let (after, time) = (vec![last, c.id()], w.now + i as i64);
+        let c =
+            Change { room, by: me.device, after, epoch: Hash::ZERO, time, ahead: 0, past: vec![], salt: random(), act };
+        junk.push(SignedChange::new(&me.key, c));
+        last = junk[i].id();
+    }
+    let start = work(&w);
+    let mut most = 0;
+    for (i, one) in junk.into_iter().enumerate() {
+        w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one]))).unwrap();
+        if i == 60 {
+            w.join(3, 0);
+            w.connect(1, 3);
+        }
+        w.run(20);
+        most = most.max(work(&w) - start);
+    }
+    // Without a limit it is more than 60,000.
+    assert!(most < 30_000, "went through {most} changes");
+    assert!(w.pcs[1].room.as_ref().unwrap().list().device(&w.pcs[3].me.device).is_some(), "Cleo is in");
+    w.remove(0, 2);
+    w.run(2000);
+    assert_eq!(w.role(1, 2), None, "Ben heard of it");
+    w.run(20_000);
+    w.agree(&[0, 1, 3]);
+    w.say(3, "hi");
+    w.run(2000);
+    assert!(w.texts(1).contains(&"hi".to_owned()));
+}
+
 /// Mallory, a plain member or someone who only waits, says that Ana's PC is Mallory's.
 #[test]
 fn nobody_takes_the_device_of_another() {

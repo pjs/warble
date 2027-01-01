@@ -463,6 +463,19 @@ const OUT_LAG: i64 = 20_000;
 /// So many of those who come before it hear at once that someone waits for the keys. Each of them makes the commit if
 /// nobody before them does, and in a big room, a request to everyone costs more than the commit.
 const FIRST: usize = 3;
+/// So many changes can be gone through in a millisecond to work out the list.
+const PER_MS: u64 = 50;
+/// Working out the list for more than this, in milliseconds, is a lot. So many times in a row are fine.
+const A_LOT: u64 = 5;
+const IN_A_ROW: u32 = 3;
+/// How much longer than that the next changes then wait, and how long at most.
+const REST_AFTER: u64 = 10;
+const LONGEST_REST: u64 = 1000;
+/// So many changes of one device are taken in at once then, so those of the others get through as well.
+const IN_TURN: usize = 16;
+/// So many of one device can wait, and so much else that it sent.
+const WAITING: usize = 2000;
+const WAITING_ELSE: usize = 64;
 /// How long to gather changes before making a commit.
 const GATHER: i64 = 200;
 /// How long a big room rests between two of them for each device beyond the first few.
@@ -756,6 +769,11 @@ pub struct Room {
     knew: RefCell<HashMap<(Hash, Hash), bool>>,
     /// The code that was worked out last, and what it stands for.
     code: RefCell<Option<(Hash, String)>>,
+    /// What waits while the list isn't worked out again, so that nobody can keep this device busy with changes: who sent
+    /// it, and what.
+    waiting: Vec<(Hash, Msg)>,
+    /// How often in a row working out the list was a lot, and until when it isn't done again.
+    worked: (u32, i64),
     /// So many of the stored changes come from another version.
     unread: usize,
     /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
@@ -995,6 +1013,8 @@ impl Room {
             far: HashMap::new(),
             knew: RefCell::default(),
             code: RefCell::default(),
+            waiting: vec![],
+            worked: (0, 0),
             unread: 0,
             rests: false,
             out: vec![],
@@ -2352,12 +2372,21 @@ impl Room {
     }
 
     fn on_msg(&mut self, cx: Cx, from: Hash, m: Msg) -> Result<()> {
-        match m {
-            Msg::Hello(h) => return self.on_hello(cx, from, h),
-            Msg::Changes(c) if self.members.may_bring(&from, &c) => {
-                return self.take_changes(cx, c, Some(from)).map(|_| ());
-            }
-            _ => {}
+        if let Msg::Hello(h) = m {
+            return self.on_hello(cx, from, h);
+        }
+        // Whoever isn't on the list may be once the changes that wait are in.
+        let busy = self.worked.1 > cx.tick || !self.waiting.is_empty();
+        if busy && (matches!(m, Msg::Changes(_)) || self.list().device(&from).is_none()) {
+            self.keep_waiting(cx, from, m);
+            return Ok(());
+        }
+        self.go_through(cx, from, m)
+    }
+
+    fn go_through(&mut self, cx: Cx, from: Hash, m: Msg) -> Result<()> {
+        if let Msg::Changes(c) = m {
+            return self.bring(cx, c, Some(from));
         }
         // Whoever isn't on the list gets no further than this, and nothing they send is read.
         if self.list().device(&from).is_none() {
@@ -2574,6 +2603,77 @@ impl Room {
         }
         let lacks = !unclear && self.fill_in(cx, from, all);
         if !lacks && !knows_more { self.on_agreed(cx, from) } else { Ok(()) }
+    }
+
+    /// Takes in what one other device brought, or several. If working out the list was a lot of work a few times in a row,
+    /// the next changes wait, and are then taken in together.
+    fn bring(&mut self, cx: Cx, list: Vec<SignedChange>, from: Option<Hash>) -> Result<()> {
+        let before = self.members.work();
+        // What someone brings who isn't on the list is tried out first, which takes as long.
+        let tried = if from.is_some_and(|d| self.list().device(&d).is_none()) { self.members.len() as u64 } else { 0 };
+        if from.is_none_or(|d| self.members.may_bring(&d, &list)) {
+            self.take_changes(cx, list, from)?;
+        }
+        let took = (self.members.work() - before + tried) / PER_MS;
+        // While nothing waited for some time, it starts over.
+        let times = if cx.tick - self.worked.1 > LONGEST_REST as i64 { 0 } else { self.worked.0 };
+        if took >= A_LOT {
+            let rest = if times >= IN_A_ROW { (REST_AFTER * took).min(LONGEST_REST) as i64 } else { 0 };
+            self.worked = (times.saturating_add(1), cx.tick + rest);
+        }
+        Ok(())
+    }
+
+    /// Keeps something for when the list is worked out again. What is too much is dropped, and asked for again later.
+    fn keep_waiting(&mut self, cx: Cx, from: Hash, m: Msg) {
+        let theirs = self.waiting.iter().filter(|(d, _)| *d == from);
+        let full = match &m {
+            Msg::Changes(c) => {
+                let many = |m: &Msg| if let Msg::Changes(c) = m { c.len() } else { 0 };
+                theirs.map(|(_, m)| many(m)).sum::<usize>() + c.len() > WAITING
+            }
+            _ => theirs.filter(|(_, m)| !matches!(m, Msg::Changes(_))).count() >= WAITING_ELSE,
+        };
+        if !full {
+            self.waiting.push((from, m));
+        } else if let Some(p) = self.peers.get_mut(&from) {
+            p.lacking.get_or_insert(cx.tick + 2000 + 3 * p.lag(cx.tick));
+        }
+    }
+
+    /// Goes on with what waited: some changes of each device, and what else there is to do once they are in.
+    fn go_through_waiting(&mut self, cx: Cx) -> Result<()> {
+        let (mut all, mut from, mut others) = (vec![], HashMap::new(), vec![]);
+        for (d, m) in std::mem::take(&mut self.waiting) {
+            match m {
+                Msg::Changes(mut c) if self.list().device(&d).is_some() => {
+                    let taken = from.entry(d).or_insert(0);
+                    let later = c.split_off(c.len().min(IN_TURN - *taken));
+                    *taken += c.len();
+                    all.extend(c);
+                    if !later.is_empty() {
+                        self.waiting.push((d, Msg::Changes(later)));
+                    }
+                }
+                m => others.push((d, m)),
+            }
+        }
+        if !all.is_empty() {
+            // If it came from several, everyone else lacks some of it.
+            let one = from.keys().next().copied().filter(|_| from.len() == 1);
+            self.bring(cx, all, one)?;
+        }
+        let mut brought = HashSet::new();
+        for (d, m) in others {
+            let here = self.list().device(&d).is_some();
+            let now = if matches!(m, Msg::Changes(_)) { brought.insert(d) } else { here || self.waiting.is_empty() };
+            if !now {
+                self.waiting.push((d, m));
+            } else if self.peers.contains_key(&d) {
+                self.go_through(cx, d, m)?;
+            }
+        }
+        Ok(())
     }
 
     /// Takes changes in, passes on the new ones, and goes on with whatever had to wait for them.
@@ -3113,6 +3213,9 @@ impl Room {
             // What this device asks for has another date from here on, so the others have to know.
             self.set = cx.now - now;
             self.hello(cx, None);
+        }
+        if !self.waiting.is_empty() && self.worked.1 <= now {
+            self.go_through_waiting(cx)?;
         }
         if self.hello_due.is_some_and(|t| t <= now) {
             self.hello_due = None;

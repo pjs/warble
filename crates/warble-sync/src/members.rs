@@ -664,6 +664,8 @@ pub struct Members {
     crossed: bool,
     /// The list as it was after some changes that were asked for last.
     base: Option<(Vec<Hash>, Arc<List>)>,
+    /// How many changes were gone through so far to work out lists.
+    work: u64,
 }
 
 /// The people and the device that a change was the first to name, to take them out again if it doesn't count.
@@ -705,6 +707,8 @@ struct Lost {
     closed: HashSet<Hash>,
     /// The changes that all of this relies on, and whether the owner made them. They have to count themselves.
     relied: HashMap<Hash, bool>,
+    /// How often all changes were gone through to find this out.
+    rounds: u64,
 }
 
 impl Lost {
@@ -1465,6 +1469,11 @@ impl Members {
         Ok(true)
     }
 
+    /// How many changes were gone through so far to work out lists. It says how much work they made without a clock.
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
     /// Takes in several, in any order, then works out the list again. Gives back the ones that were new.
     pub fn add_all(&mut self, list: Vec<SignedChange>) -> Vec<SignedChange> {
         let (mut new, early, refused) = self.take_in(list);
@@ -1928,6 +1937,7 @@ impl Members {
     /// Works out the list from all changes.
     fn settle(&mut self) {
         let (list, lost) = self.replay(None);
+        self.work += self.changes.len() as u64 * lost.rounds;
         self.crossed = lost.any();
         self.list = Arc::new(list);
         self.settled = true;
@@ -1941,7 +1951,9 @@ impl Members {
     /// The same, for several in a row that come after the same ones.
     fn list_after(&mut self, heads: &[Hash]) -> List {
         if self.base.as_ref().is_none_or(|(h, _)| h != heads) {
-            self.base = Some((heads.to_vec(), Arc::new(self.list_at(heads))));
+            let (list, lost) = self.replay(Some(&self.before(heads)));
+            self.work += self.changes.len() as u64 * lost.rounds;
+            self.base = Some((heads.to_vec(), Arc::new(list)));
         }
         self.base.as_ref().map(|(_, l)| (**l).clone()).unwrap_or_default()
     }
@@ -1956,7 +1968,8 @@ impl Members {
     fn replay(&self, only: Option<&HashSet<Hash>>) -> (List, Lost) {
         let mut void = HashSet::new();
         loop {
-            let lost = self.lost(only, &void);
+            let mut lost = self.lost(only, &void);
+            lost.rounds = void.len() as u64 + 1;
             let (list, wrong) = self.run(only, &lost);
             match wrong {
                 Some(h) if void.insert(h) => {}
