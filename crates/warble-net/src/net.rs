@@ -248,7 +248,7 @@ const AT_ONCE: usize = 8192;
 /// else would have to queue behind it, voices as well.
 #[derive(Default)]
 struct Pace {
-    on: AtomicBool,
+    on: Arc<AtomicBool>,
     line: Mutex<Line>,
     sounds: Mutex<Sounds>,
     /// Whose it is.
@@ -747,12 +747,20 @@ impl Link {
 
     /// Sends a small message that doesn't wait for any other. These arrive in order among themselves, as with the next two.
     pub fn send_first(&self, b: Vec<u8>) {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_silent(&self.0.own, &self.0.device) {
+            return;
+        }
         let _ = if self.0.is_old { &self.0.out } else { &self.0.first }.send(b);
     }
 
     /// Sends what comes once more in its place among the others, ahead of them. A version 1 only gets it there. What is
     /// big goes with the keys, or it would hold up the voices of a call.
     pub fn send_ahead(&self, b: Vec<u8>) {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_silent(&self.0.own, &self.0.device) {
+            return;
+        }
         if !self.0.is_old {
             let _ = if b.len() <= AT_ONCE { &self.0.first } else { &self.0.keys }.send(b);
         }
@@ -1267,7 +1275,7 @@ impl Net {
             watchful: AtomicBool::new(false),
             closer: Notify::new(),
             born: Instant::now(),
-            pace: Arc::default(),
+            pace,
             router: Mutex::default(),
             address: *secret.public().as_bytes(),
             secret: o.address,
@@ -2297,6 +2305,7 @@ impl Net {
             is_old,
             big,
             pace: self.0.pace.clone(),
+            files: Arc::default(),
             came: Mutex::default(),
             began: Instant::now(),
             lately: Mutex::new(Lately::new()),
@@ -2331,6 +2340,8 @@ impl Net {
             let _ = self.0.events.send(Event::Down(peer.device, false)).await;
         }
         let _ = self.0.events.send(Event::Up(link.clone())).await;
+        #[cfg(feature = "pretend")]
+        self.0.pace.own.get_or_init(|| link.0.own);
         tokio::spawn(write(send, queue, link.0.conn.clone(), self.0.pace.clone(), link.0.wrote.clone()));
         for (queue, priority, rank) in
             [(first_queue, FIRST, None), (keys_queue, KEYS, Some(Rank::Keys)), (big_queue, BIG, Some(Rank::Big))]
@@ -2467,6 +2478,11 @@ impl Net {
                     return;
                 }
                 let mut news = link.look(me.watchful.load(Ordering::Relaxed), looks);
+                #[cfg(feature = "pretend")]
+                if crate::pretend::is_silent(&me.device, &device) {
+                    link.lately().quiet = DEAD;
+                    news = true;
+                }
                 let new = way(&conn);
                 {
                     let mut w = link.0.way.lock().expect("nobody panics here");

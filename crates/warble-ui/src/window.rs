@@ -3140,6 +3140,11 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 self.refresh();
             }
             WindowEvent::Focused(on) => {
+                // X11 says so for a moment to a window under the mouse while it is put away, and never takes it back.
+                #[cfg(all(unix, not(target_os = "macos")))]
+                if on && p.window.is_minimized() == Some(true) {
+                    return;
+                }
                 p.focused = on;
                 if on {
                     self.program.seen(&name, true);

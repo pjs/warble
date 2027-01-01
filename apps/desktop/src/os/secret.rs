@@ -32,7 +32,7 @@ fn is_old(dir: &Path) -> bool {
 }
 
 /// A test, or a computer without a keyring, keeps it in a file that only this user can read.
-fn is_in_file(dir: &Path) -> bool {
+pub fn is_in_file(dir: &Path) -> bool {
     std::env::var_os("WARBLE_DIR").is_some() || dir.join(FILE).exists()
 }
 

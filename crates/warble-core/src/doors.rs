@@ -2138,7 +2138,9 @@ impl Node {
     }
 
     /// A device that was linked from this one and is taken off now still has the secret of this one's address. It opens no
-    /// room, but shows where friends look for this device, so it has to change.
+    /// room, but shows where friends look for this device, so it has to change. Before that, another device of this person
+    /// has to have heard of it. That one may have been told to take off this one meanwhile, and then it wouldn't let a
+    /// stranger tell it better.
     pub fn leave_old_address(&mut self) -> Res {
         let own = self.places.get(&self.account.own).map(|p| &p.room);
         let others: Vec<&Hash> =
@@ -2426,7 +2428,7 @@ impl Node {
         }
     }
 
-    fn device_came(&mut self, card: Signed<DeviceCard>, here: Here, name: &str) -> Res {
+    fn device_came(&mut self, card: Signed<DeviceCard>, here: Here, name: &str, code: &[u8; 32]) -> Res {
         if !check_device(&self.me.person, &card) {
             return Err("it doesn't check out".into());
         }
@@ -2696,7 +2698,7 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
         return r.map(|_| ());
     }
     let (digits, key) = pair_up(&mut t, secret).await?;
-    let from = jobs.ask(Node::wait_digits).await??;
+    let from = jobs.ask(move |n| n.wait_digits(&secret)).await??;
     let typed = tokio::select! {
         () = t.gone() => None,
         d = tokio::time::timeout(Duration::from_millis(CODE as u64), from) => d.ok().and_then(Result::ok),

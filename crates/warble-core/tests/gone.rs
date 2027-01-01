@@ -95,8 +95,8 @@ fn nobody_is_reached_over_a_silent_line() {
     alice.until("they are together", |p| talks(p, room, b).is_some() && linked(p));
     std::thread::sleep(Duration::from_secs(2));
     set_silent(device(&alice), device(&bob), true);
-    alice.until("he is out of the list", |p| talks(p, room, b).is_none());
-    assert!(!linked(&alice));
+    // She reaches nobody in the call any more, so it may be her own line. He stays in the list as someone who is lost.
+    alice.until("he is lost", |p| talks(p, room, b).is_some_and(|t| t.quiet) && !linked(p));
 }
 
 /// One member passes a large call on for the others, and their computer goes off. The others hear each other again after
@@ -228,7 +228,7 @@ fn close_halfway(sender: bool) {
     let path = dir.join("film.bin");
     std::fs::write(&path, &data).unwrap();
     let a = Attach { path, name: "film.bin".into(), kind: FileKind::Other };
-    alice.send(Cmd::Say { chat: room, text: "big".into(), re: None, files: vec![a] });
+    alice.send(Cmd::Say { chat: room, text: "big".into(), re: None, files: vec![a], post: 0 });
     let have = |p: &Pc| Some(p.chats.get(&room)?.msgs.iter().find(|m| m.text == "big")?.files[0].1);
     bob.until("she has it", |p| have(p) == Some(Have::There));
     let file = bob.msg(room, "big").unwrap().files[0].0.id;

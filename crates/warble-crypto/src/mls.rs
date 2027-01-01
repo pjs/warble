@@ -20,8 +20,8 @@ use openmls::prelude::{
     Extensions, GroupContext, GroupId, KeyPackage, LeafNodeIndex, LeafNodeLifetimePolicy, LeafNodeParameters, Lifetime,
     Member, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn,
     PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, Proposal, ProposalOrRefType, ProtocolMessage,
-    ProtocolVersion, RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedCommit, StagedWelcome,
-    UnknownExtension, WireFormatPolicy,
+    ProtocolVersion, RatchetTreeIn, RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedCommit,
+    StagedWelcome, UnknownExtension, WireFormatPolicy,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
@@ -387,9 +387,13 @@ impl Group {
         let MlsMessageBodyIn::Welcome(w) = m.extract() else { return Err(Error::Damaged) };
         let mut b = StagedWelcome::build_from_welcome(&provider, &config, w)
             .map_err(failed)?
-            .leaf_node_lifetime_policy(ANY_TIME)
-            .build()
-            .map_err(failed)?;
+            .leaf_node_lifetime_policy(ANY_TIME);
+        if let Some(t) = tree {
+            let all = t.iter().flat_map(|n| if n.is_empty() { &[0][..] } else { n }).copied().collect::<Vec<u8>>();
+            let all = VLBytes::new(all).tls_serialize_detached().map_err(failed)?;
+            b = b.with_ratchet_tree(RatchetTreeIn::tls_deserialize_exact(all).map_err(|_| Error::Damaged)?);
+        }
+        let staged = b.build().map_err(failed)?;
         if staged.group_context().ciphersuite() != SUITE {
             return Err(Error::Refused("another cipher suite"));
         }

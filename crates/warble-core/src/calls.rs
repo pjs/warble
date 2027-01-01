@@ -32,6 +32,8 @@ const STALE: Duration = Duration::from_secs(65);
 const MOMENT: Duration = Duration::from_secs(3);
 /// Whoever comes into voice tells it once more when they are inside. After this long they aren't on the way any more.
 const ON_THE_WAY: Duration = Duration::from_secs(15);
+/// How long it may take, in milliseconds, until someone who calls back at the same moment has come into the same call.
+const CROSSED: i64 = 8000;
 /// Someone without the call's keys is heard for this long. By then they have them, or something is wrong.
 const APART: Duration = Duration::from_secs(60);
 
@@ -1672,9 +1674,7 @@ impl Node {
             self.calls.news.remove(&room);
             self.beat_in(&room, true);
         }
-        if self.calls.beats.is_multiple_of(5) {
-            self.open_titles();
-        }
+        self.open_titles();
         // Once a second it is looked at anyway, because someone may have fallen silent.
         if std::mem::take(&mut self.calls.news_of_others) || self.is_second() {
             self.go_to_best()?;

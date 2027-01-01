@@ -12,7 +12,7 @@ use warble_core::{Cmd as Do, Reader, bots};
 use warble_media::{Opener, STILL, What};
 use warble_sync::log::{FileKind, FileRef, Given};
 use warble_sync::members::Role as CoreRole;
-use warble_ui::{Ask, Cx};
+use warble_ui::Ask;
 
 use super::ids::hex;
 use super::pictures::{Key, Pictures, Plain, Sealed, Size, shown};

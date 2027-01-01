@@ -546,7 +546,7 @@ impl Live {
             for x in todo {
                 self.last = x.can_wait().then(|| x.clone());
                 self.last_at = a.now;
-                self.act(a, c, x);
+                self.act(a, x);
             }
             for x in std::mem::take(&mut a.choose) {
                 self.choose(a, x);
@@ -568,6 +568,12 @@ impl Live {
         {
             a.join(&room, &side);
             changed = true;
+        }
+        let viewed = view::dialogs::looked_at(a);
+        let sharper = self.pictures.sharpen(a.fine);
+        if std::mem::take(&mut a.nearer) || sharper || viewed != self.viewed {
+            self.viewed = viewed;
+            changed |= self.open_pictures(a);
         }
         a.forget_codes();
         // The answer that the lock is shut comes at once, or never.
@@ -620,7 +626,7 @@ impl Live {
             self.each_minute(a);
             // While someone uses Warble, it could hold up a picture.
             if cfg!(target_os = "linux") && a.call.is_none() && (a.hidden || !self.in_front()) {
-                let _ = std::thread::Builder::new().name("spare".into()).spawn(warble_core::spare::give_back);
+                let _ = std::thread::Builder::new().name("spare".into()).spawn(warble_core::free::give_back);
             }
             changed = true;
         }

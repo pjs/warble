@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 toml = "1.1"
 tracing = { version = "0.1", features = ["log"] }
 unicode-normalization = "0.1"
+unicode-segmentation = "1"
 warble-crypto = { path = "../warble-crypto" }
 warble-net = { path = "../warble-net" }
 warble-sync = { path = "../warble-sync" }

@@ -281,7 +281,7 @@ pub struct Node {
     /// When this person came back to Warble. What was said before that and only comes now is new to them.
     pub here_since: i64,
     /// How far this person has read where their other devices don't know it yet, and when to tell them.
-    pub to_mark: BTreeMap<Hash, (Moment, Instant)>,
+    pub to_mark: BTreeMap<Hash, (crate::own::ReadMark, Instant)>,
     /// When their other devices were told last.
     pub marked: Option<Instant>,
     /// Notes of this person that newer ones have replaced.
@@ -411,8 +411,8 @@ async fn serve(
     if let Ok(Some(link)) = store.get("invited") {
         let _ = out.send(Event::Invited(link));
     }
-    let mut signed_in = false;
-    let db = mark_of(&c.dir);
+    let (mut signed_in, mut key) = (false, zeroize::Zeroizing::new(c.key));
+    let mut db = mark_of(&c.dir);
     loop {
         match Account::load(&store) {
             Ok(Some(_)) => {}
@@ -480,7 +480,10 @@ async fn serve(
                     if let Err(e) = store.clear(stays) {
                         warn!("something may be left of who was signed in here: {e}");
                     }
-                    if let Some(new) = &c.new_key {
+                    // If the folder was replaced meanwhile, the database in it is someone else's.
+                    if let Some(new) = &c.new_key
+                        && mark_of(&c.dir) == db
+                    {
                         store = match anew(&c.dir, store, &mut key, new).await {
                             Ok(s) => s,
                             Err(e) => {
@@ -489,6 +492,7 @@ async fn serve(
                                 break;
                             }
                         };
+                        db = mark_of(&c.dir);
                     }
                 }
                 if over {
@@ -504,10 +508,32 @@ async fn serve(
     }
 }
 
+/// One step of the clock, and how many it takes at once while there is no call.
+const STEP: Duration = Duration::from_millis(50);
+const CALM: u32 = 4;
+
+/// Tells a file from another one with the same name.
+#[cfg(unix)]
+type FileMark = (u64, u64);
+#[cfg(not(unix))]
+type FileMark = ();
+
+fn mark_of(dir: &Path) -> Option<FileMark> {
+    let m = std::fs::metadata(dir.join("warble.db")).ok()?;
+    #[cfg(unix)]
+    return Some((std::os::unix::fs::MetadataExt::dev(&m), std::os::unix::fs::MetadataExt::ino(&m)));
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        Some(())
+    }
+}
+
 /// Begins a new database with a new key for a device that was signed out. Something of the old one may still be on the
 /// disk or in a backup, and with this nothing opens that any more.
 async fn anew(dir: &Path, old: Store, key: &mut [u8; 32], new: &crate::NewKey) -> Res<Store> {
     let (port, turns) = (old.get::<u16>("port")?, old.get::<Found>(TURNS).ok().flatten());
+    let cleared = old.get::<bool>(CLEARED)?;
     drop(old);
     // Another name first: if that doesn't work, nothing was touched, and the old one goes on.
     match std::fs::rename(dir.join("warble.db"), dir.join(GOING)) {
@@ -527,6 +553,10 @@ async fn anew(dir: &Path, old: Store, key: &mut [u8; 32], new: &crate::NewKey) -
     }
     if let Some(f) = turns {
         store.set(TURNS, &f)?;
+    }
+    // The files next to it are still to go.
+    if let Some(c) = cleared {
+        store.set(CLEARED, &c)?;
     }
     Ok(store)
 }
@@ -783,6 +813,10 @@ impl Node {
             n.tell(Event::CantOpen(closed));
         }
         n.load_keeps()?;
+        n.status_told = n.status().map(|s| s.0).unwrap_or_default();
+        for who in n.keeps.all("hush/").filter_map(|(w, _)| crate::own::hash(w)) {
+            n.hub.hush(&who, true);
+        }
         n.load_marks()?;
         n.load_reading()?;
         n.turn_after_all()?;
@@ -934,7 +968,8 @@ impl Node {
             Err(e) if over => debug!("left undone: {e}"),
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
             Err(Fail::Version) => tracing::warn!("they use another version"),
-            Err(e @ (Fail::Old | Fail::Newer | Fail::Unread(..) | Fail::Said(_))) => {
+            Err(Fail::Broken) => self.is_broken(),
+            Err(e @ (Fail::Old | Fail::Newer | Fail::Key | Fail::Unread(..) | Fail::Gone(_) | Fail::Said(_))) => {
                 debug!("refused: {e}");
                 self.refused.push_back(e.to_string());
             }
@@ -1728,6 +1763,9 @@ impl Node {
         self.calls_tick()?;
         self.read_on()?;
         self.count_on()?;
+        if self.spots.due {
+            self.spots_tick()?;
+        }
         if !self.ticks.is_multiple_of(CALM.into()) {
             return Ok(());
         }

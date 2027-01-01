@@ -535,7 +535,7 @@ pub fn free_space(dir: &Path) -> u64 {
     fs4::available_space(dir).unwrap_or(0)
 }
 
-/// Whether so little is free that not even the database can be opened.
+/// Whether so little is free that not even the database can be opened. A file system without a size can't tell.
 pub fn is_full(dir: &Path) -> bool {
-    fs4::available_space(dir).is_ok_and(|n| n < 8 << 20)
+    fs4::available_space(dir).is_ok_and(|n| n < 8 << 20) && fs4::total_space(dir).is_ok_and(|n| n > 0)
 }

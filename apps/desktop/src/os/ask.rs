@@ -72,18 +72,6 @@ mod sys {
         kCFUserNotificationCautionAlertLevel, kCFUserNotificationDefaultButtonTitleKey,
         kCFUserNotificationDefaultResponse, kCFUserNotificationStopAlertLevel,
     };
-    let icon = image::load_from_memory(super::ICON).ok().map(|i| i.to_rgba8());
-    let about = About { id: super::APP_ID, name: super::SCHEME, icon };
-    let one = Asking { text, question, dark, begun: false, answer: None };
-    match warble_ui::window::run(crate::sheet(), about, warble_ui::window::Ahead::start(), |_| one) {
-        Ok(a) if a.answer == Some(true) => YES,
-        Ok(_) => NO,
-        Err(e) => {
-            log::warn!("no window can be drawn: {e}");
-            1
-        }
-    }
-}
 
     use super::{NO, YES, no, when_alone};
 
@@ -160,7 +148,7 @@ mod sys {
         let about = About { id: os::APP_ID, name: os::SCHEME, icon };
         let one = Asking { text, question, dark, begun: false, answer: None };
         when_alone(std::io::stdin(), || std::process::exit(NO));
-        match warble_ui::window::run(crate::sheet(), about, |_| one) {
+        match warble_ui::window::run(crate::sheet(), about, warble_ui::window::Ahead::start(), |_| one) {
             Ok(a) if a.answer == Some(true) => YES,
             Ok(_) => NO,
             Err(e) => {

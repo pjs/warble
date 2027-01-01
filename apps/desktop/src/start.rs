@@ -476,7 +476,7 @@ fn key(dir: &Path, args: &[String]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         }
         Err(Fail::Lost) => {
             log::error!("the key of the database is gone");
-            if !agrees(&t!(
+            let why = t!(
                 "The key to Warble’s data on this computer is gone, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
             );
             if lost(dir, &old_place(dir, LOST), &why) { os::secret::key(dir).ok() } else { None }
@@ -486,7 +486,7 @@ fn key(dir: &Path, args: &[String]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
 
 /// Puts everything aside that nothing can open any more, if the person agrees. Nothing is deleted.
 fn lost(dir: &Path, to: &Path, why: &str) -> bool {
-    if !fresh(why) {
+    if !agrees(why) {
         return false;
     }
     let done = put_aside(dir, to);

@@ -21,17 +21,28 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::RttEstimator;
 use noq::congestion::{Bbr3Config, Controller, ControllerFactory, ControllerMetrics, CubicConfig};
 
-/// How long something may wait on the line.
-const QUEUE: Duration = Duration::from_millis(120);
-/// This many bytes may always be on their way, and at least what a voice needs each second.
+/// This much may always be on its way, or nobody would notice when a line gets better.
 const LEAST: u64 = 4 * 1200;
-const VOICE: f64 = 16_000.0;
-/// How long the shortest time that an answer took counts. The way to the other side may have changed since.
-const FRESH: Duration = Duration::from_secs(60);
-/// When it is someone else who fills the line, slowing down doesn't help. Then it isn't tried again for this long.
-const VAIN: Duration = Duration::from_secs(10);
-/// After this long with the least there is, it tries whether more makes things any later.
-const LONG: Duration = Duration::from_secs(20);
+/// A few packets.
+const FEW: u64 = 3 * 1200;
+/// This much may always go out, in bytes each second. It is enough for a voice, which holding back wouldn't bring any sooner.
+const VOICE: u64 = 12_000;
+/// How long something may wait on the line.
+const QUEUE: Duration = Duration::from_millis(25);
+/// How much longer it may be on a line where packets take now longer and now shorter by themselves.
+const QUEUE_MORE: Duration = Duration::from_millis(60);
+/// How long the shortest time that an answer took counts, at least. Ways change, and then a short one is no measure.
+const FRESH: Duration = Duration::from_secs(10);
+/// After this long without more to send than the line takes, nobody knows any more how much it takes.
+const REST: Duration = Duration::from_secs(1);
+/// How long the line is shared in the usual way until holding back is tried again.
+const SHARED: Duration = Duration::from_secs(20);
+/// A line that takes less than this, in bytes each second, needs a good while to get rid of a queue of this device's own.
+const SLOW: u64 = 50_000;
+/// So many looks in a row have to show a long queue before it must be someone else's.
+const ROUNDS: u32 = 3;
+/// A line that loses a smaller part than this isn't full, only bad.
+const LOST: f32 = 0.03;
 
 /// When a line is dead, soon as much is on its way as may be, and then nothing more goes out, not even the word that
 /// something came. The library itself only tries after longer and longer breaks. So when nothing was confirmed or sent for
@@ -209,27 +220,34 @@ impl Line {
             self.most = rate.filter(|_| keeps).map(|r| fills(r, best + queue).max(floor(least)));
             return;
         }
-        let had = self.window();
-        // It goes no further down than this, which is more when answers take long.
-        let floor = LEAST.max((VOICE * least.as_secs_f64()) as u64);
-        match self.more {
-            // What was sent first didn't have to wait behind the rest yet, and the round after that still has some of it.
-            Some((w, n)) if n < 2 => {
-                self.more = Some((w, n + 1));
+        let Some(rate) = rate else { return };
+        let (at_first, looks) = (self.held.0.max(rate), self.held.1);
+        // Once it holds back, less arrives because less is sent. So only the first round trip says what the line takes.
+        if looks <= ROUNDS {
+            self.takes = rate;
+        }
+        let rate = self.takes;
+        self.held = (at_first, looks + 1);
+        self.worst = if looks == 0 { waits } else { self.worst.max(waits) };
+        if looks == 0 || least < self.vain.1 * 9 / 10 || least > self.vain.1 * 3 / 2 {
+            self.vain = (now, least);
+        }
+        if let Some(had) = self.most.filter(|_| looks >= ROUNDS && full) {
+            // What this has on its way itself doesn't take that long, so the rest of the queue isn't its own.
+            let (own, slow) = (time(had, at_first).max(best), at_first <= SLOW);
+            let still = now.saturating_duration_since(self.vain.0);
+            // A queue of its own, on a line that has just become slow, gets a lot shorter meanwhile.
+            let others = !slow && still > least * 2 && waits * 2 > self.worst;
+            if others && least > own * 2 + queue && !self.in_call() {
+                self.share(now, (amount(at_first, least) / 2).max(had));
                 return;
             }
-            // Twice as much changes nothing, so it is someone else who fills the line.
-            Some((w, _)) if waits < w * 3 / 2 => {
-                (self.most, self.tried, self.low, self.more, self.rest) = (None, None, None, None, now + VAIN);
-                return;
-            }
-            Some(_) => (self.low, self.more) = (None, None),
-            None if had > floor + floor / 4 => self.low = None,
-            None => {
-                let low = *self.low.get_or_insert(now);
-                if all_used && now.saturating_duration_since(low) > LONG {
-                    (self.most, self.more, self.cut) = (Some(2 * had), Some((waits, 0)), now);
-                    return;
+            // On a slow line that only shows after a while. If this got no more of it the last time, then that is all the
+            // line takes, and the queue is its own.
+            let vain = still > REST + least * 4 && rate > self.gave * 3 / 2;
+            if slow && vain || others && least > own + queue {
+                if slow {
+                    self.gave = rate;
                 }
                 // The way got longer, or someone else will always be in front.
                 (self.short, self.turn, self.held) = ([Some(least), None], now, (0, 0));
@@ -237,15 +255,7 @@ impl Line {
                 return;
             }
         }
-        let (at_first, waited) = self.tried.map_or((had, waits), |(h, w)| (h, w.max(waits)));
-        self.tried = Some((at_first, waited));
-        if had <= at_first / 4 && waits > waited * 2 / 3 {
-            (self.most, self.tried, self.rest) = (None, None, now + VAIN);
-            return;
-        }
-        let share = (best + QUEUE / 2).as_secs_f64() / least.as_secs_f64();
-        self.most = Some(((had as f64 * share.max(0.5)) as u64).max(floor));
-        self.cut = now;
+        self.hold(now, fills(rate, best + queue / 2).max(floor(least)));
     }
 
     /// Lets only this much be on its way.

@@ -3378,6 +3378,10 @@ fn an_old_package_adds_nobody() {
         let package = warble_crypto::mls::Ticket::new(&me.member).unwrap().package().to_vec();
         let what = room::Package { room: id, device: me.device, time: w.now - age, package };
         let (d, package) = (me.device, Signed::new(&me.key, Use::Package, what));
+        // Whoever says that they have the keys gets no others.
+        let heads = w.pcs[0].room.as_ref().unwrap().members().heads();
+        let h = room::Hello { heads, time: w.now, ..Default::default() };
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Hello(h))).unwrap();
         w.with(0, |r, cx| r.receive(cx, d, Msg::Package(Box::new(package)))).unwrap();
         w.run(15_000);
         let after = w.pcs[0].room.as_ref().unwrap().epoch();
@@ -3971,19 +3975,6 @@ fn nobody_keeps_the_others_from_being_asked() {
     assert!(w.texts(away).contains(&"while away".into()));
 }
 
-/// Also what is dated ahead and doesn't show yet.
-fn all_texts(w: &World, i: usize) -> Vec<String> {
-    let p = &w.pcs[i];
-    let who: Vec<Hash> = w.pcs.iter().map(|p| p.me.device).collect();
-    let all = p.store.said_by(p.room.as_ref().unwrap().n, &who, 0, i64::MAX).unwrap();
-    all.into_iter()
-        .filter_map(|o| match o.what {
-            Some(What::Say { text, .. }) => Some(text),
-            _ => None,
-        })
-        .collect()
-}
-
 fn put_back(w: &mut World, i: usize, copy: Store) {
     let (n, id) = w.pcs[i].room.as_ref().map(|r| (r.n, r.id)).unwrap();
     let p = &mut w.pcs[i];
@@ -4104,9 +4095,7 @@ fn a_removal_names_every_key_that_was_given_up() {
     w.run(2000);
     for i in [0, 2] {
         let list = w.pcs[i].room.as_ref().unwrap().list();
-        for c in &old {
-            assert_eq!(list.last[&c.what.id()].0, 1);
-        }
+        assert_eq!(old.each_ref().map(|c| list.last[&c.what.id()].0), [1, 0]);
     }
 }
 

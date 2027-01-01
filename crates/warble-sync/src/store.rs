@@ -352,10 +352,6 @@ impl Store {
             db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
             return Err(e);
         }
-        if version > VERSION {
-            db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
-            return Err(StoreError::Newer);
-        }
         db.pragma_update(None, "journal_mode", "WAL")?;
         // Each message is on disk before it is sent, so a crash never loses a place in the chain.
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -1351,15 +1347,6 @@ impl Store {
             self.change(room, 0);
         }
         Ok(n)
-    }
-
-    /// Marks everything up to a moment as seen.
-    pub fn set_seen_until(&self, room: i64, at: Moment) -> Result<usize> {
-        let mut q = self.db.prepare_cached(
-            "UPDATE op INDEXED BY op_unseen SET seen = 1
-             WHERE room = ?1 AND kind = 1 AND seen = 0 AND ms <= ?2 AND (ms < ?2 OR tick <= ?3)",
-        )?;
-        Ok(q.execute(params![room, now])?)
     }
 
     /// The messages nobody has seen here, also those that don't show yet.

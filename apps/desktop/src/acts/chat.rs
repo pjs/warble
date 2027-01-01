@@ -11,7 +11,7 @@ use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Search};
 use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Unsent, Wait};
 use crate::view::bots::{self, fill, said};
-use crate::view::chat::{Offer, names_in, offer, opens};
+use crate::view::chat::{Offer, offer, opens};
 use crate::{emoji, format, t, when};
 
 /// The files in a message that can be saved.

@@ -2125,6 +2125,11 @@ mod tests {
         };
         let names = [me, bad, friend, Hash([7; 48])].map(|h| tag(&h));
         let link = a.link(&me).unwrap();
+        let take = |from, about: Vec<u8>, r| {
+            let a = unpack_open::<About>(&about).ok();
+            let from = if a.is_some_and(|a| a.by == names[2]) { friend } else { from };
+            hub.clone().stream(b.clone(), from, about, r);
+        };
         for n in 0..10_000u32 {
             // What is inside: a kind, a level, and then any numbers, often the highest or none.
             let mut inside = vec![roll(6) as u8, roll(5) as u8];
@@ -2159,10 +2164,19 @@ mod tests {
                 let a = About { call: tag(&call), by: names[2], level: 0, key: f.key, rate: 1000, to };
                 link.fleeting(&pack(&a), &sealed, 20, Duration::from_secs(1)).await;
                 while let Ok((from, about, r)) = to_b.streams.try_recv() {
-                    let a = unpack_open::<About>(&about).ok();
-                    let from = if a.is_some_and(|a| a.by == names[2]) { friend } else { from };
-                    hub.clone().stream(b.clone(), from, about, r);
+                    take(from, about, r);
                 }
+            }
+        }
+        // On a busy computer, the last ones are still on their way.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10)
+            && seen.0.lock().unwrap().get(&friend).is_none_or(|s| s.len() < 100)
+        {
+            if let Ok(Some((from, about, r))) =
+                tokio::time::timeout(Duration::from_millis(100), to_b.streams.recv()).await
+            {
+                take(from, about, r);
             }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;

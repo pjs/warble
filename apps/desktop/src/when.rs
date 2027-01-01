@@ -367,7 +367,7 @@ pub fn lasted(seconds: f64) -> String {
     match m {
         0 => t!("under a minute"),
         1..=59 => t!("{n} min", n = m),
-        _ if m % 60 == 0 => t!("{n} h", n = m / 60),
+        _ if m.is_multiple_of(60) => t!("{n} h", n = m / 60),
         _ => t!("{h} h {m} min", h = m / 60, m = m % 60),
     }
 }

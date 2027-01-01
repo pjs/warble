@@ -455,7 +455,7 @@ fn a_backup_opened_elsewhere_meanwhile() {
     let file = std::env::temp_dir().join(format!("warble-backup-{:x}", common::rand()));
     let pass = || common::secret("a long enough one");
     ann.send(Cmd::Export { path: file.clone(), history: true, pass: Some(pass()) });
-    ann.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
+    ann.hear("it is written", |e| matches!(e, Event::Exported(Ok(()))).then_some(()));
     ann.say(room, "after the backup");
     ben.reads(room, "after the backup");
     let mut other = Pc::new("Other");

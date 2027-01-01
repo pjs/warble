@@ -856,7 +856,7 @@ impl Node {
 
     /// Whether there is space for a file beside those that are coming. The messages need some of it, too, so a file that
     /// doesn't fit waits. Small ones, such as the pictures of people, may come for longer.
-    fn fits(&self, f: &FileRef) -> bool {
+    fn has_room_for(&self, f: &FileRef) -> bool {
         let rest = |id: &FileId, got: u64| {
             let size = self.store.file(id).ok().flatten().map_or(0, |s| sealed_size(s.file.size));
             size.saturating_sub(got)
@@ -1161,6 +1161,7 @@ impl Node {
         }
         let d = *d;
         let (net, hub, jobs, link) = (self.net.clone(), self.hub.clone(), self.jobs.clone(), self.net.link(&d));
+        let to = d;
         tokio::spawn(async move {
             let Request { mut send, .. } = r;
             let _gives = (!own).then(|| Giving::new(hub.clone()));

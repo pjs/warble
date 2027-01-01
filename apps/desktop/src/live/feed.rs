@@ -923,12 +923,24 @@ pub(super) fn say_days_again(a: &mut App, said: &mut Said) {
         a.me.clear = until(Some(t), a.clock);
         said.note.1.clone_from(&a.me.clear);
     }
-    for d in &said.devices {
-        let id = d.id.hex();
-        if let Some(x) = a.devices.iter_mut().find(|x| *x.id == *id) {
-            x.seen = device(d, a.clock).seen;
+    for d in devices(&said.devices, a.clock) {
+        if let Some(x) = a.devices.iter_mut().find(|x| x.id == d.id) {
+            x.seen = d.seen;
         }
     }
+}
+
+/// Two that go by the same name also say since when they are there, or nobody could tell which one to remove.
+fn devices(all: &[api::DeviceView], now: i64) -> Vec<Device> {
+    let name = |d: &api::DeviceView| d.name.to_lowercase();
+    let one = |d: &api::DeviceView| {
+        let mut out = device(d, now);
+        if all.iter().filter(|x| name(x) == name(d)).count() > 1 {
+            out.seen += &format!(". {}", t!("Added {when}", when = when::moment(d.made, now)));
+        }
+        out
+    };
+    all.iter().map(one).collect()
 }
 
 fn device(d: &api::DeviceView, now: i64) -> Device {
@@ -1064,6 +1076,7 @@ mod tests {
             system: String::new(),
             online: false,
             seen: ms("2026-12-03T20:00:00Z"),
+            made: 0,
             here: false,
         };
         a.devices = vec![device(&laptop, a.clock)];
@@ -1083,6 +1096,27 @@ mod tests {
         a.me.clear = "30 min".into();
         say_days_again(&mut a, &mut said);
         assert_eq!(a.me.clear, "30 min");
+    }
+
+    #[test]
+    fn a_line_that_comes_back_while_nobody_talks() {
+        let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
+        let a = &mut s.app;
+        let owls = a.voice.clone().unwrap().room;
+        let all: Vec<Id> = a.room(&owls).unwrap().channel("").iter().filter(|u| &***u != ME).cloned().collect();
+        a.room_mut(&owls).unwrap().voice[0].1.retain(|u| &**u == ME || *u == all[0]);
+        a.edit(&all[0]).lost = true;
+        a.net = Net::Ok;
+        look_at_net(a);
+        assert_eq!(a.missing.as_ref(), Some(&all[0]));
+        // They can be reached again a moment before the computer counts as online, and then nothing changes any more.
+        online(a, false);
+        a.edit(&all[0]).lost = false;
+        look_at_net(a);
+        assert!(a.net == Net::Off);
+        online(a, true);
+        assert!(a.net == Net::Ok);
+        assert_eq!(a.missing, None);
     }
 
     #[test]

@@ -288,6 +288,9 @@ fn a_second_device() {
     alice.say(room, "without the laptop");
     bob.reads(room, "without the laptop");
     // What may be left of its data somewhere can't be opened any more, and it goes on with a new key.
+    // Opening one that isn't there yet would make it with the wrong key.
+    let made = |p: &Pc| std::fs::metadata(p.dir.join("warble.db")).is_ok_and(|m| m.len() > 0);
+    laptop.until("there is a new database", |p| made(p));
     let opens = |k: &[u8; 32]| warble_core::look::changes(&laptop.dir, k);
     assert!(matches!(opens(&[7; 32]), Err(Fail::Key)));
     assert!(opens(&common::key(&laptop.dir)).is_ok());
@@ -325,7 +328,7 @@ fn signing_out_leaves_the_files_of_others_alone() {
     let path = laptop.dir.join("notes.txt");
     std::fs::write(&path, "notes").unwrap();
     let a = Attach { path, name: "notes.txt".into(), kind: FileKind::Other };
-    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: vec![a] });
+    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: vec![a], post: 0 });
     laptop.reads(room, "for later");
     let own = names(&laptop.dir);
     assert_eq!(own.len(), 1);

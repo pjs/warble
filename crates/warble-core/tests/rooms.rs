@@ -325,7 +325,7 @@ fn a_file_for_many() {
     let was: Vec<u8> = (0..3_000_000u32).map(|i| (i / 7) as u8).collect();
     std::fs::write(dir.join("a.bin"), &was).unwrap();
     let a = Attach { path: dir.join("a.bin"), name: "a.bin".into(), kind: FileKind::Other };
-    all[0].send(Cmd::Say { chat: room, text: "for all".into(), re: None, files: vec![a] });
+    all[0].send(Cmd::Say { chat: room, text: "for all".into(), re: None, files: vec![a], post: 0 });
     for p in &mut all[1..] {
         p.within(30, "it is here", |p| matches!(p.msg(room, "for all"), Some(m) if m.files[0].1 == Have::Here));
     }
@@ -415,7 +415,7 @@ fn a_file_that_does_not_fit() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("film.bin"), vec![1; 3_000_000]).unwrap();
     let a = Attach { path: dir.join("film.bin"), name: "film.bin".into(), kind: FileKind::Other };
-    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a], post: 0 });
     bob.reads(room, "for you");
     std::thread::sleep(std::time::Duration::from_secs(1));
     alice.say(room, "and some words");
@@ -439,7 +439,7 @@ fn a_file_that_is_gone_from_the_disk() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("notes.txt"), "notes").unwrap();
     let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
-    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a], post: 0 });
     let have = |p: &Pc| p.msg(room, "for you").map(|m| m.files[0].1);
     bob.until("it is here", |p| have(p) == Some(Have::Here));
     let f = bob.msg(room, "for you").unwrap().files[0].0.clone();
@@ -566,7 +566,7 @@ fn a_file_that_came_before() {
         let path = dir.join("film.bin");
         std::fs::File::create(&path).unwrap().set_len(30_000_000).unwrap();
         let a = Attach { path, name: "film.bin".into(), kind: FileKind::Other };
-        alice.send(Cmd::Say { chat: room, text: "big".into(), re: None, files: vec![a] });
+        alice.send(Cmd::Say { chat: room, text: "big".into(), re: None, files: vec![a], post: 0 });
         let have = |p: &Pc| p.msg(room, "big").map(|m| m.files[0].1);
         bob.until("she has it", |p| have(p) == Some(Have::There));
         let file = bob.msg(room, "big").unwrap().files[0].0.id;
@@ -1204,7 +1204,7 @@ fn a_backup_from_before_a_reset() {
     alice.until("they are saved", |p| p.me.as_ref().unwrap().code_saved);
     let file = std::env::temp_dir().join(format!("warble-backup-{:x}", common::rand()));
     alice.send(Cmd::Export { path: file.clone(), history: true, pass: None });
-    alice.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
+    alice.hear("it is written", |e| matches!(e, Event::Exported(Ok(()))).then_some(()));
     let old = alice.id();
     alice.send(Cmd::NewIdentity(common::secret(&words)));
     alice.until("she is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
@@ -1352,12 +1352,14 @@ fn leaving_and_coming_back() {
     bob.hear("it isn't said", unsaid);
     let link = alice.invite(room, true);
     bob.join(&link);
+    let gone = Attach { path: bob.dir.join("nothing here"), name: "it.txt".into(), kind: FileKind::Other };
+    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: vec![gone], post: 0 });
     let gone = |n: &str| Attach { path: bob.dir.join(format!("no {n}")), name: n.into(), kind: FileKind::Other };
     let (one, two) = (vec![gone("it.txt")], vec![gone("a"), gone("b")]);
-    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: one });
+    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: one, post: 0 });
     bob.hear("nor is a file that isn't there", unsaid);
     bob.hear("which one it was", |e| matches!(e, Event::Unread { name, .. } if name == "it.txt").then_some(()));
-    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: two });
+    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: two, post: 0 });
     bob.hear("nor are two", unsaid);
     bob.hear("which ones", |e| matches!(e, Event::Gone(names) if *names == ["a", "b"]).then_some(()));
     bob.say(room, "three");
@@ -2110,6 +2112,29 @@ fn messages_that_cannot_go_out_are_not_counted() {
     alice.within(60, "nothing waits any more", |p| waiting(p) == (0, 0));
 }
 
+/// An answer shows what it answers, however long ago that was.
+#[test]
+fn an_answer_to_an_old_message() {
+    let (alice, mut bob, room) = two(true);
+    alice.say(room, "the question");
+    let old = bob.reads(room, "the question").id;
+    for i in 1..=90 {
+        bob.say(room, &format!("message {i}"));
+    }
+    bob.reads(room, "message 90");
+    bob.send(Cmd::Newest(room));
+    bob.until("it is out of the list", |p| p.msg(room, "the question").is_none());
+    let say = Cmd::Say { chat: room, text: "the answer".into(), re: Some(old), files: vec![], post: 0 };
+    bob.send(say);
+    let quoted = |p: &Pc| p.chats[&room].quoted.iter().map(|m| (m.who, m.text.clone())).collect::<Vec<_>>();
+    bob.until("it shows", |p| quoted(p).len() == 1);
+    assert_eq!(quoted(&bob), [(alice.id(), "the question".to_owned())]);
+    alice.send(Cmd::Edit { chat: room, msg: old, text: "changed".into() });
+    bob.until("the change shows there, too", |p| quoted(p).first().is_some_and(|q| q.1 == "changed"));
+    alice.send(Cmd::Delete { chat: room, msg: old });
+    bob.until("nothing is left of it", |p| quoted(p).is_empty());
+}
+
 /// The same for a room that this person was removed from while they were away.
 #[test]
 fn messages_from_before_a_removal_are_not_counted() {
@@ -2129,51 +2154,4 @@ fn messages_from_before_a_removal_are_not_counted() {
     assert_eq!(bob.reads(room, "too late").wait, Some(Wait::Never));
     alice.see();
     assert!(alice.msg(room, "too late").is_none());
-}
-
-fn what_is_out_of_sight_stays_unread() {
-    let (alice, mut bob, room) = two(true);
-    bob.send(Cmd::Look(Some(room)));
-    alice.say(room, "one");
-    bob.reads(room, "one");
-    bob.until("he saw it", |p| p.chats[&room].unread == 0);
-    bob.send(Cmd::Up(true));
-    alice.say(room, "two");
-    alice.say(room, "@bob, three");
-    bob.reads(room, "@bob, three");
-    bob.until("they are out of sight", |p| p.chats[&room].unread == 2 && p.chats[&room].at == 1);
-    // They still are in another chat, and count as read only when he comes back.
-    bob.send(Cmd::Look(None));
-    alice.say(room, "four");
-    bob.until("there is one more", |p| p.chats[&room].unread == 3);
-    bob.send(Cmd::Look(Some(room)));
-    bob.until("he sees them", |p| p.chats[&room].unread == 0 && p.chats[&room].new.is_some_and(|n| n.1 == 3));
-    bob.send(Cmd::Up(true));
-    alice.say(room, "five");
-    bob.until("one is out of sight", |p| p.chats[&room].unread == 1);
-    bob.send(Cmd::Up(false));
-    bob.until("he is back at the end", |p| p.chats[&room].unread == 0);
-}
-
-/// An answer shows what it answers, however long ago that was.
-#[test]
-fn an_answer_to_an_old_message() {
-    let (alice, mut bob, room) = two(true);
-    alice.say(room, "the question");
-    let old = bob.reads(room, "the question").id;
-    for i in 1..=90 {
-        bob.say(room, &format!("message {i}"));
-    }
-    bob.reads(room, "message 90");
-    bob.send(Cmd::Newest(room));
-    bob.until("it is out of the list", |p| p.msg(room, "the question").is_none());
-    let say = Cmd::Say { chat: room, text: "the answer".into(), re: Some(old), files: vec![] };
-    bob.send(say);
-    let quoted = |p: &Pc| p.chats[&room].quoted.iter().map(|m| (m.who, m.text.clone())).collect::<Vec<_>>();
-    bob.until("it shows", |p| quoted(p).len() == 1);
-    assert_eq!(quoted(&bob), [(alice.id(), "the question".to_owned())]);
-    alice.send(Cmd::Edit { chat: room, msg: old, text: "changed".into() });
-    bob.until("the change shows there, too", |p| quoted(p).first().is_some_and(|q| q.1 == "changed"));
-    alice.send(Cmd::Delete { chat: room, msg: old });
-    bob.until("nothing is left of it", |p| quoted(p).is_empty());
 }

@@ -406,6 +406,16 @@ impl<S> Ui<S> {
         }
     }
 
+    /// Lets go of the pictures on a screen that nobody sees. It has to be shown anew before it is drawn again.
+    pub fn drop_pictures(&mut self) {
+        for n in &mut self.tree.nodes {
+            if matches!(n.body, Body::Picture { .. }) {
+                n.body = Body::None;
+            }
+        }
+        self.stale = true;
+    }
+
     /// Brings the screen up to the present. Call before drawing.
     pub fn frame(&mut self, now: f64) {
         let gliding = self.glide(now);
@@ -472,6 +482,23 @@ impl<S> Ui<S> {
         }
         for (i, above) in &gone {
             self.tell(*i, On::Above, Cx { value: f32::from(u8::from(*above)), ..self.cx(now) }, state);
+        }
+        // Before the others, as the same thing may be somewhere else now.
+        for (_, tell) in std::mem::take(&mut self.parted) {
+            tell(state, &mut Cx { value: 0.0, ..self.cx(now) });
+        }
+        let mut close = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.handler(On::Soon).is_some()) {
+            let near = n.seen
+                && self
+                    .list_of(n)
+                    .is_none_or(|l| n.rect.bottom() > l.rect.y - l.rect.h && n.rect.y < l.rect.bottom() + l.rect.h);
+            if std::mem::replace(&mut self.tree.keep.entry(n.id).or_default().close, near) != near {
+                close.push((i, near));
+            }
+        }
+        for (i, near) in &close {
+            self.tell(*i, On::Soon, Cx { value: f32::from(u8::from(*near)), ..self.cx(now) }, state);
         }
         self.stale
     }
@@ -562,7 +589,7 @@ impl<S> Ui<S> {
             false if self.awake && now - self.turns < LONG => 0.0,
             false => 0.03,
         };
-        let turn = self.tree.turning.then_some(self.turned + wait);
+        let turn = self.turns_in_sight().then_some(self.turned + wait);
         let on = turn.into_iter().chain([self.next.get()]).filter(|_| !self.still);
         let tidy = Some(self.tidy).filter(|t| t.is_finite());
         let next =

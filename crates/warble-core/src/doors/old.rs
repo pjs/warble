@@ -26,6 +26,7 @@ use crate::hold::{Copy, HeldBag};
 use crate::media::{self, About};
 use crate::papers::Paper;
 use crate::parts::{Helpers, Item, Part, Parts, Shows};
+use crate::spots::Met;
 use crate::wire::{Aside, Beat, InVoice, Signal};
 
 const KEPT: &str = include_str!("old.txt");

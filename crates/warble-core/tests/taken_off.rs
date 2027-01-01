@@ -279,7 +279,7 @@ fn an_old_copy_of_a_device_that_was_taken_off_stays_out() {
 /// A device that hasn't heard yet that another one was taken off believes it. Nothing is lost by that, and once it hears of
 /// it, the room is back.
 #[test]
-fn a_room_that_a_thief_deleted_comes_back() {
+fn a_room_deleted_by_a_device_that_was_taken_off_comes_back() {
     common::log();
     let (mut ann, mut ben) = (Pc::person("Ann"), Pc::person("Ben"));
     let room = ann.make_room("Lounge");
@@ -312,13 +312,13 @@ fn a_room_that_a_thief_deleted_comes_back() {
     let (ann, ben) = (ann.off(), ben.off());
 
     let mut tower = Pc::at(&tower.0, tower.1);
-    let thief = Thief::new(&dir, &[&his]);
-    thief.link(&his.id());
+    let bare = Bare::new(&dir, &[&his]);
+    bare.link(&his.id());
     pause(2);
     let left = vec![(format!("left/{}", room.hex()), later(), Some(pack(&later().ms)))];
-    thief.say(&his.id(), &Wire::Keeps(left));
+    bare.say(&his.id(), &Wire::Keeps(left));
     tower.until("the room is gone", |p| !p.rooms.contains_key(&room));
-    drop(thief);
+    drop(bare);
 
     let mut ann = Pc::at(&ann.0, ann.1);
     tower.within(100, "the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
@@ -440,14 +440,14 @@ fn the_old_key_of_a_device_that_was_taken_off_changes_nothing() {
     ann.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
     pause(2);
 
-    let thief = Thief::new(&dir, &[&pc]);
-    assert_eq!(thief.device, first);
-    thief.link(&pc.id());
+    let bare = Bare::new(&dir, &[&pc]);
+    assert_eq!(bare.device, first);
+    bare.link(&pc.id());
     let keeps = vec![
-        ("me".to_owned(), later(), Some(pack(&("Thief", Icon::Letter)))),
+        ("me".to_owned(), later(), Some(pack(&("Another", Icon::Letter)))),
         (format!("left/{}", room.hex()), later(), Some(pack(&later().ms))),
     ];
-    thief.say(&pc.id(), &Wire::Keeps(keeps));
+    bare.say(&pc.id(), &Wire::Keeps(keeps));
     pause(5);
     ann.see();
     assert!(ann.rooms.contains_key(&room));

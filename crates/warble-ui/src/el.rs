@@ -49,6 +49,10 @@ pub enum On {
     /// The element goes out of sight over the top of its list, or comes back. It is also told where it starts out.
     /// [`Cx::value`] is 1 while it is up there.
     Above,
+    /// The element comes so close that scrolling on for as much as its list shows would bring it into sight, or goes
+    /// further away again or isn't there any more. [`Cx::value`] is 1 while it is close. The screen isn't shown anew
+    /// for it.
+    Soon,
     /// The element of a list gets close to what can be seen of it, or far away from that. Many of them are told at once, and
     /// only when it is worth it. [`Cx::value`] is 1 when it is close, and [`Cx::rect`] says how large it is. Everything is
     /// taken to be close at first, unless it is [`El::far`].

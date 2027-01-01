@@ -709,9 +709,10 @@ mod tests {
     fn an_invite_that_someone_put_into_another_room() {
         let key = Key::from_seed(&Seed::new());
         let card = InviteCard { key: vec![1], answer: vec![], until: 1000, history: false, once: false };
-        let i = Invite { card, by: Hash(random()), made: 0, used: 0, off: None, turned_away: false };
+        let i = Invite { card, by: Hash(random()), made: 0, used: 0, joined: 0, off: None, turned_away: false };
         let invite = Hash(random());
-        let with = List { invites: [(invite, i)].into(), ..List::default() };
+        let mut with = List::default();
+        with.invites = [(invite, i)].into();
         let (joined, without) = (change(&key, 1), List::default());
         let (right, wrong) = (joined.change.room, Hash(random()));
         let proof = key.sign(Use::Link, b"");

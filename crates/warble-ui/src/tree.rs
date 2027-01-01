@@ -170,7 +170,7 @@ pub struct Tree<S> {
     /// Something is moving that changes where things go, or how something else looks.
     shifting: bool,
     /// What goes on moving forever, with the style of what it is in.
-    turners: Vec<(usize, u64, Rc<Style>)>,
+    pub turners: Vec<(usize, u64, Rc<Style>)>,
     /// Whether the last round of styling left something in need of another layout.
     pub reshaped: bool,
 }

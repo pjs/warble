@@ -42,6 +42,11 @@ fn latin(scan: u32) -> Option<char> {
 #[cfg(any(windows, all(feature = "app", target_os = "linux")))]
 const LATIN: char = '\u{24f}';
 
+#[cfg(feature = "app")]
+pub use keys::{Heard, Help, Keys};
+#[cfg(all(feature = "app", windows))]
+pub use raw::is_admin;
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -54,8 +59,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(feature = "app")]
-pub use keys::{Heard, Help, Keys};
-#[cfg(all(feature = "app", windows))]
-pub use raw::is_admin;

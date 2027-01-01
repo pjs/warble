@@ -1109,7 +1109,7 @@ mod tests {
             self.0 = if key { 0 } else { self.0 + 1 };
             let all = ball();
             // The one after the last is a whole one again.
-            Ok(Some((self.0 % 6 == 0, all[self.0 % 12].to_vec())))
+            Ok(Some((self.0.is_multiple_of(6), all[self.0 % 12].to_vec())))
         }
         fn rate(&mut self, _: u32) {}
         fn name(&self) -> &'static str {
@@ -1206,7 +1206,8 @@ mod tests {
         let line = Arc::new(Pretend::default());
         let slot = Arc::new(Slot::default());
         let (tx, _rx) = channel();
-        let _share = Share::with(slot.clone(), true, Quality::Auto, line.clone(), tx, card).unwrap();
+        let _share =
+            Share::with(slot.clone(), true, Quality::Auto, Curtain::default(), line.clone(), tx, card).unwrap();
         line.watched.lock().unwrap()[0] = Asked { on: true, key: true, ..Asked::default() };
         for t in 0..200 {
             slot.put(|s| *s = drawn(320, 180, t));

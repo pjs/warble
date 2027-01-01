@@ -1,55 +1,221 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
-//! Memory that is free, but still counts as used.
+//! Lets files take the whole line, without being in anyone's way: little of them waits in this program, and while a stream
+//! goes out, they only get what it leaves.
 
-/// How much more than after the last time Warble has to take before it is worth it, in bytes.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-const MORE: usize = 16 << 20;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-/// Gives the memory that is free back to the system, if there may be much of it. By itself glibc only does that at the end
-/// of each of its areas, so after many people have come and gone, most of what they took would stay with Warble.
-///
-/// It can take some 15 milliseconds, in which everyone else has to wait for memory. So it is only for a moment in which
-/// nobody uses Warble, and not during a call.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub fn give_back() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static LAST: AtomicUsize = AtomicUsize::new(0);
-    if taken().is_none_or(|now| now < LAST.load(Ordering::Relaxed) + MORE) {
-        return;
+use warble_crypto::Hash;
+use warble_net::{Link, Net};
+
+use crate::media::Hub;
+
+/// This much of a file may always wait in this program.
+const LITTLE: u64 = 1 << 20;
+/// How many seconds of what the line takes may wait.
+const AHEAD: f64 = 0.1;
+/// How much longer packets may take than usual while a stream goes out. After that, files take less.
+const LATE: Duration = Duration::from_millis(15);
+/// What files get next to a stream at first, in bytes each second.
+const FIRST: f64 = 60_000.0;
+/// How often that is looked at.
+const LOOK: Duration = Duration::from_millis(100);
+/// After this long without files, nobody knows any more how much a stream leaves.
+const OLD: Duration = Duration::from_secs(2);
+
+/// How much later the voices of a call may get for most others before files wait.
+const VOICES_LATE: Duration = Duration::from_millis(60);
+/// Files don't wait longer than this for it each time, because the line may just have become a longer one.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// How much of a file waits in this program until the line takes it. For all files together it is never more than the line
+/// takes within moments. So they take little memory, leave room for messages, and stop soon when something else needs the
+/// line.
+pub struct Ahead {
+    link: Link,
+    waits: Waits,
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.link.files().fetch_sub(1, Ordering::Relaxed);
     }
-    // SAFETY: It may be called at any time and from any thread, and touches nothing that is in use.
-    unsafe { libc::malloc_trim(0) };
-    LAST.store(taken().unwrap_or(0), Ordering::Relaxed);
 }
 
-/// The memory that Warble has to itself, in bytes.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn taken() -> Option<usize> {
-    let all = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let mut all = all.split(' ').skip(1).map(|n| n.parse::<usize>().ok());
-    let (here, shared) = (all.next()??, all.next()??);
-    Some(here.saturating_sub(shared) * rustix::param::page_size())
+impl Ahead {
+    pub fn new(link: Link) -> Self {
+        link.files().fetch_add(1, Ordering::Relaxed);
+        let waits = Waits { bytes: 0, sent: link.sent(), rate: 0.0, looked: Instant::now() };
+        Self { link, waits }
+    }
+
+    /// Waits until so many more bytes may be given to the line.
+    pub async fn room(&mut self, more: usize) {
+        while !self.waits.take(more as u64, self.link.sent(), self.files(), Instant::now()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
-/// Other systems do it by themselves.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub fn give_back() {}
+impl Ahead {
+    fn files(&self) -> u64 {
+        self.link.files().load(Ordering::Relaxed).max(1) as u64
+    }
+}
 
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+struct Waits {
+    bytes: u64,
+    /// What had gone out over the link at the last look.
+    sent: u64,
+    /// How much goes out each second, lately.
+    rate: f64,
+    looked: Instant,
+}
+
+impl Waits {
+    /// Whether there is room for more, which then counts as waiting. All `files` get the same part of the line.
+    fn take(&mut self, more: u64, sent: u64, files: u64, now: Instant) -> bool {
+        let time = now.duration_since(self.looked);
+        if time > Duration::from_millis(1) {
+            let new = sent.saturating_sub(self.sent);
+            self.bytes = self.bytes.saturating_sub(new / files);
+            self.rate += (new as f64 / time.as_secs_f64() - self.rate) * (time.as_secs_f64() * 10.0).min(1.0);
+            (self.sent, self.looked) = (sent, now);
+        }
+        let room = self.bytes < LITTLE.max((self.rate * AHEAD) as u64) / files;
+        if room {
+            self.bytes += more;
+        }
+        room
+    }
+}
+
+/// What all files together get of the line while a stream goes out as well. It begins with little, and takes more as long
+/// as nothing gets later by it.
+pub struct Spare {
+    /// Bytes each second.
+    rate: f64,
+    /// When the next bytes may go out.
+    next: Instant,
+    looked: Instant,
+    /// How many went out since then.
+    went: f64,
+}
+
+impl Spare {
+    /// When so many bytes may go out.
+    fn slot(&mut self, bytes: usize, late: bool, now: Instant) -> Instant {
+        let time = now.duration_since(self.looked);
+        if time > OLD {
+            (self.rate, self.looked, self.went) = (FIRST, now, 0.0);
+        } else if time > LOOK {
+            let all_used = self.went > self.rate * time.as_secs_f64() / 2.0;
+            (self.looked, self.went) = (now, 0.0);
+            if late {
+                self.rate = (self.rate * 0.6).max(FIRST / 4.0);
+                self.next = self.next.max(now + LOOK / 2);
+            } else if all_used {
+                self.rate *= 1.15;
+            }
+        }
+        self.went += bytes as f64;
+        // Whoever comes a little late may catch up on it.
+        let at = self.next.max(now - Duration::from_millis(20));
+        self.next = at + Duration::from_secs_f64(bytes as f64 / self.rate);
+        at
+    }
+}
+
+impl Default for Spare {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { rate: FIRST, next: now, looked: now, went: 0.0 }
+    }
+}
+
+impl Hub {
+    /// Waits while most others in the call hear this device late, because that is this device's own line. A file to `to`
+    /// shows itself what it does to the way there, unless they pretend that it always took that long.
+    pub async fn beside_voices(&self, net: &Net, to: &Hash) {
+        let end = Instant::now() + PATIENCE;
+        while self.is_busy() && Instant::now() < end {
+            let late: Vec<bool> = self
+                .speaks_to()
+                .iter()
+                .filter(|d| *d != to)
+                .filter_map(|d| net.link(d))
+                .map(|l| l.delay() > VOICES_LATE)
+                .collect();
+            if late.iter().filter(|l| **l).count() * 2 <= late.len() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits until so many bytes of a file may go out next to the streams. Without one, that is now.
+    pub async fn beside_streams(&self, net: &Net, bytes: usize) {
+        let to = self.streams_to();
+        if to.is_empty() {
+            return;
+        }
+        let late = to.iter().filter_map(|d| net.link(d)).any(|l| l.delay() > LATE);
+        let at = self.spare.lock().expect("nobody panics here").slot(bytes, late, Instant::now());
+        tokio::time::sleep_until(at.into()).await;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// What went out within so many seconds, on a line that has room for this much next to a stream.
+    fn goes(s: &mut Spare, from: &mut Instant, secs: u64, room: f64) -> f64 {
+        let (end, begun) = (*from + Duration::from_secs(secs), *from);
+        let mut bytes = 0.0;
+        while *from < end {
+            let late = s.rate > room;
+            *from = s.slot(4096, late, *from).max(*from);
+            bytes += 4096.0;
+        }
+        bytes / from.duration_since(begun).as_secs_f64()
+    }
+
     #[test]
-    fn free_memory_goes_back() {
-        // Every hundredth of them stays, so that nothing at the end is free as a whole.
-        let mut all: Vec<Option<Vec<u8>>> = (0..100_000).map(|_| Some(vec![1; 1000])).collect();
-        let most = taken().unwrap();
-        all.iter_mut().enumerate().filter(|(i, _)| i % 100 != 0).for_each(|(_, b)| *b = None);
-        give_back();
-        let left = taken().unwrap();
-        assert!(left + (50 << 20) < most, "{most} {left}");
-        assert!(all.iter().flatten().all(|b| b[999] == 1));
+    fn files_get_what_a_stream_leaves() {
+        let (mut s, mut now) = (Spare::default(), Instant::now());
+        goes(&mut s, &mut now, 5, 1e6);
+        let most = goes(&mut s, &mut now, 20, 1e6);
+        assert!((0.5e6..1.1e6).contains(&most), "{most}");
+        // Less is left now, and that shows soon.
+        goes(&mut s, &mut now, 2, 1e5);
+        let less = goes(&mut s, &mut now, 10, 1e5);
+        assert!((0.4e5..1.2e5).contains(&less), "{less}");
+        // After a pause it begins with little again.
+        now += Duration::from_secs(10);
+        s.slot(4096, false, now);
+        assert_eq!(s.rate, FIRST);
+    }
+
+    #[test]
+    fn little_of_a_file_waits_here() {
+        let now = Instant::now();
+        let mut w = Waits { bytes: 0, sent: 0, rate: 0.0, looked: now };
+        let fill = |w: &mut Waits, sent, files, now| {
+            (0..1000).take_while(|_| w.take(65536, sent, files, now)).count() as u64 * 65536
+        };
+        assert_eq!(fill(&mut w, 0, 1, now), LITTLE);
+        // Sixteen files together don't get more.
+        let mut one = Waits { bytes: 0, sent: 0, rate: 0.0, looked: now };
+        assert_eq!(fill(&mut one, 0, 16, now), LITTLE / 16);
+        // A line that takes 50 MB each second gets 5 MB ahead.
+        let mut sent = 0;
+        for n in 1..200 {
+            sent += 500_000;
+            fill(&mut w, sent, 1, now + Duration::from_millis(10 * n));
+        }
+        assert!((4_500_000..5_500_000).contains(&w.bytes), "{}", w.bytes);
     }
 }

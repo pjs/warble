@@ -7,6 +7,7 @@ use warble_sync::log::TEXT;
 use warble_ui::{Button, Event, Key, Mods, Point, Press};
 
 use super::{Screen, screen};
+use crate::view::chat::Called;
 
 /// Presses what does the same on each system: what goes with Ctrl elsewhere goes with Option on a Mac if it moves by words, and
 /// otherwise with Command.
@@ -252,8 +253,9 @@ fn a_mention_is_the_name_that_shows() {
         press(&mut s, Key::Enter, "");
         assert_eq!(draft(&s), format!("{before}@Captain "));
     }
-    assert!(s.app.names_me(&room, "@Everyone, look"));
-    assert!(!s.app.names_me(&room, "```\n@everyone\n```"));
+    let called = Called::new(&s.app, &room);
+    assert!(called.is_me("@Everyone, look"));
+    assert!(!called.is_me("```\n@everyone\n```"));
 }
 
 #[test]

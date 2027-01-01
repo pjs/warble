@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use warble_core::is_blank;
 use warble_sync::plain::plain;
 use warble_ui::{El, Key, On};
 

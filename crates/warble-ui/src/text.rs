@@ -429,7 +429,7 @@ impl Text {
     /// Lets go of paragraphs that have not been used for a while. Called once per layout.
     pub fn tick(&mut self) {
         self.pass += 1;
-        if self.pass % 64 == 0 {
+        if self.pass.is_multiple_of(64) {
             let old = self.pass - 64;
             self.cache.retain(|_, (_, used)| *used >= old);
         }
@@ -765,6 +765,18 @@ mod tests {
 
     fn run(text: &str) -> Run {
         Run { text: text.into(), face: face(), node: 0, space: None }
+    }
+
+    #[test]
+    fn it_says_when_more_fonts_would_help() {
+        let mut t = Text::new(false);
+        let write = |t: &mut Text, what: &str| drop(t.layout(&[run(what)], Fit::default()));
+        write(&mut t, "Bring soup");
+        assert!(!t.lacks());
+        write(&mut t, "\u{13000}");
+        assert!(t.lacks());
+        t.take(Fonts::find(false));
+        assert!(!t.lacks());
     }
 
     #[test]

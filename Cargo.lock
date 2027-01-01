@@ -9683,6 +9683,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
+ "unicode-segmentation",
  "warble-crypto",
  "warble-net",
  "warble-sync",

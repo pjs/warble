@@ -617,7 +617,8 @@ pub struct App {
     pub lan_blocked: bool,
     /// This computer has no password store, so the key to what is saved here is in a file beside it.
     pub key_in_file: bool,
-    /// The system shows no notifications of Warble, because it was told so. Only a Mac says that.
+    /// The system shows no notifications of Warble, because it was told so on a Mac, or because this desktop has
+    /// nothing that could.
     pub notes_blocked: bool,
     /// You talk while you are muted.
     pub talking_muted: bool,

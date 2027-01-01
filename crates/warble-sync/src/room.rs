@@ -593,7 +593,7 @@ const NOTERS: usize = 32;
 /// When the others do, if the keys didn't change again before that and the room didn't split.
 const LATE_NOTE: i64 = 3_600_000;
 /// How long the notes of both halves of a big room have to arrive before one of them gives way.
-const SETTLE: i64 = 3000;
+const NOTES_SETTLE: i64 = 3000;
 /// How much later a note may come for each device beyond that.
 const NOTE_TURN: i64 = 300;
 /// So many get something large at once and hand it on, if it is for at least this many and so many bytes in all.
@@ -2102,7 +2102,7 @@ impl Room {
                 let far: Vec<Hash> = to.iter().filter(|d| !self.peers.contains_key(d)).copied().collect();
                 for d in far {
                     let m = Msg::Welcome { to: d, line: line.clone(), bytes: bytes.clone() };
-                    self.hand_on(cx.tick, &m, d, Some(from));
+                    self.hand_on(cx, &m, d, Some(from));
                 }
             }
             to.retain(|d| self.is_here(d));
@@ -2536,7 +2536,7 @@ impl Room {
 
     /// Whether others let someone in without this device, so that it probably isn't in the newest epoch.
     fn missed_someone(&self) -> bool {
-        let inside: HashSet<Hash> = self.group.iter().flat_map(|g| g.members()).map(|(_, d)| d).collect();
+        let inside: HashSet<Hash> = self.group.iter().flat_map(|g| g.members()).map(|(_, d)| *d).collect();
         self.list().devices().any(|(d, _)| !inside.contains(d) && !self.packages.contains_key(d))
     }
 
@@ -2595,9 +2595,10 @@ impl Room {
     fn sum(&self, tops: &[(Hash, u64, Hash)]) -> Hash {
         // The two parts of a split room may have taken different things for the last ones of someone who was removed, and
         // stay with that. Nobody gets more of those, so it is enough that both have all up to where the chain ends.
-        let last = &self.list().last;
-        let ended = |(d, place, top): &(Hash, u64, Hash)| match last.get(d) {
-            Some((end, _)) if *place + 1 >= *end => (*d, *end, Hash::ZERO),
+        // Whoever was let back in goes on from there, so theirs count as they are.
+        let list = self.list();
+        let ended = |(d, place, top): &(Hash, u64, Hash)| match list.last.get(d) {
+            Some((end, _)) if *place + 1 >= *end && list.device(d).is_none() => (*d, *end, Hash::ZERO),
             _ => (*d, *place, *top),
         };
         let mut all: Vec<_> = tops.iter().map(ended).collect();
@@ -2906,7 +2907,7 @@ impl Room {
         let Some(epoch) = self.epoch().filter(|e| self.lately.front().is_none_or(|l| l.epoch != *e)) else { return };
         let (blips, voices) = (self.secret("warble blip"), self.secret(warble_crypto::media::BETWEEN));
         let (Some(blips), Some(voices), Some(g)) = (blips, voices, &self.group) else { return };
-        let inside: HashSet<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
+        let inside: HashSet<Hash> = g.members().iter().map(|(_, d)| *d).collect();
         self.lately.retain(|l| l.epoch != epoch);
         for l in self.lately.iter_mut().filter(|l| !l.inside.is_subset(&inside)) {
             l.blips = None;
@@ -3746,7 +3747,7 @@ impl Room {
     fn further(&self) -> impl Iterator<Item = Hash> {
         let mine = self.epoch();
         let on = move |h: &Hello| h.line.iter().skip(1).any(|e| Some(*e) == mine);
-        let there = self.peers.iter().filter(move |(_, p)| p.hello.as_ref().is_some_and(&on));
+        let there = self.peers.iter().filter(move |(_, p)| p.hello.as_ref().is_some_and(on));
         there.map(|(d, _)| *d).filter(|d| self.list().device(d).is_some())
     }
 
@@ -3754,7 +3755,7 @@ impl Room {
     fn has_someone_ahead_elsewhere(&self, cx: Cx) -> bool {
         let list = self.list();
         let Some(g) = self.group.as_ref().filter(|_| list.devices().count() >= MANY_MORE) else { return false };
-        let places: HashMap<Hash, u32> = g.members().into_iter().map(|(i, d)| (d, i)).collect();
+        let places: HashMap<Hash, u32> = g.members().iter().map(|(i, d)| (*d, *i)).collect();
         let rank = |d: &Hash| Some((std::cmp::Reverse(list.role(list.owner_of(d)?)?), *places.get(d)?));
         let Some(me) = rank(&cx.me.device) else { return false };
         let others: HashSet<&Hash> =
@@ -3843,7 +3844,7 @@ impl Room {
                     }
                     // A newcomer has no keys at all, so nobody lets them wait for those who only lost the thread.
                     let g = self.group.as_ref();
-                    let inside: HashSet<Hash> = g.iter().flat_map(|g| g.members()).map(|(_, d)| d).collect();
+                    let inside: HashSet<Hash> = g.iter().flat_map(|g| g.members()).map(|(_, d)| *d).collect();
                     let new = add.iter().any(|d| !inside.contains(d));
                     if !out {
                         // Each change costs everyone more the bigger the room is, so there the next one does for all who
@@ -4690,8 +4691,8 @@ impl Room {
         // someone whose last word is that they have none is in there only as they were before. They still wait, and may
         // have asked no one else. If they have some by now, they say so soon.
         for (_, d) in g.members() {
-            if !self.peers.get(&d).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.line.is_empty()) {
-                self.packages.remove(&d);
+            if !self.peers.get(d).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.line.is_empty()) {
+                self.packages.remove(d);
             }
         }
         self.group = Some(g);
@@ -4799,8 +4800,8 @@ impl Room {
             // Most of them only say now that they have the keys of their half.
             let since = self.split.filter(|(_, last)| cx.tick - last < NEWS).map_or(cx.tick, |(since, _)| since);
             self.split = Some((since, cx.tick));
-            if cx.tick - since < SETTLE + 3 * self.slowest(cx) {
-                self.hello_due.get_or_insert(cx.tick + SETTLE);
+            if cx.tick - since < NOTES_SETTLE + 3 * self.slowest(cx) {
+                self.hello_due.get_or_insert(cx.tick + NOTES_SETTLE);
                 return Ok(());
             }
         }

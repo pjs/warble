@@ -177,7 +177,7 @@ fn an_evening() {
     let ids = all.each_ref().map(Pc::id);
     all[0].say(room, "who plays tonight?");
     let first = all[1].reads(room, "who plays tonight?").id;
-    all[1].send(Cmd::Say { chat: room, text: "me, and @Cleo".into(), re: Some(first), files: vec![] });
+    all[1].send(Cmd::Say { chat: room, text: "me, and @Cleo".into(), re: Some(first), files: vec![], post: 0 });
     all[2].reads(room, "me, and @Cleo");
     for p in &mut all {
         p.reads(room, "me, and @Cleo");
@@ -186,7 +186,7 @@ fn an_evening() {
         all[i].send(Cmd::React { chat: room, msg: first, emoji: e.into(), yes: true });
     }
     let map = file(&all[3], "map.txt", "a map");
-    all[3].send(Cmd::Say { chat: room, text: "the map".into(), re: None, files: vec![map] });
+    all[3].send(Cmd::Say { chat: room, text: "the map".into(), re: None, files: vec![map], post: 0 });
     all[4].reads(room, "the map");
     all[4].say(room, "nice mpa");
     let typo = all[5].reads(room, "nice mpa").id;
@@ -295,7 +295,7 @@ fn hello(all: &mut [Pc; 4], room: Hash) -> Hash {
 fn edit_and_delete() {
     clash("edit and react and answer and delete", hello, |all, room, m| {
         all[2].send(Cmd::React { chat: room, msg: m, emoji: "👍".into(), yes: true });
-        all[3].send(Cmd::Say { chat: room, text: "an answer".into(), re: Some(m), files: vec![] });
+        all[3].send(Cmd::Say { chat: room, text: "an answer".into(), re: Some(m), files: vec![], post: 0 });
         all[1].send(Cmd::Edit { chat: room, msg: m, text: "hullo".into() });
         all[1].send(Cmd::Delete { chat: room, msg: m });
     });
@@ -811,10 +811,10 @@ fn blocked_in_a_room() {
     all[0].say(room, "hello");
     let m = all[1].reads(room, "hello").id;
     all[1].send(Cmd::React { chat: room, msg: m, emoji: "👎".into(), yes: true });
-    all[1].send(Cmd::Say { chat: room, text: "@Ann you there?".into(), re: Some(m), files: vec![] });
+    all[1].send(Cmd::Say { chat: room, text: "@Ann you there?".into(), re: Some(m), files: vec![], post: 0 });
     all[1].send(Cmd::Call(a));
     let theirs = all[2].reads(room, "@Ann you there?").id;
-    all[2].send(Cmd::Say { chat: room, text: "she can't hear you".into(), re: Some(theirs), files: vec![] });
+    all[2].send(Cmd::Say { chat: room, text: "she can't hear you".into(), re: Some(theirs), files: vec![], post: 0 });
     all[0].reads(room, "she can't hear you");
     pause(2000);
     all[0].see();
@@ -845,7 +845,7 @@ fn rooms_stay_apart() {
     all[1].say(secret, "for Ann on Friday");
     all[2].reads(secret, "for Ann on Friday");
     let f = file(&all[1], "plan.txt", "cake");
-    all[1].send(Cmd::Say { chat: secret, text: "the plan".into(), re: None, files: vec![f] });
+    all[1].send(Cmd::Say { chat: secret, text: "the plan".into(), re: None, files: vec![f], post: 0 });
     all[2].reads(secret, "the plan");
     for p in [&all[1], &all[2]] {
         p.send(Cmd::Voice { room: secret, side: String::new() });
@@ -994,7 +994,7 @@ fn a_new_computer() {
     all[0].say(ids[2], "a direct one");
     all[2].reads(ids[0], "a direct one");
     let f = file(&all[0], "photo.txt", "a photo");
-    all[0].send(Cmd::Say { chat: room, text: "a photo".into(), re: None, files: vec![f] });
+    all[0].send(Cmd::Say { chat: room, text: "a photo".into(), re: None, files: vec![f], post: 0 });
     all[1].until("it is there", |p| p.msg(room, "a photo").is_some_and(|m| m.files[0].1 == Have::Here));
     all[0].send(Cmd::Nick { room, name: "Annie".into(), face: Pick::Same });
     all[0].send(Cmd::Notify { room: second, what: Tell::Nothing });
@@ -1081,13 +1081,13 @@ fn newcomers_and_history() {
     let secret = all[1].reads(room, "the secret is 1234").id;
     let harmless = all[0].reads(room, "a harmless one").id;
     let f = file(&all[0], "old.txt", "old");
-    all[0].send(Cmd::Say { chat: room, text: "an old file".into(), re: None, files: vec![f] });
+    all[0].send(Cmd::Say { chat: room, text: "an old file".into(), re: None, files: vec![f], post: 0 });
     all[1].reads(room, "an old file");
     let l = all[0].invite(room, false);
     let mut cleo = Pc::person("Cleo");
     cleo.join(&l);
     // What is done to old messages afterwards.
-    all[1].send(Cmd::Say { chat: room, text: "about that".into(), re: Some(secret), files: vec![] });
+    all[1].send(Cmd::Say { chat: room, text: "about that".into(), re: Some(secret), files: vec![], post: 0 });
     all[1].send(Cmd::React { chat: room, msg: secret, emoji: "👍".into(), yes: true });
     all[0].send(Cmd::Edit { chat: room, msg: secret, text: "the secret is 5678".into() });
     all[1].send(Cmd::Edit { chat: room, msg: harmless, text: "a harmless one, edited".into() });
@@ -1126,7 +1126,7 @@ fn who_is_told() {
     all[0].say(room, "hey @kiki!");
     all[0].say(room, "hey @Cleo.");
     all[0].say(room, "mail me at x@cleo.com or @Cleopatra");
-    all[0].send(Cmd::Say { chat: room, text: "an answer".into(), re: Some(m), files: vec![] });
+    all[0].send(Cmd::Say { chat: room, text: "an answer".into(), re: Some(m), files: vec![], post: 0 });
     let gone = "@everyone oops";
     all[0].say(room, gone);
     all.iter_mut().for_each(|p| drop(p.reads(room, gone)));
@@ -1156,7 +1156,7 @@ fn files_while_people_go() {
     let data: Vec<u8> = (0..15_000_000u32).flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()).collect();
     std::fs::write(&path, &data).unwrap();
     let film = Attach { path, name: "film.bin".into(), kind: FileKind::Other };
-    all[0].send(Cmd::Say { chat: room, text: "film".into(), re: None, files: vec![film] });
+    all[0].send(Cmd::Say { chat: room, text: "film".into(), re: None, files: vec![film], post: 0 });
     let have = |p: &Pc| p.msg(room, "film").map(|m| m.files[0].1);
     for p in &mut all[1..] {
         p.within(60, "she has it", |p| have(p).is_some());
@@ -1439,12 +1439,18 @@ fn days(people: usize, days: usize, seed: u64) {
                 let what = match dice.to(40) {
                     0..14 => {
                         said += 1;
-                        p.send(Cmd::Say { chat: room, text, re: None, files: vec![] });
+                        p.send(Cmd::Say { chat: room, text, re: None, files: vec![], post: 0 });
                         "message"
                     }
                     14..18 => {
                         said += 1;
-                        p.send(Cmd::Say { chat: room, text: format!("@everyone {text}"), re: any, files: vec![] });
+                        p.send(Cmd::Say {
+                            chat: room,
+                            text: format!("@everyone {text}"),
+                            re: any,
+                            files: vec![],
+                            post: 0,
+                        });
                         "answer"
                     }
                     18..24 => {
@@ -1466,7 +1472,7 @@ fn days(people: usize, days: usize, seed: u64) {
                     28 => {
                         said += 1;
                         let f = file(p, &format!("{said}.txt"), &text);
-                        p.send(Cmd::Say { chat: room, text, re: None, files: vec![f] });
+                        p.send(Cmd::Say { chat: room, text, re: None, files: vec![f], post: 0 });
                         "file"
                     }
                     29 => {

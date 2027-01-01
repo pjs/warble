@@ -92,7 +92,7 @@ impl<'a> Called<'a> {
     }
 
     /// Whether a text names you.
-    fn is_me(&self, text: &str) -> bool {
+    pub fn is_me(&self, text: &str) -> bool {
         if !text.contains('@') {
             return false;
         }

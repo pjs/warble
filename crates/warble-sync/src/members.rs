@@ -1706,6 +1706,7 @@ impl Members {
         self.settled = next.is_some();
         if let Some(l) = next {
             self.list = l.finished();
+            self.vain.take();
         }
         if self.room.is_none() {
             self.room = Some(id);
@@ -2225,6 +2226,15 @@ impl Members {
         if let Some(end) = end(device) {
             return Reach::Until(self.before(&[end]));
         }
+        // Their person brought it along when they were out already, or just before nobody here knew of it. It may know as
+        // much as the other devices of that person, or it would take itself for a member forever.
+        let person = self.person_of(device);
+        let others: Vec<Hash> =
+            l.ends.keys().filter(|d| person.is_some() && self.person_of(d) == person).copied().collect();
+        let why: Vec<Hash> = others.iter().filter_map(end).collect();
+        if !why.is_empty() {
+            return Reach::Until(self.before(&why));
+        }
         // Someone let them in, but that came to nothing. Only their own room knows them as a member until they hear why.
         let joins = |c: &SignedChange| match &c.change.act {
             Act::Join(j) => Some((c.id(), c.change.by, j.invite, j.device.what.id())),
@@ -2403,6 +2413,7 @@ impl Members {
         self.work += self.changes.len() as u64 * lost.rounds;
         self.crossed = lost.any();
         self.list = list.finished();
+        self.vain.take();
         self.settled = true;
     }
 
