@@ -419,6 +419,10 @@ impl Link {
 
     /// Sends a message. They arrive in order.
     pub fn send(&self, b: Vec<u8>) {
+        #[cfg(feature = "pretend")]
+        if crate::pretend::is_silent(&self.0.own, &self.0.device) {
+            return;
+        }
         let _ = self.0.out.send(b);
     }
 
@@ -1670,6 +1674,11 @@ impl Net {
                     return;
                 }
                 let mut news = link.look(me.watchful.load(Ordering::Relaxed));
+                #[cfg(feature = "pretend")]
+                if crate::pretend::is_silent(&me.device, &device) {
+                    link.lately().quiet = DEAD;
+                    news = true;
+                }
                 let new = way(&conn);
                 {
                     let mut w = link.0.way.lock().expect("nobody panics here");
