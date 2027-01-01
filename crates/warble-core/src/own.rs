@@ -246,49 +246,6 @@ impl Node {
         Ok(())
     }
 
-    /// Gives another device of this person all notes at once, before it gets anything else. They would come with the history
-    /// of their own group as well, but side by side with that of every room. After years that takes a while, and until then
-    /// everything would be new to that device, and nobody blocked.
-    pub fn give_notes(&mut self, d: &Hash) -> Res {
-        let list = self.list(&self.account.own);
-        if list.is_none_or(|l| l.members.get(&self.me.id).is_none_or(|m| !m.devices.contains_key(d))) {
-            return Ok(());
-        }
-        // What was read here in the last moments is one of them.
-        self.tell_marks(|_| true);
-        let mut notes = self.keeps.snapshot();
-        for (name, _, value) in &mut notes {
-            if let Some(room) = name.strip_prefix("read/").and_then(hash)
-                && value.as_deref().and_then(ReadMark::read).is_some_and(|m| m.ends.is_none())
-                && self.places.contains_key(&room)
-            {
-                // An older version noted only the date, which doesn't tell a device that was off what it missed.
-                *value = Some(self.seen_of(&room)?.pack());
-            }
-        }
-        self.send(d, &crate::wire::Wire::Keeps(notes));
-        Ok(())
-    }
-
-    /// Takes in what a friend's copy says, or another device of this person.
-    pub fn take_copied(&mut self, list: Vec<(String, Moment, Option<Vec<u8>>)>) -> Res {
-        let mut new = vec![];
-        for (name, at, value) in list {
-            self.read_elsewhere(&name, value.as_deref())?;
-            if self.keeps.put(&name, at, value) {
-                new.push(name);
-            }
-        }
-        self.store.together(|| -> Res {
-            for name in &new {
-                // With what was read here before, which the new note may not say.
-                self.store.set(&format!("copied {name}"), &self.keeps.0[name])?;
-            }
-            Ok(())
-        })?;
-        new.iter().try_for_each(|name| self.after_keep(name))
-    }
-
     pub fn after_keep(&mut self, name: &str) -> Res {
         let (kind, rest) = name.split_once('/').unwrap_or((name, ""));
         match kind {

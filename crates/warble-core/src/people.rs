@@ -366,8 +366,7 @@ impl Node {
 
     pub fn is_blocked(&self, who: &Hash) -> bool {
         let owner = self.places.values().find_map(|p| p.room.list().members.get(who)?.bot.as_ref().map(|b| b.owner));
-        let has = |w: &Hash| self.keeps.get::<bool>(&format!("block/{}", w.hex())) == Some(true);
-        has(who) || owner.is_some_and(|o| has(&o))
+        self.has_blocked(who) || owner.is_some_and(|o| self.has_blocked(&o))
     }
 
     /// When someone was last here, by this device's clock.
@@ -608,6 +607,8 @@ impl Node {
         }
         if *id == self.account.own {
             self.after_own_list()?;
+        } else {
+            self.sort_found()?;
         }
         let Some(p) = self.places.get_mut(id) else { return Ok(()) };
         let early = std::mem::take(&mut p.early);

@@ -6,10 +6,18 @@ mod common;
 use common::{Pc, link};
 use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing, Wait};
 use warble_core::{Cmd, Event};
-use warble_crypto::Hash;
+use warble_crypto::hybrid::{Key, Public, Seed, Signature, Use};
+use warble_crypto::identity::{Master, Person};
+use warble_crypto::{Hash, pack, seal};
+use warble_net::Here;
 use warble_net::pretend::set_cut;
+use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{FileKind, Moment, What};
 use warble_sync::store::{Op, OpKind, Store};
+
+fn open(dir: &std::path::Path) -> Store {
+    Store::open(&dir.join("warble.db"), &[7; 32]).unwrap()
+}
 
 #[test]
 fn two_people_talk() {
@@ -589,7 +597,7 @@ fn watching_on_one_device_and_talking_on_another() {
 
 /// The key that a person's devices share, as it is in their files.
 fn ring(dir: &std::path::Path) -> Option<Vec<u8>> {
-    let s = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    let s = open(dir);
     let kept = s.rooms().unwrap().into_iter().flat_map(|(n, _)| s.of_kind(n, OpKind::Keep).unwrap());
     let one = |o: Op| match o.what {
         Some(What::Keep { name, value }) if name == "ring" => Some((o.link.at, value)),
@@ -1120,6 +1128,82 @@ fn come_back(words: &str, id: Hash, room: Hash, friend: &mut Pc) -> Pc {
     new.send(Cmd::Join { link: friend.invite(room, true), name: None });
     new.until("the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     new
+}
+
+/// The parts of an account and of a copy that friends hold, in the order they are stored.
+type Account = (Person, Seed, Vec<u8>, [u8; 32], Card, Signed<(Hash, Public)>, Vec<u8>, Hash, Option<Hash>);
+type Copy = (Hash, u64, Card, Signature, (Vec<u8>, Vec<u8>, Vec<u8>));
+type Card = Signed<DeviceCard>;
+
+/// A copy of someone's lists as a changed app could write it on one of their devices.
+fn forged(by: &Account, number: u64, keeps: Vec<(String, Moment, Option<Vec<u8>>)>) -> Copy {
+    let (who, k) = (by.0.id(), [5; 32]);
+    let record = (keeps, Vec::<Hash>::new(), Vec::<(DeviceCard, Here)>::new());
+    let body = seal::seal(&k, &who.0, &[&[1][..], &pack(&record)].concat());
+    let sealed = (vec![], seal::seal_to(&by.6, &who.0, &k).unwrap(), body);
+    let print = pack(&(who, number, Hash::of("warble copy", &[&sealed.0, &sealed.1, &sealed.2])));
+    (who, number, by.4.clone(), Key::from_seed(&by.1).sign(Use::Record, &print), sealed)
+}
+
+/// Whoever has a stolen device that was removed can still write a copy for the recovery code, with a higher number than
+/// the real one, and a friend's app may hand it over.
+#[test]
+fn a_removed_device_writes_no_lists_for_the_recovery_code() {
+    common::log();
+    let [mut alice, mut bob, mut carol] = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let room = alice.make_room("Lounge");
+    for p in [&mut bob, &mut carol] {
+        p.join(&alice.invite(room, true));
+    }
+    let stolen = link(&mut alice, "Laptop");
+    let device = stolen.me.as_ref().unwrap().device;
+    let (_, dir) = stolen.off();
+    let thief: Account = open(&dir).get("account").unwrap().unwrap();
+    alice.send(Cmd::RemoveDevice(device));
+    alice.until("only one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    let (id, blocked, friend) = (alice.id(), carol.id(), bob.id());
+    alice.send(Cmd::Block { who: blocked, yes: true });
+    alice.until("she is blocked", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
+    let words = words(&mut alice);
+    // What friends hold is written right after the start.
+    let mut alice = alice.again();
+    alice.until("he is there", |p| p.people.get(&friend).is_some_and(|b| b.online));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    drop(alice.off());
+
+    let (name, dir) = bob.off();
+    let s = open(&dir);
+    let slot = |n: &str| format!("copy {} {n}", id.hex());
+    let real: Copy = s.get(&slot("new")).unwrap().expect("he holds one");
+    let later = Moment { ms: real.1 as i64 + 60_000, tick: 0 };
+    let keep = |name: String, value: Vec<u8>| (name, later, Some(value));
+    let keeps = vec![
+        keep("me".into(), pack(&("Thief", warble_sync::members::Icon::Letter))),
+        keep(format!("block/{}", friend.hex()), pack(&true)),
+    ];
+    s.set(&slot("new"), &forged(&thief, real.1 + 1000, keeps.clone())).unwrap();
+    // With a number from far ahead, no other copy would ever count again.
+    s.set(&slot("m0"), &forged(&thief, u64::MAX, keeps.clone())).unwrap();
+
+    s.set(&slot("m1"), &real).unwrap();
+    // With the identity key, a thief can also sign a device that no room has ever heard of.
+    let key = Key::from_seed(&Master::from_words(&words).unwrap().identity());
+    let mut unknown = thief.clone();
+    unknown.1 = Seed([9; 32]);
+    unknown.4.what.key = Key::from_seed(&unknown.1).public().clone();
+    unknown.4 = Signed::new(&key, Use::Device, unknown.4.what);
+    s.set(&slot("m2"), &forged(&unknown, real.1 + 2000, keeps)).unwrap();
+    drop(s);
+
+    let mut bob = Pc::at(&name, dir);
+    bob.until("the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    let mut new = come_back(&words, id, room, &mut bob);
+    new.until("she has her name", |p| p.me.as_ref().unwrap().name == "Alice");
+    new.until("she still blocks the same", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    new.see();
+    assert_eq!(new.me.as_ref().unwrap().name, "Alice");
+    assert!(!new.people[&friend].blocked);
 }
 
 /// A new recovery code is no way around a block.

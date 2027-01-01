@@ -4,7 +4,7 @@
 //! What is kept for a person in case their own devices are away or lost: the copy of their lists that friends hold,
 //! direct messages that wait with a bot, and backup files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 use crate::account::{self, Account, Kept, Secrets, Trace};
 use crate::api::Event;
 use crate::node::{End, Node, clock, cx, ticks};
+use crate::own::hash;
 use crate::wire::Wire;
 use crate::{Config, Fail, Res};
 
@@ -33,7 +34,8 @@ const COPY_WAITS: Duration = Duration::from_secs(60);
 const COPY_EACH: Duration = Duration::from_secs(5);
 /// Up to so many linked devices get it at once.
 const FEW: usize = 16;
-const MONTH: i64 = 30 * 86_400_000;
+const DAY: i64 = 86_400_000;
+const MONTH: i64 = 30 * DAY;
 /// The largest copy a friend holds.
 const MOST: usize = 4 << 20;
 const BAG: usize = 2 << 20;
@@ -95,6 +97,22 @@ fn note_old(store: &Store, trace: Trace) -> Res {
     Ok(store.set(OLD, &all)?)
 }
 
+/// What a copy brought that was opened with the recovery code. A device that was stolen and removed can write one, too, so
+/// it waits here until a room tells whether the device that wrote it still belongs.
+#[derive(Serialize, Deserialize)]
+struct Found {
+    by: Hash,
+    number: u64,
+    came: i64,
+    keeps: Vec<(String, Moment, Option<Vec<u8>>)>,
+}
+
+const FOUND: &str = "copies found";
+/// How long a copy that was asked for may take.
+const ASKED: Duration = Duration::from_secs(600);
+/// From how many devices such copies wait.
+const MOST_FOUND: usize = 8;
+
 /// Direct messages for someone who is away.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeldBag {
@@ -120,6 +138,16 @@ pub struct Hold {
     friends: HashMap<Hash, Vec<(Hash, bool)>>,
     /// Up to which operation each chat was left with the bot.
     given: HashMap<Hash, Hash>,
+    /// When the copies that were found were looked at last.
+    sorted: Option<Instant>,
+    /// Whom those copies name as blocked. Nobody gets through only because it isn't settled yet whether a copy counts.
+    blocked: HashSet<Hash>,
+    /// The copies this device has asked for with the recovery code, by their numbers, and when it did last.
+    asked: (HashSet<u64>, Option<Instant>),
+}
+
+fn block(who: &Hash) -> String {
+    format!("block/{}", who.hex())
 }
 
 fn name(who: &Hash, slot: &str) -> String {
@@ -296,7 +324,16 @@ impl Node {
         let known: u64 = self.store.get("copy taken").ok().flatten().unwrap_or(0);
         let mine = self.hold.mine.as_ref().map_or(0, |c| c.number);
         let waits = self.store.get::<Vec<u8>>("copy seed").ok().flatten().is_some();
-        if let Some(n) = numbers.iter().max().filter(|n| **n > known.max(mine) || waits) {
+        if waits {
+            // The one with the highest number may not count, so this device asks for all that it hasn't seen.
+            let found: Vec<Found> = self.store.get(FOUND).ok().flatten().unwrap_or_default();
+            let new = |n: &&u64| **n > known && !found.iter().any(|f| f.number == **n);
+            for n in numbers.iter().filter(new).take(4) {
+                self.hold.asked.0.insert(*n);
+                self.hold.asked.1 = Some(Instant::now());
+                self.send(d, &Wire::WantCopy { who, number: *n });
+            }
+        } else if let Some(n) = numbers.iter().max().filter(|n| **n > known.max(mine)) {
             self.send(d, &Wire::WantCopy { who, number: *n });
         }
         if self.hold.mine.as_ref().is_some_and(|c| !numbers.contains(&c.number)) {
@@ -327,13 +364,7 @@ impl Node {
             .places
             .values()
             .any(|p| p.room.list().members.get(&c.who).is_some_and(|m| m.devices.contains_key(&device)));
-        if !from
-            || !real
-            || self.is_out(&c.who, &device)
-            || pack(&c).len() > MOST + 65_536
-            || !c.check()
-            || c.number > (clock() + 86_400_000) as u64
-        {
+        if !from || !real || pack(&c).len() > MOST + 65_536 || !c.check() || c.number > (clock() + DAY) as u64 {
             return Ok(());
         }
         let newest: Option<Copy> = self.store.get(&name(&c.who, "new"))?;
@@ -351,15 +382,16 @@ impl Node {
 
     /// Takes in a copy of this person's own lists that someone held.
     fn take_copy(&mut self, c: Copy) -> Res {
+        self.hold.asked.0.remove(&c.number);
         let person = c.by.check(&self.me.person.identity, Use::Device).is_ok();
         let waits = self.store.get::<Vec<u8>>("copy seed")?;
         let known: u64 = self.store.get("copy taken")?.unwrap_or(0);
-        // A device that was taken off may still have the key that this person's devices share.
-        let out = self.is_taken_off(&self.me.id, &c.by.what.id());
-        if !person || out || !c.check() || (c.number <= known && waits.is_none()) {
+        // With a number from far ahead, no other would count any more.
+        let fine = person && c.check() && c.number <= (clock() + DAY) as u64;
+        let (me, by) = (self.me.id, c.by.what.id());
+        if !fine || c.number <= known || self.is_taken_off(&me, &by) {
             return Ok(());
         }
-        let me = self.me.id;
         let open = |k: Option<Vec<u8>>| -> Option<Record> {
             let k: [u8; 32] = k?.try_into().ok()?;
             unpack_open(seal::open(&k, &me.0, &c.sealed.body).ok()?.strip_prefix(&[FORM])?).ok()
@@ -367,21 +399,92 @@ impl Node {
         let ring = self.keeps.get::<[u8; 32]>("ring");
         let r = open(ring.and_then(|r| seal::open(&r, &me.0, &c.sealed.ring).ok()));
         let words = waits.and_then(|s| <[u8; 64]>::try_from(s).ok()).map(seal::Box::from_seed);
-        let r = r.or_else(|| open(words.as_ref().and_then(|b| b.open(&me.0, &c.sealed.copy).ok())));
-        let Some(r) = r else { return Ok(()) };
-        self.store.set("copy taken", &c.number)?;
-        self.store.unset("copy seed")?;
+        let Some(words) = words else {
+            let Some(r) = r else { return Ok(()) };
+            self.store.set("copy taken", &c.number)?;
+            self.take_copied(r.keeps)?;
+            return self.lost(&r.rooms, r.cards);
+        };
+        let Some(r) = r.or_else(|| open(words.open(&me.0, &c.sealed.copy).ok())) else { return Ok(()) };
         for (name, _, v) in &r.keeps {
-            if let (true, Some(b), Some(v)) = (name.starts_with("trail/"), &words, v)
+            if let (true, Some(v)) = (name.starts_with("trail/"), v)
                 && let Ok(t) = unpack_open::<Trail>(v)
                 && let Some(trace) =
-                    b.open(TRAIL, &t.sealed).ok().and_then(|s| unpack_open(s.strip_prefix(&[FORM])?).ok())
+                    words.open(TRAIL, &t.sealed).ok().and_then(|s| unpack_open(s.strip_prefix(&[FORM])?).ok())
             {
                 note_old(&self.store, trace)?;
             }
         }
-        self.take_copied(r.keeps)?;
-        self.lost(&r.rooms, r.cards)
+        // It may say where the rooms are. Everything else waits until one of them tells who wrote it.
+        self.lost(&r.rooms, r.cards)?;
+        let mut found: Vec<Found> = self.store.get(FOUND)?.unwrap_or_default();
+        let came = found.iter().find(|f| f.by == by).map_or_else(clock, |f| f.came);
+        if found.iter().any(|f| f.by == by && f.number >= c.number) {
+            return self.sort_found();
+        }
+        found.retain(|f| f.by != by);
+        found.push(Found { by, number: c.number, came, keeps: r.keeps });
+        found.sort_by_key(|f| std::cmp::Reverse((self.belongs(&f.by), f.number)));
+        found.truncate(MOST_FOUND);
+        self.store.set(FOUND, &found)?;
+        self.sort_found()
+    }
+
+    /// Whether a room knows a device as one of this person's, or knows that it went on with a new key.
+    fn belongs(&self, d: &Hash) -> bool {
+        self.places.values().any(|p| {
+            let l = p.room.list();
+            let has = l.members.get(&self.me.id).is_some_and(|m| m.devices.contains_key(d));
+            has || l.off.get(d).is_some_and(|o| o.moved)
+        })
+    }
+
+    /// Takes in the newest of the copies that were found by a device that still belongs. If no room ever tells, it counts
+    /// after a day.
+    pub fn sort_found(&mut self) -> Res {
+        self.hold.sorted = Some(Instant::now());
+        if self.hold.asked.1.is_none_or(|t| t.elapsed() > ASKED) {
+            self.hold.asked.0.clear();
+        }
+        let known: u64 = self.store.get("copy taken")?.unwrap_or(0);
+        // One was taken in, and no newer one is on its way, so the key for them has done its work.
+        if known > 0 && !self.hold.asked.0.iter().any(|n| *n > known) {
+            self.store.unset("copy seed")?;
+        }
+        let Some(mut found) = self.store.get::<Vec<Found>>(FOUND)? else { return Ok(()) };
+        let me = self.me.id;
+        found.retain(|f| !self.is_taken_off(&me, &f.by));
+        // A thief with the identity key can make up devices that nobody ever removed. So a room that has this person in it
+        // has the say, and a day is only enough while there is none.
+        let mut rooms = self.places.values().filter(|p| p.kind != warble_sync::members::Kind::Own);
+        let alone = !rooms.any(|p| p.room.list().members.contains_key(&me));
+        let counts = |f: &Found| self.belongs(&f.by) || alone && clock() - f.came > DAY;
+        let Some(i) = found.iter().position(counts) else {
+            if known > 0 {
+                return self.block_for_now(HashSet::new());
+            }
+            let names = found.iter().flat_map(|f| &f.keeps).filter(|(.., v)| v.is_some());
+            return self.block_for_now(names.filter_map(|(n, ..)| hash(n.strip_prefix("block/")?)).collect());
+        };
+        let f = found.swap_remove(i);
+        // Newer ones may still turn out to count.
+        found.retain(|o| o.number > f.number);
+        self.store.set("copy taken", &f.number.max(known))?;
+        self.store.set(FOUND, &found)?;
+        self.take_copied(f.keeps)?;
+        self.sort_found()
+    }
+
+    fn block_for_now(&mut self, who: HashSet<Hash>) -> Res {
+        let was = std::mem::replace(&mut self.hold.blocked, who);
+        let changed: Vec<Hash> = was.symmetric_difference(&self.hold.blocked).copied().collect();
+        changed.iter().try_for_each(|w| self.after_keep(&block(w)))
+    }
+
+    /// Whether this person blocked someone, as far as is known.
+    pub fn has_blocked(&self, who: &Hash) -> bool {
+        let name = block(who);
+        self.keeps.get(&name) == Some(true) || self.hold.blocked.contains(who) && !self.keeps.was_set(&name)
     }
 
     /// Notes rooms that this device still has to find its way back into.
@@ -418,6 +521,9 @@ impl Node {
             self.write_copy()?;
         }
         self.give_copies();
+        if self.hold.sorted.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.sort_found()?;
+        }
         self.leave_with_bots()
     }
 
