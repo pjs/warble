@@ -120,7 +120,7 @@ jobs:
         run: |
           python3 website/build.py site
           if [ -n "$LAST" ]; then first=; else first=first; fi
-          python3 .github/live.py site $first
+          python3 .github/live.py site lists $first
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
@@ -129,7 +129,8 @@ jobs:
       - name: Sign the list, and the offer of this version to everyone
         run: |
           python3 .github/release.py sign files stable
-          python3 .github/release.py news site/updates/stable.txt "$VERSION=100"
+          cp files/SHA256SUMS.txt "lists/$VERSION.txt"
+          python3 .github/release.py news site/updates/stable.txt "$VERSION=100" lists=lists
         env:
           UPDATE_KEYS: ${{ secrets.UPDATE_KEYS }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

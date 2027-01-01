@@ -7,9 +7,11 @@
     release.py list <folder> <channel> <version> [image digest]   writes SHA256SUMS.txt over all files in the folder
     release.py check <folder> <channel> <version>                 compares the files with it
     release.py sign <folder> <channel>                            writes SHA256SUMS.txt.sigs next to it
-    release.py news <file> <version=share>...                     writes and signs what the website offers. What the file
+    release.py news <file> <version=share>... [lists=<folder>]    writes and signs what the website offers. What the file
                                                                   says now has to be what the website does, so that the
-                                                                  new number is higher
+                                                                  new number is higher. With the lists of all versions
+                                                                  that are offered now or named here, as `live.py` gets
+                                                                  them, those that older data still needs stay offered
     release.py notice website/updates/notice.txt <update keys> today=<2027-01-31> [dev=<dev keys>] [news=<address>]
                       [files=<address>] [gone=<address>]
                                                                   replaces the update keys, after they were lost or taken.
@@ -166,12 +168,44 @@ def write_news(file, offers):
         print("The last news weren't signed with the key of today, so their number doesn't count")
         file.unlink()
     lines = [NEWS, "channel stable", f"number {next_number(file)}"]
+    lists = [Path(o.removeprefix("lists=")) for o in offers if o.startswith("lists=")]
+    shares = {}
     for offer in offers:
-        version, share = offer.split("=")
-        if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not 0 <= int(share) <= 100:
+        if offer.startswith("lists="):
+            continue
+        version, _, share = offer.partition("=")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not share.isdecimal() or int(share) > 100:
             sys.exit(f"{offer} isn't an offer. 0.2.0=100 offers version 0.2.0 to everyone")
-        lines.append(f"offer {version} {share}")
+        shares[version] = int(share)
+    if lists:
+        before = re.findall(r"^offer (\S+) (\d+)$", file.read_text(), re.M) if file.exists() else []
+        for version in still_needed(shares, {v: int(s) for v, s in before}, lists[0]):
+            print(f"Version {version} stays, because the newer ones don't open the data of some who still have it")
+            shares[version] = 100
+    lines += [f"offer {v} {s}" for v, s in shares.items()]
     write_signed(file, "\n".join(lines), "stable")
+
+
+def still_needed(shares, before, lists):
+    """Who comes back after a long break may have data that only an older version opens, and brings up to date. So that one
+    stays for as long as no newer one for everyone opens as much. Naming it with a share of 0 takes it away."""
+
+    def opens(version):
+        found = re.search(r"^# opens (\d+)$", (lists / f"{version}.txt").read_text(), re.M)
+        if not found:
+            sys.exit(f"the list of {version} doesn't say what data it opens")
+        return int(found[1])
+
+    number = lambda version: [int(n) for n in version.split(".")]
+    least, stay = None, []
+    for version in sorted({*shares, *(v for v, s in before.items() if s == 100)}, key=number, reverse=True):
+        if version in shares:
+            counts = shares[version] == 100
+        elif counts := least is None or opens(version) < least:
+            stay.append(version)
+        if counts:
+            least = min(opens(version), least if least is not None else opens(version))
+    return stay
 
 
 def public_keys(file):

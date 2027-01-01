@@ -35,13 +35,16 @@ jobs:
         run: |
           tags=$(git ls-remote --tags origin 'refs/tags/v*')
           if grep -v -e -dev <<<"$tags" | grep -q .; then first=; else first=first; fi
-          python3 .github/live.py site $first
+          read -ra offers <<<"$OFFERS"
+          python3 .github/live.py site lists $first "${offers[@]%=*}"
+        env:
+          OFFERS: ${{ inputs.offers }}
       - name: What is offered to whom
         run: |
           news=site/updates/stable.txt
           if [ -n "$OFFERS" ]; then
             read -ra offers <<<"$OFFERS"
-            python3 .github/release.py news "$news" "${offers[@]}"
+            python3 .github/release.py news "$news" "${offers[@]}" lists=lists
           elif [ -f "$news" ]; then
             python3 .github/release.py verify "$news" stable
           fi
