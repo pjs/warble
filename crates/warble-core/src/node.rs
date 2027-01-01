@@ -303,6 +303,8 @@ pub struct Node {
     pub doors: Doors,
     /// The pictures that were deleted last from rooms, by their names, in case one should come back.
     pub emoji_gone: VecDeque<(Hash, String, warble_sync::log::FileRef)>,
+    /// The rooms that this person has left while nobody was there to hear it.
+    pub byes: HashMap<Hash, crate::bye::Bye>,
     pub ladder: Ladder,
     pub bots: crate::bots::Bots,
     pub hold: crate::hold::Hold,
@@ -678,6 +680,7 @@ impl Node {
             calls: Calls::default(),
             doors: Doors::default(),
             emoji_gone: VecDeque::new(),
+            byes: HashMap::new(),
             ladder: Ladder::default(),
             bots: crate::bots::Bots::new(c.beside),
             program_dir: c.program.clone(),
@@ -729,6 +732,7 @@ impl Node {
         n.load_hold()?;
         n.hold.due = true;
         n.load_doors()?;
+        n.load_byes()?;
         n.sweep_files()?;
         n.miss_files()?;
         n.bring_to_life();
@@ -1231,6 +1235,9 @@ impl Node {
         }
         match w {
             Wire::Room { room, msg } => {
+                if !self.places.contains_key(&room) && self.on_bye(d, &room, &msg)? {
+                    return Ok(());
+                }
                 self.attach_to(&room, d);
                 let cx = cx!(self);
                 match self.places.get_mut(&room) {
@@ -1382,6 +1389,13 @@ impl Node {
                     add(d, c.person, c, false, false, public);
                 }
             }
+            // Nor does someone know who was let in and isn't in the room after all, because someone else said no. If whoever
+            // let them in is out as well, they only keep a link that is there.
+            for (c, sure) in p.room.members().let_in_in_vain(self.now - 30 * 86_400_000) {
+                if sure || self.net.link(&c.id()).is_some() {
+                    add(&c.id(), c.person, c, false, false, public);
+                }
+            }
             // Someone who was let in while the room decided otherwise has to wait after all. A link that is there stays
             // until they had time to hear that. They get no new one: anyone who was removed can make up someone who waits.
             for (who, w) in &list.waiting {
@@ -1389,6 +1403,10 @@ impl Node {
                     add(d, *who, c, false, false, public);
                 }
             }
+        }
+        // They still have to hear that this person has left a room.
+        for (c, public) in self.byes.values().flat_map(|b| b.cards.iter().map(|c| (c, b.public))) {
+            add(&c.id(), c.person, c, !self.is_blocked(&c.person), false, public);
         }
         for c in self.doors.met.values().chain(&self.bot_cards()) {
             add(&c.id(), c.person, c, !self.is_blocked(&c.person), true, true);
@@ -1461,6 +1479,7 @@ impl Node {
             let _ = self.act(&id, Act::Device(Box::new(card)));
         }
         self.is_back_in(&id)?;
+        self.no_bye(&id)?;
         if from == self.me.id {
             self.note_strangers(&id)?;
         }

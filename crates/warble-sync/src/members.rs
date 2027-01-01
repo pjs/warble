@@ -17,7 +17,7 @@
 //! 5. An invite that was turned off, or a stricter setting, holds for those who didn't know of it, too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Signature, Use, check_single};
@@ -666,6 +666,8 @@ pub struct Members {
     crossed: bool,
     /// The list as it was after some changes that were asked for last.
     base: Option<(Vec<Hash>, Arc<List>)>,
+    /// Whom someone let in, and when, while the room decided otherwise, once that was asked for.
+    vain: OnceLock<Vec<(Hash, i64, bool)>>,
     /// How many changes were gone through so far to work out lists.
     work: u64,
 }
@@ -1470,7 +1472,8 @@ impl Members {
         }
         self.settled = next.is_some();
         if let Some(l) = next {
-            self.list = Arc::new(l);
+            self.list = l.finished();
+            self.vain.take();
         }
         if self.room.is_none() {
             self.room = Some(id);
@@ -1484,6 +1487,7 @@ impl Members {
         {
             self.bots.insert(card.what.bot, card.what.owner);
         }
+        self.vain.take();
         self.changes.insert(id, Entry { signed, depth, idle, out, waited });
         Ok(true)
     }
@@ -1838,6 +1842,39 @@ impl Members {
         all
     }
 
+    /// The devices of those whom someone let in since then while the room decided otherwise. They take themselves for
+    /// members until they hear of that. Also says whether whoever let them in is still here: someone who was removed can
+    /// make up as many of them as they like.
+    pub fn let_in_in_vain(&self, since: i64) -> Vec<(&DeviceCard, bool)> {
+        // Working out what the room was like at each of them takes a while, and this is asked for all the time.
+        let all = self.vain.get_or_init(|| self.all_in_vain());
+        let mut who: HashMap<Hash, bool> = HashMap::new();
+        for (w, _, sure) in all.iter().filter(|(_, at, _)| *at > since) {
+            *who.entry(*w).or_default() |= sure;
+        }
+        if who.is_empty() {
+            return vec![];
+        }
+        let came = self.changes.values().filter_map(|e| match &e.signed.change.act {
+            Act::Join(j) => Some((&j.device.what, *who.get(&j.device.what.person)?)),
+            _ => None,
+        });
+        came.collect()
+    }
+
+    fn all_in_vain(&self) -> Vec<(Hash, i64, bool)> {
+        let l = &self.list;
+        let out = |w: &Hash| !l.members.contains_key(w) && !l.waiting.contains_key(w) && !l.gone.contains_key(w);
+        let yes = self.changes.iter().filter_map(|(h, e)| match &e.signed.change.act {
+            // A yes by someone who had no say let nobody in.
+            Act::LetIn { who, yes: true } if out(who) && self.list_at(&[*h]).members.contains_key(who) => {
+                Some((*who, e.signed.change.time, l.device(&e.signed.change.by).is_some()))
+            }
+            _ => None,
+        });
+        yes.collect()
+    }
+
     /// Which changes a device may have. Whoever isn't in the room any more, or not after all, gets those that say so, and
     /// doesn't hear who came and went later.
     pub fn reach(&self, device: &Hash) -> Reach {
@@ -1860,7 +1897,23 @@ impl Members {
             _ => None,
         };
         let all: Vec<_> = self.changes.values().filter_map(|e| joins(&e.signed)).collect();
-        let came = |d: &Hash| all.iter().find(|(h, .., who)| who == d && self.list_at(&[*h]).device(d).is_some());
+        // What was said about someone who waited to be let in.
+        let said = |who: Hash, what: bool| {
+            let is =
+                move |c: &SignedChange| matches!(c.change.act, Act::LetIn { who: w, yes } if w == who && yes == what);
+            self.changes.values().map(|e| &e.signed).filter(move |c| is(c)).map(|c| (c.id(), c.change.by))
+        };
+        let came = |d: &Hash| {
+            let joined = all.iter().find(|(h, .., who)| who == d && self.list_at(&[*h]).device(d).is_some());
+            joined.copied().or_else(|| {
+                let who = self.person_of(d)?;
+                said(who, true).find_map(|(h, by)| {
+                    let there = self.list_at(&[h]);
+                    there.device(d)?;
+                    Some((h, by, there.members.get(&who)?.invite?, *d))
+                })
+            })
+        };
         let Some(first) = came(device) else { return Reach::Nothing };
         // Whoever is out can still sign that they let someone in, and name the latest changes there. That explains nothing,
         // and must not open those changes to anyone.
@@ -1869,9 +1922,14 @@ impl Members {
         let (mut why, mut todo, mut seen) = (vec![], vec![first], HashSet::from([*device]));
         // The join by a member that all of it goes back to.
         let mut top = None;
-        while let Some((id, by, invite, _)) = todo.pop() {
-            why.push(*id);
+        while let Some((id, by, invite, d)) = todo.pop() {
+            let (by, invite) = (&by, &invite);
+            why.push(id);
             top = l.device(by).is_some().then_some(id);
+            // Someone else may have said no at the same time.
+            if let Some(who) = self.person_of(&d) {
+                why.extend(said(who, false).filter(|(h, b)| counts(h, b)).map(|(h, _)| h));
+            }
             why.extend(l.invites.get(invite).and_then(|i| i.off));
             why.extend(all.iter().filter(|(h, b, i, _)| i == invite && counts(h, b)).map(|(h, ..)| *h));
             why.extend(end(by));
@@ -1885,7 +1943,7 @@ impl Members {
         let Some(id) = top.filter(|_| !out(&set)) else { return Reach::Until(set) };
         // Nobody who was removed had a part in it, so it was a setting or a place in a full room, decided elsewhere at the
         // same time. As much of that as it takes is theirs to know, the oldest first.
-        let later = self.after(id);
+        let later = self.after(&id);
         let decides = |c: &Act| matches!(c, Act::Set(Setting::Approve(_) | Setting::Limit(_)) | Act::Join(_));
         let mut same: Vec<_> = self
             .changes
@@ -1981,7 +2039,8 @@ impl Members {
         let (list, lost) = self.replay(None);
         self.work += self.changes.len() as u64 * lost.rounds;
         self.crossed = lost.any();
-        self.list = Arc::new(list);
+        self.list = list.finished();
+        self.vain.take();
         self.settled = true;
     }
 
@@ -3060,6 +3119,49 @@ pub(crate) mod tests {
         assert!(act(&mut m, &o, 20, a.joining(r, &i, 20)));
         assert!(!act(&mut m, &o, 21, back(&a, 12)));
         assert!(act(&mut m, &o, 22, Act::LetIn { who: a.id(), yes: true }));
+    }
+
+    /// Someone is let in by one and refused by another, who don't hear of each other. If the no counts, they hear of it. If
+    /// nobody has let them in, they hear nothing, and if the one who did was removed, nobody looks out for them.
+    #[test]
+    fn whoever_was_let_in_in_vain_hears_why() {
+        for gone in [false, true] {
+            let (o, a, b, x) = (Pal::new(), Pal::new(), Pal::new(), Pal::new());
+            let mut m = room(&o);
+            bring(&mut m, &o, &a, 1);
+            bring(&mut m, &o, &b, 2);
+            let plain = Pal::new();
+            bring(&mut m, &o, &plain, 2);
+            act(&mut m, &o, 3, give(&a, Role::Admin));
+            act(&mut m, &o, 4, give(&b, Role::Admin));
+            act(&mut m, &o, 5, Act::Set(Setting::Approve(true)));
+            let i = invite(&mut m, &o, 6, false);
+            let asks = x.joining(m.room(), &i, 10);
+            assert!(act(&mut m, &o, 10, asks));
+            let mut there = m.clone();
+            assert!(act(&mut m, &b, 20, Act::LetIn { who: x.id(), yes: false }));
+            assert_eq!(m.reach(&x.dev()), Reach::Nothing);
+            assert!(m.let_in_in_vain(0).is_empty());
+            // A yes by someone who has no say is none.
+            force(&mut m, &plain, 20, Act::LetIn { who: x.id(), yes: true });
+            assert!(m.let_in_in_vain(0).is_empty());
+            assert!(act(&mut m, &o, 21, Act::Set(Setting::Name("theirs to know?".into()))));
+            let later = m.heads();
+            assert!(act(&mut there, &a, 30, Act::LetIn { who: x.id(), yes: true }));
+            let mut theirs = there.clone();
+            if gone {
+                assert!(act(&mut m, &o, 40, put_out(&a)));
+            }
+            merge(&mut m, &mut there);
+            assert!(!m.list().members.contains_key(&x.id()));
+            let Reach::Until(set) = m.reach(&x.dev()) else { panic!("they hear nothing") };
+            assert!(gone || !set.contains(&later[0]), "what came after is not for them");
+            theirs.add_all(m.missing(&[]).into_iter().filter(|c| set.contains(&c.id())).collect());
+            assert!(theirs.list().device(&x.dev()).is_none(), "they know that they are out");
+            let sure: Vec<bool> = m.let_in_in_vain(0).iter().map(|(_, s)| *s).collect();
+            assert_eq!(sure, [!gone]);
+            assert!(m.let_in_in_vain(30).is_empty());
+        }
     }
 
     #[test]

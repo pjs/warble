@@ -10,6 +10,7 @@ mod account;
 pub mod api;
 mod away;
 pub mod bots;
+mod bye;
 mod calls;
 mod chat;
 mod doors;

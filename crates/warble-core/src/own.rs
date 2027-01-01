@@ -669,6 +669,7 @@ impl Node {
             self.leave_voice();
         }
         self.stop_looking(id);
+        self.say_bye(id)?;
         if let Some(p) = self.places.remove(id) {
             let who = p.with(&self.me.id);
             self.drop_files_of(p.room.n)?;

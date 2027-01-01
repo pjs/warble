@@ -107,10 +107,8 @@ const NAMES_AT_ONCE: usize = 16;
 const KNOWN: usize = 32;
 /// How long a linked member may say nothing about a room before they are asked.
 const QUIET: Duration = Duration::from_secs(10);
-/// When the last of the lost rooms came back.
-const ALL_BACK: &str = "all back";
-/// For how long after that the addresses of old devices are kept.
-const KEEPS: i64 = 30 * 86_400_000;
+/// How long someone who heard a no goes on asking whether that is what the room agreed on.
+const DOUBTS: i64 = 3 * 86_400_000;
 /// How many devices of friends a new device hears the last place of.
 const NEAR: usize = 500;
 /// The device that this one was linked with at first, and what that one finds others by.
@@ -119,10 +117,18 @@ pub const BEFORE: &str = "linked by";
 pub const STRANGE: &str = "strange to";
 /// The devices that this one gave its [`Trace`].
 pub const TRACED: &str = "gave trace";
+/// A device that was taken off loses sight of this one after this long, even if no other device has heard of it.
+const HEARD_BY: i64 = 86_400_000;
 /// A new device needs the trace of the one before for so long at least, as its rooms may not all be here at once.
 const FIRST_DAY: i64 = DAY;
+/// The requests to come in that were answered with a no.
+pub const DOUBTED: &str = "joining doubts";
+/// When the last of the lost rooms came back.
+const ALL_BACK: &str = "all back";
+/// For how long after that the addresses of old devices are kept.
+const KEEPS: i64 = 30 * 86_400_000;
 /// For how long a new device goes to the doors of someone who doesn't know it.
-const STRANGERS: i64 = 180 * 86_400_000;
+const STRANGERS: i64 = 30 * 86_400_000;
 
 // ---- what is said at a door ----
 
@@ -424,6 +430,8 @@ pub struct Doors {
     waits: bool,
     /// The rooms that still have to hear that someone doesn't wait any more.
     taking_back: HashMap<Hash, AbortHandle>,
+    /// The rooms where the first answer was a no, while this device goes on asking whether that is what the room agreed on.
+    doubting: HashMap<Hash, AbortHandle>,
     talks: JoinSet<()>,
     writing: HashMap<Hash, AbortHandle>,
     /// When this device last looked for a way back into rooms that don't know it, and how often before that.
@@ -485,6 +493,9 @@ impl Node {
         }
         for (_, k) in self.store.all::<Signed<DeviceCard>>("met ")? {
             self.doors.met.insert(k.what.id(), k.what);
+        }
+        for d in self.doubts() {
+            self.doubt(d);
         }
         if let Some(l) = self.store.get::<String>("joining")?.and_then(|t| RoomLink::read(&t)) {
             self.go_in(l);
@@ -626,6 +637,10 @@ impl Node {
         let cx = cx!(self);
         self.places.get_mut(room).ok_or("there is no such room")?.room.learn(cx, changes)?;
         Ok(())
+    }
+
+    fn is_inside(&self, room: &Hash) -> bool {
+        self.places.get(room).is_some_and(|p| p.room.is_member(&self.me))
     }
 
     /// Whether someone has come with an invite who waits to be let in, or who may not know yet that they are in or that
@@ -1043,6 +1058,75 @@ impl Node {
         if let Some(t) = self.doors.taking_back.remove(room) {
             t.abort();
         }
+        self.doubt_no_more(room);
+    }
+
+    /// The requests that were answered with a no, which may not be the last word.
+    fn doubts(&self) -> Vec<Doubt> {
+        self.store.get(DOUBTED).ok().flatten().unwrap_or_default()
+    }
+
+    fn doubt_no_more(&mut self, room: &Hash) {
+        if let Some(t) = self.doors.doubting.remove(room) {
+            t.abort();
+        }
+        let mut all = self.doubts();
+        let n = all.len();
+        all.retain(|d| d.room != *room);
+        if all.len() != n {
+            let _ = self.store.set(DOUBTED, &all);
+        }
+    }
+
+    /// Someone may have let them in while someone else said no, without hearing of each other. What the room makes of it is
+    /// what counts, but the first answer doesn't know that. So this goes on asking for a while, with the same request:
+    /// nobody has to answer it again, and the answer says no more than the first one did.
+    fn doubt(&mut self, d: Doubt) {
+        let Some(link) = RoomLink::read(&d.link) else { return self.doubt_no_more(&d.room) };
+        let (net, jobs, public, room) = (self.net.clone(), self.jobs.clone(), self.outside, d.room);
+        let task = tokio::spawn(async move {
+            let me = tokio::task::id();
+            let mut wait = 5.0f32;
+            let kept = parts::Kept::default();
+            loop {
+                tokio::time::sleep(Duration::from_secs_f32(wait)).await;
+                wait = (wait * 1.5).min(3600.0);
+                let end = if d.until.min(link.until) < clock() {
+                    None
+                } else {
+                    match go_in(&net, &jobs, &link, public, true, Why::Late(d.made), &kept).await {
+                        Ok(Some(Joining::In(_))) => Some(()),
+                        Ok(Some(Joining::Expired | Joining::Left)) => None,
+                        Ok(_) => continue,
+                        Err(e) => {
+                            debug!("nobody says more about the no: {e}");
+                            continue;
+                        }
+                    }
+                };
+                jobs.run(move |n| {
+                    if n.doors.doubting.get(&room).is_none_or(|t| t.id() != me) {
+                        return;
+                    }
+                    n.doubt_no_more(&room);
+                    if end.is_some() {
+                        n.call_me(&room, d.name);
+                        n.tell(Event::Joining(Joining::In(room)));
+                    }
+                });
+                return;
+            }
+        });
+        self.doors.doubting.insert(room, task.abort_handle());
+    }
+
+    /// Takes the name that this person wanted to have in a room when they asked to come in.
+    fn call_me(&mut self, room: &Hash, name: Option<String>) {
+        if let Some(name) = name
+            && let Err(e) = self.go_by(room, Profile { name, face: Icon::Letter, nick: true })
+        {
+            debug!("the name for this room wasn't taken: {e}");
+        }
     }
 
     /// Tells the room that this person doesn't wait any more, or someone would let them in after all.
@@ -1076,6 +1160,8 @@ impl Node {
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
+        // This is a request of its own.
+        self.doubt_no_more(&link.room);
         let looking = Joining::Looking { room: link.room, name: link.name.clone(), asked: self.doors.waits };
         self.tell(Event::Joining(looking));
         let task = tokio::spawn(async move {
@@ -1157,6 +1243,10 @@ impl Node {
         self.doors.joining.as_ref().is_some_and(|(l, _)| l.room == *room)
     }
 
+    fn asked_as(&self, room: &Hash, late: bool) -> Option<String> {
+        if late { self.doubts().into_iter().find(|d| d.room == *room)?.name } else { self.joining_as() }
+    }
+
     /// The name that whoever joins right now wants to have in that room.
     fn joining_as(&self) -> Option<String> {
         self.store.get::<Option<String>>("joining as").ok().flatten().flatten()
@@ -1170,13 +1260,20 @@ impl Node {
             }
             return;
         }
-        if let (Joining::In(room), Some(name)) = (&end, self.joining_as())
-            && let Err(e) = self.go_by(room, Profile { name, face: Icon::Letter, nick: true })
-        {
-            debug!("the name for this room wasn't taken: {e}");
+        let name = self.joining_as();
+        if let Joining::In(room) = &end {
+            self.call_me(room, name.clone());
         }
         if let Some((link, _)) = self.doors.joining.take() {
             self.note_let_in(&link, false);
+            let made = self.store.get::<i64>("joining since").ok().flatten();
+            if let (Joining::Refused, Some(made)) = (&end, made) {
+                let d = Doubt { room: link.room, link: link.write(), made, name, until: clock() + DOUBTS };
+                let mut all = self.doubts();
+                all.push(d.clone());
+                let _ = self.store.set(DOUBTED, &all);
+                self.doubt(d);
+            }
         }
         let _ = self.store.unset("joining");
         let _ = self.store.unset("joining since");
@@ -1343,6 +1440,7 @@ impl Node {
         self.keep::<i64>(&format!("left/{}", room.hex()), None)?;
         self.keep(&format!("room/{}", room.hex()), Some(&true))?;
         self.is_back_in(room)?;
+        self.no_bye(room)?;
         self.bring_devices(room);
         self.refresh_now();
         // The first one is the device behind the door.
@@ -1974,8 +2072,18 @@ impl Node {
     /// A device that was linked from this one and is taken off now still has the secret of this one's address. It opens no
     /// room, but shows where friends look for this device, so it has to change.
     pub fn leave_old_address(&mut self) -> Res {
-        let all: Vec<Hash> = self.store.get(TRACED)?.unwrap_or_default();
-        let (off, on): (Vec<Hash>, Vec<Hash>) = all.into_iter().partition(|d| self.is_off(d));
+        let own = self.places.get(&self.account.own).map(|p| &p.room);
+        let others: Vec<&Hash> =
+            own.iter().flat_map(|r| r.list().devices()).map(|(d, _)| d).filter(|d| **d != self.me.device).collect();
+        let heard = others.is_empty() || own.is_some_and(|r| others.iter().any(|d| r.knows_all(d)));
+        let long_ago = |d: &Hash| {
+            let at = own.and_then(|r| r.list().last.get(d)).map_or(0, |(_, at)| *at);
+            clock() - at > HEARD_BY
+        };
+        let lost = |(d, at): &(Hash, i64)| {
+            if *d == Hash::ZERO { clock() - at > CODE } else { self.is_off(d) && (heard || long_ago(d)) }
+        };
+        let (off, on): (Vec<_>, Vec<_>) = self.traced()?.into_iter().partition(lost);
         if off.is_empty() || self.leaves.is_some() || self.calls.room().is_some() || self.secrets().is_err() {
             return Ok(());
         }
@@ -2221,6 +2329,20 @@ impl Node {
         Ok(Bundle { secrets, person, copy, own: self.welcome(&self.account.own) })
     }
 
+    /// Who has the secret of this device's address, and since when. Whoever got it and never said who they are is nobody.
+    fn traced(&self) -> Res<Vec<(Hash, i64)>> {
+        Ok(self.store.get(TRACED)?.unwrap_or_default())
+    }
+
+    /// What goes to a new device. It is noted before that it went out, because no answer may come.
+    fn hand_out(&mut self) -> Res<Vec<u8>> {
+        let b = [pack(&self.bundle()?), pack(&self.before())].concat();
+        let mut traced = self.traced()?;
+        traced.push((Hash::ZERO, clock()));
+        self.store.set(TRACED, &traced)?;
+        Ok(b)
+    }
+
     fn before(&self) -> Before {
         let all: HashSet<Hash> = self
             .places
@@ -2242,8 +2364,12 @@ impl Node {
         }
         let d = card.what.id();
         let own = self.account.own;
-        let mut traced: Vec<Hash> = self.store.get(TRACED)?.unwrap_or_default();
-        traced.push(d);
+        let mut traced = self.traced()?;
+        // Only the last note is about this one. Earlier tries may have reached someone else.
+        if let Some(i) = traced.iter().rposition(|(t, _)| *t == Hash::ZERO) {
+            traced.remove(i);
+        }
+        traced.push((d, clock()));
         self.store.set(TRACED, &traced)?;
         self.act(&own, Act::Device(Box::new(card)))?;
         self.stop_code(code);
@@ -2512,7 +2638,7 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
         });
         return Err("the digits were wrong".into());
     }
-    let b = jobs.ask(|n| Ok::<_, Fail>([pack(&n.bundle()?), pack(&n.before())].concat())).await??;
+    let b = jobs.ask(Node::hand_out).await??;
     t.say(&seal::seal(&key, b"warble link", &b)).await?;
     let c = t.hear(SMALL, TURN).await?;
     let (card, here, name): (Signed<DeviceCard>, Here, String) = unpack_open(&seal::open(&key, b"warble card", &c)?)?;
@@ -2540,11 +2666,22 @@ enum Why {
     Not,
     /// To find the others of a room that they are in already.
     Back,
+    /// They asked at this time and heard a no, and the room may have decided otherwise.
+    Late(i64),
+}
+
+/// A request to come in that was answered with a no.
+#[derive(Clone, Serialize, Deserialize)]
+struct Doubt {
+    room: Hash,
+    link: String,
+    made: i64,
+    name: Option<String>,
+    until: i64,
 }
 
 /// Tries every door of an invite. Gives how it ended, or nothing if it has to be tried again.
 ///
-/// With `not`, it says that this person doesn't want to come in any more.
 async fn go_in(
     net: &Net,
     jobs: &Jobs,
@@ -2556,7 +2693,6 @@ async fn go_in(
 ) -> Res<Option<Joining>> {
     let id = RoomLink::id(&l.secret);
     let public = public && !l.no_public;
-    let not = why == Why::Not;
     let (waits, own) = jobs
         .ask(move |n| {
             let own: Vec<_> = n.doors.open.keys().copied().collect();
@@ -2564,6 +2700,13 @@ async fn go_in(
         })
         .await?;
     // The room knows them already, so it doesn't matter any more whether the invite still counts.
+    let (not, late) = (why == Why::Not, if let Why::Late(made) = why { Some(made) } else { None });
+    let room = l.room;
+    // They can have come in some other way, or have left again since.
+    let over = move |n: &mut Node| late.is_some_and(|made| n.is_inside(&room) || n.left_at(&room) >= made);
+    if jobs.ask(over).await? {
+        return Ok(Some(Joining::Left));
+    }
     let known = why != Why::In || waits;
     let mut tries = JoinSet::new();
     let began = tokio::time::Instant::now();
@@ -2665,14 +2808,14 @@ async fn go_in(
             _ => Err("nobody answered".into()),
         };
     };
-    let (secret, room, exporter) = (l.secret, l.room, t.exporter);
+    let (secret, exporter) = (l.secret, t.exporter);
     let asks = jobs.ask(move |n| {
         if why == Why::Back && !n.is_alone_in(&room) {
             return None;
         }
         // It is the same request as before a restart, so that nobody has to say no to it twice. Whoever left takes no
         // request for a new one that is older than that, also if the clock was put right since.
-        let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
+        let since = late.or_else(|| n.store.get::<i64>("joining since").ok().flatten()).unwrap_or_else(clock);
         let left = n.left_at(&room);
         let made = asked_at(since, left, not.then(clock));
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
@@ -2688,7 +2831,7 @@ async fn go_in(
             here: n.here(),
             not: not.then(|| (made, n.me.key.sign(Use::Join, &taking_back(&room, &n.me.id, made)))),
             name: n.profile(&n.me.id, None).map(|mut profile| {
-                if let Some(name) = n.joining_as() {
+                if let Some(name) = n.asked_as(&room, late.is_some()) {
                     (profile.name, profile.nick) = (name, true);
                 }
                 let at = Moment { ms: made, tick: 0 };
@@ -2731,7 +2874,9 @@ async fn go_in(
             Reply::Parts(p) => {
                 debug!("let in after {} ms, and the rest comes in parts", began.elapsed().as_millis());
                 let link = l.clone();
-                jobs.ask(move |n| n.note_let_in(&link, true)).await?;
+                if late.is_none() {
+                    jobs.ask(move |n| n.note_let_in(&link, true)).await?;
+                }
                 if not {
                     // Someone was faster. They don't want the room, so it doesn't come, unless they use the invite again.
                     return Ok(Some(Joining::Left));
@@ -2742,6 +2887,11 @@ async fn go_in(
                 return come_in(jobs, room, left, some, w, keys).await;
             }
             Reply::Waits(names) => {
+                if late.is_some() {
+                    // Not everyone has heard of the no yet. Whoever asks has, so nothing is new to them.
+                    wait = Duration::from_secs(86_400);
+                    continue;
+                }
                 let names = names.iter().take(3).map(|n| clean(n, 32)).filter(|n| !n.is_empty()).collect();
                 let told: Vec<SignedChange> = unpack_open(&more).unwrap_or_default();
                 let link = l.clone();

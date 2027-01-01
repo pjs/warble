@@ -6,11 +6,11 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{Pc, config};
-use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, RoomSet, Safe, Tell};
+use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, Reach, RoomSet, Safe, Tell};
 use warble_core::links::RoomLink;
 use warble_core::{Cmd, Config, Core, Event};
 use warble_crypto::Hash;
-use warble_net::pretend::set_delay;
+use warble_net::pretend::{set_cut, set_delay};
 use warble_sync::log::{FileKind, What};
 use warble_sync::members::Role;
 use warble_sync::store::{OpKind, Store};
@@ -1598,4 +1598,118 @@ fn a_name_that_is_added_later() {
     };
     bob.until("the last one", |p| texts(p).contains(&"@Bob, the end".to_owned()));
     assert_eq!(texts(&bob), ["@Bob, the end"]);
+}
+
+/// How many new messages there are, and how many of them are for one person, stays right whatever happens to them.
+#[test]
+fn new_messages_are_counted() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    alice.say(room, "hello");
+    let hello = bob.reads(room, "hello").id;
+    let counts = |p: &mut Pc, new: u32, at: u32| {
+        let what = format!("{new} are new, {at} of them for her");
+        p.until(&what, |p| p.chats.get(&room).is_some_and(|c| (c.unread, c.at) == (new, at)));
+    };
+    for text in ["one", "@alice two", "@everyone three", "for @Ally"] {
+        bob.say(room, text);
+    }
+    counts(&mut alice, 4, 2);
+    bob.send(Cmd::Say { chat: room, text: "hello yourself".into(), re: Some(hello), files: vec![], post: 0 });
+    counts(&mut alice, 5, 3);
+    let two = bob.reads(room, "@alice two").id;
+    bob.send(Cmd::Delete { chat: room, msg: two });
+    counts(&mut alice, 4, 2);
+    alice.send(Cmd::Name("Ally".into()));
+    counts(&mut alice, 4, 3);
+    let (name, dir) = alice.off();
+    let mut alice = Pc::at(&name, dir);
+    counts(&mut alice, 4, 3);
+    alice.send(Cmd::Look(Some(room)));
+    counts(&mut alice, 0, 0);
+}
+
+/// Two admins who don't hear of each other decide differently about someone who waits. Once they do, that person is in the
+/// room if the room says so, and nowhere else, also if they were away when it was decided.
+fn one_says_yes_and_one_says_no(no_first: bool, away: bool) {
+    common::log();
+    let [mut ann, mut ben, mut cleo, mut dov] = ["Ann", "Ben", "Cleo", "Dov"].map(Pc::person);
+    let room = ann.make_room("Lounge");
+    let link = ann.invite(room, false);
+    for p in [&mut ben, &mut cleo] {
+        p.join(&link);
+        let who = p.id();
+        ann.until("they are in", |p| p.rooms[&room].members.iter().any(|m| m.0 == who));
+        ann.send(Cmd::SetRole { room, who, role: Role::Admin });
+        p.until("an admin", |p| p.rooms.get(&room).is_some_and(|r| r.members.contains(&(who, Role::Admin))));
+    }
+    ann.send(Cmd::Room { room, what: RoomSet::Approve(true) });
+    ann.until("it is set", |p| p.rooms[&room].settings.approve);
+    let device = |p: &Pc| p.me.as_ref().unwrap().device;
+    let (b, others) = (device(&ben), [device(&ann), device(&cleo)]);
+    dov.send(Cmd::Join { link, name: None });
+    let who = dov.id();
+    for p in [&mut ann, &mut ben, &mut cleo] {
+        p.until("he asks", |p| p.rooms[&room].waiting.iter().any(|w| w.0 == who));
+    }
+    others.iter().for_each(|o| set_cut(b, *o, true));
+    let far = [ann.id(), cleo.id()];
+    ben.until("they are gone", |p| far.iter().all(|w| !matches!(p.people[w].reach, Reach::Linked(..))));
+    let knows = |p: &mut Pc, yes: bool| {
+        p.send(Cmd::LetIn { room, who, yes });
+        p.until("it is said", |p| p.rooms[&room].waiting.is_empty());
+    };
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
+    if no_first {
+        knows(&mut cleo, false);
+        pause();
+        knows(&mut ben, true);
+    } else {
+        knows(&mut ben, true);
+        pause();
+        knows(&mut cleo, false);
+    }
+    dov.hear("an answer", |e| matches!(e, Event::Joining(Joining::In(_) | Joining::Refused)).then_some(()));
+    let inside = |p: &Pc| p.rooms.get(&room).is_some_and(|r| r.ready && r.members.iter().any(|m| m.0 == who));
+    let meet = || others.iter().for_each(|o| set_cut(b, *o, false));
+    let agree = |p: &mut Pc| p.within(30, "the earlier one counts", |p| inside(p) != no_first);
+    if away {
+        let gone = dov.off();
+        meet();
+        [&mut ann, &mut ben, &mut cleo].into_iter().for_each(agree);
+        dov = Pc::at(&gone.0, gone.1);
+    } else {
+        meet();
+    }
+    [&mut dov, &mut ann, &mut ben, &mut cleo].into_iter().for_each(agree);
+    if no_first {
+        ann.say(room, "only for us");
+        ben.reads(room, "only for us");
+        dov.see();
+        assert!(dov.msg(room, "only for us").is_none());
+    }
+}
+
+#[test]
+fn a_yes_before_a_no() {
+    one_says_yes_and_one_says_no(false, false);
+}
+
+#[test]
+fn a_no_before_a_yes() {
+    one_says_yes_and_one_says_no(true, false);
+}
+
+#[test]
+fn a_yes_before_a_no_while_away() {
+    one_says_yes_and_one_says_no(false, true);
+}
+
+#[test]
+fn a_no_before_a_yes_while_away() {
+    one_says_yes_and_one_says_no(true, true);
 }

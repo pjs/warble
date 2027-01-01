@@ -2086,11 +2086,46 @@ fn a_lost_laptop_knows_no_address() {
     alice.say(room, "it was stolen");
     bob.reads(room, "it was stolen");
     let (name, dir) = alice.off();
-    let traced: Option<Vec<Hash>> = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap().get("gave trace").unwrap();
+    let traced: Option<Vec<(Hash, i64)>> =
+        Store::open(&dir.join("warble.db"), &[7; 32]).unwrap().get("gave trace").unwrap();
     assert_eq!(traced, Some(vec![]));
     let alice = Pc::at(&name, dir);
     alice.say(room, "I moved");
     bob.reads(room, "I moved");
+}
+
+/// Someone leaves a room and deletes it while the others are away. They hear of it once both are there, also if the app was
+/// closed in between, and then nobody holds on to the other.
+#[test]
+fn leaving_while_everyone_is_away() {
+    common::log();
+    for keep in [false, true] {
+        let [mut alice, mut bob, mut carol] = ["Alice", "Bob", "Carol"].map(Pc::person);
+        let room = alice.make_room("Lounge");
+        let link = alice.invite(room, false);
+        bob.join(&link);
+        carol.join(&link);
+        bob.until("all are there", |p| p.rooms[&room].members.len() == 3);
+        alice.until("all are there", |p| p.rooms[&room].members.len() == 3);
+        let (b, c) = (bob.off(), carol.off());
+        alice.until("they are gone", |p| p.people.values().filter(|x| x.online).count() <= 1);
+        alice.send(Cmd::LeaveRoom { room, delete: !keep });
+        if keep {
+            alice.until("she is out", |p| p.rooms[&room].out.is_some());
+            alice.send(Cmd::DeleteRoom(room));
+        }
+        alice.until("the room is gone", |p| !p.rooms.contains_key(&room));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let alice = alice.again();
+        let mut bob = Pc::at(&b.0, b.1);
+        bob.until("she is out", |p| p.rooms.get(&room).is_some_and(|r| r.members.len() == 2));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        drop(alice.again().off());
+        let mut carol = Pc::at(&c.0, c.1);
+        carol.until("she hears it from him", |p| p.rooms.get(&room).is_some_and(|r| r.members.len() == 2));
+        bob.say(room, "just us");
+        carol.reads(room, "just us");
+    }
 }
 
 /// Someone moves to a new computer while all of their friends are away, and never turns the old one on again. It makes no

@@ -596,6 +596,7 @@ impl Node {
         let mut bots: HashSet<Hash> = self.places.values().flat_map(|p| p.room.list().with_bots(&self.me.id)).collect();
         bots.extend(self.bot_cards().iter().map(|c| c.person));
         let former = self.formers_with(true, |k| k.person != self.me.id && !bots.contains(&k.person));
+        let byes = self.noted_byes();
         // Either all of it happens or nothing does. With half of it, this person would be out of their own rooms.
         let done = self.store.together(|| {
             for (id, p) in &mut self.places {
@@ -619,6 +620,9 @@ impl Node {
             }
             self.store.set("me again", &mine)?;
             self.store.set(FORMER, &former)?;
+            // What the old identity asked for or said goodbye to isn't for the new one to go on with.
+            self.store.unset(crate::doors::DOUBTED)?;
+            byes.iter().try_for_each(|k| self.store.unset(k))?;
             Ok::<_, Fail>(self.store.set("begin again", &true)?)
         });
         if let Err(e) = done {
@@ -728,6 +732,9 @@ impl Node {
         }
         if all || !some.is_empty() {
             self.note_again(true);
+        }
+        if let Err(e) = self.old_byes() {
+            tracing::warn!("who was in rooms that were left stays noted: {e}");
         }
         if let Err(e) = self.forget_ways_back() {
             tracing::warn!("old addresses stay for now: {e}");
