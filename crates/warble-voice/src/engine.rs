@@ -854,8 +854,8 @@ mod tests {
             self.0.put(&[1; 48], kind, seq, packet);
         }
 
-        fn gain(&self, _: &From, _: Kind) -> f32 {
-            1.0
+        fn gain(&self, _: &From, _: Kind) -> Option<f32> {
+            Some(1.0)
         }
     }
 

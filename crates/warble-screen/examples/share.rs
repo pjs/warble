@@ -39,8 +39,8 @@ impl warble_voice::Line for Loop {
     fn send(&self, _: Sound, _: Level, _: u32, b: &[u8]) {
         self.sounds.fetch_add(b.len() as u64, Relaxed);
     }
-    fn gain(&self, _: &From, _: Sound) -> f32 {
-        1.0
+    fn gain(&self, _: &From, _: Sound) -> Option<f32> {
+        Some(1.0)
     }
 }
 

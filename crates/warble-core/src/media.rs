@@ -759,11 +759,14 @@ impl Hub {
         }
     }
 
-    /// How loud a device is to be, where 1 is as it came.
-    pub fn gain(&self, device: &Hash) -> f32 {
-        let s = self.state();
-        let Some(who) = s.people.get(device) else { return 1.0 };
-        if s.hushed.contains(who) { 0.0 } else { s.volumes.get(who).copied().unwrap_or(100) as f32 / 100.0 }
+    /// Whose device it is, and how loud it is to be, where 1 is as it came. Gives nothing instead of waiting for others
+    /// who are at it.
+    pub fn gain(&self, device: &Hash) -> Option<(Option<Hash>, f32)> {
+        let s = self.s.try_lock().ok()?;
+        let Some(who) = s.people.get(device) else { return Some((None, 1.0)) };
+        let hushed = s.hushed.contains(who);
+        let gain = if hushed { 0.0 } else { s.volumes.get(who).copied().unwrap_or(100) as f32 / 100.0 };
+        Some((Some(*who), gain))
     }
 
     pub fn person(&self, device: &Hash) -> Option<Hash> {

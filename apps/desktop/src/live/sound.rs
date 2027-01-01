@@ -113,16 +113,16 @@ impl Line for Phone {
         self.hub.send_sound(sort(kind), level as u8, seq, packet);
     }
 
-    fn gain(&self, from: &From, kind: Kind) -> f32 {
+    fn gain(&self, from: &From, kind: Kind) -> Option<f32> {
         let d = Hash(*from);
-        let of = self.hub.gain(&d);
-        let who = self.hub.person(&d).unwrap_or(d);
-        match kind {
+        let (who, of) = self.hub.gain(&d)?;
+        let who = who.unwrap_or(d);
+        Some(match kind {
             // Someone you muted may still show something worth hearing.
-            Kind::Screen => lock(&self.loud).get(&who).copied().unwrap_or(0.7),
-            Kind::Voice if lock(&self.beside).contains(&who) => of * self.under.load(Relaxed) as f32 / 100.0,
+            Kind::Screen => self.loud.try_lock().ok()?.get(&who).copied().unwrap_or(0.7),
+            Kind::Voice if self.beside.try_lock().ok()?.contains(&who) => of * self.under.load(Relaxed) as f32 / 100.0,
             Kind::Voice | Kind::Room => of,
-        }
+        })
     }
 }
 

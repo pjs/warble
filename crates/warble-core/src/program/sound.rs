@@ -36,8 +36,8 @@ impl Line for Out {
         self.0.send_sound(media::Kind::Voice, level as u8, seq, packet);
     }
 
-    fn gain(&self, _: &From, _: Kind) -> f32 {
-        1.0
+    fn gain(&self, _: &From, _: Kind) -> Option<f32> {
+        Some(1.0)
     }
 }
 
