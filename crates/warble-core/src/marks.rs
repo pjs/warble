@@ -55,10 +55,28 @@ pub fn is_joined(c: char) -> bool {
         0x0E00..=0x109F | 0x1780..=0x17FF | 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF66..=0xFF9F | 0x20000..=0x3FFFF)
 }
 
-/// The length of a stretch between two marks, marks included.
-fn between(s: &str, mark: &str) -> Option<usize> {
-    let rest = s.strip_prefix(mark)?;
-    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+/// The marks that stand on both sides of something.
+const PAIRS: [&str; 5] = ["``", "`", "**", "*", "~~"];
+
+/// The line that is being looked through.
+#[derive(Default)]
+struct Line {
+    end: usize,
+    /// Which marks have no second one in the rest of the line. Without this, a long line of first ones takes forever.
+    alone: [bool; PAIRS.len()],
+}
+
+impl Line {
+    /// The length of a stretch that starts here between two marks, marks included.
+    fn between(&mut self, text: &str, at: usize, mark: &str) -> Option<usize> {
+        let alone = &mut self.alone[PAIRS.iter().position(|p| *p == mark)?];
+        let line = text[at..self.end].strip_prefix(mark).filter(|_| !*alone)?;
+        between(line, mark, alone)
+    }
+}
+
+/// The same for what follows the first mark. `alone` is set if there is no second one for any other first one either.
+fn between(line: &str, mark: &str, alone: &mut bool) -> Option<usize> {
     let code = mark.starts_with('`');
     // A sum such as `2 * 3 * 4` has no marks in it.
     if !code && line.starts_with(char::is_whitespace) {
@@ -93,6 +111,7 @@ fn between(s: &str, mark: &str) -> Option<usize> {
         }
         return Some(end + 2 * mark.len());
     }
+    *alone = true;
     None
 }
 
@@ -125,11 +144,9 @@ fn link(s: &str) -> Option<usize> {
     let head = HEADS.into_iter().find(|h| s.starts_with(h))?;
     let ends = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"') || ends_link(c);
     let mut end = s.find(ends).unwrap_or(s.len());
-    // Counted once, so a long run of brackets stays cheap.
     let (opens, mut closes) = (s[..end].matches('(').count(), s[..end].matches(')').count());
-    // What ends a sentence isn't part of the link.
+    // What ends a sentence isn't part of the link, but a bracket that was opened in it is.
     while let Some(c) = s[..end].chars().next_back() {
-        // A closing bracket is kept when an opening one inside the link still waits to be matched.
         let open = c == ')' && opens >= closes;
         if !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '\'' | '”' | '’' | '*' | '~' | '`') || open {
             break;
@@ -168,8 +185,14 @@ fn name(s: &str, name: &str) -> Option<usize> {
 pub fn pieces(text: &str, names: &[String]) -> Vec<(Range<usize>, Piece)> {
     let mut out = Vec::new();
     let (mut at, mut plain) = (0, 0);
+    let mut line = Line::default();
     while at < text.len() {
         let s = &text[at..];
+        if at >= line.end {
+            // The end of a line belongs to the line before it, where nothing starts.
+            let skip = usize::from(s.starts_with('\n'));
+            line = Line { end: s[skip..].find('\n').map_or(text.len(), |n| at + skip + n), ..Line::default() };
+        }
         let c = s.as_bytes()[0];
         let before = text[..at].chars().next_back();
         let start = !before.is_some_and(in_word);
@@ -177,12 +200,16 @@ pub fn pieces(text: &str, names: &[String]) -> Vec<(Range<usize>, Piece)> {
         let letter = before == Some('\\') && matches!(c, b'*' | b'~' | b'`');
         let found = match c {
             _ if letter => None,
-            b'`' if s.starts_with("``") => between(s, "``").map(|n| (n, Piece::LongCode)),
-            b'`' => between(s, "`").map(|n| (n, Piece::Code)),
-            b'*' => between(s, "**").map(|n| (n, Piece::Bold)).or_else(|| {
-                if s.starts_with("**") || !start { None } else { between(s, "*").map(|n| (n, Piece::Italic)) }
+            b'`' if s.starts_with("``") => line.between(text, at, "``").map(|n| (n, Piece::LongCode)),
+            b'`' => line.between(text, at, "`").map(|n| (n, Piece::Code)),
+            b'*' => line.between(text, at, "**").map(|n| (n, Piece::Bold)).or_else(|| {
+                if s.starts_with("**") || !start {
+                    None
+                } else {
+                    line.between(text, at, "*").map(|n| (n, Piece::Italic))
+                }
             }),
-            b'~' => between(s, "~~").map(|n| (n, Piece::Strike)),
+            b'~' => line.between(text, at, "~~").map(|n| (n, Piece::Strike)),
             // In the path of a folder, such as `C:\*.txt`, the backslash belongs there.
             b'\\' if start && !matches!(before, Some(':' | '\\')) => {
                 s[1..].starts_with(['*', '~', '`']).then_some((2, Piece::Letter))
@@ -248,15 +275,18 @@ const FENCE: &str = "```";
 pub fn blocks(text: &str) -> Vec<Block<'_>> {
     let mut out = Vec::new();
     let mut rest = text;
-    // Everything before this has been looked through.
-    let mut from = 0;
+    // Everything before this has been looked through, and no code in a quote ends before the other.
+    let (mut from, mut open) = (0, 0);
     while let Some(a) = rest[from..].find(FENCE).map(|a| from + a) {
         let line = rest[..a].rfind('\n').map_or(0, |i| i + 1);
         if rest[line..].starts_with("> ") {
-            if let Some((code, n)) = quoted_code(&rest[line..]) {
+            let mut seen = 0;
+            let found = if line < open { None } else { quoted_code(&rest[line..], &mut seen) };
+            open = open.max(line + seen);
+            if let Some((code, n)) = found {
                 lines(&rest[..line], &mut out);
                 out.push(Block::QuotedCode(code));
-                (rest, from) = (&rest[line + n..], 0);
+                (rest, from, open) = (&rest[line + n..], 0, 0);
             } else {
                 from = rest[a..].find('\n').map_or(rest.len(), |i| a + i + 1);
             }
@@ -271,14 +301,14 @@ pub fn blocks(text: &str) -> Vec<Block<'_>> {
             _ => code,
         };
         out.push(Block::Code(code.strip_suffix('\n').unwrap_or(code)));
-        (rest, from) = (&rest[a + b + 6..], 0);
+        (rest, from, open) = (&rest[a + b + 6..], 0, 0);
     }
     lines(rest, &mut out);
     out
 }
 
-/// Code in a quote, where each line has its own mark, and how long all of it is.
-fn quoted_code(text: &str) -> Option<(Vec<&str>, usize)> {
+/// Code in a quote, where each line has its own mark, and how long all of it is. `seen` is how far there is no end to it.
+fn quoted_code<'a>(text: &'a str, seen: &mut usize) -> Option<(Vec<&'a str>, usize)> {
     let mut all = text.split_inclusive('\n');
     let first = all.next()?;
     let mut n = first.len();
@@ -288,7 +318,7 @@ fn quoted_code(text: &str) -> Option<(Vec<&str>, usize)> {
     let mut code = vec![];
     for line in all {
         // An empty line may have lost its space.
-        let l = line.strip_prefix('>')?;
+        let Some(l) = line.strip_prefix('>') else { break };
         let l = l.strip_prefix(' ').unwrap_or(l).trim_end_matches('\n');
         n += line.len();
         if l.trim_end() == FENCE {
@@ -296,6 +326,7 @@ fn quoted_code(text: &str) -> Option<(Vec<&str>, usize)> {
         }
         code.push(l);
     }
+    *seen = n;
     None
 }
 
@@ -347,6 +378,42 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(link(&many), Some("https://a.b/".len()));
         assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_long_text_takes_no_longer_than_its_length() {
+        let start = std::time::Instant::now();
+        for (one, n) in [
+            ("*a ", 1),
+            ("**a ", 1),
+            ("~~a ", 1),
+            ("`a``` ", 1),
+            ("``a` ", 1),
+            ("* a", 1),
+            ("\\*a", 1),
+            ("**a ~~b ", 1),
+            ("> ```a\n", 0),
+            ("> *a\n", 0),
+        ] {
+            let text = one.repeat(200_000 / one.len());
+            let found = pieces(&text, &[]);
+            assert!(n == 0 || found.len() >= n, "{one}: {}", found.len());
+            named(&(text + "@"), &[]);
+        }
+        let link = format!("https://a.b/{}", ")".repeat(200_000));
+        assert_eq!(first_link(&link), Some("https://a.b/"));
+        let took = start.elapsed();
+        assert!(took.as_secs() < 5, "{took:?}");
+    }
+
+    #[test]
+    fn a_mark_that_stays_alone_ends_with_its_line() {
+        let cut = |t| pieces(t, &[]).into_iter().filter(|p| p.1 != Plain).map(|(r, p)| (&t[r], p)).collect::<Vec<_>>();
+        assert_eq!(cut("*a *b\n*c*"), [("*c*", Italic)]);
+        assert_eq!(cut("** a *b* `c ~~d~~"), [("*b*", Italic), ("~~d~~", Strike)]);
+        assert_eq!(cut("* a *b*"), [("*b*", Italic)]);
+        let q = "> ```a\n> x\nno\n> ```\n> y\n> ```";
+        assert_eq!(blocks(q).last(), Some(&Block::QuotedCode(vec!["y"])));
     }
 
     #[test]
