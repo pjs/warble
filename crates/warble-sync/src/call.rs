@@ -967,20 +967,26 @@ impl Call {
         });
         let Some((g, asked)) = joined else { return };
         let Some(by) = g.let_in() else { return };
+        // If two opened the call anew at once, the larger one goes on. Everyone has to choose in the same way, or some end up
+        // with someone who has gone over to the other one.
+        let size = |g: &Group| std::cmp::Reverse(g.members().len());
+        let rank = |g: &Group| (size(g), std::cmp::Reverse(g.count()), g.epoch());
         // Two may have let it in at the same moment, or the same one did it again after going back.
         if let (Some(old), Some((was, then))) = (&self.group, &self.by) {
             let later = g.count() > old.count() && (asked > *then || by == *was);
-            if !later && !is_before(&self.order, &by, was) {
+            let first = if self.order.first() == order.first() {
+                is_before(&self.order, &by, was)
+            } else {
+                rank(&g) < rank(old)
+            };
+            if !later && !first {
                 return;
             }
-        } else if let Some(old) = self.group.as_ref().filter(|_| !self.anew) {
-            // It had opened the call by itself, because it heard from nobody. The larger one goes on.
-            let size = |g: &Group| std::cmp::Reverse(g.members().len());
-            if (size(old), std::cmp::Reverse(old.count()), old.epoch())
-                < (size(&g), std::cmp::Reverse(g.count()), g.epoch())
-            {
-                return;
-            }
+        } else if let Some(old) = self.group.as_ref().filter(|_| !self.anew)
+            && rank(old) < rank(&g)
+        {
+            // It had opened the call by itself, because it heard from nobody.
+            return;
         }
         self.group = Some(g);
         self.by = Some((by, asked));

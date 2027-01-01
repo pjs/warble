@@ -1343,3 +1343,30 @@ fn false_promises_keep_nobody_out() {
     }
     w.agree(&[0, 1, 2, 3]);
 }
+
+/// Whoever let everyone in is removed, and two of the others open the call anew at the same moment. Everyone goes to the
+/// same one of the two.
+#[test]
+fn two_that_open_it_anew_become_one() {
+    for _ in 0..5 {
+        // The one with the slow line is the first to open it, and the next one doesn't hear of that in time.
+        let mut w = loop {
+            let w = World::new(5);
+            let mut order: Vec<usize> = (1..5).collect();
+            order.sort_by_key(|i| w.pcs[*i].device);
+            if order[..2] == [4, 2] {
+                break w;
+            }
+        };
+        w.slow[4] = 100;
+        w.start(0);
+        (1..5).for_each(|i| w.join(i, 0));
+        let id = w.pcs[0].id;
+        w.list.members.remove(&id);
+        w.calls[0] = None;
+        w.cut.extend((1..5).map(|i| (0, i)));
+        let took = w.time_to_agree(&[1, 2, 3, 4]);
+        println!("took {took}");
+        assert!(took < 4000, "{took} ms");
+    }
+}
