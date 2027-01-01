@@ -1759,7 +1759,7 @@ fn a_menu_opens_where_its_button_is() {
     use warble_ui::{Key, Mods, Press};
     let mut s = screen("popped", (440.0, 248.0), false).unwrap();
     s.stage.ui.name = "pop bob".into();
-    assert!(s.click("[aria-label=Quality]"));
+    assert!(s.click("[aria-label=Quality of Bob’s stream]"));
     assert_eq!(s.app.menu.as_ref().map(|m| &*m.win), Some("pop bob"));
     assert!(crate::view::menus(&s.app, "main").is_none());
     let i = s.stage.find("[id=menu]").unwrap();
