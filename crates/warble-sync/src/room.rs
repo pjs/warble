@@ -446,6 +446,19 @@ struct Wish {
     door: bool,
 }
 
+/// A signal that some didn't get from here, because one of these two has a link to them.
+struct LeftTo {
+    to: Vec<Hash>,
+    by: [Hash; 2],
+    m: Msg,
+    at: i64,
+}
+
+/// Whether someone who says this has a link to one of these.
+fn reaches(h: &Hello, to: &[Hash]) -> bool {
+    to.iter().any(|d| h.links.contains(d))
+}
+
 /// How long whoever came in waits at most for the keys from the door. It says so if none come, so this is only for the case that
 /// it goes silent.
 const AT_DOOR: i64 = 60_000;
@@ -617,6 +630,10 @@ const LATELY: usize = 3;
 /// By then the new keys should have come to everyone.
 const OLD_VOICES: i64 = 60_000;
 const UNOPENED: usize = 64;
+/// So many signals are kept in case a link is gone that was to bring them to someone, and only those with fewer bytes.
+const LEFT_TO: (usize, usize) = (64, 16 << 10);
+/// So many pass them on to each device that lost such a link.
+const PASS_LEFT: usize = 2;
 const WAITS: i64 = 10_000;
 
 /// How far back a device looks for what it said too fast, when it starts.
@@ -729,6 +746,8 @@ pub struct Room {
     lately: VecDeque<Lately>,
     /// Signals from an epoch that this device doesn't have yet, who brought them, and when.
     unopened: VecDeque<(Hash, Msg, i64)>,
+    /// The last signals, and who didn't get them from here because they have a link to one of two others.
+    left_to: VecDeque<LeftTo>,
     /// When the current epoch began here.
     entered: i64,
     /// When something was last said here.
@@ -1155,6 +1174,7 @@ impl Room {
             before: None,
             lately: VecDeque::new(),
             unopened: VecDeque::new(),
+            left_to: VecDeque::new(),
             entered: cx.tick,
             stirred: cx.tick,
             renew: None,
@@ -1961,19 +1981,25 @@ impl Room {
             at.is_some_and(|i| now - self.stood[i + 1].1 < 2000 + 3 * p.lag(now))
         };
         let list = self.list();
-        let mut to: Vec<Hash> = self
-            .peers
-            .iter()
-            .filter(|(d, p)| {
-                let reached = |by: &Hash| p.hello.as_ref().is_some_and(|h| h.links.contains(by));
-                **d != by
-                    && Some(**d) != from
-                    && list.device(d).is_some()
-                    && (p.hello.as_ref().is_some_and(|h| h.line.first() == epoch.as_ref() || follows(h, p)) || comes(d))
-                    && !from.is_some_and(|f| reached(&f) || reached(&by))
-            })
-            .map(|(d, _)| *d)
-            .collect();
+        let can = |d: &Hash, p: &Peer| {
+            *d != by
+                && Some(*d) != from
+                && list.device(d).is_some()
+                && (p.hello.as_ref().is_some_and(|h| h.line.first() == epoch.as_ref() || follows(h, p)) || comes(d))
+        };
+        let reached = |p: &Peer| from.is_some_and(|f| p.hello.as_ref().is_some_and(|h| reaches(h, &[f, by])));
+        let all = self.peers.iter().filter(|(d, p)| can(d, p));
+        let (has, to): (Vec<_>, Vec<_>) = all.partition(|(_, p)| reached(p));
+        let (has, mut to): (Vec<Hash>, Vec<Hash>) =
+            (has.into_iter().map(|(d, _)| *d).collect(), to.into_iter().map(|(d, _)| *d).collect());
+        if let (Msg::Blip { bytes, .. }, Some(f), false) = (m, from, has.is_empty())
+            && bytes.len() < LEFT_TO.1
+        {
+            self.left_to.push_back(LeftTo { to: has, by: [f, by], m: m.clone(), at: now });
+            if self.left_to.len() > LEFT_TO.0 {
+                self.left_to.pop_front();
+            }
+        }
         if let Some(e) = old {
             let turn = |to: &Hash, d: &Hash| Hash::of("warble help", &[&to.0, &d.0]);
             let have = self.peers.iter().filter(|(_, p)| p.hello.as_ref().is_some_and(|h| h.line.contains(&e)));
@@ -2257,6 +2283,8 @@ impl Room {
             heard: 0,
         };
         self.peers.insert(device, p);
+        // It was away, and may have started anew. What was said meanwhile is no longer so.
+        self.left_to.iter_mut().for_each(|l| l.to.retain(|d| *d != device));
         self.stir(cx.tick);
         self.greet(cx, device, true, true, false);
         self.hello_due.get_or_insert(cx.tick + 1000);
@@ -3001,7 +3029,21 @@ impl Room {
         if h.first || !had.is_empty() {
             p.had = had;
         }
+        // Nobody asks for a signal again. If a link that was to bring one is gone, it comes from here.
+        let mut missed = vec![];
+        self.left_to.retain(|l| cx.tick - l.at < WAITS);
+        // When someone goes away, everyone hears that of everyone. A few are enough to pass on what was said last.
+        let turn = |d: &Hash| Hash::of("warble left", &[&from.0, &d.0]);
+        let mine = turn(&cx.me.device);
+        let before = h.links.iter().filter(|d| turn(d) < mine).count();
+        let passes = before < PASS_LEFT;
+        for l in self.left_to.iter_mut().filter(|l| passes && !reaches(&h, &l.by)) {
+            missed.extend(l.to.extract_if(.., |d| *d == from).map(|_| l.m.clone()));
+        }
         p.hello = Some(h);
+        if self.is_here(&from) {
+            missed.into_iter().for_each(|m| self.send(from, m));
+        }
         if without {
             self.asks_in_vain(&from);
         }
