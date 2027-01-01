@@ -605,8 +605,9 @@ pub struct App {
     pub mic_blocked: bool,
     /// The system keeps Warble off the local network.
     pub lan_blocked: bool,
-    /// The system shows no notifications of Warble, because it was told so on a Mac, or because this desktop has
-    /// nothing that could.
+    /// This computer has no password store, so the key to what is saved here is in a file beside it.
+    pub key_in_file: bool,
+    /// The system shows no notifications of Warble, because it was told so. Only a Mac says that.
     pub notes_blocked: bool,
     /// You talk while you are muted.
     pub talking_muted: bool,
@@ -884,6 +885,7 @@ impl Default for App {
             mute_before: false,
             mic_blocked: false,
             lan_blocked: false,
+            key_in_file: false,
             notes_blocked: false,
             talking_muted: false,
             slow: false,

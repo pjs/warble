@@ -377,6 +377,7 @@ impl App {
         };
         l.start_sound();
         l.settle(&mut a);
+        a.key_in_file = os::secret::is_in_file(&l.dir);
         a.tops = !os::is_wayland();
         if no_pictures {
             let t = a.toast(t!("Warble crashed twice while starting, so pictures are off until you open it again"));

@@ -492,6 +492,13 @@ fn recovery(a: &App) -> El<App> {
             Some(t!("Signs out your other devices and gives you a new recovery code. You’ll need the current one.")),
             btn("dt", t!("Reset")).click(|a, c| a.ask(c, Dlg::Reset { words: vec![String::new(); 24].into() })),
         )])
+        .kid(a.key_in_file.then(|| h3("").kid(t!("The key to your messages"))))
+        .kid(a.key_in_file.then(|| {
+            para("hint").kid(t!(
+                "This {pc} has no password store that Warble can use, so the key is in a file beside your messages. Whoever can read your files can read them, too.",
+                pc = a.os.pc()
+            ))
+        }))
         .show()
 }
 

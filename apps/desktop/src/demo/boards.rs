@@ -188,6 +188,7 @@ pub const ALL: &[&str] = &[
     "schats",
     "sconn",
     "lanblocked",
+    "keyfile",
     "sabout",
     "recovery",
     "recheck",
@@ -984,6 +985,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             settings(a, "connection");
         }
         "sabout" => settings(a, "about"),
+        "keyfile" => {
+            (a.os, a.key_in_file) = (Os::Linux, true);
+            settings(a, "recovery");
+        }
         "linuxkeys" => {
             a.os = Os::Linux;
             a.talk_commands = true;

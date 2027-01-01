@@ -471,6 +471,7 @@ impl Live {
             helper: a.helper,
             admin: a.admin,
             update: a.update.clone(),
+            key_in_file: a.key_in_file,
             view: View::Setup,
             filled: if left {
                 Default::default()
