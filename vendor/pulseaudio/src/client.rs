@@ -60,6 +60,9 @@ impl std::fmt::Debug for Client {
     }
 }
 
+/// How long a cookie always is, `PA_NATIVE_COOKIE_LENGTH` in PulseAudio.
+const COOKIE_LENGTH: usize = 256;
+
 impl Client {
     /// Creates a new client, using the environment to find the socket and cookie file.
     ///
@@ -95,7 +98,14 @@ impl Client {
         let protocol_version;
         {
             let mut reader = BufReader::new(&mut socket);
-            let cookie = cookie.as_ref().map(AsRef::as_ref).unwrap_or(&[]).to_owned();
+            // Servers hang up on a cookie of another length, even when they don't need one. Without a
+            // good one, libpulse sends zeros too.
+            let cookie = cookie
+                .as_ref()
+                .map(AsRef::as_ref)
+                .filter(|c| c.len() == COOKIE_LENGTH)
+                .unwrap_or(&[0; COOKIE_LENGTH])
+                .to_owned();
             let auth = protocol::AuthParams {
                 version: protocol::MAX_VERSION,
                 supports_shm: false,

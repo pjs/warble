@@ -9921,6 +9921,7 @@ dependencies = [
  "libc",
  "nnnoiseless",
  "opusic-sys",
+ "pulseaudio",
  "rtrb",
  "rustfft",
  "sonora",

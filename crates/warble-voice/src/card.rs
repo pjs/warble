@@ -568,6 +568,25 @@ mod tests {
         assert!(!echoes("alsa_input.usb-Mic-00.mono") && !echoes("Studio Monitor Mic"));
     }
 
+    /// A fresh account has no cookie yet, and servers refuse one that isn't 256 bytes long.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_fresh_account_reaches_the_sound_server() {
+        use std::io::Read;
+        for cookie in [None, Some(vec![]), Some(vec![7; 12]), Some(vec![7; 256])] {
+            let (app, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let good = cookie.clone().filter(|c| c.len() == 256).unwrap_or(vec![0; 256]);
+            let asks = std::thread::spawn(move || pulseaudio::Client::new_unix(c"Warble", app, cookie).is_ok());
+            let mut head = [0; 20];
+            server.read_exact(&mut head).unwrap();
+            let mut said = vec![0; u32::from_be_bytes(head[..4].try_into().unwrap()) as usize];
+            server.read_exact(&mut said).unwrap();
+            drop(server);
+            assert!(said.ends_with(&[&[b'x', 0, 0, 1, 0], &good[..]].concat()), "{said:?}");
+            assert!(!asks.join().unwrap());
+        }
+    }
+
     #[test]
     fn what_comes_late_is_old() {
         // Pieces of any size say nothing about their age, as long as they come evenly.
