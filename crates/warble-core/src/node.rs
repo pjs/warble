@@ -1169,9 +1169,6 @@ impl Node {
                 self.no_stranger(&d)?;
                 self.hand_over_held(&d)?;
                 self.look_for_files(Some(&d));
-                if self.known.get(&d).is_some_and(|k| k.person == self.me.id) {
-                    self.tell_marks(|_| true);
-                }
                 self.hub.linked(&d, true);
                 self.link_in_call(&d);
                 self.dirty_person_of(&d);

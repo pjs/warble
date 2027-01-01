@@ -324,7 +324,8 @@ impl<S> Ui<S> {
             let to = &self.tree.nodes[first.unwrap_or(i)];
             // Whoever opened a list with the keyboard sees where in it they are.
             let menu = first.is_some() && self.tree.nodes[i].attr("role") == Some("menu");
-            (self.focus, self.ring) = (Some(to.id), self.ring && menu);
+            let shows = to.tag == "button" || menu;
+            (self.focus, self.ring) = (Some(to.id), self.keys && first.is_some() && shows);
             if let Some(e) = self.tree.keep.get_mut(&to.id).and_then(|k| k.edit.as_mut()) {
                 e.touched = now;
             }
@@ -945,7 +946,7 @@ impl<S> Ui<S> {
         let n = &self.tree.nodes[i];
         let id = n.id;
         // Whoever uses the keyboard has to see where it is now. In a text field, that is the caret.
-        self.ring = self.keys && n.attr("data-roam").is_some();
+        self.ring = self.keys && (n.tag == "button" || n.attr("data-roam").is_some());
         self.focus = Some(id);
         self.dirty = true;
         if let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut()) {
