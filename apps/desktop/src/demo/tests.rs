@@ -26,162 +26,6 @@ fn menus_open() {
     }
 }
 
-/// The smallest window. Larger text makes it larger, so as much fits into it.
-const SMALLEST: (f32, f32) = (480.0, 480.0);
-
-/// The lines of text that run out of what they are in at the side, without dots at their end.
-fn cut_off(s: &super::Screen) -> Vec<String> {
-    use warble_ui::Rect;
-    use warble_ui::tree::NONE;
-    let ui = &s.stage.ui;
-    let nodes = &ui.tree.nodes;
-    let mut out = vec![];
-    for n in nodes.iter().filter(|n| !n.paras.is_empty() && n.style.visible) {
-        let mut seen = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
-        let (mut at, mut counts) = (n, true);
-        loop {
-            if at.style.clips() && at.text.is_none() {
-                seen = seen.cross(&at.rect);
-                // Words in a box of one pixel are for screen readers, and a list that scrolls sideways has more to come.
-                counts &= at.rect.w > 1.5 && at.style.overflow[0] != warble_ui::style::Overflow::Scroll;
-            }
-            counts &= at.style.visible && at.style.opacity > 0.05;
-            if at.anchor.is_some() || at.parent == NONE {
-                break;
-            }
-            at = &nodes[at.parent as usize];
-        }
-        for p in n.paras.iter().filter(|_| counts) {
-            for l in &p.lines.lines {
-                let x = p.rect.x + warble_ui::layout::shift(p.align, p.rect.w, l.width);
-                let line = Rect::new(x, p.rect.y + l.top, l.width, l.height);
-                let wide = line.x < seen.x - 1.0 || line.right() > seen.right() + 1.0;
-                if wide && !line.cross(&seen).is_empty() {
-                    out.push(p.lines.text.get(l.range.clone()).unwrap_or_default().to_owned());
-                }
-            }
-        }
-    }
-    out
-}
-
-#[test]
-fn words_fit_in_the_smallest_window() {
-    let mut cut = vec![];
-    for name in boards::ALL {
-        // What some of them click isn't there in a small window.
-        let Some(s) = screen(name, SMALLEST, false) else { continue };
-        cut.extend(cut_off(&s).into_iter().map(|t| format!("{name}: {t}")));
-    }
-    assert!(cut.is_empty(), "{cut:#?}");
-}
-
-/// The longest names there can be, in wide letters and without a space to break at, end with dots or wrap.
-#[test]
-fn long_names_fit() {
-    let names =
-        ["東京都渋谷区のゲーマー山田太郎と田中花子の部屋へようこそ皆様今日", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"];
-    for (long, size) in names.into_iter().flat_map(|n| [(n, SMALLEST), (n, (1000.0, 700.0))]) {
-        for board in ["asked", "askedback", "botdm", "dmwait", "findfiles", "full", "late", "main", "requestone"] {
-            let mut s = screen(board, size, false).unwrap();
-            let all: Vec<_> = s.app.people.keys().cloned().collect();
-            for u in all {
-                s.app.edit(&u).name = long.into();
-            }
-            for (_, r) in &mut s.app.rooms {
-                r.name = long.into();
-            }
-            s.show();
-            assert_eq!(cut_off(&s), Vec::<String>::new(), "{board} at {size:?}");
-            // Nothing is broken into single letters either.
-            for what in [".who >> time", ".title.t3"] {
-                let Some(i) = s.stage.find(what) else { continue };
-                let lines = s.stage.ui.tree.nodes[i].paras.iter().map(|p| p.lines.lines.len()).max();
-                assert!(lines.is_none_or(|n| n == 1), "{board} at {size:?}: {what} has {lines:?} lines");
-            }
-        }
-    }
-}
-
-/// What has the keyboard is never under a note that lies over the chat.
-#[test]
-fn the_focus_comes_out_from_under_a_note() {
-    use warble_ui::{Key, Mods, Press};
-    let mut s = screen("unplug", SMALLEST, false).unwrap();
-    let rect = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).unwrap()].rect;
-    let note = rect(&s, ".toast");
-    let mut left = 99;
-    loop {
-        s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
-        let ui = &s.stage.ui;
-        let i = ui.focus.and_then(|f| ui.tree.index(f)).unwrap();
-        let mut words = String::new();
-        ui.words(i, true, &mut words);
-        if words.contains("Share earlier messages") {
-            assert!(ui.tree.nodes[i].rect.y >= note.bottom(), "{:?} is under {note:?}", ui.tree.nodes[i].rect);
-            break;
-        }
-        left -= 1;
-        assert!(left > 0, "the button is never reached");
-    }
-}
-
-/// The first Tab on the first page leads to its button, and not to those of the window.
-#[test]
-fn the_first_tab_gets_started() {
-    use warble_ui::{Key, Mods, Press};
-    let mut s = screen("first", SIZE, false).unwrap();
-    s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
-    let ui = &s.stage.ui;
-    let mut words = String::new();
-    ui.words(ui.focus.and_then(|f| ui.tree.index(f)).unwrap(), true, &mut words);
-    assert_eq!(words.trim(), "Get started");
-}
-
-/// A dialog that fills a low window has the same room above and below.
-#[test]
-fn tall_dialogs_stay_in_the_middle() {
-    for name in ["newdm", "reset", "recovery"] {
-        let s = screen(name, SMALLEST, false).unwrap();
-        let r = s.stage.ui.tree.nodes[s.stage.find("[role=dialog]").unwrap()].rect;
-        assert!((r.y - (SMALLEST.1 - r.bottom())).abs() <= 1.0, "{name}: {r:?}");
-    }
-}
-
-/// Buttons that are there once for each person say for whom they are.
-#[test]
-fn buttons_say_whom_they_are_for() {
-    for (board, all) in [
-        ("requests", &["Accept", "Delete"][..]),
-        ("knocks", &["Let in", "Don’t let in"]),
-        ("sdevices", &["Remove"]),
-        ("two", &["Quality", "Stop watching"]),
-    ] {
-        let s = screen(board, SIZE, false).unwrap();
-        let told = s.stage.ui.told("Warble", 1.0).nodes;
-        let same = told.iter().filter_map(|(_, n)| n.label()).find(|l| all.contains(l));
-        assert_eq!(same, None, "{board}");
-    }
-}
-
-/// For people who don't want things to move, every state stands still from the start.
-#[test]
-fn nothing_moves_with_reduced_motion() {
-    let mut moving = vec![];
-    for name in boards::ALL {
-        let mut s = screen(name, SIZE, false).unwrap();
-        s.app.prefs.calm = true;
-        s.show();
-        for _ in 0..3 {
-            s.stage.step(&mut s.app, |a| crate::view::main(a), 0.05);
-        }
-        if s.stage.ui.tree.moving || s.stage.ui.tree.turning {
-            moving.push(name);
-        }
-    }
-    assert!(moving.is_empty(), "{moving:?}");
-}
-
 /// Where the text of the message box starts, seen from the top of the box.
 fn top(s: &super::Screen) -> f32 {
     let ui = &s.stage.ui;
@@ -2244,4 +2088,160 @@ fn names_come_out_from_behind_the_card() {
     s.show();
     let (list, card) = (rect(&s, ".sb-list"), rect(&s, ".sb-bot >> .note"));
     assert!(list.bottom() > card.y, "the end of {list:?} is not behind {card:?}");
+}
+
+/// The smallest window. Larger text makes it larger, so as much fits into it.
+const SMALLEST: (f32, f32) = (480.0, 480.0);
+
+/// The lines of text that run out of what they are in at the side, without dots at their end.
+fn cut_off(s: &super::Screen) -> Vec<String> {
+    use warble_ui::Rect;
+    use warble_ui::tree::NONE;
+    let ui = &s.stage.ui;
+    let nodes = &ui.tree.nodes;
+    let mut out = vec![];
+    for n in nodes.iter().filter(|n| !n.paras.is_empty() && n.style.visible) {
+        let mut seen = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
+        let (mut at, mut counts) = (n, true);
+        loop {
+            if at.style.clips() && at.text.is_none() {
+                seen = seen.cross(&at.rect);
+                // Words in a box of one pixel are for screen readers, and a list that scrolls sideways has more to come.
+                counts &= at.rect.w > 1.5 && at.style.overflow[0] != warble_ui::style::Overflow::Scroll;
+            }
+            counts &= at.style.visible && at.style.opacity > 0.05;
+            if at.anchor.is_some() || at.parent == NONE {
+                break;
+            }
+            at = &nodes[at.parent as usize];
+        }
+        for p in n.paras.iter().filter(|_| counts) {
+            for l in &p.lines.lines {
+                let x = p.rect.x + warble_ui::layout::shift(p.align, p.rect.w, l.width);
+                let line = Rect::new(x, p.rect.y + l.top, l.width, l.height);
+                let wide = line.x < seen.x - 1.0 || line.right() > seen.right() + 1.0;
+                if wide && !line.cross(&seen).is_empty() {
+                    out.push(p.lines.text.get(l.range.clone()).unwrap_or_default().to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn words_fit_in_the_smallest_window() {
+    let mut cut = vec![];
+    for name in boards::ALL {
+        // What some of them click isn't there in a small window.
+        let Some(s) = screen(name, SMALLEST, false) else { continue };
+        cut.extend(cut_off(&s).into_iter().map(|t| format!("{name}: {t}")));
+    }
+    assert!(cut.is_empty(), "{cut:#?}");
+}
+
+/// The longest names there can be, in wide letters and without a space to break at, end with dots or wrap.
+#[test]
+fn long_names_fit() {
+    let names =
+        ["東京都渋谷区のゲーマー山田太郎と田中花子の部屋へようこそ皆様今日", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"];
+    for (long, size) in names.into_iter().flat_map(|n| [(n, SMALLEST), (n, (1000.0, 700.0))]) {
+        for board in ["asked", "askedback", "botdm", "dmwait", "findfiles", "full", "late", "main", "requestone"] {
+            let mut s = screen(board, size, false).unwrap();
+            let all: Vec<_> = s.app.people.keys().cloned().collect();
+            for u in all {
+                s.app.edit(&u).name = long.into();
+            }
+            for (_, r) in &mut s.app.rooms {
+                r.name = long.into();
+            }
+            s.show();
+            assert_eq!(cut_off(&s), Vec::<String>::new(), "{board} at {size:?}");
+            // Nothing is broken into single letters either.
+            for what in [".who >> time", ".title.t3"] {
+                let Some(i) = s.stage.find(what) else { continue };
+                let lines = s.stage.ui.tree.nodes[i].paras.iter().map(|p| p.lines.lines.len()).max();
+                assert!(lines.is_none_or(|n| n == 1), "{board} at {size:?}: {what} has {lines:?} lines");
+            }
+        }
+    }
+}
+
+/// What has the keyboard is never under a note that lies over the chat.
+#[test]
+fn the_focus_comes_out_from_under_a_note() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("unplug", SMALLEST, false).unwrap();
+    let rect = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).unwrap()].rect;
+    let note = rect(&s, ".toast");
+    let mut left = 99;
+    loop {
+        s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
+        let ui = &s.stage.ui;
+        let i = ui.focus.and_then(|f| ui.tree.index(f)).unwrap();
+        let mut words = String::new();
+        ui.words(i, true, &mut words);
+        if words.contains("Share earlier messages") {
+            assert!(ui.tree.nodes[i].rect.y >= note.bottom(), "{:?} is under {note:?}", ui.tree.nodes[i].rect);
+            break;
+        }
+        left -= 1;
+        assert!(left > 0, "the button is never reached");
+    }
+}
+
+/// The first Tab on the first page leads to its button, and not to those of the window.
+#[test]
+fn the_first_tab_gets_started() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("first", SIZE, false).unwrap();
+    s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
+    let ui = &s.stage.ui;
+    let mut words = String::new();
+    ui.words(ui.focus.and_then(|f| ui.tree.index(f)).unwrap(), true, &mut words);
+    assert_eq!(words.trim(), "Get started");
+}
+
+/// A dialog that fills a low window has the same room above and below.
+#[test]
+fn tall_dialogs_stay_in_the_middle() {
+    for name in ["newdm", "reset", "recovery"] {
+        let s = screen(name, SMALLEST, false).unwrap();
+        let r = s.stage.ui.tree.nodes[s.stage.find("[role=dialog]").unwrap()].rect;
+        assert!((r.y - (SMALLEST.1 - r.bottom())).abs() <= 1.0, "{name}: {r:?}");
+    }
+}
+
+/// Buttons that are there once for each person say for whom they are.
+#[test]
+fn buttons_say_whom_they_are_for() {
+    for (board, all) in [
+        ("requests", &["Accept", "Delete"][..]),
+        ("knocks", &["Let in", "Don’t let in"]),
+        ("sdevices", &["Remove"]),
+        ("two", &["Quality", "Stop watching"]),
+    ] {
+        let s = screen(board, SIZE, false).unwrap();
+        let told = s.stage.ui.told("Warble", 1.0).nodes;
+        let same = told.iter().filter_map(|(_, n)| n.label()).find(|l| all.contains(l));
+        assert_eq!(same, None, "{board}");
+    }
+}
+
+/// For people who don't want things to move, every state stands still from the start.
+#[test]
+fn nothing_moves_with_reduced_motion() {
+    let mut moving = vec![];
+    for name in boards::ALL {
+        let mut s = screen(name, SIZE, false).unwrap();
+        s.app.prefs.calm = true;
+        s.show();
+        for _ in 0..3 {
+            s.stage.step(&mut s.app, |a| crate::view::main(a), 0.05);
+        }
+        if s.stage.ui.tree.moving || s.stage.ui.tree.turning {
+            moving.push(name);
+        }
+    }
+    assert!(moving.is_empty(), "{moving:?}");
 }
