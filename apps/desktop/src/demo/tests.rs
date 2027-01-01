@@ -396,6 +396,33 @@ fn codes_go_with_their_dialog() {
     assert!(s.app.seed.is_empty());
 }
 
+/// A picture of a room's own that was deleted comes back to its place.
+#[test]
+fn a_deleted_emoji_can_come_back() {
+    let mut s = screen("remoji", SIZE, false).unwrap();
+    let names =
+        |s: &super::Screen| s.app.room("owls").unwrap().emoji.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    let all = names(&s);
+    s.app.delete_emoji(&"owls".into(), &all[1]);
+    assert_eq!(names(&s).len(), all.len() - 1);
+    let (_, undo) = s.app.toasts.last().unwrap().button.clone().unwrap();
+    undo(&mut s.app, &mut warble_ui::Cx::default());
+    assert_eq!(names(&s), all);
+}
+
+/// Your own link says why it isn't there yet.
+#[test]
+fn a_link_that_waits_says_so() {
+    let mut s = screen("mylink", SIZE, false).unwrap();
+    s.show();
+    let why = "Your link isn’t ready yet. Warble can’t reach the servers that keep your IP address out of it, and keeps trying.";
+    assert!(s.stage.find(why).is_none());
+    s.app.my_link.clear();
+    s.app.link_waits = true;
+    s.show();
+    assert!(s.stage.find(why).is_some());
+}
+
 /// Where the system gives out no sound, nothing offers to turn it on.
 #[test]
 fn no_sound_to_turn_on() {

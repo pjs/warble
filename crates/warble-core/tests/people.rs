@@ -43,7 +43,7 @@ fn a_message_request() {
     let mut bob = Pc::person("Bob");
     alice.send(Cmd::MyLink);
     let link = alice.hear("her link", |e| match e {
-        Event::DmLink(l) => Some(l.clone()),
+        Event::DmLink(l) => l.clone(),
         _ => None,
     });
     bob.send(Cmd::ReadDmLink(link.clone()));
@@ -73,7 +73,7 @@ fn both_write_first() {
         let links = all.each_mut().map(|p| {
             p.send(Cmd::MyLink);
             p.hear("the link", |e| match e {
-                Event::DmLink(l) => Some(l.clone()),
+                Event::DmLink(l) => l.clone(),
                 _ => None,
             })
         });
@@ -116,7 +116,7 @@ fn what_a_request_said_keeps_its_time_and_place() {
     let mut bob = Pc::person("Bob");
     alice.send(Cmd::MyLink);
     let link = alice.hear("her link", |e| match e {
-        Event::DmLink(l) => Some(l.clone()),
+        Event::DmLink(l) => l.clone(),
         _ => None,
     });
     bob.send(Cmd::Knock { link, text: "hello from Bob".into() });
@@ -770,7 +770,7 @@ fn a_name_comes_back_with_the_first_chat() {
     let (mut alice, mut bob) = (Pc::person("Alice"), Pc::person("Bob"));
     alice.send(Cmd::MyLink);
     let link = alice.hear("her link", |e| match e {
-        Event::DmLink(l) => Some(l.clone()),
+        Event::DmLink(l) => l.clone(),
         _ => None,
     });
     let (her, him) = (alice.id(), bob.id());
@@ -1683,7 +1683,7 @@ fn blocked_people_see_nobody() {
     let (a, b) = (alice.id(), bob.id());
     alice.send(Cmd::MyLink);
     let link = alice.hear("her link", |e| match e {
-        Event::DmLink(l) => Some(l.clone()),
+        Event::DmLink(l) => l.clone(),
         _ => None,
     });
     bob.send(Cmd::Knock { link, text: "hi".into() });

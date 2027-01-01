@@ -159,6 +159,10 @@ pub enum Cmd {
         name: String,
         picture: PathBuf,
     },
+    RestoreEmoji {
+        room: Id,
+        name: String,
+    },
     DeleteEmoji {
         room: Id,
         name: String,

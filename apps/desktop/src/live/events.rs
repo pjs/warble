@@ -213,7 +213,10 @@ impl Live {
                 self.invites.remove(&key);
                 a.invite_links.insert(key, link);
             }
-            Event::DmLink(l) => a.my_link = l,
+            Event::DmLink(l) => {
+                a.link_waits = l.is_none();
+                a.my_link = l.unwrap_or_default();
+            }
             Event::Sent { chat, msg, text, post } => {
                 if let Some(n) = post {
                     self.posts.done(n);

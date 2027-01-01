@@ -87,9 +87,10 @@ impl DmLink {
         Lead { door: self.door, word: Self::word(&self.who) }
     }
 
+    /// People post this link where anyone can read it, so it never says at which addresses they are, whatever is in here.
     pub fn write(&self) -> String {
         let here = Here { direct: vec![], relays: self.here.relays.clone() };
-        write("dm", &Self { here, ..self.clone() }, &[])
+        write("dm", &Self { here, ..self.clone() })
     }
 
     pub fn read(text: &str) -> Option<Self> {
@@ -216,7 +217,7 @@ mod tests {
         assert!(!has(&[203, 0, 113, 77]) && !has(&[0x20, 1, 0x0d, 0xb8]));
         // One that an older version made still leads there.
         let old = DmLink { who: Hash([7; 48]), name: "Alice".into(), door: [1; 32], here: Here { direct, relays } };
-        assert_eq!(DmLink::read(&write("dm", &old, &[])), Some(old));
+        assert_eq!(DmLink::read(&write("dm", &old)), Some(old));
     }
 
     #[test]

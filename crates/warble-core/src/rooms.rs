@@ -169,7 +169,14 @@ impl Node {
                 self.act(&room, Act::Emoji { name: clean(&name, 32), file })?;
             }
             Cmd::DeleteEmoji { room, name } => {
-                self.act(&room, Act::NoEmoji(name))?;
+                let was = self.list(&room).and_then(|l| Some(l.emoji.get(&name)?.0.clone()));
+                self.act(&room, Act::NoEmoji(name.clone()))?;
+                self.emoji_gone = was.map(|f| (room, name, f));
+            }
+            Cmd::RestoreEmoji { room, name } => {
+                if let Some((_, _, file)) = self.emoji_gone.take_if(|(r, n, _)| *r == room && *n == name) {
+                    self.act(&room, Act::Emoji { name, file })?;
+                }
             }
             Cmd::SafetyNumber(who) => self.safety_number(&who),
             Cmd::TestRelay(url) => self.test_relay(url),

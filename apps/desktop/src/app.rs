@@ -737,6 +737,8 @@ pub struct App {
     /// A window can ask to stay above others.
     pub tops: bool,
     pub my_link: String,
+    /// It can't be made yet without showing your address.
+    pub link_waits: bool,
     pub camera: Option<Arc<dyn Video>>,
     /// Why the camera shows nothing.
     pub no_camera: Option<NoCamera>,
@@ -962,6 +964,7 @@ impl Default for App {
             desk_keys: None,
             tops: true,
             my_link: String::new(),
+            link_waits: false,
             camera: None,
             no_camera: None,
             ringing: None,

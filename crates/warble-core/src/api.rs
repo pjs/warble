@@ -196,6 +196,11 @@ pub enum Cmd {
         name: String,
         png: Vec<u8>,
     },
+    /// Brings back the one that was deleted last.
+    RestoreEmoji {
+        room: Hash,
+        name: String,
+    },
     DeleteEmoji {
         room: Hash,
         name: String,
@@ -823,7 +828,8 @@ pub enum Event {
         history: bool,
         shows_ip: bool,
     },
-    DmLink(String),
+    /// Your own link, or nothing as long as it can't work without showing where you are.
+    DmLink(Option<String>),
     /// A message went out. The app looks up where its links lead.
     Sent {
         chat: Hash,

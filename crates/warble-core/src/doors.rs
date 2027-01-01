@@ -389,6 +389,8 @@ pub struct Doors {
     /// What people are called who aren't in any room yet.
     pub names: HashMap<Hash, Profile>,
     pub asking: HashMap<Hash, Asking>,
+    /// Someone wants to see their own link, and it waits for a relay.
+    link_due: bool,
     /// The device needs a new key as soon as the identity lock is open.
     pub new_key_due: bool,
     letters: BTreeMap<Hash, Letter>,
@@ -679,6 +681,13 @@ impl Node {
         }
         if self.doors.looked.is_some_and(|t| t.elapsed() >= LOOK) {
             self.dirty.doors = true;
+        }
+        if self.doors.link_due
+            && let Some(secret) = self.keeps.get::<[u8; 32]>("link")
+            && let Some((_, d, _)) = self.doors.open.get(&warble_net::address_of(&secret))
+            && !d.at().relays.is_empty()
+        {
+            let _ = self.my_link();
         }
         if self.doors.new_key_due && self.secrets().is_ok() {
             self.doors.new_key_due = false;
@@ -1593,9 +1602,14 @@ impl Node {
         };
         let mut here = d.at();
         here.relays.truncate(1);
-        here.direct.truncate(4);
+        // Without a relay, only an address would lead here, and this link doesn't show any.
+        self.doors.link_due = self.outside && here.relays.is_empty();
+        if self.doors.link_due {
+            self.tell(Event::DmLink(None));
+            return Ok(());
+        }
         let l = DmLink { who: self.me.id, name: self.name_of(&self.me.id), door, here };
-        self.tell(Event::DmLink(l.write()));
+        self.tell(Event::DmLink(Some(l.write())));
         Ok(())
     }
 

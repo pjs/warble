@@ -359,6 +359,7 @@ impl Live {
                     png: if let Pick::Data(b) = p { b } else { vec![] },
                 });
             }
+            Cmd::RestoreEmoji { room, name } => self.on(h(&room), |room| Do::RestoreEmoji { room, name }),
             Cmd::DeleteEmoji { room, name } => self.on(h(&room), |room| Do::DeleteEmoji { room, name }),
             Cmd::TestRelay(url) => self.send(Do::TestRelay(url)),
 

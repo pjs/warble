@@ -1304,7 +1304,12 @@ fn my_link(a: &App, ask: bool) -> El<App> {
                 },
             ),
         ))
-        .kid(link_box(&url, t!("Copy")));
+        .kid(link_box(&url, t!("Copy")))
+        .kid((url.is_empty() && a.link_waits).then(|| {
+            para("hint").css("margin-top:8px").kid(t!(
+                "Your link isn’t ready yet. Warble can’t reach the servers that keep your IP address out of it, and keeps trying."
+            ))
+        }));
     if ask {
         return d
             .foot(span("f1 sm t2").kid(t!("The old link stops working.")))

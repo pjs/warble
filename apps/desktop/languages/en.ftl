@@ -1373,6 +1373,7 @@ your-identity-was-reset = Your identity was reset
 your-internet-is-struggling = Your internet is struggling
 your-invite-link-stopped-working = Your invite link stopped working.
 your-link = Your link
+your-link-isnt-ready-yet-warble-cant-reach-the-servers-that = Your link isn’t ready yet. Warble can’t reach the servers that keep your IP address out of it, and keeps trying.
 your-messages-go-by-your-friends-time-now = Your messages go by your friends’ time now
 your-mic-is-blocked = Your mic is blocked
 your-mic-works-again = Your mic works again

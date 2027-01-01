@@ -513,10 +513,24 @@ impl App {
     }
 
     pub fn delete_emoji(&mut self, room: &Id, name: &str) {
-        if let Some(r) = self.room_mut(room) {
-            r.emoji.retain(|e| e.name != name);
-        }
+        let Some(r) = self.room_mut(room) else { return };
+        let Some(i) = r.emoji.iter().position(|e| e.name == name) else { return };
+        let gone = r.emoji.remove(i);
         self.send(Cmd::DeleteEmoji { room: room.clone(), name: name.to_owned() });
+        let room = room.clone();
+        let t = self.toast(t!("{name} deleted", name = format!(":{name}:")));
+        t.icon = Some("trash-2");
+        t.button = Some((t!("Undo"), act(move |a, _| a.restore_emoji(&room, i, &gone))));
+    }
+
+    /// Brings back a picture that was deleted just now, unless another one has its name by now.
+    fn restore_emoji(&mut self, room: &Id, at: usize, e: &Emoji) {
+        let Some(r) = self.room_mut(room) else { return };
+        if r.emoji.iter().any(|x| x.name == e.name) {
+            return;
+        }
+        r.emoji.insert(at.min(r.emoji.len()), e.clone());
+        self.send(Cmd::RestoreEmoji { room: room.clone(), name: e.name.clone() });
     }
 
     // ---- calls ----

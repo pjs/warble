@@ -56,6 +56,20 @@ fn what_people_do_with_messages() {
     assert_eq!(n, 1);
 }
 
+/// A picture that was deleted by mistake comes back for everyone, and the same way for nobody twice.
+#[test]
+fn a_deleted_emoji_comes_back() {
+    let (mut alice, mut bob, room) = two(true);
+    let has = |p: &Pc| p.rooms.get(&room).is_some_and(|r| r.emoji.iter().any(|(n, ..)| n == "owl"));
+    alice.send(Cmd::AddEmoji { room, name: "owl".into(), png: b"a picture".to_vec() });
+    bob.until("he has the owl", |p| has(p));
+    alice.send(Cmd::DeleteEmoji { room, name: "owl".into() });
+    bob.until("the owl is gone", |p| !has(p));
+    alice.send(Cmd::RestoreEmoji { room, name: "owl".into() });
+    bob.until("the owl is back", |p| has(p));
+    alice.until("for her too", |p| has(p));
+}
+
 #[test]
 fn what_nobody_gets_waits_for_nobody() {
     common::log();
