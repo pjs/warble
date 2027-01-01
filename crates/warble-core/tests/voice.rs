@@ -871,6 +871,12 @@ fn removed_while_someone_passes_it_on() {
             std::thread::sleep(Duration::from_millis(33));
         }
     });
+    // They all joined at the same moment. Until their calls are one, not everyone has the keys that the pictures come with.
+    let until = Instant::now() + Duration::from_secs(20);
+    while ears.iter().enumerate().any(|(i, e)| i != 1 && e.frames.lock().unwrap().is_empty()) {
+        assert!(Instant::now() < until, "someone sees nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let until = Instant::now() + Duration::from_secs(20);
     let out = loop {
         let helped: Vec<Hash> = all.iter().flat_map(|p| p.core.media().helped()).collect();
@@ -887,14 +893,16 @@ fn removed_while_someone_passes_it_on() {
     // What was on its way counts for a second.
     std::thread::sleep(Duration::from_millis(1200));
     ears.iter().for_each(|e| e.frames.lock().unwrap().clear());
-    for _ in 0..20 {
+    // The pictures soon come with new keys. Whoever gets those later than the others sees nothing until then.
+    let (start, seen) = (Instant::now(), |i: usize| ears[i].frames.lock().unwrap().len());
+    while start.elapsed() < Duration::from_secs(1) || (0..7).any(|i| i != 1 && i != out && seen(i) <= 15) {
         assert!(!all.iter().any(|p| p.core.media().helped().contains(&devices[out])), "someone still passes it on");
+        assert_eq!(seen(out), 0, "{} still sees it", all[out].name);
+        let all: Vec<usize> = (0..7).map(seen).collect();
+        assert!(start.elapsed() < Duration::from_secs(15), "it doesn't go on for everyone: {all:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     shows.join().unwrap();
-    for (i, e) in ears.iter().enumerate().filter(|(i, _)| *i != 1) {
-        let n = e.frames.lock().unwrap().len();
-        assert!(if i == out { n == 0 } else { n > 15 }, "{n} pictures for {}", all[i].name);
-    }
+    assert_eq!(seen(out), 0, "{} still sees it", all[out].name);
 }
