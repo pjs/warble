@@ -4,7 +4,8 @@
 //! Everyone at once.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Instant;
 
 use crate::dsp::{Bands, Limiter};
@@ -16,14 +17,26 @@ const HOLD: f64 = 350.0;
 /// How loud something has to be to count as talking.
 const TALK: f32 = 0.012;
 
+/// How many packets may wait to be looked at while nothing is played.
+const PILE: usize = 64;
+
+/// A packet and when it came.
+struct Came {
+    from: From,
+    kind: Kind,
+    seq: u32,
+    packet: Vec<u8>,
+    at: f64,
+}
+
 struct Person {
     sound: Incoming,
     talked: f64,
     gain: f32,
 }
 
-#[derive(Default)]
 struct State {
+    came: mpsc::Receiver<Came>,
     all: HashMap<(From, Kind), Person>,
     clips: Vec<Clip>,
     bands: Bands,
@@ -106,20 +119,52 @@ impl Drop for Feed {
     }
 }
 
+impl State {
+    /// Puts what came where it belongs.
+    fn sort(&mut self) {
+        while let Ok(c) = self.came.try_recv() {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.all.entry((c.from, c.kind)) {
+                let Some(sound) = Incoming::new() else { continue };
+                e.insert(Person { sound, talked: f64::MIN, gain: 1.0 });
+            }
+            if let Some(p) = self.all.get_mut(&(c.from, c.kind)) {
+                p.sound.put(c.seq, &c.packet, c.at);
+            }
+        }
+    }
+}
+
 pub struct Mixer {
     s: Mutex<State>,
+    /// What comes takes this way, so that the sound card never has to wait for the network, which a busy game may have
+    /// stopped in the middle of its work.
+    to: mpsc::Sender<Came>,
+    pile: AtomicUsize,
     start: Instant,
 }
 
 impl Default for Mixer {
     fn default() -> Self {
-        Self { s: Mutex::new(State { volume: 1.0, ..State::default() }), start: Instant::now() }
+        let (to, came) = mpsc::channel();
+        let s = State {
+            came,
+            all: HashMap::new(),
+            clips: vec![],
+            bands: Bands::default(),
+            limiter: Limiter::default(),
+            volume: 1.0,
+            deaf: false,
+        };
+        Self { s: Mutex::new(s), to, pile: AtomicUsize::new(0), start: Instant::now() }
     }
 }
 
 impl Mixer {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.s.lock().expect("nobody panics here")
+        let mut s = self.s.lock().expect("nobody panics here");
+        self.pile.store(0, Ordering::Relaxed);
+        s.sort();
+        s
     }
 
     fn now(&self) -> f64 {
@@ -128,14 +173,9 @@ impl Mixer {
 
     /// Takes a packet that has just come.
     pub fn put(&self, from: &From, kind: Kind, seq: u32, packet: &[u8]) {
-        let now = self.now();
-        let mut s = self.state();
-        if let std::collections::hash_map::Entry::Vacant(e) = s.all.entry((*from, kind)) {
-            let Some(sound) = Incoming::new() else { return };
-            e.insert(Person { sound, talked: f64::MIN, gain: 1.0 });
-        }
-        if let Some(p) = s.all.get_mut(&(*from, kind)) {
-            p.sound.put(seq, packet, now);
+        let _ = self.to.send(Came { from: *from, kind, seq, packet: packet.to_vec(), at: self.now() });
+        if self.pile.fetch_add(1, Ordering::Relaxed) > PILE {
+            drop(self.state());
         }
     }
 
@@ -201,7 +241,7 @@ impl Mixer {
         let now = self.now();
         let mut one = vec![0.0; out.len()];
         let mut s = self.state();
-        let State { all, clips, bands, limiter, volume, deaf } = &mut *s;
+        let State { all, clips, bands, limiter, volume, deaf, .. } = &mut *s;
         for ((from, kind), p) in all.iter_mut() {
             if !p.sound.take(&mut one, now) {
                 continue;
