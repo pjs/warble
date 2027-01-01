@@ -2108,3 +2108,46 @@ fn an_open_picture_is_wanted_large() {
     s.show();
     assert!(looked_at(&s.app).is_empty());
 }
+
+/// Pictures that are gone from the screen altogether aren't wanted any more either.
+#[test]
+fn pictures_that_are_gone_are_not_wanted() {
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.show();
+    let here = s.app.cur.clone();
+    assert!(s.app.near.iter().any(|(c, ..)| *c == here));
+    let all = std::mem::take(&mut s.app.chat_mut(&here).msgs);
+    s.show();
+    assert!(s.app.near.is_empty(), "{:?}", s.app.near);
+    s.app.chat_mut(&here).msgs = all;
+    s.show();
+    assert!(!s.app.near.is_empty());
+}
+
+/// Whoever jumps through a long chat leaves no pictures behind.
+#[test]
+fn a_jump_leaves_no_pictures_behind() {
+    use warble_ui::{Event, Point};
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    for n in 0..200 {
+        let mut m = s.app.chat("owls").unwrap().msgs[0].clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    s.app.shown = 400;
+    s.show();
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    for n in 0..40 {
+        let by = [-3000.0, -9000.0, 5000.0, -20_000.0, 30_000.0][n % 5];
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, by), true));
+        // As in a window: first everything is where it was scrolled to, and only then it is described again.
+        let now = 1000.0 + n as f64;
+        s.stage.ui.frame(now);
+        s.stage.ui.sized(&mut s.app, now);
+        s.show();
+        assert!(s.app.near.len() < 15, "{n}: {}", s.app.near.len());
+    }
+}

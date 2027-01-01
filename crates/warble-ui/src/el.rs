@@ -49,7 +49,8 @@ pub enum On {
     /// [`Cx::value`] is 1 while it is up there.
     Above,
     /// The element comes so close that scrolling on for as much as its list shows would bring it into sight, or goes
-    /// further away again. [`Cx::value`] is 1 while it is close. The screen isn't shown anew for it.
+    /// further away again or isn't there any more. [`Cx::value`] is 1 while it is close. The screen isn't shown anew
+    /// for it.
     Soon,
     Focus,
     Blur,

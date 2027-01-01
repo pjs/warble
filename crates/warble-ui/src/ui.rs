@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::css::Sheet;
 use crate::cx::{Ask, Cx, Key, Mods, Press};
 use crate::edit::{Edit, Step};
-use crate::el::{Anchor, Body, El, On};
+use crate::el::{Anchor, Body, El, Handler, On};
 use crate::geom::{Point, Rect};
 use crate::layout::{Boxes, shift};
 use crate::style::{Cursor, Len, Move, Overflow, Position};
@@ -82,6 +82,8 @@ pub struct Ui<S> {
     /// What took the last click.
     clicked: Option<u64>,
     pub asks: Vec<Ask>,
+    /// What was close to the screen and isn't there at all any more, until it is told.
+    parted: Vec<(u64, Handler<S>)>,
     pub cursor: Cursor,
     /// The state changed, so the screen has to be described again.
     pub stale: bool,
@@ -137,6 +139,7 @@ impl<S> Ui<S> {
             pressed: None,
             clicked: None,
             asks: Vec::new(),
+            parted: Vec::new(),
             cursor: Cursor::Default,
             stale: true,
             dirty: true,
@@ -169,7 +172,12 @@ impl<S> Ui<S> {
         let opener = root.attrs.iter().find(|(n, _)| *n == "data-opener").and_then(|(_, v)| v.parse().ok());
         let root = self.with_tip(root);
         let trail = self.focus.and_then(|f| self.tree.index(f)).map(|i| self.trail_of(i));
+        let close = |n: &&Node<S>| self.tree.keep.get(&n.id).is_some_and(|k| k.close);
+        let close = self.tree.nodes.iter().filter(close).filter_map(|n| Some((n.id, n.handler(On::Soon)?)));
+        self.parted.extend(close);
         self.tree.build(root);
+        self.parted
+            .retain(|(id, _)| self.tree.index(*id).is_none_or(|i| self.tree.nodes[i].handler(On::Soon).is_none()));
         // Whatever opened a menu stays lit until the menu closes.
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
             self.tree.nodes[i].attrs.push(("data-open", crate::css::atom("data-open"), String::new()));
@@ -393,6 +401,10 @@ impl<S> Ui<S> {
         }
         for (i, above) in &gone {
             self.tell(*i, On::Above, Cx { value: f32::from(u8::from(*above)), ..self.cx(now) }, state);
+        }
+        // Before the others, as the same thing may be somewhere else now.
+        for (_, tell) in std::mem::take(&mut self.parted) {
+            tell(state, &mut Cx { value: 0.0, ..self.cx(now) });
         }
         let mut close = Vec::new();
         for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.handler(On::Soon).is_some()) {
