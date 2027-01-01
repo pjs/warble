@@ -1702,6 +1702,31 @@ fn a_long_history_shows_at_once() {
     assert_eq!(got, all);
 }
 
+/// Behind a slow line, whoever comes back sees the newest messages soon, and doesn't have to wait for the older ones first.
+#[test]
+fn the_newest_messages_come_first_over_a_slow_line() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.groups(&[&[0, 1]]);
+    let long = "x".repeat(1000);
+    for n in 0..300 {
+        w.say(0, &format!("{n} {long}"));
+        w.now += 1100;
+    }
+    w.run(1000);
+    w.rate = 65_000;
+    w.groups(&[&[0, 1, 2]]);
+    let start = w.now;
+    while !w.texts(2).iter().any(|t| t.starts_with("299 ")) {
+        w.run(20);
+        assert!(w.now - start < 20_000, "the newest one never comes");
+    }
+    let (after, many) = (w.now - start, w.texts(2).len());
+    assert!(after < 2000, "the newest one comes after {after} ms");
+    assert!((10..300).contains(&many), "{many} come with it");
+    w.run(60_000);
+    assert_eq!(w.texts(2), w.texts(0));
+}
+
 /// Whoever is removed may say something before they hear of it. If the same device comes back later, that is a piece of its
 /// chain that never counts, and nobody may ask for it over and over.
 #[test]

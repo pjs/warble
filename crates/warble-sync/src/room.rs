@@ -541,6 +541,9 @@ const MANY: usize = 1000;
 const HAVE: i64 = 30_000;
 /// The size of a piece of history, about.
 const PIECE: usize = 256 * 1024;
+/// The same for the one with the newest messages. It is about a screen full, so that it is there soon over a slow line,
+/// too, and the rest follows.
+const NEWEST: usize = 32 * 1024;
 const LINE: usize = 200;
 /// So many more messages than the one that is missing are asked for at a time after a chain went two ways.
 const BESIDE: u64 = 50;
@@ -5007,6 +5010,7 @@ impl Room {
         }
         let (first, sure) = self.first_for(cx, &device, since)?;
         let start = first.unwrap_or(u64::MAX);
+        let most = if c.end() == Some(hi) { NEWEST } else { PIECE };
         let (mut items, mut size) = (vec![], 0);
         // More than one operation can claim a place after a clash. Only those of one way travel together.
         let mut next = match (c.end(), c.top) {
@@ -5020,7 +5024,7 @@ impl Room {
             next = Some(i.link.prev);
             size += 300 + i.body.as_ref().map_or(0, |b| b.len());
             items.push(i);
-            if size > PIECE {
+            if size > most {
                 break;
             }
         }
