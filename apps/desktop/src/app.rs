@@ -575,6 +575,8 @@ pub struct App {
     pub buttons: Buttons,
     pub maximized: bool,
     pub size: (f32, f32),
+    /// The core has told of everything that is stored here.
+    pub told: bool,
     pub now: f64,
     pub prefs: Prefs,
 
@@ -840,6 +842,7 @@ impl Default for App {
             buttons: Buttons::default(),
             maximized: false,
             size: (1200.0, 800.0),
+            told: false,
             now: 0.0,
             prefs: Prefs::default(),
             people,

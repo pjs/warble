@@ -434,7 +434,7 @@ impl Node {
                     used: i.used,
                 })
                 .collect(),
-            code: p.room.code(),
+            code: if self.brief { None } else { p.room.code() },
             ready: p.room.is_in(),
         })
     }

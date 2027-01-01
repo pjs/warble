@@ -755,6 +755,8 @@ pub enum Event {
     /// Whether nothing can be saved, because the disk is full or Warble may not write to its folder. What friends send
     /// doesn't show up until that is over.
     CantSave(bool),
+    /// Since the start, everyone has been told, and every room, and the chat that shows first.
+    Loaded,
     Me(Box<MeView>),
     Person(Box<PersonView>),
     Room(Box<RoomView>),

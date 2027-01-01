@@ -330,6 +330,33 @@ pub struct Text {
     cache: HashMap<u64, (Rc<Layout>, u32)>,
     metrics: HashMap<(Family, u16), (f32, f32)>,
     pass: u32,
+    /// Something was to be written that Warble's own fonts don't have, and the system's aren't there yet.
+    lacks: bool,
+}
+
+/// Every font there is: Warble's own, and the system's for every script they don't cover.
+pub struct Fonts(FontSystem);
+
+impl Fonts {
+    /// It can take a while to find the system's.
+    pub fn find(system: bool) -> Self {
+        let own = [
+            &include_bytes!("../fonts/HankenGrotesk.ttf")[..],
+            &include_bytes!("../fonts/WarbleSerif.ttf")[..],
+            &include_bytes!("../fonts/JetBrainsMono.ttf")[..],
+        ];
+        // Ours come first, so they have the same numbers with and without the system's.
+        let mut db = fontdb::Database::new();
+        for f in own {
+            db.load_font_source(fontdb::Source::Binary(Arc::new(fitted(f))));
+        }
+        if system {
+            db.load_system_fonts();
+        }
+        let locale = std::env::var("LANG").ok().and_then(|l| Some(l.split('.').next()?.replace('_', "-")));
+        let locale = locale.filter(|l| l.len() > 1).unwrap_or_else(|| "en-US".into());
+        Self(FontSystem::new_with_locale_and_db_and_fallback(locale, db, Others::default()))
+    }
 }
 
 impl Default for Text {
@@ -341,22 +368,26 @@ impl Default for Text {
 impl Text {
     /// Opens Warble's own fonts, and the system's for every script they don't cover.
     pub fn new(system: bool) -> Self {
-        let own = [
-            &include_bytes!("../fonts/HankenGrotesk.ttf")[..],
-            &include_bytes!("../fonts/WarbleSerif.ttf")[..],
-            &include_bytes!("../fonts/JetBrainsMono.ttf")[..],
-        ];
-        let mut db = fontdb::Database::new();
-        for f in own {
-            db.load_font_source(fontdb::Source::Binary(Arc::new(fitted(f))));
+        Self {
+            fonts: Fonts::find(system).0,
+            swash: SwashCache::new(),
+            cache: HashMap::new(),
+            metrics: HashMap::new(),
+            pass: 0,
+            lacks: false,
         }
-        if system {
-            db.load_system_fonts();
-        }
-        let locale = std::env::var("LANG").ok().and_then(|l| Some(l.split('.').next()?.replace('_', "-")));
-        let locale = locale.filter(|l| l.len() > 1).unwrap_or_else(|| "en-US".into());
-        let fonts = FontSystem::new_with_locale_and_db_and_fallback(locale, db, Others::default());
-        Self { fonts, swash: SwashCache::new(), cache: HashMap::new(), metrics: HashMap::new(), pass: 0 }
+    }
+
+    /// Goes on with these fonts. Everything has to be laid out again after it.
+    pub fn take(&mut self, all: Fonts) {
+        self.fonts = all.0;
+        self.cache.clear();
+        self.lacks = false;
+    }
+
+    /// Whether anything was written since the last [`Text::take`] that may look different with more fonts.
+    pub fn lacks(&self) -> bool {
+        self.lacks
     }
 
     /// Lets go of paragraphs that have not been used for a while. Called once per layout.
@@ -599,6 +630,7 @@ impl Text {
                 up = up.max(a);
                 down = down.max(d);
                 right = right.max(g.x + g.w);
+                self.lacks |= g.glyph_id == 0;
                 glyphs.push(Glyph {
                     font: g.font_id,
                     id: g.glyph_id,
@@ -683,6 +715,18 @@ mod tests {
 
     fn run(text: &str) -> Run {
         Run { text: text.into(), face: face(), node: 0, space: None }
+    }
+
+    #[test]
+    fn it_says_when_more_fonts_would_help() {
+        let mut t = Text::new(false);
+        let write = |t: &mut Text, what: &str| drop(t.layout(&[run(what)], Fit::default()));
+        write(&mut t, "Bring soup");
+        assert!(!t.lacks());
+        write(&mut t, "\u{13000}");
+        assert!(t.lacks());
+        t.take(Fonts::find(false));
+        assert!(!t.lacks());
     }
 
     #[test]
