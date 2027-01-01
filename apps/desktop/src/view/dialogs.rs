@@ -1485,8 +1485,17 @@ pub fn word_entry(
                     .attr_if(bad, "aria-description", t!("This isn’t one of the words"))
                     .css("border:0;background:none;width:100%;min-width:0;font:500 13px/18px var(--mono)")
                     .on(On::Input, move |a, c| {
-                        let typed: SecretWords =
+                        let mut typed: SecretWords =
                             c.text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().into();
+                        // Words that were written down often have numbers or commas around them.
+                        if typed.len() > 1 {
+                            typed = typed
+                                .iter()
+                                .map(|w| w.trim_matches(|c: char| !c.is_alphabetic()).to_owned())
+                                .filter(|w| !w.is_empty())
+                                .collect::<Vec<_>>()
+                                .into();
+                        }
                         let ends = c.text.ends_with(char::is_whitespace) && typed.len() == 1;
                         edit(a, &|w: &mut Vec<String>| {
                             if typed.len() > 1 {

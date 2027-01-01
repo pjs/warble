@@ -279,3 +279,19 @@ fn copies_a_message_from_top_to_bottom() {
     assert_eq!(pick(&mut s, "before", "code line"), "before\ncode line");
     assert_eq!(pick(&mut s, "quote", "after"), "quote\nafter");
 }
+
+#[test]
+fn takes_recovery_words_with_numbers() {
+    use crate::dialog::Dlg;
+    let all = [["abandon", "ability", "able"]; 8].concat();
+    let listed: Vec<String> = all.iter().enumerate().map(|(i, w)| format!("{}. {w},", i + 1)).collect();
+    for text in [listed.join("\n"), listed.join(" ").replace(". ", "."), all.join(" ")] {
+        let mut s = screen("main", (1440.0, 900.0), false).unwrap();
+        s.app.ask(&mut warble_ui::Cx::default(), Dlg::Reset { words: vec![String::new(); 24].into() });
+        s.show();
+        assert!(s.click("[id=first]"));
+        write(&mut s, &text);
+        let Some(Dlg::Reset { words }) = &s.app.dlg else { panic!() };
+        assert_eq!(words.as_slice(), all, "{text}");
+    }
+}
