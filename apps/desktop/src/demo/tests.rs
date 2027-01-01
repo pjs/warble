@@ -2092,3 +2092,19 @@ fn only_close_pictures_are_wanted() {
     s.show();
     assert!(s.app.near.iter().any(|(c, ..)| *c == here));
 }
+
+/// The picture that is open by itself is asked for in its full size, and so are those next to it.
+#[test]
+fn an_open_picture_is_wanted_large() {
+    use crate::dialog::Dlg;
+    use crate::view::dialogs::looked_at;
+    let mut s = screen("image", SIZE, false).unwrap();
+    let Some(Dlg::Image { chat, msg, at }) = &s.app.dlg else { panic!("no picture is open") };
+    let open = (chat.clone(), msg.clone(), *at);
+    let all = looked_at(&s.app);
+    assert_eq!(all[0], open);
+    assert!(all.len() <= 3);
+    s.app.dlg = None;
+    s.show();
+    assert!(looked_at(&s.app).is_empty());
+}
