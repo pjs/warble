@@ -261,11 +261,7 @@ impl<S> Tree<S> {
                 Some(e) => e.sync(&f.value, f.secret),
                 None => keep.edit = Some(Edit::new(&f.value)),
             }
-            let text = keep.edit.as_ref().map(|e| {
-                let mut t = e.text.clone();
-                t.insert_str(e.range().end.min(t.len()), &e.pending);
-                t
-            });
+            let text = keep.edit.as_ref().map(Edit::shown);
             if text.as_deref().unwrap_or_default().is_empty() {
                 flags |= flag::HINT;
             }

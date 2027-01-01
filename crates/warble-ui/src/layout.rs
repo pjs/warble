@@ -21,6 +21,7 @@ use crate::quick::{Map, Quick};
 use crate::style::{self, Align, Basis, Calc, Len, Lift, Overflow, Track, WhiteSpace};
 use crate::text::{Face, Fit, Layout as Lines, Run, Text};
 use crate::tree::{NONE, Node, flag};
+use crate::ui::field_runs;
 
 type TStyle = taffy::Style;
 
@@ -673,8 +674,8 @@ impl<'a, S> Boxes<'a, S> {
                 };
                 let height = if f.multiline {
                     let shown = n.edit_text.as_deref().unwrap_or(&f.value);
-                    let text: Arc<str> = if shown.is_empty() { "\u{a0}".into() } else { shown.into() };
-                    let runs = [Run { text, face: Face::of(s), node: 0, space: None }];
+                    // Bold letters are wider, so the lines only break where they will if it is known what is bold.
+                    let runs = field_runs(if shown.is_empty() { "\u{a0}" } else { shown }, &f.ink, &Face::of(s));
                     self.text.layout(&runs, Fit { width, wrap: true, break_any: true, ..Fit::default() }).height
                 } else {
                     line

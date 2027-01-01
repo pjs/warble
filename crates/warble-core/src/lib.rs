@@ -18,6 +18,7 @@ mod hold;
 mod ladder;
 pub mod links;
 pub mod look;
+pub mod marks;
 pub mod media;
 mod names;
 mod node;
@@ -63,7 +64,7 @@ use std::sync::{Arc, Mutex};
 
 pub use account::Machine;
 pub use api::{Cmd, Event};
-pub use chat::is_blank;
+pub use chat::{bare, is_blank};
 pub use files::{PASTED, Reader, SPARE, open_file, open_file_to};
 pub use hold::asks_for_passphrase;
 pub use people::{by_name, plain};

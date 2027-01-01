@@ -490,6 +490,8 @@ const NAMES: &str = "names";
 /// Who became an admin, and which admins left, while what they deleted wasn't gone through yet.
 const SETTLE: &str = "settle deletes";
 type Settle = (Vec<Hash>, Vec<Hash>);
+/// The search knows what the messages say that were edited.
+const REWORDED: &str = "reworded";
 
 /// Stands for the name that someone has in general, or for the one that they have in a room only.
 fn name_key(who: &Hash, nick: bool) -> u64 {
@@ -899,6 +901,7 @@ impl Room {
         r.let_go(cx)?;
         cx.store.together(|| cx.store.bury_rest(n))?;
         r.settle_deletes(cx)?;
+        r.reword_all(cx)?;
         Ok(r)
     }
 
@@ -4971,10 +4974,47 @@ impl Room {
                     cx.store.bury(self.n, &h)?;
                     return Ok(());
                 }
+                self.reword(cx, &h)?;
             }
+            What::Edit { of, .. } => self.reword(cx, of)?,
             _ => {}
         }
         Ok(())
+    }
+
+    /// Has the search find a message by its newest text, in whichever order that came.
+    fn reword(&self, cx: Cx, h: &Hash) -> Result<()> {
+        let by = |o: &Op| self.person_of(&o.link.by);
+        let edits = cx.store.about(self.n, h)?;
+        if !edits.iter().any(|o| matches!(o.what, Some(What::Edit { .. }))) {
+            return Ok(());
+        }
+        let Some(op) = cx.store.op(self.n, h)? else { return Ok(()) };
+        let who = by(&op);
+        let newest = edits.into_iter().rev().filter(|o| by(o) == who).find_map(|o| match o.what {
+            Some(What::Edit { text, .. }) => Some(text),
+            _ => None,
+        });
+        if let (Some(What::Say { re, files, preview, ask, .. }), Some(text)) = (op.what, newest) {
+            cx.store.set_words(self.n, h, &What::Say { text, re, files, preview, ask })?;
+        }
+        Ok(())
+    }
+
+    /// Messages that were edited before the search went by that.
+    fn reword_all(&self, cx: Cx) -> Result<()> {
+        if cx.store.room_get::<bool>(self.n, REWORDED)? == Some(true) {
+            return Ok(());
+        }
+        let all = cx.store.of_kind(self.n, OpKind::About)?;
+        let of: HashSet<Hash> = all
+            .into_iter()
+            .filter_map(|o| if let Some(What::Edit { of, .. }) = o.what { Some(of) } else { None })
+            .collect();
+        cx.store.together(|| {
+            of.iter().try_for_each(|h| self.reword(cx, h))?;
+            Ok(cx.store.room_set(self.n, REWORDED, &true)?)
+        })
     }
 
     /// Says whether it is newer than what was known.

@@ -20,7 +20,7 @@ use crate::acts::chat::LONGEST;
 use crate::app::{App, EmojiFor, Item, Net, Open, Popup, dm};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
-use crate::format::{self, Block, Piece};
+use crate::format::{self, Block, EVERYONE, Piece};
 use crate::model::{Att, File, Have, Id, Link, ME, Msg, Notice, Play, Shut, Wait};
 use crate::{emoji, t, when};
 
@@ -55,6 +55,7 @@ fn names(a: &App, chat: &str) -> Vec<(String, Id)> {
         let own = own.filter(|(n, u)| !n.is_empty() && !known.contains(&(*n, &***u)));
         let own: Vec<_> = own.map(|(n, u)| (n.to_owned(), u.clone())).collect();
         l.extend(own);
+        l.push((EVERYONE.into(), Id::default()));
         l
     } else {
         a.with(chat).into_iter().chain([Id::from(ME)]).map(|u| (a.name(&u), u)).collect()
@@ -91,8 +92,13 @@ impl<'a> Called<'a> {
 
     /// Whether a text names you.
     fn is_me(&self, text: &str) -> bool {
-        let named = |names: &[String]| format::pieces(text, names).iter().any(|(_, p)| *p == Piece::Name);
-        text.contains('@') && named(self.mine.get_or_init(|| self.a.own_names(self.chat)))
+        if !text.contains('@') {
+            return false;
+        }
+        let mine = self.mine.get_or_init(|| self.a.own_names(self.chat));
+        // Of two names that begin alike, the longer one counts.
+        let names = [self.all(text).0, mine].concat();
+        format::named(text, &names).into_iter().any(|n| mine.iter().any(|m| m.to_lowercase() == n.to_lowercase()))
     }
 }
 
@@ -101,16 +107,24 @@ fn inline(text: &str, called: &Called) -> Vec<Kid<App>> {
     let mut out: Vec<Kid<App>> = Vec::new();
     for (r, piece) in format::pieces(text, names) {
         let whole = &text[r.clone()];
-        let inner = &whole[piece.marks()..whole.len() - piece.marks()];
+        let (before, after) = piece.marks();
+        let inner = &whole[before..whole.len() - after];
         out.push(match piece {
-            Piece::Plain => Kid::Text(whole.into()),
-            Piece::Code => Kid::El(Element::new("code", "").kid(inner)),
+            Piece::Plain | Piece::Letter => Kid::Text(inner.into()),
+            Piece::Code | Piece::LongCode => Kid::El(Element::new("code", "").kid(inner)),
             Piece::Bold => Kid::El(Element::new("strong", "").css("font-weight:650").kids(inline(inner, called))),
             Piece::Strike => Kid::El(Element::new("s", "").kids(inline(inner, called))),
             Piece::Italic => Kid::El(Element::new("em", "").kids(inline(inner, called))),
             Piece::Emoji => emo(a, whole, chat).map_or_else(|| Kid::Text(whole.into()), Kid::El),
             Piece::Name => {
-                let u = names.iter().position(|n| *n == whole[1..]).map_or_else(|| ME.into(), |i| ids[i].clone());
+                // Two may be called the same but for the capitals.
+                let same = |n: &String| n.to_lowercase() == whole[1..].to_lowercase();
+                let found = names.iter().position(|n| *n == whole[1..]).or_else(|| names.iter().position(same));
+                let u = found.map_or_else(|| ME.into(), |i| ids[i].clone());
+                if u.is_empty() {
+                    out.push(Kid::El(span("at").cls_if(r.start == 0, "st").kid(whole)));
+                    continue;
+                }
                 let me = &*u == ME;
                 let room = a.room(chat).is_some().then(|| chat.clone());
                 Kid::El(
@@ -135,6 +149,7 @@ pub fn text(text: &str, edited: bool, called: &Called) -> El<App> {
     for b in format::blocks(text) {
         e = match b {
             Block::Code(c) => e.kid(span("pre").kid(c)),
+            Block::QuotedCode(l) => e.kid(span("q").kid(span("pre").kid(l.join("\n")))),
             Block::Quote(q) => e.kid(span("q").kids(inline(q, called))),
             Block::Lines(l) => e.kids(inline(l, called)),
         };
@@ -900,16 +915,7 @@ fn edit_box(a: &App, text: &str, chat: &Id) -> El<App> {
                         t.clone_from(&c.text);
                     }
                 })
-                .on(On::Key, |a, c| {
-                    let plain = !c.mods.shift && a.prefs.enter_sends;
-                    match c.key() {
-                        // It goes by the same setting as the box for new messages.
-                        Some(Key::Enter) if plain || c.mods.main() => a.save_edit(c),
-                        Some(Key::Escape) => a.stop_edit(c),
-                        _ => return,
-                    }
-                    c.take();
-                }),
+                .on(On::Key, |a, c| a.edit_key(c)),
         )
         .kid(
             div("row")
@@ -1570,17 +1576,21 @@ fn ink(a: &App, text: &str, names: &[String], caret: usize) -> Vec<Ink> {
             Piece::Bold => "bold",
             Piece::Strike => "strike",
             Piece::Italic => "italic",
-            Piece::Code => "code",
+            Piece::Code | Piece::LongCode => "code",
             Piece::Name => {
                 out.push(Ink { range: r, class: "at" });
                 continue;
             }
+            Piece::Letter => {
+                out.push(Ink { range: r.start..r.start + 1, class: "mark" });
+                continue;
+            }
             _ => continue,
         };
-        let m = p.marks();
-        out.push(Ink { range: r.start..r.start + m, class: "mark" });
-        out.push(Ink { range: r.start + m..r.end - m, class });
-        out.push(Ink { range: r.end - m..r.end, class: "mark" });
+        let (a, b) = p.marks();
+        out.push(Ink { range: r.start..r.start + a, class: "mark" });
+        out.push(Ink { range: r.start + a..r.end - b, class });
+        out.push(Ink { range: r.end - b..r.end, class: "mark" });
     }
     if a.prefs.spelling {
         let wrong = |r: &std::ops::Range<usize>| matches!(a.spelled.get(&text[r.clone()]), Some(Some(_)));
@@ -1605,7 +1615,9 @@ pub enum Offer {
 /// What stands between this letter and the caret, if a word begins with it.
 fn after(text: &str, letter: char) -> Option<(usize, &str)> {
     let (before, rest) = text.rsplit_once(letter)?;
-    before.chars().next_back().is_none_or(char::is_whitespace).then_some((before.len(), rest))
+    // As in a message that is sent, a bracket or a quotation mark can stand before it, but no letter.
+    let free = if letter == '@' { |c| !warble_core::marks::in_word(c) } else { char::is_whitespace };
+    before.chars().next_back().is_none_or(free).then_some((before.len(), rest))
 }
 
 /// The same, if it is still that word.

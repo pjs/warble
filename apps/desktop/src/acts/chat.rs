@@ -11,7 +11,7 @@ use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Search};
 use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Unsent, Wait};
 use crate::view::bots::{self, fill, said};
-use crate::view::chat::{Offer, offer, opens};
+use crate::view::chat::{Offer, names_in, offer, opens};
 use crate::{emoji, format, t, when};
 
 /// The files in a message that can be saved.
@@ -103,6 +103,7 @@ impl App {
         // The buttons are not part of the box, so its selection comes from what is known here.
         let r = if c.sel.is_empty() { self.selected.clone() } else { c.sel.clone() };
         let r = if text.get(r.clone()).is_some() { r } else { text.len()..text.len() };
+        let r = if (a, b) == format::ITALIC { format::whole_words(&text, r) } else { r };
         let (new, r) = format::mark(&text, r, a, b);
         self.draft(new);
         (self.sel, self.selected) = (!r.is_empty(), r.clone());
@@ -160,13 +161,41 @@ impl App {
         c.take();
     }
 
+    /// A key in the box that changes a message. They do what they do in the message box.
+    pub fn edit_key(&mut self, c: &mut Cx) {
+        let marks = match c.key() {
+            Some(Key::Enter) if c.mods.main() || self.prefs.enter_sends && !c.mods.shift => {
+                self.save_edit(c);
+                return c.take();
+            }
+            Some(Key::Escape) => {
+                self.stop_edit(c);
+                return c.take();
+            }
+            _ if c.sel.is_empty() => return,
+            _ if c.is("Ctrl+B") => format::BOLD,
+            _ if c.is("Ctrl+I") => format::ITALIC,
+            _ => return,
+        };
+        let chat = self.cur.clone();
+        if let Some((_, text)) = &mut self.chat_mut(&chat).edit
+            && text.get(c.sel.clone()).is_some()
+        {
+            let r = if marks == format::ITALIC { format::whole_words(text, c.sel.clone()) } else { c.sel.clone() };
+            let (new, r) = format::mark(text, r, marks.0, marks.1);
+            *text = new;
+            c.ask(Ask::Select("edit".into(), r));
+        }
+        c.take();
+    }
+
     /// Takes the offer that is picked above the message box.
     pub fn take_offer(&mut self, c: &mut Cx) {
         let id = self.cur.clone();
         let text = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
         let caret = self.caret.min(text.len());
         let (at, put) = match offer(self, &id) {
-            Offer::People(at, l) => (at, format!("@{} ", self.name(&l[self.hi % l.len()]))),
+            Offer::People(at, l) => (at, format!("@{} ", self.name_in(&l[self.hi % l.len()], &id))),
             Offer::Emoji(at, l) => (at, format!("{} ", l[self.hi % l.len()].0)),
             Offer::Commands(l) => {
                 let (bot, x) = l[self.hi % l.len()].clone();
@@ -283,7 +312,7 @@ impl App {
     pub fn post(&mut self, c: &mut Cx) {
         let id = self.cur.clone();
         let conv = self.chat(&id).cloned().unwrap_or_default();
-        let text = if format::is_empty(&conv.draft) { "" } else { conv.draft.trim() }.to_owned();
+        let text = if format::is_empty(&conv.draft) { "" } else { warble_core::bare(&conv.draft) }.to_owned();
         if text.is_empty() && conv.files.is_empty() {
             return;
         }
@@ -380,7 +409,7 @@ impl App {
     pub fn save_edit(&mut self, c: &mut Cx) {
         let chat = self.cur.clone();
         let Some((msg, was)) = self.chat_mut(&chat).edit.take() else { return };
-        let text = emoji::fill(was.trim(), &self.own_emoji(&chat));
+        let text = emoji::fill(warble_core::bare(&was), &self.own_emoji(&chat));
         let long = text.chars().count();
         if long > TEXT {
             self.chat_mut(&chat).edit = Some((msg, was));
@@ -389,9 +418,13 @@ impl App {
             return c.focus("edit");
         }
         c.focus("composer");
-        if text.is_empty() {
+        // Without its words, a message with a picture or a file is still one.
+        let more = |m: &Msg| m.files.iter().any(|f| !matches!(f, Att::Link(_)));
+        let blank = format::is_empty(&text);
+        if blank && !self.chat(&chat).and_then(|c| c.msg(&msg)).is_some_and(more) {
             return self.ask(c, Dlg::DeleteMessage { chat, msg });
         }
+        let text = if blank { String::new() } else { text };
         let Some(m) = self.chat_mut(&chat).msg_mut(&msg) else { return };
         if m.text != text {
             let new_link = crate::format::first_link(&m.text) != crate::format::first_link(&text);
@@ -493,7 +526,8 @@ impl App {
     /// What you are called in a chat.
     pub fn own_names(&self, chat: &Id) -> Vec<String> {
         let nick = self.room(chat).map(|r| r.nick.clone()).filter(|n| !n.is_empty());
-        self.own_name().into_iter().chain(nick).collect()
+        let everyone = self.room(chat).map(|_| format::EVERYONE.to_owned());
+        self.own_name().into_iter().chain(nick).chain(everyone).collect()
     }
 
     /// When something was said: just now, or the time.

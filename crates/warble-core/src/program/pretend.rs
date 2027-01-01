@@ -209,7 +209,7 @@ impl Pretend {
             id,
             by: who.clone(),
             text: text.into(),
-            mentioned: r.direct || crate::chat::names(text, &self.me.name),
+            mentioned: r.direct || !crate::marks::named(text, std::slice::from_ref(&self.me.name)).is_empty(),
             at: clock(),
             ..Default::default()
         }));

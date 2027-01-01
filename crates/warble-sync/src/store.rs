@@ -319,34 +319,9 @@ impl Store {
         Ok(s)
     }
 
-    /// Reads what everything else rests on, which is all but the messages and files. Whatever is damaged there has to show
-    /// before anything is made of the rest.
-    pub fn check(&self) -> Result<()> {
-        ["kv", "room", "room_kv", "change", "mls", "epoch", "note", "chain"].iter().try_for_each(|t| self.read_all(t))
-    }
-
-    fn read_all(&self, table: &str) -> Result<()> {
-        let mut q = self.db.prepare(&format!("SELECT * FROM {table}"))?;
-        let n = q.column_count();
-        let mut rows = q.query([])?;
-        while let Some(r) = rows.next()? {
-            for i in 0..n {
-                r.get_ref(i)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Looks at every page of the file, which takes a while.
-    pub fn check_all(&self) -> Result<()> {
-        let bad = self.db.prepare("PRAGMA cipher_integrity_check")?.exists([])?;
-        let fine = !bad && self.db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))? == "ok";
-        if fine { Ok(()) } else { Err(StoreError::Broken) }
-    }
-
-    /// Messages from before the search left out accents are written down anew for it, once.
+    /// What was written down for the search before it left out as much as it does now is written anew, once.
     fn make_plain(&self) -> Result<()> {
-        if self.get("plain words")? == Some(true) {
+        if self.get("plainer words")? == Some(true) {
             return Ok(());
         }
         let all = self.db.unchecked_transaction()?;
@@ -356,13 +331,15 @@ impl Store {
             let mut rows = q.query([])?;
             while let Some(r) = rows.next()? {
                 let was = r.get_ref(1)?.as_str().unwrap_or_default();
-                if !was.is_ascii() {
-                    to.execute(params![plain(was), r.get::<_, i64>(0)?])?;
+                let new = plain(was);
+                if new != was {
+                    to.execute(params![new, r.get::<_, i64>(0)?])?;
                 }
             }
         }
         all.commit()?;
-        self.set("plain words", &true)
+        self.unset("plain words")?;
+        self.set("plainer words", &true)
     }
 
     /// Copies everything into another, empty database.
@@ -1012,6 +989,13 @@ impl Store {
         Ok(q.execute(params![room, &hash.0[..]])? > 0)
     }
 
+    /// Has the search find a message by what it says since it was edited.
+    pub fn set_words(&self, room: i64, hash: &Hash, now: &What) -> Result<()> {
+        let mut q = self.db.prepare_cached("UPDATE op SET words = ? WHERE room = ? AND hash = ? AND kind = 1")?;
+        q.execute(params![words(now), room, &hash.0[..]])?;
+        Ok(())
+    }
+
     /// Notes that a message was deleted, whether it is here or still to come. What was said about it goes too, as an edit has
     /// its text. Gives back what was here of all that.
     pub fn bury(&self, room: i64, hash: &Hash) -> Result<Vec<Hash>> {
@@ -1301,7 +1285,7 @@ mod tests {
         // One that was written down before accents were left out.
         s.db.execute("UPDATE op SET words = 'off to köln'", []).unwrap();
         assert_eq!(finds(&s, "Köln"), 0);
-        s.unset("plain words").unwrap();
+        s.unset("plainer words").unwrap();
         s.make_plain().unwrap();
         assert_eq!(finds(&s, "Köln"), 1);
     }

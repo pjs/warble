@@ -187,6 +187,17 @@ impl Layout {
         (i, x)
     }
 
+    /// The same for a caret that is at the end of a line which goes on below, rather than at the start of that one.
+    pub fn caret_late(&self, at: usize) -> (usize, f32) {
+        let (i, x) = self.caret(at);
+        match i.checked_sub(1).map(|i| (i, &self.lines[i])) {
+            Some((up, l)) if l.range.end == at && self.lines[i].range.start == at => {
+                (up, l.glyphs.iter().map(|g| g.left + g.width).fold(0.0, f32::max))
+            }
+            _ => (i, x),
+        }
+    }
+
     /// The place in the text nearest to a point.
     pub fn hit(&self, x: f32, y: f32) -> usize {
         let Some(l) = self.lines.iter().find(|l| y < l.top + l.height).or(self.lines.last()) else { return 0 };

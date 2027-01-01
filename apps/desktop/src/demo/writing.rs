@@ -4,7 +4,7 @@
 //! Writing, changing and finding messages, with the keys that people press.
 
 use warble_sync::log::TEXT;
-use warble_ui::{Ask, Event, Key, Mods, Press};
+use warble_ui::{Ask, Button, Event, Key, Mods, Point, Press};
 
 use super::{Screen, screen};
 
@@ -82,4 +82,174 @@ fn a_change_that_is_too_long_stays_in_its_box() {
     assert_eq!(chat.msg(&msg.id).unwrap().text, msg.text);
     let why = &s.app.toasts.last().expect("it says why").text;
     assert!(why.contains(&TEXT.to_string()) && why.contains("4899"), "{why}");
+}
+
+fn caret(s: &Screen) -> usize {
+    s.stage.ui.typed().expect("the box has the keyboard").1
+}
+
+#[test]
+fn home_and_end_stay_in_the_line_that_shows() {
+    let mut s = fresh();
+    let long = "word ".repeat(80);
+    write(&mut s, &long);
+    press(&mut s, Key::Home, "");
+    let last = caret(&s);
+    assert!(last > 0 && last < long.len(), "{last}");
+    press(&mut s, Key::Up, "");
+    press(&mut s, Key::End, "");
+    assert_eq!(caret(&s), last - 1, "only the space is between this line and the next");
+    press(&mut s, Key::Home, "");
+    let start = caret(&s);
+    assert!(start < last, "it is still in the upper line");
+    press(&mut s, Key::End, "Shift");
+    assert_eq!(s.stage.ui.picked().unwrap(), long[start..last - 1]);
+    // A line that someone ended has its end before the break.
+    let mut s = fresh();
+    write(&mut s, "one\ntwo\n");
+    press(&mut s, Key::Home, "Ctrl");
+    press(&mut s, Key::End, "");
+    assert_eq!(caret(&s), 3);
+    press(&mut s, Key::Down, "");
+    press(&mut s, Key::Home, "");
+    assert_eq!(caret(&s), 4);
+    press(&mut s, Key::End, "Ctrl");
+    press(&mut s, Key::Home, "");
+    press(&mut s, Key::End, "");
+    assert_eq!(caret(&s), 8);
+}
+
+#[test]
+fn a_page_up_and_down() {
+    // With little in the box, they move the messages.
+    let mut s = fresh();
+    let at = |s: &Screen| s.stage.ui.tree.nodes[s.stage.find("[id=messages]").unwrap()].id;
+    let scroll = |s: &Screen| s.stage.ui.tree.keep[&at(s)].goal.unwrap_or(s.stage.ui.tree.keep[&at(s)].scroll.1);
+    write(&mut s, "hello");
+    let end = scroll(&s);
+    press(&mut s, Key::PageUp, "");
+    assert!(scroll(&s) < end, "{end}");
+    press(&mut s, Key::PageDown, "");
+    assert!((scroll(&s) - end).abs() < 2.0);
+    assert_eq!(draft(&s), "hello");
+    // A long text has pages of its own.
+    write(&mut s, &"\nline".repeat(100));
+    let from = caret(&s);
+    press(&mut s, Key::PageUp, "");
+    let up = caret(&s);
+    assert!(up < from - 20 && up > 0, "{from} to {up}");
+    press(&mut s, Key::PageDown, "Shift");
+    assert_eq!(s.stage.ui.picked().unwrap().len(), from - up);
+}
+
+#[test]
+fn clicks_pick_words_and_lines() {
+    let mut s = fresh();
+    write(&mut s, "first line here\nsecond line here\nthird");
+    let i = s.stage.find("[id=composer]").unwrap();
+    let (lines, o) = s.stage.ui.field_lines(i);
+    let at = |n: usize| {
+        let (l, x) = lines.caret(n);
+        Point::new(o.x + x + 2.0, o.y + lines.lines[l].top + 4.0)
+    };
+    let click = |s: &mut Screen, n: usize, clicks: u8, to: Option<usize>| {
+        for c in 1..=clicks {
+            s.stage.event(&mut s.app, Event::Move(at(n)));
+            s.stage.event(&mut s.app, Event::Down(Button::Left, c));
+            if let Some(to) = to.filter(|_| c == clicks) {
+                s.stage.event(&mut s.app, Event::Move(at(to)));
+            }
+            s.stage.event(&mut s.app, Event::Up(Button::Left));
+        }
+        s.stage.ui.picked().unwrap_or_default()
+    };
+    assert_eq!(click(&mut s, 24, 2, None), "line");
+    assert_eq!(click(&mut s, 24, 3, None), "second line here");
+    assert_eq!(click(&mut s, 24, 2, Some(30)), "line here");
+    assert_eq!(click(&mut s, 24, 2, Some(18)), "second line");
+}
+
+/// An input method shows what it puts together in the place of what is picked.
+#[test]
+fn composing_takes_the_place_of_what_is_picked() {
+    let mut s = fresh();
+    write(&mut s, "say abc now");
+    press(&mut s, Key::Left, "Ctrl");
+    press(&mut s, Key::Left, "");
+    press(&mut s, Key::Left, "Ctrl+Shift");
+    let shows = |s: &Screen| s.stage.ui.tree.nodes[s.stage.find("[id=composer]").unwrap()].edit_text.clone().unwrap();
+    s.stage.event(&mut s.app, Event::Pending("に".into()));
+    s.show();
+    assert_eq!(shows(&s), "say に now");
+    // Whoever thinks better of it has everything back.
+    s.stage.event(&mut s.app, Event::Pending(String::new()));
+    s.show();
+    assert_eq!(shows(&s), "say abc now");
+    s.stage.event(&mut s.app, Event::Pending("に".into()));
+    write(&mut s, "日");
+    assert_eq!(draft(&s), "say 日 now");
+}
+
+#[test]
+fn a_mention_is_the_name_that_shows() {
+    let mut s = fresh();
+    let room = s.app.cur.clone();
+    let r = &mut s.app.rooms.iter_mut().find(|(r, _)| *r == room).unwrap().1;
+    r.nicks.retain(|n| &*n.0 != "alice");
+    r.nicks.push(("alice".into(), "Captain".into(), None));
+    for before in ["", "(", "\"", "你好"] {
+        press(&mut s, Key::Char("a".into()), "Ctrl");
+        write(&mut s, &format!("{before}@capt"));
+        press(&mut s, Key::Enter, "");
+        assert_eq!(draft(&s), format!("{before}@Captain "));
+    }
+    assert!(s.app.names_me(&room, "@Everyone, look"));
+    assert!(!s.app.names_me(&room, "```\n@everyone\n```"));
+}
+
+#[test]
+fn the_box_for_changes_works_like_the_message_box() {
+    let mut s = fresh();
+    let id = s.app.cur.clone();
+    let msg = s.app.chat(&id).unwrap().msgs.iter().rfind(|m| m.files.is_empty() && !m.text.is_empty()).unwrap().clone();
+    let open = |s: &mut Screen, text: &str| {
+        s.app.chat_mut(&id).edit = Some((msg.id.clone(), text.into()));
+        s.show();
+        assert!(s.click("[id=edit]"));
+        press(s, Key::Char("a".into()), "Ctrl");
+    };
+    let text = |s: &Screen| s.app.chat(&id).unwrap().edit.as_ref().map(|e| e.1.clone());
+    open(&mut s, "word");
+    press(&mut s, Key::Char("b".into()), "Ctrl");
+    assert_eq!(text(&s).as_deref(), Some("**word**"));
+    // Where Enter makes a new line, it does that here too.
+    s.app.prefs.enter_sends = false;
+    press(&mut s, Key::End, "Ctrl");
+    press(&mut s, Key::Enter, "");
+    assert!(text(&s).unwrap().contains('\n'));
+    press(&mut s, Key::Enter, "Ctrl");
+    assert_eq!(s.app.chat(&id).unwrap().msg(&msg.id).unwrap().text, "**word**");
+    // With nothing left to see, it asks whether to delete the message.
+    for nothing in ["****", "\u{200b}"] {
+        open(&mut s, nothing);
+        press(&mut s, Key::Enter, "Ctrl");
+        assert!(matches!(s.app.dlg, Some(crate::dialog::Dlg::DeleteMessage { .. })), "{nothing:?}");
+        assert_eq!(s.app.chat(&id).unwrap().msg(&msg.id).unwrap().text, "**word**");
+        s.app.dlg = None;
+        s.show();
+    }
+}
+
+#[test]
+fn a_new_line_shows_at_once() {
+    let mut s = fresh();
+    let tall = |s: &Screen| s.stage.ui.tree.nodes[s.stage.find("[id=composer]").unwrap()].rect.h;
+    write(&mut s, "one");
+    let (one, was) = (s.stage.ui.caret().unwrap(), tall(&s));
+    press(&mut s, Key::Enter, "Shift");
+    let two = s.stage.ui.caret().unwrap();
+    assert!(two.x < one.x && tall(&s) > was + 10.0, "{one:?} {two:?}");
+    write(&mut s, "two");
+    assert!((s.stage.ui.caret().unwrap().y - two.y).abs() < 0.5, "and stays there");
+    assert_eq!(draft(&s), "one\ntwo");
 }

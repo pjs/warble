@@ -1439,9 +1439,10 @@ impl<S> Ui<S> {
         } else if let Some(s) = d.slider {
             self.slide(s, p, state, now);
         } else if let Some(f) = d.field {
-            if let Some(i) = self.tree.index(f) {
+            let clicks = d.clicks;
+            if let Some(i) = self.tree.index(f).filter(|_| clicks < 3) {
                 let at = self.field_at(i, p);
-                self.with_edit(now, |e, _| e.go(at, true));
+                self.with_edit(now, |e, _| if clicks == 2 { e.pick_words(at) } else { e.go(at, true) });
             }
         } else if d.drag.is_some() {
             let id = d.drag;
@@ -1547,7 +1548,7 @@ impl<S> Ui<S> {
                     self.with_edit(now, |e, _| match clicks {
                         1 => e.go(to, keep),
                         2 => e.pick_word(to),
-                        _ => e.pick_all(),
+                        _ => e.pick_line(to),
                     });
                 } else if slider {
                     d.slider = Some(id);
@@ -1739,7 +1740,7 @@ impl<S> Ui<S> {
         let n = &self.tree.nodes[i];
         let e = self.tree.keep.get(&n.id)?.edit.as_ref()?;
         let (lines, origin) = self.field_lines(i);
-        let (line, x) = lines.caret(e.caret);
+        let (line, x) = e.place(&lines);
         let l = lines.lines.get(line)?;
         Some(Rect::new(origin.x + x, origin.y + l.top, 1.0, l.height))
     }
@@ -1783,11 +1784,7 @@ impl<S> Ui<S> {
         let e = self.tree.keep.get_mut(&id)?.edit.as_mut()?;
         e.touched = now;
         let out = f(e, &lines);
-        let text = {
-            let mut t = e.text.clone();
-            t.insert_str(e.range().end.min(t.len()), &e.pending);
-            t
-        };
+        let text = e.shown();
         self.tree.nodes[i].edit_text = Some(text);
         self.follow_caret(i);
         self.dirty = true;
@@ -1954,6 +1951,7 @@ impl<S> Ui<S> {
                     self.turn(matches!(p.key, Key::Left | Key::Up), state, now);
                 }
             }
+            Key::PageUp | Key::PageDown if !main && !p.mods.alt => self.turn_page(p.key == Key::PageUp, state, now),
             Key::Home | Key::End if !main && !p.mods.alt => self.far(p.key == Key::Home, state, now),
             _ => {}
         }
@@ -2098,7 +2096,17 @@ impl<S> Ui<S> {
         };
         let main = main || old.is_some();
         let letter = old.or(p.plain.map(|c| c.to_ascii_lowercase()));
+        let page = self.page_of(i);
         let changed = match &p.key {
+            Key::Left | Key::Right if multi && step == Step::Line => {
+                self.with_edit(now, |e, l| e.edge(p.key == Key::Left, keep, l)).map(|()| false)
+            }
+            Key::Home | Key::End if multi && !main => {
+                self.with_edit(now, |e, l| e.edge(p.key == Key::Home, keep, l)).map(|()| false)
+            }
+            Key::PageUp | Key::PageDown if page > 0 => {
+                self.with_edit(now, |e, l| e.leap(p.key == Key::PageUp, page, keep, l)).map(|()| false)
+            }
             Key::Left => self.with_edit(now, |e, _| e.walk(true, step, keep)).map(|()| false),
             Key::Right => self.with_edit(now, |e, _| e.walk(false, step, keep)).map(|()| false),
             Key::Home => self
@@ -2158,6 +2166,38 @@ impl<S> Ui<S> {
             self.changed(state, now);
         }
         true
+    }
+
+    /// How many lines of a field make a page, if it holds more than it can show.
+    fn page_of(&self, i: usize) -> usize {
+        let Body::Field(f) = &self.tree.nodes[i].body else { return 0 };
+        if !f.multiline || self.field_room(i) <= 0.0 {
+            return 0;
+        }
+        let tall = self.field_lines(i).0.lines.first().map_or(1.0, |l| l.height.max(1.0));
+        ((self.tree.nodes[i].rect.h / tall) as usize).saturating_sub(1).max(1)
+    }
+
+    /// Scrolls by most of a page: the list around whatever has the keyboard, or else the largest one.
+    fn turn_page(&mut self, up: bool, state: &mut S, now: f64) {
+        let nodes = &self.tree.nodes;
+        let fine = |i: &usize| nodes[*i].seen && !nodes[*i].has(flag::INERT) && Self::room(&nodes[*i]).1 > 0.0;
+        // What lies behind a dialog stays where it is.
+        let front = nodes.iter().rposition(|n| n.seen && n.attr("role") == Some("dialog")).unwrap_or(0);
+        let mut at = self.focus.and_then(|f| self.tree.index(f)).map_or(NONE, |i| i as u32);
+        while at != NONE && !fine(&(at as usize)) {
+            at = nodes[at as usize].parent;
+        }
+        let large = |i: &usize| nodes[*i].rect.w * nodes[*i].rect.h;
+        let most = || (front..nodes.len()).filter(|i| fine(i) && (front == 0 || self.is_in(*i, front)));
+        let found = (at != NONE).then_some(at as usize);
+        let Some(i) = found.or_else(|| most().max_by(|a, b| large(a).total_cmp(&large(b)))) else { return };
+        let (id, room, by) = (nodes[i].id, Self::room(&nodes[i]).1, nodes[i].rect.h * 0.85);
+        let Some(k) = self.tree.keep.get_mut(&id) else { return };
+        let to = (k.goal.unwrap_or(k.scroll.1) + if up { -by } else { by }).clamp(0.0, room);
+        (k.mark, k.goal, k.at_end) = (None, Some(to), to >= room - 2.0);
+        self.dirty = true;
+        self.scrolled(i, state, now);
     }
 
     /// The buttons of the menu that is open.
@@ -2416,8 +2456,17 @@ impl<S> Ui<S> {
     }
 }
 
-/// Splits a field's text into runs wherever it changes its looks.
+/// Splits a field's text into runs wherever it changes its looks. After a break at its end comes an empty line, which has
+/// to be there for the caret.
 pub fn field_runs(text: &str, ink: &[crate::el::Ink], face: &Face) -> Vec<Run> {
+    let mut out = inked(text, ink, face);
+    if text.ends_with('\n') {
+        out.push(Run { text: " ".into(), face: face.clone(), node: 0, space: None });
+    }
+    out
+}
+
+fn inked(text: &str, ink: &[crate::el::Ink], face: &Face) -> Vec<Run> {
     let run = |t: &str, face: Face, n: u32| Run { text: t.into(), face, node: n, space: None };
     if ink.is_empty() || text.is_empty() {
         return vec![run(text, face.clone(), 0)];

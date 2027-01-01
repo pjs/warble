@@ -113,7 +113,7 @@ fn time(a: &App, at: i64) -> String {
 }
 
 fn found(a: &App, s: &Search) -> Vec<Row> {
-    let want = plain(&words(&s.text));
+    let want = words(&plain(&s.text));
     let all = s.kind == Find::All;
     let one = s.one.as_ref();
     let lead = |n: &str| !want.is_empty() && plain(n).starts_with(&want);
@@ -191,7 +191,9 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             t!("{name} in {room}", name = name, room = called(a, id))
         }
     };
-    let long = want.chars().count() > usize::from(one.is_none());
+    // One letter is in nearly every message, but in Chinese and Japanese it can be a whole word, and so can an emoji.
+    let word = |c: char| matches!(c as u32, 0x2190..=0x2BFF | 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0x1F000..);
+    let long = want.chars().count() > usize::from(one.is_none()) || want.chars().any(word);
     let hits: Vec<Hit> = if long || (want.is_empty() && s.kind == Find::Messages) {
         said.iter()
             .filter(|(_, m)| !m.text.is_empty() && has(&m.text, &want))
@@ -610,5 +612,22 @@ mod tests {
         assert_eq!(marked("Off to I\u{307}stanbul", "istan").as_deref(), Some("I\u{307}stan"));
         assert_eq!(marked("Köln", "bonn"), None);
         assert_eq!(marked("Köln", ""), None);
+    }
+
+    #[cfg(feature = "demo")]
+    #[test]
+    fn one_letter_can_be_a_word() {
+        let mut a = crate::demo::screen("main", (1440.0, 900.0), false).unwrap().app;
+        let id = a.cur.clone();
+        let m = a.chat_mut(&id).msgs.iter_mut().rfind(|m| !m.text.is_empty() && m.notice.is_none()).unwrap();
+        m.text = "我喜欢猫 and don’t 😀".into();
+        let key = format!("{id} {}", m.id);
+        let finds = |text: &str| {
+            let s = Search { text: text.into(), ..Search::default() };
+            found(&a, &s).iter().any(|r| matches!(r, Row::Hit(h) if h.key == key))
+        };
+        for (text, there) in [("猫", true), ("😀", true), ("don't", true), ("狗", false), ("n", false)] {
+            assert_eq!(finds(text), there, "{text}");
+        }
     }
 }

@@ -1390,7 +1390,9 @@ impl App {
             (c.unread, c.at) = (0, 0);
         }
         if self.dlg.is_none() {
-            self.asks.push(Ask::Focus("composer".into(), false));
+            // Whoever was changing a message goes on with that.
+            let edits = self.chats.get(id).is_some_and(|c| c.edit.is_some());
+            self.asks.push(Ask::Focus(if edits { "edit" } else { "composer" }.into(), false));
         }
         self.left_menu();
     }

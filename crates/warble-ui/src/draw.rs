@@ -306,7 +306,7 @@ impl<S> Ui<S> {
             turned || (o.y + l.top + l.height > clip.y - 8.0 && o.y + l.top < clip.bottom() + 8.0)
         };
         let shown: Vec<_> = lines.lines.iter().filter(shows).collect();
-        if let Some(e) = edit.filter(|_| focused) {
+        if let Some(e) = edit.filter(|e| focused && e.pending.is_empty()) {
             let r = e.range();
             let r = wide(r.start)..wide(r.end);
             let c = named(s, "--info").unwrap_or(s.color).fade(0.28);
@@ -353,14 +353,13 @@ impl<S> Ui<S> {
         }
         if let Some(e) = edit.filter(|_| focused) {
             if !e.pending.is_empty() {
-                let end = e.range().end;
-                for (l, a, z) in lines.boxes(end..end + e.pending.len()) {
+                let start = e.range().start;
+                for (l, a, z) in lines.boxes(start..start + e.pending.len()) {
                     p.fill(Rect::new(o.x + a, o.y + lines.lines[l].baseline + 2.0, z - a, 1.0), [0.0; 4], s.color);
                 }
             }
-            if self.awake && e.blinks(p.now).0 && e.range().is_empty() {
-                let at = wide(e.caret) + e.pending.len();
-                let (l, x) = lines.caret(at);
+            if self.awake && e.blinks(p.now).0 && (e.range().is_empty() || !e.pending.is_empty()) {
+                let (l, x) = if f.secret { lines.caret(wide(e.caret)) } else { e.place(&lines) };
                 let (top, h) = lines.lines.get(l).map_or((0.0, s.line_px()), |l| (l.top, l.height));
                 let tall = (s.size * 1.25).min(h);
                 p.fill(

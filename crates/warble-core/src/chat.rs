@@ -18,7 +18,7 @@ use crate::files::{SMALL, plain_name};
 use crate::node::{AtMe, Node, PAGE, PAGES, Place};
 use crate::papers::Version;
 use crate::people::clean;
-use crate::{Res, account, files};
+use crate::{Res, account, files, marks};
 
 /// A message shows that it is still waiting only after this long, so that an ordinary one never does.
 const SOON: i64 = 2000;
@@ -46,6 +46,14 @@ pub fn is_blank(text: &str) -> bool {
 /// This many empty lines in a row stay in a message. More of them would only push the others out of sight.
 const EMPTY: usize = 3;
 
+/// A text without what is empty around it. Of several lines, the first keeps its indentation, as it may be code.
+pub fn bare(text: &str) -> &str {
+    let text = text.trim_end();
+    let first = text.len() - text.trim_start().len();
+    let line = text[..first].rfind('\n').map_or(0, |i| i + 1);
+    if text[first..].contains('\n') { &text[line..] } else { &text[first..] }
+}
+
 /// The text of a message without what could confuse the eye.
 pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
@@ -64,19 +72,6 @@ pub fn tidy(text: &str) -> String {
         empty <= EMPTY
     });
     lines.collect::<Vec<_>>().join("\n")
-}
-
-/// Whether a text names someone, as in `@Alice`.
-pub fn names(text: &str, name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    let (text, name) = (text.to_lowercase(), format!("@{}", name.to_lowercase()));
-    text.match_indices(&name).any(|(i, _)| {
-        let before = text[..i].chars().next_back();
-        let after = text[i + name.len()..].chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-    })
 }
 
 /// Under which name the people are kept whom a room has gone on without.
@@ -164,7 +159,8 @@ impl Node {
                 self.direct(chat)?
             }
         };
-        let mut text = tidy(text.trim_end()).trim_start_matches('\n').to_owned();
+        let was = text.clone();
+        let mut text = tidy(bare(&text)).trim_start_matches('\n').to_owned();
         if is_blank(&text) {
             if files.is_empty() {
                 return Ok(());
@@ -231,7 +227,7 @@ impl Node {
 
     pub fn edit(&mut self, chat: &Hash, msg: &Hash, text: String) -> Res {
         let room = self.room_of(chat, msg)?;
-        let text = tidy(text.trim());
+        let text = tidy(bare(&text));
         if text.chars().count() > TEXT {
             return Err("it is too long for one message".into());
         }
@@ -623,20 +619,14 @@ impl Node {
         if !text.contains('@') {
             return Ok(false);
         }
-        let (mine, names) = self.names_at(room);
-        let is_mine = |n: &str| mine.iter().any(|m| m.to_lowercase() == n.to_lowercase());
-        Ok(marks::named(text, &names).into_iter().any(is_mine))
-    }
-
-    /// What this person is called in a room, and what everyone is. They go by the name they have there and by their own. Of two
-    /// that begin alike, the longer one counts.
-    fn names_at(&self, room: &Hash) -> (Vec<String>, Vec<String>) {
+        // Everyone goes by the name they have in the room and by their own. Of two that begin alike, the longer one counts.
         let called = |who: &Hash| [self.profile(who, Some(room)), self.profile(who, None)].into_iter().flatten();
-        let all = self.places[room].room.list().members.keys().flat_map(called).map(|p| p.name);
+        let all = p.room.list().members.keys().flat_map(called).map(|p| p.name);
         let mut mine: Vec<String> = called(&self.me.id).map(|p| p.name).collect();
         mine.extend([self.mine().name, marks::EVERYONE.into()]);
-        let names = all.chain(mine.clone()).collect();
-        (mine, names)
+        let names: Vec<String> = all.chain(mine.clone()).collect();
+        let is_mine = |n: &str| mine.iter().any(|m| m.to_lowercase() == n.to_lowercase());
+        Ok(marks::named(text, &names).into_iter().any(is_mine))
     }
 
     fn tell_of(&self, room: &Hash, who: &Hash, msg: &Hash, text: &str, at_you: bool) {
@@ -1334,13 +1324,10 @@ mod tests {
     }
 
     #[test]
-    fn mentions() {
-        assert!(names("hi @Alice!", "alice"));
-        assert!(names("@Alice", "Alice"));
-        assert!(!names("@Alicent", "Alice"));
-        assert!(!names("me@alice", "Alice"));
-        assert!(!names("Alice", "Alice"));
-        assert!(!names("@", ""));
+    fn code_keeps_its_indentation() {
+        assert_eq!(bare("\n\n    if a {\n        b\n    }\n\n"), "    if a {\n        b\n    }");
+        assert_eq!(bare("  hello \n"), "hello");
+        assert_eq!((bare(" \n "), bare("")), ("", ""));
     }
 
     #[test]

@@ -46,6 +46,10 @@ pub struct Edit {
     /// When the caret last moved, so it doesn't blink while typing.
     pub touched: f64,
     goal: Option<f32>,
+    /// The caret is at the end of a line that goes on below, and not at the start of the next.
+    late: bool,
+    /// The word that a double click picked, while the mouse is still down.
+    word: Option<Range<usize>>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
     run: Run,
@@ -101,6 +105,26 @@ impl Edit {
         &self.text[self.range()]
     }
 
+    /// The text as it shows, with what an input method puts together in the place of whatever is picked.
+    pub fn shown(&self) -> String {
+        let mut t = self.text.clone();
+        if !self.pending.is_empty() {
+            t.replace_range(self.range(), &self.pending);
+        }
+        t
+    }
+
+    /// Where the caret shows: the line, and how far along it.
+    pub fn place(&self, lines: &Layout) -> (usize, f32) {
+        if !self.pending.is_empty() {
+            lines.caret(self.range().start + self.pending.len())
+        } else if self.late {
+            lines.caret_late(self.caret)
+        } else {
+            lines.caret(self.caret)
+        }
+    }
+
     fn save(&mut self, run: Run) {
         if run == Run::Nothing || run != self.run {
             self.undo.push((self.text.clone(), self.caret));
@@ -110,7 +134,7 @@ impl Edit {
         }
         self.redo.clear();
         self.run = run;
-        self.goal = None;
+        (self.goal, self.late) = (None, false);
     }
 
     /// Puts text in place of whatever is picked.
@@ -210,17 +234,36 @@ impl Edit {
         if !keep {
             self.anchor = self.caret;
         }
-        self.goal = None;
+        (self.goal, self.late) = (None, false);
         self.run = Run::Nothing;
+    }
+
+    /// Goes to the start or the end of the line that the caret is in, as it shows.
+    pub fn edge(&mut self, back: bool, keep: bool, lines: &Layout) {
+        let (i, _) = self.place(lines);
+        let Some(l) = lines.lines.get(i) else { return self.walk(back, Step::Line, keep) };
+        let end = l.range.end.min(self.text.len());
+        self.go(if back { l.range.start } else { end }, keep);
+        self.late = !back && lines.lines.get(i + 1).is_some_and(|n| n.range.start == end);
+    }
+
+    /// Goes up or down by this many lines, and no further than the first or the last one.
+    pub fn leap(&mut self, up: bool, by: usize, keep: bool, lines: &Layout) {
+        for _ in 0..by.max(1) {
+            if !self.climb(up, keep, lines) {
+                return self.walk(up, Step::All, keep);
+            }
+        }
     }
 
     /// Moves the caret up or down a line. Returns `false` when there is no line that way.
     pub fn climb(&mut self, up: bool, keep: bool, lines: &Layout) -> bool {
-        let (line, x) = lines.caret(self.caret);
+        let (line, x) = self.place(lines);
         let goal = *self.goal.get_or_insert(x);
         let to = if up { line.checked_sub(1) } else { Some(line + 1).filter(|l| *l < lines.lines.len()) };
         let Some(to) = to else { return false };
         self.caret = lines.hit_line(&lines.lines[to], goal).min(self.text.len());
+        self.late = false;
         if !keep {
             self.anchor = self.caret;
         }
@@ -237,18 +280,37 @@ impl Edit {
         if !keep {
             self.anchor = self.caret;
         }
-        self.goal = None;
+        (self.goal, self.late) = (None, false);
         self.run = Run::Nothing;
+    }
+
+    fn word_at(&self, at: usize) -> Option<Range<usize>> {
+        let word = self.text.split_word_bound_indices().find(|(i, w)| at >= *i && at < i + w.len());
+        word.map(|(i, w)| i..i + w.len())
     }
 
     /// Picks the word at a place, as a double click does.
     pub fn pick_word(&mut self, at: usize) {
-        let word = self.text.split_word_bound_indices().find(|(i, w)| at >= *i && at < i + w.len());
-        if let Some((i, w)) = word {
-            (self.anchor, self.caret) = (i, i + w.len());
-        } else {
-            self.go(at, false);
+        self.go(at, false);
+        self.word = self.word_at(at);
+        if let Some(w) = self.word.clone() {
+            (self.anchor, self.caret) = (w.start, w.end);
         }
+    }
+
+    /// Goes on picking word by word, as the mouse does when it moves after a double click.
+    pub fn pick_words(&mut self, at: usize) {
+        let Some(first) = self.word.clone() else { return self.go(at, true) };
+        let to = self.word_at(at).unwrap_or(at..at);
+        (self.anchor, self.caret) =
+            if at < first.start { (first.end, to.start) } else { (first.start, to.end.max(first.end)) };
+        (self.goal, self.late) = (None, false);
+    }
+
+    /// Picks everything up to the next break, as a triple click does.
+    pub fn pick_line(&mut self, at: usize) {
+        self.go(at, false);
+        (self.anchor, self.caret) = (self.before(self.caret, Step::Line), self.after(self.caret, Step::Line));
     }
 
     pub fn pick_all(&mut self) {
