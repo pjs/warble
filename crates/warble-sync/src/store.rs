@@ -315,6 +315,9 @@ impl Store {
         // Each message is on disk before it is sent, so a crash never loses a place in the chain.
         db.pragma_update(None, "synchronous", "FULL")?;
         db.pragma_update(None, "secure_delete", "ON")?;
+        // In KB, and only as much as is needed. Every page that isn't kept has to be checked and decrypted again. With the
+        // usual 2 MB, that took most of the time for each new message once a chat was a few MB long.
+        db.pragma_update(None, "cache_size", -8000)?;
         db.set_prepared_statement_cache_capacity(100);
         match version {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
