@@ -586,7 +586,7 @@ impl Node {
         let mut today = self.files.today.clone();
         let want = Want { by: *who, room: *room, asked: false };
         // Each write of its own waits for the disk, and with many files nothing else would go on for seconds.
-        let new = self.store.together(|| -> Res<Vec<FileId>> {
+        let new = self.store.together(|| -> Res<Vec<(FileId, u64)>> {
             let mut new = vec![];
             for f in files {
                 let known = self.store.file(&f.id)?.is_some();
@@ -596,7 +596,7 @@ impl Node {
                 if !known && !blocked && f.size <= self.files.each && (bot || used + f.size <= self.files.daily) {
                     used += f.size;
                     self.store.set(&want_name(&f.id), &want)?;
-                    new.push(f.id);
+                    new.push((f.id, f.size));
                 }
             }
             if !new.is_empty() {
@@ -608,7 +608,10 @@ impl Node {
         })?;
         if !new.is_empty() {
             self.files.today = today;
-            self.files.wants.extend(new.into_iter().map(|id| (id, want.clone())));
+            for (id, size) in new {
+                self.files.wants.insert(id, (want.clone(), size));
+                self.line_up_again(&id, false);
+            }
             self.look_for_files(None);
         }
         Ok(())
