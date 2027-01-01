@@ -361,6 +361,32 @@ fn an_invite_to_a_room_you_are_in() {
     assert!(sent.borrow().iter().any(|c| matches!(c, crate::cmd::Cmd::LookIn(l) if l == "the link")));
 }
 
+/// The window with an invite goes on with one that works, and another person's invite has nothing to do with the link in it.
+#[test]
+fn turning_off_one_of_your_invites() {
+    use crate::cmd::Cmd;
+    use crate::dialog::Dlg;
+    use crate::model::{Invite, ME};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let room = s.app.cur.clone();
+    let invite = |id: &str, by: &str| Invite { id: id.into(), by: by.into(), ..Invite::default() };
+    s.app.invites.insert(room.clone(), vec![invite("one", ME), invite("two", ME), invite("three", "bob")]);
+    let key = (room.clone(), false);
+    s.app.invite_links.insert(key.clone(), "the link".into());
+    s.app.dlg = Some(Dlg::Invite { room: room.clone(), history: false, all: true, fresh: false });
+    let asks = || sent.borrow().iter().filter(|c| matches!(c, Cmd::Invite { history: false, .. })).count();
+    s.app.turn_off_invite(&room, &"three".into());
+    assert!(s.app.invite_links.contains_key(&key) && asks() == 0);
+    s.app.turn_off_invite(&room, &"one".into());
+    assert!(!s.app.invite_links.contains_key(&key) && asks() == 1);
+    // The last one is off because they want it to be, so no other takes its place by itself.
+    s.app.turn_off_invite(&room, &"two".into());
+    assert_eq!(asks(), 1);
+}
+
 /// On Wayland the desktop has the last word about the shortcuts, and says so.
 #[test]
 fn a_desktop_that_gives_out_shortcuts() {

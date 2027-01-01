@@ -259,15 +259,15 @@ impl Live {
             Cmd::HoldInvite(l) => self.send(Do::HoldInvite(l)),
             Cmd::Join { link, name, face } => {
                 let other = name != a.name(crate::model::ME);
-                let info = self.join.take().filter(|j| j.link == link).and_then(|j| j.info);
+                let info = self.opened.take().filter(|(l, _)| *l == link).map(|(_, i)| i);
                 let there = other.then(|| name.clone());
                 let nick = (other || !matches!(face, Picked::Same) && a.my_face.picked() != face)
                     .then(|| (if other { name } else { String::new() }, face));
-                self.join = Some(Join { link: link.clone(), nick, info });
+                self.join = Some(Join { nick, info });
                 self.send(Do::Join { link, name: there });
             }
             Cmd::LookIn(link) => {
-                self.join = None;
+                self.opened = None;
                 self.send(Do::LookIn(link));
             }
             Cmd::StopJoining => {

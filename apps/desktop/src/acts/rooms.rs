@@ -147,11 +147,21 @@ impl App {
     }
 
     pub fn turn_off_invite(&mut self, room: &Id, invite: &Id) {
-        if let Some(l) = self.invites.get_mut(room) {
-            l.retain(|i| i.id != *invite);
-        }
-        self.invite_links.retain(|(r, _), _| r != room);
+        let all = self.invites.entry(room.clone()).or_default();
+        let own = all.iter().any(|i| i.id == *invite && &*i.by == ME);
+        all.retain(|i| i.id != *invite);
+        let left: Vec<bool> = all.iter().filter(|i| &*i.by == ME).map(|i| i.history).collect();
         self.send(Cmd::TurnOff { room: room.clone(), invite: invite.clone() });
+        if own {
+            // Nobody knows here which of them the link belongs to. If one is left, the dialog gets a link that works.
+            self.invite_links.retain(|(r, _), _| r != room);
+            if let Some(Dlg::Invite { room: r, history, .. }) = &self.dlg
+                && r == room
+                && left.contains(history)
+            {
+                self.send(Cmd::Invite { room: room.clone(), history: *history });
+            }
+        }
         self.toast(t!("Invite turned off"));
     }
 

@@ -160,7 +160,6 @@ impl Posts {
 
 /// An invite that is being used.
 struct Join {
-    link: String,
     /// The name and picture to have there, if they are different ones.
     nick: Option<(String, crate::cmd::Picked)>,
     info: Option<api::InviteInfo>,
@@ -198,6 +197,8 @@ pub struct Live {
     /// The rooms and kinds that invites were asked for, and when.
     invites: HashMap<(Id, bool), Instant>,
     join: Option<Join>,
+    /// The invite that was opened last, which nobody has pressed "Join" for yet. Another one may still be looked for.
+    opened: Option<(String, api::InviteInfo)>,
     /// A link that Warble was opened with. It waits until there is someone to open it for.
     link: Option<String>,
     /// The link that is being read.
@@ -342,6 +343,7 @@ impl App {
             strangers: HashMap::new(),
             invites: HashMap::new(),
             join: None,
+            opened: None,
             link: None,
             reading: String::new(),
             goto: None,

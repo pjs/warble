@@ -14,7 +14,7 @@ use warble_sync::log::FileKind;
 use warble_ui::Ask;
 use warble_voice::Sound;
 
-use super::{Join, Live, door};
+use super::{Live, door};
 
 use crate::app::{App, ClockOff, Net, Used, View, Waiting, act, dm};
 use crate::cmd::{Cmd, Picked};
@@ -190,7 +190,7 @@ impl Live {
                 match r {
                     Ok(i) => {
                         let d = door(&link, &i);
-                        self.join = Some(Join { link, nick: None, info: Some(i) });
+                        self.opened = Some((link, i));
                         a.wishes.push(act(move |a, c| a.at_door(c, d.clone())));
                     }
                     Err(why) => {
@@ -439,8 +439,9 @@ impl Live {
         self.used.clear();
         self.going.clear();
         self.reading.clear();
-        (self.join, self.goto, self.picking, self.framing) = (None, None, None, None);
-        (self.last, self.refused, self.rejoin, self.full) = (None, None, None, None);
+        (self.join, self.opened, self.goto) = (None, None, None);
+        (self.picking, self.framing) = (None, None);
+        (self.last, self.refused, self.rejoin) = (None, None, None);
         (self.making, self.renewing) = (false, false);
         // Nothing about whoever was signed in here stays with the settings, nor what they pasted or were told.
         let k = &mut self.kept;
@@ -798,7 +799,7 @@ impl Live {
             }
             Joining::Off => {
                 a.waiting = None;
-                if let Some(Dlg::JoinAs { step, .. }) = &mut a.dlg {
+                if let Some(Dlg::JoinAs { step: step @ 1, .. }) = &mut a.dlg {
                     *step = 2;
                 } else {
                     failed(a, t!("The invite to {room} was turned off", room = name));
