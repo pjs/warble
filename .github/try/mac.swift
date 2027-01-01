@@ -19,7 +19,8 @@ func name(_ e: AXUIElement) -> String {
     return ""
 }
 
-let roles = ["button": ["AXButton", "AXCheckBox", "AXMenuButton", "AXPopUpButton"], "field": ["AXTextField", "AXTextArea"]]
+let roles = ["button": ["AXButton", "AXCheckBox", "AXMenuButton", "AXPopUpButton"], "field": ["AXTextField", "AXTextArea"],
+             "menu": ["AXMenuItem"]]
 
 /// Goes over everything in the app until it is told to stop.
 @discardableResult
@@ -80,6 +81,10 @@ func run(_ c: [String: Any]) -> [String: Any] {
         }
         let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
         return ["ok": r == .success, "code": r.rawValue]
+    case "state":
+        guard let w = get(app, kAXMainWindowAttribute) ?? get(app, kAXFocusedWindowAttribute) else { return ["ok": false] }
+        let e = w as! AXUIElement
+        return ["ok": true, "full": get(e, "AXFullScreen") as? Bool ?? false, "small": get(e, kAXMinimizedAttribute) as? Bool ?? false]
     case "window": return ["ok": !windows(pid).isEmpty, "windows": windows(pid).count]
     case "front":
         let a = NSRunningApplication(processIdentifier: pid)

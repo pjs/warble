@@ -112,6 +112,9 @@ class Steps:
 
 
 def set_up(p, step):
+    if MAC:
+        # Takes everything out of memory that macOS read from the disk, so this start is as the first after switching on.
+        subprocess.run(["sudo", "-n", "purge"], check=False)
     step(f"{p.name} starts", ms := p.start(), window_ms=ms)
     step(f"{p.name} sees the first page", p.press("Get started", 20))
     step(f"{p.name} says a name", p.has("What should friends call you?", part=True) and p.write("Name", p.name))
@@ -126,7 +129,7 @@ def chat(a, b, step):
     step("Ada makes a room", a.press("New room") and a.has("Create room"))
     a.front()
     a.do("type", text="Den")
-    step("the room is there", a.press("Create room") and a.press("Copy invite"))
+    step("the room is there", a.press("Create room") and a.has("#room/", part=True) and a.press("Copy invite"))
     time.sleep(0.5)
     link = a.do("clip").get("text", "").strip()
     step("the invite is on the clipboard", "#room/" in link)
@@ -207,6 +210,38 @@ def change(a, step, name, keys):
     a.do("key", keys="escape")
 
 
+def menus(a, step):
+    """The menu bar, which only a Mac has, and the full screen."""
+    a.front()
+    for line, sign in (("Settings", "Appearance"), ("New room", "Create room")):
+        step(f"the menu opens {line}", a.press(line, role="menu") and a.has(sign))
+        a.shot(f"menu-{line.lower().replace(' ', '-')}")
+        a.do("key", keys="escape")
+    step("Escape closed it", a.wait(lambda: not a.do("has", name="Create room").get("ok"), 5))
+    state = lambda what: a.do("state").get(what)  # noqa: E731
+    # macOS gives this line names of its own.
+    full = any(a.press(n, 2, role="menu") for n in ("Full screen", "Enter Full Screen"))
+    step("the menu fills the screen", full and a.wait(lambda: state("full"), 10))
+    time.sleep(2)
+    a.shot("full-screen")
+    a.do("key", keys="cmd+ctrl+f")
+    step("the keys lead back from the full screen", a.wait(lambda: state("full") is False, 10))
+    time.sleep(2)
+    a.shot("not-full-screen")
+    step("the menu puts the window away", a.press("Minimize", role="menu") and a.wait(lambda: state("small"), 10))
+    step("the command shows it again", a.tell() and a.wait(lambda: a.do("window").get("ok"), 10))
+
+
+def away(a, b, step):
+    """What someone sees who does something else while a friend writes."""
+    a.do("elsewhere")
+    b.write("Message Den", "Are you there, Ada?", enter=True)
+    a.do("elsewhere")
+    time.sleep(2)
+    a.hands("shot", path=str(a.out / "notification.png"))
+    step("Ada has the message when coming back", a.front() and a.has("Are you there, Ada?", part=True))
+
+
 # Where the keys for M and K are on other keyboards, and what is in the place that M has on one for English.
 LAYOUTS = {"French": (41, 40), "German": (46, 40), "Russian": (46, 40), "Dvorak": (46, 9)}
 
@@ -278,6 +313,9 @@ def main():
         chat(a, b, step)
         files(a, b, step)
         settings(a, step)
+        if MAC:
+            menus(a, step)
+        away(a, b, step)
         shortcuts(a, step)
         sharing(a, step)
         again(a, step)
