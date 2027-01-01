@@ -596,6 +596,8 @@ impl Live {
             if far > 0 {
                 a.far = 2;
                 a.below += new as u32;
+                // What someone has scrolled up to stays where it is.
+                a.shown += new;
             }
             if a.wide {
                 a.missed += new as u32;
@@ -616,7 +618,7 @@ impl Live {
         c.late = late.filter(|(.., first)| c.jumped.as_ref() != Some(first));
         c.flood = v.flood.as_ref().map(|h| self.ids.person(h)).filter(|f| c.ignored.as_ref() != Some(f));
         c.old = v.old.as_ref().map(|h| self.ids.person(h));
-        c.moved = v.moved;
+        (c.moved, c.waiting) = (v.moved, v.waiting);
         a.arrive(id);
         self.views.chats.insert(id.clone(), v);
     }
@@ -673,6 +675,7 @@ impl Live {
             api::Wait::Versions => Wait::Versions,
             api::Wait::Until(ms) => Wait::Until(ms),
             api::Wait::Never => Wait::Never,
+            api::Wait::Slowed => Wait::Slowed,
             api::Wait::Person(h) => Wait::Person(self.ids.person(&h)),
         });
         let mut files: Vec<Att> = vec![];

@@ -2018,7 +2018,12 @@ fn quit(a: &App) -> El<App> {
         t!("Friends can’t reach you until you open it again.")
     };
     let file = a.giving.then(|| t!("You’re still sending a file. It goes on once you open Warble again."));
-    let text = [Some(text), file].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let wait = match a.chats.values().map(|c| c.waiting).sum() {
+        0 => None,
+        1 => Some(t!("1 message is still waiting. It can’t go out while Warble is closed.")),
+        n => Some(t!("{n} messages are still waiting. They can’t go out while Warble is closed.", n = n)),
+    };
+    let text = [Some(text), wait, file].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let keep = match a.os {
         Os::Windows => t!("Keep it in the tray"),
         Os::Mac => t!("Keep it in the menu bar"),

@@ -212,6 +212,7 @@ pub const ALL: &[&str] = &[
     "backhome",
     "quit",
     "quitfile",
+    "quitwait",
     "watchers",
     "botask",
     "botyou",
@@ -1088,6 +1089,11 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.code_saved = true;
         }
         "quit" => show(a, Dlg::Quit),
+        "quitwait" => {
+            let c = a.cur.clone();
+            a.chat_mut(&c).waiting = 2;
+            show(a, Dlg::Quit);
+        }
         "quitfile" => {
             a.giving = true;
             show(a, Dlg::Quit);

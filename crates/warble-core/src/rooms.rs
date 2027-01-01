@@ -251,6 +251,7 @@ impl Node {
                 self.say(&room, &What::Preview { of: msg, preview })?;
             }
             Cmd::Look(chat) => self.look(chat)?,
+            Cmd::Stay(chat) => self.stay(chat)?,
             Cmd::Draft { chat, text, re } => {
                 self.unkept.insert(chat, (text, re));
                 self.keep_drafts();

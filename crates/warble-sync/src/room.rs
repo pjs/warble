@@ -602,6 +602,9 @@ const OLD_VOICES: i64 = 60_000;
 const UNOPENED: usize = 64;
 const WAITS: i64 = 10_000;
 
+/// How far back a device looks for what it said too fast, when it starts.
+const LATELY_SAID: i64 = 600_000;
+
 type BlipKey = zeroize::Zeroizing<[u8; 32]>;
 
 /// What this device remembers of an epoch of the last few.
@@ -709,6 +712,8 @@ pub struct Room {
     /// Where this device's own chain ended when it took this room off itself before. It goes on from there.
     past: Option<(u64, Hash)>,
     paces: HashMap<Hash, Pace>,
+    /// What this device said too fast for the others to show at once, and when they do.
+    slowed: HashMap<Hash, i64>,
     peers: BTreeMap<Hash, Peer>,
     /// Devices that asked to be welcomed, and when each of them did.
     packages: HashMap<Hash, (Signed<Package>, i64)>,
@@ -956,6 +961,10 @@ impl Room {
         for p in cx.store.room_get::<Vec<Signed<Named>>>(n, NAMES)?.unwrap_or_default() {
             r.note_profile(p);
         }
+        // What was said just before Warble was closed may still be held back by the others.
+        let mut last = cx.store.said_by(n, &[cx.me.device], cx.now - LATELY_SAID, cx.now)?;
+        last.sort_by_key(|o| o.link.place);
+        last.iter().for_each(|o| r.note_pace(cx, &o.link));
         r.was_in = r.is_member(cx.me);
         r.let_go(cx)?;
         cx.store.together(|| cx.store.bury_rest(n))?;
@@ -979,6 +988,7 @@ impl Room {
         std::mem::swap(&mut r.near, &mut self.near);
         std::mem::swap(&mut r.out, &mut self.out);
         std::mem::swap(&mut r.paces, &mut self.paces);
+        std::mem::swap(&mut r.slowed, &mut self.slowed);
         std::mem::swap(&mut r.seen, &mut self.seen);
         std::mem::swap(&mut r.seen_order, &mut self.seen_order);
         r.entered = self.entered;
@@ -1008,6 +1018,7 @@ impl Room {
             line: vec![],
             chains: HashMap::new(),
             paces: HashMap::new(),
+            slowed: HashMap::new(),
             peers: BTreeMap::new(),
             packages: HashMap::new(),
             came_from: HashMap::new(),
@@ -1629,6 +1640,7 @@ impl Room {
         let hash = item.link.hash();
         // It is on disk before it goes anywhere, so a crash never loses a place in the chain.
         cx.store.together(|| self.keep(cx, &item, Some(&sig), cx.now, true, false))?;
+        self.note_pace(cx, &item.link);
         if self.may_send()
             && !self.peers.is_empty()
             && let Err(e) = self.send_live(cx, &Live::Op { item, sig })
@@ -1640,6 +1652,26 @@ impl Room {
             self.unsure = Some((place, cx.tick + 2000 + 3 * self.slowest(cx)));
         }
         Ok(hash)
+    }
+
+    /// Works out when the others show what this device says, in the same way as they do.
+    fn note_pace(&mut self, cx: Cx, l: &Link) {
+        let shows = self.paces.entry(cx.me.device).or_default().show(l.said().min(cx.now));
+        if shows > cx.now {
+            self.slowed.insert(l.hash(), shows);
+        }
+    }
+
+    /// Whether the others have this but don't show it yet, because there was too much at once.
+    pub fn is_slowed(&self, h: &Hash, now: i64) -> bool {
+        self.slowed.get(h).is_some_and(|t| *t > now)
+    }
+
+    /// Forgets what the others show by now, and says whether there was any.
+    pub fn forget_slowed(&mut self, now: i64) -> bool {
+        let was = self.slowed.len();
+        self.slowed.retain(|_, t| *t > now);
+        self.slowed.len() < was
     }
 
     /// The last thing this device said here, also if it isn't here any more.
@@ -5624,6 +5656,7 @@ impl Room {
     /// from here on isn't dated after the time that was wrong.
     pub fn clock_went_back(&mut self, cx: Cx) -> Result<()> {
         self.paces.clear();
+        self.slowed.clear();
         self.awake(|r| r.trust_clock(cx, true))
     }
 

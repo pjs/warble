@@ -428,6 +428,8 @@ pub enum Wait {
     Until(i64),
     /// Nobody gets it any more.
     Never,
+    /// The others show it in a moment, because there was too much at once.
+    Slowed,
 }
 
 /// Where a file is.
@@ -729,6 +731,8 @@ pub struct Chat {
     pub reply: Option<Id>,
     /// The message you are changing, and its text.
     pub edit: Option<(Id, String)>,
+    /// How many of your messages nobody else has yet.
+    pub waiting: u32,
     /// You jumped to the late messages that begin with this one, so they aren't offered again.
     pub jumped: Option<Id>,
     /// Someone has been flooding this room.

@@ -23,6 +23,8 @@ use crate::{Res, account, files, marks};
 
 /// A message shows that it is still waiting only after this long, so that an ordinary one never does.
 const SOON: i64 = 2000;
+/// So many messages stay on the screen at most for someone who has scrolled up, while new ones come.
+const STAY: usize = 10 * PAGE;
 /// Someone hears of a message that has to wait if it isn't for longer than this, and of so many at most.
 const SLOWED: (i64, usize) = (600_000, 500);
 /// What came while this device was off is told after this long, because the other devices of this person may have read it.
@@ -1073,7 +1075,7 @@ impl Node {
             ChatView { id, new: p.new, late: p.late.clone(), flood: p.flooder, newest: true, ..ChatView::default() };
         let around = self.around(main)?;
         for r in &rooms {
-            self.collect(r, around, p.loaded, p.after, &mut v)?;
+            self.collect(r, around, self.loaded(main)?, p.after, &mut v)?;
         }
         for r in &rooms {
             if let Some(who) = with
@@ -1103,9 +1105,24 @@ impl Node {
             };
             (v.draft, v.reply) = (text, re.filter(there));
         }
+        for r in &rooms {
+            v.waiting += self.unsent(r)?;
+        }
         v.old = self.too_old(room)?;
         v.moved = rooms.iter().any(|r| self.places[r].room.has_moved());
         Ok(Some(v))
+    }
+
+    /// How many messages of this person only this device has, although someone else should get them.
+    fn unsent(&self, room: &Hash) -> Res<u32> {
+        let p = &self.places[room];
+        let mut n = 0;
+        for op in self.store.unreached(p.room.n, &self.me.device)? {
+            if let Some(m) = self.msg_view(room, &op)? {
+                n += u32::from(matches!(m.wait, Some(Wait::Net | Wait::Anyone | Wait::Person(_))));
+            }
+        }
+        Ok(n)
     }
 
     /// Someone here runs a version that this one can't work with any more.
@@ -1125,11 +1142,52 @@ impl Node {
         Ok(self.store.op(self.places[&room].room.n, &h)?.map(|o| (o.link.at, o.hash)))
     }
 
+    /// Someone has scrolled up in a chat, or nobody has any more.
+    pub fn stay(&mut self, chat: Option<Hash>) -> Res {
+        self.places.values_mut().for_each(|p| p.top = None);
+        let Some(room) = chat.and_then(|c| self.chat_room(&c)) else { return Ok(()) };
+        let room = self.directs_beside(&room).first().copied().unwrap_or(room);
+        let top = self.top(&room)?;
+        if let Some(p) = self.places.get_mut(&room) {
+            p.top = top;
+        }
+        Ok(())
+    }
+
+    /// The first message of a chat that is on the screen, if that goes on to the end.
+    fn top(&self, room: &Hash) -> Res<Option<(Moment, Hash)>> {
+        let Some(p) = self.places.get(room).filter(|p| p.around.is_none()) else { return Ok(None) };
+        let end = (Moment { ms: i64::MAX, tick: u32::MAX }, Hash([255; 48]));
+        let mut top: Option<(Moment, Hash)> = None;
+        for r in self.directs_beside(room) {
+            let ops = self.store.before(self.places[&r].room.n, end, self.now, p.loaded)?;
+            let first = ops.last().map(|o| (o.link.at, o.hash));
+            top = top.into_iter().chain(first).min();
+        }
+        Ok(top)
+    }
+
+    /// How many messages are on the screen up to the newest, or to the one the chat was opened at. What someone has scrolled
+    /// up to stays, whatever has come since.
+    fn loaded(&self, room: &Hash) -> Res<usize> {
+        let Some(p) = self.places.get(room) else { return Ok(PAGE) };
+        let mut most = p.loaded;
+        if let Some(top) = p.top.filter(|_| p.around.is_none()) {
+            for r in self.directs_beside(room) {
+                let n = self.places[&r].room.n;
+                // As many as there are would look as if there were earlier ones, too.
+                let all = self.store.before(n, top, self.now, 1)?.is_empty();
+                most = most.max(self.store.after(n, top, self.now, STAY)?.len() + usize::from(all));
+            }
+        }
+        Ok(most)
+    }
+
     /// Puts one more page of earlier messages on the screen. If that gets too many, those furthest below go.
     pub fn load_older(&mut self, room: &Hash) -> Res {
         let at = self.around(room)?;
         let Some(p) = self.places.get(room) else { return Ok(()) };
-        let (most, after) = (p.loaded, if at.is_some() { p.after } else { 0 });
+        let (most, after) = (self.loaded(room)?, if at.is_some() { p.after } else { 0 });
         let mut edge = None;
         if most + after + PAGE > PAGES {
             let from = at.unwrap_or((Moment { ms: i64::MAX, tick: u32::MAX }, Hash([255; 48])));
@@ -1142,7 +1200,10 @@ impl Node {
         let p = self.places.get_mut(room).expect("it was there a moment ago");
         match edge {
             Some((_, h)) => (p.around, p.loaded, p.after) = (Some(h), PAGE, PAGES - PAGE),
-            None => p.loaded += PAGE,
+            None => p.loaded = most + PAGE,
+        }
+        if self.places[room].top.is_some() {
+            self.places.get_mut(room).expect("it was there a moment ago").top = self.top(room)?;
         }
         Ok(())
     }
@@ -1394,6 +1455,9 @@ impl Node {
         if !p.is_direct() && p.room.was_out(&self.store, &op.link) {
             return Some(Wait::Never);
         }
+        if op.reached && p.room.is_slowed(&op.hash, self.now) {
+            return Some(Wait::Slowed);
+        }
         if (op.reached && !files) || elsewhere || m.held.is_some() || self.now - op.link.said() < SOON {
             return None;
         }
@@ -1403,6 +1467,9 @@ impl Node {
         if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && for_them(m)) {
             // Nobody else was in the room yet, and whoever came later doesn't get what was said before.
             return None;
+        }
+        if !list.members.contains_key(&self.me.id) || p.with(&self.me.id).is_some_and(|w| self.is_blocked(&w)) {
+            return Some(Wait::Never);
         }
         if self.is_cut_off() {
             return Some(Wait::Net);
@@ -1428,9 +1495,9 @@ impl Node {
 
     /// Looks at messages again once they have waited long enough to say so.
     pub fn waiting_soon(&mut self) -> Res {
-        for (id, p) in &self.places {
+        for (id, p) in &mut self.places {
             let at = p.room.newest().ms;
-            if (SOON..SOON + 3000).contains(&(self.now - at)) {
+            if p.room.forget_slowed(self.now) || (SOON..SOON + 3000).contains(&(self.now - at)) {
                 self.files.waiting.insert(*id);
             }
         }

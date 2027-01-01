@@ -537,6 +537,7 @@ fn waits_for(a: &App, w: &Wait) -> String {
             t!("Your clock was wrong, so others can’t see this until {date}", date = when::day_ahead(*ms, a.clock))
         }
         Wait::Never => t!("Not sent"),
+        Wait::Slowed => t!("Still on its way"),
         // Someone is there, so it only takes its time, as through a slow relay.
         _ if a.waits(&a.cur).is_none() => t!("Still on its way"),
         Wait::Anyone => t!("Waiting for someone to come online"),
@@ -554,7 +555,10 @@ fn waits(a: &App, m: &Msg, w: &Wait) -> El<App> {
         .kid(span("el").kid(waits_for(a, w)));
     match w {
         Wait::Anyone => e.tip(t!("Only you have it until then")),
-        Wait::Never => e.tip(t!("You weren’t in the room when you wrote this")),
+        // Out of the room, or with someone who is blocked, the reason is plain to see already.
+        Wait::Never if a.room(&a.cur).is_some_and(|r| r.out.is_none()) => {
+            e.tip(t!("You weren’t in the room when you wrote this"))
+        }
         _ => e,
     }
 }

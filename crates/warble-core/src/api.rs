@@ -289,6 +289,8 @@ pub enum Cmd {
         text: String,
         re: Option<Hash>,
     },
+    /// Someone has scrolled up in this chat, so what is there stays while more comes. Or nobody has.
+    Stay(Option<Hash>),
     Older(Hash),
     /// The next ones, while the newest are not on the screen.
     Newer(Hash),
@@ -531,8 +533,10 @@ pub enum Wait {
     Versions,
     /// It was said while this person's clock was far ahead. The others see it from this moment on.
     Until(i64),
-    /// Nobody gets it any more, because this person wasn't in the room when they wrote it.
+    /// Nobody gets it any more: this person is out of the room or was when they wrote it, or has blocked the one it is for.
     Never,
+    /// The others have it, and show it in a moment, because there was too much at once.
+    Slowed,
 }
 
 /// Where a file is.
@@ -662,6 +666,8 @@ pub struct ChatView {
     pub newest: bool,
     /// It isn't, and something new has come since then.
     pub came: bool,
+    /// How many messages of this person nobody else has yet.
+    pub waiting: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]

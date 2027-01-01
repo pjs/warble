@@ -1157,6 +1157,14 @@ impl Store {
         Ok(q.query_row(params![room, &device.0[..]], |r| r.get(0))?)
     }
 
+    /// The messages of one device that nobody else has yet.
+    pub fn unreached(&self, room: i64, device: &Hash) -> Result<Vec<Op>> {
+        self.ops(
+            "INDEXED BY op_waits WHERE room = ? AND reached = 0 AND device = ? AND kind = 1",
+            params![room, &device.0[..]],
+        )
+    }
+
     /// The messages of one device up to a place have reached someone. Gives back the ones that had been waiting.
     pub fn set_reached(&self, room: i64, device: &Hash, place: u64) -> Result<Vec<Hash>> {
         let mut q = self.db.prepare_cached(

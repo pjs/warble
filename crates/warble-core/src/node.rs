@@ -96,6 +96,8 @@ pub struct Place {
     pub loaded: usize,
     pub after: usize,
     pub around: Option<Hash>,
+    /// The first message on the screen while someone has scrolled up. It stays there when new ones come.
+    pub top: Option<(Moment, Hash)>,
     /// Something new has come after what is on the screen.
     pub came: bool,
     /// The first message that was new when someone last looked, and how many were.
@@ -141,6 +143,7 @@ impl Place {
             loaded: PAGE,
             after: PAGE,
             around: None,
+            top: None,
             came: false,
             new: None,
             late: None,

@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{Pc, config};
-use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, Reach, RoomSet, Safe, Tell};
+use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, Reach, RoomSet, Safe, Tell, Wait};
 use warble_core::links::RoomLink;
 use warble_core::{Cmd, Config, Core, Event};
 use warble_crypto::Hash;
@@ -1809,4 +1809,105 @@ fn a_yes_before_a_no_while_away() {
 #[test]
 fn a_no_before_a_yes_while_away() {
     one_says_yes_and_one_says_no(true, true);
+}
+
+/// Someone reads the start of a young room while it grows past what is loaded at first. Nothing above them goes away.
+#[test]
+fn the_start_stays_while_someone_reads_it() {
+    let (mut alice, bob, room) = two(true);
+    for i in 1..=57 {
+        alice.say(room, &format!("message {i}"));
+    }
+    alice.reads(room, "message 57");
+    alice.send(Cmd::Look(Some(room)));
+    alice.send(Cmd::Stay(Some(room)));
+    for i in 1..=6 {
+        bob.say(room, &format!("answer {i}"));
+        alice.reads(room, &format!("answer {i}"));
+        assert!(alice.msg(room, "message 1").is_some() && !alice.chats[&room].more, "answer {i}");
+    }
+    // Back at the end, only the newest stay.
+    alice.send(Cmd::Stay(None));
+    alice.send(Cmd::Newest(room));
+    alice.until("the start goes", |p| p.chats[&room].more && p.msg(room, "message 1").is_none());
+}
+
+/// Friends show what someone writes very fast only bit by bit. Whoever wrote it sees what they can't see yet, all of it
+/// comes in the end, and in order.
+#[test]
+fn what_friends_hold_back_waits_here_too() {
+    let (mut alice, mut bob, room) = two(true);
+    bob.until("a quiet start", |p| p.rooms.contains_key(&room));
+    for i in 1..=14 {
+        alice.say(room, &format!("fast {i}"));
+    }
+    bob.reads(room, "fast 5");
+    assert!(bob.msg(room, "fast 14").is_none());
+    let slowed = |p: &Pc| p.chats[&room].msgs.iter().any(|m| m.wait == Some(Wait::Slowed));
+    alice.until("she sees that the last ones wait", slowed);
+    assert_eq!(alice.chats[&room].waiting, 0, "they are with Bob already, so she may quit");
+    bob.within(20, "all of it comes", |p| p.msg(room, "fast 14").is_some());
+    let said: Vec<String> =
+        bob.chats[&room].msgs.iter().filter_map(|m| m.text.strip_prefix("fast ").map(Into::into)).collect();
+    assert_eq!(said, (1..=14).map(|i| i.to_string()).collect::<Vec<_>>());
+    alice.within(10, "nothing waits any more", |p| p.chats[&room].msgs.iter().all(|m| m.wait.is_none()));
+}
+
+/// Whoever wants to quit gets to know how many messages nobody else has yet.
+#[test]
+fn messages_that_wait_are_counted() {
+    let (mut alice, bob, room) = two(true);
+    let gone = bob.off();
+    for t in ["one", "two", "three"] {
+        alice.say(room, t);
+    }
+    alice.until("all three wait", |p| p.chats[&room].waiting == 3);
+    let _bob = Pc::moved(&gone.0, gone.1);
+    alice.within(60, "nothing waits", |p| p.chats[&room].waiting == 0);
+}
+
+/// What can't go out any more isn't counted: in a room this person has left, or for someone they have blocked.
+#[test]
+fn messages_that_cannot_go_out_are_not_counted() {
+    let (mut alice, mut bob, room) = two(true);
+    let (a, b) = (alice.id(), bob.id());
+    alice.say(b, "hello");
+    bob.reads(a, "hello");
+    let gone = bob.off();
+    alice.say(room, "to the room");
+    alice.say(b, "to you");
+    let waiting = |p: &Pc| (p.chats[&room].waiting, p.chats[&b].waiting);
+    let never = |p: &Pc, c: Hash, t: &str| p.msg(c, t).is_some_and(|m| m.wait == Some(Wait::Never));
+    alice.until("both wait", |p| waiting(p) == (1, 1));
+    alice.send(Cmd::LeaveRoom { room, delete: false });
+    alice.until("only the other waits", |p| waiting(p) == (0, 1) && never(p, room, "to the room"));
+    alice.send(Cmd::Block { who: b, yes: true });
+    alice.until("nothing waits", |p| waiting(p) == (0, 0) && never(p, b, "to you"));
+    // It goes out after all once they aren't blocked any more.
+    alice.send(Cmd::Block { who: b, yes: false });
+    alice.until("it waits again", |p| waiting(p) == (0, 1) && !never(p, b, "to you"));
+    let mut bob = Pc::moved(&gone.0, gone.1);
+    bob.within(60, "he gets it", |p| p.msg(a, "to you").is_some());
+    alice.within(60, "nothing waits any more", |p| waiting(p) == (0, 0));
+}
+
+/// The same for a room that this person was removed from while they were away.
+#[test]
+fn messages_from_before_a_removal_are_not_counted() {
+    let (mut alice, mut bob, room) = two(true);
+    let b = bob.id();
+    let gone = alice.off();
+    bob.say(room, "too late");
+    bob.until("it waits", |p| p.chats[&room].waiting == 1);
+    let bob = bob.off();
+    alice = Pc::moved(&gone.0, gone.1);
+    alice.until("she has the room", |p| p.rooms.contains_key(&room));
+    alice.send(Cmd::Remove { room, who: vec![b], since: None });
+    alice.until("he is out", |p| p.rooms[&room].members.len() == 1);
+    let mut bob = Pc::moved(&bob.0, bob.1);
+    bob.within(60, "he hears it", |p| p.rooms.get(&room).is_some_and(|r| r.out.is_some()));
+    bob.until("nothing waits", |p| p.chats.get(&room).is_some_and(|c| c.waiting == 0));
+    assert_eq!(bob.reads(room, "too late").wait, Some(Wait::Never));
+    alice.see();
+    assert!(alice.msg(room, "too late").is_none());
 }

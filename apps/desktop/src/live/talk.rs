@@ -479,6 +479,11 @@ impl Live {
                 self.show_chat(a, &a.cur.clone());
             }
         }
+        let stay = (a.far > 0).then_some(&a.cur).and_then(|c| self.ids.hash(c));
+        if stay != self.said.stay {
+            self.said.stay = stay;
+            self.send(Do::Stay(stay));
+        }
         for (id, c) in &a.chats {
             let known = self.said.drafts.get(id);
             if known.is_some_and(|k| k.0 == c.draft && k.1 == c.reply)
