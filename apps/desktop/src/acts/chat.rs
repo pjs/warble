@@ -11,7 +11,7 @@ use crate::dialog::{Dlg, Search};
 use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Unsent, Wait};
 use crate::view::bots::{self, fill, said};
 use crate::view::chat::{Offer, offer, opens};
-use crate::{emoji, t, when};
+use crate::{emoji, format, t, when};
 
 /// The files in a message that can be saved.
 fn file(m: &Msg, at: usize) -> Option<&File> {
@@ -29,6 +29,24 @@ fn after<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     (whole && start.to_lowercase() == name).then(|| rest.trim())
 }
 
+/// The longest text that a box for messages takes. More would make typing slow.
+pub const LONGEST: usize = 50_000;
+
+/// What is left of a text that got too long, and what goes along as a file: whatever came last, if that was a lot at once,
+/// and otherwise all of it.
+fn split_long(was: &str, now: &str) -> (String, String) {
+    let same = was.chars().zip(now.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum::<usize>();
+    let (w, n) = (&was[same..], &now[same..]);
+    let back = w.chars().rev().zip(n.chars().rev()).take_while(|(a, b)| a == b);
+    let end = back.map(|(a, _)| a.len_utf8()).sum::<usize>();
+    let new = &n[..n.len() - end];
+    if new.len() > 1000 && now.len() - new.len() <= LONGEST {
+        (format!("{}{}", &now[..same], &n[n.len() - end..]), new.to_owned())
+    } else {
+        (String::new(), now.to_owned())
+    }
+}
+
 impl App {
     // ---- writing ----
 
@@ -41,7 +59,7 @@ impl App {
     pub fn typed(&mut self, c: &mut Cx) {
         let id = self.cur.clone();
         let was = self.chat(&id).map_or(0, |c| c.draft.len());
-        self.caret = c.sel.end;
+        (self.caret, self.selected) = (c.sel.end, c.sel.clone());
         self.hi = 0;
         self.shut = None;
         // A command finished with a space opens its form.
@@ -58,28 +76,37 @@ impl App {
                 return self.pick_command(c, &bot, &x, None);
             }
         }
+        if c.text.len() > LONGEST {
+            let was = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
+            let (rest, long) = split_long(&was, &c.text);
+            let text = long.clone();
+            if !self.send(Cmd::AttachText(id.clone(), long)) {
+                let f = Pending {
+                    name: "message.txt".into(),
+                    size: text.len() as u64,
+                    path: "".into(),
+                    ..Pending::default()
+                };
+                self.attach(&id, vec![f]);
+            }
+            self.toast(t!("Long text is sent as a file")).icon = Some("file-text");
+            return self.draft(rest);
+        }
         self.draft(c.text.clone());
     }
 
-    /// Puts marks around what is selected.
+    /// Puts marks around what is selected, or takes them away if they are there.
     pub fn wrap(&mut self, c: &mut Cx, a: &str, b: &str) {
         let id = self.cur.clone();
         let text = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
         // The buttons are not part of the box, so its selection comes from what is known here.
-        let r = if c.sel.is_empty() && self.sel { self.selected.clone() } else { c.sel.clone() };
-        let (i, j) = if r.end <= text.len() && r.start <= r.end { (r.start, r.end) } else { (text.len(), text.len()) };
-        if b.is_empty() {
-            // A quote marks its whole line.
-            let start = text[..i].rfind('\n').map_or(0, |n| n + 1);
-            self.draft(format!("{}{a}{}", &text[..start], &text[start..]));
-            c.focus("composer");
-            c.ask(Ask::Select("composer".into(), i + a.len()..j + a.len()));
-            return;
-        }
-        self.draft(format!("{}{a}{}{b}{}", &text[..i], &text[i..j], &text[j..]));
-        self.sel = j > i;
+        let r = if c.sel.is_empty() { self.selected.clone() } else { c.sel.clone() };
+        let r = if text.get(r.clone()).is_some() { r } else { text.len()..text.len() };
+        let (new, r) = format::mark(&text, r, a, b);
+        self.draft(new);
+        (self.sel, self.selected) = (!r.is_empty(), r.clone());
         c.focus("composer");
-        c.ask(Ask::Select("composer".into(), i + a.len()..j + a.len()));
+        c.ask(Ask::Select("composer".into(), r));
     }
 
     pub fn compose_key(&mut self, c: &mut Cx) {
@@ -125,8 +152,8 @@ impl App {
                 self.edit_message(c, &id, &m);
             }
             Some(Key::Escape) if self.chat(&id).is_some_and(|c| c.reply.is_some()) => self.chat_mut(&id).reply = None,
-            _ if !c.sel.is_empty() && c.is("Ctrl+B") => self.wrap(c, "**", "**"),
-            _ if !c.sel.is_empty() && c.is("Ctrl+I") => self.wrap(c, "*", "*"),
+            _ if !c.sel.is_empty() && c.is("Ctrl+B") => self.wrap(c, format::BOLD.0, format::BOLD.1),
+            _ if !c.sel.is_empty() && c.is("Ctrl+I") => self.wrap(c, format::ITALIC.0, format::ITALIC.1),
             _ => return,
         }
         c.take();
@@ -255,7 +282,7 @@ impl App {
     pub fn post(&mut self, c: &mut Cx) {
         let id = self.cur.clone();
         let conv = self.chat(&id).cloned().unwrap_or_default();
-        let text = conv.draft.trim().to_owned();
+        let text = if format::is_empty(&conv.draft) { "" } else { conv.draft.trim() }.to_owned();
         if text.is_empty() && conv.files.is_empty() {
             return;
         }
@@ -297,17 +324,17 @@ impl App {
         self.draft(String::new());
         self.caret = 0;
         self.sel = false;
-        self.far = 0;
+        (self.far, self.below) = (0, 0);
+        self.chat_mut(&id).missed = 0;
         self.newest(&id);
         c.focus("composer");
         c.ask(Ask::ScrollEnd("messages".into()));
     }
 
     /// Adds files to the message box.
-    pub fn attach(&mut self, files: Vec<Pending>) {
-        let id = self.cur.clone();
-        if self.chat(&id).is_some() || self.room(&id).is_some() {
-            self.chat_mut(&id).files.extend(files);
+    pub fn attach(&mut self, id: &Id, files: Vec<Pending>) {
+        if self.chat(id).is_some() || self.room(id).is_some() {
+            self.chat_mut(id).files.extend(files);
         }
     }
 
@@ -357,9 +384,9 @@ impl App {
     /// their own isn't lost.
     pub fn on_gone(&mut self, gone: &[String]) {
         let is_gone = |id: &Id| gone.iter().any(|g| **g == **id);
-        let mut kept = false;
+        let (mut kept, mut answered) = (false, false);
         for (id, c) in &mut self.chats {
-            c.reply.take_if(|r| is_gone(r));
+            answered |= c.reply.take_if(|r| is_gone(r)).is_some() && *id == self.cur;
             let Some((msg, text)) = c.edit.take_if(|(m, _)| is_gone(m)) else { continue };
             if !text.trim().is_empty() && c.msg(&msg).is_none_or(|m| m.text != text) {
                 c.take_back(Unsent { draft: text, ..Unsent::default() });
@@ -368,6 +395,8 @@ impl App {
         }
         if kept {
             self.toast(t!("This message was deleted. What you wrote is in the message box now."));
+        } else if answered {
+            self.toast(t!("The message you were replying to was deleted"));
         }
     }
 
@@ -616,6 +645,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_text_is_split() {
+        let (a, b) = ("é".repeat(10), "log\n".repeat(20_000));
+        assert_eq!(split_long(&a, &format!("{a}{b}")), (a.clone(), b.clone()));
+        assert_eq!(split_long("xy", &format!("x{b}y")), ("xy".into(), b.clone()));
+        assert_eq!(split_long("", &b), (String::new(), b.clone()));
+        // It got there a little at a time.
+        assert_eq!(split_long(&b, &format!("{b}a")), (String::new(), format!("{b}a")));
+        assert_eq!(split_long(&format!("a{b}"), &b), (String::new(), b));
+    }
 
     #[test]
     fn names_of_more_than_one_word() {

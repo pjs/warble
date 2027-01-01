@@ -17,7 +17,7 @@ use crate::app::{App, Call, Net, Place, View};
 use crate::dialog::Dlg;
 use crate::model::{
     Art, Att, Bot, Choice, Command, Device, Emoji, File, Filled, Have, Id, Invite, Kind, Knock, Link, ME, Msg, Notice,
-    Notify, Param, Portrait, Question, Role, Room, Stream, Wait,
+    Notify, Param, Portrait, Question, Role, Room, Shut, Stream, Wait,
 };
 use crate::view::art::{icon_named, preset_picture};
 use crate::view::bots::said;
@@ -336,6 +336,8 @@ impl Live {
             knocks,
             out: v.out.as_ref().map(|h| self.ids.person(h)),
             offer: v.offer.as_ref().map(|h| self.ids.person(h)),
+            since: v.since,
+            offered: v.offered.as_ref().map(|h| self.ids.person(h)),
             emoji,
             history: s.history,
             rate: s.rate,
@@ -408,11 +410,13 @@ impl Live {
         &*a.cur != "home"
     }
 
-    /// Rooms keep the order they were made or joined in.
+    /// Rooms keep the order they were made or joined in, on every device.
     fn sort_rooms(&mut self, a: &mut App) {
-        for (id, _) in &a.rooms {
+        for (id, r) in &a.rooms {
             if !self.kept.order.iter().any(|o| **o == **id) {
-                self.kept.order.push(id.to_string());
+                let later = |o: &String| a.room(o).is_some_and(|x| x.since > r.since);
+                let at = self.kept.order.iter().position(later).unwrap_or(self.kept.order.len());
+                self.kept.order.insert(at, id.to_string());
                 self.kept.dirty = true;
             }
         }
@@ -471,13 +475,16 @@ impl Live {
         };
         let cut = a.net == Net::Reconnecting;
         let shaky: Vec<Id> = a.watch.iter().filter(|u| cut || a.person(u).lost).cloned().collect();
+        let called = a.call.as_ref().filter(|c| c.since.is_some()).map(|c| c.with.clone());
         for (id, p) in &mut a.people {
             if &**id == ME {
                 continue;
             }
             let h = self.ids.hash(id);
             let t = h.and_then(|h| all.iter().find(|t| t.who == h));
-            (p.mute, p.deaf, p.lost) = t.map_or((false, false, false), |t| (t.mute, t.deaf, t.quiet));
+            // After a while without a sign they aren't in the list any more. In a call with them that changes nothing.
+            let gone = p.lost && called.as_ref() == Some(id);
+            (p.mute, p.deaf, p.lost) = t.map_or((false, false, gone), |t| (t.mute, t.deaf, t.quiet));
             p.stream = t.and_then(|t| {
                 let s = t.shows.as_ref()?;
                 let was = p.stream.take();
@@ -538,8 +545,14 @@ impl Live {
         }
         let c = a.chat_mut(&id);
         if new && c.draft.is_empty() {
-            c.draft.clone_from(&v.draft);
             c.reply = v.reply.map(|h| h.hex().into());
+            if v.draft.len() > crate::acts::chat::LONGEST {
+                // It stays saved until something else is written.
+                a.send(crate::cmd::Cmd::AttachText(id.clone(), v.draft.clone()));
+            } else {
+                c.draft.clone_from(&v.draft);
+            }
+            let c = a.chat_mut(&id);
             self.said.drafts.insert(id.clone(), (c.draft.clone(), c.reply.clone()));
         }
         self.views.chats.insert(id.clone(), v);
@@ -579,6 +592,7 @@ impl Live {
         if new > 0 && load {
             if far > 0 {
                 a.far = 2;
+                a.below += new as u32;
             }
             if a.wide {
                 a.missed += new as u32;
@@ -590,7 +604,10 @@ impl Live {
         let c = a.chat_mut(id);
         c.msgs = msgs;
         (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
-        c.new = v.new.map(|h| h.hex().into());
+        let new = v.new.map(|(h, n)| (h.hex().into(), n));
+        if new.as_ref().map(|(m, _)| m) != c.new.as_ref() {
+            (c.new, c.missed) = new.map_or((None, 0), |(m, n)| (Some(m), n));
+        }
         (c.more, c.later, c.asked) = (v.more, !v.newest, false);
         let late = v.late.as_ref().map(|(n, who, first)| (*n, self.ids.people(who), first.hex().into()));
         c.late = late.filter(|(.., first)| c.jumped.as_ref() != Some(first));
@@ -606,6 +623,7 @@ impl Live {
             api::Wait::Net => Wait::Net,
             api::Wait::Anyone => Wait::Anyone,
             api::Wait::Versions => Wait::Versions,
+            api::Wait::Until(ms) => Wait::Until(ms),
             api::Wait::Person(h) => Wait::Person(self.ids.person(&h)),
         });
         let mut files: Vec<Att> = vec![];
@@ -692,6 +710,13 @@ impl Live {
                     x.picture = small.or(kept);
                     if full {
                         x.picture = self.pictures.file(f, Size::Full, still).or(x.picture);
+                        // Someone has asked for it already.
+                        if x.picture.is_some() && self.pictures.shut(f, Size::Full) == Some(Shut::Huge) {
+                            self.pictures.again(f, Size::Full);
+                        }
+                    }
+                    if x.picture.is_none() {
+                        x.shut = self.pictures.shut(f, Size::Chat);
                     }
                 }
                 Att::Picture(x)
@@ -837,6 +862,7 @@ fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
         // Nobody does that to someone who leaves.
         api::Notice::Left { who } => Notice::Left { who: p(who) },
         api::Notice::Reset { who } => Notice::Reset { who: p(who) },
+        api::Notice::Named { who, old, new } => Notice::Named { who: p(who), old: old.clone(), new: new.clone() },
         api::Notice::Owner { who } => Notice::Owner { who: p(who) },
         api::Notice::Overruled { who, by, role } => Notice::Overruled { who: ids.people(who), by: p(by), role: *role },
         api::Notice::TwoWays { who } => Notice::TwoWays { who: p(who) },

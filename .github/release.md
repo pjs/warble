@@ -23,10 +23,12 @@ Expect a few rough edges. If something breaks, please [report it](https://github
 | Windows 11, version 25H2 or later | [Warble-{version}-windows-x64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-x64-setup.exe) |
 | The same on ARM, such as a PC with a Snapdragon chip | [Warble-{version}-windows-arm64-setup.exe](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-windows-arm64-setup.exe) |
 | macOS 26 or later, on a Mac with Apple silicon (M1 or newer) | [Warble-{version}-macos-arm64.dmg](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-macos-arm64.dmg) |
-| Most Linux systems, on an Intel or AMD processor | [Warble-{version}-linux-x86_64.AppImage](https://github.com/pjs/warble/releases/download/v{version}/Warble-{version}-linux-x86_64.AppImage) |
+| Most Linux systems, on an Intel or AMD processor | [Warble-linux-x86_64.AppImage](https://github.com/pjs/warble/releases/download/v{version}/Warble-linux-x86_64.AppImage) |
 | Ubuntu and Debian, on an Intel or AMD processor | [warble_{version}_amd64.deb](https://github.com/pjs/warble/releases/download/v{version}/warble_{version}_amd64.deb) |
 
-Your system will warn you the first time, because these files aren’t signed by Microsoft or Apple. [Here is what to do.](https://github.com/pjs/warble#faq)
+- **Windows and macOS** warn you the first time, because these files aren’t signed by Microsoft or Apple. [Here is what to do.](https://github.com/pjs/warble#faq)
+- **On a Mac,** drag Warble into Applications before you open it. It can’t update itself anywhere else.
+- **On Linux,** an AppImage only opens once it is allowed to run: right-click it, choose **Properties** and turn on **Executable as Program**.
 
 The other files are for Warble itself, which updates with them, and for [bots](https://pjs.github.io/warble/bots/) on a computer without a screen.
 
@@ -35,7 +37,7 @@ The other files are for Warble itself, which updates with them, and for [bots](h
 Every file was built on GitHub from this tag. You can confirm that yourself:
 
 ```
-gh attestation verify Warble-{version}-windows-x64-setup.exe --repo pjs/warble
+gh attestation verify Warble-{version}-windows-x64-setup.exe --repo pjs/warble --signer-workflow pjs/warble/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
 Everything that changed: [commits/v{version}](https://github.com/pjs/warble/commits/v{version})

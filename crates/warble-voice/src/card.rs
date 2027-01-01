@@ -72,6 +72,43 @@ fn hurry() {
     }
 }
 
+/// Lets the thread that talks to a sound card run before others, until this is gone. With its feature `realtime`, cpal does
+/// the same, but never gives back what Windows sets aside for it, so every call would leave something behind.
+#[derive(Default)]
+struct Hurried {
+    tried: bool,
+    #[cfg(windows)]
+    task: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+// SAFETY: the handle is made on the thread that calls back, and that thread also drops this.
+#[cfg(windows)]
+unsafe impl Send for Hurried {}
+
+impl Hurried {
+    /// For the thread that this is called on. It counts once.
+    fn hurry(&mut self) {
+        if !std::mem::replace(&mut self.tried, true) {
+            #[cfg(windows)]
+            {
+                use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+                // SAFETY: the name is a constant that ends in a zero, and the number lives as long as the call.
+                self.task = unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Audio"), &mut 0) }.ok();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Hurried {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            // SAFETY: it came from the call above and is given back once.
+            let _ = unsafe { windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(t) };
+        }
+    }
+}
+
 /// The part of the system that has the sound cards.
 pub fn host() -> cpal::Host {
     #[cfg(target_os = "linux")]
@@ -124,12 +161,13 @@ fn echoes(name: &str) -> bool {
     cfg!(target_os = "linux") && (name.ends_with(".monitor") || name.starts_with("Monitor of "))
 }
 
-/// The names of all microphones, and of all speakers.
+/// The names of all microphones, and of all speakers. The ones that the system would pick come first.
 pub fn all(h: &cpal::Host) -> (Vec<String>, Vec<String>) {
     let inputs = h.input_devices().map(Iterator::collect::<Vec<_>>);
     let outputs = h.output_devices().map(Iterator::collect::<Vec<_>>);
     let names = |l: Result<Vec<cpal::Device>, cpal::Error>, input: bool| {
-        let mut names: Vec<String> = vec![];
+        let usual = find(h, "", input).filter(|d| !is_nothing(d)).map(|d| name(&d));
+        let mut names: Vec<String> = usual.filter(|n| !n.is_empty()).into_iter().collect();
         for d in l.unwrap_or_default() {
             let n = name(&d);
             if !n.is_empty() && !(input && is_echo(&d)) && !is_nothing(&d) && !names.contains(&n) {
@@ -307,7 +345,9 @@ fn output<T: SizedSample + FromSample<f32>>(
     mut f: Feeder,
     trouble: Trouble,
 ) -> Result<cpal::Stream, cpal::Error> {
+    let mut own = Hurried::default();
     let fill = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+        own.hurry();
         f.most.store(f.takes.takes(out.len() / f.ch), Ordering::Relaxed);
         for o in out {
             *o = T::from_sample(f.rx.pop().unwrap_or(0.0));
@@ -381,7 +421,9 @@ fn input<T: SizedSample>(
 where
     f32: FromSample<T>,
 {
+    let mut own = Hurried::default();
     let take = move |pcm: &[T], _: &cpal::InputCallbackInfo| {
+        own.hurry();
         for s in pcm {
             let _ = tx.push(f32::from_sample(*s));
         }

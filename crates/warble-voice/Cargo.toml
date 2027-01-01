@@ -34,7 +34,6 @@ opusic-sys = { version = "0.7", features = ["no-runtime-feature-detection"] }
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-cpal = { version = "0.18", optional = true, features = ["realtime"] }
 windows = { version = "0.62", optional = true, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",

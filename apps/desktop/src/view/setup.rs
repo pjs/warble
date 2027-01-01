@@ -3,11 +3,12 @@
 
 //! First launch: a name, a mic check you can skip, two choices, done.
 
+use warble_core::is_blank;
 use warble_ui::{Cx, El, IntoKid, On};
 
 use super::art::{face, ic, mark};
 use super::dialogs::{backup_file, enter, full, portrait, portraits, word_entry};
-use super::parts::{btn, btn_i, pick, sw};
+use super::parts::{btn, btn_i, pick_device, sw};
 use super::tags::{Element, button, div, h1, input, label, p as para, span};
 use crate::app::{App, Os};
 use crate::cmd::Cmd;
@@ -58,6 +59,8 @@ pub struct Filled {
     pub running: Option<(crate::model::Id, usize)>,
     /// This device was linked to your others. All that is left is whether it starts with the computer.
     pub linked: bool,
+    /// Someone is still signed in here, until the code for the bot has worked.
+    pub signed: bool,
 }
 
 fn go(step: Step) -> impl Fn(&mut App, &mut Cx) {
@@ -65,7 +68,9 @@ fn go(step: Step) -> impl Fn(&mut App, &mut Cx) {
 }
 
 fn screen(key: &'static str, wide: bool, kids: Vec<El<App>>) -> El<App> {
-    div("setup").kid(div("st stp").key(key).css_if(wide, "width:560px").kids(kids))
+    // The page with the most on it starts higher up, so that its buttons are in sight in a small window, too.
+    let tall = key == "backup";
+    div("setup").kid(div("st stp").key(key).cls_if(tall, "tall").css_if(wide, "width:560px").kids(kids))
 }
 
 fn title(text: String) -> El<App> {
@@ -149,7 +154,7 @@ pub fn setup(a: &App) -> El<App> {
         ),
         Step::Name => {
             let name = f.name.clone();
-            let none = name.trim().is_empty();
+            let none = is_blank(&name);
             let field = input("in", name.clone(), "")
                 .attr("id", "first")
                 .label(t!("Name"))
@@ -164,7 +169,7 @@ pub fn setup(a: &App) -> El<App> {
                     under(t!("No email or password. You can change this later."), 26.0),
                     div("row").css("gap:18px;margin-bottom:22px").kid(portrait(&a.my_face, false, &name, 72.0)).kid(
                         div("f1").kid(label("lab").kid(t!("Name"))).kid(enter(field, |a, c| {
-                            if !a.filled.name.trim().is_empty() {
+                            if !is_blank(&a.filled.name) {
                                 a.setup_step(c, Step::Mic);
                             }
                         })),
@@ -186,8 +191,10 @@ pub fn setup(a: &App) -> El<App> {
                 t!("There’s no microphone here yet. You can plug one in at any time.")
             } else if heard {
                 t!("Sounds good. Friends will hear you clearly.")
-            } else {
+            } else if test {
                 a.mic_silent().unwrap_or_else(|| t!("Let’s make sure your mic works."))
+            } else {
+                t!("Press Test mic first, to make sure that it works.")
             };
             screen(
                 "mic",
@@ -196,13 +203,7 @@ pub fn setup(a: &App) -> El<App> {
                     title(t!("Say something")),
                     under(words, 26.0),
                     div("grp")
-                        .kid(row(
-                            t!("Microphone"),
-                            None,
-                            pick(&a.device_name(true), &a.mics, &t!("Microphone"), |a, v| {
-                                a.set(|p| v.clone_into(&mut p.mic));
-                            }),
-                        ))
+                        .kid(row(t!("Microphone"), None, pick_device(a, true)))
                         .kid(
                             div("li").kid(div("lt").kid(meter)).kid(
                                 btn("", if test { t!("Stop") } else { t!("Test mic") })
@@ -210,13 +211,7 @@ pub fn setup(a: &App) -> El<App> {
                                     .click(|a, _| a.toggle_mic_test()),
                             ),
                         )
-                        .kid(row(
-                            t!("Speakers"),
-                            None,
-                            pick(&a.device_name(false), &a.speakers, &t!("Speakers"), |a, v| {
-                                a.set(|p| v.clone_into(&mut p.speakers));
-                            }),
-                        )),
+                        .kid(row(t!("Speakers"), None, pick_device(a, false))),
                     foot(2, Step::Name, t!("Continue"), false, go(Step::Reach)),
                 ],
             )
@@ -316,7 +311,7 @@ pub fn setup(a: &App) -> El<App> {
                     ),
                     file,
                     enter(
-                        word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| f(&mut a.filled.words)),
+                        word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| other_words(a, f)),
                         move |a, _| {
                             if !off {
                                 open(a);
@@ -363,9 +358,7 @@ pub fn setup(a: &App) -> El<App> {
                     ),
                     enter(
                         div("")
-                            .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| {
-                                f(&mut a.filled.words)
-                            }))
+                            .kid(word_entry(&f.words, if a.size.0 < 600.0 { 3 } else { 4 }, |a, f| other_words(a, f)))
                             .kid(camera),
                         move |a, _| {
                             if full(&a.filled.words) && !a.filled.asking {
@@ -405,13 +398,20 @@ pub fn setup(a: &App) -> El<App> {
             ],
         ),
         Step::Bot => {
-            let connect = |a: &mut App| {
-                if a.filled.bot.len() < 14 || a.filled.asking {
-                    return;
-                }
+            let run = |a: &mut App, _: &mut Cx| {
                 (a.filled.asking, a.filled.found) = (true, false);
                 a.filled.wrong = None;
                 a.send(Cmd::RunBot(a.filled.bot.clone()));
+            };
+            let connect = move |a: &mut App, c: &mut Cx| {
+                if a.filled.bot.len() < 14 || a.filled.asking {
+                    return;
+                }
+                if a.filled.signed {
+                    a.lock(c, t!("Warble wants to sign you out of this {pc}.", pc = a.os.pc()), run);
+                } else {
+                    run(a, c);
+                }
             };
             let field = input("in mono", f.bot.clone(), "XXXX-XXXX-XXXX")
                 .attr("id", "first")
@@ -421,6 +421,7 @@ pub fn setup(a: &App) -> El<App> {
                 .on(On::Input, |a, c| {
                     let letters: Vec<char> =
                         c.text.to_uppercase().chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+                    a.filled.wrong = None;
                     a.filled.bot =
                         letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-");
                 });
@@ -434,9 +435,17 @@ pub fn setup(a: &App) -> El<App> {
             } else {
                 div("row")
                     .css("margin-top:30px;gap:8px")
-                    .kid(back(Step::Back))
+                    .kid(if f.signed {
+                        // Nothing has happened yet, so this leads back to where the person came from.
+                        btn("g", t!("Back")).css("margin-left:-12px").click(|a: &mut App, _| {
+                            a.filled = Filled::default();
+                            a.settings("bots");
+                        })
+                    } else {
+                        back(Step::Back)
+                    })
                     .kid(span("f1"))
-                    .kid(btn("p", t!("Connect")).disabled(f.bot.len() < 14).click(move |a, _| connect(a)))
+                    .kid(btn("p", t!("Connect")).disabled(f.bot.len() < 14).click(connect))
             };
             screen(
                 "bot",
@@ -447,7 +456,7 @@ pub fn setup(a: &App) -> El<App> {
                         t!("On your own {pc}, open Settings, Bots, New bot and pick Another computer.", pc = pc),
                         24.0,
                     ),
-                    div("").kid(label("lab").kid(t!("Code"))).kid(enter(field, move |a, _| connect(a))),
+                    div("").kid(label("lab").kid(t!("Code"))).kid(enter(field, connect)),
                     // Nobody answers to a mistyped code, and looking for it takes as long as it takes.
                     if f.asking && !f.found {
                         let words =
@@ -494,6 +503,12 @@ pub fn setup(a: &App) -> El<App> {
             )
         }
     }
+}
+
+/// What was wrong with the last ones says nothing about these.
+fn other_words(a: &mut App, change: &dyn Fn(&mut Vec<String>)) {
+    change(&mut a.filled.words);
+    a.filled.wrong = None;
 }
 
 fn wrong(a: &App) -> El<App> {

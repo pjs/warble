@@ -4,19 +4,20 @@
 //! The settings of the app and of a room.
 
 use warble_keys::Help;
-use warble_ui::{Cx, El, IntoKid, Key, On};
+use warble_ui::{Ask, Cx, El, IntoKid, Key, On};
 
 use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
 use super::bots;
 use super::chat::{asks, own_emoji};
 use super::dialogs::{copy, enter, invites, portraits};
-use super::parts::{btn, btn_i, caps, hidden, ib, ib_s, pick, seg, slide, sw, with_key};
+use super::parts::{btn, btn_i, caps, hidden, ib, ib_s, pick, pick_device, seg, slide, sw, with_key};
 use super::people::open_person;
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
-use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View, commit};
+use crate::app::{App, Field, Net, Open, Os, Prefs, Theme, VERSION, View, commit};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::model::{Id, ME, Notify, Person, Role};
+use crate::os::update::Stop;
 use crate::{t, when};
 
 const HOME: &str = "https://github.com/pjs/warble";
@@ -74,7 +75,10 @@ fn list(
 ) -> Vec<El<App>> {
     let back = |a: &mut App, _: &mut Cx| a.view = View::App;
     if rail {
-        let back = with_key(a, ib_s("arrow-left", 18.0, t!("Back")), "Esc").css("width:36px;height:32px").click(back);
+        let back = with_key(a, ib_s("arrow-left", 18.0, t!("Back")), "Esc")
+            .key("back")
+            .css("width:36px;height:32px")
+            .click(back);
         let rows = groups.into_iter().flat_map(|(h, l)| {
             let line = div("rsep").key(h);
             [line].into_iter().chain(l.into_iter().map(|(k, l, i)| {
@@ -97,6 +101,7 @@ fn list(
     vec![
         div("sb-top").kid(
             button("nr")
+                .key("back")
                 .kid(ic("arrow-left", 18.0))
                 .kid(span("nm").kid(t!("Back")))
                 .kid(span("kbd").kid("Esc"))
@@ -192,6 +197,13 @@ fn dial(
         .kid(slide(value as f32, (min as f32, max as f32), title, move |a, v| set(a, v as u32)))
         .kid(span("num t2").css(format!("flex:none;width:{wide}px;text-align:right;white-space:nowrap")).kid(shown))
 }
+
+/// Where the newest version is. A nightly is never called the latest one there.
+pub const LATEST: &str = if crate::os::DEV {
+    "https://github.com/pjs/warble/releases"
+} else {
+    "https://github.com/pjs/warble/releases/latest"
+};
 
 fn web(label: String, url: &'static str) -> El<App> {
     btn_i("", "external-link", label).click(move |a, c| a.browse(c, url))
@@ -347,7 +359,7 @@ fn my_bots(a: &App) -> El<App> {
         } else if b.fresh {
             t!("New. Turn it on to pick its rooms.")
         } else if let Some(why) = &b.broken {
-            t!("Stopped: {why}", why = why)
+            t!("Stopped. {why}", why = why)
         } else {
             let host = if b.host.is_empty() { t!("This {pc}", pc = pc) } else { b.host.clone() };
             let place = match b.rooms.as_slice() {
@@ -355,7 +367,9 @@ fn my_bots(a: &App) -> El<App> {
                 [r] => t!("in {name}", name = a.room(r).map(|r| r.name.clone()).unwrap_or_default()),
                 l => t!("in {n} rooms", n = l.len()),
             };
-            let more = if b.on && keeps {
+            let more = if b.away {
+                format!(". {}", t!("Can’t be reached right now."))
+            } else if b.on && keeps {
                 format!(". {}", t!("Keeps them going while you’re away."))
             } else {
                 String::new()
@@ -510,6 +524,44 @@ fn blocked(a: &App) -> El<App> {
     .show()
 }
 
+/// What to know before an update that can't open what is here.
+pub fn starts_fresh() -> String {
+    t!("It can’t open the rooms and messages you have here, so you’d start fresh. The old data stays on this computer.")
+}
+
+/// Why the newest version isn't for this computer.
+fn needs(above: &warble_update::Above) -> String {
+    let version = above.version.clone();
+    if cfg!(target_os = "macos") {
+        // Every version of macOS has a name of its own number, and the rest says little.
+        let system = format!("macOS {}", above.needs.trim_end_matches(".0"));
+        t!("Warble {version} needs {system} or later.", version = version, system = system)
+    } else if cfg!(windows) {
+        t!("Warble {version} needs a newer Windows. Install what Windows Update offers.", version = version)
+    } else {
+        t!("Warble {version} needs a newer Linux than this one.", version = version)
+    }
+}
+
+/// What to say after an update that couldn't be put in place.
+fn held() -> String {
+    if cfg!(target_os = "linux") {
+        return t!("The last try didn’t work. This version stays until one comes that runs on this computer.");
+    }
+    t!("The last try didn’t work. Another program may be using Warble’s files.")
+}
+
+/// Why there is no new version here, or what to say if that isn't known.
+pub fn no_update(why: Stop, else_: String) -> String {
+    match why {
+        Stop::Full => t!("There isn’t enough free space to install the update"),
+        Stop::Shut => t!("Warble isn’t allowed to replace itself in its folder"),
+        Stop::Unfit => t!("It doesn’t start on this computer, so this version stays"),
+        Stop::Held => held().trim_end_matches('.').to_owned(),
+        Stop::Other => else_,
+    }
+}
+
 fn general(a: &App) -> El<App> {
     let p = &a.prefs;
     let languages = crate::text::languages();
@@ -531,30 +583,77 @@ fn general(a: &App) -> El<App> {
             web(t!("Download it"), LATEST),
         )
     });
-    const LATEST: &str = "https://github.com/pjs/warble/releases/latest";
     let here = t!("Warble {version} beta", version = VERSION);
+    let available = || t!("Warble {version} is available", version = a.update.newer.clone().unwrap_or_default());
     let (title, about, end) = match &a.update.ready {
         _ if a.update.own => (here, t!("This copy doesn’t update by itself."), span("")),
+        None if a.update.newer.is_some() && a.update.coming => {
+            (available(), t!("It’s being downloaded."), span("spin"))
+        }
+        None if let (Some(_), Some(why)) = (&a.update.newer, a.update.stop) => {
+            let broke = if p.updates {
+                t!("It couldn’t be downloaded. Warble tries again later")
+            } else {
+                t!("The download didn’t work")
+            };
+            let again = btn("", t!("Try again")).disabled(a.update.checking).click(|a, _| a.check_updates());
+            // If it doesn't work from here, the website still has it.
+            let end = if matches!(why, Stop::Shut | Stop::Other) {
+                span("row").css("gap:8px").kid(again).kid(web(t!("Download it"), LATEST))
+            } else {
+                again
+            };
+            (available(), format!("{}.", no_update(why, broke)), end)
+        }
         None if a.update.newer.is_some() => (
-            t!("Warble {version} is available", version = a.update.newer.clone().unwrap_or_default()),
-            t!("Install it over this one. Everything stays as it is."),
+            available(),
+            // On Linux it is a package. Elsewhere this copy lies somewhere by itself, and the installer has its own place.
+            if a.update.keeps == Some(false) {
+                starts_fresh()
+            } else if cfg!(target_os = "linux") {
+                t!("Install it over this one. Everything stays as it is.")
+            } else {
+                t!("Everything stays as it is, and you can delete this copy once the new one is installed.")
+            },
             web(t!("Download it"), LATEST),
         ),
         Some(v) => (
             t!("Warble {version} is ready", version = v),
-            t!("Installs when you restart Warble."),
-            btn("p", t!("Restart to update")).click(|a, _| {
-                a.send(Cmd::Restart);
-            }),
+            if a.update.keeps == Some(false) {
+                starts_fresh()
+            } else if a.update.again {
+                held()
+            } else {
+                t!("Installs when you restart Warble.")
+            },
+            {
+                let now = btn("p", t!("Restart to update")).click(|a, _| {
+                    a.send(Cmd::Restart);
+                });
+                // If it doesn't work from here, the website still has it.
+                if a.update.again {
+                    span("row").css("gap:8px").kid(web(t!("Download it"), LATEST)).kid(now)
+                } else {
+                    now
+                }
+            },
         ),
         None => (
             here,
-            if a.update.failed {
+            if a.update.checking {
+                t!("Looking for a newer version.")
+            } else if a.update.failed && a.update.clock {
+                t!("Warble couldn’t check for updates. Look at the date and time of this computer.")
+            } else if a.update.failed {
                 format!("{}.", t!("Warble couldn’t check for updates"))
-            } else if a.update.stale {
-                t!("Last checked today.")
             } else if a.update.unsure {
                 t!("Warble hasn’t checked for updates yet.")
+            } else if let Some(above) = &a.update.above {
+                needs(above)
+            } else if a.update.old {
+                t!("Warble hasn’t checked for updates in the last days.")
+            } else if a.update.stale {
+                t!("Last checked today.")
             } else {
                 format!("{}.", t!("You have the latest version"))
             },
@@ -660,7 +759,8 @@ fn look(a: &App) -> El<App> {
 fn voice(a: &App) -> El<App> {
     let p = &a.prefs;
     let test = a.mic_test.is_some();
-    let level = a.mic_test.unwrap_or(a.mic_level).clamp(0.0, 1.0) * 100.0;
+    let live = test || a.voice.is_some() || a.call.is_some();
+    let level = if live { a.mic_test.unwrap_or(a.mic_level).clamp(0.0, 1.0) * 100.0 } else { 0.0 };
     let meter =
         |on: bool, css: &str| {
             div("meter").css(css).kid(on.then(|| {
@@ -669,7 +769,6 @@ fn voice(a: &App) -> El<App> {
         };
     // It keeps its width, so that a second click in the same place stops it again.
     let hear = btn("", if test { t!("Stop") } else { t!("Hear yourself") }).css("min-width:112px");
-    let live = test || a.voice.is_some() || a.call.is_some();
     let mic_test = div("li")
         .kid(
             div("lt")
@@ -728,7 +827,11 @@ fn voice(a: &App) -> El<App> {
                         .kid(
                             div("ld")
                                 .css("margin-top:6px")
-                                .kid(t!("Friends hear you when the green passes the handle.")),
+                                .kid(if live {
+                                    t!("Friends hear you when the green passes the handle.")
+                                } else {
+                                    t!("Press Hear yourself to see how loud you are. Friends hear you when the green passes the handle.")
+                                }),
                         ),
                 ),
             ));
@@ -736,18 +839,8 @@ fn voice(a: &App) -> El<App> {
     }
     page(t!("Voice"))
         .group(vec![
-            line(
-                t!("Microphone"),
-                None,
-                pick(&a.device_name(true), &a.mics, &t!("Microphone"), |a, v| a.set(|p| v.clone_into(&mut p.mic))),
-            ),
-            line(
-                t!("Speakers"),
-                None,
-                pick(&a.device_name(false), &a.speakers, &t!("Speakers"), |a, v| {
-                    a.set(|p| v.clone_into(&mut p.speakers));
-                }),
-            ),
+            line(t!("Microphone"), None, pick_device(a, true)),
+            line(t!("Speakers"), None, pick_device(a, false)),
             Some(mic_test),
         ])
         .head(t!("Talking"))
@@ -1148,8 +1241,11 @@ fn keys(a: &App) -> El<App> {
     };
     match a.os {
         Os::Mac => hint += &format!(" {}", t!("The first time, macOS asks you to allow it.")),
-        Os::Linux => hint += &format!(" {}", t!("Your desktop may ask you to allow it.")),
-        Os::Windows => {}
+        // Where the desktop hasn't allowed them yet, the row above says so.
+        Os::Linux if a.desk_keys.is_none() || crate::os::may_ask(&a.prefs) => {
+            hint += &format!(" {}", t!("Your desktop may ask you to allow it."))
+        }
+        Os::Linux | Os::Windows => {}
     }
     page(t!("Shortcuts"))
         .head(t!("Work in any app, even in games"))
@@ -1253,8 +1349,7 @@ fn about(a: &App) -> El<App> {
     };
     page(t!("About"))
         .kid(
-            div("row")
-                .css("gap:18px;margin-bottom:24px")
+            div("row abt")
                 .kid(app_icon(72.0))
                 .kid(
                     div("")
@@ -1448,7 +1543,9 @@ pub fn room_settings(a: &App) -> El<App> {
                         Some(t!("Warble tries it before the public ones.")),
                         sw(own, title, move |a, v| {
                             a.own_relay = v;
-                            if !v {
+                            if v {
+                                a.asks.push(Ask::Focus("relay".into(), false));
+                            } else {
                                 a.set_room(&i2, |r| r.relay.clear());
                             }
                         })
@@ -1488,6 +1585,19 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
     );
     let title = t!("Notifications");
     let hand = own.then(|| {
+        if let Some(u) = &r.offered {
+            let alone = a.net == Net::Off || !r.members.iter().any(|(u, _)| &**u != ME && a.person(u).on);
+            let mut back = btn("", t!("Take back")).disabled(alone).click(move |a, _| a.take_back(&i6));
+            // It may have been accepted long ago, and nobody has told this PC yet.
+            if alone {
+                back = back.tip(t!("Nobody from this room is online yet."));
+            }
+            return line(
+                t!("Hand over the room"),
+                Some(t!("{name} still has to accept.", name = a.name_in(u, id))),
+                back,
+            );
+        }
         line(
             t!("Hand over the room"),
             Some(t!("Pick a new owner. You’ll need your recovery code.")),
@@ -1581,7 +1691,8 @@ fn members(a: &App, id: &Id) -> El<App> {
     let rows = us.into_iter().map(|(u, role)| {
         let p = a.person(u);
         let me = &**u == ME;
-        let small = if p.bot.is_some() { Some(bots::owner(a, u)) } else { p.fresh.then(|| t!("New here")) };
+        let small =
+            if p.bot.is_some() { Some(bots::owner(a, u)) } else { p.fresh.then(|| t!("Same name as someone else")) };
         let note = a.note_of(u);
         let about = match &p.bot {
             Some(_) if !a.up(u) => Some(t!("Turned off")),

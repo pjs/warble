@@ -69,6 +69,11 @@ pub fn clock(ms: i64) -> String {
     }
 }
 
+/// Eight in the evening, as an example of how to write a time.
+pub fn evening() -> String {
+    if here(|h| h.twelve) { format!("8:00 {}", t!("PM")) } else { "20:00".into() }
+}
+
 /// A day the way files are named, such as `2026-12-28`.
 pub fn file_day(ms: i64) -> String {
     let z = at(ms);
@@ -101,15 +106,19 @@ pub fn day(ms: i64, now: i64) -> String {
 
 /// A moment that may still come, such as `Tomorrow, 8:00 PM`. [`read`] understands it.
 pub fn moment(ms: i64, now: i64) -> String {
+    format!("{}, {}", day_ahead(ms, now), clock(ms))
+}
+
+/// The same without the time.
+pub fn day_ahead(ms: i64, now: i64) -> String {
     let z = at(ms);
-    let day = match -days(ms, now) {
+    match -days(ms, now) {
         1 => t!("Tomorrow"),
         2..=6 => weekday(&z),
         7.. if z.year() == at(now).year() => t!("{month} {day}", month = month(&z), day = z.day()),
         7.. => t!("{month} {day}, {year}", month = month(&z), day = z.day(), year = z.year()),
         _ => day(ms, now),
-    };
-    format!("{day}, {}", clock(ms))
+    }
 }
 
 /// Reads what someone typed for a time: `8 pm`, `tomorrow 20:00`, `Friday, 9:30`, `December 31, 23:00` or

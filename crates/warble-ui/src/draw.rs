@@ -146,7 +146,9 @@ impl<S> Ui<S> {
         if s.clips() && !passes {
             p.frame.clip = cut(&outer, &r, round);
             if s.fade != Fade::default() {
-                p.frame.clip.fade = s.fade;
+                // An end that is in view has nothing to run on to, so it stays clear.
+                let (top, bottom) = self.beyond(n);
+                p.frame.clip.fade = Fade { top: s.fade.top.min(top), bottom: s.fade.bottom.min(bottom) };
                 p.frame.clip.edge = (r.y, r.bottom());
             }
         }
@@ -284,18 +286,27 @@ impl<S> Ui<S> {
         let wide = |at: usize| {
             if f.secret { n.edit_text.as_deref().unwrap_or_default()[..at].chars().count() * "•".len() } else { at }
         };
+        // A long text has far more lines than fit into the field.
+        let (clip, turned) = (p.frame.clip.rect, p.frame.turn.is_some());
+        let shows = |l: &&crate::text::Line| {
+            turned || (o.y + l.top + l.height > clip.y - 8.0 && o.y + l.top < clip.bottom() + 8.0)
+        };
+        let shown: Vec<_> = lines.lines.iter().filter(shows).collect();
         if let Some(e) = edit.filter(|_| focused) {
             let r = e.range();
+            let r = wide(r.start)..wide(r.end);
             let c = named(s, "--info").unwrap_or(s.color).fade(0.28);
-            for (l, a, z) in lines.boxes(wide(r.start)..wide(r.end)) {
-                let line = &lines.lines[l];
-                p.fill(Rect::new(o.x + a, o.y + line.top, z - a, line.height), [0.0; 4], c);
+            for line in &shown {
+                for (a, z) in line.boxes(&r) {
+                    p.fill(Rect::new(o.x + a, o.y + line.top, z - a, line.height), [0.0; 4], c);
+                }
             }
         }
-        for line in &lines.lines {
+        for line in shown {
+            let inks: Vec<_> =
+                f.ink.iter().filter(|k| k.range.start < line.range.end && k.range.end > line.range.start).collect();
             for g in &line.glyphs {
-                let ink = f
-                    .ink
+                let ink = inks
                     .iter()
                     .find(|k| (g.range.start as usize) >= k.range.start && (g.range.end as usize) <= k.range.end);
                 let color = match ink.map(|k| k.class) {
@@ -309,11 +320,8 @@ impl<S> Ui<S> {
                 }
                 p.glyph(g, o.x, o.y + line.baseline, color);
             }
-            for k in f.ink.iter().filter(|k| matches!(k.class, "strike" | "wrong")) {
-                for (l, a, z) in lines.boxes(k.range.clone()) {
-                    if !std::ptr::eq(&lines.lines[l], line) {
-                        continue;
-                    }
+            for k in inks.iter().filter(|k| matches!(k.class, "strike" | "wrong")) {
+                for (a, z) in line.boxes(&k.range) {
                     if k.class == "wrong" {
                         // A wavy line under a word that may be misspelled.
                         let c = named(s, "--bad").unwrap_or(s.color);

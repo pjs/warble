@@ -1005,6 +1005,45 @@ mod tests {
     }
 
     #[test]
+    fn no_two_pictures_have_the_same_time() {
+        /// An encoder that is held up now and then for almost as long as two pictures take.
+        struct Held(u64);
+        impl Encode for Held {
+            fn codec(&self) -> u8 {
+                H264
+            }
+            fn encode(&mut self, _: &Picture, _: bool, at: u32) -> Res<Option<Made>> {
+                self.0 += 1;
+                if self.0.is_multiple_of(3) {
+                    std::thread::sleep(Duration::from_micros(31_000 + self.0 * 97 % 2_500));
+                }
+                Ok(Some((true, at.to_be_bytes().to_vec())))
+            }
+            fn finish(&mut self) -> Res<()> {
+                Ok(())
+            }
+            fn rate(&mut self, _: u32) {}
+            fn name(&self) -> &'static str {
+                "One that is held up"
+            }
+        }
+        let card = Maker { best: |_| H264, encoder: |_, _, _| Ok(Box::new(Held(0))) };
+        let line = Arc::new(Pretend::default());
+        let slot = Arc::new(Slot::default());
+        let (tx, _rx) = channel();
+        let _share = Share::with(slot.clone(), true, Quality::Auto, line.clone(), tx, card).unwrap();
+        line.watched.lock().unwrap()[0] = Asked { on: true, key: true, ..Asked::default() };
+        for t in 0..200 {
+            slot.put(|s| *s = drawn(320, 180, t));
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let sent = std::mem::take(&mut *line.sent.lock().unwrap());
+        assert!(sent.len() > 40, "{}", sent.len());
+        let wrong: Vec<_> = sent.windows(2).map(|p| (p[0].at, p[1].at)).filter(|(a, b)| a >= b).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
     fn it_stays_below_its_rate_when_the_lines_need_that() {
         static RATE: AtomicU32 = AtomicU32::new(0);
         struct Told;

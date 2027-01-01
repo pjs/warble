@@ -245,7 +245,7 @@ struct BotAsks {
 }
 
 #[derive(Serialize, Deserialize)]
-struct BotGets {
+pub struct BotGets {
     name: String,
     owner: Person,
     card: Signed<BotCard>,
@@ -868,6 +868,7 @@ impl Node {
             return Ok(());
         }
         self.stop_joining();
+        hold_invite(&self.store, None)?;
         self.store.set("joining", &link.write())?;
         self.store.set("joining since", &clock())?;
         self.store.set("joining as", &name.map(|n| clean(&n, 32)).filter(|n| !n.is_empty()))?;
@@ -953,7 +954,8 @@ impl Node {
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
-        self.tell(Event::Joining(Joining::Looking { name: link.name.clone(), asked: self.doors.waits }));
+        let looking = Joining::Looking { room: link.room, name: link.name.clone(), asked: self.doors.waits };
+        self.tell(Event::Joining(looking));
         let task = tokio::spawn(async move {
             let me = tokio::task::id();
             let mut wait = 3.0f32;
@@ -2109,11 +2111,9 @@ async fn go_in(
     };
     let (secret, room, exporter) = (l.secret, l.room, t.exporter);
     let asks = jobs.ask(move |n| {
-        // It is the same request as before a restart, so that nobody has to say no to it twice. Whoever left takes no
-        // request for a new one that is older than that, also if the clock was put right since.
         let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
         let left = n.left_at(&room);
-        let made = if not { clock().max(since) } else { since.max(left + 1) };
+        let made = asked_at(since, left, not.then(clock));
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
         let asks = Asks {
             joining: Box::new(Newcomer {
@@ -2288,6 +2288,15 @@ async fn come_back(
 
 // ---- before anyone is signed in ----
 
+/// Keeps the invite of someone who isn't signed in yet, or hasn't said yet whether they want to come in.
+pub fn hold_invite(store: &Store, link: Option<String>) -> Res {
+    match link.filter(|l| l.len() < 10_000) {
+        Some(l) => store.set("invited", &l)?,
+        None => store.unset("invited")?,
+    }
+    Ok(())
+}
+
 /// Waits until there is someone: a new person, one who comes back, a second device, or a bot. Gives whether to go on.
 pub async fn hall(
     c: &Config,
@@ -2297,10 +2306,6 @@ pub async fn hall(
 ) -> bool {
     let _ = out.send(Event::Fresh);
     let mut linking: Option<tokio::task::JoinHandle<Res<Found>>> = None;
-    if let Ok(Some(code)) = store.get::<String>("become") {
-        let _ = store.unset("become");
-        linking = Some(tokio::spawn(run_bot(c.machine.clone(), c.outside, code, out.clone())));
-    }
     loop {
         let cmd = tokio::select! {
             r = async { linking.as_mut().expect("checked below").await }, if linking.is_some() => {
@@ -2357,6 +2362,7 @@ pub async fn hall(
                 }
                 Ok(false)
             }
+            Some(Cmd::HoldInvite(link)) => hold_invite(store, link).map(|()| false),
             Some(_) => Ok(false),
         };
         match r {
@@ -2395,13 +2401,14 @@ pub fn settle_in(store: &Store, person: Person, s: &Secrets, copy: Vec<u8>) -> R
 }
 
 /// What came of a code.
-enum Found {
+#[derive(Serialize, Deserialize)]
+pub enum Found {
     Device(Box<Account>, Box<Secrets>, Welcome),
     Bot(Box<Account>, Box<Secrets>, Box<BotGets>),
 }
 
 impl Found {
-    fn settle(self, store: &Store) -> Res {
+    pub fn settle(self, store: &Store) -> Res {
         match self {
             Self::Device(mut a, s, w) => {
                 let me = a.me()?;
@@ -2481,7 +2488,7 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
     Ok(Found::Device(Box::new(a), Box::new(b.secrets), b.own))
 }
 
-async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
+pub async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::UnboundedSender<Event>) -> Res<Found> {
     let secret = LinkSecret::from_code(&code)?;
     let mut t = meet_at(&secret, outside, Duration::from_millis(CODE as u64)).await?;
     let (_, key) = pair_up(&mut t, secret.key()).await?;
@@ -2505,6 +2512,13 @@ async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::Unbo
     Ok(Found::Bot(Box::new(a), Box::new(secrets), Box::new(g)))
 }
 
+/// When a request for a room was made, which began at `since`. It stays the same after a restart, so that nobody has to say no
+/// to it twice. Whoever left at `left` takes no request for a new one that is as old as that, also if the clock was put right
+/// since. Taking it back happens `now`, and that is just as much newer than the leaving.
+fn asked_at(since: i64, left: i64, now: Option<i64>) -> i64 {
+    since.max(left + 1).max(now.unwrap_or(i64::MIN))
+}
+
 #[cfg(test)]
 mod old;
 
@@ -2513,6 +2527,15 @@ mod tests {
     use warble_crypto::hybrid::Key;
 
     use super::*;
+
+    #[test]
+    fn a_request_is_newer_than_the_leaving() {
+        assert_eq!(asked_at(100, 0, None), 100);
+        assert_eq!(asked_at(100, 200, None), 201);
+        assert_eq!(asked_at(100, 200, Some(300)), 300);
+        // The clock was ahead when this device left, and is right now.
+        assert_eq!(asked_at(100, 9000, Some(300)), 9001);
+    }
 
     struct Someone {
         person: Person,

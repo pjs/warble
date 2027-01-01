@@ -1,0 +1,87 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) The Warble Contributors
+
+# Starts Warble out of its AppImage. If the system lacks a library or is too old, Warble can't say anything itself, and
+# whoever opened it with the mouse would see nothing at all. So this looks first, which takes a few thousandths of a second.
+warble=$(dirname "$(readlink -f "$0")")/usr/bin/warble
+
+# The system lists what it would load, and doesn't start anything.
+list=$(LC_ALL=C LD_TRACE_LOADED_OBJECTS=1 "$warble" 2>&1)
+lacks=
+case $list in
+*"not found"*) lacks=$(echo "$list" | sed -n 's/^[[:space:]]*\([^ ]*\) => not found.*/\1/p') ;;
+esac
+
+# This one is only looked for once there is a window, and without Wayland.
+late=libxkbcommon-x11.so.0
+if [ -n "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ] && [ ! -e "/usr/lib/x86_64-linux-gnu/$late" ] &&
+    [ ! -e "/usr/lib64/$late" ] && [ ! -e "/usr/lib/$late" ]; then
+    # Some systems keep their libraries elsewhere. Where nothing can be said for sure, Warble simply starts.
+    all=$(PATH=$PATH:/usr/sbin:/sbin ldconfig -p 2>/dev/null) && case $all in
+    *"$late"*) ;;
+    *) lacks="$lacks $late" ;;
+    esac
+fi
+case $list$lacks in
+*"not found"* | *"$late"*) ;;
+*) exec "$warble" "$@" ;;
+esac
+
+# The package that has it, for the systems that most people have: Debian, Fedora, Arch and openSUSE.
+# shellcheck disable=SC1091
+system=$(. /etc/os-release 2>/dev/null && echo " $ID $ID_LIKE ")
+package() {
+    case $1 in
+    libasound.so.2) set -- "$1" libasound2t64 alsa-lib alsa-lib libasound2 ;;
+    libdbus-1.so.3) set -- "$1" libdbus-1-3 dbus-libs dbus libdbus-1-3 ;;
+    libpipewire-0.3.so.0) set -- "$1" libpipewire-0.3-0t64 pipewire-libs libpipewire libpipewire-0_3-0 ;;
+    libstdc++.so.6) set -- "$1" libstdc++6 libstdc++ libstdc++ libstdc++6 ;;
+    libudev.so.1) set -- "$1" libudev1 systemd-libs systemd-libs libudev1 ;;
+    libxkbcommon-x11.so.0) set -- "$1" libxkbcommon-x11-0 libxkbcommon-x11 libxkbcommon-x11 libxkbcommon-x11-0 ;;
+    *) set -- "$1" "$1" "$1" "$1" "$1" ;;
+    esac
+    case $system in
+    *" debian "* | *" ubuntu "*) echo "$2" ;;
+    *" fedora "* | *" rhel "*) echo "$3" ;;
+    *" arch "*) echo "$4" ;;
+    *" suse "* | *" opensuse "*) echo "$5" ;;
+    *) echo "$1" ;;
+    esac
+}
+
+# The oldest glibc that it runs with is the one of Ubuntu 23.10.
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null)
+glibc=${glibc#glibc 2.}
+case $glibc in *[!0-9]* | "") glibc=38 ;; esac
+case $list in *GLIBC_* | *GLIBCXX_*) glibc=0 ;; esac
+
+names=
+several=
+for l in $lacks; do
+    [ -n "$names" ] && several=1
+    names="${names:+$names, }$(package "$l")"
+done
+if [ "$glibc" -lt 38 ]; then
+    text="This Linux is too old for Warble. It needs Ubuntu 24.04, Debian 13 or another system as new as those."
+elif [ -n "$several" ]; then
+    text="Warble can’t start because this computer lacks these packages: $names. Install them, then open Warble again."
+elif [ -n "$names" ]; then
+    text="Warble can’t start because this computer lacks the package $names. Install it, then open Warble again."
+else
+    exec "$warble" "$@"
+fi
+echo "$text" >&2
+
+has() { command -v "$1" >/dev/null 2>&1; }
+# Some of them can't show this sign without knowing how the text is written.
+plain=$(printf '%s' "$text" | sed "s/’/'/g")
+[ "$(locale charmap 2>/dev/null)" = UTF-8 ] || text=$plain
+# One that was closed without its button answers with 1. Any other number means that it couldn't show this, and then the
+# next one gets a try.
+{ has zenity && { zenity --error --title=Warble --width=400 --text="$text" || [ $? = 1 ]; }; } && exit 127
+{ has kdialog && { kdialog --title Warble --error "$text" || [ $? = 1 ]; }; } && exit 127
+{ has xmessage && { xmessage -center -title Warble -buttons OK:0 "$(printf '%s\n' "$plain" | fold -s -w 60)" ||
+    [ $? = 1 ]; }; } && exit 127
+has notify-send && notify-send --app-name=Warble --urgency=critical Warble "$text"
+exit 127

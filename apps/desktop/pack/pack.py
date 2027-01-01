@@ -7,8 +7,6 @@
 `app` makes the installer and what updates need. It takes `vpk`, which is `dotnet tool install -g vpk --version 1.2.161`,
 and on Linux also `mksquashfs` and `dpkg-dev`. `headless` makes Warble without a window for a Linux server.
 
-The full package of the version before can be in the folder already. Then `zstd` finds what changed since, and an update
-only has to load that.
 WARBLE_CHANNEL=dev and WARBLE_VERSION=0.2.0-dev.7 make a nightly build. Without WARBLE_FROM=github, the app doesn't
 update itself.
 """
@@ -36,6 +34,10 @@ if DEV and "WARBLE_COMMIT" not in os.environ:
     commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if commit.returncode == 0:
         os.environ["WARBLE_COMMIT"] = commit.stdout.strip()
+if "SOURCE_DATE_EPOCH" not in os.environ:
+    # Some libraries and packages have a time in them. It is the one of the last change to the code.
+    at = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT, capture_output=True, text=True)
+    os.environ["SOURCE_DATE_EPOCH"] = at.stdout.strip() or "0"
 ID = "io.github.pjs.warble" + (".dev" if DEV else "")
 TITLE = "Warble Dev" if DEV else "Warble"
 # The name of its links, its icons and its command.
@@ -64,11 +66,25 @@ def again(times, *command):
 def cargo(target, *what, static=False):
     """Builds something and says where it is. Without a target, that is where every other build is too."""
     env = dict(os.environ)
+    to = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).absolute()
+    flags = env.get("RUSTFLAGS", "").split()
     if static:
         # So that it needs nothing that has to be installed first.
-        env["RUSTFLAGS"] = "-C target-feature=+crt-static"
-    run("cargo", "build", "--release", "--locked", *(["--target", target] if target else []), *what, cwd=ROOT, env=env)
-    return Path(env.get("CARGO_TARGET_DIR", ROOT / "target"), target or "", "release")
+        flags += ["-C", "target-feature=+crt-static"]
+    # The same code makes the same program in any folder and at any time, so anyone can compare theirs with a download.
+    home = Path(env.get("CARGO_HOME", Path.home() / ".cargo")).absolute()
+    flags += [f"--remap-path-prefix={old}={new}" for old, new in [(ROOT, "/warble"), (to, "/target"), (home, "/cargo")]]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    with tempfile.TemporaryDirectory() as aside:
+        if os.name == "posix":
+            # Opus is in C and writes the names of its files into the program. OpenSSL does that with every option that it
+            # is built with, so this one is only for what CMake builds.
+            also = Path(aside, "also")
+            also.write_text(f'#!/bin/sh\nexec "$@" "-ffile-prefix-map={home}=/cargo"\n')
+            also.chmod(0o755)
+            env["CMAKE_C_COMPILER_LAUNCHER"] = str(also)
+        run("cargo", "build", "--release", "--locked", *(["--target", target] if target else []), *what, cwd=ROOT, env=env)
+    return Path(to, target or "", "release")
 
 
 def starts(program):
@@ -88,11 +104,12 @@ def vpk(system, folder, out, channel, *more):
     out.mkdir(parents=True, exist_ok=True)
     run("vpk", f"[{system}]", "pack", "--yes", "--skip-updates", "--packId", ID, "--packVersion", VERSION, "--packDir",
         folder, "--packTitle", TITLE, "--packAuthors", "The Warble Contributors", "--channel", channel,
-        "--outputDir", out, *more)
+        # What Velopack makes of the version before and the changes isn't the file that is signed, so nobody could use it.
+        "--delta", "None", "--outputDir", out, *more)
     # They are for other ways of updating.
     for name in [f"assets.{channel}.json", f"RELEASES-{channel}"]:
         (out / name).unlink(missing_ok=True)
-    # The version before was only there to compare with. It has a release of its own.
+    # Only this version is wanted, if there is another one in the folder.
     feed = out / f"releases.{channel}.json"
     assets = json.loads(feed.read_text(encoding="utf-8"))["Assets"]
     for a in assets:
@@ -117,6 +134,7 @@ def windows(work, out):
     starts(folder / "warble.com")
     built = cargo(target, "-p", "warble-keys", "--no-default-features", static=True)
     shutil.copy(built / "warble-keys.exe", folder)
+    run(sys.executable, HERE / "exe.py", *sorted(folder.glob("*.exe")), folder / "warble.com")
     icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
     # 22000 is the first Windows 11. The installer says so on an older one. Warble is made for 25H2 and later, but
     # nothing in it needs that, so it doesn't stop on 24H2.
@@ -207,10 +225,11 @@ def linux(work, out):
     shutil.copy(largest, folder / ".DirIcon")
     (folder / f"{ID}.desktop").write_text(desktop_file("warble"))
     start = folder / "AppRun"
-    start.write_text('#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/warble" "$@"\n')
+    shutil.copy(Path(__file__).with_name("AppRun"), start)
     start.chmod(0o755)
     vpk("linux", folder, out, "linux-x64", "--mainExe", "warble", "--icon", largest)
-    (out / f"{ID}-linux-x64.AppImage").replace(out / f"{FILE}-linux-x86_64.AppImage")
+    # An update replaces the file and leaves its name as it is, so the name has no version.
+    (out / f"{ID}-linux-x64.AppImage").replace(out / f"{TITLE.replace(' ', '-')}-linux-x86_64.AppImage")
     # The nightly build is only offered as an AppImage, because a `.deb` can't update itself.
     if not DEV:
         deb(work / "deb", out, program, folder / f"usr/share/doc/{SHORT}")
@@ -261,7 +280,8 @@ def headless(work, out):
     shutil.copy(program, work / name)
     starts(work / name / "warble-headless")
     out.mkdir(parents=True, exist_ok=True)
-    run("tar", "--owner=0", "--group=0", "--sort=name", "-czf", out / f"{name}.tar.gz", "-C", work, name)
+    same = ["--owner=0", "--group=0", "--mode=u=rwX,go=rX", "--sort=name", "--mtime", "@" + os.environ["SOURCE_DATE_EPOCH"]]
+    run("tar", *same, "-czf", out / f"{name}.tar.gz", "-C", work, name)
 
 
 def main():

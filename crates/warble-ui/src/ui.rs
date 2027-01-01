@@ -5,7 +5,7 @@
 //! typing, and hands out shapes to draw.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::css::Sheet;
@@ -79,6 +79,8 @@ pub struct Ui<S> {
     pub pointer: Option<Point>,
     pub mods: Mods,
     pressed: Option<Pressed>,
+    /// What took the last click.
+    clicked: Option<u64>,
     pub asks: Vec<Ask>,
     pub cursor: Cursor,
     /// The state changed, so the screen has to be described again.
@@ -88,6 +90,8 @@ pub struct Ui<S> {
     pick: Option<(Spot, Spot)>,
     over: Option<u64>,
     rest: Option<(u64, f64)>,
+    /// What was clicked. It says nothing more about itself until the pointer has left it.
+    told: Option<u64>,
     pub tip: Option<u64>,
     /// The window it is in.
     pub name: Rc<str>,
@@ -131,6 +135,7 @@ impl<S> Ui<S> {
             pointer: None,
             mods: Mods::default(),
             pressed: None,
+            clicked: None,
             asks: Vec::new(),
             cursor: Cursor::Default,
             stale: true,
@@ -138,6 +143,7 @@ impl<S> Ui<S> {
             pick: None,
             over: None,
             rest: None,
+            told: None,
             tip: None,
             name: "main".into(),
             weak: false,
@@ -368,7 +374,30 @@ impl<S> Ui<S> {
         for (i, scroll) in &moved {
             self.tell(*i, On::End, Cx { scroll: *scroll, ..self.cx(now) }, state);
         }
-        !(changed.is_empty() && moved.is_empty())
+        let mut gone = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.handler(On::Above).is_some()) {
+            let Some(above) = self.list_of(n).map(|l| n.rect.bottom() <= l.rect.y) else { continue };
+            if self.tree.keep.entry(n.id).or_default().above.replace(above) != Some(above) {
+                gone.push((i, above));
+            }
+        }
+        for (i, above) in &gone {
+            self.tell(*i, On::Above, Cx { value: f32::from(u8::from(*above)), ..self.cx(now) }, state);
+        }
+        !(changed.is_empty() && moved.is_empty() && gone.is_empty())
+    }
+
+    /// The list that an element scrolls with.
+    fn list_of(&self, n: &Node<S>) -> Option<&Node<S>> {
+        let mut at = n.parent;
+        while at != NONE {
+            let up = &self.tree.nodes[at as usize];
+            if up.style.scrolls() {
+                return Some(up);
+            }
+            at = up.parent;
+        }
+        None
     }
 
     /// How far a list is from its start and from its end, or will be once it stops moving.
@@ -464,6 +493,12 @@ impl<S> Ui<S> {
         let x = if n.style.overflow[0] == Overflow::Scroll { (n.reach.0 - n.rect.w).max(0.0) } else { 0.0 };
         let y = if n.style.overflow[1] == Overflow::Scroll { (n.reach.1 - n.rect.h).max(0.0) } else { 0.0 };
         (x, y)
+    }
+
+    /// How much of an element is out of view, above and below.
+    pub(crate) fn beyond(&self, n: &Node<S>) -> (f32, f32) {
+        let above = self.tree.keep.get(&n.id).map_or(0.0, |k| k.scroll.1);
+        (above, (Self::room(n).1 - above).max(0.0))
     }
 
     /// How far the text of a field can scroll inside it.
@@ -596,7 +631,7 @@ impl<S> Ui<S> {
             Anchor::Beside { of, gap, middle } => {
                 let right = of.right() + gap;
                 let x = if right + w > sw - 8.0 { of.x - gap - w } else { right };
-                let y = if middle { of.center().y - h / 2.0 } else { of.y - 5.0 };
+                let y = if middle { of.center().y - h / 2.0 } else { of.y };
                 Point::new(x.max(6.0).round(), keep_in(y, h, sh, 6.0).round())
             }
             Anchor::Tip { of } => {
@@ -767,13 +802,15 @@ impl<S> Ui<S> {
             let n = &self.tree.nodes[at as usize];
             if n.style.scrolls() {
                 let (id, view, room) = (n.id, n.rect, Self::room(n).1);
+                // What fades out near an edge can't be read there.
+                let (top, bottom) = (view.y + n.style.fade.top, view.bottom() - n.style.fade.bottom);
                 if let Some(k) = self.tree.keep.get_mut(&id) {
                     let by = if middle {
                         r.center().y - view.center().y
-                    } else if r.y < view.y + (gap - 6.0) {
-                        r.y - view.y - gap
-                    } else if r.bottom() > view.bottom() - (gap - 6.0) {
-                        r.bottom() - view.bottom() + gap
+                    } else if r.y < top + (gap - 6.0) {
+                        r.y - top - gap
+                    } else if r.bottom() > bottom - (gap - 6.0) {
+                        r.bottom() - bottom + gap
                     } else {
                         0.0
                     };
@@ -952,17 +989,20 @@ impl<S> Ui<S> {
         });
     }
 
+    /// What the pointer is on that has something to say about itself.
+    fn hinting(&self) -> Option<u64> {
+        let tip = |i: usize| self.tree.nodes[i].attr("data-tip").is_some_and(|t| !t.is_empty());
+        self.hover.iter().find(|id| self.tree.index(**id).is_some_and(tip)).copied()
+    }
+
     fn watch_tip(&mut self, now: f64) {
-        let on = self
-            .hover
-            .iter()
-            .filter(|_| self.pressed.is_none())
-            .find(|id| {
-                self.tree
-                    .index(**id)
-                    .is_some_and(|i| self.tree.nodes[i].attr("data-tip").is_some_and(|t| !t.is_empty()))
-            })
-            .copied();
+        let on = self.hinting().filter(|_| self.pressed.is_none());
+        if on.is_some() && on == self.told {
+            return;
+        }
+        if self.pressed.is_none() {
+            self.told = None;
+        }
         match (on, self.rest) {
             (Some(id), Some((r, since))) if r == id => {
                 if now - since >= 0.38 && self.tip != Some(id) {
@@ -1095,6 +1135,18 @@ impl<S> Ui<S> {
             Ask::ScrollTo(id) => {
                 self.scroll_to(&id, true);
             }
+            Ask::Stay(id) => {
+                let mut at = self.by_name(&id).map_or(NONE, |i| self.tree.nodes[i].parent);
+                while at != NONE {
+                    let n = &self.tree.nodes[at as usize];
+                    if n.stick
+                        && let Some(k) = self.tree.keep.get_mut(&n.id)
+                    {
+                        k.at_end = false;
+                    }
+                    at = n.parent;
+                }
+            }
             Ask::Show(id) => {
                 self.scroll_to(&id, false);
             }
@@ -1223,6 +1275,7 @@ impl<S> Ui<S> {
         let Some(p) = self.pointer else { return };
         self.stale |= self.tip.take().is_some();
         self.rest = None;
+        self.told = self.hinting();
         let hit = self.at(p);
         let path = self.path(hit);
         let had_pick = self.pick.take().is_some();
@@ -1240,6 +1293,12 @@ impl<S> Ui<S> {
             carrying: false,
         };
         self.dirty = true;
+        // Many people click everything twice. The second click isn't for what only came with the first one, such as a dialog
+        // that a click beside it closes again.
+        if clicks > 1 && self.clicked.is_some_and(|c| !d.path.contains(&c)) {
+            return;
+        }
+        self.clicked = None;
         let Some(hit) = hit else { return };
         if button == Button::Left
             && let Some(bar) = self.bar_at(p)
@@ -1339,7 +1398,7 @@ impl<S> Ui<S> {
         let Some(both) = here.iter().find(|i| d.path.contains(i)).and_then(|id| self.tree.index(*id)) else { return };
         match button {
             Button::Left => {
-                self.tell(both, On::Click, Cx { clicks: d.clicks, ..self.cx(now) }, state);
+                self.clicked = self.tell(both, On::Click, Cx { clicks: d.clicks, ..self.cx(now) }, state);
             }
             Button::Right => {
                 self.tell(both, On::Menu, self.cx(now), state);
@@ -1956,8 +2015,10 @@ impl<S> Ui<S> {
     fn tab(&mut self, back: bool, state: &mut S, now: f64) {
         let nodes = &self.tree.nodes;
         let trap = nodes.iter().rposition(|n| n.seen && matches!(n.attr("role"), Some("dialog" | "menu")));
+        // What fills the window hides everything before it, but not what opens over it.
+        let cover = nodes.iter().rposition(|n| n.seen && n.attr("data-cover").is_some());
         let within = |i: usize| {
-            let Some(t) = trap else { return true };
+            let Some(t) = trap else { return cover.is_none_or(|c| i > c) };
             let mut at = i as u32;
             while at != NONE {
                 if at as usize == t {
@@ -1977,12 +2038,17 @@ impl<S> Ui<S> {
             let stop = here.filter(|h| all.contains(h)).or(all.first().copied());
             skip.extend(all.into_iter().filter(|n| Some(*n) != stop));
         }
+        // Whatever is in another entry is left out as well. The arrow keys lead there.
+        let mut last = HashMap::new();
+        for i in (0..nodes.len()).filter(|i| nodes[*i].seen && nodes[*i].attr("data-roam").is_some()) {
+            last.insert(nodes[i].parent, i);
+        }
         let stops = |i: usize| {
-            !skip.contains(&i) && nodes[i].attr("data-roam").is_none()
-                || match mine.filter(|m| nodes[*m].parent == nodes[i].parent) {
-                    Some(m) => m == i,
-                    None => self.roams(i).last() == Some(&i),
-                }
+            !skip.contains(&i)
+                && self.roamed(i).is_none_or(|e| {
+                    let list = nodes[e].parent;
+                    mine.filter(|m| nodes[*m].parent == list).or(last.get(&list).copied()) == Some(e)
+                })
         };
         let all: Vec<usize> = (0..nodes.len())
             .filter(|i| {

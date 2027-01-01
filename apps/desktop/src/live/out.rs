@@ -4,6 +4,7 @@
 //! What the screens ask for, handed on to the core or the system.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use warble_core::api::{self, Attach, Have, Opens, Pick, Put, Tell};
@@ -16,12 +17,15 @@ use zeroize::Zeroizing;
 
 use super::ids::hex;
 use super::pictures::{Key, Pictures, Plain, Size};
-use super::{Join, Live, forget_pasted, pasted_dir};
-use crate::app::{App, Choose};
+use super::{Join, Live, forget_pasted, pasted_file};
+use crate::app::{App, Choose, act};
 use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
 use crate::dialog::Dlg;
 use crate::model::{Filled, Id, Notify, Pending, Portrait, Role, Unsent};
+use crate::os::update::Stop;
 use crate::os::{self, Chosen, Want};
+use crate::view::chat::has_picture;
+use crate::view::settings::LATEST;
 use crate::{t, when};
 
 /// What happens to a file once it is here.
@@ -33,6 +37,9 @@ pub enum Then {
     Play(Id, usize),
 }
 
+/// This many files go into a message box at once, at most, and this many of them are looked at before they show up there.
+const FILES: usize = 500;
+const SOME: usize = 20;
 /// How many pixels a side of a face, an icon or an emoji has.
 const FACE: u32 = 256;
 
@@ -58,10 +65,22 @@ fn kind(w: What) -> FileKind {
     }
 }
 
-/// Whether a file is a picture or a video, going by its name.
-fn looks(name: &str) -> bool {
-    let end = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase());
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "webm", "mov", "mkv"].contains(&&*end)
+/// The place of a file in the message box, until it is known what is in it.
+fn place(path: &Path) -> Pending {
+    Pending { name: name_of(path), path: path.to_owned(), opening: true, ..Pending::default() }
+}
+
+fn in_box(a: &App, chat: &Id, file: &Path) -> bool {
+    a.chat(chat).is_some_and(|c| c.files.iter().any(|f| f.path == file))
+}
+
+/// A message that waits for its files.
+pub struct Held {
+    chat: Id,
+    text: String,
+    re: Option<warble_crypto::Hash>,
+    files: Vec<PathBuf>,
+    was: Unsent,
 }
 
 /// The small picture that goes along with a clip.
@@ -128,19 +147,25 @@ impl Live {
             Cmd::Restart => {
                 let place = a.voice.as_ref().map(|v| (v.room.to_string(), v.side.to_string(), a.clock));
                 let args = if a.hidden { vec!["--quiet".into()] } else { vec![] };
-                if self.system.install(args) {
+                if let Err(why) = self.system.install(args) {
+                    let t = a.toast(crate::view::settings::no_update(why, t!("The update couldn’t be installed")));
+                    (t.icon, t.bad) = (Some("circle-alert"), true);
+                    if why == Stop::Shut {
+                        t.button = Some((t!("Download it"), act(|a, c| a.browse(c, LATEST))));
+                    }
+                } else {
                     self.kept.rejoin = place;
                     a.leave();
                     a.quit = true;
-                } else {
-                    let t = a.toast(t!("The update couldn’t be installed"));
-                    (t.icon, t.bad) = (Some("circle-alert"), true);
                 }
             }
             Cmd::CheckUpdates => self.system.check_updates(),
             Cmd::FixClock => self.send(Do::TrustFriends(true)),
             Cmd::OpenSystemSettings(which) => os::open_settings(which),
+            // One that is still being written is deleted as soon as it is there.
+            Cmd::Unattach(p) if self.writing.contains(&p) => {}
             Cmd::Unattach(p) => forget_pasted(&self.dir, &p),
+            Cmd::AttachText(chat, t) => self.add_text(a, chat, t),
             Cmd::AddWord(w) => self.add_word(w),
             Cmd::InstallTalkHelper => self.system.install_helper(),
             Cmd::RemoveTalkHelper => self.system.remove_helper(),
@@ -226,6 +251,7 @@ impl Live {
                 self.reading.clone_from(&l);
                 self.send(Do::ReadInvite(l));
             }
+            Cmd::HoldInvite(l) => self.send(Do::HoldInvite(l)),
             Cmd::Join { link, name, face } => {
                 let other = name != a.name(crate::model::ME);
                 let info = self.join.take().filter(|j| j.link == link).and_then(|j| j.info);
@@ -501,7 +527,6 @@ impl Live {
                 os::open_folder(&one.unwrap_or(dir));
             }
             // The code it takes is what signs this person out, so that nothing is lost before there is one.
-            Cmd::BecomeBot => {}
             Cmd::RunBot(code) => self.send(Do::RunBot(code)),
             Cmd::StopBeingBot => self.send(Do::Bots(bots::Do::Quit)),
         }
@@ -539,6 +564,9 @@ impl Live {
                 self.send(Do::Knock { link, text });
             }
             return;
+        }
+        if files.iter().any(|f| self.writing.contains(f)) || self.held.iter().any(|h| h.chat == *chat) {
+            return self.held.push(Held { chat: chat.clone(), text, re, files, was });
         }
         let Some(h) = self.ids.hash(chat) else { return };
         self.said.drafts.insert(chat.clone(), (String::new(), None));
@@ -581,78 +609,160 @@ impl Live {
         })
     }
 
-    /// Puts files into the message box, with a small picture of those that have one.
-    pub fn add_files(&mut self, files: Vec<PathBuf>) {
-        let opener = self.pictures.opener.clone();
-        let folders = files.iter().any(|f| f.is_dir());
+    /// Puts files into the message box. They have their places there at once, so that nothing stays behind when someone
+    /// sends right away, and show their small pictures as soon as those are there.
+    pub fn add_files(&mut self, a: &mut App, mut files: Vec<PathBuf>) {
+        if files.iter().any(|f| f.is_dir()) {
+            a.toast(t!("Folders can’t be sent, only files"));
+        }
+        files.retain(|f| f.is_file());
+        if files.len() > FILES {
+            a.toast(t!("Only the first {n} files were added", n = FILES));
+            files.truncate(FILES);
+        }
+        a.asks.push(Ask::Focus("composer".into(), false));
+        let to = a.cur.clone();
+        a.attach(&to, files.iter().map(|f| place(f)).collect());
+        self.open_files(a, files, &to);
+    }
+
+    /// Opening many pictures takes a while, so they show up a few at a time.
+    fn open_files(&mut self, a: &App, mut files: Vec<PathBuf>, to: &Id) {
+        // Whatever was sent or taken out meanwhile needs no small picture any more.
+        files.retain(|f| in_box(a, to, f));
+        if files.is_empty() {
+            return;
+        }
+        let edge = if files.len() > 50 { 250 } else { 480 };
+        let rest = files.split_off(files.len().min(SOME));
+        let (opener, to) = (self.pictures.opener.clone(), to.clone());
         self.away(
             move || {
                 let mut out = vec![];
-                for path in files.into_iter().filter(|f| f.is_file()).take(50) {
+                for path in files {
                     let size = path.metadata().map_or(0, |m| m.len());
                     let k = Pictures::probe(&opener, &path).map(kind);
                     let picture = match k.as_ref().unwrap_or(&FileKind::Other) {
                         FileKind::Picture { .. } => {
                             let f = Plain::open(&path).ok();
-                            f.and_then(|f| opener.look(&f, (480, 480), true).ok()).and_then(super::pictures::shown)
+                            f.and_then(|f| opener.look(&f, (edge, edge), true).ok()).and_then(super::pictures::shown)
                         }
                         FileKind::Clip { still, .. } => {
-                            opener.look(still, (480, 480), false).ok().and_then(super::pictures::shown)
+                            opener.look(still, (edge, edge), false).ok().and_then(super::pictures::shown)
                         }
                         _ => None,
                     };
-                    out.push((Pending { name: name_of(&path), size, path, picture }, k));
+                    out.push((Pending { size, picture, opening: false, ..place(&path) }, k));
                 }
                 out
             },
             move |l, a, files| {
-                let mut all = vec![];
                 let mut plain = false;
-                if folders {
-                    a.toast(t!("Folders can’t be sent, only files"));
-                }
                 for (p, k) in files {
-                    match k {
-                        Some(k) => _ = l.probed.insert(p.path.clone(), k),
-                        // It is looked at again when it is sent.
-                        None => plain |= looks(&p.name),
+                    if !in_box(a, &to, &p.path) {
+                        continue;
                     }
-                    all.push(p);
+                    a.chat_mut(&to).opened(&p);
+                    match k {
+                        Some(k) => _ = l.probed.insert(p.path, k),
+                        // It is looked at again when it is sent.
+                        None => plain |= has_picture(&p.name),
+                    }
                 }
-                if plain {
-                    a.toast(t!("Pictures and videos can’t be opened right now, so they may go out as plain files"));
+                let sorry = t!("Pictures and videos can’t be opened right now, so they may go out as plain files");
+                if plain && a.toasts.iter().all(|t| t.text != sorry) {
+                    a.toast(sorry);
                 }
-                a.attach(all);
-                a.asks.push(Ask::Focus("composer".into(), false));
+                l.open_files(a, rest, &to);
             },
         );
     }
 
-    /// A picture that was pasted becomes a file first.
-    pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
-        let dir = pasted_dir(&self.dir);
+    /// Writes something that was pasted into a file. A message that is sent before it is there waits for it.
+    fn make(
+        &mut self,
+        a: &mut App,
+        chat: Id,
+        name: &str,
+        write: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        failed: impl FnOnce(&mut App, &Id) + Send + 'static,
+    ) {
+        let path = pasted_file(&self.dir, name);
+        a.attach(&chat, vec![place(&path)]);
+        self.writing.insert(path.clone());
+        let file = path.clone();
         self.away(
             move || {
-                let img = image::RgbaImage::from_raw(width, height, rgba)?;
-                // A name with the time in it would tell the others in which part of the world this is.
-                let dir = dir.join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random())));
-                std::fs::create_dir_all(&dir).ok()?;
-                let path = dir.join("picture.png");
-                img.save_with_format(&path, image::ImageFormat::Png).ok()?;
-                Some(path)
+                std::fs::create_dir_all(file.parent().unwrap_or(&file)).map_err(|e| e.to_string())?;
+                write(&file)
             },
-            |l, _, p| {
-                if let Some(p) = p {
-                    l.add_files(vec![p]);
+            move |l, a, r| {
+                l.writing.remove(&path);
+                let waits = l.held.iter().position(|h| h.files.contains(&path));
+                if let Err(e) = r {
+                    log::warn!("something that was pasted couldn't be kept as a file: {e}");
+                    if let Some(i) = waits {
+                        let h = l.held.remove(i);
+                        l.take_back(a, &h.chat, h.was);
+                    }
+                    if in_box(a, &chat, &path) {
+                        a.chat_mut(&chat).files.retain(|f| f.path != path);
+                    }
+                    forget_pasted(&l.dir, &path);
+                    failed(a, &chat);
+                } else if waits.is_none() && !in_box(a, &chat, &path) {
+                    forget_pasted(&l.dir, &path);
+                }
+                l.open_files(a, vec![path], &chat);
+                for h in std::mem::take(&mut l.held) {
+                    l.post(a, &h.chat, h.text, h.re, h.files, h.was);
                 }
             },
         );
+    }
+
+    /// Puts something that couldn't be said back into the message box.
+    pub fn take_back(&mut self, a: &mut App, chat: &Id, was: Unsent) {
+        let files = was.files.iter().filter(|f| f.opening && !self.writing.contains(&f.path));
+        let files = files.map(|f| f.path.clone()).collect();
+        a.chat_mut(chat).take_back(was);
+        self.open_files(a, files, chat);
+    }
+
+    /// A long text becomes a file, too. If that fails, it goes back into the box.
+    pub fn add_text(&mut self, a: &mut App, chat: Id, text: String) {
+        let text = Arc::new(text);
+        let back = text.clone();
+        let write = move |p: &Path| std::fs::write(p, &*text).map_err(|e| e.to_string());
+        self.make(a, chat, "message.txt", write, move |a, chat| a.chat_mut(chat).draft.push_str(&back));
+    }
+
+    /// A picture that was pasted becomes a file first.
+    pub fn add_image(&mut self, a: &mut App, width: u32, height: u32, rgba: Vec<u8>) {
+        let write = move |p: &Path| {
+            let img = image::RgbaImage::from_raw(width, height, rgba).ok_or("it isn't whole")?;
+            img.save_with_format(p, image::ImageFormat::Png).map_err(|e| e.to_string())
+        };
+        a.asks.push(Ask::Focus("composer".into(), false));
+        // A name with the time in it would tell the others in which part of the world this is.
+        self.make(a, a.cur.clone(), "picture.png", write, |a, _| {
+            a.fault(t!("That picture can’t be opened"));
+        });
     }
 
     // ---- files that are there ----
 
     fn open_or_show(&mut self, a: &mut App, chat: &Id, msg: &Id, at: usize, then: Then) {
         let Some((_, f, have)) = self.file_ref(chat, msg, at) else { return };
+        if then == Then::Show && self.saved.get(&f.id).is_some_and(|p| !p.exists()) {
+            // The button to save it is there again then.
+            self.saved.remove(&f.id);
+            self.kept.saved.remove(&super::ids::hex(&f.id).to_string());
+            self.kept.dirty = true;
+            a.fault(t!("{name} isn’t where you saved it any more. You can save it again.", name = f.name));
+            let cur = a.cur.clone();
+            return self.show_chat(a, &cur);
+        }
         if have == Have::Here || self.saved.get(&f.id).is_some_and(|p| p.exists()) {
             self.take_out(a, &f, &then, chat);
         } else {
@@ -702,7 +812,7 @@ impl Live {
                 }
                 Err(e) => {
                     log::warn!("a file can't be written: {e}");
-                    a.toast(t!("The file couldn’t be opened")).icon = Some("circle-alert");
+                    a.fault(t!("The file couldn’t be opened"));
                 }
             },
         );
@@ -733,7 +843,7 @@ impl Live {
 
     pub fn choose(&mut self, _: &mut App, what: Choose) {
         let (want, then): (Want, super::Picking) = match what {
-            Choose::Send(pictures) => (Want::Open { pictures, many: true }, Box::new(|l, _, c| l.add_files(c))),
+            Choose::Send(pictures) => (Want::Open { pictures, many: true }, Box::new(|l, a, c| l.add_files(a, c))),
             Choose::File(then) => {
                 let one = Want::Open { pictures: false, many: false };
                 (
@@ -758,7 +868,9 @@ impl Live {
                         },
                         move |l, a, r| match (r, l.framing.take()) {
                             (Some((p, path)), Some(then)) => then(a, Portrait::Own(p, path)),
-                            _ => a.toast(t!("That picture can’t be opened")).icon = Some("circle-alert"),
+                            _ => {
+                                a.fault(t!("That picture can’t be opened"));
+                            }
                         },
                     );
                 };
@@ -810,7 +922,7 @@ fn picked_backup(a: &mut App, c: Chosen) {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or_else(String::new, |d| when::short(d.as_millis() as i64));
     let Some(locked) = warble_core::asks_for_passphrase(&path) else {
-        a.toast(t!("That file is no Warble backup")).icon = Some("circle-alert");
+        a.fault(t!("That file is no Warble backup"));
         return;
     };
     if a.view == crate::app::View::Setup && !locked {

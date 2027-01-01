@@ -36,7 +36,7 @@
           <div class="buttons">
             <a class="button small quiet" data-for="windows" data-only href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-windows-x64-setup.exe" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg>Get Warble for Windows</a>
             <a class="button small quiet" data-for="macos" data-only href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-macos-arm64.dmg" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg>Get Warble for Mac</a>
-            <a class="button small quiet" data-for="linux" data-only href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-linux-x86_64.AppImage" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg>Get Warble for Linux</a>
+            <a class="button small quiet" data-for="linux" data-only href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-linux-x86_64.AppImage" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg>Get Warble for Linux</a>
             <a class="button small plain" href="./" target="_blank">Other systems</a>
           </div>
           <p class="note" data-for="windows" data-only hidden>Windows will warn you the first time. <a href="#first">Here’s why</a></p>
@@ -53,7 +53,7 @@
           <div class="buttons downloads">
             <a class="button" data-for="windows" href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-windows-x64-setup.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg><span>Windows<small>11 25H2 or later</small></span></a>
             <a class="button" data-for="macos" href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-macos-arm64.dmg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg><span>macOS<small>26 or later, M1 or newer</small></span></a>
-            <a class="button" data-for="linux" href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-linux-x86_64.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg><span>Linux<small>AppImage</small></span></a>
+            <a class="button" data-for="linux" href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-linux-x86_64.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg><span>Linux<small>AppImage</small></span></a>
           </div>
           <p class="small">For a Windows PC with an ARM chip, there is <a id="arm" href="https://github.com/pjs/warble/releases/download/v0.1.0/Warble-0.1.0-windows-arm64-setup.exe">a version of its own</a>. Warble for Linux needs an Intel or AMD processor, and on Ubuntu and Debian there is also a <a href="https://github.com/pjs/warble/releases/download/v0.1.0/warble_0.1.0_amd64.deb">.deb</a>. <a href="#first">Why your PC may warn you the first time</a></p>
           <picture>
@@ -89,7 +89,8 @@
         <p>Warble isn’t signed by Microsoft or Apple, so your system checks with you the first time you open it.</p>
         <details data-for="windows">
           <summary>Windows</summary>
-          <p>On the blue SmartScreen window, choose <b>More info</b>, then <b>Run anyway</b>. On some PCs with Windows 11, Smart App Control blocks Warble completely.</p>
+          <p>Edge may say that the file “isn’t commonly downloaded”. Choose <b>…</b> next to it, then <b>Keep</b>, and in the window that opens the small arrow beside <b>Delete</b> and <b>Keep anyway</b>.</p>
+          <p>If a blue SmartScreen window comes when you open the file, choose <b>More info</b>, then <b>Run anyway</b>. On some PCs, Smart App Control blocks Warble completely.</p>
         </details>
         <details data-for="macos">
           <summary>macOS</summary>
@@ -101,7 +102,7 @@
         </details>
         <details data-for="linux">
           <summary>Linux</summary>
-          <p>Allow the AppImage to run in its properties, or with <code>chmod +x Warble-*.AppImage</code>. On Ubuntu and Debian you can install the <a href="https://github.com/pjs/warble/releases/download/v0.1.0/warble_0.1.0_amd64.deb">.deb</a> instead, with <code>sudo apt install ./warble_0.1.0_amd64.deb</code>. Warble needs an Intel or AMD processor, and Ubuntu 24.04, Debian 13, or another system from 2024 or later.</p>
+          <p>Allow the AppImage to run first, or nothing happens when you open it: right-click it, choose <b>Properties</b> and turn on <b>Executable as Program</b>, or use <code>chmod +x Warble-*.AppImage</code>. On Ubuntu and Debian you can install the <a href="https://github.com/pjs/warble/releases/download/v0.1.0/warble_0.1.0_amd64.deb">.deb</a> instead, with <code>sudo apt install ./warble_0.1.0_amd64.deb</code>. Warble needs an Intel or AMD processor, and Ubuntu 24.04, Debian 13, or another system as new as those.</p>
         </details>
         <p>Each <a href="https://github.com/pjs/warble/releases/latest">release</a> shows how to check that your download was built from the code on GitHub.</p>
       </section>

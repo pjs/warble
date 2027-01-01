@@ -101,7 +101,7 @@ fn text(e: Fail) -> String {
     match e {
         Fail::Locked => "Warble is locked".into(),
         Fail::Version => "They use another version of Warble".into(),
-        Fail::Old => Fail::Old.to_string(),
+        e @ (Fail::Old | Fail::Newer | Fail::Unread(..)) => e.to_string(),
         Fail::Said(s) => s,
     }
 }
@@ -268,8 +268,7 @@ impl Node {
     // ---- starting and stopping ----
 
     pub fn start_program(&mut self) {
-        let asleep = self.store.get::<bool>("asleep").ok().flatten() == Some(true);
-        if self.account.bot.is_none() || asleep {
+        if self.account.bot.is_none() || self.is_asleep() {
             return;
         }
         let Some(dir) = self.find_program() else { return };

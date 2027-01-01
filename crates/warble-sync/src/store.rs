@@ -28,6 +28,8 @@ pub enum StoreError {
     Damaged,
     #[error("the database is from an older test version, and this one can't read it")]
     Old,
+    #[error("the database is from a newer version, and this one can't read it")]
+    Newer,
     #[error("the key does not open the database")]
     WrongKey,
 }
@@ -39,6 +41,12 @@ impl From<warble_crypto::Error> for StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// How the database is laid out now.
+pub const LAYOUT: u32 = 3;
+/// The oldest layout that this version still opens. The signed list of a release says it too, so that people hear before
+/// an update if it can't open what they have. `.github/release.py` reads it from this line.
+pub const OLDEST: u32 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE kv (name TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
@@ -258,11 +266,18 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         };
-        // The first test versions signed most things in another form. Nothing is written to what they left here.
-        if version == 1 {
+        // The first test versions signed most things in another form, and nobody knows what a later version does. Nothing
+        // is written to what they left here.
+        let strange = match version {
+            0 => None,
+            v if v < i64::from(OLDEST) => Some(StoreError::Old),
+            v if v > i64::from(LAYOUT) => Some(StoreError::Newer),
+            _ => None,
+        };
+        if let Some(e) = strange {
             // Not even when it is closed, which would otherwise put that part where it belongs.
             db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
-            return Err(StoreError::Old);
+            return Err(e);
         }
         db.pragma_update(None, "journal_mode", "WAL")?;
         // Each message is on disk before it is sent, so a crash never loses a place in the chain.
@@ -273,7 +288,7 @@ impl Store {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
             // Before this one, the keys of each message were kept in another form. An older version can't read them as they
             // are now, and would lose them, so it isn't to open this any more.
-            2 => db.pragma_update(None, "user_version", 3)?,
+            2 => db.pragma_update(None, "user_version", LAYOUT)?,
             3 => {}
             _ => return Err(StoreError::Damaged),
         }
@@ -446,6 +461,19 @@ impl Store {
     pub fn unset(&self, name: &str) -> Result<()> {
         self.db.prepare_cached("DELETE FROM kv WHERE name = ?")?.execute([name])?;
         Ok(())
+    }
+
+    /// Leaves nothing of anyone here, except what is kept under these names.
+    pub fn clear(&self, keep: &[&str]) -> Result<()> {
+        self.together(|| {
+            for name in self.names()?.iter().filter(|n| !keep.contains(&n.as_str())) {
+                self.unset(name)?;
+            }
+            for t in ["room", "room_kv", "change", "mls", "epoch", "note", "chain", "op", "file", "dead", "draft"] {
+                self.db.execute(&format!("DELETE FROM {t}"), [])?;
+            }
+            Ok(())
+        })
     }
 
     /// The names of everything there is.
@@ -841,9 +869,10 @@ impl Store {
 
     /// Marks everything up to a moment as seen.
     pub fn set_seen_until(&self, room: i64, at: Moment) -> Result<usize> {
-        let mut q =
-            self.db.prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND kind = 1 AND seen = 0 AND ms <= ?")?;
-        Ok(q.execute(params![room, at.ms])?)
+        let mut q = self.db.prepare_cached(
+            "UPDATE op SET seen = 1 WHERE room = ?1 AND kind = 1 AND seen = 0 AND ms <= ?2 AND (ms < ?2 OR tick <= ?3)",
+        )?;
+        Ok(q.execute(params![room, at.ms, at.tick])?)
     }
 
     /// The first place in a chain that nobody else has yet.
@@ -1123,6 +1152,22 @@ mod tests {
     }
 
     #[test]
+    fn what_was_read_ends_within_a_millisecond() {
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        for tick in 0..3 {
+            let mut i = item(tick.into(), 10, &What::text("one"));
+            i.link.at.tick = tick;
+            assert!(s.save_op(r, &i, 0, false, false).unwrap());
+        }
+        let left = |ms: i64, tick: u32| {
+            s.set_seen_until(r, Moment { ms, tick }).unwrap();
+            s.unseen(r, 10).unwrap().len()
+        };
+        assert_eq!([left(9, 9), left(10, 0), left(10, 1), left(11, 0)], [3, 2, 1, 0]);
+    }
+
+    #[test]
     fn accents_dont_matter_in_a_search() {
         let s = Store::in_memory().unwrap();
         let r = s.add_room(&Hash([1; 48])).unwrap();
@@ -1219,15 +1264,17 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let version = |s: &Store| s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();
         let s = Store::open(&path, &[7; 32]).unwrap();
-        assert_eq!(version(&s), 3);
+        assert_eq!(version(&s), i64::from(LAYOUT));
         s.set("a", &5u8).unwrap();
         s.db.pragma_update(None, "user_version", 2).unwrap();
         drop(s);
         let s = Store::open(&path, &[7; 32]).unwrap();
         assert_eq!((version(&s), s.get::<u8>("a").unwrap()), (3, Some(5)));
-        s.db.pragma_update(None, "user_version", 4).unwrap();
+        s.db.pragma_update(None, "user_version", LAYOUT + 1).unwrap();
         drop(s);
-        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Damaged)));
+        let was = std::fs::read(&path).unwrap();
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Newer)));
+        assert!(std::fs::read(&path).unwrap() == was);
         std::fs::remove_file(&path).unwrap();
     }
 

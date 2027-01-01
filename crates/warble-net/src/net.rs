@@ -1196,6 +1196,12 @@ impl Net {
         self.0.endpoint.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected)
     }
 
+    /// Whether anyone out there answers, a relay or someone in the DHT. This takes a few seconds if nobody does.
+    pub async fn is_heard(&self) -> bool {
+        let Some(dht) = self.0.dht.now().filter(|_| !self.is_at_relay()) else { return self.is_at_relay() };
+        crate::meet::ask(&dht).await.is_some()
+    }
+
     /// Whether a relay that is for everyone lets devices in. It is asked under a name that is used only for this.
     pub async fn answers(&self, relay: RelaySpec) -> bool {
         let Ok(door) = self.open_door(warble_crypto::random(), warble_crypto::random(), &[relay], false, false).await
@@ -1977,7 +1983,11 @@ mod tests {
     /// Those who were here at the same time come in another order on each device.
     #[tokio::test]
     async fn not_everyone_begins_with_the_same_ones() {
-        let (a, b, c) = (dev().await, dev().await, dev().await);
+        let (a, mut b, c) = (dev().await, dev().await, dev().await);
+        // Two that are almost the same begin almost the same.
+        while (a.peer.address[0] ^ b.peer.address[0]) < 128 {
+            b = dev().await;
+        }
         let one = |_| Peer {
             device: Hash(warble_crypto::random()),
             address: crate::address_of(&warble_crypto::random()),

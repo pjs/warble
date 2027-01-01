@@ -191,7 +191,29 @@ pub mod pretend {
     static DHT: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
     /// A DHT on this computer, for as long as this exists.
-    pub struct Dht(#[allow(dead_code)] n0_mainline::Testnet);
+    pub struct Dht(n0_mainline::Testnet);
+
+    impl Dht {
+        /// From now on nobody answers there, for as long as what this gives back exists. Otherwise another program could
+        /// get one of the ports, and one of its own DHTs would answer in place of this one.
+        pub async fn hush(self) -> Vec<std::net::UdpSocket> {
+            let all = self.0.bootstrap.clone();
+            drop(self);
+            let mut held = vec![];
+            for a in all {
+                let port = a.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).expect("a port");
+                // They end a moment later.
+                for _ in 0..200 {
+                    if let Ok(s) = std::net::UdpSocket::bind(("0.0.0.0", port)) {
+                        held.push(s);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            held
+        }
+    }
 
     /// From now on, everyone in this program who looks outside has nothing but a DHT of their own: no relays, no name
     /// server and nobody in the same network.
@@ -203,6 +225,12 @@ pub mod pretend {
 
     pub(crate) fn dht() -> Option<Vec<String>> {
         DHT.lock().expect("nobody panics here").clone()
+    }
+
+    /// Leaves out the nodes of other programs, which may have come in under a port that was one of ours before.
+    pub(crate) fn only_ours(nodes: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+        let Some(ours) = dht() else { return nodes };
+        nodes.into_iter().filter(|n| ours.contains(&n.to_string())).collect()
     }
 
     static SHUT: AtomicBool = AtomicBool::new(false);

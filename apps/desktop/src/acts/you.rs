@@ -63,7 +63,7 @@ impl App {
         let text = t.text.trim().to_owned();
         match t.field {
             Field::Relay(room) => self.set_room(&room, |r| r.relay = text),
-            _ if text.is_empty() => {}
+            _ if warble_core::is_blank(&text) => {}
             Field::Room(room) => self.set_room(&room, |r| r.name = text),
             Field::Me => {
                 if self.name(ME) != text {
@@ -171,6 +171,26 @@ impl App {
     }
 
     // ---- the mic ----
+
+    /// The microphone is only open for the test while the page with the test is there. Says whether it was stopped.
+    pub fn end_mic_test(&mut self) -> bool {
+        let ends = self.mic_test.is_some() && !self.sees_devices();
+        if ends {
+            self.toggle_mic_test();
+        }
+        ends
+    }
+
+    /// Whether the page is open that shows the microphone and the speakers.
+    pub fn sees_devices(&self) -> bool {
+        !self.hidden
+            && !self.covered
+            && match self.view {
+                View::Settings => self.tab == "voice",
+                View::Setup => self.step == Step::Mic,
+                _ => false,
+            }
+    }
 
     pub fn toggle_mic_test(&mut self) {
         let on = self.mic_test.is_none();
@@ -374,6 +394,11 @@ impl App {
     /// The switch in the list. The first time, Warble says what a bot can do.
     pub fn flip_bot(&mut self, id: &Id, on: bool) {
         let Some(b) = self.bot_mut(id) else { return };
+        if b.away {
+            let host = b.host.clone();
+            self.fault(t!("Warble can’t reach {host} right now", host = host));
+            return;
+        }
         if on && b.fresh {
             let rooms = b.rooms.clone();
             self.wishes.push(act({
@@ -406,6 +431,9 @@ impl App {
         }
         if !self.send(Cmd::Bot { id: id.clone(), what: BotSet::On(on) }) {
             self.edit(id).on = on;
+            if !on && self.holder.as_ref() == Some(id) {
+                self.holder = None;
+            }
         }
     }
 

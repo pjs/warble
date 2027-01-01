@@ -45,6 +45,11 @@ jobs:
             echo "::warning file=crates/warble-update/keys/dev.pem::Nothing is released before the public dev key is here"
             new=false
           fi
+          # What is built on `dev` trusts the key that is there, but the one of `main` is what signs.
+          if ! git diff --quiet origin/main HEAD -- crates/warble-update/keys/dev.pem crates/warble-update/keys/root.pem; then
+            echo "::error file=crates/warble-update/keys/dev.pem::dev and main have different keys, so this nightly could never update"
+            exit 1
+          fi
           printf 'commit=%s\nversion=%s-dev.%s\nnew=%s\n' "$commit" "$base" "$((${last:-0} + 1))" "$new" |
             tee -a "$GITHUB_OUTPUT"
 
@@ -80,15 +85,20 @@ jobs:
       COMMIT: ${{ needs.plan.outputs.commit }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
+      # What signs, the public keys and the text come from `main`, like this file. Nothing of `dev` runs near the key.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.commit }}
+          ref: main
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
           path: files
-      - run: |
+      - name: Sign the list, if the nightly trusts the same key
+        run: |
+          # It may have changed since this began.
+          git fetch --quiet --depth 1 origin "$COMMIT"
+          git diff --exit-code HEAD FETCH_HEAD -- crates/warble-update/keys/dev.pem crates/warble-update/keys/root.pem
           python3 .github/release.py check files dev "$VERSION"
           python3 .github/release.py sign files dev
         env:
@@ -98,8 +108,7 @@ jobs:
           subject-path: files/*
       - run: |
           gh release create "v$VERSION" files/* --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --prerelease \
-            --title "Warble Dev $VERSION" --generate-notes \
-            --notes "The newest work on Warble, as it was last night. It installs beside Warble and may break."
+            --title "Warble Dev $VERSION" --generate-notes --notes "$(sed "s/{version}/$VERSION/g" .github/nightly.md)"
         env:
           GH_TOKEN: ${{ github.token }}
       # Two weeks of them are enough to find out when something broke. The tags stay, because the numbers follow from them.

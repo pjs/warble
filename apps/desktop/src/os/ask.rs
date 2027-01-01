@@ -21,9 +21,22 @@ const WIDTH: f32 = 460.0;
 
 /// Shows a text, and gets a yes or no if it is a question. Returns nothing if no window can be drawn.
 pub fn ask(text: &str, question: bool) -> Option<bool> {
+    answer(&[if question { "--ask" } else { "--say" }, text])
+}
+
+/// Shows a text with a button for what can be done about it, and one that closes it.
+pub fn offer(text: &str, button: &str) -> Option<bool> {
+    answer(&["--offer", text, button])
+}
+
+/// Shows a text until this is ended.
+pub fn begin(text: &str) -> Option<std::process::Child> {
+    Command::new(std::env::current_exe().ok()?).args(["--say", text]).spawn().ok()
+}
+
+fn answer(args: &[&str]) -> Option<bool> {
     let exe = std::env::current_exe().ok()?;
-    let what = if question { "--ask" } else { "--say" };
-    match Command::new(exe).args([what, text]).status().ok()?.code()? {
+    match Command::new(exe).args(args).status().ok()?.code()? {
         YES => Some(true),
         NO => Some(false),
         _ => None,
@@ -31,7 +44,7 @@ pub fn ask(text: &str, question: bool) -> Option<bool> {
 }
 
 /// This is the other Warble.
-pub fn show(text: String, question: bool) -> i32 {
+pub fn show(text: String, question: Option<String>) -> i32 {
     let kept = Kept::load(&super::data_dir());
     let dark = match kept.prefs.theme {
         crate::app::Theme::System => super::look::is_dark(),
@@ -52,7 +65,8 @@ pub fn show(text: String, question: bool) -> i32 {
 
 struct Asking {
     text: String,
-    question: bool,
+    /// What agrees to it.
+    question: Option<String>,
     dark: bool,
     begun: bool,
     answer: Option<bool>,
@@ -78,8 +92,9 @@ impl Program for Asking {
     }
 
     fn view(&mut self, _: &str, _: State) -> El<Self> {
-        let foot = el::div("ft").kids(if self.question {
-            vec![self.button("no", "g", t!("No"), false), self.button("ok", "p", t!("Yes"), true)]
+        let foot = el::div("ft").kids(if let Some(yes) = &self.question {
+            let no = if *yes == t!("Yes") { t!("No") } else { t!("Close") };
+            vec![self.button("no", "g", no, false), self.button("ok", "p", yes.clone(), true)]
         } else {
             vec![self.button("ok", "p", t!("Close"), false)]
         });

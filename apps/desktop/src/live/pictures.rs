@@ -16,6 +16,7 @@ use warble_ui::window::Waker;
 
 use super::Wake;
 use super::ids::hex;
+use crate::model::Shut;
 
 /// How large a picture is needed.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -54,7 +55,7 @@ enum Slot {
         used: u64,
     },
     /// It can't be opened, and is not tried again by itself.
-    Bad,
+    Bad(Shut),
 }
 
 type Job = Box<dyn FnOnce(&Opener) + Send>;
@@ -192,7 +193,7 @@ impl Pictures {
                 *used = self.turn;
                 Some(Some(if still { first.clone() } else { of.clone() }))
             }
-            Slot::Asked | Slot::Again | Slot::Bad => Some(None),
+            Slot::Asked | Slot::Again | Slot::Bad(_) => Some(None),
         }
     }
 
@@ -229,6 +230,14 @@ impl Pictures {
         self.ask(k, true, move || Some(Box::new(Sealed(Reader::open(&dir, &f).ok()?)) as Box<dyn Source>));
     }
 
+    /// Why a picture that is here doesn't show.
+    pub fn shut(&self, f: &FileRef, size: Size) -> Option<Shut> {
+        match self.all.get(&Key(hex(&f.id).to_string(), size))? {
+            Slot::Bad(why) => Some(*why),
+            _ => None,
+        }
+    }
+
     /// A small picture that came inside a message.
     pub fn bytes(&mut self, b: &[u8]) -> Option<Picture> {
         if b.is_empty() {
@@ -249,7 +258,7 @@ impl Pictures {
             let k = Key(hex(id).to_string(), size);
             match self.all.get_mut(&k) {
                 Some(s @ Slot::Asked) => *s = Slot::Again,
-                Some(Slot::Bad) => drop(self.all.remove(&k)),
+                Some(Slot::Bad(_)) => drop(self.all.remove(&k)),
                 _ => {}
             }
         }
@@ -266,12 +275,12 @@ impl Pictures {
                 };
                 Slot::There { bytes: weight(&of), of, first, used: self.turn }
             }
-            Ok(None) => Slot::Bad,
+            Ok(None) => Slot::Bad(Shut::Broken),
             // It is asked for anew once the file is here.
             Err(None) => return matches!(self.all.remove(&k), Some(Slot::Again)),
             Err(Some(e)) => {
                 log::debug!("a picture doesn't open: {e:?}, {:?}", k.1);
-                Slot::Bad
+                Slot::Bad(if e == Fail::Huge { Shut::Huge } else { Shut::Broken })
             }
         };
         self.all.insert(k, slot);

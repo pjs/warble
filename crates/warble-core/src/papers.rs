@@ -31,13 +31,29 @@ const fn number(s: &str) -> u16 {
     n
 }
 
+/// The number of a nightly build, such as 7 in `0.2.0-dev.7`.
+const fn nightly(s: &str) -> u16 {
+    let b = s.as_bytes();
+    let mut i = b.len();
+    while i > 0 && b[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i < 5 {
+        return 0;
+    }
+    match b.split_at(i).0.split_at(i - 5).1 {
+        b"-dev." => number(s.split_at(i).1),
+        _ => 0,
+    }
+}
+
 /// The version that runs here.
 pub const VERSION: Version = (
     number(env!("CARGO_PKG_VERSION_MAJOR")),
     number(env!("CARGO_PKG_VERSION_MINOR")),
     number(env!("CARGO_PKG_VERSION_PATCH")),
-    match option_env!("WARBLE_BUILD") {
-        Some(b) => number(b),
+    match option_env!("WARBLE_VERSION") {
+        Some(v) => nightly(v),
         None => 0,
     },
 );
@@ -134,5 +150,25 @@ impl Node {
             let _ = send.finish();
             let _ = send.stopped().await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_of_builds() {
+        for (version, build) in [
+            ("0.2.0-dev.7", 7),
+            ("0.1.0-dev.12", 12),
+            ("0.1.0", 0),
+            ("0.0.1-test", 0),
+            ("10", 0),
+            ("0.1.0-dev.", 0),
+            ("", 0),
+        ] {
+            assert_eq!(nightly(version), build, "{version}");
+        }
     }
 }

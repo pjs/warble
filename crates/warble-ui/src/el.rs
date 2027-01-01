@@ -45,6 +45,9 @@ pub enum On {
     /// A list gets close to its end, or away from it, for whatever reason. It is also told where it starts out.
     /// [`Cx::scroll`] says how far it is.
     End,
+    /// The element goes out of sight over the top of its list, or comes back. It is also told where it starts out.
+    /// [`Cx::value`] is 1 while it is up there.
+    Above,
     Focus,
     Blur,
     /// Something that is dragged is over the element, or is let go there. It is named by [`Cx::text`].
@@ -234,7 +237,7 @@ pub enum Anchor {
         gap: f32,
         end: bool,
     },
-    /// Beside a box, to its right, or to its left when there is no room.
+    /// Beside a box, to its right, or to its left when there is no room. Their top edges line up, or their middles.
     Beside {
         of: Rect,
         gap: f32,

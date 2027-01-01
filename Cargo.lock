@@ -100,8 +100,6 @@ dependencies = [
 [[package]]
 name = "accesskit_windows"
 version = "0.35.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -3287,9 +3285,11 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "sync_wrapper",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -9620,8 +9620,10 @@ dependencies = [
  "reqwest",
  "rfd",
  "rqrr",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sys-locale",
  "tokio",
  "tray-icon",
@@ -9647,6 +9649,7 @@ dependencies = [
  "x11rb 0.14.0",
  "zbus 5.19.2",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

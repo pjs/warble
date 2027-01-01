@@ -14,9 +14,9 @@
 //!    same winning half, and the other half is welcomed back into it.
 //! 3. The messages. Each asks for the places of every chain it lacks, newest first.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Signature, Use};
@@ -411,6 +411,8 @@ fn name_key(who: &Hash, nick: bool) -> u64 {
 }
 /// Where it is kept when someone really came in.
 const FAR: &str = "far";
+/// Goes with it: from where on what others say is for someone, where neither the dates nor the ends can tell.
+const FAR_FROM: &str = "far from";
 /// So many of those are enough. Beyond that, only the date counts.
 const MANY: usize = 1000;
 /// The size of a piece of history, about.
@@ -482,12 +484,22 @@ fn note_far(
     let ends: Arc<BTreeMap<_, _>> =
         Arc::new(chains.iter().filter_map(|(d, c)| Some((*d, (c.end()?, c.top?)))).collect());
     for c in odd {
-        let since = Since { change: c.id(), ms: cx.now, said: cx.now, ends: ends.clone() };
+        let since = Since { change: c.id(), ms: cx.now, said: cx.now, ends: ends.clone(), from: None };
         far.insert(c.id(), (c.change.time, since));
     }
-    let all: Vec<Far> = far.iter().map(|(id, (ms, s))| (*id, *ms, s.ms, (*s.ends).clone())).collect();
-    Ok(cx.store.room_set(n, FAR, &all)?)
+    save_far(cx, n, far)
 }
+
+fn save_far(cx: Cx, n: i64, far: &HashMap<Hash, (i64, Since)>) -> Result<()> {
+    let all: Vec<Far> = far.iter().map(|(id, (ms, s))| (*id, *ms, s.ms, (*s.ends).clone())).collect();
+    cx.store.room_set(n, FAR, &all)?;
+    let from: Vec<(Hash, BTreeMap<Hash, u64>)> =
+        far.iter().filter_map(|(id, (_, s))| Some((*id, (**s.from.as_ref()?).clone()))).collect();
+    Ok(cx.store.room_set(n, FAR_FROM, &from)?)
+}
+
+/// For whoever made the room, who was there from the start. The clock that says when that was may have been wrong.
+static START: LazyLock<Since> = LazyLock::new(Since::default);
 
 pub struct Room {
     pub id: Hash,
@@ -566,6 +578,8 @@ pub struct Room {
     set: i64,
     /// When someone was let in, as far as this device can tell, where the change has a date that can't be right.
     far: HashMap<Hash, (i64, Since)>,
+    /// Which changes were made by someone who had which other ones. That never changes, and finding out takes a while.
+    knew: RefCell<HashMap<(Hash, Hash), bool>>,
     /// So many of the stored changes come from another version.
     unread: usize,
     /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
@@ -661,8 +675,11 @@ impl Room {
             let _ = cx.store.save_chain(n, &d, &c);
             r.chains.insert(d, c);
         }
+        let mut from: HashMap<Hash, BTreeMap<Hash, u64>> =
+            cx.store.room_get::<Vec<_>>(n, FAR_FROM)?.unwrap_or_default().into_iter().collect();
         for (id, ms, at, ends) in cx.store.room_get::<Vec<Far>>(n, FAR)?.unwrap_or_default() {
-            r.far.insert(id, (ms, Since { change: id, ms: at, said: at, ends: Arc::new(ends) }));
+            let from = from.remove(&id).map(Arc::new);
+            r.far.insert(id, (ms, Since { change: id, ms: at, said: at, ends: Arc::new(ends), from }));
         }
         r.trust_clock(cx, false)?;
         if let Some(g) = &r.group {
@@ -757,6 +774,7 @@ impl Room {
             was_in: false,
             set: cx.now - cx.tick,
             far: HashMap::new(),
+            knew: RefCell::default(),
             unread: 0,
             rests: false,
             out: vec![],
@@ -2728,8 +2746,14 @@ impl Room {
             Ok(())
         })?;
         g.saved();
-        // Whoever is in there has the keys, too. An answer to what they asked before would only take them away again.
-        g.members().iter().for_each(|(_, d)| drop(self.packages.remove(d)));
+        // Whoever is in there has the keys, too. An answer to what they asked before would only take them away again. But
+        // someone whose last word is that they have none is in there only as they were before. They still wait, and may
+        // have asked no one else. If they have some by now, they say so soon.
+        for (_, d) in g.members() {
+            if !self.peers.get(&d).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.line.is_empty()) {
+                self.packages.remove(&d);
+            }
+        }
         self.group = Some(g);
         self.before = None;
         self.lost = false;
@@ -3093,7 +3117,7 @@ impl Room {
                 let seer = self.sees(from);
                 for h in holes.into_iter().take(1000) {
                     if let (Some(i), Some(since)) = (self.item(cx, &h)?, &seer)
-                        && i.link.at.ms >= since.ms
+                        && (i.link.at.ms >= since.ms || since.from.is_some())
                         && self.first_for(cx, &i.link.by, since)?.0.is_some_and(|p| i.link.place >= p)
                         && let Some(b) = i.body
                     {
@@ -3169,12 +3193,60 @@ impl Room {
 
     /// When that was as far as this device can tell, if whoever let them in gave it a date that can't be right.
     fn real<'a>(&'a self, since: &'a Since) -> &'a Since {
+        if since.change == self.id {
+            return &START;
+        }
         self.far.get(&since.change).filter(|(ms, _)| *ms == since.ms).map_or(since, |(_, s)| s)
     }
 
-    /// Whether something was there already when someone came in, although it may be dated later.
+    /// Whether something was there already when someone came in, although it may be dated later. Where nothing can tell, it
+    /// counts as if it was.
     pub fn had(&self, store: &Store, since: &Since, l: &Link) -> bool {
-        self.real(since).ends.get(&l.by).is_some_and(|(place, hash)| {
+        let real = self.real(since);
+        match &real.from {
+            Some(from) => self.place_from(real, from, &l.by).is_none_or(|p| l.place < p),
+            None => self.was_there(store, real, l),
+        }
+    }
+
+    /// From where on what a device says is for someone who was let in while this computer's clock was far ahead. Whoever
+    /// came in with them or after them, and for the first time, has said everything after that.
+    fn place_from(&self, since: &Since, from: &BTreeMap<Hash, u64>, device: &Hash) -> Option<u64> {
+        let later = || {
+            let (ms, _) = self.far.get(&since.change)?;
+            let list = self.list();
+            let joined = &list.members.get(list.owner_of(device)?)?.joined;
+            (joined.ms >= *ms && !list.last.contains_key(device) && self.knew(joined.change, since.change)).then_some(0)
+        };
+        from.get(device).copied().or_else(later)
+    }
+
+    /// Whether whoever made a change of the member list had another one then.
+    fn knew(&self, change: Hash, of: Hash) -> bool {
+        let known = || self.members.before(&[change]).contains(&of);
+        *self.knew.borrow_mut().entry((change, of)).or_insert_with(known)
+    }
+
+    /// Something that another device has said only just now is for everyone who is here, and so is what it says after that.
+    fn note_from(&mut self, cx: Cx, l: &Link) -> Result<()> {
+        if self.far.values().all(|(_, s)| s.from.is_none()) || l.said().abs_diff(cx.now) > CLOCK_SET as u64 {
+            return Ok(());
+        }
+        let mut new = false;
+        for (_, s) in self.far.values_mut() {
+            if let Some(from) = &mut s.from
+                && l.said() >= s.ms
+                && !from.contains_key(&l.by)
+            {
+                Arc::make_mut(from).insert(l.by, l.place);
+                new = true;
+            }
+        }
+        if new { save_far(cx, self.n, &self.far) } else { Ok(()) }
+    }
+
+    fn was_there(&self, store: &Store, since: &Since, l: &Link) -> bool {
+        since.ends.get(&l.by).is_some_and(|(place, hash)| {
             l.place <= *place && matches!(self.stands(store, &l.by, *place, hash), Ok(Some(true)))
         })
     }
@@ -3187,7 +3259,7 @@ impl Room {
     /// The first place of a chain that is for someone, if there is any yet, and whether nothing before it can be. The
     /// date of something says when it was said, unless whoever let them in knew better.
     fn first_for(&self, cx: Cx, device: &Hash, since: &Since) -> Result<(Option<u64>, bool)> {
-        let after = match since.ends.get(device) {
+        let after = match since.ends.get(device).filter(|_| since.from.is_none()) {
             Some((place, hash)) => match self.stands(cx.store, device, *place, hash)? {
                 Some(true) => Some(place + 1),
                 Some(false) => None,
@@ -3200,7 +3272,15 @@ impl Room {
         if since.ms <= 0 {
             return Ok((after.or(Some(0)), true));
         }
-        let first = cx.store.first_since(self.n, device, after.unwrap_or(0), since.ms)?;
+        let (after, ms) = match &since.from {
+            // What can't be told is left to others.
+            Some(from) => match self.place_from(since, from, device) {
+                Some(p) => (Some(p), i64::MIN),
+                None => return Ok((None, false)),
+            },
+            None => (after, since.ms),
+        };
+        let first = cx.store.first_since(self.n, device, after.unwrap_or(0), ms)?;
         // Otherwise, this device has to have the one before it, which is older then.
         let sure = first.is_none_or(|p| {
             p == 0 || after == Some(p) || matches!(cx.store.at_place(self.n, device, p - 1), Ok(Some(_)))
@@ -3451,7 +3531,7 @@ impl Room {
                 // What it said in between is only a link of its chain, so that what comes after it can follow.
                 let joined = self.real(&back.joined);
                 between = l.at.ms < joined.ms
-                    || self.had(cx.store, joined, l)
+                    || self.was_there(cx.store, joined, l)
                     || joined.ends.get(&device).is_some_and(|(place, hash)| {
                         // It may only just come along.
                         let stands = |x: &Item| x.link.place == *place && x.link.hash() == *hash;
@@ -3494,6 +3574,7 @@ impl Room {
                 self.paces.entry(device).or_default().show(said.min(cx.now))
             };
             self.keep(cx, &i, sig, shows, device == cx.me.device, true)?;
+            self.note_from(cx, l)?;
             new.push(hash);
         }
         if new.is_empty() {
@@ -3601,7 +3682,29 @@ impl Room {
     fn trust_clock(&mut self, cx: Cx, all: bool) -> Result<()> {
         cx.store.show_now(self.n, &cx.me.device, cx.now, cx.now + AHEAD, all)?;
         self.newest = cx.store.newest(self.n, cx.now + AHEAD)?;
-        Ok(())
+        self.note_own_far(cx)
+    }
+
+    /// While this device's own clock was far ahead, nothing seemed odd about its dates. Now that it is right, this notes
+    /// from where on what it says is for those who came in then. What others said has dates that don't tell whether it was
+    /// before that, so this device leaves it to them to hand that over, until they say something new.
+    fn note_own_far(&mut self, cx: Cx) -> Result<()> {
+        let far = |s: &&Since| s.ms > cx.now + AHEAD + 60 * 60 * 1000 && s.change != self.id && self.real(s) == *s;
+        let list = self.list().clone();
+        let odd: Vec<&Since> = list.members.values().flat_map(|m| [&m.from, &m.joined]).filter(far).collect();
+        if odd.is_empty() {
+            return Ok(());
+        }
+        let me = cx.me.device;
+        let end = self.chains.get(&me).and_then(Chain::end).map_or(0, |e| e + 1);
+        for s in odd.into_iter().take(MANY.saturating_sub(self.far.len())) {
+            let known = s.ends.get(&me).map_or(0, |(p, _)| p + 1);
+            let mine = cx.store.first_since(self.n, &me, known, s.ms)?.unwrap_or(end);
+            let from = Some(Arc::new(BTreeMap::from([(me, mine)])));
+            let since = Since { change: s.change, ms: cx.now, said: cx.now, ends: s.ends.clone(), from };
+            self.far.insert(s.change, (s.ms, since));
+        }
+        save_far(cx, self.n, &self.far)
     }
 
     /// Something from the database, if it may show already.

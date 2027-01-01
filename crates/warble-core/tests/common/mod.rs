@@ -10,11 +10,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedReceiver;
-use warble_core::api::{ChatView, Joining, MeView, MsgView, PersonView, Pick, RequestView, RoomView};
+use warble_core::api::{ChatView, Joining, Linking, MeView, MsgView, PersonView, Pick, Reach, RequestView, RoomView};
 use warble_core::bots::Tell;
 use warble_core::{Cmd, Config, Core, Event, Machine};
 use warble_crypto::Hash;
 use zeroize::Zeroizing;
+
+/// What `see` calls news about the time to someone and back.
+pub const DELAY: &str = "the time to a person";
 
 /// One PC, and what its window would show.
 pub struct Pc {
@@ -37,10 +40,14 @@ pub fn folder(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("warble-{}-{name}-{:x}", std::process::id(), rand()))
 }
 
-/// Copies a folder with everything in it.
+/// Copies a folder with everything in it. A database that is open has a file in which SQLite only keeps its locks and an
+/// index. Windows lets nobody read that one meanwhile, and SQLite makes it anew.
 pub fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for f in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        if f.file_name().to_string_lossy().ends_with("-shm") {
+            continue;
+        }
         let to = to.join(f.file_name());
         if f.file_type().unwrap().is_dir() {
             copy(&f.path(), &to);
@@ -170,11 +177,33 @@ impl Pc {
         }
     }
 
-    /// Takes in what has happened.
-    pub fn see(&mut self) {
+    /// Whether only the time to them and back has changed. It does by itself on a busy computer.
+    fn is_only_slower(&self, new: &PersonView) -> bool {
+        let Some(old) = self.people.get(&new.id) else { return false };
+        match (old.reach, new.reach) {
+            (Reach::Linked(a, _), Reach::Linked(b, _)) => {
+                a == b && PersonView { reach: old.reach, ..new.clone() } == *old
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes in what has happened, and says how much that was.
+    pub fn see(&mut self) -> Vec<&'static str> {
+        let mut all = vec![];
         while let Ok(e) = self.events.try_recv() {
+            all.push(match &e {
+                Event::Me(_) => "me",
+                Event::Person(p) if self.is_only_slower(p) => DELAY,
+                Event::Person(_) => "a person",
+                Event::Room(_) => "a room",
+                Event::Chat(_) => "a chat",
+                Event::Requests(_) => "the requests",
+                _ => "something else",
+            });
             self.take(e);
         }
+        all
     }
 
     #[track_caller]
@@ -289,6 +318,36 @@ impl Drop for Pc {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// Signs a new device in with the code that another one shows.
+pub fn link(old: &mut Pc, name: &str) -> Pc {
+    let mut new = Pc::new(name);
+    new.until("nobody is here", |p| p.fresh);
+    old.send(Cmd::LinkOther);
+    let words = old.hear("a code", |e| match e {
+        Event::Linking(Linking::Code { words, .. }) => Some(words.join(" ")),
+        _ => None,
+    });
+    new.send(Cmd::LinkHere(words));
+    let digits = new.hear("six digits", |e| match e {
+        Event::Linking(Linking::Show(d)) => Some(d.clone()),
+        _ => None,
+    });
+    old.hear("the other device is there", |e| matches!(e, Event::Linking(Linking::Digits)).then_some(()));
+    old.send(Cmd::LinkDigits(digits));
+    let its = format!("{name}'s PC");
+    old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(n)) if *n == its).then_some(()));
+    let id = old.id();
+    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == 2));
+    // Only a person's own devices know what each of them is called.
+    for p in [&mut new, old] {
+        p.until("each has its name", |p| {
+            let l = &p.me.as_ref().unwrap().devices;
+            l.iter().all(|d| d.name.ends_with("'s PC") && d.system == "Linux") && l.iter().any(|d| d.name == its)
+        });
+    }
+    new
 }
 
 pub fn rand() -> u64 {

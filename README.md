@@ -118,14 +118,34 @@ The [privacy page](https://pjs.github.io/warble/privacy/) lists everything that 
 
 Warble isn’t signed by Microsoft or Apple, so your system checks with you the first time you open it.
 
-- **Windows:** on the blue SmartScreen window, choose **More info**, then **Run anyway**. Smart App Control blocks it
-  completely on some PCs.
-- **macOS:** open Warble once. macOS says that it wasn’t opened, so choose **Done**, not **Move to Trash**. Then go to
-  **System Settings**, **Privacy & Security** and choose **Open Anyway**.
-- **Linux:** allow the AppImage to run, or install the `.deb`. Warble needs an Intel or AMD processor, and Ubuntu 24.04,
-  Debian 13, or another system from 2024 or later.
+- **Windows:** Edge may say that the file “isn’t commonly downloaded”. Choose **…** next to it, then **Keep**, and in the
+  window that opens the small arrow beside **Delete** and **Keep anyway**. If a blue SmartScreen window comes when you
+  open the file, choose **More info**, then **Run anyway**. Smart App Control blocks it completely on some PCs.
+- **macOS:** drag Warble into Applications and open it once. macOS says that it wasn’t opened, so choose **Done**, not
+  **Move to Trash**. Then go to **System Settings**, **Privacy & Security** and choose **Open Anyway**.
+- **Linux:** an AppImage only opens once it is allowed to run. Right-click it, choose **Properties** and turn on
+  **Executable as Program**, or install the `.deb` instead. Warble needs an Intel or AMD processor, and Ubuntu 24.04,
+  Debian 13, or another system as new as those.
 
 Each [release](https://github.com/pjs/warble/releases/latest) shows how to check that your download was built from this code.
+
+</details>
+
+<details>
+<summary><b>Can I use Warble on two computers?</b></summary>
+
+Yes. Choose **Link a device** in Settings, under **Devices**, and **I already use Warble** on the other computer. Your rooms
+and messages come along.
+
+Please don’t put Warble’s folder into Dropbox or another synced folder instead. When both computers have it open, each
+replaces what the other has saved, and messages get lost.
+
+</details>
+
+<details>
+<summary><b>What if Warble doesn’t start after an update?</b></summary>
+
+Your PC may have been switched off right in the middle of it. Run the installer again. Your rooms and messages stay.
 
 </details>
 
@@ -150,7 +170,7 @@ PC passes the sound along to everyone.
 
 Uninstall it like any other app. An AppImage is only a file, so turn off **Start Warble when you sign in** in Settings
 first, and then delete the file. Its line in the menu of your apps is `io.github.pjs.warble.desktop` in
-`~/.local/share/applications`.
+`~/.local/share/applications`, and its icon is `warble.png` in `~/.local/share/icons/hicolor/256x256/apps`.
 
 Your identity, messages and files stay on your PC in case you come back. To remove them too, delete this folder
 afterwards. There is no other copy, so save your recovery code first if you want to keep your identity.
@@ -160,6 +180,10 @@ afterwards. There is no other copy, so save your recovery code first if you want
 - **Linux:** `~/.local/share/warble`
 
 The nightly has a folder of its own beside that one, called `Warble Dev`, or `warble-dev` on Linux.
+
+Two small things stay as well and do no harm. The key to that folder is an entry with `io.github.pjs.warble` in its name,
+in Credential Manager on Windows, in Keychain Access on a Mac, and in your keyring on Linux. Without the folder it opens
+nothing. If you let Warble through the Windows firewall, its rule is still in the list of allowed apps.
 
 </details>
 

@@ -3,7 +3,6 @@
 
 //! Runs a program in the system's windows.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,7 +23,7 @@ use crate::color::Color;
 use crate::css::Sheet;
 use crate::cx::{Ask, Cx, Edge, Key, Mods, Press};
 use crate::el::{El, Hole};
-use crate::geom::Point;
+use crate::geom::{Point, Rect};
 use crate::gpu::Gpu;
 use crate::paint::Scene;
 use crate::style::Cursor;
@@ -74,6 +73,9 @@ pub struct Spec {
     pub visible: bool,
     /// Takes the keyboard when it opens, and shows up among the open windows.
     pub active: bool,
+    /// Doesn't even take the keyboard when it is clicked. That would take it from a game, and some let go of the screen
+    /// then. Only Windows and a Mac can do that so far.
+    pub aloof: bool,
     /// Lets what is behind it show through.
     pub clear: bool,
     /// Lets a blurred picture of what is behind it show through wherever nothing is drawn, the way the Mac's own windows
@@ -103,6 +105,7 @@ impl Default for Spec {
             maximized: false,
             visible: true,
             active: true,
+            aloof: false,
             clear: false,
             glass: None,
             look: None,
@@ -167,6 +170,8 @@ pub trait Program: Sized + 'static {
     fn windows(&self) -> Vec<(String, Spec)>;
     fn view(&mut self, window: &str, state: State) -> El<Self>;
     fn woken(&mut self, wake: Self::Wake);
+    /// What time it is, before anything that happens now. The last `tick` may be a minute ago.
+    fn at(&mut self, _now: f64) {}
     /// Runs after everything that happened. Does what is due, and tells when to be called again. What it asks for goes
     /// to the first window.
     fn tick(&mut self, c: &mut Cx) -> Due;
@@ -179,6 +184,8 @@ pub trait Program: Sized + 'static {
     /// A window is somewhere else, or as large as this. `maximized` says that it fills the screen for now.
     fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool);
     fn focused(&mut self, window: &str, on: bool);
+    /// A window went out of sight without being closed, as when it was minimized, or it is back.
+    fn seen(&mut self, _window: &str, _on: bool) {}
     /// The system ends the program, as when someone quits it in the Dock of a Mac. Nothing runs after this.
     fn ending(&mut self) {}
     /// The colour behind everything, seen while a window grows.
@@ -223,12 +230,59 @@ enum Signal<W> {
     Wake(W),
     Paint,
     Reader(accesskit_winit::Event),
+    /// What the clipboard has, for the paste with this number.
+    Got(u64, Got),
+    /// A character that came in two halves.
+    #[cfg(windows)]
+    Whole(WindowId, char),
 }
 
 impl<W> From<accesskit_winit::Event> for Signal<W> {
     fn from(e: accesskit_winit::Event) -> Self {
         Self::Reader(e)
     }
+}
+
+/// What the clipboard has.
+enum Got {
+    Text(String),
+    Other(Pasted),
+    Nothing,
+}
+
+impl From<&mut arboard::Clipboard> for Got {
+    fn from(c: &mut arboard::Clipboard) -> Self {
+        if let Ok(files) = c.get().file_list()
+            && !files.is_empty()
+        {
+            return Self::Other(Pasted::Files(files));
+        }
+        if let Ok(t) = c.get_text()
+            && !t.is_empty()
+        {
+            return Self::Text(t);
+        }
+        match c.get_image() {
+            Ok(i) => Self::Other(Pasted::Image {
+                width: i.width as u32,
+                height: i.height as u32,
+                rgba: i.bytes.into_owned(),
+            }),
+            Err(_) => Self::Nothing,
+        }
+    }
+}
+
+/// How long the clipboard may take, in seconds.
+const PATIENCE: f64 = 8.0;
+
+/// A window that waits for the clipboard, and what happened in it since.
+struct Waits {
+    window: String,
+    /// Which paste this is.
+    turn: u64,
+    until: f64,
+    then: Vec<Event>,
 }
 
 /// What a window is drawn to.
@@ -251,6 +305,9 @@ struct Pane<P> {
     finger: Option<crate::touch::Finger>,
     /// Where the mouse went down on something that moves the window, or pulls at this edge of it.
     pull: Option<(Point, Option<ResizeDirection>)>,
+    /// Where on the screens the mouse button went down.
+    #[cfg(windows)]
+    grip: Option<(i32, i32)>,
     /// Where the mouse is.
     #[cfg(target_os = "macos")]
     at: PhysicalPosition<f64>,
@@ -324,6 +381,41 @@ fn in_line(n: usize, (w, h): (f32, f32), screen: (f32, f32)) -> (f32, f32) {
     (screen.0 - SIDE - (n / rows + 1) as f32 * w - step, TOP + (n % rows) as f32 * h + step)
 }
 
+/// How much of the screen two boxes share.
+fn shared(a: &Rect, b: &Rect) -> f32 {
+    let both = a.cross(b);
+    both.w * both.h
+}
+
+/// The free place on the screen that is closest to where a window should be. It may lie over a part of another one, as
+/// someone may want it that way, but not over most of it.
+fn beside(own: Rect, others: &[Rect], screen: Rect) -> Rect {
+    const GAP: f32 = 14.0;
+    let hides = |r: &Rect| others.iter().any(|o| shared(r, o) > 0.5 * (r.w * r.h).min(o.w * o.h));
+    if !hides(&own) {
+        return own;
+    }
+    let is_free = |r: &Rect| {
+        let inside = r.x >= screen.x && r.y >= screen.y && r.right() <= screen.right() && r.bottom() <= screen.bottom();
+        inside && others.iter().all(|o| shared(r, o) == 0.0)
+    };
+    let around = others.iter().flat_map(|o| {
+        let (xs, ys) = ([o.x - GAP - own.w, o.right() + GAP], [o.y - GAP - own.h, o.bottom() + GAP]);
+        let sides = xs.into_iter().flat_map(move |x| [own.y, o.y].map(|y| (x, y)));
+        sides.chain(ys.into_iter().flat_map(move |y| [own.x, o.x].map(|x| (x, y))))
+    });
+    let far = |r: &Rect| (r.x - own.x).hypot(r.y - own.y);
+    let free = around.map(|(x, y)| Rect::new(x, y, own.w, own.h)).filter(is_free);
+    free.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or_else(|| {
+        // There is no room left, so at least none lies exactly on another one.
+        let mut r = own;
+        while others.iter().any(|o| (o.x - r.x).abs() < 20.0 && (o.y - r.y).abs() < 20.0) {
+            (r.x, r.y) = (r.x + 28.0, r.y + 28.0);
+        }
+        r
+    })
+}
+
 /// The system's own window.
 #[cfg(target_os = "macos")]
 fn mac(w: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
@@ -359,23 +451,31 @@ fn is_max(w: &Window) -> bool {
     w.is_maximized()
 }
 
-/// A small window that floats stays in sight on every desktop. Over another program that fills the screen, a Mac shows only
-/// panels, which winit doesn't make.
-#[cfg(target_os = "macos")]
-fn over_all(w: &Window) {
-    use objc2_app_kit::NSWindowCollectionBehavior as As;
-    if let Some(n) = mac(w) {
-        n.setCollectionBehavior(As::CanJoinAllSpaces | As::FullScreenAuxiliary);
-    }
-}
-
-/// What fills the screen has neither round corners nor an edge, or the desktop would shine through there.
+/// What fills the screen has neither round corners nor an edge, or the desktop would shine through there. What lets the
+/// desktop show through draws its own.
 #[cfg(windows)]
 fn fill_corners(w: &Window, full: bool, clear: bool) {
     use winit::platform::windows::{Color, CornerPreference, WindowExtWindows};
-    w.set_corner_preference(if full { CornerPreference::DoNotRound } else { CornerPreference::Round });
-    w.set_border_color((!full).then_some(Color::SYSTEM_DEFAULT));
-    w.set_undecorated_shadow(!full && !clear);
+    let plain = full || clear;
+    w.set_corner_preference(if plain { CornerPreference::DoNotRound } else { CornerPreference::Round });
+    w.set_border_color((!plain).then_some(Color::SYSTEM_DEFAULT));
+    w.set_undecorated_shadow(!plain);
+}
+
+/// Keeps a window from taking the keyboard when it is clicked.
+#[cfg(windows)]
+fn stay_aloof(w: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE,
+    };
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    let of = HWND(h.hwnd.get() as *mut std::ffi::c_void);
+    // SAFETY: the window is open, and only one more bit of its style is set.
+    unsafe {
+        let style = GetWindowLongPtrW(of, GWL_EXSTYLE);
+        SetWindowLongPtrW(of, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+    }
 }
 
 /// Whether a window fills the screen.
@@ -570,12 +670,19 @@ struct Runner<P: Program> {
     /// When the graphics card was lost in the last two minutes, and when to open one again.
     losses: Vec<Instant>,
     again: Option<f64>,
+    /// The window that gets the keyboard once it is there.
+    raise: Option<String>,
+    /// The color that Windows shows where nothing has been drawn yet.
+    #[cfg(windows)]
+    ground: Option<Color>,
     /// There was a card, so it isn't normal that the processor draws. How long to wait before looking for it again.
     strong: bool,
     patience: f64,
     panes: HashMap<String, Pane<P>>,
     proxy: EventLoopProxy<Signal<P::Wake>>,
     clipboard: Option<arboard::Clipboard>,
+    waits: Option<Waits>,
+    pastes: u64,
     start: Instant,
     due: Option<f64>,
     /// When it last looked whether the windows are behind a game.
@@ -599,8 +706,12 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
     }
+    #[cfg(windows)]
+    let wakes = wholes(&mut builder);
     let events = builder.build().map_err(|e| format!("no windows can be opened: {e}"))?;
     let proxy = events.create_proxy();
+    #[cfg(windows)]
+    let _ = wakes.set(proxy.clone());
     let icon = about.icon.and_then(|i| {
         let (w, h) = i.dimensions();
         winit::window::Icon::from_rgba(i.into_raw(), w, h).ok()
@@ -614,11 +725,16 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         gpu: None,
         losses: Vec::new(),
         again: None,
+        raise: None,
+        #[cfg(windows)]
+        ground: None,
         strong: false,
         patience: 30.0,
         panes: HashMap::new(),
         proxy,
         clipboard: None,
+        waits: None,
+        pastes: 0,
         start: Instant::now(),
         due: None,
         #[cfg(windows)]
@@ -676,10 +792,72 @@ fn veil(w: &Window, on: bool) {
     }
 }
 
-/// On X11, whoever manages the windows only hears of it once a window can be seen.
-fn stay_on_top(w: &Window, spec: &Spec) {
+/// What a key types before it does its own work, and what it types otherwise. An accent key waits for a letter. If Enter
+/// or Backspace comes instead, Windows gives out the accent together with that.
+fn parts(text: &str) -> (String, Option<String>) {
+    match text.find(char::is_control) {
+        Some(at) => (text[..at].to_owned(), None),
+        None => (String::new(), Some(text.to_owned())),
+    }
+}
+
+/// Puts together what programs that type for people send in halves, as Windows has two for each emoji.
+#[derive(Default)]
+#[cfg(any(windows, test))]
+struct Halves(Option<u16>);
+
+#[cfg(any(windows, test))]
+impl Halves {
+    /// Takes the next half, or anything else that was typed. If `more` follows right away as part of the same key, winit
+    /// puts that together by itself.
+    fn take(&mut self, unit: u32, more: bool) -> Option<char> {
+        let was = self.0.take();
+        let unit = u16::try_from(unit).ok()?;
+        match unit {
+            0xd800..=0xdbff => self.0 = (!more).then_some(unit),
+            0xdc00..=0xdfff => return char::decode_utf16([was?, unit]).next()?.ok(),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Listens for characters that come in two halves, each as a key of its own. winit throws those away. They are sent the
+/// way that this gives back, once there is one.
+#[cfg(windows)]
+fn wholes<W: Send + 'static>(
+    builder: &mut winit::event_loop::EventLoopBuilder<Signal<W>>,
+) -> Rc<std::cell::OnceCell<EventLoopProxy<Signal<W>>>> {
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_CHAR, WM_KEYFIRST, WM_KEYLAST};
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    let way = Rc::new(std::cell::OnceCell::<EventLoopProxy<Signal<W>>>::new());
+    let (to, mut halves) = (way.clone(), Halves::default());
+    builder.with_msg_hook(move |m| {
+        // SAFETY: winit gives out the message that it is about to pass on.
+        let m = unsafe { &*m.cast::<MSG>() };
+        if m.message == WM_CHAR {
+            let mut next = MSG::default();
+            // SAFETY: it only looks at what comes next, and `next` outlives the call.
+            let more = unsafe { PeekMessageW(&raw mut next, Some(m.hwnd), WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) };
+            let more = more.as_bool() && next.message == WM_CHAR;
+            if let (Some(c), Some(to)) = (halves.take(m.wParam.0 as u32, more), to.get()) {
+                let _ = to.send_event(Signal::Whole(WindowId::from(m.hwnd.0 as u64), c));
+            }
+        }
+        false
+    });
+    way
+}
+
+/// Asks for what only counts once a window can be seen. On X11, whoever manages the windows doesn't hear of it before.
+fn in_sight(w: &Window, spec: &Spec) {
     if cfg!(all(unix, not(target_os = "macos"))) && spec.top {
         w.set_window_level(WindowLevel::AlwaysOnTop);
+    }
+    #[cfg(windows)]
+    if spec.aloof {
+        stay_aloof(w);
     }
 }
 
@@ -717,6 +895,81 @@ fn mouse_at(w: &Window) -> Option<PhysicalPosition<f64>> {
         let mut p = POINT { x: i32::from(at as u16 as i16), y: i32::from((at >> 16) as u16 as i16) };
         let known = ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p).as_bool();
         known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
+    }
+}
+
+/// Where on the screens the mouse is, or where it was when it did what Windows is just telling of.
+#[cfg(windows)]
+fn on_screen(then: bool) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetMessagePos};
+    let mut p = POINT::default();
+    // SAFETY: plain questions, and the point is only written to.
+    unsafe {
+        if then {
+            let at = GetMessagePos();
+            return Some((i32::from(at as u16 as i16), i32::from((at >> 16) as u16 as i16)));
+        }
+        GetCursorPos(&raw mut p).ok()?;
+    }
+    Some((p.x, p.y))
+}
+
+/// Brings a window, or the edge that someone pulls at, along to where the mouse is by now. Windows moves it from there on,
+/// and a quick hand has gone a long way since it took hold at `from`.
+#[cfg(windows)]
+fn catch_up(w: &Window, from: (i32, i32), edge: Option<ResizeDirection>, min: (f32, f32)) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+    let Some(to) = on_screen(false).filter(|t| *t != from && !is_max(w) && !is_full(w)) else { return };
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    let h = HWND(h.hwnd.get() as *mut std::ffi::c_void);
+    let mut r = RECT::default();
+    // SAFETY: the window is open, and the rectangle is only written to.
+    if unsafe { GetWindowRect(h, &raw mut r) }.is_err() {
+        return;
+    }
+    let k = w.scale_factor() as f32;
+    let least = ((min.0 * k).ceil() as i32, (min.1 * k).ceil() as i32);
+    let r = pulled((r.left, r.top, r.right, r.bottom), (to.0 - from.0, to.1 - from.1), edge, least);
+    let how = SWP_NOACTIVATE | SWP_NOZORDER;
+    // SAFETY: the window is open.
+    let _ = unsafe { SetWindowPos(h, None, r.0, r.1, r.2 - r.0, r.3 - r.1, how) };
+}
+
+/// Where the sides of a window are, left, top, right and bottom, once it or one of its edges was pulled this far.
+#[cfg(any(windows, test))]
+fn pulled(
+    r: (i32, i32, i32, i32),
+    by: (i32, i32),
+    edge: Option<ResizeDirection>,
+    least: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    use ResizeDirection::*;
+    let Some(e) = edge else { return (r.0 + by.0, r.1 + by.1, r.2 + by.0, r.3 + by.1) };
+    let left = if matches!(e, West | NorthWest | SouthWest) { (r.0 + by.0).min(r.2 - least.0) } else { r.0 };
+    let top = if matches!(e, North | NorthWest | NorthEast) { (r.1 + by.1).min(r.3 - least.1) } else { r.1 };
+    let right = if matches!(e, East | NorthEast | SouthEast) { (r.2 + by.0).max(r.0 + least.0) } else { r.2 };
+    let bottom = if matches!(e, South | SouthWest | SouthEast) { (r.3 + by.1).max(r.1 + least.1) } else { r.3 };
+    (left, top, right, bottom)
+}
+
+/// Gives Windows the color for what it shows where nothing has been drawn yet, as beside a window that is just growing.
+/// It would be black otherwise.
+#[cfg(windows)]
+fn set_ground(w: &Window, c: Color) {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::{GCLP_HBRBACKGROUND, SetClassLongPtrW};
+    let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) else { return };
+    let part = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    // SAFETY: the window is open. Its class owns the new brush from now on, and nothing uses the old one any more.
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(part(c.r) | part(c.g) << 8 | part(c.b) << 16));
+        let was = SetClassLongPtrW(HWND(h.hwnd.get() as *mut std::ffi::c_void), GCLP_HBRBACKGROUND, brush.0 as isize);
+        if was != 0 {
+            let _ = DeleteObject(HGDIOBJ(was as *mut std::ffi::c_void));
+        }
     }
 }
 
@@ -837,6 +1090,16 @@ fn forget_word(w: &Window) {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn forget_word(_: &Window) {}
 
+/// So soon after one click, the next one makes it a double click.
+fn twice() -> Duration {
+    #[cfg(windows)]
+    return Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.into());
+    #[cfg(target_os = "macos")]
+    return Duration::from_secs_f64(objc2_app_kit::NSEvent::doubleClickInterval().clamp(0.1, 5.0));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Duration::from_millis(450)
+}
+
 fn key(code: &Code) -> Key {
     match code {
         Code::Character(c) => Key::Char(c.to_string()),
@@ -887,6 +1150,25 @@ impl<P: Program> Runner<P> {
         self.start.elapsed().as_secs_f64()
     }
 
+    /// The place for a floating window that was here the last time, unless another one lies there now.
+    fn beside_others(&self, x: f32, y: f32, (w, h): (f32, f32), events: &ActiveEventLoop) -> (f32, f32) {
+        let at = |p: &Pane<P>| {
+            let k = p.window.scale_factor();
+            let at = p.window.outer_position().ok()?.to_logical::<f32>(k);
+            let size = p.window.outer_size().to_logical::<f32>(k);
+            Some(Rect::new(at.x, at.y, size.width, size.height))
+        };
+        let others: Vec<_> = self.panes.values().filter(|p| p.spec.floats).filter_map(at).collect();
+        let screens = events.available_monitors().map(|m| {
+            let (k, p, s) = (m.scale_factor() as f32, m.position(), m.size());
+            Rect::new(p.x as f32 / k, p.y as f32 / k, s.width as f32 / k, s.height as f32 / k - BAR)
+        });
+        let own = Rect::new(x, y, w, h);
+        let on = screens.max_by(|a, b| shared(a, &own).total_cmp(&shared(b, &own)));
+        let r = on.map_or(own, |s| beside(own, &others, s));
+        (r.x, r.y)
+    }
+
     fn attributes(&self, spec: &Spec, events: &ActiveEventLoop) -> WindowAttributes {
         // The size may be from a larger screen, or from before the display scale changed.
         let mut size = spec.size;
@@ -920,6 +1202,7 @@ impl<P: Program> Runner<P> {
         match spec.place {
             Place::Any => {}
             Place::At(x, y) => {
+                let (x, y) = if spec.floats { self.beside_others(x, y, size, events) } else { (x, y) };
                 // A place on a screen that is gone would put the window out of reach.
                 let there = events.available_monitors().any(|m| {
                     let k = m.scale_factor() as f32;
@@ -952,11 +1235,16 @@ impl<P: Program> Runner<P> {
         }
         #[cfg(target_os = "windows")]
         {
-            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            use winit::platform::windows::{Color, CornerPreference, WindowAttributesExtWindows};
             a = a
                 .with_decorations(false)
                 .with_undecorated_shadow(!spec.clear)
-                .with_corner_preference(if spec.full { CornerPreference::DoNotRound } else { CornerPreference::Round })
+                .with_corner_preference(if spec.full || spec.clear {
+                    CornerPreference::DoNotRound
+                } else {
+                    CornerPreference::Round
+                })
+                .with_border_color((!spec.clear).then_some(Color::SYSTEM_DEFAULT))
                 .with_skip_taskbar(!spec.active)
                 .with_transparent(spec.clear);
         }
@@ -1098,6 +1386,12 @@ impl<P: Program> Runner<P> {
             }
             _ => look,
         };
+        #[cfg(target_os = "macos")]
+        let floats = spec.top && spec.edges == Edges::Bare;
+        #[cfg(target_os = "macos")]
+        if floats {
+            crate::panel::next();
+        }
         let window = events.create_window(look).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         if spec.hidden_from_capture {
@@ -1108,8 +1402,10 @@ impl<P: Program> Runner<P> {
             tall_bar(&window);
         }
         #[cfg(target_os = "macos")]
-        if spec.top && spec.edges == Edges::Bare {
-            over_all(&window);
+        if floats {
+            if let Some(n) = mac(&window) {
+                crate::panel::over_all(&n, spec.aloof);
+            }
         }
         #[cfg(target_os = "macos")]
         let blur = spec.glass.and_then(|g| Blur::new(&window, g));
@@ -1144,6 +1440,8 @@ impl<P: Program> Runner<P> {
             clicks: (Instant::now(), Point::default(), 0, Button::Middle),
             finger: None,
             pull: None,
+            #[cfg(windows)]
+            grip: None,
             #[cfg(target_os = "macos")]
             at: PhysicalPosition::default(),
             #[cfg(target_os = "macos")]
@@ -1192,10 +1490,10 @@ impl<P: Program> Runner<P> {
         let want = self.program.windows();
         // Wayland can't hide a window. It is closed instead, and opened again when it should be seen.
         #[cfg(all(unix, not(target_os = "macos")))]
-        let want = {
-            let wayland = winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(events);
-            want.into_iter().filter(|(_, spec)| spec.visible || !wayland).collect::<Vec<_>>()
-        };
+        let wayland = winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(events);
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let wayland = false;
+        let want: Vec<_> = want.into_iter().filter(|(_, spec)| spec.visible || !wayland).collect();
         for (name, p) in self.panes.extract_if(|name, _| !want.iter().any(|(n, _)| n == name)) {
             // Nothing more is heard of a window that is gone.
             if p.focused {
@@ -1205,6 +1503,8 @@ impl<P: Program> Runner<P> {
         let keyboard = self.panes.iter().find(|(_, p)| p.focused).map(|(n, _)| n.clone());
         // The window that should be in front once all of them are what they should be.
         let mut front = None;
+        // The one that has just stopped to fill the screen.
+        let mut filled = None;
         for (name, spec) in want {
             let Some(p) = self.panes.get_mut(&name) else {
                 if let Err(e) = self.open(&name, spec, events) {
@@ -1221,6 +1521,15 @@ impl<P: Program> Runner<P> {
             let (w, now) = (&p.window, &p.spec);
             if was.title != now.title {
                 w.set_title(&now.title);
+            }
+            if was.min != now.min {
+                w.set_min_inner_size(Some(LogicalSize::new(now.min.0, now.min.1)));
+                let size: LogicalSize<f32> = w.inner_size().to_logical(w.scale_factor());
+                let small = size.width < now.min.0 || size.height < now.min.1;
+                if small && w.is_minimized() != Some(true) && !is_max(w) && !is_full(w) {
+                    let least = LogicalSize::new(size.width.max(now.min.0), size.height.max(now.min.1));
+                    let _ = w.request_inner_size(least);
+                }
             }
             if was.top != now.top {
                 w.set_window_level(if now.top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
@@ -1239,7 +1548,10 @@ impl<P: Program> Runner<P> {
                     self.under = keyboard.clone().filter(|n| *n != name);
                     front = Some(name);
                 } else {
-                    front = self.under.take().filter(|_| keyboard.as_ref() == Some(&name));
+                    // On Wayland, it may have kept the keyboard all along.
+                    let kept = |n: &String| wayland && keyboard.as_ref() == Some(n);
+                    front = self.under.take().filter(|n| keyboard.as_ref() == Some(&name) || kept(n));
+                    filled = Some(name);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -1256,7 +1568,7 @@ impl<P: Program> Runner<P> {
             if was.visible != now.visible {
                 w.set_visible(now.visible);
                 if now.visible {
-                    stay_on_top(w, now);
+                    in_sight(w, now);
                     if now.active {
                         w.set_minimized(false);
                         w.focus_window();
@@ -1265,7 +1577,29 @@ impl<P: Program> Runner<P> {
                 }
             }
         }
-        if let Some(p) = front.and_then(|n| self.panes.get(&n)) {
+        let Some(name) = front else { return };
+        // Nobody can put a window in front on Wayland, but one that opens is there. The other one filled the same screen, so
+        // nobody saw this one meanwhile.
+        if wayland {
+            let screen = |p: &Pane<P>| p.window.current_monitor();
+            let (Some(p), Some(was)) = (self.panes.get(&name), filled.and_then(|n| self.panes.get(&n))) else { return };
+            if screen(p).is_some_and(|m| Some(m) == screen(was)) {
+                let mut spec = p.spec.clone();
+                let size: LogicalSize<f32> = p.window.inner_size().to_logical(p.window.scale_factor());
+                if !is_max(&p.window) {
+                    spec.size = size.into();
+                }
+                if p.focused {
+                    self.program.focused(&name, false);
+                }
+                self.panes.remove(&name);
+                if let Err(e) = self.open(&name, spec, events) {
+                    log::error!("a window could not be opened again: {e}");
+                }
+            }
+            return;
+        }
+        if let Some(p) = self.panes.get(&name) {
             to_top(&p.window);
         }
     }
@@ -1417,6 +1751,14 @@ impl<P: Program> Runner<P> {
         }
         let (Some(gpu), Some(Surface { on, config })) = (&mut self.gpu, &mut p.surface) else { return };
         if (config.width, config.height) != (px.width, px.height) {
+            #[cfg(windows)]
+            {
+                // All windows are of one class, and only the one whose size changes needs it.
+                let ground = self.program.back(name);
+                if self.ground.replace(ground) != Some(ground) {
+                    set_ground(&p.window, ground);
+                }
+            }
             (config.width, config.height) = (px.width, px.height);
             on.configure(&gpu.device, config);
         }
@@ -1463,8 +1805,9 @@ impl<P: Program> Runner<P> {
                 p.veiled = Some(now + 0.1);
             }
             p.window.set_visible(true);
-            stay_on_top(&p.window, &p.spec);
-            if p.spec.active {
+            in_sight(&p.window, &p.spec);
+            let raise = self.raise.take_if(|n| *n == name).is_some();
+            if p.spec.active || raise {
                 p.window.focus_window();
             }
         }
@@ -1527,6 +1870,10 @@ impl<P: Program> Runner<P> {
             return;
         }
         p.pull = None;
+        #[cfg(windows)]
+        if let Some(from) = p.grip.take() {
+            catch_up(&p.window, from, edge, p.spec.min);
+        }
         let _ = match edge {
             #[cfg(target_os = "macos")]
             Some(_) => {
@@ -1558,7 +1905,11 @@ impl<P: Program> Runner<P> {
                 let Some(p) = self.panes.get_mut(name) else { return };
                 let Some(a) = p.ui.grant(a, &mut self.program, now) else { continue };
                 match a {
-                    Ask::Minimize => p.window.set_minimized(true),
+                    Ask::Minimize => {
+                        p.window.set_minimized(true);
+                        // Not every desktop says it, and then a window that gets the keyboard again is back.
+                        self.program.seen(name, false);
+                    }
                     Ask::Front => {
                         p.window.set_minimized(false);
                         p.window.focus_window();
@@ -1569,11 +1920,11 @@ impl<P: Program> Runner<P> {
                             log::info!("the window stays where it is: {e}");
                         }
                     }
-                    Ask::Raise(n) => {
-                        if let Some(p) = self.panes.get(&n) {
-                            to_top(&p.window);
-                        }
-                    }
+                    Ask::Raise(n) => match self.panes.get(&n) {
+                        Some(p) if p.shown => to_top(&p.window),
+                        // It is still to be opened.
+                        _ => self.raise = Some(n),
+                    },
                     Ask::Maximize => p.window.set_maximized(!is_max(&p.window)),
                     Ask::Close => self.program.close(name),
                     Ask::MoveWindow => p.pull = Some((p.ui.pointer.unwrap_or_default(), None)),
@@ -1621,32 +1972,56 @@ impl<P: Program> Runner<P> {
         }
     }
 
+    /// The program that has it may be slow to give it, so another thread asks. Until then everything that happens in the
+    /// window waits, or Enter right after it would send a message without the picture.
     fn paste(&mut self, name: &str) {
-        let now = self.now();
-        let Some(c) = self.clipboard() else { return };
-        if let Ok(files) = c.get().file_list()
-            && !files.is_empty()
-        {
-            return self.program.pasted(name, Pasted::Files(files));
-        }
-        if let Ok(t) = c.get_text()
-            && !t.is_empty()
-        {
-            if let Some(p) = self.panes.get_mut(name) {
-                p.ui.type_text(&t, &mut self.program, now);
-            }
+        if self.waits.is_some() || self.clipboard().is_none() {
             return;
         }
-        if let Ok(i) = c.get_image() {
-            let rgba = match i.bytes {
-                Cow::Owned(b) => b,
-                Cow::Borrowed(b) => b.to_vec(),
+        self.pastes += 1;
+        let turn = self.pastes;
+        self.waits = Some(Waits { window: name.into(), turn, until: self.now() + PATIENCE, then: Vec::new() });
+        // A Mac wants to be asked here.
+        if !cfg!(target_os = "macos") {
+            let proxy = self.proxy.clone();
+            let ask = move || {
+                let got = arboard::Clipboard::new().map_or(Got::Nothing, |mut c| Got::from(&mut c));
+                let _ = proxy.send_event(Signal::Got(turn, got));
             };
-            self.program.pasted(name, Pasted::Image { width: i.width as u32, height: i.height as u32, rgba });
+            if std::thread::Builder::new().name("paste".into()).spawn(ask).is_ok() {
+                return;
+            }
+        }
+        let got = self.clipboard().map_or(Got::Nothing, Got::from);
+        self.got(turn, got);
+    }
+
+    fn got(&mut self, turn: u64, got: Got) {
+        let now = self.now();
+        let Some(w) = self.waits.take_if(|w| w.turn == turn) else { return };
+        match got {
+            Got::Text(t) => {
+                if let Some(p) = self.panes.get_mut(&w.window) {
+                    p.ui.type_text(&t, &mut self.program, now);
+                }
+            }
+            Got::Other(o) => self.program.pasted(&w.window, o),
+            Got::Nothing => {}
+        }
+        self.asks(&w.window);
+        self.refresh();
+        for e in w.then {
+            self.input(&w.window, e);
         }
     }
 
     fn input(&mut self, name: &str, e: Event) {
+        if let Some(w) = self.waits.as_mut().filter(|w| w.window == name) {
+            if matches!((&e, w.then.last()), (Event::Move(_), Some(Event::Move(_)))) {
+                w.then.pop();
+            }
+            return w.then.push(e);
+        }
         let now = self.now();
         // What is typed right after a key that moved the focus belongs to the new place, even before it is drawn.
         if matches!(e, Event::Press(_) | Event::Text(_)) {
@@ -1758,6 +2133,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
         let now = self.now();
+        self.program.at(now);
         for p in self.panes.values_mut() {
             if p.in_sight() && p.ui.due(now).is_some_and(|d| d <= now) {
                 p.draw_soon();
@@ -1797,6 +2173,13 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
                 }
             }
+            Signal::Got(turn, got) => self.got(turn, got),
+            #[cfg(windows)]
+            Signal::Whole(id, c) => {
+                if let Some(name) = self.named(id) {
+                    self.input(&name, Event::Text(c.into()));
+                }
+            }
         }
     }
 
@@ -1821,7 +2204,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             }
             WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
                 let size = p.window.inner_size();
-                p.flat = size.width == 0 || size.height == 0;
+                let was = std::mem::replace(&mut p.flat, size.width == 0 || size.height == 0);
+                if was != p.flat {
+                    self.program.seen(&name, p.in_sight());
+                }
                 p.ui.dirty = true;
                 p.ui.stale = true;
                 p.rests = p.shown.then_some(self.start.elapsed().as_secs_f64() + 0.25);
@@ -1837,6 +2223,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::Occluded(c) => {
                 p.covered = c;
                 p.draw_soon();
+                self.program.seen(&name, p.in_sight());
             }
             WindowEvent::CloseRequested => {
                 self.settle(f64::INFINITY);
@@ -1845,6 +2232,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             }
             WindowEvent::Focused(on) => {
                 p.focused = on;
+                if on {
+                    self.program.seen(&name, true);
+                }
                 p.ui.awake = on;
                 p.ui.still &= !on;
                 p.caret = None;
@@ -1880,6 +2270,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     self.moved(&name, at);
                 }
                 let Some(p) = self.panes.get_mut(&name) else { return };
+                #[cfg(windows)]
+                {
+                    p.grip = on_screen(true);
+                }
                 let b = match button {
                     MouseButton::Left => Button::Left,
                     MouseButton::Right => Button::Right,
@@ -1905,7 +2299,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 let at = p.ui.pointer.unwrap_or_default();
                 let (since, was, n, which) = p.clicks;
                 let near = (at.x - was.x).abs() < 4.0 && (at.y - was.y).abs() < 4.0;
-                let again = which == b && near && since.elapsed() < Duration::from_millis(450);
+                let again = which == b && near && since.elapsed() < twice();
                 let n = if again { n % 3 + 1 } else { 1 };
                 p.clicks = (Instant::now(), at, n, b);
                 self.input(&name, Event::Down(b, n));
@@ -1937,7 +2331,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 let mods = p.ui.mods;
                 // AltGr counts as Ctrl and Alt together, and types letters.
                 let typed = !mods.meta && (mods.ctrl == mods.alt);
-                let text = event.text.filter(|t| typed && !t.chars().any(char::is_control)).map(|t| t.to_string());
+                let (first, text) = typed.then_some(event.text).flatten().map_or_else(Default::default, |t| parts(&t));
+                if !first.is_empty() {
+                    self.input(&name, Event::Text(first));
+                }
                 let press = Press { key: key(&event.logical_key), plain, mods, repeat: event.repeat, text };
                 self.input(&name, Event::Press(press));
             }
@@ -1996,6 +2393,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.draw_soon();
             }
         }
+        if let Some(w) = &self.waits
+            && w.until <= now
+        {
+            log::info!("the clipboard took too long");
+            self.got(w.turn, Got::Nothing);
+        }
         let mut c = Cx { now, ..Cx::default() };
         let due = self.program.tick(&mut c);
         self.due = due.next;
@@ -2026,7 +2429,8 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             .values()
             .filter(|p| p.in_sight())
             .filter_map(|p| p.ui.due(now).map(|d| if d <= now { now + 0.004 } else { d }));
-        let next = frames.chain(self.due).chain(self.again).fold(f64::INFINITY, f64::min).min(rests);
+        let waits = self.waits.as_ref().map(|w| w.until);
+        let next = frames.chain(self.due).chain(self.again).chain(waits).fold(f64::INFINITY, f64::min).min(rests);
         #[cfg(windows)]
         let next = if self.panes.values().any(|p| p.ui.still) { next.min(self.peeked + 1.0) } else { next };
         events.set_control_flow(if next.is_finite() {
@@ -2040,6 +2444,17 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_pulled_stays_on_the_mouse() {
+        let (r, least) = ((100, 100, 900, 700), (480, 480));
+        assert_eq!(pulled(r, (60, -20), None, least), (160, 80, 960, 680));
+        assert_eq!(pulled(r, (60, -20), Some(ResizeDirection::West), least), (160, 100, 900, 700));
+        assert_eq!(pulled(r, (60, -20), Some(ResizeDirection::NorthEast), least), (100, 80, 960, 700));
+        // No smaller than it may be, and the other side stays where it is.
+        assert_eq!(pulled(r, (600, 500), Some(ResizeDirection::NorthWest), least), (420, 220, 900, 700));
+        assert_eq!(pulled(r, (-600, -500), Some(ResizeDirection::SouthEast), least), (100, 100, 580, 580));
+    }
 
     #[test]
     fn windows_line_up_without_hiding_each_other() {
@@ -2057,6 +2472,43 @@ mod tests {
         fn rows(screen: (f32, f32)) -> usize {
             ((screen.1 - 140.0) / 262.0) as usize
         }
+    }
+
+    #[test]
+    fn a_window_goes_beside_the_one_that_is_there() {
+        let screen = Rect::new(0.0, 0.0, 1920.0, 1040.0);
+        let own = Rect::new(1450.0, 92.0, 440.0, 248.0);
+        assert_eq!(beside(own, &[], screen), own);
+        // Someone put them there so that they overlap a little.
+        let near = Rect { x: own.x - 300.0, ..own };
+        assert_eq!(beside(own, &[near], screen), own);
+        let mut all = vec![own];
+        for _ in 0..9 {
+            let r = beside(own, &all, screen);
+            assert!(all.iter().all(|o| shared(o, &r) == 0.0) && r.x >= 0.0 && r.bottom() <= 1040.0, "{r:?} {all:?}");
+            all.push(r);
+        }
+        let small = Rect::new(0.0, 0.0, 600.0, 400.0);
+        let here = Rect::new(100.0, 100.0, 440.0, 248.0);
+        assert_eq!(beside(here, &[here], small), Rect::new(128.0, 128.0, 440.0, 248.0));
+    }
+
+    #[test]
+    fn an_accent_is_typed_before_the_key_after_it() {
+        assert_eq!(parts("'\r"), ("'".into(), None));
+        assert_eq!(parts("\u{8}"), (String::new(), None));
+        assert_eq!(parts("é"), (String::new(), Some("é".into())));
+    }
+
+    #[test]
+    fn two_halves_make_a_character() {
+        let mut h = Halves::default();
+        // As one key after the other, which is how programs send them.
+        assert_eq!([0x61, 0xd83d, 0xde00, 0x62].map(|u| h.take(u, false)), [None, None, Some('😀'), None]);
+        // winit puts them together itself if they belong to the same key.
+        assert_eq!((h.take(0xd83d, true), h.take(0xde00, false)), (None, None));
+        // Something is missing.
+        assert_eq!([0xde00, 0xd83d, 0x61, 0xde00, 0xd83d, 0xd83d, 0xde00].map(|u| h.take(u, false))[..6], [None; 6]);
     }
 
     #[test]

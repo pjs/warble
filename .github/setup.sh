@@ -12,17 +12,17 @@ for part in "$@"; do rustup component add "$part"; done
 case "$RUNNER_OS" in
 Linux)
     sudo apt-get update -q
-    sudo apt-get install -y -q --no-install-recommends clang cmake nasm pkg-config dpkg-dev squashfs-tools zstd \
+    sudo apt-get install -y -q --no-install-recommends clang cmake nasm pkg-config dpkg-dev squashfs-tools \
         libasound2-dev libdbus-1-dev libpipewire-0.3-dev libudev-dev libwayland-dev
     ;;
 macOS)
-    # Some of it is there already, and Homebrew takes its time.
-    for tool in nasm zstd; do command -v "$tool" || HOMEBREW_NO_AUTO_UPDATE=1 brew install "$tool"; done
+    # It may be there already, and Homebrew takes its time.
+    command -v nasm || HOMEBREW_NO_AUTO_UPDATE=1 brew install nasm
     ;;
 Windows)
     # It is only for x86 code.
     if [ "$RUNNER_ARCH" = X64 ]; then
-        choco install nasm --yes --no-progress
+        choco install nasm --version 3.2.0 --yes --no-progress
         echo 'C:\Program Files\NASM' >>"$GITHUB_PATH"
     fi
     # The Perl that comes with Git lacks what OpenSSL needs to be built.

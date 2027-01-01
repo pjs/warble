@@ -96,6 +96,9 @@ struct Said {
     posts: HashMap<Id, Vec<(String, Unsent)>>,
     voice: Option<Place>,
     call: Option<Id>,
+    /// Who was in the same voice at the last look, and when that last changed. Nobody is new right after coming in, because
+    /// it takes a moment until everyone is known.
+    mates: (HashSet<Id>, f64),
     /// The call that was asked for is there.
     in_call: Option<Hash>,
     /// The note that says which device you are in voice on now.
@@ -173,6 +176,10 @@ pub struct Live {
     clips: HashMap<(Id, usize), Arc<Clip>>,
     /// What the files in the message boxes are.
     probed: HashMap<PathBuf, FileKind>,
+    /// Pasted things that are still being written into their files.
+    writing: HashSet<PathBuf>,
+    /// Messages that wait for one of those, and what was sent after them.
+    held: Vec<out::Held>,
     /// Files to open or show once they are here.
     opening: HashMap<[u8; 32], (Id, FileRef, out::Then)>,
     beat: f64,
@@ -180,6 +187,8 @@ pub struct Live {
     warned: bool,
     /// Whether the test of the microphone said that nothing is heard.
     silent: bool,
+    /// When the test of the microphone last looked, and for how long it has heard something by then.
+    loud: (f64, f64),
     /// How many whole seconds of a call its clock shows.
     lasted: Option<i64>,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
@@ -201,6 +210,8 @@ pub struct Live {
     rejoin: Option<(Id, Id)>,
     /// Until the start has gone well.
     tries: Option<Tries>,
+    /// It has run long enough for a newer version to come, if there is one.
+    settled: bool,
     minute: i64,
     focused: HashSet<String>,
     tube: Option<tube::Playing>,
@@ -296,10 +307,13 @@ impl App {
             coming: None,
             clips: HashMap::new(),
             probed: HashMap::new(),
+            writing: HashSet::new(),
+            held: vec![],
             opening: HashMap::new(),
             beat: 0.0,
             warned: false,
             silent: false,
+            loud: (0.0, 0.0),
             lasted: None,
             sources_at: f64::INFINITY,
             lands: None,
@@ -312,6 +326,7 @@ impl App {
             commanded: false,
             rejoin,
             tries: Some(tries),
+            settled: false,
             minute: 0,
             focused: HashSet::new(),
             tube: None,
@@ -501,6 +516,9 @@ impl Live {
         {
             t.done();
         }
+        if a.now > 300.0 && !std::mem::replace(&mut self.settled, true) {
+            crate::start::settled(&self.dir);
+        }
         let minute = a.clock / 60_000;
         if minute != self.minute {
             // A long gap means that the computer slept.
@@ -608,6 +626,8 @@ impl Live {
             Spec {
                 title: os::NAME.into(),
                 size: size(main, (1200.0, 800.0)),
+                // Larger text needs more room.
+                min: (480.0 * a.zoom(), 480.0),
                 place: place(main),
                 maximized: main.is_some_and(|s| s.maximized),
                 visible: !a.hidden,
@@ -644,6 +664,7 @@ impl Live {
                 edges: Edges::Bare,
                 top: true,
                 active: false,
+                aloof: true,
                 clear: true,
                 ..Spec::default()
             };
@@ -716,6 +737,8 @@ impl Program for App {
         if !cfg!(target_os = "linux") {
             self.dark_system = s.dark;
         }
+        // Other systems round the corners of a window by themselves.
+        let round = self.os == Os::Linux && !s.maximized && !s.full;
         match window.split_once(' ') {
             None if window == "main" => {
                 self.maximized = s.maximized;
@@ -727,12 +750,13 @@ impl Program for App {
                 // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read. In
                 // full screen there is only black behind it.
                 let glass = self.os == Os::Mac && !self.prefs.contrast && !s.full;
-                view::main(self).cls_if(glass, "glass").cls_if(s.full, "full-screen")
+                view::main(self).cls_if(glass, "glass").cls_if(s.full, "full-screen").cls_if(round, "round")
             }
             None if window == "ring" => view::frame(self).css("background:none").kid(view::dialogs::ring_alone(self)),
             None => view::frame(self)
                 .on(On::Key, view::streams::leave_full)
                 .cls_if(s.full, "full-screen")
+                .cls_if(round, "round")
                 .kid(view::streams::window(self, s.maximized))
                 .kid(view::menus(self, window)),
             Some(("pop", u)) => {
@@ -747,9 +771,13 @@ impl Program for App {
         live!(self, l => l.woken(self, w));
     }
 
-    fn tick(&mut self, c: &mut Cx) -> Due {
-        self.now = c.now;
+    fn at(&mut self, now: f64) {
+        self.now = now;
         self.clock = when::now();
+    }
+
+    fn tick(&mut self, c: &mut Cx) -> Due {
+        self.at(c.now);
         live!(self, l => l.tick(self, c)).unwrap_or_default()
     }
 
@@ -789,14 +817,14 @@ impl Program for App {
     fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>) {
         self.files_over = false;
         if window == "main" && self.view == View::App {
-            live!(self, l => l.add_files(files));
+            live!(self, l => l.add_files(self, files));
         }
     }
 
     fn pasted(&mut self, _: &str, what: Pasted) {
         live!(self, l => match what {
-            Pasted::Files(f) => l.add_files(f),
-            Pasted::Image { width, height, rgba } => l.add_image(width, height, rgba),
+            Pasted::Files(f) => l.add_files(self, f),
+            Pasted::Image { width, height, rgba } => l.add_image(self, width, height, rgba),
         });
     }
 
@@ -807,6 +835,12 @@ impl Program for App {
             *s = if maximized { Spot { maximized, ..*s } } else { Spot { x: at.0, y: at.1, w: size.0, h: size.1, maximized } };
             l.kept.dirty = true;
         });
+    }
+
+    fn seen(&mut self, window: &str, on: bool) {
+        if window == "main" {
+            self.covered = !on;
+        }
     }
 
     fn focused(&mut self, window: &str, on: bool) {
@@ -898,6 +932,11 @@ fn door(link: &str, i: &api::InviteInfo) -> Door {
 /// Files that were pasted wait here until they are sent.
 fn pasted_dir(dir: &Path) -> PathBuf {
     dir.join(warble_core::PASTED)
+}
+
+/// Where one of them goes. Each has a folder of its own.
+fn pasted_file(dir: &Path, name: &str) -> PathBuf {
+    pasted_dir(dir).join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random()))).join(name)
 }
 
 /// Whatever was pasted and never sent. The message boxes don't keep files either when Warble closes.

@@ -308,7 +308,7 @@ fn liked(mut m: Msg, emoji: &str, who: &[&str]) -> Msg {
 
 fn picture(name: &str, size: u64, of: &str, shape: (u32, u32)) -> Att {
     let picture = Some(scene(of));
-    Att::Picture(File { name: name.into(), size, have: Have::Here, picture, shape: Some(shape), length: None })
+    Att::Picture(File { name: name.into(), size, have: Have::Here, picture, shape: Some(shape), ..File::default() })
 }
 
 fn file(name: &str, size: u64, have: Have) -> Att {
@@ -370,6 +370,7 @@ fn chats(a: &mut App) {
         picture: Some(scene("crown")),
         shape: Some((1280, 720)),
         length: Some(48.0),
+        ..File::default()
     };
     let moats = "moat-opinions-with-diagrams-and-a-short-history-of-moats.pdf";
     let build = vec![

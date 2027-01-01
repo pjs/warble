@@ -11,7 +11,7 @@ use warble_crypto::codes::safety_number;
 use warble_net::Here;
 use warble_sync::log::{Moment, Profile};
 use warble_sync::members::{Act, Did, Icon, Kind, Role};
-use warble_sync::room::Room;
+use warble_sync::room::{AHEAD, Room};
 use warble_sync::store::Op;
 
 use crate::Res;
@@ -91,7 +91,8 @@ impl Node {
         self.calls.told = self.host_score();
         let beat = Beat {
             time: clock(),
-            bye: false,
+            // A bot that is off stays linked, but it is there for nobody except its owner.
+            bye: self.is_asleep(),
             status: self.status().map(|(t, _)| t).unwrap_or_default(),
             voice: self.my_voice(room),
             open: self.ladder.open,
@@ -194,12 +195,14 @@ impl Node {
     }
 
     pub fn is_near(&self, d: &Hash) -> bool {
-        self.net.link(d).is_some()
-            || self.heard.get(d).is_some_and(|h| {
-                let broke = h.lost.filter(|t| h.last.is_none_or(|l| l < *t));
-                let around = |l: Instant| broke.map_or(l.elapsed() < AROUND, |t| t.elapsed() < MISSED);
-                !h.bye && h.last.is_some_and(around)
-            })
+        let h = self.heard.get(d);
+        !h.is_some_and(|h| h.bye)
+            && (self.net.link(d).is_some()
+                || h.is_some_and(|h| {
+                    let broke = h.lost.filter(|t| h.last.is_none_or(|l| l < *t));
+                    let around = |l: Instant| broke.map_or(l.elapsed() < AROUND, |t| t.elapsed() < MISSED);
+                    h.last.is_some_and(around)
+                }))
     }
 
     pub fn is_online(&self, who: &Hash) -> bool {
@@ -221,6 +224,7 @@ impl Node {
         let (was, since) = std::mem::replace(&mut self.clock_was, (c, Instant::now()));
         let by = c - was - i64::try_from(since.elapsed().as_millis()).unwrap_or(0);
         if by.abs() > MOVED {
+            self.clock_fits = false;
             // What is known of the friends' clocks is how far they are from this one. A computer that was asleep looks
             // the same as one whose clock was set ahead, so then they have to be heard from again.
             self.heard.values_mut().for_each(|h| h.clock = h.clock.filter(|_| by < 0).map(|c| c - by));
@@ -260,10 +264,19 @@ impl Node {
         }
         let mut all: Vec<i64> = each.into_values().collect();
         all.sort_unstable();
+        let fits = all.iter().filter(|c| c.abs() <= DAY).count() * 2 > all.len();
+        if fits != self.clock_fits && !all.is_empty() {
+            self.clock_fits = fits;
+            // What was written while it was far ahead says now that nobody sees it yet.
+            let ahead = self.places.iter().filter(|(_, p)| p.room.newest().ms - AHEAD > self.now);
+            self.dirty.chats.extend(ahead.map(|(id, _)| *id));
+        }
         if all.len() < 3 {
-            // Too few to say whose clock is wrong. But a message from more than a day ahead isn't shown to anyone yet.
-            let ms = all.last().map_or(0, |far| -far);
-            return self.tell_clock(ms > DAY, ms, false);
+            // Too few to say whose clock is wrong. But a message from more than a day ahead isn't shown to anyone yet, and one
+            // from the past goes to where nobody looks.
+            let (low, high) = (all.first().copied().unwrap_or(0), all.last().copied().unwrap_or(0));
+            let ms = if high < -DAY { -high } else { (-low).min(0) };
+            return self.tell_clock(ms.abs() > DAY, ms, false);
         }
         let mid = all[all.len() / 2];
         let trust = self.store.get::<bool>("trust friends").ok().flatten();
@@ -409,17 +422,6 @@ impl Node {
         BotView { owner, keeps: commands.is_empty() && about.is_empty(), about, commands, quiet }
     }
 
-    /// The member whose name a newcomer's could be mistaken for.
-    pub fn looks_like(&self, room: &Room, who: &Hash) -> Option<String> {
-        let l = room.list();
-        let name = plain(&room.profile(who)?.name);
-        let joined = l.members.get(who)?.joined.ms;
-        l.members.iter().filter(|(w, m)| *w != who && m.joined.ms < joined).find_map(|(w, _)| {
-            let n = room.profile(w)?.name;
-            (!name.is_empty() && plain(&n) == name).then(|| clean(&n, 32))
-        })
-    }
-
     pub fn status(&self) -> Option<(String, Option<i64>)> {
         self.store.get("status").ok().flatten()
     }
@@ -536,9 +538,10 @@ impl Node {
         let list = p.room.list().clone();
         let from = std::mem::replace(&mut p.events, list.events.len()).min(list.events.len());
         let direct = p.is_direct();
-        // Whoever did something may have a clock that is ahead. The chat says when it came here.
-        let early: Vec<_> =
-            list.events[from..].iter().filter(|e| e.said > self.now).map(|e| (e.id, self.now)).collect();
+        // Whoever did something, or whoever changed the list before, may have a clock that is ahead. The chat says when it
+        // came here.
+        let far = |e: &&warble_sync::members::Event| e.said.max(e.time) > self.now;
+        let early: Vec<_> = list.events[from..].iter().filter(far).map(|e| (e.id, self.now)).collect();
         if !early.is_empty() {
             let mut all: Vec<(Hash, i64)> = self.store.get(&lines(id))?.unwrap_or_default();
             all.extend(early.into_iter().filter(|(e, _)| !all.iter().any(|(a, _)| a == e)).collect::<Vec<_>>());
@@ -576,6 +579,7 @@ impl Node {
             p.spares_due.get_or_insert(next);
         }
         self.dirty.doors = true;
+        self.note_names(id)?;
         self.after_list_for_bots(id)?;
         if self.is_retired(id) {
             self.needs_new_key()?;
@@ -697,16 +701,23 @@ impl Node {
         let at: Moment = self.places.get(room).map(|p| p.room.newest()).unwrap_or_default();
         self.keep(&format!("read/{}", room.hex()), Some(&at))
     }
+
+    /// Everything up to here has been read, if not more.
+    pub fn read_until(&mut self, room: &Hash, at: Moment) -> Res {
+        let name = format!("read/{}", room.hex());
+        if self.keeps.get::<Moment>(&name).is_some_and(|m| m >= at) { Ok(()) } else { self.keep(&name, Some(&at)) }
+    }
 }
 
-/// A name without characters that hide or turn it around, cut to a sane length.
+/// A name without characters that hide or turn it around, cut to a sane length. Nothing is left of one that looks empty.
 pub fn clean(s: &str, most: usize) -> String {
     let ok = |c: &char| {
         let hidden = matches!(*c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
             | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
         !c.is_control() && !hidden
     };
-    s.trim().chars().filter(ok).take(most).collect::<String>().trim().to_owned()
+    let name = s.trim().chars().filter(ok).take(most).collect::<String>().trim().to_owned();
+    if crate::is_blank(&name) { String::new() } else { name }
 }
 
 /// What names are sorted by: `guest 2` comes before `Guest 10`.
@@ -771,5 +782,8 @@ mod tests {
         assert_ne!(plain("Alice"), plain("Alicia"));
         assert_eq!(clean("Bob\u{202e}\u{200b}", 32), "Bob");
         assert_eq!(clean("👩\u{200d}🚀 Judy", 32), "👩\u{200d}🚀 Judy");
+        for empty in ["\u{3164}", "\u{2800}\u{2800}", "\u{115f}", "\u{ffa0} ", "\u{200d}"] {
+            assert_eq!(clean(empty, 32), "");
+        }
     }
 }

@@ -16,7 +16,8 @@ use warble_sync::room::{Room, RoomError};
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
-use crate::node::{End, Leaves, Node, PAGE, Place, clock, cx};
+use crate::bots::TURNS;
+use crate::node::{End, Leaves, Node, OUT, PAGE, Place, clock, cx};
 use crate::own::{CODE_SAVED, FORMER};
 use crate::people::{by_name, clean};
 use crate::wire::Want;
@@ -35,7 +36,7 @@ impl Node {
                 return Err("someone is signed in already".into());
             }
             Cmd::Restore { path, secret } => self.bring_back(path, secret),
-            Cmd::RunBot(code) => return self.become_bot(&code),
+            Cmd::RunBot(code) => return self.become_bot(code),
             Cmd::Name(n) => self.set_mine(Some(clean(&n, 32)), Pick::Same)?,
             Cmd::Face(f) => self.set_mine(None, f)?,
             Cmd::Status { text, until } => self.set_status(text, until)?,
@@ -53,7 +54,10 @@ impl Node {
             Cmd::Lock => self.open = None,
             Cmd::LinkOther => self.link_other()?,
             Cmd::LinkDigits(d) => self.link_digits(d),
-            Cmd::StopLinking => self.stop_linking(),
+            Cmd::StopLinking => {
+                self.stop_linking();
+                self.stop_turning();
+            }
             Cmd::KeepDevice(d) => self.store.set(&format!("device {}", d.hex()), &clock())?,
             Cmd::RemoveDevice(d) => self.remove_device(&d)?,
             Cmd::NewAddress => self.new_address()?,
@@ -78,6 +82,7 @@ impl Node {
                 self.tell(Event::Joining(crate::api::Joining::In(id)));
             }
             Cmd::ReadInvite(text) => self.read_invite(&text),
+            Cmd::HoldInvite(link) => crate::doors::hold_invite(&self.store, link)?,
             Cmd::Join { link, name } => self.join(&link, name)?,
             Cmd::StopJoining => self.stop_joining(),
             Cmd::LeaveRoom { room, delete } => self.leave_room(&room, delete)?,
@@ -133,6 +138,10 @@ impl Node {
             }
             Cmd::TakeOver { room, yes } => {
                 let offer = self.list(&room).and_then(|l| l.offer).ok_or("nobody offers this room")?;
+                // Whoever takes it back later than it was accepted undoes all that the new owner did since then.
+                if !yes && offer.1 == self.me.id && !self.meets_someone(&room) {
+                    return Err("nobody else of this room is here".into());
+                }
                 self.act(&room, Act::TakeOver { offer: offer.0, yes })?;
             }
             Cmd::Invite { room, history } => self.invite(&room, history)?,
@@ -401,6 +410,10 @@ impl Node {
         Some(RoomView {
             id: *id,
             settings: l.settings.clone(),
+            since: match l.members.get(&self.me.id) {
+                Some(m) => m.joined.ms,
+                None => l.gone.get(&self.me.id).map_or(0, |g| g.at),
+            },
             members,
             nicks: nicks.collect(),
             tell: self.tells(id),
@@ -410,6 +423,7 @@ impl Node {
             waiting: if self.runs(id, &self.me.id) { waiting.collect() } else { vec![] },
             out: if inside { None } else { Some(l.gone.get(&self.me.id).map_or(self.me.id, |g| g.by)) },
             offer: l.offer.filter(|(_, _, to)| *to == self.me.id).map(|(_, from, _)| from),
+            offered: l.offer.filter(|(_, from, _)| *from == self.me.id).map(|(_, _, to)| to),
             emoji: l.emoji.iter().map(|(n, (f, by))| (n.clone(), f.clone(), *by)).collect(),
             invites: live
                 .map(|(id, i)| InviteView {
@@ -447,9 +461,19 @@ impl Node {
         if *d == self.me.device {
             return Err("this is the device you are using".into());
         }
+        let card = self.goodbye(d)?;
+        self.take_out(d, card)
+    }
+
+    /// Says for everyone that one of this person's devices is none any more.
+    pub fn goodbye(&self, d: &Hash) -> Res<Signed<DeviceGone>> {
         let s = self.secrets()?;
         let card = self.card_of(d).ok_or("there is no such device")?;
-        let card = Signed::new(&s.key(), Use::Gone, DeviceGone::of(&card, self.now));
+        Ok(Signed::new(&s.key(), Use::Gone, DeviceGone::of(&card, self.now)))
+    }
+
+    /// Takes one of this person's devices out of every place.
+    pub fn take_out(&mut self, d: &Hash, card: Signed<DeviceGone>) -> Res {
         // This person's own list comes first, because it decides about all others. After a recovery the lost device was
         // never on it, and hears from it that it is out.
         let own = self.account.own;
@@ -508,7 +532,13 @@ impl Node {
             if !done {
                 tracing::debug!("some didn't hear that this device goes on with other keys");
             }
+            self.leaves = None;
             self.end = Some(End::Again);
+            if self.turns
+                && let Err(e) = self.signed_out()
+            {
+                tracing::warn!("this device can't become a bot yet: {e}");
+            }
         }
     }
 
@@ -611,20 +641,21 @@ impl Node {
         Ok(())
     }
 
+    /// What stays when this person is signed out.
+    pub fn stays(&self) -> &'static [&'static str] {
+        if self.turns { &["port", TURNS] } else { OUT }
+    }
+
     /// Another device of this person took this one out.
     pub fn signed_out(&mut self) -> Res {
-        for (id, p) in &self.places {
+        for id in self.places.keys() {
             tracing::debug!("signed out of {}", id.short());
-            self.store.drop_room(p.room.n)?;
         }
-        for name in self.store.names()? {
-            if name != "port" && name != "become" {
-                self.store.unset(&name)?;
-            }
-        }
-        self.end = Some(End::Again);
+        let files = self.store.files()?;
+        self.store.clear(self.stays())?;
+        self.end = Some(End::Out);
         // Without the keys nobody can read the files any more, but they needn't lie around either.
-        for f in self.store.files()? {
+        for f in files {
             self.forget_file(&f.file.id)?;
         }
         if let Err(e) = self.store.shrink() {

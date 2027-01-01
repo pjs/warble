@@ -16,8 +16,10 @@
 mod book;
 mod signed;
 
-pub use book::{Book, Found, Place, State, Web};
-pub use signed::{Channel, File, LONGEST, List, News, Notice, Signed};
+pub use semver::Version;
+
+pub use book::{Above, Book, Found, Place, State, Web};
+pub use signed::{Channel, File, LONGEST, List, News, Notice, Signed, System};
 
 /// Where `fuzz/` puts its junk in. It skips the signatures, which it would never get right.
 #[cfg(fuzzing)]

@@ -124,6 +124,25 @@ pub struct Line {
     pub glyphs: Vec<Glyph>,
 }
 
+impl Line {
+    /// The boxes that cover the part of a stretch of the text that is in this line.
+    pub fn boxes(&self, range: &Range<usize>) -> Vec<(f32, f32)> {
+        let mut out: Vec<(f32, f32)> = Vec::new();
+        for g in &self.glyphs {
+            if (g.range.start as usize) < range.end && (g.range.end as usize) > range.start {
+                match out.last_mut() {
+                    Some((_, end)) if (*end - g.left).abs() < 0.75 => *end = g.left + g.width,
+                    _ => out.push((g.left, g.left + g.width)),
+                }
+            }
+        }
+        if self.glyphs.is_empty() && range.start <= self.range.start && range.end > self.range.end {
+            out.push((0.0, 4.0));
+        }
+        out
+    }
+}
+
 /// A laid out paragraph. Positions are in logical pixels from its top left corner.
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
@@ -191,21 +210,8 @@ impl Layout {
 
     /// The boxes that cover a stretch of the text, one or more to a line.
     pub fn boxes(&self, range: Range<usize>) -> Vec<(usize, f32, f32)> {
-        let mut out: Vec<(usize, f32, f32)> = Vec::new();
-        for (i, l) in self.lines.iter().enumerate() {
-            for g in &l.glyphs {
-                if (g.range.start as usize) < range.end && (g.range.end as usize) > range.start {
-                    match out.last_mut() {
-                        Some((j, _, end)) if *j == i && (*end - g.left).abs() < 0.75 => *end = g.left + g.width,
-                        _ => out.push((i, g.left, g.left + g.width)),
-                    }
-                }
-            }
-            if l.glyphs.is_empty() && range.start <= l.range.start && range.end > l.range.end {
-                out.push((i, 0.0, 4.0));
-            }
-        }
-        out
+        let on = |(i, l): (usize, &Line)| l.boxes(&range).into_iter().map(move |(a, z)| (i, a, z));
+        self.lines.iter().enumerate().flat_map(on).collect()
     }
 
     /// The run under a point, if a glyph is there.

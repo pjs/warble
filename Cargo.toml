@@ -25,6 +25,7 @@ type_complexity = "allow"
 
 # See vendor/README.md.
 [patch.crates-io]
+accesskit_windows = { path = "vendor/accesskit_windows" }
 pulseaudio = { path = "vendor/pulseaudio" }
 
 [profile.release]

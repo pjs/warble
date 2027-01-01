@@ -23,6 +23,7 @@ on:
       - .cargo/**
       - .github/release.py
       - .github/setup.sh
+      - .github/vpk.sh
       - .github/workflows/build.yml
       - Cargo.lock
       - apps/desktop/build.rs
@@ -73,7 +74,7 @@ jobs:
       - run: .github/setup.sh
       - name: Get vpk, and see that it runs
         run: |
-          dotnet tool install --global vpk --version 1.2.161
+          .github/vpk.sh
           # On a Mac it doesn't find .NET by itself.
           if [ "$RUNNER_OS" = macOS ]; then
             DOTNET_ROOT=$(dotnet --list-runtimes | sed -nE 's|^Microsoft\.NETCore\.App .*\[(.*)/shared/.*|\1|p' | tail -1)
@@ -81,18 +82,6 @@ jobs:
             echo "DOTNET_ROOT=$DOTNET_ROOT" >>"$GITHUB_ENV"
           fi
           vpk -h
-      - name: Get the version before this one, so that updates only load what changed
-        run: |
-          mkdir dist
-          if [ "$WARBLE_CHANNEL" = dev ]; then kind=.prerelease; else kind='.prerelease | not'; fi
-          last=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
-            --jq "[.[] | select(.draft | not) | select($kind) | .tag_name][0] // empty")
-          if [ -n "$last" ]; then
-            gh release download "$last" --dir dist --pattern "*-$CHANNEL-full.nupkg" || echo "$last has none"
-          fi
-        env:
-          CHANNEL: ${{ matrix.channel }}
-          GH_TOKEN: ${{ github.token }}
       - run: ${{ matrix.python }} apps/desktop/pack/pack.py dist app
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
