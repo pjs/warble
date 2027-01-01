@@ -664,9 +664,12 @@ impl Node {
         let files = self.store.files()?;
         self.store.clear(self.stays())?;
         self.end = Some(End::Out);
-        // Without the keys nobody can read the files any more, but they needn't lie around either.
-        for f in files {
-            self.forget_file(&f.file.id)?;
+        // Without the keys nobody can read the files any more, but they needn't lie around either. If the folder was
+        // replaced meanwhile, what is there now belongs to someone else.
+        if self.is_in_place() {
+            for f in files {
+                self.forget_file(&f.file.id)?;
+            }
         }
         if let Err(e) = self.store.shrink() {
             tracing::warn!("the database stays as large as it was: {e}");

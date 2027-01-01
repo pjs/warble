@@ -295,6 +295,50 @@ fn a_second_device() {
     assert_eq!(laptop.id(), dora);
 }
 
+/// Someone puts the data of another account in the place of this one's while Warble runs. Signing out then deletes none of
+/// it, not even a file that both accounts have. What belongs to this account goes once its folder is back.
+#[cfg(unix)]
+#[test]
+fn signing_out_leaves_the_files_of_others_alone() {
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lounge");
+    let mut laptop = link(&mut alice, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    let names = |dir: &std::path::Path| {
+        let mut all: Vec<_> = std::fs::read_dir(dir.join("files")).unwrap().map(|f| f.unwrap().file_name()).collect();
+        all.sort();
+        all
+    };
+    let path = laptop.dir.join("notes.txt");
+    std::fs::write(&path, "notes").unwrap();
+    let a = Attach { path, name: "notes.txt".into(), kind: FileKind::Other };
+    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: vec![a] });
+    laptop.reads(room, "for later");
+    let own = names(&laptop.dir);
+    assert_eq!(own.len(), 1);
+
+    let (_, theirs) = Pc::person("Bob").off();
+    std::fs::write(theirs.join("files").join("ab".repeat(32)), "a file").unwrap();
+    std::fs::copy(laptop.dir.join("files").join(&own[0]), theirs.join("files").join(&own[0])).unwrap();
+    let before = names(&theirs);
+    let (place, aside) = (laptop.dir.clone(), common::folder("aside"));
+    std::fs::rename(&place, &aside).unwrap();
+    std::fs::rename(&theirs, &place).unwrap();
+    laptop.fresh = false;
+    alice.send(Cmd::RemoveDevice(laptop.me.as_ref().unwrap().device));
+    laptop.hear("it is signed out", |e| matches!(e, Event::TakenOff).then_some(()));
+    laptop.until("nobody is here", |p| p.fresh);
+    let (name, _) = laptop.off();
+    assert_eq!(names(&place), before);
+
+    std::fs::remove_dir_all(&place).unwrap();
+    std::fs::rename(&aside, &place).unwrap();
+    assert_eq!(names(&place), own);
+    let mut laptop = Pc::at(&name, place);
+    laptop.until("nobody is here", |p| p.fresh);
+    assert!(names(&laptop.dir).is_empty());
+}
+
 /// Whoever can't read what was said before they came gets the names from the one who let them in. A second device gets
 /// them from the first.
 #[test]

@@ -367,13 +367,16 @@ async fn serve(
     if let Ok(Some(link)) = store.get("invited") {
         let _ = out.send(Event::Invited(link));
     }
-    let (mut signed_in, mut key) = (false, zeroize::Zeroizing::new(c.key));
+    let mut signed_in = false;
+    let db = mark_of(&c.dir);
     loop {
         match Account::load(&store) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                // Without that, the database itself got lost, and the files may still be of use with a copy of it.
+                // Without that, the database itself got lost, and the files may still be of use with a copy of it. And if
+                // the folder was replaced meanwhile, they belong to someone else.
                 if let Ok(Some(true)) = store.get(CLEARED)
+                    && mark_of(&c.dir) == db
                     && crate::files::clear(&c.dir)
                 {
                     let _ = store.unset(CLEARED);
@@ -406,6 +409,7 @@ async fn serve(
         match Node::start(&c, store, out.clone(), hub.clone(), shelf.clone()).await {
             Ok((mut n, incoming, work)) => {
                 signed_in = true;
+                n.db = db;
                 n.serve(incoming, work, &mut todo).await;
                 let over = !matches!(n.end, Some(End::Again | End::Out));
                 // Whoever quits before the bot starts is gone from here all the same.
@@ -670,7 +674,7 @@ impl Node {
             stale: None,
             read: None,
             cant_save: None,
-            broken: false,
+            db: None,
             next_show: None,
             shown: now,
             apart: (false, BTreeSet::new()),
