@@ -344,7 +344,19 @@ impl Store {
 
     /// Copies everything into another, empty database.
     pub fn copy_to(&self, other: &Self) -> Result<()> {
-        for t in ["kv", "room", "room_kv", "change", "mls", "epoch", "note", "chain", "op", "file", "dead", "draft"] {
+        self.copy_without_keys(other)?;
+        self.copy_tables(other, &["mls"])
+    }
+
+    /// The same, but without the keys of the rooms. They only are of use to the device that has them, which is let in anew
+    /// when it comes back from a backup, and whoever gets hold of them can read what comes next.
+    pub fn copy_without_keys(&self, other: &Self) -> Result<()> {
+        let all = ["kv", "room", "room_kv", "change", "epoch", "note", "chain", "op", "file", "dead", "draft"];
+        self.copy_tables(other, &all)
+    }
+
+    fn copy_tables(&self, other: &Self, tables: &[&str]) -> Result<()> {
+        for t in tables {
             let mut q = self.db.prepare(&format!("SELECT * FROM {t}"))?;
             let n = q.column_count();
             let marks = vec!["?"; n].join(", ");
@@ -1236,6 +1248,20 @@ mod tests {
             body: body_hash(&body),
         };
         Item { link, body: Some(Arc::new(body)) }
+    }
+
+    #[test]
+    fn a_backup_has_no_keys() {
+        let (here, backup, whole) =
+            (Store::in_memory().unwrap(), Store::in_memory().unwrap(), Store::in_memory().unwrap());
+        let n = here.add_room(&Hash([1; 48])).unwrap();
+        here.save_group(n, &[(b"a name".to_vec(), Some(b"a key".to_vec()))]).unwrap();
+        here.room_set(n, "other", &5u8).unwrap();
+        here.copy_without_keys(&backup).unwrap();
+        here.copy_to(&whole).unwrap();
+        assert!(!here.group(n).unwrap().is_empty() && !whole.group(n).unwrap().is_empty());
+        assert!(backup.group(n).unwrap().is_empty());
+        assert_eq!(backup.room_get::<u8>(n, "other").unwrap(), Some(5));
     }
 
     #[test]

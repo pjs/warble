@@ -693,7 +693,7 @@ impl Node {
         };
         let temp = Temp::new(&self.dir, "backup");
         let other = Store::open(&temp.0, &key)?;
-        self.store.copy_to(&other)?;
+        self.store.copy_without_keys(&other)?;
         other.set("backup", &Backup { secrets: s, person: self.me.person.clone() })?;
         other.set(&format!("at {}", self.me.device.hex()), &self.here())?;
         other.unset("kept")?;
@@ -939,7 +939,8 @@ fn devices(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
 fn take_over(store: &Store, old: &Store) -> Res {
     let b: Backup = old.get("backup")?.ok_or("that is not a backup of Warble")?;
     let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
-    old.copy_to(store)?;
+    // Older backups still have the keys of the rooms in them.
+    old.copy_without_keys(store)?;
     store.unset("backup")?;
     store.set_files_away()?;
     // What the person's devices kept in common is taken along. Their old group may have nobody left in it.
