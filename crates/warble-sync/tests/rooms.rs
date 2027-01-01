@@ -2441,6 +2441,42 @@ fn nobody_keeps_the_others_busy_with_changes() {
     assert!(w.texts(1).contains(&"hi".to_owned()));
 }
 
+/// Changes with a wrong signature are refused, but only after it was checked. That counts, so they don't keep anyone busy
+/// either. Honest ones of someone who was away for long don't count, however many there are.
+#[test]
+fn false_signatures_count_as_work() {
+    let mut w = World::room(&["Ana", "Ben", "Xen"]);
+    w.groups(&[&[0], &[1, 2]]);
+    for _ in 0..400 {
+        w.act(0, Act::Formats(vec![1]));
+    }
+    let from = w.now;
+    w.connect(0, 1);
+    while w.pcs[1].room.as_ref().unwrap().members().heads() != w.pcs[0].room.as_ref().unwrap().members().heads() {
+        w.run(20);
+        assert!(w.now < from + 1000, "400 honest ones take longer than they have to");
+    }
+    w.run(3000);
+    let (r, d) = (w.pcs[1].room.as_ref().unwrap(), w.pcs[2].me.device);
+    let (room, after, time) = (r.id, r.members().heads(), w.now);
+    let wrong = Key::from_seed(&Seed::new());
+    let act = Act::Formats(vec![1]);
+    let c = Change { room, by: d, after, epoch: Hash::ZERO, time, ahead: 0, past: vec![], salt: random(), act };
+    let one = SignedChange::new(&wrong, c);
+    let work = |w: &World| w.pcs[1].room.as_ref().unwrap().members().work();
+    let before = work(&w);
+    for _ in 0..40 {
+        w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one.clone(); 400]))).unwrap();
+        w.run(50);
+    }
+    // Each is as much as 25 that are gone through, and there were 16,000.
+    let checked = (work(&w) - before) / 25;
+    assert!((64..1000).contains(&checked), "checked {checked}");
+    w.act(0, Act::Set(Setting::Name("new".into())));
+    w.run(3000);
+    assert_eq!(w.pcs[1].room.as_ref().unwrap().list().settings.name, "new");
+}
+
 /// Someone resets their identity on a new PC that hears of the room from `by`.
 fn reset(w: &mut World, who: usize, by: usize) -> usize {
     let new = Pc::new("Someone again");

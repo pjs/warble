@@ -473,6 +473,8 @@ const REST_AFTER: u64 = 10;
 const LONGEST_REST: u64 = 1000;
 /// So many changes of one device are taken in at once then, so those of the others get through as well.
 const IN_TURN: usize = 16;
+/// So many in one message are taken in at once.
+const TOGETHER: usize = 128;
 /// So many of one device can wait. If it isn't on the list, that and the requests for the keys that it sent can have so
 /// many bytes.
 const WAITING: usize = 2000;
@@ -2395,8 +2397,14 @@ impl Room {
     }
 
     fn go_through(&mut self, cx: Cx, from: Hash, m: Msg) -> Result<()> {
-        if let Msg::Changes(c) = m {
-            return self.bring(cx, c, Some(from));
+        if let Msg::Changes(mut c) = m {
+            // Nobody else sends that many at once. Any of them may be in vain, and that only shows afterwards.
+            let more = c.split_off(c.len().min(TOGETHER));
+            self.bring(cx, c, Some(from))?;
+            if !more.is_empty() {
+                self.keep_waiting(cx, from, Msg::Changes(more));
+            }
+            return Ok(());
         }
         // Whoever isn't on the list gets no further than this, and nothing they send is read.
         if self.list().device(&from).is_none() {
@@ -2619,9 +2627,9 @@ impl Room {
     /// the next changes wait, and are then taken in together.
     fn bring(&mut self, cx: Cx, list: Vec<SignedChange>, from: Option<Hash>) -> Result<()> {
         let before = self.members.work();
-        // What someone brings who isn't on the list is tried out first, which takes as long.
-        let tried = if from.is_some_and(|d| self.list().device(&d).is_none()) { self.members.len() as u64 } else { 0 };
-        if from.is_none_or(|d| self.members.may_bring(&d, &list)) {
+        // What someone brings who isn't on the list is tried out first.
+        let (may, tried) = from.map_or((true, 0), |d| self.members.try_out(&d, &list));
+        if may {
             self.take_changes(cx, list, from)?;
         }
         let took = (self.members.work() - before + tried) / PER_MS;

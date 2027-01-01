@@ -645,6 +645,8 @@ const LAST: u64 = i64::MAX as u64 - 1;
 
 /// Someone who isn't on the list may bring this many changes that come to nothing.
 const VAIN: usize = 64;
+/// Checking the signatures of a change takes as long as going through so many.
+const IN_VAIN: u64 = 25;
 
 /// The changes of one room, and the list they make.
 #[derive(Clone, Debug, Default)]
@@ -1433,7 +1435,10 @@ impl Members {
         {
             return Err(Bad::NotAllowed);
         }
-        self.check(&id, &signed)?;
+        if let Err(e) = self.check(&id, &signed) {
+            self.work += IN_VAIN;
+            return Err(e);
+        }
         // What nobody could have been allowed to do is not kept, so a removed member can't fill the list with it.
         let (mut idle, mut next, mut out) = (false, None, vec![]);
         let mut waited = false;
@@ -1451,6 +1456,7 @@ impl Members {
             }
             waited = matches!(then.events.get(events).map(|e| &e.did), Some(Did::Waits { .. }));
             if idle && !even_idle {
+                self.work += IN_VAIN;
                 self.forget(known);
                 return Err(Bad::NotAllowed);
             }
@@ -1482,7 +1488,9 @@ impl Members {
         Ok(true)
     }
 
-    /// How many changes were gone through so far to work out lists. It says how much work they made without a clock.
+    /// How many changes were gone through so far to work out lists. It says how much work they made without a clock. Those
+    /// that were refused after their signatures were checked count for more. The ones that are taken in don't: they only
+    /// come once, and someone who was away may bring many.
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -1583,6 +1591,7 @@ impl Members {
             all.extend(new);
             (early, refused) = (still_early, more);
         }
+        self.work = trial.work;
         let need = trial.before(&good);
         // What isn't needed for that has to be allowed by itself, and to come after something that is kept.
         all.retain(|c| self.take(c.clone(), need.contains(&c.id())) == Ok(true));
@@ -1604,12 +1613,18 @@ impl Members {
     /// know of some that are missing here, or have been let back in elsewhere, but they can't fill the list: what they
     /// did without knowing that they were removed is only taken as long as there isn't much of it.
     pub fn may_bring(&self, from: &Hash, changes: &[SignedChange]) -> bool {
+        self.try_out(from, changes).0
+    }
+
+    /// The same, and how much work it was to find out, as [`work`](Self::work) counts it.
+    pub fn try_out(&self, from: &Hash, changes: &[SignedChange]) -> (bool, u64) {
         if self.list.device(from).is_some() {
-            return true;
+            return (true, 0);
         }
         let mut then = self.clone();
         then.add_all(changes.to_vec());
-        then.list.device(from).is_some() || then.list.vain <= self.list.vain.max(VAIN)
+        let may = then.list.device(from).is_some() || then.list.vain <= self.list.vain.max(VAIN);
+        (may, then.work - self.work)
     }
 
     /// The signatures, which don't depend on who may do what.
