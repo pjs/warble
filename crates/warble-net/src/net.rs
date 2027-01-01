@@ -7,8 +7,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -1174,7 +1174,8 @@ struct Shared {
     secret: [u8; 32],
     names: Names,
     dht: names::Way,
-    run: u64,
+    /// The first random number of a program takes a while, so this one is only drawn when there is a link.
+    run: LazyLock<u64>,
     pins: Pins,
     outside: bool,
     state: Mutex<State>,
@@ -1274,7 +1275,7 @@ impl Net {
             dht: names::Way::default(),
             key: o.key,
             device: o.device,
-            run: u64::from_be_bytes(warble_crypto::random()),
+            run: LazyLock::new(|| u64::from_be_bytes(warble_crypto::random())),
             pins,
             outside: o.outside,
             state: Mutex::new(State {
@@ -1957,9 +1958,11 @@ impl Net {
         for t in self.0.tasks.lock().expect("nobody panics here").drain(..) {
             t.abort();
         }
+        // Calls that nobody answers would hold it up for seconds, and with no links there is nobody to say goodbye to.
+        let most = Duration::from_millis(if self.links().is_empty() { 200 } else { 3000 });
         self.set_peers(vec![]);
         if let Some(e) = self.0.endpoint.get() {
-            crate::close(e).await;
+            let _ = timeout(most, e.close()).await;
         }
     }
 
@@ -2240,7 +2243,7 @@ impl Net {
         };
         let _ = send.set_priority(MESSAGES);
         let sig = pair::prove(key, &exporter, side);
-        let hello = Hello { version: VERSION, device: me, run: self.0.run, sig };
+        let hello = Hello { version: VERSION, device: me, run: *self.0.run, sig };
         if side == Side::Caller {
             write_frame(&mut send, &pack(&hello)).await?;
         }
@@ -2891,6 +2894,23 @@ mod tests {
         let (often, seldom) = (after(1), after(SELDOM));
         assert_eq!((often.0, seldom.0), (ms(90), ms(90)));
         assert!((often.1 - seldom.1).abs() < 0.02, "{} {}", often.1, seldom.1);
+    }
+
+    /// Whoever starts Warble again right after quitting it waits until the last one is gone.
+    #[tokio::test]
+    async fn calls_that_nobody_answers_hold_up_nothing() {
+        let a = dev().await;
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..20 {
+            let to = PublicKey::from_bytes(&crate::address_of(&warble_crypto::random())).unwrap();
+            let to = EndpointAddr::from_parts(to, [TransportAddr::Ip(silent.local_addr().unwrap())]);
+            let e = a.net.0.endpoint.wait().await.clone();
+            tokio::spawn(async move { e.connect(to, LINK).await.map(drop) });
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let since = Instant::now();
+        a.net.stop().await;
+        assert!(since.elapsed() < Duration::from_secs(1), "{:?}", since.elapsed());
     }
 
     /// Everything can be asked of it before the way out is open. What needs that waits.
