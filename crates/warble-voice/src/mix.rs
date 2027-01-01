@@ -3,7 +3,7 @@
 
 //! Everyone at once.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Instant;
@@ -27,6 +27,9 @@ struct Came {
     seq: u32,
     packet: Vec<u8>,
     at: f64,
+    /// What their sound is decoded with, if they weren't heard before. It takes a while to make, so the sound card gets it
+    /// ready.
+    fresh: Option<Incoming>,
 }
 
 struct Person {
@@ -125,7 +128,7 @@ impl State {
     fn sort(&mut self) {
         while let Ok(c) = self.came.try_recv() {
             if let std::collections::hash_map::Entry::Vacant(e) = self.all.entry((c.from, c.kind)) {
-                let Some(sound) = Incoming::new() else { continue };
+                let Some(sound) = c.fresh.or_else(Incoming::new) else { continue };
                 e.insert(Person { sound, talked: f64::MIN, gain: None });
             }
             if let Some(p) = self.all.get_mut(&(c.from, c.kind)) {
@@ -141,6 +144,8 @@ pub struct Mixer {
     /// stopped in the middle of its work.
     to: mpsc::Sender<Came>,
     pile: AtomicUsize,
+    /// Who has something here to decode their sound with.
+    known: Mutex<HashSet<(From, Kind)>>,
     start: Instant,
 }
 
@@ -156,7 +161,7 @@ impl Default for Mixer {
             volume: 1.0,
             deaf: false,
         };
-        Self { s: Mutex::new(s), to, pile: AtomicUsize::new(0), start: Instant::now() }
+        Self { s: Mutex::new(s), to, pile: AtomicUsize::new(0), known: Mutex::default(), start: Instant::now() }
     }
 }
 
@@ -179,7 +184,10 @@ impl Mixer {
 
     /// Takes a packet that has just come.
     pub fn put(&self, from: &From, kind: Kind, seq: u32, packet: &[u8]) {
-        let _ = self.to.send(Came { from: *from, kind, seq, packet: packet.to_vec(), at: self.now() });
+        let at = self.now();
+        let is_new = self.known.lock().expect("nobody panics here").insert((*from, kind));
+        let fresh = if is_new { Incoming::new() } else { None };
+        let _ = self.to.send(Came { from: *from, kind, seq, packet: packet.to_vec(), at, fresh });
         if self.pile.fetch_add(1, Ordering::Relaxed) > PILE {
             drop(self.sorted());
         }
@@ -187,6 +195,7 @@ impl Mixer {
 
     /// Forgets whoever isn't in the call any more.
     pub fn keep(&self, who: &[From]) {
+        self.known.lock().expect("nobody panics here").retain(|(f, _)| who.contains(f));
         self.sorted().all.retain(|(f, _), _| who.contains(f));
     }
 
@@ -285,5 +294,23 @@ impl Mixer {
         });
         out.iter_mut().for_each(|o| *o *= *volume);
         limiter.run(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sound_card_gets_all_it_needs_for_someone_new() {
+        let (m, a, b) = (Mixer::default(), [1; 48], [2; 48]);
+        let fresh = |who: &[From]| {
+            who.iter().for_each(|f| m.put(f, Kind::Voice, 0, &[0, 0]));
+            let s = m.state();
+            s.came.try_iter().map(|c| c.fresh.is_some()).collect::<Vec<_>>()
+        };
+        assert_eq!(fresh(&[a, a, b, a]), [true, false, true, false]);
+        m.keep(&[b]);
+        assert_eq!(fresh(&[a, b]), [true, false], "who comes back is new");
     }
 }
