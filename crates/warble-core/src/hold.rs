@@ -539,6 +539,10 @@ impl Node {
     }
 
     pub fn on_copy(&mut self, d: &Hash, c: Copy) -> Res {
+        // Whoever has a device that was taken off may still have the key that its person's devices share.
+        if self.wrote_too_late(&c.who, &c.by.what.id(), c.number as i64) {
+            return Ok(());
+        }
         if c.who == self.me.id {
             return self.take_copy(c);
         }
@@ -574,7 +578,7 @@ impl Node {
         // With a number from far ahead, no other would count any more.
         let fine = person && c.check() && c.number <= (clock() + DAY) as u64;
         let (me, by) = (self.me.id, c.by.what.id());
-        if !fine || c.number <= known || self.is_taken_off(&me, &by) {
+        if !fine || c.number <= known || self.wrote_too_late(&me, &by, c.number as i64) {
             return Ok(());
         }
         let open = |k: Option<Vec<u8>>| -> Option<Record> {
@@ -643,7 +647,7 @@ impl Node {
         }
         let Some(mut found) = self.store.get::<Vec<Found>>(FOUND)? else { return Ok(()) };
         let me = self.me.id;
-        found.retain(|f| !self.is_taken_off(&me, &f.by));
+        found.retain(|f| !self.wrote_too_late(&me, &f.by, f.number as i64));
         // A thief with the identity key can make up devices that nobody ever removed. So a room that has this person in it
         // has the say, and a day is only enough while there is none.
         let mut rooms = self.places.values().filter(|p| p.kind != warble_sync::members::Kind::Own);

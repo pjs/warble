@@ -85,6 +85,10 @@ impl Node {
 
     /// Whether the device that deleted a room had no right to do so any more.
     fn had_no_say(&self, a: &Away) -> bool {
+        // The old key of a device that went on with a new one is no better, once it is known that one was taken away.
+        if let (None, Some(at)) = (a.place, self.moved_at(&self.me.id, &a.by)) {
+            return a.at > at && self.removed_since(&self.me.id, at);
+        }
         let off = |l: &List| l.off.get(&a.by).is_some_and(|o| !o.moved);
         let lists = self.places.values().filter(|p| off(p.room.list()));
         self.is_taken_off(&self.me.id, &a.by)

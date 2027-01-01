@@ -1967,7 +1967,7 @@ impl Node {
         let (who, d) = (card.what.person, card.what.id());
         let mut out = vec![];
         // Some of the rooms may not have heard yet that it was taken off.
-        if self.is_taken_off(&who, &d) {
+        if self.is_taken_off(&who, &d) || self.is_left_behind(&who, &d) {
             return out;
         }
         for id in rooms.iter().take(500) {

@@ -24,6 +24,8 @@ use crate::node::{Known, Node, cx, ticks};
 use crate::people::clean;
 use crate::{Res, files};
 
+const DAY: i64 = 86_400_000;
+
 /// Who may know this device only under the keys that it had before.
 pub const FORMER: &str = "former keys";
 
@@ -529,13 +531,51 @@ impl Node {
         })
     }
 
-    /// Whether someone's device no longer speaks for them, as far as any of the rooms here knows: they took it away, or gave
-    /// up the identity that it has.
-    pub fn is_out(&self, who: &Hash, device: &Hash) -> bool {
-        self.is_taken_off(who, device) || self.places.values().any(|p| p.room.list().resets.contains_key(who))
+    /// The dates at which devices of someone went, or those of `device` alone: that went on with a new key if `moved`, and
+    /// that were taken away if not.
+    fn went<'a>(&'a self, who: &'a Hash, device: Option<&'a Hash>, moved: bool) -> impl Iterator<Item = i64> + 'a {
+        self.places.values().flat_map(move |p| {
+            let l = p.room.list();
+            let all = l.off.iter().filter(move |(d, o)| o.moved == moved && device.is_none_or(|x| x == *d));
+            let theirs =
+                all.filter(|(_, o)| p.room.members().gone_card(&o.change).is_some_and(|c| c.what.person == *who));
+            theirs.filter_map(|(d, _)| l.last.get(d).map(|(_, at)| *at))
+        })
     }
 
-    /// The same for a device that this one may have a link to. For a while it still gets one, to hear what happened.
+    /// When a device went on with a new key, if it did.
+    pub fn moved_at(&self, who: &Hash, device: &Hash) -> Option<i64> {
+        self.went(who, Some(device), true).min()
+    }
+
+    /// Whether someone took one of their devices away after another went on with a new key, or shortly before, because their
+    /// clocks differ. Both may be the same device.
+    pub fn removed_since(&self, who: &Hash, moved: i64) -> bool {
+        self.went(who, None, false).any(|at| at.saturating_add(DAY) >= moved)
+    }
+
+    /// Whether the old key of a device that went on with a new one no longer speaks for its person. It does for a day,
+    /// unless they took away a device meanwhile. It can't be told from here which new key belongs to which old one.
+    pub fn is_left_behind(&self, who: &Hash, device: &Hash) -> bool {
+        self.moved_at(who, device).is_some_and(|at| !(0..DAY).contains(&(self.now - at)) || self.removed_since(who, at))
+    }
+
+    /// Whether someone's device no longer speaks for them, as far as any of the rooms here knows: they took it away, it went
+    /// on with a new key, or they gave up the identity that it has.
+    pub fn is_out(&self, who: &Hash, device: &Hash) -> bool {
+        self.is_taken_off(who, device) || self.is_left_behind(who, device) || self.is_given_up(who)
+    }
+
+    fn is_given_up(&self, who: &Hash) -> bool {
+        self.places.values().any(|p| p.room.list().resets.contains_key(who))
+    }
+
+    /// Whether a device no longer spoke for its person when it wrote something, by what it says about the time.
+    pub fn wrote_too_late(&self, who: &Hash, device: &Hash, at: i64) -> bool {
+        self.is_taken_off(who, device) || self.is_given_up(who) || self.moved_at(who, device).is_some_and(|t| at > t)
+    }
+
+    /// Like `is_out`, for a device that this one may have a link to. For a while it still gets one, to hear what happened.
     pub fn is_shut_out(&self, d: &Hash) -> bool {
         self.known.get(d).is_some_and(|k| self.is_out(&k.person, d))
     }

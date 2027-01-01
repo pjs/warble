@@ -362,3 +362,50 @@ fn link_third(old: &mut Pc, words: &str) -> Pc {
     new.until("all three are there", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 3));
     new
 }
+
+/// A device can go on with a new key by itself. If it is taken off after that, its old key says nothing any more either.
+#[test]
+fn the_old_key_of_a_device_that_was_taken_off_changes_nothing() {
+    common::log();
+    let (mut ann, mut ben) = (Pc::person("Ann"), Pc::person("Ben"));
+    let room = ann.make_room("Lounge");
+    ben.join(&ann.invite(room, true));
+    let mut laptop = link(&mut ann, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    let (pc, mut ann) = card(ann);
+    laptop.say(room, "one");
+    ann.reads(room, "one");
+    pause(3);
+    // An old copy of its files is put back, so it goes on with a new key.
+    let first = laptop.me.as_ref().unwrap().device;
+    let (name, dir) = laptop.off();
+    let old = common::folder("old");
+    common::copy(&dir, &old);
+    let laptop = Pc::at(&name, dir.clone());
+    laptop.say(room, "two");
+    ann.reads(room, "two");
+    ben.reads(room, "two");
+    drop(laptop.off());
+    let mut laptop = Pc::at(&name, old);
+    laptop.within(60, "it has a new key", |p| p.me.as_ref().is_some_and(|m| m.device != first));
+    let second = laptop.me.as_ref().unwrap().device;
+    let has = |p: &Pc, d| p.me.as_ref().unwrap().devices.iter().any(|x| x.id == d);
+    ann.within(30, "only the new one is there", |p| has(p, second) && !has(p, first));
+    drop(laptop.off());
+    ann.send(Cmd::RemoveDevice(second));
+    ann.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    pause(2);
+
+    let thief = Thief::new(&dir, &[&pc]);
+    assert_eq!(thief.device, first);
+    thief.link(&pc.id());
+    let keeps = vec![
+        ("me".to_owned(), later(), Some(pack(&("Thief", Icon::Letter)))),
+        (format!("left/{}", room.hex()), later(), Some(pack(&later().ms))),
+    ];
+    thief.say(&pc.id(), &Wire::Keeps(keeps));
+    pause(5);
+    ann.see();
+    assert!(ann.rooms.contains_key(&room));
+    assert_eq!(ann.me.as_ref().unwrap().name, "Ann");
+}
