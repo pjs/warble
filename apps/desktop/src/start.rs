@@ -639,8 +639,7 @@ pub fn run(args: &[String]) -> i32 {
     #[cfg(not(target_os = "macos"))]
     let mut handed = None;
     // An empty file would only become a new database, and nobody would hear that there was more.
-    let is_empty = std::fs::metadata(dir.join("warble.db")).map_or(true, |m| m.len() == 0);
-    if kept.signed && is_empty && !damaged(&dir) {
+    if kept.signed && is_empty(&dir.join("warble.db")) && !damaged(&dir) {
         tries.done();
         return 1;
     }
@@ -745,6 +744,11 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+/// Whether nothing is in a file, or it isn't there. One that can't be looked at right now may have everything in it.
+fn is_empty(file: &Path) -> bool {
+    std::fs::metadata(file).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |m| m.len() == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +782,21 @@ mod tests {
         assert_eq!(fails(1, || Fail::Key), (true, 2));
         assert_eq!(fails(9, || Fail::Broken), (false, 3));
         assert_eq!(fails(9, || Fail::Old), (false, 1));
+    }
+
+    #[test]
+    fn a_file_that_cant_be_looked_at_isnt_empty() {
+        let dir = std::env::temp_dir().join(format!("warble-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("warble.db");
+        assert!(is_empty(&file));
+        std::fs::write(&file, "").unwrap();
+        assert!(is_empty(&file));
+        std::fs::write(&file, "something").unwrap();
+        assert!(!is_empty(&file));
+        // No system takes such a name.
+        assert!(!is_empty(&dir.join("warble\0db")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

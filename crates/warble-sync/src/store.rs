@@ -366,6 +366,31 @@ impl Store {
         Ok(s)
     }
 
+    /// Reads what everything else rests on, which is all but the messages and files. Whatever is damaged there has to show
+    /// before anything is made of the rest.
+    pub fn check(&self) -> Result<()> {
+        ["kv", "room", "room_kv", "change", "mls", "epoch", "note", "chain"].iter().try_for_each(|t| self.read_all(t))
+    }
+
+    fn read_all(&self, table: &str) -> Result<()> {
+        let mut q = self.db.prepare(&format!("SELECT * FROM {table}"))?;
+        let n = q.column_count();
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            for i in 0..n {
+                r.get_ref(i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks at everything in the file, which takes a while. Pages that aren't in use, or that are whole in the other file
+    /// that belongs to it, do no harm when they are damaged.
+    pub fn check_all(&self) -> Result<()> {
+        let fine = self.db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))? == "ok";
+        if fine { Ok(()) } else { Err(StoreError::Broken) }
+    }
+
     /// What was written down for the search before it left out as much as it does now is written anew, once.
     fn make_plain(&self) -> Result<()> {
         if self.get("plainer words")? == Some(true) {
@@ -1635,6 +1660,54 @@ mod tests {
         let s = Store::open(&path, &[7; 32]).unwrap();
         assert_eq!(s.get::<String>("name").unwrap().as_deref(), Some("Carol"));
         drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Damage counts only where something would be read.
+    #[test]
+    fn a_damaged_page_that_nobody_needs() {
+        const PAGE: usize = 4096;
+        let dir = std::env::temp_dir().join(format!("warble-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, key) = (dir.join("a.db"), [7; 32]);
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(&path, &key).unwrap();
+        s.set("large", &vec![1u8; 30 * PAGE]).unwrap();
+        s.unset("large").unwrap();
+        s.set("name", &"Carol".to_owned()).unwrap();
+        drop(s);
+        let whole = std::fs::read(&path).unwrap();
+        let (mut fine, mut broken) = (0, 0);
+        for page in 1..whole.len() / PAGE {
+            let mut b = whole.clone();
+            b[page * PAGE..][..100].fill(0xA5);
+            std::fs::write(&path, b).unwrap();
+            match Store::open(&path, &key).and_then(|s| s.check_all()) {
+                Ok(()) => fine += 1,
+                Err(StoreError::Broken) => broken += 1,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(fine >= 20 && broken > 0, "{fine} do no harm and {broken} do");
+
+        // The power went while a page was put in its place, but it is still whole in the other file.
+        std::fs::write(&path, &whole).unwrap();
+        let s = Store::open(&path, &key).unwrap();
+        s.set("name", &"Dave".to_owned()).unwrap();
+        let wal = dir.join("a.db-wal");
+        let (now, rest) = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+        drop(s);
+        let mut healed = 0;
+        for page in 1..now.len() / PAGE {
+            let mut b = now.clone();
+            b[page * PAGE..][..100].fill(0xA5);
+            std::fs::write(&path, b).unwrap();
+            std::fs::write(&wal, &rest).unwrap();
+            let _ = std::fs::remove_file(dir.join("a.db-shm"));
+            let s = Store::open(&path, &key);
+            healed += usize::from(s.is_ok_and(|s| s.check_all().is_ok() && s.check().is_ok()));
+        }
+        assert!(healed > fine, "{healed} of {}", now.len() / PAGE - 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

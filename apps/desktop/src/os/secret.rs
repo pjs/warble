@@ -84,12 +84,77 @@ pub fn key(dir: &Path) -> Result<Key, Fail> {
     }
 }
 
-/// Whether the key is in a file, where whatever can read this user's files finds it.
-pub fn is_in_file(dir: &Path) -> bool {
-    dir.join(FILE).exists()
+/// Whether another key took the place of the one that Warble started with. Only one of the two is stored at a time.
+static RENEWED: Mutex<bool> = Mutex::new(false);
+
+/// Puts another key in its place, for a database that begins anew. It returns the one that is there afterwards, which is
+/// the old one if that doesn't work.
+pub fn new_key(dir: &Path) -> warble_core::NewKey {
+    let dir = dir.to_owned();
+    std::sync::Arc::new(move || {
+        let mut renewed = RENEWED.lock().expect("nobody panics here");
+        let k = Zeroizing::new(warble_crypto::random());
+        let r = if is_in_file(&dir) { replace_file(&dir, &k) } else { replace(&k) };
+        if let Err(e) = &r {
+            log::warn!("a new key can't be stored: {e}");
+        }
+        *renewed = true;
+        let there = if is_in_file(&dir) { from_file(&dir, true).ok() } else { stored() };
+        if there.as_ref().is_none_or(|t| **t != *k) {
+            log::warn!("the new key isn't what is stored now");
+        }
+        next_key(k, r.is_ok(), there).map(|k| *k)
+    })
 }
 
-fn from_file(dir: &Path, old: bool) -> Result<Zeroizing<[u8; 32]>, Fail> {
+/// The key that the next start gets: whatever is there, no matter what the store said about the new one. If that can't be
+/// read right now, it is the new one, unless that wasn't stored.
+fn next_key(new: Key, is_stored: bool, there: Option<Key>) -> Option<Key> {
+    there.or_else(|| is_stored.then_some(new))
+}
+
+#[cfg(target_os = "macos")]
+fn replace(k: &[u8; 32]) -> Result<(), String> {
+    renew(&mac::Keychain, k)
+}
+
+#[cfg(target_os = "macos")]
+fn stored() -> Option<Key> {
+    own(&mac::Keychain)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn replace(k: &[u8; 32]) -> Result<(), String> {
+    keyring::Entry::new(super::APP_ID, "database").and_then(|e| e.set_secret(k)).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stored() -> Option<Key> {
+    let k = Zeroizing::new(keyring::Entry::new(super::APP_ID, "database").and_then(|e| e.get_secret()).ok()?);
+    k.as_slice().try_into().ok().map(Zeroizing::new)
+}
+
+fn replace_file(dir: &Path, k: &[u8; 32]) -> Result<(), String> {
+    let new = dir.join("database.key.new");
+    let _ = std::fs::remove_file(&new);
+    write(&new, k).and_then(|()| std::fs::rename(&new, dir.join(FILE))).map_err(|e| e.to_string())?;
+    warble_core::settle(dir);
+    Ok(())
+}
+
+/// Writes a key into a new file that only this user can read.
+fn write(p: &Path, k: &[u8; 32]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(p)?;
+    f.write_all(k)?;
+    f.sync_all()
+}
+
+fn from_file(dir: &Path, old: bool) -> Result<Key, Fail> {
     let p = dir.join(FILE);
     match std::fs::read(&p) {
         Ok(k) => {
@@ -439,6 +504,17 @@ mod tests {
         s.build.set(1);
         assert!(renew(&s, &[8; 32]).is_err());
         assert!(s.has(&[9; 32]) && !s.has(&[8; 32]));
+    }
+
+    #[test]
+    fn a_new_key_that_cant_be_read_back() {
+        let (old, new) = (|| Zeroizing::new([1; 32]), || Zeroizing::new([2; 32]));
+        assert_eq!(next_key(new(), true, Some(new())), Some(new()));
+        assert_eq!(next_key(new(), true, None), Some(new()));
+        assert_eq!(next_key(new(), false, None), None);
+        for is_stored in [true, false] {
+            assert_eq!(next_key(new(), is_stored, Some(old())), Some(old()));
+        }
     }
 
     #[test]
