@@ -815,6 +815,14 @@ impl Node {
         // The other chats follow right after the one that shows, and so do the codes of the rooms.
         let first = self.first.take().and_then(|c| self.chat_room(&c)).filter(|r| self.dirty.chats.contains(r));
         let others = first.map(|r| std::mem::replace(&mut self.dirty.chats, [r].into()));
+        if let Some(r) = first {
+            // The line above the new messages is in its first picture, or everything would jump when it comes.
+            let read = self.read_to(&r);
+            self.places.get_mut(&r).into_iter().for_each(|p| p.read = read);
+            if let Err(e) = self.mark_new(&r) {
+                warn!("what is new shows a moment later: {e}");
+            }
+        }
         self.flush();
         self.tell(Event::Loaded);
         self.brief = false;

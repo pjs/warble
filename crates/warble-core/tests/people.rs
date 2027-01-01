@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{Pc, link};
-use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing, Wait};
-use warble_core::{Cmd, Event};
+use common::{Pc, config, link};
+use warble_core::api::{Attach, Linking, Notice, Opens, Pick, Safe, Showing, Wait};
+use warble_core::{Cmd, Config, Core, Event, Fail};
 use warble_crypto::hybrid::{Key, Public, Seed, Signature, Use};
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::{Hash, pack, seal};
@@ -2156,4 +2156,37 @@ fn a_new_computer_while_everyone_is_away() {
         bob.say(room, "nice");
         new.reads(room, "nice");
     }
+}
+
+/// The chat that shows first has the line above its new messages from the beginning, and nothing counts as read before
+/// someone looks at it.
+#[test]
+fn the_first_picture_knows_what_is_new() {
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let invite = alice.invite(room, true);
+    bob.join(&invite);
+    bob.send(Cmd::Look(Some(room)));
+    alice.say(room, "before");
+    bob.reads(room, "before");
+    bob.send(Cmd::Look(None));
+    for i in 0..3 {
+        alice.say(room, &format!("number {i}"));
+    }
+    let first = bob.reads(room, "number 0").id;
+    bob.reads(room, "number 2");
+    bob.until("nobody has looked", |p| p.chats[&room].unread == 3);
+    let (_, dir) = bob.off();
+    for _ in 0..2 {
+        let (core, mut events) = Core::start(Config { first: Some(room), ..config(dir.clone(), "Bob") }).unwrap();
+        let chat = loop {
+            if let Event::Chat(c) = events.blocking_recv().expect("it goes on") {
+                break c;
+            }
+        };
+        assert_eq!((chat.id, chat.new, chat.late, chat.unread), (room, Some((first, 3)), None, 3));
+        core.close();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
