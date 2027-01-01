@@ -220,6 +220,8 @@ pub struct Core {
     papers: papers::Shared,
     dir: Arc<PathBuf>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    still: Arc<Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>,
+    over: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Core {
@@ -248,23 +250,33 @@ impl Core {
         let hub = media.clone();
         let papers = papers::Shared::default();
         let shelf = papers.clone();
+        let (give, still) = std::sync::mpsc::channel();
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ends = over.clone();
         let thread = std::thread::Builder::new().name("warble-core".into()).spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
             match rt {
                 Ok(rt) => {
-                    rt.block_on(node::run(c, store, todo, out, hub, shelf));
+                    rt.block_on(node::run(c, store, todo, out, hub, shelf, &give));
                     // Whatever still waits for something in the background isn't waited for.
                     rt.shutdown_timeout(std::time::Duration::from_secs(1));
                 }
                 Err(e) => tracing::error!("the core couldn't start: {e}"),
             }
+            ends.store(true, std::sync::atomic::Ordering::Release);
         })?;
         let thread = Arc::new(Mutex::new(Some(thread)));
-        Ok((Self { cmds, media, papers, dir, thread }, events))
+        let still = Arc::new(Mutex::new(still));
+        Ok((Self { cmds, media, papers, dir, thread, still, over }, events))
     }
 
     pub fn send(&self, c: Cmd) {
         let _ = self.cmds.send(c);
+    }
+
+    /// What [`Cmd::Still`] left here as the last thing before this start, once it was read. It works once.
+    pub fn still(&self) -> Option<Vec<u8>> {
+        self.still.lock().ok()?.try_recv().ok()
     }
 
     /// What friends get from here when their Warble is older. See [`papers`].
@@ -280,6 +292,11 @@ impl Core {
         if let Some(t) = thread {
             let _ = t.join();
         }
+    }
+
+    /// Whether it has stopped, and everything is saved.
+    pub fn is_over(&self) -> bool {
+        self.over.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Voice and streams, which don't go through the core's own thread.

@@ -17,6 +17,7 @@ pub mod prefs;
 mod preview;
 mod sound;
 mod spelling;
+mod still;
 mod talk;
 mod tube;
 
@@ -33,7 +34,7 @@ use warble_core::{Core, Event};
 use warble_crypto::Hash;
 use warble_media::{Clip, Fail, Image};
 use warble_sync::log::{FileKind, FileRef};
-use warble_ui::window::{Due, Edges, Glass, Pasted, Place as At, Program, Spec, State, Waker};
+use warble_ui::window::{Due, Edges, Glass, Pasted, Place as At, Program, Spec, State, Still, Waker};
 use warble_ui::{Color, Cx, El, Hole, On};
 use warble_voice::Voice;
 
@@ -267,6 +268,8 @@ pub struct Live {
     /// How it was with the talk key helper before Windows asked about it, once that is known.
     helper_was: Option<warble_keys::Help>,
     spelling: spelling::Spelling,
+    /// The picture from the last time, or the one for the next.
+    still: Option<still::Kept>,
 }
 
 impl App {
@@ -385,6 +388,7 @@ impl App {
             going: HashMap::new(),
             helper_was: None,
             spelling: spelling::Spelling::default(),
+            still: None,
             core,
         };
         l.start_sound();
@@ -422,6 +426,17 @@ pub struct Start {
 }
 
 impl Live {
+    /// Nothing is heard or seen from here any more, and nothing is played.
+    fn fall_silent(&mut self) {
+        self.share = None;
+        self.camera = None;
+        self.clips.clear();
+        self.core.media().listen(None);
+        if let Some(v) = &self.voice {
+            v.call(None, false);
+        }
+    }
+
     /// What friends with an older Warble get from here.
     pub fn has_papers(&self, of: warble_core::papers::Shelf) {
         self.core.has_papers(of);
@@ -793,6 +808,18 @@ macro_rules! live {
 impl Program for App {
     type Wake = Wake;
 
+    fn like_new(&mut self, _: &str, n: usize) -> bool {
+        self.next_still(n)
+    }
+
+    fn keep(&mut self, s: Still) {
+        self.keep_still(&s);
+    }
+
+    fn kept(&mut self, w: u32, h: u32, scale: f32, dark: bool) -> Option<Vec<[u8; 4]>> {
+        self.kept_still(w, h, scale, dark)
+    }
+
     fn ready(&self) -> bool {
         if self.view == View::Setup { self.step != view::setup::Step::Opening } else { self.told }
     }
@@ -988,12 +1015,7 @@ impl App {
     /// Ends everything in order. The others see that you are gone.
     pub fn stop(&mut self) {
         if let Some(mut l) = self.live.take() {
-            l.share = None;
-            l.clips.clear();
-            l.core.media().listen(None);
-            if let Some(v) = &l.voice {
-                v.call(None, false);
-            }
+            l.fall_silent();
             l.keep(self);
             if let Some(t) = l.tries.take() {
                 t.done();

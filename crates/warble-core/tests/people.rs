@@ -274,6 +274,7 @@ fn a_second_device() {
         }
     };
     write(&laptop, "never sent");
+    laptop.send(Cmd::Still(vec![1, 2, 3]));
     let gone = laptop.me.as_ref().unwrap().device;
     laptop.fresh = false;
     alice.send(Cmd::RemoveDevice(gone));

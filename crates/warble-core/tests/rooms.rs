@@ -1544,6 +1544,43 @@ fn coming_back_before_anyone_knows() {
     }
 }
 
+/// The picture for the next start is there once, and only if nothing can have changed since.
+#[test]
+fn a_picture_for_the_next_start_counts_once() {
+    let mut ada = Pc::person("Ada");
+    let room = ada.make_room("One");
+    ada.say(room, "hi");
+    ada.reads(room, "hi");
+    let (_, dir) = ada.off();
+    // What a start finds, before it ends with another picture or without one.
+    let run = |leaves: Option<&[u8]>| {
+        let (core, mut events) = Core::start(config(dir.clone(), "Ada")).unwrap();
+        let mut found = None;
+        while found.is_none() {
+            if matches!(events.blocking_recv().expect("it goes on"), Event::Loaded) {
+                found = Some(core.still());
+            }
+        }
+        if let Some(s) = leaves {
+            core.send(Cmd::Still(s.to_vec()));
+        }
+        core.close();
+        found.flatten()
+    };
+    let big: Vec<u8> = (0..700_000u32).map(|n| (n % 253) as u8).collect();
+    assert_eq!(run(Some(&big)), None);
+    assert_eq!(run(None), Some(big));
+    assert_eq!(run(None), None);
+    // An older version leaves it where it is, but not the time of its own end.
+    run(Some(&[1, 2, 3]));
+    let store = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    let was = store.get::<i64>("clock").unwrap().unwrap();
+    store.set("clock", &(was + 1)).unwrap();
+    drop(store);
+    assert_eq!(run(None), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The window shows up as soon as it knows the rooms and the chat that was open last.
 #[test]
 fn the_start_tells_of_the_open_chat_first() {

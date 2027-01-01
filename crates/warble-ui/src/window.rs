@@ -216,10 +216,31 @@ pub trait Program: Sized + 'static {
         1.0
     }
     fn done(&self) -> bool;
+    /// The program ends. Sets it to what the next start shows first in this window, if that is known, so that a picture of
+    /// it can be made. It is asked again with the next number as long as it says yes, because what it shows may depend on
+    /// the day.
+    fn like_new(&mut self, _window: &str, _n: usize) -> bool {
+        false
+    }
+    /// Here is that picture.
+    fn keep(&mut self, _still: Still) {}
+    /// The picture from the last time, if it is still right in a window like this one. It works once.
+    fn kept(&mut self, _w: u32, _h: u32, _scale: f32, _dark: bool) -> Option<Vec<[u8; 4]>> {
+        None
+    }
     /// Whether it knows what to show. The first window comes up with it, so that nobody sees an empty one before.
     fn ready(&self) -> bool {
         true
     }
+}
+
+/// What a window shows, blue first.
+pub struct Still {
+    pub w: u32,
+    pub h: u32,
+    /// How large one point is.
+    pub scale: f32,
+    pub pixels: Vec<[u8; 4]>,
 }
 
 /// Wakes the program from another thread.
@@ -730,6 +751,9 @@ pub struct About {
 /// in it needs them, in seconds.
 const EMPTY: f64 = 0.5;
 
+/// The same while the picture from the last time is there. What comes next would be emptier than that.
+const STILL: f64 = 3.0;
+
 /// Whether the processor draws the first pictures. A Mac opens its graphics card in less time than it takes to show a
 /// window, and the others need up to half a second for that.
 const SOFT: bool = !cfg!(target_os = "macos");
@@ -833,6 +857,10 @@ struct Runner<P: Program> {
     card: Option<(String, Receiver<Option<Card>>)>,
     /// The first window isn't there yet.
     begins: bool,
+    /// The picture from the last time, while it stands in for the first one.
+    still: Option<Vec<[u8; 4]>>,
+    /// What someone did with that picture. It counts once there is something behind it.
+    early: Vec<(WindowId, WindowEvent)>,
     /// Nothing has been drawn yet, not even to [warm up](Self::warm_up).
     cool: bool,
     display: Option<OwnedDisplayHandle>,
@@ -928,6 +956,8 @@ pub fn run_with<P: Program>(
         blit: Blit::default(),
         card: None,
         begins: true,
+        still: None,
+        early: Vec::new(),
         cool: true,
         display: None,
         instance: None,
@@ -1111,6 +1141,26 @@ fn in_sight(w: &Window, spec: &Spec) {
     if spec.aloof {
         stay_aloof(w);
     }
+}
+
+/// Whether this comes from someone's hands, and not from the system.
+fn is_done_by_someone(e: &WindowEvent) -> bool {
+    use WindowEvent as E;
+    matches!(
+        e,
+        E::KeyboardInput { .. }
+            | E::ModifiersChanged(_)
+            | E::Ime(_)
+            | E::MouseInput { .. }
+            | E::MouseWheel { .. }
+            | E::CursorMoved { .. }
+            | E::CursorEntered { .. }
+            | E::CursorLeft { .. }
+            | E::Touch(_)
+            | E::HoveredFile(_)
+            | E::HoveredFileCancelled
+            | E::DroppedFile(_)
+    )
 }
 
 /// Puts a window in front of the others and gives it the keyboard.
@@ -1885,6 +1935,96 @@ impl<P: Program> Runner<P> {
         }
     }
 
+    /// Shows the picture from the last time, or shows it again, until there is something else to show.
+    fn show_still(&mut self, name: &str) {
+        let Some(p) = self.panes.get(name).filter(|p| p.spec.visible && !p.spec.hidden_from_capture) else { return };
+        let (px, window, clear) = (p.window.inner_size(), p.window.clone(), p.spec.sees_through());
+        let (first, active) = (!p.shown, p.spec.active);
+        if first {
+            if !crate::blit::can(&window, clear) {
+                return;
+            }
+            let scale = window.scale_factor() as f32 * self.program.zoom();
+            let dark = window.theme() == Some(Theme::Dark);
+            self.still = self.program.kept(px.width, px.height, scale, dark);
+        }
+        let Some(still) = &self.still else { return };
+        if still.len() != px.width as usize * px.height as usize {
+            return;
+        }
+        if first {
+            #[cfg(windows)]
+            {
+                let ground = self.program.back(name);
+                self.ground = Some(ground);
+                set_ground(&window, ground);
+                veil(&window, true);
+            }
+            window.set_visible(true);
+            in_sight(&window, &p.spec);
+        }
+        let shown = self.blit.show(&window, still, px.width, px.height);
+        if first {
+            #[cfg(windows)]
+            veil(&window, false);
+            if active {
+                window.focus_window();
+            }
+            if let Some(p) = self.panes.get_mut(name) {
+                p.shown = true;
+            }
+            log::info!("the picture of the last time is there after {} ms", self.ahead.since.elapsed().as_millis());
+        }
+        if !shown {
+            self.still = None;
+        }
+    }
+
+    /// Makes a picture of what the next start shows first, now that nobody sees the window any more.
+    fn keep_still(&mut self) {
+        // A Mac has no use for it, because there an empty window takes nearly as long as one with everything in it.
+        if !SOFT {
+            return;
+        }
+        let Some((name, spec)) = self.program.windows().into_iter().next() else { return };
+        let Some(p) = self.panes.get(&name) else { return };
+        let (px, scale) = (p.window.inner_size(), p.window.scale_factor() as f32 * self.program.zoom());
+        if px.width == 0 || px.height == 0 || spec.hidden_from_capture || is_full(&p.window) {
+            return;
+        }
+        let dark = p.window.theme() == Some(Theme::Dark);
+        let (maximized, clear) = (is_max(&p.window), p.spec.sees_through());
+        for p in self.panes.values() {
+            p.window.set_visible(false);
+        }
+        let mut soft = Soft::default();
+        for n in 0.. {
+            if !self.program.like_new(&name, n) {
+                break;
+            }
+            let mut ui = Ui::new(self.sheet.clone(), self.text.clone());
+            ui.name = name.as_str().into();
+            ui.size = (px.width as f32 / scale, px.height as f32 / scale);
+            let state = State { size: ui.size, maximized, dark, ..State::default() };
+            // The same way as in `look`.
+            for _ in 0..4 {
+                if !ui.stale && !ui.sized(&mut self.program, 0.0) {
+                    break;
+                }
+                let root = self.program.view(&name, state);
+                ui.show(root, 0.0);
+            }
+            ui.frame(0.0);
+            let mut scene = Scene::new(scale);
+            ui.draw(&mut scene, 0.0);
+            let back = if clear { Color::CLEAR } else { self.program.back(&name) };
+            let Some(pixels) = soft.draw(&scene, &mut self.text.borrow_mut(), px.width, px.height, back) else {
+                return;
+            };
+            self.program.keep(Still { w: px.width, h: px.height, scale, pixels });
+        }
+    }
+
     /// Draws what there is so far, and shows it to nobody. That way the letters and icons that are always there are ready
     /// by the time that the rest is.
     fn warm_up(&mut self, name: &str) {
@@ -1892,9 +2032,11 @@ impl<P: Program> Runner<P> {
         if !std::mem::take(&mut self.cool) || !p.spec.visible {
             return;
         }
+        #[cfg(windows)]
+        let waits = !p.shown;
         // Windows takes longer to show a window than Warble to draw one, so that begins now, too, but out of sight.
         #[cfg(windows)]
-        if !p.spec.hidden_from_capture {
+        if waits && !p.spec.hidden_from_capture {
             p.veiled = Some(f64::INFINITY);
             veil(&p.window, true);
             p.window.set_visible(true);
@@ -1940,6 +2082,7 @@ impl<P: Program> Runner<P> {
     /// Opens, closes and changes windows until they are what the program wants.
     fn sync(&mut self, events: &ActiveEventLoop) {
         if self.program.done() {
+            self.keep_still();
             self.panes.clear();
             events.exit();
             return;
@@ -2213,7 +2356,10 @@ impl<P: Program> Runner<P> {
             return;
         }
         // Nobody waits forever for a slow disk without seeing that Warble has started.
-        let early = self.begins && now < EMPTY;
+        if self.begins {
+            self.show_still(name);
+        }
+        let early = self.begins && now < if self.still.is_some() { STILL } else { EMPTY };
         if early && !self.program.ready() {
             self.warm_up(name);
             return;
@@ -2482,8 +2628,10 @@ impl<P: Program> Runner<P> {
         if self.begins {
             log::info!("the first window is there after {} ms", self.ahead.since.elapsed().as_millis());
         }
+        // From now on it is the real one.
+        (self.still, self.begins) = (None, false);
         if !p.shown {
-            (p.shown, self.begins) = (true, false);
+            p.shown = true;
             #[cfg(windows)]
             if p.spec.hidden_from_capture {
                 p.window.set_content_protected(true);
@@ -2918,6 +3066,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, e: WindowEvent) {
+        if self.begins && self.still.is_some() && is_done_by_someone(&e) {
+            self.early.push((id, e));
+            return;
+        }
         let Some(name) = self.named(id) else { return };
         let zoom = self.program.zoom();
         let Some(p) = self.panes.get_mut(&name) else { return };
@@ -3162,9 +3314,15 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         self.take_card();
         if self.begins {
             // Systems don't ask to draw a window that isn't shown yet.
-            let new = self.panes.iter().filter(|(_, p)| !p.shown && p.spec.visible).map(|(n, _)| n.clone());
+            let some = self.still.is_some();
+            let new = self.panes.iter().filter(|(_, p)| (!p.shown || some) && p.spec.visible).map(|(n, _)| n.clone());
             for name in new.collect::<Vec<_>>() {
                 self.draw(&name);
+            }
+        }
+        if !self.begins {
+            for (id, e) in std::mem::take(&mut self.early) {
+                self.window_event(events, id, e);
             }
         }
         if self.failed.is_some() {

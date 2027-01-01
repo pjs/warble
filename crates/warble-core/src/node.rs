@@ -360,6 +360,10 @@ pub struct Node {
     pub unsent: Vec<(Instant, Cmd)>,
     ticks: u64,
     refused: VecDeque<String>,
+    /// What [`crate::Cmd::Still`] brought.
+    pub still: Option<Vec<u8>>,
+    /// The one from the last time couldn't be deleted yet.
+    old_still: bool,
 }
 
 /// Opens the account or waits until there is one, then serves it. When it says that it has stopped, the store is closed.
@@ -370,7 +374,15 @@ pub async fn run(
     out: mpsc::UnboundedSender<Event>,
     hub: Arc<media::Hub>,
     shelf: crate::papers::Shared,
+    still: &std::sync::mpsc::Sender<Vec<u8>>,
 ) {
+    // The window waits for it, so it comes before everything else.
+    if let Ok(Some((at, s))) = store.get::<(i64, Vec<u8>)>(STILL) {
+        // Every end writes down when it was. An older version, which doesn't know of the picture, may have been here since.
+        if store.get::<i64>(CLOCK).is_ok_and(|c| c == Some(at)) {
+            let _ = still.send(s);
+        }
+    }
     serve(c, store, todo, &out, hub, shelf).await;
     let _ = out.send(Event::Stopped);
 }
@@ -440,7 +452,16 @@ async fn serve(
                 }
                 n.close().await;
                 let stays = n.stays();
+                let still = n.still.take().filter(|_| matches!(n.end, Some(End::Stop)) && !n.turns);
                 store = n.store;
+                let kept = match still {
+                    Some(s) => store.set(CLOCK, &n.now).and_then(|()| store.set(STILL, &(n.now, s))),
+                    // It is gone already, unless the disk was full.
+                    None => store.unset(STILL),
+                };
+                if let Err(e) = kept {
+                    warn!("the picture for the next start can't be changed: {e}");
+                }
                 if matches!(n.end, Some(End::Out)) {
                     // Something may have been written since, such as a text that was still in a message box.
                     if let Err(e) = store.clear(stays) {
@@ -547,6 +568,9 @@ const SAVES: Duration = Duration::from_secs(10);
 
 /// Nobody has to answer for this long before Warble asks around, and it asks again after this long.
 const QUIET: Duration = Duration::from_secs(20);
+
+/// Where [`crate::Cmd::Still`] is kept.
+const STILL: &str = warble_sync::store::STILL;
 
 /// No relay lets this device in, and no friend is there.
 pub struct Quiet {
@@ -725,6 +749,8 @@ impl Node {
             unsent: vec![],
             ticks: 0,
             refused: VecDeque::new(),
+            still: None,
+            old_still: false,
         };
         if closed > 0 {
             n.tell(Event::CantOpen(closed));
@@ -785,6 +811,8 @@ impl Node {
         self.flush();
         self.tell(Event::Loaded);
         self.brief = false;
+        // From here on something may change, so the picture of how it was doesn't hold any more.
+        self.forget_still();
         self.dirty.rooms.extend(self.places.keys());
         self.dirty.chats.extend(others.into_iter().flatten().filter(|r| Some(*r) != first));
         self.flush();
@@ -832,6 +860,15 @@ impl Node {
         let _ = self.store.set(CLOCK, &self.now);
         voice.abort();
         streams.abort();
+    }
+
+    /// Whatever can't be deleted now is deleted later, as on a full disk.
+    fn forget_still(&mut self) {
+        let gone = self.store.unset(STILL);
+        self.old_still = gone.is_err();
+        if let Err(e) = gone {
+            warn!("the picture from the last time is still there: {e}");
+        }
     }
 
     /// Does one thing, and everything that follows from it.
@@ -1632,6 +1669,9 @@ impl Node {
         }
         self.ask_about_unknown();
         self.ladder_tick();
+        if self.old_still && self.ticks.is_multiple_of(200) {
+            self.forget_still();
+        }
         if self.is_second() {
             self.check_shows()?;
             self.check_network();

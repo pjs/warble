@@ -69,6 +69,9 @@ pub enum Tell {
 }
 
 pub enum Cmd {
+    /// Keeps a picture of what the next start shows first. It is written once everything else is over, and the next start
+    /// takes it out again before anything can change, so it is never older than what it shows.
+    Still(Vec<u8>),
     // ---- the start ----
     /// Makes a new person.
     Finish {

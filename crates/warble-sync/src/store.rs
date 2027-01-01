@@ -246,6 +246,8 @@ fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool,
     Ok((hash(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
 }
 
+/// A picture of what the next start shows first. It belongs to this copy alone.
+pub const STILL: &str = "still";
 /// From when to when the clock was set back.
 const SET_BACK: &str = "set back";
 /// So much memory another database may take while everything is copied into it, in KB.
@@ -406,11 +408,13 @@ impl Store {
         // The indexes get their rows in no order, so with the usual 2 MB in memory the same pages are written again and again.
         let usual: i64 = other.db.pragma_query_value(None, "cache_size", |r| r.get(0))?;
         other.db.pragma_update(None, "cache_size", -COPYING)?;
+        let kv = format!("WHERE name NOT IN ('{STILL}')");
         let done = other.together(|| {
             for t in tables {
                 let some = match *t {
+                    "kv" if history => kv.as_str(),
                     _ if history => "",
-                    "kv" => "WHERE name NOT BETWEEN 'files ' AND 'files!'",
+                    "kv" => &format!("{kv} AND name NOT BETWEEN 'files ' AND 'files!'"),
                     "room_kv" => "WHERE name != 'counted'",
                     "op" => "WHERE room IN (SELECT n FROM room) AND kind IN (3, 5)",
                     "chain" | "file" | "dead" | "draft" => continue,
@@ -1744,6 +1748,18 @@ mod tests {
         assert!([&path, &wal].map(|f| std::fs::read(f).unwrap()) == was, "it isn't tidied up either");
         drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_has_no_picture_for_the_next_start() {
+        for history in [true, false] {
+            let (a, b) = (Store::in_memory().unwrap(), Store::in_memory().unwrap());
+            a.set(STILL, &vec![1u8, 2, 3]).unwrap();
+            a.set("other", &7u8).unwrap();
+            a.copy_to(&b, history).unwrap();
+            assert_eq!(b.get::<Vec<u8>>(STILL).unwrap(), None);
+            assert_eq!(b.get::<u8>("other").unwrap(), Some(7));
+        }
     }
 
     #[test]

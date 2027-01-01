@@ -32,6 +32,7 @@ const LAST_WORDS: Duration = Duration::from_secs(10);
 impl Node {
     pub fn command(&mut self, c: Cmd) -> Res {
         match c {
+            Cmd::Still(s) => self.still = Some(s),
             // These only make sense while nobody is signed in.
             Cmd::Finish { .. } | Cmd::Recover(_) | Cmd::LinkHere(_) => {
                 return Err("someone is signed in already".into());

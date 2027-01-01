@@ -671,12 +671,12 @@ pub fn run(args: &[String]) -> i32 {
     let icon = image::load_from_memory(os::ICON).ok().map(|i| i.to_rgba8());
     let about = warble_ui::window::About { id: os::APP_ID, name: os::SCHEME, icon };
     let (to_end, place) = (core.clone(), dir.clone());
-    #[cfg(windows)]
-    os::end::watch(core.clone());
     let done = warble_ui::window::run(crate::sheet(), about, ahead, move |wake| {
         one.listen(wake.clone());
         #[cfg(unix)]
         os::one::end_in_order(wake.clone());
+        #[cfg(windows)]
+        os::end::watch(core.clone(), wake.clone());
         if !link.is_empty() {
             os::tell(&wake, os::News::Link(link));
         }
