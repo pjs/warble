@@ -20,8 +20,8 @@ const AHEAD: f64 = 0.1;
 const LATE: Duration = Duration::from_millis(15);
 /// What files get next to a stream at first, in bytes each second.
 const FIRST: f64 = 60_000.0;
-/// How often that is looked at.
-const LOOK: Duration = Duration::from_millis(100);
+/// How often that is looked at, at most and at least. In between it is a few round trips, after which it shows.
+const LOOK: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(100)];
 /// After this long without files, nobody knows any more how much a stream leaves.
 const OLD: Duration = Duration::from_secs(2);
 
@@ -102,22 +102,28 @@ pub struct Spare {
     looked: Instant,
     /// How many went out since then.
     went: f64,
+    /// The rate at which something last got late.
+    full: f64,
 }
 
 impl Spare {
     /// When so many bytes may go out.
-    fn slot(&mut self, bytes: usize, late: bool, now: Instant) -> Instant {
+    fn slot(&mut self, bytes: usize, late: bool, rtt: Duration, now: Instant) -> Instant {
         let time = now.duration_since(self.looked);
+        let look = (rtt * 4).clamp(LOOK[0], LOOK[1]);
         if time > OLD {
-            (self.rate, self.looked, self.went) = (FIRST, now, 0.0);
-        } else if time > LOOK {
+            (self.rate, self.looked, self.went, self.full) = (FIRST, now, 0.0, 0.0);
+        } else if time > look {
             let all_used = self.went > self.rate * time.as_secs_f64() / 2.0;
             (self.looked, self.went) = (now, 0.0);
             if late {
+                self.full = self.rate;
                 self.rate = (self.rate * 0.6).max(FIRST / 4.0);
-                self.next = self.next.max(now + LOOK / 2);
+                self.next = self.next.max(now + look / 2);
             } else if all_used {
-                self.rate *= 1.15;
+                // Far from where it got late, there is no need to feel the way.
+                let near = self.full * 0.5..self.full * 1.5;
+                self.rate *= if near.contains(&self.rate) { 1.15 } else { 2.0 };
             }
         }
         self.went += bytes as f64;
@@ -131,7 +137,7 @@ impl Spare {
 impl Default for Spare {
     fn default() -> Self {
         let now = Instant::now();
-        Self { rate: FIRST, next: now, looked: now, went: 0.0 }
+        Self { rate: FIRST, next: now, looked: now, went: 0.0, full: 0.0 }
     }
 }
 
@@ -161,8 +167,10 @@ impl Hub {
         if to.is_empty() {
             return;
         }
-        let late = to.iter().filter_map(|d| net.link(d)).any(|l| l.delay() > LATE);
-        let at = self.spare.lock().expect("nobody panics here").slot(bytes, late, Instant::now());
+        let links: Vec<Link> = to.iter().filter_map(|d| net.link(d)).collect();
+        let late = links.iter().any(|l| l.delay() > LATE);
+        let rtt = links.iter().map(Link::rtt).max().unwrap_or_default();
+        let at = self.spare.lock().expect("nobody panics here").slot(bytes, late, rtt, Instant::now());
         tokio::time::sleep_until(at.into()).await;
     }
 }
@@ -177,7 +185,7 @@ mod tests {
         let mut bytes = 0.0;
         while *from < end {
             let late = s.rate > room;
-            *from = s.slot(4096, late, *from).max(*from);
+            *from = s.slot(4096, late, Duration::from_millis(30), *from).max(*from);
             bytes += 4096.0;
         }
         bytes / from.duration_since(begun).as_secs_f64()
@@ -195,8 +203,14 @@ mod tests {
         assert!((0.4e5..1.2e5).contains(&less), "{less}");
         // After a pause it begins with little again.
         now += Duration::from_secs(10);
-        s.slot(4096, false, now);
+        s.slot(4096, false, Duration::ZERO, now);
         assert_eq!(s.rate, FIRST);
+        // On a fast line a file is up to speed within moments.
+        let end = now + Duration::from_millis(600);
+        while now < end {
+            now = s.slot(4096, false, Duration::from_millis(1), now).max(now);
+        }
+        assert!(s.rate > 1e8, "{}", s.rate);
     }
 
     #[test]

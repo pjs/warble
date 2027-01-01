@@ -35,6 +35,9 @@ const QUEUE_MORE: Duration = Duration::from_millis(60);
 const FRESH: Duration = Duration::from_secs(10);
 /// After this long without more to send than the line takes, nobody knows any more how much it takes.
 const REST: Duration = Duration::from_secs(1);
+/// That also holds after so many round trips. On a short line they are over within moments, and then it would seem to take
+/// no more than a voice needs. The next big packet would hold up all voices behind it.
+const RESTS: u32 = 40;
 /// How long the line is shared in the usual way until holding back is tried again.
 const SHARED: Duration = Duration::from_secs(20);
 /// A line that takes less than this, in bytes each second, needs a good while to get rid of a queue of this device's own.
@@ -157,10 +160,10 @@ impl Line {
             ((self.arrived - had) as f64 / now.saturating_duration_since(then).as_secs_f64().max(0.001)) as u64;
         self.before.rotate_left(1);
         self.before[3] = (now, self.arrived);
-        if now.saturating_duration_since(self.busy) > REST && !self.begins() {
+        let best = self.short.iter().flatten().min().copied().unwrap_or(least);
+        if now.saturating_duration_since(self.busy) > REST.min(best * RESTS) && !self.begins() {
             self.begin_again(now);
         }
-        let best = self.short.iter().flatten().min().copied().unwrap_or(least);
         let waits = least.saturating_sub(best);
         let rate = self.rate();
         // Where packets take now longer and now shorter by themselves, that is no queue. What changes because more or less
@@ -544,5 +547,20 @@ mod tests {
         }
         assert!(begun(&line));
         assert!(line.window() >= 12_000);
+    }
+
+    /// Otherwise the first big message after a pause would hold up the voices behind it.
+    #[test]
+    fn a_voice_alone_does_not_say_what_a_short_line_takes() {
+        let now = Instant::now();
+        let mut line = Line::new(Box::new(Told(14_000, Arc::default())), Arc::default(), now, 1200);
+        let way = Duration::from_millis(1);
+        line.answered(now + way, now, true);
+        for n in 1..6 {
+            let at = now + Duration::from_millis(20 * n);
+            line.answered(at + way, at, false);
+        }
+        let pace = line.metrics().pacing_rate.unwrap();
+        assert!(pace > 1_000_000, "{pace} bytes each second");
     }
 }
