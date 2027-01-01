@@ -333,6 +333,9 @@ jobs:
         run: |
           cp -R ../own/.github/try .github/
           .github/setup.sh
+      # What it sets is there from the next step on.
+      - working-directory: warble
+        run: |
           cargo build --release --locked -p warble --features demo --bins
       - working-directory: warble
         run: |
