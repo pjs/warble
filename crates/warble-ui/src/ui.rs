@@ -2152,7 +2152,9 @@ impl<S> Ui<S> {
                     if picked.is_empty() {
                         return false;
                     }
-                    self.asks.push(Ask::Copy(picked));
+                    // What nobody else may have doesn't stay in the history of the clipboard either.
+                    let hide = self.field().is_some_and(|i| self.tree.nodes[i].attr("data-secret").is_some());
+                    self.asks.push(if hide { Ask::CopySecret(picked) } else { Ask::Copy(picked) });
                     if letter == Some('x') {
                         self.with_edit(now, |e, _| e.delete(true, Step::Letter))
                     } else {

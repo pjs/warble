@@ -443,6 +443,7 @@ pub fn setup(a: &App) -> El<App> {
             let field = input("in mono", f.bot.as_str(), "XXXX-XXXX-XXXX")
                 .attr("id", "first")
                 .label(t!("Code"))
+                .attr("data-secret", "")
                 .css("height:40px;font-size:15px")
                 .disabled(f.asking)
                 .on(On::Input, |a, c| {

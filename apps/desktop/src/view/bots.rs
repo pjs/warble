@@ -10,7 +10,7 @@ use warble_ui::{El, Key, On};
 
 use super::art::{face, ic, ic_w, room_face, still};
 use super::chat::{Called, text};
-use super::dialogs::{Foot, copy, dialog, enter};
+use super::dialogs::{Foot, copy, copy_secret, dialog, enter, secret};
 use super::parts::{btn, btn_i, ib, pick_named, seg, with_key};
 use super::setup::Step;
 use super::tags::{button, div, input, label, p as para, span};
@@ -545,8 +545,8 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
             .kid(
                 div("box row")
                     .css("gap:8px;padding:14px 12px 14px 20px;margin-top:6px")
-                    .kid(span("f1 bcode").kid(b.code.as_str()))
-                    .kid(copy(b.code.as_str(), t!("Copy"), "p")),
+                    .kid(secret(&b.code, t!("Code")).cls("f1 bcode"))
+                    .kid(copy_secret(b.code.clone(), t!("Copy"), "p")),
             )
             .kid(div("row t3 sm").css("gap:8px").kid(ic("clock", 14.0)).kid(t!("Works once, for the next hour")))
             .foot(span("spin"))

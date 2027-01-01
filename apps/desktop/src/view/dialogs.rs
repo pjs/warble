@@ -144,7 +144,7 @@ pub fn enter(e: El<App>, f: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
 }
 
 /// The same as [`copy`], for something that must not stay in the system's clipboard history or go to other devices.
-fn copy_secret(text: Secret, label: String, class: &str) -> El<App> {
+pub fn copy_secret(text: Secret, label: String, class: &str) -> El<App> {
     btn_i(class, "copy", label).click(move |a, c| {
         c.ask(warble_ui::Ask::CopySecret(text.to_string()));
         let t = a.toast(t!("Copied"));
@@ -1480,6 +1480,7 @@ pub fn word_entry(
                 input("", w.clone(), "")
                     .attr("id", if i == 0 { "first".to_owned() } else { format!("word{i}") })
                     .label(t!("Word {n}", n = i + 1))
+                    .attr("data-secret", "")
                     .attr_if(bad, "aria-invalid", "true")
                     .attr_if(bad, "aria-description", t!("This isn’t one of the words"))
                     .css("border:0;background:none;width:100%;min-width:0;font:500 13px/18px var(--mono)")
@@ -1516,6 +1517,17 @@ pub fn word_entry(
             c.ask(warble_ui::Ask::Focus("first".into(), true));
             c.ask(warble_ui::Ask::Paste);
         })))
+}
+
+/// A code that nobody else may hear. Like [`words`], it is read once the keyboard is on it.
+pub fn secret(code: &str, label: String) -> El<App> {
+    div("").role("list").label(label).kid((!code.is_empty()).then(|| {
+        span("one")
+            .role("listitem")
+            .attr("tabindex", "0")
+            .label(code)
+            .kid(span("").attr("aria-hidden", "true").kid(code.to_owned()))
+    }))
 }
 
 /// Words that nobody else may hear. A screen reader would read plain text aloud as soon as the dialog opens, so they are a
@@ -1583,12 +1595,12 @@ fn recovery(a: &App, step: u8, words: &[Secret; 3], pass: &str) -> El<App> {
                     div("row in")
                         .css("gap:2px;padding:0 4px 0 12px;margin-top:6px")
                         .kid(
-                            bare_input(pass, t!("Four or more random words"), t!("Passphrase")).attr("id", "first").on(
-                                On::Input,
-                                |a, c| {
+                            bare_input(pass, t!("Four or more random words"), t!("Passphrase"))
+                                .attr("id", "first")
+                                .attr("data-secret", "")
+                                .on(On::Input, |a, c| {
                                     dlg!(a, Dlg::Recovery { pass, .. } => *pass = c.text.clone().into());
-                                },
-                            ),
+                                }),
                         )
                         .kid(pass.is_empty().then(|| {
                             btn("s g", t!("Suggest one")).click(|a, _| {
@@ -1648,6 +1660,7 @@ fn recovery(a: &App, step: u8, words: &[Secret; 3], pass: &str) -> El<App> {
                 input("in", words[j].as_str(), "")
                     .cls_if(bad, "bad")
                     .attr_if(bad, "aria-invalid", "true")
+                    .attr("data-secret", "")
                     .attr("id", if j == 0 { "first".to_owned() } else { format!("check{j}") })
                     .label(t!("Word {n}", n = i + 1))
                     .attr_if(bad, "aria-description", t!("This isn’t the right word"))
@@ -1850,6 +1863,7 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
                         .kid(
                             bare_input(p, t!("Passphrase"), t!("Passphrase"))
                                 .attr("id", "first")
+                                .attr("data-secret", "")
                                 .field(|f| f.secret = !see)
                                 .on(On::Input, |a, c| {
                                     dlg!(a, Dlg::Export { pass, .. } => *pass = Some(c.text.clone().into()));
@@ -1906,6 +1920,7 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
                     .attr_if(bad, "aria-invalid", "true")
                     .attr("id", "first")
                     .label(name)
+                    .attr("data-secret", "")
                     .field(|f| f.secret = secret)
                     .on(On::Input, |a, c| {
                         dlg!(a, Dlg::Import { pass, bad, .. } => { *pass = c.text.clone().into(); *bad = false; });

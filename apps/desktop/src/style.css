@@ -901,7 +901,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     font: 500 13.5px/28px var(--mono);
 }
 .words.four { grid-template-columns: repeat(4,minmax(0,1fr)) }
-.wb .words [role=listitem]:focus-visible { outline-offset: 3px; border-radius: 3px; box-shadow: none }
+.wb .words [role=listitem]:focus-visible, .wb .bcode [role=listitem]:focus-visible { outline-offset: 3px; border-radius: 3px; box-shadow: none }
 .words i { font-style: normal; color: var(--t3); display: inline-block; width: 26px; font-weight: 400 }
 .code5 {
     display: grid;

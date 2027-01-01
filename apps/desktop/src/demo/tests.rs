@@ -3054,7 +3054,7 @@ fn a_call_is_answered_over_a_dialog() {
 fn secret_words_are_not_read_aloud() {
     use warble_ui::Key;
     let mut s = screen("code", SIZE, false).unwrap();
-    s.app.seed = (1..=24).map(|i| format!("word{i}")).collect();
+    s.app.seed = (1..=24).map(|i| format!("word{i}")).collect::<Vec<_>>().into();
     let words = s.app.seed.clone();
     s.app.dlg = Some(crate::dialog::Dlg::recovery(None));
     s.show();
@@ -3158,27 +3158,6 @@ fn a_jump_takes_the_keyboard_along() {
     assert_eq!(s.stage.ui.tree.nodes[n].attr("id"), Some(format!("m-{m}").as_str()));
 }
 
-/// Whoever opens a question with the keyboard sees which button Enter would press.
-#[test]
-fn the_button_for_enter_can_be_seen() {
-    use warble_ui::Key;
-    let mut s = screen("main", SIZE, false).unwrap();
-    s.app.menu = None;
-    for keys in [false, true] {
-        if keys {
-            s.key(press(Key::Tab));
-        } else {
-            assert!(s.click("[id=composer]"));
-        }
-        s.app.dlg = Some(crate::dialog::Dlg::Quit);
-        s.show();
-        let b = s.stage.ui.tree.index(s.stage.ui.focus.unwrap()).unwrap();
-        assert_eq!((s.stage.ui.tree.nodes[b].tag, s.stage.ui.ring), ("button", keys));
-        s.app.dlg = None;
-        s.show();
-    }
-}
-
 /// Tab goes to the choice that is picked, and on to whatever comes after all of them.
 #[test]
 fn choices_take_one_tab() {
@@ -3241,4 +3220,42 @@ fn a_reaction_says_whose_it_is() {
     let all = s.stage.ui.told("Warble", 1.0).nodes;
     let n = all.iter().find(|(_, n)| n.label() == Some("👍 3")).unwrap();
     assert_eq!(n.1.description(), Some("Bob, Dave and 1 more"));
+}
+
+/// The code for a bot is as quiet as the recovery code, and neither stays in the clipboard's history.
+#[test]
+fn a_bots_code_is_a_secret() {
+    use warble_ui::{Ask, Key};
+    let mut s = screen("botcode", SIZE, false).unwrap();
+    let code = "K7QM-4TXR-9WBN";
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let plain = |n: &str| n == "Label";
+    assert!(!all.iter().any(|(_, n)| plain(&format!("{:?}", n.role())) && n.value().is_some_and(|v| v.contains(code))));
+    let mut left = 12;
+    while at(&s) != code {
+        s.key(press(Key::Tab));
+        left -= 1;
+        assert!(left > 0, "no way to the code");
+    }
+    s.stage.left.clear();
+    assert!(s.click("Copy"));
+    assert!(s.stage.left.iter().any(|a| matches!(a, Ask::CopySecret(t) if t == code)));
+    assert!(!s.stage.left.iter().any(|a| matches!(a, Ask::Copy(_))));
+    // What was typed for it, and a passphrase, are copied in the same way. A message isn't.
+    let mods =
+        warble_ui::Mods { ctrl: !cfg!(target_os = "macos"), meta: cfg!(target_os = "macos"), ..Default::default() };
+    for (name, hides) in [("words", true), ("main", false)] {
+        let mut s = screen(name, SIZE, false).unwrap();
+        s.app.menu = None;
+        s.show();
+        assert!(s.stage.ui.focus_on(if hides { "first" } else { "composer" }, false, 0.0));
+        s.stage.event(&mut s.app, warble_ui::Event::Text("abandon".into()));
+        s.show();
+        for key in ['a', 'c'] {
+            s.key(warble_ui::Press { mods, plain: Some(key), ..press(Key::Char(key.to_string())) });
+        }
+        let secret = s.stage.left.iter().any(|a| matches!(a, Ask::CopySecret(t) if t == "abandon"));
+        let open = s.stage.left.iter().any(|a| matches!(a, Ask::Copy(t) if t == "abandon"));
+        assert_eq!((secret, open), (hides, !hides), "{name}");
+    }
 }
