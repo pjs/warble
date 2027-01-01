@@ -31,6 +31,8 @@ pub enum StoreError {
     Damaged,
     #[error("the database is from an older test version, and this one can't read it")]
     Old,
+    #[error("the database is from a newer version, and this one can't read it")]
+    Newer,
     #[error("the key does not open the database")]
     WrongKey,
 }
@@ -84,6 +86,8 @@ CREATE TABLE dead (room INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY (room,
 CREATE TABLE draft (room BLOB PRIMARY KEY, text TEXT NOT NULL, re BLOB);
 PRAGMA user_version = 3;
 ";
+/// The version of all this. It gets higher when an older Warble couldn't read what is written now.
+const VERSION: i64 = 3;
 
 /// What an operation is, for finding it again quickly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -225,6 +229,8 @@ pub struct Store {
     db: Connection,
     /// When the keys of a room changed last, while the old ones can still be on the disk.
     keys: Cell<Option<Instant>>,
+    /// How often a row that was there before got another operation, or its number became free.
+    reused: Cell<u64>,
 }
 
 fn hash(row: &Row, i: usize) -> rusqlite::Result<Hash> {
@@ -285,6 +291,10 @@ impl Store {
             db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
             return Err(StoreError::Old);
         }
+        if version > VERSION {
+            db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
+            return Err(StoreError::Newer);
+        }
         db.pragma_update(None, "journal_mode", "WAL")?;
         // Each message is on disk before it is sent, so a crash never loses a place in the chain.
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -294,15 +304,17 @@ impl Store {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
             // Before this one, the keys of each message were kept in another form. An older version can't read them as they
             // are now, and would lose them, so it isn't to open this any more.
-            2 => db.pragma_update(None, "user_version", LAYOUT)?,
-            3 => {}
+            2 => db.pragma_update(None, "user_version", VERSION)?,
+            VERSION => {}
             _ => return Err(StoreError::Damaged),
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
         // What a search goes through. It holds all it needs, see there.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_words ON op (ms, tick, room, shows, words) WHERE kind = 1")?;
-        let s = Self { db, keys: Cell::new(None) };
+        // The same goes for how many are new.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS op_new ON op (room, device, shows) WHERE seen = 0 AND kind = 1")?;
+        let s = Self { db, keys: Cell::new(None), reused: Cell::new(0) };
         s.make_plain()?;
         Ok(s)
     }
@@ -445,6 +457,7 @@ impl Store {
 
     /// Loses an operation without a trace. Tests use this.
     pub fn lose(&self, room: i64, h: &Hash) -> Result<()> {
+        self.reused.set(self.reused.get() + 1);
         self.db.execute("DELETE FROM op WHERE room = ? AND hash = ?", params![room, &h.0[..]])?;
         Ok(())
     }
@@ -764,6 +777,7 @@ impl Store {
                 words = excluded.words, shows = excluded.shows, seen = excluded.seen
              WHERE op.body IS NULL AND excluded.body IS NOT NULL",
         )?;
+        let last = self.db.last_insert_rowid();
         let n = q.execute(params![
             room,
             &h.0[..],
@@ -780,6 +794,9 @@ impl Store {
             reached,
             what.as_ref().and_then(words),
         ])?;
+        if n > 0 && self.db.last_insert_rowid() == last {
+            self.reused.set(self.reused.get() + 1);
+        }
         Ok(n > 0)
     }
 
@@ -840,24 +857,34 @@ impl Store {
         self.ops("WHERE room = ? AND kind = ? ORDER BY ms, tick, hash", params![room, kind as i64])
     }
 
-    /// Something newer says what these notes said, so they needn't be read any more to know how things are. They stay, for
-    /// devices that don't have them yet.
-    pub fn outdate(&self, room: i64, notes: &[Hash]) -> Result<()> {
-        self.together(|| {
-            let mut q = self.db.prepare_cached("UPDATE op SET kind = ? WHERE room = ? AND hash = ? AND kind = ?")?;
-            for h in notes {
-                q.execute(params![OpKind::Other as i64, room, &h.0[..], OpKind::Keep as i64])?;
-            }
-            Ok(())
-        })
-    }
-
-    /// The messages of a room that nobody here has seen yet, oldest first.
+    /// The messages that nobody here has seen yet.
     pub fn unseen(&self, room: i64, now: i64) -> Result<Vec<Op>> {
         self.ops(
             "INDEXED BY op_unseen WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ? ORDER BY ms, tick, hash",
             params![room, now],
         )
+    }
+
+    /// How many of those each device sent.
+    pub fn count_unseen(&self, room: i64, now: i64) -> Result<Vec<(Hash, u32)>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT device, count(*) FROM op INDEXED BY op_new
+             WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ? GROUP BY device",
+        )?;
+        let rows = q.query_map([room, now], |r| Ok((hash(r, 0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Up to where the operations are numbered, in the order they came. It only holds as long as `reused` stays the same.
+    pub fn newest_row(&self) -> Result<(i64, u64)> {
+        let mut q = self.db.prepare_cached("SELECT ifnull(max(n), 0) FROM op")?;
+        Ok((q.query_row([], |r| r.get(0))?, self.reused.get()))
+    }
+
+    /// The messages nobody here has seen that came after a row, also those that don't show yet.
+    pub fn unseen_since(&self, room: i64, row: i64) -> Result<Vec<Op>> {
+        // The plus keeps it from going through all that are new.
+        self.ops("WHERE +room = ? AND +kind = 1 AND +seen = 0 AND n > ? ORDER BY n", [room, row])
     }
 
     /// When the next message that has to wait may show.
@@ -949,6 +976,7 @@ impl Store {
 
     /// Takes out everything that was said, except what people are called. What others have can be asked for again.
     pub fn forget_history(&self) -> Result<()> {
+        self.reused.set(self.reused.get() + 1);
         self.db.execute("DELETE FROM op WHERE kind NOT IN (3, 5)", [])?;
         self.db.execute_batch("DELETE FROM chain; DELETE FROM file; DELETE FROM dead; DELETE FROM draft; VACUUM;")?;
         Ok(())
@@ -1289,6 +1317,37 @@ mod tests {
     }
 
     #[test]
+    fn new_messages_are_counted_without_reading_them() {
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        let save = |n: u64, text: &str| s.save_op(r, &item(n, n as i64, &What::text(text)), n as i64, false, false);
+        (0..50).for_each(|n| assert!(save(n, "hi").unwrap()));
+        let count = |now| s.count_unseen(r, now).unwrap();
+        assert_eq!((count(9), count(100)), (vec![(Hash([2; 48]), 10)], vec![(Hash([2; 48]), 50)]));
+        let (row, reused) = s.newest_row().unwrap();
+        assert!(s.unseen_since(r, row).unwrap().is_empty());
+        save(50, "hello").unwrap();
+        assert_eq!(s.unseen_since(r, row).unwrap().len(), 1);
+        assert_eq!(s.newest_row().unwrap(), (row + 1, reused));
+        // Its text comes later than the place in the chain, so it isn't a new row.
+        let whole = item(51, 51, &What::text("late"));
+        s.save_op(r, &Item { body: None, ..whole.clone() }, 51, false, false).unwrap();
+        let was = s.newest_row().unwrap();
+        s.save_op(r, &whole, 51, false, false).unwrap();
+        assert_ne!(s.newest_row().unwrap(), was);
+        s.set_seen_until(r, Moment { ms: 49, tick: 0 }).unwrap();
+        assert_eq!(count(100), [(Hash([2; 48]), 2)]);
+        // Each of these is asked for with every message that comes, and may not go through all that are there.
+        for q in [
+            "SELECT device, count(*) FROM op INDEXED BY op_new WHERE room = 1 AND kind = 1 AND seen = 0 GROUP BY device",
+            "SELECT hash FROM op WHERE +room = 1 AND +kind = 1 AND +seen = 0 AND n > 5 ORDER BY n",
+        ] {
+            let how: String = s.db.query_row(&format!("EXPLAIN QUERY PLAN {q}"), [], |r| r.get(3)).unwrap();
+            assert!(how.contains("COVERING INDEX op_new") || how.contains("PRIMARY KEY (rowid>?)"), "{how}");
+        }
+    }
+
+    #[test]
     fn nothing_shown_is_hidden_again() {
         const DAY: i64 = 86_400_000;
         let s = Store::in_memory().unwrap();
@@ -1455,7 +1514,7 @@ mod tests {
         assert_eq!((version(&s), s.get::<u8>("a").unwrap()), (3, Some(5)));
         s.db.pragma_update(None, "user_version", 4).unwrap();
         drop(s);
-        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Damaged)));
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Newer)));
         std::fs::remove_file(&path).unwrap();
     }
 

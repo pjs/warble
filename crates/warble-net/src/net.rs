@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use iroh::endpoint::{
     ConnectError, ConnectWithOptsError, Connection, ConnectionError, IncomingAddr, QuicTransportConfig, RecvStream,
     SendStream, presets,
@@ -21,7 +22,7 @@ use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, timeout_at};
 use tracing::{debug, trace};
@@ -31,6 +32,7 @@ use warble_crypto::{Hash, pack, unpack_open};
 use zeroize::Zeroizing;
 
 use crate::door::{self, Door, Lead, Talk, To, Ways};
+use crate::meet;
 use crate::names::{self, Names, Pair};
 use crate::relay::{Pins, RelaySpec};
 use crate::{
@@ -48,6 +50,8 @@ pub struct Peer {
     /// Whether it belongs to someone close, and not just to one of many in a big room. Those are called more often while
     /// they are away.
     pub close: bool,
+    /// Whether a room or chat that both are in allows the public relays.
+    pub public: bool,
     /// When it was last here, in milliseconds. In a big room those who were here lately are called first.
     pub seen: i64,
     /// What the two leave records for each other in the DHT under, next to the address keys.
@@ -61,8 +65,7 @@ pub struct Options {
     pub key: Key,
     /// The port from last time, so that other people's routers and notes still fit.
     pub port: u16,
-    /// Whether to look on the same network, in the DHT and at n0's name server, and to ask the router for a port. What
-    /// n0's server holds names a relay and never an IP address. Tests turn all of it off.
+    /// Whether to look on the same network and in the DHT, and to ask the router for a port. Tests turn all of it off.
     pub outside: bool,
 }
 
@@ -79,10 +82,44 @@ impl Here {
         Self { direct: a.ip_addrs().copied().collect(), relays }
     }
 
+    /// The same without the public relays, for someone who may not be called over one.
+    pub(crate) fn without_public(mut self) -> Self {
+        self.relays.retain(|r| crate::relay::address(&r.url).is_none_or(|u| !crate::relay::is_public(&u)));
+        self
+    }
+
     pub(crate) fn transports(&self, direct: bool) -> Vec<TransportAddr> {
         let ips = self.direct.iter().filter(|_| direct).map(|a| TransportAddr::Ip(*a));
         let relays = self.relays.iter().filter_map(|r| Some(TransportAddr::Relay(r.url.parse().ok()?)));
         ips.chain(relays).collect()
+    }
+
+    /// Where to look for someone who didn't answer at any of these addresses so far. Every address costs 12 kB each time,
+    /// and most of those on a network of their own lead nowhere from here.
+    ///
+    /// Two routers only let something through if both sides try it at the same moment, so the public ones are always among
+    /// them, and also those on the same network as this device. The others take turns.
+    pub(crate) fn likely(&self, own: &[SocketAddr], turn: usize) -> Self {
+        let net = |a: &SocketAddr| match a.ip().to_canonical() {
+            IpAddr::V4(a) => a.octets()[..3].to_vec(),
+            IpAddr::V6(a) => a.octets()[..8].to_vec(),
+        };
+        let own: HashSet<_> = own.iter().map(net).collect();
+        let mut count = HashMap::new();
+        let (mut direct, others): (Vec<_>, Vec<_>) = self.direct.iter().copied().partition(|a| {
+            let near = own.contains(&net(a));
+            // Some networks that programs make use the addresses that providers keep for themselves.
+            let inner =
+                matches!(a.ip().to_canonical(), IpAddr::V4(a) if a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64);
+            if (is_private(a.ip()) || inner) && !near {
+                return false;
+            }
+            let n = count.entry((near, a.is_ipv4())).or_insert(0);
+            *n += 1;
+            *n <= 2
+        });
+        direct.extend((!others.is_empty()).then(|| others[turn % others.len()]));
+        Self { direct, relays: self.relays.clone() }
     }
 
     fn merge(&mut self, other: Self) {
@@ -419,10 +456,21 @@ const FORMER: usize = 4;
 
 /// How long it takes at most until someone is called again who has just been here, or is with others now.
 const SOON: f32 = 120.0;
+/// This often in a row someone is looked for at every address they ever had. After that, only at some each time.
+pub(crate) const EVERYWHERE: usize = 3;
 /// Two devices that didn't find each other for a while try it again at the same moment, this often.
 const MEET: u64 = 5 * 60_000;
 /// Whoever looks for many tries each of them less often, down to this.
 const RARELY: u64 = MEET << 4;
+/// How long before such a moment two devices that may have lost each other get ready to meet, and how long they stay.
+const READY: Duration = Duration::from_secs(5);
+const STAY: Duration = Duration::from_secs(60);
+/// After a start, and when someone unknown calls, they may both be there just now. So for a while there are moments in
+/// between, which have to be a whole part of [`MEET`]: the other one may only know of the usual ones.
+const MEET_SOON: u64 = MEET / 4;
+const HURRY: Duration = Duration::from_secs(15 * 60);
+/// With how many others at most a device tries that at the same moment.
+const MEETINGS: usize = 4;
 /// How long there is for each of those who are away.
 const EACH: u64 = 30_000;
 /// The clock and who is away are looked at this often while it waits for that moment.
@@ -430,12 +478,26 @@ const GLANCE: Duration = Duration::from_secs(60);
 /// After a start, this many of those who aren't close are looked for at once. Everyone else has their turn later, one after
 /// the other. Looking for a hundred people at once takes thousands of packets each second.
 const AT_FIRST: usize = 8;
+/// In a big room, this many of those who are there are called at once, and the others bit by bit. Until then, what they say
+/// comes from the first ones.
+const CALLED: usize = 6;
+/// How long someone is expected who was found where only the members of a room are, and how many of them at once.
+const EXPECTED: Duration = Duration::from_secs(3 * 60);
+const EXPECTED_MOST: usize = 32;
+/// How long there is for each of the others, in milliseconds. A new link takes more than a hundred packets.
+const LINK_EACH: u64 = 150;
+/// The one of two who doesn't start calls this much later, if they still have no link.
+const SECOND: Duration = Duration::from_millis(1500);
 /// Those who were last here within the same time of this length, in milliseconds, come in any order.
 const SAME: i64 = 5 * 60_000;
 /// How long after one the next one has their turn.
 const TURN: Duration = Duration::from_millis(1300);
 /// Someone who was seen this long ago is there.
 const BACK: Duration = Duration::from_secs(3);
+/// How long a link may go on over a public relay after the last room that they share has turned those off.
+const STRAYS: Duration = Duration::from_secs(5);
+/// For how long someone who was met at a door is called more often.
+const MET: Duration = Duration::from_secs(20);
 /// How often someone is tried at once because others have a link to them now.
 const STIR: Duration = Duration::from_secs(3 * 60);
 
@@ -596,6 +658,12 @@ impl Link {
             TransportAddr::Relay(u) => Some(u.clone()),
             _ => None,
         }
+    }
+
+    /// Whether it goes over one, or could.
+    fn has_public_relay(&self) -> bool {
+        let paths = self.0.conn.paths();
+        paths.iter().any(|p| matches!(p.remote_addr(), TransportAddr::Relay(u) if crate::relay::is_public(u)))
     }
 
     /// Whether it goes over one of the public relays, and not over one that belongs to a room.
@@ -898,6 +966,10 @@ struct State {
     told: HashMap<[u8; 32], (Instant, bool)>,
     /// The devices that may know only the old keys of this one, and what finds them with those.
     former: HashMap<[u8; 32], (Former, Names)>,
+    /// Those among them whom nobody here can tell anything.
+    lost: HashSet<Hash>,
+    /// Since when one of them may be there.
+    hurry: Option<Instant>,
     dials: HashMap<[u8; 32], (JoinHandle<()>, Arc<Notify>)>,
     links: HashMap<Hash, Link>,
     hints: HashMap<[u8; 32], Here>,
@@ -906,12 +978,18 @@ struct State {
     /// When each of them was last dialed, and when someone last said that they are back.
     dialed: HashMap<[u8; 32], Instant>,
     back: HashMap<[u8; 32], Instant>,
+    /// Who was just met at a door, and whether this device looks for them at every public relay until they are linked.
+    met: HashMap<[u8; 32], (Instant, bool)>,
     /// Who is still to be tried again since this device woke up, one after the other, and whose turn it is.
     queue: VecDeque<[u8; 32]>,
     turns: HashSet<[u8; 32]>,
     /// The devices that others have links to.
     about: HashSet<Hash>,
-    /// When one of them was last tried because of that.
+    /// Those who may call over a relay although this device doesn't know them yet, and since when.
+    expected: HashMap<[u8; 32], Instant>,
+    /// The devices that this one needs a link to at once, as those in the same call.
+    wanted: HashSet<Hash>,
+    /// When one of those that others have links to was last tried because of that.
     stirred: HashMap<Hash, Instant>,
     outer: Outer,
 }
@@ -921,7 +999,11 @@ struct State {
 /// Both work out the same moment, also if one of them looks for more than the other. Behind two routers that let nobody in
 /// it only works for both at once, and nothing else may tell them when the other one is there.
 fn until_meeting(now: Duration, one: &[u8; 32], other: &[u8; 32], away: usize) -> Duration {
-    let every = (0..4).map(|n| MEET << n).find(|e| away as u64 * EACH <= *e).unwrap_or(RARELY);
+    until_turn(now, one, other, (0..4).map(|n| MEET << n).find(|e| away as u64 * EACH <= *e).unwrap_or(RARELY))
+}
+
+/// The same for a given number of milliseconds from one time to the next.
+fn until_turn(now: Duration, one: &[u8; 32], other: &[u8; 32], every: u64) -> Duration {
     let number = |a: &[u8; 32]| a.iter().take(8).fold(0u64, |n, b| n << 8 | u64::from(*b));
     let at = (number(one) ^ number(other)) % RARELY;
     Duration::from_millis((at % every + every - now.as_millis() as u64 % every) % every)
@@ -934,6 +1016,8 @@ struct Outer {
     mapped: Option<SocketAddr>,
     /// Where others see this device, the last one first.
     seen: Vec<(Hash, SocketAddr)>,
+    /// Where the DHT sees this PC, with the port that most routers keep. It counts until someone sees more.
+    guess: Option<SocketAddr>,
     /// What the endpoint was told.
     told: BTreeSet<SocketAddr>,
 }
@@ -961,6 +1045,26 @@ impl State {
         self.in_turn().into_iter().filter(|p| !p.close).skip(AT_FIRST).map(|p| p.address).collect()
     }
 
+    /// Whether the public relays are allowed for the links to a device.
+    fn is_public(&self, device: &Hash) -> bool {
+        self.peers.values().any(|p| p.device == *device && p.public)
+    }
+
+    fn may_use_public(&self, address: &[u8; 32]) -> bool {
+        self.peers.get(address).is_some_and(|p| p.public)
+    }
+
+    /// Where someone may be called, as far as that is known.
+    fn place(&self, address: &[u8; 32]) -> Here {
+        let all = self.hints.get(address).cloned().unwrap_or_default();
+        if self.may_use_public(address) { all } else { all.without_public() }
+    }
+
+    /// Whether someone was met at a door a moment ago.
+    fn was_met(&self, address: &[u8; 32]) -> bool {
+        self.met.get(address).is_some_and(|(t, _)| t.elapsed() < MET)
+    }
+
     /// Whether someone is there: others see them, or they were just seen.
     fn is_there(&self, p: &Peer) -> bool {
         self.links.contains_key(&p.device) || self.about.contains(&p.device) || self.was_found(p, BACK)
@@ -975,6 +1079,28 @@ impl State {
     fn away(&self, close: bool) -> usize {
         let is_away = |p: &&Peer| p.dial && !self.links.contains_key(&p.device) && !self.about.contains(&p.device);
         self.peers.values().filter(is_away).filter(|p| p.close || !close).count()
+    }
+
+    /// How long someone in a big room who is there waits for the first call, and with it for everything that comes with a
+    /// new link. Both sides come to about the same moment, and one of the two calls first, so that it rarely takes two
+    /// calls for one link.
+    fn hold(&self, address: &[u8; 32]) -> Duration {
+        let Some(p) = self.peers.get(address) else { return Duration::ZERO };
+        let is_there = |p: &Peer| self.is_there(p) || self.was_found(p, STAY);
+        if p.close || self.was_met(address) || self.wanted.contains(&p.device) || !is_there(p) {
+            return Duration::ZERO;
+        }
+        let there: Vec<_> = self.peers.values().filter(|p| p.dial && !p.close && is_there(p)).collect();
+        if there.len() <= CALLED {
+            return Duration::ZERO;
+        }
+        let number = |a: &[u8; 32]| a.iter().take(8).fold(0u64, |n, b| n << 8 | u64::from(*b));
+        let mix = |a: &[u8; 32]| number(a) ^ number(&self.me);
+        let second = if self.me > *address { SECOND } else { Duration::ZERO };
+        if there.iter().filter(|o| mix(&o.address) < mix(address)).count() < CALLED {
+            return second;
+        }
+        Duration::from_millis(mix(address) % (there.len().next_power_of_two() as u64 * LINK_EACH)) + second
     }
 
     /// Lets someone be tried now.
@@ -1002,7 +1128,8 @@ impl Outer {
             }
         }
         // Behind some routers everyone sees another port, which is of no use to anyone else.
-        seen.into_iter().take(2).chain(self.mapped).collect()
+        let guess = self.guess.filter(|_| seen.is_empty());
+        seen.into_iter().take(2).chain(self.mapped).chain(guess).collect()
     }
 }
 
@@ -1034,6 +1161,8 @@ struct Shared {
     moved: Notify,
     /// Holds back those who are called under an old address key.
     turns: Semaphore,
+    /// The same for meetings.
+    meetings: Arc<Semaphore>,
 }
 
 /// What comes in, sorted by how much it hurries.
@@ -1095,13 +1224,12 @@ impl Net {
                 .transport_config(transport(pace.on.clone()))
                 .ca_tls_config(pins.trust())
                 .relay_mode(RelayMode::Custom(RelayMap::empty()));
+            #[cfg(feature = "pretend")]
+            if let Some(at) = crate::pretend::name_server() {
+                b = b.dns_resolver(iroh::dns::DnsResolver::with_nameserver(at));
+            }
             if port != 0 {
                 b = door::bind(b.clear_ip_transports(), port)?;
-            }
-            if o.outside && !crate::only_dht() {
-                // Nobody learns an IP address from the record there. It holds only a relay, and never one of a member.
-                b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(pins.nobodys()));
-                b = b.address_lookup(DnsAddressLookup::n0_dns());
             }
             #[cfg(feature = "pretend")]
             if crate::pretend::slow().is_some() {
@@ -1143,7 +1271,11 @@ impl Net {
             run: u64::from_be_bytes(warble_crypto::random()),
             pins,
             outside: o.outside,
-            state: Mutex::new(State { me: *secret.public().as_bytes(), ..State::default() }),
+            state: Mutex::new(State {
+                me: *secret.public().as_bytes(),
+                hurry: Some(Instant::now()),
+                ..State::default()
+            }),
             events,
             packets,
             streams,
@@ -1151,19 +1283,23 @@ impl Net {
             tasks: Mutex::default(),
             moved: Notify::new(),
             turns: Semaphore::new(FORMER),
+            meetings: Arc::new(Semaphore::new(MEETINGS)),
         };
         let net = Self(Arc::new(shared));
         let mut tasks = vec![
             tokio::spawn(net.clone().accept()),
             tokio::spawn(net.clone().watch_here()),
             tokio::spawn(net.clone().tell_outer()),
+            tokio::spawn(net.clone().meet_again()),
         ];
         if o.outside {
             tasks.push(tokio::spawn(net.clone().look_around()));
+            tasks.push(tokio::spawn(net.clone().hear_news()));
+            tasks.push(tokio::spawn(net.clone().guess_outer()));
             tasks.push(tokio::spawn(net.0.dht.clone().join(net.0.endpoint.clone(), net.0.names.clone())));
             let shared = Arc::downgrade(&net.0);
             tasks.push(tokio::spawn(
-                net.0.names.clone().publish(move || shared.upgrade().map_or(vec![], |s| Self(s).unlinked())),
+                net.0.names.clone().publish(move || shared.upgrade().map_or(vec![], |s| Self(s).unlinked()), || false),
             ));
         }
         *net.0.tasks.lock().expect("nobody panics here") = tasks;
@@ -1241,6 +1377,7 @@ impl Net {
         let known = new.keys().copied().collect();
         s.dialed.retain(|a, _| new.contains_key(a));
         s.back.retain(|a, _| new.contains_key(a));
+        s.met.retain(|a, _| new.contains_key(a));
         s.turns.retain(|a| new.contains_key(a));
         let mut callers = std::mem::take(&mut s.callers);
         callers.retain(|a, _| new.get(a).is_some_and(|p| p.dial));
@@ -1254,7 +1391,10 @@ impl Net {
         s.callers = callers;
         s.peers = new;
         let (ties, later) = (s.ties(), s.later());
+        let straight: HashSet<_> = s.peers.values().filter(|p| !p.public).map(|p| p.address).collect();
+        s.former.values().for_each(|(_, n)| n.set_straight(straight.clone()));
         drop(s);
+        self.0.names.set_straight(straight);
         self.0.names.set_later(later);
         self.0.names.set_ties(ties);
         self.0.known.send_replace(known);
@@ -1280,7 +1420,115 @@ impl Net {
         }
         for (f, names) in s.former.values() {
             names.set_ties(ties[&f.address].clone());
+            names.set_straight(s.peers.values().filter(|p| !p.public).map(|p| p.address).collect());
         }
+    }
+
+    /// The devices that may know only the old keys of this one.
+    pub fn former_devices(&self) -> Vec<Hash> {
+        let s = self.state();
+        s.former.keys().filter_map(|a| s.peers.get(a)).map(|p| p.device).collect()
+    }
+
+    /// Says which of those nobody who is linked could tell about the new ones.
+    pub fn set_lost(&self, lost: HashSet<Hash>) {
+        self.state().lost = lost;
+    }
+
+    /// If two devices both got new keys while the other one was away, each knows only the old ones of the other, and nobody
+    /// answers under those. So every few minutes, at a moment that both work out, they meet at a door that nobody else can
+    /// find. Its key comes from the addresses that they had when they last knew each other, and changes every time. If their
+    /// clocks differ by more than a minute, they miss each other.
+    async fn meet_again(self) {
+        // The last moment for each.
+        let mut last: HashMap<[u8; 32], u64> = HashMap::new();
+        let ready = crate::sooner(READY, Duration::from_secs(1));
+        loop {
+            tokio::time::sleep(crate::sooner(READY / 2, Duration::from_millis(200))).await;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let (every, mut all): (_, Vec<_>) = {
+                let s = self.state();
+                let every = if s.hurry.is_some_and(|t| t.elapsed() < HURRY) { MEET_SOON } else { MEET };
+                let every = crate::sooner(Duration::from_millis(every), Duration::from_secs(4)).as_millis() as u64;
+                last.retain(|a, _| s.former.contains_key(a));
+                let lost = |a: &[u8; 32]| s.peers.get(a).is_some_and(|p| p.dial && s.lost.contains(&p.device));
+                let gone = |a: &[u8; 32]| s.peers.get(a).is_some_and(|p| !s.links.contains_key(&p.device));
+                let all = s.former.iter().filter(|(a, _)| lost(a) && gone(a));
+                (every, all.map(|(a, (f, _))| (*a, f.clone())).collect())
+            };
+            // Whoever had no place the last time comes first.
+            all.sort_by_key(|(a, _)| last.get(a).copied());
+            for (address, former) in all {
+                let left = until_turn(now, &crate::address_of(&former.address), &address, every);
+                let moment = (now + left).as_millis() as u64;
+                if left > ready || last.get(&address) == Some(&moment) {
+                    continue;
+                }
+                let Ok(place) = self.0.meetings.clone().try_acquire_owned() else { break };
+                last.insert(address, moment);
+                let net = self.clone();
+                self.keep(tokio::spawn(async move {
+                    if let Err(e) = net.meet(address, former, moment, left, place).await {
+                        debug!("two who may have lost each other didn't meet: {e}");
+                    }
+                }));
+            }
+        }
+    }
+
+    /// One such meeting. The one who had the lower address opens the door.
+    async fn meet(
+        &self,
+        address: [u8; 32],
+        former: Former,
+        moment: u64,
+        left: Duration,
+        place: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let pair = Pair::new(&former.address, &address).ok_or(Error::Nonsense)?.with(&former.ties.both());
+        let (secret, word) = pair.meeting(moment);
+        let (mine, theirs) = {
+            let s = self.state();
+            let mine = if s.may_use_public(&address) { s.here.clone() } else { s.here.clone().without_public() };
+            (mine.relays, s.place(&address).relays)
+        };
+        let is_public = |r: &RelaySpec| crate::relay::address(&r.url).is_some_and(|u| self.0.pins.is_nobodys(&u));
+        let public = mine.iter().any(is_public);
+        let before = former.device.as_ref();
+        if crate::address_of(&former.address) < address {
+            let (to, mut come) = mpsc::channel(4);
+            let door = Door::open(secret, word, &self.ways(&mine, public), true, to).await?;
+            door.expect();
+            let met = timeout(left + STAY, async {
+                while let Some(e) = come.recv().await {
+                    let Event::Knock(t) = e else { continue };
+                    let conn = t.connection();
+                    if self.greet_as(before, Some(address), conn.clone(), Side::Answerer, Call::Former).await.is_ok() {
+                        return Some((t, conn));
+                    }
+                }
+                None
+            });
+            let met = met.await;
+            drop(place);
+            if let Ok(Some((_talk, conn))) = met {
+                conn.closed().await;
+            }
+            door.close().await;
+            return Ok(());
+        }
+        // The door has to be there first.
+        tokio::time::sleep(left + crate::sooner(READY, Duration::from_millis(500))).await;
+        let lead = Lead { door: crate::address_of(&secret), word };
+        let at = Here { direct: vec![], relays: theirs };
+        let mut t = door::knock(&lead, &at, &self.ways(&at.relays, public), true, false, STAY - READY * 2).await?;
+        // The door hears of someone once they say something.
+        t.say(b"").await?;
+        let conn = t.connection();
+        self.greet_as(before, Some(address), conn.clone(), Side::Caller, Call::Former).await?;
+        drop(place);
+        conn.closed().await;
+        Ok(())
     }
 
     /// The addresses that this device has for itself, without those that only others see.
@@ -1340,6 +1588,16 @@ impl Net {
         self.found_at(&mut s, a, at);
     }
 
+    /// The same for someone who was met at a door a moment ago, on both sides of it. At first neither of the two may know
+    /// where the other one can be reached from outside. So the one who came looks at every public relay, too, if that is
+    /// allowed, and the other one waits at one of them.
+    pub fn met(&self, device: &Hash, at: Here, seek: bool) {
+        let mut s = self.state();
+        let Some(a) = s.peers.values().find(|p| p.device == *device).map(|p| p.address) else { return };
+        s.met.insert(a, (Instant::now(), seek && self.0.outside));
+        self.found_at(&mut s, a, at);
+    }
+
     fn found_at(&self, s: &mut State, address: [u8; 32], at: Here) {
         self.hint_at(s, address, at);
         let is_linked = s.peers.get(&address).is_some_and(|p| s.links.contains_key(&p.device));
@@ -1368,6 +1626,40 @@ impl Net {
             }
         }
         s.about = about;
+    }
+
+    /// Looks who is at the place in the DHT where the members of a room find each other, and adds this device. `found` hears
+    /// where the others are. Returns whether it could look.
+    pub async fn gather(&self, visit: &crate::Visit, found: impl Fn(Vec<([u8; 32], Here)>)) -> bool {
+        crate::gather::look(&self.0.names, self.0.address, visit, found).await
+    }
+
+    /// Lets someone call over a relay for a while whom this device may not know yet, because they were found where only the
+    /// members of a room are.
+    pub fn expect(&self, address: [u8; 32]) {
+        let mut s = self.state();
+        s.expected.retain(|_, t| t.elapsed() < EXPECTED);
+        if s.expected.len() < EXPECTED_MOST {
+            s.expected.insert(address, Instant::now());
+        }
+    }
+
+    /// Says which devices this one needs a link to at once.
+    pub fn set_wanted(&self, wanted: HashSet<Hash>) {
+        self.state().wanted = wanted;
+    }
+
+    /// Waits until someone in a big room may be called for the first time. They may call in the meantime.
+    async fn hold_back(&self, peer: &Peer) {
+        let began = Instant::now();
+        while self.link(&peer.device).is_none() {
+            // Who is there changes, and someone may be needed all at once.
+            let left = self.state().hold(&peer.address).saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            tokio::time::sleep(left.min(Duration::from_millis(300))).await;
+        }
     }
 
     /// Waits for so long, or until someone is seen, or it's their turn after this device woke up. That they were somewhere
@@ -1472,6 +1764,11 @@ impl Net {
                 return;
             }
         }
+    }
+
+    /// The relay that a link goes over, with what others need to use it.
+    pub fn relay_of(&self, link: &Link) -> Option<RelaySpec> {
+        Some(self.0.pins.spec(&link.relay()?))
     }
 
     /// The relays that links go over now, except for calls under another key, which have an endpoint of their own.
@@ -1579,6 +1876,20 @@ impl Net {
         door::knock_as(old, member, at, &self.ways(&at.relays, public), true, wait).await
     }
 
+    /// Knocks at the front door of a member as what this device is. Over a relay it opens only once the member has heard that
+    /// this device is one, too, so this goes on asking until then.
+    pub async fn knock_as_member(&self, member: [u8; 32], at: &Here, public: bool, wait: Duration) -> Result<Talk> {
+        let w = self.ways(&at.relays, public);
+        let id = PublicKey::from_bytes(&member).map_err(|_| Error::Nonsense)?;
+        let addr = EndpointAddr::from_parts(id, at.transports(true));
+        let talk = async {
+            let known = self.0.endpoint.connect(addr, DOOR);
+            let conn = door::or_anywhere(&self.0.endpoint, id, &w, async { known.await.map_err(failed) }).await?;
+            Talk::begin(conn, member).await
+        };
+        timeout(wait, talk).await.map_err(|_| Error::TooSlow)?
+    }
+
     fn ways(&self, specs: &[RelaySpec], public: bool) -> Ways {
         specs.iter().for_each(|s| self.0.pins.add(s));
         let mut relays: Vec<_> = if public { crate::relay::public().into_values().collect() } else { vec![] };
@@ -1588,7 +1899,7 @@ impl Net {
             relays,
             pins: self.0.pins.clone(),
             dht: self.0.outside.then(|| self.0.dht.clone()),
-            dns: self.0.outside && public && !crate::only_dht(),
+            public: self.0.outside && public && !crate::relay::public().is_empty(),
         }
     }
 
@@ -1608,10 +1919,19 @@ impl Net {
             // Once a connection stands, iroh tells the other side this device's IP addresses, before anything here can
             // look at who it is. A relay has already checked that, so it is known before.
             if let IncomingAddr::Relay { endpoint_id, url } = i.remote_addr()
-                && !self.may_call(endpoint_id.as_bytes())
+                && !self.may_call(endpoint_id.as_bytes(), &url)
             {
                 debug!("someone called through a relay whom this device doesn't look for");
                 i.ignore();
+                {
+                    // It can be one of those who have a new address that this device doesn't know.
+                    let mut s = self.state();
+                    // Anyone who knows this device's address can call, so it isn't always in a hurry because of that.
+                    let calm = s.hurry.is_none_or(|t| t.elapsed() > HURRY * 4);
+                    if calm && !s.lost.is_empty() && !s.peers.contains_key(endpoint_id.as_bytes()) {
+                        s.hurry = Some(Instant::now());
+                    }
+                }
                 self.call_back(*endpoint_id.as_bytes(), &url);
                 continue;
             }
@@ -1644,9 +1964,13 @@ impl Net {
     }
 
     /// Whether someone at a relay is a device that this one looks for, too.
-    fn may_call(&self, who: &[u8; 32]) -> bool {
+    fn may_call(&self, who: &[u8; 32], relay: &RelayUrl) -> bool {
         let s = self.state();
-        s.peers.get(who).is_some_and(|p| p.dial) || s.callers.values().any(|c| c == who)
+        let any = crate::relay::is_public(relay);
+        let may = |a: &[u8; 32]| s.peers.get(a).is_some_and(|p| p.dial && (p.public || !any));
+        may(who)
+            || s.callers.iter().any(|(a, c)| c == who && may(a))
+            || s.expected.get(who).is_some_and(|t| t.elapsed() < EXPECTED)
     }
 
     /// Someone who was removed doesn't get in through a relay, but they still hear that they are out. For that this device
@@ -1675,6 +1999,51 @@ impl Net {
         self.keep(task);
     }
 
+    /// Calls someone. Where they are is looked up only when a call begins, and they may not have said so yet, or only a
+    /// moment later. So whatever is heard of them meanwhile counts as well, and someone who is surely there is called
+    /// again beside the first call, because what went to a router before they called, too, is lost.
+    async fn call(
+        &self,
+        id: PublicKey,
+        at: Here,
+        peer: &Peer,
+        wake: &Notify,
+    ) -> std::result::Result<Connection, ConnectError> {
+        let to = |at: Option<Here>| {
+            let s = self.state();
+            let mut all = at.unwrap_or_else(|| s.place(&peer.address)).transports(true);
+            if peer.public && s.met.get(&peer.address).is_some_and(|(t, seek)| *seek && t.elapsed() < MET) {
+                all.extend(crate::relay::public().into_keys().map(TransportAddr::Relay));
+            }
+            EndpointAddr::from_parts(id, all)
+        };
+        let call = |to: EndpointAddr| self.0.endpoint.connect(to, LINK);
+        let mut last = to(Some(at));
+        let mut calls = FuturesUnordered::from_iter([call(last.clone())]);
+        let mut patience = Duration::from_millis(700);
+        loop {
+            tokio::select! {
+                Some(r) = calls.next() => {
+                    if r.is_ok() || calls.is_empty() {
+                        return r;
+                    }
+                }
+                () = tokio::time::sleep(patience), if self.state().was_met(&peer.address) => {
+                    patience *= 2;
+                    last = to(None);
+                    calls.push(call(last.clone()));
+                }
+                () = wake.notified() => {
+                    let new = to(None);
+                    if new != last {
+                        last = new;
+                        calls.push(call(last.clone()));
+                    }
+                }
+            }
+        }
+    }
+
     async fn keep_linked(self, peer: Peer, wake: Arc<Notify>) {
         // Until the next call, and the next one beside a link under old keys.
         let (mut wait, mut before) = (0.0f32, 0.5f32);
@@ -1687,7 +2056,7 @@ impl Net {
         if self.0.address > peer.address {
             let _ = timeout(Duration::from_millis(1500), wake.notified()).await;
         }
-        let mut had_link = false;
+        let (mut had_link, mut calls) = (false, 0);
         loop {
             let link = self.link(&peer.device);
             if let Some(l) = link {
@@ -1695,15 +2064,24 @@ impl Net {
                 // on calling, until they let it in as what it is now.
                 let long = if l.is_former() { Duration::from_secs_f32(before) } else { Duration::MAX };
                 if timeout(long, l.0.conn.closed()).await.is_ok() {
-                    (wait, before, had_link) = (0.0, 0.5, true);
+                    (wait, before, had_link, calls) = (0.0, 0.5, true, 0);
                     let pause = if self.0.address > peer.address { 1500 } else { 200 };
                     tokio::time::sleep(Duration::from_millis(pause)).await;
                     continue;
                 }
                 before = (before * 1.7).min(120.0);
+            } else if calls == 0 {
+                self.hold_back(&peer).await;
+                if self.link(&peer.device).is_some() {
+                    continue;
+                }
             }
-            let at = self.state().hints.get(&peer.address).cloned().unwrap_or_default();
-            let addr = EndpointAddr::from_parts(id, at.transports(true));
+            let at = {
+                let s = self.state();
+                let all = s.place(&peer.address);
+                if calls < EVERYWHERE { all } else { all.likely(&s.here.direct, calls) }
+            };
+            calls += 1;
             let last = {
                 let mut s = self.state();
                 s.turns.remove(&peer.address);
@@ -1711,7 +2089,7 @@ impl Net {
             };
             let mut nowhere = false;
             let r = timeout(Duration::from_secs(20), async {
-                let conn = self.0.endpoint.connect(addr, LINK).await.map_err(|e| {
+                let conn = self.call(id, at, &peer, &wake).await.map_err(|e| {
                     nowhere = is_nowhere(&e);
                     failed(e)
                 })?;
@@ -1746,7 +2124,7 @@ impl Net {
             }
             wait = if is_rare { SOON } else { (wait * 1.7).clamp(1.0, SOON) };
             if self.rest(&peer, wait, &wake).await {
-                wait = 0.0;
+                (wait, calls) = (0.0, 0);
             }
         }
     }
@@ -1759,13 +2137,12 @@ impl Net {
         let Some(pair) = Pair::new(&old, &address) else { return false };
         let Ok(_turn) = self.0.turns.acquire().await else { return false };
         names.share(&self.0.names);
-        let at = self.state().hints.get(&address).cloned().unwrap_or_default();
-        let to = To::Anywhere { at, names, dns: self.0.outside && !crate::only_dht() };
+        let to = To::Anywhere { at: self.state().place(&address), names };
         let (net, (done, is_done)) = (self.clone(), oneshot::channel::<()>());
         self.keep(tokio::spawn(async move {
             let (key, pins) = (pair.caller(&crate::address_of(&old)), net.0.pins.clone());
             let r = door::call(key, address, to, pins, |c| async move {
-                net.greet_as(former.device.as_ref(), c, Side::Caller, Call::Former).await?;
+                net.greet_as(former.device.as_ref(), None, c, Side::Caller, Call::Former).await?;
                 let _ = done.send(());
                 Ok(())
             });
@@ -1786,13 +2163,15 @@ impl Net {
     /// Both sides prove who they are. The one who was called says nothing before it knows who calls, or someone who was
     /// removed would hear from it, and might take the link for one that stands.
     async fn greet(&self, conn: Connection, side: Side, call: Call) -> Result<()> {
-        self.greet_as(None, conn, side, call).await
+        self.greet_as(None, None, conn, side, call).await
     }
 
-    /// The same, as the device that this one was before.
+    /// The same, as the device that this one was before, or with the one that has this address although it came under
+    /// another key.
     async fn greet_as(
         &self,
         before: Option<&(Hash, Arc<Key>)>,
+        who: Option<[u8; 32]>,
         conn: Connection,
         side: Side,
         call: Call,
@@ -1820,7 +2199,7 @@ impl Net {
         let peer = {
             let (s, id) = (self.state(), conn.remote_id());
             // A device that calls back does so under another key.
-            let real = s.callers.iter().find(|(_, c)| *c == id.as_bytes()).map(|(a, _)| a);
+            let real = who.as_ref().or_else(|| s.callers.iter().find(|(_, c)| *c == id.as_bytes()).map(|(a, _)| a));
             s.peers.get(real.unwrap_or(id.as_bytes())).filter(|p| !s.has_heard(&p.address)).cloned()
         };
         #[cfg(feature = "pretend")]
@@ -1961,7 +2340,7 @@ impl Net {
             }
         };
         let ways = async {
-            let mut out: Option<Instant> = None;
+            let (mut out, mut strays): (Option<Instant>, Option<Instant>) = (None, None);
             loop {
                 // Made before the question whether there is a call, so that one that starts right now isn't missed.
                 let closer = me.closer.notified();
@@ -1981,6 +2360,13 @@ impl Net {
                 // IP address.
                 let wanted = self.state().peers.values().any(|p| p.device == device && p.dial);
                 out = if wanted { None } else { out.or(Some(Instant::now())) };
+                // What no room allows any more ends, too, once both had time to hear of it. They find each other again without
+                // the relay, if there is a way.
+                let astray = link.has_public_relay() && !self.state().is_public(&device);
+                strays = if astray { strays.or(Some(Instant::now())) } else { None };
+                if strays.is_some_and(|t| t.elapsed() > STRAYS) {
+                    return;
+                }
                 if out.is_some_and(|t| t.elapsed() > FAREWELL) {
                     let mut s = self.state();
                     let a = s.peers.values().find(|p| p.device == device).map(|p| p.address);
@@ -2080,6 +2466,33 @@ impl Net {
             if at.changed().await.is_err() {
                 return;
             }
+        }
+    }
+
+    /// Without a relay or a link nobody tells this device its address outside, and someone who has just come in needs it at
+    /// once. The DHT knows the one of this PC.
+    async fn guess_outer(self) {
+        let mut wait = Duration::from_millis(250);
+        loop {
+            if let Some(dht) = self.0.names.dht() {
+                let new = meet::outer(&dht, self.port(), None).await;
+                if std::mem::replace(&mut self.state().outer.guess, new) != new {
+                    self.0.moved.notify_one();
+                }
+                if new.is_some() {
+                    wait = Duration::from_secs(60);
+                }
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(60));
+        }
+    }
+
+    async fn hear_news(self) {
+        let (to, mut news) = mpsc::channel(16);
+        self.0.names.set_news(to);
+        while let Some((address, here)) = news.recv().await {
+            self.found_at(&mut self.state(), address, here);
         }
     }
 
@@ -2256,6 +2669,65 @@ mod tests {
     }
 
     #[test]
+    fn whoever_hurries_still_meets_those_who_do_not() {
+        let (a, b) = ([7; 32], [9; 32]);
+        for s in 0..1000u64 {
+            let now = Duration::from_millis(1_800_000_000_000 + s * 777);
+            let usual = now + until_turn(now, &a, &b, MEET);
+            assert!(until_turn(now, &a, &b, MEET_SOON) < Duration::from_millis(MEET_SOON));
+            assert!(until_turn(usual, &a, &b, MEET_SOON).is_zero(), "the usual moments are among them");
+        }
+        assert!(MEET_SOON > (READY + STAY).as_millis() as u64, "one is over before the next");
+    }
+
+    #[test]
+    fn a_public_relay_is_left_out_where_no_room_allows_it() {
+        let public = iroh::RelayMode::Default.relay_map().urls::<Vec<_>>().remove(0).to_string();
+        let relay = |url: &str| RelaySpec { url: url.into(), cert: None };
+        let key = Key::from_seed(&warble_crypto::hybrid::Seed::new()).public().clone();
+        let peer = |public| Peer {
+            device: Hash([1; 48]),
+            key: key.clone(),
+            address: [1; 32],
+            dial: true,
+            close: true,
+            public,
+            seen: 0,
+            ties: crate::Finder::new(&[1; 32], b"").ties(&Hash([1; 48]), &[1; 32], None, false),
+        };
+        let own = Here { direct: vec![([192, 0, 2, 1], 1).into()], relays: vec![relay("https://relay.example.org/")] };
+        let mut all = own.clone();
+        all.relays.push(relay(&public));
+        let mut s = State::default();
+        s.hints.insert([1; 32], all.clone());
+        assert_eq!(s.place(&[1; 32]), own, "nobody knows yet what they have in common");
+        for (allowed, at) in [(false, own), (true, all)] {
+            s.peers.insert([1; 32], peer(allowed));
+            assert_eq!(s.place(&[1; 32]), at);
+        }
+    }
+
+    #[test]
+    fn whoever_stays_away_is_looked_for_at_few_addresses() {
+        let at = |all: &[&str]| -> Vec<SocketAddr> { all.iter().map(|a| a.parse().unwrap()).collect() };
+        let own = at(&["192.168.1.5:1", "172.20.0.1:1", "[2001:db8:1:1::5]:1"]);
+        let always = at(&["203.0.113.7:9", "192.168.1.9:9", "[2001:db8:1:1::9]:9", "[2001:db8:7:7::9]:9"]);
+        let others = at(&["10.8.0.2:9", "172.17.0.1:9", "100.90.1.1:9", "[fd00::9]:9"]);
+        let more = at(&["[2001:db8:7:7::a]:9", "[2001:db8:7:7::b]:9", "[2001:db8:7:7::c]:9"]);
+        let all = Here { direct: [&others[..], &always, &more].concat(), relays: vec![] };
+        let mut seen = HashSet::new();
+        for turn in 0..others.len() {
+            let some = all.likely(&own, turn).direct;
+            assert!(always.iter().all(|a| some.contains(a)), "{some:?}");
+            assert_eq!(some.len(), always.len() + 2, "one more public one, and one of the others");
+            seen.extend(some);
+        }
+        assert!(others.iter().all(|a| seen.contains(a)), "each of them has its turn");
+        let few = Here { direct: others[..1].to_vec(), relays: vec![] };
+        assert_eq!(few.likely(&own, 7), few);
+    }
+
+    #[test]
     fn a_longer_way_becomes_the_usual_one() {
         let ms = Duration::from_millis;
         let mut l = Lately::new();
@@ -2319,6 +2791,7 @@ mod tests {
             address: crate::address_of(&secret),
             dial: true,
             close: false,
+            public: true,
             seen: 0,
             ties,
         };
@@ -2377,6 +2850,20 @@ mod tests {
         assert_eq!(a.net.state().later(), later);
         let order: Vec<_> = all.iter().rev().map(|p| p.address).collect();
         assert_eq!(a.net.unlinked(), order);
+
+        // When many are there, a few are called at once and the others bit by bit, unless one is needed in a call.
+        a.net.set_about(all.iter().map(|p| p.device).collect());
+        let holds: Vec<_> = all.iter().map(|p| a.net.state().hold(&p.address)).collect();
+        assert_eq!(holds[20], Duration::ZERO);
+        assert!(holds.iter().filter(|h| **h <= SECOND).count() > CALLED);
+        assert!(holds.iter().all(|h| *h < Duration::from_millis(32 * LINK_EACH) + SECOND));
+        let last = (0..20).max_by_key(|n| holds[*n]).unwrap();
+        assert!(holds[last] > SECOND);
+        a.net.set_wanted(HashSet::from([all[last].device]));
+        assert_eq!(a.net.state().hold(&all[last].address), Duration::ZERO);
+        a.net.set_wanted(HashSet::new());
+        a.net.set_about(HashSet::new());
+        assert_eq!(a.net.state().hold(&all[last].address), Duration::ZERO);
 
         // An old address changes nothing, but someone who is there needn't wait.
         let (p, wake) = (&all[0], Arc::new(Notify::new()));
@@ -2627,7 +3114,8 @@ mod tests {
         let key = Arc::new(Key::from_seed(&warble_crypto::hybrid::Seed::new()));
         let device = Hash(warble_crypto::random());
         let (ties, address) = (a.peer.ties, crate::address_of(&secret));
-        let was = Peer { device, key: key.public().clone(), address, dial: true, close: false, seen: 0, ties };
+        let was =
+            Peer { device, key: key.public().clone(), address, dial: true, close: false, public: true, seen: 0, ties };
         b.net.set_peers(vec![was.clone()]);
         a.net.set_peers(vec![b.peer.clone()]);
         let former = Former { address: secret, device: Some((device, key)), ties: b.peer.ties };

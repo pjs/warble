@@ -15,7 +15,7 @@ use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::files::{SMALL, plain_name};
-use crate::node::{Node, PAGE, PAGES, Place};
+use crate::node::{AtMe, Node, PAGE, PAGES, Place};
 use crate::papers::Version;
 use crate::people::clean;
 use crate::{Res, account, files};
@@ -620,14 +620,26 @@ impl Node {
         {
             return Ok(true);
         }
-        let name = self.profile(&self.me.id, Some(room)).map(|p| p.name).unwrap_or_default();
-        Ok(names(text, &name) || names(text, "everyone") || names(text, &self.mine().name))
+        if !text.contains('@') {
+            return Ok(false);
+        }
+        let (mine, names) = self.names_at(room);
+        let is_mine = |n: &str| mine.iter().any(|m| m.to_lowercase() == n.to_lowercase());
+        Ok(marks::named(text, &names).into_iter().any(is_mine))
     }
 
-    /// Calls this person to a message, with what it says by now. It may have been changed before it came here.
-    fn tell_of(&self, room: &Hash, who: &Hash, op: &Op, late: bool) -> Res {
-        let Some(m) = self.msg_view(room, op)? else { return Ok(()) };
-        let at_you = self.is_at_me(room, &m.text, m.re.as_ref(), m.ask.is_some() && !self.is_quiet(who))?;
+    /// What this person is called in a room, and what everyone is. They go by the name they have there and by their own. Of two
+    /// that begin alike, the longer one counts.
+    fn names_at(&self, room: &Hash) -> (Vec<String>, Vec<String>) {
+        let called = |who: &Hash| [self.profile(who, Some(room)), self.profile(who, None)].into_iter().flatten();
+        let all = self.places[room].room.list().members.keys().flat_map(called).map(|p| p.name);
+        let mut mine: Vec<String> = called(&self.me.id).map(|p| p.name).collect();
+        mine.extend([self.mine().name, marks::EVERYONE.into()]);
+        let names = all.chain(mine.clone()).collect();
+        (mine, names)
+    }
+
+    fn tell_of(&self, room: &Hash, who: &Hash, msg: &Hash, text: &str, at_you: bool) {
         let wanted = match self.tells(room) {
             Tell::All => at_you || !late,
             Tell::Mentions => at_you,
@@ -761,8 +773,66 @@ impl Node {
     }
 
     fn is_hidden(&self, room: &Hash, op: &Op) -> bool {
-        let who = self.places[room].room.person_of(&op.link.by);
+        self.is_hidden_from(room, &op.link.by)
+    }
+
+    /// Whether nothing from a device shows here.
+    fn is_hidden_from(&self, room: &Hash, device: &Hash) -> bool {
+        let who = self.places[room].room.person_of(device);
         who.is_none_or(|w| self.is_blocked(&w) && !self.places[room].is_direct())
+    }
+
+    /// How many of the new messages are for this person.
+    fn count_at_me(&self, room: &Hash) -> Res<u32> {
+        let p = &self.places[room];
+        if p.is_direct() {
+            // There it is every one of them.
+            let new = self.store.unseen(p.room.n, self.now)?;
+            let said = |o: &&Op| matches!(o.what, Some(What::Say { .. })) && !self.is_hidden(room, o);
+            return Ok(new.iter().filter(said).count() as u32);
+        }
+        let all = &mut *p.at_me.borrow_mut();
+        let (_, names) = self.names_at(room);
+        let (row, reused) = self.store.newest_row()?;
+        let whole = all.names != names || all.row.1 != reused || all.row.0 == 0;
+        let new = if whole {
+            *all = AtMe { names, ..AtMe::default() };
+            self.store.unseen(p.room.n, i64::MAX)?
+        } else if row > all.row.0 {
+            self.store.unseen_since(p.room.n, all.row.0)?
+        } else {
+            vec![]
+        };
+        all.row = (row, reused);
+        for o in new {
+            let Some(What::Say { text, re, ask, .. }) = &o.what else { continue };
+            if self.is_at_me(room, text, re.as_ref(), ask.is_some())? {
+                all.msgs.insert(o.hash);
+            } else if let Some(re) = re
+                && self.store.op(p.room.n, re)?.is_none()
+            {
+                all.open.insert(o.hash);
+            }
+        }
+        let mut n = 0;
+        for (h, open) in
+            all.msgs.iter().map(|h| (*h, false)).chain(all.open.iter().map(|h| (*h, true))).collect::<Vec<_>>()
+        {
+            let o = self.store.op(p.room.n, &h)?.filter(|o| !o.seen);
+            let Some((o, What::Say { text, re, ask, .. })) = o.as_ref().and_then(|o| Some((o, o.what.as_ref()?)))
+            else {
+                all.msgs.remove(&h);
+                all.open.remove(&h);
+                continue;
+            };
+            if o.shows <= self.now
+                && !self.is_hidden(room, o)
+                && (!open || self.is_at_me(room, text, re.as_ref(), ask.is_some())?)
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     // ---- showing ----
@@ -795,15 +865,9 @@ impl Node {
         // What came in the same millisecond is in order already, and stays that way.
         v.msgs.sort_by_key(|m| m.at);
         for r in &rooms {
-            let new = self.store.unseen(self.places[r].room.n, self.now)?;
-            for o in new.iter().filter(|o| !self.is_hidden(r, o)) {
-                v.unread += 1;
-                if let Some(What::Say { text, re, ask, .. }) = &o.what
-                    && self.is_at_me(r, text, re.as_ref(), ask.is_some())?
-                {
-                    v.at += 1;
-                }
-            }
+            let new = self.store.count_unseen(self.places[r].room.n, self.now)?;
+            v.unread += new.iter().filter(|(d, _)| !self.is_hidden_from(r, d)).map(|(_, n)| n).sum::<u32>();
+            v.at += self.count_at_me(r)?;
         }
         // Several waiting messages in a row share one line, under the last of them.
         for i in 1..v.msgs.len() {
@@ -1107,6 +1171,9 @@ impl Node {
         let files = m.files.iter().any(|(f, _)| f.size <= SMALL && self.files.is_unsent(&f.id));
         // Another device of this person has it, but only this one knows if anyone else does.
         let elsewhere = op.link.by != self.me.device;
+        if !p.is_direct() && p.room.was_out(&self.store, &op.link) {
+            return Some(Wait::Never);
+        }
         if (op.reached && !files) || elsewhere || m.held.is_some() || self.now - op.link.said() < SOON {
             return None;
         }

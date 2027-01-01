@@ -129,6 +129,9 @@ pub enum Cmd {
         /// What to be called there, if it is something else than everywhere.
         name: Option<String>,
     },
+    /// Looks for someone at the doors of an invite to a room that this person is in already, if nobody there can be
+    /// reached. It says nothing about it.
+    LookIn(String),
     StopJoining,
     LeaveRoom {
         room: Hash,
@@ -519,6 +522,8 @@ pub enum Wait {
     Versions,
     /// It was said while this person's clock was far ahead. The others see it from this moment on.
     Until(i64),
+    /// Nobody gets it any more, because this person wasn't in the room when they wrote it.
+    Never,
 }
 
 /// Where a file is.
@@ -764,6 +769,8 @@ pub struct Told {
 pub enum Event {
     /// There is nobody here yet.
     Fresh,
+    /// Someone tried to join this room with an invite of this person, and their version of Warble doesn't fit this one.
+    OtherVersion(Hash),
     /// Another device of this person signed this one out. [`Event::Fresh`] comes next.
     TakenOff,
     /// So many rooms and chats are stored here that this version can't open. They stay where they are.
@@ -876,7 +883,7 @@ pub enum Event {
     Weighed(u64),
     Exported(bool),
     /// Whether the recovery code or a backup file worked, and otherwise what is wrong: the "words", the "secret" of the
-    /// file, the "person" it belongs to, that it is too "old", or that it is "damaged".
+    /// file, the "person" it belongs to, that it is too "old" or from a "newer" version, or that it is "damaged".
     Restored(Result<(), &'static str>),
     RelayWorks(bool),
     /// Someone's Warble is newer. This is the signed list of what it is made of.

@@ -25,7 +25,7 @@ use warble_sync::store::Store;
 use crate::api::{Attach, Event, FileUse, Have, Put};
 use crate::hidden;
 use crate::media::Hub;
-use crate::node::{Node, clock};
+use crate::node::{Node, Place, clock};
 use crate::spare::Ahead;
 use crate::{Fail, Res};
 
@@ -43,6 +43,15 @@ const TINY_AT_ONCE: usize = 16;
 const TINY: u64 = 1024 * 1024;
 /// How long nobody is asked again for a file that they don't have.
 const AGAIN: Duration = Duration::from_secs(60);
+/// So many get a file from one device at the same time. The others wait until one of them has it, and get it from there, so
+/// that whoever sends something to a big room doesn't have to send it to each of them.
+const GIVES: usize = 3;
+/// Someone slow counts for so long.
+const GIVES_FOR: Duration = Duration::from_secs(30);
+/// Nobody waits for anything smaller.
+const AT_ONCE_FOR_ALL: u64 = 32 << 10;
+/// Whoever waits is told so many of those who have it.
+const TOLD: usize = 4;
 /// Files go last of everything.
 const PRIORITY: i32 = -10;
 
@@ -95,6 +104,16 @@ pub struct Files {
     coming: HashMap<FileId, Coming>,
     /// Who isn't asked for a file until then, because they don't have it or it didn't come, and how often that was so.
     without: HashMap<(FileId, Hash), (Instant, u32)>,
+    /// Who gives a file to others just now, and until when they aren't asked again.
+    busy: HashMap<(FileId, Hash), Instant>,
+    /// Who says all the time that they give it to others, since when. Those they name may not have it either.
+    stalls: HashMap<(FileId, Hash), Instant>,
+    /// Who was said to have it.
+    known: HashMap<FileId, Vec<Hash>>,
+    /// Who is getting a file from here, and since when.
+    giving: HashMap<FileId, Vec<(Hash, Instant)>>,
+    /// Who got it from here, the latest last.
+    gave: HashMap<FileId, Vec<Hash>>,
     saves: HashMap<FileId, Vec<PathBuf>>,
     /// Files of this person that nobody else has yet, since when.
     unsent: HashMap<FileId, i64>,
@@ -462,6 +481,11 @@ impl Files {
             wants: missing,
             coming: HashMap::new(),
             without: HashMap::new(),
+            busy: HashMap::new(),
+            stalls: HashMap::new(),
+            known: HashMap::new(),
+            giving: HashMap::new(),
+            gave: HashMap::new(),
             saves: HashMap::new(),
             unsent: unsent.into_iter().filter_map(|(n, t)| Some((id(&n)?, t))).collect(),
             today: store.get("today")?.unwrap_or_default(),
@@ -700,6 +724,8 @@ impl Node {
     }
 
     fn unwant(&mut self, id: &FileId) -> Res {
+        self.files.known.remove(id);
+        self.files.stalls.retain(|(f, _), _| f != id);
         if self.files.wants.remove(id).is_some() {
             self.store.unset(&want_name(id))?;
         }
@@ -811,6 +837,7 @@ impl Node {
         if let Some(d) = new {
             self.files.without.retain(|(_, w), _| w != d);
         }
+        self.files.busy.retain(|_, until| Instant::now() < *until);
         let mut wants: Vec<(FileId, Want)> = self.files.wants.iter().map(|(i, w)| (*i, w.clone())).collect();
         wants.sort_by_key(|(_, w)| !w.asked);
         for (id, w) in wants {
@@ -824,12 +851,24 @@ impl Node {
             if !w.tiny && self.files.coming.values().filter(|c| !c.tiny).count() >= AT_ONCE {
                 continue;
             }
-            let from = self.holders(&id, &w.room);
-            // Whoever sent it is the likeliest to have it, and a short way is better than a long one.
+            let mut from = self.holders(&id, &w.room);
+            let known = self.files.known.get(&id).cloned().unwrap_or_default();
+            let busy = |d: &Hash| self.files.busy.contains_key(&(id, *d));
+            let stalls = |d: &Hash| self.files.stalls.get(&(id, *d)).is_some_and(|t| t.elapsed() > GIVES_FOR);
+            if from.iter().any(|d| busy(d) && !stalls(d)) {
+                // The others are only getting it now, too.
+                from.retain(|d| known.contains(d) && !busy(d));
+            } else {
+                from.retain(|d| !busy(d));
+            }
+            // Whoever is said to have it does, and otherwise whoever sent it is the likeliest. Not everyone asks the same of
+            // them, and a short way is better than a long one.
             let best = from.into_iter().min_by_key(|d| {
                 let l = self.net.link(d);
                 let sender = self.known.get(d).is_some_and(|k| k.person == w.by);
-                (!sender, l.as_ref().is_some_and(warble_net::Link::is_relayed), l.map(|l| l.rtt()))
+                let turn = known.contains(d).then(|| Hash::of("warble turn", &[&id, &self.me.device.0, &d.0]));
+                let relayed = l.as_ref().is_some_and(warble_net::Link::is_relayed);
+                (stalls(d), turn.is_none(), !sender, relayed, turn, l.map(|l| l.rtt()))
             });
             let Some(d) = best else { continue };
             let Ok(Some(s)) = self.store.file(&id) else { continue };
@@ -912,6 +951,20 @@ impl Node {
                 self.files.without.insert((*id, *d), (Instant::now() + AGAIN, 0));
                 self.show_file(id);
             }
+            Ok(Came::Busy(others)) => {
+                // Not everyone who waits comes back at the same moment.
+                let turn = u64::from(Hash::of("warble turn", &[id, &self.me.device.0, &d.0]).0[0]) * 4;
+                self.files.busy.insert((*id, *d), Instant::now() + Duration::from_millis(1000 + turn));
+                for o in &others {
+                    self.files.without.remove(&(*id, *o));
+                }
+                let known = self.files.known.entry(*id).or_default();
+                known.extend(others.into_iter().filter(|o| self.net.link(o).is_some()));
+                known.sort_unstable();
+                known.dedup();
+                self.files.stalls.entry((*id, *d)).or_insert_with(Instant::now);
+                self.show_file(id);
+            }
             Ok(Came::NotSaved(e)) => {
                 tracing::warn!("a file can't be saved: {e}");
                 // Something else filled the disk meanwhile. What came so far would keep the messages from coming, too.
@@ -937,6 +990,8 @@ impl Node {
     /// A link went away. Files that were coming over it are asked for elsewhere.
     pub fn files_lost(&mut self, d: &Hash) {
         self.files.without.retain(|(_, w), _| w != d);
+        self.files.busy.retain(|(_, w), _| w != d);
+        self.files.stalls.retain(|(_, w), _| w != d);
         let lost: Vec<FileId> = self.files.coming.iter().filter(|(_, c)| c.from == *d).map(|(i, _)| *i).collect();
         for id in lost {
             if self.files.coming.get(&id).is_some_and(Coming::stop) {
@@ -970,8 +1025,30 @@ impl Node {
         let here = self.store.file(&id).ok().flatten().is_some_and(|s| s.here);
         let path = here.then(|| place(&self.dir, &id));
         let own = self.known.get(d).is_none_or(|k| k.person == self.me.id) || self.is_beside(d);
-        let to = *d;
-        let (net, hub, jobs, link) = (self.net.clone(), self.hub.clone(), self.jobs.clone(), self.net.link(d));
+        let size = self.store.file(&id).ok().flatten().map_or(0, |s| sealed_size(s.file.size));
+        // Older versions would take it for a no.
+        let shares = !own && here && size.saturating_sub(from) > AT_ONCE_FOR_ALL && self.hands_on(d);
+        if shares {
+            let all = self.files.giving.entry(id).or_default();
+            all.retain(|(o, t)| o != d && t.elapsed() < GIVES_FOR);
+            if all.len() >= GIVES {
+                let gave = self.files.gave.get(&id).cloned().unwrap_or_default();
+                // Nobody hears of someone who isn't in a room with them.
+                let mut gave: Vec<Hash> = gave.into_iter().filter(|o| o != d && self.are_together(d, o)).collect();
+                gave.sort_by_cached_key(|o| Hash::of("warble turn", &[&d.0, &o.0]));
+                gave.truncate(TOLD);
+                tokio::spawn(async move {
+                    let mut send = r.send;
+                    let _ = send.write_all(&[2]).await;
+                    let _ = send.write_all(&pack(&gave)).await;
+                    let _ = send.finish();
+                });
+                return;
+            }
+            all.push((*d, Instant::now()));
+        }
+        let d = *d;
+        let (net, hub, jobs, link) = (self.net.clone(), self.hub.clone(), self.jobs.clone(), self.net.link(&d));
         tokio::spawn(async move {
             let Request { mut send, .. } = r;
             let _gives = (!own).then(|| Giving::new(hub.clone()));
@@ -1010,12 +1087,46 @@ impl Node {
                 send.stopped().await.map_err(io::Error::other)?;
                 Ok::<_, io::Error>(())
             };
-            if all.await.is_ok() && !own {
-                jobs.run(move |n| {
+            let went = all.await.is_ok();
+            jobs.run(move |n| {
+                if shares {
+                    n.gave_file(&id, &d, went);
+                }
+                if went && !own {
                     let _ = n.sent_file(&id);
-                });
-            }
+                }
+            });
         });
+    }
+
+    /// Whether a device can be told to get a file from someone else.
+    fn hands_on(&self, d: &Hash) -> bool {
+        self.places.values().any(|p| p.room.hands_on(d))
+    }
+
+    /// Whether two linked devices are in a room together.
+    fn are_together(&self, a: &Hash, b: &Hash) -> bool {
+        let both = |p: &Place| [a, b].iter().all(|d| p.room.list().device(d).is_some());
+        self.net.link(b).is_some() && self.places.values().any(both)
+    }
+
+    /// Someone got a file from here, or didn't.
+    fn gave_file(&mut self, id: &FileId, to: &Hash, went: bool) {
+        if let Some(all) = self.files.giving.get_mut(id) {
+            all.retain(|(d, _)| d != to);
+            if all.is_empty() {
+                self.files.giving.remove(id);
+            }
+        }
+        if went {
+            // Only whoever asks at about the same time needs to know.
+            if self.files.gave.len() > 100 {
+                self.files.gave.clear();
+            }
+            let all = self.files.gave.entry(*id).or_default();
+            all.retain(|d| d != to);
+            all.push(*to);
+        }
     }
 
     /// Someone else has a file of this person now.
@@ -1230,6 +1341,8 @@ fn attach(dir: &Path, a: Attach) -> Res<FileRef> {
 enum Came {
     All,
     NotThere,
+    /// Others get it there just now, and these have it already.
+    Busy(Vec<Hash>),
     /// It can't be saved here.
     NotSaved(io::Error),
 }
@@ -1252,8 +1365,15 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, over: &AtomicBool,
     let slow = || Fail::from("nothing came for too long");
     let first = tokio::time::timeout(Duration::from_secs(20), r.recv.read_exact(&mut there)).await;
     first.map_err(|_| slow())?.map_err(io::Error::other)?;
-    if there != [1] {
-        return Ok(Came::NotThere);
+    match there {
+        [1] => {}
+        [2] => {
+            let mut b = vec![];
+            let mut all = r.recv.take(4096);
+            tokio::time::timeout(Duration::from_secs(20), all.read_to_end(&mut b)).await.map_err(|_| slow())??;
+            return Ok(Came::Busy(unpack_open(&b)?));
+        }
+        _ => return Ok(Came::NotThere),
     }
     let open = async {
         let mut file = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).await?;

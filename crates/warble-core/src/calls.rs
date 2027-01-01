@@ -130,6 +130,11 @@ pub struct Calls {
 }
 
 impl Calls {
+    /// The devices in the call that this one is in.
+    pub fn with_me(&self) -> HashSet<Hash> {
+        self.mine.iter().flat_map(|m| m.call.who()).copied().collect()
+    }
+
     pub fn is_in(&self, room: &Hash) -> bool {
         self.mine.as_ref().is_some_and(|m| m.room == *room)
     }

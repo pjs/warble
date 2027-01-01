@@ -89,6 +89,24 @@ pub enum Wire {
     NamesKnown(Hash, Vec<(u64, warble_sync::log::Moment)>),
     /// Asks for some of them.
     NamesWanted(Hash, Vec<u64>),
+    /// Something in a room that is only for this device.
+    Aside(Hash, Aside),
+    /// What leads to the place in the DHT where the members of a big room find each other, and what stands for everyone who
+    /// had been taken off the list when it was made.
+    Spot {
+        room: Hash,
+        mark: Hash,
+        secret: [u8; 32],
+    },
+}
+
+/// Something in a room that only one device is told.
+#[derive(Serialize, Deserialize)]
+pub enum Aside {
+    /// Someone types a value for a command of the bot that this goes to, which may suggest some.
+    Typing { command: String, param: String, text: String },
+    /// What the bot suggests, for the device where it was typed.
+    Suggest { command: String, param: String, text: String, options: Vec<String> },
 }
 
 /// To everyone in a room, unsaved.

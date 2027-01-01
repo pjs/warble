@@ -101,7 +101,7 @@ fn text(e: Fail) -> String {
     match e {
         Fail::Locked => "Warble is locked".into(),
         Fail::Version => "They use another version of Warble".into(),
-        e @ (Fail::Old | Fail::Key | Fail::Broken | Fail::Unread(..) | Fail::Gone(_)) => e.to_string(),
+        e @ (Fail::Old | Fail::Newer | Fail::Unread(..)) => e.to_string(),
         Fail::Said(s) => s,
     }
 }

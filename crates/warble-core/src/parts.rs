@@ -12,27 +12,31 @@
 //! another one is asked.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
-use tokio::task::JoinSet;
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::{Notify, oneshot, watch};
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::debug;
 use warble_crypto::hybrid::Signature;
 use warble_crypto::pair::{self, Side};
-use warble_crypto::{Hash, pack};
-use warble_net::{Here, Net, Talk};
+use warble_crypto::{Hash, pack, random, unpack_open};
+use warble_net::{Here, Lead, Net, Talk};
 use warble_sync::cards::Signed;
 use warble_sync::log::Named;
-use warble_sync::members::{Act, SignedChange};
+use warble_sync::members::{Act, List, SignedChange};
 
-use crate::Res;
 use crate::api::{Event, Joining};
-use crate::doors::{Keys, Knock, Reply, Welcome, hear, say};
+use crate::doors::{
+    DoorKeys, KEYS_COME, KEYS_MOST, Keys, KeysCome, Knock, Reply, Welcome, give_last, hear, hear_start, say,
+};
 use crate::links::RoomLink;
 use crate::node::{Jobs, Node};
+use crate::{Fail, Res};
 
 /// A room that is no bigger than this comes in one go.
 const SMALL: usize = 512 << 10;
@@ -52,6 +56,8 @@ const PAUSE: Duration = Duration::from_secs(30);
 const NEWS: Duration = Duration::from_secs(10);
 /// How long to wait until a part begins to come.
 const TURN: Duration = Duration::from_secs(20);
+/// How long to leave a door alone that didn't open, or that broke off.
+const AGAIN: Duration = Duration::from_secs(5);
 
 /// Something that the newcomer has to get.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -81,6 +87,13 @@ pub struct Parts {
     pub items: Vec<Item>,
     pub newest: Welcome,
 }
+
+/// Some who are near when a newcomer is let in, by the keys of their front doors. An invite can name only people who are away
+/// by now. This stands behind [`Reply::Parts`].
+pub type Helpers = Vec<([u8; 32], Here)>;
+
+/// How many of them are named, and how many a newcomer asks.
+const HELPERS: usize = 3;
 
 /// What someone shows at the other doors who has been let in at one.
 #[derive(Serialize, Deserialize)]
@@ -127,11 +140,22 @@ pub fn cut(mut w: Welcome) -> Reply {
     Reply::Parts(Box::new(Parts { items, newest: w }))
 }
 
+/// Which of these rooms someone means. Only those whom an invite names have its keys, but everyone in the room knows of it,
+/// and any of them can put it into another room, too. So what let the newcomer in tells which one it is.
+fn room_of<L: Deref<Target = List>>(s: &Shows, rooms: impl Iterator<Item = (Hash, L)>) -> Option<Hash> {
+    let mut of_invite = rooms.filter(|(_, l)| l.invites.contains_key(&s.invite));
+    let is_it = |(r, l): &(Hash, L)| match s.joined.first() {
+        Some(c) => c.change.room == *r,
+        None => l.device(&s.device).is_some(),
+    };
+    of_invite.find(is_it).map(|(r, _)| r)
+}
+
 impl Node {
     /// The room of an invite, if a device is in it that comes with what let it in.
     fn room_for_parts(&mut self, s: &Shows, first: bool) -> Res<Option<Hash>> {
-        let k: Keys = self.store.get(&format!("invite {}", s.invite.hex()))?.ok_or("there is no such invite")?;
-        let room = k.room;
+        let lists = self.places.keys().filter_map(|r| Some((*r, self.list(r)?)));
+        let room = room_of(s, lists).ok_or("there is no such invite")?;
         let inside = |n: &Self| n.list(&room).is_some_and(|l| l.members.contains_key(&n.me.id));
         if !inside(self) {
             return Err("this person isn't in the room any more".into());
@@ -145,6 +169,16 @@ impl Node {
             self.learn(&room, s.joined.clone())?;
         }
         Ok(self.list(&room).is_some_and(|l| l.device(&s.device).is_some()).then_some(room))
+    }
+
+    /// Who can help a newcomer with this invite to get the room. Those that the invite names are asked anyway.
+    pub fn helpers(&self, invite: &Hash) -> Res<Helpers> {
+        let k: Keys = self.store.get(&format!("invite {}", invite.hex()))?.ok_or("there is no such invite")?;
+        let list = self.list(&k.room).ok_or("there is no such room")?;
+        let mut all = self.near(&k.room);
+        all.retain(|(d, _)| *d != self.me.device && k.contacts.iter().all(|c| c.device != *d));
+        all.sort_by_cached_key(|_| random::<16>());
+        Ok(all.into_iter().filter_map(|(d, at)| Some((list.device(&d)?.address, at))).take(HELPERS).collect())
     }
 
     /// Someone gets parts of a room. Whatever the same device gets over an older connection ends with that.
@@ -201,26 +235,44 @@ impl Node {
 }
 
 /// Gives someone who is in the room what they ask for, until they have everything.
-pub async fn give(mut t: Talk, jobs: &Jobs, room: Hash, device: Hash) -> Res {
+///
+/// Whoever was let in here also gets the keys, behind the first part that they ask for once those are there.
+pub async fn give(mut t: Talk, jobs: &Jobs, room: Hash, device: Hash, mut keys: Option<KeysCome>) -> Res {
     let number = jobs.ask(move |n| n.begin_parts(device)).await?;
     let mut count = 0;
     let r = async {
         loop {
             let wants: Vec<Item> = hear(&mut t, 64 << 10, PAUSE).await?;
             if wants.is_empty() {
-                return Ok(());
+                return match keys.take() {
+                    Some(k) => give_last(&mut t, k).await,
+                    None => Ok(()),
+                };
             }
             if wants.len() > AT_ONCE {
                 return Err("they want too much at once".into());
             }
             let p = jobs.ask(move |n| n.part(&room, &device, number, &wants)).await??;
             count += p.changes.len() + p.names.len();
-            say(&mut t, &p).await?;
+            let mut b = pack(&p);
+            match keys.as_mut().map(KeysCome::try_recv) {
+                Some(Ok(k)) => {
+                    b.extend(pack(&k));
+                    keys = None;
+                }
+                Some(Err(TryRecvError::Closed)) => keys = None,
+                _ => {}
+            }
+            t.say(&b).await?;
         }
     };
     let r = r.await;
     debug!("a newcomer got {count} parts of the room here");
-    jobs.run(move |n| n.end_parts(&device, number));
+    drop(keys);
+    jobs.run(move |n| {
+        n.end_parts(&device, number);
+        n.left_door(&room, device);
+    });
     t.end().await;
     r
 }
@@ -247,7 +299,7 @@ pub async fn serve(t: Talk, jobs: &Jobs, s: Shows) -> Res {
     let device = s.device;
     let key = jobs.ask(move |n| n.list(&room).and_then(|l| l.device(&device).map(|d| d.key.clone()))).await?;
     pair::check(&key.ok_or("they are gone again")?, &t.exporter, Side::Caller, &s.proof)?;
-    give(t, jobs, room, device).await
+    give(t, jobs, room, device, None).await
 }
 
 // ---- who comes in ----
@@ -280,6 +332,10 @@ struct State {
     by_print: HashMap<Hash, usize>,
     size: usize,
     done: usize,
+    /// The doors that gave something else than what they were asked for.
+    wrong: HashSet<usize>,
+    /// The first door is closed. It may have been the only one to know the newest names, such as that of the newcomer.
+    alone: bool,
 }
 
 struct Getting {
@@ -288,6 +344,8 @@ struct Getting {
     /// Something came, or has to be asked for again.
     news: Notify,
     jobs: Jobs,
+    /// Where the keys go that the first door gives, while they are still to come.
+    keys: Mutex<Option<oneshot::Sender<DoorKeys>>>,
 }
 
 enum Next {
@@ -377,9 +435,9 @@ impl Getting {
         for l in p.lacks {
             let Some(i) = s.by_print.get(&l).copied().filter(|i| wants.contains(i)) else { continue };
             came += 1;
-            if door == 0 && matches!(s.items[i], Item::Name(_)) {
-                // The list is from this door, so they go by another name since, and the room says so. Any other door may just
-                // not know it yet.
+            if (door == 0 || s.alone) && matches!(s.items[i], Item::Name(_)) {
+                // The list is from the first door, so they go by another name since, and the room says so. Any other door may
+                // just not know it yet, but once the first one is closed, nobody else is sure to.
                 if s.asked.remove(&i).is_some() {
                     s.done += 1;
                 }
@@ -394,9 +452,33 @@ impl Getting {
         Ok(())
     }
 
+    /// The first door has closed. Names that another one lacks aren't waited for any more, since the room gives them later.
+    fn is_alone(&self) {
+        let mut s = self.state();
+        s.alone = true;
+        let State { left, lacks, items, done, .. } = &mut *s;
+        let before = left.len();
+        left.retain(|i| !(matches!(items[*i], Item::Name(_)) && lacks.contains_key(i)));
+        *done += before - left.len();
+        drop(s);
+        self.news.notify_waiters();
+    }
+
     fn percent(&self) -> u8 {
         let s = self.state();
         (s.done * 100 / s.items.len().max(1)) as u8
+    }
+
+    /// Passes the keys on, or says that there won't be any.
+    fn give_keys(&self, keys: Option<DoorKeys>) {
+        let to = self.keys.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let (Some(to), Some(k)) = (to, keys) {
+            let _ = to.send(k);
+        }
+    }
+
+    fn waits_for_keys(&self) -> bool {
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 
     /// Asks one door for one part after the other.
@@ -422,8 +504,15 @@ impl Getting {
             let was = self.percent();
             let r = async {
                 say(t, &asks).await?;
-                let p: Part = hear(t, PART_MOST, TURN).await?;
-                self.take(door, &wants, p)
+                let much = if door == 0 { PART_MOST + KEYS_MOST } else { PART_MOST };
+                let (p, more): (Part, _) = hear_start(t, much, TURN).await?;
+                if door == 0
+                    && !more.is_empty()
+                    && let Ok(k) = unpack_open(&more)
+                {
+                    self.give_keys(Some(k));
+                }
+                self.take(door, &wants, p).inspect_err(|_| _ = self.state().wrong.insert(door))
             };
             let r = r.await;
             if r.is_err() {
@@ -440,7 +529,16 @@ impl Getting {
     }
 }
 
-/// Gets the rest of a room from the door that let this person in, and from the others that the link names.
+/// Where else to ask.
+enum To {
+    /// At a door that the link names.
+    Door(Lead),
+    /// At the front door of a member.
+    Member([u8; 32]),
+}
+
+/// Gets the rest of a room from the door that let this person in, and from the others that the link or that
+/// door names. The last one says whether the keys are to come, too.
 pub async fn get(
     first: Talk,
     net: &Net,
@@ -448,8 +546,8 @@ pub async fn get(
     l: &RoomLink,
     public: bool,
     kept: &Kept,
-    p: Parts,
-) -> Res<Welcome> {
+    (p, helpers, wants): (Parts, Helpers, bool),
+) -> Res<(Welcome, Option<KeysCome>)> {
     let Parts { items, mut newest } = p;
     let by_print: HashMap<Hash, usize> = items.iter().enumerate().map(|(i, x)| (x.print(), i)).collect();
     if items.len() > ITEMS || by_print.len() != items.len() {
@@ -462,8 +560,25 @@ pub async fn get(
         (0..items.len()).filter(|i| !kept.contains_key(&items[*i].print())).collect()
     };
     let (much, done) = (left.len(), items.len() - left.len());
-    let state = State { items, left, asked: HashMap::new(), lacks: HashMap::new(), by_print, size: 0, done };
-    let g = Arc::new(Getting { state: Mutex::new(state), kept: kept.clone(), news: Notify::new(), jobs: jobs.clone() });
+    let state = State {
+        items,
+        left,
+        asked: HashMap::new(),
+        lacks: HashMap::new(),
+        by_print,
+        size: 0,
+        done,
+        wrong: HashSet::new(),
+        alone: false,
+    };
+    let (to, come) = oneshot::channel();
+    let g = Arc::new(Getting {
+        state: Mutex::new(state),
+        kept: kept.clone(),
+        news: Notify::new(),
+        jobs: jobs.clone(),
+        keys: Mutex::new(wants.then_some(to)),
+    });
 
     let device = jobs.ask(|n| n.me.device).await?;
     let joined: Vec<SignedChange> =
@@ -472,19 +587,53 @@ pub async fn get(
     let (at_first, invite) = (first.door, RoomLink::id(&l.secret));
     let mut first = first;
     let own = g.clone();
-    doors.spawn(async move { own.from(0, &mut first).await });
+    // Without the first door, the others get one more chance each. If none opens, all of it begins anew.
+    let (alone, has_first) = watch::channel(true);
+    doors.spawn(async move {
+        let r = own.from(0, &mut first).await;
+        own.is_alone();
+        alone.send_replace(false);
+        let last =
+            if r.is_ok() && own.waits_for_keys() { hear(&mut first, KEYS_MOST, KEYS_COME).await.ok() } else { None };
+        own.give_keys(last);
+        r
+    });
+    let mut helping = vec![];
     // One door is enough for a single part.
-    let others = if much > AT_ONCE { l.leads() } else { vec![] };
-    for (i, door) in others.into_iter().enumerate().filter(|(_, l)| l.door != at_first) {
-        let at = if i == 0 { l.here.clone() } else { Here { direct: vec![], relays: l.here.relays.clone() } };
-        let (net, jobs, joined, g) = (net.clone(), jobs.clone(), joined.clone(), g.clone());
-        doors.spawn(async move {
-            let mut t = net.knock(&door, &at, public, true, false, TURN).await?;
-            let exporter = t.exporter;
-            let proof = jobs.ask(move |n| pair::prove(&n.me.key, &exporter, Side::Caller)).await?;
-            say(&mut t, &Knock::Parts(Box::new(Shows { invite, device, joined, proof }))).await?;
-            g.from(i + 1, &mut t).await
-        });
+    let others: Vec<(To, Here)> = if much > AT_ONCE {
+        let far = Here { direct: vec![], relays: l.here.relays.clone() };
+        let at = std::iter::once(l.here.clone()).chain(std::iter::repeat(far));
+        let named = l.leads().into_iter().zip(at).map(|(d, at)| (To::Door(d), at));
+        named.chain(helpers.into_iter().take(HELPERS).map(|(m, at)| (To::Member(m), at))).collect()
+    } else {
+        vec![]
+    };
+    let others = others.into_iter().enumerate().filter(|(_, (to, _))| !matches!(to, To::Door(l) if l.door == at_first));
+    for (i, (to, at)) in others {
+        let (net, jobs, joined, g, first) = (net.clone(), jobs.clone(), joined.clone(), g.clone(), has_first.clone());
+        helping.push(doors.spawn(async move {
+            loop {
+                let last = !*first.borrow();
+                let r = async {
+                    let mut t = match &to {
+                        To::Door(l) => net.knock(l, &at, public, true, false, TURN).await?,
+                        To::Member(m) => net.knock_as_member(*m, &at, public, TURN).await?,
+                    };
+                    let exporter = t.exporter;
+                    let proof = jobs.ask(move |n| pair::prove(&n.me.key, &exporter, Side::Caller)).await?;
+                    let shows = Shows { invite, device, joined: joined.clone(), proof };
+                    say(&mut t, &Knock::Parts(Box::new(shows))).await?;
+                    g.from(i + 1, &mut t).await
+                };
+                match r.await {
+                    Err(e) if !last && !matches!(e, Fail::Version) && !g.state().wrong.contains(&(i + 1)) => {
+                        debug!("a door gives no parts for now: {e}");
+                        tokio::time::sleep(AGAIN).await;
+                    }
+                    r => return r,
+                }
+            }
+        }));
     }
     while !g.state().is_done() {
         let news = g.news.notified();
@@ -500,8 +649,15 @@ pub async fn get(
             () = news => {}
         }
     }
-    // The ways to the doors end here, also if one is still at something that has come from another by now.
-    drop(doors);
+    // The ways to the doors end here, also if one is still at something that has come from another by now. Only the first one
+    // may still have the keys to give.
+    helping.iter().for_each(AbortHandle::abort);
+    let come = wants.then_some(come);
+    if g.waits_for_keys() {
+        tokio::spawn(async move { while doors.join_next().await.is_some() {} });
+    } else {
+        drop(doors);
+    }
     let mut kept = std::mem::take(&mut *kept.all());
     let mut changes = vec![];
     for i in &g.state().items {
@@ -514,7 +670,7 @@ pub async fn get(
     }
     changes.append(&mut newest.changes);
     newest.changes = changes;
-    Ok(newest)
+    Ok((newest, come))
 }
 
 /// Whether a change is one of those that let this device in.
@@ -533,9 +689,8 @@ fn lets_in(c: &SignedChange, device: &Hash, all: &[SignedChange]) -> bool {
 #[cfg(test)]
 mod tests {
     use warble_crypto::hybrid::{Key, Seed, Use};
-    use warble_crypto::random;
     use warble_sync::log::{Moment, Profile};
-    use warble_sync::members::{Change, Icon};
+    use warble_sync::members::{Change, Icon, Invite, InviteCard};
 
     use super::*;
 
@@ -545,6 +700,25 @@ mod tests {
         let (room, by, epoch) = (Hash(random()), Hash(random()), Hash::ZERO);
         let c = Change { room, by, after: vec![], epoch, time: 1000, ahead: 0, past: vec![], salt, act };
         SignedChange { sig: key.sign(Use::Operation, &pack(&c)), change: Arc::new(c) }
+    }
+
+    #[test]
+    fn an_invite_that_someone_put_into_another_room() {
+        let key = Key::from_seed(&Seed::new());
+        let card = InviteCard { key: vec![1], answer: vec![], until: 1000, history: false, once: false };
+        let i = Invite { card, by: Hash(random()), made: 0, used: 0, off: None, turned_away: false };
+        let invite = Hash(random());
+        let with = List { invites: [(invite, i)].into(), ..List::default() };
+        let (joined, without) = (change(&key, 1), List::default());
+        let (right, wrong) = (joined.change.room, Hash(random()));
+        let proof = key.sign(Use::Link, b"");
+        let mut s = Shows { invite, device: Hash(random()), joined: vec![joined], proof };
+        assert_eq!(room_of(&s, [(wrong, &with), (right, &with)].into_iter()), Some(right));
+        assert_eq!(room_of(&s, [(right, &with), (wrong, &with)].into_iter()), Some(right));
+        assert_eq!(room_of(&s, [(right, &without), (wrong, &with)].into_iter()), None);
+        // Without anything that let them in, only a room that knows them will do.
+        s.joined.clear();
+        assert_eq!(room_of(&s, [(wrong, &with), (right, &with)].into_iter()), None);
     }
 
     fn name(key: &Key, name: &str) -> Signed<Named> {
@@ -559,9 +733,19 @@ mod tests {
         items.push(Item::Name(print(&pack(n))));
         let by_print = items.iter().enumerate().map(|(i, x)| (x.print(), i)).collect();
         let left = (0..items.len()).collect();
-        let state = State { items, left, asked: HashMap::new(), lacks: HashMap::new(), by_print, size: 0, done: 0 };
+        let state = State {
+            items,
+            left,
+            asked: HashMap::new(),
+            lacks: HashMap::new(),
+            by_print,
+            size: 0,
+            done: 0,
+            wrong: HashSet::new(),
+            alone: false,
+        };
         let jobs = Jobs::nowhere();
-        Getting { state: Mutex::new(state), kept: Kept::default(), news: Notify::new(), jobs }
+        Getting { state: Mutex::new(state), kept: Kept::default(), news: Notify::new(), jobs, keys: Mutex::default() }
     }
 
     fn asks(g: &Getting, door: usize) -> Option<Vec<usize>> {
@@ -648,5 +832,13 @@ mod tests {
         let lacks = vec![g.state().items[5].print()];
         g.take(1, &[5], Part { lacks, ..Part::default() }).unwrap();
         assert!(matches!(g.state().next(1), Next::End) && !g.state().is_done());
+        // Once the first door is closed, the room is good enough without a name, but not without a change.
+        g.is_alone();
+        assert_eq!(g.state().left.len(), 5);
+        let mut give = asks(&g, 2).unwrap();
+        give.sort_unstable();
+        assert_eq!(give, [0, 1, 2, 3, 4]);
+        g.take(2, &give, Part { changes: all, ..Part::default() }).unwrap();
+        assert!(g.state().is_done() && g.percent() == 100);
     }
 }

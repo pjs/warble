@@ -83,4 +83,20 @@ fn a_big_room_comes_from_several_people() {
     grace.send(Cmd::Join { link, name: None });
     grace.within(60, "she is in", |p| p.rooms.contains_key(&room));
     assert!(named(&grace));
+
+    // An invite can name only those who came early, and here they are all away. But whoever lets someone in also tells them
+    // who is near, so the rest comes from there.
+    let gone: Vec<Pc> = all.into_iter().chain([erin]).collect();
+    let away: Vec<_> = gone.iter().map(Pc::id).collect();
+    gone.into_iter().for_each(|p| drop(p.off()));
+    let alone = |p: &Pc| away.iter().all(|a| p.people.get(a).is_none_or(|a| !a.online));
+    grace.within(60, "only the two are there", |p| alone(p) && p.people.get(&frank.id()).is_some_and(|f| f.online));
+    let link = grace.invite(room, true);
+    frank.within(60, "he knows the invite", |p| p.rooms[&room].invites.iter().any(|i| i.by == grace.id()));
+    let mut heidi = Pc::person_outside("Heidi");
+    heidi.send(Cmd::Join { link, name: None });
+    heidi.within(60, "it begins", |p| !steps(p).is_empty());
+    grace.off();
+    heidi.within(30, "she is in", |p| p.rooms.contains_key(&room));
+    assert!(named(&heidi));
 }

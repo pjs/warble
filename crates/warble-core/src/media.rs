@@ -162,19 +162,19 @@ const NOTHING: u8 = 10;
 
 /// What is in front of the pictures of a stream, which each have a QUIC stream of their own.
 #[derive(Serialize, Deserialize)]
-struct About {
-    call: Tag,
+pub(crate) struct About {
+    pub call: Tag,
     /// Whose stream it is.
-    by: Tag,
-    level: u8,
-    key: bool,
+    pub by: Tag,
+    pub level: u8,
+    pub key: bool,
     /// How much this size takes, in kbps.
-    rate: u32,
-    to: To,
+    pub rate: u32,
+    pub to: To,
 }
 
 #[derive(Serialize, Deserialize)]
-enum To {
+pub(crate) enum To {
     /// Whoever gets it, and those they pass it on to. After each of them stands how many of the next ones get it from that
     /// one.
     You(Vec<(Tag, u8)>),
@@ -1747,7 +1747,16 @@ mod tests {
             let key = Key::from_seed(&Seed::new());
             let address = warble_net::address_of(&secret);
             let ties = Finder::new(&secret, b"").ties(&device, b"", None, false);
-            let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, seen: 0, ties };
+            let peer = Peer {
+                device,
+                key: key.public().clone(),
+                address,
+                dial: true,
+                close: true,
+                public: true,
+                seen: 0,
+                ties,
+            };
             let o = Options { address: secret, device, key, port: 0, outside: false };
             let (net, inc) = Net::start(o).await.unwrap();
             (net, inc, peer)

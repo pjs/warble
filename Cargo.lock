@@ -9792,6 +9792,7 @@ dependencies = [
  "n0-mainline",
  "netdev",
  "noq",
+ "noq-udp",
  "objc2-core-foundation",
  "portmapper",
  "rcgen",

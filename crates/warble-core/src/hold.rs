@@ -28,9 +28,11 @@ use crate::node::{End, Node, clock, cx, ticks};
 use crate::wire::Wire;
 use crate::{Config, Fail, Res};
 
-/// How long a copy waits until it goes over a public relay, and how long after the one before.
+/// How long a copy waits until it goes over a public relay or to one of very many, and how long after the one before.
 const COPY_WAITS: Duration = Duration::from_secs(60);
 const COPY_EACH: Duration = Duration::from_secs(5);
+/// Up to so many linked devices get it at once.
+const FEW: usize = 16;
 const MONTH: i64 = 30 * 86_400_000;
 /// The largest copy a friend holds.
 const MOST: usize = 4 << 20;
@@ -235,10 +237,11 @@ impl Node {
         Ok(())
     }
 
-    /// A device is to get the copy of this person's own lists. It is large, and through a public relay not much gets
-    /// through at once. Those who have just come into a room have more urgent things to say.
+    /// A device is to get the copy of this person's own lists. It is large, and neither through a public relay nor to
+    /// everyone in a big room does much get through at once. Those who have just come into a room have more urgent things
+    /// to say.
     fn give_copy(&mut self, d: Hash) {
-        if self.net.link(&d).is_some_and(|l| l.is_public()) {
+        if self.net.link(&d).is_some_and(|l| l.is_public()) || self.net.links().len() > FEW {
             let last = self.hold.owed.values().max().copied();
             let next = last.map_or(Instant::now() + COPY_WAITS, |t| t + COPY_EACH);
             self.hold.owed.entry(d).or_insert(next);
@@ -784,7 +787,11 @@ impl Drop for Opened {
 
 /// Why a backup file doesn't open.
 pub fn wrong(e: &Fail) -> &'static str {
-    if matches!(e, Fail::Old) { "old" } else { "secret" }
+    match e {
+        Fail::Old => "old",
+        Fail::Newer => "newer",
+        _ => "secret",
+    }
 }
 
 /// Comes back from a backup file, with the recovery code or the passphrase.

@@ -27,7 +27,8 @@ mod parts;
 mod people;
 pub mod program;
 mod rooms;
-pub mod spare;
+mod spare;
+mod spots;
 mod spread;
 mod tags;
 mod wire;
@@ -82,12 +83,8 @@ pub enum Fail {
     Old,
     /// A file that was to be sent, and why it can't be read.
     Unread(String, String),
-    /// Several files that were to be sent aren't there any more.
-    Gone(Vec<String>),
-    /// The database has another key.
-    Key,
-    /// The file of the database is damaged. Nothing was changed about it.
-    Broken,
+    /// The data is from a newer version. Nothing was changed about it.
+    Newer,
     Said(String),
 }
 
@@ -100,9 +97,7 @@ impl std::fmt::Display for Fail {
             Self::Version => f.write_str("they use a version of Warble that doesn't fit this one"),
             Self::Old => f.write_str("it is from an older test version of Warble, and this one can't open it"),
             Self::Unread(name, why) => write!(f, "{name:?} can't be read: {why}"),
-            Self::Gone(names) => write!(f, "{names:?} aren't there any more"),
-            Self::Key => f.write_str("the key does not open the database"),
-            Self::Broken => f.write_str("the file of the database is damaged"),
+            Self::Newer => f.write_str("it is from a newer version of Warble, and this one can't open it"),
             Self::Said(s) => f.write_str(s),
         }
     }
@@ -137,8 +132,7 @@ impl From<StoreError> for Fail {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::Old => Self::Old,
-            StoreError::WrongKey => Self::Key,
-            StoreError::Broken => Self::Broken,
+            StoreError::Newer => Self::Newer,
             e => Self::Said(e.to_string()),
         }
     }

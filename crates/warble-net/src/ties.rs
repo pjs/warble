@@ -63,6 +63,11 @@ impl std::fmt::Debug for Ties {
 }
 
 impl Ties {
+    /// What both of them know in any case, also under keys that they had before.
+    pub(crate) fn both(self) -> [u8; 32] {
+        self.cards
+    }
+
     /// What this device leaves records for the other one under.
     pub(crate) fn to_leave(self) -> [u8; 32] {
         self.got.unwrap_or(self.cards)

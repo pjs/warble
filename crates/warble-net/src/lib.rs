@@ -7,8 +7,11 @@
 //! internet, or through a relay. Before anything else crosses a link, both sides prove with their device keys who they
 //! are, over a value that only this connection has. A device that isn't expected gets no further than that.
 
+mod bencode;
+mod dht;
 mod door;
 mod gate;
+mod gather;
 mod lan;
 mod line;
 mod meet;
@@ -20,6 +23,7 @@ mod relay;
 mod ties;
 
 pub use door::{Door, Lead, Talk, knock_early};
+pub use gather::Visit;
 pub use net::{Event, Former, Here, Incoming, Link, Net, Options, Peer, Request, Way, is_private};
 pub use place::Place;
 pub use relay::{MemberRelay, RelaySpec, is_address};
@@ -94,18 +98,6 @@ fn only_dht() -> bool {
     false
 }
 
-/// How to get into the DHT.
-fn dht() -> n0_mainline::DhtBuilder {
-    let mut b = n0_mainline::Dht::builder();
-    // Any free port. By itself it takes one that is known for BitTorrent, which some networks block.
-    b.port(0);
-    #[cfg(feature = "pretend")]
-    if let Some(nodes) = pretend::dht() {
-        b.bootstrap(&nodes);
-    }
-    b
-}
-
 /// A port that nobody uses right now, or 0 if there is none.
 fn free_port() -> u16 {
     let s = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0));
@@ -152,6 +144,16 @@ async fn read_rest(r: &mut RecvStream, n: usize) -> Result<Vec<u8>> {
 /// The public half of an address key, which is what others find a device by.
 pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
     *iroh::SecretKey::from_bytes(secret).public().as_bytes()
+}
+
+/// How long something takes, and how long in tests that don't want to wait for it.
+#[cfg_attr(not(feature = "pretend"), allow(unused_variables))]
+fn sooner(usual: std::time::Duration, in_tests: std::time::Duration) -> std::time::Duration {
+    #[cfg(feature = "pretend")]
+    if pretend::is_soon() {
+        return in_tests;
+    }
+    usual
 }
 
 /// For tests, where all devices are on one computer: links that look as if they went over a public relay, that take
@@ -269,6 +271,11 @@ pub mod pretend {
         Dht(net)
     }
 
+    /// The same with a DHT that runs somewhere else. These are some of its nodes.
+    pub fn only_dht_at(nodes: Vec<String>) {
+        *DHT.lock().expect("nobody panics here") = Some(nodes);
+    }
+
     pub(crate) fn dht() -> Option<Vec<String>> {
         DHT.lock().expect("nobody panics here").clone()
     }
@@ -277,6 +284,28 @@ pub mod pretend {
     pub(crate) fn only_ours(nodes: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
         let Some(ours) = dht() else { return nodes };
         nodes.into_iter().filter(|n| ours.contains(&n.to_string())).collect()
+    }
+
+    static NAME_SERVER: Mutex<Option<std::net::SocketAddr>> = Mutex::new(None);
+
+    /// Whatever is looked up by name is asked here.
+    pub fn set_name_server(at: std::net::SocketAddr) {
+        *NAME_SERVER.lock().expect("nobody panics here") = Some(at);
+    }
+
+    pub(crate) fn name_server() -> Option<std::net::SocketAddr> {
+        *NAME_SERVER.lock().expect("nobody panics here")
+    }
+
+    static SOON: AtomicBool = AtomicBool::new(false);
+
+    /// Two who may have lost each other meet every few seconds and not every few minutes.
+    pub fn meet_soon() {
+        SOON.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_soon() -> bool {
+        SOON.load(Ordering::Relaxed)
     }
 
     static SHUT: AtomicBool = AtomicBool::new(false);
@@ -303,7 +332,7 @@ pub mod pretend {
 
     static STRANGE: AtomicBool = AtomicBool::new(false);
 
-    /// Whoever comes to a door says things that this version doesn't understand.
+    /// Whoever comes to a door and has knocked says things that this version doesn't understand.
     pub fn set_strange(yes: bool) {
         STRANGE.store(yes, Ordering::Relaxed);
     }

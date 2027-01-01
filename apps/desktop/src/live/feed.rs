@@ -679,6 +679,7 @@ impl Live {
             api::Wait::Anyone => Wait::Anyone,
             api::Wait::Versions => Wait::Versions,
             api::Wait::Until(ms) => Wait::Until(ms),
+            api::Wait::Never => Wait::Never,
             api::Wait::Person(h) => Wait::Person(self.ids.person(&h)),
         });
         let mut files: Vec<Att> = vec![];

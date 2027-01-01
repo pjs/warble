@@ -212,6 +212,28 @@ fn files_go_around() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// More people want a file than get it from one device at the same time, so the others get it from the first of them. Someone
+/// who comes later gets it, too.
+#[test]
+fn a_file_for_many() {
+    let mut all: Vec<Pc> = ["Alice", "Bob", "Carol", "Dave", "Erin", "Frank", "Grace"].map(Pc::person).into();
+    let room = all[0].make_room("Friday");
+    for i in 1..all.len() {
+        let link = all[0].invite(room, false);
+        all[i].join(&link);
+    }
+    let dir = common::folder("many");
+    std::fs::create_dir_all(&dir).unwrap();
+    let was: Vec<u8> = (0..3_000_000u32).map(|i| (i / 7) as u8).collect();
+    std::fs::write(dir.join("a.bin"), &was).unwrap();
+    let a = Attach { path: dir.join("a.bin"), name: "a.bin".into(), kind: FileKind::Other };
+    all[0].send(Cmd::Say { chat: room, text: "for all".into(), re: None, files: vec![a] });
+    for p in &mut all[1..] {
+        p.within(30, "it is here", |p| matches!(p.msg(room, "for all"), Some(m) if m.files[0].1 == Have::Here));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Where Warble may not write, that isn't the sender's fault. The person hears of it, and the file comes once it works.
 #[test]
 fn a_file_that_cannot_be_saved() {
@@ -1371,4 +1393,158 @@ fn the_start_tells_of_the_open_chat_first() {
         core.close();
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Everything that is left in someone's database of what was said, and the files they have. They have to be off.
+fn what_is_left(dir: &std::path::Path) -> (String, u64) {
+    let s = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    let mut all = String::new();
+    for (n, _) in s.rooms().unwrap() {
+        let devices: Vec<_> = s.chains(n).unwrap().into_keys().collect();
+        for o in s.said_by(n, &devices, 0, i64::MAX).unwrap() {
+            all += &format!("{:?}\n", o.what);
+        }
+    }
+    (all, size(&dir.join("files")))
+}
+
+/// An admin deletes a message with a file, an edit, a reply and a reaction from their second device, and isn't an admin any
+/// more when someone comes back who was away all the while.
+#[test]
+fn a_deleted_message_is_gone_everywhere() {
+    let (mut alice, mut bob, room) = two(true);
+    let b = bob.id();
+    let mut dora = Pc::person("Dora");
+    dora.join(&alice.invite(room, true));
+    let mut carol = Pc::person("Carol");
+    carol.join(&alice.invite(room, true));
+    alice.send(Cmd::SetRole { room, who: b, role: Role::Admin });
+    let mut laptop = common::link(&mut bob, "Laptop");
+    laptop.until("he is an admin there", |p| {
+        p.rooms.get(&room).is_some_and(|r| r.members.contains(&(b, Role::Admin)) && r.members.len() == 4)
+    });
+
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "n".repeat(50_000)).unwrap();
+    let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
+    dora.send(Cmd::Say { chat: room, text: "first words".into(), re: None, files: vec![a], post: 0 });
+    let m = dora.reads(room, "first words").id;
+    alice.reads(room, "first words");
+    dora.send(Cmd::Edit { chat: room, msg: m, text: "second words".into() });
+    alice.reads(room, "second words");
+    alice.send(Cmd::React { chat: room, msg: m, emoji: "👋".into(), yes: true });
+    alice.send(Cmd::Say { chat: room, text: "an answer".into(), re: Some(m), files: vec![], post: 0 });
+    for p in [&mut alice, &mut bob, &mut laptop, &mut dora, &mut carol] {
+        assert_eq!(p.reads(room, "an answer").re, Some(m));
+        p.until("all of it is here", |p| {
+            p.msg(room, "second words").is_some_and(|m| m.reactions.len() == 1 && m.files[0].1 == Have::Here)
+        });
+    }
+    let (name, home) = carol.off();
+    assert!(what_is_left(&home).0.contains("second words"), "the check finds what is there");
+
+    laptop.send(Cmd::Delete { chat: room, msg: m });
+    let gone = |p: &Pc| p.chats[&room].msgs.iter().all(|x| x.id != m);
+    for p in [&mut alice, &mut bob, &mut laptop, &mut dora] {
+        p.until("it is gone", gone);
+    }
+    alice.send(Cmd::SetRole { room, who: b, role: Role::Member });
+    for p in [&mut alice, &mut bob, &mut laptop, &mut dora] {
+        p.until("he is no admin", |p| p.rooms[&room].members.contains(&(b, Role::Member)));
+    }
+    let (_, home_b) = bob.off();
+    let (_, home_l) = laptop.off();
+    let (_, home_a) = alice.off();
+
+    let mut carol = Pc::at(&name, home);
+    carol.until("it is gone", |p| p.chats.get(&room).is_some_and(|c| !c.msgs.is_empty()) && gone(p));
+    assert!(carol.msg(room, "an answer").is_some());
+    for p in [&mut carol, &mut dora] {
+        for text in ["first", "second", "notes"] {
+            p.send(Cmd::Search { text: text.into(), chat: None });
+            let n = p.hear("what was found", |e| match e {
+                Event::Found { hits, text: t, .. } if t == text => Some(hits.len()),
+                _ => None,
+            });
+            assert_eq!(n, 0, "{} finds {text}", p.name);
+        }
+    }
+    let homes = [home_a, home_b, home_l, carol.off().1, dora.off().1];
+    for home in homes {
+        let (said, files) = what_is_left(&home);
+        assert!(said.contains("an answer"));
+        assert!(!said.contains("words") && !said.contains("notes"), "{}: {said}", home.display());
+        assert_eq!(files, 0, "{}", home.display());
+        let _ = std::fs::remove_dir_all(home);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A change that adds someone's name reaches them once, while the message is unread.
+#[test]
+fn a_name_that_is_added_later() {
+    let (mut alice, mut bob, room) = two(true);
+    let edit = |alice: &mut Pc, was: &str, now: &str| {
+        let msg = alice.reads(room, was).id;
+        alice.send(Cmd::Edit { chat: room, msg, text: now.into() });
+        alice.reads(room, now);
+    };
+    alice.say(room, "come here");
+    bob.reads(room, "come here");
+    assert_eq!(bob.chats[&room].at, 0);
+    edit(&mut alice, "come here", "@bob, come here");
+    bob.hear("she names him", |e| matches!(e, Event::Told(t) if t.text == "@bob, come here" && t.at_you).then_some(()));
+    bob.until("it counts", |p| p.chats[&room].at == 1 && p.chats[&room].unread == 1);
+    // It named him before, so nothing is new about it.
+    bob.rest.clear();
+    edit(&mut alice, "@bob, come here", "@bob, come here now");
+    // Once he has read it, a change calls nobody.
+    alice.say(room, "read this");
+    bob.reads(room, "read this");
+    bob.send(Cmd::Look(Some(room)));
+    bob.until("he has read it", |p| p.chats[&room].unread == 0);
+    bob.send(Cmd::Look(None));
+    edit(&mut alice, "read this", "@Bob, read this");
+    bob.reads(room, "@Bob, read this");
+    alice.say(room, "`@Bob` is code");
+    alice.say(room, "@Bob, the end");
+    let texts = |p: &Pc| -> Vec<String> {
+        p.rest.iter().filter_map(|e| if let Event::Told(t) = e { Some(t.text.clone()) } else { None }).collect()
+    };
+    bob.until("the last one", |p| texts(p).contains(&"@Bob, the end".to_owned()));
+    assert_eq!(texts(&bob), ["@Bob, the end"]);
+}
+
+/// How many new messages there are, and how many of them are for one person, stays right whatever happens to them.
+#[test]
+fn new_messages_are_counted() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    alice.say(room, "hello");
+    let hello = bob.reads(room, "hello").id;
+    let counts = |p: &mut Pc, new: u32, at: u32| {
+        let what = format!("{new} are new, {at} of them for her");
+        p.until(&what, |p| p.chats.get(&room).is_some_and(|c| (c.unread, c.at) == (new, at)));
+    };
+    for text in ["one", "@alice two", "@everyone three", "for @Ally"] {
+        bob.say(room, text);
+    }
+    counts(&mut alice, 4, 2);
+    bob.send(Cmd::Say { chat: room, text: "hello yourself".into(), re: Some(hello), files: vec![] });
+    counts(&mut alice, 5, 3);
+    let two = bob.reads(room, "@alice two").id;
+    bob.send(Cmd::Delete { chat: room, msg: two });
+    counts(&mut alice, 4, 2);
+    alice.send(Cmd::Name("Ally".into()));
+    counts(&mut alice, 4, 3);
+    let (name, dir) = alice.off();
+    let mut alice = Pc::at(&name, dir);
+    counts(&mut alice, 4, 3);
+    alice.send(Cmd::Look(Some(room)));
+    counts(&mut alice, 0, 0);
 }

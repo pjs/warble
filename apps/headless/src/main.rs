@@ -112,6 +112,8 @@ fn start() -> i32 {
             say(&format!("Warble can't open its data in {}: {e}", s.data.display()));
             if matches!(e, Fail::Old | Fail::Broken) {
                 say("Nothing was changed there. To start fresh, move that data away, or use another folder.");
+            } else if matches!(e, Fail::Newer) {
+                say("Nothing was changed there. Get the newest version of Warble to open it.");
             }
             return 1;
         }

@@ -520,6 +520,7 @@ fn waits_for(a: &App, w: &Wait) -> String {
         Wait::Until(ms) => {
             t!("Your clock was wrong, so others can’t see this until {date}", date = when::day_ahead(*ms, a.clock))
         }
+        Wait::Never => t!("Not sent"),
         // Someone is there, so it only takes its time, as through a slow relay.
         _ if a.waits(&a.cur).is_none() => t!("Still on its way"),
         Wait::Anyone => t!("Waiting for someone to come online"),
@@ -533,9 +534,13 @@ fn waits(a: &App, m: &Msg, w: &Wait) -> El<App> {
     let e = div("row xs t3 mw")
         .cls_if(a.clock - m.at < 60_000, "soon")
         .cls_if(m.got, "got")
-        .kid(ic("clock", 12.0))
+        .kid(ic(if *w == Wait::Never { "triangle-alert" } else { "clock" }, 12.0))
         .kid(span("el").kid(waits_for(a, w)));
-    if *w == Wait::Anyone { e.tip(t!("Only you have it until then")) } else { e }
+    match w {
+        Wait::Anyone => e.tip(t!("Only you have it until then")),
+        Wait::Never => e.tip(t!("You weren’t in the room when you wrote this")),
+        _ => e,
+    }
 }
 
 fn message_menu(a: &App, m: &Msg, chat: &Id) -> Vec<Item> {

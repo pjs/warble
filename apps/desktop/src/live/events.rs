@@ -200,6 +200,14 @@ impl Live {
             Event::Invited(l) => self.link = self.link.take().or(Some(l)),
             Event::DmInfo(r) => self.on_dm_info(a, r),
             Event::Joining(j) => self.on_joining(a, j),
+            Event::OtherVersion(room) => {
+                let room = a.room(&self.ids.chat(&room)).map(|r| r.name.clone()).unwrap_or_default();
+                let t = a.toast(t!(
+                    "Someone tried to join {room} with another version of Warble. Update Warble on both computers.",
+                    room = room
+                ));
+                (t.icon, t.until) = (Some("triangle-alert"), None);
+            }
             Event::InviteLink { room, link, history, .. } => {
                 let key = (self.ids.chat(&room), history);
                 self.invites.remove(&key);
@@ -619,11 +627,12 @@ impl Live {
                     t.button = Some((t!("See your devices"), act(|a, _| a.settings("devices"))));
                 }
             }
-            Err(why @ ("person" | "damaged" | "old")) if dialog => {
+            Err(why @ ("person" | "damaged" | "old" | "newer")) if dialog => {
                 a.shut();
                 let text = match why {
                     "person" => t!("That backup belongs to someone else"),
                     "old" => t!("That backup is from an older test version, and this version can’t open it"),
+                    "newer" => t!("That backup is from a newer version of Warble. Update Warble to open it."),
                     _ => t!("That backup is damaged"),
                 };
                 a.fault(text);
@@ -633,12 +642,11 @@ impl Live {
                     *bad = true;
                     a.asks.push(Ask::Focus("first".into(), true));
                 } else {
-                    a.filled.wrong = Some(if r == Err("old") {
-                        t!("This backup is from an older test version, and this version can’t open it.")
-                    } else if self.said.file {
-                        t!("Those words don’t open this file.")
-                    } else {
-                        t!("Those words aren’t a recovery code. Check them again.")
+                    a.filled.wrong = Some(match r {
+                        Err("old") => t!("This backup is from an older test version, and this version can’t open it."),
+                        Err("newer") => t!("This backup is from a newer version of Warble. Update Warble to open it."),
+                        _ if self.said.file => t!("Those words don’t open this file."),
+                        _ => t!("Those words aren’t a recovery code. Check them again."),
                     });
                 }
             }

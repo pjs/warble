@@ -4,20 +4,25 @@
 //! How the members of a room find each other: through whoever they both know first, and at a relay only when there is no
 //! other way.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use warble_crypto::{Hash, pack};
 use warble_net::{Here, MemberRelay, RelaySpec, Way};
 
 use crate::api::Event;
-use crate::node::{Node, clock};
+use crate::node::{FEW, Node, Place, clock};
 use crate::wire::Wire;
 
 const LOOK: Duration = Duration::from_secs(5);
 /// How often to see whether the relay of a room is back.
 const BACK: Duration = Duration::from_secs(60);
+/// For how long two who met at a door wait at a relay for each other.
+const CAME: Duration = Duration::from_secs(20);
 const DAY: i64 = 86_400_000;
+/// So many devices tell at once where a new one is. The others do it this much later, if it still helps.
+const TELLERS: usize = 4;
+const LATER: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 pub struct Ladder {
@@ -36,6 +41,10 @@ pub struct Ladder {
     stand_in: Option<(Vec<RelaySpec>, Instant)>,
     /// Since when this device has had no link at all.
     alone: Option<Instant>,
+    /// The room that someone last came into through a door, and when. Until they are linked, both wait at a relay.
+    came: Option<(Hash, Instant)>,
+    /// Which device is to hear where another one is, and when, unless the two have found each other by then.
+    news: HashMap<(Hash, Hash), Instant>,
 }
 
 impl Node {
@@ -66,6 +75,9 @@ impl Node {
     }
 
     /// Tells a new link where everyone else is, and everyone else where it is.
+    ///
+    /// In a big room all the others would do the same at that moment, and most of it about devices that are linked already.
+    /// So only a few do it at once, and everyone else looks later whether it is still of use.
     pub fn introduce(&mut self, d: &Hash) {
         if let Some(l) = self.net.link(d)
             && l.is_unasked()
@@ -83,8 +95,45 @@ impl Node {
         for l in self.net.links() {
             let other = l.device();
             if other != *d && self.belong(d, &other) {
-                self.point_to(&other, d);
-                self.point_to(d, &other);
+                self.bring_together(&other, d);
+                self.bring_together(d, &other);
+            }
+        }
+    }
+
+    /// Tells one device soon where another is.
+    fn bring_together(&mut self, to: &Hash, device: &Hash) {
+        let links = self.net.links();
+        if links.len() <= FEW {
+            return self.point_to(to, device);
+        }
+        let mix = |a: &Hash| -> [u8; 32] { std::array::from_fn(|i| a.0[i] ^ device.0[i]) };
+        let mine = mix(&self.me.device);
+        let before = links.iter().map(warble_net::Link::device).filter(|l| l != device && mix(l) < mine).count();
+        let wait = if before < TELLERS { Duration::ZERO } else { LATER };
+        self.ladder.news.entry((*to, *device)).or_insert_with(|| Instant::now() + wait);
+    }
+
+    /// Tells what is due, all of it together, so that it takes few packets.
+    fn tell_news(&mut self) {
+        let now = Instant::now();
+        let mut due: Vec<(Hash, Hash)> = vec![];
+        self.ladder.news.retain(|k, t| {
+            let is_due = *t <= now;
+            if is_due {
+                due.push(*k);
+            }
+            !is_due
+        });
+        due.sort_unstable();
+        for (to, device) in due {
+            let is_linked = |p: &Place| p.room.has_link(&to, &device) || p.room.has_link(&device, &to);
+            if self.net.link(&to).is_some()
+                && self.net.link(&device).is_some()
+                && self.belong(&to, &device)
+                && !self.places.values().any(is_linked)
+            {
+                self.point_to(&to, &device);
             }
         }
     }
@@ -122,7 +171,7 @@ impl Node {
         for l in self.net.links() {
             let other = l.device();
             if other != *d && self.belong(d, &other) {
-                self.point_to(&other, d);
+                self.bring_together(&other, d);
             }
         }
     }
@@ -139,7 +188,20 @@ impl Node {
     pub fn say_who_is_about(&self) {
         let is_with_others =
             |d: &&Hash| self.net.link(d).is_none() && self.places.values().any(|p| p.room.between(d).next().is_some());
+        self.net.set_wanted(self.calls.with_me());
         self.net.set_about(self.known.keys().filter(is_with_others).copied().collect());
+        self.net.set_lost(self.lost_ones());
+    }
+
+    /// The devices that may know only old keys of this one, while nobody is linked who could tell them about the new ones.
+    fn lost_ones(&self) -> HashSet<Hash> {
+        let mut lost: HashSet<Hash> = self.net.former_devices().into_iter().collect();
+        if !lost.is_empty() {
+            for (_, p) in self.places.iter().filter(|(r, _)| !self.linked_in(r).is_empty()) {
+                p.room.list().devices().for_each(|(d, _)| _ = lost.remove(d));
+            }
+        }
+        lost
     }
 
     /// Tries the places where devices were last time.
@@ -199,6 +261,7 @@ impl Node {
     }
 
     pub fn ladder_tick(&mut self) {
+        self.tell_news();
         if self.ladder.looked.is_some_and(|t| t.elapsed() < LOOK) {
             return;
         }
@@ -217,6 +280,14 @@ impl Node {
         }
     }
 
+    /// Someone has just come into a room through a door. Neither of the two knows yet whether there is a straight way to the
+    /// other one, so they meet at a relay at once, if the room allows that.
+    pub fn meet_at_relay(&mut self, room: &Hash) {
+        self.ladder.came = Some((*room, Instant::now()));
+        self.ladder.looked = None;
+        self.ladder_tick();
+    }
+
     /// Someone has to wait at a relay only while nobody in a room can be reached from outside, so that whoever comes
     /// online finds the way in.
     fn where_to_wait(&mut self) -> (Vec<RelaySpec>, bool) {
@@ -230,6 +301,7 @@ impl Node {
         // A few seconds, because the local network and the last known addresses are faster than any relay.
         let alone = self.ladder.alone.is_some_and(|t| t.elapsed() > Duration::from_secs(4));
         let mut specs: Vec<RelaySpec> = vec![];
+        let came = self.ladder.came.filter(|(_, t)| t.elapsed() < CAME).map(|(r, _)| r);
         let (mut public, mut spare) = (false, false);
         for (id, p) in &self.places {
             let list = p.room.list();
@@ -239,7 +311,7 @@ impl Node {
                 continue;
             }
             // A device without any link stays where the next friend looks for it.
-            if !(near.is_empty() && alone || !near.is_empty() && self.is_my_turn(id, &near)) {
+            if came != Some(*id) && !(near.is_empty() && alone || !near.is_empty() && self.is_my_turn(id, &near)) {
                 continue;
             }
             let own = self.relays_of(id);

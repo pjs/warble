@@ -27,25 +27,31 @@ use ed25519_dalek::hazmat::{ExpandedSecretKey, raw_sign};
 use futures_util::stream::{self, BoxStream, StreamExt};
 use iroh::address_lookup::{AddressLookup, EndpointData, EndpointInfo, Error, Item};
 use iroh::{Endpoint, EndpointId};
-use n0_mainline::errors::PutMutableError;
-use n0_mainline::{Dht, MutableItem};
+use n0_mainline::MutableItem;
 use sha2::Sha512;
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::{Notify, OnceCell, mpsc};
 use tokio::task::JoinSet;
 use tracing::debug;
 use warble_crypto::{derive, pack, seal, unpack_open};
 
+use crate::dht::{Dht, NotLeft, Turn};
+use crate::net::EVERYWHERE;
 use crate::{Here, RelaySpec, Ties};
 
-const DAY: u64 = 86_400;
+pub(crate) const DAY: u64 = 86_400;
 /// Nodes forget a record after two hours.
 const AGAIN: Duration = Duration::from_secs(60 * 60);
 /// How many days a clock may be wrong by.
 pub(crate) const DAYS: u64 = 7;
 /// How often to look at another day once all of them had their turn.
 const ASIDE: Duration = Duration::from_secs(10 * 60);
+/// A name that was asked for this lately isn't asked for again. Several calls to the same device can begin in a row.
+const LATELY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(4) };
 /// How long to wait after a record couldn't be left.
 const LATER: Duration = Duration::from_secs(60);
+/// How long the first records wait for an address that leads here from outside. One that doesn't helps nobody, and
+/// everyone would need another one right after it.
+const USEFUL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3 });
 /// How many records are on their way at once.
 const AT_ONCE: usize = 8;
 /// The same for those whose turn comes later, because there are many of them.
@@ -124,6 +130,12 @@ impl Pair {
         derive(&self.0, whose, "warble caller")
     }
 
+    /// The secret half of the key, and the word, of a door where the two meet at a moment, in milliseconds since 1970.
+    pub fn meeting(&self, moment: u64) -> ([u8; 32], [u8; 32]) {
+        let of = |what: &str| derive(&self.0, &moment.to_be_bytes(), what);
+        (of("warble door of a meeting"), of("warble word of a meeting"))
+    }
+
     /// What someone who came to a door seals a note with that only the door may read.
     pub fn note(&self) -> [u8; 32] {
         derive(&self.0, b"", "warble note at a door")
@@ -176,14 +188,14 @@ impl Way {
         self.0.get().cloned()
     }
 
-    /// Finds it. This looks up a few names first, which takes half a minute when no name server answers, and nothing at
-    /// home may wait for that.
+    /// Finds it.
     pub async fn join(self, ep: Endpoint, names: Names) {
         let new = || async {
-            match tokio::task::spawn_blocking(|| crate::dht().build()).await {
-                Ok(Ok(dht)) => Ok(dht),
-                e => Err(format!("{:?}", e.map(|r| r.err()))),
+            #[cfg(feature = "pretend")]
+            if let Some(nodes) = crate::pretend::dht() {
+                return Dht::new(nodes);
             }
+            Dht::new(crate::dht::HOSTS.map(String::from).to_vec())
         };
         match self.0.get_or_try_init(new).await {
             Ok(dht) => {
@@ -210,6 +222,8 @@ struct Shared {
     of: For,
     secret: [u8; 32],
     dht: OnceLock<Dht>,
+    /// Who wants to know where others are that started at the same moment.
+    news: OnceLock<mpsc::Sender<([u8; 32], Here)>>,
     /// Where this device is, how often that has changed, and when it last did.
     here: Mutex<(Here, u64, Option<Instant>)>,
     changed: Notify,
@@ -219,6 +233,8 @@ struct Shared {
     ties: Mutex<HashMap<[u8; 32], Ties>>,
     /// Those who don't hurry, because they are some of very many.
     later: Mutex<HashSet<[u8; 32]>>,
+    /// Those who may not be called over a public relay, whatever their record says.
+    straight: Mutex<HashSet<[u8; 32]>>,
     /// How many seconds a test has set the clock forward.
     #[cfg(test)]
     ahead: std::sync::atomic::AtomicI64,
@@ -231,6 +247,8 @@ struct Known {
     is_shown: bool,
     /// The last record that was found: its number, the day it was under, and what it says.
     found: Option<(i64, u64, Here)>,
+    /// All days were looked at once.
+    is_tried: bool,
 }
 
 /// How a device was looked for so far.
@@ -241,6 +259,10 @@ struct Looks {
     turns: u64,
     /// How far their clock was off when something was found under the name of another day.
     off: Option<i64>,
+    /// The number of the newest record, and how often that was found.
+    found: (i64, usize),
+    /// When each name was last asked for.
+    asked: HashMap<[u8; 32], Instant>,
 }
 
 impl Looks {
@@ -326,29 +348,30 @@ impl Moves {
 }
 
 /// Leaves a record in the DHT. The highest number wins there.
-async fn leave(dht: &Dht, pair: &Pair, secret: &[u8; 32], day: u64, seq: i64, here: &Here) -> Option<()> {
+async fn leave(dht: &Dht, turn: Turn, pair: &Pair, secret: &[u8; 32], day: u64, seq: i64, here: &Here) -> Option<()> {
     let name = pair.name(&crate::address_of(secret), day)?;
-    put(dht, &name, seq, |seq| pair.write(secret, day, seq, here)).await
+    put(dht, turn, &name, seq, |seq| pair.write(secret, day, seq, here)).await
 }
 
 /// Puts something under a name, with this number or a higher one if it takes that.
 pub(crate) async fn put(
     dht: &Dht,
+    turn: Turn,
     name: &[u8; 32],
     seq: i64,
     write: impl Fn(i64) -> Option<MutableItem>,
 ) -> Option<()> {
-    let r = dht.put_mutable(write(seq)?, None).await;
+    let r = dht.put(write(seq)?, turn).await;
     let r = match r {
         // The clock was set back, or this device had a record there before it was started again.
-        Err(PutMutableError::Concurrency(_)) => {
-            let all = dht.get_mutable(name, None, None).await.ok()?;
+        Err(NotLeft::Old) => {
+            let all = dht.get(name, turn).await?;
             let old = all.map(|i| i.seq()).fold(seq, |a, b| std::future::ready(a.max(b))).await;
-            dht.put_mutable(write(old.checked_add(1)?)?, None).await
+            dht.put(write(old.checked_add(1)?)?, turn).await
         }
         r => r,
     };
-    r.inspect_err(|e| debug!("a record couldn't be left in the DHT: {e}")).ok().map(|_| ())
+    r.inspect_err(|e| debug!("a record couldn't be left in the DHT: {e:?}")).ok()
 }
 
 impl Names {
@@ -365,12 +388,14 @@ impl Names {
             of,
             secret,
             dht: OnceLock::new(),
+            news: OnceLock::new(),
             here: Mutex::default(),
             changed: Notify::new(),
             looks: Mutex::default(),
             door: Mutex::default(),
             ties: Mutex::default(),
             later: Mutex::default(),
+            straight: Mutex::default(),
             #[cfg(test)]
             ahead: Default::default(),
         }))
@@ -392,6 +417,11 @@ impl Names {
     /// Says who doesn't hurry.
     pub fn set_later(&self, all: Vec<[u8; 32]>) {
         *self.0.later.lock().expect("nobody panics here") = all.into_iter().collect();
+    }
+
+    /// Says who may not be called over a public relay.
+    pub fn set_straight(&self, all: HashSet<[u8; 32]>) {
+        *self.0.straight.lock().expect("nobody panics here") = all;
     }
 
     fn is_later(&self, other: &[u8; 32]) -> bool {
@@ -476,6 +506,11 @@ impl Names {
         self.0.changed.notify_one();
     }
 
+    /// Where this device is, as it says in its records.
+    pub fn here(&self) -> Here {
+        self.0.here.lock().expect("nobody panics here").0.clone()
+    }
+
     fn publish_at(&self, here: Here) {
         let mut old = self.0.here.lock().expect("nobody panics here");
         if old.0 != here {
@@ -486,23 +521,34 @@ impl Names {
     }
 
     /// Leaves records for all devices that `wanted` names, for as long as this runs. Those that come first get theirs
-    /// first.
-    pub async fn publish(self, wanted: impl Fn() -> Vec<[u8; 32]>) {
+    /// first. Those of a door don't wait for anyone's turn while it `is_new_door`.
+    pub async fn publish(self, wanted: impl Fn() -> Vec<[u8; 32]>, is_new_door: impl Fn() -> bool) {
         let mut left: HashMap<[u8; 32], Left> = HashMap::new();
         let mut going: JoinSet<([u8; 32], bool)> = JoinSet::new();
         let mut busy: Vec<[u8; 32]> = vec![];
         let mut seq = 0;
         let mut clock = tokio::time::interval(LATER);
         let mut moves = Moves::default();
+        let mut first: Option<Instant> = None;
         loop {
             let (here, change, last) = self.0.here.lock().expect("nobody panics here").clone();
-            let (age, calm) = moves.look(last, Instant::now());
+            let (age, mut calm) = moves.look(last, Instant::now());
+            let is_door = matches!(self.0.of, For::Door { .. });
+            let is_useful = is_door || !here.relays.is_empty() || here.direct.iter().any(crate::meet::is_good);
+            let since = last.map(|t| *first.get_or_insert(t));
+            let hold = since.filter(|_| !is_useful).map_or(Duration::ZERO, |t| USEFUL.saturating_sub(t.elapsed()));
+            if !hold.is_zero() {
+                calm = hold;
+            }
             let now = self.now();
             if let Some(dht) = self.0.dht.get()
                 && !(here.direct.is_empty() && here.relays.is_empty())
+                && hold.is_zero()
             {
-                let wanted = wanted();
+                let mut wanted = wanted();
                 left.retain(|a, _| wanted.contains(a));
+                // Any record is better than none, so whoever has one waits for those who don't.
+                wanted.sort_by_key(|a| left.contains_key(a));
                 for a in wanted {
                     let under = self.ties(&a).map(|t| t.to_leave());
                     if busy.contains(&a) || left.get(&a).is_some_and(|l| l.is_good(now, change, under)) {
@@ -515,13 +561,27 @@ impl Names {
                     if later && left.get(&a).is_some_and(|l| l.is_fresh(now, age.unwrap_or_default())) {
                         continue;
                     }
+                    let is_new = left.get(&a).is_none_or(|l| !l.is_fresh(now, LATER));
                     left.insert(a, Left { at: now, change, under, done: true });
                     let Some(pair) = self.to_leave(&a) else { continue };
                     busy.push(a);
                     let (dht, secret, here) = (dht.clone(), self.0.secret, here.clone());
                     let day = now.as_secs() / DAY;
                     seq = (now.as_micros() as i64).max(seq + 1);
-                    going.spawn(async move { (a, leave(&dht, &pair, &secret, day, seq, &here).await.is_some()) });
+                    let turn = match self.0.of {
+                        For::Door { .. } if is_new_door() => Turn::Now,
+                        For::Door { .. } => Turn::Leave,
+                        For::Device if later => Turn::Later,
+                        For::Device => Turn::Leave,
+                    };
+                    let me = self.clone();
+                    going.spawn(async move {
+                        let done = leave(&dht, turn, &pair, &secret, day, seq, &here).await.is_some();
+                        if done && turn == Turn::Leave && is_new {
+                            tokio::spawn(me.look_once_more(a));
+                        }
+                        (a, done)
+                    });
                 }
             }
             tokio::select! {
@@ -539,19 +599,88 @@ impl Names {
         }
     }
 
+    /// A record stays for hours after a device went away. One that didn't lead to it so far says no more than any address
+    /// that is known already.
+    fn as_known(&self, whose: &[u8; 32], seq: i64, here: Here) -> Here {
+        let n = match self.looks().get_mut(whose) {
+            Some(l) if l.found.0 == seq => {
+                l.found.1 += 1;
+                l.found.1
+            }
+            Some(l) => {
+                l.found = (seq, 0);
+                0
+            }
+            None => 0,
+        };
+        if n < EVERYWHERE {
+            return here;
+        }
+        let own = self.0.here.lock().expect("nobody panics here").0.direct.clone();
+        here.likely(&own, n)
+    }
+
+    /// Tells what was left by someone who is starting right now, too.
+    pub fn set_news(&self, to: mpsc::Sender<([u8; 32], Here)>) {
+        let _ = self.0.news.set(to);
+    }
+
+    /// If two start at the same moment, each of them looks before the other one has left anything. So whoever has left
+    /// something looks again. That costs little, as the nodes are known by now.
+    async fn look_once_more(self, whose: [u8; 32]) {
+        let Some(to) = self.0.news.get() else { return };
+        if let Some(l) = self.looks().get_mut(&whose) {
+            l.asked.clear();
+        }
+        let Some(mut all) = self.look(whose) else { return };
+        while let Some((seq, here)) = all.next().await {
+            let age = self.now().as_micros() as i64 - seq;
+            if age.abs() < LATER.as_micros() as i64 {
+                let _ = to.send((whose, here)).await;
+            }
+        }
+    }
+
+    fn was_asked(&self, whose: &[u8; 32], name: &[u8; 32]) -> bool {
+        let mut all = self.looks();
+        let Some(l) = all.get_mut(whose) else { return false };
+        l.asked.retain(|_, t| t.elapsed() < LATELY);
+        l.asked.contains_key(name)
+    }
+
     /// Everything the DHT has from a device for this one, as it comes in.
     fn look(&self, whose: [u8; 32]) -> Option<BoxStream<'static, (i64, Here)>> {
         let dht = self.0.dht.get()?.clone();
         let pairs = self.to_look(&whose)?;
         let now = self.now();
         let today = now.as_secs() / DAY;
-        let days = match self.0.of {
-            For::Device => self.looks().entry(whose).or_default().days(now, Instant::now(), self.is_later(&whose)),
+        let is_door = matches!(self.0.of, For::Door { .. });
+        let (later, days) = match self.0.of {
+            For::Device => {
+                let later = self.is_later(&whose);
+                (later, self.looks().entry(whose).or_default().days(now, Instant::now(), later))
+            }
             // Nobody knocks for long, so there is no time to take turns.
-            For::Door { .. } => match self.known().found {
-                Some((_, day, _)) => vec![day, day + 1],
-                None => (today.saturating_sub(DAYS)..=today + DAYS).collect(),
-            },
+            For::Door { .. } => {
+                let mut k = self.known();
+                match k.found {
+                    Some((_, day, _)) => (false, vec![day, day + 1]),
+                    None => (
+                        std::mem::replace(&mut k.is_tried, true),
+                        (today.saturating_sub(DAYS)..=today + DAYS).collect(),
+                    ),
+                }
+            }
+        };
+        let sure = match self.0.of {
+            For::Device => self.looks().get(&whose).and_then(|l| today.checked_add_signed(l.off?)),
+            For::Door { .. } => self.known().found.as_ref().map(|f| f.1),
+        };
+        let turn = move |day| match day == today || Some(day) == sure {
+            true if is_door => Turn::Now,
+            true if !later => Turn::Soon,
+            false if is_door && !later => Turn::Soon,
+            _ => Turn::Later,
         };
         let all =
             pairs.into_iter().flat_map(|p| days.iter().map(move |d| (p, *d)).collect::<Vec<_>>()).map(|(pair, day)| {
@@ -560,7 +689,13 @@ impl Names {
                 let mut newest = i64::MIN;
                 stream::once(async move {
                     let name = pair.name(&whose, day)?;
-                    let found = dht.get_mutable(&name, None, None).await.ok()?;
+                    if !is_door && me.was_asked(&whose, &name) {
+                        return None;
+                    }
+                    let found = dht.get(&name, turn(day)).await?;
+                    if !is_door {
+                        me.looks().entry(whose).or_default().asked.insert(name, Instant::now());
+                    }
                     Some(found.filter_map(move |i| {
                         let new = i.seq() > newest;
                         newest = newest.max(i.seq());
@@ -599,10 +734,16 @@ impl AddressLookup for Names {
     }
 
     fn resolve(&self, id: EndpointId) -> Option<BoxStream<'static, Result<Item, Error>>> {
-        let found = self.look(*id.as_bytes())?;
+        let whose = *id.as_bytes();
+        let found = self.look(whose)?;
+        let me = self.clone();
         Some(
             found
                 .map(move |(seq, here)| {
+                    let mut here = me.as_known(&whose, seq, here);
+                    if me.0.straight.lock().expect("nobody panics here").contains(&whose) {
+                        here = here.without_public();
+                    }
                     let data: EndpointData = here.transports(true).into_iter().collect();
                     Ok(Item::new(EndpointInfo::from_parts(id, data), "warble-dht", Some(seq as u64)))
                 })
@@ -713,7 +854,7 @@ mod tests {
         let [a, b]: [[u8; 32]; 2] = [random(), random()];
         let [pa, pb] = [a, b].map(|s| crate::address_of(&s));
         let [na, nb] = [a, b].map(Names::new);
-        [&na, &nb].into_iter().for_each(|n| n.join(Dht::builder().bootstrap(&net.bootstrap).build().unwrap()));
+        [&na, &nb].into_iter().for_each(|n| n.join(Dht::free(net.bootstrap.clone())));
         let with = |mine: &[u8; 32], other: &[u8; 32], got, known| {
             let (me, a) = (crate::address_of(mine), crate::address_of(other));
             let got = if got { Some(finder(other).tag(&device(&me))) } else { None };
@@ -730,7 +871,7 @@ mod tests {
             false
         };
         tie(&[(&na, a), (&nb, b)], false);
-        tokio::spawn(na.clone().publish(move || vec![pb]));
+        tokio::spawn(na.clone().publish(move || vec![pb], || false));
         na.publish_at(here(1));
         assert!(sees(1).await);
         // A has the tag now, but its answer got lost. Without anything else having changed, A leaves a new record.
@@ -743,7 +884,7 @@ mod tests {
         let day = na.now().as_secs() / DAY;
         let old = Pair::new(&a, &pb).unwrap().with(&with(&a, &b, false, false)[&pb].to_leave());
         let dht = na.0.dht.get().unwrap();
-        leave(dht, &old, &a, day, na.now().as_micros() as i64 + 60_000_000, &here(66)).await.unwrap();
+        leave(dht, Turn::Now, &old, &a, day, na.now().as_micros() as i64 + 60_000_000, &here(66)).await.unwrap();
         for _ in 0..10 {
             assert_eq!(find(&nb, pa).await, Some(here(2)));
         }
@@ -831,7 +972,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn through_the_dht() {
         let net = Testnet::new(10).await.unwrap();
-        let join = || Dht::builder().bootstrap(&net.bootstrap).build().unwrap();
+        let join = || Dht::free(net.bootstrap.clone());
         let [a, b, x]: [[u8; 32]; 3] = [random(), random(), random()];
         let [pa, pb, px] = [a, b, x].map(|s| crate::address_of(&s));
         let [na, nb, nx] = [a, b, x].map(Names::new);
@@ -840,7 +981,7 @@ mod tests {
         // A looks for both, until one is removed.
         let wanted = Arc::new(Mutex::new(vec![pb, px]));
         let w = wanted.clone();
-        tokio::spawn(na.clone().publish(move || w.lock().unwrap().clone()));
+        tokio::spawn(na.clone().publish(move || w.lock().unwrap().clone(), || false));
         let moves = |port| na.publish_at(here(port));
         let sees = async |n: &Names, port| {
             for _ in 0..100 {
@@ -863,7 +1004,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn doors_in_the_dht() {
         let net = Testnet::new(10).await.unwrap();
-        let join = |n: &Names| n.join(Dht::builder().bootstrap(&net.bootstrap).build().unwrap());
+        let join = |n: &Names| n.join(Dht::free(net.bootstrap.clone()));
         for (days, direct) in [(0, true), (3, true), (-3, false)] {
             let (secret, word) = (random(), random());
             let [visitor, stranger] = [word, random()].map(|w| Names::door(random(), w, false));
@@ -873,7 +1014,7 @@ mod tests {
             let relay: TransportAddr = TransportAddr::Relay("https://relay.example.org".parse().unwrap());
             let all = [TransportAddr::Ip(([192, 0, 2, 1], 7).into()), relay];
             AddressLookup::publish(&door, &all.into_iter().collect());
-            let t = tokio::spawn(door.publish(move || vec![key]));
+            let t = tokio::spawn(door.publish(move || vec![key], || true));
             tokio::time::sleep(Duration::from_millis(500)).await;
             // The first look has to do.
             let found = find(&visitor, key).await.expect("it is there");
@@ -881,7 +1022,7 @@ mod tests {
             assert_eq!(find(&stranger, key).await, None, "the key alone isn't enough");
             // The key itself leads nowhere, so whoever holds the record can't come to the door.
             let dht = visitor.0.dht.get().unwrap();
-            assert!(dht.get_mutable_most_recent(&key, None).await.unwrap().is_none());
+            assert!(dht.get(&key, Turn::Now).await.unwrap().next().await.is_none());
             t.abort();
         }
     }
@@ -892,7 +1033,7 @@ mod tests {
         let net = Testnet::new(10).await.unwrap();
         let [a, b]: [[u8; 32]; 2] = [random(), random()];
         let (pa, pb) = (crate::address_of(&a), crate::address_of(&b));
-        let join = |n: &Names| n.join(Dht::builder().bootstrap(&net.bootstrap).build().unwrap());
+        let join = |n: &Names| n.join(Dht::free(net.bootstrap.clone()));
         let set = |n: &Names, days: f32| {
             n.0.ahead.store((days * DAY as f32) as i64, std::sync::atomic::Ordering::Relaxed);
             n.wake();
@@ -917,8 +1058,8 @@ mod tests {
             tie(&[(&na, a), (&nb, b)], true);
             set(&na, days);
             let tasks = [
-                tokio::spawn(na.clone().publish(move || vec![pb])),
-                tokio::spawn(nb.clone().publish(move || vec![pa])),
+                tokio::spawn(na.clone().publish(move || vec![pb], || false)),
+                tokio::spawn(nb.clone().publish(move || vec![pa], || false)),
             ];
             port += 10;
             na.publish_at(here(port));
@@ -943,7 +1084,7 @@ mod tests {
             let na = Names::new(a);
             join(&na);
             set(&na, days);
-            let t = tokio::spawn(na.clone().publish(move || vec![pb]));
+            let t = tokio::spawn(na.clone().publish(move || vec![pb], || false));
             na.publish_at(here(200 + i as u16));
             let nb = Names::new(b);
             join(&nb);

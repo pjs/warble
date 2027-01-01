@@ -183,8 +183,8 @@ fn say(text: &str) {
     rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_level(rfd::MessageLevel::Error).show();
 }
 
-/// Asks whether to start with nothing.
-fn fresh(why: &str) -> bool {
+/// Asks something that a yes or no answers.
+fn agrees(why: &str) -> bool {
     #[cfg(not(windows))]
     if let Some(yes) = os::ask::ask(why, true) {
         return yes;
@@ -244,12 +244,21 @@ fn core(dir: &Path, config: impl Fn() -> Config) -> Result<(Core, Events), Optio
                 "Warble’s data on this computer is from an older test version, and this version can’t open it. Start fresh? The old data stays in {folder}.",
                 folder = to.display()
             );
-            if !fresh(&why) {
+            if !agrees(&why) {
                 return Err(None);
             }
             put_aside(dir, &to).map_err(|e| Some(e.into()))?;
             log::info!("the old data is in {}", to.display());
             Core::start(config()).map_err(Some)
+        }
+        Err(warble_core::Fail::Newer) => {
+            log::error!("the data here is from a newer version");
+            if agrees(&t!(
+                "Warble’s data on this computer is from a newer version of Warble, so this one can’t open it. Nothing is lost. Go to the page with the newest version?"
+            )) {
+                warble_ui::window::open_link("https://github.com/pjs/warble/releases");
+            }
+            Err(None)
         }
         r => r.map_err(Some),
     }
@@ -274,7 +283,7 @@ fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         }
         Err(Fail::Lost) => {
             log::error!("the key of the database is gone");
-            let why = t!(
+            if !agrees(&t!(
                 "The key to Warble’s data on this computer is gone, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
             );
             if lost(dir, &old_place(dir, LOST), &why) { os::secret::key(dir).ok() } else { None }

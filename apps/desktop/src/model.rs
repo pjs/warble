@@ -426,6 +426,8 @@ pub enum Wait {
     Versions,
     /// The day it is dated, because this PC's clock was far ahead.
     Until(i64),
+    /// Nobody gets it any more.
+    Never,
 }
 
 /// Where a file is.

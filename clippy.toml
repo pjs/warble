@@ -1,0 +1,7 @@
+# Who looks for whom is nobody else's business, so devices find each other without a directory or name server that gets
+# to see their keys.
+disallowed-types = [
+    { path = "iroh::address_lookup::DnsAddressLookup", reason = "it puts the key of a friend's device into a name lookup" },
+    { path = "iroh::address_lookup::PkarrPublisher", reason = "it tells a server when this device is online" },
+    { path = "iroh::address_lookup::PkarrResolver", reason = "it asks a server for the key of a friend's device" },
+]

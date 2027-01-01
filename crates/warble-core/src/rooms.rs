@@ -84,10 +84,12 @@ impl Node {
             Cmd::ReadInvite(text) => self.read_invite(&text),
             Cmd::HoldInvite(link) => crate::doors::hold_invite(&self.store, link)?,
             Cmd::Join { link, name } => self.join(&link, name)?,
+            Cmd::LookIn(link) => self.look_in(crate::links::RoomLink::read(&link).ok_or("that is not an invite link")?),
             Cmd::StopJoining => self.stop_joining(),
             Cmd::LeaveRoom { room, delete } => self.leave_room(&room, delete)?,
             Cmd::DeleteRoom(room) => {
-                let (id, at) = (self.chat_room(&room).ok_or("there is no such room")?, self.now);
+                let id = self.chat_room(&room).ok_or("there is no such room")?;
+                let at = self.left_at(&id).max(self.now);
                 self.keep(&format!("left/{}", id.hex()), Some(&at))?;
                 self.drop_place(&id)?;
             }
@@ -362,6 +364,7 @@ impl Node {
         let id = *room;
         self.act(room, Act::Leave)?;
         self.give_up_on(room);
+        self.stop_looking(room);
         if delete {
             // The others have to hear of it before the room is gone from here.
             let jobs = self.jobs.clone();
@@ -372,7 +375,9 @@ impl Node {
                     if n.places.get(&id).is_none_or(|p| p.room.is_member(&n.me)) {
                         return;
                     }
-                    let at = n.now;
+                    // By the clock of someone whose is ahead, that can be later than now, and nobody lets this person in again
+                    // with a request from before.
+                    let at = n.left_at(&id).max(n.now);
                     let _ = n.keep(&format!("left/{}", id.hex()), Some(&at));
                     let _ = n.drop_place(&id);
                 });

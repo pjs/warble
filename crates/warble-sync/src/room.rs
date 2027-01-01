@@ -15,6 +15,7 @@
 //! 3. The messages. Each asks for the places of every chain it lacks, newest first.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock};
 
@@ -148,6 +149,7 @@ pub enum Msg {
     /// The epochs that led here come with the changes that were known in each, newest first. If the room ever splits,
     /// that decides whose word counted before.
     Welcome {
+        /// Zero if it is the same for several, who all get it.
         to: Hash,
         line: Vec<(Hash, Vec<Hash>)>,
         bytes: Vec<u8>,
@@ -178,17 +180,26 @@ pub enum Msg {
     Noted(Vec<(Hash, i64)>),
     /// Asks for an answer, or is one. As messages stay in order, it tells how long everything takes just now.
     Echo(bool),
+    /// Something for everyone that is large, for this device and to be handed on to these.
+    Pass {
+        to: Vec<Hash>,
+        msg: Box<Msg>,
+    },
 }
 
+/// What is in a [`Msg::Live`].
+#[doc(hidden)]
 #[derive(Serialize, Deserialize)]
 #[expect(clippy::large_enum_variant, reason = "it lives only for a moment")]
-enum Live {
+pub enum Live {
     Op { item: Item, sig: Signature },
     Signal(Vec<u8>),
 }
 
+/// What is in a [`Msg::History`].
+#[doc(hidden)]
 #[derive(Serialize, Deserialize)]
-enum History {
+pub enum History {
     /// The newest place of each chain, and hashes whose text is missing.
     Have {
         tops: Vec<(Hash, u64, Hash)>,
@@ -204,16 +215,17 @@ enum History {
 }
 
 /// Places of one chain in a row.
+#[doc(hidden)]
 #[derive(Serialize, Deserialize)]
-struct Stretch {
-    device: Hash,
-    items: Vec<Item>,
+pub struct Stretch {
+    pub device: Hash,
+    pub items: Vec<Item>,
     /// By the device itself, over the last of them. Without it, the place after vouches for them.
-    sig: Option<Signature>,
+    pub sig: Option<Signature>,
     /// There is nothing before these for whoever asked. If there are none, there is nothing up to `top`.
-    floor: bool,
+    pub floor: bool,
     /// The last place that this is about.
-    top: u64,
+    pub top: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,6 +257,8 @@ pub enum Event {
     SetBack,
     /// The others can't let this device in, see [`Room::is_apart`].
     Apart,
+    /// The keys for someone at a door here.
+    Keys(Hash, Keys),
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +277,15 @@ struct Sent {
     times: u32,
     /// Not before this it is sent once more.
     again: i64,
+}
+
+impl Sent {
+    /// It is sent now, before this question.
+    fn went(&mut self, after: u32, now: i64) {
+        self.times += 1;
+        self.after = after;
+        self.again = now + if self.times < AT_ONCE { 0 } else { AGAIN << (self.times - AT_ONCE).min(9) };
+    }
 }
 
 struct Peer {
@@ -286,6 +309,12 @@ struct Peer {
     said: Vec<Hash>,
     /// Whether they understand `CHANGED` and `History::Sum`, as far as their hellos tell.
     new: bool,
+    /// Whether they hand things on.
+    passes: bool,
+    /// Up to where they said that they have what this device wrote.
+    got: Option<u64>,
+    /// That they can't get to this epoch with the commits from here, and when they heard so.
+    without: Option<(Hash, i64)>,
     /// The links in the last hello to them.
     told: Vec<Hash>,
     /// The latest changes that they had when that could last be told here.
@@ -331,6 +360,8 @@ struct Peer {
     reach: Option<(Vec<Hash>, Reach)>,
     /// They seemed to lack something that was on its way.
     held: bool,
+    /// What they hand on to others and may not have done yet, and which of the questions went after it.
+    hands: Vec<(u32, Vec<Hash>, Msg)>,
     /// How long the last answer took. It waited behind everything that was sent before it, there as well as here.
     lag: i64,
     /// When the last answer came.
@@ -346,6 +377,27 @@ impl Peer {
 
 /// The epochs that led to one, newest first, each with the changes that were known in it.
 type Line = Vec<(Hash, Vec<Hash>)>;
+
+/// The keys of the room for someone who is at a door here, and has no link to anyone yet.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Keys {
+    line: Line,
+    bytes: Vec<u8>,
+}
+
+/// A request for the keys that goes along at the door, before the room is here.
+pub struct Request {
+    ticket: Ticket,
+    pub package: Signed<Package>,
+}
+
+impl Request {
+    pub fn new(me: &Me, room: Hash, now: i64) -> Result<Self> {
+        let ticket = Ticket::new(&me.member)?;
+        let what = Package { room, device: me.device, time: now, package: ticket.package().to_vec() };
+        Ok(Self { ticket, package: Signed::new(&me.key, Use::Package, what) })
+    }
+}
 
 /// What it takes to go back one epoch, while two changes can still race.
 struct Before {
@@ -372,8 +424,17 @@ struct Wish {
     of: Hash,
     /// Nobody has to wait for the answer, because it came, or whoever was asked is gone or has no keys either.
     gone: bool,
+    /// It was handed over at a door, and the answer comes from there.
+    door: bool,
 }
 
+/// How long whoever came in waits at most for the keys from the door. It says so if none come, so this is only for the case that
+/// it goes silent.
+const AT_DOOR: i64 = 60_000;
+/// So many requests are kept for someone who isn't on the list yet, how big each may be, and for how long.
+const EARLY_ASKS: usize = 8;
+const EARLY_MOST: usize = 64 << 10;
+const EARLY_FOR: i64 = 10_000;
 /// So many of them count at once.
 const WISHES: usize = 8;
 /// How long the keys, or what leads to them, may take to get to someone before they are sent again. Welcomes get longer
@@ -399,10 +460,29 @@ const FORMER: i64 = 5 * 60_000;
 const TURN: i64 = 10_000;
 /// The most that a slow line adds to that when someone was removed.
 const OUT_LAG: i64 = 20_000;
+/// So many of those who come before it hear at once that someone waits for the keys. Each of them makes the commit if
+/// nobody before them does, and in a big room, a request to everyone costs more than the commit.
+const FIRST: usize = 3;
 /// How long to gather changes before making a commit.
 const GATHER: i64 = 200;
+/// How long a big room rests between two of them for each device beyond the first few.
+const REST: i64 = 40;
+/// How long it takes in a big room until whoever comes online has heard from most of the others.
+const ARRIVES: i64 = 4000;
+/// Links may take longer than that. As long as more and more come up, it waits for them, but not longer than this.
+const ARRIVE_ALL: i64 = 12_000;
+/// As long as someone asks for the keys this soon after someone else, a big room waits for the next one, but not longer than
+/// the other in all.
+const ASKING: i64 = 1000;
+const ASKED_ALL: i64 = 8000;
+/// How long someone who has come online and seems to have missed a change of the keys waits for whoever made it.
+const MISSED: i64 = 30_000;
+/// How long to leave a change of the keys to someone who comes first and has no link to this device, but to others here.
+const ELSEWHERE: i64 = 6000;
 /// How long to wait for the request of someone who has just come in.
 const EXPECTED: i64 = 5000;
+/// For how long someone counts as having just come in.
+const NEW: u64 = 10_000;
 /// How long until the others are told again that someone waits for the keys. It gets longer each time.
 const REMIND: i64 = 3000;
 /// Where the names are kept that came along when this device came in.
@@ -424,6 +504,9 @@ const FAR_FROM: &str = "far from";
 const AHEAD_OF_ALL: usize = 100_000;
 /// So many of those are enough. Beyond that, only the date counts.
 const MANY: usize = 1000;
+/// How often the others are told which messages are here. While nothing happens in the room, it gets rarer, up to eight
+/// times this.
+const HAVE: i64 = 30_000;
 /// The size of a piece of history, about.
 const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
@@ -435,6 +518,8 @@ const WAYS: usize = 8;
 const CHANGED: Hash = Hash::ZERO;
 /// Stands before them if they are all.
 const ALL: Hash = Hash([1; 48]);
+/// Comes after that from those who know `Msg::Pass`.
+const PASSES: Hash = Hash([2; 48]);
 /// Nobody has more of them.
 const LINKS: usize = 5000;
 /// So often someone gets the same change without a pause, and how long the first pause after that is.
@@ -442,10 +527,32 @@ const AT_ONCE: u32 = 3;
 const AGAIN: i64 = 1000;
 /// Asks for the last messages of everyone even if they are the same there.
 const ANY: Hash = Hash::ZERO;
+/// So many changes are sent in a big room to someone who hasn't asked for them.
+const FEW: usize = 3;
+/// How long whoever was asked for changes has for the first of them, and for each part after that, beyond what the line
+/// takes. Someone else would send all of them once more.
+const FILLS: i64 = 3000;
+/// How long a change is news.
+const NEWS: i64 = 60_000;
 /// Up to so many devices, a room is small enough that everyone tells everyone everything at once.
 const BIG: usize = 16;
 /// How much later a note may come for each device beyond that.
 const NOTE_TURN: i64 = 300;
+/// So many get something large at once and hand it on, if it is for at least this many and so many bytes in all.
+const HANDS: usize = 4;
+const MANY_MORE: usize = 10;
+const LOAD: usize = 32 << 10;
+/// With this much in all, it is worth it for fewer as well. The line here would be busy with it for seconds.
+const HEAVY: usize = 2 << 20;
+/// Nothing larger is handed on. A change of the keys takes about 2 kB for each device in the room.
+const PASSED: usize = 4 << 20;
+/// How many messages with keys that aren't here yet wait for them.
+const EARLY: usize = 256;
+const EARLY_BYTES: usize = 8 << 20;
+/// What someone may have handed on without a check: four times this at once, and once more in each `FAIR_TIME`.
+const FAIR: usize = 256 << 10;
+const FAIR_EACH: usize = 24_000;
+const FAIR_TIME: usize = 10_000;
 /// For how many epochs the keys of signals are kept, how many signals wait for keys that aren't here yet, and how long.
 const LATELY: usize = 3;
 /// When someone is taken out, voices between two others may go on for this long with something that they still know, too.
@@ -468,9 +575,12 @@ struct Lately {
     until: Option<i64>,
 }
 /// So many bytes of commits are kept for others, and so many are handed to someone who lacks them. An answer that lets them
-/// in anew is smaller than that.
+/// in anew is smaller than that. In a big room it is more, and costs everyone else another commit as well, so there it is
+/// so much for each device.
 const COMMITS: usize = 1 << 20;
 const HANDED: usize = 300_000;
+const WELCOME_EACH: usize = 14_000;
+const HANDED_EACH: usize = 30_000;
 /// After this many changes of the keys, those that nobody needs any more are cleared away.
 const TIDY: u32 = 20;
 /// So many times in this long a device is let in at once when it asks. After that it takes longer each time, because the
@@ -551,12 +661,18 @@ pub struct Room {
     ways: Vec<Way>,
     /// The ends of chains that went two ways, where all of the one that is the chain here has come.
     followed: HashMap<Hash, Hash>,
+    /// How far this device got on the way back from such an end, until something was missing.
+    way_back: HashMap<Hash, (u64, Hash)>,
     /// Where this device's own chain ended when it took this room off itself before. It goes on from there.
     past: Option<(u64, Hash)>,
     paces: HashMap<Hash, Pace>,
     peers: BTreeMap<Hash, Peer>,
     /// Devices that asked to be welcomed, and when each of them did.
     packages: HashMap<Hash, (Signed<Package>, i64)>,
+    /// From whom each of those came here first, and when.
+    came_from: HashMap<Hash, (Hash, i64)>,
+    /// Who is at a door here and waits for the keys, or did before.
+    at_door: HashMap<Hash, (bool, i64)>,
     /// When each device was last welcomed, so that an old request can't throw it out again.
     welcomed: HashMap<Hash, i64>,
     /// The time in the last request of each device that was answered. The same one may still come by another way.
@@ -585,9 +701,31 @@ pub struct Room {
     /// Since when this device waits for someone who takes it for the one that it was before. Counts for the room, also
     /// while the link to them is gone for a while. The other is when they were last here.
     former: Option<(i64, i64)>,
+    /// Until when someone may still answer who was asked for commits.
+    asking: Option<i64>,
+    /// How many of those who are further didn't have the commits that this device lacks.
+    without: usize,
+    /// The same for changes.
+    filling: Option<(Hash, i64)>,
+    /// Since when someone is linked.
+    online: i64,
+    /// When the last link came up.
+    last_link: i64,
+    /// When someone last asked for the keys.
+    last_asked: i64,
+    /// The place of the last thing written here that others were to hand on, and when to ask those who don't say that they
+    /// have it.
+    unsure: Option<(u64, i64)>,
     /// Commits and welcomes that came before the changes they go with.
     early: Vec<(Hash, Commit)>,
+    /// Messages that came before the commits, and when.
+    early_live: Vec<(Hash, Msg, i64)>,
+    /// How much was handed on for each device lately, and when that was.
+    passed_on: HashMap<Hash, (i64, usize)>,
     early_welcome: Option<(Line, Vec<u8>)>,
+    /// Requests from someone who isn't on the list here yet, with who sent them and when they came. In a big room, the news
+    /// that somebody came takes a longer way than what they ask for.
+    early_packages: Vec<(Hash, i64, Signed<Package>)>,
     due: Option<i64>,
     /// Since when others have gone on from the epoch here.
     passed: Option<i64>,
@@ -595,6 +733,8 @@ pub struct Room {
     leaving: Option<i64>,
     hello_due: Option<i64>,
     have_due: Option<i64>,
+    /// How many times in a row everyone was told what is here although nothing was new.
+    calm: u32,
     /// Until when someone may still answer which messages they have.
     comparing: Option<i64>,
     seen: HashSet<Hash>,
@@ -627,7 +767,7 @@ fn news(told: &mut Vec<Hash>, links: Vec<Hash>, all: bool) -> Vec<Hash> {
     let (old, new): (HashSet<Hash>, HashSet<Hash>) = (told.drain(..).collect(), links.iter().copied().collect());
     told.clone_from(&links);
     let changed: Vec<Hash> = std::iter::once(CHANGED).chain(old.symmetric_difference(&new).copied()).collect();
-    if all || changed.len() > links.len() { std::iter::once(ALL).chain(links).collect() } else { changed }
+    if all || changed.len() > links.len() { [ALL, PASSES].into_iter().chain(links).collect() } else { changed }
 }
 
 /// Whether someone's history was cleared for the time from which an operation is.
@@ -660,13 +800,6 @@ enum Back {
 }
 
 const WAYS_KEPT: &str = "other ways";
-
-/// A hash of the last messages of everyone.
-fn sum(tops: &[(Hash, u64, Hash)]) -> Hash {
-    let mut all: Vec<_> = tops.iter().collect();
-    all.sort_unstable();
-    Hash::of("warble tops", &[&pack(&all)])
-}
 
 fn list_devices(list: &List) -> HashSet<Hash> {
     list.devices().map(|(d, _)| *d).collect()
@@ -798,6 +931,7 @@ impl Room {
             past: past.filter(|(d, ..)| *d == cx.me.device).map(|(_, place, top)| (place, top)),
             ways: cx.store.room_get(n, WAYS_KEPT).ok().flatten().unwrap_or_default(),
             followed: HashMap::new(),
+            way_back: HashMap::new(),
             id: members.room(),
             n,
             members,
@@ -813,6 +947,8 @@ impl Room {
             paces: HashMap::new(),
             peers: BTreeMap::new(),
             packages: HashMap::new(),
+            came_from: HashMap::new(),
+            at_door: HashMap::new(),
             welcomed: HashMap::new(),
             answered: HashMap::new(),
             on_its_way: HashMap::new(),
@@ -826,13 +962,24 @@ impl Room {
             stuck: None,
             keyless: None,
             former: None,
+            asking: None,
+            without: 0,
+            filling: None,
+            online: 0,
+            last_link: 0,
+            last_asked: i64::MIN / 2,
+            unsure: None,
             early: vec![],
+            early_live: vec![],
+            passed_on: HashMap::new(),
             early_welcome: None,
+            early_packages: vec![],
             due: None,
             passed: None,
             leaving: None,
             hello_due: None,
             have_due: None,
+            calm: 0,
             comparing: None,
             seen: HashSet::new(),
             seen_order: VecDeque::new(),
@@ -1168,6 +1315,21 @@ impl Room {
         self.peers.iter().filter(|(d, p)| p.hello.is_none() && l.device(d).is_some()).map(|(d, _)| d)
     }
 
+    /// Says hello once more to someone who hears nothing about this room. Gives back whether they have the room, which they
+    /// do if they said anything about it themselves.
+    pub fn speak_up(&mut self, cx: Cx, to: &Hash) -> bool {
+        let has = self.peers.get(to).is_some_and(|p| p.hello.is_some());
+        if has {
+            self.greet(cx, *to, true, false, false);
+        }
+        has
+    }
+
+    /// Whether a linked device has a version that hands things on to others.
+    pub fn hands_on(&self, d: &Hash) -> bool {
+        self.peers.get(d).is_some_and(|p| p.passes)
+    }
+
     pub fn has_links(&self) -> bool {
         !self.peers.is_empty()
     }
@@ -1176,6 +1338,11 @@ impl Room {
     pub fn between(&self, device: &Hash) -> impl Iterator<Item = &Hash> {
         let has = move |p: &&Peer| p.hello.as_ref().is_some_and(|h| h.links.contains(device));
         self.peers.iter().filter(move |(_, p)| has(p)).map(|(d, _)| d)
+    }
+
+    /// Whether a device this one has a link to says that it has one to another.
+    pub fn has_link(&self, device: &Hash, other: &Hash) -> bool {
+        self.peers.get(device).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.links.contains(other))
     }
 
     pub fn chain(&self, device: &Hash) -> Option<&Chain> {
@@ -1260,8 +1427,11 @@ impl Room {
             let c = self.chains.get(d)?;
             Some(crate::members::Last { device: *d, place: c.end()?, hash: c.top? })
         };
-        let devices = people.iter().filter_map(|p| self.list().members.get(p)).flat_map(|m| m.devices.keys());
-        devices.filter_map(of).collect()
+        let list = self.list();
+        let devices = people.iter().filter_map(|p| list.members.get(p)).flat_map(|m| m.devices.keys());
+        // Someone may still have a key that they gave up for a new one.
+        let moved = list.off.iter().filter(|(d, o)| o.moved && self.person_of(d).is_some_and(|p| people.contains(&p)));
+        devices.chain(moved.map(|(d, _)| d)).filter_map(of).collect()
     }
 
     /// Whether everyone who has the room's keys belongs in it. Nothing new is sent while someone doesn't, or once the room
@@ -1336,6 +1506,9 @@ impl Room {
         {
             // It is said already. The others get it when they next hear what this device has.
             tracing::warn!("a message goes out later: {e}");
+        } else if self.peers.len() >= MANY_MORE {
+            // Others hand it on, and it isn't sure that they do.
+            self.unsure = Some((place, cx.tick + 2000 + 3 * self.slowest(cx)));
         }
         Ok(hash)
     }
@@ -1406,6 +1579,8 @@ impl Room {
             Msg::Commits(c) => c.first().map(|c| c.from),
             _ => self.epoch(),
         };
+        // It is also for those who were let in there a moment ago and haven't said so yet.
+        let comes = |d: &Hash| matches!(m, Msg::Commits(_)) && self.on_its_way.contains_key(d);
         let list = self.list();
         let to: Vec<Hash> = self
             .peers
@@ -1415,14 +1590,15 @@ impl Room {
                 **d != by
                     && Some(**d) != from
                     && list.device(d).is_some()
-                    && p.hello.as_ref().is_some_and(|h| h.line.first() == epoch.as_ref())
+                    && (p.hello.as_ref().is_some_and(|h| h.line.first() == epoch.as_ref()) || comes(d))
                     && !from.is_some_and(|f| reached(&f) || reached(&by))
             })
             .map(|(d, _)| *d)
             .collect();
+        self.spread(now, m, &to);
         for d in to {
-            self.send(d, m.clone());
-            // Links keep things in order, so whatever comes next finds them in the new epoch.
+            // Links keep things in order, and what comes too early another way waits. So whatever comes next finds them in
+            // the new epoch.
             let Some(p) = self.peers.get_mut(&d) else { continue };
             match (m, p.hello.as_mut()) {
                 (Msg::Commits(c), Some(h)) => {
@@ -1435,13 +1611,175 @@ impl Room {
         }
     }
 
+    /// Sends something to all of these. If it is large and they are many, a few get it at once and hand it on to the others,
+    /// so that nobody has to send it hundreds of times.
+    fn spread(&mut self, now: i64, m: &Msg, to: &[Hash]) {
+        let all = pack(m).len() * to.len();
+        let hands = if to.len() < MANY_MORE { HANDS / 2 } else { HANDS };
+        if to.len() <= hands || all < if to.len() < MANY_MORE { HEAVY } else { LOAD } {
+            to.iter().for_each(|d| self.send_one(*d, m));
+            return;
+        }
+        // Those with quick answers, and among them others each time.
+        let salt = Hash::of("warble spread", &[&pack(m)]);
+        let turn = |d: &Hash| Hash::of("warble turn", &[&salt.0, &d.0]);
+        let mut all: Vec<_> =
+            to.iter().map(|d| (self.peers.get(d).map_or(0, |p| p.lag(now) / 100), turn(d), *d)).collect();
+        all.sort_unstable();
+        let passes = |d: &Hash| self.peers.get(d).is_some_and(|p| p.passes);
+        let (can, others): (Vec<_>, Vec<_>) = all.into_iter().map(|(.., d)| d).partition(passes);
+        let mut first: Vec<(Hash, Vec<Hash>)> = can.iter().take(hands).map(|d| (*d, vec![])).collect();
+        for d in can.iter().skip(hands).chain(&others) {
+            let linked =
+                |by: &Hash| self.peers.get(by).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.links.contains(d));
+            match first.iter_mut().filter(|(by, _)| linked(by)).min_by_key(|(_, l)| l.len()) {
+                Some((_, l)) => l.push(*d),
+                None => self.send_one(*d, m),
+            }
+        }
+        for (d, others) in first {
+            if others.is_empty() {
+                self.send_one(d, m);
+                continue;
+            }
+            self.send(d, Msg::Pass { to: others.clone(), msg: Box::new(m.clone()) });
+            if let Some(p) = self.peers.get_mut(&d) {
+                p.hands.push((p.echoes.0 + 1, others, m.clone()));
+            }
+            self.ask_echo(now, d);
+        }
+    }
+
+    /// Sends one device what is the same for several. An older version only takes a welcome that names it.
+    fn send_one(&mut self, to: Hash, m: &Msg) {
+        let passes = self.peers.get(&to).is_some_and(|p| p.passes);
+        match m {
+            Msg::Welcome { to: Hash::ZERO, line, bytes } if !passes => {
+                self.send(to, Msg::Welcome { to, line: line.clone(), bytes: bytes.clone() });
+            }
+            m => self.send(to, m.clone()),
+        }
+    }
+
+    /// Brings a welcome to those who have no link to this device, through as few of the others as reach them all. Only if
+    /// nobody is known to reach them, it goes to everyone.
+    fn send_far(&mut self, now: i64, welcome: &dyn Fn(Hash) -> Msg, mut to: Vec<Hash>) {
+        while !to.is_empty() {
+            let reach = |p: &Peer| {
+                let links = p.hello.iter().flat_map(|h| &h.links).collect::<HashSet<_>>();
+                to.iter().filter(|d| links.contains(d)).copied().collect::<Vec<_>>()
+            };
+            let best = self
+                .peers
+                .iter()
+                .map(|(d, p)| (p.passes, reach(p), Reverse(p.lag(now)), *d))
+                .max_by_key(|(passes, reach, lag, d)| (!reach.is_empty() && *passes, reach.len(), *lag, *d));
+            let Some((passes, through, _, by)) = best.filter(|(_, reach, ..)| !reach.is_empty()) else { break };
+            to.retain(|d| !through.contains(d));
+            if passes {
+                self.send(by, Msg::Pass { to: through, msg: Box::new(welcome(Hash::ZERO)) });
+            } else {
+                through.iter().for_each(|d| self.send(by, welcome(*d)));
+            }
+        }
+        to.iter().for_each(|d| self.hand_on(now, &welcome(*d), *d, None));
+    }
+
+    /// Hands something on for whoever sent it, and takes it in.
+    fn pass(&mut self, cx: Cx, from: Hash, mut to: Vec<Hash>, m: Msg) -> Result<()> {
+        if !matches!(m, Msg::Live { .. } | Msg::Commits(_) | Msg::Notes(_) | Msg::Changes(_) | Msg::Welcome { .. }) {
+            return Ok(());
+        }
+        to.sort_unstable();
+        to.dedup();
+        // Once, and nothing bigger than any of these gets.
+        let b = pack(&m);
+        if b.len() <= PASSED {
+            to.retain(|d| !self.gives_at_door(d, &m));
+        }
+        if b.len() > PASSED || !self.mark(Hash::of("warble pass", &[&b, &pack(&to)])) {
+            return self.on_msg(cx, from, m);
+        }
+        if matches!(m, Msg::Live { .. }) && self.is_in() {
+            return self.pass_live(cx, from, to, m, cx.tick);
+        }
+        if self.may_pass(cx.tick, from, b.len()) {
+            to.retain(|d| *d != from && *d != cx.me.device && self.list().device(d).is_some());
+            if let Msg::Welcome { line, bytes, .. } = &m {
+                // Whoever isn't linked here either gets it through someone else.
+                let far: Vec<Hash> = to.iter().filter(|d| !self.peers.contains_key(d)).copied().collect();
+                for d in far {
+                    let m = Msg::Welcome { to: d, line: line.clone(), bytes: bytes.clone() };
+                    self.hand_on(cx.tick, &m, d, Some(from));
+                }
+            }
+            to.retain(|d| self.is_here(d));
+            self.spread(cx.tick, &m, &to);
+        }
+        self.on_msg(cx, from, m)
+    }
+
+    /// Hands on a message once it opened, so that nobody has junk spread by others.
+    fn pass_live(&mut self, cx: Cx, from: Hash, mut to: Vec<Hash>, m: Msg, came: i64) -> Result<()> {
+        let Msg::Live { epoch, .. } = &m else { return Ok(()) };
+        if !self.line.contains(epoch) {
+            self.keep_early_live(cx.tick, from, Msg::Pass { to, msg: Box::new(m) }, came);
+        } else if self.take_live(cx, from, &m)? {
+            to.retain(|d| *d != from && self.is_here(d));
+            self.spread(cx.tick, &m, &to);
+        }
+        Ok(())
+    }
+
+    /// Whether something else that can't be checked here yet is still handed on for whoever sent it. A few changes of the
+    /// keys in a row are, with everything that goes with them.
+    fn may_pass(&mut self, now: i64, from: Hash, len: usize) -> bool {
+        let each = FAIR + FAIR_EACH * self.list().devices().count();
+        let (at, used) = self.passed_on.entry(from).or_insert((now, 0));
+        let less = (now - *at).max(0) as usize * each / FAIR_TIME;
+        (*at, *used) = (now, used.saturating_sub(less));
+        let may = *used + len <= 4 * each;
+        if may {
+            *used += len;
+        }
+        may
+    }
+
     /// Sends something meant for one device to it, or through everyone else if there is no link to it.
     fn hand_on(&mut self, now: i64, m: &Msg, to: Hash, from: Option<Hash>) {
-        if self.peers.contains_key(&to) {
+        if self.gives_at_door(&to, m) {
+            // It went there.
+        } else if self.peers.contains_key(&to) {
             self.send(to, m.clone());
-        } else {
+        } else if let Some(door) = self.door_of(now, &to).filter(|d| Some(*d) != from) {
+            self.send(door, m.clone());
+        } else if self.at_door.get(&to).is_none_or(|(_, at)| now - at >= AT_DOOR) {
             self.flood(now, m, from, from.unwrap_or(Hash::ZERO));
         }
+    }
+
+    /// Lets someone at a door here have the keys, if this is what they wait for.
+    fn gives_at_door(&mut self, to: &Hash, m: &Msg) -> bool {
+        let Msg::Welcome { line, bytes, .. } = m else { return false };
+        let Some(waits) = self.at_door.get_mut(to).map(|(w, _)| w).filter(|w| **w) else { return false };
+        // One answer is all they need.
+        *waits = false;
+        self.event(Event::Keys(*to, Keys { line: line.clone(), bytes: bytes.clone() }));
+        true
+    }
+
+    /// Whether someone who asked for the keys is at a door, here or at someone else's. Whoever brought the request would
+    /// name them among their links otherwise.
+    fn is_through_door(&self, now: i64, d: &Hash) -> bool {
+        self.at_door.get(d).is_some_and(|(w, _)| *w) || self.packages.contains_key(d) && self.door_of(now, d).is_some()
+    }
+
+    /// Who has the door that someone is at.
+    fn door_of(&self, now: i64, d: &Hash) -> Option<Hash> {
+        // Later it is rather that they had a link and lost it.
+        let by = self.came_from.get(d).filter(|(_, at)| now - at < AT_DOOR)?.0;
+        let p = self.peers.get(&by).filter(|_| by != *d)?;
+        p.hello.as_ref().is_some_and(|h| !h.links.contains(d)).then_some(by)
     }
 
     /// Notes something that went round. Gives back whether it is new.
@@ -1465,7 +1803,10 @@ impl Room {
         // Whatever was on its way over an old link is gone. It asks for the keys again if it needs them, and may not have
         // what goes with the old request any more, so an answer to that would be in vain and hold up the next one.
         self.on_its_way.remove(&device);
-        self.packages.remove(&device);
+        // What it asked for at a door still counts, and it waits for the answer from there.
+        if !self.is_through_door(cx.tick, &device) {
+            self.packages.remove(&device);
+        }
         // It may have a newer version of Warble now, so it gets one more chance.
         if let Some(all) = self.answers.get_mut(&device) {
             all.drain(..all.len().saturating_sub(ANSWERS - 1));
@@ -1475,6 +1816,10 @@ impl Room {
         {
             *until = cx.tick;
         }
+        if self.peers.is_empty() {
+            self.online = cx.tick;
+        }
+        self.last_link = cx.tick;
         let p = Peer {
             former: false,
             hello: None,
@@ -1486,6 +1831,9 @@ impl Room {
             epoch: None,
             said: vec![],
             new: false,
+            passes: false,
+            got: None,
+            without: None,
             told: vec![],
             had: vec![],
             summed: None,
@@ -1510,10 +1858,12 @@ impl Room {
             named: vec![],
             reach: None,
             held: false,
+            hands: vec![],
             lag: 0,
             heard: 0,
         };
         self.peers.insert(device, p);
+        self.stir(cx.tick);
         self.greet(cx, device, true, true, false);
         self.hello_due.get_or_insert(cx.tick + 1000);
     }
@@ -1533,11 +1883,21 @@ impl Room {
     }
 
     pub fn link_down(&mut self, cx: Cx, device: &Hash) {
-        if self.peers.remove(device).is_some() {
+        if let Some(p) = self.peers.remove(device) {
+            // They may not have handed this on any more. Whoever has it already notices.
+            for (_, to, m) in p.hands {
+                let here: Vec<Hash> = to.into_iter().filter(|d| self.is_here(d)).collect();
+                self.spread(cx.tick, &m, &here);
+            }
             // Whoever was asked for the keys may not answer any more.
             self.asks_in_vain(device);
             self.hello_due.get_or_insert(cx.tick + 1000);
         }
+    }
+
+    /// Whether a member's device is linked.
+    fn is_here(&self, d: &Hash) -> bool {
+        self.peers.contains_key(d) && self.list().device(d).is_some()
     }
 
     /// Whoever was asked for the keys won't answer, so someone else is asked as soon as they are here.
@@ -1590,15 +1950,15 @@ impl Room {
         line.truncate(known.unwrap_or(line.len()));
         let (line, was) = if is_in { (line, vec![]) } else { (vec![], line) };
         self.send(to, Msg::Hello(Hello { heads, line, was, links, rest, notes, first, asks, time: cx.now }));
-        self.ask_echo(cx, to);
+        self.ask_echo(cx.tick, to);
     }
 
     /// Finds out how long things take between here and a peer.
-    fn ask_echo(&mut self, cx: Cx, of: Hash) {
+    fn ask_echo(&mut self, now: i64, of: Hash) {
         let Some(p) = self.peers.get_mut(&of) else { return };
         p.again = p.echo.is_some();
         if !p.again {
-            p.echo = Some(cx.tick);
+            p.echo = Some(now);
             p.echoes.0 += 1;
             self.send(of, Msg::Echo(false));
         }
@@ -1620,9 +1980,7 @@ impl Room {
             let s = p.changes.entry(c.id()).or_default();
             let new = s.times == 0 || s.after <= answered;
             if new {
-                s.times += 1;
-                s.after = next;
-                s.again = cx.tick + if s.times < AT_ONCE { 0 } else { AGAIN << (s.times - AT_ONCE).min(9) };
+                s.went(next, cx.tick);
             }
             new
         });
@@ -1644,7 +2002,7 @@ impl Room {
         }
         if !list.is_empty() {
             self.send(to, Msg::Changes(list));
-            self.ask_echo(cx, to);
+            self.ask_echo(cx.tick, to);
         }
     }
 
@@ -1654,6 +2012,13 @@ impl Room {
         let missing = self.members.pieces_for(&to, &self.latest_of(&to), 50);
         if missing.is_empty() {
             return false;
+        }
+        // Whoever lacks a lot asks for it, since everyone they meet would send it.
+        let much = self.crowded(cx) && (self.arrives(cx) || missing.iter().map(Vec::len).sum::<usize>() > FEW);
+        let asks = self.peers.get(&to).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.asks);
+        let heads = self.members.heads();
+        if self.list().device(&to).is_some() && (much && !asks || !self.helps(cx, &to, |h| h.heads == heads)) {
+            return true;
         }
         // Whoever is linked to the one who brought it gets it from there.
         let soon = 2000 + 3 * self.slowest(cx);
@@ -1694,11 +2059,56 @@ impl Room {
         heads
     }
 
+    /// Asks those for changes who have some that this device doesn't, and that didn't come in time.
+    fn ask_for_changes(&mut self, cx: Cx) {
+        let mut due: Vec<Hash> =
+            self.peers.iter().filter(|(_, p)| p.lacking.is_some_and(|t| t <= cx.tick)).map(|(d, _)| *d).collect();
+        let more = |p: &Peer| p.hello.as_ref().is_some_and(|h| h.heads.iter().any(|x| !self.members.has(x)));
+        let (more, none): (Vec<_>, Vec<_>) = due.drain(..).partition(|d| more(&self.peers[d]));
+        for d in none {
+            self.peers.get_mut(&d).expect("they are here").lacking = None;
+        }
+        if self.filling.is_none_or(|(_, t)| t <= cx.tick) {
+            // All of them would send the same. What most of them have is likely to be all there is.
+            let heads = |d: &Hash| self.peers[d].hello.as_ref().map(|h| &h.heads);
+            let mut have: HashMap<_, usize> = HashMap::new();
+            more.iter().for_each(|d| *have.entry(heads(d)).or_default() += 1);
+            let best = more.iter().max_by_key(|d| (have[&heads(d)], std::cmp::Reverse(self.peers[*d].lag(cx.tick))));
+            if let Some(d) = best.copied() {
+                let p = self.peers.get_mut(&d).expect("they are here");
+                p.lacking = None;
+                self.filling = Some((d, cx.tick + FILLS + 3 * p.lag(cx.tick)));
+                self.greet(cx, d, false, false, true);
+            }
+        }
+    }
+
     /// The latest changes that a device has, as far as they are known here. What it had once, it still has.
     fn latest_of(&self, of: &Hash) -> Vec<Hash> {
         let Some(p) = self.peers.get(of) else { return vec![] };
         let said = p.hello.iter().flat_map(|h| &h.heads).filter(|x| self.members.has(x));
         said.chain(&p.had).copied().collect()
+    }
+
+    /// Whether so many are here that everyone would send the same to whoever lacks something.
+    fn crowded(&self, cx: Cx) -> bool {
+        self.peers.len() >= MANY_MORE || self.arrives(cx) && self.list().devices().count() >= MANY_MORE
+    }
+
+    /// When this device has met most of those who are online, if it goes on as it did.
+    fn settles(&self) -> i64 {
+        (self.online + ARRIVES).max((self.last_link + ARRIVES / 2).min(self.online + ARRIVE_ALL))
+    }
+
+    /// Whether others let someone in without this device, so that it probably isn't in the newest epoch.
+    fn missed_someone(&self) -> bool {
+        let inside: HashSet<Hash> = self.group.iter().flat_map(|g| g.members()).map(|(_, d)| d).collect();
+        self.list().devices().any(|(d, _)| !inside.contains(d) && !self.packages.contains_key(d))
+    }
+
+    /// Whether this device has just come online, so that many of the others may still follow.
+    fn arrives(&self, cx: Cx) -> bool {
+        cx.tick < self.settles()
     }
 
     /// How long things take with the slowest of the devices in this room that are linked.
@@ -1728,7 +2138,7 @@ impl Room {
             }
             h.links.extend(links);
         } else if h.links.first() == Some(&ALL) {
-            h.links.remove(0);
+            h.links.retain(|d| *d != ALL && *d != PASSES);
         }
         h.line.truncate(LINE);
         h.was.truncate(LINE);
@@ -1747,6 +2157,21 @@ impl Room {
         chains.chain(self.ways.iter().filter(|w| w.whole).map(|w| (w.device, w.place, w.top))).collect()
     }
 
+    /// A hash of the last messages of everyone.
+    fn sum(&self, tops: &[(Hash, u64, Hash)]) -> Hash {
+        // The two parts of a split room may have taken different things for the last ones of someone who was removed, and
+        // stay with that. Nobody gets more of those, so it is enough that both have all up to where the chain ends.
+        let last = &self.list().last;
+        let ended = |(d, place, top): &(Hash, u64, Hash)| match last.get(d) {
+            Some((end, _)) if *place + 1 >= *end => (*d, *end, Hash::ZERO),
+            _ => (*d, *place, *top),
+        };
+        let mut all: Vec<_> = tops.iter().map(ended).collect();
+        all.sort_unstable();
+        all.dedup();
+        Hash::of("warble tops", &[&pack(&all)])
+    }
+
     /// Tells one peer or all of them which messages are here. In a big room that is only a hash of the last ones, since
     /// nearly always everyone has the same, and whoever doesn't asks.
     fn have(&mut self, to: Option<Hash>) -> Result<()> {
@@ -1755,12 +2180,12 @@ impl Room {
         }
         let list = self.list().clone();
         let tops = self.tops();
-        let sum = sum(&tops);
+        let sum = self.sum(&tops);
         let mine = self.epoch();
         // They were told already, and nothing is different since, neither here nor there.
         if let Some(p) = to.and_then(|d| self.peers.get_mut(&d)) {
             let now = (mine.unwrap_or(Hash::ZERO), sum, p.hello.as_ref().map(|h| h.heads.clone()).unwrap_or_default());
-            if p.summed.as_ref() == Some(&now) {
+            if p.new && p.summed.as_ref() == Some(&now) {
                 return Ok(());
             }
             p.summed = Some(now);
@@ -1785,6 +2210,21 @@ impl Room {
         Ok(())
     }
 
+    /// Tells those who didn't get what was written here last that there is something.
+    fn make_sure(&mut self, cx: Cx) -> Result<()> {
+        let Some((place, _)) = self.unsure.filter(|(_, at)| *at <= cx.tick) else { return Ok(()) };
+        self.unsure = None;
+        for d in self.peers.keys().copied().collect::<Vec<_>>() {
+            if self.has_these_keys(&d)
+                && let Some(p) = self.peers.get_mut(&d).filter(|p| p.got < Some(place))
+            {
+                p.summed = None;
+                self.have(Some(d))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Asks someone who has other messages which ones. One after the other, because most of them have the same.
     fn compare(&mut self, cx: Cx) -> Result<()> {
         if self.comparing.is_some_and(|t| t > cx.tick) || !self.may_send() {
@@ -1795,7 +2235,7 @@ impl Room {
         // Whoever says something new all the time and never answers doesn't keep the others from being asked.
         let turn = |(d, p): &(&Hash, &Peer)| (p.compared, p.lag(cx.tick), **d);
         let Some(d) = here.min_by_key(turn).map(|(d, _)| *d) else { return Ok(()) };
-        let mine = sum(&self.tops());
+        let mine = self.sum(&self.tops());
         let p = self.peers.get_mut(&d).expect("they are here");
         let other = p.other.take();
         if other == Some(mine) {
@@ -1831,13 +2271,14 @@ impl Room {
                 let last = p.echoes.1;
                 let held = p.held && p.changes.values().all(|s| s.after <= last);
                 p.held &= !held;
+                p.hands.retain(|(after, ..)| *after > last);
                 let again = p.again;
                 let known = |h: &Hello| h.asks || h.heads.iter().all(|x| self.members.has(x));
                 if held && !self.rests && p.hello.as_ref().is_some_and(known) {
                     self.fill_in(cx, from, true);
                 }
                 if again {
-                    self.ask_echo(cx, from);
+                    self.ask_echo(cx.tick, from);
                 }
             }
             return Ok(());
@@ -1851,6 +2292,7 @@ impl Room {
                 p.notes.clear();
                 p.noted = None;
                 p.commits.clear();
+                p.without = None;
                 p.packages.clear();
                 p.changes.clear();
                 (p.held, p.retry) = (false, None);
@@ -1863,6 +2305,7 @@ impl Room {
             }
             if let Some(p) = self.peers.get_mut(&from) {
                 p.new = matches!(h.links.first(), Some(&CHANGED | &ALL));
+                p.passes = p.new && (p.passes || h.links.get(1) == Some(&PASSES));
             }
             let Some(h) = self.whole(&from, h) else {
                 self.greet(cx, from, true, true, false);
@@ -1894,12 +2337,15 @@ impl Room {
         }
         match m {
             Msg::Hello(_) | Msg::Changes(_) | Msg::Echo(_) => {}
+            Msg::Pass { to, msg } => self.pass(cx, from, to, *msg)?,
             Msg::Commits(list) => {
                 if list.is_empty()
                     && let Some(p) = self.peers.get_mut(&from)
                 {
                     // They don't have all that this device missed, so it isn't worth waiting for.
                     p.behind = Some(0);
+                    self.asking = None;
+                    self.without += 1;
                 }
                 for c in list {
                     // Whoever sends it has gone there already.
@@ -1915,7 +2361,7 @@ impl Room {
             Msg::Noted(theirs) => self.on_noted(cx, from, &theirs),
             Msg::Package(p) => self.on_package(cx, from, *p),
             Msg::Welcome { to, line, bytes } => {
-                if to == cx.me.device {
+                if to == cx.me.device || to == Hash::ZERO {
                     self.on_welcome(cx, line, bytes)?;
                 } else {
                     let m = Msg::Welcome { to, line, bytes };
@@ -1927,9 +2373,11 @@ impl Room {
             Msg::Live { epoch, by, bytes } => {
                 let m = Msg::Live { epoch, by, bytes };
                 if self.mark(Hash::of("warble flood", &[&pack(&m)])) {
-                    let Msg::Live { epoch, bytes, .. } = &m else { return Ok(()) };
-                    if self.on_live(cx, from, *epoch, bytes)? {
-                        self.flood(cx.tick, &m, Some(from), by);
+                    if self.is_in() && !self.line.contains(&epoch) {
+                        // The change of the keys before it takes another way.
+                        self.keep_early_live(cx.tick, from, m, cx.tick);
+                    } else {
+                        self.take_live(cx, from, &m)?;
                     }
                 }
             }
@@ -1950,6 +2398,9 @@ impl Room {
             }
             Msg::Got { device, place } => {
                 if device == cx.me.device {
+                    if let Some(p) = self.peers.get_mut(&from) {
+                        p.got = p.got.max(Some(place));
+                    }
                     self.reached(cx, from, place)?;
                 }
             }
@@ -2036,6 +2487,7 @@ impl Room {
     fn on_hello(&mut self, cx: Cx, from: Hash, h: Hello) -> Result<()> {
         let all = h.first || h.asks;
         let knows_more = h.heads.iter().any(|x| !self.members.has(x));
+        let (big, arrives) = (self.crowded(cx), self.arrives(cx));
         let Some(p) = self.peers.get_mut(&from) else { return Ok(()) };
         // The quickest one was the closest, unless their clock was set to another time since.
         let clock = h.time.saturating_sub(cx.tick);
@@ -2046,7 +2498,9 @@ impl Room {
         if !knows_more {
             p.lacking = None;
         } else {
-            let soon = cx.tick + 2000 + 3 * p.lag(cx.tick);
+            // In a big room they say nothing if it is much, as after a night.
+            let long = if arrives || h.first && big { 300 } else { 2000 };
+            let soon = cx.tick + long + 3 * p.lag(cx.tick);
             if h.first {
                 p.lacking = Some(soon);
             } else if p.hello.as_ref().is_none_or(|old| old.heads != h.heads) {
@@ -2056,10 +2510,17 @@ impl Room {
         }
         let came = h.line.first().filter(|e| p.epoch != Some(**e)).copied();
         p.epoch = h.line.first().copied();
+        if came.is_some() {
+            // What was said about the messages before they had these keys they couldn't read.
+            p.summed = None;
+        }
         // They said this before they had the commits that are still on their way.
         let mut h = h;
         while let Some(i) = h.line.first().and_then(|e| self.line.iter().position(|x| x == e)).filter(|i| *i > 0)
-            && p.commits.get(&self.line[i - 1]).is_some_and(|(_, after)| *after > p.echoes.1)
+            && p.commits.get(&self.line[i - 1]).is_some_and(|(at, after)| {
+                // Others may be handing them on.
+                *after > p.echoes.1 || big && cx.tick - *at < 1000 + 3 * p.lag(cx.tick)
+            })
         {
             h.line.insert(0, self.line[i - 1]);
         }
@@ -2102,7 +2563,17 @@ impl Room {
         if self.unread > 0 {
             self.unread = cx.store.changes(self.n)?.1;
         }
+        self.stir(cx.tick);
         let now = self.list().clone();
+        // Whoever was asked and has sent all they have leaves the turn to the next one.
+        let all_from = |d: &Hash| {
+            self.peers.get(d).and_then(|p| p.hello.as_ref()).is_none_or(|h| h.heads.iter().all(|x| self.members.has(x)))
+        };
+        self.filling = self.filling.filter(|(d, _)| Some(*d) != from || !all_from(d));
+        if let Some((d, until)) = self.filling.as_mut().filter(|(d, _)| Some(*d) == from) {
+            // The rest is on its way.
+            *until = cx.tick + FILLS + 3 * self.peers.get(d).map_or(0, |p| p.lag(cx.tick));
+        }
         self.clear(cx, &was, &now)?;
         self.settle_deletes(cx)?;
         self.let_go(cx)?;
@@ -2112,11 +2583,17 @@ impl Room {
         let out = new.iter().any(|c| matches!(c.change.act, Act::Leave | Act::Remove { .. } | Act::DeviceGone { .. }));
         let stays = |d: &Hash| now.came(d).is_some_and(|c| !out || was.came(d) == Some(c));
         self.packages.retain(|d, _| stays(d));
+        self.came_from.retain(|d, _| stays(d));
+        self.at_door.retain(|d, _| stays(d));
         self.on_its_way.retain(|d, _| stays(d));
         self.due.get_or_insert(cx.tick + GATHER);
         if let Some(from) = from {
             self.brought.extend(new.iter().map(|c| (c.id(), (from, cx.tick))));
         }
+        let mut all = vec![];
+        // After a night away it is what the others in a big room have already, and whoever lacks it, too, asks.
+        let fresh = |c: &SignedChange| cx.now - c.change.time < NEWS;
+        let old = self.crowded(cx) && (new.len() > FEW || !new.iter().any(fresh));
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             // Whoever is linked to the sender gets it from there.
             let theirs = self.peers[&d].hello.as_ref();
@@ -2128,13 +2605,28 @@ impl Room {
                 continue;
             }
             if now.device(&d).is_some() && was.device(&d).is_some() {
-                self.send_changes(cx, d, new.clone());
+                if !old {
+                    all.push(d);
+                }
+            } else if theirs.is_some() && now.device(&d).is_some() {
+                // Whoever is let back in lacks what came in between.
+                self.fill_in(cx, d, true);
             } else if theirs.is_some() {
-                // Whoever is let back in lacks what came in between, and whoever is out only gets what says so.
+                // Whoever is out only gets what says so.
                 for part in self.members.pieces_for(&d, &self.latest_of(&d), 50) {
                     self.send_changes(cx, d, part);
                 }
             }
+        }
+        if all.len() < MANY_MORE {
+            all.iter().for_each(|d| self.send_changes(cx, *d, new.clone()));
+        } else {
+            for (_, p) in self.peers.iter_mut().filter(|(d, _)| all.contains(d)) {
+                for c in &new {
+                    p.changes.entry(c.id()).or_default().went(p.echoes.0 + 1, cx.tick);
+                }
+            }
+            self.spread(cx.tick, &Msg::Changes(new), &all);
         }
         self.hello(cx, None);
         if now.fingerprint() != was.fingerprint() {
@@ -2152,6 +2644,16 @@ impl Room {
         let early = std::mem::take(&mut self.early);
         for (from, c) in early {
             self.on_commit(cx, from, c)?;
+        }
+        for (from, at, p) in std::mem::take(&mut self.early_packages) {
+            if cx.tick - at >= EARLY_FOR {
+                continue;
+            }
+            if self.list().device(&p.what.device).is_some() {
+                self.on_package(cx, from, p);
+            } else {
+                self.early_packages.push((from, at, p));
+            }
         }
         if let Some((line, bytes)) = self.early_welcome.take() {
             self.on_welcome(cx, line, bytes)?;
@@ -2311,13 +2813,17 @@ impl Room {
             return self.have(Some(peer));
         }
         if let Some(i) = self.line.iter().position(|e| *e == theirs) {
-            // They are behind. Hand them the commits they missed, if they are all here and not too much.
-            let (mut commits, mut size) = (vec![], 0);
+            // They are behind. Hand them the commits they missed, if they are all here and not too much. In a big room one
+            // device does, and if nothing comes of it, they ask the others.
+            if !self.helps(cx, &peer, |h| h.line.first() == Some(&mine)) {
+                return Ok(());
+            }
+            let (mut commits, mut size, most) = (vec![], 0, self.handed());
             for name in &self.line[..i] {
                 let e = cx.store.epoch(self.n, name)?;
                 let Some(Epoch { prev: Some(from), at, heads, commit: Some(bytes), .. }) = e else { break };
                 size += bytes.len();
-                if size > HANDED {
+                if size > most {
                     break;
                 }
                 commits.push(Commit { from, to: *name, heads, at, bytes });
@@ -2338,15 +2844,23 @@ impl Room {
             p.commits.retain(|_, (at, _)| cx.tick - *at < long);
             commits.retain(|c| all && !p.commits.contains_key(&c.to));
             let went = (cx.tick, p.echoes.0 + 1);
-            if !all && p.commits.insert(mine, went).is_none() || !commits.is_empty() {
+            let told = p.without.is_some_and(|(e, at)| e == mine && cx.tick - at < long);
+            if !all && !told || !commits.is_empty() {
+                p.without = (!all).then_some((mine, cx.tick));
                 p.commits.extend(commits.iter().map(|c| (c.to, went)));
                 self.send(peer, Msg::Commits(commits));
-                self.ask_echo(cx, peer);
+                self.ask_echo(cx.tick, peer);
             }
             return Ok(());
         }
         if hello.line.contains(&mine) {
-            // This device is behind. If no commits come, it asks to be welcomed.
+            // This device is behind. If no commits come, it asks to be welcomed. After a night in a big room they would be
+            // too much for anyone to hand over, so it doesn't wait for them.
+            let far = hello.line.iter().position(|e| *e == mine).unwrap_or(0);
+            if self.crowded(cx) && (self.without >= FEW || far * self.commit_size() > self.worth(cx)) {
+                return self.ask_welcome(cx, peer);
+            }
+            let few = !self.crowded(cx);
             let p = self.peers.get_mut(&peer).expect("they are here");
             let first = p.behind.is_none();
             let since = *p.behind.get_or_insert(cx.tick);
@@ -2356,8 +2870,10 @@ impl Room {
                 // They may not know, so this tells them which commits to send.
                 p.late = false;
                 self.hello(cx, Some(peer));
-            } else if late && !std::mem::replace(&mut p.late, true) {
-                // They thought that these come from someone else.
+            } else if late && !p.late && (few || self.asking.is_none_or(|t| t <= cx.tick)) {
+                // They thought that these come from someone else. In a big room, everyone would send the same.
+                p.late = true;
+                self.asking = Some(cx.tick + 1000 + 3 * p.lag(cx.tick));
                 self.greet(cx, peer, false, false, true);
             }
             if cx.tick - since >= long && !self.may_catch_up(cx, &mine) {
@@ -2368,6 +2884,37 @@ impl Room {
         // The room has split.
         self.tell_notes(cx, peer);
         self.mend(cx, peer, &hello.line)
+    }
+
+    /// Whether this device is to send someone what they lack without being asked. In a big room only one of those does who
+    /// have as much and are linked to them. If nothing comes, they ask one after the other.
+    fn helps(&self, cx: Cx, to: &Hash, as_much: impl Fn(&Hello) -> bool) -> bool {
+        let Some(h) = self.peers.get(to).and_then(|p| p.hello.as_ref()) else { return false };
+        if h.asks || !self.crowded(cx) {
+            return true;
+        }
+        let turn = |d: &Hash| Hash::of("warble help", &[&to.0, &d.0]);
+        let (mine, list) = (turn(&cx.me.device), self.list());
+        !h.links.iter().any(|d| {
+            let there = self.peers.get(d).and_then(|p| p.hello.as_ref()).is_some_and(&as_much);
+            there && list.device(d).is_some() && turn(d) < mine
+        })
+    }
+
+    /// How large a commit is here, about.
+    fn commit_size(&self) -> usize {
+        40_000 + 1700 * self.list().devices().count()
+    }
+
+    /// How many bytes of commits are worth waiting for. When many come online at once, others have to be welcomed anyway,
+    /// and one more in the same commit costs little but the welcome.
+    fn worth(&self, cx: Cx) -> usize {
+        if self.arrives(cx) { WELCOME_EACH * self.list().devices().count() } else { self.handed() }
+    }
+
+    /// How many bytes of commits are worth handing to someone who missed them.
+    fn handed(&self) -> usize {
+        HANDED.max(HANDED_EACH * self.list().devices().count())
     }
 
     /// Whether someone may still hand over the commits that this device missed. Someone who has just come in themselves
@@ -2424,7 +2971,9 @@ impl Room {
             let fresh = self.welcomed.get(d).is_none_or(|t| made > t);
             // Whoever was welcomed a moment ago and asked again may only not have the answer yet.
             let waits = inside.contains(d) && self.on_its_way.get(d).is_some_and(|(until, _)| cx.tick < *until);
-            if fresh && !waits && !self.asks_too_often(cx.tick, d) && list.device(d).is_some() {
+            // They may have caught up while this device was behind itself.
+            let has = inside.contains(d) && self.has_these_keys(d);
+            if fresh && !waits && !has && !self.asks_too_often(cx.tick, d) && list.device(d).is_some() {
                 add.push(*d);
                 if inside.contains(d) {
                     remove.push(*d);
@@ -2435,11 +2984,19 @@ impl Room {
         (!add.is_empty() || !remove.is_empty() || stale).then_some((add, remove))
     }
 
-    /// Whether a device is on the list that has no keys and hasn't asked for them yet.
-    fn expects_someone(&self) -> bool {
+    /// Whether a linked device says that it is in the epoch here.
+    fn has_these_keys(&self, d: &Hash) -> bool {
+        let theirs = self.peers.get(d).and_then(|p| p.hello.as_ref()).and_then(|h| h.line.first().copied());
+        theirs.is_some() && theirs == self.epoch()
+    }
+
+    /// Whether a device is on the list that has no keys and hasn't asked for them yet, although it is here or was let in just
+    /// now. Whoever is at a door asks right away, but in a big room that may take longer to get here than the news of them.
+    fn expects_someone(&self, cx: Cx) -> bool {
         let inside: HashSet<Hash> =
             self.group.iter().flat_map(|g| g.members()).map(|(_, d)| *d).chain(self.packages.keys().copied()).collect();
-        self.peers.keys().any(|d| !inside.contains(d) && self.list().device(d).is_some())
+        let mut all = self.list().members.values().flat_map(|m| m.devices.keys().map(move |d| (d, m.joined.ms)));
+        all.any(|(d, came)| !inside.contains(d) && (self.peers.contains_key(d) || came.abs_diff(cx.now) < NEW))
     }
 
     /// Whether a device was let in so often lately that another time would be in vain, too.
@@ -2454,7 +3011,7 @@ impl Room {
         times.back().is_some_and(|t| now - t < wait)
     }
 
-    /// The devices that come before this one when it is about who makes the next commit.
+    /// The devices that come before this one when it is about who makes the next commit, in their order.
     fn ahead(&self, cx: Cx) -> Option<Vec<Hash>> {
         let (list, g) = (self.list(), self.group.as_ref()?);
         let places: HashMap<Hash, u32> = g.members().iter().map(|(i, d)| (*d, *i)).collect();
@@ -2465,11 +3022,39 @@ impl Room {
             Some((std::cmp::Reverse(role), *places.get(d)?))
         };
         let me = rank(&cx.me.device)?;
-        let ahead = self.peers.iter().filter(|(d, p)| {
-            let here = p.hello.as_ref().is_some_and(|h| h.line.first() == Some(&mine));
-            here && rank(d).is_some_and(|r| r < me)
-        });
-        Some(ahead.map(|(d, _)| *d).collect())
+        let mut ahead: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|(d, p)| {
+                // Who was in the epoch before a moment ago is on the way to this one, or it was even they who made it.
+                let soon = cx.tick - self.entered < 2000 + 3 * p.lag(cx.tick);
+                let near = |e: &Hash| *e == mine || soon && self.line.contains(e);
+                let here = p.hello.as_ref().is_some_and(|h| h.line.first().is_some_and(near));
+                rank(d).filter(|r| here && *r < me).map(|r| (r, *d))
+            })
+            .collect();
+        ahead.sort_unstable();
+        Some(ahead.into_iter().map(|(_, d)| d).collect())
+    }
+
+    /// The linked devices that are in a later epoch.
+    fn further(&self) -> impl Iterator<Item = Hash> {
+        let mine = self.epoch();
+        let on = move |h: &Hello| h.line.iter().skip(1).any(|e| Some(*e) == mine);
+        let there = self.peers.iter().filter(move |(_, p)| p.hello.as_ref().is_some_and(&on));
+        there.map(|(d, _)| *d).filter(|d| self.list().device(d).is_some())
+    }
+
+    /// Whether someone in a big room who would make the next commit before this device is only linked to others.
+    fn has_someone_ahead_elsewhere(&self, cx: Cx) -> bool {
+        let list = self.list();
+        let Some(g) = self.group.as_ref().filter(|_| list.devices().count() >= MANY_MORE) else { return false };
+        let places: HashMap<Hash, u32> = g.members().into_iter().map(|(i, d)| (d, i)).collect();
+        let rank = |d: &Hash| Some((std::cmp::Reverse(list.role(list.owner_of(d)?)?), *places.get(d)?));
+        let Some(me) = rank(&cx.me.device) else { return false };
+        let others: HashSet<&Hash> =
+            self.peers.values().filter_map(|p| p.hello.as_ref()).flat_map(|h| &h.links).collect();
+        others.into_iter().any(|d| !self.peers.contains_key(d) && rank(d).is_some_and(|r| r < me))
     }
 
     /// Does what has become due. Call it a few times a second, or when [`Room::next`] says so.
@@ -2486,7 +3071,7 @@ impl Room {
         let now = cx.tick;
         if self.untidy >= TIDY {
             self.untidy = 0;
-            cx.store.trim_epochs(self.n, &self.line, COMMITS)?;
+            cx.store.trim_epochs(self.n, &self.line, COMMITS.max(2 * self.handed()))?;
         }
         if self.set.abs_diff(cx.now - now) >= CLOCK_SET as u64 {
             // What this device asks for has another date from here on, so the others have to know.
@@ -2497,13 +3082,7 @@ impl Room {
             self.hello_due = None;
             self.hello(cx, None);
         }
-        for d in self.peers.keys().copied().collect::<Vec<_>>() {
-            let Some(p) = self.peers.get_mut(&d).filter(|p| p.lacking.is_some_and(|t| t <= now)) else { continue };
-            p.lacking = None;
-            if p.hello.as_ref().is_some_and(|h| h.heads.iter().any(|x| !self.members.has(x))) {
-                self.greet(cx, d, false, false, true);
-            }
-        }
+        self.ask_for_changes(cx);
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             let Some(p) = self.peers.get_mut(&d).filter(|p| p.retry.is_some_and(|t| t <= now)) else { continue };
             p.retry = None;
@@ -2511,10 +3090,7 @@ impl Room {
                 self.fill_in(cx, d, true);
             }
         }
-        let passed = self.peers.iter().any(|(d, p)| {
-            let on = |h: &Hello| h.line.iter().skip(1).any(|e| Some(*e) == self.epoch());
-            p.hello.as_ref().is_some_and(on) && self.list().device(d).is_some()
-        });
+        let passed = self.further().next().is_some();
         self.passed = if passed { self.passed.or(Some(now)) } else { None };
         if self.is_in() && self.is_member(cx.me) && !self.has_moved() {
             let due = self.due(cx);
@@ -2531,27 +3107,77 @@ impl Room {
             match due {
                 None => self.due = None,
                 // Another change from here would split the room. What they did is on its way, or this device asks for it.
-                _ if passed => {}
+                Some((add, _)) if passed => {
+                    // Whoever asked this device waits for those who can do it now.
+                    let mut to: Vec<Hash> = self.further().collect();
+                    let add: Vec<Hash> =
+                        add.into_iter().filter(|d| !to.contains(d) && self.speaks_for(cx, d)).collect();
+                    let role = |d: &Hash| self.list().owner_of(d).and_then(|w| self.list().role(w));
+                    to.sort_by_cached_key(|d| (std::cmp::Reverse(role(d)), *d));
+                    for (to, d) in to.iter().take(FIRST).flat_map(|to| add.iter().map(move |d| (*to, *d))) {
+                        self.tell_package(cx, to, d);
+                    }
+                }
                 Some((add, remove)) => {
                     let mut since = *self.due.get_or_insert(now + GATHER);
-                    if add.is_empty() && remove.is_empty() && self.expects_someone() {
+                    if add.is_empty() && remove.is_empty() && self.expects_someone(cx) {
                         // One change of the keys does for both, them being on the list and in the group.
                         since += EXPECTED;
                     }
-                    if let Some(ahead) = self.ahead(cx).filter(|_| now >= since) {
+                    // A newcomer has no keys at all, so nobody lets them wait for those who only lost the thread.
+                    let g = self.group.as_ref();
+                    let inside: HashSet<Hash> = g.iter().flat_map(|g| g.members()).map(|(_, d)| d).collect();
+                    let new = add.iter().any(|d| !inside.contains(d));
+                    if !out {
+                        // Each change costs everyone more the bigger the room is, so there the next one does for all who
+                        // come until then. Whoever comes alone doesn't wait.
+                        let many = self.list().devices().count().saturating_sub(BIG) as i64;
+                        since = since.max(self.entered + many * REST);
+                        if !new && !add.is_empty() && self.peers.len() >= MANY_MORE {
+                            // They seldom come alone. And if the next change comes before the last one has reached everyone,
+                            // more and more of them lose the thread.
+                            since = since.max(self.entered + (2 * slowest).clamp(ARRIVES, ARRIVE_ALL));
+                            // While more and more of them ask, one change does for all.
+                            since = since.max((self.last_asked + ASKING).min(since + ASKED_ALL));
+                        }
+                        // Whoever has just come online may still learn that the others are further.
+                        // Two halves would cost everyone more than some seconds do.
+                        // It may also be someone who never got as far as that, so no newcomer waits long for it.
+                        if self.crowded(cx) && self.missed_someone() {
+                            since = since.max(if new { self.settles() } else { self.online + MISSED });
+                        }
+                        let back = !add.is_empty() && !new;
+                        if back && self.has_someone_ahead_elsewhere(cx) {
+                            since += ELSEWHERE;
+                        }
+                        // With only a few links so far, nobody waits for more, unless the change lets nobody in or out.
+                        let idle = add.is_empty() && remove.is_empty();
+                        let few = self.peers.len() < FEW && !idle || !self.crowded(cx);
+                        if !few || back || self.peers.values().any(|p| p.lacking.is_some()) {
+                            since = since.max(self.settles());
+                        }
+                    }
+                    let ahead = self.ahead(cx);
+                    if !out && !new && self.peers.len() >= MANY_MORE && ahead.as_ref().is_some_and(|a| !a.is_empty()) {
+                        // Whoever comes first may wait for more of them to come, and nobody is to be quicker than that.
+                        since = since.max(self.entered + ARRIVES) + 2000;
+                    }
+                    if let Some(ahead) = ahead.filter(|_| now >= since) {
                         // What they do may take a while to get here, and two changes at once are worse than a late one.
                         let lag = 3 * ahead.iter().map(|d| self.peers[d].lag(now)).max().unwrap_or(0);
                         let lag = if out { lag.min(OUT_LAG) } else { lag };
                         if now >= since + ahead.len() as i64 * TURN + lag {
                             self.commit(cx)?;
                         } else if now >= since + 500 {
-                            // They may not know yet that someone waits.
-                            for (to, d) in ahead.iter().flat_map(|to| add.iter().map(move |d| (*to, *d))) {
+                            // They may not know yet that someone waits. More and more hear of it, if nothing comes of it.
+                            let few = FIRST + ((now - since) / 1000) as usize;
+                            let add: Vec<Hash> = add.into_iter().filter(|d| self.speaks_for(cx, d)).collect();
+                            for (to, d) in ahead.iter().take(few).flat_map(|to| add.iter().map(move |d| (*to, *d))) {
                                 self.tell_package(cx, to, d);
                             }
                             for d in ahead.into_iter().filter(|d| now - self.peers[d].heard >= 1000).collect::<Vec<_>>()
                             {
-                                self.ask_echo(cx, d);
+                                self.ask_echo(cx.tick, d);
                             }
                         }
                     }
@@ -2572,11 +3198,18 @@ impl Room {
         }
         self.unstick(cx)?;
         self.compare(cx)?;
+        self.make_sure(cx)?;
         self.start_if_nobody_can(cx)?;
         if self.have_due.is_none_or(|t| t <= now) {
             // Every now and then, in case something got lost on the way.
             let first = self.have_due.is_none();
-            self.have_due = Some(now + 30_000);
+            // As long as someone isn't in the same epoch, or hasn't said so, there is something to mend.
+            let mine = self.epoch();
+            let list = self.list();
+            let mut here = self.peers.iter().filter(|(d, _)| list.device(d).is_some());
+            let same = here.all(|(_, p)| p.hello.as_ref().is_some_and(|h| h.line.first() == mine.as_ref()));
+            self.calm = if same && !first { self.calm + 1 } else { 0 };
+            self.have_due = Some(now + (HAVE << self.calm.saturating_sub(1).min(3)));
             if !first {
                 self.have(None)?;
                 let mine = self.epoch();
@@ -2586,6 +3219,12 @@ impl Room {
             }
         }
         Ok(())
+    }
+
+    /// Something happened, so it is told soon again which messages are here.
+    fn stir(&mut self, now: i64) {
+        self.calm = 0;
+        self.have_due = self.have_due.map(|t| t.min(now + HAVE));
     }
 
     /// Whether linked devices are in another part of a split room, and none in the one here.
@@ -2607,6 +3246,12 @@ impl Room {
     pub fn renew(&mut self, cx: Cx) -> Result<()> {
         let may = self.is_in() && self.is_member(cx.me) && !self.has_moved();
         if may { self.awake(|r| r.commit(cx)) } else { Ok(()) }
+    }
+
+    /// Whether this device sees to it that the others hear of a request for the keys. In a big room, only whoever was asked
+    /// does.
+    fn speaks_for(&self, cx: Cx, of: &Hash) -> bool {
+        !self.crowded(cx) || self.peers.get(of).is_none_or(|p| p.packages.contains_key(of))
     }
 
     /// Hands a peer the request of a device for the keys, and again after a while, less often each time.
@@ -2655,12 +3300,30 @@ impl Room {
         for name in &self.line {
             line.push((*name, cx.store.epoch(self.n, name)?.map(|e| e.heads).unwrap_or_default()));
         }
-        for d in add {
-            self.welcomes(cx, d);
-            if let Some(bytes) = &made.welcome {
-                let w = Msg::Welcome { to: d, line: line.clone(), bytes: bytes.clone() };
-                self.hand_on(cx.tick, &w, d, None);
+        // Whoever asked at a door gets it there, and nobody else has to carry it.
+        let doors: HashMap<Hash, Hash> = add.iter().filter_map(|d| Some((*d, self.door_of(cx.tick, d)?))).collect();
+        add.iter().for_each(|d| self.welcomes(cx, *d));
+        if let Some(bytes) = made.welcome {
+            // It is large, and the same for all of them.
+            let welcome = |to| Msg::Welcome { to, line: line.clone(), bytes: bytes.clone() };
+            let mut add = add;
+            add.retain(|d| !self.gives_at_door(d, &welcome(*d)));
+            let (behind, add): (Vec<_>, Vec<_>) = add.into_iter().partition(|d| doors.contains_key(d));
+            let mut by: BTreeMap<Hash, Vec<Hash>> = BTreeMap::new();
+            behind.into_iter().for_each(|d| by.entry(doors[&d]).or_default().push(d));
+            for (door, all) in by {
+                if all.len() > 1 && self.peers.get(&door).is_some_and(|p| p.passes) {
+                    self.send(door, Msg::Pass { to: all, msg: Box::new(welcome(Hash::ZERO)) });
+                } else {
+                    all.into_iter().for_each(|d| self.send(door, welcome(d)));
+                }
             }
+            let (here, far): (Vec<_>, Vec<_>) = add.into_iter().partition(|d| self.peers.contains_key(d));
+            let (many, single): (Vec<_>, Vec<_>) =
+                here.into_iter().partition(|d| self.peers.get(d).is_some_and(|p| p.passes));
+            self.spread(cx.tick, &welcome(Hash::ZERO), &many);
+            single.iter().for_each(|d| self.send(*d, welcome(*d)));
+            self.send_far(cx.tick, &welcome, far);
         }
         Ok(())
     }
@@ -2679,6 +3342,8 @@ impl Room {
         self.apart = None;
         self.noted = false;
         self.due = None;
+        self.without = 0;
+        self.stir(cx.tick);
         for p in self.peers.values_mut() {
             p.behind = None;
         }
@@ -2705,7 +3370,7 @@ impl Room {
         self.flood(cx.tick, &Msg::Notes(vec![s]), None, cx.me.device);
         self.tell_the_other_half(cx);
         // While the keys changed, something may have got lost.
-        self.have_due = Some(cx.tick);
+        (self.have_due, self.calm) = (Some(cx.tick), 0);
         Ok(())
     }
 
@@ -2736,13 +3401,16 @@ impl Room {
             return Ok(());
         }
         if !c.heads.iter().all(|h| self.members.has(h)) {
-            if self.early.len() < 64 {
-                self.early.push((from, c));
+            if self.keep_early(from, c) {
                 self.hello(cx, Some(from));
             }
             return Ok(());
         }
-        let Some(mine) = self.epoch().filter(|_| self.is_in()) else { return Ok(()) };
+        let Some(mine) = self.epoch().filter(|_| self.is_in()) else {
+            // It may go on from where the welcome leads that is on its way.
+            self.keep_early(from, c);
+            return Ok(());
+        };
         if c.from == mine {
             if self.apply(cx, &c)? {
                 self.given.insert(c.to, (from, cx.tick));
@@ -2758,15 +3426,28 @@ impl Room {
         if self.before.as_ref().is_some_and(|b| b.epoch == c.from) {
             return self.race(cx, from, c);
         }
-        if !self.line.contains(&c.from) && self.early.len() < 64 {
+        if !self.line.contains(&c.from) {
             // Perhaps the one before it is still on its way.
-            self.early.push((from, c));
+            self.keep_early(from, c);
         }
         Ok(())
     }
 
+    /// Keeps a commit that came before its turn. Gives back whether it is new.
+    fn keep_early(&mut self, from: Hash, c: Commit) -> bool {
+        if self.early.iter().any(|(_, x)| x.to == c.to) {
+            return false;
+        }
+        if self.early.len() == 64 {
+            self.early.remove(0);
+        }
+        self.early.push((from, c));
+        true
+    }
+
     /// This change of the keys lets a device in.
     fn welcomes(&mut self, cx: Cx, d: Hash) {
+        self.came_from.remove(&d);
         if let Some((p, _)) = self.packages.remove(&d) {
             self.answered.insert(d, p.what.time);
         }
@@ -2787,6 +3468,18 @@ impl Room {
         if let Some(i) = self.early.iter().position(|(_, c)| Some(c.from) == mine) {
             let (from, c) = self.early.swap_remove(i);
             self.on_commit(cx, from, c)?;
+        }
+        self.take_early(cx)
+    }
+
+    /// Reads what came before the keys for it.
+    fn take_early(&mut self, cx: Cx) -> Result<()> {
+        for (from, m, came) in std::mem::take(&mut self.early_live) {
+            match m {
+                Msg::Pass { to, msg } => self.pass_live(cx, from, to, *msg, came)?,
+                Msg::Live { epoch, .. } if !self.line.contains(&epoch) => self.early_live.push((from, m, came)),
+                m => drop(self.take_live(cx, from, &m)?),
+            }
         }
         Ok(())
     }
@@ -2884,6 +3577,18 @@ impl Room {
         if self.apart.is_some_and(|(l, until, _)| l == list && cx.tick < until) {
             return Ok(());
         }
+        // Whoever isn't in the newest epoch either can't let anyone in, and if they are far from it, they won't soon.
+        let after = |d: &Hash| {
+            let theirs = self.peers.get(d).and_then(|p| p.hello.as_ref()).and_then(|h| h.line.first());
+            let lines = self.peers.values().filter_map(|p| p.hello.as_ref()).map(|h| &h.line);
+            lines.filter_map(|l| l.iter().position(|e| Some(e) == theirs)).max().unwrap_or(0)
+        };
+        let big = self.crowded(cx);
+        if big && after(&peer) > 0 {
+            return Ok(());
+        }
+        let far = |n: usize| n * self.commit_size() > self.handed();
+        let in_vain = big && self.wishes.last().is_some_and(|w| far(after(&w.of)));
         self.wishes.retain(|w| cx.tick - w.asked < WISH_LASTS);
         if let Some(w) = self.wishes.last() {
             // An answer can be on its way for long, and every request costs everyone a change of the keys. It may come from
@@ -2891,24 +3596,63 @@ impl Room {
             let lag = self.peers.get(&w.of).map_or(0, |p| p.lag(cx.tick)).max(self.slowest(cx).min(OUT_LAG / 3));
             // Only those who had time to answer and didn't make the next one wait longer.
             let silent = self.wishes.iter().filter(|w| !w.gone).count().saturating_sub(1);
-            let wait = (10_000 << silent.min(4)) + 3 * lag;
+            let wait = if w.door { AT_DOOR } else { (10_000 << silent.min(4)) + 3 * lag };
             // Someone else may do better, so they come first.
-            if !w.gone && cx.tick < w.asked + wait + if w.of == peer { 1000 } else { 0 } {
+            if !w.gone && !in_vain && cx.tick < w.asked + wait + if w.of == peer { 1000 } else { 0 } {
                 if self.peers.get(&peer).is_some_and(|p| p.echo.is_none() && cx.tick - p.heard >= 1000) {
-                    self.ask_echo(cx, peer);
+                    self.ask_echo(cx.tick, peer);
                 }
                 return Ok(());
             }
         }
         // A new package each time, because each is good for one answer only.
-        let ticket = Ticket::new(&cx.me.member)?;
-        let what = Package { room: self.id, device: cx.me.device, time: cx.now, package: ticket.package().to_vec() };
+        let Request { ticket, package } = Request::new(cx.me, self.id, cx.now)?;
         if self.wishes.len() == WISHES {
             self.wishes.remove(0);
         }
-        self.wishes.push(Wish { ticket, asked: cx.tick, of: peer, gone: false });
-        self.send(peer, Msg::Package(Box::new(Signed::new(&cx.me.key, Use::Package, what))));
+        self.wishes.push(Wish { ticket, asked: cx.tick, of: peer, gone: false, door: false });
+        self.send(peer, Msg::Package(Box::new(package)));
         Ok(())
+    }
+
+    /// Someone who was just let in at a door here asks for the keys. Gives whether they can wait for them there.
+    pub fn at_door(&mut self, cx: Cx, device: Hash, p: Signed<Package>) -> bool {
+        // They could have one that somebody else made, and that one would be let in anew.
+        if p.what.device != device {
+            return false;
+        }
+        let done = self.awake(|r| {
+            r.on_package(cx, device, p);
+            let waits = r.packages.contains_key(&device);
+            r.at_door.insert(device, (waits, cx.tick));
+            Ok(waits)
+        });
+        done.unwrap_or_default()
+    }
+
+    /// They don't wait there any more.
+    pub fn left_door(&mut self, device: &Hash) {
+        if let Some((waits, _)) = self.at_door.get_mut(device) {
+            *waits = false;
+        }
+    }
+
+    /// This device has just come in, and asked for the keys at the door.
+    pub fn asked_at_door(&mut self, cx: Cx, r: Request) {
+        if !self.is_in() && r.package.what.room == self.id {
+            self.wishes.push(Wish { ticket: r.ticket, asked: cx.tick, of: Hash::ZERO, gone: false, door: true });
+        }
+    }
+
+    /// What came from the door, if anything did. Without it, the others are asked.
+    pub fn from_door(&mut self, cx: Cx, keys: Option<Keys>) -> Result<()> {
+        self.awake(|r| {
+            if let Some(k) = keys {
+                r.on_welcome(cx, k.line, k.bytes)?;
+            }
+            r.wishes.iter_mut().filter(|w| w.door).for_each(|w| w.gone = true);
+            Ok(())
+        })
     }
 
     fn on_package(&mut self, cx: Cx, from: Hash, p: Signed<Package>) {
@@ -2923,20 +3667,37 @@ impl Room {
             || self.welcomed.get(&w.device).is_some_and(|t| *t >= made)
             || self.answered.get(&w.device) == Some(&w.time);
         let near = cx.tick.abs_diff(made) < 10 * 60 * 1000;
-        if known || !near || w.room != self.id || w.device == cx.me.device || !self.is_in() {
+        // Whoever has the keys asked before that.
+        let has = self.has_these_keys(&w.device);
+        if known || has || !near || w.room != self.id || w.device == cx.me.device || !self.is_in() {
             return;
         }
-        let Some(card) = self.list().device(&w.device) else { return };
+        let Some(card) = self.list().device(&w.device) else {
+            // The first one to bring it is the closest to them.
+            let same = |(_, _, o): &(Hash, i64, Signed<Package>)| (o.what.device, o.what.time) == (w.device, w.time);
+            if !self.early_packages.iter().any(same) && w.package.len() < EARLY_MOST {
+                self.early_packages.retain(|(_, _, o)| o.what.device != w.device);
+                self.early_packages.truncate(EARLY_ASKS - 1);
+                self.early_packages.push((from, cx.tick, p));
+            }
+            return;
+        };
         if p.check(&card.key, Use::Package).is_err() {
             return;
         }
+        // Someone else has let them in with it, and their welcome is on its way.
+        if self.group.as_ref().is_some_and(|g| g.answered(&w.package)) {
+            return;
+        }
         self.packages.insert(w.device, (p.clone(), made));
+        self.came_from.insert(w.device, (from, cx.tick));
+        self.last_asked = cx.tick;
         if let Some(x) = self.peers.get_mut(&from) {
             x.packages.insert(w.device, (w.time, cx.tick, 0));
         }
         self.due.get_or_insert(cx.tick + GATHER);
-        // Only one device was asked, so this goes to everyone who comes first when it is about who makes the commit.
-        for d in self.ahead(cx).unwrap_or_default().into_iter().filter(|d| *d != from) {
+        // Only one device was asked, so this goes to those who come first when it is about who makes the commit.
+        for d in self.ahead(cx).unwrap_or_default().into_iter().take(FIRST).filter(|d| *d != from) {
             self.tell_package(cx, d, w.device);
         }
     }
@@ -3234,6 +3995,41 @@ impl Room {
 
     // ---- step 3: the messages ----
 
+    /// Takes in a message that goes round, and sends it on. Gives back whether it is a real one, also if it was here before.
+    fn take_live(&mut self, cx: Cx, from: Hash, m: &Msg) -> Result<bool> {
+        let Msg::Live { epoch, by, bytes } = m else { return Ok(false) };
+        let opened = Hash::of("warble opened", &[&pack(m)]);
+        if self.seen.contains(&opened) {
+            return Ok(true);
+        }
+        if !self.on_live(cx, from, *epoch, bytes)? {
+            return Ok(false);
+        }
+        self.mark(opened);
+        self.flood(cx.tick, m, Some(from), *by);
+        Ok(true)
+    }
+
+    /// Keeps a message until the keys for it are here.
+    fn keep_early_live(&mut self, now: i64, from: Hash, m: Msg, came: i64) {
+        let size = |m: &Msg| match m {
+            Msg::Live { bytes, .. } => bytes.len(),
+            Msg::Pass { msg, .. } => match &**msg {
+                Msg::Live { bytes, .. } => bytes.len(),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        self.early_live.retain(|(.., came)| now - came < WAITS);
+        // Nobody takes up the room that others need.
+        let all: usize = self.early_live.iter().map(|(_, m, _)| size(m)).sum();
+        let theirs: usize = self.early_live.iter().filter(|(d, ..)| *d == from).map(|(_, m, _)| size(m)).sum();
+        let new = size(&m);
+        if self.early_live.len() < EARLY && all + new <= EARLY_BYTES && theirs + new <= EARLY_BYTES / 4 {
+            self.early_live.push((from, m, came));
+        }
+    }
+
     /// Reads a message for everyone. Gives back whether to pass it on.
     fn on_live(&mut self, cx: Cx, from: Hash, epoch: Hash, bytes: &[u8]) -> Result<bool> {
         let current = Some(epoch) == self.epoch();
@@ -3264,7 +4060,8 @@ impl Room {
                 if fits {
                     let end = self.chains.get(&m.from).and_then(Chain::end);
                     if end == Some(place) {
-                        self.send(from, Msg::Got { device: m.from, place });
+                        let to = if self.peers.contains_key(&m.from) { m.from } else { from };
+                        self.send(to, Msg::Got { device: m.from, place });
                     }
                     self.fill(cx, from, m.from, place)?;
                 }
@@ -3311,7 +4108,7 @@ impl Room {
     fn on_history(&mut self, cx: Cx, from: Hash, h: History) -> Result<()> {
         match h {
             History::Sum(theirs) => {
-                let mine = sum(&self.tops());
+                let mine = self.sum(&self.tops());
                 if theirs == mine {
                     if let Some(end) = self.chains.get(&cx.me.device).and_then(Chain::end) {
                         self.reached(cx, from, end)?;
@@ -3327,13 +4124,13 @@ impl Room {
             }
             History::Which(theirs) => {
                 let tops = self.tops();
-                let mine = sum(&tops);
+                let mine = self.sum(&tops);
                 let what = if mine == theirs { History::Sum(mine) } else { History::Have { tops, holes: vec![] } };
                 self.send_history(from, &what)?;
             }
             History::Have { tops, holes } => {
                 let mut want: Vec<(Hash, u64, u64)> = vec![];
-                let theirs = sum(&tops);
+                let theirs = self.sum(&tops);
                 for (device, place, hash) in tops.into_iter().take(5000) {
                     if place > i64::MAX as u64 - 1 || self.members.device(&device).is_none() {
                         continue;
@@ -3360,8 +4157,12 @@ impl Room {
                         if whole || !self.has_clash(&device) {
                             continue;
                         }
-                        if let Back::Lost(p) = self.follow(cx, device, place, hash)? {
-                            want.push((device, p.saturating_sub(BESIDE), p));
+                        match self.follow(cx, device, place, hash)? {
+                            Back::Lost(p) => want.push((device, p.saturating_sub(BESIDE), p)),
+                            Back::Whole(p) if self.chains.get(&device).is_some_and(|c| c.top == Some(hash)) => {
+                                self.is_whole(cx, device, p)?;
+                            }
+                            _ => {}
                         }
                         continue;
                     } else if cx.store.at_place(self.n, &device, place)?.is_some_and(|(h, _)| h != hash) {
@@ -3375,7 +4176,7 @@ impl Room {
                 if !want.is_empty() {
                     self.want(cx, from, want)?;
                 } else if holes.is_empty() {
-                    let mine = sum(&self.tops());
+                    let mine = self.sum(&self.tops());
                     if let Some(p) = self.peers.get_mut(&from) {
                         p.fine = Some((theirs, mine));
                     }
@@ -3529,6 +4330,17 @@ impl Room {
         l.at.ms < self.real(since).ms || self.had(store, since, l)
     }
 
+    /// Whether a device said something while it wasn't in the room, whether it knew that or not. That counts for nobody, even
+    /// if it is let back in.
+    pub fn was_out(&self, store: &Store, l: &Link) -> bool {
+        let list = self.list();
+        list.last.get(&l.by).is_some_and(|(end, _)| l.place >= *end)
+            && list
+                .owner_of(&l.by)
+                .and_then(|p| list.members.get(p))
+                .is_none_or(|m| self.is_before(store, &m.joined, l))
+    }
+
     /// The first place of a chain that is for someone, if there is any yet, and whether nothing before it can be. The
     /// date of something says when it was said, unless whoever let them in knew better.
     fn first_for(&self, cx: Cx, device: &Hash, since: &Since) -> Result<(Option<u64>, bool)> {
@@ -3641,6 +4453,7 @@ impl Room {
         let end = self.chains.get(&s.device).and_then(Chain::end).unwrap_or(0);
         self.send(from, Msg::Got { device: s.device, place: end });
         // The others may lack it too.
+        self.calm = 0;
         self.have_due = Some(self.have_due.unwrap_or(i64::MAX).min(cx.tick + 300));
         self.fill(cx, from, s.device, top)
     }
@@ -3739,14 +4552,16 @@ impl Room {
                 cx.store.save_chain(self.n, d, c)?;
             }
         }
-        self.have_due = Some(cx.tick);
+        (self.have_due, self.calm) = (Some(cx.tick), 0);
         // What is still on its way was gathered under the old rule.
         for p in self.peers.values_mut() {
             p.asked.clear();
             p.vain.clear();
             p.lacks.clear();
             // Whoever has the same messages may still have more that came before.
-            p.other = Some(ANY);
+            if p.new {
+                p.other = Some(ANY);
+            }
         }
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             self.hello(cx, Some(d));
@@ -3789,16 +4604,22 @@ impl Room {
 
     /// Goes back along a way that a chain went, from its last place until the two meet. All of that was written by the same
     /// person, so it is kept as well, though the chain doesn't go on after a clash, neither here nor there.
-    fn follow(&self, cx: Cx, device: Hash, top: u64, end: Hash) -> Result<Back> {
+    fn follow(&mut self, cx: Cx, device: Hash, top: u64, end: Hash) -> Result<Back> {
+        let (mut place, mut hash) = self.way_back.remove(&end).unwrap_or((top, end));
         let Some(c) = self.chains.get(&device) else { return Ok(Back::Wrong) };
         let last = self.list().last.get(&device).map_or(u64::MAX, |(end, _)| *end);
-        let (mut place, mut hash) = (top, end);
         loop {
             match cx.store.op(self.n, &hash)? {
                 None if place >= last => return Ok(Back::Wrong),
                 // What is before the floor isn't for this device.
                 None if place < c.floor => return Ok(Back::Whole(place + 1)),
-                None => return Ok(Back::Lost(place)),
+                None => {
+                    // The next piece goes on from here.
+                    if hash != end && self.way_back.len() < 100 {
+                        self.way_back.insert(end, (place, hash));
+                    }
+                    return Ok(Back::Lost(place));
+                }
                 Some(o) if o.link.by != device || o.link.place != place => return Ok(Back::Wrong),
                 Some(_) if place == 0 || self.is_shared(cx, &device, place)? => return Ok(Back::Whole(place)),
                 Some(o) => (place, hash) = (place - 1, o.link.prev),
@@ -3843,14 +4664,17 @@ impl Room {
             if new {
                 // One that goes on from another takes its place.
                 let prev = |w: &Way| items.iter().any(|i| i.link.prev == w.top);
-                let mut ways = self.ways.clone();
-                ways.retain(|w| w.device != device || !prev(w));
-                if ways.iter().filter(|w| w.device == device).count() >= WAYS {
+                let was = self.ways.clone();
+                self.ways.retain(|w| w.device != device || !prev(w));
+                if !self.has_room(&device) {
+                    self.ways = was;
                     return Ok(());
                 }
-                ways.push(Way { device, place: end.0, top: end.1, sig: sig.clone(), whole: false });
-                cx.store.room_set(self.n, WAYS_KEPT, &ways)?;
-                self.ways = ways;
+                self.ways.push(Way { device, place: end.0, top: end.1, sig: sig.clone(), whole: false });
+                if let Err(e) = cx.store.room_set(self.n, WAYS_KEPT, &self.ways) {
+                    self.ways = was;
+                    return Err(e.into());
+                }
             }
         }
         let who = self.person_of(&device);
@@ -3888,12 +4712,7 @@ impl Room {
                     done = false;
                     self.ask_beside(cx, from, device, first, p)?;
                 }
-                Back::Whole(from) => {
-                    let c = self.chains.entry(device).or_default();
-                    c.add(from, end);
-                    cx.store.save_chain(self.n, &device, c)?;
-                    self.followed.insert(device, top);
-                }
+                Back::Whole(from) => self.is_whole(cx, device, from)?,
                 Back::Wrong => {}
             }
         }
@@ -3915,9 +4734,30 @@ impl Room {
         if whole {
             cx.store.room_set(self.n, WAYS_KEPT, &self.ways)?;
             // Now others can get it here.
+            self.calm = 0;
             self.have_due = Some(self.have_due.unwrap_or(i64::MAX).min(cx.tick + 300));
         }
         Ok(())
+    }
+
+    /// All of the way that is the chain here has come, from a place on.
+    fn is_whole(&mut self, cx: Cx, device: Hash, from: u64) -> Result<()> {
+        let Some(c) = self.chains.get_mut(&device) else { return Ok(()) };
+        let (Some(end), Some(top)) = (c.end(), c.top) else { return Ok(()) };
+        c.add(from, end);
+        cx.store.save_chain(self.n, &device, c)?;
+        self.followed.insert(device, top);
+        Ok(())
+    }
+
+    /// Makes room for another way of a chain, unless all of them are known to be some.
+    fn has_room(&mut self, device: &Hash) -> bool {
+        let of = |w: &Way| w.device == *device;
+        if self.ways.iter().filter(|w| of(w)).count() >= WAYS {
+            let Some(oldest) = self.ways.iter().position(|w| of(w) && !w.whole) else { return false };
+            self.ways.remove(oldest);
+        }
+        true
     }
 
     /// Asks for what is missing on one of the ways of a chain, unless it should have come just now.
@@ -3931,12 +4771,11 @@ impl Room {
     /// Remembers where a chain ended before something further up came. What comes in between may show that it went two ways.
     fn note_end(&mut self, cx: Cx, device: Hash, next: u64) -> Result<()> {
         let Some(c) = self.chains.get(&device) else { return Ok(()) };
-        let (Some(place), Some(top), Some(sig)) = (c.end(), c.top, &c.sig) else { return Ok(()) };
-        let all = self.ways.iter().filter(|w| w.device == device).count();
-        if next <= place + 1 || all >= WAYS || self.ways.iter().any(|w| w.top == top) {
+        let (Some(place), Some(top), Some(sig)) = (c.end(), c.top, c.sig.clone()) else { return Ok(()) };
+        if next <= place + 1 || self.ways.iter().any(|w| w.top == top) || !self.has_room(&device) {
             return Ok(());
         }
-        self.ways.push(Way { device, place, top, sig: sig.clone(), whole: false });
+        self.ways.push(Way { device, place, top, sig, whole: false });
         Ok(cx.store.room_set(self.n, WAYS_KEPT, &self.ways)?)
     }
 
@@ -4070,6 +4909,7 @@ impl Room {
         seen: bool,
         reached: bool,
     ) -> Result<()> {
+        self.stir(cx.tick);
         let l = &item.link;
         self.store_item(cx, item, shows, seen, reached)?;
         self.note_end(cx, l.by, l.place)?;

@@ -266,6 +266,46 @@ fn nobody_joins_the_old_room_by_mistake() {
     assert_eq!(s.app.chat(&s.app.cur).unwrap().draft, "");
 }
 
+/// An invite that nobody answers for half a minute says what may be the matter. It doesn't while the room is on its way, or
+/// when someone did answer.
+#[test]
+fn an_invite_without_an_answer_says_so() {
+    use crate::app::Waiting;
+    let mut s = screen("waitmem", SIZE, false).unwrap();
+    let told = |s: &super::Screen| {
+        let hint =
+            "Nobody has answered yet. You can close this and get in once someone is online, or ask for a new link.";
+        s.stage.find(hint).is_some()
+    };
+    let now = s.app.now;
+    s.app.waiting.as_mut().unwrap().late = now + Waiting::PATIENCE;
+    s.show();
+    assert!(!told(&s), "it was only just asked");
+    for (at, got, strange, says) in
+        [(1.0, None, false, false), (0.0, None, false, true), (0.0, Some(40), false, false), (0.0, None, true, false)]
+    {
+        let w = s.app.waiting.as_mut().unwrap();
+        (w.late, w.got, w.strange) = (s.app.now + at, got, strange);
+        s.show();
+        assert_eq!(told(&s), says, "{at} s left, got {got:?}, strange {strange}");
+    }
+}
+
+/// An invite to a room that is here already opens the room, and looks for the others with it.
+#[test]
+fn an_invite_to_a_room_you_are_in() {
+    use crate::dialog::Door;
+    let mut s = screen("main", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let id = s.app.rooms.iter().find(|(i, r)| r.out.is_none() && *i != s.app.cur).unwrap().0.clone();
+    let door = Door { link: "the link".into(), id: id.to_string(), ..Door::default() };
+    s.app.at_door(&mut warble_ui::Cx::default(), door);
+    assert!(s.app.cur == id && s.app.dlg.is_none());
+    assert!(sent.borrow().iter().any(|c| matches!(c, crate::cmd::Cmd::LookIn(l) if l == "the link")));
+}
+
 /// On Wayland the desktop has the last word about the shortcuts, and says so.
 #[test]
 fn a_desktop_that_gives_out_shortcuts() {

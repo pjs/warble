@@ -12,7 +12,7 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 
-use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
     BasicCredential, Capabilities, Ciphersuite, CredentialType, CredentialWithKey, Extension, ExtensionType,
     Extensions, GroupContext, GroupId, KeyPackage, KeyPackageIn, LeafNodeIndex, LeafNodeLifetimePolicy,
@@ -461,6 +461,13 @@ impl Group {
     /// Everyone in the group, each with its place.
     pub fn members(&self) -> &[(u32, Hash)] {
         self.members.get_or_init(|| self.group.members().filter_map(|m| Some((m.index.u32(), device(&m)?))).collect())
+    }
+
+    /// Whether someone was let in with exactly this package and hasn't changed their keys since.
+    pub fn answered(&self, package: &[u8]) -> bool {
+        let Ok(p) = read_package(package) else { return false };
+        let Ok(key) = p.leaf_node().encryption_key().tls_serialize_detached() else { return false };
+        self.group.members().any(|m| key.ends_with(&m.encryption_key))
     }
 
     /// This device's own place.

@@ -103,6 +103,8 @@ impl App {
             let id = id.clone();
             self.shut();
             self.send(Cmd::HoldInvite(None));
+            // Both sides may have a new address by now. Then the invite is the only way to find each other.
+            self.send(Cmd::LookIn(door.link));
             return self.go(&id);
         }
         // After signing in with nothing but the recovery code, nobody knows yet what you are called.

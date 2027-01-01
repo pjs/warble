@@ -1181,6 +1181,14 @@ impl Members {
         self.pieces(heads, usize::MAX).pop().unwrap_or_default()
     }
 
+    /// What a device that isn't in the room any more still lacks of what it may have, if it knows everything up to `heads`.
+    pub fn missing_outside(&self, device: &Hash, heads: &[Hash]) -> Vec<SignedChange> {
+        let Reach::Until(set) = self.reach(device) else { return vec![] };
+        let mut all = self.missing(heads);
+        all.retain(|c| set.contains(&c.id()));
+        all
+    }
+
     /// Which changes a device may have. Whoever isn't in the room any more, or not after all, gets those that say so, and
     /// doesn't hear who came and went later.
     pub fn reach(&self, device: &Hash) -> Reach {
@@ -1911,6 +1919,13 @@ impl Members {
                 last.iter().find(|x| x.device == *d).map_or(if by == *who { u64::MAX } else { 0 }, |x| x.place + 1);
             l.last.insert(*d, (place, at));
             l.ends.insert(*d, *change);
+        }
+        // Everything from a key that they gave up for a new one counted until now.
+        for x in last.iter().filter(|x| !m.devices.contains_key(&x.device) && self.person_of(&x.device) == Some(*who)) {
+            if let Some(end) = l.last.get_mut(&x.device).filter(|(place, _)| *place > x.place + 1) {
+                *end = (x.place + 1, at);
+                l.ends.insert(x.device, *change);
+            }
         }
         // Whoever is removed also knows the keys behind the links they made.
         l.invites.values_mut().filter(|i| i.by == *who).for_each(|i| i.off = Some(*change));

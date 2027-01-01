@@ -4,8 +4,8 @@
 mod common;
 
 use common::{Pc, link};
-use warble_core::api::{Attach, Linking, Notice, Opens, Pick, Safe, Showing};
-use warble_core::{Cmd, Event, Fail};
+use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing, Wait};
+use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_net::pretend::set_cut;
 use warble_sync::log::{FileKind, Moment, What};
@@ -1466,6 +1466,212 @@ fn a_new_address_while_a_friend_is_away() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     let mut alice = alice.again();
     alice.until("she sees him", |p| p.people.get(&bob.id()).is_some_and(|b| b.online));
+}
+
+/// Two friends both change the address of their device while the other one is away, so neither knows where the other is.
+/// Any new invite brings them together again, whether the one who opens it left the room in between or not.
+#[test]
+fn both_have_a_new_address() {
+    common::log();
+    for leaves in [false, true] {
+        let (mut tess, mut tom) = (Pc::person("Tess"), Pc::person("Tom"));
+        let (hers, his) = (tess.id(), tom.id());
+        let room = tess.make_room("Lounge");
+        tom.join(&tess.invite(room, true));
+        tom.until("he sees her", |p| p.people.get(&hers).is_some_and(|a| a.online));
+        let (tom_is, his_dir) = tom.off();
+        tess.send(Cmd::NewAddress);
+        let (tess_is, her_dir) = tess.again().off();
+        let mut tom = Pc::at(&tom_is, his_dir);
+        tom.until("he has the room", |p| p.rooms.contains_key(&room));
+        tom.send(Cmd::NewAddress);
+        let mut tom = tom.again();
+        tom.until("he has the room", |p| p.rooms.contains_key(&room));
+        if leaves {
+            tom.send(Cmd::LeaveRoom { room, delete: false });
+            tom.until("he is out", |p| p.rooms[&room].out.is_some());
+        }
+        let mut tess = Pc::at(&tess_is, her_dir);
+        tess.until("she has the room", |p| p.rooms.contains_key(&room));
+        let link = tess.invite(room, true);
+        tom.send(Cmd::Join { link, name: None });
+        tom.hear("he is in", |e| matches!(e, Event::Joining(warble_core::api::Joining::In(_))).then_some(()));
+        tom.until("he sees her", |p| {
+            p.rooms.get(&room).is_some_and(|r| r.out.is_none()) && p.people.get(&hers).is_some_and(|a| a.online)
+        });
+        tess.until("she sees him", |p| p.people.get(&his).is_some_and(|a| a.online));
+        tess.say(room, "there you are");
+        tom.reads(room, "there you are");
+        tom.say(room, "found you");
+        tess.reads(room, "found you");
+    }
+}
+
+/// The same without an invite: every few minutes the two meet where only they can, until one has found the other.
+#[test]
+fn both_have_a_new_address_and_no_invite() {
+    common::log();
+    warble_net::pretend::meet_soon();
+    let (mut tess, mut tom) = (Pc::person("Tess"), Pc::person("Tom"));
+    let (hers, his) = (tess.id(), tom.id());
+    let room = tess.make_room("Lounge");
+    tom.join(&tess.invite(room, true));
+    tom.until("he sees her", |p| p.people.get(&hers).is_some_and(|a| a.online));
+    let (tom_is, his_dir) = tom.off();
+    // He only knows the first of hers.
+    for _ in 0..2 {
+        tess.send(Cmd::NewAddress);
+        tess = tess.again();
+    }
+    let (tess_is, her_dir) = tess.off();
+    let mut tom = Pc::at(&tom_is, his_dir);
+    tom.until("he has the room", |p| p.rooms.contains_key(&room));
+    tom.send(Cmd::NewAddress);
+    let mut tom = tom.again();
+    let mut tess = Pc::at(&tess_is, her_dir);
+    tom.until("he sees her again", |p| p.people.get(&hers).is_some_and(|a| a.online));
+    tess.until("she sees him again", |p| p.people.get(&his).is_some_and(|a| a.online));
+    tess.say(room, "there you are");
+    tom.reads(room, "there you are");
+    // From now on they know the new ones, and call each other as usual.
+    let (mut tess, mut tom) = (tess.again(), tom.again());
+    tom.until("he sees her once more", |p| p.people.get(&hers).is_some_and(|a| a.online));
+    tess.until("she sees him once more", |p| p.people.get(&his).is_some_and(|a| a.online));
+    tom.say(room, "found you");
+    tess.reads(room, "found you");
+}
+
+/// He opens an invite to a room that he is in while nobody else is there, and leaves before anyone answers. What looks for
+/// the others then must not ask to let him in again.
+#[test]
+fn whoever_leaves_stays_out_while_it_looks() {
+    common::log();
+    let (mut tess, mut tom) = (Pc::person("Tess"), Pc::person("Tom"));
+    let hers = tess.id();
+    let room = tess.make_room("Lounge");
+    tom.join(&tess.invite(room, true));
+    tom.until("he sees her", |p| p.people.get(&hers).is_some_and(|a| a.online));
+    // By now one of the doors in her invites is his.
+    let link = tess.invite(room, true);
+    let (tess_is, her_dir) = tess.off();
+    tom.until("she is gone", |p| p.people.get(&hers).is_some_and(|a| !a.online));
+    tom.send(Cmd::LookIn(link));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    tom.send(Cmd::LeaveRoom { room, delete: false });
+    tom.until("he is out", |p| p.rooms[&room].out.is_some());
+    let mut tess = Pc::at(&tess_is, her_dir);
+    tess.until("she has the room", |p| p.rooms.contains_key(&room));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < end {
+        tom.see();
+        assert!(tom.rooms[&room].out.is_some(), "he is back in");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// He was removed while he was away, and both have a new address. At the door he hears of it, and waits to be let in.
+#[test]
+fn whoever_was_removed_hears_it_at_the_door() {
+    common::log();
+    let (mut tess, mut tom) = (Pc::person("Tess"), Pc::person("Tom"));
+    let (hers, his) = (tess.id(), tom.id());
+    let room = tess.make_room("Lounge");
+    tom.join(&tess.invite(room, true));
+    tom.until("he sees her", |p| p.people.get(&hers).is_some_and(|a| a.online));
+    let (tom_is, his_dir) = tom.off();
+    tess.send(Cmd::Remove { room, who: vec![his], since: None });
+    tess.until("he is out", |p| p.rooms[&room].members.len() == 1);
+    tess.send(Cmd::NewAddress);
+    let (tess_is, her_dir) = tess.again().off();
+    let mut tom = Pc::at(&tom_is, his_dir);
+    tom.until("he has the room", |p| p.rooms.contains_key(&room));
+    tom.send(Cmd::NewAddress);
+    let mut tom = tom.again();
+    tom.until("he has the room", |p| p.rooms.get(&room).is_some_and(|r| r.out.is_none()));
+    let mut tess = Pc::at(&tess_is, her_dir);
+    tess.until("she has the room", |p| p.rooms.contains_key(&room));
+    tom.send(Cmd::LookIn(tess.invite(room, true)));
+    tom.hear("he waits", |e| matches!(e, Event::Joining(warble_core::api::Joining::Waiting { .. })).then_some(()));
+    tom.until("he knows that he was removed", |p| p.rooms[&room].out == Some(hers));
+    tess.until("she hears that he wants to come back", |p| p.rooms[&room].waiting.iter().any(|w| w.0 == his));
+    tess.send(Cmd::LetIn { room, who: his, yes: true });
+    tom.hear("he is in", |e| matches!(e, Event::Joining(warble_core::api::Joining::In(_))).then_some(()));
+    tess.say(room, "welcome back");
+    tom.reads(room, "welcome back");
+}
+
+/// What he wrote while he was alone hasn't reached anyone when he leaves, or hears that he was removed. Once he is back, he
+/// still has it, and it doesn't look as if anyone had got it.
+#[test]
+fn what_nobody_got_is_still_there_after_coming_back() {
+    common::log();
+    for (leaves, moved) in [(true, false), (true, true), (false, false)] {
+        let (mut tess, mut tom) = (Pc::person("Tess"), Pc::person("Tom"));
+        let (hers, his) = (tess.id(), tom.id());
+        let room = tess.make_room("Lounge");
+        tom.join(&tess.invite(room, true));
+        tom.until("he sees her", |p| p.people.get(&hers).is_some_and(|a| a.online));
+        tom.say(room, "she gets this");
+        tess.reads(room, "she gets this");
+        let (tom_is, his_dir) = tom.off();
+        let link = tess.invite(room, true);
+        if !leaves {
+            tess.send(Cmd::Remove { room, who: vec![his], since: None });
+            tess.until("he is out", |p| p.rooms[&room].members.len() == 1);
+        }
+        if moved {
+            tess.send(Cmd::NewAddress);
+            tess = tess.again();
+        }
+        let (tess_is, her_dir) = tess.off();
+        let mut tom = Pc::at(&tom_is, his_dir);
+        tom.until("he has the room", |p| p.rooms.contains_key(&room));
+        if moved {
+            tom.send(Cmd::NewAddress);
+            tom = tom.again();
+            tom.until("he has the room", |p| p.rooms.contains_key(&room));
+        }
+        tom.say(room, "one");
+        tom.say(room, "two");
+        for t in ["one", "two"] {
+            tom.reads(room, t);
+        }
+        if leaves {
+            tom.send(Cmd::LeaveRoom { room, delete: false });
+            tom.until("he is out", |p| p.rooms[&room].out.is_some());
+        }
+        let mut tess = Pc::at(&tess_is, her_dir);
+        tess.until("she has the room", |p| p.rooms.contains_key(&room));
+        if leaves {
+            tom.join(&if moved { tess.invite(room, true) } else { link });
+        } else {
+            tom.until("he is out", |p| p.rooms[&room].out.is_some());
+            tom.send(Cmd::Join { link: tess.invite(room, true), name: None });
+            tess.until("he waits", |p| p.rooms[&room].waiting.iter().any(|w| w.0 == his));
+            tess.send(Cmd::LetIn { room, who: his, yes: true });
+        }
+        tom.until("he is back", |p| p.rooms.get(&room).is_some_and(|r| r.out.is_none()));
+        tess.say(room, "welcome back");
+        tom.reads(room, "welcome back");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        tom.see();
+        tess.see();
+        for restarted in [false, true] {
+            if restarted {
+                tom = tom.again();
+                tom.reads(room, "welcome back");
+            }
+            let at = |p: &Pc, t: &str| p.msg(room, t).map(|m| m.wait);
+            assert_eq!(at(&tom, "she gets this"), Some(None));
+            for t in ["one", "two"] {
+                // She gets what he said before he left, and nothing that he said after she had removed him.
+                // Both share the line that says so.
+                let lost = !leaves && t == "two";
+                assert_eq!(at(&tom, t), Some(lost.then_some(Wait::Never)), "{t}, {leaves} {moved}");
+                assert_eq!(at(&tess, t), leaves.then_some(None), "{t}, {leaves} {moved}");
+            }
+        }
+    }
 }
 
 /// Someone who is blocked and shares no room sees this person offline, all the time.

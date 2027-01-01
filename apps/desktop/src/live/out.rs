@@ -266,6 +266,10 @@ impl Live {
                 self.join = Some(Join { link: link.clone(), nick, info });
                 self.send(Do::Join { link, name: there });
             }
+            Cmd::LookIn(link) => {
+                self.join = None;
+                self.send(Do::LookIn(link));
+            }
             Cmd::StopJoining => {
                 self.join = None;
                 a.waiting = None;
