@@ -6,7 +6,7 @@ mod common;
 use common::Pc;
 use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, RoomSet, Safe, Tell};
 use warble_core::links::RoomLink;
-use warble_core::{Cmd, Event};
+use warble_core::{Cmd, Config, Event};
 use warble_crypto::Hash;
 use warble_net::pretend::set_delay;
 use warble_sync::log::{FileKind, What};
@@ -231,6 +231,124 @@ fn a_file_that_cannot_be_saved() {
     bob.hear("it works again", |e| matches!(e, Event::CantSave(false)).then_some(()));
     bob.until("it is here", |p| matches!(p.msg(room, "for you"), Some(m) if m.files[0].1 == Have::Here));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file never takes the space that the messages need. It waits, and comes by itself once there is enough.
+#[test]
+fn a_file_that_does_not_fit() {
+    let (alice, bob, room) = two(true);
+    let (name, home) = bob.off();
+    let full = Config { spare: u64::MAX, ..common::config(home, &name) };
+    let mut bob = Pc::with(&name, full);
+    bob.until("they see each other", |p| p.people.get(&alice.id()).is_some_and(|a| a.online));
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("film.bin"), vec![1; 3_000_000]).unwrap();
+    let a = Attach { path: dir.join("film.bin"), name: "film.bin".into(), kind: FileKind::Other };
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    bob.reads(room, "for you");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    alice.say(room, "and some words");
+    bob.reads(room, "and some words");
+    let have = |p: &Pc| p.msg(room, "for you").map(|m| m.files[0].1);
+    assert_eq!(have(&bob), Some(Have::There));
+    assert_eq!(size(&bob.dir.join("files")), 0);
+    let file = bob.msg(room, "for you").unwrap().files[0].0.id;
+    bob.send(Cmd::GetFile { chat: room, file });
+    bob.hear("why not", |e| matches!(e, Event::Refused(w) if w.contains("enough free space")).then_some(()));
+    let mut bob = bob.again();
+    bob.until("it is here", |p| have(p) == Some(Have::Here));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Programs that clean up take files, and disks damage them. Whoever wants one then gets it again from the others.
+#[test]
+fn a_file_that_is_gone_from_the_disk() {
+    let (alice, mut bob, room) = two(true);
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+    let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    let have = |p: &Pc| p.msg(room, "for you").map(|m| m.files[0].1);
+    bob.until("it is here", |p| have(p) == Some(Have::Here));
+    let f = bob.msg(room, "for you").unwrap().files[0].0.clone();
+    let here = |p: &Pc| std::fs::read_dir(p.dir.join("files")).unwrap().next().unwrap().unwrap().path();
+    for (n, harm) in ["gone", "damaged"].into_iter().enumerate() {
+        match harm {
+            "gone" => std::fs::remove_file(here(&bob)).unwrap(),
+            _ => std::fs::write(here(&bob), "something else").unwrap(),
+        }
+        let to = dir.join(format!("got {n}.txt"));
+        bob.send(Cmd::SaveFile { chat: room, file: f.id, to: to.clone() });
+        bob.hear("it is saved", |e| matches!(e, Event::File { saved: Some(_), .. }).then_some(()));
+        assert_eq!(std::fs::read(to).unwrap(), b"notes", "{harm}");
+    }
+    // It is noticed at the start as well.
+    std::fs::remove_file(here(&bob)).unwrap();
+    let mut bob = bob.again();
+    bob.until("she still has it", |p| have(p) == Some(Have::There));
+    bob.send(Cmd::GetFile { chat: room, file: f.id });
+    bob.until("it is here", |p| have(p) == Some(Have::Here));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What was being encrypted when the program was ended doesn't stay on the disk for good.
+#[test]
+fn half_a_copy_of_a_file_goes_away() {
+    let bob = Pc::person("Bob");
+    let (name, home) = bob.off();
+    let half = home.join("files").join("0123456789abcdef.new");
+    std::fs::write(&half, "half of something").unwrap();
+    let bob = Pc::at(&name, home);
+    assert!(!half.exists());
+    drop(bob);
+}
+
+/// A power cut can leave an empty database behind. Nobody signed out, so the files stay for when a copy of it comes back.
+#[test]
+fn an_empty_database_costs_no_files() {
+    let (name, home) = Pc::person("Bob").off();
+    let (db, whole) = (home.join("warble.db"), home.join("whole.db"));
+    let file = home.join("files").join("ab".repeat(32));
+    std::fs::write(&file, "a file").unwrap();
+    std::fs::rename(&db, &whole).unwrap();
+    std::fs::write(&db, "").unwrap();
+    let mut bob = Pc::at(&name, home);
+    bob.until("nobody is here", |p| p.fresh);
+    let mut bob = bob.again();
+    bob.until("nobody is here", |p| p.fresh);
+    assert!(file.exists());
+}
+
+/// Someone moves the data away while Warble runs. Everything would go to a file that is gone with the next start.
+#[cfg(unix)]
+#[test]
+fn a_data_folder_that_goes_away() {
+    let mut bob = Pc::person("Bob");
+    let room = bob.make_room("Lounge");
+    // It looks once a minute, and right after this is set.
+    let look = || Cmd::Space { most: None, daily: 1, each: 1 };
+    bob.send(look());
+    bob.say(room, "all is well");
+    bob.reads(room, "all is well");
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::CantSave(_))));
+    let aside = common::folder("aside");
+    for replaced in [false, true] {
+        std::fs::rename(&bob.dir, &aside).unwrap();
+        if replaced {
+            common::copy(&aside, &bob.dir);
+        }
+        bob.send(look());
+        bob.hear("nothing can be saved", |e| matches!(e, Event::CantSave(true)).then_some(()));
+        // Nor does it say that it works again, although writing to the file does.
+        std::thread::sleep(std::time::Duration::from_secs(11));
+        bob.see();
+        assert!(!bob.rest.iter().any(|e| matches!(e, Event::CantSave(_))));
+        let _ = std::fs::remove_dir_all(&bob.dir);
+        std::fs::rename(&aside, &bob.dir).unwrap();
+        bob.hear("it works again", |e| matches!(e, Event::CantSave(false)).then_some(()));
+    }
 }
 
 /// How many bytes a folder takes.

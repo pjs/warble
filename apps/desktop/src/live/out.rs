@@ -920,7 +920,7 @@ fn picked_backup(a: &mut App, c: Chosen) {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or_else(String::new, |d| when::short(d.as_millis() as i64));
+        .map_or_else(String::new, |d| when::date(d.as_millis() as i64, when::now()));
     let Some(locked) = warble_core::asks_for_passphrase(&path) else {
         a.fault(t!("That file is no Warble backup"));
         return;
