@@ -2089,3 +2089,17 @@ fn names_come_out_from_behind_the_card() {
     let (list, card) = (rect(&s, ".sb-list"), rect(&s, ".sb-bot >> .note"));
     assert!(list.bottom() > card.y, "the end of {list:?} is not behind {card:?}");
 }
+
+/// A file goes to the chat that is open. One that is let go on the list of rooms was meant for another one.
+#[test]
+fn the_list_of_rooms_takes_no_files() {
+    for name in ["main", "rail"] {
+        let s = screen(name, SIZE, false).unwrap();
+        let takes = |what: &str| {
+            let r = s.stage.ui.tree.nodes[s.stage.find(what).unwrap()].rect;
+            s.stage.ui.takes_files(warble_ui::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0))
+        };
+        assert!(!takes(".side"), "{name}");
+        assert!(takes("[id=composer]"), "{name}");
+    }
+}

@@ -916,6 +916,19 @@ impl<S> Ui<S> {
         self.at_in(0, p, Rect::new(0.0, 0.0, self.size.0, self.size.1))
     }
 
+    /// Whether files can be let go here. Parts of a window that have nothing to do with them say so with `data-no-files`.
+    pub fn takes_files(&self, p: Point) -> bool {
+        let mut at = self.at(p).map_or(NONE, |i| i as u32);
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            if n.attr("data-no-files").is_some() {
+                return false;
+            }
+            at = n.parent;
+        }
+        true
+    }
+
     fn at_in(&self, i: usize, p: Point, clip: Rect) -> Option<usize> {
         let n = &self.tree.nodes[i];
         if n.text.is_some() || !n.seen && n.style.display == crate::style::Display::None {

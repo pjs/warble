@@ -321,6 +321,8 @@ struct Pane<P> {
     holes: bool,
     files: Vec<PathBuf>,
     dropped: Vec<PathBuf>,
+    /// Where they were let go, if the system says so.
+    drop_at: Option<Point>,
     cursor: Cursor,
     focused: bool,
     covered: bool,
@@ -898,6 +900,41 @@ fn mouse_at(w: &Window) -> Option<PhysicalPosition<f64>> {
     }
 }
 
+/// Where the mouse is right now, in the pixels of the window. While something is dragged, no event says so.
+#[cfg(windows)]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    let RawWindowHandle::Win32(h) = w.window_handle().ok()?.as_raw() else { return None };
+    let (x, y) = on_screen(false)?;
+    let mut p = POINT { x, y };
+    // SAFETY: the window is open, and the point is only written to.
+    let known = unsafe { ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p) }.as_bool();
+    known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
+}
+
+#[cfg(target_os = "macos")]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    let n = mac(w)?;
+    let (at, high) = (n.mouseLocationOutsideOfEventStream(), n.contentView()?.frame().size.height);
+    // A Mac counts from the bottom.
+    Some(LogicalPosition::new(at.x, high - at.y).to_physical(w.scale_factor()))
+}
+
+/// Wayland doesn't say it, but there nothing is dropped either.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let id = match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok()?,
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        _ => return None,
+    };
+    let (x, _) = x11rb::connect(None).ok()?;
+    let p = x.query_pointer(id).ok()?.reply().ok().filter(|p| p.same_screen)?;
+    Some(PhysicalPosition::new(f64::from(p.win_x), f64::from(p.win_y)))
+}
+
 /// Where on the screens the mouse is, or where it was when it did what Windows is just telling of.
 #[cfg(windows)]
 fn on_screen(then: bool) -> Option<(i32, i32)> {
@@ -1451,6 +1488,7 @@ impl<P: Program> Runner<P> {
             holes: false,
             files: Vec::new(),
             dropped: Vec::new(),
+            drop_at: None,
             cursor: Cursor::Default,
             focused: false,
             covered: false,
@@ -2365,6 +2403,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::DroppedFile(f) => {
                 // They come one by one, and belong together in the order they come in.
                 p.files.clear();
+                if p.dropped.is_empty() {
+                    p.drop_at =
+                        mouse_now(&p.window).map(|at| at.to_logical::<f32>(scale)).map(|at| Point::new(at.x, at.y));
+                }
                 p.dropped.push(f);
             }
             _ => {}
@@ -2382,7 +2424,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         let now = self.now();
         for (name, p) in &mut self.panes {
             if !p.dropped.is_empty() {
-                self.program.files_dropped(name, std::mem::take(&mut p.dropped));
+                let files = std::mem::take(&mut p.dropped);
+                if p.drop_at.take().is_none_or(|at| p.ui.takes_files(at)) {
+                    self.program.files_dropped(name, files);
+                } else {
+                    self.program.files_over(name, &[]);
+                }
                 p.ui.stale = true;
                 p.draw_soon();
             }
