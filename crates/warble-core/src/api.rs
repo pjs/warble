@@ -828,6 +828,8 @@ pub enum Event {
     Told(Told),
     /// These messages were deleted, so nothing may go on showing what they said.
     Untold(Vec<Hash>),
+    /// These messages were read on another device, so nobody has to be called to them here.
+    ReadElsewhere(Vec<Hash>),
     /// A message says something else now.
     Retold {
         msg: Hash,

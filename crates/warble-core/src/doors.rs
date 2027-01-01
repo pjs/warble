@@ -1783,6 +1783,16 @@ impl Node {
         self.refresh_doors();
     }
 
+    /// The same for the code with this key. Whoever used an older one may only now turn out to be gone, and that is nothing
+    /// to the one that is shown by then. Says whether it was still the one.
+    fn stop_code(&mut self, key: &[u8; 32]) -> bool {
+        let same = self.doors.code.as_ref().is_some_and(|c| c.secret.key() == *key);
+        if same {
+            self.stop_linking();
+        }
+        same
+    }
+
     /// Someone used the code. It works for only one of them.
     fn use_code(&mut self) -> Res<([u8; 32], Option<String>)> {
         let c = self.doors.code.as_mut().ok_or("there is no code")?;
@@ -1796,9 +1806,10 @@ impl Node {
         Ok((c.secret.key(), c.bot.as_ref().map(|b| b.0.clone())))
     }
 
-    fn wait_digits(&mut self) -> Res<oneshot::Receiver<String>> {
+    fn wait_digits(&mut self, key: &[u8; 32]) -> Res<oneshot::Receiver<String>> {
         let (to, from) = oneshot::channel();
-        self.doors.code.as_mut().ok_or("there is no code")?.digits = Some(to);
+        let code = self.doors.code.as_mut().filter(|c| c.secret.key() == *key);
+        code.ok_or("there is no such code any more")?.digits = Some(to);
         self.tell(Event::Linking(Linking::Digits));
         Ok(from)
     }
@@ -1810,14 +1821,14 @@ impl Node {
         Ok(Bundle { secrets, person, copy, own: self.welcome(&self.account.own) })
     }
 
-    fn device_came(&mut self, card: Signed<DeviceCard>, here: Here, name: &str) -> Res {
+    fn device_came(&mut self, card: Signed<DeviceCard>, here: Here, name: &str, code: &[u8; 32]) -> Res {
         if !check_device(&self.me.person, &card) {
             return Err("it doesn't check out".into());
         }
         let d = card.what.id();
         let own = self.account.own;
         self.act(&own, Act::Device(Box::new(card)))?;
-        self.doors.code = None;
+        self.stop_code(code);
         self.dirty.doors = true;
         self.refresh_now();
         self.net.hint(&d, here);
@@ -1998,8 +2009,8 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
             Err(_) => Some(Tell::Left),
         };
         // The door goes only now, because this talk is behind it.
-        jobs.run(|n| {
-            n.stop_linking();
+        jobs.run(move |n| {
+            n.stop_code(&secret);
             n.dirty.doors = true;
             if let Some(t) = end {
                 n.tell(Event::Bots(t));
@@ -2022,8 +2033,9 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
         // The door goes only now, because this talk is behind it.
         t.end().await;
         jobs.run(move |n| {
-            n.stop_linking();
-            n.tell(Event::Linking(if wrong { Linking::Wrong } else { Linking::Failed }));
+            if n.stop_code(&secret) {
+                n.tell(Event::Linking(if wrong { Linking::Wrong } else { Linking::Failed }));
+            }
         });
         return Err("the digits were wrong".into());
     }
@@ -2031,7 +2043,7 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
     t.say(&seal::seal(&key, b"warble link", &pack(&b))).await?;
     let c = t.hear(SMALL, TURN).await?;
     let (card, here, name): (Signed<DeviceCard>, Here, String) = unpack_open(&seal::open(&key, b"warble card", &c)?)?;
-    jobs.ask(move |n| n.device_came(card, here, &name)).await??;
+    jobs.ask(move |n| n.device_came(card, here, &name, &secret)).await??;
     t.end().await;
     Ok(())
 }

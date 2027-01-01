@@ -840,9 +840,24 @@ impl Store {
         self.ops("WHERE room = ? AND kind = ? ORDER BY ms, tick, hash", params![room, kind as i64])
     }
 
-    /// The operations that have come since a row, for a program that follows along.
+    /// Something newer says what these notes said, so they needn't be read any more to know how things are. They stay, for
+    /// devices that don't have them yet.
+    pub fn outdate(&self, room: i64, notes: &[Hash]) -> Result<()> {
+        self.together(|| {
+            let mut q = self.db.prepare_cached("UPDATE op SET kind = ? WHERE room = ? AND hash = ? AND kind = ?")?;
+            for h in notes {
+                q.execute(params![OpKind::Other as i64, room, &h.0[..], OpKind::Keep as i64])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The messages of a room that nobody here has seen yet, oldest first.
     pub fn unseen(&self, room: i64, now: i64) -> Result<Vec<Op>> {
-        self.ops("WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ? ORDER BY ms, tick, hash", params![room, now])
+        self.ops(
+            "INDEXED BY op_unseen WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ? ORDER BY ms, tick, hash",
+            params![room, now],
+        )
     }
 
     /// When the next message that has to wait may show.
@@ -901,18 +916,34 @@ impl Store {
         Ok(())
     }
 
-    /// Marks everything up to a moment as seen.
-    pub fn set_seen_until(&self, room: i64, at: Moment) -> Result<usize> {
+    /// Marks all messages that show by now as seen.
+    pub fn set_all_seen(&self, room: i64, now: i64) -> Result<usize> {
         let mut q = self.db.prepare_cached(
-            "UPDATE op SET seen = 1 WHERE room = ?1 AND kind = 1 AND seen = 0 AND ms <= ?2 AND (ms < ?2 OR tick <= ?3)",
+            "UPDATE op INDEXED BY op_unseen SET seen = 1 WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ?",
         )?;
-        Ok(q.execute(params![room, at.ms, at.tick])?)
+        Ok(q.execute(params![room, now])?)
+    }
+
+    /// The messages nobody has seen here, also those that don't show yet.
+    pub fn all_unseen(&self, room: i64) -> Result<Vec<Op>> {
+        self.ops("INDEXED BY op_unseen WHERE room = ? AND kind = 1 AND seen = 0", params![room])
+    }
+
+    /// For each device whose messages have to wait until they show, the place of the first one.
+    pub fn first_waiting(&self, room: i64, now: i64) -> Result<HashMap<Hash, u64>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT device, min(place) FROM op INDEXED BY op_unseen
+             WHERE room = ? AND kind = 1 AND seen = 0 AND shows > ? GROUP BY device",
+        )?;
+        let rows = q.query_map(params![room, now], |r| Ok((hash(r, 0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The first place in a chain that nobody else has yet.
     pub fn first_unreached(&self, room: i64, device: &Hash) -> Result<Option<u64>> {
-        let mut q =
-            self.db.prepare_cached("SELECT min(place) FROM op WHERE room = ? AND reached = 0 AND device = ?")?;
+        let mut q = self.db.prepare_cached(
+            "SELECT min(place) FROM op INDEXED BY op_waits WHERE room = ? AND reached = 0 AND device = ?",
+        )?;
         Ok(q.query_row(params![room, &device.0[..]], |r| r.get(0))?)
     }
 
@@ -925,14 +956,15 @@ impl Store {
 
     /// The messages of one device up to a place have reached someone. Gives back the ones that had been waiting.
     pub fn set_reached(&self, room: i64, device: &Hash, place: u64) -> Result<Vec<Hash>> {
-        let mut q = self
-            .db
-            .prepare_cached("SELECT hash FROM op WHERE room = ? AND reached = 0 AND device = ? AND place <= ?")?;
+        let mut q = self.db.prepare_cached(
+            "SELECT hash FROM op INDEXED BY op_waits WHERE room = ? AND reached = 0 AND device = ? AND place <= ?",
+        )?;
         let p = params![room, &device.0[..], place];
         let out = q.query_map(p, |r| hash(r, 0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if !out.is_empty() {
             let mut q = self.db.prepare_cached(
-                "UPDATE op SET reached = 1 WHERE room = ? AND reached = 0 AND device = ? AND place <= ?",
+                "UPDATE op INDEXED BY op_waits SET reached = 1
+                 WHERE room = ? AND reached = 0 AND device = ? AND place <= ?",
             )?;
             q.execute(params![room, &device.0[..], place])?;
         }
@@ -1226,22 +1258,6 @@ mod tests {
     }
 
     #[test]
-    fn what_was_read_ends_within_a_millisecond() {
-        let s = Store::in_memory().unwrap();
-        let r = s.add_room(&Hash([1; 48])).unwrap();
-        for tick in 0..3 {
-            let mut i = item(tick.into(), 10, &What::text("one"));
-            i.link.at.tick = tick;
-            assert!(s.save_op(r, &i, 0, false, false).unwrap());
-        }
-        let left = |ms: i64, tick: u32| {
-            s.set_seen_until(r, Moment { ms, tick }).unwrap();
-            s.unseen(r, 10).unwrap().len()
-        };
-        assert_eq!([left(9, 9), left(10, 0), left(10, 1), left(11, 0)], [3, 2, 1, 0]);
-    }
-
-    #[test]
     fn accents_dont_matter_in_a_search() {
         let s = Store::in_memory().unwrap();
         let r = s.add_room(&Hash([1; 48])).unwrap();
@@ -1317,6 +1333,84 @@ mod tests {
         // A computer that was only asleep looks the same. What came late keeps the time when it came.
         add(4, 10 * DAY + 3_600_000, 10 * DAY + 40);
         assert!(!s.undo_kept(DAY / 3, 10 * DAY + 50 + DAY / 3).unwrap());
+    }
+
+    /// How much the database did since this was last asked. It counts the steps of all its statements.
+    fn steps(s: &Store) -> i32 {
+        use rusqlite::ffi;
+        let mut all = 0;
+        // SAFETY: nothing else uses this connection meanwhile, and each statement lives as long as it is listed.
+        unsafe {
+            let db = s.db.handle();
+            let mut q = ffi::sqlite3_next_stmt(db, std::ptr::null_mut());
+            while !q.is_null() {
+                all += ffi::sqlite3_stmt_status(q, ffi::SQLITE_STMTSTATUS_VM_STEP, 1);
+                q = ffi::sqlite3_next_stmt(db, q);
+            }
+        }
+        all
+    }
+
+    /// Opening a chat or writing in it takes no longer after years. Each of these is asked with nearly every message.
+    #[test]
+    fn a_long_history_costs_nothing() {
+        let work = |count: u64| {
+            let s = Store::in_memory().unwrap();
+            let r = s.add_room(&Hash([1; 48])).unwrap();
+            s.together::<_, StoreError>(|| {
+                for n in 0..count {
+                    s.save_op(r, &item(n, n as i64, &What::text("hi")), n as i64, true, true)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (now, end) = (count as i64, (Moment { ms: i64::MAX, tick: 0 }, Hash::ZERO));
+            let last = item(count - 1, now - 1, &What::text("hi")).link;
+            steps(&s);
+            let mut all = vec![];
+            let mut did = |what: &'static str| all.push((what, steps(&s)));
+            assert!(s.unseen(r, now).unwrap().is_empty());
+            did("unseen");
+            s.set_all_seen(r, now).unwrap();
+            did("set_all_seen");
+            assert!(s.all_unseen(r).unwrap().is_empty());
+            did("all_unseen");
+            assert!(s.first_waiting(r, now).unwrap().is_empty());
+            did("first_waiting");
+            s.first_unreached(r, &last.by).unwrap();
+            did("first_unreached");
+            s.set_reached(r, &last.by, count).unwrap();
+            did("set_reached");
+            s.next_show(now).unwrap();
+            did("next_show");
+            assert_eq!(s.before(r, end, now, 60).unwrap().len(), 60);
+            did("before");
+            s.about(r, &last.hash()).unwrap();
+            did("about");
+            s.at_place(r, &last.by, count - 1).unwrap();
+            did("at_place");
+            s.save_op(r, &item(count, now, &What::text("new")), now, false, false).unwrap();
+            did("save_op");
+            all
+        };
+        for ((what, few), (_, many)) in work(100).into_iter().zip(work(3000)) {
+            assert!(many <= few + 20, "{what} took {few} steps with 100 messages, and {many} with 3000");
+        }
+    }
+
+    /// Notes that newer ones have replaced aren't read any more, but other devices still get them.
+    #[test]
+    fn old_notes_are_put_aside() {
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        let note = |n: u64| item(n, n as i64, &What::Keep { name: "a".into(), value: Some(vec![n as u8]) });
+        (0..3).for_each(|n| assert!(s.save_op(r, &note(n), 0, true, true).unwrap()));
+        let all = s.of_kind(r, OpKind::Keep).unwrap();
+        s.outdate(r, &[all[0].hash, all[1].hash]).unwrap();
+        let left = s.of_kind(r, OpKind::Keep).unwrap();
+        assert_eq!(left.iter().map(|o| o.hash).collect::<Vec<_>>(), [all[2].hash]);
+        let sent = s.stretch(r, &all[0].link.by, 0, 2, 10).unwrap();
+        assert!(sent.len() == 3 && sent.iter().all(|i| i.body.is_some()));
     }
 
     #[test]

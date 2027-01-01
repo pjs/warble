@@ -33,6 +33,8 @@ pub struct Pc {
     pub rooms: BTreeMap<Hash, RoomView>,
     pub chats: BTreeMap<Hash, ChatView>,
     pub requests: Vec<RequestView>,
+    /// How many new messages a chat showed at most.
+    pub most_new: BTreeMap<Hash, u32>,
     /// Everything else, newest last.
     pub rest: Vec<Event>,
 }
@@ -108,6 +110,7 @@ impl Pc {
             rooms: BTreeMap::new(),
             chats: BTreeMap::new(),
             requests: vec![],
+            most_new: BTreeMap::new(),
             rest: vec![],
         }
     }
@@ -178,6 +181,8 @@ impl Pc {
                 self.rooms.remove(&r);
             }
             Event::Chat(c) => {
+                let most = self.most_new.entry(c.id).or_default();
+                *most = c.unread.max(*most);
                 self.chats.insert(c.id, *c);
             }
             Event::Requests(r) => self.requests = r,
