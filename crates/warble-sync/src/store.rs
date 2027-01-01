@@ -898,13 +898,40 @@ impl Store {
         Ok(q.execute(params![room, &hash.0[..]])? > 0)
     }
 
-    /// Notes that a message was deleted, whether it is here or still to come. Gives back whether it was here.
-    pub fn bury(&self, room: i64, hash: &Hash) -> Result<bool> {
-        self.db.prepare_cached("INSERT OR IGNORE INTO dead VALUES (?, ?)")?.execute(params![room, &hash.0[..]])?;
-        self.db
-            .prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND hash = ? AND body IS NULL")?
-            .execute(params![room, &hash.0[..]])?;
-        self.delete_op(room, hash)
+    /// Notes that a message was deleted, whether it is here or still to come. What was said about it goes too, as an edit has
+    /// its text. Gives back what was here of all that.
+    pub fn bury(&self, room: i64, hash: &Hash) -> Result<Vec<Hash>> {
+        let mut gone = vec![];
+        let about = self.about(room, hash)?.into_iter().map(|o| o.hash);
+        for h in std::iter::once(*hash).chain(about) {
+            self.db.prepare_cached("INSERT OR IGNORE INTO dead VALUES (?, ?)")?.execute(params![room, &h.0[..]])?;
+            self.db
+                .prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND hash = ? AND body IS NULL")?
+                .execute(params![room, &h.0[..]])?;
+            if self.delete_op(room, &h)? {
+                gone.push(h);
+            }
+        }
+        Ok(gone)
+    }
+
+    /// Deletes what is still here about messages that were deleted. Older versions left it.
+    pub fn bury_rest(&self, room: i64) -> Result<()> {
+        let mut q = self.db.prepare_cached(
+            "SELECT DISTINCT target FROM op JOIN dead ON dead.room = op.room AND dead.hash = op.target
+             WHERE op.room = ? AND target IS NOT NULL",
+        )?;
+        let of = q.query_map([room], |r| hash(r, 0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        of.iter().try_for_each(|h| self.bury(room, h).map(drop))
+    }
+
+    /// Whether this was deleted, or is about something that was.
+    pub fn is_gone(&self, room: i64, item: &Item) -> Result<bool> {
+        if self.is_dead(room, &item.link.hash())? {
+            return Ok(true);
+        }
+        let of = item.body.as_ref().and_then(|b| read_body(b)).as_ref().and_then(target);
+        of.map_or(Ok(false), |of| self.is_dead(room, &of))
     }
 
     pub fn is_dead(&self, room: i64, hash: &Hash) -> Result<bool> {

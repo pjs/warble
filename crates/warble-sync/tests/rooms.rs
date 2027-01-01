@@ -3150,3 +3150,244 @@ fn nobody_keeps_the_others_from_being_asked() {
     }
     assert!(w.texts(away).contains(&"while away".into()));
 }
+
+/// Whether a text is anywhere in someone's database, also as an edit.
+fn has_text(w: &World, i: usize, text: &str) -> bool {
+    let (p, devices) = (&w.pcs[i], w.pcs.iter().map(|p| p.me.device).collect::<Vec<_>>());
+    let all = p.store.said_by(p.room.as_ref().unwrap().n, &devices, 0, i64::MAX).unwrap();
+    all.iter().any(|o| format!("{:?}", o.what).contains(text))
+}
+
+fn delete(w: &mut World, i: usize, of: Hash) {
+    w.with(i, |r, cx| r.say(cx, &What::Delete { of: vec![of] })).unwrap();
+}
+
+/// Carol runs the room, Bob is an admin, Alice writes, and Dora is away while it is deleted.
+fn with_an_admin() -> World {
+    let mut w = World::room(&["Carol", "Bob", "Alice", "Dora"]);
+    let bob = w.id(1);
+    w.act(0, Act::Role { who: bob, role: Role::Admin });
+    w.run(12_000);
+    w
+}
+
+#[test]
+fn what_an_admin_deleted_stays_deleted_when_they_are_none_any_more() {
+    for how in ["still", "demoted", "removed", "left", "two at once"] {
+        let mut w = with_an_admin();
+        let bad = w.say(2, "bad");
+        w.say(2, "fine");
+        w.run(1000);
+        w.groups(&[&[0, 1, 2]]);
+        delete(&mut w, 1, bad);
+        w.run(1000);
+        let bob = w.id(1);
+        match how {
+            "demoted" => w.act(0, Act::Role { who: bob, role: Role::Member }),
+            "removed" => w.remove(0, 1),
+            "left" => w.act(1, Act::Leave),
+            "two at once" => {
+                w.groups(&[&[0, 2]]);
+                w.act(0, Act::Role { who: bob, role: Role::Member });
+                w.run(500);
+                w.groups(&[&[0, 1, 2]]);
+            }
+            _ => {}
+        }
+        w.run(15_000);
+        // Dora hears of it from Alice alone.
+        w.groups(&[&[2, 3]]);
+        w.run(15_000);
+        for i in [0, 2, 3] {
+            assert_eq!(w.texts(i), ["fine"], "{how}: {}", w.pcs[i].name);
+            assert!(!has_text(&w, i, "bad"), "{how}: {}", w.pcs[i].name);
+        }
+        let again = w.pcs[0].store.of_kind(w.pcs[0].room.as_ref().unwrap().n, warble_sync::store::OpKind::Other);
+        let n = again.unwrap().iter().filter(|o| matches!(o.what, Some(What::Delete { .. }))).count();
+        assert_eq!(n, if how == "still" { 1 } else { 2 }, "{how}: once more at most");
+    }
+}
+
+#[test]
+fn whoever_is_no_admin_any_more_deletes_nothing() {
+    let mut w = with_an_admin();
+    let fine = w.say(2, "fine");
+    w.run(1000);
+    // Bob doesn't know yet that he is none.
+    w.groups(&[&[0, 2, 3]]);
+    let bob = w.id(1);
+    w.act(0, Act::Role { who: bob, role: Role::Member });
+    w.run(1000);
+    delete(&mut w, 1, fine);
+    w.run(500);
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(15_000);
+    for i in [0, 2, 3] {
+        assert_eq!(w.texts(i), ["fine"], "{}", w.pcs[i].name);
+    }
+}
+
+#[test]
+fn what_an_admin_deletes_before_others_know_them_as_one() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.run(12_000);
+    let bad = w.say(2, "bad");
+    w.run(1000);
+    delete(&mut w, 1, bad);
+    w.run(1000);
+    w.agree_on(&[0, 1, 2], &["bad"]);
+    let bob = w.id(1);
+    w.act(0, Act::Role { who: bob, role: Role::Admin });
+    w.run(1000);
+    w.agree_on(&[0, 1, 2], &[]);
+}
+
+#[test]
+fn an_edit_goes_with_its_message() {
+    for admin in [false, true] {
+        let mut w = with_an_admin();
+        let first = w.say(2, "one");
+        let edit = What::Edit { of: first, text: "a secret".into() };
+        w.with(2, |r, cx| r.say(cx, &edit)).unwrap();
+        w.say(2, "fine");
+        w.run(1000);
+        assert!(has_text(&w, 1, "a secret"));
+        w.groups(&[&[0, 1, 2]]);
+        delete(&mut w, if admin { 1 } else { 2 }, first);
+        w.run(1000);
+        w.groups(&[&[2, 3], &[0, 1]]);
+        w.run(2000);
+        // An edit that someone made before they heard of it.
+        w.groups(&[&[0, 1, 2, 3]]);
+        w.run(2000);
+        w.agree_on(&[0, 1, 2, 3], &["fine"]);
+        for i in 0..4 {
+            assert!(!has_text(&w, i, "a secret"), "{} keeps the edit", w.pcs[i].name);
+            let p = &w.pcs[i];
+            assert_eq!(p.store.holes(p.room.as_ref().unwrap().n, 10).unwrap(), [], "and asks for nothing");
+        }
+    }
+}
+
+#[test]
+fn an_edit_that_comes_after_the_delete_is_not_kept() {
+    // Alice edits on one PC while she deletes the message on the other.
+    let mut w = World::room(&["Carol", "Alice"]);
+    let laptop = w.pcs[1].other("Alice's laptop");
+    let card = Box::new(laptop.me.card.clone());
+    w.pcs.push(laptop);
+    w.act(1, Act::Device(card));
+    w.learn(2, 1);
+    w.connect(2, 1);
+    w.connect(2, 0);
+    w.run(15_000);
+    let first = w.say(1, "one");
+    w.run(1000);
+    w.groups(&[&[0, 2]]);
+    delete(&mut w, 2, first);
+    w.with(1, |r, cx| r.say(cx, &What::Edit { of: first, text: "a secret".into() })).unwrap();
+    w.run(1000);
+    w.groups(&[&[0, 1, 2]]);
+    w.run(2000);
+    w.agree_on(&[0, 1, 2], &[]);
+    for i in 0..3 {
+        assert!(!has_text(&w, i, "a secret"), "{}", w.pcs[i].name);
+    }
+}
+
+#[test]
+fn a_delete_reaches_those_who_come_or_go_around_it() {
+    let mut w = World::room(&["Carol", "Alice", "Bob"]);
+    w.run(12_000);
+    let old = w.say(1, "old");
+    w.run(500);
+    // Someone gets the history, and it is deleted before they have the keys.
+    w.pcs.push(Pc::new("Dora"));
+    let invite = w.invite(0, true);
+    w.join_with(3, 0, &invite);
+    delete(&mut w, 1, old);
+    w.connect(3, 1);
+    w.run(15_000);
+    w.agree_on(&[0, 1, 2, 3], &[]);
+    // It is deleted right after someone was removed, by one who doesn't know of that yet.
+    let bad = w.say(1, "bad");
+    w.run(1000);
+    w.groups(&[&[0, 2, 3]]);
+    w.remove(0, 2);
+    delete(&mut w, 1, bad);
+    w.run(500);
+    w.groups(&[&[0, 1, 3]]);
+    w.run(15_000);
+    w.agree_on(&[0, 1, 3], &[]);
+}
+
+/// Dora's PC was off when Bob lost his role, and hears of it only after what he has deleted since.
+#[test]
+fn nobody_gets_their_deletes_repeated_who_was_no_admin() {
+    for (removed, leaves, later) in [
+        (false, false, 0),
+        (true, false, 0),
+        (false, true, 0),
+        (true, true, 0),
+        (false, true, 60_000),
+        (true, true, 60_000),
+    ] {
+        let mut w = with_an_admin();
+        let dora = w.id(3);
+        w.act(0, Act::Role { who: dora, role: Role::Admin });
+        w.run(1000);
+        let fine = w.say(2, "fine");
+        w.run(1000);
+        w.groups(&[&[0, 2]]);
+        let bob = w.id(1);
+        if removed {
+            w.remove(0, 1);
+        } else {
+            w.act(0, Act::Role { who: bob, role: Role::Member });
+        }
+        w.run(1000);
+        delete(&mut w, 1, fine);
+        w.groups(&[&[0, 2], &[1, 3]]);
+        w.run(3000);
+        assert!(w.texts(3).is_empty(), "for all that Dora knows, he may");
+        if leaves {
+            w.act(1, Act::Leave);
+            w.run(3000);
+        }
+        w.run(later);
+        w.groups(&[&[0, 2, 3]]);
+        w.run(20_000);
+        for i in [0, 2] {
+            assert_eq!(w.texts(i), ["fine"], "removed {removed}, leaves {leaves}: {}", w.pcs[i].name);
+        }
+    }
+}
+
+/// What has to be done after someone left isn't forgotten when Warble ends before it is done.
+#[test]
+fn what_someone_deleted_who_left_stays_deleted_after_a_restart() {
+    let mut w = with_an_admin();
+    let dora = w.id(3);
+    w.act(0, Act::Role { who: dora, role: Role::Admin });
+    w.run(1000);
+    let bad = w.say(2, "bad");
+    w.run(1000);
+    // Alice is away. Dora hears that Bob left, but meets no other admin until she has started again.
+    w.groups(&[&[0, 1, 3]]);
+    delete(&mut w, 1, bad);
+    w.run(1000);
+    w.groups(&[&[1, 3]]);
+    w.act(1, Act::Leave);
+    w.run(1000);
+    w.groups(&[]);
+    let p = &mut w.pcs[3];
+    let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+    w.groups(&[&[0, 3]]);
+    w.run(15_000);
+    w.groups(&[&[2, 3]]);
+    w.run(15_000);
+    for i in [0, 2, 3] {
+        assert!(w.texts(i).is_empty(), "{}", w.pcs[i].name);
+    }
+}

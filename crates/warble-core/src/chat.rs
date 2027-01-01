@@ -297,6 +297,11 @@ impl Node {
         };
         let Some(w) = open() else { return Ok(None) };
         let who = self.places[room].room.person_of(&o.link.by).unwrap_or(o.link.by);
+        if let What::EditAsk { of, .. } | What::Answer { of, .. } = &w
+            && self.store.is_dead(n, of)?
+        {
+            return Ok(None);
+        }
         match &w {
             What::Say { .. } => self.store.set(&format!("opened {n} {}", op.hex()), &w)?,
             What::EditAsk { of, .. } => self.store.set(&format!("changed {n} {}", of.hex()), &(who, &w))?,
@@ -335,6 +340,13 @@ impl Node {
             };
             let Some(who) = self.places[room].room.person_of(&op.link.by) else { continue };
             self.on_op(room, &who, &op, what)?;
+        }
+        for h in &gone {
+            self.store.unset(&format!("opened {n} {}", h.hex()))?;
+            self.store.unset(&format!("changed {n} {}", h.hex()))?;
+            for (name, _) in self.store.all::<(Moment, Option<u32>, Vec<Given>)>(&format!("answer {n} {} ", h.hex()))? {
+                self.store.unset(&name)?;
+            }
         }
         if !gone.is_empty() {
             self.tell(Event::Untold(gone.clone()));
