@@ -360,6 +360,8 @@ struct Pane<P> {
     ui: Ui<P>,
     reader: accesskit_winit::Adapter,
     spec: Spec,
+    /// The smallest size it may have on the screen that it is on.
+    least: (f32, f32),
     scene: Scene,
     clicks: (Instant, Point, u8, Button),
     finger: Option<crate::touch::Finger>,
@@ -723,6 +725,16 @@ const GAP: f32 = 16.0;
 
 /// How much of the screen the system may need for itself, such as for the taskbar.
 const BAR: f32 = 48.0;
+
+/// The smallest size a window may have on a screen this large. It never has to be larger than the room there.
+fn least(min: (f32, f32), screen: Option<LogicalSize<f32>>) -> (f32, f32) {
+    screen.filter(|s| s.width > 0.0 && s.height > BAR).map_or(min, |s| (min.0.min(s.width), min.1.min(s.height - BAR)))
+}
+
+/// How large the screen is that a window is on.
+fn screen_of(w: &Window) -> Option<LogicalSize<f32>> {
+    w.current_monitor().map(|m| m.size().to_logical(m.scale_factor()))
+}
 
 /// How long a window may wait to be drawn before it goes ahead of the others.
 const LATE: Duration = Duration::from_millis(80);
@@ -1549,7 +1561,7 @@ impl<P: Program> Runner<P> {
 
     fn attributes(&self, spec: &Spec, events: &ActiveEventLoop) -> WindowAttributes {
         // The size may be from a larger screen, or from before the display scale changed.
-        let mut size = spec.size;
+        let (mut size, mut min) = (spec.size, spec.min);
         let on = |m: &winit::monitor::MonitorHandle| {
             let (k, p, s) = (m.scale_factor() as f32, m.position(), m.size());
             let (l, t) = (p.x as f32 / k, p.y as f32 / k);
@@ -1558,12 +1570,13 @@ impl<P: Program> Runner<P> {
         };
         if let Some(m) = events.available_monitors().find(on).or_else(|| events.primary_monitor()) {
             let s: LogicalSize<f32> = m.size().to_logical(m.scale_factor());
-            size = (size.0.min(s.width).max(spec.min.0), size.1.min(s.height - BAR).max(spec.min.1));
+            min = least(min, Some(s));
+            size = (size.0.min(s.width).max(min.0), size.1.min(s.height - BAR).max(min.1));
         }
         let mut a = Window::default_attributes()
             .with_title(&spec.title)
             .with_inner_size(LogicalSize::new(size.0, size.1))
-            .with_min_inner_size(LogicalSize::new(spec.min.0, spec.min.1))
+            .with_min_inner_size(LogicalSize::new(min.0, min.1))
             .with_maximized(spec.maximized)
             .with_active(spec.active)
             .with_visible(false)
@@ -1859,6 +1872,7 @@ impl<P: Program> Runner<P> {
             refused: 0,
             ui,
             reader,
+            least: spec.min,
             spec,
             scene: Scene::new(1.0),
             clicks: (Instant::now(), Point::default(), 0, Button::Middle),
@@ -2125,11 +2139,13 @@ impl<P: Program> Runner<P> {
                 w.set_title(&now.title);
             }
             if was.min != now.min {
-                w.set_min_inner_size(Some(LogicalSize::new(now.min.0, now.min.1)));
+                let min = least(now.min, screen_of(w));
+                p.least = min;
+                w.set_min_inner_size(Some(LogicalSize::new(min.0, min.1)));
                 let size: LogicalSize<f32> = w.inner_size().to_logical(w.scale_factor());
-                let small = size.width < now.min.0 || size.height < now.min.1;
+                let small = size.width < min.0 || size.height < min.1;
                 if small && w.is_minimized() != Some(true) && !is_max(w) && !is_full(w) {
-                    let least = LogicalSize::new(size.width.max(now.min.0), size.height.max(now.min.1));
+                    let least = LogicalSize::new(size.width.max(min.0), size.height.max(min.1));
                     let _ = w.request_inner_size(least);
                 }
             }
@@ -2236,6 +2252,12 @@ impl<P: Program> Runner<P> {
             }
             p.rests = None;
             p.clock.screen(rate(&p.window));
+            // It may be on another screen now, or on one with another scale.
+            let min = least(p.spec.min, screen_of(&p.window));
+            if min != p.least {
+                p.least = min;
+                p.window.set_min_inner_size(Some(LogicalSize::new(min.0, min.1)));
+            }
             let k = p.window.scale_factor();
             let size: LogicalSize<f32> = p.window.inner_size().to_logical(k);
             // Windows moves a minimized window far away and makes it tiny.
@@ -2696,7 +2718,7 @@ impl<P: Program> Runner<P> {
         p.pull = None;
         #[cfg(windows)]
         if let Some(from) = p.grip.take() {
-            catch_up(&p.window, from, edge, p.spec.min);
+            catch_up(&p.window, from, edge, p.least);
         }
         let _ = match edge {
             #[cfg(target_os = "macos")]
@@ -2902,7 +2924,7 @@ impl<P: Program> Runner<P> {
             p.at = to;
             if let Some((from, was)) = p.stretch {
                 let size = (f64::from(was.width) + to.x - from.x, f64::from(was.height) + to.y - from.y);
-                return stretch(&p.window, size, p.spec.min);
+                return stretch(&p.window, size, p.least);
             }
         }
         // A Mac has edges to pull at outside of the window. Elsewhere they go with the system's bar, which Warble's
@@ -3405,6 +3427,18 @@ mod tests {
         assert_eq!(latin('ł', at(KeyCode::KeyL)), 'ł');
         assert_eq!(latin('б', at(KeyCode::Comma)), ',');
         assert_eq!(latin('ё', at(KeyCode::IntlBackslash)), 'ё');
+    }
+
+    #[test]
+    fn the_smallest_window_fits_the_screen() {
+        let on = |w, h| least((552.0, 552.0), Some(LogicalSize::new(w, h)));
+        assert_eq!(on(1920.0, 1080.0), (552.0, 552.0));
+        // 1920 x 1080 at 200 %, and a narrow screen on its side.
+        assert_eq!(on(960.0, 540.0), (552.0, 492.0));
+        assert_eq!(on(540.0, 960.0), (540.0, 552.0));
+        // Some systems don't say how large the screen is.
+        assert_eq!(on(0.0, 0.0), (552.0, 552.0));
+        assert_eq!(least((480.0, 480.0), None), (480.0, 480.0));
     }
 
     #[test]

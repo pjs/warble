@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 use warble_crypto::codes::safety_number;
 use warble_crypto::{Hash, pack, seal, unpack_open};
 use warble_net::Here;
@@ -1053,12 +1054,24 @@ pub fn clean(s: &str, most: usize) -> String {
             | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
         !c.is_control() && !hidden
     };
-    // A letter has a few marks in any language. A tower of them would cover the lines above and below.
-    let mut marks = 0;
+    // A letter has a few marks in any language. A tower of them would cover the lines above and below. Accents are on a
+    // letter three times at most, and some scripts need more marks, but hardly ever the same one again. What joins or
+    // varies characters can't be seen, so it starts no new letter.
+    let (mut accents, mut marks, mut same) = (0, 0, ('\0', 0));
     let few = |c: &char| {
-        let mark = matches!(*c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
-        marks = if mark { marks + 1 } else { 0 };
-        marks <= 3
+        let unseen = matches!(*c, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+        if unseen {
+            return true;
+        }
+        if !is_combining_mark(*c) {
+            (accents, marks, same) = (0, 0, ('\0', 0));
+            return true;
+        }
+        let accent = matches!(*c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
+        accents += usize::from(accent);
+        marks += 1;
+        same = (*c, if same.0 == *c { same.1 + 1 } else { 1 });
+        accents <= 3 && marks <= 8 && same.1 <= 3
     };
     let name = s.trim().chars().filter(ok).filter(few).take(most).collect::<String>().trim().to_owned();
     if crate::is_blank(&name) { String::new() } else { name }
@@ -1098,13 +1111,13 @@ pub fn plain(s: &str) -> String {
         'ԁ' | 'ᴅ' | 'đ' => 'd',
         'е' | 'ε' | 'ᴇ' | '3' => 'e',
         'ɡ' | 'ɢ' => 'g',
-        'һ' | 'н' | 'ʜ' => 'h',
+        'һ' | 'н' | 'ʜ' | 'հ' => 'h',
         'і' | 'ι' | 'ı' | 'ɪ' | 'ӏ' | '1' | '|' | '!' | 'l' | 'ʟ' | 'ł' => 'i',
         'ј' | 'ᴊ' => 'j',
         'к' | 'κ' | 'ᴋ' => 'k',
         'м' | 'μ' | 'ᴍ' => 'm',
         'ո' | 'ɴ' => 'n',
-        'о' | 'ο' | 'ᴏ' | '0' | 'ø' => 'o',
+        'о' | 'ο' | 'օ' | 'ᴏ' | '0' | 'ø' => 'o',
         'р' | 'ρ' | 'ᴘ' => 'p',
         'ʀ' => 'r',
         'ѕ' | 'ꜱ' | '5' | '$' | 'ß' => 's',
@@ -1117,10 +1130,17 @@ pub fn plain(s: &str) -> String {
         'ᴢ' => 'z',
         c => c,
     };
-    // White letters in black circles and squares are the only ones that Unicode doesn't take for the plain letter.
+    // Four Greek capitals look like other letters than their small ones do. White letters in black circles and squares are
+    // the only ones that Unicode doesn't take for the plain letter.
     let bare = |c: char| match u32::from(c) {
         n @ (0x1f150..=0x1f169 | 0x1f170..=0x1f189) => char::from(b'a' + ((n - 0x1f150) % 32) as u8),
-        _ => c,
+        _ => match c {
+            'Η' => 'h',
+            'Ν' => 'n',
+            'Υ' => 'y',
+            'Ζ' => 'z',
+            c => c,
+        },
     };
     // Accents go. Marks of other scripts change what a name says, so they are put back together with their letters.
     let text: String = clean(s, 64).nfkd().filter(|c| !matches!(c, '\u{300}'..='\u{36f}')).nfc().map(bare).collect();
@@ -1157,6 +1177,12 @@ mod tests {
         {
             assert_eq!(plain("Alice"), plain(same), "{same}");
         }
+        // Greek capitals, and then Armenian letters.
+        for (name, same) in
+            [("Nina", "Νina"), ("Henry", "Ηenry"), ("Zoe", "Ζoe"), ("Yara", "Υara"), ("Bob", "Bօb"), ("Hugo", "հugօ")]
+        {
+            assert_eq!(plain(name), plain(same), "{same}");
+        }
         assert_ne!(plain("Alice"), plain("Alicia"));
         assert_ne!(plain("カ"), plain("ガ"));
         assert_ne!(plain("山田"), plain("山本"));
@@ -1164,7 +1190,14 @@ mod tests {
         assert_eq!(clean("👩\u{200d}🚀 Judy", 32), "👩\u{200d}🚀 Judy");
         let tower = format!("Z{}oe", "\u{301}".repeat(20));
         assert_eq!(clean(&tower, 32), "Z\u{301}\u{301}\u{301}oe");
-        for whole in ["Vi\u{323}\u{302}t", "ที่นี่", "हिन्दी", "שָׁלוֹם"] {
+        for unseen in ["\u{200c}", "\u{200d}", "\u{fe0f}"] {
+            let tower = clean(&format!("Z{}oe", format!("\u{301}\u{301}\u{301}{unseen}").repeat(6)), 64);
+            assert_eq!(tower.matches('\u{301}').count(), 3, "{unseen:?}");
+        }
+        assert_eq!(clean(&format!("ท{}", "\u{e49}".repeat(20)), 32), "ท\u{e49}\u{e49}\u{e49}");
+        assert_eq!(clean(&format!("ท{}", "\u{e49}\u{e48}".repeat(10)), 32).chars().count(), 9);
+        for whole in ["Vi\u{323}\u{302}t", "ที่นี่", "हिन्दी", "שָׁלוֹם", "မြွှေ", "ကြောင်", "བསྒྲུབས", "❤\u{fe0f}\u{200d}🔥"]
+        {
             assert_eq!(clean(whole, 32), whole);
         }
         for empty in ["\u{3164}", "\u{2800}\u{2800}", "\u{115f}", "\u{ffa0} ", "\u{200d}"] {
