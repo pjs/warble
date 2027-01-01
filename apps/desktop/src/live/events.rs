@@ -376,7 +376,6 @@ impl Live {
         k.order.clear();
         k.last.clear();
         k.saved.clear();
-        k.streams.clear();
         k.spots.retain(|w, _| !w.starts_with("pop "));
         k.rejoin = None;
         k.dirty = true;
@@ -397,6 +396,7 @@ impl Live {
             speakers: std::mem::take(&mut a.speakers),
             talk_commands: a.talk_commands,
             no_stream_sound: a.no_stream_sound,
+            opacity: a.opacity,
             desk_keys: a.desk_keys.clone(),
             spelled: std::mem::take(&mut a.spelled),
             helper: a.helper,
@@ -632,11 +632,11 @@ impl Live {
             if here {
                 a.shut();
             }
-            let t = a.toast(why);
-            (t.icon, t.until) = (Some("link"), None);
+            a.didnt_join(why);
         };
         match j {
             Joining::Looking { room, name: called, asked } => {
+                a.joins_anew();
                 a.waiting = Some(Waiting {
                     room: if name.is_empty() { called } else { name },
                     id: self.ids.chat(&room),
@@ -679,6 +679,7 @@ impl Live {
             }
             Joining::In(room) => {
                 a.waiting = None;
+                a.joins_anew();
                 let id = self.ids.chat(&room);
                 // After a restart only the room itself knows what it is called.
                 let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };

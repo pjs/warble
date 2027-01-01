@@ -373,6 +373,7 @@ impl Node {
             renewed: self.is_blocked(who) && self.now_is(who).is_some_and(|n| self.is_blocked(&n)),
             hush: self.store.get(&format!("hush {}", who.hex())).ok().flatten().unwrap_or(false),
             volume: self.store.get(&format!("volume {}", who.hex())).ok().flatten().unwrap_or(100),
+            stream: self.store.get(&format!("stream {}", who.hex())).ok().flatten(),
             asked: self.doors.asking.contains_key(who),
             bot: None,
         };
@@ -399,8 +400,12 @@ impl Node {
             if let Some(b) = &m.bot {
                 v.bot = Some(self.bot_view(who, b.owner));
             }
-            // The mark for someone whose name looks like another's stays until they are verified.
-            v.fresh |= !v.verified && p.is_room() && self.looks_like(&p.room, who).is_some();
+        }
+        if !v.verified {
+            // The mark for someone whose name looks like another's stays until they are verified, or until you say that it
+            // is fine. That only goes for the names they had then.
+            let fine: Vec<String> = self.keeps.get(&format!("same/{}", who.hex())).unwrap_or_default();
+            v.fresh = self.same_names(who).iter().any(|n| !fine.contains(n));
         }
         if v.bot.is_none() && self.bot_profile(who).is_some() {
             v.bot = Some(self.bot_view(who, self.me.id));
@@ -622,6 +627,11 @@ impl Node {
         {
             self.store.set(&name("volume", new), &percent)?;
             self.hub.volume(new, percent);
+        }
+        if let Some(percent) = self.store.get::<u32>(&name("stream", old))?
+            && self.store.get::<u32>(&name("stream", new))?.is_none()
+        {
+            self.store.set(&name("stream", new), &percent)?;
         }
         if let Some(yes) = self.store.get::<bool>(&name("hush", old))?
             && self.store.get::<bool>(&name("hush", new))?.is_none()

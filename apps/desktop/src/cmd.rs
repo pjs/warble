@@ -181,6 +181,12 @@ pub enum Cmd {
         who: Id,
         yes: bool,
     },
+    /// Someone may have a name like another's.
+    SameName(Id),
+    StreamVolume {
+        who: Id,
+        percent: u32,
+    },
     Volume {
         who: Id,
         percent: u32,

@@ -364,6 +364,8 @@ impl Live {
             Cmd::Block { who, yes } => self.on(h(&who), |who| Do::Block { who, yes }),
             Cmd::SafetyNumber(u) => self.on(h(&u), Do::SafetyNumber),
             Cmd::Verified { who, yes } => self.on(h(&who), |who| Do::Verified { who, yes }),
+            Cmd::SameName(u) => self.on(h(&u), Do::SameName),
+            Cmd::StreamVolume { who, percent } => self.on(h(&who), |who| Do::StreamVolume { who, percent }),
             Cmd::Volume { who, percent } => self.on(h(&who), |who| Do::Volume { who, percent }),
             Cmd::Hush { who, yes } => self.on(h(&who), |who| Do::Hush { who, yes }),
             Cmd::QuietBot { who, yes } => self.on(h(&who), |who| Do::QuietBot { who, yes }),

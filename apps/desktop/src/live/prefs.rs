@@ -42,8 +42,6 @@ pub struct Kept {
     pub deaf: bool,
     /// How see-through a pop-out is, in percent.
     pub opacity: u32,
-    /// How loud the streams of people are.
-    pub streams: BTreeMap<String, u32>,
     /// Where files were saved to.
     pub saved: BTreeMap<String, PathBuf>,
     /// The bots' folder, if it is another one than usual.

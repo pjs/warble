@@ -967,17 +967,23 @@ fn a_block_outlives_a_new_recovery_code() {
     let old = bob.id();
     alice.until("he is there", |p| p.people.get(&old).is_some_and(|b| b.name == "Bob"));
     alice.send(Cmd::Block { who: old, yes: true });
+    assert_eq!(alice.people[&old].stream, None);
     alice.send(Cmd::Volume { who: old, percent: 40 });
-    alice.until("he is blocked", |p| p.people[&old].blocked && p.people[&old].volume == 40);
+    alice.send(Cmd::StreamVolume { who: old, percent: 30 });
+    alice.until("he is blocked", |p| {
+        let b = &p.people[&old];
+        b.blocked && b.volume == 40 && b.stream == Some(30)
+    });
     let code = words(&mut bob);
     bob.send(Cmd::NewIdentity(common::secret(&code)));
     let bobs = |p: &Pc| p.people.iter().find(|(w, b)| **w != old && b.name == "Bob").map(|(w, b)| (*w, b.clone()));
-    alice.until("he still is", |p| bobs(p).is_some_and(|(_, b)| b.blocked && b.volume == 40));
+    alice.until("he still is", |p| bobs(p).is_some_and(|(_, b)| b.blocked && b.volume == 40 && b.stream == Some(30)));
     let new = bobs(&alice).unwrap().0;
     alice.send(Cmd::Block { who: new, yes: false });
     alice.until("he may write again", |p| !p.people[&new].blocked);
     let mut alice = alice.again();
-    alice.until("that stays so", |p| p.people.get(&new).is_some_and(|b| b.online && !b.blocked));
+    alice
+        .until("that stays so", |p| p.people.get(&new).is_some_and(|b| b.online && !b.blocked && b.stream == Some(30)));
 }
 
 /// The chat with someone goes on when they take a new identity, for both of them.

@@ -416,6 +416,9 @@ pub struct Typed {
     pub saved: Option<f64>,
 }
 
+/// The sign of what is said about a room that you couldn't join.
+const NOT_IN: &str = "link";
+
 /// A short message in the corner.
 #[derive(Clone)]
 pub struct Toast {
@@ -781,6 +784,8 @@ pub struct App {
     pub drop_stream: Option<Id>,
     pub watch_quality: HashMap<Id, String>,
     pub stream_volumes: HashMap<Id, u32>,
+    /// How see-through the next pop-out is, in percent: as much as the last one that was changed.
+    pub opacity: u32,
     pub bots: Vec<MyBot>,
     /// The bot that holds your messages while you are away.
     pub holder: Option<Id>,
@@ -970,6 +975,7 @@ impl Default for App {
             drop_stream: None,
             watch_quality: HashMap::new(),
             stream_volumes: HashMap::new(),
+            opacity: 100,
             bots: Vec::new(),
             holder: None,
             bots_folder: String::new(),
@@ -1292,6 +1298,17 @@ impl App {
         let t = self.toast(text);
         (t.icon, t.until) = (Some("circle-alert"), until);
         t
+    }
+
+    /// Says why you aren't in a room. It stays, because you may have waited for long and be somewhere else by now.
+    pub fn didnt_join(&mut self, why: String) {
+        let t = self.toast(why);
+        (t.icon, t.until) = (Some(NOT_IN), None);
+    }
+
+    /// Once the next try begins or you are in, what was wrong before says nothing any more.
+    pub fn joins_anew(&mut self) {
+        self.toasts.retain(|t| t.icon != Some(NOT_IN) || t.until.is_some());
     }
 
     /// Says why something didn't work. When the same is in the way of one thing after the other, that is said once.

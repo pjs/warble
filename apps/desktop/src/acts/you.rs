@@ -355,6 +355,13 @@ impl App {
 
     // ---- one person ----
 
+    /// Takes the mark off someone with a name like another's.
+    pub fn allow_same_name(&mut self, who: &Id) {
+        self.edit(who).fresh = false;
+        self.menu = None;
+        self.send(Cmd::SameName(who.clone()));
+    }
+
     pub fn set_volume(&mut self, who: &Id, percent: u32) {
         self.edit(who).volume = percent;
         self.send(Cmd::Volume { who: who.clone(), percent });

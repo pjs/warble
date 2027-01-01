@@ -195,6 +195,14 @@ impl Node {
             Cmd::Verified { who, yes } => {
                 self.keep(&format!("verified/{}", who.hex()), yes.then_some(&true))?;
             }
+            Cmd::SameName(who) => {
+                let names = self.same_names(&who);
+                self.keep(&format!("same/{}", who.hex()), Some(&names))?;
+            }
+            Cmd::StreamVolume { who, percent } => {
+                self.store.set(&format!("stream {}", who.hex()), &percent.min(100))?;
+                self.dirty.people.insert(who);
+            }
             Cmd::Volume { who, percent } => {
                 self.store.set(&format!("volume {}", who.hex()), &percent.min(200))?;
                 self.hub.volume(&who, percent.min(200));

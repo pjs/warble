@@ -189,6 +189,9 @@ impl Live {
             // Another device of yours did it.
             a.unlist(&id, v.blocked);
         }
+        if let Some(percent) = v.stream {
+            a.stream_volumes.insert(id.clone(), percent);
+        }
         look_at_net(a);
         self.people.insert(v.id, v.clone());
         if own {
