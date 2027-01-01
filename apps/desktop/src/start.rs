@@ -257,24 +257,25 @@ fn mend(dir: &Path, args: &[String]) -> bool {
     os::update::mend(dir, args, false, Comes::show).unwrap_or(false)
 }
 
+/// Shows a text with a button for what can be done about it, and returns whether that was pressed.
+fn offer(text: &str, button: String) -> bool {
+    #[cfg(not(windows))]
+    if let Some(yes) = os::ask::offer(text, &button) {
+        return yes;
+    }
+    eprintln!("{text}");
+    let all = rfd::MessageButtons::OkCancelCustom(button.clone(), t!("Close"));
+    let r = rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_buttons(all).show();
+    r == rfd::MessageDialogResult::Ok || r == rfd::MessageDialogResult::Custom(button)
+}
+
 /// Says why Warble can't start, and offers to look for a version that can. Returns whether one is being installed.
 fn stuck(dir: &Path, args: &[String], text: &str, any: bool) -> bool {
     if !os::update::can() {
         say(text);
         return false;
     }
-    let look = t!("Look for an update");
-    #[cfg(not(windows))]
-    let yes = os::ask::offer(text, &look);
-    #[cfg(windows)]
-    let yes: Option<bool> = None;
-    let yes = yes.unwrap_or_else(|| {
-        eprintln!("{text}");
-        let all = rfd::MessageButtons::OkCancelCustom(look.clone(), t!("Close"));
-        let r = rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_buttons(all).show();
-        r == rfd::MessageDialogResult::Ok || r == rfd::MessageDialogResult::Custom(look)
-    });
-    if !yes {
+    if !offer(text, t!("Look for an update")) {
         return false;
     }
     let address = crate::view::settings::LATEST.trim_start_matches("https://");
@@ -741,7 +742,7 @@ mod tests {
                 Want::Ask(words.into(), question.then(|| "Yes".into()))
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         assert_eq!(read(&["--offer", "Why", "Look"].map(str::to_owned)), Want::Ask("Why".into(), Some("Look".into())));
     }
 

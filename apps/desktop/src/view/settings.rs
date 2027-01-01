@@ -567,6 +567,7 @@ pub fn no_update(why: Stop, else_: String) -> String {
     match why {
         Stop::Full => t!("There isn’t enough free space to install the update"),
         Stop::Shut => t!("Warble isn’t allowed to replace itself in its folder"),
+        Stop::Unfit => t!("It doesn’t start on this computer, so this version stays"),
         Stop::Held => held().trim_end_matches('.').to_owned(),
         Stop::Other => else_,
     }

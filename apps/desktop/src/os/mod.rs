@@ -30,6 +30,8 @@ mod opened;
 pub mod rescue;
 pub mod secret;
 mod tray;
+#[cfg(windows)]
+mod trial;
 pub mod update;
 
 use std::collections::HashMap;

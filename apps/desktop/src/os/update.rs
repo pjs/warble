@@ -73,6 +73,8 @@ pub enum Stop {
     Shut,
     /// Another program has one of Warble's files open. That one can't be replaced on Windows.
     Held,
+    /// The new version doesn't start on this computer. It may be tried again, in case that was something else.
+    Unfit,
     Other,
 }
 
@@ -875,6 +877,12 @@ fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Result<bool, 
         return stop(Stop::Shut, &"nothing may be changed in the folder of this copy");
     }
     match download(&m, &packages, dir, f, ready) {
+        // The package stays, so that the next try doesn't download it again.
+        #[cfg(windows)]
+        Ok(None) if whole(dir, &f.list).is_ok_and(|(.., p)| !super::trial::runs(&p, &f.list.version)) => {
+            log::warn!("version {} doesn't run on this computer", f.list.version);
+            Err(Stop::Unfit)
+        }
         Ok(None) => Ok(true),
         Ok(Some(need)) => stop(Stop::Full, &format!("it takes {need} bytes")),
         // Something else may have filled the disk meanwhile.
@@ -1008,9 +1016,9 @@ fn alone(to: &Path) -> Res<std::fs::File> {
 }
 
 /// What comes of starting a version only to ask which one it is.
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Debug, PartialEq)]
-enum Trial {
+pub enum Trial {
     Runs(Version),
     /// It ended by itself, and not as it should.
     Fails,

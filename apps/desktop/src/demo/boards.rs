@@ -935,7 +935,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.update.stale = true;
             a.update.seen = Some(("Bob".into(), "0.1.1".into()));
         }
-        "updcome" | "updfull" | "updshut" | "updbroke" => {
+        "updcome" | "updfull" | "updshut" | "updbroke" | "updunfit" => {
             settings(a, "general");
             a.update.newer = Some("0.1.1".into());
             a.update.coming = name == "updcome";
@@ -943,6 +943,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 "updfull" => Some(Stop::Full),
                 "updshut" => Some(Stop::Shut),
                 "updbroke" => Some(Stop::Other),
+                "updunfit" => Some(Stop::Unfit),
                 _ => None,
             };
         }

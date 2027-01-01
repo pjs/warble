@@ -366,6 +366,7 @@ it-changes-when-someone-joins-leaves-or-adds-a-device-so-com = It changes when s
 it-couldnt-be-downloaded-warble-tries-again-later = It couldn’t be downloaded. Warble tries again later
 it-crashed-and-is-starting-again-its-log-says-why = It crashed and is starting again. Its log says why.
 it-crashed-n-times-in-a-row-its-log-says-why = It crashed { $n } times in a row. Its log says why.
+it-doesnt-start-on-this-computer-so-this-version-stays = It doesn’t start on this computer, so this version stays
 it-goes-offline-to-run-it-on-this-pc-again-you-need-a-new-co = It goes offline. To run it on this { $pc } again, you need a new code from your own { $pc }.
 it-leaves-its-rooms-for-good = It leaves its rooms for good.
 it-leaves-warble-for-good = It leaves Warble for good.
