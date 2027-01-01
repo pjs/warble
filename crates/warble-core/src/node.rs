@@ -3,7 +3,6 @@
 
 //! The one thread that everything goes through. Slow work runs elsewhere and hands its result back as a job.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -109,7 +108,6 @@ pub struct Place {
     /// Who has been slowed down lately, for telling the admins about a flood.
     pub flood: HashMap<Hash, Flood>,
     pub flooder: Option<Hash>,
-    pub at_me: RefCell<AtMe>,
     /// Who still has to be told what the room's name and picture of this person are.
     pub greeted: bool,
     /// Until when it is left alone, after something of it couldn't be stored.
@@ -128,17 +126,6 @@ pub struct Place {
     pub names_offered: HashMap<Hash, Vec<(u64, Moment)>>,
     /// When to ask around for names that are still missing, and how many times this was in vain.
     pub names_due: Option<(Instant, u32)>,
-}
-
-/// The new messages that are meant for this person, so that not all new ones are read each time.
-#[derive(Default)]
-pub struct AtMe {
-    /// The names that this went by, and up to where, see `Store::newest_row`.
-    pub names: Vec<String>,
-    pub row: (i64, u64),
-    pub msgs: HashSet<Hash>,
-    /// They answer something that isn't here yet.
-    pub open: HashSet<Hash>,
 }
 
 impl Place {
@@ -161,7 +148,6 @@ impl Place {
             events,
             flood: HashMap::new(),
             flooder: None,
-            at_me: RefCell::default(),
             greeted: false,
             rests: None,
             early: vec![],
@@ -337,6 +323,8 @@ pub struct Node {
     pub apart: (bool, BTreeSet<Hash>),
     /// The chat that is open, the way it was shown last.
     pub sent_chat: Option<Box<crate::api::ChatView>>,
+    /// How many messages are unread in each room, as far as they were counted.
+    pub counted: std::cell::RefCell<HashMap<Hash, crate::chat::Counted>>,
     /// Messages that came faster than anyone types, and when each of them shows.
     pub slowed: Vec<(i64, Hash, Hash)>,
     /// What came while this device was off: when to tell of it, the room, and which message.
@@ -701,6 +689,8 @@ impl Node {
             read: None,
             cant_save: None,
             db: None,
+            broken: false,
+            counted: Default::default(),
             next_show: None,
             shown: now,
             apart: (false, BTreeSet::new()),
@@ -1516,6 +1506,7 @@ impl Node {
     /// show, it takes a few at once.
     fn steps(&self) -> u32 {
         let busy = self.calls.room().is_some() || self.leaves.is_some() || self.dirty != Dirty::default();
+        let busy = busy || self.still_counting().is_some();
         if busy { 1 } else { CALM - (self.ticks % u64::from(CALM)) as u32 }
     }
 
@@ -1529,11 +1520,7 @@ impl Node {
         self.leaves_tick();
         self.saves_tick();
         self.calls_tick()?;
-        self.read_on()?;
         self.count_on()?;
-        if self.spots.due {
-            self.spots_tick()?;
-        }
         if !self.ticks.is_multiple_of(CALM.into()) {
             return Ok(());
         }

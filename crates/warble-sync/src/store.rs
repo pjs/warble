@@ -3,7 +3,7 @@
 
 //! The database. Everything Warble remembers is in one file, encrypted with SQLCipher under a key that the system keeps.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Once};
@@ -229,8 +229,8 @@ pub struct Store {
     db: Connection,
     /// When the keys of a room changed last, while the old ones can still be on the disk.
     keys: Cell<Option<Instant>>,
-    /// How often a row that was there before got another operation, or its number became free.
-    reused: Cell<u64>,
+    /// The lowest row of each room in which something about a message changed after it came, see [`Store::changed`].
+    lowest: RefCell<HashMap<i64, i64>>,
     key: zeroize::Zeroizing<[u8; 32]>,
     /// Each one that [`Store::beside`] gave away has one of these, too.
     readers: Arc<()>,
@@ -323,12 +323,14 @@ impl Store {
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_words ON op (ms, tick, room, shows, words) WHERE kind = 1")?;
         // The same goes for how many are new.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_new ON op (room, device, shows) WHERE seen = 0 AND kind = 1")?;
+        // For counting who the unread messages are for from where that was done last.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS op_unread ON op (room) WHERE seen = 0 AND kind = 1")?;
         // Which files are here is asked once a minute.
         db.execute_batch("CREATE INDEX IF NOT EXISTS file_here ON file (id, size) WHERE here = 1")?;
         let s = Self {
             db,
             keys: Cell::new(None),
-            reused: Cell::new(0),
+            lowest: RefCell::default(),
             key: zeroize::Zeroizing::new(*key),
             readers: Arc::default(),
         };
@@ -512,7 +514,6 @@ impl Store {
 
     /// Loses an operation without a trace. Tests use this.
     pub fn lose(&self, room: i64, h: &Hash) -> Result<()> {
-        self.reused.set(self.reused.get() + 1);
         self.db.execute("DELETE FROM op WHERE room = ? AND hash = ?", params![room, &h.0[..]])?;
         self.db.execute("DELETE FROM room_kv WHERE room = ? AND name = ?", params![room, COUNTED])?;
         Ok(())
@@ -617,6 +618,7 @@ impl Store {
         }
         self.db.execute("DELETE FROM draft WHERE room = (SELECT id FROM room WHERE n = ?)", [room])?;
         self.db.execute("DELETE FROM room WHERE n = ?", [room])?;
+        self.change(room, 0);
         Ok(())
     }
 
@@ -858,10 +860,10 @@ impl Store {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT DO UPDATE SET body = excluded.body, kind = excluded.kind, target = excluded.target,
                 words = excluded.words, shows = excluded.shows, seen = excluded.seen
-             WHERE op.body IS NULL AND excluded.body IS NOT NULL",
+             WHERE op.body IS NULL AND excluded.body IS NOT NULL
+             RETURNING n",
         )?;
-        let last = self.db.last_insert_rowid();
-        let n = q.execute(params![
+        let row = params![
             room,
             &h.0[..],
             &l.by.0[..],
@@ -876,11 +878,10 @@ impl Store {
             seen,
             reached,
             what.as_ref().and_then(words),
-        ])?;
-        if n > 0 && self.db.last_insert_rowid() == last {
-            self.reused.set(self.reused.get() + 1);
-        }
-        Ok(n > 0)
+        ];
+        let n: Option<i64> = q.query_row(row, |r| r.get(0)).optional()?;
+        n.into_iter().for_each(|n| self.change(room, n));
+        Ok(n.is_some())
     }
 
     fn read_op(&self, raw: (Hash, Vec<u8>, Option<Vec<u8>>, i64, bool, bool)) -> Result<Op> {
@@ -970,16 +971,71 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Up to where the operations are numbered, in the order they came. It only holds as long as `reused` stays the same.
-    pub fn newest_row(&self) -> Result<(i64, u64)> {
-        let mut q = self.db.prepare_cached("SELECT ifnull(max(n), 0) FROM op")?;
-        Ok((q.query_row([], |r| r.get(0))?, self.reused.get()))
+    /// The lowest row of a room in which a message was read or deleted, got its text, or is to show at another time, since
+    /// this was last asked. Whoever counted the unread messages up to one before it still has the right number.
+    pub fn changed(&self, room: i64) -> i64 {
+        self.lowest.borrow_mut().remove(&room).unwrap_or(i64::MAX)
     }
 
-    /// The messages nobody here has seen that came after a row, also those that don't show yet.
-    pub fn unseen_since(&self, room: i64, row: i64) -> Result<Vec<Op>> {
-        // The plus keeps it from going through all that are new.
-        self.ops("WHERE +room = ? AND +kind = 1 AND +seen = 0 AND n > ? ORDER BY n", [room, row])
+    fn change(&self, room: i64, n: i64) {
+        self.lowest.borrow_mut().entry(room).and_modify(|l| *l = n.min(*l)).or_insert(n);
+    }
+
+    /// What counts for an unread message changed, as when it was edited.
+    pub fn change_op(&self, room: i64, hash: &Hash) -> Result<()> {
+        let mut q = self.db.prepare_cached("SELECT n FROM op WHERE room = ? AND hash = ? AND seen = 0")?;
+        let n: Option<i64> = q.query_row(params![room, &hash.0[..]], |r| r.get(0)).optional()?;
+        n.into_iter().for_each(|n| self.change(room, n));
+        Ok(())
+    }
+
+    fn change_all(&self) -> Result<()> {
+        self.rooms()?.iter().for_each(|(n, _)| self.change(*n, 0));
+        Ok(())
+    }
+
+    /// The first unread messages in the rows after this one, each with its row.
+    pub fn unseen_after(&self, room: i64, n: i64, now: i64, most: usize) -> Result<Vec<(i64, Op)>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT hash, link, body, shows, seen, reached, n FROM op INDEXED BY op_unread
+             WHERE room = ? AND kind = 1 AND seen = 0 AND n > ? AND shows <= ? ORDER BY n LIMIT ?",
+        )?;
+        let rows = q.query_map(params![room, n, now, most as i64], |r| Ok((r.get(6)?, op(r)?)))?;
+        rows.map(|r| r.map_err(StoreError::from).and_then(|(n, o)| Ok((n, self.read_op(o)?)))).collect()
+    }
+
+    /// Up to which row everything shows by now that a room has.
+    pub fn shown_to(&self, room: i64, now: i64) -> Result<i64> {
+        // Hardly anything waits, in any of the rooms.
+        let mut q =
+            self.db.prepare_cached("SELECT min(n) FROM op INDEXED BY op_shows WHERE shows > ? AND +room = ?")?;
+        let waits: Option<i64> = q.query_row(params![now, room], |r| r.get(0))?;
+        let mut q = self.db.prepare_cached("SELECT ifnull(max(n), 0) FROM op")?;
+        Ok(waits.map_or_else(|| q.query_row([], |r| r.get(0)), |n| Ok(n - 1))?)
+    }
+
+    /// The unread messages of a room up to a moment, oldest first.
+    pub fn unseen_until(&self, room: i64, at: Moment, now: i64) -> Result<Vec<Op>> {
+        self.ops(
+            "INDEXED BY op_unseen WHERE room = ?1 AND kind = 1 AND seen = 0 AND ms <= ?2 AND (ms < ?2 OR tick <= ?3)
+             AND shows <= ?4 ORDER BY ms, tick, hash",
+            params![room, at.ms, at.tick, now],
+        )
+    }
+
+    /// The first unread message after a moment that fits.
+    pub fn first_unseen(&self, room: i64, at: Moment, now: i64, fits: impl Fn(&Op) -> bool) -> Result<Option<Op>> {
+        let mut q = self.db.prepare_cached(&format!(
+            "{OP} INDEXED BY op_unseen WHERE room = ?1 AND kind = 1 AND seen = 0 AND ms >= ?2 AND (ms > ?2 OR tick > ?3)
+             AND shows <= ?4 ORDER BY ms, tick, hash"
+        ))?;
+        for r in q.query_map(params![room, at.ms, at.tick, now], op)? {
+            let o = self.read_op(r?)?;
+            if fits(&o) {
+                return Ok(Some(o));
+            }
+        }
+        Ok(None)
     }
 
     /// When the next message that has to wait may show.
@@ -991,6 +1047,7 @@ impl Store {
     /// What was shown by a moment goes on showing, although the clock was set back since.
     pub fn keep_shown(&self, was: i64, now: i64) -> Result<()> {
         self.db.execute("UPDATE op SET shows = ?2 WHERE shows > ?2 AND shows <= ?1", params![was, now])?;
+        self.change_all()?;
         // If it was set back by mistake, this is for the moment when it is put right.
         let old: Option<(i64, i64)> = self.get(SET_BACK)?;
         self.set(SET_BACK, &old.map_or((was, now), |(a, b)| (was.max(a), now.min(b))))
@@ -1007,12 +1064,15 @@ impl Store {
                 "UPDATE op SET shows = ms WHERE shows >= ?1 AND ms > shows AND ms <= ?2
                  AND (shows = ?1 OR ms - shows >= ?3 - 600000)",
             )?;
-            return Ok(q.execute(params![from, now, by])? > 0);
+            let some = q.execute(params![from, now, by])? > 0;
+            self.change_all()?;
+            return Ok(some);
         }
         let mut q = self.db.prepare_cached(
             "UPDATE op SET shows = min(ms, shows + ?3) WHERE shows >= ?1 AND shows <= ?2 AND ms > shows",
         )?;
         q.execute(params![from, was.max(now - by), by])?;
+        self.change_all()?;
         self.unset(SET_BACK)?;
         Ok(true)
     }
@@ -1027,13 +1087,16 @@ impl Store {
              AND (device = ?3 OR ms <= ?4 AND (?5 OR shows <= ms + 60000))",
         )?;
         q.execute(params![room, now, &me.0[..], ahead, all])?;
+        self.change(room, 0);
         Ok(())
     }
 
     pub fn set_seen(&self, room: i64, hashes: &[Hash]) -> Result<()> {
-        let mut q = self.db.prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND hash = ?")?;
+        let mut q =
+            self.db.prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND hash = ? AND seen = 0 RETURNING n")?;
         for h in hashes {
-            q.execute(params![room, &h.0[..]])?;
+            let n: Option<i64> = q.query_row(params![room, &h.0[..]], |r| r.get(0)).optional()?;
+            n.into_iter().for_each(|n| self.change(room, n));
         }
         Ok(())
     }
@@ -1043,7 +1106,11 @@ impl Store {
         let mut q = self.db.prepare_cached(
             "UPDATE op INDEXED BY op_unseen SET seen = 1 WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ?",
         )?;
-        Ok(q.execute(params![room, now])?)
+        let n = q.execute(params![room, now])?;
+        if n > 0 {
+            self.change(room, 0);
+        }
+        Ok(n)
     }
 
     /// Marks everything up to a moment as seen.
@@ -1098,9 +1165,12 @@ impl Store {
     /// Takes the body out of an operation. Its place in the chain stays.
     pub fn delete_op(&self, room: i64, hash: &Hash) -> Result<bool> {
         let mut q = self.db.prepare_cached(
-            "UPDATE op SET body = NULL, words = NULL, target = NULL, kind = 0, seen = 1 WHERE room = ? AND hash = ? AND body IS NOT NULL",
+            "UPDATE op SET body = NULL, words = NULL, target = NULL, kind = 0, seen = 1
+             WHERE room = ? AND hash = ? AND body IS NOT NULL RETURNING n",
         )?;
-        Ok(q.execute(params![room, &hash.0[..]])? > 0)
+        let n: Option<i64> = q.query_row(params![room, &hash.0[..]], |r| r.get(0)).optional()?;
+        n.into_iter().for_each(|n| self.change(room, n));
+        Ok(n.is_some())
     }
 
     /// Has the search find a message by what it says since it was edited.
@@ -1482,26 +1552,21 @@ mod tests {
         (0..50).for_each(|n| assert!(save(n, "hi").unwrap()));
         let count = |now| s.count_unseen(r, now).unwrap();
         assert_eq!((count(9), count(100)), (vec![(Hash([2; 48]), 10)], vec![(Hash([2; 48]), 50)]));
-        let (row, reused) = s.newest_row().unwrap();
-        assert!(s.unseen_since(r, row).unwrap().is_empty());
         save(50, "hello").unwrap();
-        assert_eq!(s.unseen_since(r, row).unwrap().len(), 1);
-        assert_eq!(s.newest_row().unwrap(), (row + 1, reused));
-        // Its text comes later than the place in the chain, so it isn't a new row.
+        // Its text comes later than the place in the chain.
         let whole = item(51, 51, &What::text("late"));
         s.save_op(r, &Item { body: None, ..whole.clone() }, 51, false, false).unwrap();
-        let was = s.newest_row().unwrap();
         s.save_op(r, &whole, 51, false, false).unwrap();
-        assert_ne!(s.newest_row().unwrap(), was);
-        s.set_seen_until(r, Moment { ms: 49, tick: 0 }).unwrap();
+        let old: Vec<Hash> = s.unseen(r, 49).unwrap().iter().map(|o| o.hash).collect();
+        s.set_seen(r, &old).unwrap();
         assert_eq!(count(100), [(Hash([2; 48]), 2)]);
         // Each of these is asked for with every message that comes, and may not go through all that are there.
         for q in [
             "SELECT device, count(*) FROM op INDEXED BY op_new WHERE room = 1 AND kind = 1 AND seen = 0 GROUP BY device",
-            "SELECT hash FROM op WHERE +room = 1 AND +kind = 1 AND +seen = 0 AND n > 5 ORDER BY n",
+            "SELECT hash FROM op INDEXED BY op_unread WHERE room = 1 AND kind = 1 AND seen = 0 AND n > 5 ORDER BY n",
         ] {
             let how: String = s.db.query_row(&format!("EXPLAIN QUERY PLAN {q}"), [], |r| r.get(3)).unwrap();
-            assert!(how.contains("COVERING INDEX op_new") || how.contains("PRIMARY KEY (rowid>?)"), "{how}");
+            assert!(how.contains("COVERING INDEX op_new") || how.contains("op_unread (room=? AND rowid>?)"), "{how}");
         }
     }
 
@@ -1767,6 +1832,43 @@ mod tests {
 
     /// Starting, and what goes on all the time, takes no longer after years.
     #[test]
+    fn whoever_counted_the_unread_hears_what_changed() {
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        let all: Vec<Item> = (0..9).map(|n| item(n, n as i64, &What::text("hi"))).collect();
+        all.iter().enumerate().for_each(|(n, i)| _ = s.save_op(r, i, n as i64, false, true).unwrap());
+        assert_eq!((s.changed(r), s.changed(r)), (1, i64::MAX));
+        let hash = |n: usize| all[n].link.hash();
+        assert_eq!(s.count_unseen(r, 100).unwrap(), [(all[0].link.by, 9)]);
+        s.set_seen(r, &[hash(6), hash(4)]).unwrap();
+        assert_eq!(s.changed(r), 5);
+        assert_eq!(s.count_unseen(r, 100).unwrap(), [(all[0].link.by, 7)]);
+        assert_eq!(s.count_unseen(r, 2).unwrap(), [(all[0].link.by, 3)], "the others don't show yet");
+        let rows: Vec<i64> = s.unseen_after(r, 1, 100, 3).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(rows, [2, 3, 4], "the next ones in order, and no more than asked for");
+        s.set_seen(r, &[hash(4)]).unwrap();
+        assert_eq!(s.changed(r), i64::MAX, "it was read before");
+        s.bury(r, &hash(2)).unwrap();
+        assert_eq!(s.changed(r), 3);
+        s.keep_shown(100, 50).unwrap();
+        assert!(s.changed(r) < 1);
+        assert!(s.undo_kept(50, 100).unwrap());
+        assert!(s.changed(r) < 1);
+        s.change_op(r, &hash(8)).unwrap();
+        assert_eq!(s.changed(r), 9, "it was edited");
+        s.set_all_seen(r, 100).unwrap();
+        assert!(s.changed(r) < 1);
+        // One that came without its text gets it later.
+        let empty = item(9, 9, &What::text("later"));
+        s.save_op(r, &Item { body: None, ..empty.clone() }, 9, false, true).unwrap();
+        s.changed(r);
+        assert!(s.save_op(r, &empty, 9, false, true).unwrap());
+        assert_eq!(s.changed(r), 10);
+        s.drop_room(r).unwrap();
+        assert!(s.changed(r) < 1);
+    }
+
+    #[test]
     fn years_cost_nothing_at_the_start() {
         let work = |count: u64| {
             let s = Store::in_memory().unwrap();
@@ -1795,6 +1897,13 @@ mod tests {
             did("left_behind");
             assert_eq!(s.all::<u8>("want ").unwrap().len(), 1);
             did("all");
+            assert_eq!(s.shown_to(r, count as i64).unwrap(), count as i64);
+            did("shown_to");
+            assert_eq!(s.unseen_after(r, 1, count as i64, 3).unwrap().len(), 3);
+            did("unseen_after");
+            let first = s.first_unseen(r, Moment::default(), count as i64, |_| true).unwrap();
+            assert_eq!(first.unwrap().link.place, 1);
+            did("first_unseen");
             all_steps
         };
         // More than are counted again at each start.

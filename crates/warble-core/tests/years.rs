@@ -5,11 +5,13 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::Pc;
 use warble_core::api::{Cmd, Event};
-use warble_sync::log::{FileKind, FileRef};
+use warble_crypto::Hash;
+use warble_sync::log::{FileKind, FileRef, Item, Link, Moment, What, body_hash, write_body};
 use warble_sync::store::Store;
 
 /// Opens the database of someone who isn't running.
@@ -73,6 +75,56 @@ fn years_of_use() {
             assert!(Instant::now() < end, "it still looks for what nobody has: {used:?} in three seconds");
         }
     }
+
+    // Tens of thousands of unread messages in a room are no reason to wait for the window.
+    let (name, dir) = bob.off();
+    const MANY: u64 = 40_000;
+    {
+        let s = store(&dir);
+        let (n, _) = s.rooms().unwrap().into_iter().find(|(_, r)| *r == room).unwrap();
+        let first = s.newest(n, i64::MAX).unwrap().ms;
+        let device = s.chains(n).unwrap().into_iter().find(|(d, _)| alice.me.as_ref().unwrap().devices[0].id == *d);
+        let (by, _) = device.expect("she wrote something");
+        s.together(|| {
+            for i in 0..MANY {
+                let body = write_body(&What::text(if i % 10 == 0 { "hey @Bob" } else { "hey" }));
+                let link = Link {
+                    room,
+                    by,
+                    place: 1_000_000 + i,
+                    prev: Hash::ZERO,
+                    epoch: Hash::ZERO,
+                    at: Moment { ms: first, tick: i as u32 },
+                    ahead: 0,
+                    body: body_hash(&body),
+                };
+                s.save_op(n, &Item { link, body: Some(Arc::new(body)) }, first, false, true)?;
+            }
+            Ok::<_, warble_sync::store::StoreError>(())
+        })
+        .unwrap();
+    }
+    let mut bob = Pc::at(&name, dir);
+    // The first time it shows, not all are counted that are for him, and then that goes on beside everything else.
+    bob.until("the room shows", |p| p.chats.contains_key(&room));
+    let c = &bob.chats[&room];
+    assert!(u64::from(c.unread) >= MANY && c.at > 0, "{} {}", c.unread, c.at);
+    assert!(u64::from(c.at) < MANY / 10, "the window waited until all {} were read", c.at);
+    bob.within(60, "all are counted", |p| u64::from(p.chats[&room].at) >= MANY / 10);
+    assert_eq!(u64::from(bob.chats[&room].at), MANY / 10);
+
+    // One of the first is deleted, so they are all counted again. That is no reason to show fewer until then.
+    let unread = bob.chats[&room].unread;
+    let old = alice.reads(room, "hello again").id;
+    alice.send(Cmd::Delete { chat: room, msg: old });
+    bob.within(30, "it is gone", |p| p.chats[&room].unread < unread);
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        bob.see();
+        assert_eq!(u64::from(bob.chats[&room].at), MANY / 10, "the number of mentions jumped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(bob);
 
     // A backup of many messages takes a while. Meanwhile everything else goes on.
     let (name, dir) = alice.off();

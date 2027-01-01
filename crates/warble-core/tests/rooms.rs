@@ -488,6 +488,55 @@ fn a_file_that_came_before() {
     }
 }
 
+/// Whoever doesn't have a file is asked less and less often. That holds neither for someone who has it and comes online,
+/// nor once the file is clicked.
+#[test]
+fn a_missing_file_is_asked_for_at_once() {
+    let (mut alice, mut bob, room) = two(true);
+    let mut carol = Pc::person("Carol");
+    let link = alice.invite(room, true);
+    carol.join(&link);
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let send = |alice: &Pc, name: &str| {
+        let path = dir.join(format!("{name}.bin"));
+        // Too large to come by itself.
+        std::fs::File::create(&path).unwrap().set_len(27_000_000 + name.len() as u64).unwrap();
+        let a = Attach { path, name: format!("{name}.bin"), kind: FileKind::Other };
+        alice.send(Cmd::Say { chat: room, text: name.into(), re: None, files: vec![a], post: 0 });
+    };
+    let have = |p: &Pc, name: &str| p.msg(room, name).map(|m| m.files[0].1);
+    send(&alice, "film");
+    send(&alice, "another");
+    for p in [&mut bob, &mut carol] {
+        p.until("the messages are there", |p| ["film", "another"].map(|f| have(p, f)) == [Some(Have::There); 2]);
+    }
+    let id = |p: &Pc, name: &str| p.msg(room, name).unwrap().files[0].0.id;
+    let (film, another) = (id(&bob, "film"), id(&bob, "another"));
+
+    // Only Alice has it, and she isn't here.
+    let (name, folder) = alice.off();
+    bob.until("she is gone", |p| p.rooms[&room].ready && have(p, "film").is_some());
+    bob.send(Cmd::GetFile { chat: room, file: film });
+    bob.until("nobody here has it", |p| have(p, "film") == Some(Have::Nowhere));
+    let alice = Pc::at(&name, folder);
+    bob.within(20, "it comes with her", |p| have(p, "film") == Some(Have::Here));
+
+    // She doesn't find it on her disk, and then it is back.
+    let place = alice.dir.join("files").join(warble_crypto::hex(&another));
+    let aside = dir.join("aside");
+    std::fs::rename(&place, &aside).unwrap();
+    bob.send(Cmd::GetFile { chat: room, file: another });
+    bob.until("nobody has this one", |p| have(p, "another") == Some(Have::Nowhere));
+    std::fs::rename(&aside, &place).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    bob.see();
+    assert_eq!(have(&bob, "another"), Some(Have::Nowhere), "nobody is asked all the time");
+    bob.send(Cmd::GetFile { chat: room, file: another });
+    bob.within(10, "it comes when it is clicked", |p| have(p, "another") == Some(Have::Here));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn deleted_files_leave_the_disk() {
     let (alice, mut bob, room) = two(true);

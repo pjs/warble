@@ -74,9 +74,6 @@ struct Want {
     room: Hash,
     /// Someone tapped it.
     asked: bool,
-    /// It is one of the small ones that come more at a time.
-    #[serde(skip)]
-    tiny: bool,
 }
 
 struct Coming {
@@ -104,10 +101,20 @@ impl Coming {
 /// keep the processor busy all the time.
 #[derive(Default)]
 struct Line {
+    /// Someone clicked these, and waits for them.
+    asked: VecDeque<FileId>,
     tiny: VecDeque<FileId>,
     rest: VecDeque<FileId>,
     /// When to look through all of them again once these are empty.
     next: Option<Instant>,
+    /// Who was linked then in the rooms they are from.
+    linked: HashMap<Hash, Vec<Hash>>,
+}
+
+impl Line {
+    fn is_empty(&self) -> bool {
+        self.asked.is_empty() && self.tiny.is_empty() && self.rest.is_empty()
+    }
 }
 
 pub struct Files {
@@ -483,13 +490,10 @@ impl Files {
         let unsent = store.all::<i64>("unsent ")?;
         let id = |n: &str| n.split_once(' ').and_then(|(_, h)| id_of(h));
         let mut missing = HashMap::new();
-        for (name, mut w) in wants {
+        for (name, w) in wants {
             let file = id(&name).map(|i| store.file(&i)).transpose()?.flatten();
             match file.filter(|f| !f.here) {
-                Some(f) => {
-                    w.tiny = f.file.size <= TINY;
-                    missing.insert(f.file.id, (w, f.file.size));
-                }
+                Some(f) => _ = missing.insert(f.file.id, (w, f.file.size)),
                 None => store.unset(&name)?,
             }
         }
@@ -733,10 +737,10 @@ impl Node {
     }
 
     fn want(&mut self, f: &FileRef, by: &Hash, room: &Hash, asked: bool) -> Res {
-        let w = Want { by: *by, room: *room, asked, tiny: f.size <= TINY };
+        let w = Want { by: *by, room: *room, asked };
         self.store.set(&want_name(&f.id), &w)?;
         self.files.wants.insert(f.id, (w, f.size));
-        self.line_up_again(&f.id, asked);
+        self.line_up_again(&f.id, false);
         self.look_for_files(None);
         Ok(())
     }
@@ -862,8 +866,7 @@ impl Node {
             self.files.without.retain(|(_, w), _| w != d);
         }
         self.files.busy.retain(|_, until| Instant::now() < *until);
-        let line = &self.files.line;
-        let over = line.tiny.is_empty() && line.rest.is_empty() && line.next.is_none_or(|t| t <= Instant::now());
+        let over = self.files.line.is_empty() && self.files.line.next.is_none_or(|t| t <= Instant::now());
         if new.is_some() || over {
             self.line_up();
         }
@@ -873,10 +876,11 @@ impl Node {
                 return;
             }
             let large = self.files.coming.values().filter(|c| !c.tiny).count() < AT_ONCE;
-            let line = &mut self.files.line;
-            let Some(id) = line.tiny.pop_front().or_else(|| if large { line.rest.pop_front() } else { None }) else {
-                return;
-            };
+            let (line, wants) = (&mut self.files.line, &self.files.wants);
+            let fits = |id: &FileId| large || wants.get(id).is_none_or(|(_, size)| *size <= TINY);
+            let asked = line.asked.iter().position(fits).and_then(|i| line.asked.remove(i));
+            let next = asked.or_else(|| line.tiny.pop_front());
+            let Some(id) = next.or_else(|| if large { line.rest.pop_front() } else { None }) else { return };
             if self.files.coming.contains_key(&id) {
                 continue;
             }
@@ -935,15 +939,22 @@ impl Node {
                     }
                 });
             });
-            self.files.coming.insert(id, Coming { from: d, got: 0, tiny: w.tiny, task: task.abort_handle(), over });
+            self.files
+                .coming
+                .insert(id, Coming { from: d, got: 0, tiny: size <= TINY, task: task.abort_handle(), over });
             self.show_file(&id);
         }
     }
 
     /// Someone else may have this one.
     fn line_up_again(&mut self, id: &FileId, first: bool) {
-        let Some((_, size)) = self.files.wants.get(id) else { return };
-        let line = if *size <= TINY { &mut self.files.line.tiny } else { &mut self.files.line.rest };
+        let Some((w, size)) = self.files.wants.get(id) else { return };
+        let line = &mut self.files.line;
+        let line = match w.asked {
+            true => &mut line.asked,
+            false if *size <= TINY => &mut line.tiny,
+            false => &mut line.rest,
+        };
         if first { line.push_front(*id) } else { line.push_back(*id) }
     }
 
@@ -967,11 +978,15 @@ impl Node {
                 next = now + Duration::from_secs(1);
             }
             if may && !self.files.coming.contains_key(id) {
-                let of = if *size <= TINY { &mut line.tiny } else { &mut line.rest };
-                if w.asked { of.push_front(*id) } else { of.push_back(*id) }
+                match w.asked {
+                    true => line.asked.push_back(*id),
+                    false if *size <= TINY => line.tiny.push_back(*id),
+                    false => line.rest.push_back(*id),
+                }
             }
         }
-        line.next = Some(if line.tiny.is_empty() && line.rest.is_empty() { next } else { now });
+        line.next = Some(if line.is_empty() { next } else { now });
+        line.linked = linked;
         self.files.line = line;
     }
 
@@ -1310,6 +1325,10 @@ impl Node {
 
     pub fn files_tick(&mut self) -> Res {
         if !self.files.wants.is_empty() {
+            // Someone may be online for a moment before they are in the room, and they may have what nobody else has.
+            if self.files.line.linked.iter().any(|(r, was)| self.linked_in(r) != *was) {
+                self.line_up();
+            }
             self.look_for_files(None);
         }
         // Whoever has the message but doesn't load the file by itself is no reason to say that it waits forever.

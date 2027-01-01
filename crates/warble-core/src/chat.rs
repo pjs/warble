@@ -3,7 +3,7 @@
 
 //! Writing messages, taking them in, and putting a chat together from what the database holds.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use warble_crypto::file::new_key;
@@ -16,7 +16,7 @@ use warble_sync::store::Op;
 use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::away::Says;
 use crate::files::{SMALL, plain_name};
-use crate::node::{AtMe, Node, PAGE, PAGES, Place};
+use crate::node::{Node, PAGE, PAGES, Place};
 use crate::papers::Version;
 use crate::people::clean;
 use crate::{Res, account, files, marks};
@@ -83,6 +83,28 @@ pub fn behind(room: &Hash) -> String {
 /// Where it is kept when those changes of a room's member list came here that are dated later.
 pub fn lines(room: &Hash) -> String {
     format!("lines {}", room.hex())
+}
+
+/// So many unread messages are counted at once, and for so long in each step of the clock.
+const COUNT: usize = 100;
+const COUNTS: Duration = Duration::from_millis(10);
+
+/// The unread messages of a room, as far as they were counted.
+#[derive(Default)]
+pub struct Counted {
+    room: i64,
+    /// Up to which row of the database.
+    upto: i64,
+    /// What everyone was called then, which decides what is for this person.
+    names: Vec<String>,
+    /// There are more, and those are counted later.
+    more: bool,
+    /// How many of those from each device are for this person.
+    at: HashMap<Hash, u32>,
+    /// The same from before it started over. It is shown until all are counted again.
+    before: HashMap<Hash, u32>,
+    /// Answers to messages that weren't here, and which device they are from.
+    answers: Vec<(Hash, Hash)>,
 }
 
 /// A call that this person didn't want is nothing they missed.
@@ -424,6 +446,8 @@ impl Node {
                 let of_them = |o: &Op| p.room.person_of(&o.link.by) == Some(*who);
                 if let Some(msg) = self.store.op(p.room.n, of)?.filter(of_them) {
                     self.tell(Event::Retold { msg: *of, text: text.clone() });
+                    // The names in it may be others now.
+                    self.store.change_op(self.places[room].room.n, of)?;
                     self.on_named_late(room, who, &msg, &op.hash)?;
                 }
             }
@@ -644,6 +668,22 @@ impl Node {
     }
 
     pub fn is_at_me(&self, room: &Hash, text: &str, re: Option<&Hash>, asked: bool) -> Res<bool> {
+        let names = std::cell::OnceCell::new();
+        self.is_for(room, text, re, asked, || {
+            let (mine, all) = names.get_or_init(|| self.names_at(room));
+            (mine, all)
+        })
+    }
+
+    /// The same, for whoever has the names already.
+    fn is_for<'a>(
+        &self,
+        room: &Hash,
+        text: &str,
+        re: Option<&Hash>,
+        asked: bool,
+        names: impl FnOnce() -> (&'a Vec<String>, &'a Vec<String>),
+    ) -> Res<bool> {
         let p = &self.places[room];
         if p.is_direct() || asked {
             return Ok(true);
@@ -656,14 +696,9 @@ impl Node {
         if !text.contains('@') {
             return Ok(false);
         }
-        // Everyone goes by the name they have in the room and by their own. Of two that begin alike, the longer one counts.
-        let called = |who: &Hash| [self.profile(who, Some(room)), self.profile(who, None)].into_iter().flatten();
-        let all = p.room.list().members.keys().flat_map(called).map(|p| p.name);
-        let mut mine: Vec<String> = called(&self.me.id).map(|p| p.name).collect();
-        mine.extend([self.mine().name, marks::EVERYONE.into()]);
-        let names: Vec<String> = all.chain(mine.clone()).collect();
+        let (mine, names) = names();
         let is_mine = |n: &str| mine.iter().any(|m| m.to_lowercase() == n.to_lowercase());
-        Ok(marks::named(text, &names).into_iter().any(is_mine))
+        Ok(marks::named(text, names).into_iter().any(is_mine))
     }
 
     fn tell_of(&self, room: &Hash, who: &Hash, msg: &Hash, text: &str, at_you: bool) {
@@ -738,11 +773,14 @@ impl Node {
     /// None of them counts as read because of that. Gives back whether there are any.
     pub fn mark_new(&mut self, room: &Hash) -> Res<bool> {
         let Some(p) = self.places.get(room) else { return Ok(false) };
-        let new = self.store.unseen(p.room.n, self.now)?;
-        let new: Vec<Op> = new.into_iter().filter(|o| !self.is_hidden(room, o)).collect();
-        let Some(first) = new.first() else { return Ok(false) };
+        let n = p.room.n;
+        let all = self.unread(room)?.0;
+        if all == 0 {
+            return Ok(false);
+        }
         let mark = self.read_to(room);
-        let late: Vec<&Op> = new.iter().filter(|o| mark.is_some_and(|m| o.link.at <= m)).collect();
+        let mut late = mark.map(|m| self.store.unseen_until(n, m, self.now)).transpose()?.unwrap_or_default();
+        late.retain(|o| !self.is_hidden(room, o));
         let mut from: Vec<Hash> = vec![];
         for o in &late {
             if let Some(w) = self.places[room].room.person_of(&o.link.by)
@@ -752,9 +790,12 @@ impl Node {
             }
         }
         let bar = late.first().map(|o| (late.len() as u32, from, o.hash));
-        let first_new = new.iter().find(|o| mark.is_none_or(|m| o.link.at > m)).unwrap_or(first).hash;
+        let from = mark.unwrap_or(Moment { ms: i64::MIN, tick: 0 });
+        let new = self.store.first_unseen(n, from, self.now, |o| !self.is_hidden(room, o))?;
+        let Some(first) = new.as_ref().or(late.first()).map(|o| o.hash) else { return Ok(false) };
+        let count = all.saturating_sub(late.len() as u32);
         if let Some(p) = self.places.get_mut(room) {
-            (p.new, p.late) = (Some((first_new, (new.len() - late.len()) as u32)), bar);
+            (p.new, p.late) = (Some((first, count)), bar);
         }
         Ok(true)
     }
@@ -809,57 +850,120 @@ impl Node {
         who.is_none_or(|w| self.is_blocked(&w) && !self.places[room].is_direct())
     }
 
-    /// How many of the new messages are for this person.
-    fn count_at_me(&self, room: &Hash) -> Res<u32> {
+    /// How many messages of a room are unread, and how many of those are for this person. A room that nobody looks at can
+    /// have tens of thousands, and to know who they are for, each has to be read. So that goes on from where it was done
+    /// last, a few at a time, and until [`Node::count_on`] is through there may be more for this person.
+    fn unread(&self, room: &Hash) -> Res<(u32, u32)> {
+        let late = self.count_some(room)?;
+        let n = self.places[room].room.n;
+        let all = self.counted.borrow();
+        let c = all.get(room).ok_or("it was counted a moment ago")?;
+        let mut at = c.at.clone();
+        late.into_iter().for_each(|(d, yes)| *at.entry(d).or_default() += u32::from(yes));
+        let mut sum = (0, 0);
+        for (d, count) in self.store.count_unseen(n, self.now)? {
+            if !self.is_hidden_from(room, &d) {
+                let [at, before] = [&at, &c.before].map(|a| a.get(&d).copied().unwrap_or(0));
+                sum = (sum.0 + count, sum.1 + at.max(before.min(count)));
+            }
+        }
+        #[cfg(debug_assertions)]
+        if !c.more {
+            let mut real = (0, 0);
+            for o in self.store.unseen(n, self.now)?.iter().filter(|o| !self.is_hidden(room, o)) {
+                real.0 += 1;
+                if let Some(What::Say { text, re, ask, .. }) = &o.what {
+                    let text = self.text_of(room, o, None)?.unwrap_or_else(|| text.clone());
+                    real.1 += u32::from(self.is_at_me(room, &text, re.as_ref(), ask.is_some())?);
+                }
+            }
+            debug_assert_eq!(sum, real, "the unread messages of {} were counted wrong", room.short());
+        }
+        Ok(sum)
+    }
+
+    /// Goes through the next few unread messages of a room. Gives back who the ones are from that have to be looked at
+    /// again the next time, and whether each is for this person.
+    fn count_some(&self, room: &Hash) -> Res<Vec<(Hash, bool)>> {
         let p = &self.places[room];
-        if p.is_direct() {
-            // There it is every one of them.
-            let new = self.store.unseen(p.room.n, self.now)?;
-            let said = |o: &&Op| matches!(o.what, Some(What::Say { .. })) && !self.is_hidden(room, o);
-            return Ok(new.iter().filter(said).count() as u32);
+        let n = p.room.n;
+        let (mine, names) = self.names_at(room);
+        let changed = self.store.changed(n);
+        let mut all = self.counted.borrow_mut();
+        let mut c = all.remove(room).filter(|c| c.room == n).unwrap_or_default();
+        if c.room != n || c.names != names || c.upto >= changed {
+            let mut before = c.before;
+            for (d, at) in c.at {
+                let was = before.entry(d).or_default();
+                *was = at.max(*was);
+            }
+            c = Counted { room: n, names, before, ..Counted::default() };
         }
-        let all = &mut *p.at_me.borrow_mut();
-        let (_, names) = self.names_at(room);
-        let (row, reused) = self.store.newest_row()?;
-        let whole = all.names != names || all.row.1 != reused || all.row.0 == 0;
-        let new = if whole {
-            *all = AtMe { names, ..AtMe::default() };
-            self.store.unseen(p.room.n, i64::MAX)?
-        } else if row > all.row.0 {
-            self.store.unseen_since(p.room.n, all.row.0)?
+        let mut late: Vec<(Hash, bool)> = vec![];
+        // Something that still waits for its time isn't to be left out later, so what came after it is counted each time.
+        let upto = self.store.shown_to(n, self.now)?.max(c.upto);
+        let some = self.store.unseen_after(n, c.upto, self.now, COUNT)?;
+        c.more = some.len() == COUNT && some.last().is_some_and(|(i, _)| *i <= upto);
+        let some = if some.len() == COUNT && !c.more {
+            self.store.unseen_after(n, c.upto, self.now, i64::MAX as usize)?
         } else {
-            vec![]
+            some
         };
-        all.row = (row, reused);
-        for o in new {
-            let Some(What::Say { text, re, ask, .. }) = &o.what else { continue };
-            if self.is_at_me(room, text, re.as_ref(), ask.is_some())? {
-                all.msgs.insert(o.hash);
-            } else if let Some(re) = re
-                && self.store.op(p.room.n, re)?.is_none()
-            {
-                all.open.insert(o.hash);
+        let upto = if c.more { some.last().map_or(upto, |(i, _)| *i) } else { upto };
+        for (i, o) in some {
+            let mut at = false;
+            if let Some(What::Say { text, re, ask, .. }) = &o.what {
+                let text = self.text_of(room, &o, None)?.unwrap_or_else(|| text.clone());
+                at = self.is_for(room, &text, re.as_ref(), ask.is_some(), || (&mine, &c.names))?;
+                if let Some(h) = re.filter(|_| !at && i <= upto)
+                    && self.store.op(n, &h)?.is_none()
+                {
+                    c.answers.push((o.link.by, h));
+                }
+            }
+            if i > upto {
+                late.push((o.link.by, at));
+            } else {
+                *c.at.entry(o.link.by).or_default() += u32::from(at);
             }
         }
-        let mut n = 0;
-        for (h, open) in
-            all.msgs.iter().map(|h| (*h, false)).chain(all.open.iter().map(|h| (*h, true))).collect::<Vec<_>>()
-        {
-            let o = self.store.op(p.room.n, &h)?.filter(|o| !o.seen);
-            let Some((o, What::Say { text, re, ask, .. })) = o.as_ref().and_then(|o| Some((o, o.what.as_ref()?)))
-            else {
-                all.msgs.remove(&h);
-                all.open.remove(&h);
-                continue;
-            };
-            if o.shows <= self.now
-                && !self.is_hidden(room, o)
-                && (!open || self.is_at_me(room, text, re.as_ref(), ask.is_some())?)
-            {
-                n += 1;
+        c.upto = upto;
+        // What one of them answers may have come since.
+        let mut still = vec![];
+        for (by, h) in std::mem::take(&mut c.answers) {
+            match self.store.op(n, &h)? {
+                Some(o) if p.room.person_of(&o.link.by) == Some(self.me.id) => *c.at.entry(by).or_default() += 1,
+                Some(_) => {}
+                None => still.push((by, h)),
             }
         }
-        Ok(n)
+        c.answers = still;
+        if !c.more {
+            c.before.clear();
+        }
+        all.insert(*room, c);
+        Ok(late)
+    }
+
+    /// Goes on counting for a moment where there were too many unread messages to do it at once.
+    pub fn count_on(&mut self) -> Res {
+        let began = Instant::now();
+        while let Some(room) = self.still_counting() {
+            self.count_some(&room)?;
+            if !self.counted.borrow().get(&room).is_some_and(|c| c.more) {
+                self.dirty.chats.insert(room);
+            }
+            if began.elapsed() > COUNTS {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// A room whose unread messages aren't all counted yet.
+    pub fn still_counting(&self) -> Option<Hash> {
+        let all = self.counted.borrow();
+        all.iter().find(|(r, c)| c.more && self.places.contains_key(r)).map(|(r, _)| *r)
     }
 
     // ---- showing ----
@@ -892,16 +996,8 @@ impl Node {
         // What came in the same millisecond is in order already, and stays that way.
         v.msgs.sort_by_key(|m| m.at);
         for r in &rooms {
-            let new = self.store.unseen(self.places[r].room.n, self.now)?;
-            for o in new.iter().filter(|o| !self.is_hidden(r, o)) {
-                v.unread += 1;
-                if let Some(What::Say { re, ask, .. }) = &o.what
-                    && let Some(text) = self.text_of(r, o, None)?
-                    && self.is_at_me(r, &text, re.as_ref(), ask.is_some())?
-                {
-                    v.at += 1;
-                }
-            }
+            let (unread, at) = self.unread(r)?;
+            (v.unread, v.at) = (v.unread + unread, v.at + at);
         }
         // Several waiting messages in a row share one line, under the last of them.
         for i in 1..v.msgs.len() {
