@@ -11,17 +11,24 @@
 use sonora::config::EchoCanceller3Config;
 
 /// How much of the last unit still counts in the loudness of the next.
-const KEEP: f32 = 0.5;
-/// What the strict one leaves is a voice if it is louder than this share of what the gentle one leaves.
-const OF_GENTLE: f32 = 0.1;
-/// And louder than this share of what the microphone hears.
-const OF_ALL: f32 = 0.01;
-/// And louder than this, as a power.
+const KEEP: f32 = 0.7;
+/// What the strict one leaves is a voice if it is louder than this share of what the gentle one leaves, and louder than
+/// this share of what the microphone hears. It takes off 10 to 20 dB of a voice too, when the echo is as loud.
+const OF_GENTLE: f32 = 0.007;
+const OF_ALL: f32 = 0.0004;
+/// The same for as long as the strict one still learns how the room sounds, and leaves much of the echo itself.
+const OF_GENTLE_EARLY: f32 = 0.5;
+const OF_ALL_EARLY: f32 = 0.1;
+/// How many units the speakers have to play something until it has learned that.
+const EARLY: u32 = 200;
+/// What the speakers play counts for that if it is louder than this, as a power.
+const PLAYS: f32 = 1e-4;
+/// What is quieter than this, as a power, is no voice.
 const LOUD: f32 = 1e-5;
 /// For so many units in a row.
 const SURE: u32 = 2;
 /// The gentle one is heard for so many units more, so that it covers the soft end of a word and short pauses.
-const HOLD: u32 = 30;
+const HOLD: u32 = 42;
 /// How many samples it takes to change over. It goes fast at the beginning of a word, and slowly after.
 const IN: f32 = 240.0;
 const OUT: f32 = 960.0;
@@ -30,8 +37,8 @@ const OUT: f32 = 960.0;
 pub fn gentle() -> EchoCanceller3Config {
     let mut c = EchoCanceller3Config::default();
     for t in [&mut c.suppressor.normal_tuning, &mut c.suppressor.nearend_tuning] {
-        (t.mask_lf.enr_transparent, t.mask_lf.enr_suppress) = (4.0, 8.0);
-        (t.mask_hf.enr_transparent, t.mask_hf.enr_suppress) = (1.5, 4.0);
+        (t.mask_lf.enr_transparent, t.mask_lf.enr_suppress) = (12.0, 24.0);
+        (t.mask_hf.enr_transparent, t.mask_hf.enr_suppress) = (6.0, 12.0);
     }
     c
 }
@@ -44,9 +51,17 @@ pub struct Near {
     hold: u32,
     /// How much of the gentle one is heard, from 0 to 1.
     share: f32,
+    /// How many units the speakers have played.
+    played: u32,
 }
 
 impl Near {
+    /// The speakers play a unit.
+    pub fn plays(&mut self, unit: &[f32]) {
+        let loud = unit.iter().map(|s| s * s).sum::<f32>() > PLAYS * unit.len() as f32;
+        self.played = self.played.saturating_add(u32::from(loud));
+    }
+
     /// Mixes a unit of the gentle one into that of the strict one, each with a list for every channel. `all` is what the
     /// microphone heard at that time.
     pub fn mix(&mut self, all: &[&[f32]], strict: &mut [Vec<f32>], gentle: &[Vec<f32>]) {
@@ -75,7 +90,9 @@ impl Near {
 
     fn talks(&mut self) -> bool {
         let [all, strict, gentle] = self.loud;
-        let voice = strict > gentle * OF_GENTLE && strict > all * OF_ALL && strict > LOUD;
+        let early = self.played < EARLY;
+        let (of_gentle, of_all) = if early { (OF_GENTLE_EARLY, OF_ALL_EARLY) } else { (OF_GENTLE, OF_ALL) };
+        let voice = strict > gentle * of_gentle && strict > all * of_all && strict > LOUD;
         self.sure = if voice { self.sure + 1 } else { 0 };
         self.hold = if self.sure >= SURE { HOLD } else { self.hold.saturating_sub(1) };
         self.hold > 0

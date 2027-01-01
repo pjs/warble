@@ -185,6 +185,7 @@ impl Mic {
     /// The sound comes out somewhere else from now on.
     pub fn has_new_speakers(&mut self) {
         self.echo.start_over();
+        self.near = Near::default();
     }
 
     /// One unit of what the speakers play, in one channel, so that it can be taken out of what the microphone hears.
@@ -195,6 +196,7 @@ impl Mic {
                 let _ = part.process_render_f32(&[unit], &mut [&mut out]);
             }
             self.echo.plays(unit);
+            self.near.plays(unit);
         }
     }
 
@@ -516,7 +518,7 @@ mod tests {
         let (lost, left) = both_ends(set, false);
         for stereo in [false, true] {
             let (less, same) = both_ends(Cleanup { stereo, ..set }, true);
-            assert!(less < 0.25 && less < lost * 0.7, "{less} is lost, and {lost} without the gentle one");
+            assert!(less < 0.16 && less < lost * 0.45, "{less} is lost, and {lost} without the gentle one");
             assert!(same < left * 1.5, "{same} of the echo stays, and {left} without the gentle one");
         }
     }
