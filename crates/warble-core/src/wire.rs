@@ -80,6 +80,15 @@ pub enum Wire {
     Tag([u8; 32]),
     /// The other device's tag is stored.
     HasTag,
+    /// Comes first on every link, also with no rooms in it: a hash of the names that are known here in each room that both
+    /// are in and that weren't said there. Versions that don't say this are sent the names without asking. A hash of zeros
+    /// asks which names are known at all.
+    NamesHash(Vec<(Hash, Hash)>),
+    /// Which names are known here, if the other side's hash is another one, or if some of them are new. Each says whose it is,
+    /// and from when.
+    NamesKnown(Hash, Vec<(u64, warble_sync::log::Moment)>),
+    /// Asks for some of them.
+    NamesWanted(Hash, Vec<u64>),
 }
 
 /// To everyone in a room, unsaved.

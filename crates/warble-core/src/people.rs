@@ -54,12 +54,25 @@ pub struct Heard {
     pub status: String,
     pub score: u32,
     pub version: Version,
+    /// How it wants to hear what people are called.
+    pub names: AsksForNames,
+}
+
+/// Whether a device asks for the names that it lacks. Older versions don't.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub enum AsksForNames {
+    /// It hasn't said anything on this link yet.
+    #[default]
+    Unsure,
+    Yes,
+    No,
 }
 
 impl Node {
     pub fn on_heard(&mut self, d: &Hash) {
         let h = self.heard.entry(*d).or_default();
         (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, None);
+        h.names = AsksForNames::Unsure;
     }
 
     // ---- beats ----
@@ -512,6 +525,7 @@ impl Node {
         if !early.is_empty() {
             self.take_names(id, early, None)?;
         }
+        self.look_at_offered_names(id);
         self.friends_changed(id);
         let Some(p) = self.places.get_mut(id) else { return Ok(()) };
         // This person's devices are shown from all rooms together.
