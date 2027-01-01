@@ -103,7 +103,6 @@ pub struct Calls {
     through: Option<Hash>,
     /// Whom this device only reaches through a public relay, as it last told each room. The others aren't in here.
     far: HashMap<Hash, Vec<Hash>>,
-    beats: u32,
     /// How many looks in a row found this device's line poor, and when it last was.
     poor: (u8, Option<Instant>),
     /// To how many of those in voice the way is a bad one, at the last look and for longer than that.
@@ -1341,7 +1340,7 @@ impl Node {
             self.beat_in(&room, true);
         }
         // Once a second it is looked at anyway, because someone may have fallen silent.
-        if std::mem::take(&mut self.calls.news_of_others) || self.calls.beats.is_multiple_of(20) {
+        if std::mem::take(&mut self.calls.news_of_others) || self.is_second() {
             self.go_to_best()?;
         }
         if let Some(room) = self.calls.room()
@@ -1357,8 +1356,7 @@ impl Node {
             }
             self.drain_call(None)?;
         }
-        self.calls.beats += 1;
-        if self.calls.beats.is_multiple_of(20) {
+        if self.is_second() {
             self.hub.look();
             self.look_at_line();
             let (weak, poor) = (self.hub.is_weak(), self.is_poor());

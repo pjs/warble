@@ -227,6 +227,11 @@ const BIG: i32 = 25;
 const SHUT: Duration = Duration::from_secs(90);
 /// How often a link looks at itself.
 const LOOK: Duration = Duration::from_millis(700);
+/// A link that has stood for a while, outside a call and with little going over it, leaves out all but one of so many
+/// looks. All such links look in the same moment, so that the processor wakes up once for all of them.
+const SELDOM: u32 = 4;
+/// From when on that is.
+const SETTLED: Duration = Duration::from_secs(30);
 /// How many calm looks in a row it takes to believe that a longer way is there to stay.
 const CALM: u32 = 14;
 /// A link that gave no answer for this many looks in a row carries nothing.
@@ -263,6 +268,8 @@ struct Lately {
     packets: [f32; 2],
     /// For how many looks in a row nothing has come in.
     quiet: u32,
+    /// Little goes over the link.
+    little: bool,
     told: Duration,
     /// When a sound last went out.
     sound: Instant,
@@ -279,23 +286,26 @@ impl Lately {
             seen: [0; 4],
             packets: [0.0; 2],
             quiet: 0,
+            little: false,
             told: Duration::ZERO,
             sound: Instant::now(),
             waits: None,
         }
     }
 
-    /// Takes in what the counters say now. Returns whether nothing came in since the last look.
-    fn look(&mut self, seen: [u64; 4], rtt: Duration) -> bool {
+    /// Takes in what the counters say now, after the time of so many looks. Returns whether nothing came in since the
+    /// last one.
+    fn look(&mut self, seen: [u64; 4], rtt: Duration, looks: u32) -> bool {
         let [bytes, sent, lost, came] = std::array::from_fn(|i| seen[i].saturating_sub(self.seen[i]));
         self.seen = seen;
         for (all, new) in self.packets.iter_mut().zip([sent, lost]) {
-            *all = *all * 0.9 + new as f32;
+            *all = *all * 0.9f32.powi(looks as i32) + new as f32;
         }
         self.best = self.best.min(rtt);
         // While this device sends a lot, a longer way may be its own doing. Otherwise the way has changed.
+        self.little = bytes < 24_000;
         self.calm =
-            if bytes < 24_000 && came > 0 { (self.calm.0.min(rtt), self.calm.1 + 1) } else { (Duration::MAX, 0) };
+            if self.little && came > 0 { (self.calm.0.min(rtt), self.calm.1 + looks) } else { (Duration::MAX, 0) };
         if self.calm.1 >= CALM {
             (self.best, self.calm) = (self.calm.0, (Duration::MAX, 0));
         }
@@ -514,14 +524,20 @@ impl Link {
         if l.quiet == 0 || l.is_silent() { LOOK } else { self.rtt().clamp(LOOK / 3, LOOK) }
     }
 
+    /// Whether it is enough to look at it now and then.
+    fn is_settled(&self) -> bool {
+        let l = self.lately();
+        l.little && l.quiet == 0 && self.0.began.elapsed() > SETTLED
+    }
+
     /// Looks at how the link does, and in a call whether it still does anything. Returns whether there is something to
     /// tell about it.
-    fn look(&self, watchful: bool) -> bool {
+    fn look(&self, watchful: bool, looks: u32) -> bool {
         let rtt = self.rtt();
         let c = self.0.conn.stats();
         let mut l = self.lately();
         let was = l.is_silent();
-        let nothing = l.look([c.udp_tx.bytes, c.sent_packets, c.lost_packets, c.udp_rx.datagrams], rtt);
+        let nothing = l.look([c.udp_tx.bytes, c.sent_packets, c.lost_packets, c.udp_rx.datagrams], rtt, looks);
         // A link that was found dead stays that way until something comes, also when the call is over.
         l.quiet = if nothing && (watchful || was) { l.quiet.saturating_add(1) } else { 0 };
         let news = l.is_silent() != was || rtt.abs_diff(l.told) > Duration::from_millis(20).max(l.told / 4);
@@ -652,6 +668,9 @@ struct Shared {
     /// Keeps the router's port open.
     router: Mutex<Option<JoinHandle<()>>>,
     watchful: AtomicBool,
+    /// That has just changed.
+    closer: Notify,
+    born: Instant,
     pace: Arc<Pace>,
     /// Something about the addresses behind the router changed.
     moved: Notify,
@@ -743,6 +762,8 @@ impl Net {
         let shared = Shared {
             endpoint,
             watchful: AtomicBool::new(false),
+            closer: Notify::new(),
+            born: Instant::now(),
             pace: Arc::default(),
             router: Mutex::default(),
             address: *secret.public().as_bytes(),
@@ -1430,7 +1451,20 @@ impl Net {
         let ways = async {
             let mut out: Option<Instant> = None;
             loop {
-                tokio::time::sleep(link.next_look()).await;
+                // Made before the question whether there is a call, so that one that starts right now isn't missed.
+                let closer = me.closer.notified();
+                let began = Instant::now();
+                if !me.watchful.load(Ordering::Relaxed) && link.is_settled() {
+                    let every = (LOOK * SELDOM).as_millis() as u64;
+                    let left = every - me.born.elapsed().as_millis() as u64 % every;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(left)) => {}
+                        () = closer => {}
+                    }
+                } else {
+                    tokio::time::sleep(link.next_look()).await;
+                }
+                let looks = (began.elapsed().as_millis() / LOOK.as_millis()).max(1) as u32;
                 // Someone who was removed only has to hear that. As long as the link stands, iroh tells them of every new
                 // IP address.
                 let wanted = self.state().peers.values().any(|p| p.device == device && p.dial);
@@ -1447,7 +1481,7 @@ impl Net {
                 if crate::pretend::is_cut(&me.device, &device) {
                     return;
                 }
-                let mut news = link.look(me.watchful.load(Ordering::Relaxed));
+                let mut news = link.look(me.watchful.load(Ordering::Relaxed), looks);
                 let new = way(&conn);
                 {
                     let mut w = link.0.way.lock().expect("nobody panics here");
@@ -1503,7 +1537,9 @@ impl Net {
 
     /// In a call, a link that breaks has to be noticed within seconds. At other times that isn't worth the traffic.
     pub fn watch_closely(&self, yes: bool) {
-        self.0.watchful.store(yes, Ordering::Relaxed);
+        if self.0.watchful.swap(yes, Ordering::Relaxed) != yes {
+            self.0.closer.notify_waiters();
+        }
         self.0.pace.on.store(yes, Ordering::Relaxed);
     }
 
@@ -1616,7 +1652,7 @@ mod tests {
         let mut c = [0; 4];
         let mut look = |l: &mut Lately, bytes: u64, lost: u64, came: u64, rtt: u64| {
             c = [c[0] + bytes, c[1] + 40, c[2] + lost, c[3] + came];
-            l.look(c, ms(rtt))
+            l.look(c, ms(rtt), 1)
         };
         (0..20).for_each(|_| assert!(!look(&mut l, 5000, 0, 30, 20)));
         assert_eq!((l.best, l.loss()), (ms(20), 0.0));
@@ -1635,6 +1671,28 @@ mod tests {
         (0..30).for_each(|_| _ = look(&mut l, 5000, 4, 30, 25));
         assert!((0.08..0.11).contains(&l.loss()), "{}", l.loss());
         assert!(look(&mut l, 5000, 4, 0, 25));
+    }
+
+    /// A link that is looked at less often comes to the same results in the same time.
+    #[test]
+    fn seldom_looks_see_the_same() {
+        let ms = Duration::from_millis;
+        let after = |looks: u32| {
+            let (mut l, mut c) = (Lately::new(), [0u64; 4]);
+            let mut look = |rtt, times: u32| {
+                for _ in 0..times / looks {
+                    let n = u64::from(looks);
+                    c = [c[0] + 500 * n, c[1] + 10 * n, c[2] + n, c[3] + 10 * n];
+                    l.look(c, ms(rtt), looks);
+                }
+            };
+            look(20, 40);
+            look(90, 40);
+            (l.best, l.loss())
+        };
+        let (often, seldom) = (after(1), after(SELDOM));
+        assert_eq!((often.0, seldom.0), (ms(90), ms(90)));
+        assert!((often.1 - seldom.1).abs() < 0.02, "{} {}", often.1, seldom.1);
     }
 
     struct Dev {
