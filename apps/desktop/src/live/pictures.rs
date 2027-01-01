@@ -207,6 +207,20 @@ fn call_off(all: &mut HashMap<Key, Slot>, now: u64) {
     });
 }
 
+/// Lets go of all that was opened for a less sharp screen, and calls off what is on its way for one. What can't be opened
+/// stays that way, and faces and emoji are always large enough.
+fn too_soft(all: &mut HashMap<Key, Slot>) {
+    all.retain(|k, s| match s {
+        _ if k.1 == Size::Small => true,
+        Slot::There { .. } => false,
+        Slot::Asked { off, .. } => {
+            off.store(true, Ordering::Relaxed);
+            false
+        }
+        Slot::Bad(_) => true,
+    });
+}
+
 impl Pictures {
     pub fn new(dir: PathBuf, opener: Opener, wake: Waker<Wake>) -> Self {
         let (jobs, todo) = mpsc::channel::<Job>();
@@ -256,7 +270,7 @@ impl Pictures {
         }
         let off = Arc::new(AtomicBool::new(false));
         self.all.insert(k.clone(), Slot::Asked { used: self.turn, off: off.clone(), again: false });
-        let wake = self.wake.clone();
+        let (wake, fine) = (self.wake.clone(), self.fine);
         self.run(move |o| {
             if off.load(Ordering::Relaxed) {
                 return;
@@ -265,7 +279,7 @@ impl Pictures {
                 Some(s) => o.look(&*s, fit, huge).map_err(Some),
                 None => Err(None),
             };
-            wake.wake(Wake::Picture(k, r));
+            wake.wake(Wake::Picture(k, r, fine));
         });
     }
 
@@ -347,8 +361,13 @@ impl Pictures {
         }
     }
 
-    /// The helper is done with one, or its file isn't here. Says whether there is something new to show.
-    pub fn done(&mut self, k: Key, r: Result<Vec<Image>, Option<Fail>>) -> bool {
+    /// The helper is done with one, or its file isn't here. `fine` is how wide a point was when it was asked. Says whether
+    /// there is something new to show.
+    pub fn done(&mut self, k: Key, r: Result<Vec<Image>, Option<Fail>>, fine: f32) -> bool {
+        // It was asked for before the window moved to a sharper screen, and has been asked for anew since.
+        if k.1 != Size::Small && fine < self.fine {
+            return false;
+        }
         let used = match self.all.get(&k) {
             Some(Slot::Asked { used, .. }) => *used,
             // It went out of sight while it was being opened.
@@ -394,10 +413,7 @@ impl Pictures {
             return false;
         }
         self.fine = fine;
-        self.all.retain(|k, s| match s {
-            Slot::There { .. } => k.1 == Size::Small,
-            _ => true,
-        });
+        too_soft(&mut self.all);
         true
     }
 
@@ -502,5 +518,27 @@ mod tests {
         call_off(&mut all, 2);
         assert_eq!(l.map(|off| off.load(Ordering::Relaxed)), [true, false, false]);
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn a_sharper_screen_asks_anew_for_everything() {
+        let mut all = HashMap::new();
+        let mut ask = |name: &str, size| {
+            let off = Arc::new(AtomicBool::new(false));
+            all.insert(Key(name.into(), size), Slot::Asked { used: 1, off: off.clone(), again: false });
+            off
+        };
+        let l = [ask("chat", Size::Chat), ask("full", Size::Full), ask("face", Size::Small)];
+        let p = Picture::pixels(1, 1, vec![0; 4]);
+        for size in [Size::Chat, Size::Small] {
+            let there = Slot::There { of: p.clone(), first: p.clone(), bytes: 4, used: 1 };
+            all.insert(Key("there".into(), size), there);
+        }
+        all.insert(Key("bad".into(), Size::Chat), Slot::Bad(Shut::Broken));
+        too_soft(&mut all);
+        assert_eq!(l.map(|off| off.load(Ordering::Relaxed)), [true, true, false]);
+        let mut left: Vec<_> = all.keys().map(|k| (k.0.as_str(), k.1)).collect();
+        left.sort_unstable();
+        assert_eq!(left, [("bad", Size::Chat), ("face", Size::Small), ("there", Size::Small)]);
     }
 }

@@ -60,7 +60,7 @@ pub enum Wake {
     Core(Event),
     /// The helper has opened a picture, or couldn't.
     /// Without a reason why it failed, its file isn't here.
-    Picture(Key, Result<Vec<Image>, Option<Fail>>),
+    Picture(Key, Result<Vec<Image>, Option<Fail>>, f32),
     Sound(warble_voice::News),
     /// The stream from this computer.
     /// The number says which of the streams it is about.
@@ -561,8 +561,8 @@ impl Live {
     fn woken(&mut self, a: &mut App, w: Wake) {
         match w {
             Wake::Core(e) => self.heard(a, e),
-            Wake::Picture(k, r) => {
-                if self.pictures.done(k.clone(), r) {
+            Wake::Picture(k, r, fine) => {
+                if self.pictures.done(k.clone(), r, fine) {
                     self.fresh_picture(a, &k);
                 }
                 if self.pictures.let_go() {
