@@ -8,8 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use wgpu::util::DeviceExt;
-
 use crate::el::{Frame, Picture};
 use crate::paint::{Scene, Shape, Source, Sprite, kind};
 use crate::svg::Svgs;
@@ -254,6 +252,10 @@ impl Gpu {
         });
         let l = lost.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            // Nothing works on a card that is gone, and it is opened anew before the next picture.
+            if l.load(Ordering::Relaxed) {
+                return;
+            }
             log::error!("the graphics card reported an error: {e}");
             // Anything else is a mistake in how it is used. Tests are to find those.
             let fatal = !matches!(e, wgpu::Error::Validation { .. });
@@ -555,8 +557,23 @@ impl Gpu {
         }
     }
 
-    /// Draws a scene onto a texture.
-    pub fn draw(&mut self, scene: &mut Scene, text: &mut Text, to: &wgpu::Texture, back: crate::Color) {
+    /// A buffer with this in it. There is none if the card is lost at this moment or has no memory left, and everything has
+    /// to be opened anew then. What wgpu has for this stops the whole program instead.
+    fn filled(&self, usage: wgpu::BufferUsages, with: &[u8]) -> Option<wgpu::Buffer> {
+        let size = (with.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let b =
+            self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: true });
+        let filled = b.get_mapped_range_mut(..).map(|mut to| to.slice(..with.len()).copy_from_slice(with));
+        if filled.is_err() {
+            self.lost.store(true, Ordering::Relaxed);
+            return None;
+        }
+        b.unmap();
+        Some(b)
+    }
+
+    /// Draws a scene onto a texture. Says whether it did, which it can't once the card is lost.
+    pub fn draw(&mut self, scene: &mut Scene, text: &mut Text, to: &wgpu::Texture, back: crate::Color) -> bool {
         self.frame += 1;
         self.sprites(scene, text);
         let sources: Vec<Source> = scene.batches.iter().map(|b| b.source.clone()).collect();
@@ -564,11 +581,7 @@ impl Gpu {
         let plain = to.format().remove_srgb_suffix();
         let view = to.create_view(&wgpu::TextureViewDescriptor { format: Some(plain), ..Default::default() });
         let size = [to.width() as f32, to.height() as f32, 0.0, 0.0];
-        let screen = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::bytes_of(&size),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let Some(screen) = self.filled(wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&size)) else { return false };
         let atlases = [&self.masks, &self.colors].map(|a| a.texture.create_view(&Default::default()));
         let base = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -582,11 +595,7 @@ impl Gpu {
         });
         let empty = [Shape::default()];
         let shapes: &[Shape] = if scene.shapes.is_empty() { &empty } else { &scene.shapes };
-        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(shapes),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let Some(buffer) = self.filled(wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(shapes)) else { return false };
         self.pipeline(plain);
         let pipeline = &self.pipelines[&plain];
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -630,6 +639,7 @@ impl Gpu {
             self.pictures.retain(|_, h| h.used == now || h.used + UNUSED > now && h.seen.elapsed() < STALE);
         }
         self.queue.submit([encoder.finish()]);
+        !self.is_lost()
     }
 
     /// Lets go of all pictures. They come back by themselves once they are drawn again.
@@ -659,7 +669,9 @@ impl Gpu {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.draw(scene, text, &target, back);
+        if !self.draw(scene, text, &target, back) {
+            return image::RgbaImage::new(w, h);
+        }
         let stride = (w * 4).next_multiple_of(256);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -778,6 +790,19 @@ mod tests {
             draw(&mut gpu, size);
         }
         assert!(draw(&mut gpu, 1.0) == before);
+    }
+
+    /// A driver is updated just while something is drawn. That picture is missing, and everything goes on.
+    #[test]
+    fn a_card_that_is_lost_while_it_draws_does_no_harm() {
+        let Ok(mut gpu) = crate::stage::gpu() else { return };
+        let mut text = Text::new(true);
+        let mut scene = Scene::new(1.0);
+        gpu.snapshot(&mut scene, &mut text, 8, 8, Color::WHITE);
+        gpu.device.destroy();
+        let to = gpu.snapshot(&mut scene, &mut text, 8, 8, Color::WHITE);
+        assert_eq!(to.get_pixel(4, 4).0, [0; 4]);
+        assert!(gpu.is_lost());
     }
 
     /// Says where the mistake is, which the graphics layer doesn't.

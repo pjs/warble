@@ -2153,7 +2153,11 @@ impl<P: Program> Runner<P> {
         };
         p.refused = 0;
         let back = if p.spec.sees_through() { Color::CLEAR } else { self.program.back(name) };
-        gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back);
+        if !gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back) {
+            drop(frame);
+            self.lose();
+            return;
+        }
         p.window.pre_present_notify();
         if let Some(done) = self.probe.as_ref().filter(|_| probing).map(|p| p.done.clone()) {
             gpu.queue.on_submitted_work_done(move || {
