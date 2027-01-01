@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
+use unicode_normalization::UnicodeNormalization;
 use warble_crypto::Hash;
 use warble_crypto::codes::safety_number;
 use warble_net::Here;
@@ -711,7 +712,14 @@ pub fn clean(s: &str, most: usize) -> String {
             | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
         !c.is_control() && !hidden
     };
-    let name = s.trim().chars().filter(ok).take(most).collect::<String>().trim().to_owned();
+    // A letter has a few marks in any language. A tower of them would cover the lines above and below.
+    let mut marks = 0;
+    let few = |c: &char| {
+        let mark = matches!(*c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
+        marks = if mark { marks + 1 } else { 0 };
+        marks <= 3
+    };
+    let name = s.trim().chars().filter(ok).filter(few).take(most).collect::<String>().trim().to_owned();
     if crate::is_blank(&name) { String::new() } else { name }
 }
 
@@ -733,30 +741,43 @@ pub fn by_name(s: &str) -> Vec<(bool, usize, String)> {
     parts
 }
 
-/// A name as someone reads it at a glance: `Аlice` with a Cyrillic А, `A1ice` and `ALICE ` all look like `alice`.
+/// A name as someone reads it at a glance: `Аlice` with a Cyrillic А, `A1ice`, `𝐀𝐥𝐢𝐜𝐞`, `Ａｌｉｃｅ` and `ALICE ` all look like
+/// `alice`.
 pub fn plain(s: &str) -> String {
     let like = |c: char| match c {
-        'а' | 'α' | '@' | '4' | 'à' | 'á' | 'â' | 'ä' | 'å' | 'ã' => 'a',
-        'в' | 'β' | '8' => 'b',
-        'с' | 'ϲ' | 'ç' => 'c',
-        'е' | 'ε' | '3' | 'ё' | 'è' | 'é' | 'ê' | 'ë' => 'e',
-        'һ' | 'н' => 'h',
-        'і' | 'ι' | '1' | '|' | '!' | 'l' | 'ì' | 'í' | 'î' | 'ï' => 'i',
-        'ј' => 'j',
-        'к' | 'κ' => 'k',
-        'м' | 'μ' => 'm',
-        'ո' | 'ñ' => 'n',
-        'о' | 'ο' | '0' | 'ò' | 'ó' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
-        'р' | 'ρ' => 'p',
-        'ѕ' | '5' | '$' | 'ß' => 's',
-        'т' | 'τ' | '7' => 't',
-        'υ' | 'ù' | 'ú' | 'û' | 'ü' => 'u',
-        'ν' => 'v',
+        'а' | 'α' | 'ɑ' | 'ᴀ' | '@' | '4' => 'a',
+        'в' | 'β' | 'ʙ' | '8' => 'b',
+        'с' | 'ϲ' | 'ᴄ' => 'c',
+        'ԁ' | 'ᴅ' | 'đ' => 'd',
+        'е' | 'ε' | 'ᴇ' | '3' => 'e',
+        'ɡ' | 'ɢ' => 'g',
+        'һ' | 'н' | 'ʜ' => 'h',
+        'і' | 'ι' | 'ı' | 'ɪ' | 'ӏ' | '1' | '|' | '!' | 'l' | 'ʟ' | 'ł' => 'i',
+        'ј' | 'ᴊ' => 'j',
+        'к' | 'κ' | 'ᴋ' => 'k',
+        'м' | 'μ' | 'ᴍ' => 'm',
+        'ո' | 'ɴ' => 'n',
+        'о' | 'ο' | 'ᴏ' | '0' | 'ø' => 'o',
+        'р' | 'ρ' | 'ᴘ' => 'p',
+        'ʀ' => 'r',
+        'ѕ' | 'ꜱ' | '5' | '$' | 'ß' => 's',
+        'т' | 'τ' | 'ᴛ' | '7' => 't',
+        'υ' | 'ս' | 'ᴜ' => 'u',
+        'ν' | 'ᴠ' => 'v',
+        'ԝ' | 'ᴡ' => 'w',
         'х' | 'χ' => 'x',
-        'у' | 'γ' | 'ý' | 'ÿ' => 'y',
+        'у' | 'γ' | 'ʏ' => 'y',
+        'ᴢ' => 'z',
         c => c,
     };
-    clean(s, 64).to_lowercase().chars().filter(|c| c.is_alphanumeric() || "@|!$".contains(*c)).map(like).collect()
+    // White letters in black circles and squares are the only ones that Unicode doesn't take for the plain letter.
+    let bare = |c: char| match u32::from(c) {
+        n @ (0x1f150..=0x1f169 | 0x1f170..=0x1f189) => char::from(b'a' + ((n - 0x1f150) % 32) as u8),
+        _ => c,
+    };
+    // Accents go. Marks of other scripts change what a name says, so they are put back together with their letters.
+    let text: String = clean(s, 64).nfkd().filter(|c| !matches!(c, '\u{300}'..='\u{36f}')).nfc().map(bare).collect();
+    text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || "@|!$".contains(*c)).map(like).collect()
 }
 
 #[cfg(test)]
@@ -774,9 +795,21 @@ mod tests {
     fn names_that_look_alike() {
         assert_eq!(plain("Alice"), plain("Аlice"));
         assert_eq!(plain("Alice"), plain("AL1CE "));
+        for same in
+            ["Ａｌｉｃｅ", "𝐀𝐥𝐢𝐜𝐞", "𝓐𝓵𝓲𝓬𝓮", "Ⓐⓛⓘⓒⓔ", "🅐🅛🅘🅒🅔", "🅰🅻🅸🅲🅴", "ᴀʟɪᴄᴇ", "Àlïçé", "A\u{332}lice", "Aӏıсе"]
+        {
+            assert_eq!(plain("Alice"), plain(same), "{same}");
+        }
         assert_ne!(plain("Alice"), plain("Alicia"));
+        assert_ne!(plain("カ"), plain("ガ"));
+        assert_ne!(plain("山田"), plain("山本"));
         assert_eq!(clean("Bob\u{202e}\u{200b}", 32), "Bob");
         assert_eq!(clean("👩\u{200d}🚀 Judy", 32), "👩\u{200d}🚀 Judy");
+        let tower = format!("Z{}oe", "\u{301}".repeat(20));
+        assert_eq!(clean(&tower, 32), "Z\u{301}\u{301}\u{301}oe");
+        for whole in ["Vi\u{323}\u{302}t", "ที่นี่", "हिन्दी", "שָׁלוֹם"] {
+            assert_eq!(clean(whole, 32), whole);
+        }
         for empty in ["\u{3164}", "\u{2800}\u{2800}", "\u{115f}", "\u{ffa0} ", "\u{200d}"] {
             assert_eq!(clean(empty, 32), "");
         }

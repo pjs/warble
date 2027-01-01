@@ -641,7 +641,7 @@ impl<S> Ui<S> {
                     _ => middle,
                 };
                 keep.held = Some((top, sh));
-                Point::new(((sw - w) / 2.0).round(), top.min(sh - 32.0 - h).max(32.0).round())
+                Point::new(((sw - w) / 2.0).round(), top.min(sh - 32.0 - h).max(32.0_f32.min(middle)).round())
             }
         }
     }
@@ -795,12 +795,13 @@ impl<S> Ui<S> {
         while at != NONE {
             let n = &self.tree.nodes[at as usize];
             if n.style.scrolls() {
-                let (id, view, room) = (n.id, n.rect, Self::room(n).1);
+                let (id, view, (wide, room)) = (n.id, n.rect, Self::room(n));
+                let top = self.under(r, view);
                 if let Some(k) = self.tree.keep.get_mut(&id) {
                     let by = if middle {
                         r.center().y - view.center().y
-                    } else if r.y < view.y + (gap - 6.0) {
-                        r.y - view.y - gap
+                    } else if r.y < top + (gap - 6.0) {
+                        r.y - top - gap
                     } else if r.bottom() > view.bottom() - (gap - 6.0) {
                         r.bottom() - view.bottom() + gap
                     } else {
@@ -809,12 +810,21 @@ impl<S> Ui<S> {
                     (k.goal, k.mark) = (None, middle.then_some(mark));
                     k.scroll.1 = (k.scroll.1 + by).clamp(0.0, room);
                     k.at_end = k.scroll.1 >= room - 2.0;
+                    let aside = (r.right() + gap - view.right()).max(0.0).min(r.x - gap - view.x);
+                    k.scroll.0 = (k.scroll.0 + aside).clamp(0.0, wide);
                 }
                 self.dirty = true;
                 return;
             }
             at = n.parent;
         }
+    }
+
+    /// Where a list starts to be in view for something in it: under whatever lies over its start, such as a note.
+    fn under(&self, r: Rect, view: Rect) -> f32 {
+        let over = self.tree.nodes.iter().filter(|n| n.seen && n.attr("data-over").is_some()).map(|n| n.rect);
+        let over = over.filter(|o| o.x < r.right() && o.right() > r.x && o.y < view.center().y && o.h > 0.0);
+        over.map(|o| o.bottom()).filter(|y| *y < view.bottom() - r.h).fold(view.y, f32::max)
     }
 
     fn glide(&mut self) -> bool {
@@ -2058,7 +2068,9 @@ impl<S> Ui<S> {
             return;
         }
         let at = here.and_then(|i| all.iter().position(|a| *a == i));
-        let from = here.or_else(|| self.after_trail()).unwrap_or(0);
+        // A page can say where its first step is, if that isn't the first button in the window.
+        let first = || nodes.iter().position(|n| n.seen && n.attr("data-first").is_some());
+        let from = here.or_else(|| self.after_trail()).or_else(first).unwrap_or(0);
         let next = match (at, back) {
             (Some(i), false) => (i + 1) % all.len(),
             (Some(i), true) => (i + all.len() - 1) % all.len(),

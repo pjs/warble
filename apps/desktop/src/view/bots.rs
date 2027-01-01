@@ -338,7 +338,7 @@ pub fn form(a: &App) -> El<App> {
     let list = suggestions(f);
     let n = list.len().max(1);
     let hints = (!list.is_empty()).then(|| {
-        div("sugg").key("hints").role("listbox").kids(list.iter().enumerate().map(|(i, x)| {
+        div("sugg").key("hints").role("listbox").label(t!("Suggestions")).kids(list.iter().enumerate().map(|(i, x)| {
             let on = i == f.hi % n;
             let v = x.clone();
             button("mi")

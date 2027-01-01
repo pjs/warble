@@ -170,7 +170,19 @@ impl<S> Ui<S> {
         }
         if s.outline.0 > 0.0 && s.visible && n.seen {
             let (w, off, c) = s.outline;
-            let o = r.grow(w + off);
+            let mut o = r.grow(w + off);
+            // At the edge of what it is in, the ring goes around the inside, so that all of it can be seen.
+            let edge = p.frame.clip.rect;
+            let inside = |a: f32, b: f32| a >= b - 0.5;
+            let (right, bottom) = (o.right(), o.bottom());
+            if inside(r.x, edge.x) {
+                o.x = o.x.max(edge.x);
+            }
+            if inside(r.y, edge.y) {
+                o.y = o.y.max(edge.y);
+            }
+            o.w = if inside(edge.right(), r.right()) { right.min(edge.right()) } else { right } - o.x;
+            o.h = if inside(edge.bottom(), r.bottom()) { bottom.min(edge.bottom()) } else { bottom } - o.y;
             p.border(o, round.map(|v| if v > 0.0 { v + w + off } else { 3.0 }), [w; 4], [c; 4]);
         }
         p.frame = was;
@@ -242,9 +254,11 @@ impl<S> Ui<S> {
         let r = n.rect;
         let empty = n.edit_text.as_deref().unwrap_or_default().is_empty();
         let outer = p.frame.clip;
-        p.frame.clip = cut(&outer, &r, [0.0; 4]);
         let b = Basis::default();
         let pad = |k: usize| s.pad[k].px(r.w, &b).unwrap_or(0.0) + s.border[k];
+        // A long line ends where the field's text does, with room for the caret.
+        let side = |k: usize| (pad(k) - 2.0).max(0.0);
+        p.frame.clip = cut(&outer, &Rect { x: r.x + side(3), w: r.w - side(1) - side(3), ..r }, [0.0; 4]);
         if empty && !f.hint.is_empty() {
             let face = Face { color: named(s, "--t3").unwrap_or(s.color.fade(0.6)), ..Face::of(s) };
             let run = [crate::text::Run { text: f.hint.as_str().into(), face: face.clone(), node: 0, space: None }];

@@ -945,7 +945,10 @@ fn head(a: &App) -> Vec<El<App>> {
         let many = a.requests.len() > 1;
         if let Some(u) = a.request.as_ref().filter(|u| many && a.requests.contains(u)) {
             return vec![
-                button("title t3").kid(t!("Message requests")).click(|a, _| a.go(&"req".into())),
+                button("title t3")
+                    .css("flex:none;white-space:nowrap")
+                    .kid(t!("Message requests"))
+                    .click(|a, _| a.go(&"req".into())),
                 span("t3 crs").kid("/"),
                 span("b6 el").css("padding-left:8px").kid(a.name(u)),
             ];

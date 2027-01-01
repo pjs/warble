@@ -35,7 +35,7 @@ pub fn note(a: &App, u: &str, fit: bool) -> El<App> {
 pub fn bot_tag(a: &App, u: &str, short: bool) -> Option<El<App>> {
     a.person(u).bot.as_ref()?;
     let whose = bots::owner(a, u);
-    Some(if short { span("chip").tip(whose).kid(t!("Bot")) } else { span("chip").kid(whose) })
+    Some(if short { span("chip").tip(whose).kid(t!("Bot")) } else { span("chip own").kid(span("el").kid(whose)) })
 }
 
 /// Setting your own: type a line and press Enter, or pick a common one. It clears itself after an hour unless you say

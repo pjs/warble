@@ -87,7 +87,7 @@ fn toasts(a: &App) -> El<App> {
             })
         });
         let shut = t.until.is_none().then(|| parts::ib("x", t!("Dismiss")).click(move |a, _| a.untoast(id)));
-        div("toast").key(id.to_string()).kid(icon).kid(words).kid(button).kid(shut)
+        div("toast").attr("data-over", "").key(id.to_string()).kid(icon).kid(words).kid(button).kid(shut)
     });
     div("toasts").role("status").css_if(a.ringing.is_some(), "top:148px").kids(list)
 }

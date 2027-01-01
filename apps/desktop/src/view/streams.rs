@@ -57,7 +57,8 @@ fn quality(a: &App, u: &Id) -> El<App> {
     let now = a.watch_quality.get(u).cloned().unwrap_or_default();
     let l = now.split(',').next().filter(|l| !l.is_empty()).map_or_else(|| t!("Auto"), str::to_owned);
     let u = u.clone();
-    button("vb").label(t!("Quality")).attr("aria-haspopup", "menu").kid(l).click(move |a, c| {
+    let of = t!("Quality of {name}’s stream", name = a.name_here(&u));
+    button("vb").label(of).attr("aria-haspopup", "menu").kid(l).click(move |a, c| {
         let mut l = vec![(String::new(), t!("Auto"))];
         l.extend(a.stream(&u).iter().flat_map(|s| &s.steps).map(|q| (q.clone(), q.clone())));
         let items = l
@@ -123,7 +124,11 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
         ov = ov.kids(volume(a, u, s)).kid(span("f1")).kid(quality(a, u));
         if at == At::Window {
             let u = u.clone();
-            ov = ov.kid(vb("monitor-off", t!("Stop watching")).click(move |a, _| a.unwatch(&u)));
+            ov = ov.kid(
+                vb("monitor-off", t!("Stop watching"))
+                    .label(t!("Stop watching {name}", name = a.name_here(&u)))
+                    .click(move |a, _| a.unwatch(&u)),
+            );
         }
         if !matches!(at, At::Pop | At::Full) {
             let u = u.clone();
@@ -704,7 +709,7 @@ fn talkers(a: &App, not: &Id) -> El<App> {
             span("tk1")
                 .key(u.clone())
                 .cls_if(on, "on")
-                .kid(span("").kid(face_with(a, &u, look)).kid(Element::new("b", "").kid(a.name_here(&u))))
+                .kid(span("").kid(face_with(a, &u, look)).kid(Element::new("b", "el").kid(a.name_here(&u))))
         },
     ))
 }
@@ -715,8 +720,8 @@ pub fn full(a: &App) -> Option<El<App>> {
     let top = div("ov tp")
         .css("padding:14px 16px 40px")
         .kid(face_in(a, u, a.room_here(u), 24.0))
-        .kid(span("b6").kid(name(a, u)))
-        .kid(span("").css("opacity:.75").kid(s.title.clone()))
+        .kid(span("b6 el").kid(name(a, u)))
+        .kid(span("el").css("opacity:.75").kid(s.title.clone()))
         .kid(span("f1"))
         .kid(vb("x", t!("Exit full screen")).click(|a, _| a.full = None));
     let e = tile(a, u, At::Full, a.menu.is_some(), Some(top))?.click(|a, c| {

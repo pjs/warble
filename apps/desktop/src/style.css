@@ -322,6 +322,8 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     font: 500 12px/16px var(--sans);
     color: var(--t2);
 }
+/* whose bot it is, which can be long */
+.chip.own { flex: 0 1 auto; min-width: 0 }
 .chip.o { background: var(--okb); color: var(--okt) }
 .chip.r { background: var(--badb); color: var(--badt) }
 /* avatars */
@@ -469,7 +471,8 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
 .m:hover .gut time { display: block }
 .m .who { display: flex; align-items: center; gap: 6px; line-height: 20px; margin-top: -1px }
 .m .who button:hover { text-decoration: underline; text-underline-offset: 2px }
-.m .who time { color: var(--t3); font-size: 12px; position: relative; top: 1px }
+.m .who time { color: var(--t3); font-size: 12px; position: relative; top: 1px; flex: none; white-space: nowrap }
+.m .who .chip.own { max-width: 50% }
 .txt { overflow-wrap: anywhere; white-space: pre-wrap }
 .txt code { font: 400 13px/19px var(--mono); background: var(--fill); border-radius: var(--r1); padding: 1px 5px }
 .txt .pre { display: block; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); padding: 10px 14px }
@@ -501,6 +504,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     position: relative;
 }
 .rp:hover { color: var(--t1) }
+.rp .by { flex: 0 1 auto; max-width: 60% }
 .rp::before { border-left: 1.5px solid var(--ring); border-top: 1.5px solid var(--ring) }
 .m.hasrp .gut { padding-top: 24px }
 .rx { display: flex; gap: 4px; flex-wrap: wrap; margin: 6px 0 4px }
@@ -595,6 +599,7 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     box-shadow: var(--shp);
     font-size: 13px;
     white-space: nowrap;
+    max-width: calc(100% - 24px);
 }
 .dock { position: relative; padding: 0 24px 24px; width: 100% }
 .cmp { background: var(--raise); position: relative; transition: box-shadow 120ms }
@@ -1707,6 +1712,7 @@ button.word:hover { background: var(--h) }
 .tks {
     position: absolute;
     left: 16px;
+    right: 16px;
     top: 26%;
     z-index: 3;
     pointer-events: none;
@@ -1727,6 +1733,7 @@ button.word:hover { background: var(--h) }
     padding: 0 13px 0 5px;
     white-space: nowrap;
 }
+.tk1, .tk1>span { max-width: 100% }
 .tk1 b { font-weight: 500 }
 .tk1.on { height: 40px; opacity: 1; transition: opacity 120ms,height 120ms }
 .thumbs .vlab { color: #fff }
@@ -1742,6 +1749,17 @@ button.word:hover { background: var(--h) }
 .vlab .ttl { opacity: .75; flex-shrink: 1000 }
 .vlab.low { left: 4px; bottom: 4px; max-width: calc(100% - 8px); padding: 2px 6px 2px 4px; gap: 5px }
 .vid .over { position: absolute; inset: 0; border-radius: inherit; background: none }
+/* The ring is over the controls, which are over the button. */
+.wb .vid .over:focus-visible { outline: none; box-shadow: none }
+.vid:has(>.over:focus-visible)::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    border: 1.5px solid var(--info);
+    border-radius: inherit;
+    pointer-events: none;
+}
 .vlab.hide { transition: opacity 140ms,bottom 140ms }
 .vid:hover .vlab.hide, .vid.show .vlab.hide { opacity: 1; bottom: 46px; z-index: 3; pointer-events: none }
 .fullv .vid:hover .vlab.hide, .popw .vid:hover .vlab.hide, .popw .vid.show .vlab.hide { opacity: 0 }
@@ -1899,6 +1917,7 @@ button.word:hover { background: var(--h) }
     margin-top: 1px;
     height: 16px;
     width: fit-content;
+    max-width: 100%;
     transition: opacity 180ms,height 300ms var(--ez),margin 300ms var(--ez);
 }
 .mw.got { opacity: 0; height: 0; margin: 0 }
@@ -1994,6 +2013,7 @@ button.word:hover { background: var(--h) }
 }
 .kf>span { display: flex; align-items: center; gap: 8px; min-width: 0 }
 .kf .cap+.cap { margin-left: -4px }
+.kf>span:not(.kfr):not(.f1) { flex: none }
 .kfr { flex: 0 1 auto }
 .kpal .cap {
     height: 20px;

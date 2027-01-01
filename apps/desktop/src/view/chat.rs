@@ -494,7 +494,7 @@ fn waits(a: &App, m: &Msg, w: &Wait) -> El<App> {
         .cls_if(a.clock - m.at < 60_000, "soon")
         .cls_if(m.got, "got")
         .kid(ic("clock", 12.0))
-        .kid(waits_for(a, w));
+        .kid(span("el").kid(waits_for(a, w)));
     if *w == Wait::Anyone { e.tip(t!("Only you have it until then")) } else { e }
 }
 
@@ -581,7 +581,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
                 .key("re")
                 .label(t!("Jump to the message"))
                 .kid(face_in(a, &r.who, chat, 16.0))
-                .kid(span("b5").css("flex:none").kid(name(&r.who)))
+                .kid(span("b5 el by").kid(name(&r.who)))
                 .kid(span("el").kid(format::line(r)))
                 .click(move |a, cx| a.jump(cx, &c, &id)),
         );
@@ -1148,8 +1148,9 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
         .kid(
             span("f1")
                 .kids(words)
-                .kid(" ")
-                .kid(more.map(|e| span("").css("display:inline-block;margin-left:6px").kid(e)))
+                // Spaces, unlike a margin, stay behind when the link goes to the next line.
+                .kid(if more.is_some() { "\u{a0}\u{a0} " } else { " " })
+                .kid(more)
                 .kid(span("xs t3 tm").kid(a.said(m.at))),
         )
 }
@@ -1253,7 +1254,11 @@ pub fn chat(a: &App) -> El<App> {
         button("late")
             .key("missed")
             .kid(span("").kid(if n == 1 { t!("New message") } else { t!("{n} new messages", n = n) }))
-            .kid(span("lk").css("padding:0 6px").kid(if n == 1 { t!("Jump to it") } else { t!("Jump to them") }))
+            .kid(span("lk").css("padding:0 6px;flex:none").kid(if n == 1 {
+                t!("Jump to it")
+            } else {
+                t!("Jump to them")
+            }))
             .click(move |a, cx| {
                 a.chat_mut(&c).missed = 0;
                 a.jump(cx, &c, &first);
@@ -1264,12 +1269,16 @@ pub fn chat(a: &App) -> El<App> {
         let c = id.clone();
         button("late")
             .key("late")
-            .kid(span("").kid(if n == 1 {
+            .kid(span("el").kid(if n == 1 {
                 t!("An earlier message from {name}", name = who(&names))
             } else {
                 t!("{n} earlier messages from {names}", n = n, names = who(&names))
             }))
-            .kid(span("lk").css("padding:0 6px").kid(if n == 1 { t!("Jump to it") } else { t!("Jump to them") }))
+            .kid(span("lk").css("padding:0 6px;flex:none").kid(if n == 1 {
+                t!("Jump to it")
+            } else {
+                t!("Jump to them")
+            }))
             .click(move |a, cx| {
                 let chat = a.chat_mut(&c);
                 (chat.late, chat.jumped) = (None, Some(first.clone()));
@@ -1381,14 +1390,23 @@ fn dock(a: &App, id: &Id) -> El<App> {
     match knocks {
         [] => {}
         [k] => {
-            let mut words = vec![Kid::El(Element::new("b", "").kid(a.name_in(&k.who, id)))];
+            let name = a.name_in(&k.who, id);
+            let mut words = vec![Kid::El(Element::new("b", "").kid(name.clone()))];
             words.push(Kid::Text(format!(" {}", asks(a, k, id)).into()));
             let (r1, u1, r2, u2) = (id.clone(), k.who.clone(), id.clone(), k.who.clone());
             e = e.kid(
                 bar(false, "user-plus", words)
                     .key("knock")
-                    .kid(btn("s g", t!("Don’t let in")).click(move |a, _| a.keep_out(&r1, &u1)))
-                    .kid(btn("s p", t!("Let in")).click(move |a, _| a.let_in(&r2, &u2))),
+                    .kid(
+                        btn("s g", t!("Don’t let in"))
+                            .label(t!("Don’t let {name} in", name = name))
+                            .click(move |a, _| a.keep_out(&r1, &u1)),
+                    )
+                    .kid(
+                        btn("s p", t!("Let in"))
+                            .label(t!("Let {name} in", name = name))
+                            .click(move |a, _| a.let_in(&r2, &u2)),
+                    ),
             );
         }
         many => {
@@ -1905,8 +1923,16 @@ pub fn requests(a: &App) -> El<App> {
                                 .kid(div("rqx").kid(m.text))
                                 .kid(namesake(a, v).map(|t| div("rqk").kid(t))),
                         )
-                        .kid(btn("s g", t!("Delete")).click(move |a, _| a.refuse(&u2)))
-                        .kid(btn("s", t!("Accept")).click(move |a, _| a.accept(&u3)))
+                        .kid(
+                            btn("s g", t!("Delete"))
+                                .label(t!("Delete {name}’s request", name = a.name(v)))
+                                .click(move |a, _| a.refuse(&u2)),
+                        )
+                        .kid(
+                            btn("s", t!("Accept"))
+                                .label(t!("Accept {name}’s request", name = a.name(v)))
+                                .click(move |a, _| a.accept(&u3)),
+                        )
                 })),
         );
     };
