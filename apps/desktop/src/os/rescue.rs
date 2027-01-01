@@ -9,7 +9,8 @@
 use std::path::{Path, PathBuf};
 
 const PROGRAM: &str = "Warble.exe";
-const HALF: &str = "copy";
+/// The ending of a folder that isn't whole, or isn't to be used.
+pub const HALF: &str = "copy";
 
 /// Puts a whole version back if there is none. The old one comes first, because the files of the new one may not have
 /// reached the disk. Returns what was moved.

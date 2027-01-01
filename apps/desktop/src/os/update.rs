@@ -861,6 +861,8 @@ fn is_held(_: &Path) -> bool {
 /// Downloads a release and checks what comes out of it. Returns false if this copy doesn't replace itself, as when it was
 /// installed as a `.deb`.
 fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Result<bool, Stop> {
+    #[cfg(windows)]
+    let hurry = web.stop.clone();
     let from = Source { of: f.clone(), web };
     let (m, packages) = match place(dir).and_then(|(p, to)| Ok((manager(Some(from), p)?, to))) {
         Ok(m) => m,
@@ -879,10 +881,12 @@ fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Result<bool, 
     match download(&m, &packages, dir, f, ready) {
         // The package stays, so that the next try doesn't download it again.
         #[cfg(windows)]
-        Ok(None) if whole(dir, &f.list).is_ok_and(|(.., p)| !super::trial::runs(&p, &f.list.version)) => {
-            log::warn!("version {} doesn't run on this computer", f.list.version);
-            Err(Stop::Unfit)
-        }
+        Ok(None) => match whole(dir, &f.list).map(|(.., p)| super::trial::of(&p, &f.list.version, &hurry)) {
+            Ok(Some(Trial::Fails { .. })) => stop(Stop::Unfit, &"it doesn't run on this computer"),
+            Ok(None) => stop(Stop::Other, &"a restart comes first"),
+            _ => Ok(true),
+        },
+        #[cfg(not(windows))]
         Ok(None) => Ok(true),
         Ok(Some(need)) => stop(Stop::Full, &format!("it takes {need} bytes")),
         // Something else may have filled the disk meanwhile.
@@ -1020,8 +1024,11 @@ fn alone(to: &Path) -> Res<std::fs::File> {
 #[derive(Debug, PartialEq)]
 pub enum Trial {
     Runs(Version),
-    /// It ended by itself, and not as it should.
-    Fails,
+    /// It ended by itself, and not as it should. If the system couldn't even load it, or doesn't let it run, nobody could
+    /// start it.
+    Fails {
+        loads: bool,
+    },
     /// It was too slow, or something else was in the way. That says nothing about it.
     Unclear,
 }
@@ -1041,7 +1048,9 @@ fn try_out(image: &Path) -> Trial {
         Ok(c) => c,
         Err(e) => {
             log::info!("{} can't be tried: {e}", image.display());
-            return Trial::Unclear;
+            // It is for another kind of computer.
+            let never = e.raw_os_error() == Some(rustix::io::Errno::NOEXEC.raw_os_error());
+            return if never { Trial::Fails { loads: false } } else { Trial::Unclear };
         }
     };
     let until = Instant::now() + TRIAL;
@@ -1069,7 +1078,11 @@ fn try_out(image: &Path) -> Trial {
     }
     match said.split_whitespace().find_map(|w| Version::parse(w).ok()) {
         Some(v) if ended.success() => Trial::Runs(v),
-        _ => Trial::Fails,
+        // A library is missing, or the processor is too old. `AppRun` says it in the same way.
+        _ => Trial::Fails {
+            loads: !matches!(ended.code(), Some(126 | 127))
+                && ended.signal() != Some(rustix::process::Signal::ILL.as_raw()),
+        },
     }
 }
 
@@ -1101,7 +1114,7 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path) -> Res {
         if matches!(here, Trial::Runs(_)) {
             match try_out(&new) {
                 Trial::Runs(v) if v != *version => return Err(format!("it says that it is {v}").into()),
-                Trial::Fails => return Err("it doesn't run on this computer".into()),
+                Trial::Fails { .. } => return Err("it doesn't run on this computer".into()),
                 Trial::Runs(_) | Trial::Unclear => {}
             }
         }
@@ -1317,6 +1330,8 @@ mod tests {
             (says("1.2.0"), says("1.1.0"), false),
             // Nothing can be tried here, which isn't the new one's fault.
             (b"junk".to_vec(), fails, true),
+            // It is for another kind of computer.
+            (says("1.0.0"), b"junk".to_vec(), false),
             // It was ended from outside, which says nothing about it.
             (says("1.0.0"), b"#!/bin/sh\nkill -9 $$\n".to_vec(), true),
             (says("1.0.0"), says("1.3.0"), false),
@@ -1327,6 +1342,10 @@ mod tests {
             let _ = swap(&package, &signed(&new), &Version::new(1, 1, 0), &to);
             assert!(std::fs::read(&to).unwrap() == if goes { new } else { old });
             assert!(!beside(&to).exists());
+        }
+        for (ends, loads) in [("exit 1", true), ("exit 127", false), ("kill -ILL $$", false), ("kill -SEGV $$", true)] {
+            std::fs::write(&to, format!("#!/bin/sh\n{ends}\n")).unwrap();
+            assert_eq!(try_out(&to), Trial::Fails { loads }, "{ends}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
