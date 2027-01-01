@@ -297,7 +297,7 @@ impl Pc {
     }
 
     pub fn say(&self, chat: Hash, text: &str) {
-        self.send(Cmd::Say { chat, text: text.into(), re: None, files: vec![] });
+        self.send(Cmd::Say { chat, text: text.into(), re: None, files: vec![], post: 0 });
     }
 
     pub fn msg(&self, chat: Hash, text: &str) -> Option<&MsgView> {

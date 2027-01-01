@@ -540,7 +540,7 @@ fn a_device_becomes_a_bot_after_all() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("notes.txt"), "notes").unwrap();
     let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
-    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a], post: 0 });
     tower.until("the file is here", |p| p.msg(room, "for you").is_some_and(|m| m.files[0].1 == Have::Here));
     let files = |d: &std::path::Path| std::fs::read_dir(d.join("files")).unwrap().count();
     assert_eq!(files(&tower.dir), 1);
