@@ -192,10 +192,10 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
 /// more. If that doesn't work, this one starts again, unless it is only just starting. Returns whether another one starts.
 #[cfg(target_os = "linux")]
 pub fn finish(at_start: bool) -> bool {
-    let Some(Swap { package, files, to, args }) = NEXT.lock().ok().and_then(|mut n| n.take()) else {
+    let Some(Swap { package, files, version, to, args }) = NEXT.lock().ok().and_then(|mut n| n.take()) else {
         return false;
     };
-    let done = swap(&package, &files, &to)
+    let done = swap(&package, &files, &version, &to)
         .inspect_err(|e| log::warn!("the update can't be put in place: {e}"))
         .is_ok();
     if at_start && !done {
@@ -923,6 +923,7 @@ struct Swap {
     package: PathBuf,
     /// The signed files of the release.
     files: Vec<File>,
+    version: Version,
     to: PathBuf,
     args: Vec<String>,
 }
@@ -933,7 +934,8 @@ static NEXT: std::sync::Mutex<Option<Swap>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "linux")]
 fn apply(_: &Path, l: &List, (_, package): (&str, &Path), args: &[String]) -> Res {
     let files = l.files.iter().filter(|(n, _)| n.ends_with(IMAGE)).map(|(_, f)| f.clone()).collect();
-    let next = Swap { package: package.to_owned(), files, to: image()?, args: args.to_vec() };
+    let (package, version) = (package.to_owned(), l.version.clone());
+    let next = Swap { package, files, version, to: image()?, args: args.to_vec() };
     *NEXT.lock().map_err(|_| "it is being installed already")? = Some(next);
     Ok(())
 }
@@ -964,11 +966,78 @@ fn alone(to: &Path) -> Res<std::fs::File> {
     }
 }
 
-/// Puts the `AppImage` of this package in the place of the one that is there. It is written beside that one and only takes
-/// its name once all of it is on the disk, so there is a whole one at every moment.
+/// What comes of starting a version only to ask which one it is.
 #[cfg(target_os = "linux")]
-fn swap(package: &Path, files: &[File], to: &Path) -> Res {
+#[derive(Debug, PartialEq)]
+enum Trial {
+    Runs(Version),
+    /// It ended by itself, and not as it should.
+    Fails,
+    /// It was too slow, or something else was in the way. That says nothing about it.
+    Unclear,
+}
+
+#[cfg(target_os = "linux")]
+fn try_out(image: &Path) -> Trial {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+
+    let mut c = Command::new(image);
+    c.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+    // It may want to say why it can't start. Nobody is to see that, because this one goes on.
+    for v in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] {
+        c.env_remove(v);
+    }
+    let mut child = match c.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            log::info!("{} can't be tried: {e}", image.display());
+            return Trial::Unclear;
+        }
+    };
+    let until = Instant::now() + TRIAL;
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                if let Some(all) = i32::try_from(child.id()).ok().and_then(rustix::process::Pid::from_raw) {
+                    let _ = rustix::process::kill_process_group(all, rustix::process::Signal::KILL);
+                }
+                let _ = child.wait();
+                log::info!("{} takes too long to say its version", image.display());
+                return Trial::Unclear;
+            }
+        }
+    };
+    // The system ends programs like that when memory runs out.
+    if ended.signal() == Some(rustix::process::Signal::KILL.as_raw()) {
+        return Trial::Unclear;
+    }
+    let mut said = String::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(4096).read_to_string(&mut said);
+    }
+    match said.split_whitespace().find_map(|w| Version::parse(w).ok()) {
+        Some(v) if ended.success() => Trial::Runs(v),
+        _ => Trial::Fails,
+    }
+}
+
+/// How long a new version may take to say which one it is.
+#[cfg(target_os = "linux")]
+const TRIAL: Duration = Duration::from_secs(30);
+
+/// Puts the `AppImage` of this package in the place of the one that is there. It is written beside that one and only takes
+/// its name once all of it is on the disk and it has run once, so there is a whole one at every moment.
+#[cfg(target_os = "linux")]
+fn swap(package: &Path, files: &[File], version: &Version, to: &Path) -> Res {
     let _mine = alone(to)?;
+    let here = try_out(to);
+    if matches!(&here, Trial::Runs(h) if h >= version) {
+        // Another copy that runs from the same file was faster.
+        return Ok(());
+    }
     let new = beside(to);
     let _ = std::fs::remove_file(&new);
     let write = || -> Res {
@@ -979,6 +1048,14 @@ fn swap(package: &Path, files: &[File], to: &Path) -> Res {
         }
         std::fs::set_permissions(&new, std::fs::metadata(to)?.permissions())?;
         std::fs::File::open(&new)?.sync_all()?;
+        // Only a clear failure counts. If the old one can't be tried either, that isn't the new one's fault.
+        if matches!(here, Trial::Runs(_)) {
+            match try_out(&new) {
+                Trial::Runs(v) if v != *version => return Err(format!("it says that it is {v}").into()),
+                Trial::Fails => return Err("it doesn't run on this computer".into()),
+                Trial::Runs(_) | Trial::Unclear => {}
+            }
+        }
         Ok(std::fs::rename(&new, to)?)
     };
     write().inspect_err(|_| {
@@ -1174,6 +1251,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_new_version_has_to_run_here() {
+        let dir = std::env::temp_dir().join(format!("warble-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (package, to) = (dir.join("a.nupkg"), dir.join("Warble.AppImage"));
+        let says = |v: &str| format!("#!/bin/sh\necho Warble {v}\n").into_bytes();
+        let fails = b"#!/bin/sh\necho Warble 1.1.0\nexit 127\n".to_vec();
+        let signed = |b: &[u8]| [File { sha256: warble_crypto::hex(&<sha2::Sha256 as sha2::Digest>::digest(b)) }];
+        // The old one, the new one, and whether that takes its place.
+        for (old, new, goes) in [
+            (says("1.0.0"), says("1.1.0"), true),
+            (says("1.0.0"), fails.clone(), false),
+            // Another copy has put a newer one there, or the same.
+            (says("1.2.0"), says("1.1.0"), false),
+            // Nothing can be tried here, which isn't the new one's fault.
+            (b"junk".to_vec(), fails, true),
+            // It was ended from outside, which says nothing about it.
+            (says("1.0.0"), b"#!/bin/sh\nkill -9 $$\n".to_vec(), true),
+            (says("1.0.0"), says("1.3.0"), false),
+        ] {
+            std::fs::write(&to, &old).unwrap();
+            std::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            pack(&package, &new);
+            let _ = swap(&package, &signed(&new), &Version::new(1, 1, 0), &to);
+            assert!(std::fs::read(&to).unwrap() == if goes { new } else { old });
+            assert!(!beside(&to).exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A package like Velopack's, with this as the `AppImage`.
     #[cfg(target_os = "linux")]
     fn pack(to: &Path, image: &[u8]) {
@@ -1196,6 +1304,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (package, to) = (dir.join("a.nupkg"), dir.join("Warble.AppImage"));
         let (old, new) = (vec![1; 3 << 20], vec![2; 3 << 20]);
+        let next = Version::new(1, 1, 0);
         let signed = [File { sha256: warble_crypto::hex(&<sha2::Sha256 as sha2::Digest>::digest(&new)) }];
         let only_two = || assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing else is left there");
         std::fs::write(&to, &old).unwrap();
@@ -1203,12 +1312,12 @@ mod tests {
 
         // It isn't what was signed, or only half of it is there.
         pack(&package, &old);
-        assert!(swap(&package, &signed, &to).is_err());
+        assert!(swap(&package, &signed, &next, &to).is_err());
         pack(&package, &new);
-        assert!(swap(&package, &[], &to).is_err());
+        assert!(swap(&package, &[], &next, &to).is_err());
         let all = std::fs::read(&package).unwrap();
         std::fs::write(&package, &all[..all.len() / 2]).unwrap();
-        assert!(swap(&package, &signed, &to).is_err());
+        assert!(swap(&package, &signed, &next, &to).is_err());
         assert!(std::fs::read(&to).unwrap() == old);
         only_two();
 
@@ -1216,7 +1325,7 @@ mod tests {
         std::fs::write(&package, &all).unwrap();
         std::fs::write(beside(&to), "half").unwrap();
         let other = alone(&to).unwrap();
-        assert!(swap(&package, &signed, &to).is_err() && beside(&to).exists());
+        assert!(swap(&package, &signed, &next, &to).is_err() && beside(&to).exists());
         drop(other);
 
         // It was cut off, and something is left.
@@ -1228,7 +1337,7 @@ mod tests {
                     assert!(now == old || now == new, "and it is whole");
                 }
             });
-            let r = swap(&package, &signed, &to);
+            let r = swap(&package, &signed, &next, &to);
             over.store(true, Ordering::Relaxed);
             watch.join().unwrap();
             r.unwrap();

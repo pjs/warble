@@ -556,6 +556,9 @@ fn needs(above: &warble_update::Above) -> String {
 
 /// What to say after an update that couldn't be put in place.
 fn held() -> String {
+    if cfg!(target_os = "linux") {
+        return t!("The last try didn’t work. This version stays until one comes that runs on this computer.");
+    }
     t!("The last try didn’t work. Another program may be using Warble’s files.")
 }
 

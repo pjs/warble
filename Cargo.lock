@@ -9622,6 +9622,7 @@ dependencies = [
  "rfd",
  "rqrr",
  "security-framework",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha2 0.11.3",

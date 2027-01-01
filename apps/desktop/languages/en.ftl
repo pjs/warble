@@ -1039,6 +1039,7 @@ the-key-to-your-messages = The key to your messages
 the-last-7-days = The last 7 days
 the-last-hour = The last hour
 the-last-try-didnt-work-another-program-may-be-using-warbles = The last try didn’t work. Another program may be using Warble’s files.
+the-last-try-didnt-work-this-version-stays-until-one-comes-t = The last try didn’t work. This version stays until one comes that runs on this computer.
 the-message-you-were-replying-to-was-deleted = The message you were replying to was deleted
 the-old-link-stops-working = The old link stops working.
 the-original-message-isnt-here = The original message isn’t here
