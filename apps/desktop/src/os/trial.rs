@@ -258,6 +258,8 @@ mod tests {
             return;
         }
         let dir = std::env::temp_dir().join(format!("warble-bound-{}", std::process::id()));
+        // One that was stopped may have left it, with the same number.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let busy = dir.join("busy");
         let mut other = Command::new(std::env::current_exe().unwrap())
