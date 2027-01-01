@@ -138,6 +138,9 @@ impl Inside {
         let mut p = Dav1dPicture::default();
         // SAFETY: the decoder is open, and the picture is ours to be written.
         let r = unsafe { dav1d::dav1d_get_picture(self.it, Some(NonNull::from(&mut p))) };
+        if r.0 != 0 {
+            drop_empty(&mut p);
+        }
         if r.0 == -libc::EAGAIN {
             return Ok(None);
         }
@@ -154,6 +157,7 @@ impl Inside {
         };
         // SAFETY: nothing points into it any more.
         unsafe { dav1d::dav1d_picture_unref(Some(NonNull::from(&mut p))) };
+        drop_empty(&mut p);
         got.map(Some)
     }
 
@@ -182,6 +186,15 @@ impl Inside {
             last = Some(p);
         }
         Ok(last)
+    }
+}
+
+/// Lets go of what rav1d makes for a picture with nothing in it. Letting go of the picture would only make another one, so
+/// 48 bytes would stay behind each time.
+fn drop_empty(p: &mut Dav1dPicture) {
+    if let Some(r) = p.itut_t35_ref.take() {
+        // SAFETY: it was made for this picture alone, which doesn't name it any more.
+        drop(unsafe { r.into_arc() });
     }
 }
 
