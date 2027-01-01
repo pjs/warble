@@ -973,6 +973,13 @@ fn notifications(a: &App) -> El<App> {
         )
     });
     let blocked = a.notes_blocked.then(|| {
+        if a.os == Os::Linux {
+            return line(
+                t!("Your desktop doesn’t show notifications"),
+                Some(t!("Nothing that shows them is running.")),
+                None::<El<App>>,
+            );
+        }
         line(
             t!("macOS doesn’t show Warble’s notifications"),
             Some(t!("Turn on Warble under Notifications to see them.")),

@@ -88,6 +88,7 @@ pub const ALL: &[&str] = &[
     "manyfiles",
     "opening",
     "drop",
+    "nobrowser",
     "roomwait",
     "late",
     "catchup",
@@ -173,6 +174,9 @@ pub const ALL: &[&str] = &[
     "helper",
     "slook",
     "snotif",
+    "nonotes",
+    "sametwice",
+    "halffile",
     "sgeneral",
     "stale",
     "updcome",
@@ -600,6 +604,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             }
         }
         "drop" => a.files_over = true,
+        "halffile" => a.half_there(&["Map pack.zip.crdownload".into()]),
+        "nobrowser" => a.no_browser("https://www.openstreetmap.org/#map=13/50.9".into()),
         "roomwait" => {
             open(a, "build");
             unread(a, &[("dice", 1, 2), ("@alice", 0, 1)]);
@@ -959,6 +965,17 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "sshare" => settings(a, "share"),
         "skeys" => settings(a, "keys"),
         "snotif" => settings(a, "notify"),
+        "nonotes" => {
+            (a.os, a.notes_blocked) = (Os::Linux, true);
+            settings(a, "notify");
+        }
+        "sametwice" => {
+            a.devices[1].name = a.devices[0].name.clone();
+            for (d, at) in a.devices.iter_mut().zip([at(41, 18, 20), at(3, 20, 5)]) {
+                d.seen += &format!(". Added {}", crate::when::moment(at, NOW));
+            }
+            settings(a, "devices");
+        }
         "schats" => settings(a, "chats"),
         "sconn" => settings(a, "connection"),
         "lanblocked" => {

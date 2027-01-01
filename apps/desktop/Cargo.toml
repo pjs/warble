@@ -110,6 +110,7 @@ block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", features = ["CFDate", "CFDictionary", "CFString", "CFURL", "CFUserNotification"] }
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
 

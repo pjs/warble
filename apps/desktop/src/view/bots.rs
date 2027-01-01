@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use warble_core::is_blank;
 use warble_ui::{El, Key, On};
 
 use super::art::{face, ic, ic_w, room_face, still};
@@ -575,7 +576,7 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
         _ => {
             let next = |a: &mut App, _: &mut warble_ui::Cx| {
                 let Some(Dlg::NewBot(b)) = &mut a.dlg else { return };
-                if b.name.trim().is_empty() {
+                if is_blank(&b.name) {
                     return;
                 }
                 if b.away {
@@ -693,7 +694,7 @@ pub fn rename(name: &str, id: &Id) -> El<App> {
         .field(|f| f.max = Some(32))
         .on(On::Input, |a, c| dlg!(a, Dlg::BotName { name, .. } => name.clone_from(&c.text)));
     let d = dialog(t!("Rename bot"), 400.0).kid(enter(field, save(id.clone())));
-    Foot::new().off(name.trim().is_empty()).ok(d, t!("Rename"), save(id.clone()))
+    Foot::new().off(is_blank(name)).ok(d, t!("Rename"), save(id.clone()))
 }
 
 pub fn log(a: &App, id: &Id) -> El<App> {

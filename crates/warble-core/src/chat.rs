@@ -46,12 +46,12 @@ const EMPTY: usize = 3;
 pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
     let hidden = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    // No language needs more than a few accents on one letter. A pile of them runs over the messages around it.
+    // No language needs more than three accents on one letter. A pile of them runs over the lines around it.
     let accent = |c: char| matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
     let mut pile = 0;
     let mut fits = |c: char| {
         pile = if accent(c) { pile + 1 } else { 0 };
-        pile <= 4
+        pile <= 3
     };
     let text: String = text.chars().filter(|c| ok(c) && !hidden(*c) && fits(*c)).collect();
     let mut empty = 0;
@@ -1163,6 +1163,11 @@ mod tests {
             tidy(&format!("a{}\nb\n\nc", "\n\u{200b} ".repeat(800))),
             "a\n\u{200b} \n\u{200b} \n\u{200b} \nb\n\nc"
         );
-        assert_eq!(tidy(&format!("a{}b", "\u{301}".repeat(30))), format!("a{}b", "\u{301}".repeat(4)));
+        assert_eq!(tidy(&format!("a{}b", "\u{301}".repeat(30))), format!("a{}b", "\u{301}".repeat(3)));
+        // Vietnamese and old Greek in single marks, then Thai, Hindi and Hebrew.
+        for whole in ["Vie\u{323}\u{302}t", "ω\u{314}\u{342}\u{345}", "ที่นี่", "हिन्दी", "שָׁלוֹם"]
+        {
+            assert_eq!(tidy(whole), whole);
+        }
     }
 }

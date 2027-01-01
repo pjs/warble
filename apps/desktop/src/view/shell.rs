@@ -794,7 +794,8 @@ fn rail(a: &App) -> Vec<El<App>> {
 /// full width and is uncovered, so nothing in it wraps or squeezes on the way.
 fn side(a: &App) -> El<App> {
     let label = if a.view == View::App { t!("Rooms and messages") } else { t!("Settings") };
-    nav("side").cls_if(a.rail, "railc").label(label).kid(if a.rail {
+    // A file goes to the chat that is open, so one that is let go on another room here doesn't go anywhere.
+    nav("side").cls_if(a.rail, "railc").label(label).attr("data-no-files", "").kid(if a.rail {
         div("sidec").key("rail").cls_if(a.slid, "fresh").kids(rail(a))
     } else {
         div("sidec").key("open").cls_if(a.slid, "fresh").kids(rooms(a))

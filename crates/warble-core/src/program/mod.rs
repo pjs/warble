@@ -783,7 +783,7 @@ impl Node {
         let with = p.with(&self.me.id);
         Some(m::Room {
             id: self.chat_of(id).hex(),
-            name: with.map_or_else(|| list.settings.name.clone(), |w| person(&w).name),
+            name: with.map_or_else(|| crate::people::room_name(list), |w| person(&w).name),
             direct: with.is_some(),
             people: list.members.keys().map(person).collect(),
             voice: voice.collect(),

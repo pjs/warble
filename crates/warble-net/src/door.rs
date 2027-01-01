@@ -54,6 +54,9 @@ const SLACK: Duration = Duration::from_secs(10);
 /// What a connection closes with when one side doesn't understand the other.
 pub(crate) const STRANGE: u32 = 3;
 
+/// What it closes with when everything was said. This has to stay the same in all versions.
+const DONE: &[u8] = b"done";
+
 /// What leads to a door.
 #[derive(Clone, Copy)]
 pub struct Lead {
@@ -137,7 +140,17 @@ impl Talk {
     pub async fn end(mut self) {
         let _ = self.send.finish();
         let _ = timeout(SLACK + Duration::from_secs((self.said / SLOWEST) as u64), self.send.stopped()).await;
-        self.conn.close(0u32.into(), b"done");
+        self.conn.close(0u32.into(), DONE);
+    }
+
+    /// Ends it like [`Talk::end`], once the other side has ended it, too. They only do that after hearing everything that was
+    /// said, so this gives whether they did.
+    pub async fn is_heard(mut self) -> bool {
+        let _ = self.send.finish();
+        let long = SLACK + Duration::from_secs((self.said / SLOWEST) as u64);
+        let end = timeout(long, self.conn.closed()).await;
+        // One that only goes away gives no reason.
+        matches!(end, Ok(ConnectionError::ApplicationClosed(c)) if c.error_code == 0u32.into() && c.reason == DONE)
     }
 
     /// Completes once the other side is gone.

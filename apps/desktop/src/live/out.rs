@@ -69,6 +69,16 @@ fn place(path: &Path) -> Pending {
     Pending { name: name_of(path), path: path.to_owned(), opening: true, ..Pending::default() }
 }
 
+/// How long the window waits to hear which of the things that someone adds are files.
+const SOON: Duration = Duration::from_millis(100);
+
+/// Keeps the files, and says whether there were folders.
+fn sort_out(mut all: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
+    let folders = all.iter().any(|f| f.is_dir());
+    all.retain(|f| f.is_file());
+    (all, folders)
+}
+
 fn in_box(a: &App, chat: &Id, file: &Path) -> bool {
     a.chat(chat).is_some_and(|c| c.files.iter().any(|f| f.path == file))
 }
@@ -514,7 +524,10 @@ impl Live {
             Cmd::BotCode { name, rooms } => {
                 self.send(Do::Bots(bots::Do::Code { name, rooms: ids.hashes(&rooms) }));
             }
-            Cmd::AllowBot(yes) => self.send(Do::Bots(bots::Do::Allow(yes))),
+            Cmd::AllowBot(yes) => {
+                self.allowed = yes;
+                self.send(Do::Bots(bots::Do::Allow(yes)));
+            }
             Cmd::Bot { id, what } => {
                 let Some(id) = self.bots.get(&id).cloned() else { return };
                 self.send(Do::Bots(match what {
@@ -616,16 +629,39 @@ impl Live {
 
     /// Puts files into the message box. They have their places there at once, so that nothing stays behind when someone
     /// sends right away, and show their small pictures as soon as those are there.
-    pub fn add_files(&mut self, a: &mut App, mut files: Vec<PathBuf>) {
-        if files.iter().any(|f| f.is_dir()) {
+    pub fn add_files(&mut self, a: &mut App, files: Vec<PathBuf>) {
+        let (tell, told) = std::sync::mpsc::channel();
+        let look = files.clone();
+        std::thread::spawn(move || tell.send(sort_out(look)));
+        // A network drive may take many seconds to say what is a file, and the window doesn't wait for that.
+        if let Ok((files, folders)) = told.recv_timeout(SOON) {
+            return self.take_files(a, files, folders);
+        }
+        let (to, all) = (a.cur.clone(), files.clone());
+        self.take_files(a, files, false);
+        self.away(
+            move || told.recv().unwrap_or_default(),
+            move |_, a, (good, folders)| {
+                if folders {
+                    a.toast(t!("Folders can’t be sent, only files"));
+                }
+                if a.chat(&to).is_some() {
+                    a.chat_mut(&to).files.retain(|f| !all.contains(&f.path) || good.contains(&f.path));
+                }
+            },
+        );
+    }
+
+    fn take_files(&mut self, a: &mut App, mut files: Vec<PathBuf>, folders: bool) {
+        if folders {
             a.toast(t!("Folders can’t be sent, only files"));
         }
-        files.retain(|f| f.is_file());
         if files.len() > FILES {
             a.toast(t!("Only the first {n} files were added", n = FILES));
             files.truncate(FILES);
         }
         a.asks.push(Ask::Focus("composer".into(), false));
+        a.half_there(&files);
         let to = a.cur.clone();
         a.attach(&to, files.iter().map(|f| place(f)).collect());
         self.open_files(a, files, &to);
