@@ -24,6 +24,9 @@ use crate::plain::plain;
 pub enum StoreError {
     #[error("the database: {0}")]
     Db(rusqlite::Error),
+    /// One of its files can't be moved right now, which says nothing about what is in there.
+    #[error("the database: {0}")]
+    File(#[from] std::io::Error),
     /// Parts of the file aren't what was written there.
     #[error("the file of the database is damaged")]
     Broken,
@@ -54,6 +57,9 @@ impl From<warble_crypto::Error> for StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// What is added to the name of a database for a second file that didn't fit to it. See [`Store::mend`].
+pub const KEPT: &str = "-wal-kept";
 
 /// How the database is laid out now.
 pub const LAYOUT: u32 = 3;
@@ -263,6 +269,26 @@ pub const STILL: &str = "still";
 /// Which changes of the rooms were found to have good signatures, so that the next start doesn't check them again. Another
 /// device does that for itself.
 pub const CHECKED: &str = "checked";
+/// A virus scanner can hold a file for a moment, and then it can't be moved. Once this is done, it stays that way if the power
+/// goes.
+fn move_surely(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut done = std::fs::rename(from, to);
+    for wait in [50, 200, 800] {
+        if done.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(wait));
+        done = std::fs::rename(from, to);
+    }
+    done?;
+    // Windows does that itself.
+    #[cfg(unix)]
+    if let Some(dir) = to.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
 /// From when to when the clock was set back.
 const SET_BACK: &str = "set back";
 /// So much memory another database may take while everything is copied into it, in KB.
@@ -307,6 +333,8 @@ impl Store {
         let version: i64 = match db.pragma_query_value(None, "user_version", |r| r.get(0)) {
             Ok(v) => v,
             Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::NotADatabase => {
+                // Closing it would put the second file into the first one, and nobody has looked yet whether they fit.
+                db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
                 return Err(StoreError::WrongKey);
             }
             Err(e) => return Err(e.into()),
@@ -370,6 +398,96 @@ impl Store {
         // On a full disk, that has time until the next start.
         let _ = s.read_newer();
         Ok(s)
+    }
+
+    /// A backup program or a synced folder copies the files of a database one after the other. If that database was in use,
+    /// and the second file was emptied into the first one in between, the two don't belong together. Mostly that only shows
+    /// much later, and by then the one has gone into the other. So where a second file is left, both are looked at before
+    /// anything else. If they don't fit, but the first one is whole by itself, the second one is put aside. What is left is
+    /// then a little older, like any copy that is put back. Says whether it did that.
+    ///
+    /// It has to hold something by the name `needs`. Otherwise nearly everything was in the second file, and the copy has
+    /// lost it. Then both stay as they are, and count as damaged.
+    ///
+    /// This is only for whoever has the database to themselves. If someone else has it open, it does nothing.
+    pub fn mend(path: &Path, key: &[u8; 32], needs: &str) -> Result<bool> {
+        use std::fs::{metadata, remove_file};
+        wake();
+        let beside =
+            |end: &str| path.with_file_name(format!("{}{end}", path.file_name().unwrap_or_default().display()));
+        let (wal, shm, aside) = (beside("-wal"), beside("-shm"), beside("-wal-aside"));
+        let has = |p: &Path| metadata(p).is_ok_and(|m| m.len() > 0);
+        // Nobody can make much of it, but it is kept until this person is signed out here.
+        let keep = || {
+            let more = (2..).map(|n| beside(&format!("{KEPT} {n}")));
+            let free = std::iter::once(beside(KEPT)).chain(more).find(|p| !p.exists()).expect("one of them is free");
+            move_surely(&aside, &free)
+        };
+        // This broke off the last time. If the database was in use since, the two don't belong together any more.
+        if aside.exists() {
+            if has(&wal) { keep()? } else { move_surely(&aside, &wal)? }
+        }
+        if !path.exists() || !has(&wal) {
+            return Ok(false);
+        }
+        // With a wrong key everything looks damaged. That shows at the first page, whose check never depends on the other file.
+        if !Self::has_key(path, key) {
+            return Ok(false);
+        }
+        // A single read from the disk that fails looks just like damage.
+        for wait in [0, 200, 1000] {
+            std::thread::sleep(Duration::from_millis(wait));
+            match Self::fits(path, key) {
+                Err(StoreError::Broken) => {}
+                // Whatever else is wrong shows when it is opened.
+                _ => return Ok(false),
+            }
+        }
+        // If it can't be moved, nothing may go on either, because opening the two would mix them.
+        move_surely(&wal, &aside)?;
+        // The third file only says what is where in the second one, and is made anew.
+        let _ = remove_file(&shm);
+        if !Self::is_whole(path, key, needs) {
+            move_surely(&aside, &wal)?;
+            return Err(StoreError::Broken);
+        }
+        // If this fails, the next start begins with it again, and nothing was written until then.
+        keep()?;
+        Ok(true)
+    }
+
+    fn peek(path: &Path, key: &[u8; 32]) -> Result<Connection> {
+        let db = Connection::open(path)?;
+        let hex = zeroize::Zeroizing::new(format!("x'{}'", warble_crypto::hex(key)));
+        let _ = db.pragma_update(None, "cipher_log_level", "NONE");
+        db.pragma_update(None, "key", hex.as_str())?;
+        // Closing it changes neither file.
+        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        Ok(db)
+    }
+
+    fn has_key(path: &Path, key: &[u8; 32]) -> bool {
+        Self::peek(path, key)
+            .is_ok_and(|db| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).is_ok())
+    }
+
+    /// Whether the two files fit together. It fails in another way if someone else has them open.
+    fn fits(path: &Path, key: &[u8; 32]) -> Result<()> {
+        let db = Self::peek(path, key)?;
+        db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        let says = db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))?;
+        if says == "ok" { Ok(()) } else { Err(StoreError::Broken) }
+    }
+
+    fn is_whole(path: &Path, key: &[u8; 32], needs: &str) -> bool {
+        let look = || -> Result<bool> {
+            let db = Self::peek(path, key)?;
+            db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+            let bad = db.prepare("PRAGMA cipher_integrity_check")?.exists([])?;
+            let bad = bad || !db.prepare("SELECT 1 FROM kv WHERE name = ?1")?.exists([needs])?;
+            Ok(!bad && db.pragma_query_value(None, "integrity_check", |r| r.get::<_, String>(0))? == "ok")
+        };
+        look().unwrap_or(false)
     }
 
     /// Reads what everything else rests on, which is all but the messages and files. Whatever is damaged there has to show
@@ -2245,5 +2363,142 @@ mod tests {
         assert!(s.mended(a, &chains(many + 100)).unwrap().is_empty());
         let wrong = s.mended(a, &chains(many + 105)).unwrap();
         assert_eq!(wrong[0].1.parts, [(0, many + 99)]);
+    }
+
+    /// Copies the two files of a database as a backup program would, with `between` happening after the first.
+    fn torn(s: &Store, dir: &Path, second_first: bool, between: impl Fn(&Store)) -> std::path::PathBuf {
+        let to = dir.join("copy");
+        let _ = std::fs::remove_dir_all(&to);
+        std::fs::create_dir_all(&to).unwrap();
+        let mut two = ["a.db", "a.db-wal"];
+        if second_first {
+            two.reverse();
+        }
+        std::fs::copy(dir.join(two[0]), to.join(two[0])).unwrap();
+        between(s);
+        std::fs::copy(dir.join(two[1]), to.join(two[1])).unwrap();
+        to.join("a.db")
+    }
+
+    #[test]
+    fn a_copy_that_was_taken_while_it_was_written_is_mended() {
+        let (dir, s) = on_disk("torn");
+        let put = |s: &Store, from: usize, n: usize| {
+            s.together(|| {
+                for i in from..from + n {
+                    s.set(&format!("k {}", i * 7919 % 1000), &vec![(i % 251) as u8; 300 + i * 37 % 2500])?;
+                }
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        };
+        let empty = |s: &Store| {
+            s.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap();
+        };
+        s.set("first", &1u8).unwrap();
+        put(&s, 0, 400);
+        empty(&s);
+        put(&s, 400, 300);
+        let mut mended = 0;
+        for i in 0..8 {
+            let at = 1000 + i * 400;
+            let copy = torn(&s, &dir, i % 2 == 1, |s| {
+                put(s, at, 200);
+                empty(s);
+                put(s, at + 200, 200);
+            });
+            let wal = std::fs::read(copy.with_file_name("a.db-wal")).unwrap();
+            if Store::mend(&copy, &[7; 32], "first").unwrap() {
+                mended += 1;
+                assert!(std::fs::read(copy.with_file_name("a.db-wal-kept")).unwrap() == wal);
+            }
+            let c = Store::open(&copy, &[7; 32]).unwrap();
+            c.check_all().unwrap();
+            assert_eq!(c.db.pragma_query_value(None, "integrity_check", |r| r.get::<_, String>(0)).unwrap(), "ok");
+        }
+        assert!(mended > 0, "none of them was torn");
+
+        // One that fits loses nothing, and neither does one that someone has open.
+        let copy = torn(&s, &dir, false, |_| {});
+        std::fs::copy(&copy, dir.join("b.db")).unwrap();
+        s.set("last", &1u8).unwrap();
+        let copy = torn(&s, &dir, false, |_| {});
+        assert!(!Store::mend(&copy, &[7; 32], "first").unwrap());
+        assert_eq!(Store::open(&copy, &[7; 32]).unwrap().get::<u8>("last").unwrap(), Some(1));
+        assert!(!Store::mend(&dir.join("a.db"), &[7; 32], "first").unwrap());
+        assert_eq!(s.get::<u8>("last").unwrap(), Some(1));
+        put(&s, 0, 10);
+
+        // Where the first file is damaged as well, both stay as they are.
+        let copy = torn(&s, &dir, false, |s| {
+            put(s, 5000, 400);
+            empty(s);
+            put(s, 5400, 400);
+        });
+        let mut all = std::fs::read(&copy).unwrap();
+        let half = all.len() / 2;
+        all[4096..half].fill(0xA5);
+        std::fs::write(&copy, &all).unwrap();
+        let wal = copy.with_file_name("a.db-wal");
+        let was = std::fs::read(&wal).unwrap();
+        assert!(matches!(Store::mend(&copy, &[7; 32], "first"), Err(StoreError::Broken)));
+        assert!(std::fs::read(&copy).unwrap() == all && std::fs::read(&wal).unwrap() == was);
+
+        // If it broke off after the second file was moved, that is put back first. But one that is left beside a newer one is
+        // only kept.
+        let at = |end: &str| copy.with_file_name(format!("a.db{end}"));
+        std::fs::rename(&wal, at("-wal-aside")).unwrap();
+        assert!(matches!(Store::mend(&copy, &[7; 32], "first"), Err(StoreError::Broken)));
+        assert!(std::fs::read(&wal).unwrap() == was && !at("-wal-aside").exists());
+        std::fs::write(at("-wal-aside"), "an old one").unwrap();
+        assert!(matches!(Store::mend(&copy, &[7; 32], "first"), Err(StoreError::Broken)));
+        assert!(std::fs::read(&wal).unwrap() == was && !at("-wal-aside").exists());
+        assert_eq!(std::fs::read(at("-wal-kept")).unwrap(), b"an old one");
+
+        // A wrong key isn't damage, and changes nothing either.
+        assert!(!Store::mend(&copy, &[8; 32], "first").unwrap());
+        assert!(std::fs::read(&copy).unwrap() == all && std::fs::read(&wal).unwrap() == was);
+        assert!(matches!(Store::open(&copy, &[8; 32]), Err(StoreError::WrongKey)));
+        assert!(std::fs::read(&copy).unwrap() == all && std::fs::read(&wal).unwrap() == was);
+
+        // Both stay as well where the first file is whole, but has nothing of what matters.
+        let mut i = 0;
+        let (copy, was) = loop {
+            let copy = torn(&s, &dir, false, |s| {
+                put(s, 6000 + i * 800, 400);
+                empty(s);
+                put(s, 6400 + i * 800, 200);
+            });
+            let was = std::fs::read(copy.with_file_name("a.db-wal")).unwrap();
+            match Store::mend(&copy, &[7; 32], "something else") {
+                Err(StoreError::Broken) => break (copy, was),
+                r => assert!(!r.unwrap()),
+            }
+            i += 1;
+        };
+        assert!(std::fs::read(copy.with_file_name("a.db-wal")).unwrap() == was);
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "measures"]
+    fn how_long_mend_takes() {
+        let (dir, s) = on_disk("slow");
+        for k in 0..25 {
+            s.together(|| {
+                for i in 0..4000 {
+                    s.set(&format!("k {k} {i}"), &vec![7u8; 2000])?;
+                }
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        }
+        let copy = torn(&s, &dir, false, |_| {});
+        let t = std::time::Instant::now();
+        assert!(!Store::mend(&copy, &[7; 32], "first").unwrap());
+        println!("{} MB, {:?}", std::fs::metadata(&copy).unwrap().len() >> 20, t.elapsed());
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

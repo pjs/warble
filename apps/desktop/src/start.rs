@@ -396,7 +396,8 @@ fn old_place(dir: &Path, name: &str) -> PathBuf {
 /// Puts everything there that belongs to the old database. The new one has the same key, so where a file keeps that, the
 /// old one gets a copy and can still be opened on its own.
 fn put_aside(dir: &Path, to: &Path) -> std::io::Result<()> {
-    const ALL: [&str; 6] = ["warble.db", "warble.db-wal", "warble.db-shm", "files", "bots", "damaged"];
+    const ALL: [&str; 7] =
+        ["warble.db", "warble.db-wal", "warble.db-shm", "warble.db-wal-kept", "files", "bots", "damaged"];
     std::fs::create_dir(to)?;
     let moved = ALL.iter().try_for_each(|f| match std::fs::rename(dir.join(f), to.join(f)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),

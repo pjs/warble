@@ -71,7 +71,8 @@ fn a_damaged_database() {
     };
     let mut found = 0;
     for d in later.filter(shows_later).take(12) {
-        if why(&d).is_some() {
+        // Tried with a copy, because after a start that didn't end in order, the next one looks at everything.
+        if why(&copy(&d, "tried")).is_some() {
             continue;
         }
         let mut alice = Pc::at(&name, d.clone());

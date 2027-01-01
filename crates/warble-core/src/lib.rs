@@ -236,7 +236,12 @@ impl Core {
         std::fs::create_dir_all(files::folder(&c.dir))?;
         files::clear_halves(&c.dir);
         hold::sweep(&c.dir);
-        let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
+        node::clear_old(&c.dir);
+        let file = c.dir.join("warble.db");
+        if Store::mend(&file, &c.key, account::NAME)? {
+            tracing::warn!("the database was copied while it was in use, so it goes on from a little earlier");
+        }
+        let store = Store::open(&file, &c.key)?;
         store.check()?;
         let noted = c.dir.join(node::BROKEN);
         if noted.exists() {

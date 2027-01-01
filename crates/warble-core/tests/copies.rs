@@ -15,6 +15,7 @@ use warble_core::api::Notice;
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
 use warble_sync::members::Role;
+use warble_sync::store::Store;
 
 fn device(p: &Pc) -> Hash {
     p.me.as_ref().unwrap().device
@@ -459,6 +460,10 @@ fn set_back_with_a_lock() {
 #[test]
 fn copied_while_it_runs() {
     let (mut ann, ben, room) = pair();
+    // All of him may still be in the second file, and a copy that lost that is beyond repair.
+    let (name, dir) = ben.off();
+    let mut ben = open(&name, dir, room);
+    in_order(&mut ben, room);
     let mut copies = vec![];
     for i in 0..6 {
         for k in 0..8 {
@@ -471,16 +476,32 @@ fn copied_while_it_runs() {
         if i % 2 == 1 {
             two.reverse();
         }
-        for f in two {
+        for (k, f) in two.into_iter().enumerate() {
             std::fs::copy(ben.dir.join(f), to.join(f)).unwrap();
             pause(150);
+            // In most of them, the second file goes into the first one in between, which also puts that in a new order,
+            // and then a new second file begins.
+            if k == 0 && i < 4 {
+                let s = Store::open(&ben.dir.join("warble.db"), &common::key(&ben.dir)).unwrap();
+                s.shrink().unwrap();
+                drop(s);
+                let wal = std::fs::metadata(ben.dir.join("warble.db-wal")).unwrap().len();
+                println!("copy {i}: {} first, the second file now has {wal} bytes", two[0]);
+                for n in 0..8 {
+                    ben.say(room, &format!("between {i} {n}"));
+                }
+            }
         }
         copies.push(to);
     }
     ann.within(90, "the last one", |p| p.msg(room, "while 5 7").is_some());
     drop(ben);
+    let mut mended = 0;
     for (i, c) in copies.into_iter().enumerate() {
         let mut ben = open("Ben", c, room);
+        let kept = ben.dir.join("warble.db-wal-kept").exists();
+        println!("copy {i}: mended {kept}");
+        mended += usize::from(kept);
         ben.reads(room, "while 5 7");
         in_order(&mut ben, room);
         ben.say(room, &format!("copy {i}"));
@@ -488,6 +509,55 @@ fn copied_while_it_runs() {
         same("live", &mut [&mut ann, &mut ben], room);
         once(&ben, room);
     }
+    assert!(mended > 0, "none of the copies was torn");
+}
+
+/// The copy was taken at the very moment when the device had its new key and was about to begin again with that. It is put
+/// back once that key has been in use.
+#[test]
+fn copied_as_it_begins_again() {
+    let (mut ann, ben, room) = pair();
+    let (name, dir) = ben.off();
+    let old = copied(&dir);
+    let mut ben = open(&name, dir, room);
+    in_order(&mut ben, room);
+    ben.say(room, "later");
+    ann.reads(room, "later");
+    let was = device(&ben);
+    drop(ben);
+    let mut ben = open(&name, old, room);
+    let begins = |c: &PathBuf| {
+        let s = Store::open(&c.join("warble.db"), &common::key(c)).ok()?;
+        s.get::<bool>("begin again").ok().flatten().filter(|b| *b)
+    };
+    let end = Instant::now() + Duration::from_secs(40);
+    let copy = loop {
+        assert!(Instant::now() < end, "it never begins again");
+        let c = common::folder("moment");
+        std::fs::create_dir_all(&c).unwrap();
+        let done = ["warble.db", "warble.db-wal"].map(|f| std::fs::copy(ben.dir.join(f), c.join(f)).is_ok());
+        let look = copied(&c);
+        if done == [true; 2] && begins(&look).is_some() {
+            break c;
+        }
+        pause(20);
+    };
+    ben.until("a new key", |p| p.me.as_ref().is_some_and(|m| m.device != was));
+    in_order(&mut ben, room);
+    let new = device(&ben);
+    ben.say(room, "with the new key");
+    ann.reads(room, "with the new key");
+    drop(ben);
+    let mut ben = open(&name, copy, room);
+    ben.say(room, "set back again");
+    ann.reads(room, "set back again");
+    ben.reads(room, "with the new key");
+    ben.until("another key", |p| p.me.as_ref().is_some_and(|m| m.device != new && m.device != was));
+    in_order(&mut ben, room);
+    ben.say(room, "and on");
+    ann.reads(room, "and on");
+    same("begins", &mut [&mut ann, &mut ben], room);
+    once(&ann, room);
 }
 
 /// A direct message and a laptop: one of the two devices is set back.

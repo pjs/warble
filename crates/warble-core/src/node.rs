@@ -542,6 +542,14 @@ pub fn clear_old(dir: &Path) {
             _ => {}
         }
     }
+    let kept = format!("warble.db{}", warble_sync::store::KEPT);
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.file_name().to_string_lossy().starts_with(&kept)
+            && let Err(e) = std::fs::remove_file(f.path())
+        {
+            warn!("a file of the old database stays: {e}");
+        }
+    }
     crate::settle(dir);
 }
 
@@ -1966,6 +1974,7 @@ mod tests {
         put(&[GOING]);
         clear_old(&dir);
         assert_eq!(left(), ["warble.db", "warble.db-shm", "warble.db-wal"]);
+        put(&["warble.db-wal-kept", "warble.db-wal-kept 2"]);
         std::fs::rename(dir.join("warble.db"), dir.join(GOING)).unwrap();
         clear_old(&dir);
         assert!(left().is_empty());
