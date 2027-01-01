@@ -9673,6 +9673,7 @@ dependencies = [
  "fs4",
  "iroh",
  "libc",
+ "percent-encoding",
  "rustix 1.1.7",
  "serde",
  "serde_json",

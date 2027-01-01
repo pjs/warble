@@ -123,31 +123,88 @@ fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<(T, Vec<u8>)> {
 /// The longest code that is worth a look.
 const LONGEST: usize = 6000;
 
+/// The most lines that one is looked for in.
+const PIECES: usize = 200;
+
 /// Finds one of Warble's links in what someone pasted, and gives it back without anything around it. Chat and mail apps
-/// break links into lines, put invisible characters and marks of their own into them, or leave out how they begin.
+/// break links into lines, put invisible characters and marks of their own into them, leave out how they begin, or put
+/// the whole link into one of their own.
 pub fn find(text: &str) -> Option<String> {
     let unseen = |c: char| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    let text: String = text.chars().filter(|c| !unseen(*c)).take(100_000).collect();
-    let mut all: Vec<_> = ["room", "dm"]
-        .into_iter()
-        .flat_map(|kind| text.match_indices(kind).map(move |(at, _)| (at, kind)))
-        .filter_map(|(at, kind)| Some((at, kind, text[at + kind.len()..].strip_prefix('/')?)))
-        .collect();
-    all.sort_unstable_by_key(|(at, ..)| *at);
-    let is_code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-    for (_, kind, mut rest) in all.into_iter().take(20) {
-        let mut code = String::new();
-        while code.len() <= LONGEST {
-            let end = rest.find(|c| !is_code(c)).unwrap_or(rest.len());
-            code += &rest[..end];
+    let mut text: String = text.chars().filter(|c| !unseen(*c)).take(100_000).collect();
+    if let Some(l) = find_in(&text) {
+        return Some(l);
+    }
+    if text.contains("urldefense.proofpoint.com/v2/") {
+        text = text.replace('_', "/").replace('-', "%");
+    }
+    // A link in a link in a link is as far as this goes.
+    for _ in 0..3 {
+        let plain = percent_encoding::percent_decode_str(&text).decode_utf8_lossy().into_owned();
+        if plain == text {
+            break;
+        }
+        text = plain;
+        if let Some(l) = find_in(&text) {
+            return Some(l);
+        }
+    }
+    None
+}
+
+/// Where the next line goes on, which starts with a mark in an answer to a mail.
+fn next_line(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '>' | '=' | '|'))
+}
+
+/// What comes after this word, which may be in capitals or go on in the next line.
+fn after<'a>(mut s: &'a str, word: &str) -> Option<&'a str> {
+    for (n, w) in word.chars().enumerate() {
+        let t = if n == 0 { s } else { next_line(s) };
+        s = t.strip_prefix(|c: char| c.eq_ignore_ascii_case(&w))?;
+    }
+    Some(s)
+}
+
+fn find_in(text: &str) -> Option<String> {
+    let all = text.char_indices().filter_map(|(at, c)| match c {
+        'r' | 'R' => Some(("room", after(&text[at..], "room/")?)),
+        'd' | 'D' => Some(("dm", after(&text[at..], "dm/")?)),
+        _ => None,
+    });
+    // Some apps write a dash of their own instead of one or two.
+    let long = |c: char| matches!(c, '\u{2013}' | '\u{2014}');
+    let dash = |c: char| matches!(c, '\u{2010}' | '\u{2011}' | '\u{2212}');
+    let is_code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || long(c) || dash(c);
+    for (kind, rest) in all.take(20) {
+        let fits = |code: &str| {
             let link = format!("{PAGE}#{kind}/{code}");
             let fits = if kind == "room" { RoomLink::read(&link).is_some() } else { DmLink::read(&link).is_some() };
-            if fits {
-                return Some(link);
+            fits.then_some(link)
+        };
+        let (mut code, mut rest) = (String::new(), next_line(rest));
+        for _ in 0..PIECES {
+            let end = rest.find(|c| !is_code(c)).unwrap_or(rest.len());
+            if end == 0 || code.len() + end > LONGEST {
+                break;
             }
-            // The rest of it may be in the next line, which starts with a mark in an answer to a mail.
-            let next = rest[end..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '>' | '=' | '|'));
-            if end == 0 || next.len() == rest[end..].len() {
+            let was = code.len();
+            code.extend(rest[..end].chars().map(|c| if dash(c) { '-' } else { c }));
+            // A dash or a mark can also be what stands behind the link, and the link can end with one of its own.
+            let marks = code.len() - code.trim_end_matches(['-', '_']).len();
+            let before = code[was..].find(long).map_or("", |at| &code[..was + at]);
+            for c in (0..=marks.min(4)).map(|n| &code[..code.len() - n]).chain([before]) {
+                let found = if c.contains(long) {
+                    fits(&c.replace(long, "--")).or_else(|| fits(&c.replace(long, "-")))
+                } else {
+                    fits(c)
+                };
+                if found.is_some() {
+                    return found;
+                }
+            }
+            let next = next_line(&rest[end..]);
+            if next.len() == rest[end..].len() {
                 break;
             }
             rest = next;
