@@ -8,6 +8,7 @@
 //! are, over a value that only this connection has. A device that isn't expected gets no further than that.
 
 mod door;
+mod gate;
 mod lan;
 mod line;
 mod meet;
@@ -103,6 +104,12 @@ fn dht() -> n0_mainline::DhtBuilder {
         b.bootstrap(&nodes);
     }
     b
+}
+
+/// A port that nobody uses right now, or 0 if there is none.
+fn free_port() -> u16 {
+    let s = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0));
+    s.and_then(|s| s.local_addr()).map_or(0, |a| a.port())
 }
 
 /// A value that only the two ends of this connection know.

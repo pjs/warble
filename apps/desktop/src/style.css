@@ -960,8 +960,15 @@ kbd, .kbd { font: 500 11.5px/18px var(--sans); color: var(--t3); white-space: no
     scrollbar-width: none;
     flex: 1;
     min-height: 0;
-    fade: 0 16px;
+    fade: 0 24px;
 }
+/* The list runs on behind the card under it, and is still fading when it gets there. */
+.sb-list:has(+.sb-bot:has(>:is(.vcard,.note):first-child)) {
+    margin-bottom: calc(-1*var(--r3));
+    padding-bottom: calc(8px + var(--r3));
+    fade: 0 calc(24px + var(--r3));
+}
+.sb-bot:has(>:is(.vcard,.note):first-child) { padding-top: 0 }
 .railc .sb-list { padding-bottom: 16px; width: 52px; flex-direction: column }
 .wb.rail { --sbw: 52px }
 /* Watching and Stop share one spot, so the button keeps its width and never slips out from under the mouse */
