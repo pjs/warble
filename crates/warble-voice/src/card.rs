@@ -456,7 +456,7 @@ struct Age {
 }
 
 /// So much later than it was said the sound comes at least, as far as anyone knows.
-const USUAL: f64 = 50.0;
+pub const USUAL: Duration = Duration::from_millis(50);
 /// Within this time, what is late begins to come. Otherwise it is lost.
 const COMES: f64 = 300.0;
 
@@ -476,7 +476,7 @@ impl Age {
             }
             (self.looked, self.then) = (now, self.late);
         }
-        Duration::from_secs_f64((oldest + USUAL) / 1000.0)
+        USUAL + Duration::from_secs_f64(oldest / 1000.0)
     }
 }
 
@@ -571,7 +571,7 @@ mod tests {
             for i in 0..500 {
                 let uneven = if i % 7 == 0 { 8.0 } else { 0.0 };
                 let old = a.comes(piece, f64::from(i) * piece + uneven).as_secs_f64() * 1000.0;
-                assert!(old < USUAL + piece + 20.0, "{old} ms with {piece}");
+                assert!(old < 50.0 + piece + 20.0, "{old} ms with {piece}");
             }
         }
         // It stands still for 3 s. Then all of it comes at once, or quickly in pieces.

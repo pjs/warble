@@ -102,6 +102,8 @@ struct Shared {
     mute: AtomicBool,
     /// When they were last unmuted, in microseconds after `began`. What was said before that isn't sent.
     unmuted: AtomicU64,
+    /// The same for when each of the two keys went down.
+    pressed: [AtomicU64; 2],
     began: Instant,
     deaf: AtomicBool,
     /// The talk key, and the one for talking to the room.
@@ -121,6 +123,19 @@ struct Shared {
 }
 
 impl Shared {
+    /// Notes when a key goes down. Systems say again and again that it is down while it is held.
+    fn press(&self, key: &AtomicBool, pressed: &AtomicU64, down: bool) {
+        if down && !key.load(Ordering::Relaxed) {
+            pressed.store(self.began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        key.store(down, Ordering::Release);
+    }
+
+    /// Whether a key was down already when something was said.
+    fn is_pressed(&self, key: &AtomicBool, pressed: &AtomicU64, said: u64) -> bool {
+        key.load(Ordering::Acquire) && said >= pressed.load(Ordering::Relaxed)
+    }
+
     fn line(&self) -> Option<Arc<dyn Line>> {
         self.line.read().expect("nobody panics here").clone()
     }
@@ -141,6 +156,7 @@ impl Voice {
             mixer: Mixer::default(),
             mute: AtomicBool::new(false),
             unmuted: AtomicU64::new(0),
+            pressed: Default::default(),
             began: Instant::now(),
             deaf: AtomicBool::new(false),
             key: AtomicBool::new(false),
@@ -194,12 +210,12 @@ impl Voice {
 
     /// The talk key went down or up.
     pub fn talk(&self, down: bool) {
-        self.s.key.store(down, Ordering::Relaxed);
+        self.s.press(&self.s.key, &self.s.pressed[0], down);
     }
 
     /// The key for talking to the room from a side room went down or up.
     pub fn talk_to_room(&self, down: bool) {
-        self.s.room_key.store(down, Ordering::Relaxed);
+        self.s.press(&self.s.room_key, &self.s.pressed[1], down);
     }
 
     /// Plays back what the microphone hears, so that people can check it.
@@ -793,10 +809,15 @@ impl Ear {
         }
         let ch = self.mic.channels();
         let mut pcm: Vec<f32> = if ch == 2 { unit.to_vec() } else { to_mono(unit) };
-        let on = |k: &AtomicBool| k.load(Ordering::Relaxed);
-        let to_room = on(&self.s.room_key);
+        // A system that stood still hands over late what was said before they were unmuted or pressed a key. What is only as
+        // late as usual counts for a key, or the beginning of each first word would be missing.
+        let now = self.s.began.elapsed();
+        let late = if age > card::USUAL * 2 { age - card::USUAL } else { Duration::ZERO };
+        let when = now.saturating_sub(late).as_micros() as u64;
+        let key = self.s.is_pressed(&self.s.key, &self.s.pressed[0], when);
+        let to_room = self.s.is_pressed(&self.s.room_key, &self.s.pressed[1], when);
         // The key for the room opens the microphone also for those who otherwise just talk.
-        let gate = self.mic.run(&mut pcm, on(&self.s.key) || to_room);
+        let gate = self.mic.run(&mut pcm, key || to_room);
         self.s.level.store(self.mic.level.to_bits(), Ordering::Relaxed);
         self.unit = self.unit.wrapping_add(1);
         self.play_back(&pcm, ch);
@@ -806,8 +827,7 @@ impl Ear {
         if let Some(yes) = self.wasted.hear(muted && line.is_some() && !set.push, self.mic.speech) {
             let _ = self.s.news.send(News::TalksMuted(yes));
         }
-        // A system that stood still hands over late what was said while they were muted.
-        let said = self.s.began.elapsed().saturating_sub(age).as_micros() as u64;
+        let said = now.saturating_sub(age).as_micros() as u64;
         let muted = muted || said < self.s.unmuted.load(Ordering::Relaxed);
         let open = gate != Gate::Shut && !muted && line.is_some();
         self.s.open.store(open, Ordering::Relaxed);

@@ -158,6 +158,31 @@ fn nothing_that_comes_late_goes_out() {
     assert!(line.take().len() >= 19);
 }
 
+/// The system stood still before they pressed a key, and hands over what was said until then after that.
+#[test]
+fn nothing_from_before_a_key_went_down_goes_out() {
+    const LATE: Duration = Duration::from_secs(1);
+    for room in [false, true] {
+        let (v, line) = (voice(Cleanup { push: true, ..PLAIN }), Tape::new(Level::Full));
+        *v.s.line.write().unwrap() = Some(line.clone());
+        let mut e = ear(&v);
+        let press = |down| if room { v.talk_to_room(down) } else { v.talk(down) };
+        for _ in 0..2 {
+            (0..50).for_each(|i| e.hear(&mut tone(i, 0.3, 3000.0), card::USUAL));
+            press(true);
+            (50..200).for_each(|i| e.hear(&mut tone(i, 0.3, 3000.0), LATE));
+            assert!(line.take().is_empty(), "room {room}");
+            // It is held, and what comes now is no later than usual.
+            press(true);
+            (200..220).for_each(|i| e.hear(&mut tone(i, 0.3, 500.0), card::USUAL + Duration::from_millis(10)));
+            assert!(line.take().len() >= 19, "room {room}");
+            press(false);
+            (220..300).for_each(|i| e.hear(&mut tone(i, 0.0, 500.0), card::USUAL));
+            line.take();
+        }
+    }
+}
+
 /// Some drivers send something that is no number now and then.
 #[test]
 fn a_broken_sample_is_forgotten() {
