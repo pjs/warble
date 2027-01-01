@@ -1042,10 +1042,6 @@ fn copy_for_backup(store: &Store, other: &Store, history: bool) -> Res {
     for k in ["kept", crate::doors::BEFORE, crate::doors::STRANGE, crate::doors::TRACED] {
         other.unset(k)?;
     }
-    // What was put away isn't in it, so the keys for that stay here, too.
-    for name in other.names()?.iter().filter(|n| n.starts_with(crate::away::AWAY)) {
-        other.unset(name)?;
-    }
     if !history {
         // The messages come back in other rows.
         for (name, _) in other.all::<(i64, i64)>(crate::chat::READING)? {

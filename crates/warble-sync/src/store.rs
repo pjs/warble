@@ -1010,8 +1010,7 @@ impl Store {
         let mut q =
             self.db.prepare_cached("SELECT min(n) FROM op INDEXED BY op_shows WHERE shows > ? AND +room = ?")?;
         let waits: Option<i64> = q.query_row(params![now, room], |r| r.get(0))?;
-        let mut q = self.db.prepare_cached("SELECT ifnull(max(n), 0) FROM op")?;
-        Ok(waits.map_or_else(|| q.query_row([], |r| r.get(0)), |n| Ok(n - 1))?)
+        waits.map_or_else(|| self.newest_row(), |n| Ok(n - 1))
     }
 
     /// The unread messages of a room up to a moment, oldest first.
@@ -1101,12 +1100,18 @@ impl Store {
         Ok(())
     }
 
-    /// Marks all messages that show by now as seen.
-    pub fn set_all_seen(&self, room: i64, now: i64) -> Result<usize> {
+    /// The last row there is. Whatever comes later gets a higher number.
+    pub fn newest_row(&self) -> Result<i64> {
+        Ok(self.db.prepare_cached("SELECT ifnull(max(n), 0) FROM op")?.query_row([], |r| r.get(0))?)
+    }
+
+    /// Marks messages that show by now as seen, up to a row and no more than `most`. Gives back how many it were.
+    pub fn set_some_seen(&self, room: i64, upto: i64, now: i64, most: usize) -> Result<usize> {
         let mut q = self.db.prepare_cached(
-            "UPDATE op INDEXED BY op_unseen SET seen = 1 WHERE room = ? AND kind = 1 AND seen = 0 AND shows <= ?",
+            "UPDATE op SET seen = 1 WHERE n IN (SELECT n FROM op INDEXED BY op_unread
+             WHERE room = ? AND kind = 1 AND seen = 0 AND n <= ? AND shows <= ? LIMIT ?)",
         )?;
-        let n = q.execute(params![room, now])?;
+        let n = q.execute(params![room, upto, now, most as i64])?;
         if n > 0 {
             self.change(room, 0);
         }
@@ -1130,8 +1135,8 @@ impl Store {
     /// For each device whose messages have to wait until they show, the place of the first one.
     pub fn first_waiting(&self, room: i64, now: i64) -> Result<HashMap<Hash, u64>> {
         let mut q = self.db.prepare_cached(
-            "SELECT device, min(place) FROM op INDEXED BY op_unseen
-             WHERE room = ? AND kind = 1 AND seen = 0 AND shows > ? GROUP BY device",
+            "SELECT device, min(place) FROM op INDEXED BY op_shows
+             WHERE +room = ? AND kind = 1 AND seen = 0 AND shows > ? GROUP BY device",
         )?;
         let rows = q.query_map(params![room, now], |r| Ok((hash(r, 0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1653,10 +1658,12 @@ mod tests {
             let mut did = |what: &'static str| all.push((what, steps(&s)));
             assert!(s.unseen(r, now).unwrap().is_empty());
             did("unseen");
-            s.set_all_seen(r, now).unwrap();
-            did("set_all_seen");
-            s.set_seen_until(r, end.0).unwrap();
-            did("set_seen_until");
+            s.set_some_seen(r, i64::MAX, now, usize::MAX >> 1).unwrap();
+            did("set_some_seen");
+            assert!(s.all_unseen(r).unwrap().is_empty());
+            did("all_unseen");
+            assert!(s.first_waiting(r, now).unwrap().is_empty());
+            did("first_waiting");
             s.first_unreached(r, &last.by).unwrap();
             did("first_unreached");
             s.set_reached(r, &last.by, count).unwrap();
@@ -1856,8 +1863,11 @@ mod tests {
         assert!(s.changed(r) < 1);
         s.change_op(r, &hash(8)).unwrap();
         assert_eq!(s.changed(r), 9, "it was edited");
-        s.set_all_seen(r, 100).unwrap();
+        assert_eq!(s.newest_row().unwrap(), 9);
+        assert_eq!(s.set_some_seen(r, 8, 100, 2).unwrap(), 2, "no more than asked for");
         assert!(s.changed(r) < 1);
+        assert_eq!(s.set_some_seen(r, 8, 100, 100).unwrap(), 3, "only up to that row");
+        assert_eq!(s.count_unseen(r, 100).unwrap(), [(all[0].link.by, 1)]);
         // One that came without its text gets it later.
         let empty = item(9, 9, &What::text("later"));
         s.save_op(r, &Item { body: None, ..empty.clone() }, 9, false, true).unwrap();
@@ -1904,6 +1914,8 @@ mod tests {
             let first = s.first_unseen(r, Moment::default(), count as i64, |_| true).unwrap();
             assert_eq!(first.unwrap().link.place, 1);
             did("first_unseen");
+            assert_eq!(s.first_waiting(r, count as i64 - 2).unwrap(), [(Hash([2; 48]), count - 1)].into());
+            did("first_waiting");
             all_steps
         };
         // More than are counted again at each start.

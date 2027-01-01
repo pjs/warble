@@ -239,10 +239,16 @@ impl Node {
         let Some(room) = name.strip_prefix("read/").and_then(hash) else { return Ok(()) };
         let Some(mark) = value.and_then(ReadMark::read) else { return Ok(()) };
         let Some(n) = self.places.get(&room).map(|p| p.room.n) else { return Ok(()) };
-        let all: Vec<Hash> =
-            self.store.all_unseen(n)?.into_iter().filter(|o| mark.has(&o.link)).map(|o| o.hash).collect();
-        if !all.is_empty() {
-            self.store.set_seen(n, &all)?;
+        let all = self.store.all_unseen(n)?;
+        let some: Vec<Hash> = all.iter().filter(|o| mark.has(&o.link)).map(|o| o.hash).collect();
+        if !some.is_empty() {
+            let whole = some.len() == all.len();
+            let all = some;
+            if whole {
+                self.set_all_read(&room, i64::MAX)?;
+            } else {
+                self.store.together(|| self.store.set_seen(n, &all))?;
+            }
             self.dirty.chats.insert(room);
             self.tell(Event::ReadElsewhere(all));
         }
@@ -676,6 +682,8 @@ impl Node {
             p.room.forget(cx!(self))?;
             self.store.unset(&crate::chat::lines(id))?;
             self.store.unset(&crate::people::to_mark(id))?;
+            self.store.unset(&crate::chat::reading(id))?;
+            self.reading.remove(id);
             self.to_mark.remove(id);
             self.sent_rooms.remove(id);
             self.tell(Event::RoomGone(who.unwrap_or(*id)));

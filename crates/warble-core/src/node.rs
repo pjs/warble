@@ -325,6 +325,8 @@ pub struct Node {
     pub sent_chat: Option<Box<crate::api::ChatView>>,
     /// How many messages are unread in each room, as far as they were counted.
     pub counted: std::cell::RefCell<HashMap<Hash, crate::chat::Counted>>,
+    /// Rooms with so many new messages that they are marked as read bit by bit, see [`Node::read_on`].
+    pub reading: BTreeMap<Hash, (i64, i64)>,
     /// Messages that came faster than anyone types, and when each of them shows.
     pub slowed: Vec<(i64, Hash, Hash)>,
     /// What came while this device was off: when to tell of it, the room, and which message.
@@ -691,6 +693,7 @@ impl Node {
             db: None,
             broken: false,
             counted: Default::default(),
+            reading: BTreeMap::new(),
             next_show: None,
             shown: now,
             apart: (false, BTreeSet::new()),
@@ -714,6 +717,7 @@ impl Node {
         }
         n.load_keeps()?;
         n.load_marks()?;
+        n.load_reading()?;
         n.turn_after_all()?;
         for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
             n.hub.hush(&who, true);
@@ -1506,7 +1510,7 @@ impl Node {
     /// show, it takes a few at once.
     fn steps(&self) -> u32 {
         let busy = self.calls.room().is_some() || self.leaves.is_some() || self.dirty != Dirty::default();
-        let busy = busy || self.still_counting().is_some();
+        let busy = busy || self.still_counting().is_some() || !self.reading.is_empty();
         if busy { 1 } else { CALM - (self.ticks % u64::from(CALM)) as u32 }
     }
 
@@ -1520,6 +1524,7 @@ impl Node {
         self.leaves_tick();
         self.saves_tick();
         self.calls_tick()?;
+        self.read_on()?;
         self.count_on()?;
         if !self.ticks.is_multiple_of(CALM.into()) {
             return Ok(());

@@ -89,6 +89,16 @@ pub fn lines(room: &Hash) -> String {
 const COUNT: usize = 100;
 const COUNTS: Duration = Duration::from_millis(10);
 
+/// So many messages are marked as read at once, and for so long in each step of the clock.
+const READ: usize = 500;
+const READS: Duration = Duration::from_millis(20);
+pub const READING: &str = "reading ";
+
+/// Under which name it is kept that the messages of a room are still being marked as read.
+pub fn reading(room: &Hash) -> String {
+    format!("{READING}{}", room.hex())
+}
+
 /// The unread messages of a room, as far as they were counted.
 #[derive(Default)]
 pub struct Counted {
@@ -544,7 +554,7 @@ impl Node {
         let n = self.places[room].room.n;
         let Some(What::Say { re, .. }) = &msg.what else { return Ok(()) };
         if *who == self.me.id
-            || msg.seen
+            || self.was_read(room, msg)
             || msg.shows > self.now
             || self.is_hidden(room, msg)
             || self.tells(room) != Tell::Mentions
@@ -582,7 +592,7 @@ impl Node {
         for (_, room, h) in due {
             let Some(p) = self.places.get(&room) else { continue };
             // It may have been read on another device meanwhile, or deleted.
-            let Some(op) = self.store.op(p.room.n, &h)?.filter(|o| !o.seen) else { continue };
+            let Some(op) = self.store.op(p.room.n, &h)?.filter(|o| !self.was_read(&room, o)) else { continue };
             let Some(who) = p.room.person_of(&op.link.by) else { continue };
             if let Some(what) = self.opened(&room, &op) {
                 self.on_shown(&room, &who, &op, &what, true)?;
@@ -605,7 +615,9 @@ impl Node {
         let due: Vec<_> = self.caught_up.extract_if(.., |c| c.0 <= now).collect();
         for (_, room, h) in due {
             let Some(p) = self.places.get(&room) else { continue };
-            let Some(op) = self.store.op(p.room.n, &h)?.filter(|o| !o.seen && o.what.is_some()) else { continue };
+            let Some(op) = self.store.op(p.room.n, &h)?.filter(|o| !self.was_read(&room, o) && o.what.is_some()) else {
+                continue;
+            };
             let Some(who) = p.room.person_of(&op.link.by).filter(|w| !self.is_blocked(w)) else { continue };
             if !matches!(op.what, Some(What::Call { .. } | What::HungUp)) {
                 self.tell_of(&room, &who, &op, false)?;
@@ -754,8 +766,7 @@ impl Node {
         }
         if self.mark_new(&room)? {
             for id in self.directs_beside(&room) {
-                let (n, now) = (self.places[&id].room.n, self.now);
-                self.read_mark(&id, |s| s.set_all_seen(n, now))?;
+                self.set_all_read(&id, self.now)?;
             }
         } else if was != Some(room)
             && let Some(p) = self.places.get_mut(&room)
@@ -769,6 +780,66 @@ impl Node {
         Ok(())
     }
 
+    /// Everything in a room that shows by then has been read. With tens of thousands, noting that for each of them takes a
+    /// second, so the first ones are done now and the others in the next steps of the clock.
+    pub fn set_all_read(&mut self, room: &Hash, now: i64) -> Res {
+        let n = self.places[room].room.n;
+        let upto = self.store.newest_row()?;
+        let name = reading(room);
+        let more = self.read_mark(room, |s| {
+            let more = s.set_some_seen(n, upto, now, READ)? == READ;
+            if more {
+                s.set(&name, &(upto, now))?;
+            }
+            Ok(more)
+        })?;
+        if more {
+            self.reading.insert(*room, (upto, now));
+        }
+        Ok(())
+    }
+
+    /// Goes on marking messages as read for a moment.
+    pub fn read_on(&mut self) -> Res {
+        let began = Instant::now();
+        while let Some((&room, &(upto, now))) = self.reading.first_key_value() {
+            let Some(n) = self.places.get(&room).map(|p| p.room.n) else {
+                self.reading.remove(&room);
+                continue;
+            };
+            let done = self.store.together(|| {
+                while self.store.set_some_seen(n, upto, now, READ)? == READ {
+                    if began.elapsed() > READS {
+                        return Ok(false);
+                    }
+                }
+                self.store.unset(&reading(&room))?;
+                Ok::<_, warble_sync::store::StoreError>(true)
+            })?;
+            if !done {
+                break;
+            }
+            self.reading.remove(&room);
+            self.dirty.chats.insert(room);
+        }
+        Ok(())
+    }
+
+    /// What was still being marked as read when Warble ended.
+    pub fn load_reading(&mut self) -> Res {
+        for (name, upto) in self.store.all(READING)? {
+            if let Some(room) = crate::own::hash(&name[READING.len()..]) {
+                self.reading.insert(room, upto);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this person has read a message, also if that isn't noted for each of them yet.
+    fn was_read(&self, room: &Hash, op: &Op) -> bool {
+        op.seen || self.reading.contains_key(room) && self.mark(room).is_some_and(|m| m.has(&op.link))
+    }
+
     /// Notes which messages of a chat are new to this person and which came late, for the line above the first of them.
     /// None of them counts as read because of that. Gives back whether there are any.
     pub fn mark_new(&mut self, room: &Hash) -> Res<bool> {
@@ -777,6 +848,11 @@ impl Node {
         let all = self.unread(room)?.0;
         if all == 0 {
             return Ok(false);
+        }
+        // Something came since they were all read, a moment ago.
+        if let Some((upto, now)) = self.reading.remove(room) {
+            self.store.set_some_seen(n, upto, now, i64::MAX as usize)?;
+            self.store.unset(&reading(room))?;
         }
         let mark = self.read_to(room);
         let mut late = mark.map(|m| self.store.unseen_until(n, m, self.now)).transpose()?.unwrap_or_default();
@@ -854,6 +930,15 @@ impl Node {
     /// have tens of thousands, and to know who they are for, each has to be read. So that goes on from where it was done
     /// last, a few at a time, and until [`Node::count_on`] is through there may be more for this person.
     fn unread(&self, room: &Hash) -> Res<(u32, u32)> {
+        if let Some((upto, _)) = self.reading.get(room) {
+            let mut sum = (0, 0);
+            for (_, o) in self.store.unseen_after(self.places[room].room.n, *upto, self.now, i64::MAX as usize)? {
+                if let Some(what) = o.what.as_ref().filter(|_| !self.is_hidden(room, &o)) {
+                    sum = (sum.0 + 1, sum.1 + u32::from(self.names_me(room, &o, what)?));
+                }
+            }
+            return Ok(sum);
+        }
         let late = self.count_some(room)?;
         let n = self.places[room].room.n;
         let all = self.counted.borrow();
@@ -871,15 +956,19 @@ impl Node {
         if !c.more {
             let mut real = (0, 0);
             for o in self.store.unseen(n, self.now)?.iter().filter(|o| !self.is_hidden(room, o)) {
-                real.0 += 1;
-                if let Some(What::Say { text, re, ask, .. }) = &o.what {
-                    let text = self.text_of(room, o, None)?.unwrap_or_else(|| text.clone());
-                    real.1 += u32::from(self.is_at_me(room, &text, re.as_ref(), ask.is_some())?);
-                }
+                let at = o.what.as_ref().map(|w| self.names_me(room, o, w)).transpose()?;
+                real = (real.0 + 1, real.1 + u32::from(at == Some(true)));
             }
             debug_assert_eq!(sum, real, "the unread messages of {} were counted wrong", room.short());
         }
         Ok(sum)
+    }
+
+    /// Whether a message is for this person, the way it reads now.
+    fn names_me(&self, room: &Hash, op: &Op, what: &What) -> Res<bool> {
+        let What::Say { text, re, ask, .. } = what else { return Ok(false) };
+        let text = self.text_of(room, op, None)?.unwrap_or_else(|| text.clone());
+        self.is_at_me(room, &text, re.as_ref(), ask.is_some())
     }
 
     /// Goes through the next few unread messages of a room. Gives back who the ones are from that have to be looked at
@@ -963,7 +1052,8 @@ impl Node {
     /// A room whose unread messages aren't all counted yet.
     pub fn still_counting(&self) -> Option<Hash> {
         let all = self.counted.borrow();
-        all.iter().find(|(r, c)| c.more && self.places.contains_key(r)).map(|(r, _)| *r)
+        let counts = |r: &Hash| self.places.contains_key(r) && !self.reading.contains_key(r);
+        all.iter().find(|(r, c)| c.more && counts(r)).map(|(r, _)| *r)
     }
 
     // ---- showing ----

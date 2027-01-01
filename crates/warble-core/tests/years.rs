@@ -124,6 +124,26 @@ fn years_of_use() {
         assert_eq!(u64::from(bob.chats[&room].at), MANY / 10, "the number of mentions jumped");
         std::thread::sleep(Duration::from_millis(5));
     }
+
+    // Looking at them all marks them as read, and the chat doesn't wait for that. Warble ends right after it.
+    bob.send(Cmd::Look(Some(room)));
+    bob.until("they are read", |p| p.chats[&room].unread == 0);
+    let c = &bob.chats[&room];
+    assert_eq!((c.at, c.new.map(|(_, n)| n)), (0, Some(unread - 1)));
+    let (name, dir) = bob.off();
+    let left = || {
+        let s = store(&dir);
+        let (n, _) = s.rooms().unwrap().into_iter().find(|(_, r)| *r == room).unwrap();
+        s.count_unseen(n, i64::MAX).unwrap().iter().map(|(_, n)| u64::from(*n)).sum::<u64>()
+    };
+    let some = left();
+    assert!(some > 0 && some < MANY, "the chat waited until all were marked: {some}");
+    alice.say(room, "one more");
+    let mut bob = Pc::at(&name, dir.clone());
+    bob.reads(room, "one more");
+    assert_eq!(bob.chats[&room].unread, 1, "what was read stays read, and what is new is new");
+    bob.within(60, "nothing else is left to mark", |_| left() == 1);
+    assert_eq!(bob.chats[&room].unread, 1);
     drop(bob);
 
     // A backup of many messages takes a while. Meanwhile everything else goes on.
