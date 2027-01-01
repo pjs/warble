@@ -1227,6 +1227,16 @@ fn is_x11(_: &Window) -> bool {
     false
 }
 
+/// How tall the smallest list of an input method is, three words and a line of help.
+const LIST: f32 = 90.0;
+
+/// How much of the screen there is below a place in a window.
+fn room_below(w: &Window, y: f32) -> f32 {
+    let (Ok(at), Some(m)) = (w.inner_position(), w.current_monitor()) else { return f32::MAX };
+    let end = m.position().y as f32 + m.size().height as f32;
+    (end - at.y as f32) / w.scale_factor() as f32 - y
+}
+
 /// Tells the input method that the word it is at is done, because Warble has taken it as it stood. It has no other way to
 /// know on Windows and on a Mac. Elsewhere it goes away with [`Window::set_ime_allowed`].
 #[cfg(windows)]
@@ -1277,6 +1287,19 @@ fn twice() -> Duration {
 /// that is printed on the same key.
 fn latin(c: char, at: PhysicalKey) -> char {
     use KeyCode::*;
+    const SIGNS: [(KeyCode, char); 11] = [
+        (Comma, ','),
+        (Period, '.'),
+        (Slash, '/'),
+        (Semicolon, ';'),
+        (Quote, '\''),
+        (BracketLeft, '['),
+        (BracketRight, ']'),
+        (Backslash, '\\'),
+        (Backquote, '`'),
+        (Minus, '-'),
+        (Equal, '='),
+    ];
     const KEYS: [KeyCode; 26] = [
         KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR,
         KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
@@ -1286,7 +1309,8 @@ fn latin(c: char, at: PhysicalKey) -> char {
         return c;
     }
     let n = KEYS.iter().position(|k| at == PhysicalKey::Code(*k));
-    n.map_or(c, |n| char::from(b'a' + n as u8))
+    let sign = || SIGNS.iter().find(|s| at == PhysicalKey::Code(s.0)).map_or(c, |s| s.1);
+    n.map_or_else(sign, |n| char::from(b'a' + n as u8))
 }
 
 fn key(code: &Code) -> Key {
@@ -2141,8 +2165,10 @@ impl<P: Program> Runner<P> {
             && p.caret != Some(c)
         {
             p.caret = Some(c);
-            // X11 only gets to know a point, and the list of words opens right below it.
-            let top = if is_x11(&p.window) { c[1] + c[3] } else { c[1] };
+            // X11 only gets to know a point, and the list of words opens right below it, or right above it where the
+            // screen ends. There it has to be the top, or the list would hide the word.
+            let below = is_x11(&p.window) && room_below(&p.window, c[1] + c[3]) > LIST;
+            let top = if below { c[1] + c[3] } else { c[1] };
             let size = LogicalSize::new(c[2], c[3]);
             if std::mem::take(&mut p.nudge) {
                 // The same place twice in a row isn't passed on.
@@ -2922,7 +2948,8 @@ mod tests {
         // A layout that only moves the Latin letters keeps them where it has them.
         assert_eq!(latin('z', at(KeyCode::KeyY)), 'z');
         assert_eq!(latin('ł', at(KeyCode::KeyL)), 'ł');
-        assert_eq!(latin('ж', at(KeyCode::Semicolon)), 'ж');
+        assert_eq!(latin('б', at(KeyCode::Comma)), ',');
+        assert_eq!(latin('ё', at(KeyCode::IntlBackslash)), 'ё');
     }
 
     #[test]

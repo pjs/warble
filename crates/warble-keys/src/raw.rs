@@ -317,6 +317,7 @@ fn name(key: u16, scan: u16, second: bool) -> Option<String> {
             // SAFETY: a plain lookup.
             let c = unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_CHAR) } & 0x7fff_ffff;
             let c = char::from_u32(c).filter(|c| !c.is_control())?;
+            let c = if c > crate::LATIN { crate::latin(scan.into()).unwrap_or(c) } else { c };
             c.to_uppercase().to_string()
         }
     })
