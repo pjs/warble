@@ -465,7 +465,13 @@ fn copied_while_it_runs() {
     let mut ben = open(&name, dir, room);
     in_order(&mut ben, room);
     let mut copies = vec![];
-    for i in 0..6 {
+    // Whether the two files of a copy still fit is a matter of luck, so there are more of them until one is torn.
+    let mut torn = false;
+    let mut last = String::new();
+    for i in 0..30 {
+        if i >= 6 && torn {
+            break;
+        }
         for k in 0..8 {
             ben.say(room, &format!("while {i} {k}"));
         }
@@ -481,7 +487,7 @@ fn copied_while_it_runs() {
             pause(150);
             // In most of them, the second file goes into the first one in between, which also puts that in a new order,
             // and then a new second file begins.
-            if k == 0 && i < 4 {
+            if k == 0 && !(4..6).contains(&i) {
                 let s = Store::open(&ben.dir.join("warble.db"), &common::key(&ben.dir)).unwrap();
                 s.shrink().unwrap();
                 drop(s);
@@ -492,9 +498,15 @@ fn copied_while_it_runs() {
                 }
             }
         }
-        copies.push(to);
+        let look = copied(&to);
+        torn |= Store::mend(&look.join("warble.db"), &common::key(&look), "account").is_ok_and(|t| t);
+        // Only those from the beginning, and the first one that is torn, have to go on.
+        if i < 6 || torn {
+            copies.push(to);
+        }
+        last = format!("while {i} 7");
     }
-    ann.within(90, "the last one", |p| p.msg(room, "while 5 7").is_some());
+    ann.within(90, "the last one", |p| p.msg(room, &last).is_some());
     drop(ben);
     let mut mended = 0;
     for (i, c) in copies.into_iter().enumerate() {
@@ -502,7 +514,7 @@ fn copied_while_it_runs() {
         let kept = ben.dir.join("warble.db-wal-kept").exists();
         println!("copy {i}: mended {kept}");
         mended += usize::from(kept);
-        ben.reads(room, "while 5 7");
+        ben.reads(room, &last);
         in_order(&mut ben, room);
         ben.say(room, &format!("copy {i}"));
         ann.reads(room, &format!("copy {i}"));
