@@ -1026,6 +1026,12 @@ impl Node {
         if self.moved_on && !matches!(w, Wire::Room { msg: Msg::Hello(_) | Msg::Echo(_), .. }) {
             return Ok(());
         }
+        // Someone's device that was taken away can only hear of it, and the rooms themselves look at who is in them. Anything
+        // else would count as said by that person.
+        let links = matches!(w, Wire::Room { .. } | Wire::Here { .. } | Wire::Tag(_) | Wire::HasTag);
+        if !links && self.is_shut_out(d) {
+            return Ok(());
+        }
         if matches!(w, Wire::Room { msg: Msg::Hello(_), .. }) {
             self.names_the_old_way(d);
         }

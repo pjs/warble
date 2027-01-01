@@ -228,7 +228,9 @@ impl Node {
         let c = Copy { who: me, number, by: self.me.card.clone(), sig, sealed };
         self.hold.mine = Some(c);
         for l in self.net.links() {
-            self.give_copy(l.device());
+            if !self.is_shut_out(&l.device()) {
+                self.give_copy(l.device());
+            }
         }
         Ok(())
     }
@@ -249,7 +251,7 @@ impl Node {
         let due: Vec<Hash> = self.hold.owed.iter().filter(|(_, t)| **t <= Instant::now()).map(|(d, _)| *d).collect();
         for d in due {
             self.hold.owed.remove(&d);
-            if let Some(c) = &self.hold.mine {
+            if let Some(c) = self.hold.mine.as_ref().filter(|_| !self.is_shut_out(&d)) {
                 self.send(&d, &Wire::Copy(Box::new(c.clone())));
             }
         }
@@ -272,7 +274,7 @@ impl Node {
 
     /// Tells a device which copies there are of its person's lists.
     pub fn offer_copies(&self, d: &Hash) {
-        let Some(who) = self.known.get(d).map(|k| k.person) else { return };
+        let Some(who) = self.known.get(d).map(|k| k.person).filter(|w| !self.is_out(w, d)) else { return };
         let mut numbers: Vec<u64> = self.copies(&who).iter().map(|c| c.number).collect();
         if who == self.me.id {
             numbers.extend(self.hold.mine.as_ref().map(|c| c.number));
@@ -322,7 +324,13 @@ impl Node {
             .places
             .values()
             .any(|p| p.room.list().members.get(&c.who).is_some_and(|m| m.devices.contains_key(&device)));
-        if !from || !real || pack(&c).len() > MOST + 65_536 || !c.check() || c.number > (clock() + 86_400_000) as u64 {
+        if !from
+            || !real
+            || self.is_out(&c.who, &device)
+            || pack(&c).len() > MOST + 65_536
+            || !c.check()
+            || c.number > (clock() + 86_400_000) as u64
+        {
             return Ok(());
         }
         let newest: Option<Copy> = self.store.get(&name(&c.who, "new"))?;
@@ -343,7 +351,9 @@ impl Node {
         let person = c.by.check(&self.me.person.identity, Use::Device).is_ok();
         let waits = self.store.get::<Vec<u8>>("copy seed")?;
         let known: u64 = self.store.get("copy taken")?.unwrap_or(0);
-        if !person || !c.check() || (c.number <= known && waits.is_none()) {
+        // A device that was taken off may still have the key that this person's devices share.
+        let out = self.is_taken_off(&self.me.id, &c.by.what.id());
+        if !person || out || !c.check() || (c.number <= known && waits.is_none()) {
             return Ok(());
         }
         let me = self.me.id;
@@ -506,7 +516,7 @@ impl Node {
 
     /// Hands what waits here to the one it is for.
     pub fn hand_over_held(&mut self, d: &Hash) -> Res {
-        if self.account.bot.is_none() {
+        if self.account.bot.is_none() || self.is_shut_out(d) {
             return Ok(());
         }
         let who = self.known.get(d).map(|k| k.person);
