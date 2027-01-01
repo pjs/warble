@@ -30,6 +30,7 @@ use warble_sync::store::{OpKind, Store};
 
 use crate::account::{self, Account, Badge, Kept, Secrets};
 use crate::api::{Cmd, DmInfo, Event, InviteInfo, Joining, Linking, Pick};
+use crate::bots::Tell;
 use crate::links::{DmLink, RoomLink, answer_print};
 use crate::node::{Jobs, Node, Place, clock, cx, ticks};
 use crate::own::Mine;
@@ -842,11 +843,9 @@ impl Node {
                 if let Some(c) = &self.doors.code {
                     self.tell(match &c.bot {
                         None => Event::Linking(Linking::Code { words: c.secret.words(), until: c.until }),
-                        Some((name, _)) => Event::Bots(crate::bots::Tell::Code {
-                            name: name.clone(),
-                            code: c.typed.clone(),
-                            until: c.until,
-                        }),
+                        Some((name, _)) => {
+                            Event::Bots(Tell::Code { name: name.clone(), code: c.typed.clone(), until: c.until })
+                        }
                     });
                 }
             }
@@ -1951,33 +1950,53 @@ async fn pair_up(t: &mut Talk, secret: [u8; 32]) -> Res<(String, [u8; 32])> {
     Ok(p.finish(&locked, &theirs)?)
 }
 
+/// A machine wants to run a bot. Gives the bot's name, or nothing if the owner said no.
+async fn serve_bot(mut t: Talk, jobs: &Jobs, secret: [u8; 32]) -> Res<Option<String>> {
+    let (_, key) = pair_up(&mut t, secret).await?;
+    say(&mut t, &jobs.ask(|n| n.me.id).await?).await?;
+    let a: BotAsks = hear(&mut t, SMALL, TURN).await?;
+    let (to, from) = oneshot::channel();
+    let machine = clean(&a.machine, 60);
+    jobs.run(move |n| n.ask_owner(machine, to));
+    let yes = tokio::select! {
+        () = t.gone() => return Err("the other machine is gone".into()),
+        y = tokio::time::timeout(Duration::from_secs(1800), from) => y.map_err(|_| "nobody answered")?,
+    };
+    if !matches!(yes, Ok(true)) {
+        return Ok(None);
+    }
+    let bot = a.person.id();
+    let g = jobs.ask(move |n| n.bot_gets(&a)).await??;
+    let name = g.name.clone();
+    let said = t.say(&seal::seal(&key, b"warble bot", &pack(&g))).await;
+    if said.is_ok() && t.is_heard().await {
+        return Ok(Some(name));
+    }
+    // Nothing runs it, so it must not stay in the rooms. If it did hear that it is one, it also hears that it is gone.
+    jobs.ask(move |n| n.drop_bot(&bot)).await??;
+    Err("the other machine went away".into())
+}
+
 async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
     let (secret, bot) = jobs.ask(Node::use_code).await??;
-    let (digits, key) = pair_up(&mut t, secret).await?;
     if bot.is_some() {
-        say(&mut t, &jobs.ask(|n| n.me.id).await?).await?;
-        let a: BotAsks = hear(&mut t, SMALL, TURN).await?;
-        let (to, from) = oneshot::channel();
-        let machine = clean(&a.machine, 60);
-        jobs.run(move |n| n.ask_owner(machine, to));
-        let yes = tokio::select! {
-            () = t.gone() => false,
-            y = tokio::time::timeout(Duration::from_secs(1800), from) => matches!(y, Ok(Ok(true))),
+        let r = serve_bot(t, jobs, secret).await;
+        let end = match &r {
+            Ok(Some(name)) => Some(Tell::Came(name.clone())),
+            Ok(None) => None,
+            Err(_) => Some(Tell::Left),
         };
-        if !yes {
-            jobs.run(Node::stop_linking);
-            return Err("the owner said no".into());
-        }
-        let g = jobs.ask(move |n| n.bot_gets(&a)).await??;
-        let said = t.say(&seal::seal(&key, b"warble bot", &pack(&g))).await;
-        t.end().await;
         // The door goes only now, because this talk is behind it.
         jobs.run(|n| {
             n.stop_linking();
             n.dirty.doors = true;
+            if let Some(t) = end {
+                n.tell(Event::Bots(t));
+            }
         });
-        return Ok(said?);
+        return r.map(|_| ());
     }
+    let (digits, key) = pair_up(&mut t, secret).await?;
     let from = jobs.ask(Node::wait_digits).await??;
     let typed = tokio::select! {
         () = t.gone() => None,
@@ -2297,6 +2316,9 @@ pub fn hold_invite(store: &Store, link: Option<String>) -> Res {
     Ok(())
 }
 
+/// How long saying goodbye may take when Warble ends while it talks to another device.
+const GOODBYE: Duration = Duration::from_millis(300);
+
 /// Waits until there is someone: a new person, one who comes back, a second device, or a bot. Gives whether to go on.
 pub async fn hall(
     c: &Config,
@@ -2322,7 +2344,15 @@ pub async fn hall(
             c = todo.recv() => c,
         };
         let r = match cmd {
-            None | Some(Cmd::Stop) => return false,
+            None | Some(Cmd::Stop) => {
+                if let Some(l) = linking.take() {
+                    // Whoever made the code hears at once that nobody waits here any more.
+                    l.abort();
+                    let _ = l.await;
+                    tokio::time::sleep(GOODBYE).await;
+                }
+                return false;
+            }
             Some(Cmd::Finish { name, face }) => finish(c, store, name, face).map(|()| true),
             Some(Cmd::Recover(words)) => {
                 let r = recover(store, &words);
@@ -2492,7 +2522,7 @@ pub async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::
     let secret = LinkSecret::from_code(&code)?;
     let mut t = meet_at(&secret, outside, Duration::from_millis(CODE as u64)).await?;
     let (_, key) = pair_up(&mut t, secret.key()).await?;
-    let _ = out.send(Event::Bots(crate::bots::Tell::Waiting));
+    let _ = out.send(Event::Bots(Tell::Waiting));
     let master = Master::new();
     let secrets = Secrets::of(&master, false);
     let a = Account::new(master.person(), &secrets.key(), master.copy().public(), clock());
@@ -2571,10 +2601,9 @@ mod tests {
         hear(&mut t, BIG, TURN).await
     }
 
-    #[test]
-    fn nobody_comes_in_as_someone_else() {
+    fn start() -> (std::path::PathBuf, crate::Core, mpsc::UnboundedReceiver<Event>) {
         let dir = std::env::temp_dir().join(format!("warble-pose-{}", hex(&random::<8>())));
-        let (core, mut events) = crate::Core::start(Config {
+        let (core, events) = crate::Core::start(Config {
             bots: dir.join("bots"),
             dir: dir.clone(),
             key: [7; 32],
@@ -2586,6 +2615,68 @@ mod tests {
             program: None,
         })
         .unwrap();
+        (dir, core, events)
+    }
+
+    /// A machine that is to become a bot goes away at the very moment that it gets all it needs for that.
+    #[test]
+    fn a_bot_that_nobody_runs_is_taken_back() {
+        let (dir, core, mut events) = start();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut next =
+                async || tokio::time::timeout(Duration::from_secs(30), events.recv()).await.unwrap().unwrap();
+            core.send(Cmd::Finish { name: "Alice".into(), face: Pick::Letter });
+            while !matches!(next().await, Event::Me(_)) {}
+            core.send(Cmd::MakeRoom { name: "Lab".into(), icon: Pick::Letter });
+            let room = loop {
+                if let Event::Room(r) = next().await
+                    && r.ready
+                {
+                    break r.id;
+                }
+            };
+            core.send(Cmd::Bots(crate::bots::Do::Code { name: "Spare".into(), rooms: vec![room] }));
+            let code = loop {
+                if let Event::Bots(Tell::Code { code, .. }) = next().await {
+                    break code;
+                }
+            };
+            let secret = LinkSecret::from_code(&code).unwrap();
+            let mut t = meet_at(&secret, false, TURN).await.unwrap();
+            pair_up(&mut t, secret.key()).await.unwrap();
+            let owner: Hash = hear(&mut t, 1024, TURN).await.unwrap();
+            let master = Master::new();
+            let key = Secrets::of(&master, false).key();
+            let a = Account::new(master.person(), &key, vec![], clock());
+            let (bot, machine) = (a.person.id(), String::from("Tower"));
+            let yes = key.sign(Use::Machine, &belonging(&owner, &bot));
+            say(&mut t, &BotAsks { machine, person: a.person, card: a.card, yes }).await.unwrap();
+            while !matches!(next().await, Event::Bots(Tell::Asks { .. })) {}
+            core.send(Cmd::Bots(crate::bots::Do::Allow(true)));
+            t.hear(BIG, TURN).await.unwrap();
+            drop(t);
+            let (mut was, mut there) = (false, false);
+            loop {
+                match next().await {
+                    Event::Bots(Tell::List(l)) => {
+                        there = l.iter().any(|b| b.person == Some(bot));
+                        was |= there;
+                    }
+                    Event::Bots(Tell::Came(_)) => panic!("nobody runs it"),
+                    Event::Bots(Tell::Left) => break,
+                    _ => {}
+                }
+            }
+            assert!(was && !there, "it is off the list again");
+        });
+        core.send(Cmd::Stop);
+        while !matches!(events.blocking_recv(), Some(Event::Stopped) | None) {}
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nobody_comes_in_as_someone_else() {
+        let (dir, core, mut events) = start();
         let (bob, carol) = (someone(), someone());
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             core.send(Cmd::Finish { name: "Alice".into(), face: Pick::Letter });

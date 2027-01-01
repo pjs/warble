@@ -101,6 +101,10 @@ pub enum Tell {
     Asks {
         machine: String,
     },
+    /// That machine has all it needs to run the bot of this name.
+    Came(String),
+    /// That machine went away before it had that, so there is no bot.
+    Left,
     /// This machine waits for the owner to say yes.
     Waiting,
     /// It was turned on for the first time, and that worked.
@@ -688,6 +692,14 @@ impl Node {
         }
         self.dirty.peers = true;
         Ok(())
+    }
+
+    /// Takes back a bot that no machine came to run.
+    pub fn drop_bot(&mut self, bot: &Hash) -> Res {
+        let id = self.records().into_iter().find(|r| r.person.id() == *bot).map(|r| r.id(&self.me.device));
+        let r = id.map_or(Ok(()), |id| self.remove_bot(&id));
+        self.show_bots();
+        r
     }
 
     /// Signs a bot that another machine is to run, and adds it to its rooms.

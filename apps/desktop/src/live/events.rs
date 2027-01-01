@@ -922,6 +922,20 @@ impl Live {
                     self.send(Do::Bots(warble_core::bots::Do::Allow(false)));
                 }
             }
+            Tell::Came(name) => {
+                self.allowed = false;
+                a.bot_came(&name);
+            }
+            Tell::Left => {
+                // Whoever has stopped waiting for it needs no word about it.
+                let waits = matches!(&a.dlg, Some(Dlg::NewBot(b)) if b.step > 1);
+                if waits {
+                    a.shut();
+                }
+                if std::mem::take(&mut self.allowed) || waits {
+                    a.fault(t!("The other device went away"));
+                }
+            }
             Tell::Waiting => (a.filled.asking, a.filled.found) = (true, true),
             Tell::Suggest { bot, command, param, text, options } => {
                 let bot = self.ids.person(&bot);

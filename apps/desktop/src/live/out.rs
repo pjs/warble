@@ -509,7 +509,10 @@ impl Live {
             Cmd::BotCode { name, rooms } => {
                 self.send(Do::Bots(bots::Do::Code { name, rooms: ids.hashes(&rooms) }));
             }
-            Cmd::AllowBot(yes) => self.send(Do::Bots(bots::Do::Allow(yes))),
+            Cmd::AllowBot(yes) => {
+                self.allowed = yes;
+                self.send(Do::Bots(bots::Do::Allow(yes)));
+            }
             Cmd::Bot { id, what } => {
                 let Some(id) = self.bots.get(&id).cloned() else { return };
                 self.send(Do::Bots(match what {
