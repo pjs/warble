@@ -3,7 +3,7 @@
 
 //! The part that runs in the locked-down process. Everything here may fall to a bad file, and nothing here matters.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,12 +17,14 @@ use symphonia::core::codecs::video::well_known::CODEC_ID_H264;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::packet::Packet;
 use symphonia::core::units::Time;
 use warble_screen::code::{Decode, Decoder};
 use warble_voice::Resampler;
 use warble_voice::codec::Decoder as Opus;
 
 use crate::lock;
+use crate::notes::{Cuts, Looks, Micros, Notes, h264};
 use crate::wire::{Job, Say};
 
 type Res<T> = Result<T, u8>;
@@ -79,13 +81,15 @@ struct Far {
     at: u64,
     piece: Vec<u8>,
     start: u64,
+    /// How much it asks for at a time.
+    step: usize,
 }
 
 const PIECE: usize = 256 << 10;
 
 impl Far {
     fn new(host: &Host, size: u64) -> Self {
-        Self { host: host.clone(), size, at: 0, piece: vec![], start: 0 }
+        Self { host: host.clone(), size, at: 0, piece: vec![], start: 0, step: PIECE }
     }
 }
 
@@ -95,7 +99,7 @@ impl Read for Far {
             return Ok(0);
         }
         if self.at < self.start || self.at >= self.start + self.piece.len() as u64 {
-            self.piece = self.host.want(self.at, PIECE)?;
+            self.piece = self.host.want(self.at, self.step)?;
             self.start = self.at;
         }
         let from = &self.piece[(self.at - self.start) as usize..];
@@ -387,6 +391,8 @@ struct Ears {
     /// One for each ear, when the sound has another rate.
     turn: Option<[Resampler; 2]>,
     rate: u32,
+    /// What of it plays.
+    cuts: Cuts,
 }
 
 enum Voice {
@@ -395,7 +401,7 @@ enum Voice {
 }
 
 impl Ears {
-    fn new(t: &Track) -> Option<Self> {
+    fn new(t: &Track, notes: &Notes) -> Option<Self> {
         let p = t.codec_params.as_ref()?.audio()?;
         let by = if p.codec == CODEC_ID_OPUS {
             Voice::Opus(Box::new(Opus::new().ok()?))
@@ -403,10 +409,11 @@ impl Ears {
             let how = AudioDecoderOptions::default();
             Voice::Any(symphonia::default::get_codecs().make_audio_decoder(p, &how).ok()?)
         };
-        Some(Self { id: t.id, by, turn: None, rate: 48000 })
+        let cuts = notes.of(t.id).map(|n| n.cuts.clone()).unwrap_or_default();
+        Some(Self { id: t.id, by, turn: None, rate: 48000, cuts })
     }
 
-    fn hear(&mut self, p: &symphonia::core::packet::Packet) -> Vec<f32> {
+    fn hear(&mut self, p: &Packet) -> Vec<f32> {
         let mut out = vec![];
         match &mut self.by {
             Voice::Opus(d) => {
@@ -461,10 +468,15 @@ struct Eyes {
     /// How many bytes say how long a part is.
     long: usize,
     /// When the pictures that are still inside the decoder are due.
-    times: BTreeMap<u32, ()>,
+    times: BTreeSet<Micros>,
+    /// How much later than the file counts them they are due, as it counts them in the order they are decoded.
+    shift: Micros,
+    /// Which of them play, and how they are meant to look.
+    cuts: Cuts,
+    looks: Looks,
     /// By how many seconds decoding has fallen behind the clip.
     late: f64,
-    last: u32,
+    last: Micros,
     /// It waits for a picture that needs no earlier one.
     lost: bool,
 }
@@ -472,7 +484,7 @@ struct Eyes {
 const START: [u8; 4] = [0, 0, 0, 1];
 
 impl Eyes {
-    fn new(t: &Track) -> Option<Self> {
+    fn new(t: &Track, notes: &Notes) -> Option<Self> {
         let p = t.codec_params.as_ref()?.video()?;
         if p.codec != CODEC_ID_H264 {
             return None;
@@ -481,22 +493,32 @@ impl Eyes {
         let c = &p.extra_data.first()?.data;
         let long = usize::from(c.get(4)? & 3) + 1;
         let (mut head, mut at) = (vec![], 5);
+        let size = (p.width.unwrap_or(0).into(), p.height.unwrap_or(0).into());
+        let mut told = None;
         for mask in [31, 255] {
             let n = c.get(at)? & mask;
             at += 1;
             for _ in 0..n {
                 let len = usize::from(u16::from_be_bytes([*c.get(at)?, *c.get(at + 1)?]));
                 head.extend_from_slice(&START);
-                head.extend_from_slice(c.get(at + 2..at + 2 + len)?);
+                let part = c.get(at + 2..at + 2 + len)?;
+                told = told.or_else(|| Some(h264(part, size)));
+                head.extend_from_slice(part);
                 at += 2 + len;
             }
         }
+        let note = notes.of(t.id);
+        let (colors, pixel) = told.unwrap_or_default();
+        let pixel = note.and_then(|n| n.pixel).or(pixel);
         Some(Self {
             id: t.id,
+            cuts: note.map(|n| n.cuts.clone()).unwrap_or_default(),
+            shift: note.map_or(0, |n| n.shift),
+            looks: Looks { turn: note.map(|n| n.turn).unwrap_or_default(), colors, pixel },
             dec: Decoder::new().ok()?,
             head,
             long,
-            times: BTreeMap::new(),
+            times: BTreeSet::new(),
             late: 0.0,
             last: 0,
             lost: false,
@@ -526,7 +548,7 @@ impl Eyes {
 
     /// Like `see`, but leaves out pictures while this computer is too slow for all of them, first the ones that no
     /// other needs. The sound comes from the same thread, and it must never run dry.
-    fn keep_up(&mut self, b: &[u8], at: u32) -> Option<(u32, warble_screen::Picture)> {
+    fn keep_up(&mut self, b: &[u8], at: Micros) -> Option<(Micros, warble_screen::Picture)> {
         self.lost = (self.lost || self.late > 0.6) && !self.is_key(b);
         if self.lost || self.late > 0.1 && self.is_spare(b) {
             return None;
@@ -536,79 +558,175 @@ impl Eyes {
         // Handing the picture over takes some time, too.
         self.late = (self.late + began.elapsed().as_secs_f64() * 1.25).min(1.0);
         if let Some((at, _)) = &p {
-            let gap = at.saturating_sub(std::mem::replace(&mut self.last, *at));
-            self.late = (self.late - f64::from(gap) / 1000.0).max(0.0);
+            let gap = (at - std::mem::replace(&mut self.last, *at)).max(0);
+            self.late = (self.late - gap as f64 / 1e6).max(0.0);
         }
         p
     }
 
-    fn see(&mut self, b: &[u8], at: u32) -> Option<(u32, warble_screen::Picture)> {
+    fn see(&mut self, b: &[u8], at: Micros) -> Option<(Micros, warble_screen::Picture)> {
         let mut out = std::mem::take(&mut self.head);
         for part in self.parts(b) {
             out.extend_from_slice(&START);
             out.extend_from_slice(part);
         }
-        self.times.insert(at, ());
+        self.times.insert(at);
         let mut p = warble_screen::Picture::default();
         let got = self.dec.decode(&out, &mut p);
         // The picture that comes out is always the earliest that hasn't been shown.
-        got.ok()?.then(|| self.times.pop_first().map(|(t, ())| (t, p))).flatten()
+        got.ok()?.then(|| self.times.pop_first().map(|t| (t, p))).flatten()
+    }
+
+    /// The next picture that is still inside the decoder when there is nothing more to put in.
+    fn rest(&mut self) -> Option<(Micros, warble_screen::Picture)> {
+        let mut p = warble_screen::Picture::default();
+        self.dec.flush(&mut p).ok()?.then(|| self.times.pop_first().map(|t| (t, p))).flatten()
     }
 }
 
 struct Film {
+    host: Host,
+    len: u64,
     from: Box<dyn FormatReader>,
+    /// Reads the sound, if it is far away from the pictures it belongs to.
+    apart: Option<Box<dyn FormatReader>>,
     ears: Option<Ears>,
     eyes: Option<Eyes>,
+    /// It has sound that can't be played.
+    mute: bool,
     size: (u32, u32),
-    ms: u32,
+    /// What came out of one packet and has to wait for its turn.
+    ready: VecDeque<Bit>,
+    /// There are no more packets, in the file and in the one that is read apart.
+    empty: [bool; 2],
+    /// Until when everything came out, of the pictures and of the sound.
+    until: [Micros; 2],
 }
 
-fn millis(t: Time) -> u32 {
-    (t.as_secs_f64() * 1000.0).clamp(0.0, f64::from(u32::MAX)) as u32
+fn micros(t: Time) -> Micros {
+    // Nothing that goes on for longer than thirty years is true.
+    (t.as_secs_f64() * 1e6).clamp(-1e15, 1e15) as Micros
 }
 
-fn film(host: &Host, size: u64) -> Res<Film> {
+/// When a packet plays, by the clock of the file.
+fn when(from: &dyn FormatReader, p: &Packet) -> Micros {
+    let base = from.tracks().iter().find(|t| t.id == p.track_id).and_then(|t| t.time_base);
+    base.and_then(|b| b.calc_time(p.pts)).map_or(0, micros)
+}
+
+fn millis(t: Micros) -> u32 {
+    (t / 1000).clamp(0, u32::MAX.into()) as u32
+}
+
+/// How long stereo sound at 48 kHz is.
+fn length(s: &[f32]) -> Micros {
+    (s.len() / 2) as Micros * 1_000_000 / 48000
+}
+
+/// How many numbers that much of it has.
+fn samples(t: Micros) -> usize {
+    ((t.max(0) * 48000 + 500_000) / 1_000_000) as usize * 2
+}
+
+fn notes(host: &Host, size: u64, count: bool) -> Notes {
+    // It looks at many places, and only at a little of each.
+    Notes::read(&mut Far { step: 4 << 10, ..Far::new(host, size) }, size, count)
+}
+
+fn reader(host: &Host, size: u64) -> Res<Box<dyn FormatReader>> {
     let s = MediaSourceStream::new(Box::new(Far::new(host, size)), Default::default());
-    let from = symphonia::default::get_probe()
-        .probe(&Hint::new(), s, Default::default(), Default::default())
-        .map_err(broken)?;
-    let ears = from.first_track(TrackType::Audio).and_then(Ears::new);
-    let eyes = from.first_track(TrackType::Video).and_then(Eyes::new);
-    if from.first_track(TrackType::Video).is_some() && eyes.is_none() {
+    symphonia::default::get_probe().probe(&Hint::new(), s, Default::default(), Default::default()).map_err(broken)
+}
+
+/// Goes to a moment of the file, or to a place before it. Some files can't go to a moment before their first one, and
+/// some can't go back, and then end up too late without saying so.
+fn jump(from: &mut Box<dyn FormatReader>, host: &Host, size: u64, to: Micros) {
+    let Some(time) = Time::try_from_secs_f64(to.max(0) as f64 / 1e6) else { return };
+    let go = |from: &mut Box<dyn FormatReader>| {
+        let is = from.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None }).ok()?;
+        let base = from.tracks().iter().find(|t| t.id == is.track_id)?.time_base?;
+        (micros(base.calc_time(is.actual_ts)?) <= to + 10_000).then_some(())
+    };
+    if go(from).is_none()
+        && let Ok(new) = reader(host, size)
+    {
+        *from = new;
+        if go(from).is_none()
+            && let Ok(new) = reader(host, size)
+        {
+            *from = new;
+        }
+    }
+}
+
+fn film(host: &Host, len: u64, notes: &Notes) -> Res<Film> {
+    let from = reader(host, len)?;
+    let ears = from.tracks().iter().find_map(|t| Ears::new(t, notes));
+    let eyes = from.first_track(TrackType::Video).and_then(|t| Eyes::new(t, notes));
+    let shows = !notes.is_music && notes.tracks.iter().any(|t| t.is_video && t.is_on);
+    if (shows || from.first_track(TrackType::Video).is_some()) && eyes.is_none() {
         // The sound of a film without the film would be odd.
         return Err(BROKEN);
     }
-    let long = |t: &Track| Some(millis(t.time_base?.calc_duration(t.duration?)?));
-    let ms = from.tracks().iter().filter_map(long).max().unwrap_or(0);
     let v = from.first_track(TrackType::Video).and_then(|t| t.codec_params.as_ref()?.video());
     let size = v.map_or((0, 0), |v| (v.width.unwrap_or(0).into(), v.height.unwrap_or(0).into()));
-    if ears.is_none() && eyes.is_none() { Err(BROKEN) } else { Ok(Film { from, ears, eyes, size, ms }) }
+    if ears.is_none() && eyes.is_none() {
+        return Err(BROKEN);
+    }
+    let mute =
+        ears.is_none() && (from.first_track(TrackType::Audio).is_some() || notes.tracks.iter().any(|t| t.is_sound));
+    // What plays together is also close together in the file, unless a track begins late or lost its beginning.
+    let far = ears.as_ref().zip(eyes.as_ref()).is_some_and(|(a, b)| a.cuts.is_far_from(&b.cuts));
+    let apart = if far { Some(reader(host, len)?) } else { None };
+    let mut f = Film {
+        host: host.clone(),
+        len,
+        from,
+        apart,
+        ears,
+        eyes,
+        mute,
+        size,
+        ready: VecDeque::new(),
+        empty: [false; 2],
+        until: [0; 2],
+    };
+    f.start(0);
+    Ok(f)
 }
 
 enum Bit {
-    Seen(u32, warble_screen::Picture),
-    Heard(u32, Vec<f32>),
+    Seen(Micros, warble_screen::Picture),
+    Heard(Micros, Vec<f32>),
 }
 
 impl Film {
+    /// From here on everything still has to come out.
+    fn start(&mut self, at: Micros) {
+        let next = |c: Option<&Cuts>| c.and_then(|c| c.pause(at)).unwrap_or(at);
+        self.until = [next(self.eyes.as_ref().map(|e| &e.cuts)), next(self.ears.as_ref().map(|e| &e.cuts))];
+    }
+
     /// Jumps to a moment, or to the last picture before it that needs no earlier one.
-    fn go(&mut self, to: u32) {
-        let jump = |f: &mut Box<dyn FormatReader>, to: u32| {
-            let time = Time::try_from_secs_f64(f64::from(to) / 1000.0)?;
-            f.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None }).ok()
-        };
+    fn go(&mut self, to: Micros) {
+        self.start(to);
+        // Each track has its own place for the same moment.
+        let mut heard = self.ears.as_ref().map(|e| e.cuts.place(to));
+        if let Some((from, to)) = self.apart.as_mut().zip(heard) {
+            jump(from, &self.host, self.len, to);
+            heard = None;
+        }
         let Some(eyes) = &self.eyes else {
-            jump(&mut self.from, to);
+            jump(&mut self.from, &self.host, self.len, heard.unwrap_or(to));
             return;
         };
-        let base = self.from.tracks().iter().find(|t| t.id == eyes.id).and_then(|t| t.time_base);
-        for back in [2_000, 6_000, 15_000, 60_000, u32::MAX] {
-            let (begin, mut key) = (to.saturating_sub(back), None);
-            jump(&mut self.from, begin);
+        let to = eyes.cuts.place(to) - eyes.shift;
+        for back in [2_000_000, 6_000_000, 15_000_000, 60_000_000, Micros::MAX] {
+            let (begin, mut key) = (to.saturating_sub(back).max(0), None);
+            jump(&mut self.from, &self.host, self.len, begin);
             while let Ok(Some(p)) = self.from.next_packet() {
-                let at = base.and_then(|b| b.calc_time(p.pts)).map_or(0, millis);
                 if p.track_id == eyes.id {
+                    let at = when(&*self.from, &p);
                     if at > to {
                         break;
                     }
@@ -616,28 +734,114 @@ impl Film {
                 }
             }
             if key.is_some() || begin == 0 {
-                jump(&mut self.from, key.unwrap_or(0));
+                let key = key.unwrap_or(0);
+                jump(&mut self.from, &self.host, self.len, heard.map_or(key, |h| h.min(key)));
                 return;
             }
         }
     }
 
+    /// The next picture or sound that plays. What was cut off is passed over.
     fn next(&mut self) -> Option<Bit> {
         loop {
-            let p = self.from.next_packet().ok()??;
-            let base = self.from.tracks().iter().find(|t| t.id == p.track_id)?.time_base;
-            let at = base.and_then(|b| b.calc_time(p.pts)).map_or(0, millis);
-            if let Some(e) = self.eyes.as_mut().filter(|e| e.id == p.track_id) {
-                if let Some((at, p)) = e.keep_up(&p.data, at) {
+            if let Some(b) = self.ready.pop_front() {
+                return Some(b);
+            }
+            if self.empty[0]
+                && let Some(e) = &mut self.eyes
+                && let Some((at, p)) = e.rest()
+            {
+                match e.cuts.plays(at) {
+                    Some(at) => return Some(Bit::Seen(at, p)),
+                    None => continue,
+                }
+            }
+            // Whatever is behind comes first.
+            let apart = self.apart.is_some() && !self.empty[1] && (self.empty[0] || self.until[1] < self.until[0]);
+            if self.empty[0] && !apart {
+                return None;
+            }
+            let from = self.apart.as_mut().filter(|_| apart).unwrap_or(&mut self.from);
+            let Ok(Some(p)) = from.next_packet() else {
+                self.empty[usize::from(apart)] = true;
+                continue;
+            };
+            let at = when(&**from, &p);
+            if let Some(e) = self.eyes.as_mut().filter(|e| e.id == p.track_id && !apart) {
+                let at = at + e.shift;
+                // Nothing after the end is needed. Pictures don't come in the order they show, so it looks a bit further.
+                if e.cuts.last().is_some_and(|l| at > l + 2_000_000) {
+                    self.empty[0] = true;
+                    continue;
+                }
+                if let Some((at, p)) = e.keep_up(&p.data, at)
+                    && let Some(at) = e.cuts.plays(at)
+                {
+                    self.until[0] = at;
                     return Some(Bit::Seen(at, p));
                 }
-            } else if let Some(e) = self.ears.as_mut().filter(|e| e.id == p.track_id) {
+            } else if let Some(e) = self.ears.as_mut().filter(|e| e.id == p.track_id && apart == self.apart.is_some()) {
+                if (self.eyes.is_none() || apart) && e.cuts.last().is_some_and(|l| at > l) {
+                    self.empty[usize::from(apart)] = true;
+                    continue;
+                }
                 let s = e.hear(&p);
-                if !s.is_empty() {
-                    return Some(Bit::Heard(at, s));
+                for (when, part) in e.cuts.parts(at, length(&s)) {
+                    let end = when + (part.end - part.start);
+                    self.until[1] = e.cuts.pause(end).unwrap_or(end);
+                    let part = samples(part.start)..samples(part.end).min(s.len());
+                    if !part.is_empty() {
+                        self.ready.push_back(Bit::Heard(when, s[part].to_vec()));
+                    }
                 }
             }
         }
+    }
+
+    /// Goes to where it begins, if a long piece in front of that was cut off.
+    fn begin(&mut self) {
+        let far = |c: Option<&Cuts>| c.is_some_and(|c| c.place(0) > 1_000_000);
+        if far(self.eyes.as_ref().map(|e| &e.cuts)) || far(self.ears.as_ref().map(|e| &e.cuts)) {
+            self.go(0);
+        }
+    }
+
+    /// When the last of a track has played, as far as the file says.
+    fn end_of(&self, id: u32, notes: &Notes) -> Option<Micros> {
+        let n = notes.of(id);
+        let t = self.from.tracks().iter().find(|t| t.id == id)?;
+        let long = || Some(micros(t.time_base?.calc_duration(t.duration?)?)).filter(|l| *l > 0);
+        let all = || long().or_else(|| n.map(|n| n.len)).filter(|l| *l > 0);
+        n.and_then(|n| n.cuts.end()).or_else(all)
+    }
+
+    /// The same for all of it.
+    fn end(&self, notes: &Notes) -> Micros {
+        let used = [self.ears.as_ref().map(|e| e.id), self.eyes.as_ref().map(|e| e.id)];
+        let most = used.into_iter().flatten().filter_map(|id| self.end_of(id, notes)).max().unwrap_or(0);
+        if most > 0 {
+            return most;
+        }
+        let all = self.from.media_info();
+        all.time_base.zip(all.duration).and_then(|(b, d)| b.calc_duration(d)).map_or(0, micros)
+    }
+
+    /// Goes through the whole file to see how long it is, as nothing in it says so. Recordings that broke off are like
+    /// that.
+    fn count(&mut self) -> Micros {
+        let began = Instant::now();
+        let mut end = 0;
+        while let Ok(Some(p)) = self.from.next_packet() {
+            let base = self.from.tracks().iter().find(|t| t.id == p.track_id).and_then(|t| t.time_base);
+            let at = when(&*self.from, &p);
+            let len = base.and_then(|b| b.calc_duration(p.dur)).map_or(0, micros);
+            end = end.max(at.saturating_add(len));
+            if began.elapsed() > Duration::from_secs(4) {
+                // Half a length would be wrong, too.
+                return 0;
+            }
+        }
+        end
     }
 }
 
@@ -652,9 +856,15 @@ fn ask(host: &Host, size: u64) -> Res<()> {
         let more = frames(&b, f, pixels).map_or(1, |f| f.take(most).take_while(Result::is_ok).count() as u32);
         return host.say(&Say::What { kind: 1, width, height, more: more.max(1), still: vec![] });
     }
-    let mut f = film(host, size)?;
+    let notes = notes(host, size, true);
+    let mut f = film(host, size, &notes)?;
+    let mut end = f.end(&notes);
+    if end == 0 {
+        end = film(host, size, &notes)?.count();
+    }
+    f.begin();
     if f.eyes.is_none() {
-        return host.say(&Say::What { kind: 2, width: 0, height: 0, more: f.ms, still: vec![] });
+        return host.say(&Say::What { kind: 2, width: 0, height: 0, more: millis(end), still: vec![] });
     }
     // Many clips begin in the dark, so the still comes from a little later.
     let mut best = None;
@@ -665,72 +875,140 @@ fn ask(host: &Host, size: u64) -> Res<()> {
             let light = light / (p.planes[0].len() as u64 / 97 + 1);
             best = Some(p);
             seen += 1;
-            if (light > 40 && at >= 300) || seen > 90 {
+            if (light > 40 && at >= 300_000) || seen > 90 {
                 break;
             }
         }
     }
     let p = best.ok_or(BROKEN)?;
-    let (width, height) = if f.size.0 > 0 && f.size.1 > 0 { f.size } else { (p.width, p.height) };
+    let looks = f.eyes.as_ref().map(|e| e.looks).unwrap_or_default();
+    let (width, height) = looks.size(if f.size.0 > 0 && f.size.1 > 0 { f.size } else { (p.width, p.height) });
+    let p = looks.apply(p);
     let i = RgbaImage::from_raw(p.width, p.height, p.rgba().map_err(broken)?).ok_or(BROKEN)?;
     let still = light(i, 640, crate::STILL)?;
-    host.say(&Say::What { kind: 3, width, height, more: f.ms, still })
+    host.say(&Say::What { kind: 3, width, height, more: millis(end), still })
 }
 
 /// A picture of a clip, about as large as it shows in the chat, at two pixels for each point.
-fn for_chat(p: &warble_screen::Picture) -> (u32, u32, Vec<u8>) {
+fn for_chat(p: warble_screen::Picture) -> warble_screen::Picture {
     let by = (p.width / 864).max(p.height / 648).max(1);
     let (w, h) = ((p.width / by) & !1, (p.height / by) & !1);
     if by == 1 || w == 0 || h == 0 {
-        return (p.width, p.height, p.planes.concat());
+        return p;
     }
-    let mut out = Vec::with_capacity((w * h * 3 / 2) as usize);
     let (by, area) = (by as usize, by * by);
     let mut sums = vec![0u32; w as usize];
-    for (plane, (stride, k)) in p.planes.iter().zip(p.strides.iter().zip([1, 2, 2])) {
-        let sums = &mut sums[..(w / k) as usize];
-        for lines in plane.chunks(*stride as usize * by).take((h / k) as usize) {
+    let planes = std::array::from_fn(|i| {
+        let (w, h) = if i == 0 { (w, h) } else { (w / 2, h / 2) };
+        let mut out = Vec::with_capacity((w * h) as usize);
+        let stride = p.strides[i] as usize;
+        let sums = &mut sums[..w as usize];
+        for lines in p.planes[i].chunks(stride * by).take(h as usize) {
             sums.fill(0);
-            for line in lines.chunks(*stride as usize) {
+            for line in lines.chunks(stride) {
                 for (sum, some) in sums.iter_mut().zip(line.chunks_exact(by)) {
                     *sum += some.iter().map(|b| u32::from(*b)).sum::<u32>();
                 }
             }
             out.extend(sums.iter().map(|s| (s / area) as u8));
         }
+        out
+    });
+    warble_screen::Picture { width: w, height: h, planes, strides: [w, w / 2, w / 2] }
+}
+
+/// Sound that comes without gaps, which the clock of a clip goes by.
+struct Steady<'a> {
+    host: &'a Host,
+    from: Micros,
+    /// How many moments of sound there were.
+    sent: i64,
+    /// What wasn't sent yet, as some files have a packet for every single moment.
+    held: Vec<f32>,
+}
+
+/// Sound that is this much behind the pictures isn't coming any more. Files keep them closer together than that.
+const LAG: Micros = 3_000_000;
+/// The times in many files are rounded, and making up for that would be heard.
+const ROUNDED: Micros = 60_000;
+
+/// No pause is longer. A file can say that its next moment is in thirty years.
+const PAUSE: Micros = if cfg!(fuzzing) { 1_000_000 } else { 3_600_000_000 };
+
+impl Steady<'_> {
+    /// Until when there is sound.
+    fn until(&self) -> Micros {
+        self.from + self.sent * 1_000_000 / 48000
     }
-    (w, h, out)
+
+    fn say(&mut self, s: Vec<f32>) -> Res<()> {
+        self.sent += s.len() as i64 / 2;
+        self.held.extend(s);
+        if self.held.len() < 960 { Ok(()) } else { self.flush() }
+    }
+
+    fn flush(&mut self) -> Res<()> {
+        let s = std::mem::take(&mut self.held);
+        if s.is_empty() { Ok(()) } else { self.host.say(&Say::Sound(s)) }
+    }
+
+    fn quiet(&mut self, to: Micros) -> Res<()> {
+        let to = to.min(self.until() + PAUSE);
+        // In pieces, so that no file can make it take a lot of memory.
+        while let some @ 1.. = samples(to - self.until()).min(48000) {
+            self.say(vec![0.0; some])?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, at: Micros, mut s: Vec<f32>) -> Res<()> {
+        let early = self.until() - at;
+        // The sound sets the pace, so it has to begin exactly where the clip was told to.
+        let most = if self.sent == 0 { 0 } else { ROUNDED };
+        if early > most {
+            s.drain(..samples(early).min(s.len()));
+        } else if early < -most {
+            self.quiet(at.min(self.until() + 4_000_000))?;
+        }
+        self.say(s)
+    }
 }
 
 fn play(host: &Host, size: u64, from: u32) -> Res<()> {
-    let mut f = film(host, size)?;
-    if from > 0 {
-        f.go(from);
+    let notes = notes(host, size, false);
+    let mut f = film(host, size, &notes)?;
+    if f.mute {
+        host.say(&Say::Mute)?;
     }
-    let mut begun = false;
+    let from = Micros::from(from) * 1000;
+    if from > 0 {
+        f.go(from)
+    } else {
+        f.begin()
+    }
+    let end = f.ears.as_ref().and_then(|e| f.end_of(e.id, &notes));
+    let gaps = f.ears.as_ref().map(|e| e.cuts.clone());
+    let mut sound = Steady { host, from, sent: 0, held: vec![] };
     while let Some(b) = f.next() {
         match b {
             // After a jump the decoder has to start at an earlier picture, which nobody needs to see.
-            Bit::Seen(at, _) if at + 200 < from => {}
+            Bit::Seen(at, _) if at + 200_000 < from => {}
             Bit::Seen(at, p) => {
-                let (width, height, planes) = for_chat(&p);
-                host.say(&Say::Video { at, width, height, planes })?;
-            }
-            Bit::Heard(at, mut s) => {
-                if !begun {
-                    // The sound sets the pace, so it has to begin exactly where the clip was told to.
-                    let early = (u64::from(from.saturating_sub(at)) * 48 * 2) as usize;
-                    if early >= s.len() {
-                        continue;
+                if let Some(gaps) = &gaps {
+                    // The pictures go on while there is no sound, and so does the clock.
+                    let until = sound.until();
+                    if let Some(next) = gaps.pause(until) {
+                        sound.quiet(at.min(next))?;
+                    } else if until + LAG < at || until + 500_000 < at && end.is_some_and(|e| until + ROUNDED > e) {
+                        sound.quiet(at)?;
                     }
-                    s.drain(..early);
-                    let late = (u64::from(at.saturating_sub(from)) * 48 * 2) as usize;
-                    s.splice(0..0, std::iter::repeat_n(0.0, late.min(48000 * 4)));
-                    begun = true;
                 }
-                host.say(&Say::Sound(s))?;
+                let p = f.eyes.as_ref().map(|e| e.looks).unwrap_or_default().apply(for_chat(p));
+                let at = millis(at);
+                host.say(&Say::Video { at, width: p.width, height: p.height, planes: p.planes.concat() })?;
             }
+            Bit::Heard(at, s) => sound.push(at, s)?,
         }
     }
-    Ok(())
+    sound.flush()
 }

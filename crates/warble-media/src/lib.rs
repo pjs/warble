@@ -12,6 +12,7 @@ mod helper;
 mod host;
 #[doc(hidden)]
 pub mod lock;
+mod notes;
 mod wire;
 
 /// Where `fuzz/` puts its junk in.

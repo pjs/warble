@@ -22,7 +22,7 @@ fn main() {
         Some("--try") => std::process::exit(break_out(&args[1..])),
         _ => {}
     }
-    let tests: [(&str, fn()); 10] = [
+    let tests: [(&str, fn()); 14] = [
         ("pictures_are_opened_and_fit", pictures_are_opened_and_fit),
         ("a_moving_picture_gives_its_frames", a_moving_picture_gives_its_frames),
         ("a_huge_picture_waits_to_be_asked_for", a_huge_picture_waits_to_be_asked_for),
@@ -32,6 +32,10 @@ fn main() {
         ("files_say_what_they_are", files_say_what_they_are),
         ("rubbish_opens_nothing", rubbish_opens_nothing),
         ("a_clip_plays", a_clip_plays),
+        ("what_was_cut_off_does_not_play", what_was_cut_off_does_not_play),
+        ("sound_that_begins_late_is_late", sound_that_begins_late_is_late),
+        ("a_clip_shows_the_right_way_up", a_clip_shows_the_right_way_up),
+        ("sound_that_cannot_be_played_is_told", sound_that_cannot_be_played_is_told),
         ("nothing_gets_out", nothing_gets_out),
     ];
     let only = args.iter().find(|a| !a.starts_with('-'));
@@ -214,6 +218,12 @@ fn rubbish_opens_nothing() {
             let _ = o.look(&b, (50, 50), false);
         }
     }
+    // What a clip says about itself is at its end, and each number there can be wrong.
+    for at in (CLIP.len() - 2714..CLIP.len()).step_by(29) {
+        let mut b = CLIP.to_vec();
+        b[at..].iter_mut().zip(&rubbish[at..at + 4]).for_each(|(b, r)| *b = *r);
+        let _ = o.ask(&b);
+    }
     // And the next one still opens.
     assert!(o.look(&picture(30, 20, ImageFormat::Png), (50, 50), false).is_ok());
 }
@@ -248,15 +258,15 @@ fn a_clip_plays() {
         let mut shown: Vec<(u64, u64)> = vec![];
         while !shown.last().is_some_and(|(n, late)| n <= frames.end() && n + late >= *frames.start()) {
             assert!(shown.len() < 3, "from {from} there were {shown:?} pictures, and those that came too late");
-            shown.push(play(&o, from));
+            shown.push(play(&o, CLIP.to_vec(), from, 2.0));
         }
     }
 }
 
-/// Plays the clip to its end, and gives back how many pictures there were, and how many this thread slept through.
-fn play(o: &Opener, from: f64) -> (u64, u64) {
+/// Plays a clip to its end, and gives back how many pictures there were, and how many this thread slept through.
+fn play(o: &Opener, file: Vec<u8>, from: f64, end: f64) -> (u64, u64) {
     let ears = Arc::new(Pretend::default());
-    let c = Clip::start(o, Arc::new(CLIP.to_vec()), from, Box::new(Shared(ears.clone()))).unwrap();
+    let c = Clip::start(o, Arc::new(file), from, Box::new(Shared(ears.clone()))).unwrap();
     let begin = Instant::now();
     let (mut last, mut late) = (begin, 0);
     while !c.is_over() && begin.elapsed() < Duration::from_secs(6) {
@@ -267,13 +277,112 @@ fn play(o: &Opener, from: f64) -> (u64, u64) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let took = begin.elapsed().as_secs_f64();
-    assert!((took - (2.0 - from)).abs() < 0.5, "from {from} it took {took}");
-    assert!((c.at() - 2.0).abs() < 0.15, "it ended at {}", c.at());
+    assert!((took - (end - from)).abs() < 0.5, "from {from} it took {took}");
+    assert!((c.at() - end).abs() < 0.15, "it ended at {}", c.at());
     let p = c.picture().unwrap();
     assert_eq!((p.width, p.height), (160, 90));
     let heard = ears.0.lock().unwrap().0 as f64 / 48000.0;
-    assert!((heard - (2.0 - from)).abs() < 0.1, "from {from} there was {heard} s of sound");
+    assert!((heard - (end - from)).abs() < 0.1, "from {from} there was {heard} s of sound");
     (c.serial(), late)
+}
+
+/// The clip with other lists of what plays, for its pictures and for its sound. Each entry has a length in thousandths
+/// of a second, and where it begins in the units of the track, which are 12800 a second for the pictures and 48000 for
+/// the sound. Nothing shows while it is -1.
+fn with_lists(pictures: &[(u32, i32)], sound: &[(u32, i32)]) -> Vec<u8> {
+    let four = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let mut b = CLIP.to_vec();
+    let mut lists = [pictures, sound].into_iter();
+    let movie = b.windows(4).rposition(|w| w == b"moov").unwrap() - 4;
+    let mut at = movie + 8;
+    while at < b.len() {
+        let size = four(&b, at);
+        if &b[at + 4..at + 8] == b"trak" {
+            // The list comes right after the head of the track.
+            let edit = at + 8 + four(&b, at + 8);
+            let old = four(&b, edit);
+            assert_eq!(&b[edit + 4..edit + 8], b"edts");
+            let list = lists.next().unwrap();
+            let all = list.len() as u32 * 12 + 16;
+            let mut new = [&(all + 8).to_be_bytes()[..], b"edts", &all.to_be_bytes(), b"elst", &[0; 4]].concat();
+            new.extend((list.len() as u32).to_be_bytes());
+            for (len, from) in list {
+                new.extend([len.to_be_bytes(), from.to_be_bytes(), [0, 1, 0, 0]].concat());
+            }
+            let more = new.len();
+            b.splice(edit..edit + old, new);
+            let size = size + more - old;
+            b[at..at + 4].copy_from_slice(&(size as u32).to_be_bytes());
+            at += size;
+        } else {
+            at += size;
+        }
+    }
+    let size = (b.len() - movie) as u32;
+    b[movie..movie + 4].copy_from_slice(&size.to_be_bytes());
+    b
+}
+
+fn length(o: &Opener, b: &Vec<u8>) -> u32 {
+    let What::Clip { ms, .. } = o.ask(b).unwrap() else { panic!("it isn't a clip any more") };
+    ms
+}
+
+fn what_was_cut_off_does_not_play() {
+    let o = opener();
+    // The pictures begin at 1024, as the first one has to wait for others to be decoded.
+    let end = with_lists(&[(1000, 1024 + 12800)], &[(1000, 48000)]);
+    let middle = with_lists(&[(500, 1024), (500, 1024 + 19200)], &[(500, 1024), (500, 72000)]);
+    for b in [end, middle] {
+        assert_eq!(length(&o, &b), 1000);
+        let (shown, late) = play(&o, b.clone(), 0.0, 1.0);
+        assert!(shown <= 25 && shown + late >= 20, "{shown} pictures, {late} late");
+        play(&o, b, 0.6, 1.0);
+    }
+}
+
+fn sound_that_begins_late_is_late() {
+    let b = with_lists(&[(2000, 1024)], &[(1500, -1), (2000, 1024)]);
+    let o = opener();
+    assert_eq!(length(&o, &b), 3500);
+    // All the pictures come in time, although the sound that is next to them in the file plays later.
+    let (shown, late) = play(&o, b, 0.0, 3.5);
+    assert!(shown <= 50 && shown + late >= 45, "{shown} pictures, {late} late");
+}
+
+fn a_clip_shows_the_right_way_up() {
+    let mut b = CLIP.to_vec();
+    let head = b.windows(4).position(|w| w == b"tkhd").unwrap();
+    let one = 65536i32.to_be_bytes();
+    let minus = (-65536i32).to_be_bytes();
+    let none = [0; 4];
+    // A quarter to the right, as phones write it.
+    b[head + 44..head + 64].copy_from_slice(&[none, one, none, minus, none].concat());
+    let o = opener();
+    let What::Clip { width: 90, height: 160, still, .. } = o.ask(&b).unwrap() else { panic!("{:?}", o.ask(&b)) };
+    let turned = image::load_from_memory(&still).unwrap().into_luma8();
+    let What::Clip { still, .. } = o.ask(&CLIP.to_vec()).unwrap() else { panic!() };
+    let whole = image::load_from_memory(&still).unwrap().rotate90().into_luma8();
+    assert_eq!(turned.dimensions(), (90, 160));
+    let apart = turned.pixels().zip(whole.pixels()).map(|(a, b)| u64::from(a.0[0].abs_diff(b.0[0]))).sum::<u64>();
+    assert!(apart / (90 * 160) < 6, "{}", apart / (90 * 160));
+}
+
+fn sound_that_cannot_be_played_is_told() {
+    let o = opener();
+    for (name, told) in [(b"mp4a", false), (b"ac-4", true)] {
+        let mut b = CLIP.to_vec();
+        let at = b.windows(4).rposition(|w| w == b"mp4a").unwrap();
+        b[at..at + 4].copy_from_slice(name);
+        assert!((1950..2100).contains(&length(&o, &b)));
+        let c = Clip::start(&o, Arc::new(b), 0.0, Box::new(Shared(Arc::default()))).unwrap();
+        let begin = Instant::now();
+        while c.picture().is_none() && begin.elapsed() < Duration::from_secs(5) {
+            c.serial();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(c.is_mute(), told);
+    }
 }
 
 fn nothing_gets_out() {

@@ -35,6 +35,8 @@ struct State {
     before: f64,
     paused: bool,
     loaded: bool,
+    /// It has sound that can't be played.
+    mute: bool,
 }
 
 struct Inner {
@@ -84,6 +86,7 @@ impl Clip {
                             };
                             it.lock().frames.push_back((f64::from(at) / 1000.0, p));
                         }
+                        Say::Mute => it.lock().mute = true,
                         _ => break,
                     }
                     // It decodes a little ahead and no more. If the sound runs dry, it must go on, or both would wait
@@ -129,6 +132,11 @@ impl Clip {
     pub fn is_over(&self) -> bool {
         let s = self.0.lock();
         s.loaded && s.frames.is_empty() && self.0.speaker.left() <= 0.0
+    }
+
+    /// Whether it has sound that can't be played.
+    pub fn is_mute(&self) -> bool {
+        self.0.lock().mute
     }
 
     /// Goes up with every new picture.
