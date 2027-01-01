@@ -156,6 +156,10 @@ class Test:
         except OSError:
             return None
 
+    def rule(self, app):
+        found = re.search(r"designated => (.+)", sh("codesign", "-d", "-r-", app)[1])
+        return found[1] if found else "nothing"
+
     def state(self, data=DATA):
         try:
             return json.loads((data / "updates.json").read_text())
@@ -414,8 +418,8 @@ class Test:
     def case_keychain_and_permissions(self, case):
         """macOS knows an app by its signature. Does it take the new version for the same one?"""
         app = self.put(self.versions[0], Path("/Applications"))
-        rule = sh("codesign", "-d", "-r-", app)[1]
-        self.say(case, "how macOS knows the old version", rule.splitlines()[-1])
+        rule = self.rule(app)
+        self.say(case, "how macOS knows the old version", rule)
         self.offer(self.versions[0])
         self.open(app)
         self.say(case, "the key is in the Keychain", sh("security", "find-generic-password", "-s", ID)[0] == 0)
@@ -425,10 +429,8 @@ class Test:
         asks = running("SecurityAgent")
         self.say(case, "the Keychain asks for a password after the update", list(asks.values()), ok and not asks)
         self.say(case, "its log", self.log().splitlines()[-6:])
-        new = sh("codesign", "-d", "-r-", app)[1].splitlines()[-1]
-        self.say(case, "how macOS knows the new version", new)
-        want = rule.split("designated => ")[-1]
-        code, out = sh("codesign", "--verify", f"-R={want}", app)
+        self.say(case, "how macOS knows the new version", self.rule(app))
+        code, out = sh("codesign", "--verify", f"-R={rule}", app)
         self.say(case, "macOS takes both for the same app, so that permissions stay", out or "yes", code == 0)
         self.look(case, app, self.versions[1])
 

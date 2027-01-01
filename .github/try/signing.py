@@ -12,6 +12,7 @@ ever trust them. It changes the Mac it runs on, so it is only for one that is th
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,7 +107,7 @@ def put(app, sign, rule):
     more = [f"-r=designated => {rule}"] if rule else []
     sh("codesign", "--force", "--options", "runtime", "--entitlements", ROOT / "apps/desktop/pack/warble.entitlements",
        "--sign", sign, *more, APP)
-    return sh("codesign", "-d", "-r-", APP).split("designated => ")[-1]
+    return re.search(r"designated => (.+)", sh("codesign", "-d", "-r-", APP))[1]
 
 
 def ask(folder, what):
