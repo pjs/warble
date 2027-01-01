@@ -377,15 +377,16 @@ impl Node {
     }
 
     pub fn leave_voice(&mut self) {
-        self.end_call(false);
+        self.end_call(false, false);
     }
 
     /// The same, because this person wants to. Nobody can say then that the other one didn't answer.
     pub fn hang_up(&mut self) {
-        self.end_call(true);
+        self.end_call(true, false);
     }
 
-    fn end_call(&mut self, wanted: bool) {
+    /// With `goes_on`, this person goes over to another call with the same friend, so for them nothing ends.
+    fn end_call(&mut self, wanted: bool, goes_on: bool) {
         let Some(mut m) = self.calls.mine.take() else { return };
         self.calls.left = Some(m.call.id);
         if let Some(list) = self.list(&m.room) {
@@ -399,8 +400,10 @@ impl Node {
             }
         }
         self.hub.leave();
-        self.calls.shows = None;
-        self.calls.watches.clear();
+        if !goes_on {
+            self.calls.shows = None;
+            self.calls.watches.clear();
+        }
         if m.first && self.places.get(&m.room).is_some_and(crate::node::Place::is_direct) {
             // The time after the other one was lost is no part of the call.
             let end = clock() - m.alone.map_or(0, |t| t.elapsed().as_millis() as i64);
@@ -415,7 +418,9 @@ impl Node {
                 self.tell(Event::Missed { who, out: true });
             }
         }
-        self.tell(Event::InCall(None));
+        if !goes_on {
+            self.tell(Event::InCall(None));
+        }
         if std::mem::take(&mut self.calls.moves) {
             // Whoever hears this before the news of the other device would take the call for over.
             self.voice_news_later(&m.room);
@@ -423,7 +428,9 @@ impl Node {
         } else {
             self.voice_news(&m.room);
         }
-        self.program_left();
+        if !goes_on {
+            self.program_left();
+        }
     }
 
     /// Something about this person's voice changed, so the room hears of it at once. When many people come at the same
@@ -563,6 +570,30 @@ impl Node {
         self.join_voice(&room, String::new())
     }
 
+    /// Two who had no chat yet and call each other at the same moment have each made one, and call in their own. Once both
+    /// chats are known, the same one counts for both, so whoever calls in the other one goes over to it. Returns whether the
+    /// call that someone makes in this room is such a one, which doesn't have to ring.
+    fn calls_cross(&mut self, room: &Hash, who: &Hash) -> Res<bool> {
+        let all = self.directs(who);
+        let Some(m) = self.calls.mine.as_mut().filter(|m| !m.met && !m.watching) else { return Ok(false) };
+        if m.room == *room || !all.contains(room) || !all.contains(&m.room) {
+            return Ok(false);
+        }
+        if all[0] != *room {
+            // They come here. An older version of Warble doesn't, so after a while it rings after all.
+            return Ok(clock() - m.since < CROSSED);
+        }
+        // Nobody missed that call, and this person is still in one with the same friend, so nothing says that it is over.
+        m.first = false;
+        let side = m.side.clone();
+        self.end_call(false, true);
+        if let Err(e) = self.join_voice(room, side) {
+            self.tell(Event::InCall(None));
+            return Err(e);
+        }
+        Ok(true)
+    }
+
     pub fn pick_up(&mut self, who: &Hash, yes: bool) -> Res {
         let room = *self.directs(who).first().ok_or("there is no such chat")?;
         let Some((call, _)) = self.calls.rings.get(who).copied() else {
@@ -649,6 +680,10 @@ impl Node {
             return Ok(());
         }
         let direct = self.places[room].is_direct();
+        let crossed = match (who, &b.voice) {
+            (Some(w), Some(v)) if direct && !v.watching => self.calls_cross(room, &w)?,
+            _ => false,
+        };
         // They may have gone on with the call on another device.
         let elsewhere =
             self.calls.mine.as_ref().filter(|m| b.voice.is_none() && direct && m.room == *room).is_some_and(|m| {
@@ -679,6 +714,7 @@ impl Node {
                 if let Some(w) = who
                     && new
                     && !there
+                    && !crossed
                     && !self.is_blocked(&w)
                     && !v.watching
                     && !self.calls.rings.contains_key(&w)
