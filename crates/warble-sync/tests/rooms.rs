@@ -4,12 +4,13 @@
 //! Rooms on several simulated PCs that come and go. There is no network here: a list of links says who can reach whom,
 //! and messages take a moment to arrive.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use warble_crypto::hybrid::{Key, Seed, Single, Use};
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::mls::MemberKey;
-use warble_crypto::{Hash, random};
+use warble_crypto::{Hash, pack, random, unpack};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, What};
 use warble_sync::members::{
@@ -4500,4 +4501,123 @@ fn lost_data_after_a_door() {
         let took = w.now - from;
         assert!(took < 120_000, "at a door: {door}, {later} ms later: it took {took} ms");
     }
+}
+
+/// Zoe was removed and came back. What she says while one of the others is away has to get to them afterwards.
+#[test]
+fn whoever_was_let_back_in_is_heard_by_those_who_were_away() {
+    let names: Vec<&'static str> = (0..20).map(|i| &*format!("P{i}").leak()).collect();
+    let mut w = World::room(&names);
+    let zoe = 19;
+    for i in 0..20 {
+        w.say(i, "to all");
+        w.run(500);
+    }
+    w.remove(0, zoe);
+    w.run(10_000);
+    w.join(zoe, 0);
+    w.run(5000);
+    w.act(0, Act::LetIn { who: w.id(zoe), yes: true });
+    w.run(60_000);
+    let all: Vec<usize> = (0..20).collect();
+    w.groups(&[&all]);
+    w.run(60_000);
+    let most: Vec<usize> = all.iter().copied().filter(|i| *i != 5).collect();
+    w.groups(&[&most, &[5]]);
+    w.run(5_000);
+    w.say(zoe, "I am back");
+    w.run(60_000);
+    w.groups(&[&all]);
+    w.run(60_000);
+    assert!(w.texts(5).iter().any(|t| t == "I am back"));
+}
+
+/// A room of 30 of whom ten are online, with little room on their lines. Then someone comes in, and `hinder` may change or drop
+/// what is on its way. Gives how long they took, and how many bytes the one who let them in sent them.
+fn comes_into_a_big_room(hinder: impl Fn(&World, usize, usize, Msg) -> Option<Msg>) -> (World, i64, usize) {
+    let (n, here) = (30, 10);
+    let names: Vec<&'static str> = (0..=n).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    let invite = w.invite(0, false);
+    (1..n).for_each(|i| w.join_with(i, 0, &invite));
+    w.run(5000);
+    (here..n).for_each(|i| w.cut(i, 0));
+    (1..here).for_each(|i| (1..i).for_each(|j| w.connect(i, j)));
+    w.run(60_000);
+    (w.slow, w.rate) = (1, 47_000);
+    w.join_with(n, 0, &invite);
+    (1..here).for_each(|i| w.connect(n, i));
+    let (start, mut large) = (w.now, 0);
+    while !w.pcs[n].room.as_ref().unwrap().is_in() {
+        assert!(w.now - start < 120_000, "never got in");
+        // Each is looked at once, when it is about to arrive.
+        let due = w.wire.iter().take_while(|m| m.0 <= w.now).count();
+        let soon: Vec<_> = w.wire.drain(..due).collect();
+        for (at, from, to, m) in soon.into_iter().rev() {
+            if from == 0 && to == n {
+                large += pack(&m).len();
+            }
+            if let Some(m) = hinder(&w, from, to, m) {
+                w.wire.push_front((at, from, to, m));
+            }
+        }
+        w.run(20);
+    }
+    let took = w.now - start;
+    w.hung = None;
+    w.say(n, "here I am");
+    w.run(40_000);
+    w.agree(&(0..here).chain([n]).collect::<Vec<_>>());
+    assert!(w.texts(3).contains(&"here I am".to_owned()));
+    (w, took, large)
+}
+
+/// The keys of everyone are most of what a newcomer needs, and they come from all who are there.
+#[test]
+fn everyone_helps_a_newcomer_into_a_big_room() {
+    let (_, took, large) = comes_into_a_big_room(|_, _, _, m| Some(m));
+    assert!(took < 11_000 && large < 130_000, "{took} ms, {large} bytes from one of them");
+}
+
+/// Two of them send something else than they were asked for, and one says nothing.
+#[test]
+fn wrong_keys_dont_keep_a_newcomer_out() {
+    let (_, took, _) = comes_into_a_big_room(|_, from, _, m| match m {
+        Msg::Tree(_) if from == 2 || from == 3 => {
+            let mut b = pack(&m);
+            if b.len() > 5000 {
+                let middle = b.len() / 3;
+                b[middle] ^= 1;
+            }
+            unpack(&b).ok()
+        }
+        Msg::Tree(_) if from == 4 && pack(&m).len() > 5000 => None,
+        m => Some(m),
+    });
+    assert!(took < 25_000, "{took} ms");
+}
+
+/// Versions from before don't know of it. With them, the keys come with the welcome, as they always did.
+#[test]
+fn older_versions_still_let_newcomers_into_a_big_room() {
+    comes_into_a_big_room(|_, _, _, m| (!matches!(m, Msg::Tree(_))).then_some(m));
+    // Some of them know it, but not the one who lets them in, or the other way round.
+    comes_into_a_big_room(|_, from, to, m| (from % 2 == 1 && to > 1 || !matches!(m, Msg::Tree(_))).then_some(m));
+    comes_into_a_big_room(|_, from, to, m| (from % 2 == 0 && to % 2 == 0 || !matches!(m, Msg::Tree(_))).then_some(m));
+}
+
+/// Whoever let them in goes offline right after that. The others have all the rest.
+#[test]
+fn a_newcomer_gets_in_without_whoever_let_them_in() {
+    let gone = Cell::new(false);
+    let (_, took, _) = comes_into_a_big_room(|_, from, to, m| {
+        let was = gone.get();
+        // The change of the keys has to reach someone.
+        if from == 0 && to == 30 && matches!(m, Msg::Tree(_)) && pack(&m).len() > 5000 {
+            gone.set(true);
+        }
+        (!was || to != 30 && from != 30 || from != 0 && to != 0).then_some(m)
+    });
+    assert!(took < 25_000, "{took} ms");
 }

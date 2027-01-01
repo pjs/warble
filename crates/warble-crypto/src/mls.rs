@@ -10,15 +10,16 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
-use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _, Size as _, VLBytes};
 use openmls::prelude::{
     BasicCredential, Capabilities, Ciphersuite, CredentialType, CredentialWithKey, Extension, ExtensionType,
-    Extensions, GroupContext, GroupId, KeyPackage, KeyPackageIn, LeafNodeIndex, LeafNodeLifetimePolicy,
-    LeafNodeParameters, Lifetime, Member, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn,
-    MlsMessageIn, PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, Proposal, ProposalOrRefType,
-    ProtocolMessage, ProtocolVersion, RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedCommit,
+    Extensions, GroupContext, GroupId, KeyPackage, LeafNodeIndex, LeafNodeLifetimePolicy, LeafNodeParameters, Lifetime,
+    Member, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn,
+    PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, Proposal, ProposalOrRefType, ProtocolMessage,
+    ProtocolVersion, RatchetTreeIn, RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedCommit,
     StagedWelcome, UnknownExtension, WireFormatPolicy,
 };
 use openmls_basic_credential::SignatureKeyPair;
@@ -325,6 +326,19 @@ impl Group {
         devices: &dyn Devices,
         check: impl FnOnce(&[Hash], Option<Hash>) -> Result<()>,
     ) -> Result<Self> {
+        Self::join_with(id, ticket, welcome, None, devices, check)
+    }
+
+    /// The same with a welcome that came without the group's public keys, and with those from [`Group::tree`]. The welcome
+    /// has a hash of them all, so it doesn't matter who they are from.
+    pub fn join_with(
+        id: &[u8],
+        ticket: Ticket,
+        welcome: &[u8],
+        tree: Option<&[Arc<[u8]>]>,
+        devices: &dyn Devices,
+        check: impl FnOnce(&[Hash], Option<Hash>) -> Result<()>,
+    ) -> Result<Self> {
         let provider = Provider::new(ticket.state);
         let config = MlsGroupJoinConfig::builder()
             .wire_format_policy(wire())
@@ -334,11 +348,15 @@ impl Group {
             .build();
         let m = MlsMessageIn::tls_deserialize_exact(welcome).map_err(|_| Error::Damaged)?;
         let MlsMessageBodyIn::Welcome(w) = m.extract() else { return Err(Error::Damaged) };
-        let staged = StagedWelcome::build_from_welcome(&provider, &config, w)
+        let mut b = StagedWelcome::build_from_welcome(&provider, &config, w)
             .map_err(failed)?
-            .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
-            .build()
-            .map_err(failed)?;
+            .leaf_node_lifetime_policy(ANY_TIME);
+        if let Some(t) = tree {
+            let all = t.iter().flat_map(|n| if n.is_empty() { &[0][..] } else { n }).copied().collect::<Vec<u8>>();
+            let all = VLBytes::new(all).tls_serialize_detached().map_err(failed)?;
+            b = b.with_ratchet_tree(RatchetTreeIn::tls_deserialize_exact(all).map_err(|_| Error::Damaged)?);
+        }
+        let staged = b.build().map_err(failed)?;
         if staged.group_context().ciphersuite() != SUITE {
             return Err(Error::Refused("another cipher suite"));
         }
@@ -499,17 +517,31 @@ impl Group {
         self.change_with(me, add, remove, fingerprint, true)
     }
 
-    /// Lets devices in and leaves this device's own keys as they are.
-    pub fn let_more_in(&mut self, me: &MemberKey, add: &[Vec<u8>]) -> Result<Made> {
-        self.change_with(me, add, &[], self.fingerprint().as_ref(), false)
-    }
-
-    fn change_with(
+    /// The same, and says whether the welcome comes with the public keys of everyone in the group. They are nearly all of
+    /// it. Without them, whoever it is for needs them from [`Group::tree`].
+    pub fn change_with(
         &mut self,
         me: &MemberKey,
         add: &[Vec<u8>],
         remove: &[Hash],
         fingerprint: Option<&Hash>,
+        whole: bool,
+    ) -> Result<Made> {
+        self.make(me, add, remove, fingerprint, whole, true)
+    }
+
+    /// Lets devices in and leaves this device's own keys as they are.
+    pub fn let_more_in(&mut self, me: &MemberKey, add: &[Vec<u8>]) -> Result<Made> {
+        self.make(me, add, &[], self.fingerprint().as_ref(), true, false)
+    }
+
+    fn make(
+        &mut self,
+        me: &MemberKey,
+        add: &[Vec<u8>],
+        remove: &[Hash],
+        fingerprint: Option<&Hash>,
+        whole: bool,
         renew: bool,
     ) -> Result<Made> {
         self.sure()?;
@@ -535,6 +567,8 @@ impl Group {
         let bundle = b
             .load_psks(&p.storage)
             .map_err(failed)?
+            .use_ratchet_tree_extension(whole)
+            .create_group_info(true)
             .build(&p.crypto, &p.crypto, &me.pair.signer(&p.crypto), |_| true)
             .map_err(failed)?
             .stage_commit(p)
@@ -544,6 +578,20 @@ impl Group {
             commit: commit.to_bytes().map_err(failed)?,
             welcome: welcome.map(|w| w.to_bytes()).transpose().map_err(failed)?,
         })
+    }
+
+    /// The public keys of the group, one piece for each place in its tree. Empty places are empty.
+    pub fn tree(&self) -> Result<Vec<Vec<u8>>> {
+        let tree = RatchetTreeIn::from(self.group.export_ratchet_tree());
+        let all = VLBytes::tls_deserialize_exact(tree.tls_serialize_detached().map_err(failed)?).map_err(failed)?;
+        let (mut rest, mut nodes, mut out) = (all.as_slice(), tree.nodes(), vec![]);
+        while let Some(full) = rest.first() {
+            let len = 1 + if *full == 0 { 0 } else { nodes.next().ok_or(Error::Damaged)?.tls_serialized_len() };
+            let (one, more) = rest.split_at_checked(len).ok_or(Error::Damaged)?;
+            out.push(if *full == 0 { vec![] } else { one.to_vec() });
+            rest = more;
+        }
+        Ok(out)
     }
 
     /// Makes the change from [`Group::change`] count.
@@ -1068,5 +1116,39 @@ mod tests {
         let made = ga.change(&a.key, &[t.package().to_vec()], &[], Some(&list(2))).unwrap();
         let r = Group::join(b"room", t, &made.welcome.unwrap(), &devices, |_, _| Ok(()));
         assert_eq!(r.err(), Some(Error::Refused("another group")));
+    }
+
+    /// A welcome can come without the public keys of the group, and they can come from anyone who is in it.
+    #[test]
+    fn the_tree_can_come_on_its_own() {
+        let ([a, b, c, d], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
+        let (_, commit) = add(&mut ga, &a, &c, list(3), &devices);
+        let staged = gb.read_commit(&commit, &devices).unwrap();
+        gb.apply(staged).unwrap();
+        let old: Arc<[u8]> = ga.tree().unwrap()[0].clone().into();
+        let t = Ticket::new(&d.key).unwrap();
+        let made = ga.change_with(&a.key, &[t.package().to_vec()], &[c.id], Some(&list(4)), false).unwrap();
+        ga.keep().unwrap();
+        let staged = gb.read_commit(&made.commit, &devices).unwrap();
+        gb.apply(staged).unwrap();
+        let (tree, welcome) = (gb.tree().unwrap(), made.welcome.unwrap());
+        assert_eq!(tree, ga.tree().unwrap());
+        assert!(welcome.len() < 12_000, "{}", welcome.len());
+        let tree: Vec<Arc<[u8]>> = tree.into_iter().map(Arc::from).collect();
+        let join = |tree| Group::join_with(b"room", t.clone(), &welcome, tree, &devices, |_, _| Ok(()));
+        assert!(join(None).is_err());
+        // Anything that isn't right is noticed, also if it is a key that was there before.
+        let mut wrong = tree.clone();
+        wrong[0] = old;
+        assert!(join(Some(&wrong)).is_err());
+        let mut less = tree.clone();
+        less.pop();
+        assert!(join(Some(&less)).is_err());
+        let mut gd = join(Some(&tree)).unwrap();
+        assert_eq!(gd.epoch(), ga.epoch());
+        let m = gd.seal(&d.key, b"", b"hello").unwrap();
+        assert_eq!(gb.open(&m).unwrap().text, b"hello");
     }
 }

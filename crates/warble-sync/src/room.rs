@@ -29,6 +29,7 @@ use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
 use crate::members::{Act, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
+use crate::tree::{self, Loading, Node, Pool, Tree};
 
 /// This device.
 pub struct Me {
@@ -185,6 +186,8 @@ pub enum Msg {
         to: Vec<Hash>,
         msg: Box<Msg>,
     },
+    /// The public keys of a big group, for newcomers.
+    Tree(Tree),
 }
 
 /// What is in a [`Msg::Live`].
@@ -311,6 +314,8 @@ struct Peer {
     new: bool,
     /// Whether they hand things on.
     passes: bool,
+    /// Whether they know [`Tree`], and whether they were told that this device does.
+    trees: (bool, bool),
     /// Up to where they said that they have what this device wrote.
     got: Option<u64>,
     /// That they can't get to this epoch with the commits from here, and when they heard so.
@@ -753,7 +758,11 @@ pub struct Room {
     early_live: Vec<(Hash, Msg, i64)>,
     /// How much was handed on for each device lately, and when that was.
     passed_on: HashMap<Hash, (i64, usize)>,
-    early_welcome: Option<(Line, Vec<u8>)>,
+    early_welcome: Option<(Line, Vec<u8>, Option<Vec<Node>>)>,
+    /// A welcome whose tree is on its way.
+    loading: Option<Loading>,
+    /// What newcomers may ask for.
+    pool: Pool,
     /// Requests from someone who isn't on the list here yet, with who sent them and when they came. In a big room, the news
     /// that somebody came takes a longer way than what they ask for.
     early_packages: Vec<(Hash, i64, Signed<Package>)>,
@@ -1020,6 +1029,8 @@ impl Room {
             passed_on: HashMap::new(),
             early_welcome: None,
             early_packages: vec![],
+            loading: None,
+            pool: Pool::default(),
             due: None,
             passed: None,
             leaving: None,
@@ -1940,6 +1951,7 @@ impl Room {
             said: vec![],
             new: false,
             passes: false,
+            trees: (false, false),
             got: None,
             without: None,
             told: vec![],
@@ -1991,6 +2003,9 @@ impl Room {
     }
 
     pub fn link_down(&mut self, cx: Cx, device: &Hash) {
+        if let Some(l) = &mut self.loading {
+            l.gone(device);
+        }
         if let Some(p) = self.peers.remove(device) {
             // They may not have handed this on any more. Whoever has it already notices.
             for (_, to, m) in p.hands {
@@ -2149,6 +2164,14 @@ impl Room {
         let much = self.crowded(cx) && (self.arrives(cx) || missing.iter().map(Vec::len).sum::<usize>() > FEW);
         let asks = self.peers.get(&to).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.asks);
         let heads = self.members.heads();
+        // A newcomer has more urgent things to send, and hears too late who else is telling the others about them.
+        if !self.is_in() && !asks && self.crowded(cx) && self.arrives(cx) {
+            let then = self.settles();
+            if let Some(p) = self.peers.get_mut(&to) {
+                p.retry = Some(then);
+            }
+            return true;
+        }
         if self.list().device(&to).is_some() && (much && !asks || !self.helps(cx, &to, |h| h.heads == heads)) {
             return true;
         }
@@ -2459,6 +2482,14 @@ impl Room {
         if let Msg::Hello(h) = m {
             return self.on_hello(cx, from, h);
         }
+        // A newcomer says so before the change that let them in is here.
+        if let Msg::Tree(Tree::Can) = m {
+            if let Some(p) = self.peers.get_mut(&from) {
+                p.trees.0 = true;
+            }
+            self.tell_tree(from);
+            return Ok(());
+        }
         // Whoever isn't on the list may be once the changes that wait are in.
         let busy = self.worked.1 > cx.tick || !self.waiting.is_empty();
         if busy && (matches!(m, Msg::Changes(_)) || self.list().device(&from).is_none()) {
@@ -2509,7 +2540,7 @@ impl Room {
             Msg::Package(p) => self.on_package(cx, from, *p),
             Msg::Welcome { to, line, bytes } => {
                 if to == cx.me.device || to == Hash::ZERO {
-                    self.on_welcome(cx, line, bytes)?;
+                    self.on_welcome(cx, line, bytes, None)?;
                 } else {
                     let m = Msg::Welcome { to, line, bytes };
                     if self.mark(Hash::of("warble flood", &[&pack(&m)])) {
@@ -2517,6 +2548,7 @@ impl Room {
                     }
                 }
             }
+            Msg::Tree(t) => self.on_tree(cx, from, t)?,
             Msg::Live { epoch, by, bytes } => {
                 let m = Msg::Live { epoch, by, bytes };
                 if self.mark(Hash::of("warble flood", &[&pack(&m)])) {
@@ -2928,8 +2960,8 @@ impl Room {
                 self.early_packages.push((from, at, p));
             }
         }
-        if let Some((line, bytes)) = self.early_welcome.take() {
-            self.on_welcome(cx, line, bytes)?;
+        if let Some((line, bytes, tree)) = self.early_welcome.take() {
+            self.on_welcome(cx, line, bytes, tree)?;
         }
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             let known = self.peers[&d].hello.as_ref().is_some_and(|h| h.heads == self.members.heads());
@@ -3367,6 +3399,8 @@ impl Room {
             self.hello_due = None;
             self.hello(cx, None);
         }
+        self.pool.tidy(now);
+        self.load(cx)?;
         self.ask_for_changes(cx);
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
             let Some(p) = self.peers.get_mut(&d).filter(|p| p.retry.is_some_and(|t| t <= now)) else { continue };
@@ -3407,7 +3441,7 @@ impl Room {
                     let mut since = *self.due.get_or_insert(now + GATHER);
                     if add.is_empty() && remove.is_empty() && self.expects_someone(cx) {
                         // One change of the keys does for both, them being on the list and in the group.
-                        since += EXPECTED;
+                        since += EXPECTED + 3 * slowest + if self.crowded(cx) { EXPECTED } else { 0 };
                     }
                     // A newcomer has no keys at all, so nobody lets them wait for those who only lost the thread.
                     let g = self.group.as_ref();
@@ -3573,27 +3607,51 @@ impl Room {
             self.packages.remove(&d);
         }
         let packages: Vec<_> = add.iter().map(|d| self.packages[d].0.what.package.clone()).collect();
+        // At a door they have no links yet, so there they get everything at once.
+        let at_door = add.iter().any(|d| self.is_through_door(cx.tick, d));
         let Some(g) = &mut self.group else { return Ok(()) };
         let (state, from) = (g.state(), g.epoch());
-        let made = g.change(&cx.me.member, &packages, &remove, Some(&list.fingerprint()))?;
+        // In a big group, newcomers get the tree from everyone together, if they have met a few of them. Whoever was in it
+        // before only lacks a little.
+        let inside: HashSet<Hash> = g.members().iter().map(|(_, d)| *d).collect();
+        let can = |d: &Hash| {
+            self.peers.get(d).is_some_and(|p| {
+                let met = p.hello.iter().flat_map(|h| &h.links).filter(|l| list.device(l).is_some()).count();
+                p.trees.0 && (met >= tree::ENOUGH || inside.contains(d))
+            })
+        };
+        let apart = !at_door && inside.len() + add.len() > BIG && !add.is_empty() && add.iter().all(can);
+        if apart {
+            self.pool.keep(from, g.tree()?, cx.tick);
+        }
+        let made = g.change_with(&cx.me.member, &packages, &remove, Some(&list.fingerprint()), !apart)?;
         g.keep()?;
         let (to, heads) = (g.epoch(), self.members.heads());
         let role = list.role(&cx.me.id);
         self.before = Some(Before { state, epoch: from, role, commit: Hash::of("warble commit", &[&made.commit]) });
         self.keep_group(cx, |r| r.save_epoch(cx, to, Some(from), Some(made.commit.clone())))?;
         let c = Commit { from, to, heads, at: cx.now, bytes: made.commit };
+        let mut line = vec![(to, self.members.heads())];
+        for name in &self.line {
+            line.push((*name, cx.store.epoch(self.n, name)?.map(|e| e.heads).unwrap_or_default()));
+        }
+        line.truncate(LINE);
+        if let Some(bytes) = made.welcome.as_ref().filter(|_| apart) {
+            // This is small, and the change of the keys isn't.
+            let (names, new) = self.keep_tree(cx)?;
+            for d in &add {
+                let (line, bytes, names, new) = (line.clone(), bytes.clone(), names.clone(), new.clone());
+                self.send(*d, Msg::Tree(Tree::Welcome { line, bytes, names, new }));
+            }
+        }
         self.flood(cx, &Msg::Commits(vec![c]), None, cx.me.device);
         self.entered(cx, to);
         // This is small, so it goes before what isn't.
         self.hello(cx, None);
-        let mut line = vec![];
-        for name in &self.line {
-            line.push((*name, cx.store.epoch(self.n, name)?.map(|e| e.heads).unwrap_or_default()));
-        }
         // Whoever asked at a door gets it there, and nobody else has to carry it.
         let doors: HashMap<Hash, Hash> = add.iter().filter_map(|d| Some((*d, self.door_of(cx.tick, d)?))).collect();
         add.iter().for_each(|d| self.welcomes(cx, *d));
-        if let Some(bytes) = made.welcome {
+        if let Some(bytes) = made.welcome.filter(|_| !apart) {
             // It is large, and the same for all of them.
             let welcome = |to| Msg::Welcome { to, line: line.clone(), bytes: bytes.clone() };
             let mut add = add;
@@ -3832,6 +3890,9 @@ impl Room {
         for d in &ch.adds {
             self.welcomes(cx, *d);
         }
+        if !ch.adds.is_empty() && !self.pool.is_empty() {
+            self.keep_tree(cx)?;
+        }
         self.entered(cx, c.to);
         Ok(true)
     }
@@ -3901,6 +3962,9 @@ impl Room {
         let far = |n: usize| n * self.commit_size() > self.handed();
         let in_vain = big && self.wishes.last().is_some_and(|w| far(after(&w.of)));
         self.wishes.retain(|w| cx.tick - w.asked < WISH_LASTS);
+        if self.loading.is_some() {
+            return Ok(());
+        }
         if let Some(w) = self.wishes.last() {
             // An answer can be on its way for long, and every request costs everyone a change of the keys. It may come from
             // anyone here, behind whatever else they have to send.
@@ -3922,6 +3986,7 @@ impl Room {
             self.wishes.remove(0);
         }
         self.wishes.push(Wish { ticket, asked: cx.tick, of: peer, gone: false, door: false });
+        self.tell_trees();
         self.send(peer, Msg::Package(Box::new(package)));
         Ok(())
     }
@@ -3959,11 +4024,95 @@ impl Room {
     pub fn from_door(&mut self, cx: Cx, keys: Option<Keys>) -> Result<()> {
         self.awake(|r| {
             if let Some(k) = keys {
-                r.on_welcome(cx, k.line, k.bytes)?;
+                r.on_welcome(cx, k.line, k.bytes, None)?;
             }
             r.wishes.iter_mut().filter(|w| w.door).for_each(|w| w.gone = true);
             Ok(())
         })
+    }
+
+    /// Keeps the public keys of a big group for those who are let in just now. Gives their names, and those that are new.
+    fn keep_tree(&mut self, cx: Cx) -> Result<(Vec<Hash>, Vec<Vec<u8>>)> {
+        let Some(g) = self.group.as_ref().filter(|g| g.is_member()) else { return Ok((vec![], vec![])) };
+        Ok(self.pool.keep(g.epoch(), g.tree()?, cx.tick))
+    }
+
+    /// Says to everyone that this device can put a group's tree together from parts.
+    fn tell_trees(&mut self) {
+        if self.list().devices().count() <= BIG {
+            return;
+        }
+        let to: Vec<Hash> = self.peers.iter().filter(|(_, p)| !p.trees.1).map(|(d, _)| *d).collect();
+        for d in to {
+            self.tell_tree(d);
+        }
+    }
+
+    fn tell_tree(&mut self, to: Hash) {
+        if let Some(p) = self.peers.get_mut(&to).filter(|p| !p.trees.1) {
+            p.trees.1 = true;
+            self.send(to, Msg::Tree(Tree::Can));
+        }
+    }
+
+    fn on_tree(&mut self, cx: Cx, from: Hash, t: Tree) -> Result<()> {
+        match t {
+            Tree::Can => {}
+            Tree::Welcome { line, bytes, names, new } => {
+                let goes_on = |e: &Hash| !self.is_in() || line.iter().skip(1).any(|(l, _)| l == e);
+                if self.wishes.is_empty() || line.len() > LINE || !self.epoch().is_none_or(|e| goes_on(&e)) {
+                    return Ok(());
+                }
+                // Whoever was here before has most of it.
+                let mut here: HashMap<Hash, Node> = HashMap::new();
+                let old = self.group.as_ref().and_then(|g| g.tree().ok()).unwrap_or_default();
+                here.extend(old.into_iter().chain(new).map(|n| (tree::name(&n), n.into())));
+                here.extend(self.loading.iter().flat_map(Loading::here));
+                self.loading = Loading::new(from, line, bytes, names, here, cx.tick);
+                self.load(cx)?;
+            }
+            Tree::Ask(names) => {
+                if self.epoch().is_some_and(|e| self.pool.epoch != e) {
+                    self.keep_tree(cx)?;
+                }
+                let answer = self.pool.give(&names);
+                self.send(from, Msg::Tree(answer));
+            }
+            Tree::Nodes(nodes) => {
+                if let Some(l) = &mut self.loading {
+                    l.take(from, nodes, cx.tick);
+                    self.load(cx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes on with a welcome whose tree is on its way.
+    fn load(&mut self, cx: Cx) -> Result<()> {
+        let Some(l) = &mut self.loading else { return Ok(()) };
+        if let Some(tree) = l.whole() {
+            if let Some(l) = self.loading.take() {
+                self.on_welcome(cx, l.line, l.bytes, Some(tree))?;
+            }
+            return Ok(());
+        }
+        if l.is_over(cx.tick) {
+            self.loading = None;
+            return Ok(());
+        }
+        let has = |d: &Hash, p: &Peer| p.trees.0 && self.members.list().device(d).is_some();
+        let can = self.peers.iter().filter(|(d, p)| has(d, p)).map(|(d, p)| (*d, p.lag(cx.tick)));
+        let mut can: Vec<(Hash, i64)> = can.collect();
+        // Whoever made the change is busy sending it to the others.
+        if can.len() > 2 && !l.is_slow(cx.tick) {
+            can.retain(|(d, _)| *d != l.from);
+        }
+        can.sort_unstable_by_key(|(d, lag)| (*lag, *d));
+        for (d, names) in l.ask(&can, cx.tick) {
+            self.send(d, Msg::Tree(Tree::Ask(names)));
+        }
+        Ok(())
     }
 
     fn on_package(&mut self, cx: Cx, from: Hash, p: Signed<Package>) {
@@ -4013,7 +4162,7 @@ impl Room {
         }
     }
 
-    fn on_welcome(&mut self, cx: Cx, line: Line, bytes: Vec<u8>) -> Result<()> {
+    fn on_welcome(&mut self, cx: Cx, line: Line, bytes: Vec<u8>, tree: Option<Vec<Node>>) -> Result<()> {
         if self.wishes.is_empty() || line.len() > LINE || line.iter().any(|(_, heads)| heads.len() > HEADS) {
             return Ok(());
         }
@@ -4023,7 +4172,7 @@ impl Room {
             return Ok(());
         }
         if !heads.iter().all(|h| self.members.has(h)) {
-            self.early_welcome = Some((line, bytes));
+            self.early_welcome = Some((line, bytes, tree));
             self.hello(cx, None);
             return Ok(());
         }
@@ -4042,7 +4191,7 @@ impl Room {
         };
         // It can answer any of the requests, and the newest is the likeliest.
         let joined = self.wishes.iter().rev().find_map(|w| {
-            let g = Group::join(&self.id.0, w.ticket.clone(), &bytes, &devices, allowed).ok()?;
+            let g = Group::join_with(&self.id.0, w.ticket.clone(), &bytes, tree.as_deref(), &devices, allowed).ok()?;
             (g.epoch() == epoch).then_some((g, w.asked))
         });
         let Some((mut g, asked)) = joined else {
