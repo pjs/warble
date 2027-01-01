@@ -403,9 +403,12 @@ impl Client {
     /// [AsyncRead](futures::io::AsyncRead) for extracting the raw audio data.
     pub async fn create_record_stream(
         &self,
-        params: protocol::RecordStreamParams,
+        mut params: protocol::RecordStreamParams,
         sink: impl RecordSink,
     ) -> Result<RecordStream> {
+        // cpal allows the server to keep no more than one fragment. Whatever a microphone delivers beyond that at once would
+        // be thrown away, so the server may keep as much as it can.
+        params.buffer_attr.max_length = u32::MAX;
         RecordStream::new(self.handle.clone(), params, sink).await
     }
 }

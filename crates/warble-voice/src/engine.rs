@@ -253,6 +253,8 @@ struct Keeper {
     needed: Instant,
     rings: Vec<(Sound, Instant)>,
     blocked: bool,
+    /// Whether the microphone in use delivers anything.
+    pulse: Pulse,
     /// How often in a row the microphone couldn't be opened.
     failed: [u8; 2],
     /// How often the others were told that it is quiet since there was a microphone.
@@ -314,6 +316,50 @@ impl Used {
     }
 }
 
+/// Notices when a microphone is open but delivers nothing, because another program or the system has stopped it. Nothing
+/// else tells.
+#[derive(Default)]
+struct Pulse {
+    units: u32,
+    /// For how long nothing has come.
+    still: Duration,
+    looked: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Beat {
+    /// Something came since the last look.
+    Comes,
+    Waits,
+    /// Nobody can be heard with it right now.
+    Still,
+    /// It doesn't come back by itself.
+    Dead,
+}
+
+impl Pulse {
+    const STILL: Duration = Duration::from_millis(300);
+    const DEAD: Duration = Duration::from_secs(3);
+    /// A wireless headset takes a while until it delivers anything at all.
+    const FIRST: Duration = Duration::from_secs(8);
+    /// A longer time between two looks means that this program or the whole computer stood still, and not the microphone.
+    const LOOK: Duration = Duration::from_millis(200);
+
+    fn look(&mut self, units: u32, now: Instant) -> Beat {
+        let since = self.looked.replace(now).map_or(Duration::ZERO, |l| now.saturating_duration_since(l));
+        if units != self.units {
+            (self.units, self.still) = (units, Duration::ZERO);
+            return Beat::Comes;
+        }
+        self.still += since.min(Self::LOOK);
+        match self.still {
+            t if t >= if units == 0 { Self::FIRST } else { Self::DEAD } => Beat::Dead,
+            t if t >= Self::STILL => Beat::Still,
+            _ => Beat::Waits,
+        }
+    }
+}
+
 impl Keeper {
     fn new(s: Arc<Shared>, set: Settings, back: mpsc::Sender<Msg>, keep: Option<PathBuf>) -> Self {
         Self {
@@ -332,6 +378,7 @@ impl Keeper {
             needed: Instant::now(),
             rings: vec![],
             blocked: false,
+            pulse: Pulse::default(),
             failed: [0; 2],
             quiet: 2,
             fixed: [false; 2],
@@ -457,6 +504,7 @@ impl Keeper {
             self.mic = None;
             self.set_failing(true, false);
         }
+        self.feel_pulse();
         if self.mic.is_some() {
             self.quiet = 0;
         } else if self.quiet < 2 {
@@ -472,6 +520,25 @@ impl Keeper {
         }
         let duck = self.set.duck.filter(|_| self.in_call && self.s.mixer.is_anyone_talking());
         self.others.duck(duck);
+    }
+
+    fn feel_pulse(&mut self) {
+        let Some(m) = &self.mic else { return };
+        match self.pulse.look(m.units(), Instant::now()) {
+            Beat::Comes => self.set_failing(true, false),
+            Beat::Waits => {}
+            Beat::Still => {
+                self.s.level.store(0, Ordering::Relaxed);
+                self.s.open.store(false, Ordering::Relaxed);
+            }
+            Beat::Dead => {
+                tracing::info!("the microphone delivers nothing");
+                self.mic = None;
+                // It was tried for long enough to say so.
+                self.failed[0] = self.failed[0].max(FAILS - 1);
+                self.set_failing(true, true);
+            }
+        }
     }
 
     fn look(&mut self) {
@@ -588,7 +655,8 @@ impl Keeper {
             Ok(l) => {
                 tracing::debug!("the microphone listens");
                 self.set_blocked(false);
-                self.set_failing(true, false);
+                // Whether it works shows when something comes from it.
+                self.pulse = Pulse::default();
                 self.note(true, &l.name);
                 self.mic = Some(l);
             }
@@ -647,9 +715,9 @@ impl Keeper {
 
     fn play(&self, d: &cpal::Device) -> Result<Speakers, cpal::Error> {
         let (s, heard) = (self.s.clone(), self.heard.clone());
-        let mix = move |bit: &mut [f32]| {
+        let mix = move |turn, bit: &mut [f32]| {
             let line = s.line();
-            s.mixer.mix(line.as_deref(), bit, |_, _, _| {});
+            s.mixer.mix(line.as_deref(), turn, bit, |_, _, _| {});
             if let Some(h) = heard.lock().expect("nobody panics here").as_mut() {
                 for c in bit.chunks_exact(2) {
                     let _ = h.push((c[0] + c[1]) * 0.5);
@@ -728,12 +796,16 @@ impl Ear {
         let rate = self.s.rate.load(Ordering::Relaxed);
         self.voice.set(ch, rate);
         self.room.set(ch, rate);
+        if muted {
+            // What is said now isn't kept for the first word after it either.
+            self.mic.forget_before();
+        }
         if to_room != self.to_room || !open {
-            // Whoever heard the voice until now has to know that it goes on elsewhere or not at all.
-            let quiet = vec![0.0; UNIT * ch];
+            // Whoever heard the voice until now has to know that it goes on elsewhere or not at all. This unit is none of
+            // their business any more.
             let was = if self.to_room { &mut self.room } else { &mut self.voice };
             if was.is_live() {
-                was.push(&*line, self.unit, if open { &quiet } else { &pcm }, true);
+                was.push(&*line, self.unit, &vec![0.0; UNIT * ch], true);
             }
             self.to_room = to_room;
         }
@@ -816,6 +888,9 @@ impl Mixer {
 }
 
 #[cfg(test)]
+mod tough;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec::Level;
@@ -851,6 +926,23 @@ mod tests {
         fn gain(&self, _: &From, _: Kind) -> Option<f32> {
             Some(1.0)
         }
+    }
+
+    #[test]
+    fn a_microphone_that_stops_is_noticed() {
+        let (mut p, mut now) = (Pulse::default(), Instant::now());
+        let mut run = |units: u32, ms: u64, times: u32| {
+            (0..times).fold(Beat::Waits, |_, _| {
+                now += Duration::from_millis(ms);
+                p.look(units, now)
+            })
+        };
+        // A headset takes its time at first.
+        assert_eq!(run(0, 100, 70), Beat::Still);
+        assert_eq!((run(5, 100, 1), run(5, 100, 2), run(6, 100, 1)), (Beat::Comes, Beat::Waits, Beat::Comes));
+        // The computer slept for an hour.
+        assert_eq!((run(6, 3_600_000, 1), run(7, 100, 1)), (Beat::Waits, Beat::Comes));
+        assert_eq!((run(7, 100, 20), run(7, 100, 10)), (Beat::Still, Beat::Dead));
     }
 
     #[test]
@@ -901,7 +993,7 @@ mod tests {
             }
             ear.hear(&mut c.to_vec());
             let mut out = [0.0; UNIT * 2];
-            wire.0.mix(None, &mut out, |_, _, _| {});
+            wire.0.mix(None, crate::jitter::Turn::whole(UNIT), &mut out, |_, _, _| {});
             heard.extend(out);
             assert_eq!(v.is_talking(), i < 60);
             std::thread::sleep(Duration::from_millis(10));

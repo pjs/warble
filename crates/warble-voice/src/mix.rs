@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Instant;
 
 use crate::dsp::{Bands, Limiter};
-use crate::jitter::{Health, Incoming};
+use crate::jitter::{Health, Incoming, Turn};
 use crate::send::{From, Kind, Line};
 
 /// How long a ring stays lit after the last sound, in milliseconds. It bridges the gaps between words.
@@ -245,14 +245,14 @@ impl Mixer {
     }
 
     /// Fills `out` with stereo sound. `each` gets the sound of everyone by themselves before it is mixed.
-    pub fn mix(&self, line: Option<&dyn Line>, out: &mut [f32], mut each: impl FnMut(&From, Kind, &[f32])) {
+    pub fn mix(&self, line: Option<&dyn Line>, turn: Turn, out: &mut [f32], mut each: impl FnMut(&From, Kind, &[f32])) {
         out.fill(0.0);
         let now = self.now();
         let mut one = vec![0.0; out.len()];
         let mut s = self.sorted();
         let State { all, clips, bands, limiter, volume, deaf, .. } = &mut *s;
         for ((from, kind), p) in all.iter_mut() {
-            if !p.sound.take(&mut one, now) {
+            if !p.sound.take_in(turn, &mut one, now) {
                 continue;
             }
             if p.sound.loud() > TALK {
