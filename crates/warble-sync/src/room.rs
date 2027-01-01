@@ -544,8 +544,9 @@ const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
 /// So many more messages than the one that is missing are asked for at a time after a chain went two ways.
 const BESIDE: u64 = 50;
-/// A device needs a new key after the first clash, so it never gets to this many ways honestly.
-const WAYS: usize = 8;
+/// A device needs a new key after the first clash, and then only a copy of its old data that is put back makes another way.
+/// Some computers are set back to the same state at every start, though.
+const WAYS: usize = 64;
 /// Stands before the links in a hello if they are only those that changed.
 const CHANGED: Hash = Hash::ZERO;
 /// Stands before them if they are all.
@@ -1495,6 +1496,12 @@ impl Room {
     pub fn knows_all(&self, device: &Hash) -> bool {
         let hello = self.peers.get(device).and_then(|p| p.hello.as_ref());
         hello.is_some_and(|h| self.members.pieces_for(device, &h.heads, 50).is_empty())
+    }
+
+    /// Whether someone who is linked knows of changes that haven't come here yet, or hasn't said so far what they know.
+    pub fn hears_more(&self) -> bool {
+        let lacks = |h: &Hello| h.heads.iter().any(|x| !self.members.has(x));
+        self.peers.values().any(|p| p.hello.as_ref().is_none_or(lacks))
     }
 
     /// Takes in changes that came another way than through a link.
@@ -2771,7 +2778,16 @@ impl Room {
         // What someone brings who isn't on the list is tried out first.
         let (may, tried) = from.map_or((true, 0), |d| self.members.try_out(&d, &list));
         if may {
+            let new = |c: &&SignedChange| Some(c.change.by) == from && !self.members.has(&c.id());
+            let adds = |c: &SignedChange| match &c.change.act {
+                Act::Device(card) => Some((**card).clone()),
+                _ => None,
+            };
+            let cards = list.iter().filter(new).filter_map(adds).collect();
             self.take_changes(cx, list, from)?;
+            if let Some(d) = from {
+                self.let_go_on(cx, &d, cards)?;
+            }
         }
         let took = (self.members.work() - before + tried) / PER_MS;
         // While nothing waited for some time, it starts over.
@@ -2884,6 +2900,30 @@ impl Room {
                 self.waiting.push((d, m));
             } else if self.peers.contains_key(&d) {
                 self.go_through(cx, d, m)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A device that goes on with a new key adds that itself, after the last that it knew of. If it is an old copy that is
+    /// put back again and again, it doesn't know of those before, so together they are too many, even where the older ones
+    /// have been taken off since. Whoever hears it from the device itself knows of both, and adds the new one once more.
+    fn let_go_on(&mut self, cx: Cx, from: &Hash, cards: Vec<Signed<DeviceCard>>) -> Result<()> {
+        for card in cards {
+            let (who, d, list) = (card.what.person, card.what.id(), self.list());
+            let moved = list.off.get(from).is_some_and(|o| o.moved) && self.members.person_of(from) == Some(who);
+            // Once they took a device off, the old key may be with whoever has that one, as of a stolen computer. Clocks
+            // differ by up to a day.
+            let went = |d: &Hash| list.last.get(d).map_or(i64::MAX, |(_, at)| *at);
+            let theirs = |d: &Hash| self.members.person_of(d) == Some(who);
+            let mut taken = list.off.iter().filter(|(d, o)| !o.moved && theirs(d));
+            let moved = moved && !taken.any(|(d, _)| went(d).saturating_add(AHEAD) >= went(from));
+            let lacks = list.members.get(&who).is_some_and(|m| m.bot.is_none() && !m.devices.contains_key(&d));
+            if moved && lacks && self.is_member(cx.me) {
+                match self.change(cx, Act::Device(Box::new(card))) {
+                    Err(RoomError::NotAllowed(_)) | Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(())

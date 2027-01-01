@@ -735,6 +735,7 @@ impl Node {
                 warn!("no new key: {e}");
             }
         }
+        self.keep_a_place();
         // Whoever has come in properly doesn't need the note that they may.
         let known: Vec<Hash> = self
             .doors

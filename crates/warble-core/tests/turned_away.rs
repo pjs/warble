@@ -42,9 +42,7 @@ fn whoever_was_turned_away_learns_nothing_more() {
     let xen = xen.off();
 
     let mut olive = Pc::moved(&o.0, o.1);
-    olive.within(60, "she hears of it", |p| {
-        p.rooms.get(&room).is_some_and(|r| r.waiting.iter().any(|w| w.0 == x))
-    });
+    olive.within(60, "she hears of it", |p| p.rooms.get(&room).is_some_and(|r| r.waiting.iter().any(|w| w.0 == x)));
     olive.send(Cmd::LetIn { room, who: x, yes: false });
     olive.until("he is turned away", |p| p.rooms[&room].waiting.is_empty());
     let b = ben.off();

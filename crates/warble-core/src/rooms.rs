@@ -6,13 +6,14 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use tracing::debug;
 use warble_crypto::Hash;
 use warble_crypto::hybrid::Use;
 use warble_crypto::identity::Master;
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{FileRef, Profile, What};
-use warble_sync::members::{Act, Icon, Kind, Reset, Role, Setting, Settings, handing, resetting};
-use warble_sync::room::{Room, RoomError};
+use warble_sync::members::{Act, DEVICES, Icon, Kind, List, Reset, Role, Setting, Settings, handing, resetting};
+use warble_sync::room::{Cx, Room, RoomError};
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
@@ -657,6 +658,7 @@ impl Node {
         let mut account = Account::new(self.me.person.clone(), &s.key(), self.account.copy.clone(), self.now);
         (account.own, account.bot) = (self.account.own, self.account.bot);
         let gone = Signed::new(&s.key(), Use::Gone, DeviceGone::of(&old, -self.now));
+        let me = account.me()?;
         // First of all the new key is kept. From here on the old one may go, also from this person's own list.
         self.store.together(|| {
             account.save(&self.store)?;
@@ -665,12 +667,46 @@ impl Node {
         })?;
         self.moved_on = true;
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let _ = self.act(&id, Act::Device(Box::new(account.card.clone())));
+            let new = Act::Device(Box::new(account.card.clone()));
+            let full = self.act(&id, new.clone()).is_err();
             // Others may have more from the old key than this device does, and all of that still counts.
-            let _ = self.act(&id, Act::DeviceGone { card: gone.clone(), last: None });
+            let went = self.act(&id, Act::DeviceGone { card: gone.clone(), last: None }).is_ok();
+            // Where the old key took the last place, the new one comes in by itself once that is free.
+            if let (true, Some(p)) = (full && went, self.places.get_mut(&id)) {
+                let _ = p.room.act(Cx { me: &me, ..cx!(self) }, new);
+            }
         }
         self.again_soon();
         Ok(())
+    }
+
+    /// Keeps a place free for a new key in rooms where this person has almost as many devices as they can. A computer that is
+    /// set back to the same state again and again leaves a device behind each time, and the old state can't know of those. So
+    /// this is up to the new one, as long as it is there. Devices left behind aren't on this person's own list, as nobody is
+    /// left who could tell it of them. The oldest goes, and if it turns up after all, it takes a new key as well.
+    pub fn keep_a_place(&mut self) {
+        let (me, who) = (self.me.device, self.me.id);
+        let many = |l: &List| l.members.get(&who).is_some_and(|m| m.devices.len() + 1 >= DEVICES);
+        let full: Vec<Hash> = self.places.iter().filter(|(_, p)| many(p.room.list())).map(|(id, _)| *id).collect();
+        if full.is_empty() || self.moved_on {
+            return;
+        }
+        let (Ok(s), Some(mine)) = (self.secrets(), self.places.get(&self.account.own)) else { return };
+        // Another device of this person may know of one that isn't on the list here yet.
+        let own: HashSet<Hash> =
+            mine.room.list().members.get(&who).map(|m| m.devices.keys().copied().collect()).unwrap_or_default();
+        if !own.contains(&me) || mine.room.hears_more() || own.iter().any(|d| *d != me && self.net.link(d).is_none()) {
+            return;
+        }
+        for id in full {
+            let all = &self.places[&id].room.list().members[&who].devices;
+            let left = all.iter().filter(|(d, _)| !own.contains(*d) && self.net.link(d).is_none());
+            let Some(c) = left.min_by_key(|(d, c)| (c.made, **d)).map(|(_, c)| c.clone()) else { continue };
+            let card = Signed::new(&s.key(), Use::Gone, DeviceGone::of(&c, -self.now));
+            if let Err(e) = self.act(&id, Act::DeviceGone { card, last: None }) {
+                debug!("a device that was left behind stays: {e}");
+            }
+        }
     }
 
     /// What stays when this person is signed out.

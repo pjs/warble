@@ -4771,3 +4771,55 @@ fn a_newcomer_gets_in_without_whoever_let_them_in() {
     });
     assert!(took < 25_000, "{took} ms");
 }
+
+/// An old copy of Bob's files is put back again and again. Each time it takes a new key, and knows of none of those before.
+/// Devices that are left behind are taken off, but their places only come free for who knows that. So whoever hears of the
+/// new key from the old one adds it once more, unless Bob has taken a device off since.
+#[test]
+fn an_old_copy_goes_on_with_a_new_key_many_times() {
+    for stolen in [false, true] {
+        let mut w = World::room(&["Alice", "Bob"]);
+        let (bob, old) = (w.id(1), w.pcs[1].me.device);
+        let key = Key::from_seed(&w.pcs[1].master.identity());
+        let base = w.pcs[0].room.as_ref().unwrap().members().heads();
+        let off = |c: &DeviceCard, made: i64| Signed::new(&key, Use::Gone, DeviceGone::of(c, made));
+        let has = |w: &World, d: &Hash| {
+            let list = w.pcs[0].room.as_ref().unwrap().list();
+            (list.members[&bob].devices.contains_key(d), list.members[&bob].devices.len())
+        };
+        w.hung = Some(1);
+        let mut cards: Vec<Signed<DeviceCard>> = vec![];
+        for i in 0..14 {
+            w.run(1000);
+            let new = w.pcs[1].other("Bob with a new key").me.card;
+            let change = |w: &World, after: Vec<Hash>, act: Act| {
+                let room = w.pcs[0].room.as_ref().unwrap().members().room();
+                let (epoch, time) = (Hash::ZERO, w.now);
+                let c = Change { room, by: old, after, epoch, time, ahead: 0, past: vec![], salt: random(), act };
+                SignedChange::new(&w.pcs[1].me.key, c)
+            };
+            let adds = change(&w, base.clone(), Act::Device(Box::new(new.clone())));
+            let gone = Act::DeviceGone { card: off(&w.pcs[1].me.card.what, -w.now), last: None };
+            let goes = change(&w, vec![adds.id()], gone);
+            w.with(0, |r, cx| r.receive(cx, old, Msg::Changes(vec![adds, goes])).unwrap());
+            let d = new.what.id();
+            if stolen && i == 13 {
+                assert!(!has(&w, &d).0, "whoever has the old key brings nobody in any more");
+                break;
+            }
+            let (is_in, all) = has(&w, &d);
+            assert!(is_in && all <= 9, "{i}: {is_in}, {all} devices");
+            cards.push(new);
+            // The new one sees to it that there is a place for the next.
+            if all >= 9 {
+                let first = cards.remove(0);
+                let card = off(&first.what, -w.now);
+                w.act(0, Act::DeviceGone { card, last: None });
+            }
+            if stolen && i == 12 {
+                let card = off(&cards.pop().unwrap().what, w.now);
+                w.act(0, Act::DeviceGone { card, last: None });
+            }
+        }
+    }
+}

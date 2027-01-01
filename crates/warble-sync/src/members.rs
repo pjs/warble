@@ -27,6 +27,9 @@ use warble_crypto::{Hash, bytes, pack, random};
 use crate::cards::{BotCard, DeviceCard, DeviceGone, Signed, check_device};
 use crate::log::{FileRef, ahead, said};
 
+/// How many devices a person can have in a room.
+pub const DEVICES: usize = 10;
+
 /// The room formats that this version speaks, oldest first. A format covers the encryption of a room and how voices are
 /// packed, so everyone in a room has to use the same one. Every version speaks at least the first.
 pub const FORMATS: &[u16] = &[1];
@@ -1643,7 +1646,7 @@ impl Members {
         is_in(&c.after) || is_in(&[*id])
     }
 
-    fn person_of(&self, device: &Hash) -> Option<Hash> {
+    pub fn person_of(&self, device: &Hash) -> Option<Hash> {
         self.devices.get(device).map(|d| d.what.person)
     }
 
@@ -2526,7 +2529,7 @@ impl Members {
                     Some(m) => m,
                     None => &mut l.waiting.get_mut(&card.person).ok_or("nobody with that name is here")?.member,
                 };
-                let limit = if m.bot.is_some() { 1 } else { 10 };
+                let limit = if m.bot.is_some() { 1 } else { DEVICES };
                 if let Some(old) = m.devices.get_mut(&id) {
                     if card.version <= old.version {
                         return Err("an older address");

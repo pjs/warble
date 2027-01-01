@@ -155,6 +155,78 @@ fn two_copies_that_only_read() {
     same("after both", &mut [&mut ann, &mut a, &mut b], room);
 }
 
+/// A computer that is set back to the same state at every start, as in a school. Each time something is written before
+/// anyone is there.
+#[test]
+fn set_back_every_day() {
+    let (ann, ben, room) = pair();
+    let (name, dir) = ben.off();
+    let state = copied(&dir);
+    let (her, home) = ann.off();
+    let mut ann_dir = home;
+    for day in 0..12 {
+        let mut ben = open(&name, copied(&state), room);
+        ben.say(room, &format!("day {day} alone"));
+        ben.reads(room, &format!("day {day} alone"));
+        pause(300);
+        let mut ann = open(&her, std::mem::take(&mut ann_dir), room);
+        ann.reads(room, &format!("day {day} alone"));
+        let t = Instant::now();
+        in_order(&mut ben, room);
+        ben.until("new key", |p| day == 0 || p.me.as_ref().is_some_and(|m| m.devices.iter().any(|d| d.here)));
+        // He keeps trying, as people do.
+        let text = format!("day {day} together");
+        while ann.msg(room, &text).is_none() {
+            assert!(t.elapsed() < Duration::from_secs(40), "day {day}: it never gets there");
+            if ben.msg(room, &text).is_none() {
+                ben.say(room, &text);
+            }
+            for _ in 0..20 {
+                pause(50);
+                ann.see();
+                ben.see();
+            }
+        }
+        for d in 0..=day {
+            for what in ["alone", "together"] {
+                for p in [&mut ann, &mut ben] {
+                    p.reads(room, &format!("day {d} {what}"));
+                }
+            }
+        }
+        same(&format!("day {day}"), &mut [&mut ann, &mut ben], room);
+        drop(ben);
+        ann_dir = ann.off().1;
+    }
+}
+
+/// Someone with as many devices as they can have: one of them is set back, and has to take a new key.
+#[test]
+fn one_of_ten_is_set_back() {
+    let (mut ann, mut ben, room) = pair();
+    let mut all: Vec<Pc> = (0..9).map(|i| link(&mut ben, &format!("Laptop {i}"))).collect();
+    all.iter_mut().for_each(|p| in_order(p, room));
+    pause(1000);
+    let (name, dir) = ben.off();
+    let old = copied(&dir);
+    let mut ben = open(&name, dir, room);
+    in_order(&mut ben, room);
+    ben.say(room, "later");
+    ann.reads(room, "later");
+    let was = device(&ben);
+    drop(ben);
+    let mut ben = open(&name, old, room);
+    ben.until("a new key", |p| p.me.as_ref().is_some_and(|m| m.device != was && m.devices.len() == 10));
+    in_order(&mut ben, room);
+    ben.say(room, "one of ten");
+    ann.reads(room, "one of ten");
+    for p in &mut all {
+        p.reads(room, "one of ten");
+        p.until("ten devices", |p| p.me.as_ref().unwrap().devices.len() == 10);
+    }
+    same("ten", &mut [&mut ann, &mut ben], room);
+}
+
 /// The owner's computer is set back to before they removed someone, made someone an admin and let someone in.
 #[test]
 fn an_owner_is_set_back() {

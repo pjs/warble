@@ -51,12 +51,20 @@ fn failed(e: impl fmt::Debug) -> Error {
 struct Provider {
     crypto: CryptoProvider,
     storage: Storage,
+    /// How often the random generator started anew.
+    #[cfg(test)]
+    seeds: u32,
 }
 
 impl Provider {
     fn new(values: State) -> Self {
         let crypto = CryptoProvider::new().expect("the system's random generator works");
-        Self { crypto, storage: Storage::new(values) }
+        Self {
+            crypto,
+            storage: Storage::new(values),
+            #[cfg(test)]
+            seeds: 0,
+        }
     }
 
     /// Starts the random generator anew from the system's. It lives in this program's memory, so when a virtual machine goes
@@ -64,6 +72,10 @@ impl Provider {
     /// and nonce. The system's own generator hears of such a start.
     fn reseed(&mut self) -> Result<()> {
         self.crypto = CryptoProvider::new().map_err(failed)?;
+        #[cfg(test)]
+        {
+            self.seeds += 1;
+        }
         Ok(())
     }
 }
@@ -813,6 +825,21 @@ mod tests {
             Ok(())
         });
         (g.unwrap(), made.commit)
+    }
+
+    /// See [`Provider::reseed`].
+    #[test]
+    fn each_seal_and_each_change_starts_the_random_generator_anew() {
+        let ([a], _) = pcs();
+        let mut g = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        for i in 0..3 {
+            let was = g.provider.seeds;
+            g.seal(&a.key, b"", b"hello").unwrap();
+            assert_eq!(g.provider.seeds, was + 1);
+            g.change(&a.key, &[], &[], Some(&list(i + 2))).unwrap();
+            assert_eq!(g.provider.seeds, was + 2);
+            g.keep().unwrap();
+        }
     }
 
     #[test]
