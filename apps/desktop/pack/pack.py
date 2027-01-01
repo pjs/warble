@@ -34,6 +34,10 @@ if DEV and "WARBLE_COMMIT" not in os.environ:
     commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if commit.returncode == 0:
         os.environ["WARBLE_COMMIT"] = commit.stdout.strip()
+if "SOURCE_DATE_EPOCH" not in os.environ:
+    # Some libraries and packages have a time in them. It is the one of the last change to the code.
+    at = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT, capture_output=True, text=True)
+    os.environ["SOURCE_DATE_EPOCH"] = at.stdout.strip() or "0"
 ID = "io.github.pjs.warble" + (".dev" if DEV else "")
 TITLE = "Warble Dev" if DEV else "Warble"
 # The name of its links, its icons and its command.
@@ -62,11 +66,25 @@ def again(times, *command):
 def cargo(target, *what, static=False):
     """Builds something and says where it is. Without a target, that is where every other build is too."""
     env = dict(os.environ)
+    to = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).absolute()
+    flags = env.get("RUSTFLAGS", "").split()
     if static:
         # So that it needs nothing that has to be installed first.
-        env["RUSTFLAGS"] = "-C target-feature=+crt-static"
-    run("cargo", "build", "--release", "--locked", *(["--target", target] if target else []), *what, cwd=ROOT, env=env)
-    return Path(env.get("CARGO_TARGET_DIR", ROOT / "target"), target or "", "release")
+        flags += ["-C", "target-feature=+crt-static"]
+    # The same code makes the same program in any folder and at any time, so anyone can compare theirs with a download.
+    home = Path(env.get("CARGO_HOME", Path.home() / ".cargo")).absolute()
+    flags += [f"--remap-path-prefix={old}={new}" for old, new in [(ROOT, "/warble"), (to, "/target"), (home, "/cargo")]]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    with tempfile.TemporaryDirectory() as aside:
+        if os.name == "posix":
+            # Opus is in C and writes the names of its files into the program. OpenSSL does that with every option that it
+            # is built with, so this one is only for what CMake builds.
+            also = Path(aside, "also")
+            also.write_text(f'#!/bin/sh\nexec "$@" "-ffile-prefix-map={home}=/cargo"\n')
+            also.chmod(0o755)
+            env["CMAKE_C_COMPILER_LAUNCHER"] = str(also)
+        run("cargo", "build", "--release", "--locked", *(["--target", target] if target else []), *what, cwd=ROOT, env=env)
+    return Path(to, target or "", "release")
 
 
 def starts(program):
@@ -261,7 +279,8 @@ def headless(work, out):
     shutil.copy(program, work / name)
     starts(work / name / "warble-headless")
     out.mkdir(parents=True, exist_ok=True)
-    run("tar", "--owner=0", "--group=0", "--sort=name", "-czf", out / f"{name}.tar.gz", "-C", work, name)
+    same = ["--owner=0", "--group=0", "--mode=u=rwX,go=rX", "--sort=name", "--mtime", "@" + os.environ["SOURCE_DATE_EPOCH"]]
+    run("tar", *same, "-czf", out / f"{name}.tar.gz", "-C", work, name)
 
 
 def main():
