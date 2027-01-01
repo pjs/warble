@@ -367,6 +367,8 @@ pub struct Node {
     pub turns: bool,
     /// What was written in a room that this device is still being let into, and since when each waits.
     pub unsent: Vec<(Instant, Cmd)>,
+    /// Messages whose files are being encrypted, each with a number of its own.
+    pub sealing: Vec<(u64, Cmd)>,
     ticks: u64,
     /// When this device last gave itself new keys in a room.
     renewed: Option<Instant>,
@@ -770,6 +772,7 @@ impl Node {
             turning: None,
             turns: false,
             unsent: vec![],
+            sealing: vec![],
             ticks: 0,
             renewed: None,
             refused: VecDeque::new(),
@@ -1101,6 +1104,8 @@ impl Node {
             if let Err(e) = self.keep_unsent() {
                 warn!("something that wasn't sent yet is lost: {e}");
             }
+        } else {
+            self.give_back_unsent();
         }
         let bots = self.stop_bots().await;
         self.leave_voice();

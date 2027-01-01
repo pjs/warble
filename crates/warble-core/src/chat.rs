@@ -170,17 +170,33 @@ impl Node {
         }
     }
 
-    /// Puts what still waits for that back where it was written, before whatever is there by now.
+    /// What wasn't sent yet, in the order it was written: first what only waits for its files.
+    fn take_unsent(&mut self) -> Vec<Cmd> {
+        let sealing = std::mem::take(&mut self.sealing).into_iter().map(|(_, c)| c);
+        sealing.chain(std::mem::take(&mut self.unsent).into_iter().map(|(_, c)| c)).collect()
+    }
+
+    /// Gives it back to the window, which has the files, too. For when everything is read anew and the window stays.
+    pub fn give_back_unsent(&mut self) {
+        for c in self.take_unsent() {
+            if let Cmd::Say { chat, post, .. } = c {
+                self.tell(Event::Unsaid { chat, post });
+            }
+        }
+    }
+
+    /// Puts what wasn't sent yet back where it was written, before whatever is there by now.
     pub fn keep_unsent(&mut self) -> Res {
         let mut drafts = self.drafts()?;
-        for (_, c) in std::mem::take(&mut self.unsent).into_iter().rev() {
-            let Cmd::Say { chat, text, .. } = c else { continue };
+        for c in self.take_unsent().into_iter().rev() {
+            let Cmd::Say { chat, text, re: to, .. } = c else { continue };
             if !drafts.iter().any(|(c, ..)| *c == chat) {
                 drafts.push((chat, String::new(), None));
             }
             let (_, was, re) = drafts.iter_mut().find(|(c, ..)| *c == chat).expect("it is there now");
             let parts = [text.trim(), was.trim()];
             *was = parts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+            *re = re.or(to);
             self.set_draft(&chat, was, re.as_ref())?;
         }
         Ok(())
@@ -196,8 +212,8 @@ impl Node {
                 self.direct(chat)?
             }
         };
-        let was = text.clone();
-        let mut text = tidy(bare(&text)).trim_start_matches('\n').to_owned();
+        let whole = text;
+        let mut text = tidy(bare(&whole)).trim_start_matches('\n').to_owned();
         if is_blank(&text) {
             if files.is_empty() {
                 return Ok(());
@@ -216,7 +232,11 @@ impl Node {
             return self.send_message(&room, text, re, long.into_iter().collect(), post).map(|_| ());
         }
         let chat = *chat;
+        // Until it is sent, whoever closes Warble gets it back.
+        let number = u64::from_be_bytes(warble_crypto::random());
+        self.sealing.push((number, Cmd::Say { chat, text: whole, re, files: vec![], post: post.unwrap_or_default() }));
         self.try_files(files, move |n, list| {
+            n.sealing.retain(|(i, _)| *i != number);
             let first = list.and_then(|mut l| {
                 // More than fit into one message go out in the ones after it.
                 let rest = l.split_off(l.len().min(FILES));
