@@ -2428,8 +2428,10 @@ impl<P: Program> Runner<P> {
                         }
                     }
                     Ask::CopyPicture(p) => {
-                        if let crate::Picture::Pixels { width, height, data, .. } = p.at(0.0).0
-                            && let Some(c) = self.clipboard()
+                        let crate::Picture::Pixels { width, height, data, .. } = p.at(0.0).0 else { continue };
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        let (width, height, data) = &light(*width, *height, data);
+                        if let Some(c) = self.clipboard()
                             && let Err(e) = c.set_image(arboard::ImageData {
                                 width: *width as usize,
                                 height: *height as usize,
@@ -2579,6 +2581,29 @@ fn copy_secret(c: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::Er
     #[cfg(windows)]
     let to = to.exclude_from_cloud().exclude_from_monitoring();
     to.text(text)
+}
+
+/// X11 hands over no more than 16 MB at once, so a picture with more than that is made smaller. Anyone who wants all of it
+/// can save it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn light(width: u32, height: u32, data: &[u8]) -> (u32, u32, Vec<u8>) {
+    const MOST: f64 = 15_000_000.0;
+    let mut now = (width, height, data.to_vec());
+    // Without its compression, a small one fits already.
+    while now.2.len() as f64 > MOST {
+        let mut png = Vec::new();
+        let to = image::codecs::png::PngEncoder::new(&mut png);
+        let done = image::ImageEncoder::write_image(to, &now.2, now.0, now.1, image::ExtendedColorType::Rgba8);
+        if done.is_err() || png.len() as f64 <= MOST {
+            break;
+        }
+        let by = (MOST / png.len() as f64).sqrt() * 0.95;
+        let (w, h) = ((f64::from(now.0) * by) as u32, (f64::from(now.1) * by) as u32);
+        let Some(img) = image::RgbaImage::from_raw(now.0, now.1, now.2) else { return (width, height, data.to_vec()) };
+        let img = image::imageops::thumbnail(&img, w.max(1), h.max(1));
+        now = (img.width(), img.height(), img.into_raw());
+    }
+    now
 }
 
 /// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message. `fails` runs if no browser

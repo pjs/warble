@@ -1140,7 +1140,8 @@ mod tests {
 
     #[test]
     fn a_room_always_has_a_name() {
-        let mut l = List { kind: Some(Kind::Room), ..List::default() };
+        let mut l = List::default();
+        l.kind = Some(Kind::Room);
         for (from, to) in [("Den", "Den"), ("\u{3164}", "Room"), ("\u{200b}\u{200d}", "Room"), ("\u{202e}neD", "neD")] {
             l.settings.name = from.into();
             assert_eq!(room_name(&l), to);
