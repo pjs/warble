@@ -1317,7 +1317,7 @@ fn a_picture_that_doesnt_show_says_why() {
 }
 
 /// A screen reader can't take the same thing twice, and that would end the app.
-fn each_is_told_once(s: &super::Screen) {
+pub(super) fn each_is_told_once(s: &super::Screen) {
     let all = s.stage.ui.told("Warble", 1.0).nodes;
     let mut seen = std::collections::HashSet::new();
     assert!(all.iter().all(|(id, _)| seen.insert(*id)));

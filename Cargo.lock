@@ -9595,6 +9595,7 @@ dependencies = [
 name = "warble"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "bip39",
  "block2 0.6.2",
  "emojis",

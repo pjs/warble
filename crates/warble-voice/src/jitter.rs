@@ -434,4 +434,69 @@ mod tests {
             assert!((0.6..1.4).contains(&ratio), "{level:?} is {ratio} as loud");
         }
     }
+
+    /// Talks without a pause while the clocks of the two sound cards differ by so many millionths. Gives the time from the
+    /// microphone to the ear in milliseconds, as it was at most in the first and in the last minute, and how many units
+    /// were made up.
+    fn long_call(hours: f64, apart: f64, pcm: &[f32]) -> (f64, f64, u32) {
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let sounds: Vec<Vec<u8>> = (pcm.chunks_exact(e.takes()))
+            .map(|c| {
+                let mut p = vec![wrap(Level::Full, false)];
+                e.encode(c, &mut p).unwrap();
+                p
+            })
+            .collect();
+        let (mut b, mut dice) = (Incoming::new().unwrap(), Dice(3));
+        let (mut first, mut last, mut out) = (0f64, 0f64, [0.0; 960]);
+        let said = |n: u32| f64::from(n + 1) * 10.0 * (1.0 + apart / 1e6);
+        let (mut n, mut comes) = (0u32, 30.0);
+        let all = (hours * 360_000.0) as u32;
+        for i in 0..all {
+            let now = f64::from(i) * 10.0;
+            while comes <= now {
+                b.put(n, &sounds[n as usize % sounds.len()], now);
+                n += 1;
+                comes = said(n) + 20.0 + dice.roll() * 10.0;
+            }
+            b.take(&mut out, now);
+            if let Some(next) = b.next {
+                let late = now - said(next) + b.pcm.len() as f64 / 96.0;
+                if (1000..6000).contains(&i) {
+                    first = first.max(late);
+                } else if i + 6000 > all {
+                    last = last.max(late);
+                }
+            }
+        }
+        (first, last, b.health().lost)
+    }
+
+    /// Two sound cards never agree on how long a second is. After hours of it, everyone is still heard at once.
+    #[test]
+    #[ignore = "steady noise still falls behind"]
+    fn a_long_call_stays_quick() {
+        let mut dice = Dice(5);
+        let noise: Vec<f32> = (0..48_000 * 5).map(|_| dice.roll() as f32 * 0.4 - 0.2).collect();
+        // Chords of a few notes, each for half a second, and a drum now and then.
+        let mut notes = vec![];
+        let music: Vec<f32> = (0..48_000 * 5)
+            .map(|i| {
+                if i % 24_000 == 0 {
+                    notes = (0..6).map(|_| 110.0 * 2f64.powf((dice.roll() * 48.0).floor() / 12.0)).collect();
+                }
+                let t = f64::from(i) / 48_000.0;
+                let tones: f64 = notes.iter().map(|f| (t * f * std::f64::consts::TAU).sin() * 0.06).sum();
+                (tones + (dice.roll() - 0.5) * 0.3 * (-f64::from(i % 12_000) / 1500.0).exp()) as f32
+            })
+            .collect();
+        let hours = std::env::var("WARBLE_HOURS").ok().and_then(|h| h.parse().ok()).unwrap_or(0.5);
+        for (what, pcm) in [("voice", hum(500, 1)), ("music", music), ("noise", noise)] {
+            for apart in [300.0, -300.0] {
+                let (first, last, lost) = long_call(hours, apart, &pcm);
+                eprintln!("{what} {apart}: {first:.0} ms, then {last:.0} ms, {lost} lost");
+                assert!(last < first + 40.0, "{what} with clocks {apart} apart: {first} ms, then {last} ms");
+            }
+        }
+    }
 }

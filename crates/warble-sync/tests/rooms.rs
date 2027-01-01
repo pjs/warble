@@ -3150,3 +3150,44 @@ fn nobody_keeps_the_others_from_being_asked() {
     }
     assert!(w.texts(away).contains(&"while away".into()));
 }
+
+/// Two people write every day for a year. A third is away for most of it, and someone comes and goes meanwhile.
+#[test]
+fn a_year_goes_by() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo"]);
+    w.pcs.push(Pc::new("Dora"));
+    let mut said = 0;
+    for day in 0..365 {
+        w.now += 86_400_000;
+        for i in 0..2 {
+            for n in 0..4 {
+                w.say(i, &format!("day {day}, {n} from {i}"));
+                said += 1;
+            }
+        }
+        match day {
+            20 => w.cut(2, 0),
+            21 => w.cut(2, 1),
+            60 => w.join(3, 0),
+            90 => w.remove(0, 3),
+            _ => {}
+        }
+        w.run(1000);
+    }
+    assert_eq!(w.texts(0).len(), said);
+    w.connect(2, 1);
+    w.run(60_000);
+    w.say(2, "I am back");
+    w.run(5000);
+    w.connect(2, 0);
+    w.run(5000);
+    assert_eq!(w.texts(2).len(), said + 1, "whoever was away has all of it");
+    w.agree(&[0, 1, 2]);
+    assert_eq!(w.texts(0), w.texts(2));
+    // Opening a year of it takes no time.
+    let from = std::time::Instant::now();
+    let p = &w.pcs[2];
+    let (n, id) = p.store.rooms().unwrap()[0];
+    Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap();
+    assert!(from.elapsed().as_secs() < 5, "{:?}", from.elapsed());
+}
