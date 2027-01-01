@@ -13,12 +13,29 @@ on:
         required: true
         type: string
   workflow_dispatch:
+  # What is most likely to break it. Everything else is tried before a release.
+  pull_request:
+    paths:
+      - .github/release.py
+      - .github/try.sh
+      - .github/update.py
+      - .github/vpk.sh
+      - .github/workflows/update.yml
+      - apps/desktop/pack/**
+      - apps/desktop/src/os/hand.rs
+      - apps/desktop/src/os/one.rs
+      - apps/desktop/src/os/rescue.rs
+      - apps/desktop/src/os/trial.rs
+      - apps/desktop/src/os/update.rs
+      - apps/desktop/src/start.rs
+      - crates/warble-update/**
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-update-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
