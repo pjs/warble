@@ -3530,9 +3530,15 @@ impl Half {
 /// Where the edge of something lies right in the middle of pixels. Whether they belong to it is up to who draws them, so
 /// either is right.
 fn half_pixels(scene: &warble_ui::paint::Scene) -> Vec<Half> {
+    use warble_ui::paint::kind;
     let half = |e: f32| (e.fract() - 0.5).abs() < 0.001;
     let mut all = vec![];
-    for [x, y, w, h] in scene.shapes.iter().map(|s| s.rect) {
+    // A picture or video with room beside it begins and ends inside its shape.
+    let inner = scene.shapes.iter().filter(|s| matches!(s.kind, kind::PICTURE | kind::VIDEO)).map(|s| {
+        let ([x, y, w, h], [u, v, du, dv]) = (s.rect, s.uv);
+        [x - w * u / du, y - h * v / dv, w / du, h / dv]
+    });
+    for [x, y, w, h] in scene.shapes.iter().map(|s| s.rect).chain(inner) {
         let (wide, high) = ([x.floor(), (x + w).ceil()], [y.floor(), (y + h).ceil()]);
         all.extend([y, y + h].into_iter().filter(|e| half(*e)).map(|e| Half(wide, [e.floor(), e.ceil()])));
         all.extend([x, x + w].into_iter().filter(|e| half(*e)).map(|e| Half([e.floor(), e.ceil()], high)));

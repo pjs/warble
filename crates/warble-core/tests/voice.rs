@@ -1046,24 +1046,17 @@ fn whoever_passes_it_on_is_removed() {
     }
     let ids = all.each_ref().map(Pc::id);
     let ears = all.each_ref().map(ear);
-    // The owner can't be removed, so one of the others has to be there first.
+    // The owner can't be removed, so one of the others has to do it.
+    all[0].send(Cmd::Helps(Helping { forward: false, most: 0 }));
     all[1..].iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
     all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[1..]));
     all[0].until("one of them passes it on", |_| ears[1..].iter().all(|e| e.call.lock().unwrap().len() == 3));
     all[0].send(Cmd::Voice { room, side: String::new() });
     all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
     settled(&all, &ears);
-    // Now and then the owner takes over while they all come in. Once they are out for a moment, someone else does it.
     let media = all.each_ref().map(|p| p.core.media().clone());
-    while media[0].is_host() {
-        all[0].send(Cmd::LeaveVoice);
-        all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[1..]));
-        all[0].until("someone else passes it on", |_| media[1..].iter().any(|m| m.is_host()));
-        all[0].send(Cmd::Voice { room, side: String::new() });
-        all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
-        settled(&all, &ears);
-    }
     let host = media.iter().position(|m| m.is_host()).unwrap();
+    assert_ne!(host, 0, "the owner doesn't help");
     let devices = all.each_ref().map(device);
     let left: Vec<usize> = (0..4).filter(|i| *i != host).collect();
     left.iter().for_each(|i| set_silent(devices[*i], devices[host], true));
