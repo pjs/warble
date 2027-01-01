@@ -119,10 +119,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: A copy can go to the second address
-        run: python3 .github/second.py check
-        env:
-          SECOND_TOKEN: ${{ secrets.SECOND_TOKEN }}
       - name: The keys are those of the last release, or a notice says so
         if: env.LAST != ''
         run: |
@@ -287,40 +283,6 @@ jobs:
           gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
-
-  second:
-    name: Copy it to the second address
-    needs: [plan, offer]
-    if: needs.offer.result == 'success'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: release
-    steps:
-      - name: It is still the latest
-        run: |
-          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          [ "$last" = "v$VERSION" ] || { echo "::error::$last is the latest, so nothing of $VERSION goes out" && exit 1; }
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: signed
-          path: files
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: site
-          path: site
-      - name: First the release, and then the news that name it
-        run: |
-          python3 .github/second.py release files "$VERSION"
-          python3 .github/second.py news site/updates
-        env:
-          SECOND_TOKEN: ${{ secrets.SECOND_TOKEN }}
           VERSION: ${{ needs.plan.outputs.version }}
 
   image:

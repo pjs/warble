@@ -20,10 +20,6 @@ const ROOT: &str = include_str!("../keys/root.pem");
 const STABLE: &str = include_str!("../keys/stable.pem");
 const DEV: &str = include_str!("../keys/dev.pem");
 
-/// The second address for everything, on another service than the first. `.github/second.py` fills it. It is the package
-/// registry of a project, by its number, because someone else could get its name one day. Empty means that there is none.
-const SECOND: &str = "";
-
 const DAY: i64 = 86_400_000;
 /// How long the website may not mention a version that a friend has.
 const LATE: i64 = DAY;
@@ -67,13 +63,9 @@ pub struct Place {
 
 impl Default for Place {
     fn default() -> Self {
-        let with_second = |first: &str, second: &str| {
-            let second = (!SECOND.is_empty()).then(|| format!("{SECOND}/{second}"));
-            [first.to_owned()].into_iter().chain(second).collect()
-        };
         Self {
-            news: with_second("https://pjs.github.io/warble/updates", "updates/1"),
-            files: with_second("https://github.com/pjs/warble/releases/download", "warble"),
+            news: vec!["https://pjs.github.io/warble/updates".into()],
+            files: vec!["https://github.com/pjs/warble/releases/download".into()],
             releases: "https://api.github.com/repos/pjs/warble/releases?per_page=30".into(),
         }
     }
