@@ -12,7 +12,7 @@ use warble_core::api::{Notice, Reach, Showing};
 use warble_core::media::{Frame, Kind, Sink};
 use warble_core::{Cmd, Event, Helping};
 use warble_crypto::Hash;
-use warble_net::pretend::{set_cut, set_delay, set_far};
+use warble_net::pretend::{set_cut, set_delay, set_far, set_held, set_old, set_small};
 
 /// Remembers what was heard.
 #[derive(Default)]
@@ -89,6 +89,31 @@ fn settled(all: &[Pc], ears: &[Arc<Ear>]) {
             since = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Carol's Warble is one version behind, and the others give her the keys the way she knows.
+#[test]
+fn someone_with_the_version_before() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol"].map(Pc::person);
+    set_old(device(&all[2]));
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ears = all.each_ref().map(ear);
+    all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    let ids = all.each_ref().map(Pc::id);
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    std::thread::sleep(Duration::from_secs(2));
+    for from in 0..3 {
+        let others: Vec<&Arc<Ear>> = (0..3).filter(|i| *i != from).map(|i| &ears[i]).collect();
+        let heard = speak(&all[from], Kind::Voice, &others);
+        assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100 from {from}");
+        // Otherwise only the keys between two of them are there.
+        assert_eq!(ears[from].call.lock().unwrap().len(), 3);
     }
 }
 
@@ -178,6 +203,136 @@ fn three_in_voice() {
     assert!(ec.frames.lock().unwrap().is_empty());
 }
 
+/// The keys of the call never get to anyone. Voices go straight from one to the other all the same, but only to those who
+/// may hear them, and not for long.
+#[test]
+fn voices_without_the_keys() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids = all.each_ref().map(Pc::id);
+    let ears = all.each_ref().map(ear);
+    let lose = |all: &[Pc; 3], yes| {
+        for (x, y) in [(0, 1), (1, 2), (2, 0)] {
+            set_small(device(&all[x]), device(&all[y]), yes);
+        }
+    };
+    let others = |i: usize| [&ears[(i + 1) % 3], &ears[(i + 2) % 3]];
+    lose(&all, true);
+    all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_secs(1));
+    for (i, p) in all.iter().enumerate() {
+        let heard = speak(p, Kind::Voice, &others(i));
+        assert!(heard.iter().all(|n| (91..=100).contains(n)), "{heard:?} of 100 from {i}");
+    }
+
+    // Whoever is deaf gets nothing.
+    all[1].send(Cmd::Mute { mic: true, sound: true });
+    all[0].until("he is deaf", |p| p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == ids[1] && t.deaf));
+    std::thread::sleep(Duration::from_millis(500));
+    let heard = speak(&all[0], Kind::Voice, &others(0));
+    assert!(heard[0] == 0 && heard[1] > 90, "{heard:?} of 100");
+    all[1].send(Cmd::Mute { mic: false, sound: false });
+    all[0].until("he hears", |p| p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == ids[1] && !t.deaf));
+
+    // Whoever is removed hears nothing any more, and isn't heard either.
+    all[0].send(Cmd::Remove { room, who: vec![ids[1]], since: None });
+    for i in [0, 2] {
+        all[i].until("he is out", |p| p.rooms[&room].members.iter().all(|m| m.0 != ids[1]));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    for i in [0, 2] {
+        let heard = speak(&all[i], Kind::Voice, &others(i));
+        let him = i / 2;
+        assert!(heard[him] == 0 && heard[1 - him] > 90, "{heard:?} of 100 from {i}");
+    }
+    assert_eq!(speak(&all[1], Kind::Voice, &others(1)), [0, 0]);
+
+    // Something must be wrong when it takes this long, and nobody should hear them forever without the keys.
+    std::thread::sleep(Duration::from_secs(75).saturating_sub(start.elapsed()));
+    let heard = speak(&all[0], Kind::Voice, &others(0));
+    assert_eq!(heard, [0, 0]);
+    lose(&all, false);
+    all[0].until("they have the keys", |_| ears[0].call.lock().unwrap().len() == 2);
+    std::thread::sleep(Duration::from_secs(3));
+    let heard = speak(&all[0], Kind::Voice, &others(0));
+    assert!(heard[0] == 0 && heard[1] > 90, "{heard:?} of 100");
+}
+
+/// Dan is removed in the middle of the call, and on a slow line it takes a while until everyone has the new keys. The others
+/// go on hearing each other all the same, and as soon as they know that he is out, nobody hears him and he hears nobody.
+#[test]
+fn someone_is_removed_while_everyone_talks() {
+    goes_out_while_everyone_talks(true);
+}
+
+/// The same when he only leaves the call. Whoever made the new keys has to hear the others with the ones before until they
+/// all have them, however long that takes.
+#[test]
+fn someone_leaves_while_everyone_talks() {
+    goes_out_while_everyone_talks(false);
+}
+
+fn goes_out_while_everyone_talks(removed: bool) {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol", "Dan"].map(Pc::person);
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids = all.each_ref().map(Pc::id);
+    let ears = all.each_ref().map(ear);
+    all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    let four = || ears.iter().all(|e| e.call.lock().unwrap().len() == 4);
+    all[0].until("they all have the keys", |_| four());
+    std::thread::sleep(Duration::from_secs(4));
+
+    set_held(true);
+    if removed {
+        all[0].send(Cmd::Remove { room, who: vec![ids[3]], since: None });
+        for p in &mut all[..3] {
+            p.until("he is out", |p| p.rooms[&room].members.iter().all(|m| m.0 != ids[3]));
+        }
+    } else {
+        all[3].send(Cmd::LeaveVoice);
+        for p in &mut all[..3] {
+            in_voice(p, room, "", &ids[..3]);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    // Everyone speaks at once, for as long as the keys took at worst.
+    let speaks = || {
+        let heard = |x: usize| {
+            let to = [0, 1, 2, 3].into_iter().filter(|y| *y != x).map(|y| &ears[y]).collect::<Vec<_>>();
+            speak(&all[x], Kind::Voice, &to)
+        };
+        std::thread::scope(|s| {
+            let heard = &heard;
+            [0, 1, 2, 3].map(|x| s.spawn(move || heard(x))).map(|t| t.join().unwrap())
+        })
+    };
+    let well = |all: &[Vec<usize>; 4], when: &str| {
+        let good = all[..3].iter().all(|h| h[..2].iter().all(|n| *n > 90) && h[2] == 0) && all[3] == [0, 0, 0];
+        assert!(good, "{when}: {all:?} of 100");
+    };
+    for n in 0..7 {
+        well(&speaks(), &format!("without the keys, {n}"));
+    }
+    set_held(false);
+    for n in 0..3 {
+        well(&speaks(), &format!("when the keys come, {n}"));
+    }
+    all[0].until("they all have the new keys", |_| ears[..3].iter().all(|e| e.call.lock().unwrap().len() == 3));
+}
+
 /// One member sends everything to everyone, and it is still only heard by those who are meant to.
 #[test]
 fn a_crowd() {
@@ -232,6 +387,56 @@ fn a_crowd() {
     std::thread::sleep(Duration::from_millis(500));
     let got = others.map(|e| e.frames.lock().unwrap().len());
     assert!(got[0] == 0 && got[1] > 25 && got[2] == 0, "{got:?} of 30 pictures");
+}
+
+/// Someone comes into a call that one member hosts. Those inside don't miss anything because of that, and whoever is new
+/// hears them right away. For a moment a voice may come twice, straight and through the host, and has the same number then.
+#[test]
+fn into_a_crowd() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol", "Dave", "Erin"].map(Pc::person_in_crowd);
+    let room = all[0].make_room("Hall");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let ids = all.each_ref().map(Pc::id);
+    let ears = all.each_ref().map(ear);
+    all[..4].iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[..4]));
+    settled(&all[..4], &ears[..4]);
+    let host = all.iter().position(|p| p.core.media().is_host()).unwrap();
+    let from = (host + 1) % 4;
+    let speaker = &all[from];
+    let mut came = 0;
+    for seq in 0..400u32 {
+        if seq == 50 {
+            all[4].send(Cmd::Voice { room, side: String::new() });
+        }
+        for (level, on) in speaker.core.media().wanted(Kind::Voice).into_iter().enumerate() {
+            if on {
+                speaker.core.media().send_sound(Kind::Voice, level as u8, seq, format!("sound {seq}").as_bytes());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        if came == 0 && !ears[4].sounds.lock().unwrap().is_empty() {
+            came = seq;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let d = device(speaker);
+    for (i, e) in ears.iter().enumerate().filter(|(i, _)| *i != from) {
+        let s = e.sounds.lock().unwrap();
+        let heard = &s[&(d, Kind::Voice as u8)];
+        assert!(heard.iter().all(|(n, b)| *b == format!("sound {n}").as_bytes()));
+        let mut n: Vec<u32> = heard.iter().map(|(n, _)| *n).collect();
+        n.sort_unstable();
+        n.dedup();
+        println!("{i} heard {} from {}, and {} twice", n.len(), n[0], heard.len() - n.len());
+        let all = if i == 4 { 400 - came as usize } else { 400 };
+        assert!(n.len() * 100 > all * 97, "{i} heard {} of {all}", n.len());
+    }
+    assert!((50..100).contains(&came), "the first sound came after {} ms", (came - 50) * 20);
 }
 
 /// Shows something small for a second. Returns how many of 30 pictures each of the others saw.

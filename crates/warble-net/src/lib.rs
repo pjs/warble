@@ -32,7 +32,7 @@ use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 
 /// The version of what devices say to each other. This build also speaks the one before, once there is one.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 const LINK: &[u8] = b"warble/2";
 const DOOR: &[u8] = b"warble/door/2";
@@ -112,10 +112,17 @@ fn free_port() -> u16 {
     s.and_then(|s| s.local_addr()).map_or(0, |a| a.port())
 }
 
-/// A value that only the two ends of this connection know.
+/// A value that only the two ends of this connection know, for proving who they are.
 fn exporter(c: &Connection) -> Result<[u8; 32]> {
     let mut out = [0; 32];
     c.export_keying_material(&mut out, b"EXPORTER-warble", b"").map_err(|_| Error::Closed)?;
+    Ok(out)
+}
+
+/// Another one, which voices between the two are sealed with.
+fn voices(c: &Connection) -> Result<[u8; 32]> {
+    let mut out = [0; 32];
+    c.export_keying_material(&mut out, b"EXPORTER-warble-voices", b"").map_err(|_| Error::Closed)?;
     Ok(out)
 }
 
@@ -162,6 +169,7 @@ pub mod pretend {
 
     static FAR: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
     static CUT: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
+    static SMALL: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
     static DELAY: Mutex<BTreeMap<[Hash; 2], Duration>> = Mutex::new(BTreeMap::new());
 
     fn both(a: Hash, b: Hash) -> [[Hash; 2]; 2] {
@@ -186,6 +194,39 @@ pub mod pretend {
     /// The link between them ends, and no new one comes about.
     pub fn set_cut(a: Hash, b: Hash, yes: bool) {
         set(&CUT, a, b, yes);
+    }
+
+    /// Big messages between them get lost.
+    pub fn set_small(a: Hash, b: Hash, yes: bool) {
+        set(&SMALL, a, b, yes);
+    }
+
+    pub(crate) fn is_small(a: &Hash, b: &Hash) -> bool {
+        SMALL.lock().expect("nobody panics here").contains(&[*a, *b])
+    }
+
+    static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// Big messages don't get on their way until this is over, and what is behind them waits as well.
+    pub fn set_held(yes: bool) {
+        HELD.store(yes, Ordering::Relaxed);
+    }
+
+    pub(crate) async fn hold(bytes: usize) {
+        while bytes > 10_000 && HELD.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    static OLD: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+
+    /// From its next link on, a device is one with version 1 of what devices say to each other.
+    pub fn set_old(a: Hash) {
+        OLD.lock().expect("nobody panics here").insert(a);
+    }
+
+    pub(crate) fn is_old(a: &Hash) -> bool {
+        OLD.lock().expect("nobody panics here").contains(a)
     }
 
     static DHT: Mutex<Option<Vec<String>>> = Mutex::new(None);
@@ -246,7 +287,7 @@ pub mod pretend {
 
     static APART: AtomicBool = AtomicBool::new(false);
 
-    /// The doors don't call anyone. If nobody gets in by coming straight to them either, only a relay is left.
+    /// The doors don't call anyone, and whoever knocks from now on has only a relay.
     pub fn set_apart(yes: bool) {
         APART.store(yes, Ordering::Relaxed);
     }

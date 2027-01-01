@@ -15,7 +15,7 @@ use sframe::key::{DecryptionKey, EncryptionKey};
 use sframe::mls::{MlsKeyId, MlsKeyIdBitRange};
 use zeroize::Zeroizing;
 
-use crate::{Error, Hash, Result, random};
+use crate::{Error, Hash, Result, derive, pack, random};
 
 const SUITE: CipherSuite = CipherSuite::AesGcm256Sha512;
 /// A stream takes a new context after this many frames.
@@ -26,6 +26,8 @@ const GRACE: Duration = Duration::from_secs(30);
 const GRACE_OUT: Duration = Duration::from_secs(4);
 
 pub const LABEL: &str = "SFrame 1.0 Base Key";
+/// What a room's group gives for voices between two of its devices.
+pub const BETWEEN: &str = "warble voices between two";
 
 fn bits() -> MlsKeyIdBitRange {
     // 8 bits of the epoch, 16 of the member's index, and the other 40 for the context.
@@ -37,6 +39,18 @@ fn bits() -> MlsKeyIdBitRange {
 pub struct Base {
     pub epoch: u64,
     pub key: Zeroizing<[u8; 32]>,
+}
+
+/// The key for the voice of one device for another one, as long as they don't share the keys of their call. It takes both a
+/// secret that only the two ends of their own link know and one that only the room knows in this epoch. The rest of the
+/// room lacks the first, and whoever could break the link's encryption lacks the second. For a moment after someone was
+/// taken out of the room they still know the second, so then only the first keeps them out.
+///
+/// The same link in the same epoch gives the same key again, which is fine because each [`Sender`] has a random context.
+pub fn between(link: &[u8; 32], (epoch, room): (&Hash, &[u8; 32]), call: &Hash, from: &Hash, to: &Hash) -> Base {
+    let about = pack(&(epoch, call, from, to));
+    let both = Zeroizing::new([*link, *room].concat());
+    Base { epoch: u64::from(epoch.0[0]), key: Zeroizing::new(derive(&both, &about, BETWEEN)) }
 }
 
 /// Encrypts one stream of this device.
@@ -103,16 +117,37 @@ pub struct Opened {
 }
 
 impl Receiver {
+    /// Opens what one other device says under any of these keys. All of them count until there is a new receiver.
+    pub fn of(from: Hash, keys: impl IntoIterator<Item = Base>) -> Self {
+        let mut r = Self::default();
+        for base in keys {
+            r.count += 1;
+            r.epochs.push(Epoch { number: r.count, base, at: HashMap::from([(0, from)]), until: None });
+        }
+        r
+    }
+
     /// Takes the keys of a new epoch and who has which place in it. The ones before it count for a few seconds more, which
-    /// are fewer if someone is `out` now.
-    pub fn rekey(&mut self, base: Base, at: HashMap<u32, Hash>, out: bool, now: Instant) {
+    /// are fewer if someone was `removed`.
+    pub fn rekey(&mut self, base: Base, at: HashMap<u32, Hash>, removed: bool, now: Instant) {
         self.sweep(now);
-        let last = now + if out { GRACE_OUT } else { GRACE };
+        let last = now + if removed { GRACE_OUT } else { GRACE };
         for e in &mut self.epochs {
             e.until = Some(e.until.map_or(last, |t| t.min(last)));
         }
         self.count += 1;
         self.epochs.push(Epoch { number: self.count, base, at, until: None });
+    }
+
+    /// Someone who had earlier keys was removed, which only turned out after the keys changed. So those don't count for long
+    /// any more either.
+    pub fn cut(&mut self, is_out: impl Fn(&Hash) -> bool, now: Instant) {
+        let last = now + GRACE_OUT;
+        for e in &mut self.epochs {
+            if e.until.is_some_and(|t| t > last) && e.at.values().any(&is_out) {
+                e.until = Some(last);
+            }
+        }
     }
 
     fn sweep(&mut self, now: Instant) {
@@ -210,6 +245,24 @@ mod tests {
         }
     }
 
+    /// The new keys can be here before the change of the member list that they are for.
+    #[test]
+    fn a_removal_that_comes_late_ends_the_old_keys() {
+        let now = Instant::now();
+        let after = |s: u64| now + Duration::from_secs(s);
+        let mut s = [1, 2].map(|e| Sender::new(base(e), 0).unwrap());
+        let mut r = Receiver::default();
+        r.rekey(base(1), who(0), false, now);
+        r.rekey(base(2), who(20), false, now);
+        r.rekey(base(3), who(20), false, now);
+        r.cut(|d| *d == Hash([1; 48]), after(2));
+        r.cut(|d| *d == Hash([1; 48]), after(5));
+        assert!(r.open(&s[0].seal(b"a").unwrap(), after(5)).is_ok());
+        assert_eq!(r.open(&s[0].seal(b"b").unwrap(), after(7)), Err(Error::OtherEpoch));
+        // Nobody was removed who had these.
+        assert!(r.open(&s[1].seal(b"c").unwrap(), after(29)).is_ok());
+    }
+
     /// Two devices changed the keys at once, so there are two epochs with the same number for a moment.
     #[test]
     fn each_epoch_knows_who_was_in_it() {
@@ -226,6 +279,36 @@ mod tests {
         let later = now + Duration::from_secs(31);
         assert!(r.open(&a.seal(b"a").unwrap(), later).is_err());
         assert!(r.open(&b.seal(b"b").unwrap(), later).is_ok());
+    }
+
+    #[test]
+    fn a_key_between_two_is_for_nothing_else() {
+        let [link, room, epoch, call, a, b] = [1, 2, 3, 4, 5, 6];
+        let key = |link: u8, (epoch, room): (u8, u8), call: u8, from: u8, to: u8| {
+            let h = |n: u8| Hash([n; 48]);
+            between(&[link; 32], (&h(epoch), &[room; 32]), &h(call), &h(from), &h(to))
+        };
+        let right = key(link, (epoch, room), call, a, b);
+        assert_eq!(right.key, key(link, (epoch, room), call, a, b).key);
+        let others = [
+            key(9, (epoch, room), call, a, b),
+            key(link, (epoch, 9), call, a, b),
+            key(link, (9, room), call, a, b),
+            key(link, (epoch, room), 9, a, b),
+            key(link, (epoch, room), call, 9, b),
+            key(link, (epoch, room), call, a, 9),
+            // The other way round.
+            key(link, (epoch, room), call, b, a),
+        ];
+        let now = Instant::now();
+        let sealed = Sender::new(right.clone(), 0).unwrap().seal(b"voice").unwrap();
+        for k in &others {
+            assert!(Receiver::of(Hash([a; 48]), [k.clone()]).open(&sealed, now).is_err());
+        }
+        let mut r = Receiver::of(Hash([a; 48]), others.into_iter().chain([right.clone()]));
+        assert_eq!(r.open(&sealed, now).unwrap().from, Hash([a; 48]));
+        // Someone who comes back over the same link has the same key once more, but not for the same frames.
+        assert_ne!(Sender::new(right, 0).unwrap().seal(b"voice").unwrap(), sealed);
     }
 
     #[test]

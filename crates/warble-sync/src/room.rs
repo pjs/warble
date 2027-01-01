@@ -250,6 +250,8 @@ pub enum Event {
 #[derive(Clone, Debug)]
 pub enum Out {
     Send(To, Msg),
+    /// This also goes in order with everything else, but shouldn't wait for what is ahead of it there.
+    Ahead(Hash, Msg),
     Event(Event),
 }
 
@@ -298,6 +300,8 @@ struct Peer {
     fine: Option<(Hash, Hash)>,
     /// The next one has to say everything, and that nothing they sent before is known here.
     anew: bool,
+    /// They didn't have this room yet, so nothing that they were told about it got there.
+    unheard: bool,
     /// The notes that went between here and there, by device: when each was made, and when it went.
     notes: HashMap<Hash, (i64, i64)>,
     /// A hash of the notes that they were told are here, and when.
@@ -413,6 +417,8 @@ fn name_key(who: &Hash, nick: bool) -> u64 {
 const FAR: &str = "far";
 /// Goes with it: from where on what others say is for someone, where neither the dates nor the ends can tell.
 const FAR_FROM: &str = "far from";
+/// What goes ahead of everything else may have this many bytes at most.
+const AHEAD_OF_ALL: usize = 100_000;
 /// So many of those are enough. Beyond that, only the date counts.
 const MANY: usize = 1000;
 /// The size of a piece of history, about.
@@ -435,10 +441,25 @@ const BIG: usize = 16;
 const NOTE_TURN: i64 = 300;
 /// For how many epochs the keys of signals are kept, how many signals wait for keys that aren't here yet, and how long.
 const LATELY: usize = 3;
+/// When someone is taken out, voices between two others may go on for this long with something that they still know, too.
+/// By then the new keys should have come to everyone.
+const OLD_VOICES: i64 = 60_000;
 const UNOPENED: usize = 64;
 const WAITS: i64 = 10_000;
 
 type BlipKey = zeroize::Zeroizing<[u8; 32]>;
+
+/// What this device remembers of an epoch of the last few.
+struct Lately {
+    epoch: Hash,
+    /// What signals are sealed with, unless someone who was in it is out now.
+    blips: Option<BlipKey>,
+    /// What voices between two devices are sealed with, besides what only those two know.
+    voices: BlipKey,
+    inside: HashSet<Hash>,
+    /// How long it still counts once someone who was in it is out.
+    until: Option<i64>,
+}
 /// So many bytes of commits are kept for others, and so many are handed to someone who lacks them. An answer that lets them
 /// in anew is smaller than that.
 const COMMITS: usize = 1 << 20;
@@ -510,7 +531,7 @@ pub struct Room {
     before: Option<Before>,
     /// The names and keys of the last few epochs, for signals from those who don't have the last change of the keys yet,
     /// each with the devices that were in it.
-    lately: VecDeque<(Hash, BlipKey, HashSet<Hash>)>,
+    lately: VecDeque<Lately>,
     /// Signals from an epoch that this device doesn't have yet, who brought them, and when.
     unopened: VecDeque<(Hash, Msg, i64)>,
     /// When the current epoch began here.
@@ -1404,6 +1425,7 @@ impl Room {
             compared: cx.tick,
             fine: None,
             anew: false,
+            unheard: false,
             notes: HashMap::new(),
             noted: None,
             commits: HashMap::new(),
@@ -1425,6 +1447,13 @@ impl Room {
         self.peers.insert(device, p);
         self.greet(cx, device, true, true, false);
         self.hello_due.get_or_insert(cx.tick + 1000);
+    }
+
+    /// A device said that it doesn't know this room. If it gets it later, it has to be greeted once more.
+    pub fn is_unknown_to(&mut self, device: &Hash) {
+        if let Some(p) = self.peers.get_mut(device) {
+            p.unheard = true;
+        }
     }
 
     /// Someone was called as the device that this one was before, because they may not know of the new one.
@@ -1529,6 +1558,21 @@ impl Room {
             new
         });
         p.held |= list.len() < all;
+        // Whoever is taken out may be listening right now, and until the others know of it, they go on talking to them.
+        if list.iter().any(|c| c.change.act.takes_out()) {
+            // It counts only together with what comes before it, and that may still be on its way.
+            let before = self.members.before(&list.iter().map(SignedChange::id).collect::<Vec<_>>());
+            let sent = p.changes.iter().filter(|(id, s)| s.after > answered && before.contains(*id));
+            let on_its_way: Vec<Hash> = sent.map(|(id, _)| *id).collect();
+            // For someone new, that may be all there is.
+            let mut size = 0;
+            if on_its_way.iter().filter_map(|id| self.members.size_of(id)).all(|s| {
+                size += s;
+                size <= AHEAD_OF_ALL
+            }) {
+                self.out.push(Out::Ahead(to, Msg::Changes(self.members.in_order(&on_its_way))));
+            }
+        }
         if !list.is_empty() {
             self.send(to, Msg::Changes(list));
             self.ask_echo(cx, to);
@@ -1730,8 +1774,9 @@ impl Room {
         }
         if let Msg::Hello(h) = m {
             if h.first
-                && let Some(p) = self.peers.get_mut(&from).filter(|p| p.hello.is_some())
+                && let Some(p) = self.peers.get_mut(&from).filter(|p| p.hello.is_some() || p.unheard)
             {
+                p.unheard = false;
                 // Nothing that was on its way got there.
                 p.notes.clear();
                 p.noted = None;
@@ -1846,8 +1891,8 @@ impl Room {
     /// again before long. So it also counts with the keys before, and waits for those that are still on their way.
     fn on_blip(&mut self, cx: Cx, from: Hash, m: Msg) {
         let Msg::Blip { epoch, by, bytes } = &m else { return };
-        self.note_keys();
-        let Some((_, k, _)) = self.lately.iter().find(|(e, ..)| e == epoch) else {
+        self.note_keys(cx.tick);
+        let Some(l) = self.lately.iter().find(|l| l.epoch == *epoch) else {
             if !self.line.contains(epoch) {
                 self.unopened.push_back((from, m, cx.tick));
                 if self.unopened.len() > UNOPENED {
@@ -1856,7 +1901,8 @@ impl Room {
             }
             return;
         };
-        if let Ok(b) = seal::open(k, &by.0, bytes)
+        if let Some(key) = &l.blips
+            && let Ok(b) = seal::open(key, &by.0, bytes)
             && self.list().device(by).is_some()
         {
             let by = *by;
@@ -1865,15 +1911,40 @@ impl Room {
         }
     }
 
-    /// Remembers what signals are sealed with right now. When someone is taken out, the keys that they had don't count any
-    /// more.
-    fn note_keys(&mut self) {
-        let Some(epoch) = self.epoch().filter(|e| self.lately.front().is_none_or(|(l, ..)| l != e)) else { return };
-        let (Some(k), Some(g)) = (self.secret("warble blip"), &self.group) else { return };
+    /// Remembers what signals and voices are sealed with right now. When someone is taken out, the keys that they had don't
+    /// count any more. Only for voices between two they do for a while, because those take a secret of the two as well,
+    /// and nobody should miss a word until everyone has the new ones.
+    fn note_keys(&mut self, now: i64) {
+        self.lately.retain(|l| l.until.is_none_or(|t| t > now));
+        let Some(epoch) = self.epoch().filter(|e| self.lately.front().is_none_or(|l| l.epoch != *e)) else { return };
+        let (blips, voices) = (self.secret("warble blip"), self.secret(warble_crypto::media::BETWEEN));
+        let (Some(blips), Some(voices), Some(g)) = (blips, voices, &self.group) else { return };
         let inside: HashSet<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
-        self.lately.retain(|(e, _, then)| *e != epoch && then.is_subset(&inside));
-        self.lately.push_front((epoch, k, inside));
+        self.lately.retain(|l| l.epoch != epoch);
+        for l in self.lately.iter_mut().filter(|l| !l.inside.is_subset(&inside)) {
+            l.blips = None;
+            l.until.get_or_insert(now + OLD_VOICES);
+        }
+        self.lately.push_front(Lately { epoch, blips: Some(blips), voices, inside, until: None });
         self.lately.truncate(LATELY);
+    }
+
+    /// What voices between two devices of this room can be sealed with, besides a secret of the two: one for each of the
+    /// last epochs. Someone who was taken out just now may still know some of them.
+    pub fn voices(&mut self, cx: Cx) -> Vec<(Hash, zeroize::Zeroizing<[u8; 32]>)> {
+        self.note_keys(cx.tick);
+        self.lately.iter().map(|l| (l.epoch, l.voices.clone())).collect()
+    }
+
+    /// The last of these epochs that another device is known to have, too.
+    pub fn shares(&self, device: &Hash) -> Option<Hash> {
+        let theirs = self.peers.get(device).and_then(|p| p.epoch);
+        let mut all = self.lately.iter().filter(|l| l.inside.contains(device)).map(|l| l.epoch);
+        match theirs {
+            Some(e) if self.line.contains(&e) => all.find(|l| *l == e),
+            // They have gone on already, and still know the ones before.
+            _ => all.next(),
+        }
     }
 
     /// Someone else has this device's messages up to here.
@@ -2442,7 +2513,7 @@ impl Room {
             p.behind = None;
         }
         self.event(Event::Epoch);
-        self.note_keys();
+        self.note_keys(cx.tick);
         for (from, m, came) in std::mem::take(&mut self.unopened) {
             if cx.tick - came < WAITS {
                 self.on_blip(cx, from, m);

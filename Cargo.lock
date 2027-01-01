@@ -9799,6 +9799,7 @@ dependencies = [
  "warble-crypto",
  "webpki-roots",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

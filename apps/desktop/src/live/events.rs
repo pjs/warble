@@ -279,6 +279,14 @@ impl Live {
                     self.gone_from_call(a);
                 }
             }
+            Event::CallGone(who) => {
+                // It was shown as soon as it was taken.
+                let who = self.ids.person(&who);
+                if self.said.in_call.is_none() && a.call.as_ref().is_some_and(|c| c.with == who) {
+                    self.play(Sound::Leave);
+                    self.gone_from_call(a);
+                }
+            }
             Event::InCallOn(d) => {
                 let id = d.hex();
                 let text = match a.devices.iter().find(|x| *x.id == *id) {

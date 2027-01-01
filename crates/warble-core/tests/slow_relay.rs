@@ -33,6 +33,20 @@ impl Ear {
         let what = format!("{} of {want} from {from}, silent for {silent:.0?}, {late:.0?} late", all.len());
         (what, all.len() >= want * 9 / 10 && silent <= gap && late < Duration::from_millis(400))
     }
+
+    /// How long it took after that until someone was heard.
+    fn first(&self, from: usize, then: Instant) -> Option<Duration> {
+        self.heard.lock().unwrap()[from].iter().find(|(at, _)| *at > then).map(|(at, _)| *at - then)
+    }
+
+    /// How often something came twice.
+    fn twice(&self, from: usize) -> usize {
+        let heard = self.heard.lock().unwrap();
+        // When it was said, to the hundredth of a second, as that is how it was sent.
+        let said = |(at, late): &(Instant, Duration)| ((*at - self.begun - *late).as_millis() + 1) / 10;
+        let all: std::collections::HashSet<u128> = heard[from].iter().map(said).collect();
+        heard[from].len() - all.len()
+    }
 }
 
 impl Sink for Ear {
@@ -114,11 +128,21 @@ fn a_call_through_a_slow_relay() {
         }
     };
     let there = |p: &Pc| p.rooms[&room].voice.iter().flat_map(|(_, t)| t).count();
+    // How long it takes until everyone hears someone who comes, and until they hear everyone.
+    let slowest = |about: &str, who: &[usize], then: Instant| {
+        let pairs = |i: usize| who.iter().flat_map(move |j| [(i, *j), (*j, i)]).filter(|(a, b)| a != b);
+        let all = (0..ALL).flat_map(pairs).map(|(i, j)| (ears[i].first(j, then), i, j));
+        let last = all.map(|(t, i, j)| (t.unwrap_or(Duration::MAX), i, j)).max().unwrap();
+        println!("{about}: after {:.1?} everyone hears everyone. The last was {} from {}", last.0, last.1, last.2);
+        last.0
+    };
+    let then = Instant::now();
     all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    talk(&all, begun, Duration::from_secs(25));
+    let together = slowest("all at once", &[0, 1, 2, 3, 4], then);
     for p in &mut all {
         p.within(60, "they are in voice", |p| there(p) == ALL);
     }
-    talk(&all, begun, Duration::from_secs(25));
     check("all at once", ALL, Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), 400);
 
     let then = Instant::now();
@@ -129,8 +153,13 @@ fn a_call_through_a_slow_relay() {
     all[ALL - 1].send(Cmd::Voice { room, side: String::new() });
     talk(&all, begun, Duration::from_secs(20));
     check("one comes", ALL - 1, then, 500);
+    let alone = slowest("one comes", &[ALL - 1], then);
+    let twice: usize = ears.iter().flat_map(|e| (0..ALL).map(|j| e.twice(j))).sum();
+    println!("{twice} came twice");
     check("and is there", ALL, Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), 400);
     assert!(!bad);
+    assert!(alone < Duration::from_millis(1500) && together < Duration::from_millis(2500), "{alone:?} {together:?}");
+    assert_eq!(twice, 0);
     // Once nobody says anything, next to nothing is on the line. The copies of everyone's lists that the others keep go out
     // one after the other a minute after something changed, and that may fall into this very moment.
     std::thread::sleep(Duration::from_secs(1));
