@@ -70,6 +70,8 @@ type Trail = Vec<(u64, usize)>;
 pub struct Ui<S> {
     pub tree: Tree<S>,
     kept: Kept,
+    /// The [`Text::edition`] that it was laid out with.
+    edition: u32,
     /// The size of the window that everything was laid out for. Nothing if there is a new screen since.
     laid: Option<(f32, f32)>,
     pub text: Rc<RefCell<Text>>,
@@ -131,6 +133,7 @@ impl<S> Ui<S> {
         Self {
             tree: Tree::new(sheet),
             kept: Kept::default(),
+            edition: 0,
             laid: None,
             text,
             size: (0.0, 0.0),
@@ -321,7 +324,7 @@ impl<S> Ui<S> {
     }
 
     /// Forgets what is known from the last frame, so that the next one styles and lays out everything anew. Nothing may
-    /// look different for it, which is what tests use it for.
+    /// look different for it, unless there are other fonts now.
     pub fn forget(&mut self) {
         (self.laid, self.dirty, self.kept) = (None, true, Kept::default());
     }
@@ -341,6 +344,10 @@ impl<S> Ui<S> {
     }
 
     fn shape(&mut self, now: f64) {
+        let edition = self.text.borrow().edition;
+        if std::mem::replace(&mut self.edition, edition) != edition {
+            self.forget();
+        }
         let changed = self.flags();
         let mut all = changed.is_none() || self.laid != Some(self.size);
         let changed = changed.unwrap_or_default();

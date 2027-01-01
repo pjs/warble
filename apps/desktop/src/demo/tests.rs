@@ -26,6 +26,28 @@ fn menus_open() {
     }
 }
 
+/// Words that Warble's own fonts can't show are laid out again as soon as the system's fonts are there.
+#[test]
+fn new_fonts_count_at_once() {
+    use warble_ui::text::{Fonts, Text};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let cur = s.app.cur.clone();
+    s.app.chats.get_mut(&cur).unwrap().msgs.last_mut().unwrap().text = "漢字 hello".into();
+    let text = s.stage.ui.text.clone();
+    *text.borrow_mut() = Text::new(false);
+    let show = |s: &mut super::Screen| {
+        s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+        s.stage.ui.frame(s.stage.now);
+        let mut all = s.stage.ui.tree.nodes.iter().flat_map(|n| &n.paras);
+        all.find(|p| p.runs.iter().any(|r| r.text.contains('漢'))).unwrap().lines.clone()
+    };
+    let before = show(&mut s);
+    assert!(text.borrow().lacks());
+    assert!(Rc::ptr_eq(&before, &show(&mut s)));
+    text.borrow_mut().take(Fonts::find(true));
+    assert!(!Rc::ptr_eq(&before, &show(&mut s)), "the lines from the old fonts are still there");
+}
+
 /// Only what changed is styled and laid out again. Whatever happens, it has to look as if all of it was. With `ALL=1`, this
 /// goes through every state there is.
 #[test]
