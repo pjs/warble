@@ -2245,3 +2245,40 @@ fn nothing_moves_with_reduced_motion() {
     }
     assert!(moving.is_empty(), "{moving:?}");
 }
+
+/// The ring around what has the keyboard can be seen on all four sides, also at the edge of a list or of the window.
+#[test]
+fn the_focus_ring_is_whole() {
+    // A computer without any way to draw has nothing to show.
+    let Ok(mut gpu) = warble_ui::stage::gpu() else { return };
+    let size = (1000.0, 700.0);
+    for (board, what) in
+        [("main", "[aria-label=Close]"), ("main", ".sb-list >> .vp"), ("two", "[aria-label=Focus Bob]")]
+    {
+        let mut s = screen(board, size, false).unwrap();
+        s.app.prefs.calm = true;
+        let i = s.stage.find(what).unwrap();
+        let (id, r) = (s.stage.ui.tree.nodes[i].id, s.stage.ui.tree.nodes[i].rect);
+        (s.stage.ui.focus, s.stage.ui.ring) = (Some(id), true);
+        s.show();
+        let picture = s.stage.picture(&mut gpu, 1.0, warble_ui::Color::WHITE);
+        let blue = |x: f32, y: f32| {
+            let (x, y) = (x.round() as i32, y.round() as i32);
+            let inside = x >= 0 && y >= 0 && x < size.0 as i32 && y < size.1 as i32;
+            inside && {
+                let p = picture.get_pixel(x as u32, y as u32).0;
+                i32::from(p[2]) - i32::from(p[0]) > 90
+            }
+        };
+        let c = r.center();
+        for (side, x, y, dx, dy) in [
+            ("left", r.x, c.y, 1.0, 0.0),
+            ("right", r.right(), c.y, 1.0, 0.0),
+            ("top", c.x, r.y, 0.0, 1.0),
+            ("bottom", c.x, r.bottom(), 0.0, 1.0),
+        ] {
+            let seen = (-3..=3).any(|n| blue(x + dx * n as f32, y + dy * n as f32));
+            assert!(seen, "{what} in {board} has no ring on the {side}");
+        }
+    }
+}

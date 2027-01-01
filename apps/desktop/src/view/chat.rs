@@ -1149,7 +1149,10 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             span("f1")
                 .kids(words)
                 // Spaces, unlike a margin, stay behind when the link goes to the next line.
-                .kid(more.is_some().then(|| span("").attr("aria-hidden", "true").kid("\u{a0}\u{a0}")))
+                .kid(
+                    more.is_some()
+                        .then(|| span("").attr("aria-hidden", "true").css("letter-spacing:2.5px").kid("\u{a0}")),
+                )
                 .kid(" ")
                 .kid(more)
                 .kid(span("xs t3 tm").kid(a.said(m.at))),
