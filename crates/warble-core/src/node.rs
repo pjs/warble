@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 use warble_crypto::hybrid::Key;
-use warble_crypto::{Hash, pack, unpack};
+use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
@@ -180,6 +180,8 @@ pub struct Known {
     pub dial: bool,
     /// They are this person, or in a chat or a small room with them.
     pub close: bool,
+    /// When they were last here.
+    pub seen: i64,
     /// They are blocked, and share no room with this person. They don't get a link, so to them it looks as if this person
     /// were never online.
     pub shut: bool,
@@ -844,7 +846,7 @@ impl Node {
                 self.dirty.chats.insert(*id);
             }
             room::Event::Signal { from, bytes, signed } => {
-                if let Ok(s) = unpack::<Signal>(&bytes) {
+                if let Ok(s) = unpack_open::<Signal>(&bytes) {
                     self.on_signal(id, from, s, signed)?;
                 }
             }
@@ -909,8 +911,10 @@ impl Node {
                 self.on_way();
             }
             E::Message(d, b) => {
-                if let Ok(w) = unpack::<Wire>(&b) {
-                    self.on_wire(&d, w)?;
+                match unpack_open::<Wire>(&b) {
+                    Ok(w) => self.on_wire(&d, w)?,
+                    // A newer version says more than this one knows.
+                    Err(_) => debug!("something came that this version doesn't know"),
                 }
             }
             E::Asked(d, what, r) => self.on_asked(&d, &what, r),
@@ -1038,7 +1042,7 @@ impl Node {
         let mut all: HashMap<Hash, Known> = HashMap::new();
         let me = self.me.id;
         let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool, close: bool| {
-            let new = || Known { person, card: card.clone(), dial: false, close: person == me, shut: false };
+            let new = || Known { person, card: card.clone(), dial: false, close: person == me, seen: 0, shut: false };
             let k = all.entry(*d).or_insert_with(new);
             k.dial |= dial;
             k.close |= close;
@@ -1080,12 +1084,17 @@ impl Node {
         for k in all.values_mut().filter(|k| !k.dial) {
             k.shut = self.is_blocked(&k.person);
         }
+        for (d, k) in all.iter_mut().filter(|(_, k)| !k.close) {
+            // Only what it was at first counts, because later their turn has come.
+            k.seen = self.known.get(d).map_or_else(|| self.last_seen(&k.person), |k| k.seen);
+        }
         let peers = all.iter().filter(|(_, k)| !k.shut).map(|(d, k)| Peer {
             device: *d,
             key: k.card.key.clone(),
             address: k.card.address,
             dial: k.dial,
             close: k.close,
+            seen: k.seen,
             ties: self.ties(d, &k.card),
         });
         self.net.set_peers(peers.collect());

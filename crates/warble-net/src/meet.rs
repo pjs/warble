@@ -31,7 +31,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::debug;
-use warble_crypto::{derive, pack, random, seal, unpack};
+use warble_crypto::{derive, pack, random, seal, unpack_open};
 
 use crate::names::{Names, Pair, put};
 use crate::{DOOR, Lead};
@@ -103,7 +103,7 @@ impl Place {
         let plain = seal::open(&Pair::new(door, once)?.with(&self.word).note(), ABOUT, inner).ok()?;
         let (visitor, rest) = plain.split_first_chunk::<32>()?;
         let (n, rest) = rest.split_first()?;
-        let mut at: Vec<SocketAddr> = unpack(rest.get(..usize::from(*n))?).ok()?;
+        let mut at: Vec<SocketAddr> = unpack_open(rest.get(..usize::from(*n))?).ok()?;
         at.retain(is_good);
         at.truncate(MOST);
         Some((*visitor, at)).filter(|(_, at)| !at.is_empty())

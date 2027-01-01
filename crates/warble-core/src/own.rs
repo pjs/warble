@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::{Key, Seed, Use};
-use warble_crypto::{Hash, pack, unpack};
+use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::Former;
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
@@ -40,8 +40,10 @@ pub struct Before {
 pub struct Keeps(BTreeMap<String, (Moment, Option<Vec<u8>>)>);
 
 impl Keeps {
+    /// Another device of this person can have a newer version and note more than this one knows. That is lost once this
+    /// one writes the same note, so what matters to newer versions needs a name of its own.
     pub fn get<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
-        unpack(self.0.get(name)?.1.as_ref()?).ok()
+        unpack_open(self.0.get(name)?.1.as_ref()?).ok()
     }
 
     pub fn has(&self, name: &str) -> bool {
