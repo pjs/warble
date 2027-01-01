@@ -256,3 +256,45 @@ fn a_crash_at_any_moment() {
     assert!(next >= 12);
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// A disk that fails for a moment, such as one on the network, is not to keep Warble from saving until it is restarted.
+#[test]
+fn a_read_that_failed_once_is_over_when_opened_anew() {
+    let dir = std::env::temp_dir().join(format!("warble-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.db");
+    let s = Store::open(&path, &[7; 32]).unwrap();
+    for n in 0..200 {
+        s.set(&format!("name {n}"), &vec![n as u8; 2000]).unwrap();
+    }
+    s.shrink().unwrap();
+    drop(s);
+    let good = std::fs::read(&path).unwrap();
+    let mut s = Store::open(&path, &[7; 32]).unwrap();
+    // Everything after the first pages can't be read, and then it can again.
+    let bad: Vec<u8> = good.iter().enumerate().map(|(i, b)| if i < good.len() / 2 { *b } else { !b }).collect();
+    write_over(&path, &bad);
+    assert!((0..200).any(|n| s.get::<Vec<u8>>(&format!("name {n}")).is_err()));
+    write_over(&path, &good);
+    assert!(s.set("new", &1).is_err(), "if this works by itself now, nothing has to be opened anew");
+    s.reopen().unwrap();
+    s.set("new", &1).unwrap();
+    for n in 0..200 {
+        assert_eq!(s.get(&format!("name {n}")).unwrap(), Some(vec![n as u8; 2000]));
+    }
+    // One that is gone isn't made anew, because an empty one would take its place.
+    drop(s);
+    let mut s = Store::open(&dir.join("b.db"), &[7; 32]).unwrap();
+    if std::fs::remove_file(dir.join("b.db")).is_ok() {
+        assert!(s.reopen().is_err());
+        assert!(!dir.join("b.db").exists());
+    }
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Changes what is in a file while something has it open.
+fn write_over(path: &std::path::Path, b: &[u8]) {
+    use std::io::Write;
+    std::fs::File::options().write(true).open(path).unwrap().write_all(b).unwrap();
+}

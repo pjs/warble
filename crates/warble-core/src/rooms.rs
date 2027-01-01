@@ -284,7 +284,8 @@ impl Node {
                     let what = What::Command { bot, name, values: names.into_iter().zip(values).collect() };
                     let h = n.say(&room, &what)?;
                     let files: Vec<FileRef> = files::files_in(&what).into_iter().cloned().collect();
-                    n.sent_with(&room, &h, &files)
+                    n.sent_with(&room, &h, &files);
+                    Ok(())
                 })?;
             }
 

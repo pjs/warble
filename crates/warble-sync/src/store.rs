@@ -5,7 +5,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::Signature;
 use warble_crypto::mls::State;
 use warble_crypto::{Hash, pack, unpack};
+use zeroize::Zeroizing;
 
 use crate::log::{Item, Link, Moment, What, read_body};
 use crate::members::{Last, SignedChange};
@@ -204,6 +205,8 @@ pub struct Stored {
 
 pub struct Store {
     db: Connection,
+    /// Where it is and what opens it, for opening it anew. One that lives in memory has neither.
+    from: Option<(PathBuf, Zeroizing<[u8; 32]>)>,
     /// When the keys of a room changed last, while the old ones can still be on the disk.
     keys: Cell<Option<Instant>>,
 }
@@ -236,7 +239,24 @@ impl Store {
         // If the program ended in the middle of something, a part is still in another file.
         let wal = path.with_file_name(format!("{}-wal", path.file_name().unwrap_or_default().display()));
         let open = std::fs::metadata(wal).is_ok_and(|m| m.len() > 0);
-        Self::ready(Connection::open(path)?, key, open)
+        let mut s = Self::ready(Connection::open(path)?, key, open)?;
+        s.from = Some((path.to_owned(), Zeroizing::new(*key)));
+        Ok(s)
+    }
+
+    /// Opens the same database anew. After a read from the disk has failed once, SQLCipher refuses everything from then
+    /// on, even when the disk works again.
+    pub fn reopen(&mut self) -> Result<()> {
+        if let Some((path, key)) = &self.from {
+            // Without it, an empty one would be made and take its place.
+            if std::fs::metadata(path).map_or(0, |m| m.len()) == 0 {
+                return Err(StoreError::Damaged);
+            }
+            let new = Self::open(path, key)?;
+            new.keys.set(self.keys.get());
+            *self = new;
+        }
+        Ok(())
     }
 
     /// One that lives in memory only, for tests.
@@ -279,7 +299,7 @@ impl Store {
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
-        let s = Self { db, keys: Cell::new(None) };
+        let s = Self { db, from: None, keys: Cell::new(None) };
         s.make_plain()?;
         Ok(s)
     }

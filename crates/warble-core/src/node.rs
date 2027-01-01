@@ -709,6 +709,12 @@ impl Node {
         const TRY: &str = "try to save";
         let some = vec![0_u8; 64 * 1024];
         let file = crate::files::folder(&self.dir).join("try.part");
+        // The database may have given up for good although the disk works again.
+        if self.store.set(TRY, &some).is_err()
+            && let Err(e) = self.store.reopen()
+        {
+            debug!("the database doesn't open again yet: {e}");
+        }
         let there = self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
         let _ = (self.store.unset(TRY), std::fs::remove_file(&file));
         if there {

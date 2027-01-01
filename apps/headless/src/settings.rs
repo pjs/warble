@@ -103,7 +103,8 @@ pub fn hide(path: &Path, mode: u32) {
     let _ = (path, mode);
 }
 
-/// The key of the database. There is nobody here to unlock a password store, so it lies next to it.
+/// The key of the database. There is nobody here to unlock a password store, so it lies next to it. It only gets its name
+/// once all of it is there. On a full disk, half a key would keep Warble from ever starting.
 pub fn key(data: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
     let path = data.join("key");
     match std::fs::read_to_string(&path).map(Zeroizing::new) {
@@ -114,21 +115,33 @@ pub fn key(data: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let key = Zeroizing::new(warble_crypto::random::<32>());
-            let mut f = std::fs::File::create_new(&path)?;
-            hide(&path, 0o600);
-            f.write_all(data_encoding::HEXLOWER.encode(&key[..]).as_bytes())?;
-            f.sync_all()?;
+            let half = data.join("key.new");
+            let write = || {
+                let _ = std::fs::remove_file(&half);
+                let mut f = std::fs::File::create_new(&half)?;
+                hide(&half, 0o600);
+                f.write_all(data_encoding::HEXLOWER.encode(&key[..]).as_bytes())?;
+                f.sync_all()?;
+                drop(f);
+                std::fs::rename(&half, &path)
+            };
+            write().inspect_err(|_| {
+                let _ = std::fs::remove_file(&half);
+            })?;
             Ok(key)
         }
         Err(e) => Err(e),
     }
 }
 
-/// Holds the folder for as long as the file is open.
-pub fn lock(data: &Path) -> Option<std::fs::File> {
-    let f = std::fs::File::options().create(true).truncate(false).write(true).open(data.join("lock")).ok()?;
-    fs4::FileExt::try_lock(&f).ok()?;
-    Some(f)
+/// Holds the folder for as long as the file is open. Gives nothing if another one does.
+pub fn lock(data: &Path) -> io::Result<Option<std::fs::File>> {
+    let f = std::fs::File::options().create(true).truncate(false).write(true).open(data.join("lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -143,8 +156,9 @@ mod tests {
         assert_eq!(k, key(&dir).unwrap());
         std::fs::write(dir.join("key"), "abc").unwrap();
         assert!(key(&dir).is_err());
-        let first = lock(&dir);
-        assert!(first.is_some() && lock(&dir).is_none());
+        let first = lock(&dir).unwrap();
+        assert!(first.is_some() && lock(&dir).unwrap().is_none());
+        assert!(lock(&dir.join("gone")).is_err());
         std::fs::write(dir.join("warble.toml"), "code = \"x\"\nbot = \"dice\"\n").unwrap();
         let (f, wrong) = read(&dir.join("warble.toml"));
         assert_eq!((f.bot.as_deref(), wrong.len()), (Some("dice"), 0));

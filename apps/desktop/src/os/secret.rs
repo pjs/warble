@@ -34,12 +34,13 @@ pub fn key(dir: &Path) -> Result<Zeroizing<[u8; 32]>, Fail> {
         Err(e) => return Err(e),
     };
     match entry.get_secret() {
-        Ok(k) => {
+        Ok(k) if k.len() == 32 || old => {
             let k = Zeroizing::new(k);
             k.as_slice().try_into().map(Zeroizing::new).map_err(|_| Fail::Lost)
         }
         Err(keyring::Error::NoEntry) if old => Err(Fail::Lost),
-        Err(keyring::Error::NoEntry) => {
+        // One that is broken is of no use either, as long as nothing was locked with it.
+        Ok(_) | Err(keyring::Error::NoEntry) => {
             let k: Zeroizing<[u8; 32]> = Zeroizing::new(warble_crypto::random());
             match entry.set_secret(&*k) {
                 Ok(()) => Ok(k),
@@ -63,25 +64,38 @@ fn from_file(dir: &Path, old: bool) -> Result<Zeroizing<[u8; 32]>, Fail> {
     match std::fs::read(&p) {
         Ok(k) => {
             let k = Zeroizing::new(k);
-            return k.as_slice().try_into().map(Zeroizing::new).map_err(|_| Fail::Lost);
+            match k.as_slice().try_into() {
+                Ok(k) => return Ok(Zeroizing::new(k)),
+                Err(_) if old => return Err(Fail::Lost),
+                // Nothing was locked with it yet, so a new one does no harm.
+                Err(_) => log::warn!("the file with the key is broken, so it is made anew"),
+            }
         }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Fail::Shut(e.to_string())),
         Err(_) if old => return Err(Fail::Lost),
         Err(_) => {}
     }
     let k: Zeroizing<[u8; 32]> = Zeroizing::new(warble_crypto::random());
+    // It only gets its name once all of it is there. On a full disk, half a key would keep Warble from ever starting.
+    let half = dir.join(format!("{FILE}.new"));
     let write = || {
         use std::io::Write;
         std::fs::create_dir_all(dir)?;
+        let _ = std::fs::remove_file(&half);
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let mut f = o.open(&p)?;
+        let mut f = o.open(&half)?;
         f.write_all(&*k)?;
-        f.sync_all()
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&half, &p)
     };
-    write().map_err(|e| Fail::Shut(e.to_string()))?;
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&half);
+        Fail::Shut(e.to_string())
+    })?;
     Ok(k)
 }
 
@@ -101,6 +115,12 @@ mod tests {
         }
         std::fs::remove_file(dir.join(FILE)).unwrap();
         assert!(matches!(from_file(&dir, true), Err(Fail::Lost)));
+        // Half a key opens nothing. It only gives way to a new one while there is nothing that it was for.
+        std::fs::write(dir.join(FILE), &a[..7]).unwrap();
+        assert!(matches!(from_file(&dir, true), Err(Fail::Lost)));
+        let b = from_file(&dir, false).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(from_file(&dir, true).unwrap(), b);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

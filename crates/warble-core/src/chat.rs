@@ -202,7 +202,7 @@ impl Node {
     pub fn send_message(&mut self, room: &Hash, text: String, re: Option<Hash>, files: Vec<FileRef>) -> Res<Hash> {
         let what = What::Say { text: text.clone(), re, files: files.clone(), preview: None, ask: None };
         let h = self.say(room, &what)?;
-        self.sent_with(room, &h, &files)?;
+        self.sent_with(room, &h, &files);
         self.come_back(room);
         self.tell(Event::Sent { chat: self.chat_of(room), msg: h, text });
         Ok(h)
@@ -266,7 +266,8 @@ impl Node {
             self.whisper(room, &answer, &[bot])?
         };
         let files: Vec<FileRef> = files::files_in(&answer).into_iter().cloned().collect();
-        self.sent_with(room, &h, &files)
+        self.sent_with(room, &h, &files);
+        Ok(())
     }
 
     // ---- things only some may read ----

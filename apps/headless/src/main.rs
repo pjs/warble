@@ -81,9 +81,16 @@ fn start() -> i32 {
     }
     settings::hide(&s.data, 0o700);
     // Two copies would get in each other's way.
-    let Some(_lock) = settings::lock(&s.data) else {
-        say(&format!("Warble is running already with the data in {}", s.data.display()));
-        return 1;
+    let _lock = match settings::lock(&s.data) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            say(&format!("Warble is running already with the data in {}", s.data.display()));
+            return 1;
+        }
+        Err(e) => {
+            say(&format!("Warble can't use its data folder {}: {e}", s.data.display()));
+            return 1;
+        }
     };
     let key = match settings::key(&s.data) {
         Ok(k) => k,
@@ -115,13 +122,16 @@ fn start() -> i32 {
     };
     say(&format!("Warble {VERSION} on {}", s.name));
     let run = tokio::runtime::Builder::new_current_thread().enable_all().build();
-    match run {
+    let fine = match run {
         Ok(rt) => rt.block_on(watch(&core, events, &s)),
-        Err(e) => say(&format!("Warble can't start: {e}")),
-    }
+        Err(e) => {
+            say(&format!("Warble can't start: {e}"));
+            false
+        }
+    };
     core.close();
     // A question for a code may still wait for its answer.
-    std::process::exit(0)
+    std::process::exit(i32::from(!fine))
 }
 
 /// Waits until someone wants this to stop.
@@ -157,7 +167,9 @@ struct Watch {
     online: Option<bool>,
 }
 
-async fn watch(core: &Core, mut events: tokio::sync::mpsc::UnboundedReceiver<Event>, s: &Settings) {
+/// Goes on until someone wants it to stop. Gives whether that is why it ended, and not something that broke, so that
+/// whatever looks after this machine knows when to start it again.
+async fn watch(core: &Core, mut events: tokio::sync::mpsc::UnboundedReceiver<Event>, s: &Settings) -> bool {
     // The machine is there to be reached, so it opens a port if the router lets it.
     core.send(Cmd::OpenPort(true));
     let mut w = Watch {
@@ -175,7 +187,7 @@ async fn watch(core: &Core, mut events: tokio::sync::mpsc::UnboundedReceiver<Eve
         tokio::select! {
             () = &mut stop => {
                 say("Stopping");
-                return;
+                return true;
             }
             l = lines.next_line(), if wants => match l {
                 Ok(Some(l)) if l.trim().is_empty() => {}
@@ -191,7 +203,10 @@ async fn watch(core: &Core, mut events: tokio::sync::mpsc::UnboundedReceiver<Eve
             },
             e = events.recv() => match e {
                 Some(e) => wants |= w.hear(core, e, &s.data),
-                None => return,
+                None => {
+                    say("Warble has stopped, because something in it broke");
+                    return false;
+                }
             },
         }
     }
@@ -238,6 +253,18 @@ impl Watch {
                     say(&format!("No longer in the room {}", self.rooms.remove(i).1));
                 }
             }
+            Event::CantStart => say(&format!(
+                "Warble can't start. Nothing was deleted. Check that there is free space and that it may write to {}.",
+                data.display()
+            )),
+            Event::CantOpen(n) => {
+                say(&format!("{n} of its rooms can't be opened. They are damaged or from another version."))
+            }
+            Event::CantSave(true) => say(&format!(
+                "Nothing can be saved in {}, so new messages don't come. Check that there is free space and that Warble may write there.",
+                data.display()
+            )),
+            Event::CantSave(false) => say("Things can be saved again"),
             Event::Online(on) if self.online != Some(on) => {
                 if !on {
                     say("There is no network here. Warble goes on trying.");

@@ -665,7 +665,7 @@ impl Node {
                 ask: Some(Box::new(ask.clone())),
             };
             let h = if ask.only.is_empty() { me.say(&room, &what)? } else { me.whisper(&room, &what, &ask.only)? };
-            me.sent_with(&room, &h, &picture.into_iter().collect::<Vec<_>>())?;
+            me.sent_with(&room, &h, &picture.into_iter().collect::<Vec<_>>());
             me.store.set(&format!("asked {}", h.hex()), &(room, ask))?;
             Ok(h)
         };

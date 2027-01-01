@@ -87,6 +87,8 @@ pub struct Files {
     saves: HashMap<FileId, Vec<PathBuf>>,
     /// Files of this person that nobody else has yet, since when.
     unsent: HashMap<FileId, i64>,
+    /// Files that went out with a message while nothing could be saved: the room, the message, and what came with it.
+    unnoted: Vec<(Hash, Hash, Vec<FileRef>)>,
     /// How much of someone's files loaded by itself today.
     today: (i64, HashMap<Hash, u64>),
     most: Option<u64>,
@@ -388,6 +390,7 @@ impl Files {
             without: HashMap::new(),
             saves: HashMap::new(),
             unsent: unsent.into_iter().filter_map(|(n, t)| Some((id(&n)?, t))).collect(),
+            unnoted: vec![],
             today: store.get("today")?.unwrap_or_default(),
             most: store.get("space")?.unwrap_or_default(),
             daily: store.get("daily")?.unwrap_or(DAILY),
@@ -926,30 +929,53 @@ impl Node {
         Ok(())
     }
 
-    /// Notes which chat files of this person went to.
-    pub fn sent_with(&mut self, room: &Hash, message: &Hash, files: &[FileRef]) -> Res {
-        let Some(n) = self.places.get(room).map(|p| p.room.n) else { return Ok(()) };
+    /// Notes which chat files of this person went to. The message is on its way by now, so if this fails, nobody is told
+    /// that it wasn't sent, or they would send it twice. It is noted once things can be saved again.
+    pub fn sent_with(&mut self, room: &Hash, message: &Hash, files: &[FileRef]) {
         if files.is_empty() {
-            return Ok(());
+            return;
         }
-        for f in files {
-            self.store.drop_file(&f.id)?;
-            self.store.save_file(f, &self.me.id, n, self.now)?;
-            self.store.set_file_here(&f.id, true, self.now)?;
-            if f.size <= SMALL {
-                self.files.unsent.insert(f.id, self.now);
-                self.store.set(&unsent_name(&f.id), &self.now)?;
+        if let Err(e) = self.note_sent(room, message, files) {
+            tracing::warn!("where a file was sent to can't be noted yet: {e}");
+            self.files.unnoted.push((*room, *message, files.to_vec()));
+            self.not_saved();
+        }
+    }
+
+    fn note_sent(&mut self, room: &Hash, message: &Hash, files: &[FileRef]) -> Res {
+        let Some(n) = self.places.get(room).map(|p| p.room.n) else { return Ok(()) };
+        // All of it or nothing, because others can only get a file from here that is noted.
+        self.store.together(|| {
+            for f in files {
+                self.store.drop_file(&f.id)?;
+                self.store.save_file(f, &self.me.id, n, self.now)?;
+                self.store.set_file_here(&f.id, true, self.now)?;
+                if f.size <= SMALL {
+                    self.store.set(&unsent_name(&f.id), &self.now)?;
+                }
             }
-        }
-        let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
-        self.store.set(&brought_name(n, message), &ids)?;
+            let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
+            self.store.set(&brought_name(n, message), &ids)?;
+            Ok::<_, Fail>(())
+        })?;
+        self.files.unsent.extend(files.iter().filter(|f| f.size <= SMALL).map(|f| (f.id, self.now)));
         self.dirty.files = true;
         Ok(())
+    }
+
+    /// Notes what couldn't be noted before.
+    fn note_unnoted(&mut self) {
+        for (room, message, files) in std::mem::take(&mut self.files.unnoted) {
+            self.sent_with(&room, &message, &files);
+        }
     }
 
     // ---- space ----
 
     pub fn files_tick(&mut self) -> Res {
+        if self.cant_save.is_none() {
+            self.note_unnoted();
+        }
         if !self.files.wants.is_empty() {
             self.look_for_files(None);
         }
