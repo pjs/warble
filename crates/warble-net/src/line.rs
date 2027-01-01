@@ -23,6 +23,8 @@ const LEAST: u64 = 4 * 1200;
 const FRESH: Duration = Duration::from_secs(60);
 /// When it is someone else who fills the line, slowing down doesn't help. Then it isn't tried again for this long.
 const VAIN: Duration = Duration::from_secs(10);
+/// After this long with the least there is, it tries whether more makes things any later.
+const LONG: Duration = Duration::from_secs(20);
 
 /// Makes a [`Line`] for every way to another device.
 #[derive(Debug, Default)]
@@ -41,6 +43,8 @@ impl ControllerFactory for Short {
             turn: now,
             tried: None,
             rest: now,
+            low: None,
+            more: None,
         })
     }
 }
@@ -59,10 +63,15 @@ struct Line {
     /// The shortest time that an answer took at all, in this stretch of time and in the one before.
     short: [Option<Duration>; 2],
     turn: Instant,
-    /// How many bytes were on their way, and how long something waited, when it began to go down.
+    /// How many bytes were on their way when it began to go down, and how long something waited at most since then. What
+    /// was sent before still adds to that for a while.
     tried: Option<(u64, Duration)>,
     /// It doesn't go down before this.
     rest: Instant,
+    /// Since when it has been at the least there is.
+    low: Option<Instant>,
+    /// How long something waited before it tried with twice as much, and how many rounds of that are over.
+    more: Option<(Duration, u8)>,
 }
 
 impl Line {
@@ -85,9 +94,10 @@ impl Line {
         let best = self.short.iter().flatten().min().copied().unwrap_or(least);
         let waits = least.saturating_sub(best);
         if waits <= QUEUE {
-            self.tried = None;
+            (self.tried, self.low, self.more) = (None, None, None);
             if all_used {
-                self.most = self.most.map(|m| m + m / 8 + 1200).filter(|m| *m < self.usual.window());
+                // The usual way may be about to double what is on its way, again and again, so this goes on to hold it.
+                self.most = self.most.map(|m| (m + m / 8 + 1200).min(self.usual.window()));
             }
             return;
         }
@@ -95,7 +105,29 @@ impl Line {
             return;
         }
         let had = self.window();
-        let (at_first, waited) = *self.tried.get_or_insert((had, waits));
+        match self.more {
+            // What was sent first didn't have to wait behind the rest yet, and the round after that still has some of it.
+            Some((w, n)) if n < 2 => {
+                self.more = Some((w, n + 1));
+                return;
+            }
+            // Twice as much changes nothing, so it is someone else who fills the line.
+            Some((w, _)) if waits < w * 3 / 2 => {
+                (self.most, self.tried, self.low, self.more, self.rest) = (None, None, None, None, now + VAIN);
+                return;
+            }
+            Some(_) => (self.low, self.more) = (None, None),
+            None if had > LEAST => self.low = None,
+            None => {
+                let low = *self.low.get_or_insert(now);
+                if all_used && now.saturating_duration_since(low) > LONG {
+                    (self.most, self.more, self.cut) = (Some(2 * LEAST), Some((waits, 0)), now);
+                    return;
+                }
+            }
+        }
+        let (at_first, waited) = self.tried.map_or((had, waits), |(h, w)| (h, w.max(waits)));
+        self.tried = Some((at_first, waited));
         if had <= at_first / 4 && waits > waited * 2 / 3 {
             (self.most, self.tried, self.rest) = (None, None, now + VAIN);
             return;
@@ -169,5 +201,75 @@ impl Controller for Line {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A line that had 48,000 bytes on their way at most. The first answers took 10 ms, and then each round took so long.
+    fn after(rounds: &[u32]) -> (Line, Instant) {
+        let mut now = Instant::now();
+        let mut usual = CubicConfig::default();
+        usual.initial_window(48_000);
+        let mut l = Line {
+            usual: Arc::new(usual).build(now, 1200),
+            most: None,
+            cut: now,
+            round: now,
+            least: None,
+            short: [None; 2],
+            turn: now,
+            tried: None,
+            rest: now,
+            low: None,
+            more: None,
+        };
+        for took in [10, 10].iter().chain(rounds) {
+            now += MS * *took;
+            l.answered(now, now - MS * *took, true);
+        }
+        (l, now)
+    }
+
+    #[test]
+    fn what_it_sent_before_still_adds_to_the_wait() {
+        // At first everything gets even later. Then it helps to go down, though not at once.
+        let (l, now) = after(&[330, 1000, 500, 450, 400, 400]);
+        assert!(l.rest < now && l.window() < 12_000, "{l:?}");
+    }
+
+    /// A single long wait at the beginning must not hold it down for good.
+    #[test]
+    fn someone_else_fills_the_line_after_a_peak() {
+        let mut rounds = vec![2000];
+        rounds.extend([330; 80]);
+        let (l, now) = after(&rounds);
+        assert!(l.rest > now && l.window() == 48_000, "{l:?}");
+    }
+
+    #[test]
+    fn someone_else_fills_the_line() {
+        let (l, now) = after(&[400; 7]);
+        assert!(l.rest > now && l.window() == 48_000, "{l:?}");
+    }
+
+    #[test]
+    fn it_goes_up_slowly_after_that() {
+        let (mut l, mut now) = after(&[400, 400]);
+        let low = l.window();
+        assert!(low < 24_000);
+        let mut before = low;
+        for _ in 0..40 {
+            now += MS * 10;
+            l.answered(now, now - MS * 10, true);
+            assert!(l.window() <= before + before / 8 + 1200);
+            before = l.window();
+        }
+        assert_eq!(before, 48_000);
+        assert!(l.most.is_some());
     }
 }

@@ -18,7 +18,7 @@ use warble_crypto::codes::LinkSecret;
 use warble_crypto::hybrid::{Signature, Single, Use, check_single};
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::pair::{self, Linking as Pairing, Side};
-use warble_crypto::{Hash, pack, random, seal, unpack};
+use warble_crypto::{Hash, pack, random, seal, unpack_open, unpack_start};
 use warble_net::{Door, Here, Lead, Net, Talk, Ties};
 use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
 use warble_sync::log::{Contact, Moment, Named, Profile, What};
@@ -149,12 +149,13 @@ struct Asks {
     not: Option<(i64, Signature)>,
     /// What they are called, for whoever decides about them.
     name: Option<Box<Signed<Named>>>,
-    /// The latest changes of the member list that they have from when they were here before. Those and everything before
-    /// them can stay out of the answer.
-    known: Vec<Hash>,
     /// By their device, over this very connection.
     proof: Signature,
 }
+
+/// Stands behind [`Asks`] if someone was here before: the latest changes of the member list that they have from then. Those
+/// and everything before them can stay out of the answer.
+type KnownChanges = Vec<Hash>;
 
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
@@ -257,26 +258,32 @@ pub async fn say<T: Serialize>(t: &mut Talk, x: &T) -> Res {
 }
 
 pub async fn hear<T: DeserializeOwned>(t: &mut Talk, most: usize, wait: Duration) -> Res<T> {
+    hear_start(t, most, wait).await.map(|(x, _)| x)
+}
+
+/// The same, together with what stands behind it.
+async fn hear_start<T: DeserializeOwned>(t: &mut Talk, most: usize, wait: Duration) -> Res<(T, Vec<u8>)> {
     let b = t.hear(most, wait).await?;
-    unpack(&b).map_err(|_| {
+    let (x, more) = unpack_start(&b).map_err(|_| {
         t.refuse();
         Fail::Version
-    })
+    })?;
+    Ok((x, more.to_vec()))
 }
 
 #[cfg(fuzzing)]
 pub(crate) fn junk(b: &[u8]) {
-    let _ = unpack::<Knock>(b);
-    let _ = unpack::<Greeting>(b);
-    let _ = unpack::<Asks>(b);
-    let _ = unpack::<Reply>(b);
-    let _ = unpack::<(Prove, String, String)>(b);
-    let _ = unpack::<Verdict>(b);
-    let _ = unpack::<Vec<Welcome>>(b);
-    let _ = unpack::<(Signed<DeviceCard>, Here)>(b);
-    let _ = unpack::<Bundle>(b);
-    let _ = unpack::<BotAsks>(b);
-    let _ = unpack::<BotGets>(b);
+    let _ = unpack_open::<Knock>(b);
+    let _ = unpack_open::<Greeting>(b);
+    let _ = unpack_open::<Asks>(b);
+    let _ = unpack_open::<Reply>(b);
+    let _ = unpack_open::<(Prove, String, String)>(b);
+    let _ = unpack_open::<Verdict>(b);
+    let _ = unpack_open::<Vec<Welcome>>(b);
+    let _ = unpack_open::<(Signed<DeviceCard>, Here)>(b);
+    let _ = unpack_open::<Bundle>(b);
+    let _ = unpack_open::<BotAsks>(b);
+    let _ = unpack_open::<BotGets>(b);
 }
 
 // ---- what a device remembers of its doors ----
@@ -1233,7 +1240,7 @@ impl Node {
     }
 
     /// Lets someone in, or puts them on the list of those who wait.
-    fn let_in(&mut self, id: &Hash, a: &Asks, first: bool) -> Res<Reply> {
+    fn let_in(&mut self, id: &Hash, a: &Asks, known: &[Hash], first: bool) -> Res<Reply> {
         let k: Keys = self.store.get(&format!("invite {}", id.hex()))?.ok_or("there is no such invite")?;
         let who = a.joining.person.id();
         let device = a.joining.device.what.id();
@@ -1266,7 +1273,7 @@ impl Node {
             // They may be gone again before they could say it in the room.
             self.name_at_door(&k.room, a, &device)?;
             self.net.found(&device, a.here.clone());
-            return Ok(Reply::In(self.welcome_back(&k.room, &a.known)));
+            return Ok(Reply::In(self.welcome_back(&k.room, known)));
         }
         if !list.waiting.contains_key(&who) {
             return Ok(Reply::No(State::Off));
@@ -1864,13 +1871,16 @@ async fn serve_invite(mut t: Talk, jobs: &Jobs, id: Hash, able: bool) -> Res {
         t.end().await;
         return Ok(());
     }
-    let asks: Arc<Asks> = Arc::new(hear(&mut t, SMALL, Duration::from_secs(60)).await?);
+    let (asks, more): (Asks, _) = hear_start(&mut t, SMALL, Duration::from_secs(60)).await?;
+    // Whoever comes for the first time says nothing of it, and neither does an older version.
+    let known: KnownChanges = unpack_open(&more).unwrap_or_default();
+    let asks = Arc::new((asks, known));
     // Everyone who was ever in the room has the cards of its members, and what they signed to come in.
-    pair::check(&asks.joining.device.what.key, &exporter, Side::Caller, &asks.proof)?;
+    pair::check(&asks.0.joining.device.what.key, &exporter, Side::Caller, &asks.0.proof)?;
     let mut first = true;
     loop {
         let a = asks.clone();
-        let mut r = jobs.ask(move |n| n.let_in(&id, &a, first)).await??;
+        let mut r = jobs.ask(move |n| n.let_in(&id, &a.0, &a.1, first)).await??;
         if able && let Reply::In(w) = r {
             r = parts::cut(w);
         }
@@ -1878,7 +1888,7 @@ async fn serve_invite(mut t: Talk, jobs: &Jobs, id: Hash, able: bool) -> Res {
             say(&mut t, &r).await?;
         }
         if matches!(r, Reply::Parts(_)) {
-            let device = asks.joining.device.what.id();
+            let device = asks.0.joining.device.what.id();
             let room = jobs.ask(move |n| n.room_of_invite(&id)).await??;
             return parts::give(t, jobs, room, device).await;
         }
@@ -1990,7 +2000,7 @@ async fn serve_code(mut t: Talk, jobs: &Jobs) -> Res {
     let b = jobs.ask(|n| n.bundle()).await??;
     t.say(&seal::seal(&key, b"warble link", &pack(&b))).await?;
     let c = t.hear(SMALL, TURN).await?;
-    let (card, here, name): (Signed<DeviceCard>, Here, String) = unpack(&seal::open(&key, b"warble card", &c)?)?;
+    let (card, here, name): (Signed<DeviceCard>, Here, String) = unpack_open(&seal::open(&key, b"warble card", &c)?)?;
     jobs.ask(move |n| n.device_came(card, here, &name)).await??;
     t.end().await;
     Ok(())
@@ -2033,10 +2043,10 @@ async fn go_in(
                 let g: Greeting = hear(&mut t, SMALL, TURN).await?;
                 Ok::<_, Fail>((t, g))
             };
-            let (t, g) = match greet(Knock::Able(id)).await {
+            let ((t, g), able) = match greet(Knock::Able(id)).await {
                 // They may only know the first way.
-                Err(Fail::Version) => greet(Knock::Invite(id)).await?,
-                r => r?,
+                Err(Fail::Version) => (greet(Knock::Invite(id)).await?, false),
+                r => (r?, true),
             };
             let Greeting::Room { state, key, proof } = g else { return Err(Fail::from("they don't know the invite")) };
             // Holding the link isn't enough to pose as the room.
@@ -2045,7 +2055,7 @@ async fn go_in(
             }
             check_single(&key, Use::Answer, &pack(&(t.exporter, state)), &proof)?;
             debug!("a door answered after {} ms", began.elapsed().as_millis());
-            Ok(Some((t, state)))
+            Ok(Some(((t, able), state)))
         });
     }
     let (mut good, mut state, mut fake, mut strange, mut until) = (None, None, false, false, None);
@@ -2092,7 +2102,7 @@ async fn go_in(
     if state == Some(State::Off) || state == Some(State::Expired) {
         return Ok(state.map(no));
     }
-    let Some(mut t) = good else {
+    let Some((mut t, able)) = good else {
         return match (fake, strange) {
             (true, _) => Ok(Some(Joining::Fake)),
             (_, true) => Err(Fail::Version),
@@ -2123,15 +2133,18 @@ async fn go_in(
                 let at = Moment { ms: made, tick: 0 };
                 Box::new(Signed::new(&n.me.key, Use::Name, Named { room, by: n.me.device, at, profile }))
             }),
-            known: n.known(&room),
             proof: pair::prove(&n.me.key, &exporter, Side::Caller),
         };
-        (asks, left)
+        (pack(&asks), n.known(&room), left)
     });
-    let (asks, left) = asks.await?;
-    let some = !asks.known.is_empty();
+    let (mut asks, has, left) = asks.await?;
+    // Versions that don't know the newer way in take nothing behind the message either. They send everything.
+    let some = able && !has.is_empty();
+    if some {
+        asks.extend(pack::<KnownChanges>(&has));
+    }
     debug!("asking to come in after {} ms", began.elapsed().as_millis());
-    say(&mut t, &asks).await?;
+    t.say(&asks).await?;
     let mut waits = known && !not;
     let mut wait = Duration::from_secs(30);
     loop {
@@ -2464,7 +2477,7 @@ async fn link_here(m: crate::Machine, outside: bool, words: String, out: mpsc::U
     if b.is_empty() {
         return Err(UNLIKE.into());
     }
-    let b: Bundle = unpack(&seal::open(&key, b"warble link", &b)?)?;
+    let b: Bundle = unpack_open(&seal::open(&key, b"warble link", &b)?)?;
     if b.secrets.key().public() != &b.person.identity {
         return Err("it doesn't check out".into());
     }
@@ -2487,7 +2500,7 @@ pub async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::
     let yes = secrets.key().sign(Use::Machine, &belonging(&owner, &a.person.id()));
     say(&mut t, &BotAsks { machine: m.name, person: a.person.clone(), card: a.card.clone(), yes }).await?;
     let g = t.hear(BIG, Duration::from_secs(1800)).await?;
-    let g: BotGets = unpack(&seal::open(&key, b"warble bot", &g)?)?;
+    let g: BotGets = unpack_open(&seal::open(&key, b"warble bot", &g)?)?;
     let sound = g.card.what.bot == a.person.id()
         && g.card.what.owner == owner
         && g.owner.id() == owner
@@ -2505,6 +2518,9 @@ pub async fn run_bot(m: crate::Machine, outside: bool, code: String, out: mpsc::
 fn asked_at(since: i64, left: i64, now: Option<i64>) -> i64 {
     since.max(left + 1).max(now.unwrap_or(i64::MIN))
 }
+
+#[cfg(test)]
+mod old;
 
 #[cfg(test)]
 mod tests {
@@ -2550,8 +2566,8 @@ mod tests {
             consent: who.key.sign(Use::Join, &what),
         };
         let proof = pair::prove(key, &t.exporter, Side::Caller);
-        let asks = Asks { joining: Box::new(joining), here: Here::default(), not: None, name: None, known, proof };
-        say(&mut t, &asks).await?;
+        let asks = Asks { joining: Box::new(joining), here: Here::default(), not: None, name: None, proof };
+        t.say(&[pack(&asks), pack(&known)].concat()).await?;
         hear(&mut t, BIG, TURN).await
     }
 

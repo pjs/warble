@@ -341,6 +341,11 @@ impl Node {
         has(who) || owner.is_some_and(|o| has(&o))
     }
 
+    /// When someone was last here, by this device's clock.
+    pub fn last_seen(&self, who: &Hash) -> i64 {
+        self.store.get(&format!("seen {}", who.hex())).ok().flatten().unwrap_or(0)
+    }
+
     /// Who someone is by now, if they go on with a new identity.
     fn now_is(&self, who: &Hash) -> Option<Hash> {
         self.places.values().map(|p| p.room.list().now(who)).find(|n| n != who)
@@ -359,7 +364,7 @@ impl Node {
             name: p.as_ref().map(|p| clean(&p.name, 32)).unwrap_or_default(),
             face: p.map_or(Icon::Letter, |p| p.face),
             online: self.is_online(who),
-            seen: self.store.get(&format!("seen {}", who.hex())).ok().flatten().unwrap_or(0),
+            seen: self.last_seen(who),
             status: String::new(),
             reach: Reach::Not,
             verified: self.keeps.get::<bool>(&format!("verified/{}", who.hex())) == Some(true),

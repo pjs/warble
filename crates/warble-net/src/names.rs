@@ -16,7 +16,7 @@
 //! A name is the address key times a number from the secret, as onion services do it. So only the device itself can sign
 //! for it, and nobody can tell which key it belongs to, or that two names belong to the same one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +33,7 @@ use sha2::Sha512;
 use tokio::sync::{Notify, OnceCell};
 use tokio::task::JoinSet;
 use tracing::debug;
-use warble_crypto::{derive, pack, seal, unpack};
+use warble_crypto::{derive, pack, seal, unpack_open};
 
 use crate::{Here, RelaySpec, Ties};
 
@@ -48,6 +48,15 @@ const ASIDE: Duration = Duration::from_secs(10 * 60);
 const LATER: Duration = Duration::from_secs(60);
 /// How many records are on their way at once.
 const AT_ONCE: usize = 8;
+/// The same for those whose turn comes later, because there are many of them.
+const LATER_AT_ONCE: usize = 2;
+/// Those only get theirs once this device's own addresses have stayed the same for this long. Right after a start they
+/// change a few times, and each time everyone needs a new one.
+const CALM: Duration = Duration::from_secs(10);
+/// If the addresses never stay the same for that long, they get theirs after this time anyway.
+const RESTLESS: Duration = Duration::from_secs(60);
+/// And then each of them gets a new one only this often.
+const SELDOM: Duration = Duration::from_secs(5 * 60);
 /// All records are this long, so that none of them tells how many addresses are in it. It has to fit in one packet.
 const LENGTH: usize = 512;
 const ABOUT: &[u8] = b"warble record in the DHT";
@@ -153,7 +162,7 @@ impl Pair {
     fn read(&self, whose: &[u8; 32], day: u64, value: &[u8]) -> Option<Here> {
         let full = seal::open(&self.key(whose, day), ABOUT, value).ok()?;
         let (n, rest) = full.split_first_chunk()?;
-        unpack(rest.get(..u16::from_be_bytes(*n) as usize)?).ok()
+        unpack_open(rest.get(..u16::from_be_bytes(*n) as usize)?).ok()
     }
 }
 
@@ -201,13 +210,15 @@ struct Shared {
     of: For,
     secret: [u8; 32],
     dht: OnceLock<Dht>,
-    /// Where this device is, and how often that has changed.
-    here: Mutex<(Here, u64)>,
+    /// Where this device is, how often that has changed, and when it last did.
+    here: Mutex<(Here, u64, Option<Instant>)>,
     changed: Notify,
     looks: Mutex<HashMap<[u8; 32], Looks>>,
     door: Mutex<Known>,
     /// What this device shares with others besides the address keys, by theirs.
     ties: Mutex<HashMap<[u8; 32], Ties>>,
+    /// Those who don't hurry, because they are some of very many.
+    later: Mutex<HashSet<[u8; 32]>>,
     /// How many seconds a test has set the clock forward.
     #[cfg(test)]
     ahead: std::sync::atomic::AtomicI64,
@@ -234,10 +245,16 @@ struct Looks {
 
 impl Looks {
     /// The days whose names are looked up now. Today's always is.
-    fn days(&mut self, at: Duration, now: Instant) -> Vec<u64> {
-        // They were linked in the meantime, or this PC was asleep, so everything may be different.
-        if self.last.is_none_or(|t| now - t > ASIDE) {
+    ///
+    /// Few clocks are wrong, so for someone who is one of many another day is only looked at now and then.
+    fn days(&mut self, at: Duration, now: Instant, later: bool) -> Vec<u64> {
+        // They were linked in the meantime, or this PC was asleep, so everything may be different. One of many is looked
+        // for so rarely that it says nothing, and would only ever get the first of those days.
+        if !later && self.last.is_none_or(|t| now - t > ASIDE) {
             self.turns = 0;
+        }
+        if later && self.aside.is_none() {
+            self.aside = Some(now);
         }
         self.last = Some(now);
         let day = at.as_secs() / DAY;
@@ -246,7 +263,7 @@ impl Looks {
         if is_midnight(at) {
             all.push(aside(at, 0));
         }
-        if self.turns < 2 * DAYS || self.aside.is_none_or(|t| now - t > ASIDE) {
+        if self.turns < 2 * DAYS && !later || self.aside.is_none_or(|t| now - t > ASIDE) {
             all.push(aside(at, self.turns));
             self.turns += 1;
             self.aside = Some(now);
@@ -282,6 +299,29 @@ impl Left {
             && self.under == under
             && self.at.as_secs() / DAY == now.as_secs() / DAY
             && now.checked_sub(self.at).is_some_and(|t| t < if self.done { AGAIN } else { LATER })
+    }
+
+    /// Whether it was left so lately that a changed address is no reason for a new one yet.
+    fn is_fresh(&self, now: Duration, age: Duration) -> bool {
+        now.checked_sub(self.at).is_some_and(|t| t < if self.done { age } else { age.min(LATER) })
+    }
+}
+
+/// Since when the addresses of this device keep changing.
+#[derive(Default)]
+struct Moves(Option<Instant>);
+
+impl Moves {
+    /// How old a record for one of many has to be before a changed address is a reason for a new one, or nothing if they
+    /// have to wait. Also how long it is until that may be different. The last change was at `last`.
+    fn look(&mut self, last: Option<Instant>, now: Instant) -> (Option<Duration>, Duration) {
+        let left = last.map_or(Duration::ZERO, |t| CALM.saturating_sub(now - t));
+        if left.is_zero() {
+            self.0 = None;
+            return (Some(Duration::ZERO), left);
+        }
+        let more = RESTLESS.saturating_sub(now - *self.0.get_or_insert(now));
+        if more.is_zero() { (Some(SELDOM), left) } else { (None, left.min(more)) }
     }
 }
 
@@ -330,6 +370,7 @@ impl Names {
             looks: Mutex::default(),
             door: Mutex::default(),
             ties: Mutex::default(),
+            later: Mutex::default(),
             #[cfg(test)]
             ahead: Default::default(),
         }))
@@ -346,6 +387,15 @@ impl Names {
     pub fn set_ties(&self, all: HashMap<[u8; 32], Ties>) {
         *self.0.ties.lock().expect("nobody panics here") = all;
         self.wake();
+    }
+
+    /// Says who doesn't hurry.
+    pub fn set_later(&self, all: Vec<[u8; 32]>) {
+        *self.0.later.lock().expect("nobody panics here") = all.into_iter().collect();
+    }
+
+    fn is_later(&self, other: &[u8; 32]) -> bool {
+        self.0.later.lock().expect("nobody panics here").contains(other)
     }
 
     fn ties(&self, other: &[u8; 32]) -> Option<Ties> {
@@ -429,7 +479,7 @@ impl Names {
     fn publish_at(&self, here: Here) {
         let mut old = self.0.here.lock().expect("nobody panics here");
         if old.0 != here {
-            *old = (here, old.1 + 1);
+            *old = (here, old.1 + 1, Some(Instant::now()));
             drop(old);
             self.wake();
         }
@@ -443,8 +493,10 @@ impl Names {
         let mut busy: Vec<[u8; 32]> = vec![];
         let mut seq = 0;
         let mut clock = tokio::time::interval(LATER);
+        let mut moves = Moves::default();
         loop {
-            let (here, change) = self.0.here.lock().expect("nobody panics here").clone();
+            let (here, change, last) = self.0.here.lock().expect("nobody panics here").clone();
+            let (age, calm) = moves.look(last, Instant::now());
             let now = self.now();
             if let Some(dht) = self.0.dht.get()
                 && !(here.direct.is_empty() && here.relays.is_empty())
@@ -456,8 +508,12 @@ impl Names {
                     if busy.contains(&a) || left.get(&a).is_some_and(|l| l.is_good(now, change, under)) {
                         continue;
                     }
-                    if busy.len() >= AT_ONCE {
+                    let later = self.is_later(&a);
+                    if busy.len() >= if later { LATER_AT_ONCE } else { AT_ONCE } || later && age.is_none() {
                         break;
+                    }
+                    if later && left.get(&a).is_some_and(|l| l.is_fresh(now, age.unwrap_or_default())) {
+                        continue;
                     }
                     left.insert(a, Left { at: now, change, under, done: true });
                     let Some(pair) = self.to_leave(&a) else { continue };
@@ -477,6 +533,7 @@ impl Names {
                         l.done = done;
                     }
                 }
+                () = tokio::time::sleep(calm), if !calm.is_zero() => {}
                 _ = clock.tick() => {}
             }
         }
@@ -489,7 +546,7 @@ impl Names {
         let now = self.now();
         let today = now.as_secs() / DAY;
         let days = match self.0.of {
-            For::Device => self.looks().entry(whose).or_default().days(now, Instant::now()),
+            For::Device => self.looks().entry(whose).or_default().days(now, Instant::now(), self.is_later(&whose)),
             // Nobody knocks for long, so there is no time to take turns.
             For::Door { .. } => match self.known().found {
                 Some((_, day, _)) => vec![day, day + 1],
@@ -697,22 +754,55 @@ mod tests {
         let at = |h: u64| Duration::from_secs(100 * DAY + h * 3600);
         let (mut l, start) = (Looks::default(), Instant::now());
         let after = |s| start + Duration::from_secs(s);
-        assert_eq!(l.days(at(1), start), [99, 100]);
-        assert_eq!(l.days(at(1), after(1)), [100, 101]);
-        let mut all: Vec<u64> = (2..14).flat_map(|n| l.days(at(1), after(n))).collect();
+        assert_eq!(l.days(at(1), start, false), [99, 100]);
+        assert_eq!(l.days(at(1), after(1), false), [100, 101]);
+        let mut all: Vec<u64> = (2..14).flat_map(|n| l.days(at(1), after(n), false)).collect();
         all.sort_unstable();
         all.dedup();
         assert_eq!(all, (93..=107).filter(|d| ![99, 101].contains(d)).collect::<Vec<_>>());
         // From then on now and then, unless something was found there.
-        assert_eq!(l.days(at(1), after(100)), [100]);
-        assert_eq!(l.days(at(1), after(620)), [99, 100]);
+        assert_eq!(l.days(at(1), after(100), false), [100]);
+        assert_eq!(l.days(at(1), after(620), false), [99, 100]);
         l.off = Some(3);
-        assert_eq!(l.days(at(1), after(700)), [100, 103]);
+        assert_eq!(l.days(at(1), after(700), false), [100, 103]);
         // Around midnight the nearer day always counts, and after a break everything starts again.
         l.off = None;
-        assert_eq!(l.days(at(24) - Duration::from_secs(60), after(800)), [100, 101]);
-        assert_eq!(l.days(at(23), after(1500)), [100, 101]);
-        assert_eq!(l.days(at(23), after(1501)), [99, 100]);
+        assert_eq!(l.days(at(24) - Duration::from_secs(60), after(800), false), [100, 101]);
+        assert_eq!(l.days(at(23), after(1500), false), [100, 101]);
+        assert_eq!(l.days(at(23), after(1501), false), [99, 100]);
+        // For one of many there are no such turns at the beginning.
+        let mut l = Looks::default();
+        assert_eq!(l.days(at(1), start, true), [100]);
+        assert_eq!(l.days(at(1), after(120), true), [100]);
+        assert_eq!(l.days(at(1), after(620), true), [99, 100]);
+        assert_eq!(l.days(at(1), after(700), true), [100]);
+        // All of them come up in the end, however rarely someone is looked for.
+        let mut all: Vec<u64> = (1..14).flat_map(|n| l.days(at(1), after(n * 4800), true)).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all, (93..=107).filter(|d| *d != 99).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn many_wait_until_the_addresses_stay() {
+        let (mut m, start) = (Moves::default(), Instant::now());
+        let after = |s| start + Duration::from_secs(s);
+        let s = Duration::from_secs;
+        assert_eq!(m.look(None, start), (Some(s(0)), s(0)));
+        assert_eq!(m.look(Some(start), start), (None, s(10)));
+        assert_eq!(m.look(Some(start), after(4)), (None, s(6)));
+        assert_eq!(m.look(Some(start), after(10)), (Some(s(0)), s(0)));
+        // They change every five seconds.
+        for n in (20..80).step_by(5) {
+            assert_eq!(m.look(Some(after(n)), after(n)), (None, s(10.min(80 - n))));
+        }
+        assert_eq!(m.look(Some(after(80)), after(80)), (Some(SELDOM), s(10)));
+        let mut l = Left { at: s(1000), change: 1, under: None, done: true };
+        assert!(l.is_fresh(s(1299), SELDOM) && !l.is_fresh(s(1300), SELDOM));
+        l.done = false;
+        assert!(!l.is_fresh(s(1061), SELDOM), "it couldn't be left");
+        assert_eq!(m.look(Some(after(80)), after(91)), (Some(s(0)), s(0)));
+        assert!(!l.is_fresh(s(1000), s(0)));
     }
 
     #[test]
