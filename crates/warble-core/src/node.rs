@@ -604,9 +604,9 @@ impl Node {
         }
         store.set(CLOCK, &now)?;
         let (mut places, mut closed) = (BTreeMap::new(), 0);
-        for (n, id) in store.rooms()? {
-            let cx = room::Cx { store: &store, me: &me, now, tick: ticks() };
-            match Room::open(cx, n, id) {
+        let cx = room::Cx { store: &store, me: &me, now, tick: ticks() };
+        for (id, r) in Room::open_all(cx, store.rooms()?) {
+            match r {
                 Ok(r) => {
                     if r.unread() > 0 {
                         warn!("{} entries of a room are from another version, so they don't count", r.unread());

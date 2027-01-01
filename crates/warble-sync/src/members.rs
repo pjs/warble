@@ -17,11 +17,11 @@
 //! 5. An invite that was turned off, or a stricter setting, holds for those who didn't know of it, too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Signature, Use, check_single};
-use warble_crypto::identity::{Person, RecoverySignature};
+use warble_crypto::identity::{Person, RecoveryPublic, RecoverySignature};
 use warble_crypto::{Hash, bytes, pack, random};
 
 use crate::cards::{BotCard, DeviceCard, DeviceGone, Signed, check_device};
@@ -1278,7 +1278,88 @@ impl Reset {
     }
 }
 
+/// A signature that is to be checked. It says whether it is good.
+type Ask = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Checks a signature at once.
+fn at_once(a: Ask) -> bool {
+    a()
+}
+
+/// Whether `data` was signed with this key.
+fn by(key: &Public, what: Use, data: Vec<u8>, sig: &Signature) -> Ask {
+    let (key, sig) = (key.clone(), sig.clone());
+    Box::new(move || key.check(what, &data, &sig).is_ok())
+}
+
+/// Whether `data` was signed with the recovery code that goes with this key.
+fn by_code(key: &RecoveryPublic, what: Use, data: Vec<u8>, sig: &RecoverySignature) -> Ask {
+    let (key, sig) = (key.clone(), sig.clone());
+    Box::new(move || key.check(what, &data, &sig).is_ok())
+}
+
+/// Whether the person said that the device is theirs.
+fn of_device(person: &Person, card: &Signed<DeviceCard>) -> Ask {
+    let (person, card) = (person.clone(), card.clone());
+    Box::new(move || check_device(&person, &card))
+}
+
+/// Does the same with each of several things, on all cores. The answers come in the same order.
+pub fn side_by_side<T: Send, R: Send>(all: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let most = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8);
+    let threads = most.min(all.len() / 2).max(1);
+    let todo = Mutex::new(all.into_iter().enumerate());
+    let work = || {
+        let next = || todo.lock().expect("nobody panics here").next();
+        std::iter::from_fn(next).map(|(n, t)| (n, f(t))).collect::<Vec<_>>()
+    };
+    let mut done = std::thread::scope(|s| {
+        // A thread that can't start leaves its share to the others.
+        let others: Vec<_> =
+            (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok()).collect();
+        let mut done = work();
+        for o in others {
+            done.extend(o.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(n, _)| *n);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
 impl Members {
+    /// The members of several rooms, from all the changes of each. It comes to the same as [`Members::add_all`] for one
+    /// after the other, but the signatures, which take nearly all of the time, are checked side by side.
+    pub fn of_all(rooms: Vec<Vec<SignedChange>>) -> Vec<Self> {
+        // As if all signatures were good, while noting which ones that takes.
+        let (mut asks, mut all) = (vec![], vec![]);
+        for (n, list) in rooms.iter().enumerate() {
+            let mut m = Self::default();
+            let (new, early, refused) = m.take_in(list.clone(), &mut |a| {
+                asks.push((n, a));
+                true
+            });
+            if !new.is_empty() && !m.settled {
+                m.settle();
+            }
+            all.push((m, early.is_empty() && refused.is_empty()));
+        }
+        let good = side_by_side(asks, |(n, a)| (n, a()));
+        for (n, _) in good.into_iter().filter(|(_, good)| !good) {
+            all[n].1 = false;
+        }
+        // Where anything is out of the ordinary, the order in which it is looked at may matter.
+        let usual = |((m, fine), list): ((Self, bool), Vec<SignedChange>)| {
+            if fine {
+                return m;
+            }
+            let mut m = Self::default();
+            m.add_all(list);
+            m
+        };
+        all.into_iter().zip(rooms).map(usual).collect()
+    }
+
     /// The first entry of a new room.
     pub fn start(key: &Key, kind: Kind, by: Person, device: Signed<DeviceCard>, time: i64) -> SignedChange {
         let by_device = device.what.id();
@@ -1425,12 +1506,12 @@ impl Members {
 
     /// Takes a change in, once its signatures check out. Whether it counts is worked out afterwards.
     pub fn add(&mut self, signed: SignedChange) -> Result<bool, Bad> {
-        self.take(signed, false)
+        self.take(signed, false, &mut at_once)
     }
 
     /// With `even_idle`, it also takes one that nobody was allowed to make. That one does nothing, and is only there for
     /// what comes after it.
-    fn take(&mut self, signed: SignedChange, even_idle: bool) -> Result<bool, Bad> {
+    fn take(&mut self, signed: SignedChange, even_idle: bool, ask: &mut dyn FnMut(Ask) -> bool) -> Result<bool, Bad> {
         let id = signed.id();
         if self.has(&id) {
             return Ok(false);
@@ -1441,7 +1522,7 @@ impl Members {
                 if self.room.is_some() || !c.after.is_empty() || !c.past.is_empty() || c.room != Hash::ZERO {
                     return Err(Bad::OtherRoom);
                 }
-                if !check_device(by, device) || device.what.id() != c.by {
+                if !ask(of_device(by, device)) || device.what.id() != c.by {
                     return Err(Bad::Forged);
                 }
                 0
@@ -1472,7 +1553,7 @@ impl Members {
         {
             return Err(Bad::NotAllowed);
         }
-        if let Err(e) = self.check(&id, &signed) {
+        if let Err(e) = self.check(&id, &signed, ask) {
             self.work += IN_VAIN;
             return Err(e);
         }
@@ -1538,7 +1619,7 @@ impl Members {
 
     /// Takes in several, in any order, then works out the list again. Gives back the ones that were new.
     pub fn add_all(&mut self, list: Vec<SignedChange>) -> Vec<SignedChange> {
-        let (mut new, early, refused) = self.take_in(list);
+        let (mut new, early, refused) = self.take_in(list, &mut at_once);
         if !early.is_empty() && !refused.is_empty() {
             new.extend(self.build_on(early, refused));
         }
@@ -1594,11 +1675,15 @@ impl Members {
 
     /// Gives back the ones that were new, the ones that something is missing for, and the ones that nobody was allowed to
     /// make.
-    fn take_in(&mut self, mut list: Vec<SignedChange>) -> (Vec<SignedChange>, Vec<SignedChange>, Vec<SignedChange>) {
+    fn take_in(
+        &mut self,
+        mut list: Vec<SignedChange>,
+        ask: &mut dyn FnMut(Ask) -> bool,
+    ) -> (Vec<SignedChange>, Vec<SignedChange>, Vec<SignedChange>) {
         let (mut new, mut refused) = (vec![], vec![]);
         loop {
             let before = new.len();
-            list.retain(|c| match self.add(c.clone()) {
+            list.retain(|c| match self.take(c.clone(), false, ask) {
                 Ok(true) => {
                     new.push(c.clone());
                     false
@@ -1625,9 +1710,9 @@ impl Members {
         let mut trial = self.clone();
         let (mut all, mut good) = (vec![], vec![]);
         while !early.is_empty() && !refused.is_empty() {
-            refused.retain(|c| trial.take(c.clone(), true) == Ok(true));
+            refused.retain(|c| trial.take(c.clone(), true, &mut at_once) == Ok(true));
             all.append(&mut refused);
-            let (new, still_early, more) = trial.take_in(early);
+            let (new, still_early, more) = trial.take_in(early, &mut at_once);
             good.extend(new.iter().map(SignedChange::id).filter(|id| trial.is_by_member(id)));
             all.extend(new);
             (early, refused) = (still_early, more);
@@ -1635,7 +1720,7 @@ impl Members {
         self.work = trial.work;
         let need = trial.before(&good);
         // What isn't needed for that has to be allowed by itself, and to come after something that is kept.
-        all.retain(|c| self.take(c.clone(), need.contains(&c.id())) == Ok(true));
+        all.retain(|c| self.take(c.clone(), need.contains(&c.id()), &mut at_once) == Ok(true));
         all
     }
 
@@ -1669,11 +1754,9 @@ impl Members {
     }
 
     /// The signatures, which don't depend on who may do what.
-    fn check(&self, id: &Hash, signed: &SignedChange) -> Result<(), Bad> {
+    fn check(&self, id: &Hash, signed: &SignedChange, ask: &mut dyn FnMut(Ask) -> bool) -> Result<(), Bad> {
         let c = &signed.change;
         let good = |b: bool| if b { Ok(()) } else { Err(Bad::Forged) };
-        let card =
-            |person: &Hash, card: &Signed<DeviceCard>| self.people.get(person).is_some_and(|p| check_device(p, card));
         // A new device may bring its own first change.
         let mut fresh: Option<&Public> = None;
         match &c.act {
@@ -1688,43 +1771,46 @@ impl Members {
             Act::Join(j) => {
                 let (person, device) = (j.person.id(), j.device.what.id());
                 let said = joining(&c.room, &j.invite, &person, &device, j.made);
-                good(check_device(&j.person, &j.device))?;
-                good(j.device.what.key.check(Use::Join, &said, &j.consent).is_ok())?;
+                good(ask(of_device(&j.person, &j.device)))?;
+                good(ask(by(&j.device.what.key, Use::Join, said.clone(), &j.consent)))?;
                 let key = self.invite_key(&j.invite).ok_or(Bad::Early)?;
-                good(check_single(&key, Use::Join, &said, &j.ticket).is_ok())?;
+                let ticket = j.ticket.clone();
+                good(ask(Box::new(move || check_single(&key, Use::Join, &said, &ticket).is_ok())))?;
             }
             Act::Device(d) => {
-                good(card(&d.what.person, d))?;
+                let p = self.people.get(&d.what.person).ok_or(Bad::Forged)?;
+                good(ask(of_device(p, d)))?;
                 fresh = (d.what.id() == c.by).then_some(&d.what.key);
             }
             Act::DeviceGone { card, .. } => {
                 let p = self.people.get(&card.what.person).ok_or(Bad::Early)?;
-                good(card.check(&p.identity, Use::Gone).is_ok())?;
+                good(ask(by(&p.identity, Use::Gone, pack(&card.what), &card.sig)))?;
             }
             Act::Reset { reset, device, yes } => {
                 let old = self.people.get(&reset.old).ok_or(Bad::Early)?;
                 let said = resetting(&reset.old, &reset.new.id());
-                good(old.recovery.check(Use::Reset, &said, &reset.sig).is_ok())?;
-                good(reset.new.identity.check(Use::Reset, &said, yes).is_ok())?;
-                good(check_device(&reset.new, device))?;
+                good(ask(by_code(&old.recovery, Use::Reset, said.clone(), &reset.sig)))?;
+                good(ask(by(&reset.new.identity, Use::Reset, said, yes)))?;
+                good(ask(of_device(&reset.new, device)))?;
                 fresh = (device.what.id() == c.by).then_some(&device.what.key);
             }
             Act::HandOver { to, sig } => {
-                let by = self.devices.get(&c.by).ok_or(Bad::Forged)?.what.person;
-                let p = self.people.get(&by).ok_or(Bad::Forged)?;
-                let said = handing(&c.room, &c.epoch, &by, to);
-                good(p.recovery.check(Use::Handover, &said, sig).is_ok())?;
+                let from = self.devices.get(&c.by).ok_or(Bad::Forged)?.what.person;
+                let p = self.people.get(&from).ok_or(Bad::Forged)?;
+                let said = handing(&c.room, &c.epoch, &from, to);
+                good(ask(by_code(&p.recovery, Use::Handover, said, sig)))?;
             }
             Act::TakeBack { who, device, made, sig } => {
                 let d = self.devices.get(device).filter(|d| d.what.person == *who).ok_or(Bad::Early)?;
-                good(d.what.key.check(Use::Join, &taking_back(&c.room, who, *made), sig).is_ok())?;
+                good(ask(by(&d.what.key, Use::Join, taking_back(&c.room, who, *made), sig)))?;
             }
             Act::Bot { person, card, device, yes } => {
                 let owner = self.people.get(&card.what.owner).ok_or(Bad::Early)?;
-                good(card.what.bot == person.id() && card.check(&owner.identity, Use::Bot).is_ok())?;
+                good(card.what.bot == person.id())?;
+                good(ask(by(&owner.identity, Use::Bot, pack(&card.what), &card.sig)))?;
                 let said = belonging(&card.what.owner, &card.what.bot);
-                good(person.identity.check(Use::Machine, &said, yes).is_ok())?;
-                good(check_device(person, device))?;
+                good(ask(by(&person.identity, Use::Machine, said, yes)))?;
+                good(ask(of_device(person, device)))?;
             }
             Act::Set(Setting::Name(n)) if n.trim().is_empty() || n.len() > 400 => return Err(Bad::Nonsense),
             Act::Set(Setting::Rate(r)) if !(32..=256).contains(r) => return Err(Bad::Nonsense),
@@ -1734,7 +1820,7 @@ impl Members {
             _ => {}
         }
         let key = self.devices.get(&c.by).map(|d| &d.what.key).or(fresh).ok_or(Bad::Forged)?;
-        good(key.check(Use::Operation, &id.0, &signed.sig).is_ok())
+        good(ask(by(key, Use::Operation, id.0.to_vec(), &signed.sig)))
     }
 
     fn invite_key(&self, id: &Hash) -> Option<Vec<u8>> {
@@ -3091,6 +3177,76 @@ pub(crate) mod tests {
         assert_eq!(n.list().settings.name, "Squad");
     }
 
+    /// Reading many rooms at once comes to the same as taking in one change after the other, also when any signature is
+    /// wrong, when something is missing, and when there is something that nobody was allowed to do.
+    #[test]
+    fn many_rooms_at_once() {
+        let (o, a, b, c, bot) = (Pal::new(), Pal::new(), Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &a, &b, 20);
+        assert!(act(&mut m, &a, 30, bot.belongs_to(&a)));
+        assert!(act(&mut m, &o, 40, Act::Role { who: a.id(), role: Role::Admin }));
+        assert!(act(&mut m, &a, 50, Act::Remove { who: vec![b.id()], last: vec![], since: None }));
+        let all = m.missing(&[]);
+        let mut lists = vec![all.clone(), vec![], all.iter().rev().cloned().collect()];
+        let wrong = o.key.sign(Use::Operation, b"something else");
+        for i in 0..all.len() {
+            let without = all.iter().enumerate().filter(|(n, _)| *n != i).map(|(_, c)| c.clone());
+            lists.push(without.collect());
+            let mut list = all.clone();
+            list[i].sig = wrong.clone();
+            lists.push(list);
+            // The ones inside are left as they are by whoever signs the whole, so they have to be checked as well.
+            let by = [&o, &a, &b, &bot].into_iter().find(|p| p.dev() == all[i].change.by).unwrap();
+            let mut inner = vec![];
+            match &all[i].change.act {
+                Act::Make { by, device, kind } => {
+                    let mut d = device.clone();
+                    d.sig = wrong.clone();
+                    inner.push(Act::Make { by: by.clone(), device: d, kind: kind.clone() });
+                }
+                Act::Join(j) => {
+                    for n in 0..3 {
+                        let mut j = j.clone();
+                        match n {
+                            0 => j.device.sig = wrong.clone(),
+                            1 => j.consent = wrong.clone(),
+                            _ => j.ticket[0] ^= 1,
+                        }
+                        inner.push(Act::Join(j));
+                    }
+                }
+                Act::Bot { person, card, device, .. } => {
+                    let yes = Box::new(wrong.clone());
+                    inner.push(Act::Bot { person: person.clone(), card: card.clone(), device: device.clone(), yes });
+                }
+                _ => {}
+            }
+            for act in inner {
+                let change = Change { act, ..(*all[i].change).clone() };
+                let mut list = all.clone();
+                list[i] = SignedChange::new(&by.key, change);
+                lists.push(list);
+            }
+        }
+        // Someone who was removed goes on.
+        let mut more = all.clone();
+        more.push(c.make(&m, 60, Act::Set(Setting::Name("Mine".into()))));
+        more.push(b.make(&m, 60, Act::Set(Setting::Name("Mine".into()))));
+        lists.push(more);
+        for (list, got) in lists.clone().into_iter().zip(Members::of_all(lists)) {
+            let mut one = Members::default();
+            one.add_all(list);
+            assert_eq!((got.len(), got.heads(), got.settled), (one.len(), one.heads(), one.settled));
+            assert_eq!(format!("{:?}", got.list), format!("{:?}", one.list));
+            assert_eq!(
+                (got.room, got.people.len(), got.devices.len()),
+                (one.room, one.people.len(), one.devices.len())
+            );
+        }
+    }
+
     #[test]
     fn a_removal_stands_in_a_split() {
         let (o, a, b, x, y) = (Pal::new(), Pal::new(), Pal::new(), Pal::new(), Pal::new());
@@ -3408,7 +3564,7 @@ pub(crate) mod tests {
     /// Makes a change as a version would that allows more than this one.
     fn force(m: &mut Members, by: &Pal, now: i64, act: Act) {
         let c = by.make(m, now, act);
-        assert_eq!(m.take(c, true), Ok(true));
+        assert_eq!(m.take(c, true, &mut at_once), Ok(true));
         m.settle();
     }
 
@@ -3497,7 +3653,7 @@ pub(crate) mod tests {
                 };
                 let c = by.make(&copies[copy], now, what);
                 if r(2) == 0 {
-                    let _ = copies[copy].take(c, true);
+                    let _ = copies[copy].take(c, true, &mut at_once);
                     copies[copy].settle();
                 } else {
                     copies[copy].add_all(vec![c]);
@@ -4565,7 +4721,7 @@ pub(crate) mod tests {
         let t = std::time::Instant::now();
         for c in all {
             // Without the check that tests do each time.
-            let _ = m.take(c, false);
+            let _ = m.take(c, false, &mut at_once);
             m.trim(&mut vec![]);
             if !m.settled {
                 m.settle();

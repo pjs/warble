@@ -22,12 +22,14 @@ use std::sync::{Arc, LazyLock};
 use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Signature, Use};
 use warble_crypto::identity::Person;
-use warble_crypto::mls::{self, Group, MemberKey, Ticket};
+use warble_crypto::mls::{self, Group, MemberKey, State, Ticket};
 use warble_crypto::{Hash, media, pack, seal, unpack_open};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
-use crate::members::{Act, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since};
+use crate::members::{
+    Act, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since, side_by_side,
+};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 use crate::tree::{self, Loads, Node, Pool, Tree};
 
@@ -925,15 +927,38 @@ impl Room {
 
     /// Opens a room from the database.
     pub fn open(cx: Cx, n: i64, id: Hash) -> Result<Self> {
-        let mut members = Members::default();
-        let (changes, unread) = cx.store.changes(n)?;
-        members.add_all(changes);
+        Self::open_all(cx, vec![(n, id)]).remove(0).1
+    }
+
+    /// Opens several at once. What takes long and needs only one of them is done side by side.
+    pub fn open_all(cx: Cx, rooms: Vec<(i64, Hash)>) -> Vec<(Hash, Result<Self>)> {
+        let read = |n| Ok::<_, StoreError>((cx.store.changes(n)?, cx.store.group(n)?));
+        let (mut all, mut lists, mut states) = (vec![], vec![], vec![]);
+        for (n, id) in rooms {
+            let (list, state, unread) = match read(n) {
+                Ok(((list, unread), state)) => (list, state, Ok(unread)),
+                Err(e) => (vec![], State::default(), Err(e)),
+            };
+            all.push((n, id, unread));
+            lists.push(list);
+            states.push((id, state));
+        }
+        let members = Members::of_all(lists);
+        // A group that can't be read isn't lost: any member can welcome this device again.
+        let load = |(id, state): (Hash, State)| if state.is_empty() { None } else { Group::load(&id.0, state).ok() };
+        let groups = side_by_side(states, load);
+        let parts = all.into_iter().zip(members).zip(groups);
+        parts
+            .map(|(((n, id, unread), m), g)| {
+                (id, unread.map_err(Into::into).and_then(|u| Self::made(cx, n, id, m, g, u)))
+            })
+            .collect()
+    }
+
+    fn made(cx: Cx, n: i64, id: Hash, members: Members, group: Option<Group>, unread: usize) -> Result<Self> {
         if members.room() != id {
             return Err(StoreError::Damaged.into());
         }
-        let state = cx.store.group(n)?;
-        // A group that can't be read isn't lost: any member can welcome this device again.
-        let group = if state.is_empty() { None } else { Group::load(&id.0, state).ok() };
         let mut r = Self::with(cx, n, members, group);
         r.unread = unread;
         r.chains = cx.store.chains(n)?;
