@@ -221,8 +221,8 @@ impl Live {
         let was = (a.card_fails, a.pointer_waits);
         a.card_fails = warble_screen::code::card_fails();
         a.pointer_waits = false;
+        self.curtain.hold(a.shows_secret());
         if let Some(s) = &self.share {
-            s.hold(a.shows_secret());
             a.pointer_waits = !s.show_pointer(a.prefs.stream_cursor);
         }
         changed |= was != (a.card_fails, a.pointer_waits);
@@ -650,6 +650,9 @@ impl Live {
         let on = Arc::new(AtomicBool::new(false));
         let out = Arc::new(Out { hub: self.core.media().clone(), on: on.clone() });
         let (quality, cursor) = (name_of(quality), a.prefs.stream_cursor);
+        // Before the capture begins, so that not even its first picture shows a secret.
+        self.curtain.hold(a.shows_secret());
+        let curtain = self.curtain.clone();
         let (news, heard) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
         let _ = std::thread::Builder::new().name("share news".into()).spawn(move || {
@@ -663,7 +666,7 @@ impl Live {
                 if !warble_screen::find::allowed() {
                     return Err(None);
                 }
-                let w = warble_screen::What { id: &id, kind, quality, sound, cursor };
+                let w = warble_screen::What { id: &id, kind, quality, sound, cursor, curtain: &curtain };
                 Share::start(w, out, phone, news).map_err(|e| Some(e.to_string()))
             },
             move |l, a, r| {
@@ -676,7 +679,6 @@ impl Live {
                         }
                         let Some(of) = &mut a.share else { return };
                         of.asking = false;
-                        s.hold(a.shows_secret());
                         // The one before ends first, so that the two never go out together.
                         l.share = None;
                         (l.share, l.shared, l.showing) = (Some(s), no, Some(c.showing));

@@ -18,7 +18,7 @@ mod sys;
 pub use find::{Found, Kind, What};
 pub use picture::{Picture, Shot};
 pub use play::Player;
-pub use share::{Asked, Line, Look, News, Packet, Quality, Share, Shown};
+pub use share::{Asked, Curtain, Line, Look, News, Packet, Quality, Share, Shown};
 #[cfg(all(windows, feature = "capture"))]
 pub use sys::has_media_foundation;
 
