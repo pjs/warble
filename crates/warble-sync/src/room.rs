@@ -484,6 +484,10 @@ const WITNESSES: usize = 3;
 const WITNESS_TURN: i64 = 2000;
 /// How long to gather changes before making a commit.
 const GATHER: i64 = 200;
+/// How long a big room's devices wait before they tell everyone what is new, so that one hello does for more.
+const GATHER_HELLO: i64 = 800;
+/// How long a device in a big room rests for each hello it sent, so that what it sends has an upper limit.
+const EACH_HELLO: i64 = 20;
 /// How long a big room rests between two of them for each device beyond the first few.
 const REST: i64 = 40;
 /// How long it takes in a big room until whoever comes online has heard from most of the others.
@@ -557,6 +561,10 @@ const FILLS: i64 = 3000;
 const NEWS: i64 = 60_000;
 /// Up to so many devices, a room is small enough that everyone tells everyone everything at once.
 const BIG: usize = 16;
+/// So many devices in a big room say soon that they have the newest keys, besides the owner and the admins.
+const NOTERS: usize = 32;
+/// When the others do, if the keys didn't change again before that and the room didn't split.
+const LATE_NOTE: i64 = 3_600_000;
 /// How much later a note may come for each device beyond that.
 const NOTE_TURN: i64 = 300;
 /// So many get something large at once and hand it on, if it is for at least this many and so many bytes in all.
@@ -753,6 +761,10 @@ pub struct Room {
     /// Since when someone has the keys who was removed.
     leaving: Option<i64>,
     hello_due: Option<i64>,
+    /// How long this device waits in this epoch before it says that it has the keys.
+    note_turn: Option<(Hash, i64)>,
+    /// When everyone was last told what is here.
+    told_all: i64,
     have_due: Option<i64>,
     /// How many times in a row everyone was told what is here although nothing was new.
     calm: u32,
@@ -1008,6 +1020,8 @@ impl Room {
             passed: None,
             leaving: None,
             hello_due: None,
+            note_turn: None,
+            told_all: 0,
             have_due: None,
             calm: 0,
             comparing: None,
@@ -1611,7 +1625,7 @@ impl Room {
         let epoch = self.epoch().unwrap_or(Hash::ZERO);
         let by = cx.me.device;
         let m = Msg::Blip { epoch, by, bytes: seal::seal(&k, &by.0, &bytes) };
-        self.flood(cx.tick, &m, None, by);
+        self.flood(cx, &m, None, by);
         Ok(())
     }
 
@@ -1621,7 +1635,7 @@ impl Room {
         let epoch = g.epoch();
         self.keep_group(cx, |_| Ok(()))?;
         let m = Msg::Live { epoch, by: cx.me.device, bytes };
-        self.flood(cx.tick, &m, None, cx.me.device);
+        self.flood(cx, &m, None, cx.me.device);
         Ok(())
     }
 
@@ -1642,7 +1656,8 @@ impl Room {
     }
 
     /// Passes something on to everyone who won't get it from whoever sent it.
-    fn flood(&mut self, now: i64, m: &Msg, from: Option<Hash>, by: Hash) {
+    fn flood(&mut self, cx: Cx, m: &Msg, from: Option<Hash>, by: Hash) {
+        let now = cx.tick;
         let h = Hash::of("warble flood", &[&pack(m)]);
         self.mark(h);
         // A commit is for those who are still in the epoch before it.
@@ -1651,9 +1666,18 @@ impl Room {
             _ => self.epoch(),
         };
         // It is also for those who were let in there a moment ago and haven't said so yet.
-        let comes = |d: &Hash| matches!(m, Msg::Commits(_)) && self.on_its_way.contains_key(d);
+        // Whoever this very one let in has it with their welcome.
+        let comes = |d: &Hash| {
+            matches!(m, Msg::Commits(_)) && self.on_its_way.contains_key(d) && self.welcomed.get(d) != Some(&now)
+        };
+        // Where many catch up at once, everyone who just got it would send it to all others. So only one does, as far as
+        // this device knows who has it. Whoever still lacks it then asks.
+        let old = match (m, from.and_then(|f| self.peers.get(&f)?.hello.as_ref())) {
+            (Msg::Commits(c), Some(h)) => c.last().map(|c| c.to).filter(|to| h.line.contains(to) && self.crowded(cx)),
+            _ => None,
+        };
         let list = self.list();
-        let to: Vec<Hash> = self
+        let mut to: Vec<Hash> = self
             .peers
             .iter()
             .filter(|(d, p)| {
@@ -1666,6 +1690,13 @@ impl Room {
             })
             .map(|(d, _)| *d)
             .collect();
+        if let Some(e) = old {
+            let turn = |to: &Hash, d: &Hash| Hash::of("warble help", &[&to.0, &d.0]);
+            let have = self.peers.iter().filter(|(_, p)| p.hello.as_ref().is_some_and(|h| h.line.contains(&e)));
+            let have: Vec<Hash> = have.map(|(d, _)| *d).collect();
+            to.retain(|to| have.iter().all(|d| turn(to, &cx.me.device) < turn(to, d)));
+            to.truncate(HANDS);
+        }
         self.spread(now, m, &to);
         for d in to {
             // Links keep things in order, and what comes too early another way waits. So whatever comes next finds them in
@@ -1734,7 +1765,8 @@ impl Room {
 
     /// Brings a welcome to those who have no link to this device, through as few of the others as reach them all. Only if
     /// nobody is known to reach them, it goes to everyone.
-    fn send_far(&mut self, now: i64, welcome: &dyn Fn(Hash) -> Msg, mut to: Vec<Hash>) {
+    fn send_far(&mut self, cx: Cx, welcome: &dyn Fn(Hash) -> Msg, mut to: Vec<Hash>) {
+        let now = cx.tick;
         while !to.is_empty() {
             let reach = |p: &Peer| {
                 let links = p.hello.iter().flat_map(|h| &h.links).collect::<HashSet<_>>();
@@ -1753,7 +1785,7 @@ impl Room {
                 through.iter().for_each(|d| self.send(by, welcome(*d)));
             }
         }
-        to.iter().for_each(|d| self.hand_on(now, &welcome(*d), *d, None));
+        to.iter().for_each(|d| self.hand_on(cx, &welcome(*d), *d, None));
     }
 
     /// Hands something on for whoever sent it, and takes it in.
@@ -1817,15 +1849,15 @@ impl Room {
     }
 
     /// Sends something meant for one device to it, or through everyone else if there is no link to it.
-    fn hand_on(&mut self, now: i64, m: &Msg, to: Hash, from: Option<Hash>) {
+    fn hand_on(&mut self, cx: Cx, m: &Msg, to: Hash, from: Option<Hash>) {
         if self.gives_at_door(&to, m) {
             // It went there.
         } else if self.peers.contains_key(&to) {
             self.send(to, m.clone());
-        } else if let Some(door) = self.door_of(now, &to).filter(|d| Some(*d) != from) {
+        } else if let Some(door) = self.door_of(cx.tick, &to).filter(|d| Some(*d) != from) {
             self.send(door, m.clone());
-        } else if self.at_door.get(&to).is_none_or(|(_, at)| now - at >= AT_DOOR) {
-            self.flood(now, m, from, from.unwrap_or(Hash::ZERO));
+        } else if self.at_door.get(&to).is_none_or(|(_, at)| cx.tick - at >= AT_DOOR) {
+            self.flood(cx, m, from, from.unwrap_or(Hash::ZERO));
         }
     }
 
@@ -1978,10 +2010,23 @@ impl Room {
         }
     }
 
+    /// Tells everyone what is here. In a big room it waits for what mostly comes right after, like the new keys after
+    /// someone has joined, and however much goes on there, it isn't told more often than [`EACH_HELLO`] allows.
+    fn hello_soon(&mut self, cx: Cx) {
+        if self.crowded(cx) {
+            self.hello_due = Some(self.hello_due.unwrap_or(i64::MAX).min(cx.tick + GATHER_HELLO));
+        } else {
+            self.hello(cx, None);
+        }
+    }
+
     fn hello(&mut self, cx: Cx, to: Option<Hash>) {
         let to: Vec<Hash> = match to {
             Some(d) => vec![d],
-            None => self.peers.keys().copied().collect(),
+            None => {
+                self.told_all = cx.tick;
+                self.peers.keys().copied().collect()
+            }
         };
         for d in to {
             self.greet(cx, d, false, false, false);
@@ -2020,8 +2065,19 @@ impl Room {
         let rest = known.map(|i| (line[i], !is_in));
         line.truncate(known.unwrap_or(line.len()));
         let (line, was) = if is_in { (line, vec![]) } else { (vec![], line) };
+        // An answer tells what has got there, and how far away they are. In a big room that is only asked if it matters.
+        let waits = |p: &Peer| {
+            let asked = p.echoes.0;
+            p.heard == 0
+                || p.commits.values().any(|(_, after)| *after > asked)
+                || p.changes.values().any(|s| s.after > asked)
+                || p.hands.iter().any(|(after, ..)| *after > asked)
+        };
+        let ask = whole || first || asks || !self.crowded(cx) || self.peers.get(&to).is_some_and(waits);
         self.send(to, Msg::Hello(Hello { heads, line, was, links, rest, notes, first, asks, time: cx.now }));
-        self.ask_echo(cx.tick, to);
+        if ask {
+            self.ask_echo(cx.tick, to);
+        }
     }
 
     /// Finds out how long things take between here and a peer.
@@ -2452,7 +2508,7 @@ impl Room {
                 } else {
                     let m = Msg::Welcome { to, line, bytes };
                     if self.mark(Hash::of("warble flood", &[&pack(&m)])) {
-                        self.hand_on(cx.tick, &m, to, Some(from));
+                        self.hand_on(cx, &m, to, Some(from));
                     }
                 }
             }
@@ -2514,7 +2570,7 @@ impl Room {
         {
             let by = *by;
             self.event(Event::Signal { from: by, bytes: b, signed: false });
-            self.flood(cx.tick, &m, Some(from), by);
+            self.flood(cx, &m, Some(from), by);
         }
     }
 
@@ -3301,9 +3357,6 @@ impl Room {
         if !self.waiting.is_empty() && self.worked.1 <= now {
             self.go_through_waiting(cx)?;
         }
-        if !self.resets.is_empty() && self.look_at_resets <= now {
-            self.confirm_resets(cx)?;
-        }
         let rest = if self.crowded(cx) { self.peers.len() as i64 * EACH_HELLO } else { 0 };
         if self.hello_due.is_some_and(|t| t <= now) && now - self.told_all >= rest {
             self.hello_due = None;
@@ -3411,8 +3464,13 @@ impl Room {
                 }
             }
             // Whoever came in through a change that lost a race finds nobody else there, and shouldn't count as a half.
-            let long = if self.is_alone_elsewhere() { 6 * RACE } else { RACE } + self.turn_to_note(cx);
-            if !self.noted && now - self.entered >= long + 3 * self.slowest(cx) {
+            if !self.noted
+                && now - self.entered >= RACE
+                && now - self.entered
+                    >= if self.is_alone_elsewhere() { 6 * RACE } else { RACE }
+                        + self.turn_to_note(cx)
+                        + 3 * self.slowest(cx)
+            {
                 self.note(cx)?;
             }
         }
@@ -3519,7 +3577,7 @@ impl Room {
         self.before = Some(Before { state, epoch: from, role, commit: Hash::of("warble commit", &[&made.commit]) });
         self.keep_group(cx, |r| r.save_epoch(cx, to, Some(from), Some(made.commit.clone())))?;
         let c = Commit { from, to, heads, at: cx.now, bytes: made.commit };
-        self.flood(cx.tick, &Msg::Commits(vec![c]), None, cx.me.device);
+        self.flood(cx, &Msg::Commits(vec![c]), None, cx.me.device);
         self.entered(cx, to);
         // This is small, so it goes before what isn't.
         self.hello(cx, None);
@@ -3550,7 +3608,7 @@ impl Room {
                 here.into_iter().partition(|d| self.peers.get(d).is_some_and(|p| p.passes));
             self.spread(cx.tick, &welcome(Hash::ZERO), &many);
             single.iter().for_each(|d| self.send(*d, welcome(*d)));
-            self.send_far(cx.tick, &welcome, far);
+            self.send_far(cx, &welcome, far);
         }
         Ok(())
     }
@@ -3594,7 +3652,7 @@ impl Room {
         let s = Signed::new(&cx.me.key, Use::Epoch, what);
         cx.store.save_note(self.n, &cx.me.device, &s)?;
         self.notes.insert(cx.me.device, s.clone());
-        self.flood(cx.tick, &Msg::Notes(vec![s]), None, cx.me.device);
+        self.flood(cx, &Msg::Notes(vec![s]), None, cx.me.device);
         self.tell_the_other_half(cx);
         // While the keys changed, something may have got lost.
         (self.have_due, self.calm) = (Some(cx.tick), 0);
@@ -3604,20 +3662,40 @@ impl Room {
     /// Everyone sends their note to everyone, and each is large. So in a big room they take turns, and if the keys change
     /// again before that, one note does for both. In a split room they count, so there nobody waits, and neither do those
     /// whose notes decide which half goes on.
-    fn turn_to_note(&self, cx: Cx) -> i64 {
-        let apart = |p: &Peer| p.hello.as_ref().is_some_and(|h| h.line.first() != self.line.first());
+    fn turn_to_note(&mut self, cx: Cx) -> i64 {
+        let apart = |p: &Peer| p.hello.as_ref().is_some_and(|h| self.is_split_from(h));
         let role = self.list().role(&cx.me.id);
         if matches!(role, Some(Role::Owner | Role::Admin)) || self.peers.values().any(apart) {
             return 0;
         }
-        let more = self.list().devices().count().saturating_sub(BIG) as i64;
-        more * NOTE_TURN * i64::from(cx.me.device.0[0]) / 256
+        let epoch = self.epoch().unwrap_or(Hash::ZERO);
+        if let Some((_, wait)) = self.note_turn.filter(|(e, _)| *e == epoch) {
+            return wait;
+        }
+        let list = self.list();
+        let more = list.devices().count().saturating_sub(BIG);
+        // Some are enough as long as the room is whole. Each time it's the turn of others.
+        let place = |d: &Hash| Hash::of("warble note turn", &[&epoch.0, &d.0]);
+        let mine = place(&cx.me.device);
+        let before = list.devices().filter(|(d, _)| place(d) < mine).count();
+        let wait = match before.checked_sub(NOTERS).filter(|_| more > 0) {
+            Some(later) => LATE_NOTE + later as i64 * 10_000,
+            None => more.min(NOTERS) as i64 * NOTE_TURN * i64::from(cx.me.device.0[0]) / 256,
+        };
+        self.note_turn = Some((epoch, wait));
+        wait
+    }
+
+    /// Whether someone has other keys that don't lead here, and these don't lead there. Whoever is only behind or ahead is
+    /// in the same half.
+    fn is_split_from(&self, h: &Hello) -> bool {
+        let (Some(theirs), Some(mine)) = (h.line.first(), self.line.first()) else { return false };
+        !self.line.contains(theirs) && !h.line.contains(mine)
     }
 
     /// If the room has split, the other side has to know of new notes.
     fn tell_the_other_half(&mut self, cx: Cx) {
-        let mine = self.epoch();
-        let there = |p: &Peer| p.hello.as_ref().is_none_or(|h| h.line.first() != mine.as_ref());
+        let there = |p: &Peer| p.hello.as_ref().is_none_or(|h| self.is_split_from(h));
         for d in self.peers.iter().filter(|(_, p)| there(p)).map(|(d, _)| *d).collect::<Vec<_>>() {
             self.greet(cx, d, false, false, false);
         }
@@ -3641,8 +3719,8 @@ impl Room {
         if c.from == mine {
             if self.apply(cx, &c)? {
                 self.given.insert(c.to, (from, cx.tick));
-                self.flood(cx.tick, &Msg::Commits(vec![c]), Some(from), from);
-                self.hello(cx, None);
+                self.flood(cx, &Msg::Commits(vec![c]), Some(from), from);
+                self.hello_soon(cx);
                 self.go_on(cx)?;
             } else if let Some(p) = self.peers.get_mut(&from) {
                 // It leads nowhere from here, so there is nothing to wait for.
@@ -3783,8 +3861,8 @@ impl Room {
         self.line.remove(0);
         if self.apply(cx, &c)? {
             cx.store.drop_epoch(self.n, &line[0])?;
-            self.flood(cx.tick, &Msg::Commits(vec![c]), Some(from), from);
-            self.hello(cx, None);
+            self.flood(cx, &Msg::Commits(vec![c]), Some(from), from);
+            self.hello_soon(cx);
             // Whoever the losing change let in has to be welcomed again.
             self.due.get_or_insert(cx.tick + GATHER);
             self.go_on(cx)?;
@@ -4070,9 +4148,10 @@ impl Room {
             new.push(s);
         }
         if !new.is_empty() {
-            self.flood(cx.tick, &Msg::Notes(new), Some(from), from);
-            let mine = self.epoch();
-            if self.peers.values().any(|p| p.hello.as_ref().is_some_and(|h| h.line.first() != mine.as_ref())) {
+            // Whoever is linked to the one who wrote it gets it from there.
+            let by = if let [n] = &new[..] { n.what.device } else { from };
+            self.flood(cx, &Msg::Notes(new), Some(from), by);
+            if self.peers.values().any(|p| p.hello.as_ref().is_some_and(|h| self.is_split_from(h))) {
                 self.tell_the_other_half(cx);
             }
         }
@@ -4257,7 +4336,7 @@ impl Room {
             return Ok(false);
         }
         self.mark(opened);
-        self.flood(cx.tick, m, Some(from), *by);
+        self.flood(cx, m, Some(from), *by);
         Ok(true)
     }
 

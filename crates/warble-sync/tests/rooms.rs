@@ -78,6 +78,8 @@ struct World {
     busy: Vec<i64>,
     /// How much of each kind was sent.
     bytes: BTreeMap<String, (usize, usize)>,
+    /// How many messages and bytes went out of each PC in each second.
+    loads: BTreeMap<(usize, i64), [usize; 2]>,
     /// What happens to the welcomes that one PC gets.
     welcomes: Option<(usize, Welcomes)>,
     /// Its links stay up, but it does nothing.
@@ -111,6 +113,7 @@ impl World {
             rate: 0,
             busy: vec![],
             bytes: BTreeMap::new(),
+            loads: BTreeMap::new(),
             welcomes: None,
             hung: None,
             old: vec![],
@@ -166,6 +169,8 @@ impl World {
                         }
                         // Everything crosses the wire as bytes, as it would for real.
                         let b = warble_crypto::pack(&m);
+                        let load = self.loads.entry((i, self.now / 1000)).or_default();
+                        *load = [load[0] + 1, load[1] + b.len()];
                         let mut m = warble_crypto::unpack(&b).unwrap();
                         if let (Msg::Welcome { line, .. }, Some((_, how))) =
                             (&mut m, self.welcomes.filter(|w| w.0 == j))
@@ -4162,5 +4167,285 @@ fn a_search_goes_by_the_newest_text() {
     for p in &w.pcs {
         let finds = |t: &str| p.store.search(t, None, w.now + 10_000, 10).unwrap().len();
         assert_eq!(["unicorn sleeps", "lion", "dragon", "toad"].map(finds), [1, 0, 0, 0], "{}", p.name);
+    }
+}
+
+/// The news of a removal gets to people at different moments. Whoever has it first isn't sent the whole list by everyone who
+/// doesn't know yet what they are talking about.
+#[test]
+fn a_removal_sends_only_the_removal() {
+    for slow in 1..6 {
+        let mut w = World::room(&["Ann", "Ben", "Cid", "Dan", "Eve"]);
+        w.slow = slow;
+        w.run(10_000);
+        let before = w.changes;
+        w.remove(0, 4);
+        w.run(10_000);
+        w.agree(&[0, 1, 2, 3]);
+        // One for each of the others, and a few of them may get it twice.
+        assert!(w.changes - before <= 8, "{} changes with {slow}", w.changes - before);
+    }
+}
+
+/// Zoe says something in one half of a room while the other half removes her. The one half keeps it and the other never gets
+/// it, but they don't compare all of their last messages again and again because of that.
+#[test]
+fn a_removal_in_a_split_room_doesnt_leave_them_comparing() {
+    let names: Vec<&'static str> = (0..20).map(|i| &*format!("P{i}").leak()).collect();
+    let mut w = World::room(&names);
+    let zoe = 19;
+    for i in 0..20 {
+        w.say(i, "to all");
+        w.run(500);
+    }
+    let (here, there): (Vec<usize>, Vec<usize>) = ((0..10).collect(), (10..20).collect());
+    w.groups(&[&here, &there]);
+    w.say(zoe, "to one half");
+    w.remove(0, zoe);
+    w.run(10_000);
+    let all: Vec<usize> = (0..zoe).collect();
+    w.groups(&[&all]);
+    w.run(120_000);
+    w.with(0, |r, cx| r.say(cx, &What::text("hello"))).unwrap();
+    w.run(120_000);
+    assert_ne!(w.texts(0), w.texts(10));
+    w.rate = 1 << 30;
+    w.bytes.clear();
+    for i in 0..4 {
+        w.say(i, "more");
+        w.run(35_000);
+    }
+    let sent = w.bytes["History"].1;
+    assert!(sent < 600_000, "{sent} bytes");
+}
+
+#[test]
+fn a_calm_room_sends_little() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo"]);
+    w.say(0, "hi");
+    w.run(300_000);
+    let before = w.sent;
+    w.run(960_000);
+    // Each tells the two others what is here every four minutes, instead of every 30 seconds.
+    assert!(w.sent - before <= 60, "{} messages", w.sent - before);
+    // Something that got lost on the way still comes soon after it was said.
+    w.say(1, "lost");
+    w.wire.clear();
+    w.run(35_000);
+    w.agree_on(&[0, 1, 2], &["hi", "lost"]);
+}
+
+/// Whoever is in a big room pays little for those who join, and nothing for being there. These limits are what a computer on
+/// an ordinary Wi-Fi bears beside everything else, so a change that needs more needs another idea.
+#[test]
+fn newcomers_cost_a_big_room_little() {
+    let (n, more) = (40, 8);
+    let names: Vec<&'static str> = (0..n + 1 + more).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    let invite = w.invite(0, false);
+    (1..n).for_each(|i| w.join_with(i, 0, &invite));
+    w.run(5000);
+    (1..n).for_each(|i| (1..i).for_each(|j| w.connect(i, j)));
+    w.run(60_000);
+    w.agree(&(0..n).collect::<Vec<_>>());
+    (w.slow, w.rate) = (1, 2_500_000);
+
+    // How many messages went out for each link and direction, how many of all bytes for each PC, and the most messages that
+    // went out of one of them in a second.
+    let load = |w: &mut World| {
+        let (pcs, loads) = (w.pcs.iter().filter(|p| p.room.is_some()).count(), std::mem::take(&mut w.loads));
+        let all = |at: usize| loads.values().map(|l| l[at]).sum::<usize>();
+        (all(0) as f64 / (pcs * (pcs - 1)) as f64, all(1) / pcs, loads.values().map(|l| l[0]).max().unwrap_or(0))
+    };
+    w.loads.clear();
+    w.run(30_000);
+    let rest = load(&mut w);
+    assert!(rest.0 < 1.5 && rest.1 < 20_000, "{rest:?} while nothing happens");
+
+    let join = |w: &mut World, i: usize| {
+        w.join_with(i, 0, &invite);
+        for j in 1..i {
+            w.connect(i, j);
+            w.run(20);
+        }
+    };
+    join(&mut w, n);
+    w.run(3000);
+    w.agree(&(0..=n).collect::<Vec<_>>());
+    w.run(25_000);
+    let one = load(&mut w);
+    assert!(one.0 < 8.0 && one.1 < 450_000 && one.2 < 4 * n, "{one:?} for one newcomer");
+
+    for i in n + 1..n + 1 + more {
+        join(&mut w, i);
+        w.run(1500);
+    }
+    w.run(4000);
+    w.agree(&(0..n + 1 + more).collect::<Vec<_>>());
+    // They come so fast that one hello does for several of them.
+    let many = load(&mut w);
+    assert!(many.0 < 30.0 && many.1 < 1_700_000 && many.2 < 8 * n, "{many:?} for {more} newcomers");
+}
+
+/// A room has split, and nothing happens in it. The two halves still find together soon after they meet.
+#[test]
+fn a_calm_room_that_has_split_doesnt_stay_like_that() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan"]);
+    w.groups(&[&[0, 1], &[2, 3]]);
+    w.with(0, |r, cx| r.renew(cx)).unwrap();
+    w.with(2, |r, cx| r.renew(cx)).unwrap();
+    w.run(1_200_000);
+    let epoch = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().epoch();
+    assert_ne!(epoch(&w, 0), epoch(&w, 2));
+    w.groups(&[&[0, 1, 2, 3]]);
+    // Whatever they say at first is lost.
+    w.wire.clear();
+    w.run(75_000);
+    w.agree(&[0, 1, 2, 3]);
+}
+
+/// Lets a new person in at the door of `by`, and gives their number, the request for the keys, and the list they got.
+fn at_the_door(w: &mut World, name: &'static str, by: usize) -> (usize, room::Request, Vec<SignedChange>) {
+    w.pcs.push(Pc::new(name));
+    let who = w.pcs.len() - 1;
+    let i = w.invite(by, false);
+    w.let_in(who, by, &i);
+    let (id, now) = (w.pcs[by].room.as_ref().unwrap().id, w.now);
+    let r = room::Request::new(&w.pcs[who].me, id, now).unwrap();
+    let (device, package) = (w.pcs[who].me.device, r.package.clone());
+    let list = w.pcs[by].room.as_ref().unwrap().members().missing(&[]);
+    assert!(w.with(by, |r, cx| r.at_door(cx, device, package)));
+    (who, r, list)
+}
+
+fn keys_for(w: &mut World, by: usize, who: usize) -> Option<room::Keys> {
+    let d = w.pcs[who].me.device;
+    w.pcs[by].events.iter().find_map(|e| if let Event::Keys(to, k) = e { (*to == d).then(|| k.clone()) } else { None })
+}
+
+fn go_in(w: &mut World, who: usize, r: room::Request, list: Vec<SignedChange>) {
+    let p = &mut w.pcs[who];
+    let cx = Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now };
+    p.room = Some(Room::enter(cx, list).unwrap());
+    w.with(who, |room, cx| room.asked_at_door(cx, r));
+}
+
+fn epochs(w: &World, i: usize) -> usize {
+    w.pcs[i].events.iter().filter(|e| **e == Event::Epoch).count()
+}
+
+/// Someone who comes into a room of twenty at the door of one who doesn't change the keys gets them there. They cross only
+/// the line between the two members, and the keys change once, although it takes a while until the list is there.
+#[test]
+fn the_keys_come_through_the_door() {
+    let names: Vec<&'static str> = (0..20).map(|i| &*format!("P{i}").leak()).collect();
+    let mut w = World::room(&names);
+    w.run(5000);
+    let was = epochs(&w, 0);
+    (w.rate, w.bytes) = (1 << 30, BTreeMap::new());
+    let (who, r, list) = at_the_door(&mut w, "Nina", 19);
+    let has = w.pcs[19].room.as_ref().unwrap().members().heads();
+    // The room goes on meanwhile.
+    w.act(0, Act::Set(Setting::Name("while she waits".into())));
+    w.run(3000);
+    let keys = keys_for(&mut w, 19, who).expect("they came to the door");
+    assert_eq!(w.bytes.get("Welcome").map(|b| b.0), Some(1), "nobody else has to carry them: {:?}", w.bytes);
+    assert_eq!(w.bytes.get("Pass").map_or(0, |b| b.0 / 1000), 0);
+    w.run(20_000);
+    go_in(&mut w, who, r, list);
+    let more = w.pcs[19].room.as_ref().unwrap().members().missing(&has);
+    w.with(who, |r, cx| r.learn(cx, more)).unwrap();
+    w.with(who, |r, cx| r.from_door(cx, Some(keys))).unwrap();
+    assert!(w.with(who, |r, _| r.is_in()), "she can read at once");
+    (0..20).for_each(|i| w.connect(i, who));
+    w.run(20_000);
+    w.agree(&(0..21).collect::<Vec<_>>());
+    assert_eq!(epochs(&w, 0) - was, 1);
+}
+
+/// Their first links stand before the keys have changed. The request from the door still counts, and there is no other.
+#[test]
+fn links_may_come_before_the_keys_from_the_door() {
+    for (door, slow) in [(0, 0), (2, 0), (2, 5)] {
+        let mut w = World::room(&["Ana", "Ben", "Cem"]);
+        w.run(5000);
+        (w.slow, w.rate, w.bytes) = (slow, 1 << 30, BTreeMap::new());
+        let was = epochs(&w, 0);
+        let (who, r, list) = at_the_door(&mut w, "Nina", door);
+        go_in(&mut w, who, r, list);
+        (0..3).for_each(|i| w.connect(i, who));
+        w.run(5000);
+        let keys = keys_for(&mut w, door, who).expect("they came to the door");
+        w.with(who, |r, cx| r.from_door(cx, Some(keys))).unwrap();
+        w.run(10_000);
+        w.agree(&[0, 1, 2, 3]);
+        assert_eq!(epochs(&w, 0) - was, 1);
+        assert_eq!(w.bytes.get("Welcome").map_or(0, |b| b.0), usize::from(door != 0));
+    }
+}
+
+/// The door closes before the keys are there, so they come over a link. And nobody can ask in the name of someone else.
+#[test]
+fn without_keys_from_the_door() {
+    let mut w = World::room(&["Ana", "Ben", "Cem"]);
+    let (who, r, list) = at_the_door(&mut w, "Nina", 2);
+    let (nina, package) = (w.pcs[who].me.device, r.package.clone());
+    w.with(2, |r, _| r.left_door(&nina));
+    w.run(5000);
+    assert!(keys_for(&mut w, 2, who).is_none());
+    go_in(&mut w, who, r, list);
+    (0..3).for_each(|i| w.connect(i, who));
+    w.with(who, |r, cx| r.from_door(cx, None)).unwrap();
+    w.run(10_000);
+    w.agree(&[0, 1, 2, 3]);
+
+    let (was, ben) = (epochs(&w, 0), w.pcs[1].me.device);
+    assert!(!w.with(2, |r, cx| r.at_door(cx, ben, package)));
+    let own = room::Request::new(&w.pcs[1].me, w.pcs[2].room.as_ref().unwrap().id, w.now).unwrap().package;
+    assert!(!w.with(2, |r, cx| r.at_door(cx, nina, own)));
+    w.run(5000);
+    assert_eq!(epochs(&w, 0), was);
+}
+
+/// Whoever came in at a door and then lost their data isn't taken for someone who got the keys there.
+#[test]
+fn lost_data_after_a_door() {
+    for (door, later) in [(false, 120_000), (true, 5_000), (true, 120_000)] {
+        let mut w = World::room(&["Ana", "Ben", "Cem", "Dan"]);
+        w.run(5000);
+        let who = if door {
+            let (who, r, list) = at_the_door(&mut w, "Nina", 2);
+            go_in(&mut w, who, r, list);
+            w.run(5000);
+            let keys = keys_for(&mut w, 2, who).unwrap();
+            w.with(who, |r, cx| r.from_door(cx, Some(keys))).unwrap();
+            let nina = w.pcs[who].me.device;
+            w.with(2, |r, _| r.left_door(&nina));
+            who
+        } else {
+            w.pcs.push(Pc::new("Nina"));
+            w.join(4, 2);
+            4
+        };
+        (0..4).for_each(|i| w.connect(i, who));
+        w.run(later);
+        // Nina lost her data, and now only Dan reaches her, and only Cem reaches Dan.
+        (0..4).for_each(|i| w.cut(i, who));
+        (0..2).for_each(|i| w.cut(i, 3));
+        w.cut(1, 2);
+        w.run(20_000);
+        let list = w.pcs[3].room.as_ref().unwrap().members().missing(&[]);
+        let p = &mut w.pcs[who];
+        p.store = Store::in_memory().unwrap();
+        let cx = Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now };
+        p.room = Some(Room::enter(cx, list).unwrap());
+        w.connect(3, who);
+        let from = w.now;
+        while !w.with(who, |r, _| r.is_in()) && w.now - from < 600_000 {
+            w.run(500);
+        }
+        let took = w.now - from;
+        assert!(took < 120_000, "at a door: {door}, {later} ms later: it took {took} ms");
     }
 }
