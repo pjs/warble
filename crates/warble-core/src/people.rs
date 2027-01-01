@@ -481,7 +481,7 @@ impl Node {
         let name = format!("{what}/{}", who.hex());
         self.store.unset(&format!("{what} {}", who.hex()))?;
         self.keep(&name, yes.then_some(&true))?;
-        self.after_keep(&name)
+        self.after_keep(&name, crate::away::Says { by: self.me.device, place: None })
     }
 
     /// Earlier versions kept some things only on the device where they were set. The others have them from there now,
@@ -643,7 +643,7 @@ impl Node {
                     self.places.get_mut(id).expect("it was here a moment ago").room.look_back(cx)?;
                 }
                 Did::DeviceGone { who, .. } if *who == self.me.id && *id == self.account.own => {
-                    self.hold.ring_due = true
+                    self.ring_is_due()?;
                 }
                 Did::DeviceAdded { .. } if direct => self.dirty.requests = true,
                 _ => {}

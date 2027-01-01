@@ -1118,6 +1118,11 @@ impl Room {
         self.group.as_ref().is_some_and(Group::is_member) && !self.lost
     }
 
+    /// Whether a device can read what is said now.
+    pub fn can_read(&self, device: &Hash) -> bool {
+        self.group.as_ref().is_some_and(|g| g.members().iter().any(|(_, d)| d == device))
+    }
+
     pub fn epoch(&self) -> Option<Hash> {
         self.group.as_ref().map(Group::epoch)
     }

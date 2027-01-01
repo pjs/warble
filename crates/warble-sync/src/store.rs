@@ -425,6 +425,17 @@ impl Store {
         Ok(here.is_none())
     }
 
+    /// The same with its keys, for a database that only this device uses, so that they never go on in two places.
+    pub fn move_room(&self, other: &Self, from: i64, id: &Hash) -> Result<()> {
+        // If someone came into it again meanwhile, the keys from then are the right ones.
+        if self.take_room(other, from, id)?
+            && let Some((n, _)) = self.rooms()?.into_iter().find(|(_, r)| r == id)
+        {
+            self.save_group(n, &other.group(from)?.into_iter().map(|(k, v)| (k, Some(v))).collect::<Vec<_>>())?;
+        }
+        Ok(())
+    }
+
     /// Gives back the room on the disk that isn't needed any more.
     pub fn shrink(&self) -> Result<()> {
         Ok(self.db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?)

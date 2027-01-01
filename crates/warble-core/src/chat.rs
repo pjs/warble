@@ -14,6 +14,7 @@ use warble_sync::room::AHEAD;
 use warble_sync::store::Op;
 
 use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
+use crate::away::Says;
 use crate::files::{SMALL, plain_name};
 use crate::node::{AtMe, Node, PAGE, PAGES, Place};
 use crate::papers::Version;
@@ -445,7 +446,8 @@ impl Node {
                 self.dirty.rooms.insert(*room);
             }
             What::Keep { name, value } if *room == self.account.own => {
-                self.take_keep(name, op.link.at, value.clone())?;
+                let told = Says { by: op.link.by, place: Some(op.link.place) };
+                self.take_keep(name, op.link.at, value.clone(), told)?;
             }
             What::InviteKeys { id, answer, contacts } => self.note_invite(room, id, answer, contacts)?,
             // Whoever was in the call knows of it.

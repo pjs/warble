@@ -1105,8 +1105,8 @@ impl Node {
                     // Voices between two are sealed with something of the room's keys.
                     self.set_routes();
                 }
-                if *id == self.account.own && std::mem::take(&mut self.hold.ring_due) {
-                    self.new_ring()?;
+                if *id == self.account.own {
+                    self.change_ring()?;
                 }
             }
             room::Event::Beside(_) => {
@@ -1280,7 +1280,7 @@ impl Node {
             Wire::Copy(c) => self.on_copy(d, *c)?,
             Wire::Keeps(l) => {
                 if self.known.get(d).is_some_and(|k| k.person == self.me.id) {
-                    self.take_copied(l)?;
+                    self.take_copied(l, *d)?;
                 }
             }
             Wire::Hold(b) => self.on_hold(d, b)?,

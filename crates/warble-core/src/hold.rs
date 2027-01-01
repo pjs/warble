@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::account::{self, Account, Kept, Secrets, Trace};
 use crate::api::Event;
+use crate::away::Says;
 use crate::node::{End, Node, clock, cx, ticks};
 use crate::own::hash;
 use crate::wire::Wire;
@@ -102,6 +103,8 @@ struct Mine {
     friends: HashMap<Hash, Vec<(Hash, bool)>>,
 }
 
+/// A device was removed, and the key that the others share is still the old one.
+const RING_DUE: &str = "ring due";
 const MINE: &str = "my copy";
 /// The friends who hold it.
 const WHO_HOLDS: &str = "copy holders";
@@ -205,6 +208,8 @@ pub struct Hold {
     given: HashMap<Hash, Hash>,
     /// When the copies that were found were looked at last.
     sorted: Option<Instant>,
+    /// When it was last seen to what a device that was taken off leaves behind.
+    pub looked: Option<Instant>,
     /// Whom those copies name as blocked. Nobody gets through only because it isn't settled yet whether a copy counts.
     blocked: HashSet<Hash>,
     /// The copies this device has asked for with the recovery code, by their numbers, and when it did last.
@@ -247,10 +252,24 @@ impl Node {
         Ok(r)
     }
 
-    /// A device that was removed must not open what is written from now on.
-    pub fn new_ring(&mut self) -> Res {
-        self.hold.due = true;
-        self.keep("ring", Some(&random::<32>()))
+    /// A device was removed. It must not open what is written from now on, nor write anything that the others take for theirs.
+    pub fn ring_is_due(&mut self) -> Res {
+        self.hold.ring_due = true;
+        self.store.set(RING_DUE, &true)?;
+        self.look_at_away();
+        self.change_ring()
+    }
+
+    /// Makes that new key, as soon as the removed devices can't read it. Until then no copy is written.
+    pub fn change_ring(&mut self) -> Res {
+        let Some(p) = self.places.get(&self.account.own).filter(|_| self.hold.ring_due) else { return Ok(()) };
+        if !p.room.is_in() || p.room.list().off.keys().any(|d| p.room.can_read(d)) {
+            return Ok(());
+        }
+        self.keep("ring", Some(&random::<32>()))?;
+        self.store.unset(RING_DUE)?;
+        (self.hold.ring_due, self.hold.due) = (false, true);
+        Ok(())
     }
 
     /// What the devices that this one takes the place of found others by.
@@ -286,6 +305,7 @@ impl Node {
         self.hold.mine = self.store.get(MINE)?.filter(fits);
         self.hold.holders = self.store.get(WHO_HOLDS)?.unwrap_or_default();
         self.hold.days = self.store.get(DAYS)?.unwrap_or_default();
+        self.hold.ring_due = self.store.get(RING_DUE)?.unwrap_or_default();
         Ok(())
     }
 
@@ -567,7 +587,7 @@ impl Node {
         let Some(words) = words else {
             let Some(r) = r else { return Ok(()) };
             self.store.set("copy taken", &c.number)?;
-            self.take_copied(r.keeps)?;
+            self.take_copied(r.keeps, by)?;
             return self.lost(&r.rooms, r.cards);
         };
         let Some(r) = r.or_else(|| open(words.open(&me.0, &c.sealed.copy).ok())) else { return Ok(()) };
@@ -641,14 +661,14 @@ impl Node {
         found.retain(|o| o.number > f.number);
         self.store.set("copy taken", &f.number.max(known))?;
         self.store.set(FOUND, &found)?;
-        self.take_copied(f.keeps)?;
+        self.take_copied(f.keeps, f.by)?;
         self.sort_found()
     }
 
     fn block_for_now(&mut self, who: HashSet<Hash>) -> Res {
         let was = std::mem::replace(&mut self.hold.blocked, who);
         let changed: Vec<Hash> = was.symmetric_difference(&self.hold.blocked).copied().collect();
-        changed.iter().try_for_each(|w| self.after_keep(&block(w)))
+        changed.iter().try_for_each(|w| self.after_keep(&block(w), Says { by: self.me.device, place: None }))
     }
 
     /// Whether this person blocked someone, as far as is known.
@@ -685,6 +705,7 @@ impl Node {
     pub fn hold_tick(&mut self) -> Res {
         self.hold.due |= self.hold.later.is_some_and(|t| t <= Instant::now());
         if self.hold.due
+            && !self.hold.ring_due
             && self.account.bot.is_none()
             && self.hold.made.is_none_or(|t| t.elapsed() > Duration::from_secs(30))
         {
@@ -695,6 +716,11 @@ impl Node {
         if self.hold.sorted.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             self.sort_found()?;
             self.give_new_holders()?;
+        }
+        if self.hold.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.hold.looked = Some(Instant::now());
+            self.change_ring()?;
+            self.away_tick()?;
         }
         self.leave_with_bots()
     }
@@ -936,7 +962,7 @@ impl Node {
             }
             Ok(())
         })?;
-        self.take_copied(keeps)?;
+        self.take_copied(keeps, self.me.device)?;
         let mut there = vec![];
         for c in cards {
             let at = old.get(&format!("at {}", c.id().hex()))?.unwrap_or_default();

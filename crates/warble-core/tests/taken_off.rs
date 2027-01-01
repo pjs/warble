@@ -15,9 +15,9 @@ use warble_crypto::identity::Person;
 use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::{Event as Heard, Finder, Here, Incoming, Link, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
-use warble_sync::log::{Moment, Named, Profile};
+use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::Icon;
-use warble_sync::store::Store;
+use warble_sync::store::{OpKind, Store};
 
 /// The parts of an account, in the order they are stored.
 type Account =
@@ -82,6 +82,7 @@ impl Bare {
             dial: true,
             close: true,
             seen: 0,
+            public: false,
             ties: Finder::new(&[1; 32], b"").ties(&c.id(), b"", None, false),
         };
         let _in = rt.enter();
@@ -212,7 +213,7 @@ fn a_device_that_was_taken_off_finds_no_open_door() {
     let invite = ben.invite(den, true);
     ben.send(Cmd::MyLink);
     let to_him = ben.hear("his link", |e| match e {
-        Event::DmLink(l) => Some(l.clone()),
+        Event::DmLink(l) => l.clone(),
         _ => None,
     });
     drop(ann.off());
@@ -229,4 +230,135 @@ fn a_device_that_was_taken_off_finds_no_open_door() {
     ben.see();
     assert_eq!(ben.rooms[&den].members.len(), 1);
     assert!(ben.requests.is_empty());
+}
+
+/// A device that hasn't heard yet that another one was taken off believes it. Nothing is lost by that, and once it hears of
+/// it, the room is back.
+#[test]
+fn a_room_that_a_thief_deleted_comes_back() {
+    common::log();
+    let (mut ann, mut ben) = (Pc::person("Ann"), Pc::person("Ben"));
+    let room = ann.make_room("Lounge");
+    ben.join(&ann.invite(room, true));
+    ben.say(room, "an old story");
+    let mut tower = link(&mut ann, "Tower");
+    let words = {
+        ann.send(Cmd::LinkOther);
+        ann.hear("a code", |e| match e {
+            Event::Linking(warble_core::api::Linking::Code { words, .. }) => Some(words.join(" ")),
+            _ => None,
+        })
+    };
+    let laptop = link_third(&mut ann, &words);
+    let device = laptop.me.as_ref().unwrap().device;
+    tower.reads(room, "an old story");
+    tower.until("all three are there", |p| p.me.as_ref().unwrap().devices.len() == 3);
+    pause(3);
+    let (his, mut tower) = card(tower);
+    tower.until("it is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    pause(5);
+    let (_, dir) = laptop.off();
+    let tower = tower.off();
+
+    ann.send(Cmd::RemoveDevice(device));
+    ann.until("two devices are left", |p| p.me.as_ref().unwrap().devices.len() == 2);
+    ann.say(room, "without the laptop");
+    ben.reads(room, "without the laptop");
+    pause(3);
+    let (ann, ben) = (ann.off(), ben.off());
+
+    let mut tower = Pc::at(&tower.0, tower.1);
+    let thief = Thief::new(&dir, &[&his]);
+    thief.link(&his.id());
+    pause(2);
+    let left = vec![(format!("left/{}", room.hex()), later(), Some(pack(&later().ms)))];
+    thief.say(&his.id(), &Wire::Keeps(left));
+    tower.until("the room is gone", |p| !p.rooms.contains_key(&room));
+    drop(thief);
+
+    let mut ann = Pc::at(&ann.0, ann.1);
+    tower.within(100, "the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    tower.reads(room, "an old story");
+    let mut ben = Pc::at(&ben.0, ben.1);
+    tower.say(room, "nothing happened");
+    ben.reads(room, "nothing happened");
+    // The other one may have heard of it from here, and has it back as well.
+    ann.within(30, "it has the room", |p| p.msg(room, "nothing happened").is_some());
+    ann.reads(room, "an old story");
+    let (_, folder) = tower.off();
+    assert!(!folder.join("put-away").read_dir().is_ok_and(|mut d| d.next().is_some()), "nothing is left of it");
+}
+
+/// The key that a person's devices share, as far as one of them knows.
+fn ring(dir: &std::path::Path) -> Vec<u8> {
+    let s = open(dir);
+    let a: Account = s.get("account").unwrap().unwrap();
+    let (n, _) = s.rooms().unwrap().into_iter().find(|(_, id)| *id == a.7).unwrap();
+    let all = s.of_kind(n, OpKind::Keep).unwrap().into_iter();
+    let rings = all.filter_map(|o| match o.what {
+        Some(What::Keep { name, value: Some(v) }) if name == "ring" => Some((o.link.at, v)),
+        _ => None,
+    });
+    rings.max().expect("there is one").1
+}
+
+/// What is left of a room that an own device deleted: where it is, its key, by whom, where they said so, when, and whether it
+/// comes back.
+type Away = (String, [u8; 32], Hash, Option<u64>, i64, bool);
+
+/// A person's devices share a new key once one of them is off, also if Warble is closed right away. And what the device
+/// deleted while it still belonged stays deleted.
+#[test]
+fn what_a_device_did_before_it_was_taken_off_counts() {
+    common::log();
+    let mut ann = Pc::person("Ann");
+    let (room, other) = (ann.make_room("Lounge"), ann.make_room("Den"));
+    let mut laptop = link(&mut ann, "Laptop");
+    laptop.until("it has both", |p| [room, other].iter().all(|r| p.rooms.get(r).is_some_and(|r| r.ready)));
+    laptop.send(Cmd::DeleteRoom(room));
+    ann.until("it is gone here, too", |p| !p.rooms.contains_key(&room));
+    pause(3);
+    let device = laptop.me.as_ref().unwrap().device;
+    let (_, dir) = laptop.off();
+    ann.send(Cmd::RemoveDevice(device));
+    ann.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    let mut ann = ann.again();
+    ann.until("the other room is there", |p| p.rooms.get(&other).is_some_and(|r| r.ready));
+    pause(5);
+    ann.see();
+    assert!(!ann.rooms.contains_key(&room));
+    let (name, folder) = ann.off();
+    assert_ne!(ring(&dir), ring(&folder));
+
+    // A week later, nothing is left.
+    let s = open(&folder);
+    let (key, mut a) = s.all::<Away>("put away ").unwrap().into_iter().next().expect("it is put away");
+    a.4 -= 8 * 86_400_000;
+    s.set(&format!("put away {}", key.trim_start_matches("put away ")), &a).unwrap();
+    drop(s);
+    let mut ann = Pc::at(&name, folder);
+    ann.until("the other room is there", |p| p.rooms.get(&other).is_some_and(|r| r.ready));
+    pause(3);
+    ann.see();
+    assert!(!ann.rooms.contains_key(&room));
+    let (_, folder) = ann.off();
+    assert!(open(&folder).all::<Away>("put away ").unwrap().is_empty());
+    assert!(!folder.join("put-away").join(a.0).exists());
+}
+
+/// Links a third device. The helper for two counts them.
+fn link_third(old: &mut Pc, words: &str) -> Pc {
+    use warble_core::api::Linking;
+    let mut new = Pc::new("Laptop");
+    new.until("nobody is here", |p| p.fresh);
+    new.send(Cmd::LinkHere(words.to_owned()));
+    let digits = new.hear("six digits", |e| match e {
+        Event::Linking(Linking::Show(d)) => Some(d.clone()),
+        _ => None,
+    });
+    old.hear("the other device is there", |e| matches!(e, Event::Linking(Linking::Digits)).then_some(()));
+    old.send(Cmd::LinkDigits(digits));
+    old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(_))).then_some(()));
+    new.until("all three are there", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 3));
+    new
 }

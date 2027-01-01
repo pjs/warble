@@ -8,6 +8,7 @@
 
 mod account;
 pub mod api;
+mod away;
 pub mod bots;
 mod calls;
 mod chat;

@@ -19,6 +19,7 @@ use warble_sync::store::{OpKind, StoreError};
 
 use crate::account::Trace;
 use crate::api::{Event, Pick, Tell};
+use crate::away::Says;
 use crate::node::{Known, Node, cx, ticks};
 use crate::people::clean;
 use crate::{Res, files};
@@ -199,7 +200,7 @@ impl Node {
         let at = self.places[&own].room.newest();
         self.keeps.put(name, at, value);
         self.dirty.record = true;
-        self.after_keep(name)
+        self.after_keep(name, Says { by: self.me.device, place: None })
     }
 
     /// Tells this person's other devices what this one is called.
@@ -222,11 +223,11 @@ impl Node {
     }
 
     /// Another device of this person noted something.
-    pub fn take_keep(&mut self, name: &str, at: Moment, value: Option<Vec<u8>>) -> Res {
+    pub fn take_keep(&mut self, name: &str, at: Moment, value: Option<Vec<u8>>, told: Says) -> Res {
         self.read_elsewhere(name, value.as_deref())?;
         if self.keeps.put(name, at, value) {
             self.dirty.record = true;
-            self.after_keep(name)?;
+            self.after_keep(name, told)?;
         }
         Ok(())
     }
@@ -246,7 +247,19 @@ impl Node {
         Ok(())
     }
 
-    pub fn after_keep(&mut self, name: &str) -> Res {
+    /// Takes in what a friend's copy says, or another device beside what all of them wrote. `by` is the device that it is from.
+    pub fn take_copied(&mut self, list: Vec<(String, Moment, Option<Vec<u8>>)>, by: Hash) -> Res {
+        for (name, at, value) in list {
+            self.read_elsewhere(&name, value.as_deref())?;
+            if self.keeps.put(&name, at, value.clone()) {
+                self.store.set(&format!("copied {name}"), &(at, value))?;
+                self.after_keep(&name, Says { by, place: None })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn after_keep(&mut self, name: &str, told: Says) -> Res {
         let (kind, rest) = name.split_once('/').unwrap_or((name, ""));
         match kind {
             CODE_SAVED | "device" => self.dirty.me = true,
@@ -278,9 +291,10 @@ impl Node {
                 if let Some(room) = hash(rest)
                     && self.keeps.get::<i64>(name).is_some()
                 {
-                    self.drop_place(&room)?;
+                    self.put_away(&room, told)?;
                 }
             }
+            "undeleted" => hash(rest).map_or(Ok(()), |room| self.was_undeleted(&room))?,
             _ => {}
         }
         Ok(())
@@ -292,7 +306,7 @@ impl Node {
             return Ok(());
         }
         let mine = Mine { name: clean(&p.profile.name, 32), face: p.profile.face.clone() };
-        self.take_copied(vec![("me".into(), p.at, Some(pack(&mine)))])
+        self.take_copied(vec![("me".into(), p.at, Some(pack(&mine)))], p.by)
     }
 
     pub fn mine(&self) -> Mine {
