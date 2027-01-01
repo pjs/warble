@@ -59,6 +59,13 @@ var got: CFTypeRef?
 said["keychain"] = SecItemCopyMatching(entry.merging([kSecReturnData: true]) { $1 } as CFDictionary, &got)
 said["microphone"] = AVCaptureDevice.authorizationStatus(for: .audio).rawValue
 said["screen"] = CGPreflightScreenCaptureAccess()
+if what == "ask" {
+    // What a person gets to see then is in the picture that is taken meanwhile.
+    AVCaptureDevice.requestAccess(for: .audio) { _ in }
+    said["asked for the screen"] = CGRequestScreenCaptureAccess()
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 12))
+    said["screen afterwards"] = CGPreflightScreenCaptureAccess()
+}
 try! JSONSerialization.data(withJSONObject: said).write(to: URL(fileURLWithPath: out))
 """
 
@@ -170,6 +177,29 @@ def entries(folder, old, new, sign):
     return found
 
 
+def asks(folder, old, new, out):
+    """Does macOS ask again after an update without a certificate, or does it say nothing because of the old answer?"""
+    found = {}
+    for name, forget in (("as it is", False), ("after the app has its old answers forgotten", True)):
+        clean()
+        known = put(old, "-", None)
+        ask(folder, "read")
+        grant(folder, known)
+        had = ask(folder, "read")
+        put(new, "-", None)
+        forget_cache()
+        # An app can do this itself, without the password of the Mac, if it may at all.
+        said = [sh("tccutil", "reset", s, ID, good=False) for s in ("Microphone", "ScreenCapture")] if forget else None
+        picture = subprocess.Popen(["sh", "-c", 'sleep 9; screencapture -x "$1"', "sh", out / f"asks-{'forgotten' if forget else 'as-it-is'}.png"])
+        found[name] = {"old version": had, "forgotten": said, "new version": ask(folder, "ask")}
+        picture.wait()
+        sh("killall", "Test", good=False)
+        rows = [sh("sudo", "sqlite3", b / "Library/Application Support/com.apple.TCC/TCC.db",
+                   f"SELECT service, auth_value FROM access WHERE client = '{ID}'", good=False) for b in (Path.home(), Path("/"))]
+        found[name]["what macOS has written down"] = rows
+    return found
+
+
 def clean():
     for service in ("Microphone", "ScreenCapture"):
         sh("tccutil", "reset", service, ID, good=False)
@@ -211,6 +241,8 @@ def main(out):
         print(name, json.dumps(found[name], indent=1), flush=True)
         if name == "the same certificate":
             found[name]["Gatekeeper"] = sh("spctl", "--assess", "-vv", APP, good=False)
+    found["asks"] = asks(folder, old, new, out)
+    print("asks", json.dumps(found["asks"], indent=1), flush=True)
     for name, sign in (("no certificate", "-"), ("the same certificate", one)):
         found[f"entries, {name}"] = entries(folder, old, new, sign)
         print("entries,", name, json.dumps(found[f"entries, {name}"], indent=1), flush=True)
