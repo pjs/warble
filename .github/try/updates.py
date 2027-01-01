@@ -40,7 +40,10 @@ PLACES = [HOME / "Library" / d for d in (
 
 
 def sh(*command, **more):
-    r = subprocess.run([str(c) for c in command], capture_output=True, text=True, **more)
+    try:
+        r = subprocess.run([str(c) for c in command], capture_output=True, text=True, **{"timeout": 240, **more})
+    except subprocess.TimeoutExpired:
+        return 124, f"{command[0]} got no answer"
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
@@ -140,7 +143,10 @@ class Test:
         """Opens it the way the Finder does, and waits until it has written that it started. Returns its process."""
         before = self.log(data or DATA).count(f"{TITLE} 0.")
         env = ["--env", f"WARBLE_DIR={data}"] if data else []
-        code, out = sh("open", "-n", *env, app)
+        # Warble asks nobody for updates before someone is set up.
+        new = [] if ((data or DATA) / "warble.db").exists() else ["--args", "--set-up", "Ada"]
+        # It waits for as long as macOS shows a question about the app.
+        code, out = sh("open", "-n", *env, app, *new, timeout=30)
         if code:
             return None, out
         ok = until(lambda: self.log(data or DATA).count(f"{TITLE} 0.") > before, secs)
@@ -290,7 +296,7 @@ class Test:
     def case_quarantined(self, case):
         """In Applications, still with the mark: what does the new version have?"""
         app = self.put(self.versions[0], Path("/Applications"))
-        sh("xattr", "-r", "-w", "com.apple.quarantine", f"0183;{int(time.time()):x};Safari;", app)
+        sh("xattr", "-r", "-w", "com.apple.quarantine", f"01c3;{int(time.time()):x};Safari;", app)
         self.update(case, app)
         self.look(case, app, self.versions[1])
 
@@ -344,7 +350,9 @@ class Test:
             self.open(app)
             if not self.ready():
                 self.say(case, f"try {n}", "no update came", False)
-                continue
+                self.say(case, "what its log says", self.log().splitlines()[-8:])
+                self.shot(f"{case}-{n}")
+                return
             self.quit(app)
             subprocess.Popen(["open", "-n", app])
             pids = until(lambda: running("UpdateMac"), 20, 0.005)
