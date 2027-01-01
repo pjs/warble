@@ -280,6 +280,19 @@ fn core(dir: &Path, config: impl Fn() -> Config) -> Result<(Core, Events), Optio
     }
 }
 
+/// Why the data here doesn't open.
+fn unopened(dir: &Path, e: &warble_core::Fail) -> String {
+    if matches!(e, warble_core::Fail::Newer) {
+        return t!(
+            "Your rooms and messages on this computer were last opened by a newer Warble, and this one can’t open them. Get the newest version at {address}. Everything is still there.",
+            address = crate::view::settings::LATEST.trim_start_matches("https://")
+        );
+    }
+    let why =
+        if os::is_full(dir) { t!("There isn’t enough free space on this disk").to_string() } else { e.to_string() };
+    t!("Warble can’t open its data: {error}", error = why)
+}
+
 /// Gets the key of the database. When it is gone for good, nothing can open the old database, so it is put aside.
 fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     match os::secret::key(dir) {
@@ -494,12 +507,7 @@ pub fn run(args: &[String]) -> i32 {
             log::error!("the core doesn't start: {e}");
             // Whoever opens Warble again while this is on the screen starts it anew.
             drop(one);
-            let why = if os::is_full(&dir) {
-                t!("There isn’t enough free space on this disk").to_string()
-            } else {
-                e.to_string()
-            };
-            say(&t!("Warble can’t open its data: {error}", error = why));
+            say(&unopened(&dir, &e));
             return 1;
         }
     };

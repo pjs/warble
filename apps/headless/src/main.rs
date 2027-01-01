@@ -115,6 +115,9 @@ fn start() -> i32 {
             } else if matches!(e, Fail::Newer) {
                 say("Nothing was changed there. Get the newest version of Warble to open it.");
             }
+            if matches!(e, Fail::Newer) {
+                say("Nothing was changed there. Use the newest version of Warble.");
+            }
             return 1;
         }
     };

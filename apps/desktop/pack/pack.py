@@ -206,7 +206,7 @@ def linux(work, out):
     shutil.copy(largest, folder / ".DirIcon")
     (folder / f"{ID}.desktop").write_text(desktop_file("warble"))
     start = folder / "AppRun"
-    start.write_text('#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/warble" "$@"\n')
+    shutil.copy(Path(__file__).with_name("AppRun"), start)
     start.chmod(0o755)
     vpk("linux", folder, out, "linux-x64", "--mainExe", "warble", "--icon", largest)
     # An update replaces the file and leaves its name as it is, so the name has no version.

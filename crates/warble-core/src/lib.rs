@@ -84,6 +84,8 @@ pub enum Fail {
     Version,
     /// The data is from one of the first test versions. Nothing was changed about it.
     Old,
+    /// The data is from a newer version. Nothing was changed about it.
+    Newer,
     /// A file that was to be sent, and why it can't be read.
     Unread(String, String),
     /// The data is from a newer version. Nothing was changed about it.
@@ -99,6 +101,7 @@ impl std::fmt::Display for Fail {
             Self::Locked => f.write_str("the identity lock is closed"),
             Self::Version => f.write_str("they use a version of Warble that doesn't fit this one"),
             Self::Old => f.write_str("it is from an older test version of Warble, and this one can't open it"),
+            Self::Newer => f.write_str("it is from a newer version of Warble, and this one can't open it"),
             Self::Unread(name, why) => write!(f, "{name:?} can't be read: {why}"),
             Self::Newer => f.write_str("it is from a newer version of Warble, and this one can't open it"),
             Self::Said(s) => f.write_str(s),

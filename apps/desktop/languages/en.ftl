@@ -1398,6 +1398,7 @@ your-picture = Your picture
 your-recovery-code = Your recovery code
 your-relay-works = Your relay works
 your-rooms-and-messages-are-back = Your rooms and messages are back
+your-rooms-and-messages-on-this-computer-were-last-opened-by = Your rooms and messages on this computer were last opened by a newer Warble, and this one can’t open them. Get the newest version at { $address }. Everything is still there.
 your-rooms-are-back = Your rooms are back
 your-rooms-stay-reachable-open-warble-again-to-see-it-or-to = Your rooms stay reachable. Open Warble again to see it or to quit.
 your-rooms-still-know-you-ask-a-friend-in-each-one-for-an-in = Your rooms still know you. Ask a friend in each one for an invite, and you’ll be the same member as before.

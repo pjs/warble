@@ -294,11 +294,18 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         };
-        // The first test versions signed most things in another form. Nothing is written to what they left here.
-        if (1..i64::from(OLDEST)).contains(&version) {
+        // The first test versions signed most things in another form, and nobody knows what a later version does. Nothing
+        // is written to what they left here.
+        let strange = match version {
+            0 => None,
+            v if v < i64::from(OLDEST) => Some(StoreError::Old),
+            v if v > i64::from(LAYOUT) => Some(StoreError::Newer),
+            _ => None,
+        };
+        if let Some(e) = strange {
             // Not even when it is closed, which would otherwise put that part where it belongs.
             db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
-            return Err(StoreError::Old);
+            return Err(e);
         }
         if version > VERSION {
             db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
@@ -1740,9 +1747,11 @@ mod tests {
         drop(s);
         let s = Store::open(&path, &[7; 32]).unwrap();
         assert_eq!((version(&s), s.get::<u8>("a").unwrap()), (3, Some(5)));
-        s.db.pragma_update(None, "user_version", 4).unwrap();
+        s.db.pragma_update(None, "user_version", LAYOUT + 1).unwrap();
         drop(s);
+        let was = std::fs::read(&path).unwrap();
         assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Newer)));
+        assert!(std::fs::read(&path).unwrap() == was);
         std::fs::remove_file(&path).unwrap();
     }
 
