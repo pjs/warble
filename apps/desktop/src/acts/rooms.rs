@@ -169,7 +169,7 @@ impl App {
     pub fn keep_out(&mut self, room: &Id, who: &Id) {
         self.take_knock(room, who);
         self.send(Cmd::LetIn { room: room.clone(), who: who.clone(), yes: false });
-        self.toast(t!("{name} wasn’t let in", name = self.name(who)));
+        self.toast(t!("{name} wasn’t let in", name = self.name_in(who, room)));
     }
 
     fn take_knock(&mut self, room: &Id, who: &Id) -> Id {
@@ -351,7 +351,7 @@ impl App {
         if let Some(Notice::Joined { open, .. }) = self.chat_mut(room).msg_mut(msg).and_then(|m| m.notice.as_mut()) {
             *open = true;
         }
-        self.toast(t!("{name} can now read earlier messages", name = self.name(who)));
+        self.toast(t!("{name} can now read earlier messages", name = self.name_in(who, room)));
     }
 
     pub fn hand_over(&mut self) {
@@ -371,7 +371,7 @@ impl App {
                 r.offered = Some(who.clone());
             }
             self.shut();
-            self.toast(t!("{name} has to accept first", name = self.name(&who)));
+            self.toast(t!("{name} has to accept first", name = self.name_in(&who, &room)));
         }
     }
 
@@ -400,7 +400,7 @@ impl App {
             self.notice(room, Notice::Owner { who: ME.into() });
         }
         if !yes {
-            self.toast(t!("{name} is still the owner", name = self.name(&was)));
+            self.toast(t!("{name} is still the owner", name = self.name_in(&was, room)));
         }
     }
 
@@ -588,7 +588,7 @@ impl App {
         } else {
             v.side.to_string()
         };
-        let t = self.toast(t!("{name} moved you to {place}", name = self.name(by), place = to));
+        let t = self.toast(t!("{name} moved you to {place}", name = self.name_in(by, &v.room), place = to));
         t.icon = Some("move-right");
         t.until = None;
         t.button = Some((t!("Go back"), act(move |a, _| a.join(&v.room, &"".into()))));

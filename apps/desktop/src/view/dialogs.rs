@@ -12,7 +12,7 @@ use super::art::{Look, face, face_with, ic, ic_w, qr, room_art, still};
 use super::bots;
 use super::chat::{file_icon, own_emoji};
 use super::parts::{Dialog, btn, btn_i, ck, ib, pick, seg, sw, who as list_names};
-use super::people::bot_tag;
+use super::people::{bot_tag, new_tag};
 use super::tags::{Body, Element, button, div, input, label, p as para, span};
 use crate::app::{App, Net, Os, Place, act};
 use crate::cmd::Cmd;
@@ -785,9 +785,11 @@ fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&SecretWords>, bad: b
             .css("min-height:40px")
             .kid(face_with(a, u, Look { size: 26.0, presence: true, behind: Some("var(--pop)"), ..Look::default() }))
             .kid(
-                span("f1")
+                span("f1 row")
+                    .css("gap:6px")
                     .kid(a.name_in(u, room))
-                    .kid((*role > Role::Member).then(|| span("t3 sm").kid(format!(" {}", t!("Admin"))))),
+                    .kid(new_tag(a, u))
+                    .kid((*role > Role::Member).then(|| span("t3 sm").kid(t!("Admin")))),
             )
             .kid(span("rd").cls_if(on, "on"))
             .click(move |a, _| dlg!(a, Dlg::Hand { who, .. } => *who = Some(u2.clone())))
@@ -839,6 +841,8 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
         let words = div("")
             .css("display:contents")
             .kid(span("b5").kid(t!("Remove {name} too", name = a.name_in(&b, room))))
+            .kid(" ")
+            .kid(new_tag(a, &b))
             .kid(span("hint").css("display:block").kid(t!("{name} let them in.", name = n)));
         ck(on, words, move |a, on| {
             dlg!(a, Dlg::Remove { too, .. } => {
@@ -1248,7 +1252,7 @@ fn new_dm(a: &App, text: &str) -> El<App> {
             .key(u.clone())
             .css("min-height:42px")
             .kid(face_with(a, u, Look { size: 28.0, presence: true, behind: Some("var(--pop)"), ..Look::default() }))
-            .kid(span("f1 row").css("gap:7px").kid(a.name(u)).kid(bot_tag(a, u, false)))
+            .kid(span("f1 row").css("gap:7px").kid(a.name(u)).kid(new_tag(a, u)).kid(bot_tag(a, u, false)))
             .kid(span("t3 sm el").css("max-width:170px").kid(room))
             .click(move |a, _| {
                 a.shut();
@@ -1420,7 +1424,11 @@ fn ring_at(a: &App, place: &str) -> Option<El<App>> {
             .label(t!("{name} is calling", name = a.name(&u)))
             .css(format!("position:absolute;{place};z-index:61;width:384px;padding:14px;max-width:none"))
             .kid(face_with(a, &u, look))
-            .kid(div("f1").kid(div("b6").css("font-size:15px").kid(a.name(&u))).kid(div("t2 sm").kid(text)))
+            .kid(
+                div("f1")
+                    .kid(div("b6 row").css("font-size:15px;gap:6px").kid(a.name(&u)).kid(new_tag(a, &u)))
+                    .kid(div("t2 sm").kid(text)),
+            )
             .kid(
                 button("leave no")
                     .css(small)

@@ -11,7 +11,7 @@ use super::bots;
 use super::chat::{asks, own_emoji};
 use super::dialogs::{copy, enter, invites, portraits};
 use super::parts::{btn, btn_i, caps, hidden, ib, ib_s, pick, pick_device, seg, slide, sw, with_key};
-use super::people::open_person;
+use super::people::{new_tag, open_person};
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
 use crate::app::{App, Field, Net, Open, Os, Prefs, Theme, VERSION, View, commit};
 use crate::cmd::Cmd;
@@ -1660,7 +1660,11 @@ fn members(a: &App, id: &Id) -> El<App> {
                 .key(k.who.clone())
                 .css("min-height:54px;padding:8px 0")
                 .kid(face(a, &k.who, 30.0))
-                .kid(div("lt").kid(div("").kid(name.clone())).kid(div("ld").kid(large(&asks(a, k, id)))))
+                .kid(
+                    div("lt")
+                        .kid(div("row").css("gap:6px").kid(name.clone()).kid(new_tag(a, &k.who)))
+                        .kid(div("ld").kid(large(&asks(a, k, id)))),
+                )
                 .kid(
                     btn("s g", t!("Don’t let in"))
                         .label(t!("Don’t let {name} in", name = name))

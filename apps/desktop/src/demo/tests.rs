@@ -2738,3 +2738,88 @@ fn a_stream_that_does_not_fit() {
         );
     }
 }
+
+/// Only the pictures close to what is on the screen are opened, also after coming back from another chat.
+#[test]
+fn only_close_pictures_are_wanted() {
+    use warble_ui::{Event, Point};
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    for n in 0..30 {
+        let mut m = s.app.chat("owls").unwrap().msgs[0].clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    let wanted = |s: &super::Screen, id: &str| s.app.near.iter().any(|(_, m, _)| &**m == id);
+    s.app.near.clear();
+    s.show();
+    s.app.asks.push(warble_ui::Ask::ScrollEnd("messages".into()));
+    s.show();
+    s.show();
+    assert!(wanted(&s, "more29") && !wanted(&s, "o9") && s.app.near.len() < 15, "{:?}", s.app.near);
+
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    // Older messages come as it nears the top.
+    for _ in 0..4 {
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -50_000.0), true));
+        s.show();
+    }
+    assert!(wanted(&s, "o9") && !wanted(&s, "more29") && s.app.near.len() < 15, "{:?}", s.app.near);
+
+    let (here, other) = (s.app.cur.clone(), s.app.dms[0].clone());
+    s.app.dm(&other);
+    s.show();
+    assert!(!s.app.near.iter().any(|(c, ..)| *c == here));
+    s.app.go(&here);
+    s.show();
+    s.show();
+    assert!(s.app.near.iter().any(|(c, ..)| *c == here));
+}
+/// A file goes to the chat that is open. One that is let go on the list of rooms was meant for another one.
+#[test]
+fn the_list_of_rooms_takes_no_files() {
+    for name in ["main", "rail"] {
+        let s = screen(name, SIZE, false).unwrap();
+        let takes = |what: &str| {
+            let r = s.stage.ui.tree.nodes[s.stage.find(what).unwrap()].rect;
+            s.stage.ui.takes_files(warble_ui::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0))
+        };
+        assert!(!takes(".side"), "{name}");
+        assert!(takes("[id=composer]"), "{name}");
+    }
+}
+
+/// Whoever could be mistaken for someone else has the same mark in every list that someone is picked from.
+#[test]
+fn a_namesake_is_marked_wherever_people_are_picked() {
+    for (board, list) in
+        [("main", ".sb-list"), ("hand", ".dlg"), ("newdm", ".dlg"), ("search", ".dlg"), ("ring", "[role=alertdialog]")]
+    {
+        let mut s = screen(board, SIZE, false).unwrap();
+        let what = format!("{list} >> New");
+        s.app.code_here = false;
+        for p in s.app.people.values_mut() {
+            p.fresh = false;
+        }
+        s.show();
+        assert!(s.stage.find(list).is_some(), "{board} has no {list}");
+        assert!(s.stage.find(&what).is_none(), "{board} marks people without a reason");
+        for p in s.app.people.values_mut() {
+            p.fresh = true;
+        }
+        s.show();
+        assert!(s.stage.find(&what).is_some(), "{board} doesn't mark them");
+    }
+}
+
+/// What a room's messages say about someone uses the name they have in that room.
+#[test]
+fn toasts_about_a_room_use_its_names() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (room, who) = (s.app.rooms[0].0.clone(), crate::model::Id::from("carol"));
+    s.app.rooms[0].1.nicks.push((who.clone(), "Caz from work".into(), None));
+    s.app.keep_out(&room, &who);
+    s.show();
+    assert!(s.stage.find("Caz from work wasn’t let in").is_some());
+}

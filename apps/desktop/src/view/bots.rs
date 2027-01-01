@@ -97,7 +97,14 @@ fn people(a: &App, chat: &str) -> Vec<(String, String)> {
         Some(u) => vec![ME.into(), u],
         None => a.room(chat).map(|r| r.members.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default(),
     };
-    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name_in(&u, chat))).collect();
+    let mut all: Vec<(String, String)> = all
+        .into_iter()
+        .map(|u| {
+            let name = a.name_in(&u, chat);
+            let name = if a.person(&u).fresh { format!("{name} ({})", t!("New")) } else { name };
+            (u.to_string(), name)
+        })
+        .collect();
     all.sort_by_cached_key(|x| warble_core::by_name(&x.1));
     all
 }

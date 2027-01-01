@@ -14,7 +14,7 @@ use warble_ui::{Ask, Cx, El, Key, Kid, On, Picture};
 use super::art::{Look, face, face_in, face_with, ic, ic_w, room_face, still};
 use super::bots;
 use super::parts::{btn, btn_i, ib, ib_s, slide, who, with_key};
-use super::people::{bot_tag, note, open_person};
+use super::people::{bot_tag, new_tag, note, open_person};
 use super::tags::{Body, Element, button, div, h1, p as para, span, textarea};
 use crate::acts::chat::LONGEST;
 use crate::app::{App, EmojiFor, Item, Net, Open, Popup, dm};
@@ -694,7 +694,7 @@ pub fn message(m: &Msg, called: &Called, first: bool, last: bool) -> Option<El<A
             div("who")
                 .key("who")
                 .kid(button("").kid(name(&m.who)).click(person(&m.who)))
-                .kid((a.person(&m.who).fresh && room.is_some()).then(|| span("chip w").kid(t!("New"))))
+                .kid(new_tag(a, &m.who))
                 .kid(bot_tag(a, &m.who, false))
                 .kid(Element::new("time", "").kid(a.said(m.at))),
         );
@@ -1711,7 +1711,7 @@ fn offers(a: &App, id: &Id, o: &Offer) -> Option<El<App>> {
                     .key(u.clone())
                     .kid(face_with(a, u, look))
                     .kid(span("").kid(a.name_in(u, id)))
-                    .kid(a.person(u).fresh.then(|| span("chip w").kid(t!("New"))))
+                    .kid(new_tag(a, u))
                     .kid(if a.is_bot(u) { span("nt").kid(bots::owner(a, u)) } else { note(a, u, false) })
             }))
         }
@@ -1734,6 +1734,7 @@ fn offers(a: &App, id: &Id, o: &Offer) -> Option<El<App>> {
                             .css("gap:7px")
                             .kid(face_with(a, u, look))
                             .kid(span("").kid(a.name_in(u, id)))
+                            .kid(new_tag(a, u))
                             .kid(span("b4").kid(bots::owner(a, u))),
                     );
                 }

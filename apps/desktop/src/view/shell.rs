@@ -7,7 +7,7 @@ use warble_ui::{Ask, El, On};
 
 use super::art::{Look, face_with, faces, ic, ic_w, room_face, wave};
 use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, left_buttons, pressed, who, window_buttons, with_key};
-use super::people::{bot_tag, note, open_person, reached, room_items};
+use super::people::{bot_tag, new_tag, note, open_person, reached, room_items};
 use super::tags::{Element, button, div, header, i as italic, main, nav, span};
 use super::{chat, settings, setup, streams};
 use crate::app::{App, Item, Net, Open, Os, Popup, Theme, VERSION, View, dm};
@@ -92,7 +92,7 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
         .kid(span("el").css("flex:0 1 auto").kid(name.clone()))
         .kid(off.as_ref().map(|(i, _)| ic(i, 14.0)))
         .kid(off.map(|(_, l)| hidden(l)))
-        .kid(p.fresh.then(|| span("chip w").kid(t!("New"))))
+        .kid(new_tag(a, u))
         .kid(bot_tag(a, u, true))
         .kid(note(a, u, true))
         .kid(talk.then(|| speaking(a)))
@@ -114,6 +114,7 @@ fn watcher(a: &App, u: &Id, room: &Id) -> El<App> {
         .menu(move |a, c| open_person(a, c, &u2, Some(&r2), Open::default()))
         .kid(face_with(a, u, Look { size: 20.0, room, ..Look::default() }))
         .kid(span("el").css("flex:0 1 auto").kid(a.name_in(u, room)))
+        .kid(new_tag(a, u))
         .kid(ic("eye", 14.0))
         .kid(span("xs t3").css("flex:none").kid(t!("watching")));
     div("rw keep").key(format!("watches {u}")).css("position:relative").kid(row)
@@ -313,6 +314,7 @@ fn dm_row(a: &App, u: &Id) -> El<App> {
         .kid(span("nm").css("flex:0 1 auto").kid(p.name.clone()))
         .kid((!p.asked).then(|| hidden(if p.on { t!("Online") } else { t!("Offline") })))
         .kid((unread > 0 || at > 0).then(|| hidden(t!("New messages"))))
+        .kid(new_tag(a, u))
         .kid(bot_tag(a, u, true))
         .kid(call_off(a, u).map(|(i, l)| span("t2").tip(l).css("display:grid").kid(ic(i, 14.0))))
         .kid(talk.then(|| speaking(a)))
@@ -348,7 +350,12 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
                         .kid(span(if answered { "okt" } else { "t3" }).kid(wave(a, "card", 22.0)))
                         .kid(
                             span("f1")
-                                .kid(span("el b6").css("display:block").kid(p.name.clone()))
+                                .kid(
+                                    span("row")
+                                        .css("gap:6px")
+                                        .kid(span("el b6").kid(p.name.clone()))
+                                        .kid(new_tag(a, &c.with)),
+                                )
                                 .kid(span("sub").css_if(lost, "color:var(--warnt)").kid(sub)),
                         ),
                 )
@@ -1015,6 +1022,7 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
             .kid(face_with(a, u, Look { size: 20.0, presence: !p.asked, behind: Some("var(--bg)"), ..Look::default() }))
             .kid(span("el b6").kid(p.name.clone()))
             .kid(p.verified.then(|| span("okt").label(t!("Verified")).kid(ic("shield-check", 14.0))))
+            .kid(new_tag(a, u))
             .kid(bot_tag(a, u, false))
             .kid(ic("chevron-down", 14.0))
             .click(move |a, c| open_person(a, c, &who, None, Open::default())),

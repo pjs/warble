@@ -38,6 +38,12 @@ pub fn bot_tag(a: &App, u: &str, short: bool) -> Option<El<App>> {
     Some(if short { span("chip").tip(whose).kid(t!("Bot")) } else { span("chip own").kid(span("el").kid(whose)) })
 }
 
+/// Someone you met only now whose name looks like that of someone you know. Every list of people shows it, so that
+/// nobody takes one for the other.
+pub fn new_tag(a: &App, u: &str) -> Option<El<App>> {
+    a.person(u).fresh.then(|| span("chip w").tip(t!("Same name as someone else")).kid(t!("New")))
+}
+
 /// Setting your own: type a line and press Enter, or pick a common one. It clears itself after an hour unless you say
 /// otherwise.
 pub fn note_edit(a: &App) -> El<App> {
@@ -117,11 +123,9 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
     // An admin can't touch the owner, nor another admin unless they own the room.
     let own_role = room.and_then(|r| a.role(r, ME)).unwrap_or_default();
     let over = role.is_some() && !me && own_role > Role::Member && role < Some(own_role);
-    let fresh = p.fresh;
     let name = room.map_or_else(|| p.name.clone(), |r| a.name_in(u, r));
 
-    let mark =
-        if p.blocked { Some(span("chip w").kid(t!("Blocked"))) } else { fresh.then(|| span("chip w").kid(t!("New"))) };
+    let mark = if p.blocked { Some(span("chip w").kid(t!("Blocked"))) } else { new_tag(a, u) };
     let status = if me {
         t!("Online")
     } else if p.asked {
@@ -286,7 +290,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
         }
     }
     if let (true, Some(r)) = (over, room) {
-        if fresh {
+        if p.fresh {
             let u = u.clone();
             e = e.kid(line("check", t!("Clear the New mark")).click(move |a, _| a.allow_same_name(&u)));
         }

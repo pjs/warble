@@ -9,7 +9,7 @@ use warble_ui::{Ask, Cx, El, IntoKid, Key, Kid, On};
 use super::art::{Look, face_with, ic, room_face};
 use super::dialogs::thumb;
 use super::parts::{btn, ib};
-use super::people::bot_tag;
+use super::people::{bot_tag, new_tag};
 use super::tags::{Element, button, div, input, span};
 use crate::app::{Act, App, Os, Theme, act, dm};
 use crate::cmd::Cmd;
@@ -33,8 +33,8 @@ struct Hit {
     key: String,
     face: El<App>,
     title: Vec<Kid<App>>,
-    /// The bot it is, for the label.
-    bot: Option<Id>,
+    /// The person or bot it is, for the labels.
+    who: Option<Id>,
     /// The chat that Enter looks in.
     into: Option<Id>,
     /// What it says, where, and when, for messages, files and links.
@@ -141,7 +141,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             key: id.to_string(),
             face: chat_face(a, id, 22.0),
             title: vec![called(a, id).into_kid()],
-            bot: a.with(id).filter(|u| a.is_bot(u)),
+            who: a.with(id),
             into: (!go).then(|| id.clone()),
             text: None,
             on: act(move |a, _| match a.with(&i) {
@@ -202,7 +202,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
                 key: format!("{id} {}", m.id),
                 face: super::art::face_in(a, &m.who, id, 28.0),
                 title: vec![a.name_in(&m.who, id).into_kid()],
-                bot: None,
+                who: None,
                 into: None,
                 text: Some((mark(&format::plain(&m.text), &want), place(id, m), time(a, m.at))),
                 on: jump(id, m),
@@ -230,7 +230,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
                 key: format!("f{id} {} {}", m.id, f.name),
                 face: show,
                 title: mark(&f.name, &want),
-                bot: None,
+                who: None,
                 into: None,
                 text: Some((
                     vec![format!("{}, {}", from(id, m), when::size(f.size)).into_kid()],
@@ -255,7 +255,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             key: format!("l{id} {}", m.id),
             face: show,
             title: mark(&title, &want),
-            bot: None,
+            who: None,
             into: None,
             text: Some((vec![format!("{}, {site}", from(id, m)).into_kid()], String::new(), time(a, m.at))),
             on: jump(id, m),
@@ -306,7 +306,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
         let mut h = chat(o, true);
         h.face = icon("message-square");
         h.title = vec![t!("Open {name}", name = called(a, o)).into_kid()];
-        h.bot = None;
+        h.who = None;
         out.insert(0, Row::Hit(h));
     }
     out
@@ -346,7 +346,7 @@ fn actions(a: &App, want: &str) -> Vec<Hit> {
             key: n.clone(),
             face: icon(i),
             title: vec![n.into_kid()],
-            bot: None,
+            who: None,
             into: None,
             text: None,
             on,
@@ -535,7 +535,8 @@ pub fn search(a: &App, s: &Search) -> El<App> {
                         span("f1 row")
                             .css("gap:7px;min-width:0")
                             .kid(span("el").kids(h.title))
-                            .kid(h.bot.and_then(|u| bot_tag(a, &u, false))),
+                            .kid(h.who.as_ref().and_then(|u| new_tag(a, u)))
+                            .kid(h.who.as_ref().and_then(|u| bot_tag(a, u, false))),
                     )
                     .kid(span("ken").kid(on.then(|| cap(ic("corner-down-left", 13.0))))),
             }
