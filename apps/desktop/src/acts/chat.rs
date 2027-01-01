@@ -3,6 +3,7 @@
 
 //! Writing, answering and changing messages, and what is in them.
 
+use warble_sync::log::TEXT;
 use warble_ui::{Ask, Cx, Key};
 
 use crate::app::{App, Choose, EmojiFor, Form, Net, SHOWN, dm};
@@ -365,8 +366,15 @@ impl App {
 
     pub fn save_edit(&mut self, c: &mut Cx) {
         let chat = self.cur.clone();
-        let Some((msg, text)) = self.chat_mut(&chat).edit.take() else { return };
-        let text = emoji::fill(text.trim(), &self.own_emoji(&chat));
+        let Some((msg, was)) = self.chat_mut(&chat).edit.take() else { return };
+        let text = emoji::fill(was.trim(), &self.own_emoji(&chat));
+        let long = text.chars().count();
+        if long > TEXT {
+            self.chat_mut(&chat).edit = Some((msg, was));
+            self.toast(t!("One message can have {most} characters, and this has {long}.", most = TEXT, long = long))
+                .bad = true;
+            return c.focus("edit");
+        }
         c.focus("composer");
         if text.is_empty() {
             return self.ask(c, Dlg::DeleteMessage { chat, msg });
