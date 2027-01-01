@@ -5,6 +5,9 @@
 //! differs from system to system. Whether something is genuine is never up to it: every file it gets is checked against
 //! the signed list of the release first, and so is the package that it builds from the pieces.
 //!
+//! On Linux, Warble puts the new `AppImage` in place by itself. Velopack would delete the old one first if it is on another
+//! disk than the packages, and then nothing is left if the power goes or the disk is full.
+//!
 //! All of this happens on a thread of its own, because it waits for the web.
 
 use std::io::{Read, Write};
@@ -15,6 +18,7 @@ use std::time::{Duration, Instant};
 use velopack::locator::{LocationContext, VelopackLocatorConfig, auto_locate_app_manifest};
 use velopack::sources::UpdateSource;
 use velopack::{UpdateCheck, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset, VelopackAssetFeed};
+use warble_core::LAYOUT;
 use warble_core::papers::Shelf;
 use warble_ui::window::Waker;
 use warble_update::{Book, Channel, File, Found, LONGEST, List, Res, Web};
@@ -145,7 +149,39 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
         log::info!("there is too little space to install the update");
         return false;
     }
-    book.try_ready(when::now()).is_some_and(|l| install(dir, &mut book, &l, args).is_ok())
+    // Nobody is to start fresh without having been told, so that one waits until someone asks for it.
+    if book.ready().is_some_and(|l| l.keeps(LAYOUT) == Some(false)) {
+        log::info!("the update can't open what is here, so it waits");
+        return false;
+    }
+    if book.wants_check(when::now()) {
+        log::info!("the last check was long ago, so the update waits for the next start");
+        return false;
+    }
+    book.try_ready(when::now()).is_some_and(|l| install(dir, &mut book, &l, args).is_ok()) && finish(true)
+}
+
+/// Puts the new version in the place of this one and starts it. This comes last, when nothing of this one is needed any
+/// more. If that doesn't work, this one starts again, unless it is only just starting. Returns whether another one starts.
+#[cfg(target_os = "linux")]
+pub fn finish(at_start: bool) -> bool {
+    let Some(Swap { package, files, to, args }) = NEXT.lock().ok().and_then(|mut n| n.take()) else { return false };
+    let done = swap(&package, &files, &to).inspect_err(|e| log::warn!("the update can't be put in place: {e}")).is_ok();
+    if at_start && !done {
+        return false;
+    }
+    if !at_start {
+        // The next one waits until this one is gone.
+        super::one::ending();
+    }
+    let started = std::process::Command::new(&to).args(args).spawn();
+    started.inspect_err(|e| log::error!("Warble can't start again: {e}")).is_ok()
+}
+
+/// The installer does this.
+#[cfg(not(target_os = "linux"))]
+pub fn finish(_: bool) -> bool {
+    true
 }
 
 fn open(dir: &Path) -> Res<Book> {
@@ -191,6 +227,10 @@ impl Work {
             self.book.lose_ready();
         }
         tidy(&self.dir, self.book.ready().as_ref(), true);
+        #[cfg(target_os = "linux")]
+        if let Ok(to) = image() {
+            let _ = std::fs::remove_file(beside(&to));
+        }
         self.tell_friends();
         self.show(false);
         let mut next = Instant::now() + FIRST;
@@ -276,6 +316,7 @@ impl Work {
         match r {
             Ok(Some(f)) if self.book.ready().is_none_or(|r| r.version < f.list.version) => {
                 (self.now.newer, self.now.coming) = (Some(f.list.version.to_string()), true);
+                self.now.keeps = f.list.keeps(LAYOUT);
                 self.show(true);
                 match fetch(&self.dir, &f, web, self.book.ready().as_ref()) {
                     Ok(true) => self.book.set_ready(&f.list),
@@ -295,8 +336,10 @@ impl Work {
     }
 
     fn show(&mut self, checking: bool) {
+        let ready = self.book.ready();
         let u = Update {
-            ready: self.book.ready().map(|l| l.version.to_string()),
+            keeps: ready.as_ref().map_or(self.now.keeps, |l| l.keeps(LAYOUT)),
+            ready: ready.map(|l| l.version.to_string()),
             again: self.book.has_failed(),
             newer: self.now.newer.clone(),
             coming: self.now.coming,
@@ -571,7 +614,7 @@ fn install(dir: &Path, book: &mut Book, l: &List, args: &[String]) -> Result<(),
         Err(_) => Err(Stop::Other),
         Ok(_) if !may_replace() => Err(Stop::Shut),
         Ok((_, path)) if is_full(path) => Err(Stop::Full),
-        Ok((name, _)) => apply(dir, l, name, args).inspect_err(|e| warn(e)).map_err(|_| Stop::Other),
+        Ok((name, path)) => apply(dir, l, (name, path), args).inspect_err(|e| warn(e)).map_err(|_| Stop::Other),
     };
     if found.is_err() || r == Err(Stop::Shut) {
         book.drop_ready();
@@ -600,7 +643,70 @@ fn whole<'a>(dir: &Path, l: &'a List) -> Res<(&'a String, &'a File, PathBuf)> {
     Ok((name, file, place(dir)?.1.join(name)))
 }
 
-fn apply(dir: &Path, l: &List, name: &str, args: &[String]) -> Res {
+/// What `finish` does.
+#[cfg(target_os = "linux")]
+struct Swap {
+    package: PathBuf,
+    /// The signed files of the release.
+    files: Vec<File>,
+    to: PathBuf,
+    args: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+static NEXT: std::sync::Mutex<Option<Swap>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn apply(_: &Path, l: &List, (_, package): (&str, &Path), args: &[String]) -> Res {
+    let files = l.files.iter().filter(|(n, _)| n.ends_with(IMAGE)).map(|(_, f)| f.clone()).collect();
+    let next = Swap { package: package.to_owned(), files, to: image()?, args: args.to_vec() };
+    *NEXT.lock().map_err(|_| "it is being installed already")? = Some(next);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const IMAGE: &str = ".AppImage";
+
+/// The file that this copy runs from, and not a link to it.
+#[cfg(target_os = "linux")]
+fn image() -> Res<PathBuf> {
+    Ok(auto_locate_app_manifest(LocationContext::FromCurrentExe)?.get_appimage_path().canonicalize()?)
+}
+
+/// Where the new version is until it is whole.
+#[cfg(target_os = "linux")]
+fn beside(to: &Path) -> PathBuf {
+    to.with_file_name(format!(".{}.new", to.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// Puts the `AppImage` of this package in the place of the one that is there. It is written beside that one and only takes
+/// its name once all of it is on the disk, so there is a whole one at every moment.
+#[cfg(target_os = "linux")]
+fn swap(package: &Path, files: &[File], to: &Path) -> Res {
+    let new = beside(to);
+    let _ = std::fs::remove_file(&new);
+    let write = || -> Res {
+        let all = velopack::bundle::load_bundle_from_file(package)?;
+        all.extract_zip_predicate_to_path(|n| n.ends_with(IMAGE), &new)?;
+        if !files.iter().any(|f| f.is(&new).is_ok()) {
+            return Err("it isn't what was signed".into());
+        }
+        std::fs::set_permissions(&new, std::fs::metadata(to)?.permissions())?;
+        std::fs::File::open(&new)?.sync_all()?;
+        Ok(std::fs::rename(&new, to)?)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })?;
+    // Its name is only safe from a power cut once the folder is on the disk, too. Until then the old one is there.
+    if let Some(Err(e)) = to.parent().map(|p| std::fs::File::open(p).and_then(|f| f.sync_all())) {
+        log::info!("the folder of the update can't be synced: {e}");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply(dir: &Path, l: &List, (name, _): (&str, &Path), args: &[String]) -> Res {
     let asset = VelopackAsset {
         PackageId: super::APP_ID.into(),
         Version: l.version.to_string(),
@@ -659,6 +765,66 @@ mod tests {
         let began = Instant::now();
         assert!(get(5).is_err());
         assert!(began.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A package like Velopack's, with this as the `AppImage`.
+    #[cfg(target_os = "linux")]
+    fn pack(to: &Path, image: &[u8]) {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(to).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        for (name, what) in [("Warble.nuspec", &b"about"[..]), ("lib/app/Warble.AppImage", image)] {
+            z.start_file(name, o).unwrap();
+            z.write_all(what).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn there_is_a_whole_version_at_every_moment() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("warble-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (package, to) = (dir.join("a.nupkg"), dir.join("Warble.AppImage"));
+        let (old, new) = (vec![1; 3 << 20], vec![2; 3 << 20]);
+        let signed = [File { sha256: warble_crypto::hex(&<sha2::Sha256 as sha2::Digest>::digest(&new)) }];
+        let only_two = || assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing else is left there");
+        std::fs::write(&to, &old).unwrap();
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        // It isn't what was signed, or only half of it is there.
+        pack(&package, &old);
+        assert!(swap(&package, &signed, &to).is_err());
+        pack(&package, &new);
+        assert!(swap(&package, &[], &to).is_err());
+        let all = std::fs::read(&package).unwrap();
+        std::fs::write(&package, &all[..all.len() / 2]).unwrap();
+        assert!(swap(&package, &signed, &to).is_err());
+        assert!(std::fs::read(&to).unwrap() == old);
+        only_two();
+
+        // Something is left of a try that was cut off.
+        std::fs::write(&package, &all).unwrap();
+        std::fs::write(beside(&to), "half").unwrap();
+        let over = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let watch = s.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    let now = std::fs::read(&to).expect("one of them is always there");
+                    assert!(now == old || now == new, "and it is whole");
+                }
+            });
+            let r = swap(&package, &signed, &to);
+            over.store(true, Ordering::Relaxed);
+            watch.join().unwrap();
+            r.unwrap();
+        });
+        assert!(std::fs::read(&to).unwrap() == new);
+        assert_eq!(std::fs::metadata(&to).unwrap().permissions().mode() & 0o777, 0o750);
+        only_two();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1178,9 +1178,11 @@ fn update_row(a: &App, rail: bool) -> Option<El<App>> {
 
 pub fn update_card(a: &App) -> El<App> {
     let next = a.update.ready.clone().unwrap_or_else(|| VERSION.into());
-    let text = if a.voice.is_some() || a.call.is_some() {
+    let text = if a.update.keeps == Some(false) {
+        super::settings::starts_fresh()
+    } else if a.voice.is_some() || a.call.is_some() {
         t!("You’ll drop out of voice for a few seconds, then rejoin automatically.")
-    } else if crate::os::DEV {
+    } else if a.update.keeps.is_none() {
         t!("Takes a few seconds. A test version can’t always open what an older one saved.")
     } else {
         t!("Takes a few seconds. Your rooms stay as they are.")
