@@ -12,7 +12,7 @@ use warble_crypto::identity::{Master, Person};
 use warble_crypto::mls::MemberKey;
 use warble_crypto::{Hash, pack, random, unpack};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
-use warble_sync::log::{Moment, Profile, What};
+use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{
     Act, Change, Icon, InviteCard, Joining, Kind, Last, Role, Setting, SignedChange, joining, resetting,
 };
@@ -5235,5 +5235,60 @@ fn what_comes_after_it_was_cleared_is_wiped_too() {
         let n = p.room.as_ref().unwrap().n;
         let left = p.store.hidden(n).unwrap().iter().any(|(h, _)| p.store.is_set_aside(n, h).unwrap());
         assert!(!left && p.store.op(n, &m).unwrap().is_none_or(|o| o.what.is_none()), "{}", p.name);
+    }
+}
+/// Someone came and went while a friend was away, and told nobody but those who let them in what they are called. Whoever
+/// was in the room then learns it, and who comes later doesn't.
+#[test]
+fn the_name_of_someone_who_left_goes_to_those_who_were_there() {
+    for cleared in [false, true] {
+        let mut w = World::room(&["Ana", "Ben"]);
+        w.cut(0, 1);
+        let cy = w.pcs.len();
+        w.pcs.push(Pc::new("Cy"));
+        w.join(cy, 0);
+        w.run(5000);
+        let room = w.pcs[0].room.as_ref().unwrap().id;
+        let named = |w: &World, name: &str, ms: i64| {
+            let profile = Profile { name: name.into(), face: Icon::Letter, nick: false };
+            let me = &w.pcs[cy].me;
+            Signed::new(&me.key, Use::Name, Named { room, by: me.device, at: Moment { ms, tick: 0 }, profile })
+        };
+        let name = named(&w, "Cy", w.now);
+        w.with(0, |r, cx| r.take_names(cx, vec![name.clone()])).unwrap();
+        w.run(1000);
+        if cleared {
+            w.remove_and_clear(0, cy)
+        } else {
+            w.remove(0, cy)
+        }
+        w.cut(0, cy);
+        w.run(5000);
+        w.connect(0, 1);
+        w.run(5000);
+        let dee = w.pcs.len();
+        w.pcs.push(Pc::new("Dee"));
+        w.join(dee, 0);
+        w.run(5000);
+
+        let (ana, ben, late) = (w.pcs[0].me.device, w.pcs[1].me.device, w.pcs[dee].me.device);
+        // What Ana says to someone that she knows, and what they ask her for then.
+        let offer = |w: &mut World, to: usize, d: &Hash| {
+            let known = w.with(0, |r, cx| r.known_names(cx.me, d, false));
+            let lacks = w.with(to, |r, _| r.lacks_names(&known).0);
+            w.with(0, |r, cx| r.names_for(cx.me, d, &lacks.into_iter().collect()))
+        };
+        let names = offer(&mut w, 1, &ben);
+        assert_eq!(names.iter().map(|n| n.what.profile.name.as_str()).collect::<Vec<_>>(), ["Cy"]);
+        w.with(1, |r, cx| r.take_names(cx, names)).unwrap();
+        let both = [(0, ben), (1, ana)].map(|(i, d)| w.with(i, |r, cx| r.known_names(cx.me, &d, false)));
+        assert_eq!(both[0], both[1], "they agree, so neither asks again");
+        assert!(offer(&mut w, 1, &ben).is_empty());
+        assert!(offer(&mut w, dee, &late).is_empty(), "they were gone before");
+
+        // What they call themselves after that is nobody's business here.
+        let later = named(&w, "Somebody else", w.now + 2 * 60 * 60 * 1000);
+        w.with(0, |r, cx| r.take_names(cx, vec![later])).unwrap();
+        assert!(w.with(0, |r, cx| r.known_names(cx.me, &ben, false)).is_empty());
     }
 }

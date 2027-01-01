@@ -201,6 +201,39 @@ fn the_absent_learn_who_came() {
 }
 
 /// Someone who waits can't say anything in the room yet, so the others hand their name on.
+/// Some came and went while a friend was away. Who they were stays in the chat, also if they took back what they said. Whoever
+/// comes in after that isn't told of them.
+#[test]
+fn the_absent_learn_who_came_and_went() {
+    let (mut alice, bob, room) = two(false);
+    let link = alice.invite(room, false);
+    let who = bob.id();
+    let (name, home) = bob.off();
+    alice.until("he is gone", |p| !p.people[&who].online);
+    let mut ids = vec![];
+    for (n, says, delete) in [("Carol", false, true), ("Dave", true, true), ("Erin", true, false)] {
+        let mut p = Pc::person(n);
+        p.join(&link);
+        if says {
+            p.say(room, n);
+            alice.reads(room, n);
+        }
+        alice.until("the name is there", |a| a.people.get(&p.id()).is_some_and(|x| x.name == n));
+        p.send(Cmd::LeaveRoom { room, delete });
+        alice.until("out again", |a| a.rooms[&room].members.len() == 2);
+        ids.push((p.id(), n));
+    }
+    let knows = |p: &Pc, (w, n): &(Hash, &str)| p.people.get(w).is_some_and(|x| x.name == *n);
+    let mut bob = Pc::at(&name, home);
+    bob.until("he knows who was there", |p| ids.iter().all(|x| knows(p, x)));
+    let mut finn = Pc::person("Finn");
+    finn.join(&link);
+    finn.until("he knows who is there", |p| p.people.get(&who).is_some_and(|b| b.name == "Bob"));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    finn.see();
+    assert!(!ids.iter().any(|x| knows(&finn, x)), "they were gone before he came");
+}
+
 #[test]
 fn the_absent_learn_who_waits() {
     let (alice, mut bob, room) = two(false);
@@ -221,6 +254,24 @@ fn the_absent_learn_who_waits() {
     let _ = std::fs::remove_dir_all(carol.off().1);
     let mut alice = Pc::at(&name, home);
     alice.until("she sees who it is", |p| asks(p) && named(p));
+}
+
+/// Someone who came in while a friend was out can't read what that friend said before, so they are told again.
+#[test]
+fn whoever_comes_back_says_their_name_again() {
+    let (mut alice, mut bob, room) = two(false);
+    let (link, back) = (alice.invite(room, false), alice.invite(room, true));
+    bob.send(Cmd::Nick { room, name: "Bobby".into(), face: Pick::Same });
+    let b = bob.id();
+    let named = |p: &Pc| p.rooms[&room].nicks.iter().any(|(w, n, _)| *w == b && n == "Bobby");
+    alice.until("he has another name here", named);
+    bob.send(Cmd::LeaveRoom { room, delete: false });
+    alice.until("he is gone", |p| p.rooms[&room].members.len() == 1);
+    let mut carol = Pc::person("Carol");
+    carol.join(&link);
+    bob.join(&back);
+    carol.until("she sees him", |p| p.rooms[&room].members.len() == 3);
+    carol.until("she knows his name here", named);
 }
 
 #[test]

@@ -1392,7 +1392,7 @@ impl Node {
         let mut all = vec![];
         for (id, p) in &mut self.places {
             if p.room.list().device(d).is_some() {
-                all.push((*id, names_hash(&p.room.known_names(false))));
+                all.push((*id, names_hash(&p.room.known_names(&self.me, d, false))));
                 p.names_due.get_or_insert((Instant::now() + NAMES_WAIT, 0)).1 = 0;
             }
         }
@@ -1415,7 +1415,7 @@ impl Node {
         self.heard.entry(*d).or_default().names = AsksForNames::Yes;
         for (room, theirs) in all {
             let Some(p) = self.places.get(room).filter(|p| p.room.list().device(d).is_some()) else { continue };
-            let known = p.room.known_names(*theirs == ALL_NAMES);
+            let known = p.room.known_names(&self.me, d, *theirs == ALL_NAMES);
             if names_hash(&known) != *theirs {
                 self.send(d, &Wire::NamesKnown(*room, known));
             }
@@ -1458,7 +1458,7 @@ impl Node {
 
     pub fn on_names_wanted(&mut self, d: &Hash, room: &Hash, which: Vec<u64>) {
         let Some(p) = self.places.get(room).filter(|p| p.room.list().device(d).is_some()) else { return };
-        for some in p.room.names_for(&which.into_iter().collect()).chunks(NAMES_AT_ONCE) {
+        for some in p.room.names_for(&self.me, d, &which.into_iter().collect()).chunks(NAMES_AT_ONCE) {
             self.send(d, &Wire::Names(*room, some.to_vec()));
         }
     }

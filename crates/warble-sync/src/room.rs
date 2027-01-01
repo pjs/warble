@@ -668,6 +668,9 @@ const APART: i64 = 60_000;
 /// A message from further ahead than this waits until its day comes.
 pub const AHEAD: i64 = 86_400_000;
 
+/// A name from up to this long after someone left still counts as theirs, because clocks differ.
+const LATE: i64 = 60 * 60 * 1000;
+
 /// Whether something was said before its device was removed at that time, whatever the clock of the device made of it.
 fn is_before(list: &List, l: &Link, removed: i64) -> bool {
     list.last.get(&l.by).is_some_and(|(end, at)| *at == removed && l.place < *end)
@@ -1424,14 +1427,33 @@ impl Room {
         self.profiles.values().filter(here).cloned().collect()
     }
 
-    /// Which names are known here that weren't said in the room, or `all` of them. See [`Self::known_among`].
-    pub fn known_names(&self, all: bool) -> Vec<(u64, Moment)> {
+    /// The names of those who were here at some time since `from` and are gone. Their lines stay in the chat, but what they said
+    /// themselves may have been cleared.
+    fn names_gone(&self, from: i64) -> impl Iterator<Item = (&Hash, &Signed<Named>)> {
+        let l = self.list();
+        // What they say after they left is no longer for this room.
+        let then = move |w: &Hash, n: &Named| l.gone.get(w).is_some_and(|g| g.at >= from && n.at.ms <= g.at + LATE);
+        self.profiles.iter().filter(move |((w, _), p)| then(w, &p.what)).map(|((w, _), p)| (w, p))
+    }
+
+    /// From when on this person and that of another device both know the room.
+    fn both_since(&self, me: &Me, other: &Hash) -> i64 {
+        let l = self.list();
+        let from = |p: &Hash| l.members.get(p).map_or(i64::MAX, |m| m.from.ms);
+        from(&me.id).max(l.owner_of(other).map_or(i64::MAX, from))
+    }
+
+    /// Which names are known here that weren't said in the room, or `all` of them, as far as the one with another device may
+    /// know of them. See [`Self::known_among`].
+    pub fn known_names(&self, me: &Me, other: &Hash, all: bool) -> Vec<(u64, Moment)> {
+        let gone = self.names_gone(self.both_since(me, other)).map(|(_, p)| p.clone());
         if all {
-            return self.known_among(&self.names());
+            return self.known_among(&self.names().into_iter().chain(gone).collect::<Vec<_>>());
         }
         let l = self.list();
         let here = |w: &Hash| l.members.contains_key(w) || l.waiting.contains_key(w);
-        self.known_among(&self.unsaid().filter(|(w, _)| here(w)).map(|(_, p)| p.clone()).collect::<Vec<_>>())
+        let here = self.unsaid().filter(|(w, _)| here(w)).map(|(_, p)| p.clone());
+        self.known_among(&here.chain(gone).collect::<Vec<_>>())
     }
 
     /// Names in few bytes: whose each is, and from when.
@@ -1447,7 +1469,7 @@ impl Room {
     pub fn lacks_names(&self, theirs: &[(u64, Moment)]) -> (Vec<u64>, usize) {
         let l = self.list();
         let mut mine = HashMap::new();
-        for who in l.members.keys().chain(l.waiting.keys()) {
+        for who in l.members.keys().chain(l.waiting.keys()).chain(l.gone.keys()) {
             for nick in [false, true] {
                 let at = self.profiles.get(&(*who, nick)).map(|p| p.what.at);
                 mine.insert(name_key(who, nick), at);
@@ -1464,11 +1486,12 @@ impl Room {
     }
 
     /// Some of the names, for someone who has asked for them.
-    pub fn names_for(&self, keys: &HashSet<u64>) -> Vec<Signed<Named>> {
+    pub fn names_for(&self, me: &Me, other: &Hash, keys: &HashSet<u64>) -> Vec<Signed<Named>> {
         let asked = |p: &Signed<Named>| {
             self.person_of(&p.what.by).is_some_and(|w| keys.contains(&name_key(&w, p.what.profile.nick)))
         };
-        self.names().into_iter().filter(asked).collect()
+        let gone = self.names_gone(self.both_since(me, other)).map(|(_, p)| p.clone());
+        self.names().into_iter().chain(gone).filter(asked).collect()
     }
 
     /// Takes in what [`Self::names`] gave, and returns those that are right and new here.
@@ -1493,10 +1516,13 @@ impl Room {
         Ok(out)
     }
 
-    /// The names that were only given at a door. Whoever wasn't linked at that moment doesn't know them.
+    /// The names that were only given at a door. Whoever wasn't linked at that moment doesn't know them. What someone said
+    /// before they left and came back counts as unsaid too, because those who came in meanwhile can't read it.
     fn unsaid(&self) -> impl Iterator<Item = (&Hash, &Signed<Named>)> {
-        let said = |k, at| self.said.get(k).is_some_and(|t| *t >= at);
-        self.profiles.iter().filter(move |(k, p)| !said(*k, p.what.at)).map(|((who, _), p)| (who, p))
+        let l = self.list();
+        let back = move |w: &Hash, t: &Moment| l.members.get(w).is_some_and(|m| t.ms < self.real(&m.joined).ms);
+        let said = move |k: &(Hash, bool), at| self.said.get(k).is_some_and(|t| *t >= at && !back(&k.0, t));
+        self.profiles.iter().filter(move |(k, p)| !said(k, p.what.at)).map(|((who, _), p)| (who, p))
     }
 
     /// The names that a device has given at a door and hasn't said in the room yet.
