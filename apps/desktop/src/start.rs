@@ -504,6 +504,8 @@ pub fn run(args: &[String]) -> i32 {
         }
         Want::Open { quiet, link } => (quiet, link),
     };
+    #[cfg(target_os = "linux")]
+    os::update::let_go_at_end();
     os::update::hooks(&dir);
     // Started by the system, it may stand in one of the system's own folders, and that is where windows for choosing
     // files would open. A folder that something stands in also can't be replaced on Windows.

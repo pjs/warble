@@ -169,6 +169,28 @@ pub fn hooks(dir: &Path) {
     }
 }
 
+/// An `AppImage` stays mounted, and its file on the disk, for as long as any program has something of it open. Its first
+/// program hands such a thing to Warble. Whatever Warble starts would get it from there, and the new version after an
+/// update or a browser may run for days. So from now on only Warble itself has it.
+#[cfg(target_os = "linux")]
+pub fn let_go_at_end() {
+    if super::login::image().is_some()
+        && let Err(e) = keep_to_itself()
+    {
+        log::info!("programs that Warble starts may keep its AppImage open: {e}");
+    }
+}
+
+/// Gives nothing that is open now to programs that are started later, except for what they read and write.
+#[cfg(target_os = "linux")]
+fn keep_to_itself() -> std::io::Result<()> {
+    // SAFETY: this closes nothing here. It only marks what is open, to be closed in other programs.
+    match unsafe { libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 /// Installs what was downloaded the last time, unless that failed just now or too often. Then this program has to end.
 pub fn at_start(dir: &Path, args: &[String]) -> bool {
     if !can() {
@@ -302,7 +324,12 @@ impl Work {
         if self.book.ready().is_some_and(is_gone) {
             self.book.lose_ready();
         }
-        tidy(&self.dir, self.book.ready().as_ref(), true);
+        // This version runs, so its package has done its work, unless Warble still has to be able to come back.
+        #[cfg(windows)]
+        let keep = if super::rescue::is_there() { Keep::Own } else { Keep::Halves };
+        #[cfg(not(windows))]
+        let keep = Keep::Halves;
+        tidy(&self.dir, self.book.ready().as_ref(), keep);
         #[cfg(target_os = "linux")]
         if let Ok(to) = image()
             && let Ok(_mine) = alone(&to)
@@ -788,16 +815,27 @@ fn lacks(packages: &Path, need: u64) -> bool {
     places.into_iter().flatten().any(|p| fs4::available_space(p).is_ok_and(|n| n < need))
 }
 
-/// Takes away what is left of downloads and of older versions. The package that waits to be installed stays, and so may
-/// the one of this version, which can save most of the next download one day. On Windows and macOS, another Warble of this
-/// person with other data may be using the same folder.
-fn tidy(dir: &Path, ready: Option<&List>, with_own: bool) {
+/// What stays beside the package that waits to be installed.
+#[derive(Clone, Copy, PartialEq)]
+enum Keep {
+    /// Also the package of the version that runs.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Own,
+    /// Downloads that were cut off, because the next try goes on with them.
+    Halves,
+    /// The space is needed.
+    Nothing,
+}
+
+/// Takes away what is left of downloads and of installed versions. The package that waits to be installed stays. On Windows
+/// and macOS, another Warble of this person with other data may be using the same folder.
+fn tidy(dir: &Path, ready: Option<&List>, keep: Keep) {
     let Ok((_, packages)) = place(dir) else { return };
     let own = Version::parse(VERSION).ok();
     for f in std::fs::read_dir(&packages).into_iter().flatten().flatten() {
         let age = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
         let (name, next) = (f.file_name(), ready.map(|l| &l.version));
-        if is_left(&name.to_string_lossy(), age.unwrap_or_default(), own.as_ref(), with_own, next) {
+        if is_left(&name.to_string_lossy(), age.unwrap_or_default(), own.as_ref(), keep, next) {
             let _ = std::fs::remove_file(f.path()).inspect_err(|e| log::info!("an old package stays: {e}"));
         }
     }
@@ -844,7 +882,7 @@ const OTHERS: Duration = Duration::from_hours(30 * 24);
 /// The same for a download that was cut off.
 const HALF: Duration = Duration::from_hours(7 * 24);
 
-fn is_left(name: &str, age: Duration, own: Option<&Version>, with_own: bool, next: Option<&Version>) -> bool {
+fn is_left(name: &str, age: Duration, own: Option<&Version>, keep: Keep, next: Option<&Version>) -> bool {
     let half = name.strip_suffix(".partial");
     // A download that goes on was written to a moment ago.
     if half.is_some() && age <= SILENT * 2 {
@@ -856,13 +894,13 @@ fn is_left(name: &str, age: Duration, own: Option<&Version>, with_own: bool, nex
     let Some(version) = version.and_then(|v| Version::parse(v).ok()) else { return true };
     if half.is_some() {
         // The next try goes on with it, unless the space is needed.
-        return !with_own || Some(&version) <= next.max(own) || age > HALF;
+        return keep == Keep::Nothing || Some(&version) <= next.max(own) || age > HALF;
     }
     if next == Some(&version) {
         return false;
     }
     if own == Some(&version) {
-        return !with_own;
+        return keep != Keep::Own;
     }
     // One that is newer than what is ready here, or than this version, may be ready for another copy.
     Some(&version) < next.or(own) || age > OTHERS
@@ -958,7 +996,7 @@ fn download(m: &UpdateManager, packages: &Path, dir: &Path, f: &Found, book: &Bo
     // If that kept it out for days, the space may be counted wrong, so the download only needs a little more than itself.
     let need = u.TargetFullRelease.Size * if book.insists(when::now()) { 2 } else { 4 };
     if lacks(packages, need) {
-        tidy(dir, book.ready().as_ref(), false);
+        tidy(dir, book.ready().as_ref(), Keep::Nothing);
         if lacks(packages, need) {
             return Ok(Some(need));
         }
@@ -1217,7 +1255,7 @@ mod tests {
         let (own, next, now) = (v("1.0.0"), v("1.1.0"), Duration::ZERO);
         for (file, goes) in [
             (name("0.9.0"), true),
-            (name("1.0.0"), false),
+            (name("1.0.0"), true),
             (name("1.0.5"), true),
             (name("1.1.0"), false),
             // Another copy has just got it.
@@ -1225,18 +1263,27 @@ mod tests {
             ("something.nupkg".into(), true),
             (".velopack_lock".into(), false),
         ] {
-            assert_eq!(is_left(&file, now, Some(&own), true, Some(&next)), goes, "{file}");
+            assert_eq!(is_left(&file, now, Some(&own), Keep::Halves, Some(&next)), goes, "{file}");
         }
-        assert!(is_left(&name("1.0.0"), now, Some(&own), false, Some(&next)), "it goes when there is no other space");
+        assert!(!is_left(&name("1.0.0"), now, Some(&own), Keep::Own, Some(&next)), "it may still be needed");
         // A start of this copy doesn't take away what another one is about to install, or is downloading.
-        assert!(!is_left(&name("1.1.0"), now, Some(&own), true, None));
-        assert!(is_left(&name("1.1.0"), OTHERS * 2, Some(&own), true, None), "nobody waits for that long");
+        assert!(!is_left(&name("1.1.0"), now, Some(&own), Keep::Halves, None));
+        assert!(is_left(&name("1.1.0"), OTHERS * 2, Some(&own), Keep::Halves, None), "nobody waits for that long");
         let partial = name("1.1.0").replace(".nupkg", ".partial");
-        assert!(!is_left(&partial, Duration::from_secs(20), Some(&own), true, None));
-        assert!(!is_left(&partial, Duration::from_hours(1), Some(&own), true, None), "the next try goes on with it");
-        assert!(is_left(&partial, Duration::from_hours(1), Some(&own), false, None), "unless the space is needed");
-        assert!(is_left(&partial, Duration::from_hours(1), Some(&own), true, Some(&next)), "a whole one is here");
-        assert!(is_left(&partial, HALF * 2, Some(&own), true, None));
+        assert!(!is_left(&partial, Duration::from_secs(20), Some(&own), Keep::Halves, None));
+        assert!(
+            !is_left(&partial, Duration::from_hours(1), Some(&own), Keep::Halves, None),
+            "the next try goes on with it"
+        );
+        assert!(
+            is_left(&partial, Duration::from_hours(1), Some(&own), Keep::Nothing, None),
+            "unless the space is needed"
+        );
+        assert!(
+            is_left(&partial, Duration::from_hours(1), Some(&own), Keep::Halves, Some(&next)),
+            "a whole one is here"
+        );
+        assert!(is_left(&partial, HALF * 2, Some(&own), Keep::Halves, None));
     }
 
     #[cfg(windows)]
@@ -1478,6 +1525,25 @@ mod tests {
         assert_eq!(std::fs::metadata(&to).unwrap().permissions().mode() & 0o777, 0o750);
         only_two();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_next_version_gets_nothing_of_this_one() {
+        use std::os::fd::AsRawFd;
+
+        // As the first program of an `AppImage` leaves it.
+        let open = std::fs::File::open("/").unwrap();
+        // SAFETY: it only changes a mark of a file that is open.
+        assert_eq!(unsafe { libc::fcntl(open.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+        let gets = || {
+            let there = format!("/proc/self/fd/{}", open.as_raw_fd());
+            std::process::Command::new("test").args(["-e", &there]).status().unwrap().success()
+        };
+        assert!(gets());
+        keep_to_itself().unwrap();
+        assert!(!gets());
+        assert!(open.metadata().is_ok(), "it is still open here");
     }
 
     #[test]

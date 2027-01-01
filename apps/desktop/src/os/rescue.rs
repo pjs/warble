@@ -59,7 +59,7 @@ pub fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-pub use sys::{PUT_BACK, forget, prepare, run};
+pub use sys::{PUT_BACK, forget, is_there, prepare, run};
 
 #[cfg(windows)]
 mod sys {
@@ -106,6 +106,11 @@ mod sys {
                 flush();
             }
         }
+    }
+
+    /// Whether Windows may still bring a version back at the next sign-in.
+    pub fn is_there() -> bool {
+        root().is_some_and(|r| second(&r).exists())
     }
 
     /// A version has started, or is being uninstalled, so it isn't needed any more.
