@@ -261,7 +261,7 @@ impl Meter {
 pub fn wave(a: &App, name: &'static str, size: f32) -> El<App> {
     let talk = a.anyone_talking();
     let bands = if talk { a.bands } else { [0.0; 5] };
-    let calm = a.prefs.calm;
+    let calm = a.calm();
     let moving = talk || METER.with_borrow(|m| m.get(name).is_some_and(|m| m.heights.iter().any(|h| *h > 0.9)));
     let draw = move |p: &mut Painter| {
         let (bars, heavy) = bars(size);

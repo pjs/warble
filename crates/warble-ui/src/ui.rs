@@ -84,6 +84,10 @@ pub struct Ui<S> {
     pub awake: bool,
     /// Whether the focused element shows its ring.
     pub ring: bool,
+    /// The last thing that someone did here was with the keyboard.
+    keys: bool,
+    /// What a screen reader has read out of a chat.
+    pub(crate) heard: RefCell<crate::a11y::Heard>,
     hover: Vec<u64>,
     pub pointer: Option<Point>,
     pub mods: Mods,
@@ -155,6 +159,8 @@ impl<S> Ui<S> {
             focus: None,
             awake: true,
             ring: false,
+            keys: false,
+            heard: RefCell::default(),
             hover: Vec::new(),
             pointer: None,
             mods: Mods::default(),
@@ -920,9 +926,11 @@ impl<S> Ui<S> {
         let nodes = &self.tree.nodes;
         let first = || (i + 1..nodes.len()).find(|n| nodes[*n].takes_focus() && self.is_in(*n, i));
         let i = if nodes[i].takes_focus() { i } else { first().unwrap_or(i) };
-        let id = self.tree.nodes[i].id;
+        let n = &self.tree.nodes[i];
+        let id = n.id;
+        // Whoever uses the keyboard has to see where it is now. In a text field, that is the caret.
+        self.ring = self.keys && n.attr("data-roam").is_some();
         self.focus = Some(id);
-        self.ring = false;
         self.dirty = true;
         if let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut()) {
             e.touched = now;
@@ -1474,6 +1482,7 @@ impl<S> Ui<S> {
     }
 
     fn down(&mut self, button: Button, clicks: u8, state: &mut S, now: f64) {
+        self.keys = false;
         let Some(p) = self.pointer else { return };
         self.stale |= self.tip.take().is_some();
         self.rest = None;
@@ -1514,7 +1523,9 @@ impl<S> Ui<S> {
         let mut focus = None;
         while at != NONE {
             let n = &self.tree.nodes[at as usize];
-            if button == Button::Left && focus.is_none() && n.takes_focus() && n.attr("data-roam").is_none() {
+            // The entries of a list are for the arrow keys. The mouse picks the text in them.
+            let entry = n.attr("data-roam").is_some() || n.attr("role") == Some("listitem");
+            if button == Button::Left && focus.is_none() && n.takes_focus() && !entry {
                 focus = Some(at as usize);
             }
             if button == Button::Left
@@ -1881,6 +1892,7 @@ impl<S> Ui<S> {
 
     fn press(&mut self, p: Press, state: &mut S, now: f64) {
         self.mods = p.mods;
+        self.keys = true;
         self.stale |= self.tip.take().is_some();
         self.rest = None;
         let from = self.focus.and_then(|f| self.tree.index(f)).unwrap_or(0);
@@ -2279,6 +2291,10 @@ impl<S> Ui<S> {
                 if at as usize == t {
                     return i != t;
                 }
+                // A call or a note lies over a dialog, so it can be answered from there.
+                if at as usize > t && matches!(nodes[at as usize].attr("role"), Some("alertdialog" | "status")) {
+                    return true;
+                }
                 at = nodes[at as usize].parent;
             }
             false
@@ -2297,6 +2313,17 @@ impl<S> Ui<S> {
         let mut last = HashMap::new();
         for i in (0..nodes.len()).filter(|i| nodes[*i].seen && nodes[*i].attr("data-roam").is_some()) {
             last.insert(nodes[i].parent, i);
+        }
+        // Of choices next to each other, it is the one that is picked. The arrow keys lead to the others.
+        for g in (0..nodes.len()).filter(|n| nodes[*n].seen && nodes[*n].attr("role") == Some("radiogroup")) {
+            let Some(one) = (g + 1..nodes.len()).find(|n| nodes[*n].attr("role") == Some("radio") && self.is_in(*n, g))
+            else {
+                continue;
+            };
+            let all: Vec<usize> = self.choices(one).into_iter().filter(|n| nodes[*n].seen).collect();
+            let picked = || all.iter().find(|n| nodes[**n].attr("aria-checked") == Some("true"));
+            let stop = here.filter(|h| all.contains(h)).or_else(|| picked().or(all.first()).copied());
+            skip.extend(all.into_iter().filter(|n| Some(*n) != stop));
         }
         let stops = |i: usize| {
             !skip.contains(&i)

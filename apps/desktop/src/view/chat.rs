@@ -1935,6 +1935,11 @@ pub fn home(a: &App) -> El<App> {
     div("empty").kid(
         div("")
             .css("width:420px;max-width:100%")
+            .attr("id", "home")
+            .attr("tabindex", "-1")
+            .role("group")
+            .label(title.clone())
+            .attr("aria-description", text.clone())
             .kid(h1("").kid(title))
             .kid(para("t2").css("margin:6px 0 26px").kid(text))
             .kid(col),

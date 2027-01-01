@@ -546,9 +546,14 @@ impl App {
                 (self.seek, self.shown) = (None, self.shown.max(back + 40));
                 self.hit = Some((msg.clone(), self.now + 2.2));
                 c.ask(Ask::ScrollTo(format!("m-{msg}")));
+                // Whoever has no mouse goes on from there, and a screen reader reads it.
+                if c.keyboard {
+                    self.asks.push(Ask::Focus(format!("m-{msg}"), false));
+                }
             }
             None => {
                 self.seek = Some((chat.clone(), Some(msg.clone())));
+                self.seek_keys = c.keyboard;
                 self.send(Cmd::Around { chat: chat.clone(), msg: msg.clone() });
             }
         }
@@ -600,6 +605,9 @@ impl App {
                 self.shown = self.shown.max(back + 40);
                 self.hit = Some((m.clone(), self.now + 2.2));
                 self.asks.push(Ask::ScrollTo(format!("m-{m}")));
+                if std::mem::take(&mut self.seek_keys) {
+                    self.asks.push(Ask::Focus(format!("m-{m}"), false));
+                }
             }
             _ => self.seek = Some((at, msg)),
         }

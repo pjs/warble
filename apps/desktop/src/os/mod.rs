@@ -78,6 +78,29 @@ pub fn is_wayland() -> bool {
     cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty())
 }
 
+/// Whether the system is set to show no animations. On Linux, [`News::Calm`] says so.
+#[cfg(target_os = "windows")]
+pub fn is_calm() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    // A number that is zero for no, which is how Windows writes a yes or no here.
+    let mut moves: i32 = 1;
+    let to = std::ptr::from_mut(&mut moves).cast();
+    // SAFETY: it writes one number of this size there.
+    let asked = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(to), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    };
+    asked.is_ok() && moves == 0
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_calm() -> bool {
+    let all = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    // SAFETY: every Mac since 10.12 has this, and it is a plain yes or no.
+    unsafe { objc2::msg_send![&all, accessibilityDisplayShouldReduceMotion] }
+}
+
 /// Why there is no picture from a camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoCamera {
@@ -134,6 +157,9 @@ pub enum News {
     /// The system lets Warble look for friends on the local network, or not. Only a Mac asks before that.
     #[cfg(target_os = "macos")]
     Nearby(bool),
+    /// The desktop is set to less motion, or not.
+    #[cfg(target_os = "linux")]
+    Calm(bool),
     /// The desktop is set to dark, or not. Elsewhere, the windows know that themselves.
     #[cfg(target_os = "linux")]
     Dark(bool),

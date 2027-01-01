@@ -458,6 +458,7 @@ impl Live {
             now: a.now,
             clock: a.clock,
             dark_system: a.dark_system,
+            calm_system: a.calm_system,
             prefs: a.prefs.clone(),
             core: a.core.clone(),
             system: a.system.clone(),
@@ -1203,6 +1204,8 @@ impl Live {
             }
             #[cfg(target_os = "linux")]
             os::News::Dark(yes) => a.dark_system = yes,
+            #[cfg(target_os = "linux")]
+            os::News::Calm(yes) => a.calm_system = yes,
             #[cfg(target_os = "linux")]
             os::News::Buttons(b) => a.buttons = b,
             #[cfg(target_os = "macos")]

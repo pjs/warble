@@ -713,10 +713,10 @@ fn look(a: &App) -> El<App> {
                 p.contrast = v
             }),
             switch(
-                p.calm,
+                a.calm(),
                 t!("Reduce motion"),
                 Some(t!("Follows {system} until you change it.", system = system)),
-                |p, v| p.calm = v,
+                |p, v| (p.calm, p.calm_set) = (v, true),
             ),
             switch(
                 p.say_speaking,

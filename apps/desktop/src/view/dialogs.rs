@@ -1518,12 +1518,17 @@ pub fn word_entry(
         })))
 }
 
-pub fn words(list: &[String]) -> El<App> {
-    div("words").kids(
-        list.iter()
-            .enumerate()
-            .map(|(i, w)| span("").kid(Element::new("i", "").kid((i + 1).to_string())).kid(w.clone())),
-    )
+/// Words that nobody else may hear. A screen reader would read plain text aloud as soon as the dialog opens, so they are a
+/// list to go through with the arrow keys instead.
+pub fn words(list: &[String], label: String) -> El<App> {
+    div("words").role("list").label(label).attr("data-grid", "").kids(list.iter().enumerate().map(|(i, w)| {
+        span("")
+            .role("listitem")
+            .attr("tabindex", "0")
+            .label(format!("{} {w}", i + 1))
+            .kid(Element::new("i", "").attr("aria-hidden", "true").kid((i + 1).to_string()))
+            .kid(span("").attr("aria-hidden", "true").kid(w.clone()))
+    }))
 }
 
 /// Which words are asked for.
@@ -1614,7 +1619,7 @@ fn recovery(a: &App, step: u8, words: &[Secret; 3], pass: &str) -> El<App> {
                 "Write these 24 words on paper, in order. They bring you back if you lose this {pc}, and Warble can’t show them again.",
                 pc = pc
             ))
-            .kid(self::words(&a.seed).cls("box").css("margin-top:6px"))
+            .kid(self::words(&a.seed, t!("Your recovery code")).cls("box").css("margin-top:6px"))
             .kid(
                 div("row t3 sm")
                     .css("gap:7px")
@@ -1723,7 +1728,7 @@ fn link_device(a: &App, step: u8, as_words: bool, typed: &str) -> El<App> {
             .show();
     }
     let show = if as_words {
-        words(&a.link_words).css("width:100%;padding:12px 26px")
+        words(&a.link_words, t!("Link a device")).css("width:100%;padding:12px 26px")
     } else {
         qr(a.qr(&a.link_words.join(" ")), 184.0)
     };

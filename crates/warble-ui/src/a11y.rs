@@ -78,6 +78,50 @@ struct Out {
     nodes: Vec<(NodeId, Told)>,
 }
 
+/// The newest line of a chat that a screen reader has read out, so that it isn't read again when a dialog closes, someone
+/// reacts to it, or only its time changes.
+#[derive(Default)]
+pub struct Heard {
+    /// The chat, and its last line with what it said.
+    chat: Option<NodeId>,
+    last: Option<(NodeId, Option<String>)>,
+    /// The lines that are read out as soon as they are there.
+    fresh: Vec<NodeId>,
+    /// Whether the chat was told the last time.
+    there: bool,
+    seen: bool,
+}
+
+/// How many new lines are read out if they come at once.
+const AT_ONCE: usize = 5;
+
+impl Heard {
+    /// Which of these lines are new.
+    fn take(&mut self, chat: NodeId, all: &[NodeId], name: Option<String>) -> &[NodeId] {
+        let back = self.chat == Some(chat) && !self.there;
+        let old = self.last.take().filter(|_| self.chat == Some(chat));
+        self.seen = true;
+        self.chat = Some(chat);
+        let Some(last) = all.last().copied() else {
+            self.fresh.clear();
+            return &[];
+        };
+        match &old {
+            Some((id, said)) if *id == last => {
+                if back || *said != name {
+                    self.fresh.clear();
+                }
+            }
+            _ => {
+                let from = old.and_then(|(id, _)| all.iter().position(|a| *a == id)).map_or(all.len() - 1, |i| i + 1);
+                self.fresh = all[from.max(all.len().saturating_sub(AT_ONCE))..].to_vec();
+            }
+        }
+        self.last = Some((last, name));
+        &self.fresh
+    }
+}
+
 /// Words that belong together, such as those of a line with a bold one in the middle.
 #[derive(Default)]
 struct Said {
@@ -102,6 +146,15 @@ impl Out {
             t.set_bounds(self.bounds(said.rect));
             self.nodes.push((NodeId(said.id), t));
             up.push(NodeId(said.id));
+        }
+    }
+
+    /// Keeps some of these from being read out along with what they are in.
+    fn hush(&mut self, all: Vec<NodeId>, which: impl Fn(Role) -> bool) {
+        for k in all {
+            if let Some(t) = self.node(k).filter(|t| which(t.role())) {
+                t.set_live(Live::Off);
+            }
         }
     }
 
@@ -150,8 +203,11 @@ impl<S> Ui<S> {
         root.set_bounds(Bounds::new(0.0, 0.0, f64::from(self.size.0) * scale, f64::from(self.size.1) * scale));
         if !self.tree.nodes.is_empty() {
             let mut kids = Vec::new();
+            self.heard.borrow_mut().seen = false;
             self.tell_all(&[0], &mut out, &mut kids, false);
             root.set_children(kids);
+            let mut heard = self.heard.borrow_mut();
+            heard.there = heard.seen;
         }
         let mut nodes = out.nodes;
         nodes.push((ROOT, root));
@@ -323,7 +379,11 @@ impl<S> Ui<S> {
         if n.attr("aria-invalid").is_some() {
             t.set_invalid(Invalid::True);
         }
-        if let Some(v) = n.attr("aria-description") {
+        // What shows while the pointer rests on it, such as who reacted, unless that is its name.
+        let tip = n.attr("data-tip").filter(|v| t.label() != Some(*v));
+        // On Linux, whatever is in a group is read with it already.
+        let twice = cfg!(target_os = "linux") && role == Role::Group;
+        if let Some(v) = n.attr("aria-description").or(tip).filter(|_| !twice) {
             t.set_description(v);
         }
         if let Some(v) = n.attr("data-key").filter(|v| !v.is_empty()) {
@@ -371,17 +431,21 @@ impl<S> Ui<S> {
         }
         self.tell_all(&n.kids, out, &mut kids, named);
         if role == Role::Log {
-            // Only the newest one is read out by itself, without the buttons in it.
-            let last = kids.last().and_then(|k| out.node(*k));
-            let inner = last.map(|t| {
-                t.set_live(Live::Polite);
-                t.children().to_vec()
-            });
-            for k in inner.unwrap_or_default() {
-                if let Some(t) = out.node(k) {
-                    t.set_live(Live::Off);
-                }
+            // Only new ones are read out by themselves, without the buttons in them. While the end of the chat isn't there,
+            // what comes last is old.
+            let older = n.parent != NONE && self.tree.nodes[n.parent as usize].open;
+            let name = kids.last().and_then(|k| out.node(*k)).and_then(|t| t.label().map(str::to_owned));
+            let fresh = if older { vec![] } else { self.heard.borrow_mut().take(NodeId(n.id), &kids, name).to_vec() };
+            for k in fresh {
+                let inner = out.node(k).map(|t| {
+                    t.set_live(Live::Polite);
+                    t.children().to_vec()
+                });
+                out.hush(inner.unwrap_or_default(), |_| true);
             }
+        }
+        if role == Role::AlertDialog {
+            out.hush(kids.clone(), |r| r != Role::Label);
         }
         t.set_children(kids);
         out.nodes.push((NodeId(n.id), t));

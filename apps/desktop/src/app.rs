@@ -453,6 +453,8 @@ pub struct Prefs {
     pub theme: Theme,
     pub contrast: bool,
     pub calm: bool,
+    /// Someone has chosen that, so the system's setting doesn't count any more.
+    pub calm_set: bool,
     pub large: bool,
     pub mic: String,
     pub speakers: String,
@@ -524,6 +526,7 @@ impl Default for Prefs {
             theme: Theme::System,
             contrast: false,
             calm: false,
+            calm_set: false,
             large: false,
             mic: String::new(),
             speakers: String::new(),
@@ -579,6 +582,8 @@ pub struct App {
     pub os: Os,
     /// The system is set to dark.
     pub dark_system: bool,
+    /// The system is set to less motion.
+    pub calm_system: bool,
     /// Where the desktop puts the buttons of a window, on Linux.
     pub buttons: Buttons,
     pub maximized: bool,
@@ -654,6 +659,8 @@ pub struct App {
     pub menu: Option<Menu>,
     pub(crate) menus: u32,
     pub toasts: Vec<Toast>,
+    /// The note that the mouse or the keyboard is at. It stays until they leave it.
+    pub held: Option<u32>,
     pub(crate) toast: u32,
     pub note: String,
     pub update: Update,
@@ -671,6 +678,8 @@ pub struct App {
     pub dlg: Option<Dlg>,
     /// Where a chat goes once that is loaded: to one message, or to its end.
     pub seek: Option<(Id, Option<Id>)>,
+    /// The keyboard goes there as well.
+    pub seek_keys: bool,
     /// A message that was jumped to, and until when it is lit.
     pub hit: Option<(Id, f64)>,
     /// The very tall messages that show in full.
@@ -865,6 +874,7 @@ impl Default for App {
         Self {
             os: Os::here(),
             dark_system: false,
+            calm_system: false,
             buttons: Buttons::default(),
             maximized: false,
             size: (1200.0, 800.0),
@@ -917,6 +927,7 @@ impl Default for App {
             menu: None,
             menus: 0,
             toasts: Vec::new(),
+            held: None,
             toast: 0,
             note: String::new(),
             update: Update::default(),
@@ -928,6 +939,7 @@ impl Default for App {
             asks: Vec::new(),
             dlg: None,
             seek: None,
+            seek_keys: false,
             hit: None,
             unfolded: HashSet::new(),
             hover: None,
@@ -1250,6 +1262,11 @@ impl App {
         self.os != Os::Linux && !self.no_lock
     }
 
+    /// Whether nothing moves that doesn't have to.
+    pub fn calm(&self) -> bool {
+        self.prefs.calm || !self.prefs.calm_set && self.calm_system
+    }
+
     pub fn dark(&self) -> bool {
         self.prefs.theme == Theme::Dark || (self.prefs.theme == Theme::System && self.dark_system)
     }
@@ -1352,6 +1369,16 @@ impl App {
                 self.fault(why);
             }
         }
+    }
+
+    /// Notes go away by themselves, but not while someone is at one of them, such as on the way to its button.
+    pub fn old_toasts(&mut self) -> bool {
+        let (now, held, had) = (self.now, self.held, self.toasts.len());
+        for t in self.toasts.iter_mut().filter(|t| Some(t.id) == held) {
+            t.until = t.until.map(|t| t.max(now + 2.0));
+        }
+        self.toasts.retain(|t| t.until.is_none_or(|t| t > now));
+        self.toasts.len() != had
     }
 
     pub fn untoast(&mut self, id: u32) {

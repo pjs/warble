@@ -4,7 +4,7 @@
 //! First launch: a name, a mic check you can skip, two choices, done.
 
 use warble_core::is_blank;
-use warble_ui::{Cx, El, IntoKid, On};
+use warble_ui::{Cx, El, IntoKid, Kid, On};
 
 use super::art::{face, ic, mark};
 use super::dialogs::{backup_file, enter, full, portrait, portraits, word_entry};
@@ -73,7 +73,29 @@ fn go(step: Step) -> impl Fn(&mut App, &mut Cx) {
 fn screen(key: &'static str, wide: bool, kids: Vec<El<App>>) -> El<App> {
     // The page with the most on it starts higher up, so that its buttons are in sight in a small window, too.
     let tall = key == "backup";
-    div("setup").kid(div("st stp").key(key).cls_if(tall, "tall").css_if(wide, "width:560px").kids(kids))
+    // A screen reader says what the step is about when it comes up.
+    let text = |i: usize| {
+        let mut out = String::new();
+        plain(kids.get(i)?, &mut out);
+        Some(out)
+    };
+    let (name, about) = (text(0).unwrap_or_default(), text(1).unwrap_or_default());
+    let page = div("st stp").attr("id", STEP).role("group").label(name).attr("aria-description", about);
+    div("setup").kid(page.attr("tabindex", "-1").key(key).cls_if(tall, "tall").css_if(wide, "width:560px").kids(kids))
+}
+
+/// The page of a step, to put the keyboard there.
+pub const STEP: &str = "step";
+
+/// The words in an element.
+fn plain(e: &El<App>, out: &mut String) {
+    for k in &e.kids {
+        match k {
+            Kid::Text(t) => out.push_str(t),
+            Kid::El(e) => plain(e, out),
+            Kid::None => {}
+        }
+    }
 }
 
 fn title(text: String) -> El<App> {

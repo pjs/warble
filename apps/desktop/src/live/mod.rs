@@ -546,10 +546,7 @@ impl Live {
                 self.find_sources();
             }
         }
-        if a.toasts.iter().any(|t| t.until.is_some_and(|t| t <= a.now)) {
-            a.toasts.retain(|t| t.until.is_none_or(|t| t > a.now));
-            changed = true;
-        }
+        changed |= a.old_toasts();
         if a.hit.as_ref().is_some_and(|h| h.1 <= a.now) {
             a.hit = None;
             changed = true;
@@ -794,6 +791,10 @@ impl Program for App {
         // On Linux the windows don't know it, and the desktop tells it by itself.
         if !cfg!(target_os = "linux") {
             self.dark_system = s.dark;
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.calm_system = os::is_calm();
         }
         // Other systems round the corners of a window by themselves.
         let round = self.os == Os::Linux && !s.maximized && !s.full;

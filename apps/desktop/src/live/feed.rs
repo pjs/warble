@@ -307,7 +307,7 @@ impl Live {
             .emoji
             .iter()
             .filter_map(|(name, f, _)| {
-                let picture = self.pictures.file(f, Size::Small, a.prefs.calm)?;
+                let picture = self.pictures.file(f, Size::Small, a.calm())?;
                 Some(Emoji { name: name.clone(), picture })
             })
             .collect();
@@ -752,7 +752,7 @@ impl Live {
         };
         let here = matches!(have, Have::Here | Have::Saved);
         let mut x = File { name: f.name.clone(), size: f.size, have, ..File::default() };
-        let still = a.prefs.calm;
+        let still = a.calm();
         let kept = was.and_then(|w| w.picture.clone());
         match &f.kind {
             FileKind::Picture { w, h } => {

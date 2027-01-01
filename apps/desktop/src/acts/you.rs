@@ -3,7 +3,7 @@
 
 //! You: your name, devices, recovery code and backups, your bots, and what you set for one person.
 
-use warble_ui::Cx;
+use warble_ui::{Ask, Cx};
 
 use crate::app::{Act, App, Choose, Field, Open, Popup, Typed, View, act};
 use crate::cmd::{BotSet, Cmd};
@@ -142,6 +142,8 @@ impl App {
         self.step = to;
         if matches!(to, Step::Name | Step::Words | Step::Code | Step::Bot) {
             c.focus("first");
+        } else if to != Step::Start {
+            c.focus(crate::view::setup::STEP);
         }
     }
 
@@ -161,6 +163,7 @@ impl App {
         self.filled = Filled::default();
         self.view = View::App;
         self.cur = self.home();
+        self.asks.push(Ask::Focus(if &*self.cur == "home" { "home" } else { "composer" }.into(), false));
     }
 
     /// The setup is over, and nothing of what was filled in there stays.
@@ -181,6 +184,7 @@ impl App {
         self.filled = Filled::default();
         self.view = View::App;
         self.cur = "home".into();
+        self.asks.push(Ask::Focus("home".into(), false));
         self.send(Cmd::Settled);
     }
 
