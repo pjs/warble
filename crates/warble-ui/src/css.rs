@@ -331,11 +331,28 @@ pub enum Pseudo {
 pub struct Compound {
     pub tag: Option<Atom>,
     pub classes: Vec<Atom>,
-    pub attrs: Vec<(Atom, Option<String>)>,
+    pub attrs: Vec<(String, Option<String>)>,
     pub pseudos: Vec<Pseudo>,
 }
 
 impl Compound {
+    fn points(&self) -> bool {
+        self.pseudos.iter().any(|p| match p {
+            Pseudo::Hover | Pseudo::Active => true,
+            Pseudo::Any(l) | Pseudo::Not(l) => l.iter().any(Selector::points),
+            Pseudo::Has(l) => l.iter().any(|(_, s)| s.points()),
+            _ => false,
+        })
+    }
+
+    fn reaches(&self) -> bool {
+        self.pseudos.iter().any(|p| match p {
+            Pseudo::Any(l) | Pseudo::Not(l) => l.iter().any(Selector::reaches),
+            Pseudo::Has(l) => l.iter().any(|(_, s)| s.points()),
+            _ => false,
+        })
+    }
+
     fn bits(&self) -> u64 {
         self.classes.iter().chain(&self.tag).fold(0, |b, a| b | bit(*a))
     }
@@ -420,6 +437,23 @@ pub struct Sheet {
     /// Those for elements, and those for what comes before and after what is in them.
     pub lists: [Lists; 3],
     pub frames: HashMap<String, Rc<Vec<Keyframe>>>,
+    /// What the pointer is on also decides how something looks that isn't inside it.
+    pub far: bool,
+}
+
+impl Selector {
+    /// Whether it asks about the pointer anywhere.
+    fn points(&self) -> bool {
+        self.subject.points() || self.around.iter().any(|(_, c)| c.points())
+    }
+
+    /// Whether what the pointer is on decides about something beside it or around it.
+    fn reaches(&self) -> bool {
+        let beside = self.around.iter().position(|(c, _)| matches!(c, Comb::Next | Comb::Later));
+        beside.is_some_and(|i| self.around[i..].iter().any(|(_, c)| c.points()))
+            || self.subject.reaches()
+            || self.around.iter().any(|(_, c)| c.reaches())
+    }
 }
 
 impl Sheet {
@@ -434,6 +468,7 @@ impl Sheet {
         let mut sheet = Self::default();
         sheet.block(&clean, None);
         for (i, r) in sheet.rules.iter().enumerate() {
+            sheet.far |= r.sel.reaches();
             sheet.lists[r.sel.pseudo_el.map_or(0, |p| p as usize + 1)].add(i as u32, &r.sel);
         }
         sheet
@@ -619,7 +654,7 @@ pub fn selector(src: &str) -> Option<Selector> {
                     let body = &src[r.i + 1..end];
                     r.i = end + 1;
                     let mut kv = body.splitn(2, '=');
-                    let key = atom(kv.next()?.trim());
+                    let key = kv.next()?.trim().to_owned();
                     c.attrs.push((key, kv.next().map(|v| v.trim().trim_matches('"').to_owned())));
                     weight += 1 << 10;
                 }

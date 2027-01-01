@@ -114,7 +114,7 @@ fn two_streams(a: &App) -> El<App> {
 fn message(a: &App, id: &str, at: &str) -> El<App> {
     let owls: Id = "owls".into();
     let m = a.chat(&owls).and_then(|c| c.msg(id));
-    let m = m.and_then(|m| chat::message(a, m, &owls, true, false));
+    let m = m.and_then(|m| chat::message(m, &chat::Called::new(a, &owls), true, false));
     card(at, "--bg", [div("").css("margin-top:-12px;padding-bottom:6px").kid(m)])
 }
 

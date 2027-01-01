@@ -7,7 +7,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::css::{Atom, Comb, Compound, Cond, Decl, Pseudo, PseudoEl, Selector, Sheet, Vars, atom, bit, classes, resolve};
+use crate::css::{
+    Atom, Comb, Compound, Cond, Decl, Pseudo, PseudoEl, Selector, Sheet, Vars, atom, bit, classes, resolve,
+};
 use crate::edit::Edit;
 use crate::el::{Body, El, Handler, Kid, On};
 use crate::geom::Rect;
@@ -46,7 +48,7 @@ pub struct Node<S> {
     /// A bit for every class and for the tag, and those of everything it is in. See [`bit`].
     own: u64,
     above: u64,
-    pub attrs: Vec<(&'static str, Atom, String)>,
+    pub attrs: Vec<(&'static str, String)>,
     pub css: Vec<Rc<Vec<Decl>>>,
     pub size: Option<(f32, f32)>,
     pub anchor: Option<crate::el::Anchor>,
@@ -61,6 +63,8 @@ pub struct Node<S> {
     /// See [`Style::shape`].
     pub shape: (u64, bool),
     pub rect: Rect,
+    /// Where it would be if nothing was scrolled.
+    pub home: Rect,
     /// The size inside the padding, for rules that depend on it.
     pub inner: (f32, f32),
     pub reach: (f32, f32),
@@ -71,7 +75,7 @@ pub struct Node<S> {
 
 impl<S> Node<S> {
     pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs.iter().find(|(n, _, _)| *n == name).map(|(_, _, v)| v.as_str())
+        self.attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str())
     }
 
     pub fn has(&self, f: u16) -> bool {
@@ -136,7 +140,7 @@ pub struct Keep {
 type Look = (u64, Rc<Style>, (u64, bool));
 
 thread_local! {
-    /// The style of everything that is inside something that doesn't show.
+    /// The style of everything that is inside something that doesn't show, and of what has none yet.
     static GONE: Rc<Style> = Rc::new(Style { display: Display::None, ..Style::default() });
 }
 
@@ -157,6 +161,18 @@ pub struct Tree<S> {
     shifting: bool,
     /// What goes on moving forever, with the style of what it is in.
     turners: Vec<(usize, u64, Rc<Style>)>,
+    /// Whether the last round of styling left something in need of another layout.
+    pub reshaped: bool,
+}
+
+/// What of an element needs its style anew.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Redo {
+    #[default]
+    Nothing,
+    Itself,
+    /// With everything in it.
+    All,
 }
 
 impl<S> Tree<S> {
@@ -173,12 +189,14 @@ impl<S> Tree<S> {
             turning: false,
             shifting: false,
             turners: Vec::new(),
+            reshaped: false,
         }
     }
 
     pub fn index(&self, id: u64) -> Option<usize> {
         if let Some(at) = self.keep.get(&id)
-            && at.seen == self.pass && self.nodes.get(at.at as usize).is_some_and(|n| n.id == id)
+            && at.seen == self.pass
+            && self.nodes.get(at.at as usize).is_some_and(|n| n.id == id)
         {
             return Some(at.at as usize);
         }
@@ -239,7 +257,8 @@ impl<S> Tree<S> {
         }
         let inner = keep.inner;
         let (tag_atom, (classes, bits)) = (atom(el.tag), classes(&el.class));
-        let above = if parent == NONE { 0 } else { self.nodes[parent as usize].own | self.nodes[parent as usize].above };
+        let above =
+            if parent == NONE { 0 } else { self.nodes[parent as usize].own | self.nodes[parent as usize].above };
         self.nodes.push(Node {
             id,
             parent,
@@ -252,7 +271,7 @@ impl<S> Tree<S> {
             classes,
             own: bits | bit(tag_atom),
             above,
-            attrs: el.attrs.into_iter().map(|(k, v)| (k, atom(k), v)).collect(),
+            attrs: el.attrs,
             css: el.css,
             size: el.size,
             anchor: el.anchor,
@@ -262,10 +281,11 @@ impl<S> Tree<S> {
             stick: el.stick,
             open: el.open,
             text: None,
-            style: Rc::default(),
+            style: GONE.with(Rc::clone),
             uid: 0,
             shape: (0, false),
             rect: Rect::default(),
+            home: Rect::default(),
             inner,
             reach: (0.0, 0.0),
             paras: Vec::new(),
@@ -324,10 +344,11 @@ impl<S> Tree<S> {
             stick: false,
             open: false,
             text,
-            style: Rc::default(),
+            style: GONE.with(Rc::clone),
             uid: 0,
             shape: (0, false),
             rect: Rect::default(),
+            home: Rect::default(),
             inner: (0.0, 0.0),
             reach: (0.0, 0.0),
             paras: Vec::new(),
@@ -341,7 +362,7 @@ impl<S> Tree<S> {
         n.text.is_none()
             && c.tag.is_none_or(|t| t == n.tag_atom)
             && c.classes.iter().all(|k| n.classes.contains(k))
-            && c.attrs.iter().all(|(k, v)| n.attrs.iter().any(|(_, a, x)| a == k && v.as_ref().is_none_or(|v| v == x)))
+            && c.attrs.iter().all(|(k, v)| n.attrs.iter().any(|(a, x)| a == k && v.as_ref().is_none_or(|v| v == x)))
             && c.pseudos.iter().all(|p| self.pseudo(i, p))
     }
 
@@ -557,17 +578,44 @@ impl<S> Tree<S> {
         made
     }
 
-    /// Gives every element its style. Returns nothing, but notes whether something is moving.
-    pub fn style(&mut self, now: f64, view: (f32, f32)) {
-        self.nodes.truncate(self.real);
+    /// Gives every element its style. If only the pointer went elsewhere or time went by since the last time, `changed` is
+    /// what it went away from or came to, and only that and what moves is looked at. Notes whether something is moving,
+    /// and whether anything needs another place.
+    pub fn style(&mut self, now: f64, view: (f32, f32), changed: Option<&[usize]>) {
+        // What was put in before or after something stays at the end of the list when it goes, until there is too much.
+        let changed = changed.filter(|_| !self.sheet.far && self.nodes.len() < self.real * 3);
         (self.moving, self.turning) = (false, false);
         self.shifting = false;
-        self.turners.clear();
+        let was = std::mem::take(&mut self.turners);
+        self.reshaped = changed.is_none();
+        let mut redo = vec![Redo::Nothing; self.real];
+        if let Some(changed) = changed {
+            if changed.is_empty() && was.is_empty() {
+                return;
+            }
+            for (i, ..) in &was {
+                let owner = if *i < self.real { *i } else { self.nodes[*i].parent as usize };
+                redo[owner] = Redo::Itself;
+            }
+            for i in changed.iter().filter(|i| **i < self.real) {
+                redo[*i] = Redo::All;
+            }
+        } else {
+            self.nodes.truncate(self.real);
+            redo[0..self.real].fill(Redo::All);
+        }
         let base: Rc<Style> = Rc::default();
         let gone = GONE.with(Rc::clone);
         let mut rules = Vec::new();
         for i in 0..self.real {
             let parent = self.nodes[i].parent;
+            if parent != NONE && redo[parent as usize] == Redo::All {
+                redo[i] = Redo::All;
+            }
+            if redo[i] == Redo::Nothing {
+                continue;
+            }
+            let before = (self.nodes[i].uid, self.nodes[i].shape);
             // Nothing asks how something looks that is inside what doesn't show. When it does show, it starts afresh.
             if parent != NONE
                 && let up = &self.nodes[parent as usize]
@@ -584,6 +632,7 @@ impl<S> Tree<S> {
                     (k.target, k.shown, k.animation) = (None, None, None);
                     k.runs.clear();
                 }
+                self.reshaped |= before.1 != (0, false);
                 continue;
             }
             self.nodes[i].flags &= !flag::GONE;
@@ -596,6 +645,7 @@ impl<S> Tree<S> {
                 let look = self.compute((up.0, &up.1), &[], &[], None, "");
                 let n = &mut self.nodes[i];
                 (n.uid, n.style, n.shape) = look;
+                self.reshaped |= n.shape != before.1;
                 continue;
             }
             let css = self.nodes[i].css.clone();
@@ -622,8 +672,13 @@ impl<S> Tree<S> {
             };
             self.nodes[i].shape = shown.as_ref().map_or(shape, |s| s.shape());
             self.nodes[i].style = shown.unwrap_or(target);
-            let mut flow = std::mem::take(&mut self.nodes[i].flow);
-            flow.clear();
+            // What is passed on may be something else now.
+            if self.nodes[i].uid != before.0 {
+                redo[i] = Redo::All;
+            }
+            self.reshaped |= self.nodes[i].shape != before.1;
+            let old = std::mem::take(&mut self.nodes[i].flow);
+            let mut flow = Vec::with_capacity(self.nodes[i].kids.len());
             for which in [PseudoEl::Before, PseudoEl::After] {
                 if which == PseudoEl::After {
                     flow.extend_from_slice(&self.nodes[i].kids);
@@ -639,13 +694,34 @@ impl<S> Tree<S> {
                 let pass = self.pass;
                 self.keep.entry(pid).or_default().seen = pass;
                 let shown = self.moved(pid, &target, None, now, (me.0, &me.1));
-                let at = self.nodes.len() as u32;
+                let shape = shown.as_ref().map_or(shape, |s| s.shape());
+                // One that is there already stays, unless it says something else now.
+                let same = |k: &&u32| {
+                    let n = &self.nodes[**k as usize];
+                    let says = n.flow.first().and_then(|t| self.nodes[*t as usize].text.as_deref());
+                    n.id == pid && says.unwrap_or_default() == &*content
+                };
+                let there = if changed.is_some() { old.iter().find(same).copied() } else { None };
+                let at = there.unwrap_or(self.nodes.len() as u32);
                 if shown.is_some() {
                     self.turners.push((at as usize, me.0, me.1.clone()));
                 }
+                if there.is_some() {
+                    self.reshaped |= self.nodes[at as usize].shape != shape;
+                    let n = &mut self.nodes[at as usize];
+                    (n.uid, n.shape, n.style) = (uid, shape, shown.unwrap_or(target));
+                    if let Some(t) = n.flow.first().copied() {
+                        let (uid, style) = (n.uid, n.style.clone());
+                        let look = self.compute((uid, &style), &[], &[], None, "");
+                        let t = &mut self.nodes[t as usize];
+                        (t.uid, t.style, t.shape) = look;
+                    }
+                    flow.push(at);
+                    continue;
+                }
                 let mut n = Self::plain(pid, i as u32, None, 0);
                 n.uid = uid;
-                n.shape = shown.as_ref().map_or(shape, |s| s.shape());
+                n.shape = shape;
                 n.style = shown.unwrap_or(target);
                 n.tag = "span";
                 if !content.is_empty() {
@@ -659,6 +735,7 @@ impl<S> Tree<S> {
                 }
                 flow.push(at);
             }
+            self.reshaped |= flow != old;
             self.nodes[i].flow = flow;
         }
     }

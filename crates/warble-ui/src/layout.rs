@@ -32,6 +32,8 @@ const MOST: u32 = 400;
 #[derive(Clone)]
 pub struct Para {
     pub rect: Rect,
+    /// Where it would be if nothing was scrolled.
+    pub home: Rect,
     pub lines: Rc<Lines>,
     pub runs: Rc<[Run]>,
     /// Elements inside the text that draw something behind it, with the runs they cover.
@@ -243,9 +245,12 @@ impl<'a, S> Boxes<'a, S> {
         let find = |old: u32| part.nodes.iter().position(|n| *n == old).map_or(old, |k| nodes[k]);
         for (n, p) in nodes.iter().zip(&part.placed) {
             let mut p = p.clone();
-            p.rect = p.rect.shift(dx, dy);
+            if p.seen {
+                p.rect = p.rect.shift(dx, dy);
+            }
             for a in &mut p.paras {
-                a.rect = a.rect.shift(dx, dy);
+                a.home = a.home.shift(dx, dy);
+                a.rect = a.home;
                 if !still {
                     a.runs = a.runs.iter().map(|r| Run { node: find(r.node), ..r.clone() }).collect();
                     a.marks = a.marks.iter().map(|(n, from, to)| (find(*n), *from, *to)).collect();
@@ -712,7 +717,7 @@ impl<'a, S> Boxes<'a, S> {
                     self.place(item, x + shift + g.left + m.left - own.location.x, top - own.location.y, out);
                 }
             }
-            out[source].paras.push(Para { rect, lines, runs, marks, align });
+            out[source].paras.push(Para { rect, home: rect, lines, runs, marks, align });
             return;
         }
         if let Some(part) = self.items[i].part.clone() {

@@ -195,6 +195,8 @@ pub struct Cx {
     pub asks: Vec<Ask>,
     /// Lets the event go on to the elements around this one.
     pub pass: bool,
+    /// Nothing that shows is different after this, so the screen doesn't have to be described again.
+    pub same: bool,
 }
 
 impl Cx {

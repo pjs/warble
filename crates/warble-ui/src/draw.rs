@@ -159,7 +159,7 @@ impl<S> Ui<S> {
                 self.para(para, mine.next_back(), s, p);
             }
         }
-        for k in Self::stacked(&self.tree.nodes, i) {
+        for k in Self::stacked(&self.tree.nodes, i).iter().copied() {
             self.node(k as usize, p, picks);
         }
         p.frame.clip = outer;

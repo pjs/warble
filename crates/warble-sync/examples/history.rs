@@ -82,7 +82,9 @@ fn main() {
     let path = args.next().expect("a file");
     let count = args.next().map_or(100_000, |c| c.parse().expect("a number"));
     let new = !Path::new(&path).exists();
+    let t = Instant::now();
     let s = Store::open(Path::new(&path), &[7; 32]).unwrap();
+    println!("opened in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
     if new {
         let t = Instant::now();
         fill(&s, count);

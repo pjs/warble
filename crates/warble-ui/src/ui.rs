@@ -4,6 +4,7 @@
 //! One window's worth of interface: takes in what the mouse and the keyboard do, keeps focus, scrolling and
 //! typing, and hands out shapes to draw.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -69,6 +70,8 @@ type Trail = Vec<(u64, usize)>;
 pub struct Ui<S> {
     pub tree: Tree<S>,
     kept: Kept,
+    /// The size of the window that everything was laid out for. Nothing if there is a new screen since.
+    laid: Option<(f32, f32)>,
     pub text: Rc<RefCell<Text>>,
     pub size: (f32, f32),
     pub focus: Option<u64>,
@@ -128,6 +131,7 @@ impl<S> Ui<S> {
         Self {
             tree: Tree::new(sheet),
             kept: Kept::default(),
+            laid: None,
             text,
             size: (0.0, 0.0),
             focus: None,
@@ -174,11 +178,12 @@ impl<S> Ui<S> {
         self.tree.build(root);
         // Whatever opened a menu stays lit until the menu closes.
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
-            self.tree.nodes[i].attrs.push(("data-open", crate::css::atom("data-open"), String::new()));
+            self.tree.nodes[i].attrs.push(("data-open", String::new()));
         }
         self.come_back(&mut held);
         self.stale = false;
         self.dirty = true;
+        self.laid = None;
         let lost = self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus()));
         if lost {
             self.focus = None;
@@ -315,19 +320,42 @@ impl<S> Ui<S> {
         root.kid(El::new("div", "tip").key("tip").role("tooltip").anchor(anchor).kid(text).kid(key))
     }
 
+    /// Forgets what is known from the last frame, so that the next one styles and lays out everything anew. Nothing may
+    /// look different for it, which is what tests use it for.
+    pub fn forget(&mut self) {
+        (self.laid, self.dirty, self.kept) = (None, true, Kept::default());
+    }
+
     /// Styles and lays out until nothing changes any more.
     fn settle(&mut self, now: f64) {
-        self.flags();
-        for _ in 0..3 {
-            self.tree.style(now, self.size);
-            self.layout();
-            if !self.sizes_changed() {
+        // Something else may lie under the pointer once everything is in its place. That shows at once, but not without
+        // end, as it could move things again.
+        for _ in 0..4 {
+            self.shape(now);
+            self.place();
+            if !self.refresh_hover() {
                 break;
             }
         }
-        self.place();
-        self.refresh_hover();
         self.dirty = false;
+    }
+
+    fn shape(&mut self, now: f64) {
+        let changed = self.flags();
+        let mut all = changed.is_none() || self.laid != Some(self.size);
+        let changed = changed.unwrap_or_default();
+        for _ in 0..3 {
+            self.tree.style(now, self.size, Some(&*changed).filter(|_| !all));
+            if !self.tree.reshaped {
+                break;
+            }
+            self.layout();
+            self.laid = Some(self.size);
+            if !self.sizes_changed() {
+                break;
+            }
+            all = true;
+        }
     }
 
     /// Brings the screen up to the present. Call before drawing.
@@ -430,7 +458,26 @@ impl<S> Ui<S> {
         self.tree.turning || self.next.get().is_finite()
     }
 
-    fn flags(&mut self) {
+    /// Notes on every element what the pointer and the keyboard have to do with it. Gives back the elements for which that
+    /// is something else than before, or nothing if the keyboard went elsewhere, because that can show anywhere.
+    fn flags(&mut self) -> Option<Vec<usize>> {
+        const LIVE: u16 = flag::HOVER | flag::ACTIVE | flag::FOCUS | flag::RING | flag::FOCUS_IN | flag::RING_IN;
+        let was: Vec<u16> = self.tree.nodes.iter().map(|n| n.flags & LIVE).collect();
+        self.set_flags();
+        let mut changed = Vec::new();
+        for (i, (n, was)) in self.tree.nodes.iter().zip(was).enumerate() {
+            let other = (n.flags & LIVE) ^ was;
+            if other & !(flag::HOVER | flag::ACTIVE) != 0 {
+                return None;
+            }
+            if other != 0 {
+                changed.push(i);
+            }
+        }
+        Some(changed)
+    }
+
+    fn set_flags(&mut self) {
         const LIVE: u16 = flag::HOVER | flag::ACTIVE | flag::FOCUS | flag::RING | flag::FOCUS_IN | flag::RING_IN;
         let pressed = self.pressed.as_ref().filter(|p| p.button == Button::Left && !p.carrying).map(|p| p.path.clone());
         for n in &mut self.tree.nodes {
@@ -460,6 +507,7 @@ impl<S> Ui<S> {
         text.tick();
         let placed = Boxes::run(&self.tree.nodes, &mut text, self.size, &mut self.kept);
         for (n, p) in self.tree.nodes.iter_mut().zip(placed) {
+            n.home = p.rect;
             n.rect = p.rect;
             n.reach = p.reach;
             n.paras = p.paras;
@@ -547,7 +595,7 @@ impl<S> Ui<S> {
                 }
             }
             if let Some(a) = n.anchor {
-                let at = n.rect;
+                let at = n.home;
                 let to = self.anchored(i, a);
                 o = Point::new(to.x - at.x, to.y - at.y);
                 n = &self.tree.nodes[i];
@@ -572,10 +620,10 @@ impl<S> Ui<S> {
         for i in shifted {
             let o = offset[i];
             let n = &mut self.tree.nodes[i];
-            n.rect = n.rect.shift(o.x, o.y);
+            n.rect = n.home.shift(o.x, o.y);
             let scroll = self.tree.keep.get(&n.id).map_or((0.0, 0.0), |k| k.scroll);
             for p in &mut n.paras {
-                p.rect = p.rect.shift(o.x - scroll.0, o.y - scroll.1);
+                p.rect = p.home.shift(o.x - scroll.0, o.y - scroll.1);
             }
         }
     }
@@ -704,9 +752,6 @@ impl<S> Ui<S> {
                 k.goal = k.goal.map(|g| g + now - y);
                 any = true;
             }
-        }
-        if any {
-            self.layout();
         }
         any
     }
@@ -872,7 +917,7 @@ impl<S> Ui<S> {
     }
 
     /// The order children are drawn in: what is placed by hand comes later, by its depth.
-    pub fn stacked(nodes: &[Node<S>], i: usize) -> Vec<u32> {
+    pub fn stacked(nodes: &[Node<S>], i: usize) -> Cow<'_, [u32]> {
         let flow = &nodes[i].flow;
         let level = |k: u32| {
             let s = &nodes[k as usize].style;
@@ -882,11 +927,12 @@ impl<S> Ui<S> {
                 _ => (0, i32::from(s.position != Position::Static)),
             }
         };
-        let mut out = flow.clone();
-        if flow.iter().any(|k| level(*k) != (0, 0)) {
-            out.sort_by_key(|k| level(*k));
+        if flow.iter().all(|k| level(*k) == (0, 0)) {
+            return Cow::Borrowed(flow);
         }
-        out
+        let mut out = flow.clone();
+        out.sort_by_key(|k| level(*k));
+        Cow::Owned(out)
     }
 
     /// Whether something under a point goes along with whatever pulls at it, such as a slider.
@@ -919,7 +965,7 @@ impl<S> Ui<S> {
         if n.style.clips() && !inner.has(p) {
             return None;
         }
-        for k in Self::stacked(&self.tree.nodes, i).into_iter().rev() {
+        for k in Self::stacked(&self.tree.nodes, i).iter().rev().copied() {
             let kid = &self.tree.nodes[k as usize];
             let c = if kid.anchor.is_some() { Rect::new(0.0, 0.0, self.size.0, self.size.1) } else { inner };
             if let Some(hit) = self.at_in(k as usize, p, c) {
@@ -958,16 +1004,18 @@ impl<S> Ui<S> {
         out
     }
 
-    fn refresh_hover(&mut self) {
+    /// Finds out what the pointer is on. Tells whether that is something else than before.
+    fn refresh_hover(&mut self) -> bool {
         let hit = self
             .pointer
             .filter(|_| self.pressed.as_ref().is_none_or(|p| p.drag.is_none() && p.slider.is_none()))
             .and_then(|p| self.at(p));
         if self.pressed.as_ref().is_some_and(|p| p.drag.is_some() || p.slider.is_some()) {
-            return;
+            return false;
         }
         let path = self.path(hit);
-        if path != self.hover {
+        let other = path != self.hover;
+        if other {
             self.hover = path;
             self.dirty = true;
         }
@@ -981,6 +1029,7 @@ impl<S> Ui<S> {
                 n.style.cursor
             }
         });
+        other
     }
 
     /// What the pointer is on that has something to say about itself.
@@ -1067,8 +1116,9 @@ impl<S> Ui<S> {
                     up = n.parent;
                 }
                 found = Some(n.id);
+                cx.same = false;
                 h(state, &mut cx);
-                self.stale = true;
+                self.stale |= !cx.same;
                 self.asks.append(&mut cx.asks);
                 if !cx.pass {
                     return found;

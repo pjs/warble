@@ -26,6 +26,72 @@ fn menus_open() {
     }
 }
 
+/// Only what changed is styled and laid out again. Whatever happens, it has to look as if all of it was. With `ALL=1`, this
+/// goes through every state there is.
+#[test]
+fn nothing_is_left_as_it_was() {
+    use warble_ui::{Button, Event, Point, Rect};
+    type Look = Vec<(String, Rect, Vec<(Rect, String)>)>;
+    fn look(s: &super::Screen) -> Look {
+        let nodes = &s.stage.ui.tree.nodes;
+        let (mut todo, mut out) = (vec![0], vec![]);
+        while let Some(i) = todo.pop() {
+            let n = &nodes[i as usize];
+            let words = n.paras.iter().map(|p| {
+                let runs = p.runs.iter().map(|r| {
+                    let of = &nodes[r.node as usize];
+                    format!("{} {} {:?} {:?}", r.text, of.tag, of.text, r.face)
+                });
+                (p.rect, runs.collect::<String>())
+            });
+            let style = warble_ui::style::Style { vars: Rc::default(), ..(*n.style).clone() };
+            out.push((format!("{} {:?} {:?} {style:?}", n.tag, n.classes, n.text), n.rect, words.collect()));
+            todo.extend(n.flow.iter().rev());
+        }
+        out
+    }
+    fn step(s: &mut super::Screen, e: &Event, anew: bool) -> Look {
+        s.stage.event(&mut s.app, e.clone());
+        s.stage.now += 0.03;
+        s.app.now = s.stage.now;
+        for _ in 0..3 {
+            if !s.stage.ui.stale && !s.stage.ui.sized(&mut s.app, s.stage.now) {
+                break;
+            }
+            if anew {
+                s.stage.ui.forget();
+            }
+            s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+        }
+        if anew {
+            s.stage.ui.forget();
+        }
+        s.stage.ui.frame(s.stage.now);
+        look(s)
+    }
+    let all = std::env::var("ALL").is_ok();
+    for name in if all { boards::ALL } else { &["main", "live", "sgeneral", "crowd"] } {
+        let (mut a, mut b) = (screen(name, SIZE, false).unwrap(), screen(name, SIZE, false).unwrap());
+        for i in 0..30 {
+            let at = Point::new((i * 397 % 1440) as f32, (i * 211 % 900) as f32);
+            let e = match i % 6 {
+                0 | 2 | 3 => Event::Move(at),
+                1 => Event::Wheel(Point::new(0.0, if i % 4 == 1 { -260.0 } else { 90.0 }), i % 5 > 1),
+                4 => Event::Down(if i % 4 == 0 { Button::Right } else { Button::Left }, 1),
+                _ => Event::Up(if i % 4 == 1 { Button::Right } else { Button::Left }),
+            };
+            let (a, b) = (step(&mut a, &e, false), step(&mut b, &e, true));
+            assert_eq!(a.len(), b.len(), "{name} {i} {e:?}");
+            for (a, b) in a.iter().zip(&b) {
+                let near =
+                    |a: &Rect, b: &Rect| [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h].iter().all(|d| d.abs() < 0.01);
+                let same = a.2.len() == b.2.len() && a.2.iter().zip(&b.2).all(|(a, b)| near(&a.0, &b.0) && a.1 == b.1);
+                assert!(a.0 == b.0 && near(&a.1, &b.1) && same, "{name} {i} {e:?}\nleft: {a:?}\nright: {b:?}\n");
+            }
+        }
+    }
+}
+
 /// Where the text of the message box starts, seen from the top of the box.
 fn top(s: &super::Screen) -> f32 {
     let ui = &s.stage.ui;

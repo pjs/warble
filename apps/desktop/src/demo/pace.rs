@@ -66,7 +66,10 @@ pub fn app() -> App {
         let msgs = talk(r, &members, if r < 2 { MANY } else { PAGE });
         a.chats.insert(id.clone(), Chat { msgs, more: true, ..Chat::default() });
         let members = members.into_iter().map(|u| (u, Role::Member)).collect();
-        a.rooms.push((id, Room { name: format!("Room {r}"), members, voice: vec![("".into(), vec![])], ..Room::default() }));
+        a.rooms.push((
+            id,
+            Room { name: format!("Room {r}"), members, voice: vec![("".into(), vec![])], ..Room::default() },
+        ));
     }
     a.cur = "room0".into();
     a.shown = MANY;
@@ -82,11 +85,8 @@ struct Bench {
 
 impl Bench {
     fn new() -> Self {
-        let mut b = Self {
-            app: app(),
-            ui: warble_ui::stage::Stage::new(crate::sheet(), (1440.0, 900.0)),
-            parts: [0.0; 4],
-        };
+        let mut b =
+            Self { app: app(), ui: warble_ui::stage::Stage::new(crate::sheet(), (1440.0, 900.0)), parts: [0.0; 4] };
         b.app.fit((1440.0, 900.0));
         for _ in 0..3 {
             b.rest();
@@ -261,10 +261,14 @@ pub fn run(only: &str) {
             b.app.settings("profile");
             b.ui.ui.stale = true;
         });
-        b.time("another settings page", |b, _| b.app.settings("profile"), |b, _| {
-            b.app.settings("voice");
-            b.ui.ui.stale = true;
-        });
+        b.time(
+            "another settings page",
+            |b, _| b.app.settings("profile"),
+            |b, _| {
+                b.app.settings("voice");
+                b.ui.ui.stale = true;
+            },
+        );
         b.time("back to the chat", |b, _| b.app.settings("voice"), |b, i| home(b, i));
     }
     if on("picture") {
