@@ -418,7 +418,8 @@ impl Live {
 
     /// Nobody is signed in here, or nobody any more.
     fn fresh(&mut self, a: &mut App) {
-        let step = first_step(a.view, a.step, std::mem::take(&mut self.kept.linked));
+        let linked = std::mem::take(&mut self.kept.linked);
+        let (left, step) = (linked || a.is_inside(), first_step(a.view, a.step, linked));
         self.ids = super::Ids::default();
         self.views = super::Views::default();
         self.said.voice = None;
@@ -471,7 +472,11 @@ impl Live {
             admin: a.admin,
             update: a.update.clone(),
             view: View::Setup,
-            filled: crate::view::setup::Filled { signed: false, ..a.filled.clone() },
+            filled: if left {
+                Default::default()
+            } else {
+                crate::view::setup::Filled { signed: false, ..a.filled.clone() }
+            },
             step,
             hidden: a.hidden,
             ..App::default()
@@ -1290,6 +1295,16 @@ mod tests {
         let full = std::io::Error::from_raw_os_error(full).to_string();
         assert_eq!(reason(&full), "There isn’t enough free space on this disk.");
         assert_eq!(reason("something else"), "");
+    }
+
+    #[test]
+    fn signed_out_starts_at_the_beginning() {
+        for view in [View::App, View::Settings, View::Room] {
+            assert_eq!(first_step(view, Step::Reach, false), Step::Start);
+        }
+        assert_eq!(first_step(View::Setup, Step::Reach, true), Step::Start);
+        assert_eq!(first_step(View::Setup, Step::Words, false), Step::Words);
+        assert_eq!(first_step(View::Setup, Step::Running, false), Step::Back);
     }
 
     #[test]
