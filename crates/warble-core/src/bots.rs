@@ -263,7 +263,7 @@ fn utc(ms: i64) -> String {
 
 impl Node {
     fn records(&self) -> Vec<Record> {
-        self.keeps.all("bot/").filter_map(|(_, b)| warble_crypto::unpack(b).ok()).collect()
+        self.keeps.all("bot/").filter_map(|(_, b)| warble_crypto::unpack_open(b).ok()).collect()
     }
 
     fn record(&self, id: &str) -> Option<Record> {
@@ -271,7 +271,7 @@ impl Node {
     }
 
     fn gone_bots(&self) -> impl Iterator<Item = (DeviceCard, i64)> {
-        self.keeps.all("bot gone/").filter_map(|(_, b)| warble_crypto::unpack(b).ok())
+        self.keeps.all("bot gone/").filter_map(|(_, b)| warble_crypto::unpack_open(b).ok())
     }
 
     /// The device cards of this person's bots, or of a bot's owner, who stay in touch even without a room in common.

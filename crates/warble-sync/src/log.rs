@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Signature, Use};
-use warble_crypto::{Hash, bytes, pack, random, unpack};
+use warble_crypto::{Hash, bytes, pack, random, unpack_open};
 
 use crate::cards::Signed;
 
@@ -310,7 +310,7 @@ pub fn read_body(body: &[u8]) -> Option<What> {
     if body.len() > BODY {
         return None;
     }
-    unpack(body.get(16..)?).ok()
+    unpack_open(body.get(16..)?).ok()
 }
 
 /// A link with what it says, unless that was deleted or hasn't come yet.

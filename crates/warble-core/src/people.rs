@@ -54,12 +54,25 @@ pub struct Heard {
     pub status: String,
     pub score: u32,
     pub version: Version,
+    /// How it wants to hear what people are called.
+    pub names: AsksForNames,
+}
+
+/// Whether a device asks for the names that it lacks. Older versions don't.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub enum AsksForNames {
+    /// It hasn't said anything on this link yet.
+    #[default]
+    Unsure,
+    Yes,
+    No,
 }
 
 impl Node {
     pub fn on_heard(&mut self, d: &Hash) {
         let h = self.heard.entry(*d).or_default();
         (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, None);
+        h.names = AsksForNames::Unsure;
     }
 
     // ---- beats ----
@@ -328,6 +341,11 @@ impl Node {
         has(who) || owner.is_some_and(|o| has(&o))
     }
 
+    /// When someone was last here, by this device's clock.
+    pub fn last_seen(&self, who: &Hash) -> i64 {
+        self.store.get(&format!("seen {}", who.hex())).ok().flatten().unwrap_or(0)
+    }
+
     /// Who someone is by now, if they go on with a new identity.
     fn now_is(&self, who: &Hash) -> Option<Hash> {
         self.places.values().map(|p| p.room.list().now(who)).find(|n| n != who)
@@ -346,7 +364,7 @@ impl Node {
             name: p.as_ref().map(|p| clean(&p.name, 32)).unwrap_or_default(),
             face: p.map_or(Icon::Letter, |p| p.face),
             online: self.is_online(who),
-            seen: self.store.get(&format!("seen {}", who.hex())).ok().flatten().unwrap_or(0),
+            seen: self.last_seen(who),
             status: String::new(),
             reach: Reach::Not,
             verified: self.keeps.get::<bool>(&format!("verified/{}", who.hex())) == Some(true),
@@ -512,6 +530,7 @@ impl Node {
         if !early.is_empty() {
             self.take_names(id, early, None)?;
         }
+        self.look_at_offered_names(id);
         self.friends_changed(id);
         let Some(p) = self.places.get_mut(id) else { return Ok(()) };
         // This person's devices are shown from all rooms together.

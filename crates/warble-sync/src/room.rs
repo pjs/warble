@@ -22,11 +22,11 @@ use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Signature, Use};
 use warble_crypto::identity::Person;
 use warble_crypto::mls::{self, Group, MemberKey, Ticket};
-use warble_crypto::{Hash, media, pack, seal, unpack};
+use warble_crypto::{Hash, media, pack, seal, unpack_open};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
-use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, PAST, Role, SignedChange, Since};
+use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, PAST, Reach, Role, SignedChange, Since};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 
 /// This device.
@@ -253,6 +253,16 @@ pub enum Out {
     Event(Event),
 }
 
+/// A change that was sent to someone.
+#[derive(Clone, Copy, Default)]
+struct Sent {
+    /// Which of the questions went after it. Once that is answered, it isn't on its way any more.
+    after: u32,
+    times: u32,
+    /// Not before this it is sent once more.
+    again: i64,
+}
+
 struct Peer {
     /// They know this device only as the one that it was before, so what they say is meant for that one.
     former: bool,
@@ -307,8 +317,14 @@ struct Peer {
     echoes: (u32, u32),
     /// Another one has to follow, because something was sent after the last.
     again: bool,
-    /// The changes that are on their way to them, and which of the questions went after each.
-    changes: HashMap<Hash, u32>,
+    /// The changes that were sent to them.
+    changes: HashMap<Hash, Sent>,
+    /// When to look again whether they still lack any of those.
+    retry: Option<i64>,
+    /// The latest changes that the last hello to them named.
+    named: Vec<Hash>,
+    /// How much they may know, and with which changes that was worked out. Only for those who aren't in the room.
+    reach: Option<(Vec<Hash>, Reach)>,
     /// They seemed to lack something that was on its way.
     held: bool,
     /// How long the last answer took. It waited behind everything that was sent before it, there as well as here.
@@ -387,6 +403,12 @@ const EXPECTED: i64 = 5000;
 const REMIND: i64 = 3000;
 /// Where the names are kept that came along when this device came in.
 const NAMES: &str = "names";
+
+/// Stands for the name that someone has in general, or for the one that they have in a room only.
+fn name_key(who: &Hash, nick: bool) -> u64 {
+    let h = Hash::of("whose name", &[&who.0, &[u8::from(nick)]]);
+    u64::from_le_bytes(h.0[..8].try_into().expect("a hash is longer"))
+}
 /// Where it is kept when someone really came in.
 const FAR: &str = "far";
 /// Goes with it: from where on what others say is for someone, where neither the dates nor the ends can tell.
@@ -402,6 +424,9 @@ const CHANGED: Hash = Hash::ZERO;
 const ALL: Hash = Hash([1; 48]);
 /// Nobody has more of them.
 const LINKS: usize = 5000;
+/// So often someone gets the same change without a pause, and how long the first pause after that is.
+const AT_ONCE: u32 = 3;
+const AGAIN: i64 = 1000;
 /// Asks for the last messages of everyone even if they are the same there.
 const ANY: Hash = Hash::ZERO;
 /// Up to so many devices, a room is small enough that everyone tells everyone everything at once.
@@ -923,6 +948,53 @@ impl Room {
         self.profiles.values().filter(here).cloned().collect()
     }
 
+    /// Which names are known here that weren't said in the room, or `all` of them. See [`Self::known_among`].
+    pub fn known_names(&self, all: bool) -> Vec<(u64, Moment)> {
+        if all {
+            return self.known_among(&self.names());
+        }
+        let l = self.list();
+        let here = |w: &Hash| l.members.contains_key(w) || l.waiting.contains_key(w);
+        self.known_among(&self.unsaid().filter(|(w, _)| here(w)).map(|(_, p)| p.clone()).collect::<Vec<_>>())
+    }
+
+    /// Names in few bytes: whose each is, and from when.
+    pub fn known_among(&self, names: &[Signed<Named>]) -> Vec<(u64, Moment)> {
+        let of = |p: &Signed<Named>| Some((name_key(&self.person_of(&p.what.by)?, p.what.profile.nick), p.what.at));
+        let mut all: Vec<_> = names.iter().filter_map(of).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// The names of people in the room that someone else knows and this device doesn't, and how many of theirs belong to
+    /// nobody whom this device knows in the room.
+    pub fn lacks_names(&self, theirs: &[(u64, Moment)]) -> (Vec<u64>, usize) {
+        let l = self.list();
+        let mut mine = HashMap::new();
+        for who in l.members.keys().chain(l.waiting.keys()) {
+            for nick in [false, true] {
+                let at = self.profiles.get(&(*who, nick)).map(|p| p.what.at);
+                mine.insert(name_key(who, nick), at);
+            }
+        }
+        let news = |(k, at): &&(u64, Moment)| mine.get(k).is_some_and(|m| m.is_none_or(|m| m < *at));
+        let strange = theirs.iter().filter(|(k, _)| !mine.contains_key(k)).count();
+        (theirs.iter().filter(news).map(|(k, _)| *k).collect(), strange)
+    }
+
+    /// Whether anyone in the room has no name here.
+    pub fn lacks_a_name(&self) -> bool {
+        self.list().members.keys().any(|w| !self.profiles.contains_key(&(*w, false)))
+    }
+
+    /// Some of the names, for someone who has asked for them.
+    pub fn names_for(&self, keys: &HashSet<u64>) -> Vec<Signed<Named>> {
+        let asked = |p: &Signed<Named>| {
+            self.person_of(&p.what.by).is_some_and(|w| keys.contains(&name_key(&w, p.what.profile.nick)))
+        };
+        self.names().into_iter().filter(asked).collect()
+    }
+
     /// Takes in what [`Self::names`] gave, and returns those that are right and new here.
     pub fn take_names(&mut self, cx: Cx, list: Vec<Signed<Named>>) -> Result<Vec<(Hash, Signed<Named>)>> {
         self.awake(|r| r.keep_names(cx, list))
@@ -1004,6 +1076,11 @@ impl Room {
     pub fn has_keys(&self, person: &Hash) -> bool {
         let members = self.group.iter().flat_map(|g| g.members());
         members.into_iter().any(|(_, d)| self.person_of(d) == Some(*person))
+    }
+
+    /// The devices of this room that are linked.
+    pub fn linked(&self) -> impl Iterator<Item = &Hash> {
+        self.peers.keys().filter(|d| self.list().device(d).is_some())
     }
 
     pub fn is_linked(&self, device: &Hash) -> bool {
@@ -1343,6 +1420,9 @@ impl Room {
             echoes: (0, 0),
             again: false,
             changes: HashMap::new(),
+            retry: None,
+            named: vec![],
+            reach: None,
             held: false,
             lag: 0,
             heard: 0,
@@ -1393,11 +1473,18 @@ impl Room {
         let belongs = self.list().device(&to).is_some() && self.is_member(cx.me);
         let is_in = self.is_in();
         let notes = if belongs { self.notes_hash() } else { Hash::ZERO };
-        let heads = self.members.heads();
+        let outside = self.heads_outside(&to);
         let links: Vec<Hash> = if belongs { self.peers.keys().copied().collect() } else { vec![] };
         let Some(p) = self.peers.get_mut(&to) else { return };
         let anew = std::mem::take(&mut p.anew);
         let (whole, first) = (whole || anew, first || anew);
+        let heads = match outside {
+            // What goes on in the room is nothing to them, not even that something does.
+            Some((heads, new)) if !whole && !first && !asks && !(new && p.named != heads) => return,
+            Some((heads, _)) => heads,
+            None => self.members.heads(),
+        };
+        p.named.clone_from(&heads);
         let mut line = if belongs && (is_in || self.lost) { self.line.clone() } else { vec![] };
         // The epochs that were in the last hello are known there.
         let known = line.iter().position(|e| p.said.contains(e)).filter(|i| {
@@ -1424,17 +1511,25 @@ impl Room {
         }
     }
 
-    /// Sends changes, except what is on its way there already.
+    /// Sends changes, except what is on its way there already. Someone who goes on lacking the same ones can't take them
+    /// in, for whatever reason, so they get them again after longer and longer pauses only.
     fn send_changes(&mut self, cx: Cx, to: Hash, mut list: Vec<SignedChange>) {
         let Some(p) = self.peers.get_mut(&to) else { return };
         let (next, answered) = (p.echoes.0 + 1, p.echoes.1);
-        p.changes.retain(|_, after| *after > answered);
+        // What builds on one that has to wait is of no use without it.
+        let waits = |c: &SignedChange| p.changes.get(&c.id()).filter(|s| s.after <= answered && cx.tick < s.again);
+        if let Some((i, at)) = list.iter().enumerate().find_map(|(i, c)| Some((i, waits(c)?.again))) {
+            p.retry = Some(p.retry.map_or(at, |t| t.min(at)));
+            list.truncate(i);
+        }
         let all = list.len();
         list.retain(|c| {
-            let id = c.id();
-            let new = !p.changes.contains_key(&id);
+            let s = p.changes.entry(c.id()).or_default();
+            let new = s.times == 0 || s.after <= answered;
             if new {
-                p.changes.insert(id, next);
+                s.times += 1;
+                s.after = next;
+                s.again = cx.tick + if s.times < AT_ONCE { 0 } else { AGAIN << (s.times - AT_ONCE).min(9) };
             }
             new
         });
@@ -1467,6 +1562,28 @@ impl Room {
             self.send_changes(cx, to, part);
         }
         true
+    }
+
+    /// The latest changes that someone hears of who isn't in the room: what they may know, and what they said they have.
+    /// It also tells whether they hear of it when these change. `None` for everyone else, who hears of all.
+    fn heads_outside(&mut self, to: &Hash) -> Option<(Vec<Hash>, bool)> {
+        if self.list().device(to).is_some() {
+            return None;
+        }
+        let now = self.members.heads();
+        // It takes a while to work out, and doesn't change without a change.
+        let known = self.peers.get_mut(to).and_then(|p| p.reach.take()).filter(|(at, _)| *at == now);
+        let reach = known.map_or_else(|| self.members.reach(to), |(_, r)| r);
+        let heads = match &reach {
+            Reach::All => None,
+            Reach::Until(set) => Some((self.members.tops(set, &self.latest_of(to)), true)),
+            // Perhaps they have just come in, and nobody has said so here yet. Then they know these.
+            Reach::Nothing => Some((now.clone(), false)),
+        };
+        if let Some(p) = self.peers.get_mut(to) {
+            p.reach = Some((now, reach));
+        }
+        heads
     }
 
     /// The latest changes that a device has, as far as they are known here. What it had once, it still has.
@@ -1601,7 +1718,11 @@ impl Room {
             {
                 (p.lag, p.heard) = (cx.tick - t, cx.tick);
                 p.echoes.1 += 1;
-                let (again, held) = (p.again, std::mem::take(&mut p.held));
+                // As long as some are still on their way, they would be held again.
+                let last = p.echoes.1;
+                let held = p.held && p.changes.values().all(|s| s.after <= last);
+                p.held &= !held;
+                let again = p.again;
                 let known = |h: &Hello| h.asks || h.heads.iter().all(|x| self.members.has(x));
                 if held && !self.rests && p.hello.as_ref().is_some_and(known) {
                     self.fill_in(cx, from, true);
@@ -1622,6 +1743,7 @@ impl Room {
                 p.commits.clear();
                 p.packages.clear();
                 p.changes.clear();
+                (p.held, p.retry) = (false, None);
                 (p.summed, p.other, p.fine) = (None, None, None);
                 // That goes for a question, too. Waiting for the answer would only make them look slow.
                 (p.echo, p.again, p.echoes.1) = (None, false, p.echoes.0);
@@ -1711,7 +1833,9 @@ impl Room {
                     return Ok(());
                 }
                 let Some(k) = self.secret("warble history") else { return Ok(()) };
-                let Ok(h) = seal::open(&k, &cx.me.device.0, &bytes).and_then(|b| unpack(&b)) else { return Ok(()) };
+                let Ok(h) = seal::open(&k, &cx.me.device.0, &bytes).and_then(|b| unpack_open(&b)) else {
+                    return Ok(());
+                };
                 self.on_history(cx, from, h)?;
             }
             Msg::Got { device, place } => {
@@ -2143,6 +2267,13 @@ impl Room {
             p.lacking = None;
             if p.hello.as_ref().is_some_and(|h| h.heads.iter().any(|x| !self.members.has(x))) {
                 self.greet(cx, d, false, false, true);
+            }
+        }
+        for d in self.peers.keys().copied().collect::<Vec<_>>() {
+            let Some(p) = self.peers.get_mut(&d).filter(|p| p.retry.is_some_and(|t| t <= now)) else { continue };
+            p.retry = None;
+            if p.hello.as_ref().is_some_and(|h| h.asks || h.heads.iter().all(|x| self.members.has(x))) {
+                self.fill_in(cx, d, true);
             }
         }
         let passed = self.peers.iter().any(|(d, p)| {
@@ -2626,8 +2757,14 @@ impl Room {
             Ok(())
         })?;
         g.saved();
-        // Whoever is in there has the keys, too. An answer to what they asked before would only take them away again.
-        g.members().iter().for_each(|(_, d)| drop(self.packages.remove(d)));
+        // Whoever is in there has the keys, too. An answer to what they asked before would only take them away again. But
+        // someone whose last word is that they have none is in there only as they were before. They still wait, and may
+        // have asked no one else. If they have some by now, they say so soon.
+        for (_, d) in g.members() {
+            if !self.peers.get(&d).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.line.is_empty()) {
+                self.packages.remove(&d);
+            }
+        }
         self.group = Some(g);
         self.before = None;
         self.lost = false;
@@ -2872,7 +3009,7 @@ impl Room {
         if self.list().device(&m.from).is_none() {
             return Ok(false);
         }
-        match unpack::<Live>(&m.text) {
+        match unpack_open::<Live>(&m.text) {
             Ok(Live::Signal(bytes)) => self.event(Event::Signal { from: m.from, bytes, signed: true }),
             Ok(Live::Op { item, sig }) => {
                 if item.link.by != m.from || item.link.by == cx.me.device || !item.is_sound() {
@@ -3309,7 +3446,7 @@ impl Room {
 
     /// Takes in what someone left for this person elsewhere. Gives back what was in it.
     pub fn take_parcel(&mut self, cx: Cx, b: &[u8]) -> Result<Vec<Hash>> {
-        let s: Stretch = warble_crypto::unpack(b)?;
+        let s: Stretch = warble_crypto::unpack_open(b)?;
         let Some(card) = self.list().device(&s.device).cloned() else {
             return Err(RoomError::NotAllowed("it is from someone who isn't here"));
         };

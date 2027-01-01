@@ -8,6 +8,7 @@
 //! are, over a value that only this connection has. A device that isn't expected gets no further than that.
 
 mod door;
+mod gate;
 mod lan;
 mod line;
 mod meet;
@@ -103,6 +104,12 @@ fn dht() -> n0_mainline::DhtBuilder {
         b.bootstrap(&nodes);
     }
     b
+}
+
+/// A port that nobody uses right now, or 0 if there is none.
+fn free_port() -> u16 {
+    let s = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0));
+    s.and_then(|s| s.local_addr()).map_or(0, |a| a.port())
 }
 
 /// A value that only the two ends of this connection know.
@@ -235,6 +242,17 @@ pub mod pretend {
 
     pub(crate) fn is_shut() -> bool {
         SHUT.load(Ordering::Relaxed)
+    }
+
+    static APART: AtomicBool = AtomicBool::new(false);
+
+    /// The doors don't call anyone. If nobody gets in by coming straight to them either, only a relay is left.
+    pub fn set_apart(yes: bool) {
+        APART.store(yes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_apart() -> bool {
+        APART.load(Ordering::Relaxed)
     }
 
     static STRANGE: AtomicBool = AtomicBool::new(false);

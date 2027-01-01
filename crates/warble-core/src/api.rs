@@ -712,6 +712,9 @@ pub enum Joining {
         /// They have asked to come in before, and nobody has decided yet as far as they know.
         asked: bool,
     },
+    /// They are let in, and so much of what they need to know about the room has come, in percent. Only a large room takes
+    /// so long that this is said.
+    Getting(u8),
     /// Someone is there, but their Warble and this one don't understand each other. It goes on looking.
     Strange,
     /// One of these has to let them in.

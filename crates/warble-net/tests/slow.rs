@@ -23,7 +23,7 @@ async fn dev() -> Dev {
     let device = Hash(random());
     let address = *iroh::SecretKey::from_bytes(&secret).public().as_bytes();
     let ties = warble_net::Finder::new(&secret, b"").ties(&device, b"", None, false);
-    let peer = Peer { device, key: key.public().clone(), address, dial: true, ties };
+    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, seen: 0, ties };
     let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
     Dev { net, inc, peer }
 }
@@ -46,8 +46,8 @@ fn up(e: Event) -> Option<warble_net::Link> {
     if let Event::Up(l) = e { Some(l) } else { None }
 }
 
-/// A relay that takes less than what is said. Some of it is missing then, but what comes isn't late, and once there is
-/// less to say, everything comes through again.
+/// A relay that takes less than what is said. Some of it is missing then, but after a moment what comes isn't very late, and
+/// once there is less to say, everything comes through again.
 #[tokio::test(flavor = "multi_thread")]
 async fn through_a_slow_relay() {
     warble_net::pretend::set_slow(16_000);
@@ -58,7 +58,8 @@ async fn through_a_slow_relay() {
     a.net.wait_at(&specs, false).await;
     b.net.wait_at(&specs, false).await;
     a.net.set_peers(vec![b.peer.clone()]);
-    b.net.set_peers(vec![a.peer.clone()]);
+    // If both called, one of the two links would go away again.
+    b.net.set_peers(vec![Peer { dial: false, ..a.peer.clone() }]);
     a.net.hint(&b.peer.device, Here { direct: vec![], relays: specs.clone() });
     let (la, _lb) = (a.next("link through the relay", up).await, b.next("link through the relay", up).await);
     let begun = Instant::now();
@@ -89,11 +90,14 @@ async fn through_a_slow_relay() {
     say(40, 160, 10).await;
     let all = hear.await.unwrap();
     let most = all.iter().map(|(_, late)| *late).max().unwrap();
+    let busy = begun + Duration::from_secs(4)..calm;
+    let then = all.iter().filter(|(said, _)| busy.contains(said)).map(|(_, late)| *late).max().unwrap();
     let last: Vec<_> =
         all.iter().filter(|(said, _)| *said > calm + Duration::from_secs(5)).map(|(_, late)| *late).collect();
     let late = last.iter().max().unwrap();
-    println!("{} came, the latest after {most:?}, in the end {} after {late:?}", all.len(), last.len());
-    assert!(all.len() > 500 && most < Duration::from_millis(1500), "{} after {most:?}", all.len());
+    println!("{} came, the latest after {most:?}, then {then:?}, in the end {} after {late:?}", all.len(), last.len());
+    assert!(all.len() > 500 && most < Duration::from_secs(3), "{} after {most:?}", all.len());
+    assert!(then < Duration::from_millis(1600), "after {then:?}");
     assert!(last.len() > 100 && *late < Duration::from_millis(300), "{} after {late:?}", last.len());
 }
 

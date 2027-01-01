@@ -24,6 +24,8 @@ pub struct Ladder {
     /// Someone came straight to this device over the internet since it came online.
     pub open: bool,
     relay: Option<MemberRelay>,
+    /// How much went over it until when, if there is a limit.
+    carried: Option<(u64, Instant)>,
     starting: bool,
     looked: Option<Instant>,
     /// Which relays this device waits at now, and whether the public ones too.
@@ -131,6 +133,13 @@ impl Node {
         } else if self.known.contains_key(device) && self.belong(from, device) {
             self.net.found(device, here);
         }
+    }
+
+    /// Whoever has a link to someone else is there, so this device goes on trying to reach them.
+    pub fn say_who_is_about(&self) {
+        let is_with_others =
+            |d: &&Hash| self.net.link(d).is_none() && self.places.values().any(|p| p.room.between(d).next().is_some());
+        self.net.set_about(self.known.keys().filter(is_with_others).copied().collect());
     }
 
     /// Tries the places where devices were last time.
@@ -321,6 +330,9 @@ impl Node {
         let bot_alone = self.account.bot.is_some() && !self.bots.hosted;
         let on = !self.is_asleep();
         let want = on && self.outside && self.helps.forward && global && (self.ladder.open || bot_alone);
+        let most = Some(self.helps.most).filter(|m| *m > 0);
+        // One without a limit can't get one later, and the other way round.
+        let fits = self.ladder.relay.as_ref().is_none_or(|r| r.is_limited() == most.is_some());
         if want && self.ladder.relay.is_none() && !self.ladder.starting {
             self.ladder.starting = true;
             // Where the port for links is set by hand, it is the only one that others can reach, so the relay takes the
@@ -329,7 +341,7 @@ impl Node {
             let port = if self.port == 0 { last() } else { self.port };
             let jobs = self.jobs.clone();
             tokio::spawn(async move {
-                let r = MemberRelay::start(port).await;
+                let r = MemberRelay::start_with(port, most).await;
                 jobs.run(|n| {
                     n.ladder.starting = false;
                     match r {
@@ -342,13 +354,27 @@ impl Node {
                     }
                 });
             });
-        } else if !want && let Some(r) = self.ladder.relay.take() {
+        } else if !(want && fits)
+            && let Some(r) = self.ladder.relay.take()
+        {
             tokio::spawn(r.stop());
             self.beat_soon();
         }
         if let Some(r) = &self.ladder.relay {
             r.allow(self.known.values().filter(|k| !k.shut).map(|k| k.card.address));
         }
+    }
+
+    /// Sets how much the relay may send to others, in kbps. Returns how much it was since the last time.
+    pub fn limit_relay(&mut self, most: u32) -> u32 {
+        let Some(r) = self.ladder.relay.as_ref().filter(|r| r.is_limited()) else {
+            self.ladder.carried = None;
+            return 0;
+        };
+        r.set_most(most);
+        let (sent, now) = (r.sent(), Instant::now());
+        let (before, since) = self.ladder.carried.replace((sent, now)).unwrap_or((sent, now));
+        (sent.saturating_sub(before) * 8 / (now.duration_since(since).as_millis() as u64).max(1)) as u32
     }
 
     pub async fn stop_relay(&mut self) {

@@ -12,10 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 use warble_crypto::hybrid::Key;
-use warble_crypto::{Hash, pack, unpack};
+use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
-use warble_sync::log::{Named, Profile, What};
+use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
 use warble_sync::room::{self, Me, Msg, Out, Room, To};
 use warble_sync::store::Store;
@@ -50,6 +50,12 @@ pub type Job = Box<dyn FnOnce(&mut Node) + Send>;
 pub struct Jobs(mpsc::UnboundedSender<Job>);
 
 impl Jobs {
+    /// For tests of what only reports something.
+    #[cfg(test)]
+    pub fn nowhere() -> Self {
+        Self(mpsc::unbounded_channel().0)
+    }
+
     pub fn run(&self, f: impl FnOnce(&mut Node) + Send + 'static) {
         let _ = self.0.send(Box::new(f));
     }
@@ -66,6 +72,8 @@ impl Jobs {
 
 /// The time by this computer's clock when Warble last ran.
 const CLOCK: &str = "clock";
+/// In a room with this many people or fewer, everyone is close.
+const FEW: usize = 10;
 
 /// How many messages are put on the screen at once.
 pub const PAGE: usize = 60;
@@ -106,6 +114,12 @@ pub struct Place {
     pub spares_turn: Option<Hash>,
     /// For how many seconds there has been a link, until that is enough.
     pub linked: u32,
+    /// The names that others were asked for, and when.
+    pub names_asked: HashMap<u64, Instant>,
+    /// What others know, if some of it is about people whose coming isn't known here yet.
+    pub names_offered: HashMap<Hash, Vec<(u64, Moment)>>,
+    /// When to ask around for names that are still missing, and how many times this was in vain.
+    pub names_due: Option<(Instant, u32)>,
 }
 
 impl Place {
@@ -131,6 +145,9 @@ impl Place {
             early: vec![],
             spares_due: Some(Instant::now()),
             spares_turn: None,
+            names_asked: HashMap::new(),
+            names_offered: HashMap::new(),
+            names_due: None,
             linked: 0,
         }
     }
@@ -163,6 +180,10 @@ pub struct Known {
     pub person: Hash,
     pub card: DeviceCard,
     pub dial: bool,
+    /// They are this person, or in a chat or a small room with them.
+    pub close: bool,
+    /// When they were last here.
+    pub seen: i64,
     /// They are blocked, and share no room with this person. They don't get a link, so to them it looks as if this person
     /// were never online.
     pub shut: bool,
@@ -924,7 +945,7 @@ impl Node {
                 self.dirty.chats.insert(*id);
             }
             room::Event::Signal { from, bytes, signed } => {
-                if let Ok(s) = unpack::<Signal>(&bytes) {
+                if let Ok(s) = unpack_open::<Signal>(&bytes) {
                     self.on_signal(id, from, s, signed)?;
                 }
             }
@@ -957,9 +978,9 @@ impl Node {
                 if !link.is_former() {
                     self.knows_address(&d)?;
                 }
+                self.ask_names(&d);
                 self.attach(&d);
                 self.introduce(&d);
-                self.tell_names(&d);
                 self.give_tag(&d);
                 self.beat_due = Some(Instant::now() + Duration::from_millis(150));
                 self.offer_copies(&d);
@@ -989,8 +1010,10 @@ impl Node {
                 self.on_way();
             }
             E::Message(d, b) => {
-                if let Ok(w) = unpack::<Wire>(&b) {
-                    self.on_wire(&d, w)?;
+                match unpack_open::<Wire>(&b) {
+                    Ok(w) => self.on_wire(&d, w)?,
+                    // A newer version says more than this one knows.
+                    Err(_) => debug!("something came that this version doesn't know"),
                 }
             }
             E::Asked(d, what, r) => self.on_asked(&d, &what, r),
@@ -1009,6 +1032,9 @@ impl Node {
         // What others have heard still matters.
         if self.moved_on && !matches!(w, Wire::Room { msg: Msg::Hello(_) | Msg::Echo(_), .. }) {
             return Ok(());
+        }
+        if matches!(w, Wire::Room { msg: Msg::Hello(_), .. }) {
+            self.names_the_old_way(d);
         }
         match w {
             Wire::Room { room, msg } => {
@@ -1044,6 +1070,9 @@ impl Node {
                     self.take_names(&room, names, Some(d))?;
                 }
             }
+            Wire::NamesHash(all) => self.on_names_hash(d, &all),
+            Wire::NamesKnown(room, all) => self.on_names_known(d, &room, all),
+            Wire::NamesWanted(room, which) => self.on_names_wanted(d, &room, which),
             Wire::Here { here, open } => self.on_here(d, here, open),
             Wire::Found { device, here } => self.on_found(d, &device, here),
             Wire::Call { room, call, msg } => self.on_call_msg(d, room, call, msg)?,
@@ -1110,9 +1139,12 @@ impl Node {
             return;
         }
         let mut all: HashMap<Hash, Known> = HashMap::new();
-        let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool| {
-            let k = all.entry(*d).or_insert_with(|| Known { person, card: card.clone(), dial: false, shut: false });
+        let me = self.me.id;
+        let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool, close: bool| {
+            let new = || Known { person, card: card.clone(), dial: false, close: person == me, seen: 0, shut: false };
+            let k = all.entry(*d).or_insert_with(new);
             k.dial |= dial;
+            k.close |= close;
             if card.version > k.card.version {
                 k.card = card.clone();
             }
@@ -1123,7 +1155,7 @@ impl Node {
             let blocked = p.with(&self.me.id).is_some_and(|w| self.is_blocked(&w));
             for (who, m) in &list.members {
                 for (d, c) in &m.devices {
-                    add(d, *who, c, inside && !blocked);
+                    add(d, *who, c, inside && !blocked, list.members.len() <= FEW);
                 }
             }
             // Someone who was removed still hears that they were, but nobody looks for them.
@@ -1131,19 +1163,19 @@ impl Node {
                 if self.now - at < 30 * 86_400_000
                     && let Some(c) = p.room.members().device(d)
                 {
-                    add(d, c.person, c, false);
+                    add(d, c.person, c, false, false);
                 }
             }
             // Someone who was let in while the room decided otherwise has to wait after all. A link that is there stays
             // until they had time to hear that. They get no new one: anyone who was removed can make up someone who waits.
             for (who, w) in &list.waiting {
                 for (d, c) in w.member.devices.iter().filter(|(d, _)| self.net.link(d).is_some()) {
-                    add(d, *who, c, false);
+                    add(d, *who, c, false, false);
                 }
             }
         }
         for c in self.doors.met.values().chain(&self.bot_cards()) {
-            add(&c.id(), c.person, c, !self.is_blocked(&c.person));
+            add(&c.id(), c.person, c, !self.is_blocked(&c.person), true);
         }
         all.remove(&self.me.device);
         // A link says more than that someone was removed. Whoever still has a chat with this person would hear there that
@@ -1151,11 +1183,17 @@ impl Node {
         for k in all.values_mut().filter(|k| !k.dial) {
             k.shut = self.is_blocked(&k.person);
         }
+        for (d, k) in all.iter_mut().filter(|(_, k)| !k.close) {
+            // Only what it was at first counts, because later their turn has come.
+            k.seen = self.known.get(d).map_or_else(|| self.last_seen(&k.person), |k| k.seen);
+        }
         let peers = all.iter().filter(|(_, k)| !k.shut).map(|(d, k)| Peer {
             device: *d,
             key: k.card.key.clone(),
             address: k.card.address,
             dial: k.dial,
+            close: k.close,
+            seen: k.seen,
             ties: self.ties(d, &k.card),
         });
         self.net.set_peers(peers.collect());
@@ -1260,6 +1298,9 @@ impl Node {
         if self.ticks.is_multiple_of(6000) {
             self.note_seen();
         }
+        if self.ticks.is_multiple_of(40) {
+            self.say_who_is_about();
+        }
         let cx = cx!(self);
         for p in self.places.values_mut() {
             // One that couldn't store something doesn't try again and again.
@@ -1285,6 +1326,7 @@ impl Node {
             self.bots_tick()?;
             self.doors_tick();
             self.look_at_host();
+            self.share_upload();
             self.store.forget(Duration::from_secs(10)).unwrap_or_else(|e| warn!("used keys stay for now: {e}"));
         }
         if self.ticks.is_multiple_of(1200) {

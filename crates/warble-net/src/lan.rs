@@ -7,11 +7,11 @@
 //! date, so those who know the key recognize it, and a stranger learns only that someone nearby uses Warble.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{Receiver, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::{mpsc, watch};
 
 const SERVICE: &str = "_warble._udp.local.";
@@ -49,7 +49,14 @@ fn announce(daemon: &ServiceDaemon, address: &[u8; 32], port: u16, day: u64) -> 
 
 fn read(s: &ResolvedService) -> (String, Vec<SocketAddr>) {
     let n = s.get_fullname().split('.').next().unwrap_or_default().to_owned();
-    (n, s.get_addresses().iter().map(|ip| SocketAddr::new(ip.to_ip_addr(), s.get_port())).collect())
+    let all = s.get_addresses().iter().map(mdns_sd::ScopedIp::to_ip_addr).filter(can_answer);
+    (n, all.map(|ip| SocketAddr::new(ip, s.get_port())).collect())
+}
+
+/// Whether whoever is called there can answer. An IPv6 address that only counts on one cable or Wi-Fi is of no use without the
+/// network card that it belongs to, and that gets lost on the way. If a call goes there first, every answer to it fails.
+fn can_answer(ip: &IpAddr) -> bool {
+    !matches!(ip, IpAddr::V6(a) if a.is_unicast_link_local())
 }
 
 /// Speaks on the local network for as long as this exists, and then says goodbye there.
@@ -139,20 +146,33 @@ pub(crate) fn show(door: &[u8; 32], port: u16) -> Option<Shown> {
     doors().show(door, port, today())
 }
 
-/// Waits until a door is found.
-pub(crate) async fn find(door: &[u8; 32]) -> Option<Vec<SocketAddr>> {
-    let asking = Voice::new()?;
-    let events = asking.0.browse(SERVICE).ok()?;
-    let names = table(&[*door], today());
-    while let Ok(e) = events.recv_async().await {
-        if let ServiceEvent::ServiceResolved(s) = e
-            && let (n, at) = read(&s)
-            && names.contains_key(&n)
-        {
-            return Some(at);
-        }
+/// Someone who looks for a door.
+pub(crate) struct Search {
+    events: Receiver<ServiceEvent>,
+    names: HashMap<String, [u8; 32]>,
+    _asking: Voice,
+}
+
+impl Search {
+    pub fn new(door: &[u8; 32]) -> Option<Self> {
+        let asking = Voice::new()?;
+        let events = asking.0.browse(SERVICE).ok()?;
+        Some(Self { events, names: table(&[*door], today()), _asking: asking })
     }
-    None
+
+    /// Where the door is, as soon as anything of it is known, and again whenever there is more.
+    pub async fn next(&mut self) -> Option<Vec<SocketAddr>> {
+        while let Ok(e) = self.events.recv_async().await {
+            if let ServiceEvent::ServiceResolved(s) = e
+                && let (n, at) = read(&s)
+                && self.names.contains_key(&n)
+                && !at.is_empty()
+            {
+                return Some(at);
+            }
+        }
+        None
+    }
 }
 
 /// Announces this device and tells of every known one it finds.
@@ -199,6 +219,9 @@ pub(crate) async fn run(
                 let Ok(e) = e else { return };
                 let ServiceEvent::ServiceResolved(s) = e else { continue };
                 let (n, at) = read(&s);
+                if at.is_empty() {
+                    continue;
+                }
                 if let Some(d) = names.get(&n) {
                     let _ = found.send((*d, at.clone())).await;
                 }
@@ -222,8 +245,16 @@ mod tests {
     use super::*;
 
     async fn port(door: &[u8; 32]) -> Option<u16> {
-        let at = tokio::time::timeout(Duration::from_secs(6), find(door)).await;
+        let mut search = Search::new(door)?;
+        let at = tokio::time::timeout(Duration::from_secs(6), search.next()).await;
         at.ok().flatten().and_then(|at| at.first().map(SocketAddr::port))
+    }
+
+    #[test]
+    fn where_nobody_can_answer() {
+        let good = |s: &str| can_answer(&s.parse().unwrap());
+        assert!(good("192.168.1.7") && good("169.254.3.4") && good("fd12::7") && good("2001:db8::7"));
+        assert!(!good("fe80::1c2d:3e4f"));
     }
 
     /// All of it in one test, because the doors of a program share what speaks for them.

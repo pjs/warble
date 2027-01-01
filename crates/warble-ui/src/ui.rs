@@ -530,6 +530,12 @@ impl<S> Ui<S> {
         (x, y)
     }
 
+    /// How much of an element is out of view, above and below.
+    pub(crate) fn beyond(&self, n: &Node<S>) -> (f32, f32) {
+        let above = self.tree.keep.get(&n.id).map_or(0.0, |k| k.scroll.1);
+        (above, (Self::room(n).1 - above).max(0.0))
+    }
+
     /// How far the text of a field can scroll inside it.
     fn field_room(&self, i: usize) -> f32 {
         let n = &self.tree.nodes[i];
@@ -831,13 +837,15 @@ impl<S> Ui<S> {
             let n = &self.tree.nodes[at as usize];
             if n.style.scrolls() {
                 let (id, view, room) = (n.id, n.rect, Self::room(n).1);
+                // What fades out near an edge can't be read there.
+                let (top, bottom) = (view.y + n.style.fade.top, view.bottom() - n.style.fade.bottom);
                 if let Some(k) = self.tree.keep.get_mut(&id) {
                     let by = if middle {
                         r.center().y - view.center().y
-                    } else if r.y < view.y + (gap - 6.0) {
-                        r.y - view.y - gap
-                    } else if r.bottom() > view.bottom() - (gap - 6.0) {
-                        r.bottom() - view.bottom() + gap
+                    } else if r.y < top + (gap - 6.0) {
+                        r.y - top - gap
+                    } else if r.bottom() > bottom - (gap - 6.0) {
+                        r.bottom() - bottom + gap
                     } else {
                         0.0
                     };
