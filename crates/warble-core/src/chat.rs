@@ -374,8 +374,7 @@ impl Node {
                     .get(room)
                     .and_then(|p| Some((&p.room, &p.room.list().members.get(&self.me.id)?.joined)));
                 // What another device of yours has read before this one was linked isn't new here either.
-                let read =
-                    || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
+                let read = || self.read_to(room).is_some_and(|m| op.link.at <= m);
                 let before = joined.is_some_and(|(r, j)| r.is_before(&self.store, j, &op.link));
                 let had = joined.is_some_and(|(r, j)| r.had(&self.store, j, &op.link));
                 // Of what was said before a direct message was here, only the message request has been read, which let it begin.
@@ -471,8 +470,11 @@ impl Node {
             self.tell_of(room, who, &op.hash, &what, at_you);
         }
         if self.looking == Some(*room) {
-            self.store.set_seen(self.places[room].room.n, &[op.hash])?;
-            self.read_mark(room)?;
+            let n = self.places[room].room.n;
+            if op.link.said() < self.here_since {
+                self.add_new(room, who, op)?;
+            }
+            self.read_mark(room, |s| s.set_seen(n, &[op.hash]))?;
         }
         // Also while something else is in front of the chat, which is still at the same place afterwards.
         let main = self.directs_beside(room).first().copied().unwrap_or(*room);
@@ -567,6 +569,7 @@ impl Node {
     /// A chat is in front of someone's eyes, or none is.
     pub fn look(&mut self, chat: Option<Hash>) -> Res {
         let was = self.looking.take();
+        self.tell_marks(|r| Some(*r) == was);
         let Some(room) = chat.and_then(|c| self.chat_room(&c)) else {
             // The mark above the new messages is only for the visit that saw them.
             if let Some(p) = was.and_then(|r| self.places.get_mut(&r)) {
@@ -575,30 +578,14 @@ impl Node {
             return Ok(());
         };
         self.looking = Some(room);
-        let n = self.places[&room].room.n;
-        let new = self.store.unseen(n, self.now)?;
-        let new: Vec<Op> = new.into_iter().filter(|o| !self.is_hidden(&room, o)).collect();
-        if let Some(first) = new.first() {
-            let mark: Option<Moment> = self.keeps.get(&format!("read/{}", room.hex()));
-            let late: Vec<&Op> = new.iter().filter(|o| mark.is_some_and(|m| o.link.at <= m)).collect();
-            let mut from: Vec<Hash> = vec![];
-            for o in &late {
-                if let Some(w) = self.places[&room].room.person_of(&o.link.by)
-                    && !from.contains(&w)
-                {
-                    from.push(w);
-                }
-            }
-            let bar = late.first().map(|o| (late.len() as u32, from, o.hash));
-            let first_new = new.iter().find(|o| mark.is_none_or(|m| o.link.at > m)).unwrap_or(first).hash;
-            if let Some(p) = self.places.get_mut(&room) {
-                (p.new, p.late) = (Some((first_new, (new.len() - late.len()) as u32)), bar);
-            }
+        if was != Some(room) {
+            let read = self.read_to(&room);
+            self.places.get_mut(&room).into_iter().for_each(|p| p.read = read);
+        }
+        if self.mark_new(&room)? {
             for id in self.directs_beside(&room) {
-                let n = self.places[&id].room.n;
-                let all: Vec<Hash> = self.store.unseen(n, self.now)?.iter().map(|o| o.hash).collect();
-                self.store.set_seen(n, &all)?;
-                self.read_mark(&id)?;
+                let (n, now) = (self.places[&id].room.n, self.now);
+                self.read_mark(&id, |s| s.set_all_seen(n, now))?;
             }
         } else if was != Some(room)
             && let Some(p) = self.places.get_mut(&room)
@@ -606,6 +593,63 @@ impl Node {
             (p.new, p.late) = (None, None);
         }
         self.dirty.chats.insert(room);
+        Ok(())
+    }
+
+    /// Notes which messages of a chat are new to this person and which came late, for the line above the first of them.
+    /// None of them counts as read because of that. Gives back whether there are any.
+    pub fn mark_new(&mut self, room: &Hash) -> Res<bool> {
+        let Some(p) = self.places.get(room) else { return Ok(false) };
+        let new = self.store.unseen(p.room.n, self.now)?;
+        let new: Vec<Op> = new.into_iter().filter(|o| !self.is_hidden(room, o)).collect();
+        let Some(first) = new.first() else { return Ok(false) };
+        let mark = self.read_to(room);
+        let late: Vec<&Op> = new.iter().filter(|o| mark.is_some_and(|m| o.link.at <= m)).collect();
+        let mut from: Vec<Hash> = vec![];
+        for o in &late {
+            if let Some(w) = self.places[room].room.person_of(&o.link.by)
+                && !from.contains(&w)
+            {
+                from.push(w);
+            }
+        }
+        let bar = late.first().map(|o| (late.len() as u32, from, o.hash));
+        let first_new = new.iter().find(|o| mark.is_none_or(|m| o.link.at > m)).unwrap_or(first).hash;
+        if let Some(p) = self.places.get_mut(room) {
+            (p.new, p.late) = (Some((first_new, (new.len() - late.len()) as u32)), bar);
+        }
+        Ok(true)
+    }
+
+    /// Something that was said while this person was away comes in while they look at the chat, as it does right after a
+    /// start. It is as new to them as what was here before they looked.
+    fn add_new(&mut self, room: &Hash, who: &Hash, op: &Op) -> Res {
+        let p = &self.places[room];
+        let first = |old: &Hash| -> Res<Hash> {
+            let old = self.store.op(p.room.n, old)?.filter(|o| (o.link.at, o.hash) < (op.link.at, op.hash));
+            Ok(old.map_or(op.hash, |o| o.hash))
+        };
+        let (mut new, mut late) = (p.new, p.late.clone());
+        if p.read.is_some_and(|m| op.link.at <= m) {
+            late = Some(match late {
+                Some((count, mut from, old)) => {
+                    if !from.contains(who) {
+                        from.push(*who);
+                    }
+                    (count + 1, from, first(&old)?)
+                }
+                None => (1, vec![*who], op.hash),
+            });
+        } else {
+            new = Some(match new {
+                // Without any that are new, this stands for the first one that came late.
+                Some((old, count)) if count > 0 => (first(&old)?, count + 1),
+                _ => (op.hash, 1),
+            });
+        }
+        if let Some(p) = self.places.get_mut(room) {
+            (p.new, p.late) = (new, late);
+        }
         Ok(())
     }
 

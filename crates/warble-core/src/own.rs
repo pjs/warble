@@ -62,6 +62,11 @@ impl Keeps {
             .filter_map(|(k, v)| Some((k, v.as_deref()?)))
     }
 
+    /// When something was noted last.
+    fn at(&self, name: &str) -> Option<Moment> {
+        self.0.get(name).map(|(t, _)| *t)
+    }
+
     fn put(&mut self, name: &str, at: Moment, value: Option<Vec<u8>>) -> bool {
         if self.0.get(name).is_some_and(|(t, _)| *t >= at) {
             return false;
@@ -99,9 +104,15 @@ impl Node {
     pub fn load_keeps(&mut self) -> Res {
         let own = self.account.own;
         let Some(p) = self.places.get(&own) else { return Ok(()) };
+        // Which note says how things are, and which ones it has replaced.
+        let mut last: HashMap<String, Hash> = HashMap::new();
         for op in self.store.of_kind(p.room.n, OpKind::Keep)? {
             if let Some(What::Keep { name, value }) = op.what {
-                self.keeps.put(&name, op.link.at, value);
+                if self.keeps.put(&name, op.link.at, value) {
+                    self.outdated.extend(last.insert(name, op.hash));
+                } else if self.keeps.at(&name) > Some(op.link.at) {
+                    self.outdated.push(op.hash);
+                }
             }
         }
         // What came from a friend's copy is kept beside it, because it was never said here.
@@ -491,6 +502,8 @@ impl Node {
             self.drop_files_of(p.room.n)?;
             p.room.forget(cx!(self))?;
             self.store.unset(&crate::chat::lines(id))?;
+            self.store.unset(&crate::people::to_mark(id))?;
+            self.to_mark.remove(id);
             self.sent_rooms.remove(id);
             self.tell(Event::RoomGone(who.unwrap_or(*id)));
             self.dirty.peers = true;

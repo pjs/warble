@@ -1464,3 +1464,79 @@ fn a_friend_joins_again_after_a_new_recovery_code() {
         alice.reads(room, "thanks");
     }
 }
+
+/// How many notes for a person's other devices say how far they have read.
+fn marks(p: &Pc) -> usize {
+    let s = Store::open(&p.dir.join("warble.db"), &[7; 32]).unwrap();
+    let all = s.rooms().unwrap().into_iter().flat_map(|(n, _)| {
+        let notes = s.of_kind(n, OpKind::Keep).unwrap();
+        notes.into_iter().chain(s.of_kind(n, OpKind::Other).unwrap()).collect::<Vec<_>>()
+    });
+    all.filter(|o| matches!(&o.what, Some(What::Keep { name, .. }) if name.starts_with("read/"))).count()
+}
+
+/// A while of reading leaves one note and not one for each message, and a device that comes later still hears of it.
+#[test]
+fn reading_leaves_few_notes() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let invite = alice.invite(room, true);
+    bob.join(&invite);
+    bob.send(Cmd::Look(Some(room)));
+    for i in 0..8 {
+        alice.say(room, &format!("number {i}"));
+        bob.reads(room, &format!("number {i}"));
+    }
+    bob.until("it is read", |p| p.chats[&room].unread == 0);
+    assert_eq!(marks(&bob), 0, "nobody has to know yet");
+    // It is told once he looks away.
+    bob.send(Cmd::Look(None));
+    bob.within(10, "it is noted", |p| marks(p) == 1);
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("everything is there, and read", |p| {
+        p.msg(room, "number 7").is_some() && p.chats.get(&room).is_some_and(|c| c.unread == 0)
+    });
+    // While both are there, the other one hears of it within a moment.
+    bob.send(Cmd::Look(Some(room)));
+    alice.say(room, "one more");
+    bob.reads(room, "one more");
+    laptop.reads(room, "one more");
+    laptop.within(10, "it is read there, too", |p| p.chats[&room].unread == 0);
+    // What was read right before the end isn't lost either.
+    alice.say(room, "the last one");
+    bob.reads(room, "the last one");
+    laptop.reads(room, "the last one");
+    drop(bob.off());
+    laptop.within(10, "the last one is read, too", |p| p.chats[&room].unread == 0);
+}
+
+/// Whoever opens Warble again with a chat in view sees where the new messages begin, although they come in only then.
+#[test]
+fn what_came_while_away_is_new() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let invite = alice.invite(room, true);
+    bob.join(&invite);
+    bob.send(Cmd::Look(Some(room)));
+    alice.say(room, "before");
+    bob.reads(room, "before");
+    let (name, dir) = bob.off();
+    for i in 0..5 {
+        alice.say(room, &format!("number {i}"));
+    }
+    alice.reads(room, "number 4");
+    let mut bob = Pc::at(&name, dir);
+    bob.send(Cmd::Look(Some(room)));
+    bob.until("all are new", |p| p.chats.get(&room).is_some_and(|c| c.new.is_some_and(|(_, n)| n == 5)));
+    let first = bob.reads(room, "number 0").id;
+    assert_eq!(bob.chats[&room].new, Some((first, 5)));
+    assert_eq!(bob.chats[&room].late, None);
+    // What is said from now on isn't counted, because he is there to see it.
+    alice.say(room, "welcome back");
+    bob.reads(room, "welcome back");
+    assert_eq!(bob.chats[&room].new, Some((first, 5)));
+}
