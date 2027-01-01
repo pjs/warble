@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use unicode_segmentation::UnicodeSegmentation;
 use warble_crypto::file::{PIECE, Pieces, SEALED_PIECE, new_key, open, seal, sealed_size};
 use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::Request;
@@ -25,6 +26,7 @@ use crate::api::{Attach, Event, FileUse, Have, Put};
 use crate::hidden;
 use crate::media::Hub;
 use crate::node::{Node, clock};
+use crate::spare::Ahead;
 use crate::{Fail, Res};
 
 /// Files up to this size load by themselves.
@@ -36,6 +38,11 @@ pub const DAILY: u64 = 1 << 30;
 /// This much of the disk is left alone.
 pub const SPARE: u64 = 200 * 1024 * 1024;
 const AT_ONCE: usize = 4;
+/// So many files up to `TINY` come at once, because each of them waits longer for its first byte than for all the others.
+const TINY_AT_ONCE: usize = 16;
+const TINY: u64 = 1024 * 1024;
+/// How long nobody is asked again for a file that they don't have.
+const AGAIN: Duration = Duration::from_secs(60);
 /// Files go last of everything.
 const PRIORITY: i32 = -10;
 
@@ -55,11 +62,15 @@ struct Want {
     room: Hash,
     /// Someone tapped it.
     asked: bool,
+    /// It is one of the small ones that come more at a time.
+    #[serde(skip)]
+    tiny: bool,
 }
 
 struct Coming {
     from: Hash,
     got: u64,
+    tiny: bool,
     task: tokio::task::AbortHandle,
     /// Set by whoever is first: the task once all of the file has come, or whoever stops it before that.
     over: Arc<AtomicBool>,
@@ -82,8 +93,8 @@ pub struct Files {
     pub waiting: HashSet<Hash>,
     wants: HashMap<FileId, Want>,
     coming: HashMap<FileId, Coming>,
-    /// Who said that they don't have a file, and when.
-    without: HashMap<(FileId, Hash), Instant>,
+    /// Who isn't asked for a file until then, because they don't have it or it didn't come, and how often that was so.
+    without: HashMap<(FileId, Hash), (Instant, u32)>,
     saves: HashMap<FileId, Vec<PathBuf>>,
     /// Files of this person that nobody else has yet, since when.
     unsent: HashMap<FileId, i64>,
@@ -367,7 +378,9 @@ pub fn open_file_to(dir: &Path, f: &FileRef, to: &Path) -> Res<PathBuf> {
 /// A name that is safe on any system. Whoever sent a file picked its name, so it may try to be a path, or to look like
 /// another kind of file.
 pub fn plain_name(name: &str) -> String {
-    const NEVER: [&str; 6] = ["con", "prn", "aux", "nul", "com", "lpt"];
+    const NEVER: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
+    /// Linux takes 255 bytes, which is only 85 characters in Chinese. What is added later, such as " (2)", has to fit, too.
+    const MOST: usize = 235;
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let last: String = crate::people::clean(last, 1000)
         .chars()
@@ -376,10 +389,19 @@ pub fn plain_name(name: &str) -> String {
     let last = last.trim_end_matches(['.', ' ']);
     let (stem, end) = last.rsplit_once('.').map_or((last, String::new()), |(s, e)| (s, format!(".{e}")));
     let (stem, end) = if end.chars().count() > 20 { (last, String::new()) } else { (stem, end) };
-    let first = last.split('.').next().unwrap_or_default().to_lowercase();
+    let first = last.split('.').next().unwrap_or_default().trim_end().to_lowercase();
+    // Windows takes the small digits for the usual ones here.
+    let port = first.strip_prefix("com").or(first.strip_prefix("lpt"));
     let device = NEVER.contains(&&*first)
-        || first.len() == 4 && first.ends_with(|c: char| c.is_ascii_digit()) && NEVER.contains(&&first[..3]);
-    let stem: String = stem.chars().take(120).collect();
+        || port.is_some_and(|n| n.chars().count() == 1 && n.ends_with(|c| matches!(c, '0'..='9' | '¹' | '²' | '³')));
+    let mut room = MOST - end.len();
+    let fits = stem.graphemes(true).take(120).take_while(|g| {
+        let fits = g.len() <= room;
+        room = room.saturating_sub(g.len());
+        fits
+    });
+    let stem: String = fits.collect();
+    let stem = if end.is_empty() { stem.trim_end_matches(['.', ' ']) } else { &*stem };
     match (stem.is_empty() && end.is_empty(), device) {
         (true, _) => "file".into(),
         (_, true) => format!("_{stem}{end}"),
@@ -425,10 +447,13 @@ impl Files {
         let unsent = store.all::<i64>("unsent ")?;
         let id = |n: &str| n.split_once(' ').and_then(|(_, h)| id_of(h));
         let mut missing = HashMap::new();
-        for (name, w) in wants {
+        for (name, mut w) in wants {
             let file = id(&name).map(|i| store.file(&i)).transpose()?.flatten();
             match file.filter(|f| !f.here) {
-                Some(f) => _ = missing.insert(f.file.id, w),
+                Some(f) => {
+                    w.tiny = f.file.size <= TINY;
+                    missing.insert(f.file.id, w);
+                }
                 None => store.unset(&name)?,
             }
         }
@@ -667,7 +692,7 @@ impl Node {
     }
 
     fn want(&mut self, f: &FileRef, by: &Hash, room: &Hash, asked: bool) -> Res {
-        let w = Want { by: *by, room: *room, asked };
+        let w = Want { by: *by, room: *room, asked, tiny: f.size <= TINY };
         self.store.set(&want_name(&f.id), &w)?;
         self.files.wants.insert(f.id, w);
         self.look_for_files(None);
@@ -777,7 +802,7 @@ impl Node {
     /// Devices in a room that may have a file and haven't said that they don't.
     fn holders(&self, id: &FileId, room: &Hash) -> Vec<Hash> {
         let mut all = self.linked_in(room);
-        all.retain(|d| self.files.without.get(&(*id, *d)).is_none_or(|t| t.elapsed() > Duration::from_secs(60)));
+        all.retain(|d| self.files.without.get(&(*id, *d)).is_none_or(|(until, _)| *until <= Instant::now()));
         all
     }
 
@@ -790,10 +815,13 @@ impl Node {
         wants.sort_by_key(|(_, w)| !w.asked);
         for (id, w) in wants {
             // They go on by themselves once things can be saved again.
-            if self.cant_save.is_some() || self.files.coming.len() >= AT_ONCE {
+            if self.cant_save.is_some() || self.files.coming.len() >= TINY_AT_ONCE {
                 return;
             }
             if self.files.coming.contains_key(&id) {
+                continue;
+            }
+            if !w.tiny && self.files.coming.values().filter(|c| !c.tiny).count() >= AT_ONCE {
                 continue;
             }
             let from = self.holders(&id, &w.room);
@@ -804,7 +832,8 @@ impl Node {
                 (!sender, l.as_ref().is_some_and(warble_net::Link::is_relayed), l.map(|l| l.rtt()))
             });
             let Some(d) = best else { continue };
-            let big = self.store.file(&id).ok().flatten().is_none_or(|s| s.file.size > SMALL);
+            let Ok(Some(s)) = self.store.file(&id) else { continue };
+            let big = s.file.size > SMALL;
             let Some(l) = self.net.link(&d) else { continue };
             if big && l.is_relayed() && !self.may_carry(&d) {
                 continue;
@@ -832,7 +861,7 @@ impl Node {
                     }
                 });
             });
-            self.files.coming.insert(id, Coming { from: d, got: 0, task: task.abort_handle(), over });
+            self.files.coming.insert(id, Coming { from: d, got: 0, tiny: w.tiny, task: task.abort_handle(), over });
             self.show_file(&id);
         }
     }
@@ -880,7 +909,7 @@ impl Node {
                 self.file_for_program(id);
             }
             Ok(Came::NotThere) => {
-                self.files.without.insert((*id, *d), Instant::now());
+                self.files.without.insert((*id, *d), (Instant::now() + AGAIN, 0));
                 self.show_file(id);
             }
             Ok(Came::NotSaved(e)) => {
@@ -894,7 +923,10 @@ impl Node {
             }
             Err(e) => {
                 tracing::debug!("a file didn't come: {e}");
-                self.files.without.insert((*id, *d), Instant::now());
+                // Most of the time that was only a moment, as when they start Warble again.
+                let (until, tries) = self.files.without.entry((*id, *d)).or_insert((Instant::now(), 0));
+                *until = Instant::now() + Duration::from_secs(1 << *tries).min(AGAIN);
+                *tries = (*tries + 1).min(6);
                 self.show_file(id);
             }
         }
@@ -938,6 +970,7 @@ impl Node {
         let here = self.store.file(&id).ok().flatten().is_some_and(|s| s.here);
         let path = here.then(|| place(&self.dir, &id));
         let own = self.known.get(d).is_none_or(|k| k.person == self.me.id) || self.is_beside(d);
+        let to = *d;
         let (net, hub, jobs, link) = (self.net.clone(), self.hub.clone(), self.jobs.clone(), self.net.link(d));
         tokio::spawn(async move {
             let Request { mut send, .. } = r;
@@ -955,16 +988,18 @@ impl Node {
                 send.write_all(&[1]).await.map_err(io::Error::other)?;
                 f.seek(SeekFrom::Start(from)).await?;
                 let mut b = vec![0; 64 * 1024];
+                let mut ahead = link.clone().map(Ahead::new);
                 loop {
                     let n = f.read(&mut b).await?;
                     if n == 0 {
                         break;
                     }
-                    // A file waits as soon as it would hold up someone's voice.
-                    while hub.is_busy() && net.links().iter().any(|l| l.delay() > Duration::from_millis(40)) {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    if let Some(a) = &mut ahead {
+                        a.room(n).await;
                     }
+                    hub.beside_voices(&net, &to).await;
                     for piece in b[..n].chunks(4096) {
+                        hub.beside_streams(&net, piece.len()).await;
                         if let Some(l) = &link {
                             l.pace(piece.len()).await;
                         }
@@ -1203,12 +1238,15 @@ enum Came {
 async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, over: &AtomicBool, tell: impl Fn(u64)) -> Res<Came> {
     let size = sealed_size(f.size);
     let part = half(dir, &f.id);
-    let mut got = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
-    // Whole pieces only, so that what is there makes sense.
-    got = (got.min(size) / SEALED_PIECE as u64) * SEALED_PIECE as u64;
-    if got == size {
-        got = 0;
+    let had = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
+    // All of it came before, but Warble was closed before it was in its place.
+    if had == size {
+        let came = check(&part, &place(dir, &f.id), f.id, over).await?;
+        return came.ok_or_else(|| "what came before is not what it should be".into());
     }
+    // Whole pieces only, so that what is there makes sense.
+    let begun = (had.min(size - 1) / SEALED_PIECE as u64) * SEALED_PIECE as u64;
+    let mut got = begun;
     let mut r = l.ask(&pack(&Wanted::File { id: f.id, from: got }), PRIORITY).await?;
     let mut there = [0];
     let slow = || Fail::from("nothing came for too long");
@@ -1250,20 +1288,28 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, over: &AtomicBool,
     if got < size {
         return Err("the other side stopped halfway".into());
     }
+    // What was there before may have been broken. Otherwise they have something else under this name.
+    Ok(match check(&part, &place(dir, &f.id), f.id, over).await? {
+        Some(came) => came,
+        None if begun > 0 => return Err("the file is not what it should be".into()),
+        None => Came::NotThere,
+    })
+}
+
+/// Puts a file that came as a whole in its place. If it isn't what it should be, it is deleted, and there is nothing.
+async fn check(part: &Path, to: &Path, id: FileId, over: &AtomicBool) -> Res<Option<Came>> {
     if over.swap(true, Ordering::SeqCst) {
         return Err("it was stopped".into());
     }
-    let (to, id) = (place(dir, &f.id), f.id);
+    let (part, to) = (part.to_owned(), to.to_owned());
     tokio::task::spawn_blocking(move || {
         let mut h = blake3::Hasher::new();
-        let mut from = std::fs::File::open(&part)?;
-        from.rewind()?;
-        io::copy(&mut from, &mut h)?;
+        io::copy(&mut std::fs::File::open(&part)?, &mut h)?;
         if *h.finalize().as_bytes() != id {
-            let _ = std::fs::remove_file(&part);
-            return Err(Fail::from("the file is not what it should be"));
+            std::fs::remove_file(&part)?;
+            return Ok(None);
         }
-        Ok(put(&part, &to).map_or_else(Came::NotSaved, |()| Came::All))
+        Ok(Some(put(&part, &to).map_or_else(Came::NotSaved, |()| Came::All)))
     })
     .await
     .map_err(|e| Fail::Said(e.to_string()))?
@@ -1307,13 +1353,28 @@ mod tests {
             ("a:b?.txt", "a_b_.txt"),
             ("nul.txt", "_nul.txt"),
             ("COM1", "_COM1"),
+            ("COM¹.txt", "_COM¹.txt"),
+            ("lpt³", "_lpt³"),
+            ("con .txt", "_con .txt"),
+            ("CONIN$", "_CONIN$"),
+            ("com.txt", "com.txt"),
+            ("com12.txt", "com12.txt"),
             ("company.txt", "company.txt"),
             ("photo\u{202e}gpj.exe", "photogpj.exe"),
             ("end. . ", "end"),
         ] {
             assert_eq!(plain_name(from), to);
         }
-        assert_eq!(plain_name(&format!("{}.png", "é".repeat(500))).chars().count(), 124);
+        assert_eq!(plain_name(&format!("{}.png", "é".repeat(500))).chars().count(), 119);
+        assert_eq!(plain_name(&format!("{}.png", "e".repeat(500))).len(), 124);
+        // None of it is cut in half, and there is room for a number.
+        for part in ["漢", "👩‍👩‍👧"] {
+            let name = plain_name(&format!("{}.png", part.repeat(120)));
+            assert!(name.len() <= 239 && name.len() > 200, "{}", name.len());
+            assert!(name.strip_suffix(".png").unwrap().replace(part, "").is_empty(), "{name}");
+        }
+        // A cut may leave a space at the end, which Windows doesn't keep.
+        assert_eq!(plain_name(&format!("{} {}", "e".repeat(119), "e".repeat(50))), "e".repeat(119));
     }
 
     #[test]
@@ -1326,6 +1387,10 @@ mod tests {
         let to = dir.join("a.txt");
         assert_eq!(open_file_to(&dir, &f, &to).unwrap(), to);
         assert_eq!(open_file_to(&dir, &f, &to).unwrap(), dir.join("a (2).txt"));
+        let long = dir.join(plain_name(&format!("{}.txt", "漢".repeat(200))));
+        for _ in 0..2 {
+            open_file_to(&dir, &f, &long).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

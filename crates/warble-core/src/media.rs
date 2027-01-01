@@ -565,6 +565,8 @@ pub struct Hub {
     busy: AtomicBool,
     /// How many files are on their way to someone else right now.
     pub(crate) gives: AtomicUsize,
+    /// What those get of the line next to a stream.
+    pub(crate) spare: Mutex<crate::spare::Spare>,
 }
 
 impl Hub {
@@ -603,6 +605,19 @@ impl Hub {
     pub fn helped(&self) -> HashSet<Hash> {
         let (s, now) = (self.state(), Instant::now());
         s.lanes.iter().filter(|(_, l)| l.is_used(now)).map(|((_, d), _)| *d).collect()
+    }
+
+    /// The devices that this one sends its voice to, for them or for passing it on.
+    pub fn speaks_to(&self) -> HashSet<Hash> {
+        self.state().call.iter().flat_map(|c| &c.routes).map(|r| *r.next()).collect()
+    }
+
+    /// Who gets a stream from this device right now, its own or one that it passes on.
+    pub fn streams_to(&self) -> Vec<Hash> {
+        let (s, now) = (self.state(), Instant::now());
+        let own = s.show.iter().flat_map(|x| &x.lanes);
+        let all = own.chain(s.lanes.iter().map(|((_, d), l)| (d, l)));
+        all.filter(|(_, l)| l.is_used(now)).map(|(d, _)| *d).collect()
     }
 
     /// Whether this device sends a call on to everyone in it.

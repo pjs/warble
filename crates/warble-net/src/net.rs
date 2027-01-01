@@ -154,6 +154,7 @@ struct Inner {
     /// The same for the big ones, on a stream of their own.
     big: mpsc::UnboundedSender<Vec<u8>>,
     pace: Arc<Pace>,
+    files: Arc<AtomicUsize>,
     began: Instant,
     lately: Mutex<Lately>,
     came: Mutex<Came>,
@@ -582,6 +583,11 @@ impl Link {
     /// How many bytes this device has sent over it.
     pub fn sent(&self) -> u64 {
         self.0.conn.stats().udp_tx.bytes
+    }
+
+    /// How many files go over it right now. Whoever sends one counts it here.
+    pub fn files(&self) -> &Arc<AtomicUsize> {
+        &self.0.files
     }
 
     /// The relay that it goes over, if there is one.
@@ -1041,7 +1047,11 @@ pub struct Incoming {
 #[derive(Clone)]
 pub struct Net(Arc<Shared>);
 
-pub(crate) fn transport() -> QuicTransportConfig {
+/// How much may be on its way on one stream before the other side has read it.
+const AHEAD: u32 = 8 << 20;
+
+/// The settings of a link, made with whether this device is in a call.
+pub(crate) fn transport(call: Arc<AtomicBool>) -> QuicTransportConfig {
     QuicTransportConfig::builder()
         // Someone whose connection dies shows as reconnecting, and drops off after about 10 seconds.
         .max_idle_timeout(Some(Duration::from_secs(12).try_into().expect("this is a valid time")))
@@ -1049,8 +1059,12 @@ pub(crate) fn transport() -> QuicTransportConfig {
         .datagram_receive_buffer_size(Some(1 << 20))
         // A few frames of voice, no more. What is late is worth nothing.
         .datagram_send_buffer_size(WAITING)
+        // A file fills a fast line even if it is a long one. Nobody can make this device hold more than all of it.
+        .stream_receive_window(AHEAD.into())
+        .receive_window((4 * AHEAD).into())
+        .send_window(2 * u64::from(AHEAD))
         .max_concurrent_uni_streams(1024u32.into())
-        .congestion_controller_factory(std::sync::Arc::new(crate::line::Short))
+        .congestion_controller_factory(std::sync::Arc::new(crate::line::Short(call)))
         .build()
 }
 
@@ -1067,6 +1081,7 @@ pub fn is_private(ip: IpAddr) -> bool {
 impl Net {
     pub async fn start(o: Options) -> Result<(Self, Incoming)> {
         let pins = Pins::default();
+        let pace: Arc<Pace> = Arc::default();
         #[cfg(feature = "pretend")]
         if let Some(r) = crate::pretend::public() {
             pins.add(&r);
@@ -1077,7 +1092,7 @@ impl Net {
                 .crypto_provider(crate::provider())
                 .secret_key(secret.clone())
                 .alpns(vec![LINK.to_vec(), DOOR.to_vec()])
-                .transport_config(transport())
+                .transport_config(transport(pace.on.clone()))
                 .ca_tls_config(pins.trust())
                 .relay_mode(RelayMode::Custom(RelayMap::empty()));
             if port != 0 {
