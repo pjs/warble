@@ -175,6 +175,7 @@ pub const ALL: &[&str] = &[
     "slook",
     "snotif",
     "nonotes",
+    "halffile",
     "sgeneral",
     "stale",
     "updcome",
@@ -601,6 +602,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             }
         }
         "drop" => a.files_over = true,
+        "halffile" => a.half_there(&["Map pack.zip.crdownload".into()]),
         "nobrowser" => a.no_browser("https://www.openstreetmap.org/#map=13/50.9".into()),
         "roomwait" => {
             open(a, "build");

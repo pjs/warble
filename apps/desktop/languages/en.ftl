@@ -561,6 +561,7 @@ name-is-ready = { $name } is ready
 name-is-ready-to-use = :{ $name }: is ready to use
 name-is-running-here = { $name } is running here
 name-is-sharing-title = { $name } is sharing { $title }
+name-is-still-being-downloaded = { $name } is still being downloaded
 name-is-still-the-owner = { $name } is still the owner
 name-is-unblocked = { $name } is unblocked
 name-is-up-to-date = { $name } is up to date

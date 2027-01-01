@@ -2117,3 +2117,15 @@ fn a_link_that_nothing_opens() {
     let copied = |a: &warble_ui::Ask| matches!(a, warble_ui::Ask::Copy(t) if t == "https://example.org/2");
     assert!(s.stage.left.iter().any(copied));
 }
+
+/// What a browser still works on is sent as it is, but not without a word.
+#[test]
+fn a_file_that_is_still_being_downloaded() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let before = s.app.toasts.len();
+    s.app.half_there(&["/a/party.zip".into(), "/a/notes.txt".into()]);
+    assert_eq!(s.app.toasts.len(), before);
+    s.app.half_there(&["/a/notes.txt".into(), "/a/Map.zip.CRDOWNLOAD".into(), "/a/b.part".into()]);
+    assert_eq!(s.app.toasts.len(), before + 1);
+    assert!(s.app.toasts.iter().any(|t| t.text == "Map.zip.CRDOWNLOAD is still being downloaded"));
+}

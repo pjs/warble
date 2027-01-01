@@ -656,6 +656,7 @@ impl Live {
             files.truncate(FILES);
         }
         a.asks.push(Ask::Focus("composer".into(), false));
+        a.half_there(&files);
         let to = a.cur.clone();
         a.attach(&to, files.iter().map(|f| place(f)).collect());
         self.open_files(a, files, &to);
