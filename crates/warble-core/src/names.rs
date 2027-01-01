@@ -149,7 +149,7 @@ impl Node {
         rooms.filter_map(|p| Some(plain(&p.room.profile(who)?.name))).collect()
     }
 
-    /// The lines about new names in a part of a chat.
+    /// The lines about new names in a part of a chat. Someone who is blocked could say anything with theirs.
     pub fn name_lines(&self, room: &Hash, part: std::ops::RangeInclusive<i64>) -> Vec<MsgView> {
         let l = self.places[room].room.list();
         let lines = self.names(room).lines.into_iter().filter(|l| part.contains(&l.3));
@@ -158,7 +158,7 @@ impl Node {
             let who = l.now(&who);
             MsgView { notice: Some(Notice::Named { who, old, new }), ..blank(id, who, at) }
         };
-        lines.map(line).collect()
+        lines.filter(|(who, ..)| !self.is_blocked(&l.now(who))).map(line).collect()
     }
 }
 

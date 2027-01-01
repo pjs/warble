@@ -2925,8 +2925,11 @@ impl Members {
                 if !yes {
                     return Ok(None);
                 }
-                may(l.role(&from) == Some(Role::Owner))?;
-                l.members.get_mut(&from).expect("they are the owner").role = Role::Admin;
+                let left = l.owner == Some(from) && l.gone.get(&from).is_some_and(|g| g.by == from);
+                may(l.role(&from) == Some(Role::Owner) || left)?;
+                if let Some(m) = l.members.get_mut(&from) {
+                    m.role = Role::Admin;
+                }
                 l.members.get_mut(&me).expect("they are a member").role = Role::Owner;
                 l.owner = Some(me);
                 Ok(Some(Did::Owner { who: me }))
@@ -3053,7 +3056,8 @@ impl Members {
         // Whoever is removed also knows the keys behind the links they made.
         l.invites.values_mut().filter(|i| i.by == *who).for_each(|i| i.off = Some(*change));
         l.gone.insert(*who, Gone { by, at });
-        if l.offer.is_some_and(|(_, from, to)| from == *who || to == *who) {
+        // An owner who offered the room and then left still wants the other one to have it.
+        if l.offer.is_some_and(|(_, from, to)| from == *who && by != *who || to == *who) {
             l.offer = None;
         }
     }
@@ -3534,6 +3538,26 @@ pub(crate) mod tests {
     }
 
     /// Nobody becomes someone else, or brings them in as their bot, without a word from them.
+    #[test]
+    fn an_offer_outlives_leaving_but_no_removal() {
+        let (o, a, b) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &o, &b, 20);
+        let offer = hand(&m, &o, &a);
+        assert!(act(&mut m, &o, 30, offer));
+        assert!(act(&mut m, &o, 40, Act::Leave));
+        let offer = m.list().offer.expect("it still stands").0;
+        assert!(!act(&mut m, &b, 50, Act::TakeOver { offer, yes: true }), "it is for someone else");
+        let mut n = m.clone();
+        assert!(act(&mut m, &a, 60, Act::TakeOver { offer, yes: true }));
+        assert_eq!((m.list().owner, m.list().role(&a.id())), (Some(a.id()), Some(Role::Owner)));
+        assert!(act(&mut m, &a, 70, give(&b, Role::Admin)));
+        // Whoever was offered it is gone as well.
+        assert!(act(&mut n, &a, 60, Act::Leave));
+        assert_eq!(n.list().offer, None);
+    }
+
     #[test]
     fn nobody_is_made_into_someone_else() {
         let (o, a, x, mallory) = (Pal::new(), Pal::new(), Pal::new(), Pal::new());

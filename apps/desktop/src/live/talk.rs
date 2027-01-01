@@ -327,7 +327,7 @@ impl Live {
 
     /// Says with a sound that someone else came into the same voice or left it.
     fn compare_mates(&mut self, a: &App) {
-        let now: HashSet<Id> = a.mates().into_iter().filter(|u| &**u != ME).collect();
+        let now: HashSet<Id> = a.mates().into_iter().filter(|u| &**u != ME && !a.person(u).blocked).collect();
         let was = std::mem::replace(&mut self.said.mates.0, now.clone());
         if was == now || a.voice.is_none() {
             return;
