@@ -181,6 +181,8 @@ pub struct Live {
     pictures: Pictures,
     ids: Ids,
     views: Views,
+    /// When something was last said in the chats that haven't come yet.
+    heads: HashMap<Id, i64>,
     said: Said,
     posts: Posts,
     kept: Kept,
@@ -339,6 +341,7 @@ impl App {
             pictures,
             ids: Ids::default(),
             views: Views::default(),
+            heads: HashMap::new(),
             said: Said::default(),
             posts: Posts::default(),
             kept,

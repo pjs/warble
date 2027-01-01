@@ -824,6 +824,17 @@ impl Node {
             }
         }
         self.flush();
+        let heads = others.iter().flatten().filter(|r| Some(**r) != first).filter_map(|r| {
+            let head = self.chat_head(r);
+            head.unwrap_or_else(|e| {
+                warn!("what is new in a chat shows a moment later: {e}");
+                None
+            })
+        });
+        let heads: Vec<_> = heads.collect();
+        if !heads.is_empty() {
+            self.tell(Event::Heads(heads));
+        }
         self.tell(Event::Loaded);
         self.brief = false;
         // From here on something may change, so the picture of how it was doesn't hold any more.

@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use common::{Pc, config, link};
 use warble_core::api::{Attach, Linking, Notice, Opens, Pick, Safe, Showing, Wait};
 use warble_core::{Cmd, Config, Core, Event, Fail};
@@ -2189,4 +2191,53 @@ fn the_first_picture_knows_what_is_new() {
         core.close();
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Everything that the sidebar shows is there before the first picture, also of the chats that come after it.
+#[test]
+fn the_first_picture_has_the_whole_sidebar() {
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let (lounge, games) = (alice.make_room("Lounge"), alice.make_room("Games"));
+    for r in [lounge, games] {
+        let invite = alice.invite(r, true);
+        bob.join(&invite);
+    }
+    let (a, b) = (alice.id(), bob.id());
+    bob.send(Cmd::Look(Some(lounge)));
+    alice.until("he is online", |p| p.people.get(&b).is_some_and(|b| b.online));
+    alice.send(Cmd::Direct(b));
+    alice.say(b, "psst");
+    bob.until("it comes in", |p| p.msg(a, "psst").is_some() || !p.requests.is_empty());
+    if !bob.requests.is_empty() {
+        bob.send(Cmd::Request { who: a, yes: true });
+    }
+    bob.reads(a, "psst");
+    alice.say(games, "one");
+    alice.say(games, "@Bob two");
+    bob.reads(games, "@Bob two");
+    bob.until("nobody has looked", |p| p.chats[&games].unread == 2);
+    let (_, dir) = bob.off();
+    let (core, mut events) = Core::start(Config { first: Some(lounge), ..config(dir.clone(), "Bob") }).unwrap();
+    let (mut heads, mut loaded, mut chats) = (vec![], false, BTreeMap::new());
+    while chats.len() < 3 {
+        match events.blocking_recv().expect("it goes on") {
+            Event::Heads(all) => {
+                assert!(!loaded);
+                heads = all;
+            }
+            Event::Loaded => loaded = true,
+            Event::Chat(c) => drop(chats.insert(c.id, c)),
+            _ => {}
+        }
+    }
+    core.close();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(heads.iter().map(|h| h.id).collect::<BTreeSet<_>>(), [games, a].into());
+    for h in heads {
+        let c = &chats[&h.id];
+        assert_eq!((h.unread, h.at), (c.unread, c.at));
+        assert_eq!(h.last, (h.id == a).then(|| c.msgs.last().unwrap().at));
+    }
+    assert_eq!((chats[&games].unread, chats[&a].unread), (2, 1));
 }

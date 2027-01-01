@@ -162,6 +162,7 @@ impl Live {
                 super::feed::online(a, yes);
             }
             Event::Chat(v) => self.on_chat(a, *v),
+            Event::Heads(all) => self.on_heads(a, all),
             Event::Requests(l) => self.on_requests(a, l),
             Event::Words(w) => {
                 a.seed = w.into_iter().map(str::to_owned).collect::<Vec<_>>().into();

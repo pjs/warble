@@ -540,12 +540,8 @@ impl Live {
     pub fn on_chat(&mut self, a: &mut App, v: ChatView) {
         let id = self.ids.chat(&v.id);
         let new = !self.views.chats.contains_key(&id);
-        if let Some(who) = a.with(&id) {
-            let listed = a.dms.contains(&who);
-            if !listed && !a.requests.contains(&who) && !a.person(&who).blocked && !v.msgs.is_empty() {
-                a.dms.push(who);
-            }
-        }
+        self.list_dm(a, &id, !v.msgs.is_empty());
+        self.heads.remove(&id);
         let c = a.chat_mut(&id);
         if new && c.draft.is_empty() {
             c.reply = v.reply.map(|h| h.hex().into());
@@ -563,11 +559,35 @@ impl Live {
         self.sort_dms(a);
     }
 
+    /// Puts a conversation into the sidebar once something was said in it.
+    fn list_dm(&self, a: &mut App, id: &Id, said: bool) {
+        if let Some(who) = a.with(id) {
+            let listed = a.dms.contains(&who);
+            if !listed && !a.requests.contains(&who) && !a.person(&who).blocked && said {
+                a.dms.push(who);
+            }
+        }
+    }
+
+    /// The sidebar is complete in the first picture, although the chats themselves come after it.
+    pub fn on_heads(&mut self, a: &mut App, all: Vec<api::Head>) {
+        for h in all {
+            let id = self.ids.chat(&h.id);
+            self.list_dm(a, &id, h.last.is_some());
+            let c = a.chat_mut(&id);
+            (c.unread, c.at) = (h.unread, h.at);
+            self.heads.insert(id, h.last.unwrap_or(0));
+        }
+        self.sort_dms(a);
+    }
+
     /// The newest conversation comes first.
     fn sort_dms(&self, a: &mut App) {
         let last = |u: &Id| {
-            let c = self.views.chats.get(&crate::app::dm(u));
-            std::cmp::Reverse(c.and_then(|c| c.msgs.last()).map_or(0, |m| m.at))
+            let id = crate::app::dm(u);
+            let head = self.heads.get(&id).copied().unwrap_or(0);
+            let c = self.views.chats.get(&id);
+            std::cmp::Reverse(c.and_then(|c| c.msgs.last()).map_or(head, |m| m.at))
         };
         a.dms.sort_by_key(last);
     }

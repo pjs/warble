@@ -13,7 +13,7 @@ use warble_sync::members::{Bot, Did, Invite, Kind, Member};
 use warble_sync::room::AHEAD;
 use warble_sync::store::Op;
 
-use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
+use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, Head, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::away::Says;
 use crate::files::{SMALL, plain_name};
 use crate::node::{Node, PAGE, PAGES, Place};
@@ -1087,10 +1087,7 @@ impl Node {
         v.came = p.came && !v.newest;
         // What came in the same millisecond is in order already, and stays that way.
         v.msgs.sort_by_key(|m| m.at);
-        for r in &rooms {
-            let (unread, at) = self.unread(r)?;
-            (v.unread, v.at) = (v.unread + unread, v.at + at);
-        }
+        (v.unread, v.at) = self.count_new(&rooms)?;
         // Several waiting messages in a row share one line, under the last of them.
         for i in 1..v.msgs.len() {
             if v.msgs[i].wait.is_some() && v.msgs[i].wait == v.msgs[i - 1].wait {
@@ -1145,6 +1142,41 @@ impl Node {
             }
         }
         Ok(out)
+    }
+
+    /// How many messages of some rooms are unread, and how many of those are for this person.
+    fn count_new(&self, rooms: &[Hash]) -> Res<(u32, u32)> {
+        let mut sum = (0, 0);
+        for r in rooms {
+            let (all, at) = self.unread(r)?;
+            sum = (sum.0 + all, sum.1 + at);
+        }
+        Ok(sum)
+    }
+
+    /// What the sidebar shows of a chat.
+    pub fn chat_head(&self, room: &Hash) -> Res<Option<Head>> {
+        let of = |v: ChatView| Head { id: v.id, unread: v.unread, at: v.at, last: v.msgs.last().map(|m| m.at) };
+        let Some(p) = self.places.get(room) else { return Ok(self.asking_view(room).map(of)) };
+        if p.kind == Kind::Own {
+            return Ok(None);
+        }
+        let Some(with) = p.with(&self.me.id) else {
+            let (unread, at) = self.count_new(&[*room])?;
+            return Ok(Some(Head { id: *room, unread, at, last: None }));
+        };
+        let rooms = self.directs_beside(room);
+        let mut v = ChatView { id: with, newest: true, ..ChatView::default() };
+        for r in &rooms {
+            // The last one may not show, so there are a few.
+            self.collect(r, None, 5, 0, &mut v)?;
+            if let Some((at, _)) = self.store.get::<(i64, String)>(&format!("unheard {}", r.hex()))? {
+                v.msgs.push(blank(Hash::ZERO, with, at));
+            }
+        }
+        v.msgs.sort_by_key(|m| m.at);
+        (v.unread, v.at) = self.count_new(&rooms)?;
+        Ok(Some(of(v)))
     }
 
     /// Someone here runs a version that this one can't work with any more.

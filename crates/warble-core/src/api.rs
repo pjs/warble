@@ -675,6 +675,17 @@ pub struct ChatView {
     pub quoted: Vec<MsgView>,
 }
 
+/// As much of a chat as shows while another one is open. It comes before the first picture, and the rest of the chat after.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Head {
+    pub id: Hash,
+    pub unread: u32,
+    /// How many of them name you.
+    pub at: u32,
+    /// When the last message was sent, in a chat with one person. The list of them is sorted by that.
+    pub last: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceView {
     pub id: Hash,
@@ -825,6 +836,8 @@ pub enum Event {
     /// Whether this PC has a network at all.
     Online(bool),
     Chat(Box<ChatView>),
+    /// The chats that come after the first picture.
+    Heads(Vec<Head>),
     Requests(Vec<RequestView>),
     Words(Vec<&'static str>),
     Unlocked(bool),
