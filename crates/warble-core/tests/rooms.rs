@@ -1149,3 +1149,89 @@ fn coming_back_before_anyone_knows() {
         assert!(bob.rooms[&den].out.is_none(), "he stays in");
     }
 }
+
+/// Everything that is left in someone's database of what was said, and the files they have. They have to be off.
+fn what_is_left(dir: &std::path::Path) -> (String, u64) {
+    let s = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    let mut all = String::new();
+    for (n, _) in s.rooms().unwrap() {
+        let devices: Vec<_> = s.chains(n).unwrap().into_keys().collect();
+        for o in s.said_by(n, &devices, 0, i64::MAX).unwrap() {
+            all += &format!("{:?}\n", o.what);
+        }
+    }
+    (all, size(&dir.join("files")))
+}
+
+/// An admin deletes a message with a file, an edit, a reply and a reaction from their second device, and isn't an admin any
+/// more when someone comes back who was away all the while.
+#[test]
+fn a_deleted_message_is_gone_everywhere() {
+    let (mut alice, mut bob, room) = two(true);
+    let b = bob.id();
+    let mut dora = Pc::person("Dora");
+    dora.join(&alice.invite(room, true));
+    let mut carol = Pc::person("Carol");
+    carol.join(&alice.invite(room, true));
+    alice.send(Cmd::SetRole { room, who: b, role: Role::Admin });
+    let mut laptop = common::link(&mut bob, "Laptop");
+    laptop.until("he is an admin there", |p| {
+        p.rooms.get(&room).is_some_and(|r| r.members.contains(&(b, Role::Admin)) && r.members.len() == 4)
+    });
+
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "n".repeat(50_000)).unwrap();
+    let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
+    dora.send(Cmd::Say { chat: room, text: "first words".into(), re: None, files: vec![a] });
+    let m = dora.reads(room, "first words").id;
+    alice.reads(room, "first words");
+    dora.send(Cmd::Edit { chat: room, msg: m, text: "second words".into() });
+    alice.reads(room, "second words");
+    alice.send(Cmd::React { chat: room, msg: m, emoji: "👋".into(), yes: true });
+    alice.send(Cmd::Say { chat: room, text: "an answer".into(), re: Some(m), files: vec![] });
+    for p in [&mut alice, &mut bob, &mut laptop, &mut dora, &mut carol] {
+        assert_eq!(p.reads(room, "an answer").re, Some(m));
+        p.until("all of it is here", |p| {
+            p.msg(room, "second words").is_some_and(|m| m.reactions.len() == 1 && m.files[0].1 == Have::Here)
+        });
+    }
+    let (name, home) = carol.off();
+    assert!(what_is_left(&home).0.contains("second words"), "the check finds what is there");
+
+    laptop.send(Cmd::Delete { chat: room, msg: m });
+    let gone = |p: &Pc| p.chats[&room].msgs.iter().all(|x| x.id != m);
+    for p in [&mut alice, &mut bob, &mut laptop, &mut dora] {
+        p.until("it is gone", gone);
+    }
+    alice.send(Cmd::SetRole { room, who: b, role: Role::Member });
+    for p in [&mut alice, &mut bob, &mut laptop, &mut dora] {
+        p.until("he is no admin", |p| p.rooms[&room].members.contains(&(b, Role::Member)));
+    }
+    let (_, home_b) = bob.off();
+    let (_, home_l) = laptop.off();
+    let (_, home_a) = alice.off();
+
+    let mut carol = Pc::at(&name, home);
+    carol.until("it is gone", |p| p.chats.get(&room).is_some_and(|c| !c.msgs.is_empty()) && gone(p));
+    assert!(carol.msg(room, "an answer").is_some());
+    for p in [&mut carol, &mut dora] {
+        for text in ["first", "second", "notes"] {
+            p.send(Cmd::Search { text: text.into(), chat: None });
+            let n = p.hear("what was found", |e| match e {
+                Event::Found { hits, text: t, .. } if t == text => Some(hits.len()),
+                _ => None,
+            });
+            assert_eq!(n, 0, "{} finds {text}", p.name);
+        }
+    }
+    let homes = [home_a, home_b, home_l, carol.off().1, dora.off().1];
+    for home in homes {
+        let (said, files) = what_is_left(&home);
+        assert!(said.contains("an answer"));
+        assert!(!said.contains("words") && !said.contains("notes"), "{}: {said}", home.display());
+        assert_eq!(files, 0, "{}", home.display());
+        let _ = std::fs::remove_dir_all(home);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
