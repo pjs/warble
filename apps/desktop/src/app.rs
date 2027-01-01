@@ -1498,6 +1498,10 @@ impl App {
     }
 
     fn arrange(&mut self, size: (f32, f32)) {
+        // What a menu belongs to goes somewhere else with the edges of the window.
+        if size != self.size && self.menu.as_ref().is_some_and(|m| &*m.win == "main") {
+            self.menu = None;
+        }
         self.size = size;
         if self.view == View::Setup {
             return;

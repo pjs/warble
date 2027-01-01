@@ -3528,3 +3528,148 @@ fn the_processor_draws_the_same() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Names as long as they can be, for everyone and everything.
+fn with_long_names(name: &str, size: (f32, f32)) -> super::Screen {
+    let mut s = screen(name, size, false).unwrap_or_else(|| panic!("{name}"));
+    let long = "WWWWWWWW WWWWWWWW WWWWWWWW WWWWW";
+    for u in s.app.people.keys().cloned().collect::<Vec<_>>() {
+        s.app.edit(&u).name = long.into();
+    }
+    for (_, r) in &mut s.app.rooms {
+        r.name = long.into();
+    }
+    s.show();
+    s
+}
+
+type Node = warble_ui::tree::Node<crate::app::App>;
+
+/// What an element is in, from the inside out, and itself first.
+fn around(nodes: &[Node], i: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(i), |i| {
+        Some(nodes[*i].parent).filter(|p| *p != warble_ui::tree::NONE).map(|p| p as usize)
+    })
+}
+
+/// The box around the letters of a line, without the room above and below them.
+fn letters(n: &Node) -> Vec<warble_ui::Rect> {
+    let mut all = vec![];
+    for p in &n.paras {
+        for l in p.lines.lines.iter().filter(|l| l.width >= 1.0) {
+            let by = warble_ui::layout::shift(p.align, p.rect.w, l.width);
+            let size = l.glyphs.iter().map(|g| g.size).fold(0.0, f32::max);
+            let top = p.rect.y + l.baseline - size * 0.72;
+            all.push(warble_ui::Rect::new(p.rect.x + by, top, l.width, size * 0.72));
+        }
+    }
+    all
+}
+
+/// Words stand in the middle of their button and stay inside it, and a box that comes over the window stands in the
+/// middle of it.
+fn out_of_line(s: &super::Screen) -> Vec<String> {
+    use warble_ui::style::{Display, Position};
+    let nodes = &s.stage.ui.tree.nodes;
+    let mut bad = vec![];
+    for (i, n) in nodes.iter().enumerate() {
+        let gone = |a: usize| !nodes[a].style.visible || nodes[a].style.display == Display::None;
+        if !n.seen || n.rect.w < 2.0 || around(nodes, i).any(gone) {
+            continue;
+        }
+        if n.classes.contains(&warble_ui::css::atom("dlg")) {
+            let off = n.rect.center().x - s.stage.ui.size.0 / 2.0;
+            if off.abs() > 1.0 {
+                bad.push(format!("a dialog is {off} from the middle"));
+            }
+        }
+        // Only what has one line, as longer texts have their own room around them.
+        if n.tag != "button" || n.rect.h > 44.0 || n.style.background.is_clear() && n.style.shadows.is_empty() {
+            continue;
+        }
+        let inside = (0..nodes.len()).filter(|k| {
+            around(nodes, *k).take_while(|a| nodes[*a].style.position != Position::Absolute).any(|a| a == i)
+        });
+        let all: Vec<_> = inside.flat_map(|k| letters(&nodes[k])).collect();
+        let most = |f: fn(&warble_ui::Rect) -> f32| all.iter().map(f).fold(f32::MIN, f32::max);
+        if all.is_empty() {
+            continue;
+        }
+        let up = (most(|l| l.bottom()) - most(|l| -l.y)) / 2.0 - n.rect.center().y;
+        let (left, right) = (-most(|l| -l.x) - n.rect.x, n.rect.right() - most(|l| l.right()));
+        if up.abs() > 1.5 || left < 0.0 || right < 0.0 {
+            bad.push(format!("{:?} {:?}: {up} {left} {right}", n.attr("aria-label"), n.rect));
+        }
+    }
+    bad
+}
+
+#[test]
+fn nothing_stands_out_of_line() {
+    let mut all = vec![];
+    for size in [SIZE, SMALLEST] {
+        for name in super::boards::ALL {
+            let Some(s) = screen(name, size, false) else { continue };
+            all.extend(out_of_line(&s).into_iter().map(|l| format!("{name} at {size:?}: {l}")));
+        }
+    }
+    assert!(all.is_empty(), "{all:#?}");
+}
+
+#[test]
+fn a_long_name_takes_one_line() {
+    let size = (1000.0, 700.0);
+    for (name, whole, most) in
+        [("newdm", ".mi", 42.0), ("botcmd", ".sugg >> .mh", 30.0), ("live", ".in3 >> .who", 20.0)]
+    {
+        let s = with_long_names(name, size);
+        let r = s.stage.ui.tree.nodes[s.stage.find(whole).unwrap_or_else(|| panic!("{name}"))].rect;
+        assert!(r.h <= most + 1.0, "{name}: {r:?}");
+    }
+    // The names of those who watch go on in the next line, and the menu stays as wide as it is.
+    let mut s = with_long_names("sharing", size);
+    assert!(s.click(".live"));
+    let m = s.stage.ui.tree.nodes[s.stage.find(".menu").unwrap()].rect;
+    assert!(m.w < 300.0, "{m:?}");
+}
+
+#[test]
+fn a_menu_goes_when_the_window_changes() {
+    for name in ["account", "roommenu", "sharemenu", "updmenu"] {
+        let mut s = screen(name, SIZE, false).unwrap();
+        assert!(s.stage.find(".menu").is_some(), "{name}");
+        s.show();
+        assert!(s.stage.find(".menu").is_some(), "{name} closed by itself");
+        s.stage.ui.size = (1000.0, 700.0);
+        s.show();
+        assert!(s.stage.find(".menu").is_none(), "{name} stands where its button was");
+    }
+}
+
+#[test]
+fn what_stands_below_each_other_begins_at_one_edge() {
+    let s = screen("linkwords", SIZE, false).unwrap();
+    let nodes = &s.stage.ui.tree.nodes;
+    let left = |what: &str| {
+        let i = s.stage.find(what).unwrap_or_else(|| panic!("{what}"));
+        let b = around(nodes, i).find(|a| nodes[*a].tag == "button").unwrap();
+        nodes[b].kids.iter().map(|k| &nodes[*k as usize]).find(|k| k.rect.w > 1.0).map_or(0.0, |k| k.rect.x)
+    };
+    let edge = nodes[s.stage.find(".stp").unwrap()].rect.x;
+    assert!((left("Scan the QR code instead") - edge).abs() < 1.0, "{} {edge}", left("Scan the QR code instead"));
+}
+
+#[test]
+fn a_time_stays_in_one_line() {
+    for w in [1000.0, 1100.0, 1200.0, 1300.0] {
+        let s = screen("notices", (w, 800.0), false).unwrap();
+        for n in s.stage.ui.tree.nodes.iter().filter(|n| n.seen) {
+            for p in &n.paras {
+                for l in &p.lines.lines {
+                    let t = p.lines.text.get(l.range.clone()).unwrap_or("").trim();
+                    assert!(t != "PM" && t != "AM", "{w}");
+                }
+            }
+        }
+    }
+}

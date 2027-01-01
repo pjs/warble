@@ -1253,7 +1253,13 @@ fn new_dm(a: &App, text: &str) -> El<App> {
             .key(u.clone())
             .css("min-height:42px")
             .kid(face_with(a, u, Look { size: 28.0, presence: true, behind: Some("var(--pop)"), ..Look::default() }))
-            .kid(span("f1 row").css("gap:7px").kid(a.name(u)).kid(new_tag(a, u)).kid(bot_tag(a, u, false)))
+            .kid(
+                span("f1 row")
+                    .css("gap:7px")
+                    .kid(span("el").kid(a.name(u)))
+                    .kid(new_tag(a, u))
+                    .kid(bot_tag(a, u, false)),
+            )
             .kid(span("t3 sm el").css("max-width:170px").kid(room))
             .click(move |a, _| {
                 a.shut();

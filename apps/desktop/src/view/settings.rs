@@ -293,7 +293,11 @@ fn profile(a: &App) -> El<App> {
                 .css("min-height:48px")
                 .kid(room_face(a, id, 24.0))
                 .kid(div("lt").kid(div("el").kid(r.name.clone())))
-                .kid(span("t3").kid(if r.nick.is_empty() { name.clone() } else { r.nick.clone() }))
+                .kid(span("t3 el").css("max-width:50%").kid(if r.nick.is_empty() {
+                    name.clone()
+                } else {
+                    r.nick.clone()
+                }))
                 .kid(
                     btn("s g", t!("Change"))
                         .label(t!("Change your name in {name}", name = r.name))

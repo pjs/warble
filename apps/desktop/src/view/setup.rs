@@ -367,7 +367,7 @@ pub fn setup(a: &App) -> El<App> {
             };
             let camera = link.then(|| {
                 btn_i("s g", "camera", t!("Scan the QR code instead"))
-                    .css("margin-top:8px")
+                    .css("margin:8px 0 0 -10px")
                     .click(|a, c| a.ask(c, Dlg::Scan(Scan::Device)))
             });
             screen(

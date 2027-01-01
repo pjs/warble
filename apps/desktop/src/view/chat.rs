@@ -698,7 +698,7 @@ pub fn message(m: &Msg, called: &Called, first: bool, last: bool) -> Option<El<A
         inner = inner.kid(
             div("who")
                 .key("who")
-                .kid(button("").kid(name(&m.who)).click(person(&m.who)))
+                .kid(button("el").kid(name(&m.who)).click(person(&m.who)))
                 .kid(new_tag(a, &m.who))
                 .kid(bot_tag(a, &m.who, false))
                 .kid(Element::new("time", "").kid(a.said(m.at))),
@@ -1222,7 +1222,8 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
                 )
                 .kid(" ")
                 .kid(more)
-                .kid(span("xs t3 tm").kid(a.said(m.at))),
+                // A time goes to the next line as a whole.
+                .kid(span("xs t3 tm").kid(a.said(m.at).replace(' ', "\u{a0}"))),
         )
 }
 
@@ -1738,9 +1739,9 @@ fn offers(a: &App, id: &Id, o: &Offer) -> Option<El<App>> {
                         div("mh row")
                             .css("gap:7px")
                             .kid(face_with(a, u, look))
-                            .kid(span("").kid(a.name_in(u, id)))
+                            .kid(span("el").kid(a.name_in(u, id)))
                             .kid(new_tag(a, u))
-                            .kid(span("b4").kid(bots::owner(a, u))),
+                            .kid(span("b4 el").kid(bots::owner(a, u))),
                     );
                 }
                 e = e.kid(
@@ -2003,7 +2004,7 @@ pub fn requests(a: &App) -> El<App> {
                             div("rqt")
                                 .kid(
                                     div("who")
-                                        .kid(Element::new("b", "").kid(a.name(v)))
+                                        .kid(Element::new("b", "el").kid(a.name(v)))
                                         .kid(Element::new("time", "").kid(a.said(m.at))),
                                 )
                                 .kid(div("rqx").kid(m.text))
@@ -2050,7 +2051,7 @@ pub fn requests(a: &App) -> El<App> {
                                     .kid((i == 0).then(|| {
                                         div("who")
                                             .kid(
-                                                Element::new("b", "")
+                                                Element::new("b", "el")
                                                     .css("font-weight:600;font-size:14.5px")
                                                     .kid(name.clone()),
                                             )
