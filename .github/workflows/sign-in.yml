@@ -1,0 +1,49 @@
+# What runs at a sign-in, for a standard account and for an administrator's. Nothing is built here.
+name: Sign-in entries
+on: push
+permissions: { contents: read }
+jobs:
+  sign-in:
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-2025, windows-2022] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults: { run: { shell: powershell } }
+    steps:
+      - name: Sign in to two accounts with an entry of each kind
+        run: |
+          $dir = 'C:\signin'; New-Item -ItemType Directory $dir | Out-Null; icacls $dir /grant '*S-1-1-0:(OI)(CI)M' | Out-Null
+          # It is made at random and only counts on this machine, which is gone after the job.
+          $pass = 'Aa1!' + [guid]::NewGuid().ToString('N'); Write-Host "::add-mask::$pass"
+          $secret = ConvertTo-SecureString $pass -AsPlainText -Force
+          $users = Get-LocalGroup -SID S-1-5-32-545; $remote = Get-LocalGroup -SID S-1-5-32-555; $admins = Get-LocalGroup -SID S-1-5-32-544
+          @'
+          $at = 'HKCU:\Software\Microsoft\Windows\CurrentVersion'
+          foreach ($e in @('RunOnce', '!kept', 'once-kept'), @('RunOnce', 'plain', 'once-plain'), @('Run', 'each', 'run')) {
+              if (-not (Test-Path "$at\$($e[0])")) { New-Item "$at\$($e[0])" -Force | Out-Null }
+              Set-ItemProperty "$at\$($e[0])" $e[1] "cmd.exe /c echo ran > C:\signin\$env:USERNAME-$($e[2]).txt"
+          }
+          '@ | Set-Content "$dir\entries.ps1"
+          foreach ($u in 'standard', 'admin') {
+              New-LocalUser $u -Password $secret -PasswordNeverExpires | Out-Null
+              Add-LocalGroupMember $users $u; Add-LocalGroupMember $remote $u
+              if ($u -eq 'admin') { Add-LocalGroupMember $admins $u }
+              $who = New-Object pscredential ".\$u", $secret
+              Start-Process powershell "-ExecutionPolicy Bypass -File $dir\entries.ps1" -Credential $who -LoadUserProfile -WorkingDirectory C:\ -Wait
+          }
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
+          Start-Service TermService
+          choco install freerdp --no-progress -y | Select-Object -Last 3
+          $client = Get-ChildItem "$env:ProgramData\chocolatey", "$env:ProgramFiles" -Recurse -Include wfreerdp.exe, sdl-freerdp.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $client) { throw 'there is no FreeRDP' }
+          foreach ($u in 'standard', 'admin') {
+              $p = Start-Process $client.FullName "/v:127.0.0.2 /u:$u /p:$pass /cert:ignore /w:1024 /h:768" -PassThru
+              Start-Sleep 75; query user; if (-not $p.HasExited) { $p.Kill() }
+          }
+      - name: What ran
+        if: always()
+        run: |
+          foreach ($u in 'standard', 'admin') { foreach ($e in 'once-kept', 'once-plain', 'run') {
+              "{0,-9} {1,-11} {2}" -f $u, $e, $(if (Test-Path "C:\signin\$u-$e.txt") { 'ran' } else { 'DID NOT RUN' })
+          } }
