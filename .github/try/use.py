@@ -124,6 +124,13 @@ def set_up(p, step):
     p.shot(f"{p.name}-microphone")
     p.press("Continue")
     step(f"{p.name} is done", p.press("Finish") and p.has("New room"))
+    if WINDOWS and p.name == "Ada":
+        # Windows asks whether others may reach this program. Here, the answer is no, and everything still has to work.
+        time.sleep(6)
+        p.hands("shot", path=str(p.out / "firewall.png"))
+        p.do("key", keys="escape")
+        time.sleep(1)
+        p.hands("shot", path=str(p.out / "firewall-after.png"))
 
 
 def chat(a, b, step):
