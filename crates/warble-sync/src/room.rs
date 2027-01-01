@@ -473,9 +473,13 @@ const REST_AFTER: u64 = 10;
 const LONGEST_REST: u64 = 1000;
 /// So many changes of one device are taken in at once then, so those of the others get through as well.
 const IN_TURN: usize = 16;
-/// So many of one device can wait, and so much else that it sent.
+/// So many of one device can wait. If it isn't on the list, that and the requests for the keys that it sent can have so
+/// many bytes.
 const WAITING: usize = 2000;
-const WAITING_ELSE: usize = 64;
+const WAITING_BYTES: usize = 1 << 20;
+/// So many people confirm that someone reset their identity, and how long each leaves it to the one before.
+const WITNESSES: usize = 3;
+const WITNESS_TURN: i64 = 2000;
 /// How long to gather changes before making a commit.
 const GATHER: i64 = 200;
 /// How long a big room rests between two of them for each device beyond the first few.
@@ -772,6 +776,9 @@ pub struct Room {
     /// What waits while the list isn't worked out again, so that nobody can keep this device busy with changes: who sent
     /// it, and what.
     waiting: Vec<(Hash, Msg)>,
+    /// Identities that were reset, and when this device looks whether enough others know of it.
+    resets: Vec<Hash>,
+    look_at_resets: i64,
     /// How often in a row working out the list was a lot, and until when it isn't done again.
     worked: (u32, i64),
     /// So many of the stored changes come from another version.
@@ -1014,6 +1021,8 @@ impl Room {
             knew: RefCell::default(),
             code: RefCell::default(),
             waiting: vec![],
+            resets: vec![],
+            look_at_resets: 0,
             worked: (0, 0),
             unread: 0,
             rests: false,
@@ -1044,7 +1053,7 @@ impl Room {
             "out"
         };
         format!(
-            "{state} {} heads {} links {} notes {} packages {} due {:?} race {} wishes {}",
+            "{state} {} heads {} links {} notes {} packages {} due {:?} race {} wishes {} waiting {}",
             line.join("<"),
             heads.join(","),
             self.peers.len(),
@@ -1053,6 +1062,7 @@ impl Room {
             self.due,
             self.before.is_some(),
             self.wishes.len(),
+            self.waiting.len(),
         )
     }
 
@@ -2624,6 +2634,55 @@ impl Room {
         Ok(())
     }
 
+    /// If a thief later says with an old date that this person had left before, it counts which of the two more of the others
+    /// built on. So that there are some also where nobody does anything, a few of them do right away. They only do for a
+    /// reset, because nobody can make one up without the recovery code.
+    fn note_resets(&mut self, cx: Cx, new: &[SignedChange]) {
+        let resets = new.iter().filter(|c| matches!(c.change.act, Act::Reset { .. })).map(SignedChange::id);
+        let before = self.resets.len();
+        self.resets.extend(resets);
+        if self.resets.len() > before {
+            self.look_at_resets = cx.tick + self.turn_to_confirm(cx);
+        }
+    }
+
+    /// Those who are here take turns, the ones with more say first, and each person only with one device.
+    fn turn_to_confirm(&self, cx: Cx) -> i64 {
+        let list = self.list();
+        let rank = |d: &Hash| {
+            let m = list.members.get(list.owner_of(d)?).filter(|m| m.bot.is_none())?;
+            Some((std::cmp::Reverse(m.role), m.person.id(), *d))
+        };
+        let me = rank(&cx.me.device);
+        let ahead = self.peers.iter().filter(|(d, p)| p.hello.is_some() && rank(d).is_some_and(|r| Some(r) < me));
+        (ahead.count() as i64 + 1) * (WITNESS_TURN + 3 * self.slowest(cx).min(OUT_LAG / 3))
+    }
+
+    fn confirm_resets(&mut self, cx: Cx) -> Result<()> {
+        let resets = std::mem::take(&mut self.resets);
+        let me =
+            self.list().members.get(&cx.me.id).filter(|m| m.bot.is_none() && m.devices.contains_key(&cx.me.device));
+        if me.is_none() || self.has_moved() {
+            return Ok(());
+        }
+        let lacks = |h: &Hash| {
+            let Some(Act::Reset { reset, .. }) = self.members.get(h).map(|c| &c.change.act) else { return false };
+            let about = [reset.old, reset.new.id()];
+            let bot = |p: &Hash| self.list().members.get(p).is_some_and(|m| m.bot.is_some());
+            let mut who = self.members.built_on(h);
+            who.retain(|p| !about.contains(p) && !bot(p));
+            !about.contains(&cx.me.id) && !who.contains(&cx.me.id) && who.len() < WITNESSES
+        };
+        if resets.iter().any(lacks) {
+            // It says nothing new, only that this person knows of everything up to here.
+            match self.change(cx, Act::Formats(FORMATS.to_vec())) {
+                Ok(_) | Err(RoomError::NotAllowed(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Keeps something for when the list is worked out again. What is too much is dropped, and asked for again later.
     fn keep_waiting(&mut self, cx: Cx, from: Hash, m: Msg) {
         let theirs = self.waiting.iter().filter(|(d, _)| *d == from);
@@ -2632,9 +2691,14 @@ impl Room {
                 let many = |m: &Msg| if let Msg::Changes(c) = m { c.len() } else { 0 };
                 theirs.map(|(_, m)| many(m)).sum::<usize>() + c.len() > WAITING
             }
-            _ => theirs.filter(|(_, m)| !matches!(m, Msg::Changes(_))).count() >= WAITING_ELSE,
+            Msg::Package(_) => false,
+            // Nothing else of someone who isn't on the list counts.
+            _ => return,
         };
-        if !full {
+        let size = |m: &Msg| pack(m).len();
+        let known = self.list().device(&from).is_some();
+        let theirs = self.waiting.iter().filter(|(d, _)| *d == from);
+        if !full && (known || theirs.map(|(_, m)| size(m)).sum::<usize>() + size(&m) <= WAITING_BYTES) {
             self.waiting.push((from, m));
         } else if let Some(p) = self.peers.get_mut(&from) {
             p.lacking.get_or_insert(cx.tick + 2000 + 3 * p.lag(cx.tick));
@@ -2756,7 +2820,8 @@ impl Room {
             }
             self.spread(cx.tick, &Msg::Changes(new), &all);
         }
-        self.hello(cx, None);
+        self.hello_soon(cx);
+        self.note_resets(cx, &new);
         if now.fingerprint() != was.fingerprint() {
             // An answer that didn't go with the list before may go with this one.
             self.answers.clear();
@@ -3217,7 +3282,11 @@ impl Room {
         if !self.waiting.is_empty() && self.worked.1 <= now {
             self.go_through_waiting(cx)?;
         }
-        if self.hello_due.is_some_and(|t| t <= now) {
+        if !self.resets.is_empty() && self.look_at_resets <= now {
+            self.confirm_resets(cx)?;
+        }
+        let rest = if self.crowded(cx) { self.peers.len() as i64 * EACH_HELLO } else { 0 };
+        if self.hello_due.is_some_and(|t| t <= now) && now - self.told_all >= rest {
             self.hello_due = None;
             self.hello(cx, None);
         }

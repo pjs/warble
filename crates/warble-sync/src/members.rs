@@ -1770,6 +1770,20 @@ impl Members {
         seen
     }
 
+    /// The people who did something in the room after a change, knowing of it.
+    pub fn built_on(&self, h: &Hash) -> HashSet<Hash> {
+        let mut all: Vec<(&Hash, &Entry)> = self.changes.iter().collect();
+        all.sort_unstable_by_key(|(_, e)| e.depth);
+        let (mut after, mut who) = (HashSet::from([*h]), HashSet::new());
+        for (x, e) in all {
+            if e.signed.change.after.iter().any(|a| after.contains(a)) {
+                after.insert(*x);
+                who.extend(self.person_of(&e.signed.change.by));
+            }
+        }
+        who
+    }
+
     /// The latest of these changes and of everything up to some others.
     pub fn tops(&self, set: &HashSet<Hash>, others: &[Hash]) -> Vec<Hash> {
         let mut all = self.before(others);

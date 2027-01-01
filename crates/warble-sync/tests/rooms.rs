@@ -15,7 +15,7 @@ use warble_sync::log::{Moment, What};
 use warble_sync::members::{
     Act, Change, InviteCard, Joining, Kind, Last, Role, Setting, SignedChange, joining, resetting,
 };
-use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Room, RoomError, To};
+use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Package, Room, RoomError, To};
 use warble_sync::store::Store;
 
 const START: i64 = 1_800_000_000_000;
@@ -2403,6 +2403,24 @@ fn nobody_keeps_the_others_busy_with_changes() {
     let mut most = 0;
     for (i, one) in junk.into_iter().enumerate() {
         w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one]))).unwrap();
+        if i == 30 {
+            // Someone who isn't on the list can't have much kept for them meanwhile, and only what a newcomer sends.
+            let out = Pc::new("Out").me;
+            let waiting = |w: &World| {
+                let t = w.pcs[1].room.as_ref().unwrap().trace();
+                t.rsplit(' ').next().unwrap().parse::<usize>().unwrap()
+            };
+            w.with(1, |r, cx| r.link_up(cx, out.device));
+            let before = waiting(&w);
+            assert!(before > 0, "the list rests");
+            for n in 0..6 {
+                let what = Package { room, device: out.device, time: w.now + n, package: vec![0; 300_000] };
+                let p = Signed::new(&out.key, Use::Package, what);
+                w.with(1, |r, cx| r.receive(cx, out.device, Msg::Package(Box::new(p)))).unwrap();
+                w.with(1, |r, cx| r.receive(cx, out.device, Msg::Notes(vec![]))).unwrap();
+            }
+            assert_eq!(waiting(&w) - before, 3, "up to a megabyte");
+        }
         if i == 60 {
             w.join(3, 0);
             w.connect(1, 3);
@@ -2421,6 +2439,89 @@ fn nobody_keeps_the_others_busy_with_changes() {
     w.say(3, "hi");
     w.run(2000);
     assert!(w.texts(1).contains(&"hi".to_owned()));
+}
+
+/// Someone resets their identity on a new PC that hears of the room from `by`.
+fn reset(w: &mut World, who: usize, by: usize) -> usize {
+    let new = Pc::new("Someone again");
+    let (old, id) = (w.id(who), new.me.id);
+    let sig = w.pcs[who].master.recovery().sign(Use::Reset, &resetting(&old, &id));
+    let reset = warble_sync::members::Reset { old, new: new.me.person.clone(), sig };
+    let yes = Box::new(Key::from_seed(&new.master.identity()).sign(Use::Reset, &resetting(&old, &id)));
+    let act = Act::Reset { reset: Box::new(reset), device: Box::new(new.me.card.clone()), yes };
+    w.pcs.push(new);
+    let n = w.pcs.len() - 1;
+    w.learn(n, by);
+    w.with(n, |r, cx| r.act(cx, act)).unwrap();
+    n
+}
+
+/// In a quiet room, a few people confirm a reset. That someone left is not confirmed, because a thief with their device can
+/// say so, too.
+#[test]
+fn a_few_confirm_a_reset() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan", "Eve", "Fay"]);
+    w.act(0, Act::Role { who: w.id(1), role: Role::Admin });
+    w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+    w.run(5000);
+    let size = |w: &World| w.pcs[0].room.as_ref().unwrap().members().len();
+    let before = size(&w);
+    w.act(1, Act::Leave);
+    w.run(20_000);
+    assert_eq!(size(&w), before + 1, "nobody confirms it");
+    w.groups(&[&[0, 3, 4, 5]]);
+    let new = reset(&mut w, 2, 0);
+    w.groups(&[&[0, 3, 4, 5, new]]);
+    w.run(20_000);
+    assert_eq!(size(&w), before + 5, "three confirm it");
+    w.agree(&[0, 3, 4, 5, new]);
+}
+
+/// A thief has the unlocked device of an admin, who resets their identity. The thief goes round those who were away and
+/// haven't heard, one by one, and leaves there. They don't help the thief by doing what the app does by itself.
+#[test]
+fn a_thief_who_goes_round_wins_nobody() {
+    for (informed, away) in [(3, 4), (0, 1)] {
+        let mut names = vec!["Olga", "Cleo"];
+        names.extend(["In1", "In2", "In3"].iter().take(informed));
+        names.extend(["Aw1", "Aw2", "Aw3", "Aw4"].iter().take(away));
+        let mut w = World::room(&names);
+        w.act(0, Act::Role { who: w.id(1), role: Role::Admin });
+        w.run(5000);
+        w.groups(&[]);
+        w.run(1000);
+        let new = reset(&mut w, 1, 0);
+        let mut here = vec![new];
+        // If nobody else has heard of it, the new PC is alone for now.
+        if informed > 0 {
+            here.extend((0..2 + informed).filter(|i| *i != 1));
+        }
+        w.groups(&[&here]);
+        w.run(30_000);
+
+        let heads = w.pcs[1].room.as_ref().unwrap().members().heads();
+        w.act(1, Act::Set(Setting::Name("stolen".into())));
+        w.act(1, Act::Leave);
+        let theirs = w.pcs[1].room.as_ref().unwrap().members().missing(&heads);
+        let d = w.pcs[1].me.device;
+        for a in 2 + informed..2 + informed + away {
+            let theirs = Msg::Changes(theirs.clone());
+            w.with(a, |r, cx| {
+                r.link_up(cx, d);
+                r.receive(cx, d, theirs)
+            })
+            .unwrap();
+        }
+        w.run(30_000);
+        let all: Vec<usize> = (0..w.pcs.len()).filter(|i| *i != 1).collect();
+        w.groups(&[&all]);
+        w.run(60_000);
+        for i in &all {
+            assert!(w.role(*i, new).is_some(), "{i}, with {informed} who knew and {away} who didn't");
+            assert_ne!(w.pcs[*i].room.as_ref().unwrap().list().settings.name, "stolen");
+        }
+        w.agree(&all);
+    }
 }
 
 /// Mallory, a plain member or someone who only waits, says that Ana's PC is Mallory's.
