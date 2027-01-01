@@ -151,7 +151,6 @@ pub fn lines(size: (u32, u32)) -> u32 {
 struct Set {
     quality: Quality,
     sound: bool,
-    hold: Hold,
 }
 
 /// Whether what is captured goes out.
@@ -164,6 +163,45 @@ enum Hold {
 }
 
 const AFTER: Duration = Duration::from_secs(1);
+
+impl Hold {
+    fn is_held(self) -> bool {
+        match self {
+            Self::No => false,
+            Self::Yes => true,
+            Self::Was(t) => t.elapsed() < AFTER,
+        }
+    }
+}
+
+/// Keeps something that nobody else may see out of every stream. It is there before a stream begins, so that not even the
+/// first picture of one shows it.
+#[derive(Clone)]
+pub struct Curtain(Arc<Mutex<Hold>>);
+
+impl Default for Curtain {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Hold::No)))
+    }
+}
+
+impl Curtain {
+    /// Keeps every stream at its last picture for as long as something secret is on the screen. To be called before that is
+    /// drawn, and again after it is gone.
+    pub fn hold(&self, yes: bool) {
+        let mut h = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match (yes, *h) {
+            (true, _) => *h = Hold::Yes,
+            (false, Hold::Yes) => *h = Hold::Was(Instant::now()),
+            _ => {}
+        }
+    }
+
+    /// The only place that says whether something is to stay hidden.
+    fn now(&self) -> Hold {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// A stream from this computer. It ends when this is dropped.
 pub struct Share {
@@ -178,25 +216,34 @@ pub struct Share {
 
 impl Share {
     /// Encodes what comes into `slot` until `capture` ends or this is dropped.
-    pub fn new(slot: Arc<Slot>, game: bool, quality: Quality, line: Arc<dyn Line>, news: Sender<News>) -> Res<Self> {
-        Self::with(slot, game, quality, line, news, Maker { best, encoder })
+    pub fn new(
+        slot: Arc<Slot>,
+        game: bool,
+        quality: Quality,
+        curtain: Curtain,
+        line: Arc<dyn Line>,
+        news: Sender<News>,
+    ) -> Res<Self> {
+        Self::with(slot, game, quality, curtain, line, news, Maker { best, encoder })
     }
 
     fn with(
         slot: Arc<Slot>,
         game: bool,
         quality: Quality,
+        curtain: Curtain,
         line: Arc<dyn Line>,
         news: Sender<News>,
         maker: Maker,
     ) -> Res<Self> {
         let look = Arc::new(Look::default());
-        let set = Arc::new(Mutex::new(Set { quality, sound: true, hold: Hold::No }));
+        let set = Arc::new(Mutex::new(Set { quality, sound: true }));
         let stop = Arc::new(AtomicBool::new(false));
         let mut work = Work {
             slot: slot.clone(),
             look: look.clone(),
             set: set.clone(),
+            curtain,
             line,
             news,
             maker,
@@ -238,17 +285,6 @@ impl Share {
     pub fn set(&self, quality: Quality, sound: bool) {
         let mut s = self.set.lock().unwrap_or_else(PoisonError::into_inner);
         (s.quality, s.sound) = (quality, sound);
-    }
-
-    /// Keeps showing the last picture for as long as something is on the screen that nobody else may see. To be called
-    /// before it is drawn, and again after it is gone.
-    pub fn hold(&self, yes: bool) {
-        let mut s = self.set.lock().unwrap_or_else(PoisonError::into_inner);
-        match (yes, s.hold) {
-            (true, _) => s.hold = Hold::Yes,
-            (false, Hold::Yes) => s.hold = Hold::Was(Instant::now()),
-            _ => {}
-        }
     }
 
     /// Whether the mouse pointer is in the picture. Returns whether that is so now, because some desktops only let it be
@@ -352,6 +388,7 @@ struct Work {
     slot: Arc<Slot>,
     look: Arc<Look>,
     set: Arc<Mutex<Set>>,
+    curtain: Curtain,
     line: Arc<dyn Line>,
     news: Sender<News>,
     maker: Maker,
@@ -399,7 +436,7 @@ impl Work {
                 Took::End(why) => return (!stop.load(Relaxed)).then_some(why),
             };
             // What came last during the hold is what the screen shows after it, and nothing new comes until that changes.
-            let new = if self.is_held() {
+            let new = if self.curtain.now().is_held() {
                 if let Some(old) = took.and_then(|s| self.held.replace(s)) {
                     self.slot.give_back(old);
                 }
@@ -446,14 +483,6 @@ impl Work {
         self.small = (small, now + Duration::from_millis(500));
         if self.slot.is_window() && !std::mem::replace(&mut self.window, true) {
             let _ = self.news.send(News::Window);
-        }
-    }
-
-    fn is_held(&self) -> bool {
-        match self.set.lock().unwrap_or_else(PoisonError::into_inner).hold {
-            Hold::No => false,
-            Hold::Yes => true,
-            Hold::Was(t) => t.elapsed() < AFTER,
         }
     }
 
@@ -754,7 +783,7 @@ impl Hear {
         }
         Self {
             line: Arc::new(Nobody),
-            set: Arc::new(Mutex::new(Set { quality: Quality::Auto, sound: true, hold: Hold::No })),
+            set: Arc::new(Mutex::new(Set { quality: Quality::Auto, sound: true })),
             voice: Voice::new(Kind::Screen, Sort::Music, 2, 128),
             pcm: vec![],
             seq: first(100),
@@ -925,7 +954,7 @@ mod tests {
         let line = Arc::new(Pretend::default());
         let slot = Arc::new(Slot::default());
         let (tx, rx) = channel();
-        let share = Share::new(slot.clone(), true, Quality::Auto, line.clone(), tx).unwrap();
+        let share = Share::new(slot.clone(), true, Quality::Auto, Curtain::default(), line.clone(), tx).unwrap();
         let feed = |n: u32| {
             for t in 0..n {
                 slot.put(|s| *s = drawn(1280, 720, t));
@@ -977,7 +1006,7 @@ mod tests {
         let is_small = small.clone();
         slot.tell_small(move || is_small.load(Relaxed));
         let (tx, rx) = channel();
-        let _share = Share::new(slot.clone(), true, Quality::Auto, line.clone(), tx).unwrap();
+        let _share = Share::new(slot.clone(), true, Quality::Auto, Curtain::default(), line.clone(), tx).unwrap();
         line.watched.lock().unwrap()[0] = Asked { on: true, key: true, ..Asked::default() };
         slot.put(|s| *s = drawn(320, 180, 0));
         std::thread::sleep(SETTLE + Duration::from_millis(500));
@@ -1004,7 +1033,8 @@ mod tests {
         let line = Arc::new(Pretend::default());
         let slot = Arc::new(Slot::default());
         let (tx, _rx) = channel();
-        let share = Share::new(slot.clone(), true, Quality::Auto, line.clone(), tx).unwrap();
+        let curtain = Curtain::default();
+        let _share = Share::new(slot.clone(), true, Quality::Auto, curtain.clone(), line.clone(), tx).unwrap();
         line.watched.lock().unwrap()[0] = Asked { on: true, key: true, ..Asked::default() };
         let mut d = Decoder::new().unwrap();
         let mut p = Picture::default();
@@ -1025,13 +1055,13 @@ mod tests {
         show(100);
         let usual = bright(300);
         assert!((80..130).contains(&usual), "{usual}");
-        share.hold(true);
-        share.hold(true);
+        curtain.hold(true);
+        curtain.hold(true);
         show(255);
         // Even someone who comes now sees what was there before.
         line.watched.lock().unwrap()[0].key = true;
         assert!(bright(300).abs_diff(usual) < 6);
-        share.hold(false);
+        curtain.hold(false);
         show(250);
         assert!(bright(300).abs_diff(usual) < 6);
         show(20);
@@ -1039,6 +1069,25 @@ mod tests {
         assert!(bright(900) < 50, "it goes on with the last one");
         show(255);
         assert!(bright(300) > 200);
+    }
+
+    #[test]
+    fn a_secret_from_before_the_start_stays_hidden() {
+        let line = Arc::new(Pretend::default());
+        let slot = Arc::new(Slot::default());
+        let (tx, _rx) = channel();
+        let curtain = Curtain::default();
+        curtain.hold(true);
+        let _share = Share::new(slot.clone(), false, Quality::Auto, curtain.clone(), line.clone(), tx).unwrap();
+        slot.put(|s| *s = drawn(320, 180, 0));
+        std::thread::sleep(Duration::from_millis(100));
+        line.watched.lock().unwrap()[0] = Asked { on: true, key: true, ..Asked::default() };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(line.sent.lock().unwrap().is_empty(), "the secret went out");
+        curtain.hold(false);
+        slot.put(|s| *s = drawn(320, 180, 1));
+        std::thread::sleep(AFTER + Duration::from_millis(300));
+        assert!(!line.sent.lock().unwrap().is_empty(), "it goes on afterwards");
     }
 
     /// A graphics card that makes AV1 of a ball, whatever it gets, until it breaks.
@@ -1110,7 +1159,8 @@ mod tests {
         let line = Arc::new(Pretend::default());
         let slot = Arc::new(Slot::default());
         let (tx, rx) = channel();
-        let _share = Share::with(slot.clone(), true, Quality::Auto, line.clone(), tx, card).unwrap();
+        let _share =
+            Share::with(slot.clone(), true, Quality::Auto, Curtain::default(), line.clone(), tx, card).unwrap();
         line.watched.lock().unwrap()[0] = Asked { on: true, key: true, ..Asked::default() };
         for t in 0..90 {
             slot.put(|s| *s = drawn(320, 180, t));
@@ -1190,7 +1240,8 @@ mod tests {
         let line = Arc::new(Pretend::default());
         let slot = Arc::new(Slot::default());
         let (tx, _rx) = channel();
-        let _share = Share::with(slot.clone(), true, Quality::Auto, line.clone(), tx, maker).unwrap();
+        let _share =
+            Share::with(slot.clone(), true, Quality::Auto, Curtain::default(), line.clone(), tx, maker).unwrap();
         let usual = plans(Quality::Auto, true, (640, 360), false)[0].kbps;
         for (less, rate) in [(0, 0), (40, usual * 60 / 100), (0, usual)] {
             line.watched.lock().unwrap()[0] = Asked { on: true, less, ..Asked::default() };
@@ -1215,7 +1266,8 @@ mod tests {
         let line = Arc::new(Pretend::default());
         let slot = Arc::new(Slot::default());
         let (tx, rx) = channel();
-        let _share = Share::with(slot.clone(), true, Quality::Auto, line.clone(), tx, card).unwrap();
+        let _share =
+            Share::with(slot.clone(), true, Quality::Auto, Curtain::default(), line.clone(), tx, card).unwrap();
         let player = Player::new().unwrap();
         let mut seen = 0;
         // Shows some pictures to someone who plays this, and gives back the formats in which they came.
