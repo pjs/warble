@@ -411,12 +411,14 @@ impl Text {
         }
     }
 
-    /// Goes on with these fonts. Everything has to be laid out again after it.
+    /// Goes on with these fonts. If something [is lacking](Text::lacks), everything has to be laid out again after it.
     pub fn take(&mut self, all: Fonts) {
         self.fonts = all.0;
-        self.cache.clear();
-        self.lacks = false;
-        self.edition += 1;
+        // Each window lays its texts out again by itself when this changes.
+        if std::mem::take(&mut self.lacks) {
+            self.cache.clear();
+            self.edition += 1;
+        }
     }
 
     /// Whether anything was written since the last [`Text::take`] that may look different with more fonts.

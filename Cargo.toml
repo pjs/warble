@@ -53,5 +53,8 @@ opt-level = 3
 [profile.dev.package.warble-sync]
 opt-level = 2
 
+[profile.dev.package.warble-ui]
+opt-level = 2
+
 [profile.dev.package.warble-voice]
 opt-level = 3

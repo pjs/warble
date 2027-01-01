@@ -582,6 +582,7 @@ pub fn app() -> App {
     crate::when::set(jiff::tz::TimeZone::UTC, true);
     let mut a = App::default();
     (a.os, a.clock, a.now, a.size) = (crate::app::Os::Windows, NOW, 1.0, (1440.0, 900.0));
+    a.told = true;
     a.maximized = true;
     people(&mut a);
     bots(&mut a);

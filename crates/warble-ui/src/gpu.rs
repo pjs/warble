@@ -217,6 +217,39 @@ fn halve(d: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     (out, tw, th)
 }
 
+/// Multiplies colors with their alpha.
+pub fn multiply(d: &mut [u8]) {
+    for p in d.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] != 255) {
+        for i in 0..3 {
+            p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
+        }
+    }
+}
+
+/// The pixels of a picture that is shown at about this size.
+pub fn pixels(p: &Picture, [w, h]: [u32; 2], svgs: &mut Svgs) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h, data) = match p {
+        Picture::Pixels { width, height, data, .. } => {
+            if data.len() < (*width as usize) * (*height as usize) * 4 {
+                return None;
+            }
+            let mut d = data.to_vec();
+            multiply(&mut d);
+            let (mut sw, mut sh) = (*width, *height);
+            for _ in 0..halves((sw, sh), (w, h)) {
+                (d, sw, sh) = halve(&d, sw, sh);
+            }
+            (sw, sh, d)
+        }
+        Picture::Moving(_) => return None,
+        Picture::Svg(s) => {
+            let r = svgs.draw(s, w, h)?;
+            (r.width, r.height, r.data)
+        }
+    };
+    (data.len() >= (w * h * 4) as usize && w > 0 && h > 0).then_some((w, h, data))
+}
+
 impl Gpu {
     /// Opens the graphics card that can draw to the given window, or any if there is none.
     /// `plain` leaves the graphics card alone and lets the processor draw.
@@ -418,11 +451,7 @@ impl Gpu {
         };
         let atlas = if color { &mut self.colors } else { &mut self.masks };
         if color {
-            for p in data.chunks_exact_mut(4) {
-                for i in 0..3 {
-                    p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
-                }
-            }
+            multiply(&mut data);
         }
         let Some((x, y)) = atlas.put(&self.queue, w, h, &data) else { return Err(Full { color }) };
         let slot = Slot { x: x as f32, y: y as f32, w: w as f32, h: h as f32, left, top, color };
@@ -485,33 +514,7 @@ impl Gpu {
                     (held.used, held.seen) = (frame, Instant::now());
                     return Some(key);
                 }
-                let (w, h, data) = match p {
-                    Picture::Pixels { width, height, data, .. } => {
-                        let mut d = data.to_vec();
-                        for p in d.chunks_exact_mut(4).filter(|p| p[3] != 255) {
-                            for i in 0..3 {
-                                p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
-                            }
-                        }
-                        let (mut w, mut h) = (*width, *height);
-                        if d.len() < (w as usize) * (h as usize) * 4 {
-                            return None;
-                        }
-                        let Key::Pixels(_, times) = key else { return None };
-                        for _ in 0..times {
-                            (d, w, h) = halve(&d, w, h);
-                        }
-                        (w, h, d)
-                    }
-                    Picture::Moving(_) => return None,
-                    Picture::Svg(s) => {
-                        let r = self.svgs.draw(s, *w, *h)?;
-                        (r.width, r.height, r.data)
-                    }
-                };
-                if data.len() < (w * h * 4) as usize || w == 0 || h == 0 {
-                    return None;
-                }
+                let (w, h, data) = pixels(p, [*w, *h], &mut self.svgs)?;
                 let t = texture(&self.device, w, h, wgpu::TextureFormat::Rgba8Unorm);
                 write(&self.queue, &t, (0, 0), (w, h), &data, w * 4);
                 let group = group(&self.device, &self.planes_layout, &[&t, &t, &t]);

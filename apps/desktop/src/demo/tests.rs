@@ -1052,6 +1052,20 @@ fn nobody_is_blamed_for_a_clock() {
     assert!(all.contains("so others can’t see this until"), "{all}");
 }
 
+/// The start may take longer on a slow disk. Until everything is there, no room says that nobody else is in it.
+#[test]
+fn a_room_that_is_still_on_its_way_does_not_look_new() {
+    let mut s = screen("fresh", SIZE, false).unwrap();
+    let new = |s: &super::Screen| {
+        let all = s.stage.ui.told("Warble", 1.0).nodes;
+        all.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|l| l.contains("is ready")))
+    };
+    assert!(new(&s));
+    s.app.told = false;
+    s.show();
+    assert!(!new(&s));
+}
+
 /// Enter takes what is suggested, and sends the command after that.
 #[test]
 fn a_command_is_sent_after_a_suggestion() {
@@ -3358,4 +3372,159 @@ fn a_backup_asks_for_the_code_first() {
     (s.app.code_saved, s.app.dlg) = (true, open());
     s.show();
     assert!(s.stage.find("Save recovery code").is_none() && s.stage.find("Save file").is_some());
+}
+
+/// A magnifier or voice control hears where things are after they were scrolled, and then is left in peace.
+#[test]
+fn what_was_scrolled_is_told_again() {
+    let mut s = screen("slook", (1200.0, 500.0), false).unwrap();
+    let mut places = warble_ui::a11y::Places::default();
+    let row = |s: &super::Screen| {
+        let all = s.stage.ui.told("Warble", 1.0).nodes;
+        all.iter().find(|(_, n)| n.label() == Some("Connection")).and_then(|(_, n)| n.bounds()).unwrap()
+    };
+    places.told(s.stage.ui.places());
+    let mut told = row(&s);
+    places.drawn(s.stage.ui.places(), 0.0);
+    assert_eq!(places.due(), f64::INFINITY, "nothing has moved");
+    assert!(s.stage.point(&mut s.app, "Devices"));
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 5000.0), true));
+    // Like the window does it, with a picture every 16 ms and no new description.
+    let mut times = 0;
+    for i in 0..120 {
+        let now = 100.0 + f64::from(i) * 0.016;
+        s.stage.ui.frame(now);
+        places.drawn(s.stage.ui.places(), now);
+        if places.due() <= now {
+            places.told(s.stage.ui.places());
+            (told, times) = (row(&s), times + 1);
+        }
+    }
+    assert!(told.height() > 20.0, "{told:?}");
+    assert_eq!(told, row(&s));
+    assert_eq!(places.due(), f64::INFINITY);
+    assert!((1..6).contains(&times), "{times} times");
+}
+
+/// What comes over the window stands in the middle of what is beside the sidebar, and of the window where there is none.
+#[test]
+fn notices_stand_in_the_middle() {
+    let all = [("main", 264.0), ("rail", 52.0), ("slook", 264.0), ("watch", 0.0), ("share", 0.0), ("first", 0.0)];
+    for size in [SIZE, (480.0, 480.0)] {
+        for (name, side) in all {
+            let mut s = screen(name, size, false).unwrap_or_else(|| panic!("{name}"));
+            s.app.toast("This PC was signed out").until = None;
+            if name == "watch" {
+                s.app.full = Some("bob".into());
+            }
+            if name != "first" {
+                s.app.ringing = Some("bob".into());
+            }
+            s.show();
+            let side = if size == SIZE { side } else { f32::min(side, 52.0) };
+            let middle = (side + size.0) / 2.0;
+            for what in [".toast", ".toasts >> .toast"] {
+                let i = s.stage.find(what).unwrap_or_else(|| panic!("{name} has no {what}"));
+                let r = s.stage.ui.tree.nodes[i].rect;
+                assert!((r.center().x - middle).abs() <= 1.0, "{name} at {size:?}: {what} {r:?}, not {middle}");
+            }
+        }
+    }
+}
+
+/// A notice keeps its place when a dialog under it closes. The next one stands where it belongs by then.
+#[test]
+fn a_notice_does_not_jump() {
+    let mut s = screen("share", SIZE, false).unwrap();
+    let middle = |s: &super::Screen| s.stage.ui.tree.nodes[s.stage.find(".toast").unwrap()].rect.center().x;
+    s.app.toast("Copied");
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0);
+    s.app.dlg = None;
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0, "it jumped");
+    s.app.toggle_rail();
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0, "it jumped");
+    s.app.toggle_rail();
+    s.app.toasts.clear();
+    s.show();
+    s.app.toast("Copied");
+    s.show();
+    assert!((middle(&s) - (SIZE.0 + 264.0) / 2.0).abs() <= 1.0, "the next one");
+    s.stage.ui.size = (480.0, 480.0);
+    s.show();
+    assert!((middle(&s) - (480.0 + 52.0) / 2.0).abs() <= 1.0, "it goes along with the window");
+}
+
+/// The list of what can be picked lines up with its button, and stays in the window.
+#[test]
+fn a_list_hangs_on_its_button() {
+    for size in [SIZE, (480.0, 480.0)] {
+        for (name, left) in [("share", true), ("botyou", true), ("svoice", false)] {
+            let mut s = screen(name, size, false).unwrap();
+            let rect = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect("it")].rect;
+            let b = rect(&s, ".pick");
+            assert!(s.click(".pick"));
+            s.show();
+            let m = rect(&s, ".menu");
+            let off = if left { m.x - b.x } else { m.right() - b.right() };
+            assert!(off.abs() <= 1.0, "{name} at {size:?}: {m:?} at {b:?}");
+            assert!((m.y - b.bottom() - 6.0).abs() <= 1.0 || (b.y - m.bottom() - 6.0).abs() <= 1.0, "{m:?} at {b:?}");
+            assert!(m.x >= 8.0 && m.y >= 8.0 && m.right() <= size.0 - 8.0 && m.bottom() <= size.1 - 8.0, "{m:?}");
+        }
+    }
+}
+
+/// On a computer without a browser the link can still be taken elsewhere, and trying again doesn't pile up notices.
+#[test]
+fn a_link_that_nothing_opens() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    for url in ["https://example.org/1", "https://example.org/2"] {
+        warble_ui::window::Program::unopened(&mut s.app, url.into());
+    }
+    s.show();
+    assert_eq!(s.app.toasts.iter().filter(|t| t.text == "No browser opened").count(), 1);
+    assert!(s.click("Copy link"));
+    let copied = |a: &warble_ui::Ask| matches!(a, warble_ui::Ask::Copy(t) if t == "https://example.org/2");
+    assert!(s.stage.left.iter().any(copied));
+}
+
+/// What a browser still works on is sent as it is, but not without a word.
+#[test]
+fn a_file_that_is_still_being_downloaded() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let before = s.app.toasts.len();
+    s.app.half_there(&["/a/party.zip".into(), "/a/notes.txt".into()]);
+    assert_eq!(s.app.toasts.len(), before);
+    s.app.half_there(&["/a/notes.txt".into(), "/a/Map.zip.CRDOWNLOAD".into(), "/a/b.part".into()]);
+    assert_eq!(s.app.toasts.len(), before + 1);
+    assert!(s.app.toasts.iter().any(|t| t.text == "Map.zip.CRDOWNLOAD is still being downloaded"));
+}
+
+/// The first pictures of a start are drawn by the processor. Nobody may see when the graphics card takes over.
+#[test]
+fn the_processor_draws_the_same() {
+    let Ok(mut gpu) = warble_ui::stage::gpu() else { return };
+    let mut soft = warble_ui::soft::Soft::default();
+    let mut wrong = vec![];
+    for (name, dark, scale) in boards::ALL.iter().flat_map(|n| [(n, false, 1.0), (n, true, 1.5)]) {
+        let mut s = screen(name, SIZE, dark).unwrap();
+        let back = warble_ui::Color::from_hex(if dark { "1f1e1d" } else { "faf9f5" }).unwrap();
+        let Some(ours) = s.stage.soft_picture(&mut soft, scale, back) else { continue };
+        let card = s.stage.picture(&mut gpu, scale, back);
+        let far = |(a, b): (&u8, &u8)| a.abs_diff(*b);
+        let most = ours.pixels().zip(card.pixels()).map(|(a, b)| a.0.iter().zip(&b.0).map(far).max().unwrap_or(0));
+        let (off, worst) = most.fold((0, 0), |(n, w), d| (n + u32::from(d > 3), w.max(d)));
+        // Where two colors meet right in the middle of a pixel, either is right.
+        if off > 4 {
+            if let Some(to) = std::env::var_os("WARBLE_PICTURES") {
+                let to = std::path::Path::new(&to);
+                ours.save(to.join(format!("{name}-{dark}-ours.png"))).unwrap();
+                card.save(to.join(format!("{name}-{dark}-card.png"))).unwrap();
+            }
+            wrong.push(format!("{name}, dark {dark}: {off} pixels, by up to {worst}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

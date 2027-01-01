@@ -1355,7 +1355,9 @@ pub fn chat(a: &App) -> El<App> {
                 a.jump(cx, &c, &first);
             })
     });
+    // As long as not everything here is known, an empty chat may only be one that is still on its way.
     let intro = match (&with, room) {
+        _ if !a.told => None,
         (Some(u), _) if empty => Some(hello(a, u)),
         (None, Some(r)) if r.members.len() == 1 && r.out.is_none() => Some(fresh(a, &id)),
         _ => None,

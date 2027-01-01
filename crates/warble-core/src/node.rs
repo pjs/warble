@@ -426,10 +426,10 @@ async fn serve(
             }
         }
         match Node::start(&c, store, out.clone(), hub.clone(), shelf.clone()).await {
-            Ok((mut n, incoming, work)) => {
+            Ok((mut n, incoming, opens, work)) => {
                 signed_in = true;
                 n.db = db;
-                n.serve(incoming, work, &mut todo).await;
+                n.serve(incoming, opens, work, &mut todo).await;
                 let over = !matches!(n.end, Some(End::Again | End::Out));
                 // Whoever quits before the bot starts is gone from here all the same.
                 if over
@@ -574,6 +574,9 @@ pub fn clock() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Opens the way to the others. See [`Net::new`].
+type Opens = tokio::task::JoinHandle<warble_net::Result<()>>;
+
 impl Node {
     async fn start(
         c: &Config,
@@ -581,7 +584,7 @@ impl Node {
         out: mpsc::UnboundedSender<Event>,
         hub: Arc<media::Hub>,
         shelf: crate::papers::Shared,
-    ) -> Res<(Self, warble_net::Incoming, mpsc::UnboundedReceiver<Job>)> {
+    ) -> Res<(Self, warble_net::Incoming, Opens, mpsc::UnboundedReceiver<Job>)> {
         let account = Account::load(&store)?.ok_or("nobody is signed in")?;
         let me = account.me()?;
         let options = Options {
@@ -591,8 +594,9 @@ impl Node {
             port: if c.port == 0 { store.get("port")?.unwrap_or(0) } else { c.port },
             outside: c.outside,
         };
-        // It opens beside the rooms, because neither needs the other.
-        let net = tokio::spawn(Net::start(options));
+        // The way out opens beside the rooms, because neither needs the other.
+        let (net, incoming, opens) = Net::new(options);
+        let opens = tokio::spawn(opens);
         let (jobs, work) = mpsc::unbounded_channel();
         let now = clock();
         if let Some(was) = store.get::<i64>(CLOCK)?.filter(|was| *was > now) {
@@ -617,8 +621,6 @@ impl Node {
                 }
             }
         }
-        let (net, incoming) = net.await.map_err(|e| Fail::Said(e.to_string()))??;
-        store.set("port", &net.port())?;
         let kept = kept(&store)?;
         let helps = store.get("helps")?.unwrap_or_default();
         let upload = store.get("upload")?.unwrap_or(0);
@@ -749,12 +751,13 @@ impl Node {
             n.dirty.rooms.insert(*id);
             n.dirty.chats.insert(*id);
         }
-        Ok((n, incoming, work))
+        Ok((n, incoming, opens, work))
     }
 
     async fn serve(
         &mut self,
         mut inc: warble_net::Incoming,
+        mut opens: Opens,
         mut work: mpsc::UnboundedReceiver<Job>,
         todo: &mut mpsc::UnboundedReceiver<Cmd>,
     ) {
@@ -785,6 +788,16 @@ impl Node {
         self.dirty.rooms.extend(self.places.keys());
         self.dirty.chats.extend(others.into_iter().flatten().filter(|r| Some(*r) != first));
         self.flush();
+        // By now everything shows. All that people do from here on needs the way out, or may.
+        let opened = match (&mut opens).await {
+            Ok(r) => r.map_err(Fail::from).and_then(|()| self.keep_port()),
+            Err(e) => Err(Fail::Said(e.to_string())),
+        };
+        if let Err(e) = opened {
+            warn!("the core couldn't start: {e}");
+            self.tell(Event::CantStart);
+            self.end = Some(End::Stop);
+        }
         while self.end.is_none() {
             // Whichever is ready gets its turn, so that a flood of one kind never holds up the others.
             tokio::select! {
@@ -1020,6 +1033,15 @@ impl Node {
         if tokio::time::timeout(Duration::from_secs(3), bots.join_all()).await.is_err() {
             warn!("a bot takes too long to stop");
         }
+    }
+
+    /// Keeps where this device listens, so that others find it there the next time.
+    fn keep_port(&self) -> Res {
+        let port = self.net.port();
+        if self.store.get("port")? != Some(port) {
+            self.store.set("port", &port)?;
+        }
+        Ok(())
     }
 
     pub fn tell(&self, e: Event) {

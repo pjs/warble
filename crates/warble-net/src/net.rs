@@ -22,7 +22,7 @@ use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, SetOnce, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, timeout_at};
 use tracing::{debug, trace};
@@ -1166,7 +1166,8 @@ impl Outer {
 }
 
 struct Shared {
-    endpoint: Endpoint,
+    /// It takes a moment to open. Whoever needs it before that waits.
+    endpoint: SetOnce<Endpoint>,
     key: Key,
     device: Hash,
     address: [u8; 32],
@@ -1241,6 +1242,14 @@ pub fn is_private(ip: IpAddr) -> bool {
 
 impl Net {
     pub async fn start(o: Options) -> Result<(Self, Incoming)> {
+        let (net, incoming, opens) = Self::new(o);
+        opens.await?;
+        Ok((net, incoming))
+    }
+
+    /// Has no links yet, and gets none until what comes with it is done, which opens the way out. If that fails, there is
+    /// no use in going on.
+    pub fn new(o: Options) -> (Self, Incoming, impl Future<Output = Result<()>> + Send + 'static) {
         let pins = Pins::default();
         let pace: Arc<Pace> = Arc::default();
         #[cfg(feature = "pretend")]
@@ -1248,47 +1257,12 @@ impl Net {
             pins.add(&r);
         }
         let secret = SecretKey::from_bytes(&o.address);
-        let make = |port: u16| -> Result<iroh::endpoint::Builder> {
-            let mut b = Endpoint::builder(presets::Empty)
-                .crypto_provider(crate::provider())
-                .secret_key(secret.clone())
-                .alpns(vec![LINK.to_vec(), DOOR.to_vec()])
-                .transport_config(transport(pace.on.clone()))
-                .ca_tls_config(pins.trust())
-                .relay_mode(RelayMode::Custom(RelayMap::empty()));
-            #[cfg(feature = "pretend")]
-            if let Some(at) = crate::pretend::name_server() {
-                b = b.dns_resolver(iroh::dns::DnsResolver::with_nameserver(at));
-            }
-            if port != 0 {
-                b = door::bind(b.clear_ip_transports(), port)?;
-            }
-            #[cfg(feature = "pretend")]
-            if crate::pretend::slow().is_some() {
-                b = b.clear_ip_transports();
-            }
-            Ok(b)
-        };
-        let mut endpoint = None;
-        for port in [o.port, crate::free_port()].into_iter().filter(|p| *p != 0) {
-            match make(port)?.bind().await {
-                Ok(e) => {
-                    endpoint = Some(e);
-                    break;
-                }
-                Err(e) => debug!("the port is taken: {e}"),
-            }
-        }
-        let endpoint = match endpoint {
-            Some(e) => e,
-            None => make(0)?.bind().await.map_err(failed)?,
-        };
         let (events, r1) = mpsc::channel(1024);
         let (packets, r2) = mpsc::channel(PACKETS);
         let (streams, r3) = mpsc::channel(256);
         let known = watch::Sender::new(vec![]);
         let shared = Shared {
-            endpoint,
+            endpoint: SetOnce::new(),
             watchful: AtomicBool::new(false),
             closer: Notify::new(),
             born: Instant::now(),
@@ -1318,24 +1292,65 @@ impl Net {
             meetings: Arc::new(Semaphore::new(MEETINGS)),
         };
         let net = Self(Arc::new(shared));
+        (net.clone(), Incoming { events: r1, packets: r2, streams: r3 }, net.open(secret, o.port))
+    }
+
+    async fn open(self, secret: SecretKey, port: u16) -> Result<()> {
+        let (pins, outside) = (&self.0.pins, self.0.outside);
+        let make = |port: u16| -> Result<iroh::endpoint::Builder> {
+            let mut b = Endpoint::builder(presets::Empty)
+                .crypto_provider(crate::provider())
+                .secret_key(secret.clone())
+                .alpns(vec![LINK.to_vec(), DOOR.to_vec()])
+                .transport_config(transport(self.0.pace.on.clone()))
+                .ca_tls_config(pins.trust())
+                .relay_mode(RelayMode::Custom(RelayMap::empty()));
+            #[cfg(feature = "pretend")]
+            if let Some(at) = crate::pretend::name_server() {
+                b = b.dns_resolver(iroh::dns::DnsResolver::with_nameserver(at));
+            }
+            if port != 0 {
+                b = door::bind(b.clear_ip_transports(), port)?;
+            }
+            #[cfg(feature = "pretend")]
+            if crate::pretend::slow().is_some() {
+                b = b.clear_ip_transports();
+            }
+            Ok(b)
+        };
+        let mut endpoint = None;
+        for port in [port, crate::free_port()].into_iter().filter(|p| *p != 0) {
+            match make(port)?.bind().await {
+                Ok(e) => {
+                    endpoint = Some(e);
+                    break;
+                }
+                Err(e) => debug!("the port is taken: {e}"),
+            }
+        }
+        let endpoint = match endpoint {
+            Some(e) => e,
+            None => make(0)?.bind().await.map_err(failed)?,
+        };
+        let _ = self.0.endpoint.set(endpoint.clone());
         let mut tasks = vec![
-            tokio::spawn(net.clone().accept()),
-            tokio::spawn(net.clone().watch_here()),
-            tokio::spawn(net.clone().tell_outer()),
-            tokio::spawn(net.clone().meet_again()),
+            tokio::spawn(self.clone().accept()),
+            tokio::spawn(self.clone().watch_here()),
+            tokio::spawn(self.clone().tell_outer()),
+            tokio::spawn(self.clone().meet_again()),
         ];
-        if o.outside {
-            tasks.push(tokio::spawn(net.clone().look_around()));
-            tasks.push(tokio::spawn(net.clone().hear_news()));
-            tasks.push(tokio::spawn(net.clone().guess_outer()));
-            tasks.push(tokio::spawn(net.0.dht.clone().join(net.0.endpoint.clone(), net.0.names.clone())));
-            let shared = Arc::downgrade(&net.0);
+        if outside {
+            tasks.push(tokio::spawn(self.clone().look_around()));
+            tasks.push(tokio::spawn(self.clone().hear_news()));
+            tasks.push(tokio::spawn(self.clone().guess_outer()));
+            tasks.push(tokio::spawn(self.0.dht.clone().join(endpoint, self.0.names.clone())));
+            let shared = Arc::downgrade(&self.0);
             tasks.push(tokio::spawn(
-                net.0.names.clone().publish(move || shared.upgrade().map_or(vec![], |s| Self(s).unlinked()), || false),
+                self.0.names.clone().publish(move || shared.upgrade().map_or(vec![], |s| Self(s).unlinked()), || false),
             ));
         }
-        *net.0.tasks.lock().expect("nobody panics here") = tasks;
-        Ok((net, Incoming { events: r1, packets: r2, streams: r3 }))
+        self.0.tasks.lock().expect("nobody panics here").extend(tasks);
+        Ok(())
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1344,7 +1359,7 @@ impl Net {
 
     /// The port this device listens on.
     pub fn port(&self) -> u16 {
-        let all = self.0.endpoint.bound_sockets();
+        let all = self.0.endpoint.get().map(Endpoint::bound_sockets).unwrap_or_default();
         all.iter().find(|a| a.is_ipv4()).or(all.first()).map_or(0, SocketAddr::port)
     }
 
@@ -1597,10 +1612,10 @@ impl Net {
                 (&want - &was, &was - &want)
             };
             for a in old {
-                self.0.endpoint.remove_external_addr(&a).await;
+                self.0.endpoint.wait().await.remove_external_addr(&a).await;
             }
             for a in new {
-                self.0.endpoint.add_external_addr(a).await;
+                self.0.endpoint.wait().await.add_external_addr(a).await;
             }
         }
     }
@@ -1760,7 +1775,7 @@ impl Net {
     /// Everyone is tried again, as after the PC wakes up or the network changes. If there are many, most of them have their
     /// turn one after the other, as after a start.
     pub async fn wake(&self) {
-        self.0.endpoint.network_change().await;
+        self.0.endpoint.wait().await.network_change().await;
         if self.line_up() {
             self.keep(tokio::spawn(self.clone().give_turns()));
         }
@@ -1815,7 +1830,8 @@ impl Net {
 
     /// Whether a relay has let this device in, so that others can come to it there.
     pub fn is_at_relay(&self) -> bool {
-        self.0.endpoint.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected)
+        let is_there = |e: &Endpoint| e.home_relay_status().get().iter().any(iroh::endpoint::RelayStatus::is_connected);
+        self.0.endpoint.get().is_some_and(is_there)
     }
 
     /// Whether anyone out there answers, a relay or someone in the DHT. This takes a few seconds if nobody does.
@@ -1860,11 +1876,11 @@ impl Net {
         let was = std::mem::replace(&mut self.state().relays, names.clone());
         for (u, c) in want {
             if !was.contains(&u.to_string()) {
-                self.0.endpoint.insert_relay(u, c).await;
+                self.0.endpoint.wait().await.insert_relay(u, c).await;
             }
         }
         for u in was.difference(&names).filter_map(|u| u.parse().ok()) {
-            self.0.endpoint.remove_relay(&u).await;
+            self.0.endpoint.wait().await.remove_relay(&u).await;
         }
     }
 
@@ -1915,8 +1931,9 @@ impl Net {
         let id = PublicKey::from_bytes(&member).map_err(|_| Error::Nonsense)?;
         let addr = EndpointAddr::from_parts(id, at.transports(true));
         let talk = async {
-            let known = self.0.endpoint.connect(addr, DOOR);
-            let conn = door::or_anywhere(&self.0.endpoint, id, &w, async { known.await.map_err(failed) }).await?;
+            let endpoint = self.0.endpoint.wait().await;
+            let known = endpoint.connect(addr, DOOR);
+            let conn = door::or_anywhere(endpoint, id, &w, async { known.await.map_err(failed) }).await?;
             Talk::begin(conn, member).await
         };
         timeout(wait, talk).await.map_err(|_| Error::TooSlow)?
@@ -1941,13 +1958,15 @@ impl Net {
             t.abort();
         }
         self.set_peers(vec![]);
-        crate::close(&self.0.endpoint).await;
+        if let Some(e) = self.0.endpoint.get() {
+            crate::close(e).await;
+        }
     }
 
     // ---- what runs by itself ----
 
     async fn accept(self) {
-        while let Some(i) = self.0.endpoint.accept().await {
+        while let Some(i) = self.0.endpoint.wait().await.accept().await {
             // Once a connection stands, iroh tells the other side this device's IP addresses, before anything here can
             // look at who it is. A relay has already checked that, so it is known before.
             if let IncomingAddr::Relay { endpoint_id, url } = i.remote_addr()
@@ -2049,7 +2068,8 @@ impl Net {
             }
             EndpointAddr::from_parts(id, all)
         };
-        let call = |to: EndpointAddr| self.0.endpoint.connect(to, LINK);
+        let endpoint = self.0.endpoint.wait().await;
+        let call = |to: EndpointAddr| endpoint.connect(to, LINK);
         let mut last = to(Some(at));
         let mut calls = FuturesUnordered::from_iter([call(last.clone())]);
         let mut patience = Duration::from_millis(700);
@@ -2480,7 +2500,7 @@ impl Net {
     }
 
     async fn watch_here(self) {
-        let mut w = self.0.endpoint.watch_addr();
+        let mut w = self.0.endpoint.wait().await.watch_addr();
         loop {
             let here = Here::of(&w.get());
             let new = {
@@ -2851,6 +2871,49 @@ mod tests {
         assert!(all.len() > 40, "{}", all.len());
     }
 
+    /// A link that is looked at less often comes to the same results in the same time.
+    #[test]
+    fn seldom_looks_see_the_same() {
+        let ms = Duration::from_millis;
+        let after = |looks: u32| {
+            let (mut l, mut c) = (Lately::new(), [0u64; 4]);
+            let mut look = |rtt, times: u32| {
+                for _ in 0..times / looks {
+                    let n = u64::from(looks);
+                    c = [c[0] + 500 * n, c[1] + 10 * n, c[2] + n, c[3] + 10 * n];
+                    l.look(c, ms(rtt), looks);
+                }
+            };
+            look(20, 40);
+            look(90, 40);
+            (l.best, l.loss())
+        };
+        let (often, seldom) = (after(1), after(SELDOM));
+        assert_eq!((often.0, seldom.0), (ms(90), ms(90)));
+        assert!((often.1 - seldom.1).abs() < 0.02, "{} {}", often.1, seldom.1);
+    }
+
+    /// Everything can be asked of it before the way out is open. What needs that waits.
+    #[tokio::test]
+    async fn it_can_be_used_while_it_opens() {
+        let secret: [u8; 32] = warble_crypto::random();
+        let key = Key::from_seed(&warble_crypto::hybrid::Seed::new());
+        let device = Hash(warble_crypto::random());
+        let (net, _inc, opens) = Net::new(Options { address: secret, device, key, port: 0, outside: false });
+        assert_eq!((net.port(), net.is_at_relay(), net.links().len()), (0, false, 0));
+        net.set_peers(vec![]);
+        let waits = tokio::spawn({
+            let net = net.clone();
+            async move { net.wake().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waits.is_finished());
+        opens.await.unwrap();
+        waits.await.unwrap();
+        assert_ne!(net.port(), 0);
+        net.stop().await;
+    }
+
     struct Dev {
         net: Net,
         inc: Incoming,
@@ -3104,7 +3167,7 @@ mod tests {
         let (a, x) = (dev().await, dev().await);
         let to = PublicKey::from_bytes(&a.peer.address).unwrap();
         let to = EndpointAddr::from_parts(to, [TransportAddr::Ip(([127, 0, 0, 1], a.net.port()).into())]);
-        let conn = x.net.0.endpoint.connect(to, LINK).await.unwrap();
+        let conn = x.net.0.endpoint.wait().await.connect(to, LINK).await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let sig = pair::prove(&x.net.0.key, &exporter(&conn).unwrap(), Side::Caller);
         let hello = pack(&Hello { version: VERSION, device: x.peer.device, run: 1, sig });

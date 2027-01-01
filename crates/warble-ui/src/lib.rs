@@ -6,6 +6,7 @@
 //! screen readers.
 
 pub mod a11y;
+mod blit;
 mod clock;
 pub mod color;
 pub mod css;
@@ -20,6 +21,7 @@ pub mod paint;
 #[cfg(target_os = "macos")]
 mod panel;
 mod quick;
+pub mod soft;
 pub mod stage;
 pub mod style;
 pub mod svg;

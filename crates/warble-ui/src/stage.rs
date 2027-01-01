@@ -12,6 +12,7 @@ use crate::el::{El, On};
 use crate::geom::Point;
 use crate::gpu::Gpu;
 use crate::paint::Scene;
+use crate::soft::Soft;
 use crate::text::Text;
 use crate::tree::NONE;
 use crate::ui::{Button, Event, Ui};
@@ -172,6 +173,15 @@ impl<S> Stage<S> {
         self.ui.draw(&mut scene, self.now);
         let (w, h) = ((self.ui.size.0 * scale).round() as u32, (self.ui.size.1 * scale).round() as u32);
         gpu.snapshot(&mut scene, &mut self.ui.text.borrow_mut(), w, h, back)
+    }
+
+    /// The same picture, drawn by the processor.
+    pub fn soft_picture(&mut self, soft: &mut Soft, scale: f32, back: Color) -> Option<image::RgbaImage> {
+        let mut scene = Scene::new(scale);
+        self.ui.draw(&mut scene, self.now);
+        let (w, h) = ((self.ui.size.0 * scale).round() as u32, (self.ui.size.1 * scale).round() as u32);
+        let all = soft.draw(&scene, &mut self.ui.text.borrow_mut(), w, h, back)?;
+        image::RgbaImage::from_raw(w, h, all.iter().flat_map(|[b, g, r, a]| [*r, *g, *b, *a]).collect())
     }
 }
 

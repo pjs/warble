@@ -587,8 +587,8 @@ pub fn run(args: &[String]) -> i32 {
         started_anew(&dir);
         return 0;
     }
-    let ahead = warble_ui::window::Ahead::start();
     let (tries, crashed) = Tries::begin(&dir);
+    let ahead = warble_ui::window::Ahead::start();
     os::forget_opened();
     let kept = Kept::load(&dir);
     let config = |key: &[u8; 32]| Config {

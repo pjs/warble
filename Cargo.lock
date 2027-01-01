@@ -9621,8 +9621,8 @@ dependencies = [
  "reqwest",
  "rfd",
  "rqrr",
- "security-framework",
  "rustix 1.1.7",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -9891,6 +9891,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "pollster",
  "resvg",
+ "rustix 1.1.7",
  "sys-locale",
  "taffy",
  "unicode-script",
@@ -9901,6 +9902,8 @@ dependencies = [
  "wgpu",
  "windows",
  "winit",
+ "x11-dl",
+ "x11rb 0.14.0",
  "zeroize",
 ]
 

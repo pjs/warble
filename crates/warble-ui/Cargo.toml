@@ -51,9 +51,11 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["CA
 
 # The same ones that winit uses, for bringing a window to the front.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x11-dl = "2.21"
 x11rb = "0.14"
 
 [target.'cfg(windows)'.dependencies]
