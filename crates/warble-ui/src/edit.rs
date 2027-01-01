@@ -139,8 +139,11 @@ impl Edit {
 
     /// Puts text in place of whatever is picked.
     pub fn insert(&mut self, new: &str, multiline: bool, max: Option<usize>) -> bool {
-        let clean: String = new.replace("\r\n", "\n").replace('\r', "\n");
-        let clean = if multiline { clean } else { clean.replace('\n', " ") };
+        // Word and PDFs end some lines and pages with other signs than the usual one.
+        let ends = |c| matches!(c, '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+        let clean: String = new.replace("\r\n", "\n").replace(ends, "\n");
+        // A line that was copied whole, such as a passphrase from a note, often brings its end along.
+        let clean = if multiline { clean } else { clean.trim_matches('\n').replace('\n', " ") };
         let mut clean: String = clean.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
         if let Some(max) = max {
             let room = max.saturating_sub(self.text.chars().count() - self.picked().chars().count());
@@ -411,6 +414,20 @@ mod tests {
         assert_eq!(e.text, "n👩‍🚀");
         e.insert("a\nb", false, None);
         assert_eq!(e.text, "na b👩‍🚀");
+    }
+
+    #[test]
+    fn keeps_lines_apart() {
+        let text = "one\r\ntwo\rthree\u{b}four\u{c}five\u{85}six\u{2028}seven\u{2029}eight\r\n";
+        let mut e = Edit::default();
+        e.insert(text, true, None);
+        assert_eq!(e.text, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n");
+        // In a field with one line, the end of a line that was copied whole doesn't count.
+        let mut e = Edit::default();
+        e.insert(text, false, None);
+        assert_eq!(e.text, "one two three four five six seven eight");
+        let mut e = Edit::default();
+        assert!(!e.insert("\r\n", false, None));
     }
 
     #[test]
