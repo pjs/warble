@@ -80,12 +80,21 @@ public static class Screen {
         GetMonitorInfo(MonitorFromPoint(0, 1), ref i);
         return new[] { i.Work.L, i.Work.T, i.Work.R, i.Work.B, i.All.R, i.All.B };
     }
-    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint what, uint n, ref Box b, uint how);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint how);
-    /// As a taskbar at another side would do it.
-    public static bool Room(int l, int t, int r, int b) {
-        var x = new Box { L = l, T = t, R = r, B = b };
-        return SystemParametersInfo(0x2F, 0, ref x, 2);
+    [StructLayout(LayoutKind.Sequential)] struct Bar { public int Size; public IntPtr W; public uint Call, Edge; public Box B; public IntPtr More; }
+    [DllImport("shell32.dll")] static extern IntPtr SHAppBarMessage(uint what, ref Bar b);
+    /// A second bar at the left (0) or the top (1) takes its room as the taskbar does.
+    public static void Dock(IntPtr w, uint edge, int thick) {
+        var b = new Bar { W = w, Call = 0x8001, Edge = edge }; b.Size = Marshal.SizeOf(typeof(Bar));
+        SHAppBarMessage(0, ref b);
+        b.B = edge == 0 ? new Box { R = thick, B = 1080 } : new Box { R = 1920, B = thick };
+        SHAppBarMessage(2, ref b);
+        SHAppBarMessage(3, ref b);
+        SetWindowPos(w, IntPtr.Zero, b.B.L, b.B.T, b.B.R - b.B.L, b.B.B - b.B.T, 0x14);
+    }
+    public static void Undock(IntPtr w) {
+        var b = new Bar { W = w }; b.Size = Marshal.SizeOf(typeof(Bar));
+        SHAppBarMessage(1, ref b);
     }
     static IntPtr last;
     public static bool Move(int x, int y, int w, int h) { return SetWindowPos(last, IntPtr.Zero, x, y, w, h, 0x14); }
@@ -151,12 +160,18 @@ function Stop-It($p) {
     if (-not $p.WaitForExit(15000)) { Write-Host 'it did not end'; Stop-Process $p -Force }
 }
 
-# The place from the last time, on a screen as many laptops have it. The taskbar is at the bottom, the top and the left.
+# The place from the last time, on a screen as many laptops have it. Then with a second bar at the top, and at the left.
 [void][Screen]::Scale(100); [void][Screen]::Size(1920, 1080); Start-Sleep 2; [void][Screen]::Scale(150); Start-Sleep 3
-$rooms = @{ bottom = @(0, 0, 1920, 1008); top = @(0, 72, 1920, 1080); left = @(96, 0, 1920, 1080) }
+Add-Type -AssemblyName System.Windows.Forms
 foreach ($side in 'bottom', 'top', 'left') {
-    $r = $rooms[$side]
-    [void][Screen]::Room($r[0], $r[1], $r[2], $r[3])
+    $bar = $null
+    if ($side -ne 'bottom') {
+        $bar = New-Object System.Windows.Forms.Form -Property @{ FormBorderStyle = 'None'; ShowInTaskbar = $false; BackColor = 'DarkBlue' }
+        $bar.Show()
+        [Screen]::Dock($bar.Handle, $(if ($side -eq 'left') { 0 } else { 1 }), 84)
+        Start-Sleep 2
+    }
+    $r = [Screen]::Work()
     $env:WARBLE_DIR = Join-Path ([IO.Path]::GetTempPath()) "warble-$([Guid]::NewGuid())"
     $p = Start-It
     $at = [Screen]::Window($p.Id); $k = [Screen]::Work()
@@ -182,5 +197,6 @@ foreach ($side in 'bottom', 'top', 'left') {
         Write-Host "$(if ($good) { 'ok  ' } else { 'MISS' }) taskbar ${side}, $($q[0]): from $($was[0..3] -join ', ') to $($at[0..3] -join ', '), the room is $($k[0..3] -join ', ')"
     }
     Stop-It $p
+    if ($bar) { [Screen]::Undock($bar.Handle); $bar.Close(); Start-Sleep 2 }
 }
 exit [int]($bad -gt 0)
