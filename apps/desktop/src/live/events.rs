@@ -107,6 +107,7 @@ impl Live {
                 self.fresh(a);
             }
             Event::TakenOff => self.said.taken_off = true,
+            Event::WasReset => self.said.was_reset = true,
             Event::CantOpen(_) => {
                 let until = Some(a.now + 20.0);
                 let pc = a.os.pc();
@@ -482,10 +483,16 @@ impl Live {
             hidden: a.hidden,
             ..App::default()
         };
-        if std::mem::take(&mut self.said.taken_off) {
+        let taken_off = std::mem::take(&mut self.said.taken_off);
+        let was_reset = std::mem::take(&mut self.said.was_reset);
+        if taken_off || was_reset {
             let t = a.toast(t!("This {pc} was signed out", pc = a.os.pc()));
             (t.icon, t.until) = (Some("log-out"), None);
-            t.more = t!("Another of your devices removed it.");
+            t.more = if was_reset {
+                t!("You reset your identity. Use the recovery code you got then.")
+            } else {
+                t!("Another of your devices removed it.")
+            };
         }
     }
 

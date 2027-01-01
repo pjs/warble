@@ -1231,6 +1231,14 @@ fn onwards(next: &HashMap<Hash, Vec<Hash>>, id: &Hash) -> HashSet<Hash> {
     seen
 }
 
+impl Reset {
+    /// Whether this person really retired their identity. Nobody else has the recovery key it takes.
+    pub fn is_by(&self, old: &Person) -> bool {
+        let said = resetting(&self.old, &self.new.id());
+        self.old == old.id() && old.recovery.check(Use::Reset, &said, &self.sig).is_ok()
+    }
+}
+
 impl Members {
     /// The first entry of a new room.
     pub fn start(key: &Key, kind: Kind, by: Person, device: Signed<DeviceCard>, time: i64) -> SignedChange {
@@ -1306,11 +1314,16 @@ impl Members {
         self.devices.get(id)
     }
 
+    /// The same, as it was signed.
+    pub fn reset_change(&self, old: &Hash) -> Option<&SignedChange> {
+        let new = self.list.resets.get(old)?;
+        let is_it = |a: &Act| matches!(a, Act::Reset { reset, .. } if reset.old == *old && reset.new.id() == *new);
+        self.changes.values().map(|e| &e.signed).find(|c| is_it(&c.change.act))
+    }
+
     /// The change that retired an identity here.
     pub fn reset_of(&self, old: &Hash) -> Option<&Act> {
-        let new = self.list.resets.get(old)?;
-        let all = self.changes.values().map(|e| &e.signed.change.act);
-        all.into_iter().find(|a| matches!(a, Act::Reset { reset, .. } if reset.old == *old && reset.new.id() == *new))
+        self.reset_change(old).map(|c| &c.change.act)
     }
 
     /// Makes a change that comes after everything known here. It still has to be [added](Members::add).

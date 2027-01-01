@@ -914,6 +914,35 @@ fn a_backup_file() {
     let _ = std::fs::remove_file(file);
 }
 
+/// An old backup still opens after its person has reset their identity, and nobody knows that one any more.
+#[test]
+fn a_backup_from_before_a_reset() {
+    let (mut alice, mut bob, room) = two(true);
+    alice.say(room, "before");
+    bob.reads(room, "before");
+    alice.send(Cmd::Words);
+    let words = alice.hear("24 words", |e| if let Event::Words(w) = e { Some(w.join(" ")) } else { None });
+    alice.send(Cmd::WordsSaved(None));
+    alice.until("they are saved", |p| p.me.as_ref().unwrap().code_saved);
+    let file = std::env::temp_dir().join(format!("warble-backup-{:x}", common::rand()));
+    alice.send(Cmd::Export { path: file.clone(), history: true, pass: None });
+    alice.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
+    let old = alice.id();
+    alice.send(Cmd::NewIdentity(common::secret(&words)));
+    alice.until("she is someone new", |p| p.me.as_ref().is_some_and(|m| m.id != old));
+    let new = alice.id();
+    bob.until("he knows", |p| p.rooms[&room].members.iter().any(|m| m.0 == new));
+
+    let mut back = Pc::new("Alice");
+    back.until("nobody is here", |p| p.fresh);
+    back.send(Cmd::Restore { path: file.clone(), secret: common::secret(&words) });
+    back.hear("she reset it", |e| matches!(e, Event::WasReset).then_some(()));
+    back.until("it is signed out", |p| p.fresh);
+    alice.say(room, "after");
+    bob.reads(room, "after");
+    let _ = std::fs::remove_file(file);
+}
+
 #[test]
 fn a_backup_file_while_signed_in() {
     let restored = |e: &Event| match e {

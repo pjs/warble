@@ -1945,10 +1945,21 @@ impl Node {
         if !check_device(&b.person, &b.card) {
             return Err("it doesn't check out".into());
         }
-        let out = self.put_back(&b.card, &b.rooms).iter().map(|r| self.welcome(r)).collect();
+        let mut out: Vec<_> = self.put_back(&b.card, &b.rooms).iter().map(|r| self.welcome(r)).collect();
+        if out.is_empty() {
+            out.extend(self.proof_of_reset(b));
+        }
         self.refresh_now();
         self.net.found(&b.card.what.id(), b.here.clone());
         Ok(out)
+    }
+
+    /// What tells someone with an old backup that they have reset their identity since, if it was in a room they ask for.
+    /// They hear nothing else about the room, because a thief may have the backup.
+    fn proof_of_reset(&self, b: &Back) -> Option<Welcome> {
+        let rooms = b.rooms.iter().take(500).filter_map(|r| self.places.get(r));
+        let c = rooms.filter_map(|p| p.room.members().reset_change(&b.person.id())).next()?;
+        Some(Welcome { changes: vec![c.clone()], near: vec![], names: vec![] })
     }
 
     /// Adds a device to those of the rooms that its person is in. Gives the ones that it is in now.
@@ -1997,6 +2008,11 @@ impl Node {
     }
 
     fn came_back(&mut self, list: Vec<Welcome>) -> Res {
+        let was_reset =
+            |c: &SignedChange| matches!(&c.change.act, Act::Reset { reset, .. } if reset.is_by(&self.me.person));
+        if list.iter().flat_map(|w| &w.changes).any(was_reset) {
+            return self.was_reset();
+        }
         let lost = self.lost_rooms()?;
         for w in list {
             let Some(id) = w.changes.first().map(SignedChange::id) else { continue };

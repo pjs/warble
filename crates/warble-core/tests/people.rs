@@ -1252,7 +1252,7 @@ fn a_new_recovery_code_keeps_the_rooms() {
         alice.until("she knows", |p| p.rooms[&shared].members.iter().any(|m| m.0 == new));
         let mut stolen = stolen.take().unwrap_or_else(|| off.map(|(name, dir)| Pc::at(&name, dir)).unwrap());
         stolen.until("it is signed out", |p| p.fresh);
-        assert!(stolen.rest.iter().any(|e| matches!(e, Event::TakenOff)));
+        assert!(stolen.rest.iter().any(|e| matches!(e, Event::WasReset)));
         let mut bob = bob.again();
         bob.until("he has the rooms", |p| rooms.iter().all(|r| p.rooms.get(r).is_some_and(|r| r.ready)));
         assert_eq!((bob.id(), bob.me.as_ref().unwrap().devices.len()), (new, 1));

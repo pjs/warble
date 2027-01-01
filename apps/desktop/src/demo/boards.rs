@@ -1061,6 +1061,12 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             setup(a, Step::Name);
             a.filled.name = "Carol".into();
         }
+        "wasreset" => {
+            setup(a, Step::Start);
+            let t = a.toast("This PC was signed out");
+            (t.icon, t.until) = (Some("log-out"), None);
+            t.more = "You reset your identity. Use the recovery code you got then.".into();
+        }
         "mic" => setup(a, Step::Mic),
         "stay" => setup(a, Step::Reach),
         "back" => setup(a, Step::Back),

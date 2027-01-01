@@ -782,6 +782,8 @@ pub enum Event {
     OtherVersion(Hash),
     /// Another device of this person signed this one out. [`Event::Fresh`] comes next.
     TakenOff,
+    /// This person has reset their identity since, so this device is signed out. [`Event::Fresh`] comes next.
+    WasReset,
     /// So many rooms and chats are stored here that this version can't open. They stay where they are.
     CantOpen(usize),
     /// Whether nothing can be saved, because the disk is full or Warble may not write to its folder. What friends send

@@ -108,6 +108,8 @@ struct Said {
     asked_at: f64,
     /// Another device of yours signed this one out.
     taken_off: bool,
+    /// You have reset your identity since.
+    was_reset: bool,
     mute: (bool, bool),
     watch: HashMap<Hash, (u8, u8)>,
     note: (String, String),

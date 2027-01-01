@@ -1347,6 +1347,7 @@ you-own-name-and-it-has-no-admins-without-a-new-owner-nobody = You own { $name }
 you-own-name-pick-a-new-owner-or-leave-it-to-the-admins = You own { $name }. Pick a new owner, or leave it to the admins.
 you-reach-name-only-through-a-public-relay-and-those-dont-ca = You reach { $name } only through a public relay, and those don’t carry streams.
 you-reset-your-identity = You reset your identity.
+you-reset-your-identity-use-the-recovery-code-you-got-then = You reset your identity. Use the recovery code you got then.
 you-werent-in-the-room-when-you-wrote-this = You weren’t in the room when you wrote this
 you-werent-let-in-to-room = You weren’t let in to { $room }
 you-wont-see-or-hear-name-anywhere-or-get-their-messages-unl = You won’t see or hear { $name } anywhere, or get their messages, unless you unblock them. They aren’t told. In rooms you share they can still see and hear you.

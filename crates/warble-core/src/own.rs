@@ -588,8 +588,7 @@ impl Node {
     pub fn heed_removals(&mut self, room: &Hash) -> Res<bool> {
         let Some(p) = self.places.get(room).filter(|_| !self.moved_on && !self.turns) else { return Ok(false) };
         if p.room.list().resets.contains_key(&self.me.id) {
-            self.tell(Event::TakenOff);
-            self.signed_out()?;
+            self.was_reset()?;
             return Ok(true);
         }
         let stays = self.was_off_too_late();
@@ -637,6 +636,12 @@ impl Node {
         *room != self.account.own
             && mine.device(&self.me.device).is_some()
             && all.iter().all(|(by, first)| !first && mine.device(by).is_some())
+    }
+
+    /// This person went on as someone new, so the identity here counts nowhere any more.
+    pub fn was_reset(&mut self) -> Res {
+        self.tell(Event::WasReset);
+        self.signed_out()
     }
 
     /// Whether this device's own key took itself off the list of a room. This device didn't, or it would have another key
