@@ -321,6 +321,36 @@ fn an_empty_database_costs_no_files() {
     assert!(file.exists());
 }
 
+/// Someone moves the data away while Warble runs. Everything would go to a file that is gone with the next start.
+#[cfg(unix)]
+#[test]
+fn a_data_folder_that_goes_away() {
+    let mut bob = Pc::person("Bob");
+    let room = bob.make_room("Lounge");
+    // It looks once a minute, and right after this is set.
+    let look = || Cmd::Space { most: None, daily: 1, each: 1 };
+    bob.send(look());
+    bob.say(room, "all is well");
+    bob.reads(room, "all is well");
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::CantSave(_))));
+    let aside = common::folder("aside");
+    for replaced in [false, true] {
+        std::fs::rename(&bob.dir, &aside).unwrap();
+        if replaced {
+            common::copy(&aside, &bob.dir);
+        }
+        bob.send(look());
+        bob.hear("nothing can be saved", |e| matches!(e, Event::CantSave(true)).then_some(()));
+        // Nor does it say that it works again, although writing to the file does.
+        std::thread::sleep(std::time::Duration::from_secs(11));
+        bob.see();
+        assert!(!bob.rest.iter().any(|e| matches!(e, Event::CantSave(_))));
+        let _ = std::fs::remove_dir_all(&bob.dir);
+        std::fs::rename(&aside, &bob.dir).unwrap();
+        bob.hear("it works again", |e| matches!(e, Event::CantSave(false)).then_some(()));
+    }
+}
+
 /// How many bytes a folder takes.
 fn size(d: &std::path::Path) -> u64 {
     std::fs::read_dir(d).map_or(0, |all| {

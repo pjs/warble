@@ -1045,6 +1045,9 @@ impl Node {
         }
         if self.files.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             self.files.checked = Some(Instant::now());
+            if !self.is_in_place() {
+                self.not_saved();
+            }
             self.make_space()?;
         }
         Ok(())

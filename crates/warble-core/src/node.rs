@@ -4,7 +4,7 @@
 //! The one thread that everything goes through. Slow work runs elsewhere and hands its result back as a job.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -288,6 +288,8 @@ pub struct Node {
     read: Option<Instant>,
     /// Nothing can be saved here at the moment, and this is when to try again whether that is over.
     pub cant_save: Option<Instant>,
+    /// Which file the database is.
+    db: Option<FileMark>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     /// What was to show by then has been shown.
@@ -406,6 +408,23 @@ async fn serve(
                 break;
             }
         }
+    }
+}
+
+/// Tells a file from another one with the same name.
+#[cfg(unix)]
+type FileMark = (u64, u64);
+#[cfg(not(unix))]
+type FileMark = ();
+
+fn mark_of(dir: &Path) -> Option<FileMark> {
+    let m = std::fs::metadata(dir.join("warble.db")).ok()?;
+    #[cfg(unix)]
+    return Some((std::os::unix::fs::MetadataExt::dev(&m), std::os::unix::fs::MetadataExt::ino(&m)));
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        Some(())
     }
 }
 
@@ -554,6 +573,7 @@ impl Node {
             stale: None,
             read: None,
             cant_save: None,
+            db: mark_of(&c.dir),
             next_show: None,
             shown: now,
             apart: (false, BTreeSet::new()),
@@ -708,6 +728,12 @@ impl Node {
         }
     }
 
+    /// Whether the database is still where it was opened. Linux and macOS let someone delete or replace it meanwhile, and
+    /// then everything is written to a file that is gone once this ends.
+    pub fn is_in_place(&self) -> bool {
+        self.db.is_none() || mark_of(&self.dir) == self.db
+    }
+
     /// Looks whether things can be saved again.
     fn saves_tick(&mut self) {
         if self.cant_save.is_none_or(|t| t > Instant::now()) {
@@ -717,7 +743,7 @@ impl Node {
         const TRY: &str = "try to save";
         let some = vec![0_u8; 64 * 1024];
         let file = crate::files::folder(&self.dir).join("try.part");
-        let there = self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
+        let there = self.is_in_place() && self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
         let _ = (self.store.unset(TRY), std::fs::remove_file(&file));
         if there {
             self.cant_save = None;
