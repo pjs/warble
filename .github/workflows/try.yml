@@ -120,6 +120,8 @@ jobs:
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       DOTNET_ROLL_FORWARD: Major
       WARBLE_FROM: github
+      # Only what matters most, for when others need the Macs too.
+      SHORT: ${{ contains(needs.plan.outputs.what, 'short') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,6 +149,7 @@ jobs:
           stable=$(python3 .github/try/signing.py identity stable)
           for v in 0.1.1 0.1.2; do
             for kind in builds signed; do
+              if [ $kind = signed ] && [ $SHORT = true ]; then continue; fi
               export TRY_IDENTITY=-
               [ $kind = builds ] || TRY_IDENTITY=$stable
               out=$RUNNER_TEMP/$kind/$v
@@ -168,6 +171,11 @@ jobs:
           UPDATE_KEYS=$(cat "$RUNNER_TEMP/keys/stable.pem")
           export UPDATE_KEYS
           bad=0
+          if [ $SHORT = true ]; then
+            python3 .github/try/updates.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/found" keychain_and_permissions cut_off quarantined || bad=1
+            .github/try/show.sh "$RUNNER_TEMP/found"
+            exit $bad
+          fi
           python3 .github/try/updates.py "$RUNNER_TEMP/signed" "$RUNNER_TEMP/found/signed" applications keychain_and_permissions || bad=1
           python3 .github/try/updates.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/found" || bad=1
           exit $bad

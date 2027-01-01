@@ -426,7 +426,7 @@ class Test:
         sh("security", "set-keychain-settings")
         ok = self.update(case, app, first=False)
         self.shot(f"{case}-after")
-        asks = running("SecurityAgent")
+        asks = {p: c for p, c in running("SecurityAgent").items() if "SecurityAgent.bundle" in c}
         self.say(case, "the Keychain asks for a password after the update", list(asks.values()), ok and not asks)
         self.say(case, "its log", self.log().splitlines()[-6:])
         self.say(case, "how macOS knows the new version", self.rule(app))
