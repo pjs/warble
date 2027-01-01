@@ -508,8 +508,18 @@ fn two_devices_at_once() {
         }
         let [a, b, c] = &mut all;
         same(&text, &mut [a, b, c, &mut laptop], room);
-        let (x, y) = (&all[0].rooms[&room], &laptop.rooms[&room]);
-        assert_eq!((x.tell, x.muted), (y.tell, y.muted));
+        // What only the two of them know takes its own way, so it may come later than what everyone sees.
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            all[0].see();
+            laptop.see();
+            let (x, y) = (&all[0].rooms[&room], &laptop.rooms[&room]);
+            if (x.tell, x.muted) == (y.tell, y.muted) {
+                break;
+            }
+            assert!(Instant::now() < end, "{text}: {:?} against {:?}", (x.tell, x.muted), (y.tell, y.muted));
+            pause(50);
+        }
     }
 }
 

@@ -82,7 +82,8 @@ impl Keeps {
             self.0.insert(name.to_owned(), (at, Some(both)));
             return new;
         }
-        if self.0.get(name).is_some_and(|(t, _)| *t >= at) {
+        // Two devices may note something in the same millisecond. Then what is noted decides, so that both take the same.
+        if self.0.get(name).is_some_and(|(t, v)| (t, v) >= (&at, &value)) {
             return false;
         }
         self.0.insert(name.to_owned(), (at, value));
@@ -820,6 +821,19 @@ mod tests {
         let old = ReadMark::read(&pack(&m.at)).unwrap();
         assert_eq!(old, ReadMark { at: m.at, ends: None });
         assert!(old.has(&link(9, 99, 10, 1)) && !old.has(&link(9, 99, 10, 2)));
+    }
+
+    /// Two devices that note something at the very same moment hear of it in a different order, and end up the same.
+    #[test]
+    fn two_notes_of_one_moment() {
+        let at = Moment { ms: 5, tick: 1 };
+        for (a, b) in [(Some(vec![1]), Some(vec![2])), (Some(vec![1]), None)] {
+            let (mut one, mut other) = (Keeps::default(), Keeps::default());
+            assert!(one.put("x", at, a.clone()) && other.put("x", at, b.clone()));
+            assert!(one.put("x", at, b.clone()) != other.put("x", at, a.clone()), "one of them gives way");
+            assert_eq!(one.snapshot(), other.snapshot());
+            assert!(!one.put("x", at, a) && !one.put("x", at, b), "and it stays so");
+        }
     }
 
     /// Two devices that were apart have each read something else. Whichever says so last, both count.
