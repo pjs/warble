@@ -608,7 +608,8 @@ fn general(a: &App) -> El<App> {
                 t!("The download didn’t work")
             };
             let again = btn("", t!("Try again")).disabled(a.update.checking).click(|a, _| a.check_updates());
-            let end = if why == Stop::Shut {
+            // If it doesn't work from here, the website still has it.
+            let end = if matches!(why, Stop::Shut | Stop::Other) {
                 span("row").css("gap:8px").kid(again).kid(web(t!("Download it"), LATEST))
             } else {
                 again
@@ -636,9 +637,17 @@ fn general(a: &App) -> El<App> {
             } else {
                 t!("Installs when you restart Warble.")
             },
-            btn("p", t!("Restart to update")).click(|a, _| {
-                a.send(Cmd::Restart);
-            }),
+            {
+                let now = btn("p", t!("Restart to update")).click(|a, _| {
+                    a.send(Cmd::Restart);
+                });
+                // If it doesn't work from here, the website still has it.
+                if a.update.again {
+                    span("row").css("gap:8px").kid(web(t!("Download it"), LATEST)).kid(now)
+                } else {
+                    now
+                }
+            },
         ),
         None => (
             here,

@@ -10,7 +10,7 @@
 //!
 //! All of this happens on a thread of its own, because it waits for the web.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -534,7 +534,7 @@ impl Net {
     /// Gets a file of at most this size. What is there of it already stays, also if the line is cut again, and only the
     /// rest is asked for. So it comes in the end, however often that happens.
     fn save(&self, address: &str, most: u64, to: &Path) -> Res {
-        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(to)?;
+        let mut out = open_half(to)?;
         let mut stuck = 0;
         loop {
             let had = out.metadata()?.len();
@@ -561,6 +561,7 @@ impl Net {
             // Whether it is the right one comes out later.
             return Ok(out.set_len(most).map(|()| None)?);
         }
+        out.seek(SeekFrom::Start(have))?;
         let mut ask = self.web.get(address);
         if have > 0 {
             ask = ask.header(header::RANGE, format!("bytes={have}-"));
@@ -576,6 +577,7 @@ impl Net {
                 Piece::Comes(range) => {
                     if !range.is_some_and(|r| r.starts_with(&format!("bytes {have}-"))) {
                         out.set_len(0)?;
+                        out.rewind()?;
                         have = 0;
                     }
                 }
@@ -602,6 +604,17 @@ impl Net {
         }
         Piece::Cut("something else comes first".into())
     }
+}
+
+/// Opens what there is of a download, or begins it. Not for appending: Windows lets nobody shorten a file that was opened
+/// for that. One that can't be opened would be in the way of every other try, so it goes.
+fn open_half(to: &Path) -> std::io::Result<std::fs::File> {
+    let open = || std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(to);
+    open().or_else(|e| {
+        log::info!("the download begins anew: {e}");
+        std::fs::remove_file(to)?;
+        open()
+    })
 }
 
 /// What comes from the web, one after the other.
@@ -1381,6 +1394,15 @@ mod tests {
         assert!(std::fs::read(&to).unwrap() == file);
         std::fs::write(&to, &file[..30_000]).unwrap();
         web.save(&cuts(file.clone(), 100_000, false).0, most, &to).unwrap();
+        assert!(std::fs::read(&to).unwrap() == file);
+        // One that can't be opened doesn't stop all that come after it.
+        std::fs::write(&to, &file[..30_000]).unwrap();
+        let may = std::fs::metadata(&to).unwrap().permissions();
+        let mut less = may.clone();
+        less.set_readonly(true);
+        std::fs::set_permissions(&to, less).unwrap();
+        web.save(&from, most, &to).unwrap();
+        std::fs::set_permissions(&to, may).unwrap();
         assert!(std::fs::read(&to).unwrap() == file);
         // What is longer than it should be is cut, and what it is comes out later.
         std::fs::write(&to, vec![1; 200_000]).unwrap();
