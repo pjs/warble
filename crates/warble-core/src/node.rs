@@ -285,6 +285,10 @@ pub struct Node {
     /// until then it still goes by the old one, but nothing it hears counts any more.
     pub moved_on: bool,
     pub leaves: Option<Leaves>,
+    /// It has just started, so the rooms go out without what takes long to work out. That follows right after.
+    pub brief: bool,
+    /// The chat to tell of before all others.
+    first: Option<Hash>,
     /// Asks another computer for a bot to run here.
     pub turning: Option<tokio::task::AbortHandle>,
     /// The bot that this device becomes once the person who was signed in here is out.
@@ -433,8 +437,8 @@ impl Node {
             port: if c.port == 0 { store.get("port")?.unwrap_or(0) } else { c.port },
             outside: c.outside,
         };
-        let (net, incoming) = Net::start(options).await?;
-        store.set("port", &net.port())?;
+        // It opens beside the rooms, because neither needs the other.
+        let net = tokio::spawn(Net::start(options));
         let (jobs, work) = mpsc::unbounded_channel();
         let now = clock();
         if let Some(was) = store.get::<i64>(CLOCK)?.filter(|was| *was > now) {
@@ -457,6 +461,8 @@ impl Node {
                 }
             }
         }
+        let (net, incoming) = net.await.map_err(|e| Fail::Said(e.to_string()))??;
+        store.set("port", &net.port())?;
         let kept = kept(&store)?;
         let helps = store.get("helps")?.unwrap_or_default();
         let upload = store.get("upload")?.unwrap_or(0);
@@ -515,6 +521,8 @@ impl Node {
             ladder: Ladder::default(),
             bots: crate::bots::Bots::new(c.beside),
             program_dir: c.program.clone(),
+            brief: true,
+            first: c.first,
             talks: crate::program::Talks::default(),
             hold: crate::hold::Hold::default(),
             tags,
@@ -590,6 +598,14 @@ impl Node {
         let mut clock = tokio::time::interval(Duration::from_millis(50));
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.step(|_| Ok(()));
+        // The other chats follow right after the one that shows, and so do the codes of the rooms.
+        let first = self.first.take().and_then(|c| self.chat_room(&c)).filter(|r| self.dirty.chats.contains(r));
+        let others = first.map(|r| std::mem::replace(&mut self.dirty.chats, [r].into()));
+        self.flush();
+        self.tell(Event::Loaded);
+        self.brief = false;
+        self.dirty.rooms.extend(self.places.keys());
+        self.dirty.chats.extend(others.into_iter().flatten().filter(|r| Some(*r) != first));
         self.flush();
         while self.end.is_none() {
             // Whichever is ready gets its turn, so that a flood of one kind never holds up the others.

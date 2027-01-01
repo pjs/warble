@@ -836,8 +836,9 @@ impl Store {
     /// goes on waiting, unless `all` of it may show, and so does what is dated later than `ahead`. That never holds for
     /// what this device said itself.
     pub fn show_now(&self, room: i64, me: &Hash, now: i64, ahead: i64, all: bool) -> Result<()> {
+        // The plus keeps it from going through the whole room. Hardly anything waits, in any of them.
         let mut q = self.db.prepare_cached(
-            "UPDATE op SET shows = ?2 WHERE shows > ?2 AND room = ?1
+            "UPDATE op SET shows = ?2 WHERE shows > ?2 AND +room = ?1
              AND (device = ?3 OR ms <= ?4 AND (?5 OR shows <= ms + 60000))",
         )?;
         q.execute(params![room, now, &me.0[..], ahead, all])?;
@@ -987,11 +988,17 @@ impl Store {
 
     /// The newest message of a room.
     pub fn newest(&self, room: i64, most: i64) -> Result<Moment> {
-        let mut q = self
-            .db
-            .prepare_cached("SELECT ms, tick FROM op WHERE room = ? AND ms <= ? ORDER BY ms DESC, tick DESC LIMIT 1")?;
-        let m = q.query_row([room, most], |r| Ok(Moment { ms: r.get(0)?, tick: r.get(1)? })).optional()?;
-        Ok(m.unwrap_or_default())
+        // The index has them by kind, and without it this would go through the whole room.
+        let mut kinds = self.db.prepare_cached("SELECT min(kind) FROM op WHERE room = ? AND kind > ?")?;
+        let mut q = self.db.prepare_cached(
+            "SELECT ms, tick FROM op WHERE room = ? AND kind = ? AND ms <= ? ORDER BY ms DESC, tick DESC LIMIT 1",
+        )?;
+        let (mut newest, mut last) = (Moment::default(), -1);
+        while let Some(kind) = kinds.query_row([room, last], |r| r.get::<_, Option<i64>>(0))? {
+            let m = q.query_row([room, kind, most], |r| Ok(Moment { ms: r.get(0)?, tick: r.get(1)? })).optional()?;
+            (newest, last) = (newest.max(m.unwrap_or_default()), kind);
+        }
+        Ok(newest)
     }
 
     // ---- files ----
@@ -1166,6 +1173,21 @@ mod tests {
         s.unset("plain words").unwrap();
         s.make_plain().unwrap();
         assert_eq!(finds(&s, "Köln"), 1);
+    }
+
+    #[test]
+    fn the_newest_of_every_kind() {
+        let s = Store::in_memory().unwrap();
+        let (r, other) = (s.add_room(&Hash([1; 48])).unwrap(), s.add_room(&Hash([3; 48])).unwrap());
+        assert_eq!(s.newest(r, i64::MAX).unwrap(), Moment::default());
+        let hi = What::text("hi");
+        let kept = What::Keep { name: "a".into(), value: None };
+        for (n, (ms, what)) in [(10, &hi), (30, &kept), (20, &hi), (40, &kept)].into_iter().enumerate() {
+            assert!(s.save_op(r, &item(n as u64, ms, what), ms, false, false).unwrap());
+        }
+        assert!(s.save_op(other, &item(9, 50, &hi), 50, false, false).unwrap());
+        let newest = |most| s.newest(r, most).unwrap().ms;
+        assert_eq!((newest(i64::MAX), newest(39), newest(29), newest(19), newest(9)), (40, 30, 20, 10, 0));
     }
 
     #[test]

@@ -141,7 +141,7 @@ impl log::Log for Notebook {
             }
             what = "the relay lets less through than it is given".into();
         }
-        let line = format!("{} {:5} {}: {what}\n", jiff::Timestamp::now().strftime("%F %T"), r.level(), r.target());
+        let line = format!("{} {:5} {}: {what}\n", jiff::Timestamp::now().strftime("%F %T%.3f"), r.level(), r.target());
         if let Ok(mut f) = self.file.lock()
             && let Some(f) = f.as_mut()
         {
@@ -337,6 +337,7 @@ pub fn run(args: &[String]) -> i32 {
         log::info!("an update is being installed");
         return 0;
     }
+    let ahead = warble_ui::window::Ahead::start();
     let (tries, crashed) = Tries::begin(&dir);
     os::forget_opened();
     let kept = Kept::load(&dir);
@@ -354,6 +355,7 @@ pub fn run(args: &[String]) -> i32 {
         port: 0,
         beside: false,
         program: None,
+        first: warble_crypto::Hash::from_hex(kept.last.trim_start_matches('@')),
     };
     let (core, events) = match core(&dir, config) {
         Ok(c) => c,
@@ -381,7 +383,7 @@ pub fn run(args: &[String]) -> i32 {
     let to_end = core.clone();
     #[cfg(windows)]
     os::end::watch(core.clone());
-    let done = warble_ui::window::run(crate::sheet(), about, move |wake| {
+    let done = warble_ui::window::run(crate::sheet(), about, ahead, move |wake| {
         one.listen(wake.clone());
         #[cfg(unix)]
         os::one::end_in_order(wake.clone());

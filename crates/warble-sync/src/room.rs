@@ -555,6 +555,8 @@ pub struct Room {
     far: HashMap<Hash, (i64, Since)>,
     /// Which changes were made by someone who had which other ones. That never changes, and finding out takes a while.
     knew: RefCell<HashMap<(Hash, Hash), bool>>,
+    /// The code that was worked out last, and what it stands for.
+    code: RefCell<Option<(Hash, String)>>,
     /// So many of the stored changes come from another version.
     unread: usize,
     /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
@@ -750,6 +752,7 @@ impl Room {
             set: cx.now - cx.tick,
             far: HashMap::new(),
             knew: RefCell::default(),
+            code: RefCell::default(),
             unread: 0,
             rests: false,
             out: vec![],
@@ -862,9 +865,16 @@ impl Room {
         self.group.as_ref().map_or(0, Group::count)
     }
 
-    /// The 30 digits everyone in the room sees alike.
+    /// The 30 digits everyone in the room sees alike. They take a while to work out, so they are kept until the keys
+    /// change.
     pub fn code(&self) -> Option<String> {
-        self.group.as_ref().map(|g| warble_crypto::codes::room_code(&g.authenticator()))
+        let from = self.group.as_ref()?.authenticator();
+        let id = Hash::of("warble room code from", &[&from]);
+        let mut kept = self.code.borrow_mut();
+        if kept.as_ref().is_none_or(|(of, _)| *of != id) {
+            *kept = Some((id, warble_crypto::codes::room_code(&from)));
+        }
+        kept.as_ref().map(|(_, code)| code.clone())
     }
 
     /// The key for a call in a direct message.

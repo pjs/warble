@@ -549,6 +549,7 @@ impl Node {
             port: 0,
             beside: true,
             program: folder,
+            first: None,
         };
         let (core, mut events) = Core::start(c)?;
         self.bots.beside.insert(r.device.what.id());

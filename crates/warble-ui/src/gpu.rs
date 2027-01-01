@@ -275,6 +275,15 @@ impl Gpu {
         })
     }
 
+    /// Opens a graphics card before there is a window, with everything that the first picture needs. Whether it can draw
+    /// to the window shows later.
+    pub fn ahead(instance: wgpu::Instance) -> Result<Self, String> {
+        let mut gpu = Self::open(instance, None, false)?;
+        // Nearly every window has this one, and it would be made with the first picture otherwise.
+        gpu.pipeline(wgpu::TextureFormat::Bgra8Unorm);
+        Ok(gpu)
+    }
+
     /// Whether it doesn't draw anything any more. Everything has to be opened anew then.
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)

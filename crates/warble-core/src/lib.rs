@@ -160,6 +160,8 @@ pub struct Config {
     pub beside: bool,
     /// The folder of the program behind a bot.
     pub program: Option<PathBuf>,
+    /// The room or person whose chat shows first. [`Event::Loaded`] comes as soon as that one was told.
+    pub first: Option<warble_crypto::Hash>,
 }
 
 /// Up to this many people, everyone in a call sends to everyone else.
@@ -178,6 +180,9 @@ pub struct Core {
 impl Core {
     /// Opens the database and starts. Fails if the key doesn't fit.
     pub fn start(c: Config) -> Res<(Self, mpsc::UnboundedReceiver<Event>)> {
+        // The first random number takes about 50 ms, because the library then checks where it gets them from. By the time
+        // that one is needed, that is over.
+        let _ = std::thread::Builder::new().name("random".into()).spawn(|| _ = warble_crypto::random::<1>());
         std::fs::create_dir_all(files::folder(&c.dir))?;
         let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
         if let Err(e) = store.give_back() {
