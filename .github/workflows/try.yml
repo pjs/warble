@@ -40,10 +40,37 @@ jobs:
           [[ $what =~ ^[a-z\ ]+$ && $ref =~ ^[0-9a-f]{40}$ ]]
           printf 'what=%s\nref=%s\n' "$what" "$ref" | tee -a "$GITHUB_OUTPUT"
 
+  signing:
+    name: Signatures on ${{ matrix.os }}
+    needs: plan
+    if: contains(needs.plan.outputs.what, 'signing')
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sw_vers
+          csrutil status
+          brew list openssl@3 >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl" python3 .github/try/signing.py found
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signing-${{ matrix.os }}
+          path: found
+          retention-days: 7
+
   updates:
     name: Updates on a Mac
-    needs: plan
-    if: contains(needs.plan.outputs.what, 'updates')
+    needs: [plan, signing]
+    if: always() && contains(needs.plan.outputs.what, 'updates')
     runs-on: macos-26
     timeout-minutes: 150
     env:
@@ -73,11 +100,19 @@ jobs:
         run: |
           "$OPENSSL" version
           python3 .github/try/prepare.py "$RUNNER_TEMP/keys"
+          # Once without a certificate, as Warble is now, and once with one made here that stays the same.
+          stable=$(python3 .github/try/signing.py identity stable)
           for v in 0.1.1 0.1.2; do
-            WARBLE_VERSION=$v python3 apps/desktop/pack/pack.py "$RUNNER_TEMP/builds/$v" app
-            python3 .github/release.py list "$RUNNER_TEMP/builds/$v" stable $v
-            UPDATE_KEYS=$(cat "$RUNNER_TEMP/keys/stable.pem") python3 .github/release.py sign "$RUNNER_TEMP/builds/$v" stable
+            for kind in builds signed; do
+              export TRY_IDENTITY=-
+              [ $kind = builds ] || TRY_IDENTITY=$stable
+              out=$RUNNER_TEMP/$kind/$v
+              WARBLE_VERSION=$v python3 apps/desktop/pack/pack.py "$out" app
+              python3 .github/release.py list "$out" stable $v
+              UPDATE_KEYS=$(cat "$RUNNER_TEMP/keys/stable.pem") python3 .github/release.py sign "$out" stable
+            done
           done
+          security delete-keychain warble-try-signing.keychain-db
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: only-for-tests
@@ -89,9 +124,12 @@ jobs:
         run: |
           UPDATE_KEYS=$(cat "$RUNNER_TEMP/keys/stable.pem")
           export UPDATE_KEYS
-          python3 .github/try/updates.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/found"
+          bad=0
+          python3 .github/try/updates.py "$RUNNER_TEMP/signed" "$RUNNER_TEMP/found/signed" applications keychain_and_permissions || bad=1
+          python3 .github/try/updates.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/found" || bad=1
+          exit $bad
       - if: always()
-        run: rm -rf "$RUNNER_TEMP/keys" "$RUNNER_TEMP"/found/*.dmg "$RUNNER_TEMP/found/site"
+        run: rm -rf "$RUNNER_TEMP/keys" "$RUNNER_TEMP"/found/*.dmg "$RUNNER_TEMP/found/site" "$RUNNER_TEMP/found/signed/site"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

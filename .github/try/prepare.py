@@ -55,7 +55,8 @@ def main():
     change("apps/desktop/pack/pack.py",
            ('ID = "io.github.pjs.warble"', 'ID = "io.github.pjs.warble.updatetest"'),
            ('else "Warble"\n', 'else "Warble Update Test"\n'),
-           ('else "warble"\n', 'else "warble-update-test"\n'))
+           ('else "warble"\n', 'else "warble-update-test"\n'),
+           ('"--signAppIdentity", "-"', '"--signAppIdentity", __import__("os").environ.get("TRY_IDENTITY", "-")'))
     for name in ["stable", "root"]:
         keys(name, folder)
 
