@@ -2346,13 +2346,14 @@ fn nobody_who_was_removed_stops_a_room() {
         (0..n).map(|i| SignedChange::new(&me.key, one(i))).collect()
     };
     let d = w.pcs[2].me.device;
-    // While they are still in the room, nothing holds them back.
+    // Also while they are still in the room, only a few stay of those that start from the same point.
     for part in junk(&w, 150).chunks(50) {
         let part = part.to_vec();
         w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(part))).unwrap();
     }
     w.run(5000);
-    assert!(size(&w, 1) > 150, "{} {}", size(&w, 0), size(&w, 1));
+    assert_eq!(size(&w, 0), size(&w, 1));
+    assert!(size(&w, 1) < 30, "{}", size(&w, 1));
     w.remove(0, 2);
     w.run(3000);
     assert!(w.role(0, 2).is_none());

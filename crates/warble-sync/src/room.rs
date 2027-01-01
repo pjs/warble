@@ -27,7 +27,7 @@ use warble_crypto::{Hash, media, pack, seal, unpack_open};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
-use crate::members::{Act, Did, FORMATS, HEADS, Kind, List, Members, PAST, Reach, Role, SignedChange, Since};
+use crate::members::{Act, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 
 /// This device.
@@ -1373,7 +1373,14 @@ impl Room {
         self.awake(|r| r.change(cx, act))
     }
 
-    fn change(&mut self, cx: Cx, act: Act) -> Result<Hash> {
+    fn change(&mut self, cx: Cx, mut act: Act) -> Result<Hash> {
+        // Where the chain of a device ends that someone takes off, as far as it is here.
+        if let Act::DeviceGone { card, last: last @ None } = &mut act
+            && card.what.made >= 0
+            && card.what.person == cx.me.person.id()
+        {
+            *last = Some(self.end_of(&card.what.device()));
+        }
         self.tidy(cx)?;
         if !self.members.would_count(&cx.me.device, &act, cx.now) {
             return Err(RoomError::NotAllowed("the room would not accept this change"));
@@ -1391,7 +1398,18 @@ impl Room {
             let time = self.members.stamp(cx.now.max(self.newest.ms.min(cx.now + AHEAD) + 1));
             (time, cx.store.ends_after(self.n, time, PAST)?)
         } else {
-            (self.members.stamp(cx.now), vec![])
+            // The same for all devices of an identity that is given up.
+            let ends = match &act {
+                Act::Reset { reset, .. } => {
+                    let old = self.list().members.get(&reset.old);
+                    // One of the old devices knows of the others, and a new one may not have everything yet.
+                    let knows = old.is_some_and(|m| m.devices.contains_key(&cx.me.device));
+                    let all = old.into_iter().flat_map(|m| m.devices.keys());
+                    all.filter(|d| knows || self.chains.contains_key(*d)).map(|d| self.end_of(d)).collect()
+                }
+                _ => vec![],
+            };
+            (self.members.stamp(cx.now), ends)
         };
         let c = self.members.change_at(&cx.me.key, cx.me.device, epoch, (time, cx.now), past, act);
         let id = c.id();
@@ -1425,16 +1443,23 @@ impl Room {
     }
 
     /// The last thing accepted from each device of some people, for a removal.
-    pub fn last_of(&self, people: &[Hash]) -> Vec<crate::members::Last> {
+    pub fn last_of(&self, people: &[Hash]) -> Vec<Last> {
         let of = |d: &Hash| {
             let c = self.chains.get(d)?;
-            Some(crate::members::Last { device: *d, place: c.end()?, hash: c.top? })
+            Some(Last { device: *d, place: c.end()?, hash: c.top? })
         };
         let list = self.list();
         let devices = people.iter().filter_map(|p| list.members.get(p)).flat_map(|m| m.devices.keys());
         // Someone may still have a key that they gave up for a new one.
         let moved = list.off.iter().filter(|(d, o)| o.moved && self.person_of(d).is_some_and(|p| people.contains(&p)));
         devices.chain(moved.map(|(d, _)| d)).filter_map(of).collect()
+    }
+
+    /// The last thing accepted from a device, or that there was nothing.
+    fn end_of(&self, device: &Hash) -> Last {
+        let c = self.chains.get(device).and_then(|c| Some((c.end()?, c.top?)));
+        let (place, hash) = c.unwrap_or((0, Hash::ZERO));
+        Last { device: *device, place, hash }
     }
 
     /// Whether everyone who has the room's keys belongs in it. Nothing new is sent while someone doesn't, or once the room
