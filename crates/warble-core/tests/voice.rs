@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use common::Pc;
 use warble_core::api::{Notice, Reach, Showing};
 use warble_core::media::{Frame, Kind, Sink};
-use warble_core::{Cmd, Event};
+use warble_core::{Cmd, Event, Helping};
 use warble_crypto::Hash;
 use warble_net::pretend::{set_cut, set_delay, set_far};
 
@@ -394,6 +394,24 @@ fn a_host_with_a_poor_line() {
     std::thread::sleep(Duration::from_secs(1));
     let heard = speak(&all[x], Kind::Voice, &[&ears[first], &ears[y]]);
     assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
+}
+
+/// Whoever passes everything on gives others only a little of their upload, so someone else takes over. When nobody gives
+/// more, the voices still get through.
+#[test]
+fn a_host_with_a_limit() {
+    let (all, _) = three_with_streams(Pc::person_in_crowd);
+    let first = host(&all, "one of them hosts", &|_| true);
+    let limit = |i: usize| all[i].send(Cmd::Helps(Helping { forward: true, most: 100 }));
+    limit(first);
+    let next = host(&all, "someone else hosts", &|h| h != first);
+    (0..3).filter(|i| *i != first).for_each(limit);
+    std::thread::sleep(Duration::from_secs(8));
+    let last = host(&all, "one of them still hosts", &|_| true);
+    let [x, y] = [1, 2].map(|n| (last + n) % 3);
+    let ears = all.each_ref().map(ear);
+    let heard = speak(&all[x], Kind::Voice, &[&ears[last], &ears[y]]);
+    assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100, first {first}, then {next}, then {last}");
 }
 
 /// Someone calls without ever having written, so the chat between the two begins with the call.

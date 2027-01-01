@@ -21,7 +21,7 @@ use warble_crypto::media::{Base, Receiver, Sender};
 use warble_crypto::{Hash, pack, unpack};
 use warble_net::{Link, Net};
 
-use crate::spread::{Copy, Own, Passing, Seat, Spread, next_hands};
+use crate::spread::{Copy, Own, Passing, Seat, Spread, Voices, left, next_hands};
 
 /// What a sound is.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -482,8 +482,11 @@ struct State {
     /// The streams that this device passes on when their pictures say so, and who watches each of them.
     passes: HashMap<Tag, HashSet<Hash>>,
     lanes: HashMap<(Tag, Hash), Arc<Lane>>,
-    /// The most that may go to that, in kbps.
+    /// The most that may go to everything this device passes on for others, in kbps.
     most: Option<u32>,
+    /// What the voices among that take, and what goes over the relay that this device runs.
+    voices: Option<Voices>,
+    relayed: u32,
     passing: Option<Passing>,
     /// When each level of a sound or stream last came by, for passing on the one that fits.
     came: HashMap<(Tag, Tag, u8), [Option<Instant>; LEVELS]>,
@@ -497,6 +500,12 @@ struct State {
 }
 
 impl State {
+    /// How much of the limit is left for the streams of others.
+    fn left(&mut self, now: Instant) -> Option<u32> {
+        let voices = self.voices.as_mut().map_or(0, |v| v.kbps(now));
+        self.most.map(|m| left(m, voices, self.relayed))
+    }
+
     /// Whether something that is said to come from this device in the call can do so when `from` hands it over: that is the
     /// device itself, or whoever passes things on between the two.
     fn is_from(&self, from: &Hash, by: &Tag) -> bool {
@@ -676,6 +685,17 @@ impl Hub {
         s.passing.get_or_insert_with(|| Passing::new(known, Instant::now()));
         s.lanes.retain(|(by, d), _| passes.get(by).is_some_and(|w| w.contains(d)));
         (s.passes, s.most) = (passes, most);
+    }
+
+    /// How much goes over the relay that this device runs for others, in kbps.
+    pub fn set_relayed(&self, kbps: u32) {
+        self.state().relayed = kbps;
+    }
+
+    /// How much this device passes on for others, in kbps: voices, and streams.
+    pub fn passed(&self) -> [u32; 2] {
+        let (mut s, now) = (self.state(), Instant::now());
+        [s.voices.as_mut().map_or(0, |v| v.kbps(now)), s.passing.as_mut().map_or(0, |p| p.load(now))]
     }
 
     pub fn set_fans(&self, fans: Vec<Fan>) {
@@ -958,7 +978,12 @@ impl Hub {
                 let next = net.links().into_iter().find(|l| tag(&l.device()) == to && l.device() != from);
                 if let Some(l) = next.filter(|l| how == PASS_ON || may_carry(l, Kind::Sound)) {
                     let b = b.slice(9..);
-                    if b.first() == Some(&FOR_YOU) { l.sound(b) } else { l.packet(b) }
+                    if b.first() == Some(&FOR_YOU) {
+                        self.count(b.len());
+                        l.sound(b);
+                    } else {
+                        l.packet(b);
+                    }
                 }
             }
             Some(&FAN_OUT) if b.len() > 12 => {
@@ -971,6 +996,7 @@ impl Hub {
                 }
                 let p: Bytes = [&[FOR_YOU][..], rest].concat().into();
                 for l in to.iter().filter_map(|d| net.link(d)).filter(|l| may_carry(l, k)) {
+                    self.count(p.len());
                     l.sound(p.clone());
                 }
             }
@@ -1033,20 +1059,27 @@ impl Hub {
                     return;
                 }
                 let mut s = self.state();
-                let State { passes, passing: Some(passing), most, .. } = &mut *s else { return };
+                let most = s.left(Instant::now());
+                let State { passes, passing: Some(passing), .. } = &mut *s else { return };
                 let Some(all) = passes.get(&by).filter(|all| tag(&from) == by || all.contains(&from)) else { return };
                 let (now, mut had) = (Instant::now(), HashSet::new());
                 for (t, on) in next_hands(&on) {
                     let Some(d) = all.iter().find(|d| tag(d) == t && **d != from && had.insert(**d)) else { continue };
                     let Some(l) = net.link(d).filter(|l| may_carry(l, Kind::Sound)) else { continue };
                     let p = spread_packet(&by, on, sealed);
-                    if passing.takes_sound((by, *d), p.len(), *most, now) {
+                    if passing.takes_sound((by, *d), p.len(), most, now) {
                         l.sound(p);
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// A voice goes on to someone else.
+    fn count(&self, bytes: usize) {
+        let now = Instant::now();
+        self.state().voices.get_or_insert_with(|| Voices::new(now)).add(bytes, now);
     }
 
     fn open(&self, sealed: &[u8]) -> Option<(Hash, Vec<u8>)> {
@@ -1152,7 +1185,7 @@ impl Hub {
         }
         let mut s = self.state();
         let s = &mut *s;
-        let none = HashSet::new();
+        let (none, most) = (HashSet::new(), s.left(Instant::now()));
         let all = s.passes.get(&a.by).unwrap_or(&none);
         let (Some(rt), Some(passing)) = (&s.rt, &mut s.passing) else { return };
         // It comes from whoever shares it, or from someone else who watches.
@@ -1176,7 +1209,7 @@ impl Hub {
                 continue;
             };
             let lane = s.lanes.entry((a.by, *d)).or_default();
-            if !passing.takes((a.by, *d), (a.rate, b.len()), own, s.most, now) {
+            if !passing.takes((a.by, *d), (a.rate, b.len()), own, most, now) {
                 lane.going().lost = true;
                 if passing.may_tell((a.by, t), now) {
                     news.push((a.by, t, How::Full as u8));
