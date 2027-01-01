@@ -123,6 +123,8 @@ class Test:
         assert code == 0, out
         at = next(e["mount-point"] for e in plistlib.loads(out[out.index("<?xml"):].encode())["system-entities"] if "mount-point" in e)
         sh("sudo", "mkdir", "-p", folder)
+        # What is there goes first, or the two would be mixed.
+        sh("sudo", "rm", "-rf", folder / f"{TITLE}.app")
         assert (r := sh("sudo", "ditto", Path(at, f"{TITLE}.app"), folder / f"{TITLE}.app"))[0] == 0, r
         sh("sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", folder / f"{TITLE}.app")
         sh("hdiutil", "detach", "-force", at)
