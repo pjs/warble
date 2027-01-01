@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
 
 use crate::css::Sheet;
@@ -145,6 +146,7 @@ pub struct Ui<S> {
     want_then: Vec<Ask>,
     /// See [`Ui::has_finished`].
     finished: bool,
+    places: u64,
 }
 
 impl<S> Ui<S> {
@@ -197,6 +199,7 @@ impl<S> Ui<S> {
             want_select: None,
             want_then: Vec::new(),
             finished: false,
+            places: 0,
         }
     }
 
@@ -757,6 +760,19 @@ impl<S> Ui<S> {
                 p.rect = p.home.shift(o.x - scroll.0, o.y - scroll.1);
             }
         }
+        let mut all = std::hash::DefaultHasher::new();
+        for n in &self.tree.nodes {
+            // The lines of a text field move inside it.
+            let field = matches!(n.body, Body::Field(_)).then(|| self.tree.keep.get(&n.id)?.edit.as_ref());
+            let scroll = field.flatten().map_or(0.0, |e| e.scroll);
+            [n.rect.x, n.rect.y, n.rect.w, n.rect.h, scroll].map(f32::to_bits).hash(&mut all);
+        }
+        self.places = all.finish();
+    }
+
+    /// Another number whenever something has moved.
+    pub fn places(&self) -> u64 {
+        self.places
     }
 
     /// Every node, parents before their children.

@@ -3259,3 +3259,109 @@ fn a_bots_code_is_a_secret() {
         assert_eq!((secret, open), (hides, !hides), "{name}");
     }
 }
+
+/// What is being written stays in its chat, and so does the way back through it.
+#[test]
+fn each_chat_has_its_own_message_box() {
+    use warble_ui::{Event, Key, Mods, Press};
+    let undo = || {
+        let mods = Mods { ctrl: !cfg!(target_os = "macos"), meta: cfg!(target_os = "macos"), ..Mods::default() };
+        Press { key: Key::Char("z".into()), plain: Some('z'), mods, repeat: false, text: None }
+    };
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (here, there) = (s.app.cur.clone(), s.app.dms[0].clone());
+    let drafts = |s: &super::Screen| [&here, &there].map(|id| s.app.chat(id).map_or("", |c| &c.draft).to_owned());
+    s.app.chat_mut(&here).draft.clear();
+    s.show();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, Event::Text("for the room".into()));
+    s.show();
+    s.app.go(&there);
+    s.show();
+    assert!(s.click("[id=composer]"));
+    s.key(undo());
+    assert_eq!(drafts(&s), ["for the room", ""], "there is nothing to take back here");
+    s.stage.event(&mut s.app, Event::Text("for one".into()));
+    s.show();
+    s.key(undo());
+    assert_eq!(drafts(&s), ["for the room", ""]);
+    s.stage.event(&mut s.app, Event::Text("for one".into()));
+    s.show();
+    s.app.go(&here);
+    s.show();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, Event::Text("!".into()));
+    s.show();
+    assert_eq!(drafts(&s), ["for the room!", "for one"]);
+}
+
+/// Someone looks something up in another chat while they change a message.
+#[test]
+fn a_change_waits_while_another_chat_is_open() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (here, there) = (s.app.cur.clone(), s.app.dms[0].clone());
+    s.app.chat_mut(&here).msgs.push(super::say("mine", super::ME, super::at(0, 23, 0), "see you at nine"));
+    s.app.edit_message(&mut warble_ui::Cx::default(), &here, &"mine".into());
+    s.show();
+    assert!(s.click("[id=edit]"));
+    s.stage.event(&mut s.app, warble_ui::Event::Text(", or ten".into()));
+    s.show();
+    let edit = |s: &super::Screen| s.app.chat(&here).and_then(|c| c.edit.clone());
+    let was = edit(&s);
+    assert!(was.as_ref().is_some_and(|(_, t)| t.contains(", or ten")), "{was:?}");
+    s.app.go(&there);
+    s.show();
+    assert!(s.stage.find("[id=edit]").is_none());
+    s.app.go(&here);
+    s.show();
+    assert!(s.stage.find("[id=edit]").is_some());
+    assert_eq!(edit(&s), was);
+}
+
+/// The backup doesn't hold the recovery code, and one that nobody has written down can't open anything.
+#[test]
+fn a_backup_asks_for_the_code_first() {
+    use crate::dialog::Dlg;
+    let mut s = screen("srecovery", SIZE, false).unwrap();
+    let open = || Some(Dlg::Export { history: false, pass: None, see: false });
+    (s.app.code_here, s.app.code_saved, s.app.dlg) = (true, false, open());
+    s.show();
+    assert!(s.stage.find("Save file").is_none());
+    assert!(s.click("Save recovery code"));
+    assert!(!matches!(s.app.dlg, None | Some(Dlg::Export { .. })), "it shows the code or asks for the password first");
+    (s.app.code_saved, s.app.dlg) = (true, open());
+    s.show();
+    assert!(s.stage.find("Save recovery code").is_none() && s.stage.find("Save file").is_some());
+}
+
+/// A magnifier or voice control hears where things are after they were scrolled, and then is left in peace.
+#[test]
+fn what_was_scrolled_is_told_again() {
+    let mut s = screen("slook", (1200.0, 500.0), false).unwrap();
+    let mut places = warble_ui::a11y::Places::default();
+    let row = |s: &super::Screen| {
+        let all = s.stage.ui.told("Warble", 1.0).nodes;
+        all.iter().find(|(_, n)| n.label() == Some("Connection")).and_then(|(_, n)| n.bounds()).unwrap()
+    };
+    places.told(s.stage.ui.places());
+    let mut told = row(&s);
+    places.drawn(s.stage.ui.places(), 0.0);
+    assert_eq!(places.due(), f64::INFINITY, "nothing has moved");
+    assert!(s.stage.point(&mut s.app, "Devices"));
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 5000.0), true));
+    // Like the window does it, with a picture every 16 ms and no new description.
+    let mut times = 0;
+    for i in 0..120 {
+        let now = 100.0 + f64::from(i) * 0.016;
+        s.stage.ui.frame(now);
+        places.drawn(s.stage.ui.places(), now);
+        if places.due() <= now {
+            places.told(s.stage.ui.places());
+            (told, times) = (row(&s), times + 1);
+        }
+    }
+    assert!(told.height() > 20.0, "{told:?}");
+    assert_eq!(told, row(&s));
+    assert_eq!(places.due(), f64::INFINITY);
+    assert!((1..6).contains(&times), "{times} times");
+}

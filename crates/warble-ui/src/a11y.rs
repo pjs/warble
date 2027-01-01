@@ -122,6 +122,33 @@ impl Heard {
     }
 }
 
+/// Scrolling moves what is on the screen without describing it again, and a magnifier or voice control still has to find
+/// it. This says when to tell them, now and then on the way and once at the end.
+#[derive(Default)]
+pub struct Places {
+    told: u64,
+    at: Option<f64>,
+}
+
+impl Places {
+    /// The screen was told with everything in these places.
+    pub fn told(&mut self, places: u64) {
+        *self = Self { told: places, at: None };
+    }
+
+    /// The screen was drawn with everything in these places.
+    pub fn drawn(&mut self, places: u64, now: f64) {
+        if places != self.told && self.at.is_none() {
+            self.at = Some(now + 0.2);
+        }
+    }
+
+    /// When to tell the screen again, if anything has moved.
+    pub fn due(&self) -> f64 {
+        self.at.unwrap_or(f64::INFINITY)
+    }
+}
+
 /// Words that belong together, such as those of a line with a bold one in the middle.
 #[derive(Default)]
 struct Said {

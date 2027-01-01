@@ -380,6 +380,8 @@ struct Pane<P> {
     composes: bool,
     /// The window's list of what is on it is behind.
     untold: bool,
+    /// Where everything was when it was last told.
+    places: crate::a11y::Places,
     /// When it has come to rest after it was moved or resized.
     rests: Option<f64>,
     /// The display scale has changed since.
@@ -404,6 +406,14 @@ impl<P> Pane<P> {
     /// Whether what moves in it is worth drawing.
     fn in_sight(&self) -> bool {
         self.spec.visible && !self.covered && !self.flat
+    }
+
+    /// Tells screen readers, magnifiers and the like what is in it and where, if there are any.
+    fn tell(&mut self, scale: f64) {
+        self.untold = false;
+        self.places.told(self.ui.places());
+        let (ui, title) = (&self.ui, &self.spec.title);
+        self.reader.update_if_active(|| ui.told(title, scale));
     }
 
     /// What nobody can see is drawn when it is back in sight. The first picture is an exception, because a window only
@@ -1725,6 +1735,7 @@ impl<P: Program> Runner<P> {
             nudge: false,
             composes: false,
             untold: true,
+            places: crate::a11y::Places::default(),
             rests: None,
             rescaled: false,
             shrunk: None,
@@ -1995,6 +2006,15 @@ impl<P: Program> Runner<P> {
         next
     }
 
+    /// Tells screen readers and magnifiers where everything is after it was scrolled. Returns when to look again.
+    fn tell_places(&mut self, now: f64) -> f64 {
+        let zoom = f64::from(self.program.zoom());
+        for p in self.panes.values_mut().filter(|p| p.places.due() <= now) {
+            p.tell(p.window.scale_factor() * zoom);
+        }
+        self.panes.values().map(|p| p.places.due()).fold(f64::INFINITY, f64::min)
+    }
+
     /// Something changed, so every window looks again at what it should show.
     fn refresh(&mut self) {
         for p in self.panes.values_mut() {
@@ -2167,9 +2187,9 @@ impl<P: Program> Runner<P> {
             }
         }
         if p.untold {
-            p.untold = false;
-            let (ui, title) = (&p.ui, &p.spec.title);
-            p.reader.update_if_active(|| ui.told(title, f64::from(scale)));
+            p.tell(f64::from(scale));
+        } else {
+            p.places.drawn(p.ui.places(), now);
         }
         let caret = p.ui.caret();
         if caret.is_some() != p.typing {
@@ -2621,8 +2641,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 match e.window_event {
                     accesskit_winit::WindowEvent::InitialTreeRequested => {
                         let scale = p.window.scale_factor() * f64::from(zoom);
-                        let (ui, title) = (&p.ui, &p.spec.title);
-                        p.reader.update_if_active(|| ui.told(title, scale));
+                        p.tell(scale);
                     }
                     accesskit_winit::WindowEvent::ActionRequested(r) => {
                         p.ui.asked(&r, &mut self.program, now);
@@ -2908,7 +2927,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             p.ui.asks.append(&mut c.asks);
             self.asks(&name);
         }
-        let rests = self.settle(now);
+        let rests = self.settle(now).min(self.tell_places(now));
         #[cfg(windows)]
         if now >= self.peeked + 1.0 && self.panes.values().any(|p| p.in_sight() && (p.ui.still || p.ui.goes_on())) {
             self.peeked = now;
