@@ -219,6 +219,14 @@ fn later(a: &Hash, a_ago: i64, b: &Hash, b_ago: i64) -> bool {
     if a_ago.saturating_sub(b_ago).saturating_abs() < SAME { a > b } else { a_ago < b_ago }
 }
 
+/// Whether a `Decline` that came in should make this device leave voice. Only in a one-to-one chat (`direct`),
+/// for this device's own call (`my_call`), before the two had met (`!met`): that is the caller hanging up when
+/// the other turns a ringing call down. In a room with sides this is always false, so a member declining can
+/// never push anyone else out.
+fn decline_makes_me_leave(direct: bool, my_call: bool, met: bool) -> bool {
+    direct && my_call && !met
+}
+
 impl Node {
     // ---- coming and going ----
 
@@ -597,22 +605,49 @@ impl Node {
         if name.is_empty() || side.is_empty() {
             return;
         }
+        let me = self.me.id;
         self.signal(room, &Signal::RenameSide { side: side.clone(), name: name.clone() }, true);
-        let _ = self.on_renamed(room, &side, &name);
+        let _ = self.on_renamed(room, &me, &side, &name, true);
     }
 
-    pub fn on_renamed(&mut self, room: &Hash, side: &str, name: &str) -> Res {
+    /// Whether this person is themselves in a given side of the call in a room, going by the voice others can see.
+    fn in_side(&self, room: &Hash, who: &Hash, side: &str) -> bool {
+        let side = clean(side, 32);
+        self.voices(room).iter().any(|(d, v)| {
+            self.known.get(d).map(|k| k.person).as_ref() == Some(who) && clean(&v.side, 32) == side
+        })
+    }
+
+    pub fn on_renamed(&mut self, room: &Hash, by: &Hash, side: &str, name: &str, by_me: bool) -> Res {
         let name = clean(name, 32);
-        let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == *room && !name.is_empty()) else { return Ok(()) };
+        if name.is_empty() {
+            return Ok(());
+        }
+        // Only someone in the side being renamed may rename it; an admin may rename any side, as they already move
+        // people between sides. A rename from anyone else is left alone, so a member can't draw others together by
+        // renaming a side they have no part in. The new name counts as well: once the sender has applied their own
+        // rename they show up under it, and that is how two people renaming the same side at once still settle together.
+        if !by_me && !self.runs(room, by) && !self.in_side(room, by, side) && !self.in_side(room, by, &name) {
+            return Ok(());
+        }
+        let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == *room) else { return Ok(()) };
         // Two may have given it different names at the same moment. Everyone takes the one that comes first in the alphabet
-        // then, whichever they heard of first.
+        // then, whichever they heard of first, so every device settles on the same name even when the new one is a side
+        // that others are already in.
         let just = m.renamed.as_ref().is_some_and(|(was, at)| was == side && at.elapsed() < MOMENT);
         if m.side == side {
             m.renamed = Some((side.to_owned(), Instant::now()));
         } else if !just || name >= m.side {
             return Ok(());
         }
-        m.side = name;
+        if m.side == name {
+            return Ok(());
+        }
+        m.side = name.clone();
+        // Whoever's side someone else renamed is told, so no one is ever moved into another side without noticing.
+        if !by_me {
+            self.tell(Event::Moved { by: *by, side: name });
+        }
         self.voice_news(room);
         Ok(())
     }
@@ -681,10 +716,18 @@ impl Node {
     }
 
     pub fn on_declined(&mut self, room: &Hash, call: &Hash) -> Res {
+        // A decline is only how the one person you are calling turns a one-to-one call down. In a room with
+        // sides, a member turning a call down or not answering must never make anyone else leave; moving or
+        // removing people there is for an admin alone. So in a room a decline does nothing at all.
+        if !self.places.get(room).is_some_and(crate::node::Place::is_direct) {
+            return Ok(());
+        }
         self.calls.refused.insert(*call);
         self.stop_ringing(room);
-        if self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call) {
-            if self.calls.mine.as_ref().is_some_and(|m| !m.met) {
+        let my_call = self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call);
+        let met = self.calls.mine.as_ref().is_some_and(|m| m.met);
+        if my_call {
+            if decline_makes_me_leave(true, my_call, met) {
                 self.leave_voice();
             }
         } else {
@@ -1757,6 +1800,21 @@ mod tests {
         u.look([].into_iter(), no, at(161));
         u.look([b].into_iter(), no, at(162));
         assert!(u.shown(|_| true, no, at(163)).is_empty());
+    }
+
+    #[test]
+    fn a_decline_only_ends_a_one_to_one_call() {
+        // The caller leaves when the one person they rang turns it down before they have met.
+        assert!(decline_makes_me_leave(true, true, false));
+        // Not once they are already in the call together, and not for a call that isn't this device's.
+        assert!(!decline_makes_me_leave(true, true, true));
+        assert!(!decline_makes_me_leave(true, false, false));
+        // In a room with sides a decline never removes anyone, whatever else is true.
+        for my_call in [false, true] {
+            for met in [false, true] {
+                assert!(!decline_makes_me_leave(false, my_call, met), "a room decline must not remove anyone");
+            }
+        }
     }
 
     #[test]

@@ -424,6 +424,44 @@ fn a_title_in_a_big_room() {
     a_title_without_a_link(14);
 }
 
+/// A member who is in neither side can't rename one, so they can't draw people together by renaming a side they
+/// have no part in. When someone who is in the side renames it, everyone in it moves together and is told.
+#[test]
+fn only_someone_in_a_side_may_rename_it() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let mut carol = Pc::person("Carol");
+    let room = alice.make_room("Lounge");
+    let link = alice.invite(room, false);
+    bob.join(&link);
+    carol.join(&link);
+    let (a, b, c) = (alice.id(), bob.id(), carol.id());
+    // Alice and Bob share one side; Carol stays in the main room.
+    alice.send(Cmd::Voice { room, side: "Private".into() });
+    bob.send(Cmd::Voice { room, side: "Private".into() });
+    carol.send(Cmd::Voice { room, side: String::new() });
+    for p in [&mut alice, &mut bob, &mut carol] {
+        in_voice(p, room, "Private", &[a, b]);
+        in_voice(p, room, "", &[c]);
+    }
+
+    // Carol, in neither side, tries to rename Alice and Bob's side. It is ignored everywhere.
+    carol.send(Cmd::RenameSide { room, side: "Private".into(), name: "Studio".into() });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!alice.rest.iter().any(|e| matches!(e, Event::Moved { .. })), "an outsider's rename must not move anyone");
+    for p in [&mut alice, &mut bob, &mut carol] {
+        in_voice(p, room, "Private", &[a, b]);
+    }
+
+    // Bob, who is in the side, renames it. Alice moves with him and is told who did it.
+    bob.send(Cmd::RenameSide { room, side: "Private".into(), name: "Studio".into() });
+    alice.hear("she learns the side was renamed", |e| matches!(e, Event::Moved { by, side } if *by == b && side == "Studio").then_some(()));
+    for p in [&mut alice, &mut bob, &mut carol] {
+        in_voice(p, room, "Studio", &[a, b]);
+    }
+}
+
 /// One member sends everything to everyone, and it is still only heard by those who are meant to.
 #[test]
 fn a_crowd() {

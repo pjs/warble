@@ -764,7 +764,7 @@ impl Node {
             }
             Signal::Commands { about, list } if signed => self.on_commands(&who, about, list),
             Signal::Move { who: whom, side } if signed => self.on_moved(room, &who, &whom, side),
-            Signal::RenameSide { side, name } if signed => self.on_renamed(room, &side, &name),
+            Signal::RenameSide { side, name } if signed => self.on_renamed(room, &who, &side, &name, false),
             Signal::Decline { call } if signed => self.on_declined(room, &call),
             Signal::Typing { bot, command, param, text } => {
                 self.on_typing(room, &from, &bot, command, param, text);
