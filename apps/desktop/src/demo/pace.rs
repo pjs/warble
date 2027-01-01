@@ -2,7 +2,8 @@
 // Copyright (C) The Warble Contributors
 
 //! Measures how long the app takes to answer a click, a key or the wheel, with far more in it than most people have.
-//! It counts the work of the processor up to the finished list of shapes. What the graphics card does comes on top.
+//! It counts the work of the processor up to the finished list of shapes. What the graphics card takes to draw them is
+//! measured by itself at the end.
 
 use std::time::Instant;
 
@@ -179,6 +180,20 @@ impl Bench {
         );
     }
 
+    /// What the graphics card takes to draw the picture that is there now, with the way back to the memory, which a window
+    /// doesn't need.
+    fn card(&mut self, gpu: &mut warble_ui::Gpu, scale: f32) {
+        let mut all = vec![];
+        for _ in 0..30 {
+            let t = Instant::now();
+            self.ui.picture(gpu, scale, warble_ui::Color::BLACK);
+            all.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        all.sort_by(f64::total_cmp);
+        let (w, h) = ((1440.0 * scale) as u32, (900.0 * scale) as u32);
+        println!("draw {w} x {h:<23}{:7.1} ms, at most {:6.1}", all[15], all[29]);
+    }
+
     fn point(&mut self, what: &str) {
         assert!(self.ui.point(&mut self.app, what), "{what} isn't there");
     }
@@ -278,5 +293,13 @@ pub fn run(only: &str) {
             b.ui.ui.stale = true;
         });
         b.time("close it", |_, _| {}, |b, _| b.event(press(Key::Escape)));
+    }
+    if on("draw") {
+        home(&mut b, 0);
+        b.rest();
+        match warble_ui::stage::gpu() {
+            Ok(mut gpu) => [1.0, 2.0].into_iter().for_each(|k| b.card(&mut gpu, k)),
+            Err(e) => println!("no graphics card: {e}"),
+        }
     }
 }
