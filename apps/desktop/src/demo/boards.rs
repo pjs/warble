@@ -117,6 +117,7 @@ pub const ALL: &[&str] = &[
     "join",
     "joinas",
     "joinlate",
+    "joinbig",
     "waitadm",
     "waitmem",
     "waitlong",
@@ -699,17 +700,19 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.link_wrong = Some("This invite ran out on December 4. Ask Bob for a new one.".into());
             show(a, d);
         }
-        "joinas" | "joinlate" | "turnedoff" => {
+        "joinas" | "joinlate" | "joinbig" | "turnedoff" => {
             let door = Door { link: INVITE.into(), room: "Thursday squad".into(), by: "Bob".into(), ..Door::default() };
-            let step = ["joinas", "joinlate", "turnedoff"].iter().position(|n| *n == name).unwrap_or_default() as u8;
-            a.waiting = (name == "joinlate").then(|| Waiting {
+            let looks = ["joinlate", "joinbig"].contains(&name);
+            let step = if name == "turnedoff" { 2 } else { u8::from(looks) };
+            a.waiting = looks.then(|| Waiting {
                 room: "Thursday squad".into(),
                 art: Art::Letter,
                 names: Vec::new(),
                 admin: false,
                 since: None,
                 strange: false,
-                late: 0.0,
+                late: if name == "joinbig" { f64::INFINITY } else { 0.0 },
+                got: (name == "joinbig").then_some(40),
             });
             show(a, Dlg::JoinAs { door, name: "Carol".into(), face: a.my_face.clone(), step });
         }
@@ -723,6 +726,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 since: (name == "waitlong").then_some(a.clock - 90_000_000),
                 strange: false,
                 late: f64::INFINITY,
+                got: None,
             });
             a.ask_waiting(c);
         }

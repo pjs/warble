@@ -590,7 +590,13 @@ impl Live {
                     since: None,
                     strange: false,
                     late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
+                    got: None,
                 });
+            }
+            Joining::Getting(percent) => {
+                if let Some(w) = &mut a.waiting {
+                    (w.got, w.late, w.strange) = (Some(percent), f64::INFINITY, false);
+                }
             }
             Joining::Strange => {
                 if let Some(w) = &mut a.waiting {
@@ -606,6 +612,7 @@ impl Live {
                     since: Some(since),
                     strange: false,
                     late: f64::INFINITY,
+                    got: None,
                 });
                 if here {
                     a.wishes.push(act(App::ask_waiting));

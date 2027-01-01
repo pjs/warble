@@ -609,7 +609,7 @@ impl Node {
             let Ok(Some(s)) = self.store.file(&id) else { continue };
             let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
             let task = tokio::spawn(async move {
-                let j = jobs.clone();
+                let (j, by) = (jobs.clone(), tokio::task::id());
                 let r = fetch(&dir, &l, &s.file, move |got| {
                     j.run(move |n| {
                         if let Some(c) = n.files.coming.get_mut(&id) {
@@ -620,7 +620,7 @@ impl Node {
                 });
                 let r = r.await;
                 jobs.run(move |n| {
-                    if let Err(e) = n.file_came(&id, &d, r) {
+                    if let Err(e) = n.file_came(&id, &d, by, r) {
                         tracing::warn!("a file couldn't be noted: {e}");
                     }
                 });
@@ -645,7 +645,11 @@ impl Node {
         }
     }
 
-    fn file_came(&mut self, id: &FileId, d: &Hash, r: Res<Came>) -> Res {
+    fn file_came(&mut self, id: &FileId, d: &Hash, by: tokio::task::Id, r: Res<Came>) -> Res {
+        // It was stopped while this was on its way. Then it says nothing about whether they have the file.
+        if self.files.coming.get(id).is_none_or(|c| c.task.id() != by) && !matches!(r, Ok(Came::All)) {
+            return Ok(());
+        }
         self.files.coming.remove(id);
         let want = self.files.wants.get(id).cloned();
         match r {

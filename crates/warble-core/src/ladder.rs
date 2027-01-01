@@ -133,6 +133,13 @@ impl Node {
         }
     }
 
+    /// Whoever has a link to someone else is there, so this device goes on trying to reach them.
+    pub fn say_who_is_about(&self) {
+        let is_with_others =
+            |d: &&Hash| self.net.link(d).is_none() && self.places.values().any(|p| p.room.between(d).next().is_some());
+        self.net.set_about(self.known.keys().filter(is_with_others).copied().collect());
+    }
+
     /// Tries the places where devices were last time.
     pub fn old_places(&self) {
         for d in self.known.keys() {
