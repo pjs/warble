@@ -154,7 +154,7 @@ impl Node {
                 self.act(&room, Act::LetIn { who, yes })?;
             }
             Cmd::Remove { room, who, since } => {
-                let last = self.places.get(&room).map(|p| p.room.last_of(&who)).unwrap_or_default();
+                let last = self.places.get(&room).map(|p| p.room.last_of(&self.me, &who)).unwrap_or_default();
                 self.act(&room, Act::Remove { who, last, since })?;
                 if let Some(p) = self.places.get_mut(&room) {
                     p.flooder = None;

@@ -1480,7 +1480,7 @@ impl Room {
     }
 
     /// The last thing accepted from each device of some people, for a removal.
-    pub fn last_of(&self, people: &[Hash]) -> Vec<Last> {
+    pub fn last_of(&self, me: &Me, people: &[Hash]) -> Vec<Last> {
         let of = |d: &Hash| {
             let c = self.chains.get(d)?;
             Some(Last { device: *d, place: c.end()?, hash: c.top? })
@@ -1489,7 +1489,13 @@ impl Room {
         let devices = people.iter().filter_map(|p| list.members.get(p)).flat_map(|m| m.devices.keys());
         // Someone may still have a key that they gave up for a new one.
         let moved = list.off.iter().filter(|(d, o)| o.moved && self.person_of(d).is_some_and(|p| people.contains(&p)));
-        devices.chain(moved.map(|(d, _)| d)).filter_map(of).collect()
+        // Nothing may ever have been said with it. Only who was there all the time can tell, others may not have got it.
+        let came = self.sees(me.device).map(|s| s.ms.max(me.card.what.made));
+        let unused = |d: &Hash| {
+            let there = came.is_some_and(|ms| list.last.get(d).is_some_and(|(_, at)| ms <= *at));
+            (there && !self.chains.contains_key(d)).then_some(Last { device: *d, place: 0, hash: Hash::ZERO })
+        };
+        devices.filter_map(of).chain(moved.filter_map(|(d, _)| of(d).or_else(|| unused(d)))).collect()
     }
 
     /// The last thing accepted from a device, or that there was nothing.

@@ -375,7 +375,7 @@ impl World {
 
     fn remove(&mut self, by: usize, who: usize) {
         let who = vec![self.id(who)];
-        let last = self.pcs[by].room.as_ref().unwrap().last_of(&who);
+        let last = self.pcs[by].room.as_ref().unwrap().last_of(&self.pcs[by].me, &who);
         self.act(by, Act::Remove { who, last, since: None });
     }
 
@@ -944,7 +944,13 @@ fn a_second_device_and_its_removal() {
     w.run(500);
     let gone = DeviceGone::of(&w.pcs[1].me.card.what, w.now);
     let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Gone, gone);
-    let last = w.pcs[2].room.as_ref().unwrap().last_of(&[w.id(1)]).into_iter().find(|l| l.device == w.pcs[1].me.device);
+    let last = w.pcs[2]
+        .room
+        .as_ref()
+        .unwrap()
+        .last_of(&w.pcs[2].me, &[w.id(1)])
+        .into_iter()
+        .find(|l| l.device == w.pcs[1].me.device);
     w.act(2, Act::DeviceGone { card, last });
     w.run(15_000);
     w.say(0, "bye PC");
@@ -1637,7 +1643,7 @@ fn a_removal_clears_what_is_dated_ahead() {
     w.run(2000);
     assert_eq!(w.texts(1).len(), 3);
     let who = vec![w.id(2)];
-    let last = w.pcs[0].room.as_ref().unwrap().last_of(&who);
+    let last = w.pcs[0].room.as_ref().unwrap().last_of(&w.pcs[0].me, &who);
     w.act(0, Act::Remove { who, last, since: Some(since) });
     w.run(2000);
     w.agree_on(&[0, 1], &["hello"]);
@@ -2029,7 +2035,7 @@ fn whoever_comes_back_after_a_flood_is_heard() {
     w.run(1000);
     assert!(w.texts(0).len() < 40, "{} of them show already", w.texts(0).len());
     let who = vec![w.id(1)];
-    let last = w.pcs[0].room.as_ref().unwrap().last_of(&who);
+    let last = w.pcs[0].room.as_ref().unwrap().last_of(&w.pcs[0].me, &who);
     w.act(0, Act::Remove { who, last, since: Some(START) });
     w.run(3000);
     w.join(1, 0);
@@ -3724,6 +3730,45 @@ fn a_removal_also_ends_a_key_that_was_given_up() {
     w.remove(0, 1);
     w.run(2000);
     assert_eq!((end(&w, 0), end(&w, 2)), (1, 1));
+}
+
+/// Also keys given up one after the other, and one that Bob never said anything with.
+#[test]
+fn a_removal_names_every_key_that_was_given_up() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    for (i, name) in ["second", "third"].into_iter().enumerate() {
+        let new = w.pcs[1].other(name);
+        w.pcs.push(new);
+        let card = Box::new(w.pcs[3 + i].me.card.clone());
+        w.act(1, Act::Device(card));
+    }
+    w.say(1, "one");
+    w.run(2000);
+    let old = [w.pcs[1].me.card.clone(), w.pcs[3].me.card.clone()];
+    for c in &old {
+        let gone = DeviceGone::of(&c.what, -w.now);
+        let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Gone, gone);
+        w.act(0, Act::DeviceGone { card, last: None });
+    }
+    w.run(2000);
+    // Dora can't tell whether there is something that she never got.
+    w.pcs.push(Pc::new("Dora"));
+    w.join(5, 0);
+    w.run(3000);
+    let named = |w: &World, i: usize| {
+        let pc = &w.pcs[i];
+        pc.room.as_ref().unwrap().last_of(&pc.me, &[w.id(1)]).iter().map(|l| l.device).collect::<Vec<_>>()
+    };
+    assert!(named(&w, 0).contains(&old[1].what.id()));
+    assert!(!named(&w, 5).contains(&old[1].what.id()));
+    w.remove(0, 1);
+    w.run(2000);
+    for i in [0, 2] {
+        let list = w.pcs[i].room.as_ref().unwrap().list();
+        for c in &old {
+            assert_eq!(list.last[&c.what.id()].0, 1);
+        }
+    }
 }
 
 /// Someone closed Warble right after they came in, and never got the keys. Nobody else waits for them.

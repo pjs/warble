@@ -677,7 +677,7 @@ impl Node {
             self.add_bot(&r, room)?;
         }
         for room in was.iter().filter(|x| !rooms.contains(x)) {
-            let last = self.places[room].room.last_of(&[bot]);
+            let last = self.places[room].room.last_of(&self.me, &[bot]);
             self.act(room, Act::Remove { who: vec![bot], last, since: None })?;
         }
         Ok(())

@@ -588,7 +588,7 @@ impl Node {
         if *room == self.account.own && !p.room.members().brought(&card.what).is_empty() {
             return Ok(());
         }
-        let last = p.room.last_of(&[self.me.id]).into_iter().find(|l| l.device == card.what.device());
+        let last = p.room.last_of(&self.me, &[self.me.id]).into_iter().find(|l| l.device == card.what.device());
         self.act(room, Act::DeviceGone { card, last }).map(|_| ())
     }
 
