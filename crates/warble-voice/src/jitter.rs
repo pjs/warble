@@ -24,7 +24,7 @@ const TOGETHER: f64 = 5.0;
 /// How long nothing may be missing until it isn't expected any more, in milliseconds.
 const CLEAN: f64 = 20_000.0;
 /// How much longer than it has to a sound may wait before a part of a unit is left out, in milliseconds.
-const SPARE: f64 = 1.0;
+const SPARE: f64 = 2.0;
 const STEREO: usize = 2;
 
 /// Puts the byte in front that every packet starts with.
@@ -78,6 +78,8 @@ pub struct Incoming {
     skipped: f64,
     health: Health,
     loud: f32,
+    /// How many samples the speakers take right now.
+    want: usize,
 }
 
 impl Incoming {
@@ -100,6 +102,7 @@ impl Incoming {
             skipped: f64::NEG_INFINITY,
             health: Health::default(),
             loud: 0.0,
+            want: 0,
         })
     }
 
@@ -195,6 +198,7 @@ impl Incoming {
 
     /// Fills `out` with stereo sound for the time `now`. Gives `false` if it is silent.
     pub fn take(&mut self, out: &mut [f32], now: f64) -> bool {
+        self.want = out.len();
         while self.pcm.len() < out.len() {
             if !self.step(now + self.pcm.len() as f64 / (STEREO * 48) as f64) {
                 break;
@@ -249,14 +253,16 @@ impl Incoming {
             if ahead > 12.0
                 && let Some(q) = self.next.and_then(|n| self.early.remove(&n))
             {
-                if self.dec.decode(&q.data, &mut fresh).is_ok() {
-                    squeeze(&mut fresh, UNIT, 0.5);
-                }
+                let whole = self.dec.decode(&q.data, &mut fresh).is_ok();
                 self.go_on(q.units, q.end);
+                if whole {
+                    let most = self.too_much(now, fresh.len(), 0.0);
+                    squeeze(&mut fresh, most.min(UNIT), 0.5);
+                }
             } else {
                 // Less than a unit can go as well, but only what even the slowest packet wouldn't have needed.
-                let spare = ahead - (self.slowest - self.wait).max(0.0) - SPARE;
-                squeeze(&mut fresh, (spare.max(0.0) * 48.0) as usize, 0.8);
+                let most = self.too_much(now, fresh.len(), (self.slowest - self.wait).max(0.0));
+                squeeze(&mut fresh, most, 0.8);
             }
         } else if self.ended {
             self.next = None;
@@ -266,6 +272,18 @@ impl Incoming {
         }
         self.pcm.extend(fresh);
         true
+    }
+
+    /// How many samples of each side can go when `fresh` follows what is decoded already. The speakers take a lot at once,
+    /// so they need the next unit when they begin to take, not when it is heard. It has to have come by then, also if it
+    /// takes `longer` than most.
+    fn too_much(&self, now: f64, fresh: usize, longer: f64) -> usize {
+        let Some(next) = self.next else { return 0 };
+        let want = (self.want / STEREO).max(1);
+        let began = now - (self.pcm.len() / STEREO) as f64 / 48.0;
+        let until = (self.due(next) + longer + SPARE - began) * 48.0;
+        let takes = (until / want as f64).ceil().max(1.0) as usize;
+        ((self.pcm.len() + fresh) / STEREO).saturating_sub(takes * want)
     }
 
     fn go_on(&mut self, units: u32, end: bool) {
@@ -420,15 +438,15 @@ mod tests {
         assert!(r.delay <= 30.0 + 40.0 + 5.0, "{} ms", r.delay);
     }
 
-    #[test]
-    fn what_was_held_back_for_the_first_word_is_not_late() {
+    /// Words of half a second over a good line, each with three units from before it that come all at once. The speakers
+    /// take this many bits of 2.5 ms together. Says how late it was heard in the middle of the words, sorted, how many
+    /// times something had to be made up, and how long the sound waits at the end.
+    fn words(bits: u32) -> (Vec<f64>, u32, f64) {
         let pcm = hum(4000, 1);
         let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
         let mut b = Incoming::new().unwrap();
-        let mut behind = vec![];
-        let mut held = vec![];
+        let (mut behind, mut made_up, mut held, mut way) = (vec![], 0, vec![], VecDeque::new());
         for (i, c) in pcm.chunks(UNIT).enumerate() {
-            // Words of half a second, each with three units from before it that come all at once.
             let (i, at) = (i as u32, i % 100);
             let now = f64::from(i) * 10.0 + 20.0;
             if at < 50 {
@@ -437,22 +455,40 @@ mod tests {
                 held.push((i, p));
             }
             if at >= 3 {
-                held.drain(..).for_each(|(i, p)| b.put(i, &p, now));
+                // No line is quite even, so a packet comes now before the speakers ask and now after.
+                way.extend(held.drain(..).map(|(n, p)| (now + f64::from(i * 7 % 10) * 0.1, n, p)));
             }
-            for j in 0..4 {
-                let now = now + f64::from(j) * 2.5;
-                if b.take(&mut [0.0; 240], now)
+            for j in (0..4).filter(|j| j % bits == 0) {
+                let now = now + 0.5 + f64::from(j) * 2.5;
+                while let Some((at, n, p)) = way.pop_front_if(|w| w.0 <= now) {
+                    b.put(n, &p, at);
+                }
+                let mut out = vec![0.0; 240 * bits as usize];
+                let on = b.take(&mut out, now);
+                made_up += u32::from(b.empty > 0);
+                if on
                     && (30..45).contains(&at)
                     && let Some(n) = b.next
                 {
-                    behind.push(now - 20.0 - f64::from(n) * 10.0 + (b.pcm.len() + 240) as f64 / 96.0);
+                    behind.push(now - 20.0 - f64::from(n) * 10.0 + (b.pcm.len() + out.len()) as f64 / 96.0);
                 }
             }
         }
-        assert!(b.wait() <= 2.5, "{} ms", b.wait());
         behind.sort_by(f64::total_cmp);
-        let most = behind[behind.len() * 9 / 10];
-        assert!(behind.len() > 2000 && most < 7.5, "{most} ms");
+        (behind, made_up, b.wait())
+    }
+
+    #[test]
+    fn what_was_held_back_for_the_first_word_is_not_late() {
+        // The mixer takes 2.5 ms at a time, but it has to work with a whole unit as well.
+        for (bits, most) in [(1, 8.5), (4, 13.0)] {
+            let (behind, made_up, wait) = words(bits);
+            assert!(wait <= 3.0, "{wait} ms");
+            let late = behind[behind.len() * 9 / 10];
+            println!("{bits} bits: {late} ms, {made_up} made up");
+            assert!(behind.len() > 500 && late < most, "{late} ms with {bits} bits");
+            assert_eq!(made_up, 0, "with {bits} bits");
+        }
     }
 
     #[test]

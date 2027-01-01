@@ -3,7 +3,6 @@
 
 //! The sound card: which microphones and speakers there are, and the two threads that keep them fed.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -203,124 +202,65 @@ pub type Trouble = Box<dyn FnMut(cpal::Error) + Send>;
 /// Speakers that play. It stops once this is gone.
 pub struct Speakers {
     _stream: cpal::Stream,
-    _run: Option<Run>,
+    _run: Run,
     pub name: String,
-}
-
-/// Makes sound bit by bit, the way a device wants it.
-struct Maker<F> {
-    mix: F,
-    to: [Resampler; 2],
-    bit: [f32; BIT * 2],
-    sides: [Vec<f32>; 2],
-    ch: usize,
-}
-
-impl<F: FnMut(&mut [f32])> Maker<F> {
-    fn new(mix: F, c: &StreamConfig) -> Self {
-        let to = [Resampler::new(RATE, c.sample_rate), Resampler::new(RATE, c.sample_rate)];
-        Self { mix, to, bit: [0.0; BIT * 2], sides: [vec![], vec![]], ch: usize::from(c.channels) }
-    }
-
-    fn next(&mut self, mut put: impl FnMut(f32)) {
-        (self.mix)(&mut self.bit);
-        for (s, (r, out)) in self.to.iter_mut().zip(&mut self.sides).enumerate() {
-            let side: Vec<f32> = self.bit.iter().skip(s).step_by(2).copied().collect();
-            out.clear();
-            r.run(&side, out);
-        }
-        for (l, r) in self.sides[0].iter().zip(&self.sides[1]) {
-            for i in 0..self.ch {
-                put(match i {
-                    _ if self.ch == 1 => (l + r) * 0.5,
-                    0 => *l,
-                    1 => *r,
-                    _ => 0.0,
-                });
-            }
-        }
-    }
 }
 
 /// Calls `mix` for each bit of stereo sound, as late as it can.
 pub fn play(
     d: &cpal::Device,
-    mix: impl FnMut(&mut [f32]) + Send + 'static,
+    mut mix: impl FnMut(&mut [f32]) + Send + 'static,
     trouble: Trouble,
 ) -> Result<Speakers, cpal::Error> {
     let none = || cpal::Error::with_message(cpal::ErrorKind::UnsupportedConfig, "no format fits");
     let (c, format) = pick(d.supported_output_configs()?).ok_or_else(none)?;
-    let maker = Maker::new(mix, &c);
-    // Windows asks for the next 10 ms while it still has more than that, so there is time to make them right then. The
-    // others ask for so little so late that it has to lie ready.
-    let (source, run) = if cfg!(windows) { (Source::now(maker), None) } else { Source::ready(maker, &c)? };
+    let ch = usize::from(c.channels);
+    let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(c.sample_rate as usize / 4 * ch);
+    // The most that the device takes at once.
+    let most = Arc::new(AtomicUsize::new(BUFFER as usize));
+    let asked = most.clone();
+    let all = tx.slots();
+    let run = Run::start("warble-mix", move |stop| {
+        let mut to = [Resampler::new(RATE, c.sample_rate), Resampler::new(RATE, c.sample_rate)];
+        let mut bit = [0.0; BIT * 2];
+        let mut sides = [vec![], vec![]];
+        while !stop.load(Ordering::Relaxed) {
+            let filled = (all - tx.slots()) / ch;
+            let one = BIT * c.sample_rate as usize / RATE as usize;
+            if filled >= asked.load(Ordering::Relaxed) + one / 2 {
+                std::thread::park_timeout(Duration::from_millis(20));
+                continue;
+            }
+            mix(&mut bit);
+            for (s, (r, out)) in to.iter_mut().zip(&mut sides).enumerate() {
+                let side: Vec<f32> = bit.iter().skip(s).step_by(2).copied().collect();
+                out.clear();
+                r.run(&side, out);
+            }
+            for (l, r) in sides[0].iter().zip(&sides[1]) {
+                for i in 0..ch {
+                    let s = match i {
+                        _ if ch == 1 => (l + r) * 0.5,
+                        0 => *l,
+                        1 => *r,
+                        _ => 0.0,
+                    };
+                    let _ = tx.push(s);
+                }
+            }
+        }
+    })
+    .map_err(|e| cpal::Error::with_message(cpal::ErrorKind::Other, e.to_string()))?;
+    let thread = run.thread();
+    let feed = Feeder { rx, most, takes: Takes::new(BUFFER as usize), thread, ch };
     let stream = match format {
-        SampleFormat::F32 => output::<f32>(d, c, source, trouble),
-        SampleFormat::I32 => output::<i32>(d, c, source, trouble),
-        SampleFormat::I24 => output::<cpal::I24>(d, c, source, trouble),
-        _ => output::<i16>(d, c, source, trouble),
+        SampleFormat::F32 => output::<f32>(d, c, feed, trouble),
+        SampleFormat::I32 => output::<i32>(d, c, feed, trouble),
+        SampleFormat::I24 => output::<cpal::I24>(d, c, feed, trouble),
+        _ => output::<i16>(d, c, feed, trouble),
     }?;
     stream.play()?;
     Ok(Speakers { _stream: stream, _run: run, name: name(d) })
-}
-
-/// Where a device gets its sound from.
-enum Source {
-    /// It is made when the device asks for it.
-    Now(Box<dyn FnMut(&mut VecDeque<f32>) + Send>, VecDeque<f32>),
-    /// Another thread keeps it ready.
-    Ready(Feeder),
-}
-
-impl Source {
-    fn now(mut m: Maker<impl FnMut(&mut [f32]) + Send + 'static>) -> Self {
-        Self::Now(Box::new(move |left| m.next(|s| left.push_back(s))), VecDeque::new())
-    }
-
-    fn ready(
-        mut m: Maker<impl FnMut(&mut [f32]) + Send + 'static>,
-        c: &StreamConfig,
-    ) -> Result<(Self, Option<Run>), cpal::Error> {
-        let (ch, rate) = (m.ch, c.sample_rate as usize);
-        let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(rate / 4 * ch);
-        // The most that the device takes at once.
-        let most = Arc::new(AtomicUsize::new(BUFFER as usize));
-        let asked = most.clone();
-        let all = tx.slots();
-        let run = Run::start("warble-mix", move |stop| {
-            let one = BIT * rate / RATE as usize;
-            while !stop.load(Ordering::Relaxed) {
-                let filled = (all - tx.slots()) / ch;
-                if filled >= asked.load(Ordering::Relaxed) + one / 2 {
-                    std::thread::park_timeout(Duration::from_millis(20));
-                    continue;
-                }
-                m.next(|s| _ = tx.push(s));
-            }
-        })
-        .map_err(|e| cpal::Error::with_message(cpal::ErrorKind::Other, e.to_string()))?;
-        let thread = run.thread();
-        Ok((Self::Ready(Feeder { rx, most, takes: Takes::new(BUFFER as usize), thread, ch }), Some(run)))
-    }
-
-    fn fill<T: Sample + FromSample<f32>>(&mut self, out: &mut [T]) {
-        match self {
-            Self::Now(make, left) => {
-                while left.len() < out.len() {
-                    make(left);
-                }
-                let n = out.len();
-                out.iter_mut().zip(left.drain(..n)).for_each(|(o, s)| *o = T::from_sample(s));
-            }
-            Self::Ready(f) => {
-                f.most.store(f.takes.takes(out.len() / f.ch), Ordering::Relaxed);
-                for o in out {
-                    *o = T::from_sample(f.rx.pop().unwrap_or(0.0));
-                }
-                f.thread.unpark();
-            }
-        }
-    }
 }
 
 struct Feeder {
@@ -364,10 +304,16 @@ impl Takes {
 fn output<T: SizedSample + FromSample<f32>>(
     d: &cpal::Device,
     c: StreamConfig,
-    mut from: Source,
+    mut f: Feeder,
     trouble: Trouble,
 ) -> Result<cpal::Stream, cpal::Error> {
-    let fill = move |out: &mut [T], _: &cpal::OutputCallbackInfo| from.fill(out);
+    let fill = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+        f.most.store(f.takes.takes(out.len() / f.ch), Ordering::Relaxed);
+        for o in out {
+            *o = T::from_sample(f.rx.pop().unwrap_or(0.0));
+        }
+        f.thread.unpark();
+    };
     d.build_output_stream(c, fill, trouble, Some(Duration::from_secs(3)))
 }
 
@@ -453,25 +399,6 @@ mod tests {
     fn what_the_speakers_play_is_no_microphone() {
         assert!(echoes("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor") && echoes("Monitor of Built-in Audio"));
         assert!(!echoes("alsa_input.usb-Mic-00.mono") && !echoes("Studio Monitor Mic"));
-    }
-
-    #[test]
-    fn what_is_made_right_then_has_no_holes() {
-        let c = StreamConfig { channels: 2, sample_rate: RATE, buffer_size: BufferSize::Default };
-        let (mut n, mut heard) = (0.0, vec![]);
-        let mix = move |bit: &mut [f32]| {
-            for s in bit.chunks_exact_mut(2) {
-                n += 1.0;
-                s.copy_from_slice(&[n, -n]);
-            }
-        };
-        let mut from = Source::now(Maker::new(mix, &c));
-        for frames in [1056, 480, 480, 7, 0, 441] {
-            let mut out = vec![0f32; frames * 2];
-            from.fill(&mut out);
-            heard.extend(out);
-        }
-        assert!(heard.chunks_exact(2).enumerate().all(|(i, s)| s == [i as f32 + 1.0, -(i as f32 + 1.0)]));
     }
 
     #[test]

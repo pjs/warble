@@ -695,8 +695,8 @@ impl Hear {
                 [false; 3]
             }
             fn send(&self, _: Kind, _: warble_voice::Level, _: u32, _: &[u8]) {}
-            fn gain(&self, _: &warble_voice::From, _: Kind) -> f32 {
-                0.0
+            fn gain(&self, _: &warble_voice::From, _: Kind) -> Option<f32> {
+                Some(0.0)
             }
         }
         Self {

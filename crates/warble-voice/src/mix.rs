@@ -32,7 +32,8 @@ struct Came {
 struct Person {
     sound: Incoming,
     talked: f64,
-    gain: f32,
+    /// Nothing until someone said how loud they are to be. Nobody hears them before that.
+    gain: Option<f32>,
 }
 
 struct State {
@@ -125,7 +126,7 @@ impl State {
         while let Ok(c) = self.came.try_recv() {
             if let std::collections::hash_map::Entry::Vacant(e) = self.all.entry((c.from, c.kind)) {
                 let Some(sound) = Incoming::new() else { continue };
-                e.insert(Person { sound, talked: f64::MIN, gain: 1.0 });
+                e.insert(Person { sound, talked: f64::MIN, gain: None });
             }
             if let Some(p) = self.all.get_mut(&(c.from, c.kind)) {
                 p.sound.put(c.seq, &c.packet, c.at);
@@ -161,7 +162,12 @@ impl Default for Mixer {
 
 impl Mixer {
     fn state(&self) -> MutexGuard<'_, State> {
-        let mut s = self.s.lock().expect("nobody panics here");
+        self.s.lock().expect("nobody panics here")
+    }
+
+    /// The same with everything in it that has come.
+    fn sorted(&self) -> MutexGuard<'_, State> {
+        let mut s = self.state();
         self.pile.store(0, Ordering::Relaxed);
         s.sort();
         s
@@ -175,13 +181,13 @@ impl Mixer {
     pub fn put(&self, from: &From, kind: Kind, seq: u32, packet: &[u8]) {
         let _ = self.to.send(Came { from: *from, kind, seq, packet: packet.to_vec(), at: self.now() });
         if self.pile.fetch_add(1, Ordering::Relaxed) > PILE {
-            drop(self.state());
+            drop(self.sorted());
         }
     }
 
     /// Forgets whoever isn't in the call any more.
     pub fn keep(&self, who: &[From]) {
-        self.state().all.retain(|(f, _), _| who.contains(f));
+        self.sorted().all.retain(|(f, _), _| who.contains(f));
     }
 
     /// How the sound of each of them has been arriving.
@@ -199,7 +205,10 @@ impl Mixer {
     /// Whether anyone else is heard right now.
     pub fn is_anyone_talking(&self) -> bool {
         let now = self.now();
-        self.state().all.iter().any(|((_, k), p)| *k != Kind::Screen && p.gain > 0.0 && now - p.talked < HOLD)
+        self.state()
+            .all
+            .iter()
+            .any(|((_, k), p)| *k != Kind::Screen && p.gain.is_some_and(|g| g > 0.0) && now - p.talked < HOLD)
     }
 
     pub fn bands(&self) -> [f32; 5] {
@@ -240,7 +249,7 @@ impl Mixer {
         out.fill(0.0);
         let now = self.now();
         let mut one = vec![0.0; out.len()];
-        let mut s = self.state();
+        let mut s = self.sorted();
         let State { all, clips, bands, limiter, volume, deaf, .. } = &mut *s;
         for ((from, kind), p) in all.iter_mut() {
             if !p.sound.take(&mut one, now) {
@@ -250,15 +259,16 @@ impl Mixer {
                 p.talked = now;
             }
             each(from, *kind, &one);
-            let want = if *deaf { 0.0 } else { line.map_or(1.0, |l| l.gain(from, *kind)) };
+            let want = if *deaf { Some(0.0) } else { line.map_or(Some(1.0), |l| l.gain(from, *kind)) };
+            let Some(want) = want.or(p.gain) else { continue };
+            let mut gain = p.gain.replace(want).unwrap_or(want);
             // Changes come gradually, or they would click.
-            let step = (want - p.gain) / (out.len() / 2) as f32;
+            let step = (want - gain) / (out.len() / 2) as f32;
             for (o, i) in out.chunks_exact_mut(2).zip(one.chunks_exact(2)) {
-                p.gain += step;
-                o[0] += i[0] * p.gain;
-                o[1] += i[1] * p.gain;
+                gain += step;
+                o[0] += i[0] * gain;
+                o[1] += i[1] * gain;
             }
-            p.gain = want;
         }
         bands.feed(out);
         clips.retain(|c| {
