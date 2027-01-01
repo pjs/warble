@@ -888,9 +888,10 @@ fn edit_box(a: &App, text: &str, chat: &Id) -> El<App> {
                     }
                 })
                 .on(On::Key, |a, c| {
-                    let shift = c.mods.shift;
+                    let plain = !c.mods.shift && a.prefs.enter_sends;
                     match c.key() {
-                        Some(Key::Enter) if !shift => a.save_edit(c),
+                        // It goes by the same setting as the box for new messages.
+                        Some(Key::Enter) if plain || c.mods.main() => a.save_edit(c),
                         Some(Key::Escape) => a.stop_edit(c),
                         _ => return,
                     }

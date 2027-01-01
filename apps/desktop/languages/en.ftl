@@ -1212,6 +1212,7 @@ warble-isnt-running-or-it-doesnt-answer-because-a-message-wa = Warble isn’t ru
 warble-knows-this-notice-or-a-newer-one = Warble knows this notice, or a newer one
 warble-menu = Warble menu
 warble-needs-to-know-that-its-you = Warble needs to know that it’s you.
+warble-takes-it-off-the-clipboard-again-in-two-minutes = Warble takes it off the clipboard again in two minutes.
 warble-tries-it-before-the-public-ones = Warble tries it before the public ones.
 warble-uses-keys-for-something-else-already = Warble uses { $keys } for something else already
 warble-version-beta = Warble { $version } beta

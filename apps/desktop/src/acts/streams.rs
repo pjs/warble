@@ -58,6 +58,11 @@ impl App {
         }
     }
 
+    pub fn set_opacity(&mut self, who: &Id, percent: u32) {
+        self.opacity = percent;
+        self.pop(who).opacity = percent;
+    }
+
     pub fn set_share(&mut self, f: impl FnOnce(&mut Stream)) {
         let Some(s) = &mut self.share else { return };
         f(&mut s.stream);
@@ -121,6 +126,7 @@ impl App {
 
     pub fn set_stream_volume(&mut self, who: &Id, to: u32) {
         self.stream_volumes.insert(who.clone(), to);
+        self.send(Cmd::StreamVolume { who: who.clone(), percent: to });
         self.tune(who);
     }
 
@@ -142,7 +148,7 @@ impl App {
     pub fn pop(&mut self, who: &Id) -> &mut Pop {
         let at = self.pops.iter().position(|(u, _)| u == who).unwrap_or_else(|| {
             let place = (0..).find(|n| self.pops.iter().all(|(_, p)| p.place != *n)).unwrap_or(0);
-            self.pops.push((who.clone(), Pop { opacity: 100, through: false, place }));
+            self.pops.push((who.clone(), Pop { opacity: self.opacity, through: false, place }));
             self.pops.len() - 1
         });
         &mut self.pops[at].1

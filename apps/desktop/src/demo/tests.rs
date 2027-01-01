@@ -314,6 +314,111 @@ fn a_stream_counts_once_it_is_on() {
     assert!(!s.app.streams() && s.app.share.is_some());
 }
 
+/// The setup is empty again once it is over, whatever page is open then.
+#[test]
+fn nothing_typed_stays_after_signing_in() {
+    use crate::app::View;
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.view = View::Setup;
+    s.app.filled.words = vec!["abandon".into(); 24].into();
+    assert!(!s.app.is_inside());
+    s.app.signed_in();
+    assert!(s.app.filled.words.is_empty());
+    for view in [View::App, View::Settings, View::Room] {
+        s.app.view = view;
+        assert!(s.app.is_inside());
+    }
+}
+
+/// What is typed on one page of the setup isn't there when that page opens again.
+#[test]
+fn each_page_of_the_setup_starts_empty() {
+    use crate::view::setup::Step;
+    let mut s = screen("words", SIZE, false).unwrap();
+    for (from, to) in [(Step::Code, Step::Back), (Step::Code, Step::Backup), (Step::Bot, Step::Back)] {
+        s.app.step = from;
+        s.app.filled.words = vec!["abandon".into(); 24].into();
+        s.app.filled.bot = "K7QM".to_owned().into();
+        let mut c = warble_ui::Cx::default();
+        s.app.setup_step(&mut c, to);
+        assert!(s.app.filled.words.iter().all(String::is_empty) && s.app.filled.bot.is_empty());
+    }
+}
+
+/// What only an open dialog shows goes with it, also if it comes after that was closed.
+#[test]
+fn codes_go_with_their_dialog() {
+    let mut s = screen("recovery", SIZE, false).unwrap();
+    s.app.forget_codes();
+    assert!(!s.app.seed.is_empty() && s.app.link_words.is_empty());
+    s.app.shut();
+    s.app.forget_codes();
+    assert!(s.app.seed.is_empty());
+}
+
+/// Where the system gives out no sound, nothing offers to turn it on.
+#[test]
+fn no_sound_to_turn_on() {
+    let mut s = screen("sharing", SIZE, false).unwrap();
+    let all = |s: &super::Screen| crate::view::shell::share_items(&s.app).len();
+    let with = all(&s);
+    s.app.no_stream_sound = true;
+    assert_eq!(all(&s), with - 1);
+}
+
+/// Whoever has a name like another's can't hide that behind a status.
+#[test]
+fn a_status_hides_no_warning() {
+    let mut s = screen("samename", SIZE, false).unwrap();
+    s.app.edit("heidi").note = "raiding".into();
+    for on in [true, false] {
+        s.app.edit("heidi").on = on;
+        s = super::Screen::new(s.app, SIZE, |a| crate::view::people::members(a, &"owls".into(), ""));
+        s.show();
+        assert!(s.stage.find("Same name as someone else").is_some(), "{on}");
+    }
+}
+
+/// What was wrong with an invite goes once the next try begins. Other messages stay.
+#[test]
+fn a_new_try_forgets_the_old_one() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.toasts.clear();
+    s.app.didnt_join("You weren’t let in".into());
+    s.app.toast("Invite copied").icon = Some("link");
+    s.app.joins_anew();
+    assert_eq!(s.app.toasts.iter().map(|t| &*t.text).collect::<Vec<_>>(), ["Invite copied"]);
+}
+
+/// Changing a message goes by the same setting as writing one.
+#[test]
+fn enter_in_a_message_that_changes() {
+    use warble_ui::{Key, Mods, Press};
+    let enter = |mods: Mods| Press { key: Key::Enter, plain: None, mods, repeat: false, text: None };
+    let all = [(true, Mods::default(), true), (false, Mods::default(), false), (false, Mods::only_main(false), true)];
+    for (sends, mods, saves) in all {
+        let mut s = screen("main", SIZE, false).unwrap();
+        s.app.prefs.enter_sends = sends;
+        let id = s.app.cur.clone();
+        let c = s.app.chat_mut(&id);
+        let m = c.msgs.iter().rfind(|m| !m.text.is_empty()).unwrap();
+        c.edit = Some((m.id.clone(), m.text.clone()));
+        s.show();
+        assert!(s.click("[id=edit]"));
+        s.key(enter(mods));
+        assert_eq!(s.app.chat(&id).unwrap().edit.is_none(), saves, "{sends} {mods:?}");
+    }
+}
+
+/// The next pop-out is as see-through as the last one was made.
+#[test]
+fn pop_outs_stay_see_through() {
+    let mut s = screen("popped", (440.0, 248.0), false).unwrap();
+    s.app.set_opacity(&"bob".into(), 40);
+    s.app.pops.clear();
+    assert_eq!(s.app.pop(&"bob".into()).opacity, 40);
+}
+
 /// Settings don't head a list that has nothing in it.
 #[test]
 fn no_heading_without_a_list() {
@@ -901,7 +1006,7 @@ fn fields_that_wait_for_something() {
     assert!(s.stage.find(&format!("[id={id}]")).is_some());
 
     let mut s = screen("linkwords", SIZE, false).unwrap();
-    s.app.filled.words = vec!["abandon".into(); 12];
+    s.app.filled.words = vec!["abandon".into(); 12].into();
     s.app.filled.wrong = Some("Those words don’t fit.".into());
     s.show();
     assert!(s.stage.find("Those words don’t fit.").is_some());

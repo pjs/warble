@@ -84,8 +84,8 @@ impl App {
         if self.locked {
             let back = self.dlg.take().map(Box::new);
             c.focus("first");
-            self.dlg = Some(Dlg::Lock { why, pass: String::new(), bad: false, then, back });
-        } else if self.send(Cmd::Unlock(why)) {
+            self.dlg = Some(Dlg::Lock { why, pass: crate::model::Secret::default(), bad: false, then, back });
+        } else if self.send(Cmd::Unlock(why.into())) {
             self.pending = Some(then);
         } else {
             then(self, c);
@@ -171,7 +171,7 @@ impl App {
             Scan::Device => {
                 if text.split_whitespace().count() == 12 {
                     self.shut();
-                    self.link_here(text.to_owned());
+                    self.link_here(text.to_owned().into());
                 }
             }
         }

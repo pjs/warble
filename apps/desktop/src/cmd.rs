@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::model::{Filled, Id, Notify, Role, Unsent};
+use crate::model::{Filled, Id, Notify, Role, Secret, Unsent};
 
 /// What the rest of the app does for a click. Where you are in voice, who you call, whether you are muted and what your
 /// status says are not here, because those are compared with what was said last.
@@ -49,13 +49,13 @@ pub enum Cmd {
     Seed,
     /// The words were written down. The passphrase locks the identity on this computer, where the system has no lock of
     /// its own.
-    SeedSaved(Option<String>),
+    SeedSaved(Option<Secret>),
     /// The same, with the system's own lock.
     SeedLocked,
-    Unlock(String),
-    Recover(String),
+    Unlock(Secret),
+    Recover(Secret),
     /// Signs in with the words that another device shows.
-    LinkHere(String),
+    LinkHere(Secret),
     /// Shows a code for another device to use.
     LinkOther,
     /// The digits that the other device shows.
@@ -64,15 +64,15 @@ pub enum Cmd {
     KeepDevice(Id),
     RemoveDevice(Id),
     NewAddress,
-    NewIdentity(String),
+    NewIdentity(Secret),
     Export {
         path: PathBuf,
         history: bool,
-        pass: Option<String>,
+        pass: Option<Secret>,
     },
     Restore {
         path: PathBuf,
-        secret: String,
+        secret: Secret,
     },
     /// How big the history would be in a backup.
     Weigh,
@@ -118,7 +118,7 @@ pub enum Cmd {
     HandOver {
         room: Id,
         who: Id,
-        words: String,
+        words: Secret,
     },
     /// Takes or refuses a room that its owner hands over to you.
     TakeOver {
@@ -180,6 +180,12 @@ pub enum Cmd {
     Verified {
         who: Id,
         yes: bool,
+    },
+    /// Someone may have a name like another's.
+    SameName(Id),
+    StreamVolume {
+        who: Id,
+        percent: u32,
     },
     Volume {
         who: Id,
@@ -352,8 +358,25 @@ pub enum Cmd {
     },
     OpenBotsFolder(Option<Id>),
     /// Runs the bot with this code here. Whoever is signed in is signed out once the code has worked.
-    RunBot(String),
+    RunBot(Secret),
     StopBeingBot,
+}
+
+impl Cmd {
+    /// Whether it may have to wait until the lock is open, and is then done again. What was typed to get in, or to open
+    /// that lock, never does, so nothing remembers it.
+    pub fn can_wait(&self) -> bool {
+        !matches!(
+            self,
+            Self::Unlock(_)
+                | Self::Recover(_)
+                | Self::LinkHere(_)
+                | Self::RunBot(_)
+                | Self::Restore { .. }
+                | Self::NewIdentity(_)
+                | Self::HandOver { .. }
+        )
+    }
 }
 
 /// What a room is called and how it works.

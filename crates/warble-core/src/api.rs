@@ -224,7 +224,14 @@ pub enum Cmd {
         who: Hash,
         yes: bool,
     },
+    /// This one may have a name like someone else's. It doesn't count for a name that they take later.
+    SameName(Hash),
     Volume {
+        who: Hash,
+        percent: u32,
+    },
+    /// How loud the stream of someone is.
+    StreamVolume {
         who: Hash,
         percent: u32,
     },
@@ -422,6 +429,8 @@ pub struct PersonView {
     pub renewed: bool,
     pub hush: bool,
     pub volume: u32,
+    /// How loud their stream is, if that was ever changed.
+    pub stream: Option<u32>,
     /// They haven't accepted your message request yet.
     pub asked: bool,
     pub bot: Option<BotView>,
@@ -468,6 +477,7 @@ pub struct InviteView {
     pub by: Hash,
     pub until: i64,
     pub history: bool,
+    /// How many got in with it.
     pub used: u32,
 }
 

@@ -892,6 +892,15 @@ fn the_one_who_copies_a_name_is_marked() {
     alice.send(Cmd::Look(Some(room)));
     alice.until("that stays", |p| p.people.get(&c).is_some_and(|c| c.fresh) && named(p) == line("Carol", "B0b"));
     assert!(!alice.people[&b].fresh);
+    // Alice says that it is fine, and that stays. It says nothing about the next name.
+    alice.send(Cmd::SameName(c));
+    alice.until("the mark is gone", |p| !p.people[&c].fresh);
+    let mut alice = alice.again();
+    alice.until("she knows", |p| p.people.get(&c).is_some_and(|c| c.name == "Carol" && c.online));
+    assert!(!alice.people[&c].fresh, "and it stays gone");
+    assert!(bob.people[&c].fresh, "it is only for her");
+    carol.send(nick("Alice"));
+    alice.until("another name is marked again", |p| p.people[&c].fresh);
     // Nobody passes for the owner.
     carol.send(nick("Alice"));
     bob.until("she is still marked", |p| p.people[&c].fresh && named(p) == line("Carol", "Alice"));

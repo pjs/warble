@@ -13,6 +13,7 @@ use super::tags::{Element, button, div, h1, input, label, p as para, span};
 use crate::app::{App, Os};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Scan};
+use crate::model::{Secret, SecretWords};
 use crate::t;
 
 /// Where in the setup you are.
@@ -45,13 +46,13 @@ pub enum Step {
 #[derive(Clone, Default)]
 pub struct Filled {
     pub name: String,
-    pub words: Vec<String>,
-    pub bot: String,
+    pub words: SecretWords,
+    pub bot: Secret,
     /// Looks for your other device, or waits for you to approve the bot there.
     pub asking: bool,
     /// It found the one that the bot's code is from, so now you have to approve it there.
     pub found: bool,
-    pub digits: String,
+    pub digits: Secret,
     pub backup: Option<(std::path::PathBuf, u64, String)>,
     /// Why it did not work.
     pub wrong: Option<String>,
@@ -295,7 +296,7 @@ pub fn setup(a: &App) -> El<App> {
             let off = !full(&f.words) || f.backup.is_none() || a.opening;
             let open = |a: &mut App| {
                 let Some((path, ..)) = a.filled.backup.clone() else { return };
-                let words = a.filled.words.join(" ");
+                let words = Secret::new(a.filled.words.join(" "));
                 a.send(Cmd::Restore { path, secret: words });
             };
             screen(
@@ -331,7 +332,7 @@ pub fn setup(a: &App) -> El<App> {
         Step::Words | Step::Code => {
             let link = a.step == Step::Words;
             let on = move |a: &mut App| {
-                let words = a.filled.words.join(" ");
+                let words = Secret::new(a.filled.words.join(" "));
                 if link {
                     a.link_here(words)
                 } else {
@@ -388,7 +389,7 @@ pub fn setup(a: &App) -> El<App> {
                     t!("Warble is asking for these six digits there. Only type them on a device that’s yours."),
                     24.0,
                 ),
-                div("big6").kid(f.digits.clone()),
+                div("big6").kid(f.digits.as_str()),
                 div("row")
                     .css("margin-top:30px;gap:8px")
                     .kid(back(Step::Words))
@@ -413,7 +414,7 @@ pub fn setup(a: &App) -> El<App> {
                     run(a, c);
                 }
             };
-            let field = input("in mono", f.bot.clone(), "XXXX-XXXX-XXXX")
+            let field = input("in mono", f.bot.as_str(), "XXXX-XXXX-XXXX")
                 .attr("id", "first")
                 .label(t!("Code"))
                 .css("height:40px;font-size:15px")
@@ -422,8 +423,9 @@ pub fn setup(a: &App) -> El<App> {
                     let letters: Vec<char> =
                         c.text.to_uppercase().chars().filter(char::is_ascii_alphanumeric).take(12).collect();
                     a.filled.wrong = None;
-                    a.filled.bot =
-                        letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-");
+                    a.filled.bot = Secret::new(
+                        letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-"),
+                    );
                 });
             let foot = if f.asking {
                 let what = if f.found {

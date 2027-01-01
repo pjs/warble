@@ -553,7 +553,7 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
     }
     let (u1, u2, u3, u4) = (u.clone(), u.clone(), u.clone(), u.clone());
     let clear = span("row see").css("gap:2px").tip(t!("Opacity")).kid(ic("eye", 16.0)).kid(
-        slide(p.opacity as f32, (30.0, 100.0), t!("Opacity"), move |a, x| a.pop(&u1).opacity = x as u32)
+        slide(p.opacity as f32, (30.0, 100.0), t!("Opacity"), move |a, x| a.set_opacity(&u1, x as u32))
             .css("width:56px"),
     );
     let top = div("ov tp")

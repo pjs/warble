@@ -390,7 +390,10 @@ pub struct Invite {
     pub card: InviteCard,
     pub by: Hash,
     pub made: i64,
+    /// How many asked to come in with it. One that works once is spent then, even if they are turned away.
     pub used: u32,
+    /// How many of them got in.
+    pub joined: u32,
     /// The change that turned it off.
     pub off: Option<Hash>,
     /// Someone who came with it was turned away, and may not have heard that yet.
@@ -1627,6 +1630,7 @@ impl Members {
                 l.waiting.insert(who, Waiting { member, asked: j.made, back });
                 return Ok(Some(Did::Waits { who, by }));
             }
+            i.joined += 1;
             l.gone.remove(&who);
             l.members.insert(who, member);
             return Ok(Some(Did::Joined { who, by, history: open }));
@@ -1642,6 +1646,7 @@ impl Members {
                     by: me,
                     made: c.time,
                     used: 0,
+                    joined: 0,
                     off: Some(Hash::ZERO),
                     turned_away: false,
                 };
@@ -1672,6 +1677,9 @@ impl Members {
                 m.joined = Since::of(h, c);
                 if !open {
                     m.from = m.joined.clone();
+                }
+                if let Some(i) = m.invite.and_then(|i| l.invites.get_mut(&i)) {
+                    i.joined += 1;
                 }
                 l.gone.remove(who);
                 l.members.insert(*who, m);
@@ -1766,7 +1774,10 @@ impl Members {
                 card.history &= l.settings.history;
                 card.once |= card.history;
                 may(card.until > c.time && !l.invites.contains_key(&i.id()))?;
-                l.invites.insert(i.id(), Invite { card, by: me, made: c.time, used: 0, off: None, turned_away: false });
+                l.invites.insert(
+                    i.id(),
+                    Invite { card, by: me, made: c.time, used: 0, joined: 0, off: None, turned_away: false },
+                );
                 Ok(None)
             }
             Act::TurnOff(id) => {
@@ -2053,6 +2064,25 @@ pub(crate) mod tests {
         assert!(act(&mut m, &o, 40, Act::LetIn { who: a.id(), yes: true }));
         assert_eq!(m.list().role(&a.id()), Some(Role::Member));
         assert_eq!(m.list().members[&a.id()].from.ms, 40);
+    }
+
+    #[test]
+    fn only_those_who_got_in_count_on_an_invite() {
+        let (o, a, b) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        let r = m.room();
+        let i = invite(&mut m, &o, 5, false);
+        let joined = |m: &Members| m.list().invites[&i.0].joined;
+        assert!(act(&mut m, &o, 10, a.joining(r, &i, 10)));
+        assert_eq!(joined(&m), 1, "the door was open");
+        act(&mut m, &o, 11, Act::Set(Setting::Approve(true)));
+        assert!(act(&mut m, &o, 12, b.joining(r, &i, 12)));
+        assert!(act(&mut m, &o, 13, Act::LetIn { who: b.id(), yes: false }));
+        assert_eq!(joined(&m), 1, "asking isn't enough");
+        assert!(act(&mut m, &o, 14, b.joining(r, &i, 14)));
+        assert!(act(&mut m, &o, 15, Act::LetIn { who: b.id(), yes: true }));
+        assert_eq!(joined(&m), 2);
+        assert_eq!(m.list().invites[&i.0].used, 3);
     }
 
     #[test]

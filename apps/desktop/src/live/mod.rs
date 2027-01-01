@@ -166,6 +166,7 @@ pub struct Live {
     /// What to do again once the lock is open.
     refused: Option<Cmd>,
     last: Option<Cmd>,
+    last_at: f64,
     used: Vec<api::FileUse>,
     share: Option<warble_screen::Share>,
     /// Keeps secrets out of every stream, also of one that is only about to begin.
@@ -264,6 +265,9 @@ impl App {
         if kept.panel > 0.0 {
             a.panel_width = kept.panel;
         }
+        if kept.opacity > 0 {
+            a.opacity = kept.opacity;
+        }
         if !kept.often.is_empty() {
             a.often.clone_from(&kept.often);
         }
@@ -298,6 +302,7 @@ impl App {
             goto: None,
             refused: None,
             last: None,
+            last_at: 0.0,
             used: vec![],
             share: None,
             curtain: Default::default(),
@@ -433,7 +438,7 @@ impl Live {
         k.rail = a.rail && !a.narrow;
         k.panel = a.panel_width;
         k.mirror = a.mirror;
-        (k.mute, k.deaf) = (a.mute, a.deaf);
+        (k.mute, k.deaf, k.opacity) = (a.mute, a.deaf, a.opacity);
         k.often.clone_from(&a.often);
         k.save(&self.dir);
     }
@@ -456,7 +461,8 @@ impl Live {
             }
             changed = true;
             for x in todo {
-                self.last = Some(x.clone());
+                self.last = x.can_wait().then(|| x.clone());
+                self.last_at = a.now;
                 self.act(a, c, x);
             }
             for x in std::mem::take(&mut a.choose) {
@@ -478,6 +484,11 @@ impl Live {
         {
             a.join(&room, &side);
             changed = true;
+        }
+        a.forget_codes();
+        // The answer that the lock is shut comes at once, or never.
+        if self.last.is_some() && a.now - self.last_at > 30.0 {
+            self.last = None;
         }
         self.end_tube(a);
         c.asks.append(&mut a.asks);
@@ -529,9 +540,9 @@ impl Live {
             self.kept.last = a.cur.to_string();
             self.kept.dirty = true;
         }
-        let seen = (a.rail && !a.narrow, a.panel_width, a.mirror, a.mute, a.deaf);
+        let seen = (a.rail && !a.narrow, a.panel_width, a.mirror, a.mute, a.deaf, a.opacity);
         let k = &self.kept;
-        if seen != (k.rail, k.panel, k.mirror, k.mute, k.deaf) || a.often != k.often {
+        if seen != (k.rail, k.panel, k.mirror, k.mute, k.deaf, k.opacity) || a.often != k.often {
             self.kept.dirty = true;
         }
         if self.kept.dirty && a.now >= self.keep_at {

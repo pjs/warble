@@ -520,11 +520,12 @@ fn you(a: &mut App) {
         device("d3", "Old laptop", "Linux", "laptop", "last seen 94 days ago"),
     ];
     a.my_face = Portrait::Preset("peak");
-    a.seed = SEED.split(' ').map(str::to_owned).collect();
+    a.seed = SEED.split(' ').map(str::to_owned).collect::<Vec<_>>().into();
     a.link_words = "river candle ocean basket thunder lemon puzzle forest silver ticket yellow camera"
         .split(' ')
         .map(str::to_owned)
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     a.my_link = "https://pjs.github.io/warble/#dm/x4Kq8NvRm2TzYb7WcHj5PdLf9SgGt6AeB1uX".into();
     let number = "30417 88265 09153 74620 56391 12874 60948 27735 41106 95582 38024 67719";
     a.safety = a.people.keys().map(|u| (u.clone(), number.to_owned())).collect();

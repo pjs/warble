@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -20,6 +21,7 @@ use winit::keyboard::{Key as Code, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Theme, Window, WindowAttributes, WindowId, WindowLevel};
+use zeroize::Zeroizing;
 
 use crate::clock::Clock;
 use crate::color::Color;
@@ -279,6 +281,9 @@ impl From<&mut arboard::Clipboard> for Got {
         }
     }
 }
+
+/// How long a secret stays on the clipboard, in seconds.
+const LENT: f64 = 120.0;
 
 /// How long the clipboard may take, in seconds.
 const PATIENCE: f64 = 8.0;
@@ -770,6 +775,9 @@ struct Runner<P: Program> {
     panes: HashMap<String, Pane<P>>,
     proxy: EventLoopProxy<Signal<P::Wake>>,
     clipboard: Option<arboard::Clipboard>,
+    /// A secret that is on the clipboard, and until when. Only its mark is kept, to tell whether it is still there.
+    lent: Option<(u64, f64)>,
+    marks: RandomState,
     waits: Option<Waits>,
     pastes: u64,
     start: Instant,
@@ -844,6 +852,8 @@ pub fn run_with<P: Program>(
         panes: HashMap::new(),
         proxy,
         clipboard: None,
+        lent: None,
+        marks: RandomState::new(),
         waits: None,
         pastes: 0,
         start: Instant::now(),
@@ -2134,6 +2144,34 @@ impl<P: Program> Runner<P> {
         self.clipboard.as_mut()
     }
 
+    /// Takes a secret off the clipboard, unless something else was copied since. Other programs can be slow to say what is
+    /// there, so this happens beside everything else, and the end of the program only waits for it for a moment.
+    fn take_back(&mut self, ends: bool) {
+        let Some((mark, _)) = self.lent.take() else { return };
+        let marks = self.marks.clone();
+        let clear = move |c: &mut arboard::Clipboard| {
+            if c.get_text().is_ok_and(|t| marks.hash_one(Zeroizing::new(t).as_str()) == mark)
+                && let Err(e) = c.clear()
+            {
+                log::warn!("the clipboard can't be cleared: {e}");
+            }
+        };
+        // A Mac wants to be asked here.
+        if cfg!(target_os = "macos") {
+            return self.clipboard().map_or((), clear);
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let run = move || {
+            if let Ok(mut c) = arboard::Clipboard::new() {
+                clear(&mut c);
+            }
+            let _ = done.send(());
+        };
+        if std::thread::Builder::new().name("clipboard".into()).spawn(run).is_ok() && ends {
+            let _ = wait.recv_timeout(Duration::from_millis(500));
+        }
+    }
+
     /// Hands the window to the system, which moves it with the mouse. Except on a Mac, that has to wait until the mouse
     /// moves: after a quick click the button is up again before the system hears of it. The window would stay on the mouse,
     /// and the next click would only let go of it.
@@ -2222,10 +2260,11 @@ impl<P: Program> Runner<P> {
                         }
                     }
                     Ask::CopySecret(t) => {
-                        if let Some(c) = self.clipboard()
-                            && let Err(e) = copy_secret(c, t)
-                        {
-                            log::warn!("copying failed: {e}");
+                        let (t, until) = (Zeroizing::new(t), now + LENT);
+                        let Some(c) = self.clipboard() else { continue };
+                        match copy_secret(c, &t) {
+                            Ok(()) => self.lent = Some((self.marks.hash_one(t.as_str()), until)),
+                            Err(e) => log::warn!("copying failed: {e}"),
                         }
                     }
                     Ask::CopyPicture(p) => {
@@ -2366,7 +2405,7 @@ impl<P: Program> Runner<P> {
 }
 
 /// Tells the system's own history, its clipboard in the cloud and other programs that keep one to leave this out.
-fn copy_secret(c: &mut arboard::Clipboard, text: String) -> Result<(), arboard::Error> {
+fn copy_secret(c: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::Error> {
     #[cfg(target_os = "macos")]
     use arboard::SetExtApple as _;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2650,6 +2689,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.take_back(true);
         if !self.program.done() {
             self.program.ending();
         }
@@ -2675,6 +2715,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         {
             log::info!("the clipboard took too long");
             self.got(w.turn, Got::Nothing);
+        }
+        if self.lent.is_some_and(|(_, until)| until <= now) {
+            self.take_back(false);
         }
         let mut c = Cx { now, ..Cx::default() };
         let due = self.program.tick(&mut c);
@@ -2726,7 +2769,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             })
         });
         let waits = self.waits.as_ref().map(|w| w.until);
-        let next = frames.chain(self.due).chain(self.again).chain(waits).fold(f64::INFINITY, f64::min).min(rests);
+        let lent = self.lent.map(|(_, until)| until);
+        let next =
+            frames.chain(self.due).chain(self.again).chain(waits).chain(lent).fold(f64::INFINITY, f64::min).min(rests);
         #[cfg(windows)]
         let next = if self.panes.values().any(|p| p.ui.still) { next.min(self.peeked + 1.0) } else { next };
         let next = if self.begins && now < EMPTY { next.min(EMPTY) } else { next };
