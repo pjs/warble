@@ -742,6 +742,36 @@ fn what_a_call_leaves_on_each_device() {
     }
 }
 
+/// A missed call is nothing new on a laptop that was off, once the chat was open on the PC. One that nobody saw is.
+#[test]
+fn a_missed_call_is_seen_once() {
+    let (mut ann, laptop, ben, _) = ann_and_ben();
+    let (a, b) = (ann.id(), ben.id());
+    let missed = |p: &Pc| p.rest.iter().filter(|e| matches!(e, Event::Missed { out: false, .. })).count();
+    let mut off = laptop.off();
+    for seen in [true, false] {
+        ben.send(Cmd::Call(a));
+        ann.hear("it rings", |e| matches!(e, Event::Ringing { on: true, .. }).then_some(()));
+        ben.send(Cmd::LeaveVoice);
+        ann.hear("she missed it", |e| matches!(e, Event::Missed { out: false, .. }).then_some(()));
+        ann.until("the chat shows it", |p| p.chats.contains_key(&b));
+        if seen {
+            ann.send(Cmd::Look(Some(b)));
+            pause(500);
+            ann.send(Cmd::Look(None));
+        }
+        pause(2500);
+        let mut laptop = open(off);
+        laptop.until("it has the call", |p| {
+            p.chats.get(&b).is_some_and(|c| c.msgs.iter().filter(|m| m.notice.is_some()).count() > usize::from(!seen))
+        });
+        pause(6000);
+        laptop.see();
+        assert_eq!(missed(&laptop), usize::from(!seen));
+        off = laptop.off();
+    }
+}
+
 /// A lost device is off while it is taken off, and every room goes on without it. It is asked for nothing and learns
 /// nothing once it is on again.
 #[test]

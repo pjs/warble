@@ -441,7 +441,17 @@ impl Node {
                 if self.keeps.get(&declined(room)) == Some(op.hash) {
                     self.turn_down(room)?;
                 } else if !self.is_blocked(who) {
-                    self.tell(Event::Missed { who: *who, out: false });
+                    if self.looking == Some(*room) {
+                        let n = self.places[room].room.n;
+                        self.read_mark(room, |s| s.set_seen(n, &[op.hash]))?;
+                    }
+                    if self.saw_call(room, op) {
+                        self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                    } else if self.may_be_read(op) {
+                        self.caught_up.push((Instant::now() + CATCH_UP, *room, op.hash));
+                    } else {
+                        self.tell(Event::Missed { who: *who, out: false });
+                    }
                 }
             }
             _ => {}
@@ -518,7 +528,39 @@ impl Node {
             let Some(p) = self.places.get(&room) else { continue };
             let Some(op) = self.store.op(p.room.n, &h)?.filter(|o| !o.seen && o.what.is_some()) else { continue };
             let Some(who) = p.room.person_of(&op.link.by).filter(|w| !self.is_blocked(w)) else { continue };
-            self.tell_of(&room, &who, &op, false)?;
+            if !matches!(op.what, Some(What::Call { .. } | What::HungUp)) {
+                self.tell_of(&room, &who, &op, false)?;
+            } else if !self.saw_call(&room, &op) {
+                self.tell(Event::Missed { who, out: false });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this person has had the chat open on another device since they missed this call.
+    fn saw_call(&self, room: &Hash, op: &Op) -> bool {
+        self.keeps.mark(room).is_some_and(|m| m.ends.is_some() && m.has(&op.link))
+    }
+
+    /// Nothing counts missed calls as unread, but the other devices needn't tell of them once they were seen here.
+    fn see_calls(&mut self, room: &Hash) -> Res {
+        for id in self.directs_beside(room) {
+            let p = &self.places[&id];
+            if !p.is_direct() {
+                continue;
+            }
+            let (n, me) = (p.room.n, self.me.id);
+            let new = |o: &Op| !o.seen && p.room.person_of(&o.link.by).is_some_and(|w| w != me);
+            let new: Vec<Hash> = self
+                .store
+                .of_kind(n, warble_sync::store::OpKind::Call)?
+                .iter()
+                .filter(|o| new(o))
+                .map(|o| o.hash)
+                .collect();
+            if !new.is_empty() {
+                self.read_mark(&id, |s| s.set_seen(n, &new))?;
+            }
         }
         Ok(())
     }
@@ -623,6 +665,9 @@ impl Node {
             && let Some(p) = self.places.get_mut(&room)
         {
             (p.new, p.late) = (None, None);
+        }
+        if was != Some(room) {
+            self.see_calls(&room)?;
         }
         self.dirty.chats.insert(room);
         Ok(())
