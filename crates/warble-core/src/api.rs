@@ -251,6 +251,8 @@ pub enum Cmd {
         text: String,
         re: Option<Hash>,
         files: Vec<Attach>,
+        /// The app's own number for it, which comes back with what became of it.
+        post: u64,
     },
     Edit {
         chat: Hash,
@@ -778,7 +780,8 @@ pub enum Event {
     /// What was to be said in a chat couldn't be. It goes back to where it was written.
     Unsaid {
         chat: Hash,
-        text: String,
+        /// The number that the app gave it.
+        post: u64,
     },
     /// Someone reset their identity. The chat with them goes on under the new one.
     Renewed {
@@ -819,6 +822,8 @@ pub enum Event {
         chat: Hash,
         msg: Hash,
         text: String,
+        /// The number that the app gave it. Messages that the app didn't send itself have none.
+        post: Option<u64>,
     },
     Told(Told),
     /// These messages were deleted, so nothing may go on showing what they said.

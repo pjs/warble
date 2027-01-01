@@ -38,7 +38,7 @@ fn what_people_do_with_messages() {
     bob.send(Cmd::React { chat: room, msg: m, emoji: "👋".into(), yes: true });
     let who = bob.id();
     alice.until("he waves", |p| p.msg(room, "hello").is_some_and(|m| m.reactions == [("👋".to_owned(), vec![who])]));
-    bob.send(Cmd::Say { chat: room, text: "hi yourself".into(), re: Some(m), files: vec![] });
+    bob.send(Cmd::Say { chat: room, text: "hi yourself".into(), re: Some(m), files: vec![], post: 0 });
     assert_eq!(alice.reads(room, "hi yourself").re, Some(m));
     // Nobody may change what someone else said.
     bob.send(Cmd::Edit { chat: room, msg: m, text: "I am silly".into() });
@@ -184,7 +184,7 @@ fn files_go_around() {
     let data: Vec<u8> = (0..3_000_000u32).flat_map(|i| (i.wrapping_mul(2_654_435_761)).to_le_bytes()).collect();
     std::fs::write(dir.join("notes.txt"), &data).unwrap();
     let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
-    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a], post: 0 });
     let m = bob.reads(room, "for you");
     let f = m.files[0].0.clone();
     assert_eq!((f.name.as_str(), f.size), ("notes.txt", data.len() as u64));
@@ -224,7 +224,7 @@ fn a_file_that_cannot_be_saved() {
     std::fs::rename(&files, &aside).unwrap();
     std::fs::write(&files, "").unwrap();
     let a = Attach { path: dir.join("notes.txt"), name: "notes.txt".into(), kind: FileKind::Other };
-    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a] });
+    alice.send(Cmd::Say { chat: room, text: "for you".into(), re: None, files: vec![a], post: 0 });
     bob.reads(room, "for you");
     bob.hear("nothing can be saved", |e| matches!(e, Event::CantSave(true)).then_some(()));
     bob.until("she still has it", |p| matches!(p.msg(room, "for you"), Some(m) if m.files[0].1 == Have::There));
@@ -371,7 +371,7 @@ fn a_download_that_is_stopped() {
     let path = dir.join("film.bin");
     std::fs::File::create(&path).unwrap().set_len(100_000_000).unwrap();
     let a = Attach { path, name: "film.bin".into(), kind: FileKind::Other };
-    alice.send(Cmd::Say { chat: room, text: "big".into(), re: None, files: vec![a] });
+    alice.send(Cmd::Say { chat: room, text: "big".into(), re: None, files: vec![a], post: 0 });
     let have = |p: &Pc| p.msg(room, "big").map(|m| m.files[0].1);
     bob.until("she has it", |p| have(p) == Some(Have::There));
     let file = bob.msg(room, "big").unwrap().files[0].0.id;
@@ -399,7 +399,7 @@ fn deleted_files_leave_the_disk() {
         (n, Attach { path, name: format!("{n}.txt"), kind: FileKind::Other })
     });
     for (text, file) in files {
-        alice.send(Cmd::Say { chat: room, text: text.into(), re: None, files: vec![file] });
+        alice.send(Cmd::Say { chat: room, text: text.into(), re: None, files: vec![file], post: 0 });
         bob.until("it is here", |p| p.msg(room, text).is_some_and(|m| m.files[0].1 == Have::Here));
     }
     let both = |a: &Pc, b: &Pc| (size(&a.dir) / 1_000_000, size(&b.dir) / 1_000_000);
@@ -910,7 +910,7 @@ fn many_files_at_once() {
         std::fs::write(&path, format!("this is {n}")).unwrap();
         Attach { path, name: format!("{n}.txt"), kind: FileKind::Other }
     });
-    alice.send(Cmd::Say { chat: room, text: "all of them".into(), re: None, files: files.collect() });
+    alice.send(Cmd::Say { chat: room, text: "all of them".into(), re: None, files: files.collect(), post: 0 });
     let names = |p: &Pc| -> Vec<(String, usize)> {
         let all = p.chats[&room].msgs.iter().filter(|m| !m.files.is_empty());
         all.map(|m| (m.text.clone(), m.files.len())).collect()
@@ -938,7 +938,7 @@ fn leaving_and_coming_back() {
     let link = alice.invite(room, true);
     bob.join(&link);
     let gone = Attach { path: bob.dir.join("nothing here"), name: "it.txt".into(), kind: FileKind::Other };
-    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: vec![gone] });
+    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: vec![gone], post: 0 });
     bob.hear("nor is a file that isn't there", unsaid);
     bob.hear("which one it was", |e| matches!(e, Event::Unread { name, .. } if name == "it.txt").then_some(()));
     bob.say(room, "three");
@@ -948,6 +948,33 @@ fn leaving_and_coming_back() {
     // What he said before is there again, and he didn't need a new key for that.
     bob.reads(room, "one");
     assert_eq!(bob.me.as_ref().unwrap().device, device);
+}
+
+/// The app hears by number what became of each message, because what it says can be changed on the way, and two messages
+/// can say the same.
+#[test]
+fn each_message_is_answered_by_its_number() {
+    let (mut alice, _bob, room) = two(true);
+    let path = alice.dir.join("here.txt");
+    std::fs::write(&path, "here").unwrap();
+    let here = Attach { path, name: "here.txt".into(), kind: FileKind::Other };
+    let gone = Attach { path: alice.dir.join("nothing here"), name: "it.txt".into(), kind: FileKind::Other };
+    let say = |p: &Pc, text: &str, files: Vec<Attach>, post: u64| {
+        p.send(Cmd::Say { chat: room, text: text.into(), re: None, files, post });
+    };
+    say(&alice, "one\n\n\n\n\n\n\n\ntwo", vec![], 1);
+    say(&alice, "", vec![here], 2);
+    say(&alice, "", vec![gone], 3);
+    let mut all = vec![];
+    while all.len() < 3 {
+        all.push(alice.hear("what became of it", |e| match e {
+            Event::Sent { post, .. } => Some((true, *post)),
+            Event::Unsaid { post, .. } => Some((false, Some(*post))),
+            _ => None,
+        }));
+    }
+    all.sort_by_key(|(_, post)| *post);
+    assert_eq!(all, [(true, Some(1)), (true, Some(2)), (false, Some(3))]);
 }
 
 /// Showing a chat takes work, so that only happens when there is something to show.

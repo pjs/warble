@@ -101,11 +101,10 @@ fn declined(room: &Hash) -> String {
 impl Node {
     // ---- writing ----
 
-    pub fn post(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
-        let was = text.clone();
-        let done = self.post_it(chat, text, re, files);
-        if done.is_err() {
-            self.tell(Event::Unsaid { chat: *chat, text: was });
+    pub fn post(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>, post: Option<u64>) -> Res {
+        let done = self.post_it(chat, text, re, files, post);
+        if let Some(post) = post.filter(|_| done.is_err()) {
+            self.tell(Event::Unsaid { chat: *chat, post });
         }
         done
     }
@@ -125,8 +124,8 @@ impl Node {
                 Cmd::Say { chat, .. } if self.is_let_in(&chat) && since.elapsed() < LET_IN => {
                     self.unsent.push((since, c))
                 }
-                Cmd::Say { chat, text, re, files } => {
-                    if let Err(e) = self.post(&chat, text, re, files) {
+                Cmd::Say { chat, text, re, files, post } => {
+                    if let Err(e) = self.post(&chat, text, re, files, Some(post)) {
                         self.tell(Event::Refused(e.to_string()));
                     }
                 }
@@ -151,7 +150,7 @@ impl Node {
         Ok(())
     }
 
-    fn post_it(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
+    fn post_it(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>, post: Option<u64>) -> Res {
         let room = match self.chat_room(chat) {
             Some(r) => r,
             None if self.doors.asking.contains_key(chat) => return self.say_more(chat, &text),
@@ -161,7 +160,6 @@ impl Node {
                 self.direct(chat)?
             }
         };
-        let was = text.clone();
         let mut text = tidy(text.trim_end()).trim_start_matches('\n').to_owned();
         if is_blank(&text) {
             if files.is_empty() {
@@ -178,19 +176,24 @@ impl Node {
         }
         self.store.set_draft(chat, "", None)?;
         if files.is_empty() {
-            return self.send_message(&room, text, re, long.into_iter().collect()).map(|_| ());
+            return self.send_message(&room, text, re, long.into_iter().collect(), post).map(|_| ());
         }
         let chat = *chat;
         self.try_files(files, move |n, list| {
             let first = list.and_then(|mut l| {
                 // More than fit into one message go out in the ones after it.
                 let rest = l.split_off(l.len().min(FILES));
-                n.send_message(&room, text, re, l.into_iter().chain(long).collect())?;
+                n.send_message(&room, text, re, l.into_iter().chain(long).collect(), post)?;
                 Ok(rest)
             });
-            let rest = first.inspect_err(|_| n.tell(Event::Unsaid { chat, text: was }));
+            let rest = first.inspect_err(|_| {
+                if let Some(post) = post {
+                    n.tell(Event::Unsaid { chat, post });
+                }
+            });
             let all = rest.and_then(|l| {
-                l.chunks(FILES).try_for_each(|l| n.send_message(&room, String::new(), None, l.to_vec()).map(|_| ()))
+                l.chunks(FILES)
+                    .try_for_each(|l| n.send_message(&room, String::new(), None, l.to_vec(), None).map(|_| ()))
             });
             if let Err(e) = all {
                 n.refuse(e);
@@ -199,12 +202,19 @@ impl Node {
         Ok(())
     }
 
-    pub fn send_message(&mut self, room: &Hash, text: String, re: Option<Hash>, files: Vec<FileRef>) -> Res<Hash> {
+    pub fn send_message(
+        &mut self,
+        room: &Hash,
+        text: String,
+        re: Option<Hash>,
+        files: Vec<FileRef>,
+        post: Option<u64>,
+    ) -> Res<Hash> {
         let what = What::Say { text: text.clone(), re, files: files.clone(), preview: None, ask: None };
         let h = self.say(room, &what)?;
         self.sent_with(room, &h, &files)?;
         self.come_back(room);
-        self.tell(Event::Sent { chat: self.chat_of(room), msg: h, text });
+        self.tell(Event::Sent { chat: self.chat_of(room), msg: h, text, post });
         Ok(h)
     }
 

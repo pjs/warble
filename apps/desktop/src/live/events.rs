@@ -195,21 +195,15 @@ impl Live {
                 a.invite_links.insert(key, link);
             }
             Event::DmLink(l) => a.my_link = l,
-            Event::Sent { chat, msg, text } => {
-                if let Some(l) = self.said.posts.get_mut(&self.ids.chat(&chat)) {
-                    // Of a very long text, only the start is in the message.
-                    let start = text.trim_end_matches('…').trim();
-                    if let Some(i) = l.iter().position(|(t, _)| t.trim_start().starts_with(start)) {
-                        l.remove(i);
-                    }
+            Event::Sent { chat, msg, text, post } => {
+                if let Some(n) = post {
+                    self.posts.done(n);
                 }
                 self.show_link(a, chat, msg, &text);
             }
-            Event::Unsaid { chat, text } => {
+            Event::Unsaid { chat, post } => {
                 let chat = self.ids.chat(&chat);
-                let posts = self.said.posts.entry(chat.clone()).or_default();
-                if let Some(i) = posts.iter().position(|(t, _)| *t == text) {
-                    let (_, was) = posts.remove(i);
+                if let Some(was) = self.posts.done(post) {
                     self.take_back(a, &chat, was);
                 }
             }
@@ -379,7 +373,7 @@ impl Live {
         self.said.voice = None;
         self.said.call = None;
         self.said.drafts.clear();
-        self.said.posts.clear();
+        self.posts.clear();
         self.held.clear();
         self.people.clear();
         self.strangers.clear();

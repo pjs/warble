@@ -21,7 +21,7 @@ mod talk;
 mod tube;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -92,8 +92,6 @@ struct Views {
 struct Said {
     look: Option<Hash>,
     drafts: HashMap<Id, (String, Option<Id>)>,
-    /// What was sent in each chat, until it really is: the text, and what was in the message box.
-    posts: HashMap<Id, Vec<(String, Unsent)>>,
     voice: Option<Place>,
     call: Option<Id>,
     /// Who was in the same voice at the last look, and when that last changed. Nobody is new right after coming in, because
@@ -120,6 +118,37 @@ struct Said {
     file: bool,
 }
 
+/// What was in the message box when a message was sent, until it is known that it went out. Each has a number, because two
+/// messages can say the same, and the core may send something else than what was typed, such as fewer empty lines.
+#[derive(Default)]
+struct Posts {
+    last: u64,
+    all: VecDeque<(u64, Unsent)>,
+}
+
+impl Posts {
+    fn add(&mut self, was: Unsent) -> u64 {
+        // A few never get an answer, such as those to someone who still has to let this person in.
+        if self.all.len() == 100 {
+            self.all.pop_front();
+        }
+        self.last += 1;
+        self.all.push_back((self.last, was));
+        self.last
+    }
+
+    /// The core said what became of it.
+    fn done(&mut self, n: u64) -> Option<Unsent> {
+        let i = self.all.iter().position(|(m, _)| *m == n)?;
+        self.all.remove(i).map(|(_, was)| was)
+    }
+
+    /// The numbers go on, so that a late answer never finds another message.
+    fn clear(&mut self) {
+        self.all.clear();
+    }
+}
+
 /// An invite that is being used.
 struct Join {
     link: String,
@@ -139,6 +168,7 @@ pub struct Live {
     ids: Ids,
     views: Views,
     said: Said,
+    posts: Posts,
     kept: Kept,
     keep_at: f64,
     todo: Rc<RefCell<Vec<Cmd>>>,
@@ -286,6 +316,7 @@ impl App {
             ids: Ids::default(),
             views: Views::default(),
             said: Said::default(),
+            posts: Posts::default(),
             kept,
             keep_at: 0.0,
             todo,
@@ -974,5 +1005,31 @@ fn forget_pasted(dir: &Path, file: &Path) {
         && let Err(e) = std::fs::remove_dir_all(own)
     {
         log::warn!("a pasted picture couldn't be deleted: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What comes back into the message box is what was in it for this very message, also where others say the same or
+    /// never got an answer.
+    #[test]
+    fn what_could_not_be_sent_comes_back_by_its_number() {
+        let was = |t: &str| Unsent { draft: t.into(), ..Unsent::default() };
+        let mut p = Posts::default();
+        let (first, second, third) = (p.add(was("one")), p.add(was("")), p.add(was("")));
+        assert!(first != second && second != third);
+        assert!(p.done(second).is_some());
+        assert!(p.done(second).is_none(), "an answer counts once");
+        assert_eq!(p.done(first).unwrap().draft, "one");
+        p.clear();
+        assert!(p.done(third).is_none());
+        assert!(p.add(was("two")) > third, "a late answer finds no other message");
+        // Without an answer, they don't pile up.
+        for _ in 0..500 {
+            p.add(was("three"));
+        }
+        assert!(p.all.len() <= 100);
     }
 }

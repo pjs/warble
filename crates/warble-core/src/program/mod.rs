@@ -616,12 +616,12 @@ impl Node {
             text = format!("{}…", text.chars().take(600).collect::<String>());
         }
         if files.is_empty() {
-            let h = self.send_message(&room, text, re, vec![])?;
+            let h = self.send_message(&room, text, re, vec![], None)?;
             self.done(n, |d| d.id = Some(h.hex()));
             return Ok(());
         }
         self.try_files(files, move |me, list| {
-            let r = list.and_then(|l| me.send_message(&room, text, re, l));
+            let r = list.and_then(|l| me.send_message(&room, text, re, l, None));
             me.done(n, |d| match r {
                 Ok(h) => d.id = Some(h.hex()),
                 Err(e) => d.error = Some(self::text(e)),

@@ -1377,7 +1377,7 @@ impl Node {
         self.store.unset(&format!("refused {}", who.hex()))?;
         if self.is_known(&who) {
             self.direct(&who)?;
-            return self.post(&who, text, None, vec![]);
+            return self.post(&who, text, None, vec![], None);
         }
         self.name_asked(&link);
         let texts = self.doors.asking.remove(&who).map(|a| a.texts).unwrap_or_default();

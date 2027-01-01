@@ -223,7 +223,7 @@ fn a_second_device() {
         vec![Attach { path, name: name.into(), kind: FileKind::Other }]
     };
     let list = attach(&alice, "list.txt");
-    alice.send(Cmd::Say { chat: room, text: "a list".into(), re: None, files: list });
+    alice.send(Cmd::Say { chat: room, text: "a list".into(), re: None, files: list, post: 0 });
     alice.reads(room, "a list");
     let mut laptop = link(&mut alice, "Laptop");
     laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
@@ -254,7 +254,7 @@ fn a_second_device() {
 
     // One is taken off the list again.
     let notes = attach(&laptop, "notes.txt");
-    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: notes });
+    laptop.send(Cmd::Say { chat: room, text: "for later".into(), re: None, files: notes, post: 0 });
     laptop.reads(room, "for later");
     assert_eq!(files(&laptop), 2);
     alice.until("what the laptop sent comes to the PC", |p| files(p) == 2);

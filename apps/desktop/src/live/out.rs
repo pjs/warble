@@ -588,16 +588,12 @@ impl Live {
         }
         let Some(h) = self.ids.hash(chat) else { return };
         self.said.drafts.insert(chat.clone(), (String::new(), None));
-        let posts = self.said.posts.entry(chat.clone()).or_default();
-        posts.push((text.clone(), was));
-        if posts.len() > 20 {
-            posts.remove(0);
-        }
+        let post = self.posts.add(was);
         let known: Vec<Option<FileKind>> = files.iter().map(|f| self.probed.remove(f)).collect();
         if known.iter().all(|k| k.as_ref().is_some_and(|k| still_of(k).is_empty())) {
             let kinds = files.into_iter().zip(known.into_iter().flatten());
             let files = kinds.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect();
-            return self.send(Do::Say { chat: h, text, re, files });
+            return self.send(Do::Say { chat: h, text, re, files, post });
         }
         let (opener, core) = (self.pictures.opener.clone(), self.core.clone());
         self.away(
@@ -610,7 +606,7 @@ impl Live {
                 let all = files.into_iter().zip(kinds);
                 all.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect::<Vec<_>>()
             },
-            move |_, _, files| core.send(Do::Say { chat: h, text, re, files }),
+            move |_, _, files| core.send(Do::Say { chat: h, text, re, files, post }),
         );
     }
 

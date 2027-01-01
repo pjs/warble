@@ -220,10 +220,10 @@ impl Node {
             Cmd::HoldMessages(bot) => self.keep("holds", bot.as_ref())?,
 
             Cmd::Say { chat, .. } if self.is_let_in(&chat) => self.unsent.push((Instant::now(), c)),
-            Cmd::Say { chat, text, re, files } => {
+            Cmd::Say { chat, text, re, files, post } => {
                 // What was written before comes first.
                 self.say_unsent();
-                self.post(&chat, text, re, files)?;
+                self.post(&chat, text, re, files, Some(post))?;
             }
             Cmd::Edit { chat, msg, text } => self.edit(&chat, &msg, text)?,
             Cmd::Delete { chat, msg } => {
