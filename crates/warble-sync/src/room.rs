@@ -3425,6 +3425,17 @@ impl Room {
         Ok(())
     }
 
+    /// What someone who is gone from the room said here since some moment, as far as it is still there. Nothing if this person
+    /// may not delete it.
+    pub fn left_by(&self, cx: Cx, who: &Hash, since: i64) -> Result<Vec<Hash>> {
+        let list = self.list();
+        if list.members.contains_key(who) || !list.gone.contains_key(who) || !runs(list, &cx.me.id) {
+            return Ok(vec![]);
+        }
+        let all = cx.store.said_by(self.n, &self.devices_ever(who), since, i64::MAX)?;
+        Ok(all.into_iter().filter(|o| matches!(o.what, Some(What::Say { .. }))).map(|o| o.hash).collect())
+    }
+
     /// Everything that was ever deleted here, and by whom.
     fn deletes(&self, cx: Cx) -> Result<Vec<(Hash, Link, Vec<Hash>)>> {
         let all = cx.store.of_kind(self.n, OpKind::Other)?;

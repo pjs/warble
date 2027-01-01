@@ -1670,6 +1670,23 @@ fn two_remove_and_one_clears() {
     }
 }
 
+/// An admin wants to remove someone and clear what they said, but another one has just removed them. It is cleared all the
+/// same.
+#[test]
+fn clears_what_someone_said_who_is_out_already() {
+    let (mut all, room) = two_admins("spam");
+    let who = all[3].id();
+    all[2].send(Cmd::Remove { room, who: vec![who], since: None });
+    for p in &mut all[..3] {
+        p.until("he is out", |p| p.rooms[&room].members.len() == 3);
+    }
+    all[0].say(room, "no more of that");
+    all[1].send(Cmd::Remove { room, who: vec![who], since: Some(0) });
+    let [a, b, c, _] = &mut all;
+    all_have("cleared later", &mut [a, b, c], room, "spam", false);
+    all_have("cleared later", &mut [a, b, c], room, "no more of that", true);
+}
+
 /// The same while the room is in two halves, in both orders.
 #[test]
 fn two_remove_and_one_clears_apart() {

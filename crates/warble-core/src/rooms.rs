@@ -156,6 +156,12 @@ impl Node {
                 self.act(&room, Act::LetIn { who, yes })?;
             }
             Cmd::Remove { room, who, since } => {
+                // Someone else may have removed them a moment ago. What they said goes all the same.
+                if let Some(s) = since
+                    && self.clear_left(&room, &who, s)?
+                {
+                    return Ok(());
+                }
                 let last = self.places.get(&room).map(|p| p.room.last_of(&self.me, &who)).unwrap_or_default();
                 self.act(&room, Act::Remove { who, last, since })?;
                 if let Some(p) = self.places.get_mut(&room) {
@@ -500,6 +506,23 @@ impl Node {
         let s = self.secrets()?;
         let card = self.card_of(d).ok_or("there is no such device")?;
         Ok(Signed::new(&s.key(), Use::Gone, DeviceGone::of(&card, self.now)))
+    }
+
+    /// Deletes what those of them who are gone already said in a room. Returns whether that was all of them, so that nobody is
+    /// left to be removed.
+    fn clear_left(&mut self, room: &Hash, who: &[Hash], since: i64) -> Res<bool> {
+        self.wake(room)?;
+        let cx = cx!(self);
+        let Some(p) = self.places.get(room) else { return Ok(false) };
+        let mut all = vec![];
+        for w in who {
+            all.extend(p.room.left_by(cx, w, since)?);
+        }
+        let nobody = !who.iter().any(|w| p.room.list().members.contains_key(w));
+        for of in all.chunks(1000) {
+            self.say(room, &What::Delete { of: of.to_vec() })?;
+        }
+        Ok(nobody && !all.is_empty())
     }
 
     /// Takes one of this person's devices out of every place.
