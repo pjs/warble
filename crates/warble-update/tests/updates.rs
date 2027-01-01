@@ -170,6 +170,19 @@ fn it_finds_what_the_website_offers() {
 }
 
 #[test]
+fn a_list_says_which_data_stays() {
+    let key = ReleaseKey::from_pem(&stable().pem()).unwrap();
+    let open = |more: &str| {
+        let t = format!("{}\n# channel stable\n# version 0.2.0\n{more}", List::WHAT);
+        List::open(&stable().sign(&t), Channel::Stable, &key)
+    };
+    let l = open("# opens 3\n").unwrap();
+    assert_eq!([2, 3, 4].map(|n| l.keeps(n)), [Some(false), Some(true), Some(true)]);
+    assert_eq!(open("").unwrap().keeps(3), None, "the first lists don't say");
+    assert!(open("# opens much\n").is_err());
+}
+
+#[test]
 fn nobody_else_can_sign() {
     let d = dir("forged");
     let keys = (root().pem(), stable().pem());
@@ -234,6 +247,116 @@ fn a_notice_names_another_key() {
     web.put("https://c/news/stable.txt", next.sign(&format!("{}\nchannel stable\nnumber 2\n", News::WHAT)));
     assert!(b.check(&web, 0).unwrap().is_none());
     assert!(b.newest_notice().unwrap().contains("number 2"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn news_starts_anew_with_another_key() {
+    let d = dir("anew");
+    let keys = (root().pem(), stable().pem());
+    let open = || Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
+    let web = Pretend::default();
+    let mut b = open();
+    let top = format!("{}\nchannel stable\nnumber {}\n", News::WHAT, u64::MAX);
+    web.put("https://a/news/stable.txt", stable().sign(&top));
+    b.check(&web, 0).unwrap();
+
+    // The same key and another address change nothing about the numbers.
+    let same = format!("{}\nnumber 1\nfiles https://a/files\n{}", Notice::WHAT, stable().pem());
+    assert!(b.notice(&root().sign(&same)).unwrap());
+    web.put("https://a/news/stable.txt", news(7, ""));
+    assert!(b.check(&web, 1).is_err());
+
+    let next = Signer::new(21);
+    assert!(b.notice(&root().sign(&format!("{}\nnumber 2\n{}", Notice::WHAT, next.pem()))).unwrap());
+    web.put("https://a/news/stable.txt", next.sign(&format!("{}\nchannel stable\nnumber 7\n", News::WHAT)));
+    b.check(&web, 2).unwrap();
+    let mut b = open();
+    b.check(&web, 3).unwrap();
+    web.put("https://a/news/stable.txt", next.sign(&format!("{}\nchannel stable\nnumber 6\n", News::WHAT)));
+    assert!(b.check(&web, 4).is_err(), "older news of the new key doesn't come back either");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn what_is_withdrawn_is_not_installed() {
+    let d = dir("withdrawn");
+    let keys = (root().pem(), stable().pem());
+    let mut b = Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
+    let web = Pretend::default();
+    web.put_list("0.1.1", "0.1.1");
+    for (number, after) in [(1, "offer 0.1.0 100\noffer 0.1.1 0\n"), (3, "offer 0.1.0 100\n")] {
+        web.put("https://a/news/stable.txt", news(number, "offer 0.1.1 100\n"));
+        let f = b.check(&web, 1).unwrap().unwrap();
+        b.set_ready(&f.list);
+        b.check(&web, 2).unwrap();
+        assert!(b.ready().is_some());
+        // Without an answer it stays, because most of the time that is only a bad connection.
+        assert!(b.check(&Pretend::default(), 3).is_err() && b.ready().is_some());
+        web.put("https://a/news/stable.txt", news(number + 1, after));
+        assert!(b.check(&web, 4).unwrap().is_none());
+        assert!(b.ready().is_none() && b.try_ready(5).is_none());
+    }
+
+    // After a long time the first start leaves room for a check. The second installs it, with or without one.
+    web.put("https://a/news/stable.txt", news(5, "offer 0.1.1 100\n"));
+    let f = b.check(&web, 6).unwrap().unwrap();
+    b.set_ready(&f.list);
+    assert!(!b.wants_check(DAY));
+    assert!(b.wants_check(2 * DAY) && !b.wants_check(2 * DAY + 1));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_replaced_key_stays_replaced() {
+    let d = dir("replaced");
+    let keys = (root().pem(), stable().pem());
+    let open = || Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
+    let n = |number: u32| root().sign(&format!("{}\nnumber {number}\n{}", Notice::WHAT, Signer::new(21).pem()));
+    let refuses = |mut b: Book| b.heard(&list("0.1.1"), 0).is_err();
+    let (rest, own) = (d.join("updates.json"), d.join("updates-notice.txt"));
+    assert!(open().notice(&n(1)).unwrap());
+    for damaged in ["", "{", "{}"] {
+        std::fs::write(&rest, damaged).unwrap();
+        assert!(refuses(open()));
+    }
+    // Either file is enough, as for someone who comes from a version that had only one.
+    for damaged in [None, Some("no notice")] {
+        std::fs::remove_file(&own).unwrap();
+        if let Some(t) = damaged {
+            std::fs::write(&own, t).unwrap();
+        }
+        assert!(refuses(open()));
+        assert!(std::fs::read_to_string(&own).unwrap() == n(1));
+    }
+    // The newer one counts.
+    std::fs::write(&own, n(2)).unwrap();
+    assert!(open().newest_notice().unwrap().contains("number 2"));
+    assert!(!open().notice(&n(1)).unwrap());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_notice_names_another_key_for_dev() {
+    let d = dir("dev");
+    let (dev, next) = (Signer::new(31), Signer::new(41));
+    let keys = (root().pem(), dev.pem());
+    let open = || Book::with(&d, Channel::Dev, "0.1.0-dev.1", 0, (&keys.0, &keys.1), place()).unwrap();
+    let from = |s: &Signer, v: u8| s.sign(&format!("{}\n# channel dev\n# version 0.1.0-dev.{v}\n", List::WHAT));
+    let mut b = open();
+    // The key for Stable is none of its business.
+    assert!(b.notice(&root().sign(&format!("{}\nnumber 1\n{}", Notice::WHAT, next.pem()))).unwrap());
+    assert!(b.heard(&from(&dev, 2), 0).unwrap());
+    let lines = next.pem().replace('\n', "").replace("-----BEGIN PUBLIC KEY-----", " ");
+    let line = lines.replace("-----END PUBLIC KEY-----", "");
+    let n = root().sign(&format!("{}\nnumber 2\ndev{line}\n{}", Notice::WHAT, stable().pem()));
+    assert!(b.notice(&n).unwrap());
+    for mut b in [b, open()] {
+        assert!(b.heard(&from(&dev, 3), 0).is_err());
+        assert!(b.heard(&from(&next, 3), 0).is_ok());
+    }
+    let damaged = n.replace("dev M", "dev ");
+    assert!(open().notice(&damaged).is_err());
     std::fs::remove_dir_all(&d).unwrap();
 }
 

@@ -8,8 +8,10 @@
     release.py check <folder> <channel> <version>                 compares the files with it
     release.py sign <folder> <channel>                            writes SHA256SUMS.txt.sigs next to it
     release.py news <file> <version=share>...                     writes and signs what the website offers
-    release.py notice <file> <update keys> [news=<address>] [files=<address>]
-                                                                  replaces the update keys, after they were lost or taken
+    release.py notice <file> <update keys> [dev=<dev keys>] [news=<address>] [files=<address>]
+                                                                  replaces the update keys, after they were lost or taken.
+                                                                  Only the newest notice counts, so it has to name all of
+                                                                  them. Without `dev` it names the one in this repository
     release.py verify <file> <channel>                            checks a signed list, or a signed news file
 
 Signing takes both private keys, one after the other as PEM files, from the variable UPDATE_KEYS, and OpenSSL 3.5 or
@@ -43,8 +45,17 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def oldest():
+    """The oldest layout of someone's data that this version opens."""
+    store = (ROOT / "crates/warble-sync/src/store.rs").read_text(encoding="utf-8")
+    found = re.search(r"^pub const OLDEST: u32 = (\d+);$", store, re.M)
+    if not found:
+        sys.exit("crates/warble-sync/src/store.rs doesn't say which layout is the oldest that it opens")
+    return found[1]
+
+
 def write_list(folder, channel, version, image=None):
-    lines = [RELEASE, f"# channel {channel}", f"# version {version}"]
+    lines = [RELEASE, f"# channel {channel}", f"# version {version}", f"# opens {oldest()}"]
     if image:
         lines.append(f"# image {IMAGE}@{image}")
     files = [f for f in sorted(folder.iterdir()) if f.name not in [LIST, SIGNATURES]]
@@ -120,17 +131,30 @@ def write_news(file, offers):
     write_signed(file, "\n".join(lines), "stable")
 
 
-def write_notice(file, keys, addresses):
+def public_keys(file):
+    pems = PEM.findall(file.read_text())
+    if len(pems) != 2 or any("PUBLIC" not in p for p in pems):
+        sys.exit(f"{file} has to hold two public keys")
+    return pems
+
+
+def write_notice(file, keys, more):
     """Warble finds this next to the news. Anyone can open it from a file too, and friends pass it on by themselves."""
-    lines = [NOTICE, f"number {int(time.time())}"]
+    dev = ROOT / "crates/warble-update/keys/dev.pem"
+    addresses = []
+    for line in more:
+        if line.startswith("dev="):
+            dev = Path(line.removeprefix("dev="))
+        else:
+            addresses.append(line)
+    # It is one line with both, because the first versions only understand one key at the end.
+    pairs = ["".join(pem.splitlines()[1:-1]) for pem in public_keys(dev)]
+    lines = [NOTICE, f"number {int(time.time())}", " ".join(["dev", *pairs])]
     for line in addresses:
         if not re.fullmatch(r"(news|files)=https://\S+", line):
             sys.exit(f"{line} isn't an address for news or files")
         lines.append(line.replace("=", " ", 1))
-    pems = PEM.findall(keys.read_text())
-    if len(pems) != 2 or any("PUBLIC" not in p for p in pems):
-        sys.exit(f"{keys} has to hold two public keys")
-    write_signed(file, "\n".join(lines) + "\n" + "".join(pems).strip(), "root")
+    write_signed(file, "\n".join(lines) + "\n" + "".join(public_keys(keys)).strip(), "root")
 
 
 def write_signed(file, text, channel):
@@ -160,8 +184,8 @@ def main():
             to.write_bytes(sign_bytes(Path(folder, LIST).read_bytes(), channel))
         case ["news", file, *offers]:
             write_news(Path(file), offers)
-        case ["notice", file, keys, *addresses]:
-            write_notice(Path(file), Path(keys), addresses)
+        case ["notice", file, keys, *more]:
+            write_notice(Path(file), Path(keys), more)
         case ["verify", file, channel]:
             verify(Path(file), channel)
         case _:

@@ -67,6 +67,7 @@ pub use hold::asks_for_passphrase;
 pub use people::{by_name, plain};
 use tokio::sync::mpsc;
 use warble_sync::room::RoomError;
+pub use warble_sync::store::{LAYOUT, OLDEST};
 use warble_sync::store::{Store, StoreError};
 
 /// Why something didn't happen.

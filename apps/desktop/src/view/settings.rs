@@ -524,6 +524,11 @@ fn blocked(a: &App) -> El<App> {
     .show()
 }
 
+/// What to know before an update that can't open what is here.
+pub fn starts_fresh() -> String {
+    t!("It can’t open the rooms and messages you have here, so you’d start fresh. The old data stays on this computer.")
+}
+
 /// Why there is no new version here, or what to say if that isn't known.
 pub fn no_update(why: Stop, else_: String) -> String {
     match why {
@@ -578,7 +583,9 @@ fn general(a: &App) -> El<App> {
         None if a.update.newer.is_some() => (
             available(),
             // On Linux it is a package. Elsewhere this copy lies somewhere by itself, and the installer has its own place.
-            if cfg!(target_os = "linux") {
+            if a.update.keeps == Some(false) {
+                starts_fresh()
+            } else if cfg!(target_os = "linux") {
                 t!("Install it over this one. Everything stays as it is.")
             } else {
                 t!("Everything stays as it is, and you can delete this copy once the new one is installed.")
@@ -587,7 +594,9 @@ fn general(a: &App) -> El<App> {
         ),
         Some(v) => (
             t!("Warble {version} is ready", version = v),
-            if a.update.again {
+            if a.update.keeps == Some(false) {
+                starts_fresh()
+            } else if a.update.again {
                 t!("The last try didn’t work. Another program may be using Warble’s files.")
             } else {
                 t!("Installs when you restart Warble.")

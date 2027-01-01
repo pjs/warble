@@ -40,6 +40,12 @@ impl From<warble_crypto::Error> for StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// How the database is laid out now.
+pub const LAYOUT: u32 = 3;
+/// The oldest layout that this version still opens. The signed list of a release says it too, so that people hear before
+/// an update if it can't open what they have. `.github/release.py` reads it from this line.
+pub const OLDEST: u32 = 2;
+
 const SCHEMA: &str = "
 CREATE TABLE kv (name TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE room (n INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE);
@@ -259,7 +265,7 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         // The first test versions signed most things in another form. Nothing is written to what they left here.
-        if version == 1 {
+        if (1..i64::from(OLDEST)).contains(&version) {
             // Not even when it is closed, which would otherwise put that part where it belongs.
             db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
             return Err(StoreError::Old);
@@ -273,7 +279,7 @@ impl Store {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
             // Before this one, the keys of each message were kept in another form. An older version can't read them as they
             // are now, and would lose them, so it isn't to open this any more.
-            2 => db.pragma_update(None, "user_version", 3)?,
+            2 => db.pragma_update(None, "user_version", LAYOUT)?,
             3 => {}
             _ => return Err(StoreError::Damaged),
         }
@@ -1249,7 +1255,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let version = |s: &Store| s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();
         let s = Store::open(&path, &[7; 32]).unwrap();
-        assert_eq!(version(&s), 3);
+        assert_eq!(version(&s), i64::from(LAYOUT));
         s.set("a", &5u8).unwrap();
         s.db.pragma_update(None, "user_version", 2).unwrap();
         drop(s);
