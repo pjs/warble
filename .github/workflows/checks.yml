@@ -112,6 +112,48 @@ jobs:
           cargo test --locked -p warble-core --test bots -- --ignored
         if: env.WARBLE_OTHER
 
+  versions:
+    name: Gets along with earlier versions
+    if: inputs.long
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: .github/setup.sh
+      # The last two nightlies and the last two releases, from their own sources. Those from before there was such a
+      # program are left out. Each has a folder of its own, because Cargo takes the same crate of two versions for one.
+      - name: Build someone with each version
+        run: |
+          build() {
+            (cd "$1" && CARGO_TARGET_DIR="$RUNNER_TEMP/target-$2" cargo build --locked -p warble-core --example peer)
+            mkdir -p "$RUNNER_TEMP/peers"
+            mv "$RUNNER_TEMP/target-$2/debug/examples/peer" "$RUNNER_TEMP/peers/$2"
+            rm -r "$RUNNER_TEMP/target-$2"
+          }
+          tags() { git tag --list 'v*' --sort=-version:refname --no-contains HEAD | grep "$@" -- '-dev\.' | head -n 2; }
+          for tag in $(tags; tags -v); do
+            if git cat-file -e "$tag:crates/warble-core/examples/peer.rs"; then
+              git worktree add --detach "$RUNNER_TEMP/$tag" "$tag"
+              build "$RUNNER_TEMP/$tag" "$tag"
+            fi
+          done
+          build . new
+      - name: Put them into one room
+        run: |
+          old=$(find "$RUNNER_TEMP/peers" -name 'v*')
+          if [ -z "$old" ]; then echo '::notice::No earlier version can be tried yet'; exit; fi
+          .github/versions.py "$RUNNER_TEMP/peers/new" $old
+      - name: Keep what they wrote
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: versions
+          path: /tmp/warble-versions-*/*.log
+
   container:
     name: Container
     runs-on: ubuntu-24.04

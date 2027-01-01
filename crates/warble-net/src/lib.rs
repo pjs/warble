@@ -277,7 +277,7 @@ pub mod pretend {
         *DHT.lock().expect("nobody panics here") = Some(nodes);
     }
 
-    pub(crate) fn dht() -> Option<Vec<String>> {
+    pub fn dht() -> Option<Vec<String>> {
         DHT.lock().expect("nobody panics here").clone()
     }
 
