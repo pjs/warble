@@ -4,11 +4,27 @@
 //! Writing, changing and finding messages, with the keys that people press.
 
 use warble_sync::log::TEXT;
-use warble_ui::{Ask, Button, Event, Key, Mods, Point, Press};
+use warble_ui::{Button, Event, Key, Mods, Point, Press};
 
 use super::{Screen, screen};
 
+/// Presses what does the same on each system: what goes with Ctrl elsewhere goes with Option on a Mac if it moves by words, and
+/// otherwise with Command.
 fn press(s: &mut Screen, key: Key, mods: &str) {
+    let by_words = matches!(key, Key::Left | Key::Right | Key::Backspace | Key::Delete);
+    let old = mods.to_owned();
+    let mods = match key {
+        _ if cfg!(not(target_os = "macos")) => old,
+        Key::Home | Key::End if old.contains("Ctrl") => {
+            let key = if key == Key::Home { Key::Up } else { Key::Down };
+            return send(s, key, &old.replace("Ctrl", "Meta"));
+        }
+        _ => old.replace("Ctrl", if by_words { "Alt" } else { "Meta" }),
+    };
+    send(s, key, &mods);
+}
+
+fn send(s: &mut Screen, key: Key, mods: &str) {
     let plain = if let Key::Char(c) = &key { c.chars().next() } else { None };
     let mods = Mods {
         ctrl: mods.contains("Ctrl"),
@@ -42,6 +58,7 @@ fn fresh() -> Screen {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn the_older_keys_cut_copy_and_paste() {
+    use warble_ui::Ask;
     let mut s = fresh();
     write(&mut s, "one two three");
     let copied = |s: &mut Screen| {
@@ -82,6 +99,38 @@ fn a_change_that_is_too_long_stays_in_its_box() {
     assert_eq!(chat.msg(&msg.id).unwrap().text, msg.text);
     let why = &s.app.toasts.last().expect("it says why").text;
     assert!(why.contains(&TEXT.to_string()) && why.contains("4899"), "{why}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_keys_of_a_mac_work_in_text() {
+    let mut s = fresh();
+    write(&mut s, "one two\nthree four\nfive");
+    send(&mut s, Key::Up, "Meta");
+    assert_eq!(caret(&s), 0);
+    send(&mut s, Key::Down, "Meta");
+    assert_eq!(caret(&s), 23);
+    send(&mut s, Key::Up, "Meta+Shift");
+    assert_eq!(s.stage.ui.picked().as_deref(), Some("one two\nthree four\nfive"));
+    send(&mut s, Key::Down, "Meta");
+    send(&mut s, Key::Up, "");
+    let control = |s: &mut Screen, c: &str| send(s, Key::Char(c.into()), "Ctrl");
+    control(&mut s, "a");
+    assert_eq!(caret(&s), 8);
+    control(&mut s, "e");
+    assert_eq!(caret(&s), 18);
+    control(&mut s, "h");
+    assert_eq!(draft(&s), "one two\nthree fou\nfive");
+    control(&mut s, "a");
+    control(&mut s, "d");
+    assert_eq!(draft(&s), "one two\nhree fou\nfive");
+    control(&mut s, "k");
+    assert_eq!(draft(&s), "one two\n\nfive");
+    control(&mut s, "k");
+    assert_eq!(draft(&s), "one two\nfive");
+    // Other letters with Control write nothing.
+    control(&mut s, "j");
+    assert_eq!(draft(&s), "one two\nfive");
 }
 
 fn caret(s: &Screen) -> usize {

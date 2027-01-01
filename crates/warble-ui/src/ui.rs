@@ -2131,7 +2131,23 @@ impl<S> Ui<S> {
         let main = main || old.is_some();
         let letter = old.or(p.plain.map(|c| c.to_ascii_lowercase()));
         let page = self.page_of(i);
+        // Text fields of a Mac also know these. Warble's own shortcuts there all go with Command, so nothing else wants them.
+        let control = if mac && p.mods.ctrl && !p.mods.meta && !p.mods.alt { letter } else { None };
         let changed = match &p.key {
+            _ if matches!(control, Some('a' | 'e')) => {
+                let back = control == Some('a');
+                self.with_edit(now, |e, _| e.walk(back, Step::Line, keep)).map(|()| false)
+            }
+            // At the end of a line, it takes the break.
+            _ if control == Some('k') => {
+                self.with_edit(now, |e, _| e.delete(false, Step::Line) || e.delete(false, Step::Letter))
+            }
+            _ if matches!(control, Some('d' | 'h')) => {
+                self.with_edit(now, |e, _| e.delete(control == Some('h'), Step::Letter))
+            }
+            Key::Up | Key::Down if mac && p.mods.meta => {
+                self.with_edit(now, |e, _| e.walk(p.key == Key::Up, Step::All, keep)).map(|()| false)
+            }
             Key::Left | Key::Right if multi && step == Step::Line => {
                 self.with_edit(now, |e, l| e.edge(p.key == Key::Left, keep, l)).map(|()| false)
             }

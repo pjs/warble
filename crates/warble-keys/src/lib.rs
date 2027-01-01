@@ -39,7 +39,7 @@ fn latin(scan: u32) -> Option<char> {
 }
 
 /// Latin letters with accents end here.
-#[cfg(any(windows, all(feature = "app", target_os = "linux"), test))]
+#[cfg(any(windows, all(feature = "app", target_os = "linux")))]
 const LATIN: char = '\u{24f}';
 
 #[cfg(test)]
