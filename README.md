@@ -107,7 +107,7 @@ it. The [FAQ](#faq) explains how. Some things still show:
 - A bot can read any room it’s added to, and so can whoever runs it.
 - Friends keep what you sent them. Removing someone stops new messages, not old ones.
 
-Pictures and videos go out without the place and time they were taken, or anything else the camera wrote into the file.
+Pictures (JPEG, PNG, GIF, WebP, HEIC, AVIF, JPEG XL and TIFF) and videos (MP4, MOV, 3GP, MKV, WebM and AVI) go out without the place and time they were taken, or anything else the camera wrote into the file. What someone trimmed off an MP4, MOV or 3GP video is emptied, too, if it is in the usual formats (H.264, H.265 or AV1, with AAC). All other kinds, such as raw pictures, SVG, WMV, MTS, music and documents, can still contain all of that. Every file keeps its name.
 
 The [privacy page](https://pjs.github.io/warble/privacy/) lists everything that leaves your PC.
 

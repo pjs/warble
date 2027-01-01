@@ -104,6 +104,11 @@ fn parts(from: &mut (impl Read + Seek), len: u64) -> io::Result<Vec<Part>> {
         return jxl(&mut f);
     }
     let mut over = vec![];
+    if head(0..4) == EBML {
+        matroska(&mut f, &mut over)?;
+    } else if head(0..4) == b"RIFF" && head(8..12) == b"AVI " {
+        avi(&mut f, 0..len, 0, &mut over)?;
+    }
     if matches!(head(0..2), b"II" | b"MM") {
         tiff(&mut f, 0, len, &mut over)?;
     } else if matches!(head(4..8), b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip") {
@@ -557,6 +562,12 @@ fn blank(b: &Box4, over: &mut Vec<(u64, Part)>) {
     over.push((b.inside, Part::Fill(0, b.end - b.inside)));
 }
 
+/// Everything that a player may want to know from the outermost boxes. Nobody has to understand any other.
+const OUTER: [&[u8; 4]; 19] = [
+    b"ftyp", b"styp", b"etyp", b"moov", b"mdat", b"imda", b"moof", b"mfra", b"meta", b"mini", b"mpvd", b"free",
+    b"skip", b"wide", b"sidx", b"ssix", b"pdin", b"pnot", b"PICT",
+];
+
 /// The boxes of phone pictures (HEIC, AVIF), of videos (MP4, MOV) and of Canon's raw pictures.
 fn film<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, brand: &[u8], over: &mut Vec<(u64, Part)>) -> io::Result<()> {
     // Music says who plays it there, and that is why people send it.
@@ -565,11 +576,12 @@ fn film<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, brand: &[u8], over: &mut 
     }
     const XMP: [u8; 16] = *b"\xbe\x7a\xcf\xcb\x97\xa9\x42\xe8\x9c\x71\x99\x94\x91\xe3\xaf\xac";
     const CANON: [u8; 16] = *b"\x85\xc0\xb6\x87\x82\x0f\x11\xe0\x81\x11\xf4\xce\x46\x2b\x6a\x48";
-    for b in boxes(f, r)? {
+    let raw = brand == b"crx ";
+    let all = boxes(f, r.clone())?;
+    for b in &all {
         match &b.name {
-            b"meta" => items(f, &b, over)?,
-            b"udta" => blank(&b, over),
-            b"uuid" if f.get(b.inside)? == Some(XMP) => blank(&b, over),
+            b"meta" => items(f, b, over)?,
+            b"uuid" if raw && f.get(b.inside)? != Some(XMP) => {}
             // The video of a picture that moves.
             b"mpvd" => {
                 for i in boxes(f, b.inside..b.end)? {
@@ -579,9 +591,12 @@ fn film<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, brand: &[u8], over: &mut 
                 }
             }
             b"moov" => {
-                movie(f, &b, over)?;
+                movie(f, b, over)?;
                 for u in boxes(f, b.inside..b.end)? {
-                    if u.name != *b"uuid" || f.get(u.inside)? != Some(CANON) {
+                    if u.name != *b"uuid" {
+                        continue;
+                    } else if f.get(u.inside)? != Some(CANON) {
+                        blank(&u, over);
                         continue;
                     }
                     for i in boxes(f, u.inside + 16..u.end)? {
@@ -594,8 +609,22 @@ fn film<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, brand: &[u8], over: &mut 
                     }
                 }
             }
+            name if !raw && !OUTER.contains(&name) => blank(b, over),
             _ => {}
         }
+    }
+    // Some cameras put a list of everything they know after the last box. What looks like one that was cut off stays.
+    let end = all.last().map_or(r.start, |b| b.end);
+    let name = f.get::<8>(end)?.map_or([0; 4], |b| [b[4], b[5], b[6], b[7]]);
+    if all.iter().any(|b| b.name == *b"moov") && end + 8 <= r.end && !OUTER.contains(&&name) {
+        let len = r.end - end;
+        let head = match u32::try_from(len) {
+            Ok(n) => [&n.to_be_bytes()[..], b"free"].concat(),
+            Err(_) => [&[0, 0, 0, 1][..], b"free", &len.to_be_bytes()].concat(),
+        };
+        let n = head.len() as u64;
+        over.push((end, Part::New(head)));
+        over.push((end + n, Part::Fill(0, len - n)));
     }
     Ok(())
 }
@@ -609,6 +638,7 @@ fn nothing(len: u64) -> Part {
 }
 
 fn movie<R: Read + Seek>(f: &mut Src<R>, moov: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+    cut_off(f, moov, over)?;
     for b in boxes(f, moov.inside..moov.end)? {
         match &b.name {
             b"udta" | b"meta" => blank(&b, over),
@@ -618,6 +648,367 @@ fn movie<R: Read + Seek>(f: &mut Src<R>, moov: &Box4, over: &mut Vec<(u64, Part)
         }
     }
     Ok(())
+}
+
+/// Writes over what was cut off. Phones and editors only note down which part plays, and leave the rest in the file.
+fn cut_off<R: Read + Seek>(f: &mut Src<R>, moov: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+    let inside = boxes(f, moov.inside..moov.end)?;
+    // A film in fragments has most of its lists elsewhere, and nobody cuts those this way.
+    if inside.iter().any(|b| b.name == *b"mvex") {
+        return Ok(());
+    }
+    let Some(head) = inside.iter().find(|b| b.name == *b"mvhd") else { return Ok(()) };
+    let film = unit(f, head)?;
+    let (mut out, mut stays) = (vec![], vec![]);
+    for b in inside.iter().filter(|b| b.name == *b"trak") {
+        // Without knowing where everything in it is, something that plays could be hit.
+        let Some(all) = pieces(f, b, film)? else { return Ok(()) };
+        for p in all {
+            if p.plays { stays.push((p.at, p.at + p.len)) } else { out.push((p.at, p.at + p.len, p.empty)) }
+        }
+    }
+    // Two tracks can share a piece.
+    stays.sort_unstable();
+    let mut until = 0;
+    for s in &mut stays {
+        until = until.max(s.1);
+        s.1 = until;
+    }
+    out.sort_unstable();
+    let mut done = 0;
+    for (from, to, empty) in out {
+        let i = stays.partition_point(|s| s.0 < to);
+        if from < done || i > 0 && stays[i - 1].1 > from {
+            continue;
+        }
+        done = to;
+        let mut at = from;
+        for part in empty.fill(to - from) {
+            let len = part.len();
+            over.push((at, part));
+            at += len;
+        }
+    }
+    Ok(())
+}
+
+/// What an empty piece looks like. Players still read it, and some give up at one that is broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Empty {
+    /// Sound or text that is only zeros.
+    Zeros,
+    /// A filler unit of H.264 or H.265, with so many bytes for its length.
+    Filler(u8, bool),
+    /// The padding of AV1.
+    Padding,
+    /// Silence in AAC, with one channel or two.
+    Silence(bool),
+}
+
+impl Empty {
+    fn fill(self, len: u64) -> Vec<Part> {
+        let (head, with, end) = match self {
+            Self::Zeros => (vec![], 0, vec![]),
+            Self::Filler(wide, new) => {
+                let wide = usize::from(wide);
+                let size = |n: u64| n.to_be_bytes()[8 - wide..].to_vec();
+                // Some take a piece without a picture only when it says that the pictures end here.
+                let (name, last): (&[u8], &[u8]) =
+                    if new { (&[0x4c, 0x01], &[0x4a, 0x01]) } else { (&[0x0c], &[0x0a]) };
+                let end = [&[0x80], &size(last.len() as u64)[..], last].concat();
+                let unit = len.saturating_sub((wide + end.len() - 1) as u64);
+                ([&size(unit), name].concat(), 0xff, end)
+            }
+            Self::Padding => (vec![0x78], 0, vec![0x80]),
+            Self::Silence(false) => (vec![0, 0, 0, 7], 0, vec![]),
+            Self::Silence(true) => (vec![0x20, 0, 0, 0, 0, 0, 0x0e], 0, vec![]),
+        };
+        // There is nothing to see or hear in one this small.
+        let Some(rest) = len.checked_sub((head.len() + end.len()) as u64) else { return vec![] };
+        let all = [Part::New(head), Part::Fill(with, rest), Part::New(end)];
+        all.into_iter().filter(|p| p.len() > 0).collect()
+    }
+
+    /// Finds it for a track, from the box that says how it is packed.
+    fn of<R: Read + Seek>(f: &mut Src<R>, stsd: &Box4) -> io::Result<Option<Self>> {
+        let all = boxes(f, stsd.inside + 8..stsd.end)?;
+        let [kind] = &all[..] else { return Ok(None) };
+        let b = f.all(kind.inside..kind.end)?;
+        let after = |name: &[u8; 4]| b.windows(4).position(|w| w == name).map(|i| &b[i + 4..]);
+        let wide = |name, at: usize| after(name).and_then(|b| b.get(at)).map(|b| (b & 3) + 1).filter(|n| *n != 3);
+        Ok(match &kind.name {
+            b"avc1" | b"avc3" => wide(b"avcC", 4).map(|n| Self::Filler(n, false)),
+            b"hvc1" | b"hev1" => wide(b"hvcC", 21).map(|n| Self::Filler(n, true)),
+            b"av01" => Some(Self::Padding),
+            b"mp4a" => after(b"esds").and_then(aac).map(Self::Silence),
+            b"sowt" | b"twos" | b"lpcm" | b"ipcm" | b"in24" | b"in32" | b"tx3g" | b"text" => Some(Self::Zeros),
+            _ => None,
+        })
+    }
+}
+
+/// Whether AAC has two channels. Nothing for more of them, and for anything that isn't AAC.
+fn aac(b: &[u8]) -> Option<bool> {
+    // Each part has a kind and a length, and is inside the one before it.
+    let part = |b: &mut &[u8], kind: u8| {
+        let rest = b.strip_prefix(&[kind])?;
+        let long = rest.iter().take(3).take_while(|b| **b & 0x80 != 0).count();
+        *b = rest.get(long + 1..)?;
+        Some(())
+    };
+    let mut b = b.get(4..)?;
+    part(&mut b, 3)?;
+    if b.get(2)? & 0xe0 != 0 {
+        return None;
+    }
+    b = &b[3..];
+    part(&mut b, 4)?;
+    if *b.first()? != 0x40 {
+        return None;
+    }
+    b = b.get(13..)?;
+    part(&mut b, 5)?;
+    let all = num(b.get(..2)?, true);
+    let (kind, rate, channels) = (all >> 11, all >> 7 & 15, all >> 3 & 15);
+    (matches!(kind, 2 | 5 | 29) && rate != 15 && matches!(channels, 1 | 2)).then_some(channels == 2)
+}
+
+/// How many units a second has, for a film or a track.
+fn unit<R: Read + Seek>(f: &mut Src<R>, b: &Box4) -> io::Result<u64> {
+    let long = f.get(b.inside)? == Some([1]);
+    Ok(f.get(b.inside + if long { 20 } else { 12 })?.map_or(0, u32::from_be_bytes).into())
+}
+
+/// One picture, or a bit of sound.
+struct Piece {
+    at: u64,
+    len: u64,
+    plays: bool,
+    empty: Empty,
+}
+
+/// Everything in a track, and whether it is needed. Nothing if its lists don't fit together.
+fn pieces<R: Read + Seek>(f: &mut Src<R>, trak: &Box4, film: u64) -> io::Result<Option<Vec<Piece>>> {
+    let find = |all: Vec<Box4>, name: &[u8; 4]| all.into_iter().find(|b| b.name == *name);
+    let (mut list, mut table, mut own, mut sounds) = (vec![], vec![], 0, false);
+    for b in boxes(f, trak.inside..trak.end)? {
+        match &b.name {
+            b"edts" => {
+                if let Some(e) = find(boxes(f, b.inside..b.end)?, b"elst") {
+                    list = f.all(e.inside..e.end)?;
+                }
+            }
+            b"mdia" => {
+                for m in boxes(f, b.inside..b.end)? {
+                    match &m.name {
+                        b"mdhd" => own = unit(f, &m)?,
+                        b"hdlr" => sounds = f.get(m.inside + 8)? == Some(*b"soun"),
+                        b"minf" => {
+                            for s in boxes(f, m.inside..m.end)? {
+                                match &s.name {
+                                    b"stbl" => table = boxes(f, s.inside..s.end)?,
+                                    b"dinf" => {
+                                        let d = find(boxes(f, s.inside..s.end)?, b"dref");
+                                        // What is in another file can't be found in this one.
+                                        let here = d.map(|d| f.get::<4>(d.inside + 16)).transpose()?.flatten();
+                                        if here.is_some_and(|flags| flags[3] & 1 == 0) {
+                                            return Ok(None);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut read = |name: &[u8; 4], n: usize, wide: usize| -> io::Result<Vec<Vec<u64>>> {
+        let Some(b) = table.iter().find(|b| b.name == *name) else { return Ok(vec![]) };
+        let all = f.all(b.inside..b.end)?;
+        let many = all.get(4..8).map_or(0, |b| num(b, true) as usize);
+        let each = |b: &[u8]| b.chunks_exact(wide).map(|b| num(b, true)).collect();
+        Ok(all.get(8..).unwrap_or_default().chunks_exact(n).take(many).map(each).collect())
+    };
+    let (times, shifts, syncs) = (read(b"stts", 8, 4)?, read(b"ctts", 8, 4)?, read(b"stss", 4, 4)?);
+    let (groups, mut places) = (read(b"stsc", 12, 4)?, read(b"stco", 4, 4)?);
+    if places.is_empty() {
+        places = read(b"co64", 8, 8)?;
+    }
+    let empty = table.iter().find(|b| b.name == *b"stsd").map(|b| Empty::of(f, b)).transpose()?.flatten();
+    let has_syncs = table.iter().any(|b| b.name == *b"stss");
+    let Some(sizes) = table.iter().find(|b| b.name == *b"stsz") else { return Ok(None) };
+    let sizes = f.all(sizes.inside..sizes.end)?;
+    let size = |at: usize| sizes.get(at..at + 4).map(|b| num(b, true));
+    let (Some(same), Some(count)) = (size(4), size(8)) else { return Ok(None) };
+    if count > 4 << 20 || same == 0 && sizes.len() as u64 != 12 + count * 4 {
+        return Ok(None);
+    }
+    Ok(fit_together(
+        &Lists { list, times, shifts, syncs: has_syncs.then_some(syncs), groups, places, sounds, empty },
+        count,
+        film,
+        own,
+        |i| {
+            if same > 0 { same } else { size(12 + i * 4).unwrap_or(0) }
+        },
+        |p| match empty {
+            Some(Empty::Filler(wide, false)) => is_fresh(f, p, wide.into()).unwrap_or(false),
+            _ => true,
+        },
+    ))
+}
+
+/// Whether a decoder can begin with this piece of H.264. Some can't with every picture that stands for itself.
+fn is_fresh<R: Read + Seek>(f: &mut Src<R>, p: &Piece, wide: usize) -> io::Result<bool> {
+    let mut at = p.at;
+    // The picture comes after a few short units at most.
+    for _ in 0..20 {
+        if at >= p.at + p.len {
+            break;
+        }
+        let Some(head) = f.get::<5>(at)? else { break };
+        match head[wide] & 31 {
+            5 => return Ok(true),
+            1..=4 => break,
+            _ => at += wide as u64 + num(&head[..wide], true),
+        }
+    }
+    Ok(false)
+}
+
+/// What a track says about its pieces. Two numbers that belong together are next to each other.
+struct Lists {
+    list: Vec<u8>,
+    times: Vec<Vec<u64>>,
+    shifts: Vec<Vec<u64>>,
+    syncs: Option<Vec<Vec<u64>>>,
+    groups: Vec<Vec<u64>>,
+    places: Vec<Vec<u64>>,
+    sounds: bool,
+    empty: Option<Empty>,
+}
+
+/// Shorter pieces that don't play are there in every file, as sound begins a bit early.
+const SHORT: f64 = 0.1;
+
+fn fit_together(
+    l: &Lists,
+    count: u64,
+    film: u64,
+    own: u64,
+    size: impl Fn(usize) -> u64,
+    mut begins: impl FnMut(&Piece) -> bool,
+) -> Option<Vec<Piece>> {
+    let count = count as usize;
+    // Where each piece is.
+    let mut all = Vec::with_capacity(count);
+    let mut group = 0;
+    for (i, at) in l.places.iter().enumerate() {
+        while l.groups.get(group + 1).is_some_and(|g| g[0] <= i as u64 + 1) {
+            group += 1;
+        }
+        let mut at = at[0];
+        for _ in 0..l.groups.get(group)?[1] {
+            if all.len() == count {
+                return None;
+            }
+            let len = size(all.len());
+            all.push(Piece { at, len, plays: true, empty: l.empty.unwrap_or(Empty::Zeros) });
+            at = at.checked_add(len)?;
+        }
+    }
+    if all.len() != count {
+        return None;
+    }
+    let plays = stretches(&l.list, film, own);
+    let Some(plays) = plays.filter(|p| !p.is_empty() && l.empty.is_some()) else { return Some(all) };
+    // When each one shows, and for how long.
+    let repeat = |l: &[Vec<u64>]| -> Vec<u64> {
+        let room = count + 1;
+        l.iter().flat_map(|x| std::iter::repeat_n(x[1], (x[0] as usize).min(room))).take(room).collect()
+    };
+    let (long, shift) = (repeat(&l.times), repeat(&l.shifts));
+    if long.len() != count || !shift.is_empty() && shift.len() != count {
+        return None;
+    }
+    let mut now = 0i64;
+    let mut shows = Vec::with_capacity(count);
+    for (i, long) in long.iter().enumerate() {
+        let at = now.checked_add(shift.get(i).map_or(0, |s| (*s as u32 as i32).into()))?;
+        shows.push((at, at + (*long as i64).max(1)));
+        now += *long as i64;
+    }
+    let mut needed: Vec<bool> = shows.iter().map(|(a, b)| plays.iter().any(|p| *a < p.1 && p.0 < *b)).collect();
+    if let Some(syncs) = &l.syncs {
+        // A picture needs the ones before it, back to one that stands for itself.
+        let mut starts: Vec<usize> =
+            syncs.iter().map(|s| (s[0] as usize).saturating_sub(1)).filter(|s| *s < count).collect();
+        starts.retain(|s| begins(&all[*s]));
+        starts.insert(0, 0);
+        starts.dedup();
+        if !starts.is_sorted() {
+            return None;
+        }
+        let mut all_before = false;
+        for g in (0..starts.len()).rev() {
+            let (from, to) = (starts[g], starts.get(g + 1).map_or(count, |n| *n));
+            let last =
+                if all_before { Some(to) } else { needed[from..to].iter().rposition(|n| *n).map(|n| from + n + 1) };
+            // Some show before the one that they come after in the file, and these need what is in front of it, too.
+            all_before = last.is_some_and(|last| (from..last).any(|i| needed[i] && shows[i].0 < shows[from].0));
+            if let Some(last) = last {
+                needed[from..last].fill(true);
+            }
+        }
+    } else if l.sounds {
+        // A bit of sound fades over from the one before it.
+        for i in 1..count {
+            needed[i - 1] |= needed[i];
+        }
+    }
+    let mut i = 0;
+    while i < count {
+        let run = needed[i..].iter().take_while(|n| !**n).count();
+        let sum: u64 = long[i..i + run].iter().sum();
+        if sum as f64 >= SHORT * own as f64 {
+            all[i..i + run].iter_mut().for_each(|p| p.plays = false);
+        }
+        i += run + 1;
+    }
+    Some(all)
+}
+
+/// The stretches of a track that play, in its own units. Nothing if that isn't clear.
+fn stretches(b: &[u8], film: u64, own: u64) -> Option<Vec<(i64, i64)>> {
+    let long = b.first() == Some(&1);
+    let n = num(b.get(4..8)?, true) as usize;
+    let each = if long { 20 } else { 12 };
+    if film == 0 || own == 0 || n > 1000 || b.len() < 8 + n * each {
+        return None;
+    }
+    let mut out = vec![];
+    for e in b[8..].chunks_exact(each).take(n) {
+        let (len, from) = if long {
+            (num(&e[..8], true), num(&e[8..16], true) as i64)
+        } else {
+            (num(&e[..4], true), (num(&e[4..8], true) as u32 as i32).into())
+        };
+        if from < 0 {
+            continue;
+        }
+        // It plays to the end, or nobody knows yet.
+        if len == 0 {
+            return None;
+        }
+        // Rounded up, as the two count differently.
+        let len = i64::try_from(u128::from(len) * u128::from(own) / u128::from(film) + 1).ok()?;
+        out.push((from, from.checked_add(len)?));
+    }
+    Some(out)
 }
 
 /// Writes over when something was made and changed.
@@ -637,14 +1028,28 @@ fn track<R: Read + Seek>(f: &mut Src<R>, trak: &Box4, over: &mut Vec<(u64, Part)
             b"udta" | b"meta" => blank(b, over),
             b"tkhd" => no_time(f, b, over)?,
             b"mdia" => {
+                let mut kind = [0; 4];
                 for m in boxes(f, b.inside..b.end)? {
                     match &m.name {
                         b"mdhd" => no_time(f, &m, over)?,
-                        b"hdlr" => notes = f.get(m.inside + 8)? == Some(*b"meta"),
-                        b"minf" if notes => {
-                            for s in boxes(f, m.inside..m.end)? {
-                                if s.name == *b"stbl" {
-                                    samples(f, &s, over)?;
+                        b"hdlr" => {
+                            kind = f.get(m.inside + 8)?.unwrap_or_default();
+                            // The name of what made the track, which is often that of the camera.
+                            let name = (m.inside + 24).min(m.end);
+                            over.push((name, Part::Fill(0, m.end - name)));
+                        }
+                        b"minf" => {
+                            for s in boxes(f, m.inside..m.end)?.iter().filter(|s| s.name == *b"stbl") {
+                                match &kind {
+                                    b"vide" => encoder(f, s, over)?,
+                                    // Where the camera was at every moment, and how it was held.
+                                    b"meta" | b"camm" | b"fdsc" | b"data" => notes = true,
+                                    b"text" | b"sbtl" | b"subt" => notes = is_log(f, s)?,
+                                    _ => {}
+                                }
+                                // A clock that goes along can show the time of the day. It begins at 0 then.
+                                if notes || kind == *b"tmcd" {
+                                    over.extend(samples(f, s)?.into_iter().map(|(at, n)| (at, Part::Fill(0, n))));
                                 }
                             }
                         }
@@ -656,14 +1061,38 @@ fn track<R: Read + Seek>(f: &mut Src<R>, trak: &Box4, over: &mut Vec<(u64, Part)
         }
     }
     if notes {
-        // Such a track says where the camera was at every moment.
         over.push((trak.start + 4, Part::New(b"free".to_vec())));
     }
     Ok(())
 }
 
-/// Writes over everything in a track.
-fn samples<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+/// Writes over the name of what made the pictures.
+fn encoder<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+    for b in boxes(f, stbl.inside..stbl.end)?.iter().filter(|b| b.name == *b"stsd") {
+        for e in boxes(f, b.inside + 8..b.end)? {
+            if e.inside + 74 <= e.end {
+                over.push((e.inside + 42, Part::Fill(0, 32)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the subtitles are what a drone writes down while it flies, and not for anyone to read.
+fn is_log<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4) -> io::Result<bool> {
+    for (at, n) in samples(f, stbl)?.into_iter().take(5) {
+        let mut text = String::from_utf8_lossy(&f.some(at, n.min(2000))?).to_lowercase();
+        text.retain(|c| !c.is_whitespace());
+        let marks = ["gps(", "gps:", "home(", "latitude:", "[iso:", "framecnt:", "srtcnt:"];
+        if marks.iter().any(|m| text.contains(m)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Where everything in a track is, and how long.
+fn samples<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4) -> io::Result<Vec<(u64, u64)>> {
     let (mut sizes, mut groups, mut places) = (vec![], vec![], vec![]);
     for b in boxes(f, stbl.inside..stbl.end)? {
         let all = f.all(b.inside..b.end)?;
@@ -688,7 +1117,7 @@ fn samples<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4, over: &mut Vec<(u64, Par
         }
     }
     let mut sizes = sizes.into_iter();
-    let mut group = 0;
+    let (mut out, mut group) = (vec![], 0);
     for (i, at) in places.into_iter().enumerate() {
         while groups.get(group + 1).is_some_and(|g: &[u64; 2]| g[0] <= i as u64 + 1) {
             group += 1;
@@ -696,15 +1125,18 @@ fn samples<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4, over: &mut Vec<(u64, Par
         let n = groups.get(group).map_or(0, |g| g[1]);
         let len: u64 = sizes.by_ref().take(n as usize).sum();
         if len > 0 {
-            over.push((at, Part::Fill(0, len)));
+            out.push((at, len));
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Writes over the notes among the items that a phone picture is made of.
 fn items<R: Read + Seek>(f: &mut Src<R>, meta: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
     let inside = boxes(f, meta.inside + 4..meta.end)?;
+    for b in inside.iter().filter(|b| matches!(&b.name, b"xml " | b"bxml")) {
+        blank(b, over);
+    }
     let find = |name: &[u8; 4]| inside.iter().find(|b| b.name == *name);
     let (Some(list), Some(places)) = (find(b"iinf"), find(b"iloc")) else { return Ok(()) };
     let count = if f.get(list.inside)? == Some([0]) { 2 } else { 4 };
@@ -770,6 +1202,135 @@ fn item_places(b: &[u8], mut tell: impl FnMut(u64, bool, u64, u64)) -> Option<()
         }
     }
     Some(())
+}
+
+// ---- Matroska and AVI ----
+
+/// How each Matroska file begins.
+const EBML: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
+
+/// A piece of a Matroska file.
+struct Element {
+    name: u64,
+    start: u64,
+    /// Where what is in it begins.
+    inside: u64,
+    /// Nothing if the file doesn't say, as it was written live.
+    end: Option<u64>,
+}
+
+fn element<R: Read + Seek>(f: &mut Src<R>, at: u64, end: u64) -> io::Result<Option<Element>> {
+    let b = f.some(at, 12)?;
+    let Some(first) = b.first().filter(|b| **b >= 0x10) else { return Ok(None) };
+    let long = first.leading_zeros() as usize + 1;
+    let Some(size) = b.get(long).filter(|b| **b != 0) else { return Ok(None) };
+    let more = size.leading_zeros() as usize + 1;
+    let Some(all) = b.get(long..long + more) else { return Ok(None) };
+    let most = (1u64 << (7 * more)) - 1;
+    let size = num(all, true) & most;
+    let inside = at + (long + more) as u64;
+    if inside > end {
+        return Ok(None);
+    }
+    // The last one of a recording that broke off is longer than what is there.
+    let to = if size == most { None } else { Some((inside + size).min(end)) };
+    Ok(Some(Element { name: num(&b[..long], true), start: at, inside, end: to }))
+}
+
+/// Puts an empty piece over a stretch of a file.
+fn void(r: Range<u64>, over: &mut Vec<(u64, Part)>) {
+    let n = r.end - r.start;
+    let head = match n {
+        0 | 1 => return,
+        2..10 => vec![0xec, 0x80 | (n - 2) as u8],
+        _ => [&[0xec][..], &(1 << 56 | (n - 9)).to_be_bytes()].concat(),
+    };
+    let at = r.start + head.len() as u64;
+    over.push((r.start, Part::New(head)));
+    over.push((at, Part::Fill(0, r.end - at)));
+}
+
+/// Videos of the kinds MKV and WebM.
+fn matroska<R: Read + Seek>(f: &mut Src<R>, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+    let mut at = 0;
+    while let Some(e) = element(f, at, f.len)? {
+        at = match (e.name, e.end) {
+            // The segment, which holds everything else, and a cluster of pictures and sound whose end isn't known.
+            (0x1853_8067, _) | (0x1f43_b675, None) => e.inside,
+            (_, None) => return Ok(()),
+            // Tags.
+            (0x1254_c367, Some(end)) => {
+                void(e.start..end, over);
+                end
+            }
+            // What it says about all of it, about its tracks and each of them, and the files that are attached.
+            (0x1549_a966 | 0x1654_ae6b | 0x1941_a469, Some(end)) => {
+                notes(f, e.inside..end, 0, over)?;
+                end
+            }
+            (_, Some(end)) => end,
+        };
+    }
+    Ok(())
+}
+
+fn notes<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+    let mut at = r.start;
+    while let Some(Element { name, start, inside, end: Some(end) }) = element(f, at, r.end)? {
+        match name {
+            // The programs that made it have to be there.
+            0x4d80 | 0x5741 => over.push((inside, Part::Fill(0, end - inside))),
+            // Its title and date, the names of this file and of others, what they are numbered by, the name of a track,
+            // and a checksum that isn't right any more.
+            0x7ba9 | 0x4461 | 0x7384 | 0x73a4 | 0x3c_83ab | 0x3e_83bb | 0x3c_b923 | 0x3e_b923 | 0x536e | 0xbf => {
+                void(start..end, over);
+            }
+            0xae if deep == 0 => notes(f, inside..end, 1, over)?,
+            // An attached file. Subtitles need their fonts.
+            0x61a7 => {
+                let (mut at, mut font) = (inside, false);
+                while let Some(Element { name, inside, end: Some(end), .. }) = element(f, at, end)? {
+                    let kind = if name == 0x4660 { f.some(inside, (end - inside).min(99))? } else { vec![] };
+                    font |=
+                        [&b"font"[..], b"truetype", b"opentype"].iter().any(|w| kind.windows(w.len()).any(|k| k == *w));
+                    at = end;
+                }
+                if !font {
+                    void(start..end, over);
+                }
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    Ok(())
+}
+
+/// Videos of the kind AVI. What goes becomes a piece that is there only to fill the room.
+fn avi<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+    let mut at = r.start;
+    while at + 8 <= r.end
+        && let Some([name @ .., a, b, c, d]) = f.get::<8>(at)?
+    {
+        let size = u64::from(u32::from_le_bytes([a, b, c, d]));
+        let (inside, end) = (at + 8, (at + 8 + size).min(r.end));
+        let list = f.get::<4>(inside)?.filter(|_| matches!(&name, b"RIFF" | b"LIST") && inside + 4 <= end);
+        match list.as_ref() {
+            Some(b"AVI " | b"AVIX" | b"hdrl" | b"strl" | b"odml") if deep < 4 => {
+                avi(f, inside + 4..end, deep + 1, over)?
+            }
+            Some(b"movi") => {}
+            // What the format itself has: how all of it is, each track, how large it shows, and where everything is.
+            _ if matches!(&name, b"avih" | b"strh" | b"strf" | b"vprp" | b"dmlh" | b"idx1" | b"indx") => {}
+            _ if deep == 0 => {}
+            _ => {
+                over.push((at, Part::New(b"JUNK".to_vec())));
+                over.push((inside, Part::Fill(0, end - inside)));
+            }
+        }
+        at = end + size % 2;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1037,6 +1598,257 @@ mod tests {
         assert_eq!(bytes_without(&song), song, "a song says who plays it");
     }
 
+    /// A video with one track of this kind, whose only piece is this, and then something more.
+    fn with_track(kind: &[u8; 4], piece: &[u8], more: &[u8]) -> Vec<u8> {
+        let full = |b: &[u8]| [&[0; 4], b].concat();
+        let top = boxed(b"ftyp", b"mp42\0\0\0\0");
+        let moov = |at: usize| {
+            let four = |n: usize| (n as u32).to_be_bytes();
+            let table = [
+                boxed(b"stsz", &full(&[four(0), four(1), four(piece.len())].concat())),
+                boxed(b"stsc", &full(&[four(1), four(1), four(1), four(1)].concat())),
+                boxed(b"stco", &full(&[four(1), four(at)].concat())),
+            ];
+            let media = [
+                boxed(b"hdlr", &full(&[&[0; 4], kind.as_slice(), &[0; 12], b"SECRETCAM"].concat())),
+                boxed(b"minf", &boxed(b"stbl", &table.concat())),
+            ];
+            boxed(b"moov", &boxed(b"trak", &boxed(b"mdia", &media.concat())))
+        };
+        let at = top.len() + moov(0).len() + 8;
+        [top, moov(at), boxed(b"mdat", piece), more.to_vec()].concat()
+    }
+
+    #[test]
+    fn what_cameras_add_to_a_video() {
+        let has = |b: &[u8], what: &[u8]| b.windows(what.len()).any(|w| w == what);
+        // A drone writes down where it is as if that were subtitles.
+        for log in ["HOME(11.5, 48.1) SECRET", "[latitude: 48.1] SECRET", "F/2.8, GPS (11.5, 48.1, 18) SECRET"] {
+            let out = cleaned(&with_track(b"text", log.as_bytes(), b""));
+            assert!(!has(&out, b"48.1") && !has(&out, b"trak"));
+        }
+        // What people say in a film stays.
+        let out = cleaned(&with_track(b"sbtl", b"Your GPS is wrong, home is (not) here", b""));
+        assert!(has(&out, b"Your GPS is wrong, home is (not) here") && has(&out, b"trak"));
+        // The time of the day goes, and its track begins at zero.
+        let out = cleaned(&with_track(b"tmcd", b"1411", b""));
+        assert!(!has(&out, b"1411") && has(&out, b"trak"));
+        // More boxes, and something that isn't one.
+        let notes = [boxed(b"hdlr", &[0; 24]), boxed(b"xml ", b"\0\0\0\0<Device serialNo=\"SECRET\"/>")].concat();
+        for more in [
+            boxed(b"meta", &[&[0; 4], &notes[..]].concat()),
+            boxed(b"uuid", b"0123456789abcdefSECRET"),
+            boxed(b"what", b"SECRET"),
+            b"\x01\x02SECRET, SECRET and where it was".to_vec(),
+        ] {
+            let b = with_track(b"vide", b"PICTURE", &more);
+            let out = cleaned(&b);
+            assert!(has(&out, b"PICTURE"));
+            let mut f = Src { from: BufReader::new(Cursor::new(&out)), len: out.len() as u64, at: 0 };
+            let all = boxes(&mut f, 0..out.len() as u64).unwrap();
+            assert_eq!((all.len(), all[3].end, b.len()), (4, out.len() as u64, out.len()));
+        }
+        // The pictures of a recording that broke off are still there.
+        let b = with_track(b"vide", b"PICTURE", b"\0\x01\0\0mdatMORE PICTURES");
+        assert!(has(&cleaned(&b), b"mdatMORE PICTURES"));
+    }
+
+    /// Twelve pictures and as many bits of sound, a tenth of a second each. From these to those of them play.
+    fn cut(
+        codec: &[u8; 4],
+        setup: &[u8],
+        plays: Range<u32>,
+        shift: [u32; 12],
+        piece: impl Fn(u32) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let full =
+            |all: &[u32]| [&[0; 4], all.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<_>>().as_slice()].concat();
+        let pieces: Vec<u8> = (0..12).flat_map(&piece).collect();
+        let size = piece(0).len() as u32;
+        let track = |kind: &[u8; 4], name: &[u8; 4], setup: &[u8], from: u32| {
+            let mut table = vec![
+                boxed(b"stsd", &[full(&[1]), boxed(name, &[&[0; 78], setup].concat())].concat()),
+                boxed(b"stts", &full(&[1, 12, 1])),
+                boxed(b"stsz", &full(&[size, 12])),
+                boxed(b"stsc", &full(&[2, 1, 8, 1, 2, 4, 1])),
+                boxed(b"stco", &full(&[2, from, from + 8 * size])),
+            ];
+            if kind == b"vide" {
+                table.push(boxed(b"stss", &full(&[3, 1, 5, 9])));
+                table.push(boxed(b"ctts", &full(&[&[12], &shift.map(|n| [1, n]).concat()[..]].concat())));
+            }
+            let media = [
+                boxed(b"mdhd", &full(&[0, 0, 10, 12, 0])),
+                boxed(b"hdlr", &[&full(&[0]), kind.as_slice(), &[0; 13]].concat()),
+                boxed(b"minf", &boxed(b"stbl", &table.concat())),
+            ];
+            let list = boxed(b"elst", &full(&[1, plays.end - plays.start, plays.start, 1 << 16]));
+            boxed(b"trak", &[boxed(b"edts", &list), boxed(b"mdia", &media.concat())].concat())
+        };
+        let aac = b"\0\0\0\0\x03\x19\0\0\0\x04\x11\x40\x15\0\0\0\0\0\0\0\0\0\0\0\x05\x02\x12\x10";
+        let top = boxed(b"ftyp", b"mp42\0\0\0\0");
+        let moov = |at: u32| {
+            let sound = track(b"soun", b"mp4a", &boxed(b"esds", aac), at + 12 * size);
+            let all = [boxed(b"mvhd", &full(&[0, 0, 10, 2])), track(b"vide", codec, setup, at), sound];
+            boxed(b"moov", &all.concat())
+        };
+        let at = top.len() + moov(0).len() + 8;
+        [top, moov(at as u32), boxed(b"mdat", &pieces.repeat(2))].concat()
+    }
+
+    #[test]
+    fn what_was_cut_off_a_video() {
+        let avc = boxed(b"avcC", &[1, 66, 0, 30, 0xff]);
+        let hevc = boxed(b"hvcC", &[[1; 21].as_slice(), &[0xff]].concat());
+        let as_shown = [0; 12];
+        // The fifth is whole, and the sixth and seventh are changes to it. One more plays as times are rounded.
+        let piece = |stays: Range<u32>| {
+            move |i: u32| {
+                [
+                    b"\0\0\0\x1c",
+                    if stays.contains(&i) { b"ePICTUR " } else { b"eSECRET " }.repeat(3).as_slice(),
+                    b"last",
+                ]
+                .concat()
+            }
+        };
+        let avc_empty = b"\0\0\0\x17\x0c\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x80\0\0\0\x01\x0a";
+        for (codec, setup) in [(b"avc1", &avc), (b"hvc1", &hevc), (b"av01", &avc)] {
+            let b = cut(codec, setup, 5..7, as_shown, piece(4..8));
+            let out = cleaned(&b);
+            assert_eq!(out.len(), b.len());
+            let (pictures, sound) = out[out.len() - 24 * 32..].split_at(12 * 32);
+            for (i, (p, s)) in pictures.chunks(32).zip(sound.chunks(32)).enumerate() {
+                let i = i as u32;
+                if (4..8).contains(&i) {
+                    assert_eq!((p, s), (&piece(4..8)(i)[..], &piece(4..8)(i)[..]));
+                    continue;
+                }
+                assert_eq!(s, [&[0x20, 0, 0, 0, 0, 0, 0x0e][..], &[0; 25]].concat(), "silence");
+                match codec {
+                    b"avc1" => assert_eq!(p, avc_empty),
+                    b"hvc1" => {
+                        assert_eq!((&p[..6], &p[25..]), (&b"\0\0\0\x16\x4c\x01"[..], &b"\x80\0\0\0\x02\x4a\x01"[..]))
+                    }
+                    _ => assert_eq!((p[0], p[31]), (0x78, 0x80)),
+                }
+            }
+            assert_eq!(bytes_without(&out), out, "there is nothing more to take out");
+        }
+        // The sixth shows before the fifth, so it needs the ones in front of that.
+        let mut shift = as_shown;
+        (shift[4], shift[5]) = (2, 0);
+        let out = bytes_without(&cut(b"avc1", &avc, 5..7, shift, piece(4..8)));
+        let pictures = &out[out.len() - 24 * 32..][..12 * 32];
+        assert_eq!(
+            pictures.chunks(32).map(|p| p[4] != 0x0c).collect::<Vec<_>>(),
+            [vec![true; 8], vec![false; 4]].concat()
+        );
+        // Without a fresh start at the fifth, everything in front of it stays as well.
+        let later = |i: u32| {
+            [b"\0\0\0\x1c", if i == 0 { b"ePICTUR " } else { b"APICTUR " }.repeat(3).as_slice(), b"last"].concat()
+        };
+        let out = bytes_without(&cut(b"avc1", &avc, 5..7, as_shown, later));
+        let pictures = &out[out.len() - 24 * 32..][..12 * 32];
+        assert_eq!(
+            pictures.chunks(32).map(|p| p[4] != 0x0c).collect::<Vec<_>>(),
+            [vec![true; 8], vec![false; 4]].concat()
+        );
+        // Nobody knows what an empty one of these looks like, so they stay, and the sound doesn't.
+        let out = bytes_without(&cut(b"vp09", &avc, 5..7, as_shown, piece(4..8)));
+        assert!(out[out.len() - 24 * 32..][..12 * 32].chunks(32).enumerate().all(|(i, p)| p == piece(4..8)(i as u32)));
+        // All of it plays.
+        let b = cut(b"avc1", &avc, 0..12, as_shown, piece(0..12));
+        assert_eq!(bytes_without(&b), b);
+        // No list in it can make this fail, whatever number it holds.
+        let b = cut(b"avc1", &avc, 5..7, as_shown, piece(4..8));
+        for at in 0..b.len() - 24 * 32 {
+            for with in [0, 1, 0x7f, 0xff] {
+                let mut b = b.clone();
+                b[at] = with;
+                assert_eq!(bytes_without(&b).len(), b.len());
+            }
+        }
+    }
+
+    fn element_of(name: &[u8], b: &[u8]) -> Vec<u8> {
+        [name, &(1 << 56 | b.len() as u64).to_be_bytes(), b].concat()
+    }
+
+    #[test]
+    fn a_matroska_video() {
+        let file = |kind: &[u8]| {
+            let all = [
+                element_of(b"\x46\x6e", b"SECRET.txt"),
+                element_of(b"\x46\x60", kind),
+                element_of(b"\x46\x5c", b"letters"),
+            ];
+            element_of(b"\x61\xa7", &all.concat())
+        };
+        let info = [
+            vec![0xbf, 0x84, 1, 2, 3, 4],
+            element_of(b"\x2a\xd7\xb1", &[15, 0x42, 0x40]),
+            element_of(b"\x7b\xa9", b"SECRET"),
+            b"\x44\x61\x88SECRET..".to_vec(),
+            element_of(b"\x4d\x80", b"SECRET"),
+            element_of(b"\x57\x41", b"SECRET"),
+        ];
+        let track = [element_of(b"\xd7", &[1]), element_of(b"\x53\x6e", b"SECRET"), element_of(b"\x86", b"V_VP8")];
+        let head = element_of(&EBML, b"\x42\x82\x84webm");
+        let cluster = b"\x1f\x43\xb6\x75\x01\xff\xff\xff\xff\xff\xff\xff\xe7\x81\0\xa3\x87PICTURE";
+        let all = [
+            element_of(b"\x15\x49\xa9\x66", &info.concat()),
+            element_of(b"\x16\x54\xae\x6b", &element_of(b"\xae", &track.concat())),
+            element_of(b"\x19\x41\xa4\x69", &file(b"text/plain")),
+            cluster.to_vec(),
+            cluster.to_vec(),
+            element_of(b"\x12\x54\xc3\x67", b"SECRET PLACE"),
+        ]
+        .concat();
+        // Written at once, and live, when nobody knows yet how long it gets.
+        let live = [&head, &b"\x18\x53\x80\x67\xff"[..], &all].concat();
+        for b in [[head.clone(), element_of(b"\x18\x53\x80\x67", &all)].concat(), live] {
+            let out = cleaned(&b);
+            assert_eq!(out.len(), b.len());
+            assert_eq!(out.windows(7).filter(|w| w == b"PICTURE").count(), 2);
+            assert!(out.windows(5).any(|w| w == b"V_VP8") && !out.windows(7).any(|w| w == b"letters"));
+            assert_eq!(bytes_without(&out), out, "there is nothing more to take out");
+        }
+        let fonts = [head, element_of(b"\x18\x53\x80\x67", &element_of(b"\x19\x41\xa4\x69", &file(b"font/ttf")))];
+        assert_eq!(bytes_without(&fonts.concat()), fonts.concat());
+    }
+
+    #[test]
+    fn an_avi_video() {
+        let piece = |name: &[u8; 4], b: &[u8]| {
+            let pad = vec![0; b.len() % 2];
+            [name.as_slice(), &(b.len() as u32).to_le_bytes(), b, &pad].concat()
+        };
+        let list = |name: &[u8; 4], kind: &[u8; 4], b: Vec<Vec<u8>>| piece(name, &[kind.to_vec(), b.concat()].concat());
+        let (head, track, form) = (piece(b"avih", &[1; 56]), piece(b"strh", &[2; 56]), piece(b"strf", &[3; 40]));
+        let (movie, places) = (list(b"LIST", b"movi", vec![piece(b"00dc", b"PICTURE")]), piece(b"idx1", &[4; 16]));
+        let make = |secret: bool| {
+            let note = |name: &[u8; 4], b: &[u8]| {
+                if secret { piece(name, b) } else { piece(b"JUNK", &vec![0; b.len()]) }
+            };
+            let track = vec![track.clone(), form.clone(), note(b"strd", b"SECRET CAM"), note(b"strn", b"SECRET!")];
+            let heads = vec![head.clone(), list(b"LIST", b"strl", track), note(b"IDIT", b"SECRET DAY")];
+            list(
+                b"RIFF",
+                b"AVI ",
+                vec![
+                    list(b"LIST", b"hdrl", heads),
+                    note(b"LIST", b"INFOIART\x06\0\0\0SECRET"),
+                    note(b"JUNK", b"SECRET"),
+                    movie.clone(),
+                    places.clone(),
+                ],
+            )
+        };
+        assert_eq!(cleaned(&make(true)), make(false));
+        assert_eq!(bytes_without(&make(false)), make(false));
+    }
+
     #[test]
     fn anything_else_stays() {
         for b in [
@@ -1074,6 +1886,16 @@ mod tests {
             exif(6, false),
             [boxed(b"ftyp", b"heic\0\0\0\0"), meta.clone(), boxed(b"moov", &meta)].concat(),
             b"GIF89a\x02\0\x02\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x02\0\x02\0\0\x02\x02\x44\x01\0;".to_vec(),
+            with_track(b"text", b"GPS(1,2)", b"more than that"),
+            [
+                element_of(&EBML, b"webm"),
+                b"\x18\x53\x80\x67\xff".to_vec(),
+                element_of(b"\x15\x49\xa9\x66", &element_of(b"\x7b\xa9", b"title")),
+                element_of(b"\x19\x41\xa4\x69", &element_of(b"\x61\xa7", &element_of(b"\x46\x60", b"font"))),
+            ]
+            .concat(),
+            b"RIFF\x40\0\0\0AVI LIST\x18\0\0\0hdrlIDIT\x0c\0\0\0day and timeLIST\x08\0\0\0INFOnameJUNK\0\0\0\0"
+                .to_vec(),
         ];
         for _ in 0..20_000 {
             let mut b = all[roll(all.len())].clone();
