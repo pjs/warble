@@ -14,6 +14,7 @@ use warble_sync::log::FileKind;
 use warble_ui::Ask;
 use warble_voice::Sound;
 
+use super::ids::Ids;
 use super::{Live, door};
 
 use crate::app::{App, ClockOff, Net, Used, View, Waiting, act, dm};
@@ -706,7 +707,7 @@ impl Live {
     }
 
     fn on_joining(&mut self, a: &mut App, to: Hash, j: Joining) {
-        let id = self.ids.chat(&to);
+        let id = Ids::room(&to);
         // After a restart, only the core still knows what the room is called.
         let name =
             self.joins.get(&to).map(|j| &j.name).or(a.waits_for(&id).map(|w| &w.room)).cloned().unwrap_or_default();
