@@ -67,6 +67,11 @@ impl Keeps {
         ReadMark::read(self.0.get(&read_name(room))?.1.as_ref()?)
     }
 
+    /// When something was noted last.
+    fn at(&self, name: &str) -> Option<Moment> {
+        self.0.get(name).map(|(t, _)| *t)
+    }
+
     fn put(&mut self, name: &str, at: Moment, value: Option<Vec<u8>>) -> bool {
         // What was read on one device and what was read on another both count, whichever was noted later.
         if name.starts_with("read/")
@@ -104,7 +109,7 @@ pub fn read_name(room: &Hash) -> String {
 /// How far someone has read in a room.
 ///
 /// A date alone doesn't tell: what was written by someone without a connection gets here later than what was read already.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReadMark {
     pub at: Moment,
     /// How many places of each device's chain were there. Versions from before this don't say.
@@ -166,9 +171,30 @@ impl Node {
     pub fn load_keeps(&mut self) -> Res {
         let own = self.account.own;
         let Some(p) = self.places.get(&own) else { return Ok(()) };
+        // Which note says how things are, and which ones it has replaced.
+        let mut last: HashMap<String, Hash> = HashMap::new();
+        let mut marks: HashMap<String, (Vec<Hash>, Option<Vec<u8>>)> = HashMap::new();
         for op in self.store.of_kind(p.room.n, OpKind::Keep)? {
             if let Some(What::Keep { name, value }) = op.what {
-                self.keeps.put(&name, op.link.at, value);
+                if name.starts_with("read/") {
+                    let all = marks.entry(name.clone()).or_default();
+                    all.0.push(op.hash);
+                    all.1.clone_from(&value);
+                    self.keeps.put(&name, op.link.at, value);
+                    continue;
+                }
+                if self.keeps.put(&name, op.link.at, value) {
+                    self.outdated.extend(last.insert(name, op.hash));
+                } else if self.keeps.at(&name) > Some(op.link.at) {
+                    self.outdated.push(op.hash);
+                }
+            }
+        }
+        // What was read adds up, so the older notes go only if the newest one says all of it by itself.
+        for (name, (mut all, newest)) in marks {
+            all.pop();
+            if self.keeps.0.get(&name).is_some_and(|(_, v)| *v == newest) {
+                self.outdated.extend(all);
             }
         }
         // What came from a friend's copy is kept beside it, because it was never said here.
@@ -581,6 +607,8 @@ impl Node {
             self.drop_files_of(p.room.n)?;
             p.room.forget(cx!(self))?;
             self.store.unset(&crate::chat::lines(id))?;
+            self.store.unset(&crate::people::to_mark(id))?;
+            self.to_mark.remove(id);
             self.sent_rooms.remove(id);
             self.tell(Event::RoomGone(who.unwrap_or(*id)));
             self.dirty.peers = true;

@@ -813,3 +813,84 @@ fn what_an_earlier_version_kept_gets_to_the_others() {
     let mut ann = ann.again();
     ann.until("it is over for good", |p| p.people.contains_key(&b) && none(p));
 }
+
+/// Someone wrote something and changed it while the laptop was off. It tells of what the message says now, and only if that
+/// is still for her.
+#[test]
+fn what_was_taken_back_is_not_told() {
+    let (mut ann, laptop, mut ben, room) = ann_and_ben();
+    let off = laptop.off();
+    for (was, is) in [("@Ann the code is 1234", "@Ann never mind"), ("@Ann come here", "wrong room")] {
+        ben.say(room, was);
+        let m = ben.reads(room, was).id;
+        ben.send(Cmd::Edit { chat: room, msg: m, text: is.into() });
+        ann.reads(room, is);
+    }
+    pause(2500);
+    let mut laptop = open(off);
+    laptop.until("it tells of the one that still names her", |p| !told(p).is_empty());
+    pause(3000);
+    laptop.see();
+    assert_eq!(told(&laptop), ["@Ann never mind"]);
+}
+
+/// The PC ended without a word to the laptop of what was read on it. What comes in at its next start isn't read by that.
+#[test]
+fn a_mark_that_waited_says_only_what_was_read() {
+    let (mut ann, laptop, mut ben, room) = ann_and_ben();
+    let off = laptop.off();
+    // The PC doesn't count the laptop as gone at once.
+    ann.until("the laptop is gone", |p| p.me.as_ref().unwrap().devices.iter().filter(|d| d.online).count() == 1);
+    ben.say(room, "seen");
+    ann.reads(room, "seen");
+    ann.send(Cmd::Look(Some(room)));
+    ann.until("it is read", |p| p.chats[&room].unread == 0);
+    // As after a crash: nothing was told any more.
+    let dir = common::folder("Ann");
+    common::copy(&ann.dir, &dir);
+    drop(ann);
+    ben.say(room, "@Ann not seen");
+    ben.reads(room, "@Ann not seen");
+    let mut ann = Pc::at("Ann", dir);
+    ann.reads(room, "@Ann not seen");
+    pause(3000);
+    let mut laptop = open(off);
+    laptop.reads(room, "@Ann not seen");
+    laptop.until("one of them is new", |p| p.chats[&room].unread == 1);
+    pause(5000);
+    for p in [&mut ann, &mut laptop] {
+        p.see();
+        assert_eq!(p.chats[&room].unread, 1, "{}", p.name);
+    }
+    assert_eq!(told(&laptop), ["@Ann not seen"]);
+}
+
+/// A message that came late is read on the PC. Its date is older than that of others that were read before, and the laptop
+/// hears of it all the same.
+#[test]
+fn reading_a_late_message_is_told() {
+    let (mut ann, mut laptop, ben, room) = ann_and_ben();
+    let mut eve = Pc::person("Eve");
+    let l = ann.invite(room, true);
+    eve.join(&l);
+    eve.say(room, "hello");
+    ann.reads(room, "hello");
+    let (pc, off, ben) = (ann.off(), laptop.off(), ben.off());
+    eve.say(room, "late");
+    eve.reads(room, "late");
+    let eve = eve.off();
+    let (mut ann, ben) = (open(pc), open(ben));
+    laptop = open(off);
+    ben.say(room, "from Ben");
+    ann.reads(room, "from Ben");
+    read_all(&mut ann, room);
+    laptop.reads(room, "from Ben");
+    laptop.until("it is read there, too", |p| p.chats[&room].unread == 0);
+    let _eve = open(eve);
+    for p in [&mut ann, &mut laptop] {
+        p.reads(room, "late");
+        p.until("it is new", |p| p.chats[&room].unread == 1);
+    }
+    read_all(&mut ann, room);
+    laptop.until("it was read", |p| p.chats[&room].unread == 0);
+}

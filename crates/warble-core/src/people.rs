@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use warble_crypto::Hash;
 use warble_crypto::codes::safety_number;
 use warble_net::Here;
-use warble_sync::log::{Link, Profile};
+use warble_sync::log::{Link, Moment, Profile};
 use warble_sync::members::{Act, Did, Icon, Kind, Role};
 use warble_sync::room::{AHEAD, Room};
-use warble_sync::store::Op;
+use warble_sync::store::{Op, Store};
 
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
@@ -66,6 +66,22 @@ pub enum AsksForNames {
     Unsure,
     Yes,
     No,
+}
+
+/// How long to wait before this person's other devices hear how far they have read: while one of them is there, for the
+/// next time after that, and while none is.
+const MARK_SOON: Duration = Duration::from_secs(1);
+const MARK_AGAIN: Duration = Duration::from_secs(5);
+const MARK_LATER: Duration = Duration::from_secs(60);
+
+/// How many old notes are put aside at once.
+const OUTDATE: usize = 500;
+
+const TO_MARK: &str = "read here ";
+
+/// Where it is kept how far this person has read, until their other devices hear of it.
+pub fn to_mark(room: &Hash) -> String {
+    format!("{TO_MARK}{}", room.hex())
 }
 
 impl Node {
@@ -743,32 +759,120 @@ impl Node {
         self.keep(&format!("dm/{}", who.hex()), Some(&true))
     }
 
-    /// Tells this person's other devices that everything which shows in a room has been read.
-    pub fn read_mark(&mut self, room: &Hash) -> Res {
-        let Some(p) = self.places.get(room) else { return Ok(()) };
+    /// How far this person has read in a room, here or on another device.
+    pub fn read_to(&self, room: &Hash) -> Option<Moment> {
+        self.mark(room).map(|m| m.at)
+    }
+
+    /// The same, with what their other devices weren't told yet.
+    pub fn mark(&self, room: &Hash) -> Option<ReadMark> {
+        let here = self.to_mark.get(room).map(|(m, _)| m.clone());
+        [self.keeps.mark(room), here].into_iter().flatten().reduce(|a, b| a.with(&b))
+    }
+
+    /// Everything that shows in a room at this moment.
+    fn all_of(&self, room: &Hash) -> Res<ReadMark> {
+        let Some(p) = self.places.get(room) else { return Ok(ReadMark::default()) };
         let mut ends: BTreeMap<Hash, u64> = p.room.ends().map(|(d, end)| (*d, end + 1)).collect();
         // What came faster than anyone types doesn't show yet.
         for (d, first) in self.store.first_waiting(p.room.n, self.now)? {
             ends.entry(d).and_modify(|e| *e = first.min(*e));
         }
         let ends = ends.iter().map(|(d, n)| (ReadMark::short(d), *n)).collect();
-        let mark = ReadMark { at: p.room.newest(), ends: Some(ends) };
-        self.add_mark(room, mark)
+        Ok(ReadMark { at: p.room.newest(), ends: Some(ends) })
     }
 
-    /// The same for a single message.
+    /// Everything that is in a room now has been read. What is `done` with it is on the disk together with that, or
+    /// neither is.
+    ///
+    /// The other devices of this person hear of it with a note that stays for good, so there is one for a while of reading
+    /// and not one for each message. It says what was here at this moment, because something that nobody has seen may have
+    /// come by the time they are told.
+    pub fn read_mark<T>(&mut self, room: &Hash, done: impl FnOnce(&Store) -> warble_sync::store::Result<T>) -> Res<T> {
+        let all = self.all_of(room)?;
+        // One that came late has an earlier date than what was read before it, so the date alone doesn't tell.
+        let new = self.mark(room).is_none_or(|m| m.clone().with(&all) != m);
+        let waits = self.to_mark.get(room).map(|(m, _)| m.clone());
+        let mark = waits.map_or(all.clone(), |m| m.with(&all));
+        let out = self.store.together(|| {
+            let out = done(&self.store)?;
+            if new {
+                self.store.set(&to_mark(room), &mark)?;
+            }
+            Ok::<_, warble_sync::store::StoreError>(out)
+        })?;
+        if new {
+            let now = Instant::now();
+            let due = if self.own_near().is_empty() {
+                now + MARK_LATER
+            } else {
+                // The first one right away, because they still show it as new.
+                (now + MARK_SOON).max(self.marked.map_or(now, |t| t + MARK_AGAIN))
+            };
+            let due = self.to_mark.get(room).map_or(due, |(_, t)| due.min(*t));
+            self.to_mark.insert(*room, (mark, due));
+        }
+        Ok(out)
+    }
+
+    /// What this person had read before Warble ended without telling their other devices.
+    pub fn load_marks(&mut self) -> Res {
+        for (name, mark) in self.store.all::<ReadMark>(TO_MARK)? {
+            if let Some(room) = crate::own::hash(&name[TO_MARK.len()..]) {
+                self.to_mark.insert(room, (mark, Instant::now()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells this person's other devices how far they have read in some of the rooms.
+    pub fn tell_marks(&mut self, of: impl Fn(&Hash) -> bool) {
+        for room in self.to_mark.keys().filter(|r| of(r)).copied().collect::<Vec<_>>() {
+            let Some((mark, _)) = self.to_mark.get(&room).cloned() else { continue };
+            let there = self.places.contains_key(&room);
+            match if there { self.add_mark(&room, &mark) } else { Ok(()) } {
+                Ok(()) => {
+                    self.to_mark.remove(&room);
+                    self.marked = Some(Instant::now());
+                    if let Err(e) = self.store.unset(&to_mark(&room)) {
+                        tracing::debug!("a note of what was read stays: {e}");
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("the other devices don't hear yet what was read: {e}");
+                    self.to_mark.insert(room, (mark, Instant::now() + MARK_LATER));
+                }
+            }
+        }
+    }
+
+    pub fn marks_tick(&mut self) {
+        let now = Instant::now();
+        let due: Vec<Hash> = self.to_mark.iter().filter(|(_, (_, t))| *t <= now).map(|(r, _)| *r).collect();
+        if !due.is_empty() {
+            self.tell_marks(|r| due.contains(r));
+        }
+        if !self.outdated.is_empty()
+            && let Some(p) = self.places.get(&self.account.own)
+        {
+            // There can be thousands from older versions. A few at a time, nobody notices.
+            let some: Vec<Hash> = self.outdated.drain(..self.outdated.len().min(OUTDATE)).collect();
+            if let Err(e) = self.store.outdate(p.room.n, &some) {
+                tracing::debug!("old notes are read again at the next start: {e}");
+                self.outdated.clear();
+            }
+        }
+    }
+
+    /// A single message has been read.
     pub fn read_one(&mut self, room: &Hash, l: &Link) -> Res {
         let ends = BTreeMap::from([(ReadMark::short(&l.by), l.place + 1)]);
-        self.add_mark(room, ReadMark { at: l.at, ends: Some(ends) })
+        self.add_mark(room, &ReadMark { at: l.at, ends: Some(ends) })
     }
 
-    fn add_mark(&mut self, room: &Hash, mark: ReadMark) -> Res {
-        let name = read_name(room);
-        let new = match self.keeps.mark(room) {
-            Some(old) => old.with(&mark),
-            None => mark,
-        };
-        self.keep_packed(&name, Some(new.pack()))
+    fn add_mark(&mut self, room: &Hash, mark: &ReadMark) -> Res {
+        let new = self.keeps.mark(room).map_or_else(|| mark.clone(), |old| old.with(mark));
+        self.keep_packed(&read_name(room), Some(new.pack()))
     }
 }
 

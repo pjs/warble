@@ -308,6 +308,11 @@ impl Node {
             Cmd::Bots(b) => self.bot_command(b)?,
 
             Cmd::Woke => {
+                self.here_since = self.now;
+                if let Some(room) = self.looking {
+                    let read = self.read_to(&room);
+                    self.places.get_mut(&room).into_iter().for_each(|p| p.read = read);
+                }
                 let net = self.net.clone();
                 tokio::spawn(async move { net.wake().await });
             }

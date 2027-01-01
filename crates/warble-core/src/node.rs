@@ -97,6 +97,8 @@ pub struct Place {
     /// The first message that was new when someone last looked, and how many were.
     pub new: Option<(Hash, u32)>,
     pub late: Option<(u32, Vec<Hash>, Hash)>,
+    /// How far this person had read before they looked this time.
+    pub read: Option<Moment>,
     /// How many member changes were looked at.
     pub events: usize,
     /// Who has been slowed down lately, for telling the admins about a flood.
@@ -137,6 +139,7 @@ impl Place {
             came: false,
             new: None,
             late: None,
+            read: None,
             events,
             flood: HashMap::new(),
             flooder: None,
@@ -257,6 +260,14 @@ pub struct Node {
     pub kept: Kept,
     pub open: Option<(Secrets, Instant)>,
     pub looking: Option<Hash>,
+    /// When this person came back to Warble. What was said before that and only comes now is new to them.
+    pub here_since: i64,
+    /// How far this person has read where their other devices don't know it yet, and when to tell them.
+    pub to_mark: BTreeMap<Hash, (crate::own::ReadMark, Instant)>,
+    /// When their other devices were told last.
+    pub marked: Option<Instant>,
+    /// Notes of this person that newer ones have replaced.
+    pub outdated: Vec<Hash>,
     pub dirty: Dirty,
     pub sent_people: HashMap<Hash, PersonView>,
     pub sent_rooms: HashMap<Hash, RoomView>,
@@ -299,9 +310,8 @@ pub struct Node {
     pub sent_chat: Option<Box<crate::api::ChatView>>,
     /// Messages that came faster than anyone types, and when each of them shows.
     pub slowed: Vec<(i64, Hash, Hash)>,
-    /// What came while this device was off: when to tell of it, the room, who wrote it, which message, what it says, and
-    /// whether it is for this person.
-    pub caught_up: Vec<(Instant, Hash, Hash, Hash, String, bool)>,
+    /// What came while this device was off: when to tell of it, the room, and which message.
+    pub caught_up: Vec<(Instant, Hash, Hash)>,
     pub began: Instant,
     /// What the others were told last that this person says about themselves.
     pub status_told: String,
@@ -522,6 +532,10 @@ impl Node {
             kept,
             open: None,
             looking: None,
+            here_since: now,
+            to_mark: BTreeMap::new(),
+            marked: None,
+            outdated: vec![],
             dirty: Dirty {
                 me: true,
                 everyone: true,
@@ -581,6 +595,7 @@ impl Node {
         for who in n.keeps.all("hush/").filter_map(|(w, _)| crate::own::hash(w)) {
             n.hub.hush(&who, true);
         }
+        n.load_marks()?;
         n.turn_after_all()?;
         for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
             n.hub.hush(&who, true);
@@ -774,6 +789,9 @@ impl Node {
 
     async fn close(&mut self) {
         self.stop_turning();
+        if !self.moved_on && !matches!(self.end, Some(End::Out)) {
+            self.tell_marks(|_| true);
+        }
         if matches!(self.end, Some(End::Stop)) {
             self.note_seen();
             if let Err(e) = self.keep_unsent() {
@@ -993,6 +1011,9 @@ impl Node {
                 self.ask_back(&d)?;
                 self.hand_over_held(&d)?;
                 self.look_for_files(Some(&d));
+                if self.known.get(&d).is_some_and(|k| k.person == self.me.id) {
+                    self.tell_marks(|_| true);
+                }
                 self.hub.linked(&d, true);
                 self.dirty_person_of(&d);
                 self.on_link_for_bots(&d);
@@ -1321,6 +1342,7 @@ impl Node {
             self.people_tick()?;
             self.hold_tick()?;
             self.bots_tick()?;
+            self.marks_tick();
             self.doors_tick();
             self.look_at_host();
             self.share_upload();
