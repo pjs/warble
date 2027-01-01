@@ -711,6 +711,30 @@ fn a_line_that_was_dead_for_a_while() {
     assert!(all[0].0 < 3000);
 }
 
+/// Someone is let in, but the answer goes over a link that is dead already. They get it as soon as there is a new one.
+#[test]
+fn an_answer_that_was_lost_comes_over_the_next_link() {
+    for lost in [200, 1000, 2500, 5200, 5400, 5600] {
+        let mut w = World::new(4);
+        w.start(0);
+        w.join(1, 0);
+        w.join(2, 0);
+        w.run(20_000);
+        w.join(3, 0);
+        let start = w.now;
+        while w.now - start < lost {
+            w.run(20);
+            w.wire.retain(|(_, _, to, _, m)| *to != 3 || !matches!(m, CallMsg::Welcome { .. }));
+        }
+        for i in 0..3 {
+            w.cut.insert((i, 3));
+        }
+        w.back();
+        let took = w.time_to_agree(&[0, 1, 2, 3]);
+        assert!(took < 600, "after {lost} ms: {took} ms");
+    }
+}
+
 /// A link alone keeps nobody in who says nothing, however often it begins.
 #[test]
 fn a_link_is_no_sign_of_life() {
@@ -776,6 +800,37 @@ fn someone_who_slept_comes_back() {
             w.calls[who] = call;
             let took = w.time_to_agree(&[0, 1, 2]);
             assert!(took < 6000, "{who} after {long} ms: {took} ms");
+        }
+    }
+}
+
+/// Those who went on hear each other all the while. They don't leave their keys for those of whoever slept, who still thinks
+/// that everyone is in there.
+#[test]
+fn nobody_else_notices_when_someone_wakes() {
+    for long in [12_000, 25_000, 600_000] {
+        for who in [0, 2, 4] {
+            let mut w = World::new(5);
+            w.start(0);
+            for i in 1..5 {
+                w.join(i, 0);
+                w.run(500);
+            }
+            w.run(20_000);
+            let others: Vec<usize> = (0..5).filter(|i| *i != who).collect();
+            let call = w.calls[who].take();
+            w.run(long);
+            w.calls[who] = call;
+            let start = w.now;
+            while w.now - start < 20_000 {
+                w.run(100);
+                if w.now - start >= 3000 {
+                    w.agree(&[0, 1, 2, 3, 4]);
+                }
+                for i in &others {
+                    assert!(w.calls[*i].as_ref().unwrap().is_in(), "{who} after {long} ms puts {i} out");
+                }
+            }
         }
     }
 }
