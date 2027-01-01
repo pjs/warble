@@ -1008,27 +1008,33 @@ fn fetch(dir: &Path, f: &Found, web: Net, book: &mut Book) -> Result<bool, Stop>
         return stop(Stop::Shut, &"nothing may be changed in the folder of this copy");
     }
     let r = match download(&m, &from, &packages, dir, f, book) {
-        // The package stays, so that the next try doesn't download it again.
-        #[cfg(any(windows, target_os = "linux"))]
-        Ok(None) => match whole(dir, &f.list).map(|(.., p)| tried(&p, &f.list, &hurry)) {
-            Ok(Some(Trial::Fails { answers })) if !(answers && book.insists(when::now())) => {
-                stop(Stop::Unfit, &"it doesn't run on this computer")
+        Ok(Ok(at)) => {
+            #[cfg(any(windows, target_os = "linux"))]
+            let r = match tried(&at, &f.list, &hurry) {
+                Some(Trial::Fails { answers }) if !(answers && book.insists(when::now())) => {
+                    stop(Stop::Unfit, &"it doesn't run on this computer")
+                }
+                None => stop(Stop::Other, &"a restart comes first"),
+                Some(Trial::Runs(v)) => {
+                    book.set_runs(&v);
+                    Ok(true)
+                }
+                Some(_) => Ok(true),
+            };
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let r = Ok(true);
+            // Also if it isn't used, it stays, so that the next try doesn't download it again.
+            match mark(&at, r.is_ok()) {
+                Err(e) if r.is_ok() => stop(Stop::Other, &e),
+                _ => r,
             }
-            Ok(None) => stop(Stop::Other, &"a restart comes first"),
-            Ok(Some(Trial::Runs(v))) => {
-                book.set_runs(&v);
-                Ok(true)
-            }
-            _ => Ok(true),
-        },
-        #[cfg(not(any(windows, target_os = "linux")))]
-        Ok(None) => Ok(true),
-        Ok(Some(need)) => stop(Stop::Full, &format!("it takes {need} bytes")),
+        }
+        Ok(Err(need)) => stop(Stop::Full, &format!("it takes {need} bytes")),
         // Something else may have filled the disk meanwhile.
         Err(e) if lacks(&packages, 1 << 20) => {
             // Half of it may be what fills the disk.
             for f in std::fs::read_dir(&packages).into_iter().flatten().flatten().map(|f| f.path()) {
-                if f.extension().is_some_and(|e| e == "partial") {
+                if f.extension().is_some_and(|e| e == HALF_NAME) {
                     let _ = std::fs::remove_file(f);
                 }
             }
@@ -1061,20 +1067,27 @@ fn renew_installer(package: &Path) -> Res {
     })
 }
 
-/// Returns how much space it takes if there is less than that.
-fn download(m: &UpdateManager, from: &Source, packages: &Path, dir: &Path, f: &Found, book: &Book) -> Res<Option<u64>> {
+/// Returns where the package is, or how much space it takes if there is less than that.
+fn download(
+    m: &UpdateManager,
+    from: &Source,
+    packages: &Path,
+    dir: &Path,
+    f: &Found,
+    book: &Book,
+) -> Res<Result<PathBuf, u64>> {
     let UpdateCheck::UpdateAvailable(u) = m.check_for_updates()? else {
         return Err("the release has nothing for this computer".into());
     };
     let name = &u.TargetFullRelease.FileName;
-    let (file, path) = (f.list.file(name)?, packages.join(name));
+    let file = f.list.file(name)?;
     // The package, and what it takes to install it. Nobody is to lose their last space to an update.
     // If that kept it out for days, the space may be counted wrong, so the download only needs a little more than itself.
     let need = u.TargetFullRelease.Size * if book.insists(when::now()) { 2 } else { 4 };
     if lacks(packages, need) {
         tidy(dir, book.ready().as_ref(), Keep::Nothing);
         if lacks(packages, need) {
-            return Ok(Some(need));
+            return Ok(Err(need));
         }
     }
     // Another copy, or the installer, may be using this folder.
@@ -1083,24 +1096,35 @@ fn download(m: &UpdateManager, from: &Source, packages: &Path, dir: &Path, f: &F
         None => auto_locate_app_manifest(LocationContext::FromCurrentExe)?,
     };
     let _mine = here.try_get_exclusive_lock()?;
-    load(packages, name, |to| Ok(from.download_release_entry(&u.TargetFullRelease, to, None)?))?;
-    file.is(&path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&path);
+    let at = load(packages, name, |to| Ok(from.download_release_entry(&u.TargetFullRelease, to, None)?))?;
+    file.is(&at).inspect_err(|_| {
+        let _ = std::fs::remove_file(&at);
     })?;
-    Ok(None)
+    Ok(Ok(at))
 }
 
-/// Gets a package, unless it is here already. Velopack would take away all others as soon as this one is here, and then
-/// nothing would be ready until this one has been tried, or at all if it doesn't run.
-fn load(packages: &Path, name: &str, get: impl FnOnce(&Path) -> Res) -> Res {
+/// Gets a package, unless it is here already, and returns where it is. Velopack's own download would take away all others.
+/// At each start, it also takes away every whole package but the newest. So a new one keeps the name of half a download
+/// until it has been tried. Otherwise the one that is ready would be gone, even if the new one doesn't run.
+fn load(packages: &Path, name: &str, get: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
     let to = packages.join(name);
     if to.exists() {
-        return Ok(());
+        return Ok(to);
     }
-    let half = to.with_extension("partial");
+    let half = to.with_extension(HALF_NAME);
     get(&half)?;
-    Ok(std::fs::rename(half, to)?)
+    Ok(half)
 }
+
+/// Gives a package the name of a whole one, or takes that from one that isn't to be used.
+fn mark(at: &Path, good: bool) -> std::io::Result<()> {
+    let to = at.with_extension(if good { "nupkg" } else { HALF_NAME });
+    // Another copy that uses the same folder may have been faster.
+    if at == to { Ok(()) } else { std::fs::rename(at, &to).or_else(|e| if to.exists() { Ok(()) } else { Err(e) }) }
+}
+
+/// The ending of a package that isn't here yet, or wasn't tried yet.
+const HALF_NAME: &str = "partial";
 
 /// Starts the installer, which waits until this program ends, unless it is clear already that it can't work. What isn't as
 /// it was signed any more goes away, so that it is downloaded again.
@@ -1605,10 +1629,21 @@ mod tests {
             Err("the line was cut".into())
         };
         assert!(load(&dir, name, cut).is_err());
-        assert!(!next.exists() && dir.join("a-1.2.0-full.partial").exists());
-        load(&dir, name, |to| Ok(std::fs::write(to, "whole")?)).unwrap();
-        assert_eq!(std::fs::read(&next).unwrap(), b"whole");
-        load(&dir, name, |_| Err("it is here already".into())).unwrap();
+        let half = dir.join("a-1.2.0-full.partial");
+        assert!(!next.exists() && half.exists());
+        // It only looks like a whole one once it has been tried.
+        assert_eq!(load(&dir, name, |to| Ok(std::fs::write(to, "whole")?)).unwrap(), half);
+        mark(&half, false).unwrap();
+        assert!(!next.exists() && half.exists());
+        mark(&half, true).unwrap();
+        assert!(std::fs::read(&next).unwrap() == b"whole" && !half.exists());
+        assert_eq!(load(&dir, name, |_| Err("it is here already".into())).unwrap(), next);
+        mark(&half, true).expect("another copy was faster");
+        mark(&next, true).unwrap();
+        assert!(next.exists());
+        // It was whole, but it doesn't run.
+        mark(&next, false).unwrap();
+        assert!(!next.exists() && half.exists());
         assert_eq!(std::fs::read(&ready).unwrap(), b"ready");
         std::fs::remove_dir_all(&dir).unwrap();
     }
