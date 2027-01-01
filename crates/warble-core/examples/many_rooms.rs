@@ -345,6 +345,15 @@ fn me(a: &[String]) {
                 all.iter().for_each(|w| p.send(Cmd::Direct(*w)));
                 println!("direct chats with {}", all.len());
             }
+            // dm: a message to everyone, until nobody is missing it any more.
+            "dm" => {
+                let me = p.id();
+                let all: Vec<Hash> = p.people.values().filter(|x| x.online && x.id != me).map(|x| x.id).collect();
+                all.iter().for_each(|w| p.say(*w, "just you and me"));
+                let there = |p: &Pc, w: &Hash| p.msg(*w, "just you and me").is_some_and(|m| m.wait.is_none());
+                wait(&mut p, 60, "direct messages", |p| all.iter().all(|w| there(p, w)));
+                println!("dm to {} after {} ms, cpu {:.2} s", all.len(), t.elapsed().as_millis(), cpu() - c);
+            }
             "voice" => {
                 let id = *p.rooms.keys().next().unwrap();
                 p.send(Cmd::Voice { room: id, side: String::new() });
