@@ -1215,6 +1215,7 @@ warble-asks-for-lock-before-anything-that-could-let-someone = Warble asks for { 
 warble-backup = Warble backup
 warble-cant-draw-its-window-error = Warble can’t draw its window: { $error }
 warble-cant-get-its-key-from-your-systems-password-store-unl = Warble can’t get its key from your system’s password store. Unlock the store, then open Warble again.
+warble-cant-open-its-data-check-that-it-may-write-to-folder = Warble can’t open its data. Check that it may write to { $folder }, then open Warble again.
 warble-cant-open-its-data-error = Warble can’t open its data: { $error }
 warble-cant-reach-host-right-now = Warble can’t reach { $host } right now
 warble-cant-save-anything = Warble can’t save anything

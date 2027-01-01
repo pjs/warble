@@ -792,7 +792,7 @@ fn may_replace() -> bool {
     around().is_none_or(|p| may_write(&p))
 }
 
-fn may_write(dir: &Path) -> bool {
+pub fn may_write(dir: &Path) -> bool {
     use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
 
     let probe = dir.join(format!(".warble-{}", std::process::id()));

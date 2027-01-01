@@ -381,6 +381,12 @@ fn unopened(dir: &Path, e: &warble_core::Fail) -> String {
             address = crate::view::settings::LATEST.trim_start_matches("https://")
         );
     }
+    if !os::update::may_write(dir) {
+        return t!(
+            "Warble can’t open its data. Check that it may write to {folder}, then open Warble again.",
+            folder = os::nice(dir)
+        );
+    }
     let why =
         if os::is_full(dir) { t!("There isn’t enough free space on this disk").to_string() } else { e.to_string() };
     t!("Warble can’t open its data: {error}", error = why)
@@ -672,6 +678,16 @@ mod tests {
 
     fn want(s: &str) -> Want {
         read(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    /// Nobody may make a file there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_cant_be_written_is_named() {
+        let why = unopened(Path::new("/sys"), &std::io::Error::other("no").into());
+        assert!(why.contains("/sys"), "{why}");
+        let fine = unopened(&std::env::temp_dir(), &std::io::Error::other("no").into());
+        assert!(!fine.contains("may write"), "{fine}");
     }
 
     #[test]
