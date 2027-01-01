@@ -565,6 +565,8 @@ const BIG: usize = 16;
 const NOTERS: usize = 32;
 /// When the others do, if the keys didn't change again before that and the room didn't split.
 const LATE_NOTE: i64 = 3_600_000;
+/// How long the notes of both halves of a big room have to arrive before one of them gives way.
+const SETTLE: i64 = 3000;
 /// How much later a note may come for each device beyond that.
 const NOTE_TURN: i64 = 300;
 /// So many get something large at once and hand it on, if it is for at least this many and so many bytes in all.
@@ -763,6 +765,8 @@ pub struct Room {
     hello_due: Option<i64>,
     /// How long this device waits in this epoch before it says that it has the keys.
     note_turn: Option<(Hash, i64)>,
+    /// Since when this device has known that the room is split, and when it last saw that.
+    split: Option<(i64, i64)>,
     /// When everyone was last told what is here.
     told_all: i64,
     have_due: Option<i64>,
@@ -1021,6 +1025,7 @@ impl Room {
             leaving: None,
             hello_due: None,
             note_turn: None,
+            split: None,
             told_all: 0,
             have_due: None,
             calm: 0,
@@ -3677,7 +3682,8 @@ impl Room {
         // Some are enough as long as the room is whole. Each time it's the turn of others.
         let place = |d: &Hash| Hash::of("warble note turn", &[&epoch.0, &d.0]);
         let mine = place(&cx.me.device);
-        let before = list.devices().filter(|(d, _)| place(d) < mine).count();
+        // Only those who are here can do it, and that may be few.
+        let before = list.devices().filter(|(d, _)| self.peers.contains_key(d) && place(d) < mine).count();
         let wait = match before.checked_sub(NOTERS).filter(|_| more > 0) {
             Some(later) => LATE_NOTE + later as i64 * 10_000,
             None => more.min(NOTERS) as i64 * NOTE_TURN * i64::from(cx.me.device.0[0]) / 256,
@@ -4168,6 +4174,15 @@ impl Room {
     /// Works out which half of the room goes on, this one or a peer's. Both sides get the same answer, because it depends
     /// only on signed notes and on the roles from before the split.
     fn mend(&mut self, cx: Cx, peer: Hash, theirs: &[Hash]) -> Result<()> {
+        if self.list().devices().count() > BIG {
+            // Most of them only say now that they have the keys of their half.
+            let since = self.split.filter(|(_, last)| cx.tick - last < NEWS).map_or(cx.tick, |(since, _)| since);
+            self.split = Some((since, cx.tick));
+            if cx.tick - since < SETTLE + 3 * self.slowest(cx) {
+                self.hello_due.get_or_insert(cx.tick + SETTLE);
+                return Ok(());
+            }
+        }
         let (root, then) = self.before_split(cx)?;
         let (mine, other) = (self.score(&self.line, root, &then), self.score(theirs, root, &then));
         let (Some(mine), Some(other)) = (mine, other) else { return Ok(()) };

@@ -4235,6 +4235,58 @@ fn a_calm_room_sends_little() {
     w.agree_on(&[0, 1, 2], &["hi", "lost"]);
 }
 
+/// In a big room only some say that they have the newest keys. If hardly anyone is there, it mustn't happen that none of them
+/// does, and that someone who was alone wins over all of them.
+#[test]
+fn few_who_are_there_win_over_one_who_was_cut_off() {
+    let n = 42;
+    let names: Vec<&'static str> = (0..n).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    let invite = w.invite(0, false);
+    (1..n).for_each(|i| w.join_with(i, 0, &invite));
+    w.run(5000);
+    w.agree(&(0..n).collect::<Vec<_>>());
+    w.groups(&[]);
+    w.run(2000);
+    // The turns come from the new keys, so these are as unlucky as it gets: none of the few is among the first 32, and the
+    // one who is alone is.
+    let turn = |w: &World, e: Hash, i: usize| {
+        let of = |j: usize| Hash::of("warble note turn", &[&e.0, &w.pcs[j].me.device.0]);
+        (0..n).filter(|j| of(*j) < of(i)).count()
+    };
+    let (mut few, mut alone) = (vec![], None);
+    for i in 1..n {
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+        let e = w.pcs[i].room.as_ref().unwrap().epoch().unwrap();
+        if turn(&w, e, i) < 32 {
+            alone = alone.or(Some(i));
+        } else if few.is_empty() {
+            few = (i + 1..n).rev().filter(|j| turn(&w, e, *j) >= 32).take(4).collect();
+            few.push(i);
+        }
+        if alone.is_some() && !few.is_empty() {
+            break;
+        }
+    }
+    let alone = alone.unwrap();
+    assert!(few.len() > 2 && !few.contains(&alone));
+    // Not everything comes at once.
+    w.slow = 7;
+    w.groups(&[&few]);
+    w.run(40_000);
+    w.agree(&few);
+    let mut both = few.clone();
+    both.push(alone);
+    w.groups(&[&both]);
+    for _ in 0..200 {
+        w.run(200);
+        let lost = few.iter().find(|i| !w.pcs[**i].room.as_ref().unwrap().is_in());
+        assert!(lost.is_none(), "{lost:?} gave way to someone who was alone");
+    }
+    w.agree(&both);
+}
+
 /// Whoever is in a big room pays little for those who join, and nothing for being there. These limits are what a computer on
 /// an ordinary Wi-Fi bears beside everything else, so a change that needs more needs another idea.
 #[test]
