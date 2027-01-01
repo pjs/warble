@@ -2823,3 +2823,15 @@ fn toasts_about_a_room_use_its_names() {
     s.show();
     assert!(s.stage.find("Caz from work wasn’t let in").is_some());
 }
+
+/// The card of someone in a room calls them by one name only.
+#[test]
+fn a_card_in_a_room_uses_its_names() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.rooms[0].1.nicks.push(("bob".into(), "Robert at work".into(), None));
+    s.show();
+    assert!(s.click(".sb-list >> Robert at work"));
+    s.show();
+    assert!(s.stage.find("[aria-label=Volume for Robert at work]").is_some());
+    assert!(s.stage.find("[aria-label=Mute Robert at work for me]").is_some());
+}

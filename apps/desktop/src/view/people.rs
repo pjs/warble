@@ -155,7 +155,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
                 .kid(
                     div("row b6")
                         .css("gap:5px;font-size:15px")
-                        .kid(span("el").kid(name))
+                        .kid(span("el").kid(name.clone()))
                         .kid(p.verified.then(|| {
                             span("okt").tip(t!("Verified")).label(t!("Verified")).kid(ic("shield-check", 16.0))
                         }))
@@ -195,7 +195,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
     };
     if p.blocked {
         let who = u.clone();
-        e = e.kid(div("pbl").kid(t!("You don’t see or hear {name} anywhere.", name = p.name))).kid(
+        e = e.kid(div("pbl").kid(t!("You don’t see or hear {name} anywhere.", name = name))).kid(
             div("row")
                 .css("padding:0 8px 8px")
                 .kid(btn("s f1", t!("Unblock")).click(move |a, _| a.unblock(&who, false))),
@@ -215,14 +215,14 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
             div("")
                 .css("padding:2px 8px 8px")
                 .kid(div("row sm").css("justify-content:space-between").kid(span("t2").kid(t!("Volume"))).kid(reset))
-                .kid(slide(v as f32, (0.0, 200.0), t!("Volume for {name}", name = p.name), move |a, x| {
+                .kid(slide(v as f32, (0.0, 200.0), t!("Volume for {name}", name = name), move |a, x| {
                     a.set_volume(&u2, x as u32);
                 }))
                 .kid(
                     div("row sm")
                         .css("justify-content:space-between;margin-top:10px")
                         .kid(span("t2").kid(t!("Mute for me")))
-                        .kid(sw(p.hush, t!("Mute {name} for me", name = p.name), move |a, on| a.set_hush(&u3, on))),
+                        .kid(sw(p.hush, t!("Mute {name} for me", name = name), move |a, on| a.set_hush(&u3, on))),
                 ),
         );
     }
@@ -279,7 +279,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
             .unwrap_or_default();
         for side in to {
             let place = if side.is_empty() { room_name.clone() } else { side.to_string() };
-            let (u, r, person) = (u.clone(), at.room.clone(), p.name.clone());
+            let (u, r, person) = (u.clone(), at.room.clone(), name.clone());
             e = e.kid(line("move-right", t!("Move to {name}", name = place)).key(format!("move {side}")).click(
                 move |a, _| {
                     a.move_to(&u, &r, &side);

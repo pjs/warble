@@ -546,7 +546,7 @@ pub fn invites(a: &App, room: &Id, size: f32) -> Vec<El<App>> {
                 .kid(face(a, &i.by, size))
                 .kid(
                     div("lt")
-                        .kid(div("").kid(if &*i.by == ME { t!("Yours") } else { a.name(&i.by) }))
+                        .kid(div("").kid(if &*i.by == ME { t!("Yours") } else { a.name_in(&i.by, room) }))
                         .kid(div("ld").kid(words)),
                 )
                 .kid(
@@ -1967,7 +1967,7 @@ fn new_emoji(a: &App, room: &Id, name: &str, of: &Portrait) -> El<App> {
 }
 
 fn old(a: &App, room: &Id) -> El<App> {
-    let who = a.chat(room).and_then(|c| c.old.clone()).map(|u| a.name(&u)).unwrap_or_default();
+    let who = a.chat(room).and_then(|c| c.old.clone()).map(|u| a.name_in(&u, room)).unwrap_or_default();
     let r = room.clone();
     let d = dialog(t!("{name}’s Warble is too old", name = who), 440.0).sub(t!(
         "The room is ready to move to a newer version, but {name} hasn’t updated for 30 days. If you move now, {name} has to update before coming back. Nothing is lost.",
