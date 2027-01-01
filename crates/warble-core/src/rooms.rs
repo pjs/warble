@@ -346,6 +346,7 @@ impl Node {
                 self.calls.over = None;
                 self.store.set("helps", &h)?;
                 self.beat_soon();
+                self.set_routes();
             }
             Cmd::Door(t) => self.on_knock(*t),
             Cmd::Stop => self.end = Some(End::Stop),

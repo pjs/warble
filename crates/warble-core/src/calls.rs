@@ -216,7 +216,7 @@ macro_rules! call_cx {
 /// Whether one device went into voice later than another one, from how many milliseconds ago each of them did. If it was
 /// at nearly the same time, their names decide, so that both come to the same answer.
 fn later(a: &Hash, a_ago: i64, b: &Hash, b_ago: i64) -> bool {
-    if (a_ago - b_ago).abs() < SAME { a > b } else { a_ago < b_ago }
+    if a_ago.saturating_sub(b_ago).saturating_abs() < SAME { a > b } else { a_ago < b_ago }
 }
 
 impl Node {
@@ -721,7 +721,7 @@ impl Node {
             if let (Some(v), Some(m)) = (&b.voice, &self.calls.mine)
                 && !v.watching
                 && !m.watching
-                && later(&from, b.time - v.since, &self.me.device, clock() - m.since)
+                && later(&from, b.time.saturating_sub(v.since), &self.me.device, clock() - m.since)
             {
                 self.calls.mine.as_mut().expect("checked above").first = false;
                 self.tell(Event::InCallOn(from));
@@ -758,7 +758,8 @@ impl Node {
             }
             (Some(v), None) if direct => {
                 // How long they have been calling is told by their clock, which may not be right.
-                let new = b.time - v.since < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
+                let new =
+                    b.time.saturating_sub(v.since) < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
                 // Another device of this person is in it already, because it called or answered.
                 let there = self.places[room].beats.iter().any(|(d, (b, t))| {
                     b.voice.is_some()
@@ -1000,7 +1001,9 @@ impl Node {
         let list = p.room.list();
         let there = |d: &Hash, t: &Instant| *d != self.me.device && t.elapsed() < STALE && list.device(d).is_some();
         let all = p.beats.iter().filter(|(d, (_, t))| there(d, t));
-        let ago = |b: &Beat, v: &InVoice, t: &Instant| b.time - v.since + t.elapsed().as_millis() as i64;
+        let ago = |b: &Beat, v: &InVoice, t: &Instant| {
+            b.time.saturating_sub(v.since).saturating_add(t.elapsed().as_millis() as i64)
+        };
         all.filter_map(|(d, (b, t))| b.voice.as_ref().map(|v| (*d, v.clone(), ago(b, v, t)))).collect()
     }
 
@@ -1377,6 +1380,8 @@ impl Node {
             }
         }
         self.hub.set_fans(fans);
+        let most = Some(self.helps.most).filter(|m| *m > 0);
+        self.hub.set_helps(self.helps.forward, most);
         let rooms = match self.calls.room().and_then(|r| self.places.get_mut(&r)) {
             Some(p) => p.room.voices(cx!(self)),
             None => return,
@@ -1464,7 +1469,6 @@ impl Node {
         }
         self.hub.set_routes(routes, rooms, out);
         self.hub.set_show(&seats, &rates, self.host.upload);
-        let most = Some(self.helps.most).filter(|m| *m > 0);
         self.hub.set_passes(if self.helps.forward { passes } else { HashMap::new() }, most, self.host.upload);
         self.calls.through = host;
         // Whoever has had their minute doesn't get another one only because they say something new.
@@ -1715,6 +1719,8 @@ mod tests {
         assert!(later(&a, 100, &b, 60_000) && !later(&b, 60_000, &a, 100));
         // Both at once: they agree on who stays, also if each thinks that the other one was a little later.
         assert!(!later(&a, 0, &b, 300) && later(&b, 0, &a, 300));
+        // A clock can claim anything.
+        assert!(later(&a, i64::MIN, &b, i64::MAX) && !later(&a, i64::MAX, &b, i64::MIN));
     }
 
     #[test]

@@ -16,7 +16,9 @@ use warble_sync::room::Msg;
 use crate::api::{Command, Showing};
 use crate::doors::Welcome;
 use crate::hold::{Copy, HeldBag};
+use crate::media::LEVELS;
 use crate::papers::Version;
+use crate::people::clean;
 
 /// Between two linked devices.
 #[derive(Serialize, Deserialize)]
@@ -207,6 +209,13 @@ pub struct InVoice {
     pub since: i64,
 }
 
+/// The longest title of a stream, and the most streams that someone watches.
+const TITLE: usize = 300;
+const WATCHES: usize = 200;
+/// The longest side of a picture and the most pictures a second that anyone is believed.
+const SIZE: u32 = 16_384;
+const FPS: u32 = 1000;
+
 impl InVoice {
     /// The same for the whole room, without the title of what is shown.
     pub fn for_all(mut self) -> Self {
@@ -214,5 +223,52 @@ impl InVoice {
             s.title = std::mem::take(&mut s.plain);
         }
         self
+    }
+
+    /// Leaves out what no Warble says. All of it is shown and kept, and a changed app can claim anything.
+    pub fn tidy(&mut self) {
+        if let Some(s) = &mut self.shows {
+            (s.title, s.quality) = (clean(&s.title, TITLE), clean(&s.quality, 16));
+            s.plain = clean(&s.plain, TITLE);
+            s.layers.retain(|&(w, h, fps, _)| [w, h].iter().all(|n| (1..=SIZE).contains(n)) && fps <= FPS);
+            s.layers.truncate(LEVELS);
+        }
+        while self.watches.len() > WATCHES {
+            self.watches.pop_last();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any of these numbers and words may come from a changed app.
+    #[test]
+    fn a_made_up_stream_is_cut_down() {
+        let good = (1920, 1080, 60, 8000);
+        let bad = [(0, 1080, 60, 1), (u32::MAX, 1080, 60, 1), (16_000, 16_385, 60, 1), (1280, 720, 1001, 1)];
+        let mut layers = bad.to_vec();
+        layers.extend(vec![good; 100_000]);
+        let shows = Showing {
+            title: "a\n\u{202e}b".repeat(100_000),
+            quality: "1080p60".repeat(1000),
+            layers,
+            ..Showing::default()
+        };
+        let watches = (0..1000u16).map(|i| (Hash(std::array::from_fn(|n| i.to_be_bytes()[n % 2])), Want::default()));
+        let mut v = InVoice { shows: Some(shows), watches: watches.collect(), ..InVoice::default() };
+        v.tidy();
+        let s = v.shows.as_ref().unwrap();
+        assert!(s.title.starts_with("abab") && s.title.chars().count() <= 300 && s.quality.chars().count() <= 16);
+        assert_eq!((&s.layers[..], v.watches.len()), (&[good; 3][..], 200));
+        // What is true stays as it is, and so does what was cut down already.
+        let shows = Showing { title: "Häuser – 家".into(), quality: "1440p120".into(), ..Showing::default() };
+        let honest = InVoice { shows: Some(shows), ..InVoice::default() };
+        for v in [v, honest] {
+            let mut again = v.clone();
+            again.tidy();
+            assert!(again == v);
+        }
     }
 }

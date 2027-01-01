@@ -521,6 +521,8 @@ struct State {
     lanes: HashMap<(Tag, Hash), Arc<Lane>>,
     /// The most that may go to everything this device passes on for others, in kbps.
     most: Option<u32>,
+    /// This device passes no streams on for others.
+    closed: bool,
     /// What the voices among that take, and what goes over the relay that this device runs.
     voices: Option<Voices>,
     relayed: u32,
@@ -565,6 +567,66 @@ impl State {
     }
 }
 
+/// How much of pictures is on its way in, from each device.
+#[derive(Default)]
+struct Coming(Mutex<HashMap<Hash, usize>>);
+
+/// The room that a picture takes until this is dropped.
+struct Room {
+    all: Arc<Coming>,
+    from: Hash,
+    bytes: usize,
+}
+
+impl Coming {
+    /// Reads a whole picture. Gives nothing if it is too large, or if too much is on its way in already.
+    async fn read(self: &Arc<Self>, from: Hash, r: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<(Bytes, Room)> {
+        let mut room = Room { all: self.clone(), from, bytes: 0 };
+        let mut b = Vec::new();
+        loop {
+            if b.len() == b.capacity() {
+                // It grows with what is really there, and not with what someone says.
+                let more = b.len().clamp(16 << 10, 1 << 20);
+                if !room.take(more) {
+                    return None;
+                }
+                b.reserve_exact(more);
+            }
+            if r.read_buf(&mut b).await.ok()? == 0 {
+                return Some((b.into(), room));
+            }
+            if b.len() > PICTURE {
+                return None;
+            }
+        }
+    }
+}
+
+impl Room {
+    fn take(&mut self, more: usize) -> bool {
+        let mut all = self.all.0.lock().expect("nobody panics here");
+        let (sum, own) = (all.values().sum::<usize>(), all.get(&self.from).copied().unwrap_or(0));
+        let fits = own + more <= COMING[0] && sum + more <= COMING[1];
+        if fits {
+            *all.entry(self.from).or_default() += more;
+            self.bytes += more;
+        }
+        fits
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let mut all = self.all.0.lock().expect("nobody panics here");
+        if let Some(n) = all.get_mut(&self.from) {
+            *n = n.saturating_sub(self.bytes);
+            if *n == 0 {
+                all.remove(&self.from);
+            }
+        }
+    }
+}
+
 /// Everything about voice and streams that the network, the core and the sound card share.
 #[derive(Default)]
 pub struct Hub {
@@ -572,6 +634,7 @@ pub struct Hub {
     keys: Mutex<Receiver>,
     sink: RwLock<Option<Arc<dyn Sink>>>,
     busy: AtomicBool,
+    coming: Arc<Coming>,
     /// How many files are on their way to someone else right now.
     pub(crate) gives: AtomicUsize,
     /// What those get of the line next to a stream.
@@ -743,6 +806,12 @@ impl Hub {
         s.passing.get_or_insert_with(|| Passing::new(known, Instant::now()));
         s.lanes.retain(|(by, d), _| passes.get(by).is_some_and(|w| w.contains(d)));
         (s.passes, s.most) = (passes, most);
+    }
+
+    /// Whether this device passes streams on for others, also outside of a call, and the most that may go to that, in kbps.
+    pub fn set_helps(&self, yes: bool, most: Option<u32>) {
+        let mut s = self.state();
+        (s.closed, s.most) = (!yes, most);
     }
 
     /// How much goes over the relay that this device runs for others, in kbps.
@@ -1090,6 +1159,11 @@ impl Hub {
             Some(&WISH) if b.len() == 10 => {
                 let who: Tag = b[1..9].try_into().expect("it is eight long");
                 let mut s = self.state();
+                // Nobody asks for less in someone else's name.
+                let hosts = |c: &InCall| c.routes.iter().any(|r| r.path == Path::Host(from));
+                if !s.is_from(&from, &who) && !s.call.as_ref().is_some_and(hosts) {
+                    return;
+                }
                 if let Some(c) = &mut s.call
                     && let Some(d) = c.routes.iter().map(|r| r.to).find(|d| tag(d) == who)
                 {
@@ -1288,16 +1362,12 @@ impl Hub {
     /// A stream came in: one picture of what someone shows, for this device or to be passed on.
     pub fn stream(self: Arc<Self>, net: Net, from: Hash, about: Vec<u8>, mut r: RecvStream) {
         let Ok(a) = unpack_open::<About>(&about) else { return };
-        if self.is_out(&from) {
+        if self.is_out(&from) || matches!(a.to, To::You(_)) && self.state().call.is_none() {
             return;
         }
         tokio::spawn(async move {
-            let mut b = vec![];
-            let all = tokio::time::timeout(Duration::from_secs(3), (&mut r).take(16 << 20).read_to_end(&mut b)).await;
-            if !matches!(all, Ok(Ok(_))) {
-                return;
-            }
-            let b = Bytes::from(b);
+            let read = self.coming.read(from, &mut r);
+            let Ok(Some((b, _room))) = tokio::time::timeout(Duration::from_secs(3), read).await else { return };
             match &a.to {
                 To::You(on) => {
                     let Some(o) = self.open(&b) else { return };
@@ -1314,13 +1384,25 @@ impl Hub {
                 }
                 To::Device(t) => {
                     let next = net.links().into_iter().find(|l| tag(&l.device()) == *t && l.device() != from);
-                    if let Some(l) = next.filter(|l| may_carry(l, Kind::Video)) {
+                    let next = next.filter(|l| may_carry(l, Kind::Video));
+                    if let Some(l) = next.filter(|l| self.carries((a.by, l.device()), b.len())) {
                         let about = pack(&About { to: To::You(vec![]), ..a });
                         l.fleeting(&about, &b, VIDEO, patience(a.key)).await;
                     }
                 }
             }
         });
+    }
+
+    /// Whether this device hands a picture of this size on between two who have no other way to each other. It can't look
+    /// into it, so what it does for them has a limit whatever they say, and the one that is set here counts as well.
+    fn carries(&self, what: (Tag, Hash), bytes: usize) -> bool {
+        let (mut s, now) = (self.state(), Instant::now());
+        if s.closed {
+            return false;
+        }
+        let most = s.left(now);
+        s.passing.get_or_insert_with(|| Passing::new(0, now)).carries(what, bytes, most, now)
     }
 
     /// Passes a picture on to others who watch the same stream, as whoever shares it wants to have it.
@@ -1466,6 +1548,14 @@ const HANDS: Duration = Duration::from_millis(1000);
 
 /// When nothing comes for this long, whoever watches says so. Often there is just nothing new to see.
 const QUIET: Duration = Duration::from_millis(1800);
+
+/// How many pictures of a stream wait here at most for one that is missing, and how many bytes they have together.
+const EARLY: (usize, usize) = (500, 32 << 20);
+/// No picture is larger than this. The largest that Warble makes is a whole one of a stream with 30 Mbit/s, and even a
+/// second of that is less than half of it.
+const PICTURE: usize = 8 << 20;
+/// How much of pictures may be on its way in at the same time, from one device and from all of them.
+const COMING: [usize; 2] = [32 << 20, 128 << 20];
 
 /// Streams go after voice and messages, and before files.
 const VIDEO: i32 = 20;
@@ -1703,13 +1793,21 @@ impl Order {
         }
         let Some(next) = self.next else { return (vec![], self.may_ask(now)) };
         self.last = Some((now, f.at));
-        if f.seq < next || self.early.len() > 120 {
+        if f.seq < next {
             return (vec![], false);
+        }
+        let held: usize = self.early.values().map(|f| f.data.len()).sum();
+        if f.seq > next && (self.early.len() >= EARLY.0 || held + f.data.len() > EARLY.1) {
+            // Nobody can make this device hold more than that, and what is missing hardly comes any more.
+            (self.next, self.since) = (None, None);
+            self.early.clear();
+            return (vec![], self.may_ask(now));
         }
         self.early.insert(f.seq, f);
         let mut out = vec![];
         while let Some(f) = self.next.and_then(|n| self.early.remove(&n)) {
-            self.next = Some(f.seq + 1);
+            // Nobody gets to the last number there is, but someone may say so.
+            self.next = f.seq.checked_add(1);
             out.push(f);
         }
         if self.early.is_empty() {
@@ -1746,6 +1844,8 @@ impl Order {
     }
 }
 
+#[cfg(test)]
+mod broken;
 #[cfg(test)]
 mod many;
 
@@ -1948,6 +2048,129 @@ mod tests {
         }
         let more = tokio::time::timeout(Duration::from_millis(300), to_a.streams.recv()).await;
         assert!(more.is_err(), "each of them comes once");
+    }
+
+    /// Only whoever listens, or whoever passes it on to them, says what their line can carry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_asks_for_less_for_someone_else() {
+        let [(_a, _to_a, other), (b, _to_b, me)] = two().await;
+        let (listener, hub) = (Hash([5; 48]), Hub::default());
+        hub.start(me, b.clone());
+        let base = Base { epoch: 1, key: random::<32>().into() };
+        let at = HashMap::from([(0, me), (1, other), (2, listener)]);
+        hub.set_call(Hash([9; 48]), 0, base, at, false, false);
+        let set = |path| {
+            let hears = [true; 3];
+            let r = Route {
+                to: listener,
+                path,
+                between: vec![],
+                voice: true,
+                room: false,
+                hears,
+                shown: false,
+                apart: None,
+            };
+            hub.set_routes(vec![r], vec![], HashSet::new());
+        };
+        let level = || hub.state().call.as_ref().unwrap().levels.get(&listener).copied();
+        let wish = |n: u8| Bytes::from([&[WISH][..], &tag(&listener), &[n]].concat());
+        set(Path::Direct);
+        hub.packet(&b, other, wish(2));
+        assert_eq!(level(), None);
+        hub.packet(&b, listener, wish(1));
+        assert_eq!(level(), Some(1));
+        for path in [Path::Via(other), Path::Host(other)] {
+            hub.packet(&b, listener, wish(0));
+            set(path);
+            hub.packet(&b, other, wish(2));
+            assert_eq!(level(), Some(2));
+        }
+    }
+
+    /// Someone in the call sends whatever a changed app could, sealed with the right keys or not. Nothing falls over, and
+    /// a friend's pictures still get here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nonsense_of_every_kind() {
+        struct Seen(Mutex<HashMap<Hash, Vec<u32>>>);
+        impl Sink for Seen {
+            fn sound(&self, _: &Hash, _: Kind, _: u8, _: u32, _: &[u8]) {}
+            fn video(&self, from: &Hash, f: Frame) {
+                self.0.lock().unwrap().entry(*from).or_default().push(f.seq);
+            }
+            fn call(&self, _: &[Hash]) {}
+        }
+        let [(a, _to_a, bad), (b, mut to_b, me)] = two().await;
+        let (friend, hub) = (Hash([4; 48]), Arc::new(Hub::default()));
+        let seen = Arc::new(Seen(Mutex::default()));
+        hub.start(me, b.clone());
+        hub.listen(Some(seen.clone()));
+        let (call, base) = (Hash([9; 48]), Base { epoch: 1, key: random::<32>().into() });
+        hub.set_call(call, 0, base.clone(), HashMap::from([(0, me), (1, bad), (2, friend)]), false, false);
+        let route = |to| {
+            let hears = [true; 3];
+            Route { to, path: Path::Direct, between: vec![], voice: true, room: true, hears, shown: true, apart: None }
+        };
+        hub.set_routes([bad, friend].map(route).into(), vec![], HashSet::new());
+        let seat = Seat { want: crate::wire::Want { level: 0, plays: 1 }, via: None, helps: true };
+        hub.set_show(&BTreeMap::from([(bad, seat), (friend, seat)]), &[8000, 3000, 600], 50_000);
+        hub.set_passes(HashMap::from([(tag(&friend), [bad].into()), (tag(&bad), [friend].into())]), None, 50_000);
+        let (mut theirs, mut good) = (Sender::new(base.clone(), 1).unwrap(), Sender::new(base, 2).unwrap());
+        let mut x = 1u64;
+        let mut roll = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let names = [me, bad, friend, Hash([7; 48])].map(|h| tag(&h));
+        let link = a.link(&me).unwrap();
+        for n in 0..10_000u32 {
+            // What is inside: a kind, a level, and then any numbers, often the highest or none.
+            let mut inside = vec![roll(6) as u8, roll(5) as u8];
+            inside.extend((0..roll(40)).map(|_| [0, 255, 1, 128, n as u8][roll(5)]));
+            let sealed = theirs.seal(&inside).unwrap();
+            let list: Vec<u8> = (0..roll(6)).flat_map(|_| [&names[roll(4)][..], &[roll(256) as u8]].concat()).collect();
+            let mut p = vec![roll(13) as u8];
+            for _ in 0..roll(5) {
+                match roll(5) {
+                    0 | 1 => p.extend(names[roll(4)]),
+                    2 => p.extend([(list.len() / 9) as u8].iter().chain(&list)),
+                    3 => p.extend(&sealed),
+                    _ => p.extend((0..roll(8)).map(|_| [0, 255, 1, 2, n as u8][roll(5)])),
+                }
+            }
+            hub.packet(&b, bad, p.into());
+            if n % 100 == 0 {
+                let to = |roll: &mut dyn FnMut(usize) -> usize| match roll(3) {
+                    0 => To::Device(names[roll(4)]),
+                    _ => To::You((0..roll(300)).map(|_| (names[roll(4)], roll(256) as u8)).collect()),
+                };
+                let (by, rate) = (names[roll(4)], [0, 1000, u32::MAX][roll(3)]);
+                let a =
+                    About { call: tag(&call), by, level: roll(256) as u8, key: roll(2) == 0, rate, to: to(&mut roll) };
+                let about = if roll(4) == 0 { sealed.clone() } else { pack(&a) };
+                link.fleeting(&about, &sealed, 20, Duration::from_secs(1)).await;
+                // One of a friend comes in between, as if it came straight from them.
+                let seq = n / 100;
+                let f =
+                    Frame { seq, key: seq == 0, codec: H264, size: (320, 180), data: vec![1; 50], ..Frame::default() };
+                let (sealed, to) = (good.seal(&f.write()).unwrap(), To::You(vec![]));
+                let a = About { call: tag(&call), by: names[2], level: 0, key: f.key, rate: 1000, to };
+                link.fleeting(&pack(&a), &sealed, 20, Duration::from_secs(1)).await;
+                while let Ok((from, about, r)) = to_b.streams.try_recv() {
+                    let a = unpack_open::<About>(&about).ok();
+                    let from = if a.is_some_and(|a| a.by == names[2]) { friend } else { from };
+                    hub.clone().stream(b.clone(), from, about, r);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let seen = seen.0.lock().unwrap();
+        assert_eq!(seen.get(&friend).map(Vec::len), Some(100), "{:?}", seen.get(&friend));
+        assert!(seen[&friend].is_sorted());
+        assert!(hub.coming.0.lock().unwrap().is_empty());
+        drop(hub.state());
     }
 
     /// A voice piece sent through the stream path must not take its number: the kind is checked before `fresh`, so the

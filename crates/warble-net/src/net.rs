@@ -419,6 +419,31 @@ const UNKNOWN: u32 = 2;
 const DOUBLE: u32 = 3;
 const STRANGE: u32 = 4;
 
+/// How many packets may wait for the rest of the program. Once half of them do, every link gets only `FEW` a second, which
+/// is more than ten people talking through one host need.
+const PACKETS: usize = 4096;
+const FEW: f32 = 1000.0;
+
+/// Lets so many through each second, and a tenth of that at once.
+struct Few {
+    left: f32,
+    at: Instant,
+}
+
+impl Few {
+    fn new(at: Instant) -> Self {
+        Self { left: FEW / 10.0, at }
+    }
+
+    fn takes(&mut self, now: Instant) -> bool {
+        let new = now.duration_since(self.at).as_secs_f32() * FEW;
+        (self.left, self.at) = ((self.left + new).min(FEW / 10.0), now);
+        let yes = self.left >= 1.0;
+        self.left -= if yes { 1.0 } else { 0.0 };
+        yes
+    }
+}
+
 /// Without some small messages a call falls apart, so nothing that goes on a stream comes before them.
 const FIRST: i32 = 32;
 /// The keys of a call, so that everyone in it can hear the others.
@@ -1252,7 +1277,7 @@ impl Net {
             None => make(0)?.bind().await.map_err(failed)?,
         };
         let (events, r1) = mpsc::channel(1024);
-        let (packets, r2) = mpsc::channel(4096);
+        let (packets, r2) = mpsc::channel(PACKETS);
         let (streams, r3) = mpsc::channel(256);
         let known = watch::Sender::new(vec![]);
         let shared = Shared {
@@ -2298,7 +2323,12 @@ impl Net {
             }
         };
         let packets = async {
+            let mut few = Few::new(Instant::now());
             while let Ok(b) = conn.read_datagram().await {
+                // One who sends far too much doesn't push out what the others say.
+                if me.packets.capacity() < PACKETS / 2 && !few.takes(Instant::now()) {
+                    continue;
+                }
                 // Whoever can't keep up loses some, which is better than hearing it late.
                 let _ = me.packets.try_send((device, b));
             }

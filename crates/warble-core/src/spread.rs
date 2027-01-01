@@ -47,11 +47,17 @@ const MOVED: Duration = Duration::from_secs(10);
 const KEYS: Duration = Duration::from_millis(500);
 /// Whoever can't go on this often, each time within `MOVED` of the last, has a line that takes less.
 const BREAKS: u32 = 3;
+/// How many of them each of those who watch can have made just for them in a row, and after which time one more. Whoever
+/// needs more than that waits for the next one, because all the others get a worse picture each time.
+const ASKS: (u32, Duration) = (10, Duration::from_secs(3));
 /// Whoever asks for one this soon after the last hasn't seen it yet.
 const COMING: Duration = Duration::from_millis(300);
 
 /// A picture that went out this long ago should be there by now.
 const THERE: Duration = Duration::from_secs(1);
+/// A stream that goes from one to another who have no other way to each other takes no more than this, in kbps. That is
+/// twice the best that Warble makes.
+const CARRIED: u32 = 60_000;
 /// The sound of a stream takes no more than this, in kbps.
 const SOUND: u32 = 400;
 /// How much more than it should a stream may take for a moment, in kbps.
@@ -125,9 +131,25 @@ struct Viewer {
     /// How often they couldn't go on lately although everything went out in time, and when the last time was.
     broke: (u32, Option<Instant>),
     moved: Option<Instant>,
+    /// How many pictures that stand by themselves they can still have made, and since when that is so.
+    asks: (u32, Instant),
 }
 
 impl Viewer {
+    /// Whether they may have one made now.
+    fn may_ask(&mut self, now: Instant) -> bool {
+        let (left, since) = &mut self.asks;
+        let more = (now.duration_since(*since).as_millis() / ASKS.1.as_millis()) as u32;
+        if *left + more >= ASKS.0 {
+            (*left, *since) = (ASKS.0, now);
+        } else {
+            (*left, *since) = (*left + more, *since + ASKS.1 * more);
+        }
+        let yes = *left > 0;
+        *left -= u32::from(yes);
+        yes
+    }
+
     fn soon(&self) -> u8 {
         self.next.unwrap_or(self.gets)
     }
@@ -272,6 +294,7 @@ impl Spread {
                 trouble: None,
                 broke: (0, None),
                 moved: None,
+                asks: (ASKS.0, now),
             });
             v.seat = *s;
             v.seat.want.level = s.want.level.min(last);
@@ -577,7 +600,8 @@ impl Spread {
             return;
         }
         let again = !v.lost && !behind;
-        (v.lost, *key) = (true, true);
+        v.lost = true;
+        *key = *key || v.may_ask(now);
         if !again {
             return;
         }
@@ -610,7 +634,11 @@ impl Spread {
         {
             self.arrange(false);
         }
-        self.miss(&d);
+        if let Some(v) = self.all.get_mut(&d) {
+            v.lost = true;
+            let key = &mut self.keys[usize::from(v.gets)].0;
+            *key = *key || v.may_ask(now);
+        }
     }
 
     /// The line of someone who watches takes less than what they get, so they get a smaller size and pass nothing on:
@@ -949,6 +977,8 @@ pub struct Passing {
     /// What really went out, for pictures and for sound.
     pictures: HashMap<(Tag, Hash), Count>,
     sounds: HashMap<(Tag, Hash), Count>,
+    /// What goes from one to another who have no other way to each other.
+    carried: HashMap<(Tag, Hash), Count>,
     count: u64,
     told: HashMap<(Tag, Tag), Instant>,
     /// How much longer than ever packets take right now, on average, and when that was looked at.
@@ -967,6 +997,7 @@ impl Passing {
             all: HashMap::new(),
             pictures: HashMap::new(),
             sounds: HashMap::new(),
+            carried: HashMap::new(),
             count: 0,
             told: HashMap::new(),
             delay: None,
@@ -979,10 +1010,10 @@ impl Passing {
     /// How much the streams take that are passed on, in kbps.
     pub fn load(&mut self, now: Instant) -> u32 {
         self.all.retain(|_, (_, last, _)| now.duration_since(*last) < Duration::from_secs(1));
-        for all in [&mut self.pictures, &mut self.sounds] {
+        for all in [&mut self.pictures, &mut self.sounds, &mut self.carried] {
             all.retain(|_, c| now.duration_since(c.since) < Count::TIME * 2);
         }
-        let sounds = self.sounds.values().map(|c| c.last).fold(0, u32::saturating_add);
+        let sounds = self.sounds.values().chain(self.carried.values()).map(|c| c.last).fold(0, u32::saturating_add);
         self.all.values().map(|x| x.0).fold(sounds, u32::saturating_add)
     }
 
@@ -993,6 +1024,14 @@ impl Passing {
             return false;
         }
         self.sounds.entry(what).or_insert_with(|| Count::new(now)).add(bytes, now) <= SOUND
+    }
+
+    /// Whether a picture that is this long goes from one to another who have no other way to each other.
+    pub fn carries(&mut self, what: (Tag, Hash), bytes: usize, most: Option<u32>, now: Instant) -> bool {
+        let others = self.load(now).saturating_sub(self.carried.get(&what).map_or(0, |c| c.last));
+        let real = self.carried.entry(what).or_insert_with(|| Count::new(now)).add(bytes, now);
+        // The first ones are large, and what comes in the next moments shows how much it is.
+        real <= CARRIED && most.is_none_or(|m| others.saturating_add(real) <= m.saturating_add(FIRST.min(m)))
     }
 
     /// Whether someone gets a picture from here that is this long, of a stream that takes `rate` as whoever shares it says,

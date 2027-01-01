@@ -92,6 +92,33 @@ async fn two_devices_talk() {
     a.next("end", |e| matches!(e, Event::Down(_, true)).then_some(())).await;
 }
 
+/// Packets wait in one queue, whoever sent them. One who sends without end doesn't keep the others from being heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_leaves_room_for_others() {
+    let (mut me, mut bad, mut good) = (dev().await, dev().await, dev().await);
+    me.net.set_peers(vec![bad.peer.clone(), good.peer.clone()]);
+    for d in [&mut bad, &mut good] {
+        d.net.set_peers(vec![me.peer.clone()]);
+        d.net.hint(&me.peer.device, me.here());
+        me.next("link", up).await;
+    }
+    let links = [bad.next("link", up).await, good.next("link", up).await];
+    // Nobody takes them out for a while.
+    for _ in 0..200 {
+        (0..50).for_each(|_| links[0].packet(Bytes::from_static(b"junk")));
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    for _ in 0..100 {
+        links[1].packet(Bytes::from_static(b"voice"));
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    let (mut junk, mut voice) = (0, 0);
+    while let Ok(Some((_, b))) = timeout(Duration::from_millis(300), me.inc.packets.recv()).await {
+        *if b == "voice" { &mut voice } else { &mut junk } += 1;
+    }
+    assert!(junk > 2000 && voice >= 95, "{junk} and {voice}");
+}
+
 /// What a router made of this device's address, only the others can tell.
 #[tokio::test(flavor = "multi_thread")]
 async fn others_say_where_they_see_this_device() {

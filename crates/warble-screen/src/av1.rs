@@ -5,14 +5,16 @@
 //!
 //! rav1d 1.1 panics about many frames that make no sense, in functions that can't unwind, which ends the whole program.
 //! Anyone in a call could send such a frame. So it works in a thread of its own, and that thread stops for good in the
-//! moment it would panic. After that, this computer says that it can't play AV1 until Warble starts again, and gets H.264.
+//! moment it would panic. After that, whoever sent the frame gets asked for H.264, and the streams of others go on. A thread
+//! that stopped keeps its memory, so after a few of them this computer says that it can't play AV1 until Warble starts again.
 
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::panic;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 
 use rav1d::include::dav1d::data::Dav1dData;
@@ -28,14 +30,16 @@ type Answer = Res<Option<Picture>>;
 
 thread_local! {
     /// Where to say that this thread has to stop, if it decodes.
-    static ANSWER: RefCell<Option<Sender<Answer>>> = const { RefCell::new(None) };
+    static ANSWER: RefCell<Option<(Sender<Answer>, Arc<AtomicBool>)>> = const { RefCell::new(None) };
 }
 
-/// Whether rav1d panicked since the start.
-static STOPPED: AtomicBool = AtomicBool::new(false);
+/// How often rav1d panicked since the start.
+static STOPS: AtomicU8 = AtomicU8::new(0);
+/// After this many of them there is no AV1 any more. Each one may keep a few pictures of the largest size.
+const STOPS_MOST: u8 = 3;
 
 pub fn stopped() -> bool {
-    STOPPED.load(Relaxed)
+    STOPS.load(Relaxed) >= STOPS_MOST
 }
 
 /// Makes the threads that decode stop where they would panic. Other threads panic as before.
@@ -44,8 +48,9 @@ fn guard() {
     ONCE.call_once(|| {
         let before = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            let Some(to) = ANSWER.with(|a| a.try_borrow_mut().ok()?.take()) else { return before(info) };
-            STOPPED.store(true, Relaxed);
+            let Some((to, stopped)) = ANSWER.with(|a| a.try_borrow_mut().ok()?.take()) else { return before(info) };
+            STOPS.fetch_add(1, Relaxed);
+            stopped.store(true, Relaxed);
             let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
             let _ = to.send(Err(format!("the AV1 decoder stopped at {at}")));
             loop {
@@ -61,6 +66,8 @@ pub struct Decoder {
     from: Receiver<Answer>,
     /// It isn't used any more after the first mistake.
     done: bool,
+    /// Its thread stopped for good.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Decoder {
@@ -68,8 +75,10 @@ impl Decoder {
         guard();
         let (to, frames) = sync_channel::<Vec<u8>>(1);
         let (answer, from) = channel();
+        let stopped = Arc::<AtomicBool>::default();
+        let stop = stopped.clone();
         let run = move || {
-            ANSWER.set(Some(answer.clone()));
+            ANSWER.set(Some((answer.clone(), stop)));
             let mut it = match Inside::new() {
                 Ok(i) => i,
                 Err(e) => return drop(answer.send(Err(e))),
@@ -83,7 +92,7 @@ impl Decoder {
             }
         };
         std::thread::Builder::new().name("av1".into()).spawn(run).map_err(say("av1"))?;
-        let me = Self { to, from, done: false };
+        let me = Self { to, from, done: false, stopped };
         me.answer()?;
         Ok(me)
     }
@@ -101,6 +110,10 @@ impl Decode for Decoder {
         let answer = self.answer();
         self.done = answer.is_err();
         Ok(answer?.map(|p| *to = p).is_some())
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Relaxed)
     }
 }
 
@@ -248,6 +261,28 @@ pub fn ball() -> Vec<&'static [u8]> {
     out
 }
 
+/// A frame that makes rav1d stop: the ball with some bits turned over, in the way that `junk` does it.
+#[cfg(test)]
+pub fn breaks() -> Vec<u8> {
+    let first = ball()[0];
+    let mut x = 1u32;
+    for n in 0..100_000 {
+        let mut b = first.to_vec();
+        for _ in 0..1 + n % 6 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let at = x as usize / 7 % b.len();
+            b[at] ^= 1 << (x >> 29);
+        }
+        let mut d = Decoder::new().unwrap();
+        let _ = d.decode(&b, &mut Picture::default());
+        if d.is_stopped() {
+            STOPS.fetch_sub(1, Relaxed);
+            return b;
+        }
+    }
+    panic!("nothing makes it stop any more")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,8 +321,9 @@ mod tests {
                 }
                 b.truncate(b.len() - n % 5 * b.len() / 8);
                 errors += u32::from(d.decode(&b, &mut Picture::default()).is_err());
-                if STOPPED.swap(false, Relaxed) {
+                if STOPS.swap(0, Relaxed) > 0 {
                     stops += 1;
+                    assert!(d.is_stopped());
                     assert!(d.decode(all[0], &mut Picture::default()).is_err(), "it stays stopped");
                     break;
                 }

@@ -140,11 +140,13 @@ impl Node {
         self.beat_due = Some(Instant::now());
     }
 
-    pub fn on_beat(&mut self, room: &Hash, from: Hash, b: Beat, signed: bool) -> Res {
+    pub fn on_beat(&mut self, room: &Hash, from: Hash, mut b: Beat, signed: bool) -> Res {
+        b.voice.iter_mut().for_each(InVoice::tidy);
         // Beats may take different ways, and one that was overtaken says what is no longer so. How long that can take has
         // a limit, because their clock may have been set back. A signature counts in any case, because the time in a beat
         // without one can be made up by any member.
-        let late = |(o, t): &(Beat, Instant)| (1..10_000).contains(&(o.time - b.time)) && t.elapsed() < AROUND;
+        let late =
+            |(o, t): &(Beat, Instant)| (1..10_000).contains(&o.time.saturating_sub(b.time)) && t.elapsed() < AROUND;
         if !signed && self.places.get(room).and_then(|p| p.beats.get(&from)).is_some_and(late) {
             return Ok(());
         }
@@ -158,7 +160,7 @@ impl Node {
         h.open = b.open;
         h.score = b.score;
         h.version = b.version;
-        h.clock = Some(b.time - now);
+        h.clock = Some(b.time.saturating_sub(now));
         if !b.relays.is_empty() {
             self.net.hint(&from, Here { direct: vec![], relays: b.relays.clone() });
         }

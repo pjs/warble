@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use warble_core::media::{Frame, Hub, Kind as Sort, Sink};
 use warble_crypto::Hash;
 use warble_media::Speaker;
-use warble_screen::code::{PLAYS, Plays};
+use warble_screen::code::{PLAYS, PLAYS_AV1, Plays};
 use warble_screen::{Asked, Look, Packet, Player, Shown};
 use warble_ui::el::{self, Video};
 use warble_ui::window::Waker;
@@ -28,6 +28,8 @@ pub struct Phone {
     voice: Arc<Voice>,
     wake: Waker<Wake>,
     players: Mutex<HashMap<Hash, Player>>,
+    /// Whose AV1 has stopped a decoder. They only get asked for H.264 until Warble starts again.
+    refused: Mutex<HashSet<Hash>>,
     /// How loud the streams of people are.
     loud: Mutex<HashMap<Hash, f32>>,
     /// The people who are elsewhere in the same room, and how loud they are.
@@ -52,6 +54,7 @@ impl Phone {
             voice,
             wake,
             players: Mutex::default(),
+            refused: Mutex::default(),
             loud: Mutex::default(),
             beside: Mutex::default(),
             under: AtomicU32::new(0),
@@ -73,6 +76,9 @@ impl Phone {
         let new =
             move || if first.swap(false, Relaxed) { wake.wake(Wake::Do(Box::new(|_, _| ()))) } else { wake.paint() };
         let p = Player::with(new).map_err(|e| log::warn!("a stream can't be shown: {e}")).ok()?;
+        if lock(&self.refused).contains(who) {
+            p.refuse();
+        }
         let look = p.look();
         l.insert(*who, p);
         Some(Arc::new(Screen(look)))
@@ -80,11 +86,14 @@ impl Phone {
 
     /// The formats this computer can play apart from H.264. It learns while it plays which ones are too much for it.
     pub fn plays(&self, who: &Hash) -> Plays {
-        lock(&self.players).get(who).map_or(PLAYS, Player::plays)
+        let refused = || if lock(&self.refused).contains(who) { PLAYS & !PLAYS_AV1 } else { PLAYS };
+        lock(&self.players).get(who).map_or_else(refused, Player::plays)
     }
 
     pub fn unwatch(&self, who: &Hash) {
-        lock(&self.players).remove(who);
+        if lock(&self.players).remove(who).is_some_and(|p| p.refuses()) {
+            lock(&self.refused).insert(*who);
+        }
     }
 
     pub fn set_loud(&self, who: &Hash, percent: u32) {
