@@ -647,9 +647,9 @@ impl Keeper {
 
     fn play(&self, d: &cpal::Device) -> Result<Speakers, cpal::Error> {
         let (s, heard) = (self.s.clone(), self.heard.clone());
-        let mix = move |bit: &mut [f32]| {
+        let mix = move |turn, bit: &mut [f32]| {
             let line = s.line();
-            s.mixer.mix(line.as_deref(), bit, |_, _, _| {});
+            s.mixer.mix(line.as_deref(), turn, bit, |_, _, _| {});
             if let Some(h) = heard.lock().expect("nobody panics here").as_mut() {
                 for c in bit.chunks_exact(2) {
                     let _ = h.push((c[0] + c[1]) * 0.5);
@@ -901,7 +901,7 @@ mod tests {
             }
             ear.hear(&mut c.to_vec());
             let mut out = [0.0; UNIT * 2];
-            wire.0.mix(None, &mut out, |_, _, _| {});
+            wire.0.mix(None, crate::jitter::Turn::whole(UNIT), &mut out, |_, _, _| {});
             heard.extend(out);
             assert_eq!(v.is_talking(), i < 60);
             std::thread::sleep(Duration::from_millis(10));
