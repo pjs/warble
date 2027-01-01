@@ -1,74 +1,125 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
-//! Keeps lines short of the point where everything on them is late.
+//! Fills lines without making everything on them late.
 //!
-//! Most lines hold on to what they can't send at once, some of them for seconds. The usual way to share a line only slows
-//! down when something is lost, so a file, or the keys of a room, would fill it up to the brim, and every voice would have
-//! to queue behind that. So this also slows down when answers take a good deal longer than they could. What waits then
-//! waits in this program, where voices go first.
+//! Most lines hold on to what they can't send at once, some of them for seconds. The usual ways to share a line fill it
+//! up to the brim, so that every voice has to queue behind a file, and the oldest of them also slows down a lot for every
+//! lost packet, of which a wireless line loses some all the time. So this goes by how much really arrives, and lets only
+//! little wait on the line: once answers take a good deal longer than they could, it sends less. What waits then waits in
+//! this program, where voices go first.
+//!
+//! When someone else keeps the line full all the same, holding back only means that they get everything. Then this shares
+//! the line in the usual way for a while, unless this device is in a call.
 
 use std::any::Any;
+use std::iter::once;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::RttEstimator;
-use noq::congestion::{Controller, ControllerFactory, ControllerMetrics, CubicConfig};
+use noq::congestion::{Bbr3Config, Controller, ControllerFactory, ControllerMetrics, CubicConfig};
 
-/// How long something may wait on the line.
-const QUEUE: Duration = Duration::from_millis(120);
-/// This many bytes may always be on their way, which is enough for a voice.
+/// This much may always be on its way, or nobody would notice when a line gets better.
 const LEAST: u64 = 4 * 1200;
-/// How long the shortest time that an answer took counts. The way to the other side may have changed since.
-const FRESH: Duration = Duration::from_secs(60);
-/// When it is someone else who fills the line, slowing down doesn't help. Then it isn't tried again for this long.
-const VAIN: Duration = Duration::from_secs(10);
+/// A few packets.
+const FEW: u64 = 3 * 1200;
+/// This much may always go out, in bytes each second. It is enough for a voice, which holding back wouldn't bring any sooner.
+const VOICE: u64 = 12_000;
+/// How long something may wait on the line.
+const QUEUE: Duration = Duration::from_millis(25);
+/// How much longer it may be on a line where packets take now longer and now shorter by themselves.
+const QUEUE_MORE: Duration = Duration::from_millis(60);
+/// How long the shortest time that an answer took counts, at least. Ways change, and then a short one is no measure.
+const FRESH: Duration = Duration::from_secs(10);
+/// After this long without more to send than the line takes, nobody knows any more how much it takes.
+const REST: Duration = Duration::from_secs(1);
+/// How long the line is shared in the usual way until holding back is tried again.
+const SHARED: Duration = Duration::from_secs(20);
+/// A line that takes less than this, in bytes each second, needs a good while to get rid of a queue of this device's own.
+const SLOW: u64 = 50_000;
+/// So many looks in a row have to show a long queue before it must be someone else's.
+const ROUNDS: u32 = 3;
+/// A line that loses a smaller part than this isn't full, only bad.
+const LOST: f32 = 0.03;
 
-/// Makes a [`Line`] for every way to another device.
+/// Makes one for each way to another device. It holds whether this device is in a call.
 #[derive(Debug, Default)]
-pub struct Short;
+pub struct Short(pub Arc<AtomicBool>);
 
 impl ControllerFactory for Short {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
-        let usual = Arc::new(CubicConfig::default()).build(now, mtu);
-        Box::new(Line {
-            usual,
-            most: None,
-            cut: now,
-            round: now,
-            least: None,
-            short: [None; 2],
-            turn: now,
-            tried: None,
-            rest: now,
-        })
+        let usual = Arc::new(Bbr3Config::default()).build(now, mtu);
+        Box::new(Line::new(usual, self.0.clone(), now, mtu))
     }
 }
 
 #[derive(Debug)]
 struct Line {
-    /// What shares the line in the usual way.
+    /// Works out how much the line takes.
     usual: Box<dyn Controller>,
-    /// How many bytes may be on their way at most, when that is less than usual.
+    /// No more than this may be on its way, so that little waits.
     most: Option<u64>,
-    /// When that went down the last time. Only what was sent since then tells what it did.
+    /// Shares the line with someone else who keeps it full, until then.
+    shared: Option<(Box<dyn Controller>, Instant)>,
+    in_call: Arc<AtomicBool>,
+    mtu: u16,
+    /// What was sent before this says nothing about what is on its way now.
     cut: Instant,
-    /// The shortest time that an answer took in this round, which began then.
-    round: Instant,
+    /// When it last looked at how long answers take, and the shortest one since.
+    looked: Instant,
     least: Option<Duration>,
-    /// The shortest time that an answer took at all, in this stretch of time and in the one before.
+    /// The shortest time that an answer took lately, and before that.
     short: [Option<Duration>; 2],
     turn: Instant,
-    /// How many bytes were on their way, and how long something waited, when it began to go down.
-    tried: Option<(u64, Duration)>,
-    /// It doesn't go down before this.
-    rest: Instant,
+    /// How much longer answers took at the last look than they could, and how much that changes from look to look.
+    waits: Duration,
+    shakes: Duration,
+    /// The most that the line took since answers began to take too long, in bytes each second, and how many looks ago that
+    /// was.
+    held: (u64, u32),
+    /// Since when holding back hasn't made answers any faster, and how long they took then.
+    vain: (Instant, Duration),
+    /// The rate when it last took a long queue on a slow line for someone else's.
+    gave: u64,
+    /// When there was last more to send than the line took.
+    busy: Instant,
+    /// How many packets were sent and lost lately.
+    sent: f32,
+    lost: f32,
 }
 
 impl Line {
-    /// Something that was sent then has been answered now.
-    fn answered(&mut self, now: Instant, sent: Instant, all_used: bool) {
+    fn new(usual: Box<dyn Controller>, in_call: Arc<AtomicBool>, now: Instant, mtu: u16) -> Self {
+        Self {
+            usual,
+            most: None,
+            shared: None,
+            in_call,
+            mtu,
+            cut: now,
+            looked: now,
+            least: None,
+            short: [None; 2],
+            turn: now,
+            waits: Duration::ZERO,
+            shakes: Duration::ZERO,
+            held: (0, 0),
+            vain: (now, Duration::ZERO),
+            gave: 0,
+            busy: now,
+            sent: 0.0,
+            lost: 0.0,
+        }
+    }
+
+    /// An answer came to something that was sent back then, while there was more to send than may be on its way, or not.
+    fn answered(&mut self, now: Instant, sent: Instant, full: bool) {
         let took = now.saturating_duration_since(sent);
+        if full {
+            self.busy = now;
+        }
         if now.saturating_duration_since(self.turn) > FRESH {
             (self.short, self.turn) = ([None, self.short[0]], now);
         }
@@ -78,89 +129,197 @@ impl Line {
         }
         let least = self.least.map_or(took, |l| l.min(took));
         self.least = Some(least);
-        if now.saturating_duration_since(self.round) < took {
-            return;
+        if now.saturating_duration_since(self.looked) >= took / 4 {
+            (self.looked, self.least) = (now, None);
+            self.look(now, least, full);
         }
-        (self.round, self.least) = (now, None);
+    }
+
+    /// Works out how much may be on its way, a few times in each round trip. `least` is the shortest time that an answer
+    /// took since the last look.
+    fn look(&mut self, now: Instant, least: Duration, full: bool) {
+        // Half of it is forgotten after four looks.
+        (self.sent, self.lost) = (self.sent * 0.84, self.lost * 0.84);
+        if now.saturating_duration_since(self.busy) > REST && !self.begins() {
+            self.begin_again(now);
+        }
         let best = self.short.iter().flatten().min().copied().unwrap_or(least);
         let waits = least.saturating_sub(best);
-        if waits <= QUEUE {
-            self.tried = None;
-            if all_used {
-                self.most = self.most.map(|m| m + m / 8 + 1200).filter(|m| *m < self.usual.window());
+        let rate = self.rate();
+        // Where packets take now longer and now shorter by themselves, that is no queue. What changes because more or less
+        // is on its way now doesn't count.
+        let own = rate.map_or(waits, |r| time(self.window(), r).saturating_sub(best));
+        let shakes = waits.abs_diff(self.waits).min(waits.abs_diff(own));
+        (self.shakes, self.waits) = (self.shakes * 15 / 16 + shakes / 16, waits);
+        let queue = QUEUE + (self.shakes * 4).min(QUEUE_MORE);
+        if self.shared.as_ref().is_some_and(|(_, until)| now < *until) && !self.in_call() {
+            return;
+        }
+        self.shared = None;
+        if waits <= queue {
+            self.held = (0, 0);
+            let keeps = self.most.is_some() && full && !self.begins();
+            self.most = rate.filter(|_| keeps).map(|r| fills(r, best + queue).max(floor(least)));
+            return;
+        }
+        let Some(rate) = rate else { return };
+        let (at_first, looks) = (self.held.0.max(rate), self.held.1);
+        self.held = (at_first, looks + 1);
+        if looks == 0 || least < self.vain.1 * 9 / 10 {
+            self.vain = (now, least);
+        }
+        if let Some(had) = self.most.filter(|_| looks >= ROUNDS && full) {
+            // What this has on its way itself doesn't take that long, so the rest of the queue isn't its own.
+            let (own, slow) = (time(had, at_first).max(best), at_first <= SLOW);
+            if !slow && least > own * 2 + queue && !self.in_call() {
+                self.share(now, (amount(at_first, least) / 2).max(had));
+                return;
             }
-            return;
+            // On a slow line that only shows after a while. If this got no more of it the last time, then that is all the
+            // line takes, and the queue is its own.
+            let vain = now.saturating_duration_since(self.vain.0) > REST + least * 4 && rate > self.gave * 3 / 2;
+            if slow && vain || !slow && least > own + queue {
+                if slow {
+                    self.gave = rate;
+                }
+                // The way got longer, or someone else will always be in front.
+                (self.short, self.turn, self.held) = ([Some(least), None], now, (0, 0));
+                self.hold(now, fills(rate, least + queue / 2).max(floor(least)));
+                return;
+            }
         }
-        if now < self.rest {
-            return;
-        }
-        let had = self.window();
-        let (at_first, waited) = *self.tried.get_or_insert((had, waits));
-        if had <= at_first / 4 && waits > waited * 2 / 3 {
-            (self.most, self.tried, self.rest) = (None, None, now + VAIN);
-            return;
-        }
-        let share = (best + QUEUE / 2).as_secs_f64() / least.as_secs_f64();
-        self.most = Some(((had as f64 * share.max(0.5)) as u64).max(LEAST));
-        self.cut = now;
+        self.hold(now, fills(rate, best + queue / 2).max(floor(least)));
     }
+
+    /// Lets only this much be on its way.
+    fn hold(&mut self, now: Instant, most: u64) {
+        (self.most, self.cut) = (Some(most), now);
+    }
+
+    fn share(&mut self, now: Instant, window: u64) {
+        let mut c = CubicConfig::default();
+        c.initial_window(window);
+        self.shared = Some((Arc::new(c).build(now, self.mtu), now + SHARED));
+        (self.most, self.held) = (None, (0, 0));
+    }
+
+    /// What it knew about the line came from the little that there was to send. A stream or a file that begins now would
+    /// have to get by with that for a while.
+    fn begin_again(&mut self, now: Instant) {
+        let mut c = Bbr3Config::default();
+        c.initial_window(self.window().max(10 * u64::from(self.mtu)));
+        self.usual = Arc::new(c).build(now, self.mtu);
+        (self.most, self.gave) = (None, 0);
+    }
+
+    /// How much the line takes, in bytes each second.
+    fn rate(&self) -> Option<u64> {
+        self.usual.metrics().bandwidth_estimate.map(|bits| bits / 8)
+    }
+
+    /// Whether it still tries out how much the line takes. Until then it sends much faster than what arrives.
+    fn begins(&self) -> bool {
+        self.usual.metrics().pacing_rate.zip(self.rate()).is_none_or(|(out, rate)| out > rate * 2)
+    }
+
+    fn in_call(&self) -> bool {
+        self.in_call.load(Ordering::Relaxed)
+    }
+
+    fn each(&mut self) -> impl Iterator<Item = &mut Box<dyn Controller>> {
+        self.shared.iter_mut().map(|(c, _)| c).chain(once(&mut self.usual))
+    }
+}
+
+/// The least that has to be on its way when answers take this long.
+fn floor(took: Duration) -> u64 {
+    LEAST.max(amount(VOICE, took))
+}
+
+/// How much may be on its way when little is to wait on the line. Answers come for a few packets at once. Without room for
+/// those, a slow line would seem slower and slower.
+fn fills(rate: u64, time: Duration) -> u64 {
+    amount(rate, time) + FEW
+}
+
+/// How much goes over a line in this time.
+fn amount(rate: u64, time: Duration) -> u64 {
+    (rate as f64 * time.as_secs_f64()) as u64
+}
+
+/// How long a line takes for this much. One that takes nothing takes a minute, which is as good as forever.
+fn time(bytes: u64, rate: u64) -> Duration {
+    Duration::from_secs_f64((bytes as f64 / rate.max(1) as f64).min(60.0))
 }
 
 impl Controller for Line {
     fn on_sent(&mut self, now: Instant, bytes: u64, last: u64) {
-        self.usual.on_sent(now, bytes, last);
+        self.each().for_each(|c| c.on_sent(now, bytes, last));
     }
 
     fn on_packet_sent(&mut self, now: Instant, bytes: u16, number: u64) {
-        self.usual.on_packet_sent(now, bytes, number);
+        self.sent += 1.0;
+        self.each().for_each(|c| c.on_packet_sent(now, bytes, number));
     }
 
     fn on_cwnd_limited(&mut self) {
-        self.usual.on_cwnd_limited();
+        self.each().for_each(|c| c.on_cwnd_limited());
     }
 
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, number: u64, idle: bool, rtt: &RttEstimator) {
-        self.usual.on_ack(now, sent, bytes, number, idle, rtt);
+        self.each().for_each(|c| c.on_ack(now, sent, bytes, number, idle, rtt));
         self.answered(now, sent, !idle);
     }
 
     fn on_end_acks(&mut self, now: Instant, on_their_way: u64, idle: bool, last: Option<u64>) {
-        self.usual.on_end_acks(now, on_their_way, idle, last);
+        self.each().for_each(|c| c.on_end_acks(now, on_their_way, idle, last));
     }
 
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, lasting: bool, ecn: bool, lost: u64, last: u64) {
-        self.usual.on_congestion_event(now, sent, lasting, ecn, lost, last);
+        self.each().for_each(|c| c.on_congestion_event(now, sent, lasting, ecn, lost, last));
     }
 
-    fn on_packet_lost(&mut self, lost: u16, number: u64, now: Instant) {
-        self.usual.on_packet_lost(lost, number, now);
+    fn on_packet_lost(&mut self, bytes: u16, number: u64, now: Instant) {
+        self.lost += 1.0;
+        // A few get lost on many lines, full or not.
+        if self.lost >= 3.0 && self.lost > self.sent * LOST {
+            self.usual.on_packet_lost(bytes, number, now);
+        }
     }
 
     fn on_spurious_congestion_event(&mut self) {
-        self.usual.on_spurious_congestion_event();
+        self.each().for_each(|c| c.on_spurious_congestion_event());
     }
 
     fn on_mtu_update(&mut self, mtu: u16) {
-        self.usual.on_mtu_update(mtu);
+        self.mtu = mtu;
+        self.each().for_each(|c| c.on_mtu_update(mtu));
     }
 
     fn on_ack_frequency_update(&mut self, every: u64, most: Duration) {
-        self.usual.on_ack_frequency_update(every, most);
+        self.each().for_each(|c| c.on_ack_frequency_update(every, most));
     }
 
     fn window(&self) -> u64 {
+        if let Some((c, _)) = &self.shared {
+            return c.window();
+        }
         let usual = self.usual.window();
         self.most.map_or(usual, |m| m.min(usual))
     }
 
     fn metrics(&self) -> ControllerMetrics {
+        if let Some((c, _)) = &self.shared {
+            return c.metrics();
+        }
         let mut m = self.usual.metrics();
         m.congestion_window = self.window();
         m
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(Self { usual: self.usual.clone_box(), ..*self })
+        let shared = self.shared.as_ref().map(|(c, until)| (c.clone_box(), *until));
+        Box::new(Self { usual: self.usual.clone_box(), shared, in_call: self.in_call.clone(), ..*self })
     }
 
     fn initial_window(&self) -> u64 {
@@ -169,5 +328,174 @@ impl Controller for Line {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Says what the line takes, as the test wants it.
+    #[derive(Clone, Debug)]
+    struct Told(u64, Arc<AtomicBool>);
+
+    impl Controller for Told {
+        fn on_packet_lost(&mut self, _: u16, _: u64, _: Instant) {
+            self.1.store(true, Ordering::Relaxed);
+        }
+        fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: bool, _: u64, _: u64) {}
+        fn on_mtu_update(&mut self, _: u16) {}
+        fn window(&self) -> u64 {
+            1 << 30
+        }
+        fn metrics(&self) -> ControllerMetrics {
+            let mut m = ControllerMetrics::default();
+            (m.congestion_window, m.pacing_rate, m.bandwidth_estimate) = (1 << 30, Some(self.0), Some(self.0 * 8));
+            m
+        }
+        fn clone_box(&self) -> Box<dyn Controller> {
+            Box::new(self.clone())
+        }
+        fn initial_window(&self) -> u64 {
+            1 << 30
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+    }
+
+    /// A line that takes `rate` bytes each second, and answers after `way` and whatever waits on it.
+    struct Pretend {
+        line: Line,
+        now: Instant,
+        rate: u64,
+        way: Duration,
+        /// What someone else keeps waiting on it, as time.
+        others: Duration,
+    }
+
+    impl Pretend {
+        fn new(rate: u64, way: u64, in_call: bool) -> Self {
+            let now = Instant::now();
+            let usual = Box::new(Told(rate, Arc::default()));
+            let line = Line::new(usual, Arc::new(in_call.into()), now, 1200);
+            Self { line, now, rate, way: Duration::from_millis(way), others: Duration::ZERO }
+        }
+
+        /// How long an answer takes while as much as allowed is on its way, but never more than the line holds.
+        fn takes(&self) -> Duration {
+            let own = Duration::from_secs_f64(self.line.window() as f64 / self.rate as f64);
+            own.max(self.way).min(self.way + Duration::from_millis(300)) + self.others
+        }
+
+        /// Goes on for a while, and says how long the last answer took.
+        fn go(&mut self, secs: u64) -> Duration {
+            let end = self.now + Duration::from_secs(secs);
+            while self.now < end {
+                let (sent, took) = (self.now, self.takes());
+                self.now += took;
+                for _ in 0..4 {
+                    self.line.answered(self.now, sent, true);
+                }
+            }
+            self.takes()
+        }
+    }
+
+    #[test]
+    fn little_waits_on_a_full_line() {
+        for (rate, way) in [(1_250_000, 20), (5_000_000, 40), (12_500_000, 120)] {
+            let mut p = Pretend::new(rate, way, true);
+            p.line.answered(p.now + p.way, p.now, true);
+            let waits = p.go(9).saturating_sub(p.way);
+            assert!(waits <= QUEUE + Duration::from_millis(5), "{waits:?} at {rate}");
+            // It never leaves the line empty either.
+            assert!(p.line.window() >= amount(rate, p.way), "{} at {rate}", p.line.window());
+        }
+    }
+
+    #[test]
+    fn someone_else_on_the_line_gets_no_more_than_a_share() {
+        let begin = |in_call| {
+            let mut p = Pretend::new(5_000_000, 20, in_call);
+            p.line.answered(p.now + p.way, p.now, true);
+            p.go(2);
+            p.others = Duration::from_millis(200);
+            p.go(4);
+            p
+        };
+        assert!(begin(false).line.shared.is_some(), "it holds back for nothing");
+        let mut p = begin(true);
+        assert!(p.line.shared.is_none(), "a voice would be late");
+        // It takes the longer way for what it is, and doesn't go down to nothing.
+        assert!(p.line.window() > amount(p.rate, p.way), "{}", p.line.window());
+        // A call that begins later ends the sharing.
+        p = begin(false);
+        p.line.in_call.store(true, Ordering::Relaxed);
+        p.go(1);
+        assert!(p.line.shared.is_none());
+    }
+
+    #[test]
+    fn a_slow_line_gets_rid_of_its_own_queue_first() {
+        let begin = || {
+            let mut p = Pretend::new(SLOW / 2, 20, true);
+            p.line.answered(p.now + p.way, p.now, true);
+            p
+        };
+        let mut p = begin();
+        p.others = Duration::from_secs(1);
+        p.go(4);
+        assert!(p.line.window() < 4 * LEAST, "{}", p.line.window());
+        p.others = Duration::ZERO;
+        p.go(60);
+        assert!(p.line.window() < 3 * LEAST, "it grows and grows: {}", p.line.window());
+        // This queue doesn't get any shorter, whatever this device does.
+        let mut p = begin();
+        p.others = Duration::from_millis(300);
+        p.go(9);
+        assert!(p.line.window() > 2 * LEAST, "{}", p.line.window());
+    }
+
+    #[test]
+    fn a_few_lost_packets_are_no_full_line() {
+        let told = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        let mut line = Line::new(Box::new(Told(1_000_000, told.clone())), Arc::default(), now, 1200);
+        let mut number = 0;
+        let mut lose = |one_in: u64, line: &mut Line| {
+            for _ in 0..2000 {
+                number += 1;
+                line.on_packet_sent(now, 1200, number);
+                if number.is_multiple_of(one_in) {
+                    line.on_packet_lost(1200, number, now);
+                }
+            }
+        };
+        lose(100, &mut line);
+        assert!(!told.load(Ordering::Relaxed));
+        lose(10, &mut line);
+        assert!(told.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_line_that_rested_is_tried_again() {
+        let now = Instant::now();
+        let mut line = Line::new(Box::new(Told(10_000, Arc::default())), Arc::default(), now, 1200);
+        let way = Duration::from_millis(20);
+        let begun = |l: &Line| l.rate() != Some(10_000);
+        // Voices alone never fill it.
+        let mut at = now;
+        for _ in 0..40 {
+            line.answered(at + way, at, false);
+            at += way;
+        }
+        assert!(!begun(&line), "not yet");
+        for _ in 0..40 {
+            line.answered(at + way, at, false);
+            at += way;
+        }
+        assert!(begun(&line));
+        assert!(line.window() >= 12_000);
     }
 }

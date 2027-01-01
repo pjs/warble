@@ -363,7 +363,7 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
     let mut b = Endpoint::builder(presets::Empty)
         .crypto_provider(crate::provider())
         .secret_key(SecretKey::from_bytes(&key))
-        .transport_config(crate::net::transport())
+        .transport_config(crate::net::transport(Default::default()))
         .ca_tls_config(pins.trust());
     let at = match to {
         To::Relay(r) => {

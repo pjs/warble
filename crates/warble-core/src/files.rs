@@ -25,6 +25,7 @@ use crate::api::{Attach, Event, FileUse, Have, Put};
 use crate::hidden;
 use crate::media::Hub;
 use crate::node::{Node, clock};
+use crate::spare::Ahead;
 use crate::{Fail, Res};
 
 /// Files up to this size load by themselves.
@@ -36,6 +37,11 @@ pub const DAILY: u64 = 1 << 30;
 /// This much of the disk is left alone.
 const SPARE: u64 = 200 * 1024 * 1024;
 const AT_ONCE: usize = 4;
+/// So many files up to `TINY` come at once, because each of them waits longer for its first byte than for all the others.
+const TINY_AT_ONCE: usize = 16;
+const TINY: u64 = 1024 * 1024;
+/// How long nobody is asked again for a file that they don't have.
+const AGAIN: Duration = Duration::from_secs(60);
 /// Files go last of everything.
 const PRIORITY: i32 = -10;
 
@@ -60,6 +66,7 @@ struct Want {
 struct Coming {
     from: Hash,
     got: u64,
+    tiny: bool,
     task: tokio::task::AbortHandle,
 }
 
@@ -68,8 +75,8 @@ pub struct Files {
     pub waiting: HashSet<Hash>,
     wants: HashMap<FileId, Want>,
     coming: HashMap<FileId, Coming>,
-    /// Who said that they don't have a file, and when.
-    without: HashMap<(FileId, Hash), Instant>,
+    /// Who isn't asked for a file until then, because they don't have it or it didn't come, and how often that was so.
+    without: HashMap<(FileId, Hash), (Instant, u32)>,
     saves: HashMap<FileId, Vec<PathBuf>>,
     /// Files of this person that nobody else has yet, since when.
     unsent: HashMap<FileId, i64>,
@@ -574,7 +581,7 @@ impl Node {
     /// Devices in a room that may have a file and haven't said that they don't.
     fn holders(&self, id: &FileId, room: &Hash) -> Vec<Hash> {
         let mut all = self.linked_in(room);
-        all.retain(|d| self.files.without.get(&(*id, *d)).is_none_or(|t| t.elapsed() > Duration::from_secs(60)));
+        all.retain(|d| self.files.without.get(&(*id, *d)).is_none_or(|(until, _)| *until <= Instant::now()));
         all
     }
 
@@ -587,10 +594,15 @@ impl Node {
         wants.sort_by_key(|(_, w)| !w.asked);
         for (id, w) in wants {
             // They go on by themselves once things can be saved again.
-            if self.cant_save.is_some() || self.files.coming.len() >= AT_ONCE {
+            if self.cant_save.is_some() || self.files.coming.len() >= TINY_AT_ONCE {
                 return;
             }
             if self.files.coming.contains_key(&id) {
+                continue;
+            }
+            let Ok(Some(s)) = self.store.file(&id) else { continue };
+            let tiny = s.file.size <= TINY;
+            if !tiny && self.files.coming.values().filter(|c| !c.tiny).count() >= AT_ONCE {
                 continue;
             }
             let from = self.holders(&id, &w.room);
@@ -601,12 +613,11 @@ impl Node {
                 (!sender, l.as_ref().is_some_and(warble_net::Link::is_relayed), l.map(|l| l.rtt()))
             });
             let Some(d) = best else { continue };
-            let big = self.store.file(&id).ok().flatten().is_none_or(|s| s.file.size > SMALL);
+            let big = s.file.size > SMALL;
             let Some(l) = self.net.link(&d) else { continue };
             if big && l.is_relayed() && !self.may_carry(&d) {
                 continue;
             }
-            let Ok(Some(s)) = self.store.file(&id) else { continue };
             let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
             let task = tokio::spawn(async move {
                 let (j, by) = (jobs.clone(), tokio::task::id());
@@ -625,7 +636,7 @@ impl Node {
                     }
                 });
             });
-            self.files.coming.insert(id, Coming { from: d, got: 0, task: task.abort_handle() });
+            self.files.coming.insert(id, Coming { from: d, got: 0, tiny, task: task.abort_handle() });
             self.show_file(&id);
         }
     }
@@ -669,7 +680,7 @@ impl Node {
                 self.file_for_program(id);
             }
             Ok(Came::NotThere) => {
-                self.files.without.insert((*id, *d), Instant::now());
+                self.files.without.insert((*id, *d), (Instant::now() + AGAIN, 0));
                 self.show_file(id);
             }
             Ok(Came::NotSaved(e)) => {
@@ -679,7 +690,10 @@ impl Node {
             }
             Err(e) => {
                 tracing::debug!("a file didn't come: {e}");
-                self.files.without.insert((*id, *d), Instant::now());
+                // Most of the time that was only a moment, as when they start Warble again.
+                let (until, tries) = self.files.without.entry((*id, *d)).or_insert((Instant::now(), 0));
+                *until = Instant::now() + Duration::from_secs(1 << *tries).min(AGAIN);
+                *tries = (*tries + 1).min(6);
                 self.show_file(id);
             }
         }
@@ -740,16 +754,17 @@ impl Node {
                 send.write_all(&[1]).await.map_err(io::Error::other)?;
                 f.seek(SeekFrom::Start(from)).await?;
                 let mut b = vec![0; 64 * 1024];
+                let mut ahead = link.clone().map(Ahead::new);
                 loop {
                     let n = f.read(&mut b).await?;
                     if n == 0 {
                         break;
                     }
-                    // A file waits as soon as it would hold up someone's voice.
-                    while hub.is_busy() && net.links().iter().any(|l| l.delay() > Duration::from_millis(40)) {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    if let Some(a) = &mut ahead {
+                        a.room(n).await;
                     }
                     for piece in b[..n].chunks(4096) {
+                        hub.beside_streams(&net, piece.len()).await;
                         if let Some(l) = &link {
                             l.pace(piece.len()).await;
                         }
@@ -970,9 +985,14 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
     let mut got = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
     // Whole pieces only, so that what is there makes sense.
     got = (got.min(size) / SEALED_PIECE as u64) * SEALED_PIECE as u64;
+    // All of it came before, but Warble was closed before it was looked at.
     if got == size {
+        if check(&part, &place(dir, &f.id), f.id).await? {
+            return Ok(Came::All);
+        }
         got = 0;
     }
+    let begun = got;
     let mut r = l.ask(&pack(&Wanted::File { id: f.id, from: got }), PRIORITY).await?;
     let mut there = [0];
     let slow = || Fail::from("nothing came for too long");
@@ -1014,18 +1034,26 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
     if got < size {
         return Err("the other side stopped halfway".into());
     }
-    let (to, id) = (place(dir, &f.id), f.id);
+    if check(&part, &place(dir, &f.id), f.id).await? {
+        return Ok(Came::All);
+    }
+    // What was there before may have been broken. Otherwise they have something else under this name.
+    if begun > 0 { Err("the file is not what it should be".into()) } else { Ok(Came::NotThere) }
+}
+
+/// Gives a file that came its name if it is what it should be, and deletes it otherwise.
+async fn check(part: &Path, to: &Path, id: FileId) -> Res<bool> {
+    let (part, to) = (part.to_owned(), to.to_owned());
     tokio::task::spawn_blocking(move || {
         let mut h = blake3::Hasher::new();
-        let mut from = std::fs::File::open(&part)?;
-        from.rewind()?;
-        io::copy(&mut from, &mut h)?;
-        if *h.finalize().as_bytes() != id {
-            let _ = std::fs::remove_file(&part);
-            return Err(Fail::from("the file is not what it should be"));
+        io::copy(&mut std::fs::File::open(&part)?, &mut h)?;
+        let good = *h.finalize().as_bytes() == id;
+        if good {
+            std::fs::rename(&part, &to)?;
+        } else {
+            std::fs::remove_file(&part)?;
         }
-        std::fs::rename(&part, &to)?;
-        Ok(Came::All)
+        Ok(good)
     })
     .await
     .map_err(|e| Fail::Said(e.to_string()))?
