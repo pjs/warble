@@ -198,6 +198,31 @@ fn settle_name(of: &Path) {
     }
 }
 
+/// Does the same with each of them, several at a time, and gives what came out in their order. Most of it is waiting for the
+/// disk, which takes one just as long as a few. If one fails, it doesn't begin with any others.
+fn each<T: Send, R: Send>(all: Vec<T>, does: impl Fn(T) -> Res<R> + Sync) -> Res<Vec<R>> {
+    const MOST: usize = 6;
+    let count = all.len().min(MOST);
+    let left = Mutex::new(all.into_iter().enumerate().fuse());
+    let (done, failed) = (Mutex::new(vec![]), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        for _ in 0..count {
+            s.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let next = left.lock().expect("nobody panics here").next();
+                    let Some((i, x)) = next else { break };
+                    let r = does(x);
+                    failed.fetch_or(r.is_err(), Ordering::Relaxed);
+                    done.lock().expect("nobody panics here").push((i, r));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().expect("nobody panics here");
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
 /// Encrypts something into the folder of files. What `waits` is on the disk afterwards, and the rest a moment later.
 fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind, waits: bool) -> Res<FileRef> {
     let key = new_key();
@@ -892,7 +917,7 @@ impl Node {
                 let name = a.name.clone();
                 attach(&dir, a).map_err(|e| Fail::Unread(name, e.to_string()))
             };
-            let done: Res<Vec<FileRef>> = files.into_iter().map(seal).collect();
+            let done: Res<Vec<FileRef>> = each(files, seal);
             jobs.run(move |n| {
                 let list = done.and_then(|list| {
                     list.iter().try_for_each(|f| n.own_file(f))?;
@@ -1133,6 +1158,25 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, over: &AtomicBool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_at_once_stay_in_order() {
+        let slow = |n: u64| {
+            std::thread::sleep(Duration::from_millis(50 + n % 3 * 10));
+            if n == 50 { Err("no".into()) } else { Ok(n) }
+        };
+        let start = Instant::now();
+        let out = each((0..48).collect(), slow).ok().unwrap();
+        assert!(out.into_iter().eq(0..48));
+        assert!(start.elapsed() < Duration::from_millis(48 * 50 / 2), "{:?}", start.elapsed());
+        assert!(each(vec![], slow).is_ok_and(|l| l.is_empty()));
+        let begun = std::sync::atomic::AtomicUsize::new(0);
+        let r = each((50..1000).collect(), |n| {
+            begun.fetch_add(1, Ordering::Relaxed);
+            slow(n)
+        });
+        assert!(r.is_err() && begun.into_inner() < 50, "the rest isn't even begun");
+    }
 
     #[test]
     fn names_stay_in_their_folder() {

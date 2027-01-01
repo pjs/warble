@@ -138,6 +138,15 @@ impl World {
         for o in out {
             match o {
                 Out::Event(e) => self.pcs[i].events.push(e),
+                Out::Ahead(to, m) => {
+                    let Some(j) = (0..self.pcs.len()).find(|j| self.pcs[*j].me.device == to) else { continue };
+                    if self.linked(i, j) {
+                        let takes = (warble_crypto::pack(&m).len() * 1000).checked_div(self.rate).unwrap_or(0);
+                        let at = self.now + 20 + takes as i64;
+                        let place = self.wire.partition_point(|m| m.0 <= at);
+                        self.wire.insert(place, (at, i, j, m));
+                    }
+                }
                 Out::Send(to, m) => {
                     let to: Vec<usize> = match to {
                         To::One(d) => (0..self.pcs.len()).filter(|j| self.pcs[*j].me.device == d).collect(),
@@ -2041,6 +2050,28 @@ fn whoever_talks_to_the_old_device_after_a_long_time() {
     }
 }
 
+/// Someone is removed. Over a slow line, the others hear of it long before they have everything that was ahead of it.
+#[test]
+fn a_removal_goes_ahead_of_everything_else() {
+    let mut w = World::room(&["Ana", "Ben", "Cy", "Dan"]);
+    w.run(20_000);
+    w.rate = 10_000;
+    w.with(0, |r, cx| r.renew(cx)).unwrap();
+    w.run(100);
+    w.remove(0, 3);
+    let removal = w.with(0, |r, _| r.members().heads());
+    let (from, queue) = (w.now, w.busy[0] - w.now);
+    let knows = |w: &World, i: usize| removal.iter().all(|h| w.pcs[i].room.as_ref().unwrap().members().has(h));
+    while !(1..3).all(|i| knows(&w, i)) {
+        w.run(20);
+        assert!(w.now - from < 60_000, "they never hear of it");
+    }
+    let took = w.now - from;
+    assert!(queue > 3000 && took < 2500 && took < queue / 2, "{took} ms, and {queue} ms were ahead of it");
+    w.run(60_000);
+    w.agree(&[0, 1, 2]);
+}
+
 /// Ben missed that Cy was removed, and both have no keys any more. They may begin with new ones, but once Ben hears of the
 /// removal, Cy reads nothing more.
 #[test]
@@ -2211,6 +2242,25 @@ fn a_newcomer_does_not_wait_for_a_link_that_just_came_up() {
         w.run(3000);
         assert!(w.pcs[2].room.as_ref().unwrap().is_in(), "after {ms} ms");
     }
+}
+
+/// Whoever lets someone in may greet them before they have the room, and then nothing of that gets there.
+#[test]
+fn a_newcomer_is_greeted_again_once_they_have_the_room() {
+    let mut w = World::room(&["Alice"]);
+    w.pcs.push(Pc::new("Bob"));
+    let i = w.invite(0, false);
+    w.let_in(1, 0, &i);
+    let (alice, bob) = (w.pcs[0].me.device, w.pcs[1].me.device);
+    w.with(0, |r, cx| r.link_up(cx, bob));
+    // By then she has new keys and nothing more to say.
+    w.run(8000);
+    w.with(0, |r, _| r.is_unknown_to(&bob));
+    w.links.insert((0, 1));
+    w.learn(1, 0);
+    w.with(1, |r, cx| r.link_up(cx, alice));
+    w.run(3000);
+    assert!(w.pcs[1].room.as_ref().unwrap().is_in(), "Bob waits");
 }
 
 /// Someone who was removed and still has a link can't fill the room's list, or keep the others from changing it.

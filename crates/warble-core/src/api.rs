@@ -836,6 +836,9 @@ pub enum Event {
     InCall(Option<Hash>),
     /// This person joined voice with another of their devices, so this one leaves it.
     InCallOn(Hash),
+    /// This person wanted to take a call that isn't there to take any more: it is over, or another of their devices was
+    /// first.
+    CallGone(Hash),
     Missed {
         who: Hash,
         out: bool,
