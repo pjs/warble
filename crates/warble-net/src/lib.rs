@@ -246,7 +246,7 @@ pub mod pretend {
 
     static APART: AtomicBool = AtomicBool::new(false);
 
-    /// The doors don't call anyone. If nobody gets in by coming straight to them either, only a relay is left.
+    /// The doors don't call anyone, and whoever knocks from now on has only a relay.
     pub fn set_apart(yes: bool) {
         APART.store(yes, Ordering::Relaxed);
     }
