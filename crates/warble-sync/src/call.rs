@@ -847,7 +847,7 @@ impl Call {
         let count = g.count();
         let takes = self.soon.iter().find(|s| s.count == count).map_or(0, |s| s.takes);
         self.soon.retain(|s| s.count > count);
-        let inside: Vec<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
+        let inside: Vec<Hash> = g.members().iter().map(|(_, d)| *d).collect();
         // The order is only a matter of whose turn it is, so what the group itself says about who is in it counts.
         let mut new: Vec<Hash> = order.into_iter().filter(|d| inside.contains(d)).collect();
         new.dedup();
