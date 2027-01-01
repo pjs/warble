@@ -24,6 +24,7 @@ add-a-reaction = Add a reaction
 add-an-emoji = Add an emoji
 add-emoji = Add emoji
 add-to-dictionary = Add to dictionary
+added-when = Added { $when }
 admin = Admin
 after-that-their-files-wait-until-you-click-them = After that, their files wait until you click them.
 all = All

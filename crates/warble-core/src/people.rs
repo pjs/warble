@@ -465,6 +465,7 @@ impl Node {
                 } else {
                     self.device_seen(d).unwrap_or(c.made)
                 },
+                made: c.made,
                 here: *d == self.me.device,
             }
         });

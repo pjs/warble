@@ -175,6 +175,7 @@ pub const ALL: &[&str] = &[
     "slook",
     "snotif",
     "nonotes",
+    "sametwice",
     "halffile",
     "sgeneral",
     "stale",
@@ -962,6 +963,13 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "nonotes" => {
             (a.os, a.notes_blocked) = (Os::Linux, true);
             settings(a, "notify");
+        }
+        "sametwice" => {
+            a.devices[1].name = a.devices[0].name.clone();
+            for (d, at) in a.devices.iter_mut().zip([at(41, 18, 20), at(3, 20, 5)]) {
+                d.seen += &format!(". Added {}", crate::when::moment(at, NOW));
+            }
+            settings(a, "devices");
         }
         "schats" => settings(a, "chats"),
         "sconn" => settings(a, "connection"),
