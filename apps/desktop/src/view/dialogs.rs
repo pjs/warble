@@ -1399,6 +1399,7 @@ fn ring_at(a: &App, place: &str) -> Option<El<App>> {
     let look = Look { size: 44.0, rings: true, ..Look::default() };
     Some(
         div("toast")
+            .attr("data-over", "")
             .key("ring")
             .role("alertdialog")
             .label(t!("{name} is calling", name = a.name(&u)))
@@ -1450,7 +1451,7 @@ pub fn word_entry(
         div("row in")
             .cls_if(bad, "bad")
             .css("height:32px;padding:0 4px 0 8px;gap:6px")
-            .kid(span("xs t3 num").css("width:16px").kid((i + 1).to_string()))
+            .kid(span("xs t3 num").css("width:16px;flex:none").kid((i + 1).to_string()))
             .kid(
                 input("", w.clone(), "")
                     .attr("id", if i == 0 { "first".to_owned() } else { format!("word{i}") })

@@ -328,7 +328,10 @@ fn devices(a: &App) -> El<App> {
                 .kid(div("lt").kid(div("").kid(d.name.clone())).kid(div("ld").kid(about)))
                 .kid(d.old.then(|| btn("s g", t!("Keep")).click(move |a, _| a.keep_device(&i1))))
                 .kid((!d.here).then(|| {
-                    btn("s g dt", t!("Remove")).click(move |a, c| a.ask(c, Dlg::RemoveDevice { id: i2.clone() }))
+                    let remove = t!("Remove {name}", name = d.name);
+                    btn("s g dt", t!("Remove"))
+                        .label(remove)
+                        .click(move |a, c| a.ask(c, Dlg::RemoveDevice { id: i2.clone() }))
                 })),
         )
     });
@@ -1627,13 +1630,22 @@ fn members(a: &App, id: &Id) -> El<App> {
     if !knocks.is_empty() {
         let rows = knocks.iter().map(|k| {
             let (r1, u1, r2, u2) = (id.clone(), k.who.clone(), id.clone(), k.who.clone());
+            let name = a.name_in(&k.who, id);
             div("li")
                 .key(k.who.clone())
                 .css("min-height:54px;padding:8px 0")
                 .kid(face(a, &k.who, 30.0))
-                .kid(div("lt").kid(div("").kid(a.name_in(&k.who, id))).kid(div("ld").kid(large(&asks(a, k, id)))))
-                .kid(btn("s g", t!("Don’t let in")).click(move |a, _| a.keep_out(&r1, &u1)))
-                .kid(btn("s", t!("Let in")).click(move |a, _| a.let_in(&r2, &u2)))
+                .kid(div("lt").kid(div("").kid(name.clone())).kid(div("ld").kid(large(&asks(a, k, id)))))
+                .kid(
+                    btn("s g", t!("Don’t let in"))
+                        .label(t!("Don’t let {name} in", name = name))
+                        .click(move |a, _| a.keep_out(&r1, &u1)),
+                )
+                .kid(
+                    btn("s", t!("Let in"))
+                        .label(t!("Let {name} in", name = name))
+                        .click(move |a, _| a.let_in(&r2, &u2)),
+                )
         });
         e = e
             .kid(h3("").css("margin-top:26px").kid(t!("Waiting to join")))

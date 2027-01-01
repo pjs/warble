@@ -122,6 +122,8 @@ pub struct Line {
     pub width: f32,
     pub range: Range<usize>,
     pub glyphs: Vec<Glyph>,
+    /// Whether the paragraph is read from right to left.
+    pub rtl: bool,
 }
 
 impl Line {
@@ -489,21 +491,47 @@ impl Text {
         }
     }
 
-    /// Ends the last line with three dots.
+    /// Ends the last line with three dots. What doesn't fit is what would be read last, wherever in the line that is.
     fn cut(&mut self, l: &mut Layout, runs: &[Run], width: f32) {
         let Some(line) = l.lines.last_mut() else { return };
-        let run = line.glyphs.last().map_or(0, |g| g.run);
+        let run = line.glyphs.iter().max_by_key(|g| g.range.start).map_or(0, |g| g.run);
         let Some(face) = runs.get(run as usize).map(|r| r.face.clone()) else { return };
         let dots = self.layout(&[Run { text: "…".into(), face, node: 0, space: None }], Fit::default());
         let Some(dot) = dots.lines.first().and_then(|x| x.glyphs.first()) else { return };
-        while line.glyphs.last().is_some_and(|g| g.left + g.width + dot.width > width) {
-            line.glyphs.pop();
+        // Letters that belong together, such as one and its accent, go together.
+        let mut parts: Vec<(u32, f32)> = line.glyphs.iter().map(|g| (g.range.start, g.width)).collect();
+        parts.sort_by_key(|p| std::cmp::Reverse(p.0));
+        let mut left: f32 = parts.iter().map(|p| p.1).sum();
+        let mut end = line.range.end as u32;
+        for part in parts.chunk_by(|a, b| a.0 == b.0) {
+            if left + dot.width <= width {
+                break;
+            }
+            left -= part.iter().map(|p| p.1).sum::<f32>();
+            end = part[0].0;
         }
-        let left = line.glyphs.last().map_or(0.0, |g| g.left + g.width);
-        let end = line.glyphs.last().map_or(line.range.start as u32, |g| g.range.end);
-        let run = line.glyphs.last().map_or(run, |g| g.run);
-        line.glyphs.push(Glyph { x: left + dot.x, left, run, range: end..line.range.end as u32, ..dot.clone() });
-        line.width = left + dot.width;
+        let start = line.glyphs.iter().map(|g| g.left).fold(f32::MAX, f32::min);
+        line.glyphs.retain(|g| g.range.start < end);
+        // Letters come in the order they are read. From here on, it is where they are that matters.
+        line.glyphs.sort_by(|a, b| a.left.total_cmp(&b.left));
+        let run = line.glyphs.iter().max_by_key(|g| g.range.start).map_or(run, |g| g.run);
+        let whole: f32 = line.glyphs.iter().map(|g| g.width).sum::<f32>() + dot.width;
+        // The dots are where reading ends: on the right, or on the left.
+        let dots = Glyph { run, range: end..line.range.end as u32, rtl: line.rtl, ..dot.clone() };
+        let mut at = 0.0;
+        if line.rtl {
+            // A line that was wrapped keeps its place on the right.
+            at = if start > 0.5 { (line.width.min(width) - whole).max(0.0) } else { 0.0 };
+            line.glyphs.insert(0, dots);
+        } else {
+            line.glyphs.push(dots);
+        }
+        for g in &mut line.glyphs {
+            g.x += at - g.left;
+            g.left = at;
+            at += g.width;
+        }
+        line.width = at;
         l.cut = true;
     }
 
@@ -596,6 +624,7 @@ impl Text {
                 width: right,
                 range: from..to.unwrap_or(from).min(whole.max(from)),
                 glyphs,
+                rtl: r.rtl,
             });
             top += up + down;
         }
@@ -668,6 +697,32 @@ mod tests {
         assert!(cut.cut && cut.lines.len() == 1 && cut.width <= 120.0);
         let two = t.layout(&words, Fit { width: Some(120.0), wrap: true, lines: Some(2), ..Fit::default() });
         assert!(two.cut && two.lines.len() == 2);
+    }
+
+    /// The dots are at the end of what is read, which is on the left in Arabic and Hebrew, and nothing lies under them.
+    #[test]
+    fn cuts_where_reading_ends() {
+        let mut t = Text::new(false);
+        let narrow = Fit { width: Some(90.0), ellipsis: true, ..Fit::default() };
+        for (text, left) in [
+            ("Bring soup for the winter map", false),
+            ("محمد عبد الرحمن بن خالد الأندلسي", true),
+            ("שלום לכולם וברוכים הבאים לחדר", true),
+            ("Map of שלום לכולם וברוכים הבאים", false),
+        ] {
+            let l = t.layout(&[run(text)], narrow);
+            let line = &l.lines[0];
+            assert!(l.cut && line.width <= 90.0, "{text}");
+            let dots = if left { line.glyphs.first() } else { line.glyphs.last() }.unwrap();
+            assert_eq!(dots.range.end as usize, text.len(), "{text}");
+            let start = line.glyphs.iter().map(|g| g.range.start).min();
+            assert_eq!(start, Some(0), "{text}: its start is there");
+            let first = line.glyphs.iter().rfind(|g| g.range.start == 0).unwrap();
+            assert!(!left || first.left + first.width > line.width - 0.1, "{text}: it starts on the right");
+            for pair in line.glyphs.windows(2) {
+                assert!((pair[0].left + pair[0].width - pair[1].left).abs() < 0.01, "{text}");
+            }
+        }
     }
 
     #[test]
