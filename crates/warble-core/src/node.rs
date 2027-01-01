@@ -420,6 +420,15 @@ pub fn ticks() -> i64 {
     (1 << 40) + i64::try_from(START.elapsed().as_millis()).unwrap_or(0)
 }
 
+/// Gives the memory that is free back to the system. By itself glibc only does that at the end of each of its areas, so
+/// after many people have come and gone, most of what they took would stay with Warble. It takes a few milliseconds, in
+/// which others may have to wait for memory, so it isn't done during a call.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_back() {
+    // SAFETY: It may be called at any time and from any thread, and touches nothing that is in use.
+    unsafe { libc::malloc_trim(0) };
+}
+
 pub fn clock() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -1286,6 +1295,10 @@ impl Node {
             self.doors_tick();
             self.look_at_host();
             self.store.forget(Duration::from_secs(10)).unwrap_or_else(|e| warn!("used keys stay for now: {e}"));
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if self.ticks.is_multiple_of(1200) && self.calls.room().is_none() {
+            tokio::task::spawn_blocking(give_back);
         }
         if self.ticks.is_multiple_of(1200) {
             self.store.set(CLOCK, &self.now).unwrap_or_else(|e| warn!("the time isn't noted: {e}"));
