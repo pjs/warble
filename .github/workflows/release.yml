@@ -3,7 +3,10 @@
 
 # A version that `main` has and GitHub's releases don't is checked and built. Then it waits: the `release` environment
 # asks the maintainer, who tries the finished files first. Only after that are they signed and published, without
-# building anything again.
+# building anything again. At first nobody is offered them: the version that people have updates to them on every system,
+# from where everyone will get them. If that works, the release becomes the latest, and the website names it to Warble.
+#
+# A job only runs if all that it needs went well. Where a mistake would reach people, this is also asked for by name.
 name: Release
 
 on:
@@ -100,6 +103,7 @@ jobs:
   sign:
     name: Sign
     needs: [plan, checks, build, next]
+    if: needs.checks.result == 'success' && needs.build.result == 'success' && needs.next.result == 'success'
     # This image has OpenSSL 3.5, which knows both kinds of signature.
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -190,8 +194,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   publish:
-    name: Publish
-    needs: [plan, update]
+    name: Publish, but offer it to nobody yet
+    needs: [plan, sign, update]
+    if: needs.sign.result == 'success' && needs.update.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -214,13 +219,64 @@ jobs:
       - run: |
           sed "s/{version}/$VERSION/g" .github/release.md >"$RUNNER_TEMP/notes.md"
           gh release create "v$VERSION" files/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Warble ${VERSION%.0} beta" --notes-file "$RUNNER_TEMP/notes.md" --latest
+            --title "Warble ${VERSION%.0} beta" --notes-file "$RUNNER_TEMP/notes.md" --prerelease
         env:
           GH_TOKEN: ${{ github.token }}
 
+  public:
+    name: From ${{ matrix.before }} over the web, ${{ matrix.os }}
+    needs: [plan, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        before: ${{ fromJSON(needs.plan.outputs.before) }}
+        os: [windows-2025, windows-11-arm, macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: site
+      - run: |
+          get() { gh release download "$1" --repo "$GITHUB_REPOSITORY" --dir "$2" "${@:3}"; }
+          these=(--pattern '*.AppImage' --pattern '*-setup.exe' --pattern '*.dmg')
+          get "v$VERSION" files --pattern SHA256SUMS.txt "${these[@]}"
+          if [ "$BEFORE" = "this one" ]; then
+            .github/try.sh files files site public
+          else
+            get "$BEFORE" before "${these[@]}"
+            .github/try.sh before files site public
+          fi
+        env:
+          BEFORE: ${{ matrix.before }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+
+  offer:
+    name: Make it the latest
+    needs: [plan, public]
+    if: needs.public.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - run: gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+
   second:
     name: Copy it to the second address
-    needs: [plan, publish]
+    needs: [plan, offer]
+    if: needs.offer.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -246,7 +302,8 @@ jobs:
 
   image:
     name: Publish the container
-    needs: [plan, publish]
+    needs: [plan, offer]
+    if: needs.offer.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -275,7 +332,8 @@ jobs:
 
   website:
     name: Publish the website
-    needs: publish
+    needs: offer
+    if: needs.offer.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:

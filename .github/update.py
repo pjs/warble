@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) The Warble Contributors
 
-"""Tries whether one version of Warble updates itself to another: `update.py <old download> <folder> <site>`.
+"""Tries whether one version of Warble updates itself to another: `update.py <old download> <folder> <site> [public]`.
 
 The old one is what people download: an AppImage, an installer for Windows or a disk image for macOS. The folder has the
 signed files of the new version, and the site what the website will say about updates. If the old one is of the new
-version already, this only tries whether it can be installed, starts, looks for updates and trusts its own signed list. Nothing of this is on the web yet,
-so the old version, which isn't changed in any way, reaches a web of this script's own. It takes OpenSSL, and on Linux a
-screen, or `xvfb-run`.
+version already, this only tries whether it can be installed, starts, looks for updates and trusts its own signed list.
+
+The old version isn't changed in any way, and loads the new one by itself as it does for everyone. Nothing of this is on the
+web yet, so it reaches a web of this script's own. That one cuts the download off twice. With `public`, the files are at
+GitHub already, and only the website doesn't name them yet. Then they come from there.
+
+It takes OpenSSL, and on Linux a screen, or `xvfb-run`.
 
 On Windows and macOS it installs Warble for this user and makes the whole computer trust that web, so it only runs on
 GitHub's machines there.
@@ -20,6 +24,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -28,7 +33,8 @@ import threading
 import time
 from pathlib import Path
 
-HOSTS = ["github.com", "pjs.github.io"]
+WEBSITE, FILES = "pjs.github.io", "github.com"
+HOSTS = [FILES, WEBSITE]
 MINUTES = 6
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 
@@ -61,8 +67,43 @@ def certificates(folder):
             "-days", "2", "-extfile", "web.cnf", *of)
 
 
-def web(folder, files, site, version):
-    """Starts a proxy that answers for those hosts by itself, and for no others."""
+class Package:
+    """How the package of the new version is sent: each way in which a download may have to go on comes once."""
+
+    def __init__(self):
+        # Where each request wanted to begin.
+        self.asked = []
+        self.half = threading.Event()
+        self.ended = threading.Event()
+
+    def send(self, web, file):
+        size, have = file.stat().st_size, 0
+        if wants := re.fullmatch(r"bytes=(\d+)-", web.headers.get("Range", "")):
+            have = int(wants[1])
+        self.asked.append(have)
+        turn = len(self.asked)
+        print(f"  request {turn} for {file.name}, from byte {have} of {size}", flush=True)
+        if turn == 1:
+            # It stands still, until Warble is ended in the middle of it.
+            web.send_file(file, 0, size * 3 // 10)
+            self.half.set()
+            self.ended.wait()
+            web.cut()
+        elif turn == 2:
+            # The rest was asked for, but some servers send everything again. Then the line is cut.
+            web.send_file(file, 0, size * 6 // 10)
+            web.cut()
+        else:
+            web.send_file(file, have, size)
+
+    def check(self):
+        if len(self.asked) < 3 or self.asked[0] != 0 or 0 in self.asked[1:3]:
+            sys.exit(f"it didn't go on with what it had: it asked from {self.asked}")
+
+
+def web(folder, files, site, version, package, public):
+    """Starts a proxy that answers for those hosts by itself. If the files are public, it only answers for the website, and
+    passes on what goes to GitHub."""
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     tls.load_cert_chain(folder / "web.pem", folder / "web.key")
 
@@ -70,13 +111,41 @@ def web(folder, files, site, version):
         protocol_version = "HTTP/1.1"
 
         def do_CONNECT(self):
-            if self.path.split(":")[0] not in HOSTS:
+            host = self.path.split(":")[0]
+            if public and (host == FILES or host.endswith(".githubusercontent.com")):
+                return self.pass_on(host)
+            if host not in HOSTS:
                 return self.send_error(403)
             self.send_response(200)
             self.end_headers()
             self.connection = tls.wrap_socket(self.connection, server_side=True)
             self.rfile, self.wfile = self.connection.makefile("rb"), self.connection.makefile("wb", 0)
             self.close_connection = False
+
+        def pass_on(self, host):
+            self.close_connection = True
+            try:
+                there = socket.create_connection((host, 443), timeout=60)
+            except OSError:
+                return self.send_error(502)
+            print(f"  it reaches {host}", flush=True)
+            there.settimeout(None)
+            self.send_response(200)
+            self.end_headers()
+
+            def copy(a, b):
+                try:
+                    while part := a.recv(1 << 16):
+                        b.sendall(part)
+                    b.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+            back = threading.Thread(target=copy, args=(there, self.connection), daemon=True)
+            back.start()
+            copy(self.connection, there)
+            back.join()
+            there.close()
 
         def do_GET(self):
             name = self.path.rsplit("/", 1)[1]
@@ -88,12 +157,31 @@ def web(folder, files, site, version):
                 file = Path("nowhere")
             if not file.is_file():
                 return self.send_error(404)
+            if name.endswith(".nupkg"):
+                return package.send(self, file)
             print(f"  it loads {name}", flush=True)
-            self.send_response(200)
-            self.send_header("Content-Length", str(file.stat().st_size))
+            self.send_file(file, 0, file.stat().st_size)
+
+        def send_file(self, file, start, end):
+            """Promises everything from the start on, and sends what comes before the end."""
+            size = file.stat().st_size
+            self.send_response(206 if start else 200)
+            if start:
+                self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+            self.send_header("Content-Length", str(size - start))
             self.end_headers()
             with open(file, "rb") as f:
-                shutil.copyfileobj(f, self.wfile)
+                f.seek(start)
+                while start < end and (part := f.read(min(1 << 16, end - start))):
+                    self.wfile.write(part)
+                    start += len(part)
+
+        def cut(self):
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
         def log_message(self, *_):
             pass
@@ -179,16 +267,18 @@ class Mac:
 
 
 def main():
-    if len(sys.argv) != 4:
+    public = sys.argv[4:] == ["public"]
+    if len(sys.argv) != 4 + public:
         sys.exit(__doc__)
     if (WINDOWS or MAC) and "GITHUB_ACTIONS" not in os.environ:
         sys.exit("this would change what this computer trusts, so it only runs on GitHub's machines")
-    old, files, site = (Path(a).resolve() for a in sys.argv[1:])
+    old, files, site = (Path(a).resolve() for a in sys.argv[1:4])
     version = re.search(r"^# version (.+)$", (files / "SHA256SUMS.txt").read_text(), re.M)[1]
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
         folder = Path(t).resolve()
         certificates(folder)
-        port = web(folder, files, site, version)
+        package = Package()
+        port = web(folder, files, site, version, package, public)
         here = (Windows if WINDOWS else Mac if MAC else Linux)(folder)
         if here.app.exists() or here.data.exists():
             sys.exit("there is a Warble on this computer already")
@@ -220,7 +310,16 @@ def main():
             start = lambda: subprocess.Popen([here.app, "--quiet"], env=env, start_new_session=True)
             start()
             if not before.endswith(f" {version}"):
+                if not public:
+                    wait_for("it has a part of the new version", package.half.is_set)
+                    time.sleep(5)
+                    here.stop()
+                    time.sleep(5)
+                    package.ended.set()
+                    start()
                 wait_for("it has the new version", lambda: knows("ready"))
+                if not public:
+                    package.check()
                 here.stop()
                 time.sleep(5)
                 start()

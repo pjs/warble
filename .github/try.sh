@@ -3,7 +3,8 @@
 # Copyright (C) The Warble Contributors
 
 # Lets one version of Warble update to another on this machine of GitHub's: `try.sh <folder with the old downloads>
-# <folder with the signed files of the new one> <site>`. It takes the download for this system out of the first folder.
+# <folder with the signed files of the new one> <site> [public]`. It takes the download for this system out of the first
+# folder.
 set -euo pipefail
 
 case "$RUNNER_OS-$RUNNER_ARCH" in
@@ -22,8 +23,8 @@ Linux)
     sudo apt-get update -q
     sudo apt-get install -y -q --no-install-recommends xvfb dbus-x11 libfuse2t64 libpipewire-0.3-0t64 libasound2t64 \
         libxkbcommon0 libxkbcommon-x11-0 mesa-vulkan-drivers
-    xvfb-run dbus-run-session python3 .github/update.py "$old" "$2" "$3"
+    xvfb-run dbus-run-session python3 .github/update.py "$old" "${@:2}"
     ;;
-Windows) python .github/update.py "$old" "$2" "$3" ;;
-macOS) python3 .github/update.py "$old" "$2" "$3" ;;
+Windows) python .github/update.py "$old" "${@:2}" ;;
+macOS) python3 .github/update.py "$old" "${@:2}" ;;
 esac
