@@ -7,11 +7,18 @@
     release.py list <folder> <channel> <version> [image digest]   writes SHA256SUMS.txt over all files in the folder
     release.py check <folder> <channel> <version>                 compares the files with it
     release.py sign <folder> <channel>                            writes SHA256SUMS.txt.sigs next to it
-    release.py news <file> <version=share>...                     writes and signs what the website offers
-    release.py notice <file> <update keys> [dev=<dev keys>] [news=<address>] [files=<address>] [gone=<address>]
+    release.py news <file> <version=share>...                     writes and signs what the website offers. What the file
+                                                                  says now has to be what the website does, so that the
+                                                                  new number is higher
+    release.py notice website/updates/notice.txt <update keys> today=<2027-01-31> [dev=<dev keys>] [news=<address>]
+                      [files=<address>] [gone=<address>]
                                                                   replaces the update keys, after they were lost or taken.
                                                                   Only the newest notice counts, so it has to name all of
-                                                                  them. Without `dev` it names the one in this repository
+                                                                  them. Without `dev` it names the one in this
+                                                                  repository. The day is asked for because a wrong clock
+                                                                  would give it a number that nothing can follow
+    release.py keys <folder>                                      checks the built-in keys against those of the last
+                                                                  release, which are in the folder
     release.py verify <file> <channel>                            checks a signed list, or a signed news file
 
 Signing takes both private keys, one after the other as PEM files, from the variable UPDATE_KEYS, and OpenSSL 3.5 or
@@ -19,6 +26,7 @@ later. For a notice they are the root keys, which stay offline. It only uses wha
 """
 
 import base64
+import datetime
 import hashlib
 import os
 import re
@@ -37,6 +45,7 @@ MARK = "\nsignature\n"
 # How long a signature of each kind is, in the order they are in: ML-DSA-87 and SLH-DSA-SHA2-256s.
 SIZES = [4627, 29792]
 IMAGE = "ghcr.io/pjs/warble"
+NOTICE_FILE = ROOT / "website/updates/notice.txt"
 PEM = re.compile(r"-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----\n?", re.S)
 
 
@@ -136,8 +145,27 @@ def sign_bytes(text, channel):
     return signature
 
 
+def signed(file, channel):
+    """Whether what the file says was signed by the key of today."""
+    try:
+        verify(file, channel)
+    except SystemExit:
+        return False
+    return True
+
+
+def next_number(file):
+    """Warble refuses news and notices with a lower number than the last. So this is the time, unless a clock was ahead."""
+    last = re.search(r"^number (\d+)$", file.read_text(), re.M) if file.exists() else None
+    return max(int(time.time()), int(last[1]) + 1 if last else 0)
+
+
 def write_news(file, offers):
-    lines = [NEWS, "channel stable", f"number {int(time.time())}"]
+    if file.exists() and not signed(file, "stable"):
+        # The numbers start anew with each key.
+        print("The last news weren't signed with the key of today, so their number doesn't count")
+        file.unlink()
+    lines = [NEWS, "channel stable", f"number {next_number(file)}"]
     for offer in offers:
         version, share = offer.split("=")
         if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not 0 <= int(share) <= 100:
@@ -156,20 +184,56 @@ def public_keys(file):
 def write_notice(file, keys, more):
     """Warble finds this next to the news. Anyone can open it from a file too, and friends pass it on by themselves."""
     dev = ROOT / "crates/warble-update/keys/dev.pem"
-    addresses = []
+    addresses, today = [], None
     for line in more:
         if line.startswith("dev="):
             dev = Path(line.removeprefix("dev="))
+        elif line.startswith("today="):
+            today = datetime.datetime.fromisoformat(line.removeprefix("today=") + "T12:00+00:00").timestamp()
         else:
             addresses.append(line)
+    # It can be another day elsewhere.
+    if today is None or abs(time.time() - today) > 1.5 * 86_400:
+        sys.exit(f"Say which day it is, as in today=2027-01-31. This computer thinks that it is {datetime.date.today()}")
+    for last in {file, NOTICE_FILE}:
+        if last.exists():
+            verify(last, "root")
     # It is one line with both, because the first versions only understand one key at the end.
     pairs = ["".join(pem.splitlines()[1:-1]) for pem in public_keys(dev)]
-    lines = [NOTICE, f"number {int(time.time())}", " ".join(["dev", *pairs])]
+    lines = [NOTICE, f"number {max(next_number(file), next_number(NOTICE_FILE))}", " ".join(["dev", *pairs])]
     for line in addresses:
         if not re.fullmatch(r"(news|files|gone)=https://\S+", line):
             sys.exit(f"{line} isn't an address for news or files, or one that is gone")
         lines.append(line.replace("=", " ", 1))
     write_signed(file, "\n".join(lines) + "\n" + "".join(public_keys(keys)).strip(), "root")
+
+
+def named(channel):
+    """The update keys that the notice on the website names, if there is one."""
+    if not NOTICE_FILE.exists():
+        return None
+    verify(NOTICE_FILE, "root")
+    text = NOTICE_FILE.read_text().rpartition(MARK)[0]
+    if channel == "stable":
+        return ["".join(pem.splitlines()[1:-1]) for pem in PEM.findall(text + "\n")]
+    return re.search(r"^dev (\S+) (\S+)$", text, re.M).groups()
+
+
+def check_notice(channel):
+    """Whoever has seen the notice trusts only what it names, and not what is built in."""
+    keys = named(channel)
+    if keys and list(keys) != ["".join(pem.splitlines()[1:-1]) for pem in public(channel)]:
+        sys.exit(f"website/updates/notice.txt names another key than crates/warble-update/keys/{channel}.pem")
+
+
+def check_keys(before):
+    """A key that is built in may only change together with a notice, or older copies refuse everything from now on."""
+    changed = lambda name: (before / name).read_text() != (ROOT / "crates/warble-update/keys" / name).read_text()
+    if changed("root.pem"):
+        sys.exit("the root key isn't that of the last release, so nobody who has that one could be told of a new key")
+    if changed("stable.pem") and not named("stable"):
+        sys.exit("the update key isn't that of the last release, and no notice tells people so")
+    check_notice("stable")
 
 
 def write_signed(file, text, channel):
@@ -195,12 +259,16 @@ def main():
         case ["check", folder, channel, version]:
             check(Path(folder), channel, version)
         case ["sign", folder, channel]:
+            check_notice(channel)
             to = Path(folder, SIGNATURES)
             to.write_bytes(sign_bytes(Path(folder, LIST).read_bytes(), channel))
         case ["news", file, *offers]:
+            check_notice("stable")
             write_news(Path(file), offers)
         case ["notice", file, keys, *more]:
             write_notice(Path(file), Path(keys), more)
+        case ["keys", before]:
+            check_keys(Path(before))
         case ["verify", file, channel]:
             verify(Path(file), channel)
         case _:

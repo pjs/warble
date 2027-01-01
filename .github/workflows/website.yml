@@ -30,16 +30,19 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 website/build.py site
+      # GitHub replaces the whole site, so what it says about updates now has to be in the new one as well.
+      - name: What the website says now
+        run: |
+          tags=$(git ls-remote --tags origin 'refs/tags/v*')
+          if grep -v -e -dev <<<"$tags" | grep -q .; then first=; else first=first; fi
+          python3 .github/live.py site $first
       - name: What is offered to whom
         run: |
           news=site/updates/stable.txt
           if [ -n "$OFFERS" ]; then
             read -ra offers <<<"$OFFERS"
             python3 .github/release.py news "$news" "${offers[@]}"
-          elif [ -n "$(git ls-remote --tags origin 'refs/tags/v*.*.*' | grep -v -- -dev)" ]; then
-            # GitHub replaces the whole site, so what it says now has to be in the new one as well.
-            unset UPDATE_KEYS
-            curl --fail --silent --show-error --create-dirs --output "$news" https://pjs.github.io/warble/updates/stable.txt
+          elif [ -f "$news" ]; then
             python3 .github/release.py verify "$news" stable
           fi
         env:

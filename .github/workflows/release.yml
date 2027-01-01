@@ -24,6 +24,8 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       new: ${{ steps.plan.outputs.new }}
+      last: ${{ steps.plan.outputs.last }}
+      before: ${{ steps.plan.outputs.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,7 +33,9 @@ jobs:
       - id: plan
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then new=false; else new=true; fi
+          tags=$(git ls-remote --tags origin 'refs/tags/v*')
+          tags=$(sed 's,.*refs/tags/,,' <<<"$tags" | grep -v -e -dev -e '\^' || true)
+          if grep -Fqx "v$version" <<<"$tags"; then new=false; else new=true; fi
           # An app that came out of this without the keys could never update itself.
           for key in root stable; do
             if [ "$(grep -c 'BEGIN PUBLIC KEY' "crates/warble-update/keys/$key.pem")" != 2 ]; then
@@ -39,7 +43,31 @@ jobs:
               new=false
             fi
           done
-          printf 'version=%s\nnew=%s\n' "$version" "$new" | tee -a "$GITHUB_OUTPUT"
+          last=
+          before='["none"]'
+          if [ "$new" = true ]; then
+            # Only an answer that there is none means that this is the first. Anything else that goes wrong stops here.
+            if last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>why); then
+              # Warble only ever goes up.
+              if [ "$(printf '%s\n' "$last" "v$version" | sort --version-sort | tail -n 1)" != "v$version" ]; then
+                echo "::error file=Cargo.toml::$version is older than $last, so nobody would get it"
+                exit 1
+              fi
+              # Whoever has the last version and whoever has the oldest get this one.
+              gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '.[] | select((.prerelease or .draft) | not) | .tag_name' >all
+              before=$(sort --version-sort all | sed -n '1p;$p' | sort --unique | jq --raw-input . | jq --slurp --compact-output .)
+            elif grep -q 'HTTP 404' why && [ -z "$tags" ]; then
+              last=
+            else
+              cat why
+              echo "::error::It isn't clear which release was the last"
+              exit 1
+            fi
+          fi
+          printf 'version=%s\nnew=%s\nlast=%s\nbefore=%s\n' "$version" "$new" "$last" "$before" | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   checks:
     name: Checks
@@ -59,19 +87,40 @@ jobs:
       version: ${{ needs.plan.outputs.version }}
       channel: stable
 
+  next:
+    name: The next update
+    needs: plan
+    if: needs.plan.outputs.new == 'true'
+    uses: ./.github/workflows/update.yml
+    with:
+      ref: ${{ github.sha }}
+
   sign:
     name: Sign
-    needs: [plan, checks, build]
+    needs: [plan, checks, build, next]
     # This image has OpenSSL 3.5, which knows both kinds of signature.
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: release
     env:
+      LAST: ${{ needs.plan.outputs.last }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: The keys are those of the last release, or a notice says so
+        if: env.LAST != ''
+        run: |
+          git fetch --quiet --depth 1 origin "refs/tags/$LAST"
+          mkdir before
+          for key in root stable; do git show "FETCH_HEAD:crates/warble-update/keys/$key.pem" >"before/$key.pem"; done
+          python3 .github/release.py keys before
+      - name: Put the website together, with what it says about updates now
+        run: |
+          python3 website/build.py site
+          if [ -n "$LAST" ]; then first=; else first=first; fi
+          python3 .github/live.py site $first
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
@@ -80,7 +129,6 @@ jobs:
       - name: Sign the list, and the offer of this version to everyone
         run: |
           python3 .github/release.py sign files stable
-          python3 website/build.py site
           python3 .github/release.py news site/updates/stable.txt "$VERSION=100"
         env:
           UPDATE_KEYS: ${{ secrets.UPDATE_KEYS }}
@@ -91,17 +139,25 @@ jobs:
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: news
-          path: site/updates/stable.txt
+          name: site
+          path: site
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
 
   update:
-    name: Does the last version update to it?
-    needs: sign
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    name: Does ${{ matrix.before }} update to it? ${{ matrix.os }}
+    needs: [plan, sign]
+    strategy:
+      fail-fast: false
+      matrix:
+        before: ${{ fromJSON(needs.plan.outputs.before) }}
+        os: [windows-2025, windows-11-arm, macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,19 +168,18 @@ jobs:
           path: files
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: news
+          name: site
+          path: site
       - run: |
-          if ! gh release view --repo "$GITHUB_REPOSITORY" >/dev/null; then
+          if [ "$BEFORE" = none ]; then
             echo "This is the first one"
             exit
           fi
-          gh release download --repo "$GITHUB_REPOSITORY" --dir before --pattern '*.AppImage'
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends xvfb dbus-x11 libfuse2t64 libpipewire-0.3-0t64 \
-            libasound2t64 libxkbcommon0 libxkbcommon-x11-0 mesa-vulkan-drivers
-          chmod +x before/*.AppImage
-          xvfb-run dbus-run-session python3 .github/update.py before/*.AppImage files stable.txt
+          gh release download "$BEFORE" --repo "$GITHUB_REPOSITORY" --dir before \
+            --pattern '*.AppImage' --pattern '*-setup.exe' --pattern '*.dmg'
+          .github/try.sh before files site
         env:
+          BEFORE: ${{ matrix.before }}
           GH_TOKEN: ${{ github.token }}
 
   publish:
