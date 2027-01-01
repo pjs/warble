@@ -869,7 +869,7 @@ impl Node {
                     }
                     hub.beside_voices(&net, &to).await;
                     for piece in b[..n].chunks(4096) {
-                        hub.beside_streams(&net, piece.len()).await;
+                        hub.beside_streams(&net, link.as_ref(), piece.len()).await;
                         if let Some(l) = &link {
                             l.pace(piece.len()).await;
                         }

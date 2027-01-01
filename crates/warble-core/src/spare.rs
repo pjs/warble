@@ -212,8 +212,8 @@ impl Hub {
         }
     }
 
-    /// Waits until so many bytes of a file may go out next to the streams. Without one, that is now.
-    pub async fn beside_streams(&self, net: &Net, bytes: usize) {
+    /// Waits until so many bytes of a file may go out over `link` next to the streams. Without one, that is now.
+    pub async fn beside_streams(&self, net: &Net, link: Option<&Link>, bytes: usize) {
         let to = self.streams_to();
         if to.is_empty() {
             return;
@@ -221,8 +221,9 @@ impl Hub {
         let links: Vec<Link> = to.iter().filter_map(|d| net.link(d)).collect();
         let since = Instant::now();
         let at = loop {
-            // What is given to a line while it holds back would go out all at once afterwards, in front of the voices.
-            if net.holds() && since.elapsed() < PATIENCE {
+            // What is given to a line while it holds back would go out all at once afterwards, in front of the voices. Only
+            // the line of this file counts, or one bad line would hold up the files to everyone.
+            if link.is_some_and(Link::holds) && since.elapsed() < PATIENCE {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
             }

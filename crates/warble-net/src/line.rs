@@ -14,8 +14,8 @@
 
 use std::any::Any;
 use std::iter::once;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::RttEstimator;
@@ -27,6 +27,10 @@ const LEAST: u64 = 4 * 1200;
 const FEW: u64 = 3 * 1200;
 /// This much may always go out, in bytes each second. It is enough for a voice, which holding back wouldn't bring any sooner.
 const VOICE: u64 = 12_000;
+/// Packets may always go out this fast, in bytes each second. Whoever only speaks and answers sends so little that the line
+/// seems to take no more than that, and then every answer and every voice would have to wait for the one before. On a line
+/// that takes less, it is enough that only little may be on its way.
+const EASY: u64 = 125_000;
 /// How long something may wait on the line.
 const QUEUE: Duration = Duration::from_millis(25);
 /// How much longer it may be on a line where packets take now longer and now shorter by themselves.
@@ -53,25 +57,9 @@ const ROUNDS: u32 = 3;
 /// A line that loses a smaller part than this isn't full, only bad.
 const LOST: f32 = 0.03;
 
-/// What all lines of this device share with the rest of the program.
-#[derive(Clone, Debug, Default)]
-pub struct Common {
-    /// Whether this device is in a call.
-    pub call: Arc<AtomicBool>,
-    /// When something last had to wait, because less may be on its way than the line has room for.
-    full: Arc<Mutex<Option<Instant>>>,
-}
-
-impl Common {
-    /// Whether a line holds something back right now. Whatever is given to it meanwhile goes out all at once later.
-    pub fn holds(&self) -> bool {
-        self.full.lock().expect("nobody panics here").is_some_and(|t| t.elapsed() < HOLDS)
-    }
-}
-
-/// Makes one for each way to another device.
+/// Makes one for each way to another device. It knows whether this device is in a call.
 #[derive(Debug, Default)]
-pub struct Short(pub Common);
+pub struct Short(pub Arc<AtomicBool>);
 
 impl ControllerFactory for Short {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
@@ -88,7 +76,9 @@ struct Line {
     most: Option<u64>,
     /// Shares the line with someone else who keeps it full, until then.
     shared: Option<(Box<dyn Controller>, Instant)>,
-    common: Common,
+    in_call: Arc<AtomicBool>,
+    /// When something last had to wait, because less may be on its way than the line has room for.
+    full: Option<Instant>,
     mtu: u16,
     /// What was sent before this says nothing about what is on its way now.
     cut: Instant,
@@ -125,12 +115,13 @@ struct Line {
 }
 
 impl Line {
-    fn new(usual: Box<dyn Controller>, common: Common, now: Instant, mtu: u16) -> Self {
+    fn new(usual: Box<dyn Controller>, in_call: Arc<AtomicBool>, now: Instant, mtu: u16) -> Self {
         Self {
             usual,
             most: None,
             shared: None,
-            common,
+            in_call,
+            full: None,
             mtu,
             cut: now,
             looked: now,
@@ -161,7 +152,7 @@ impl Line {
             // Less may be on its way than the line has room for within a round trip, so what comes now piles up here.
             let best = self.short.iter().flatten().min();
             if self.rate().zip(best).is_some_and(|(rate, best)| self.window() < amount(rate, *best)) {
-                *self.common.full.lock().expect("nobody panics here") = Some(now);
+                self.full = Some(now);
             }
         }
         if now.saturating_duration_since(self.turn) > FRESH {
@@ -290,12 +281,17 @@ impl Line {
     }
 
     fn in_call(&self) -> bool {
-        self.common.call.load(Ordering::Relaxed)
+        self.in_call.load(Ordering::Relaxed)
     }
 
     fn each(&mut self) -> impl Iterator<Item = &mut Box<dyn Controller>> {
         self.shared.iter_mut().map(|(c, _)| c).chain(once(&mut self.usual))
     }
+}
+
+/// Whether a line holds something back right now. Whatever is given to it meanwhile goes out all at once later.
+pub fn holds(line: Box<dyn Controller>) -> bool {
+    line.into_any().downcast::<Line>().is_ok_and(|l| l.full.is_some_and(|t| t.elapsed() < HOLDS))
 }
 
 /// The least that has to be on its way when answers take this long.
@@ -383,16 +379,16 @@ impl Controller for Line {
         let mut m = self.usual.metrics();
         m.congestion_window = self.window();
         // A stream sends less than the line takes, so after a while the line seems to take no more than that. Then every
-        // bigger picture would have to wait here, although the line is free.
-        if let (Some(pace), Some(rate)) = (m.pacing_rate, m.bandwidth_estimate) {
-            m.pacing_rate = Some(pace.max((rate as f64 * (1.0 + self.tries)) as u64));
-        }
+        // bigger picture would have to wait here, although the line is free. Once something waits on the line, the usual
+        // pace stands, which is slower now and then to get rid of that.
+        let more = self.rate().filter(|_| self.tries > 0.0).map_or(0, |r| (r as f64 * (1.0 + self.tries)) as u64);
+        m.pacing_rate = m.pacing_rate.map(|p| p.max(more).max(EASY));
         m
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
         let shared = self.shared.as_ref().map(|(c, until)| (c.clone_box(), *until));
-        Box::new(Self { usual: self.usual.clone_box(), shared, common: self.common.clone(), ..*self })
+        Box::new(Self { usual: self.usual.clone_box(), shared, in_call: self.in_call.clone(), ..*self })
     }
 
     fn initial_window(&self) -> u64 {
@@ -451,7 +447,7 @@ mod tests {
         fn new(rate: u64, way: u64, in_call: bool) -> Self {
             let now = Instant::now();
             let usual = Box::new(Told(rate, Arc::default()));
-            let line = Line::new(usual, Common { call: Arc::new(in_call.into()), ..Common::default() }, now, 1200);
+            let line = Line::new(usual, Arc::new(in_call.into()), now, 1200);
             Self { line, now, rate, way: Duration::from_millis(way), others: Duration::ZERO }
         }
 
@@ -503,7 +499,7 @@ mod tests {
         assert!(p.line.window() > amount(p.rate, p.way), "{}", p.line.window());
         // A call that begins later ends the sharing.
         p = begin(false);
-        p.line.common.call.store(true, Ordering::Relaxed);
+        p.line.in_call.store(true, Ordering::Relaxed);
         p.go(1);
         assert!(p.line.shared.is_none());
     }
@@ -543,20 +539,42 @@ mod tests {
         }
     }
 
+    /// The line says what it takes in bits, and how fast packets go out is in bytes.
+    #[test]
+    fn packets_never_go_out_much_faster_than_the_line_takes() {
+        let mut p = Pretend::new(1_000_000, 20, true);
+        p.line.answered(p.now + p.way, p.now, false);
+        let usual = p.line.usual.metrics().pacing_rate.unwrap();
+        for (waits, most) in [(Duration::ZERO, 1_500_000), (2 * TRIES, usual)] {
+            p.line.look(p.now + p.way, p.way + waits, true);
+            let out = p.line.metrics().pacing_rate.unwrap();
+            assert!(out <= most, "{out} bytes each second on a line that takes 1000000, with {waits:?} waiting");
+        }
+    }
+
+    /// Whoever only listens and speaks shows next to nothing of what the line takes.
+    #[test]
+    fn answers_never_wait_for_each_other() {
+        let mut p = Pretend::new(8_000, 20, true);
+        for waits in [Duration::ZERO, 2 * TRIES] {
+            p.line.look(p.now + p.way, p.way + waits, false);
+            assert_eq!(p.line.metrics().pacing_rate, Some(EASY));
+        }
+    }
+
     /// What is given to a line that holds back goes out all at once afterwards.
     #[test]
     fn it_tells_when_it_holds_back() {
         let now = Instant::now();
-        let common = Common::default();
-        let mut line = Line::new(Box::new(Told(1_000_000, Arc::default())), common.clone(), now, 1200);
         let sent = now - Duration::from_millis(20);
+        let mut line = Line::new(Box::new(Told(1_000_000, Arc::default())), Arc::default(), now, 1200);
         line.answered(now, sent, false);
         line.answered(now, sent, true);
         // A file keeps any line full, and that alone is no reason to wait.
-        assert!(!common.holds());
+        assert!(!holds(line.clone_box()));
         line.hold(now, 10_000);
         line.answered(now, sent, true);
-        assert!(common.holds());
+        assert!(holds(line.clone_box()));
     }
 
     /// Whoever takes its own queue for someone else's makes it as long as the line lets it.
@@ -580,7 +598,7 @@ mod tests {
     fn a_few_lost_packets_are_no_full_line() {
         let told = Arc::new(AtomicBool::new(false));
         let now = Instant::now();
-        let mut line = Line::new(Box::new(Told(1_000_000, told.clone())), Common::default(), now, 1200);
+        let mut line = Line::new(Box::new(Told(1_000_000, told.clone())), Arc::default(), now, 1200);
         let mut number = 0;
         let mut lose = |one_in: u64, line: &mut Line| {
             for _ in 0..2000 {
@@ -600,7 +618,7 @@ mod tests {
     #[test]
     fn a_line_that_rested_is_tried_again() {
         let now = Instant::now();
-        let mut line = Line::new(Box::new(Told(10_000, Arc::default())), Common::default(), now, 1200);
+        let mut line = Line::new(Box::new(Told(10_000, Arc::default())), Arc::default(), now, 1200);
         let way = Duration::from_millis(20);
         let begun = |l: &Line| l.rate() != Some(10_000);
         // Voices alone never fill it.
@@ -622,7 +640,7 @@ mod tests {
     #[test]
     fn a_voice_alone_does_not_say_what_a_short_line_takes() {
         let now = Instant::now();
-        let mut line = Line::new(Box::new(Told(14_000, Arc::default())), Common::default(), now, 1200);
+        let mut line = Line::new(Box::new(Told(14_000, Arc::default())), Arc::default(), now, 1200);
         let way = Duration::from_millis(1);
         line.answered(now + way, now, true);
         for n in 1..6 {
