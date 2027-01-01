@@ -21,7 +21,7 @@ use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::Request;
 use warble_sync::log::{FileKind, FileRef, Given, What};
 use warble_sync::members::{Icon, Kind};
-use warble_sync::store::Store;
+use warble_sync::store::{Store, Stored};
 
 use crate::api::{Attach, Event, FileUse, Have, Put};
 use crate::hidden;
@@ -38,6 +38,10 @@ const ICON: u64 = 2 * 1024 * 1024;
 pub const DAILY: u64 = 1 << 30;
 /// This much of the disk is left alone.
 pub const SPARE: u64 = 200 * 1024 * 1024;
+/// With less than this left, the disk counts as all but full.
+const FULL: u64 = 1 << 30;
+/// How many files the others are asked about at once before they are cleared.
+const ASKED: usize = 100;
 const AT_ONCE: usize = 4;
 /// So many files up to `TINY` come at once, because each of them waits longer for its first byte than for all the others.
 const TINY_AT_ONCE: usize = 16;
@@ -150,6 +154,10 @@ pub struct Files {
     checked: Option<Instant>,
     /// From when on the list of all files here may be made again.
     pub listed: Option<Instant>,
+    /// The others are being asked what they have, to clear it here.
+    clearing: bool,
+    /// Files that would have been cleared, but nobody else had them a moment ago.
+    kept: HashMap<FileId, Instant>,
 }
 
 pub fn folder(dir: &Path) -> PathBuf {
@@ -521,6 +529,8 @@ impl Files {
             checked: None,
             // Nobody needs the list before everything else shows.
             listed: Some(Instant::now() + Duration::from_secs(1)),
+            clearing: false,
+            kept: HashMap::new(),
         })
     }
 
@@ -1359,15 +1369,18 @@ impl Node {
         Ok(())
     }
 
-    /// Clears the oldest files of whoever takes up the most, once the disk is nearly full or they take more than they
-    /// may. What this person sent stays.
+    /// Clears the oldest files of whoever takes up the most, once they take more than they may or the disk is all but
+    /// full. What this person sent stays, and so does whatever nobody else has right now.
     fn make_space(&mut self) -> Res {
+        if self.files.clearing {
+            return Ok(());
+        }
         let free = fs4::available_space(&self.dir).unwrap_or(u64::MAX);
         let all = fs4::total_space(&self.dir).unwrap_or(0);
-        let tight = (all / 10).saturating_sub(free);
+        let tight = missing(all, free);
         let used: u64 = self.store.files_here()?.iter().map(|(_, size)| sealed_size(*size)).sum();
         let much = self.files.most.map_or(0, |m| used.saturating_sub(m));
-        let mut over = tight.max(much);
+        let over = tight.max(much);
         if over == 0 {
             return Ok(());
         }
@@ -1377,23 +1390,76 @@ impl Node {
             files.retain(|f| self.now - f.used > 60 * 60_000);
         }
         let own = self.places.get(&self.account.own).map(|p| p.room.n);
-        files.retain(|f| f.by != self.me.id && f.file.size > 0 && Some(f.room) != own);
+        self.files.kept.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+        files.retain(|f| {
+            f.by != self.me.id && f.file.size > 0 && Some(f.room) != own && !self.files.kept.contains_key(&f.file.id)
+        });
         files.sort_by_key(|f| std::cmp::Reverse(f.used));
+        let rooms: HashMap<i64, Hash> = self.places.iter().map(|(id, p)| (p.room.n, *id)).collect();
         let mut each: HashMap<Hash, u64> = HashMap::new();
         for f in &files {
             *each.entry(f.by).or_default() += sealed_size(f.file.size);
         }
-        while over > 0 {
+        let mut next = vec![];
+        while next.len() < ASKED {
             let Some((who, _)) = each.iter().max_by_key(|(_, n)| **n).map(|(w, n)| (*w, *n)) else { break };
             let Some(i) = files.iter().rposition(|f| f.by == who) else {
                 each.remove(&who);
                 continue;
             };
             let f = files.remove(i);
-            let size = sealed_size(f.file.size);
-            self.clear_file(&f.file.id)?;
-            *each.entry(who).or_default() -= size;
-            over = over.saturating_sub(size);
+            *each.entry(who).or_default() -= sealed_size(f.file.size);
+            let links = rooms.get(&f.room).map(|r| self.keepers(r, &f.by)).unwrap_or_default();
+            next.push((f, links));
+        }
+        if next.is_empty() {
+            return Ok(());
+        }
+        self.files.clearing = true;
+        let jobs = self.jobs.clone();
+        tokio::spawn(async move {
+            let (mut over, mut clear, mut keep) = (over, vec![], vec![]);
+            for (f, links) in next {
+                if over == 0 {
+                    break;
+                }
+                let mut there = false;
+                for l in links {
+                    there = there || has(&l, &f.file).await;
+                }
+                if there {
+                    over = over.saturating_sub(sealed_size(f.file.size));
+                    clear.push(f);
+                } else {
+                    keep.push(f.file.id);
+                }
+            }
+            jobs.run(move |n| {
+                if let Err(e) = n.cleared(&clear, keep) {
+                    tracing::warn!("no space could be made: {e}");
+                }
+            });
+        });
+        Ok(())
+    }
+
+    /// Links to devices that won't clear a file because this one has it: the sender never does, and of any two others
+    /// only one may rely on the other. Otherwise both could clear the last two copies at the same time.
+    fn keepers(&self, room: &Hash, by: &Hash) -> Vec<warble_net::Link> {
+        let mut all = self.linked_in(room);
+        all.retain(|d| self.known.get(d).is_some_and(|k| k.person == *by) || d.0 < self.me.device.0);
+        all.sort_by_key(|d| self.known.get(d).is_none_or(|k| k.person != *by));
+        all.iter().filter_map(|d| self.net.link(d)).collect()
+    }
+
+    fn cleared(&mut self, clear: &[Stored], keep: Vec<FileId>) -> Res {
+        self.files.clearing = false;
+        self.files.kept.extend(keep.into_iter().map(|id| (id, Instant::now())));
+        for f in clear {
+            // Someone may have opened or deleted it meanwhile.
+            if self.store.file(&f.file.id)?.is_some_and(|s| s.here && s.used == f.used) {
+                self.clear_file(&f.file.id)?;
+            }
         }
         Ok(())
     }
@@ -1447,6 +1513,23 @@ enum Came {
     Busy(Vec<Hash>),
     /// It can't be saved here.
     NotSaved(io::Error),
+}
+
+/// How much has to go so that a disk isn't all but full. A big disk may well be nine tenths full for years.
+fn missing(all: u64, free: u64) -> u64 {
+    FULL.min(all / 10).saturating_sub(free)
+}
+
+/// Whether another device has all of a file. It is asked for the last byte of it.
+async fn has(l: &warble_net::Link, f: &FileRef) -> bool {
+    let ask = async {
+        let from = sealed_size(f.size).saturating_sub(1);
+        let mut r = l.ask(&pack(&Wanted::File { id: f.id, from }), PRIORITY).await.ok()?;
+        let mut b = [0; 2];
+        r.recv.read_exact(&mut b).await.ok()?;
+        Some(b[0] == 1)
+    };
+    tokio::time::timeout(Duration::from_secs(10), ask).await.ok().flatten() == Some(true)
 }
 
 /// Loads a file from another device, going on where an earlier try stopped.
@@ -1542,6 +1625,16 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn a_big_disk_with_room_left_is_not_full() {
+        let gb = 1 << 30;
+        assert_eq!(missing(2000 * gb, 150 * gb), 0);
+        assert_eq!(missing(2000 * gb, gb), 0);
+        assert_eq!(missing(2000 * gb, gb / 4), gb / 4 * 3);
+        assert_eq!(missing(5 * gb, gb), 0);
+        assert_eq!(missing(5 * gb, 0), gb / 2);
+    }
 
     #[test]
     fn many_at_once_stay_in_order() {

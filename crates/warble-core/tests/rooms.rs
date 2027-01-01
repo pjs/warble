@@ -585,6 +585,61 @@ fn a_missing_file_is_asked_for_at_once() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A limit takes files off this disk only while someone else has them, because they couldn't be loaded again otherwise.
+#[test]
+fn the_last_copy_of_a_file_stays() {
+    let (mut alice, mut bob, room) = two(true);
+    let link = alice.invite(room, true);
+    let mut carol = Pc::person("Carol");
+    carol.join(&link);
+    let dir = common::folder("sent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = ["one", "two"].map(|n| {
+        let path = dir.join(n).with_extension("txt");
+        std::fs::write(&path, n.repeat(100_000)).unwrap();
+        (n, Attach { path, name: format!("{n}.txt"), kind: FileKind::Other })
+    });
+    for (text, file) in files {
+        alice.send(Cmd::Say { chat: room, text: text.into(), re: None, files: vec![file], post: 0 });
+    }
+    let have = |p: &Pc, text: &str| p.msg(room, text).map(|m| m.files[0].1);
+    for p in [&mut bob, &mut carol] {
+        p.until("both are here", |p| ["one", "two"].iter().all(|t| have(p, t) == Some(Have::Here)));
+    }
+    // Alice sent them and keeps them, so Bob can clear his and get them back.
+    let limit = |most| Cmd::Space { most, daily: u64::MAX, each: 1 << 20 };
+    bob.send(limit(Some(0)));
+    bob.until("both are cleared", |p| ["one", "two"].iter().all(|t| have(p, t) == Some(Have::There)));
+    bob.send(limit(None));
+    for text in ["one", "two"] {
+        let file = bob.msg(room, text).unwrap().files[0].0.id;
+        bob.send(Cmd::GetFile { chat: room, file });
+        bob.until("it is back", |p| have(p, text) == Some(Have::Here));
+    }
+    // Without her, one of the other two keeps them, even if both want the space at the same moment.
+    let (_, home) = alice.off();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    bob.send(limit(Some(0)));
+    carol.send(limit(Some(0)));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    bob.see();
+    carol.see();
+    for text in ["one", "two"] {
+        let all = [have(&bob, text), have(&carol, text)];
+        assert_eq!(all.iter().filter(|h| **h == Some(Have::Here)).count(), 1, "{text}: {all:?}");
+    }
+    // Whoever is left alone with a file keeps it.
+    let (mut last, home2) =
+        if have(&bob, "one") == Some(Have::Here) { (bob, carol.off().1) } else { (carol, bob.off().1) };
+    last.send(limit(Some(0)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    last.see();
+    assert_eq!([have(&last, "one"), have(&last, "two")], [Some(Have::Here); 2]);
+    for d in [home, home2, dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 #[test]
 fn deleted_files_leave_the_disk() {
     let (alice, mut bob, room) = two(true);
