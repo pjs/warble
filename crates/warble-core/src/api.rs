@@ -475,6 +475,7 @@ pub struct InviteView {
     pub by: Hash,
     pub until: i64,
     pub history: bool,
+    /// How many got in with it.
     pub used: u32,
 }
 

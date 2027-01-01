@@ -439,7 +439,7 @@ impl Node {
                     by: i.by,
                     until: i.card.until,
                     history: i.card.history,
-                    used: i.used,
+                    used: i.joined,
                 })
                 .collect(),
             code: p.room.code(),
