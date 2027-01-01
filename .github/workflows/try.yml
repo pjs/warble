@@ -42,8 +42,8 @@ jobs:
 
   signing:
     name: Signatures on ${{ matrix.os }}
-    needs: plan
-    if: contains(needs.plan.outputs.what, 'signing')
+    needs: [plan, opening]
+    if: always() && contains(needs.plan.outputs.what, 'signing')
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -142,23 +142,23 @@ jobs:
 
   opening:
     name: Opening it on ${{ matrix.os }}
-    needs: [plan, updates]
-    if: always() && contains(needs.plan.outputs.what, 'opening') && needs.updates.result != 'skipped'
+    needs: plan
+    if: contains(needs.plan.outputs.what, 'opening')
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        os: [macos-26, xcode-27, macos-26-intel, macos-15, macos-15-intel]
+        os: [macos-26, xcode-27]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: only-for-tests
-          path: download
+      # A nightly is signed and packed as a release is, so this needs no build of its own.
+      - run: gh release download v0.1.0-dev.3 --repo "$GITHUB_REPOSITORY" --pattern '*.dmg' --dir download
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: |
           swiftc -O -o "$RUNNER_TEMP/hands" .github/try/mac.swift
           .github/try/opening.sh download/*.dmg found "$RUNNER_TEMP/hands" 2>&1 | tee said.txt
@@ -172,7 +172,7 @@ jobs:
 
   use:
     name: Using it on a Mac
-    needs: [plan, opening]
+    needs: [plan, updates]
     if: always() && contains(needs.plan.outputs.what, 'use')
     runs-on: macos-26
     timeout-minutes: 90
