@@ -845,6 +845,14 @@ pub fn run<P: Program>(
     run_with(sheet, about, ahead, make, None)
 }
 
+/// What the desktop finds the desktop file by, and with it the icon. On Wayland that is the name of the file, which the window
+/// switcher of KDE insists on. On X11 it is what the file says in `StartupWMClass`. winit keeps only one for both.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn class<T>(events: &EventLoop<T>, about: &About) -> &'static str {
+    use winit::platform::wayland::EventLoopExtWayland;
+    if events.is_wayland() { about.id } else { about.name }
+}
+
 /// The same with someone who drives it and watches, for measuring.
 pub fn run_with<P: Program>(
     sheet: Rc<Sheet>,
@@ -868,6 +876,8 @@ pub fn run_with<P: Program>(
     let proxy = events.create_proxy();
     #[cfg(windows)]
     let _ = wakes.set(proxy.clone());
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let names = (class(&events, &about), about.name);
     let icon = about.icon.and_then(|i| {
         let (w, h) = i.dimensions();
         winit::window::Icon::from_rgba(i.into_raw(), w, h).ok()
@@ -903,7 +913,7 @@ pub fn run_with<P: Program>(
         under: None,
         icon,
         #[cfg(all(unix, not(target_os = "macos")))]
-        names: (about.id, about.name),
+        names,
         failed: None,
     };
     events.run_app(&mut runner).map_err(|e| e.to_string())?;
@@ -1502,12 +1512,9 @@ impl<P: Program> Runner<P> {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             a = a.with_decorations(false).with_transparent(true);
-            let (id, name) = self.names;
-            a = WindowAttributesExtWayland::with_name(a, id, name);
-            a = WindowAttributesExtX11::with_name(a, name, name);
+            a = a.with_name(self.names.0, self.names.1);
             if !spec.active {
                 a = a.with_x11_window_type(vec![WindowType::Notification]);
             }
