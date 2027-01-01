@@ -1929,6 +1929,67 @@ fn a_wheel_turns_quietly() {
     assert!(wait(&s) > 0.05);
 }
 
+/// Once everything has come to rest, no screen asks for another picture, except for what turns on and on. What only starts to
+/// move later doesn't ask for any until then.
+#[test]
+fn nothing_is_drawn_while_nothing_moves() {
+    for name in boards::ALL {
+        let mut s = screen(name, SIZE, false).unwrap();
+        let (from, mut n) = (s.stage.now, 0);
+        while s.stage.now < from + 30.0 {
+            let Some(d) = s.stage.ui.due(s.stage.now) else { break };
+            s.stage.now = d.max(s.stage.now + 1.0 / 60.0);
+            if s.stage.ui.sized(&mut s.app, s.stage.now) || s.stage.ui.stale {
+                s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+            }
+            s.stage.ui.frame(s.stage.now);
+            n += 1;
+        }
+        // A caret blinks about twice a second.
+        let caret = s.stage.ui.tree.nodes.iter().any(|n| n.is_field() && n.has(warble_ui::tree::flag::FOCUS));
+        let most = if caret { 100 } else { 40 };
+        assert!(s.stage.ui.goes_on() || n < most, "{name}: {n} pictures");
+    }
+}
+
+/// What follows the hand is where the hand is with the very next picture, and stays there.
+#[test]
+fn the_hand_is_followed_at_once() {
+    use warble_ui::{Button, Event, Point};
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.show();
+    let list = |s: &super::Screen| {
+        let i = s.stage.find("[id=messages]").unwrap();
+        let n = &s.stage.ui.tree.nodes[i];
+        (n.rect, n.reach.1, s.stage.ui.tree.keep[&n.id].scroll.1)
+    };
+    let frame = |s: &mut super::Screen| {
+        s.stage.now += 1.0 / 240.0;
+        s.stage.ui.frame(s.stage.now);
+        list(s).2
+    };
+    s.stage.event(&mut s.app, Event::Move(Point::new(800.0, 300.0)));
+    let was = frame(&mut s);
+    s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -37.0), false));
+    assert_eq!(frame(&mut s), was - 37.0);
+    assert_eq!(frame(&mut s), was - 37.0);
+    // The thumb of the scroll bar moves as far as the pointer does, and the list as much more as it is longer.
+    let (r, whole, at) = list(&s);
+    let (top, h) = warble_ui::draw::thumb(r.h, whole, at);
+    let on = Point::new(r.right() - 5.0, r.y + top + h / 2.0);
+    s.stage.event(&mut s.app, Event::Move(on));
+    frame(&mut s);
+    s.stage.event(&mut s.app, Event::Down(Button::Left, 1));
+    for n in 1..5 {
+        let to = on.y - 10.0 * n as f32;
+        s.stage.event(&mut s.app, Event::Move(Point::new(on.x, to)));
+        let now = frame(&mut s);
+        let thumb = r.y + warble_ui::draw::thumb(r.h, whole, now).0 + h / 2.0;
+        assert!((thumb - to).abs() < 0.5, "{thumb} {to}");
+        assert_eq!(frame(&mut s), now);
+    }
+}
+
 /// Of a long chat, only what is close to what can be seen is really there. Nobody may ever see the rest, however fast they
 /// scroll, and someone who has the screen read to them gets all of it.
 #[test]

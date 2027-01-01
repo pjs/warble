@@ -388,6 +388,9 @@ impl<S> Ui<S> {
     /// Brings the screen up to the present. Call before drawing.
     pub fn frame(&mut self, now: f64) {
         let gliding = self.glide(now);
+        if self.tree.starts <= now {
+            (self.laid, self.dirty) = (None, true);
+        }
         if self.dirty || self.tree.moving || gliding || self.tree.turning && !self.tree.turn(now) {
             self.settle(now);
         }
@@ -541,12 +544,12 @@ impl<S> Ui<S> {
         let turn = self.tree.turning.then_some(self.turned + wait);
         let on = turn.into_iter().chain([self.next.get()]).filter(|_| !self.still);
         let tidy = Some(self.tidy).filter(|t| t.is_finite());
-        let next = tip.into_iter().chain(caret).chain(on).chain(tidy).fold(f64::INFINITY, f64::min);
+        let next =
+            tip.into_iter().chain(caret).chain(on).chain(tidy).chain([self.tree.starts]).fold(f64::INFINITY, f64::min);
         next.is_finite().then_some(next)
     }
 
     /// Whether something in it moves on and on.
-    #[cfg(windows)]
     pub fn goes_on(&self) -> bool {
         self.tree.turning || self.next.get().is_finite()
     }
@@ -1372,7 +1375,7 @@ impl<S> Ui<S> {
                 let (view, room) = (n.rect, Self::room(n).1);
                 let bar = crate::draw::thumb(view.h, n.reach.1, 0.0).1;
                 if let Some(k) = self.tree.keep.get_mut(&list) {
-                    k.scroll.1 = ((p.y - view.y - grab) / (view.h - bar - 4.0).max(1.0) * room).clamp(0.0, room);
+                    k.scroll.1 = ((p.y - view.y - grab - 2.0) / (view.h - bar - 4.0).max(1.0) * room).clamp(0.0, room);
                     k.at_end = k.scroll.1 >= room - 2.0;
                     (k.goal, k.mark) = (None, None);
                 }

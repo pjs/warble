@@ -43,7 +43,7 @@ impl<S> Stage<S> {
         }
         // Some things only start to move after a while.
         for _ in 0..4 {
-            if !self.ui.tree.moving {
+            if !self.ui.tree.moving && !self.ui.tree.starts.is_finite() {
                 break;
             }
             self.now += 1.0;

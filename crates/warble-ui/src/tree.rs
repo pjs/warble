@@ -161,6 +161,8 @@ pub struct Tree<S> {
     pass: u32,
     /// Something is moving, so another frame is due.
     pub moving: bool,
+    /// When something starts to move that waits for its time. Until then, no picture is due for it.
+    pub starts: f64,
     /// Something small moves on and on, like a wheel that turns while something loads.
     pub turning: bool,
     /// Something is moving that changes where things go, or how something else looks.
@@ -193,6 +195,7 @@ impl<S> Tree<S> {
             next: 1,
             pass: 0,
             moving: false,
+            starts: f64::INFINITY,
             turning: false,
             shifting: false,
             turners: Vec::new(),
@@ -650,6 +653,9 @@ impl<S> Tree<S> {
         // What was put in before or after something stays at the end of the list when it goes, until there is too much.
         let changed = changed.filter(|_| !self.sheet.far && self.nodes.len() < self.real * 3);
         (self.moving, self.turning) = (false, false);
+        if changed.is_none() || self.starts <= now {
+            self.starts = f64::INFINITY;
+        }
         self.shifting = false;
         let was = std::mem::take(&mut self.turners);
         self.reshaped = changed.is_none();
@@ -869,7 +875,11 @@ impl<S> Tree<S> {
         for r in &keep.runs {
             let t = ((ms(r.start) - r.time.delay) / r.time.ms).clamp(0.0, 1.0);
             s.between(&r.from, &r.to, r.prop, r.time.ease.at(t));
-            self.moving = true;
+            if ms(r.start) < r.time.delay {
+                self.starts = self.starts.min(r.start + f64::from(r.time.delay) / 1000.0);
+            } else {
+                self.moving = true;
+            }
         }
         if let Some((a, began)) = keep.animation.clone()
             && let Some(frames) = self.sheet.frames.get(&*a.name).cloned()
@@ -878,8 +888,13 @@ impl<S> Tree<S> {
             let turn = (gone / a.time.ms.max(1.0)).max(0.0);
             let over = !a.forever && turn >= 1.0;
             let waiting = gone < 0.0;
+            if waiting {
+                self.starts = self.starts.min(began + f64::from(a.time.delay) / 1000.0);
+            }
             if !over && !(waiting && !a.fill) {
-                if a.forever {
+                if waiting {
+                    // Nothing changes until then.
+                } else if a.forever {
                     self.turning = true;
                 } else {
                     self.moving = true;
