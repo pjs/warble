@@ -347,15 +347,20 @@ pub(crate) struct Takes {
     lately: usize,
     times: u32,
     look: u32,
+    began: bool,
 }
 
 impl Takes {
     pub(crate) fn new(least: usize) -> Self {
-        Self { least, most: least, lately: 0, times: 0, look: 100 }
+        Self { least, most: least, lately: 0, times: 0, look: 100, began: false }
     }
 
     /// The device takes `n`. Returns what to keep ready for the next time.
     pub(crate) fn takes(&mut self, n: usize) -> usize {
+        if !std::mem::replace(&mut self.began, true) {
+            // It fills itself up, and there is nothing ready yet anyway.
+            return self.most;
+        }
         self.lately = self.lately.max(n);
         self.times += 1;
         if n > self.most {
@@ -458,7 +463,7 @@ struct Age {
 /// So much later than it was said the sound comes at least, as far as anyone knows.
 pub const USUAL: Duration = Duration::from_millis(50);
 /// Within this time, what is late begins to come. Otherwise it is lost.
-const COMES: f64 = 300.0;
+const COMES: f64 = 150.0;
 
 impl Age {
     /// So much sound comes at `now`.
@@ -626,12 +631,14 @@ mod tests {
     #[test]
     fn a_first_gulp_is_forgotten() {
         let mut t = Takes::new(240);
+        assert_eq!((t.takes(1056), t.takes(480)), (240, 480));
+        // Later, it counts for a while.
         assert_eq!(t.takes(1056), 1056);
-        let later: Vec<_> = (0..200).map(|_| t.takes(480)).collect();
-        assert_eq!((later[0], later[199]), (1056, 480));
+        let later: Vec<_> = (0..400).map(|_| t.takes(480)).collect();
+        assert_eq!((later[0], later[398], later[399]), (1056, 1056, 480));
         // One that comes back is kept ready for longer.
         assert_eq!(t.takes(960), 960);
-        assert!((0..399).all(|_| t.takes(100) == 960));
+        assert!((0..799).all(|_| t.takes(100) == 960));
         assert_eq!(t.takes(100), 240);
     }
 }

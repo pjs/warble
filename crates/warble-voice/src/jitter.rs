@@ -684,6 +684,49 @@ mod tests {
     }
 
     #[test]
+    fn a_computer_that_stood_still_goes_on_with_what_is_said_now() {
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let mut p = vec![wrap(Level::Full, false)];
+        e.encode(&hum(1, 1), &mut p).unwrap();
+        // The system keeps all of what comes meanwhile for the app, or only the first of it.
+        for (still, kept) in [(200, 200), (310, 310), (500, 500), (500, 120), (2000, 400)] {
+            for (before, apart) in [(true, 1000), (false, 1000), (false, 20)] {
+                let (mut b, mut waits) = (Incoming::new().unwrap(), VecDeque::new());
+                let end = 600 + still;
+                for i in 0..end + 1000 {
+                    let now = f64::from(i) * 10.0;
+                    if !(600 + kept..end).contains(&i) {
+                        waits.push_back(i);
+                    }
+                    if (600..end).contains(&i) {
+                        continue;
+                    }
+                    if before && i == end {
+                        b.take(&mut [0.0; UNIT * 2], now);
+                    }
+                    // It works off the pile at once or in a few steps.
+                    for n in waits.drain(..waits.len().min(apart)) {
+                        b.put(n, &p, now);
+                    }
+                    b.take(&mut [0.0; UNIT * 2], now);
+                    let most = match i.saturating_sub(end) {
+                        0..40 => continue,
+                        // The last of a pile that comes in steps is short enough to be heard.
+                        40..600 if apart < still as usize => 100,
+                        40..600 => 35,
+                        _ => 5,
+                    };
+                    let late = i - b.next.unwrap_or(0).min(i);
+                    assert!(
+                        i < end || late <= most,
+                        "{late} units late at {i} after {still}, {kept} kept, {apart}, {before}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_short_stop_of_the_line_is_heard_and_a_long_one_is_not() {
         let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
         let mut p = vec![wrap(Level::Full, false)];
@@ -850,6 +893,9 @@ mod tests {
         double: bool,
         /// Now and then it is late, and the next time it isn't, so that both come close together.
         uneven: bool,
+        /// Each so many times it takes nothing, and twice as much the next time. Windows does that when it asks a little
+        /// before it has room.
+        skips: usize,
     }
 
     /// Someone talks without a pause for 10 s, over a line that is uneven by up to this many milliseconds. Returns how many
@@ -862,7 +908,12 @@ mod tests {
         let mut way = way.into_iter().peekable();
         let (mut ready, mut taken, mut made_up, mut late) = (0usize, 0, 0, 0.0);
         for i in 0.. {
+            if d.skips > 0 && i > 0 && i % d.skips == 0 {
+                taken += d.takes;
+                continue;
+            }
             let n = match i {
+                _ if d.skips > 0 && i > 1 && i % d.skips == 1 => d.takes * 2,
                 0 => d.first,
                 _ if d.double && i % 7 == 3 => d.takes * 2,
                 _ => d.takes,
@@ -873,7 +924,7 @@ mod tests {
                 break;
             }
             // What it takes more the first time lasts it all along.
-            taken += if i == 0 { d.takes } else { n };
+            taken += if i == 0 || d.skips > 0 { d.takes } else { n };
             while let Some((at, seq)) = way.next_if(|w| w.0 <= now) {
                 b.put(seq, &packets[seq as usize % packets.len()], at);
             }
@@ -900,13 +951,16 @@ mod tests {
             p
         };
         let packets: Vec<_> = hum(100, 1).chunks(UNIT).map(pack).collect();
-        let plain = |takes| Device { takes, first: takes, double: false, uneven: false };
+        let plain = |takes| Device { takes, first: takes, double: false, uneven: false, skips: 0 };
         let all = [
             (plain(128), 12.0),
             (plain(441), 20.0),
             (plain(480), 17.0),
             (Device { first: 1440, uneven: true, ..plain(480) }, 20.0),
             (Device { double: true, ..plain(480) }, 35.0),
+            (Device { skips: 4, ..plain(480) }, 30.0),
+            (Device { skips: 4, first: 1056, ..plain(480) }, 30.0),
+            (Device { skips: 37, ..plain(480) }, 30.0),
             (Device { uneven: true, ..plain(512) }, 22.0),
             (plain(960), 27.0),
             (plain(1056), 32.0),
@@ -919,11 +973,12 @@ mod tests {
                     for begin in 0..7 {
                         for shaky in [0.0, 2.0] {
                             let (made_up, late) = on(d, packets, 1.05 + f64::from(begin) * 1.5, shaky);
-                            let Device { takes, first, double, uneven } = d;
+                            let Device { takes, first, double, uneven, skips } = d;
                             let what =
-                                format!("{takes}, {first} first, double {double}, uneven {uneven}, {begin}, {shaky}");
-                            // Before a line is known to be uneven, one unit may come too late.
-                            assert!(made_up <= u32::from(shaky > 0.0), "{made_up} made up with {what}");
+                                format!("{takes}, {first} first, double {double}, uneven {uneven}, skips {skips}, {begin}, {shaky}");
+                            // Before a line is known to be uneven, one unit may come too late. And when more has to be kept ready
+                            // all of a sudden, that much is missing once.
+                            assert!(made_up <= u32::from(shaky > 0.0) + u32::from(d.skips > 7), "{made_up} made up with {what}");
                             assert!(late < *most, "{late} ms with {what}");
                         }
                     }
