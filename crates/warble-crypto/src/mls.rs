@@ -58,6 +58,14 @@ impl Provider {
         let crypto = CryptoProvider::new().expect("the system's random generator works");
         Self { crypto, storage: Storage::new(values) }
     }
+
+    /// Starts the random generator anew from the system's. It lives in this program's memory, so when a virtual machine goes
+    /// on twice from one saved state, both would draw the same numbers from it and seal different messages under the same key
+    /// and nonce. The system's own generator hears of such a start.
+    fn reseed(&mut self) -> Result<()> {
+        self.crypto = CryptoProvider::new().map_err(failed)?;
+        Ok(())
+    }
 }
 
 impl OpenMlsProvider for Provider {
@@ -552,6 +560,7 @@ impl Group {
     ) -> Result<Made> {
         self.sure()?;
         self.drop_change()?;
+        self.provider.reseed()?;
         let adds = add.iter().map(|p| read_package(p)).collect::<Result<Vec<_>>>()?;
         let removes: Vec<_> = remove.iter().filter_map(|d| self.place(d)).collect();
         let context = (fingerprint.copied() != self.fingerprint()).then(|| context(fingerprint));
@@ -680,6 +689,7 @@ impl Group {
     /// Encrypts a message for everyone in the group. `about` goes along readable but can't be changed.
     pub fn seal(&mut self, me: &MemberKey, about: &[u8], text: &[u8]) -> Result<Vec<u8>> {
         self.sure()?;
+        self.provider.reseed()?;
         let p = &self.provider;
         self.group.set_aad(about.to_vec());
         let m = self.group.create_message(p, &me.pair.signer(&p.crypto), text).map_err(failed)?;
