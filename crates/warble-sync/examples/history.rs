@@ -51,7 +51,7 @@ fn fill(s: &Store, count: u64) {
         s.together::<_, warble_sync::store::StoreError>(|| {
             for i in 0..count {
                 let ms = NOW - 3 * YEAR + (3 * YEAR / count as i64) * i as i64;
-                let it = item(r, i, ms, &What::text(&text(i)));
+                let it = item(r, i, ms, &What::text(text(i)));
                 s.save_op(n, &it, ms, true, true)?;
                 if i % 6 == 0 {
                     let on = it.link.hash();
