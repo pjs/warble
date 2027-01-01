@@ -188,11 +188,11 @@ jobs:
         run: cargo build --release --locked -p warble --features demo --bins
       - working-directory: warble
         run: |
-          target/release/pace | tee "$RUNNER_TEMP/pace.txt"
+          mkdir -p "$RUNNER_TEMP/found"
+          [ ! -x target/release/pace ] || target/release/pace | tee "$RUNNER_TEMP/found/pace.txt"
           for dark in "" 1; do
             env SCALE=2 ${dark:+DARK=1} target/release/pictures "$RUNNER_TEMP/found/screens${dark:+-dark}"
           done
-          mv "$RUNNER_TEMP/pace.txt" "$RUNNER_TEMP/found/"
       - working-directory: warble
         run: python3 .github/try/use.py target/release/warble "$RUNNER_TEMP/found" "$RUNNER_TEMP/hands"
       - if: always()
@@ -261,4 +261,43 @@ jobs:
         with:
           name: older-${{ matrix.os }}
           path: ${{ runner.temp }}/found
+          retention-days: 7
+
+  arm:
+    name: Using it on Windows with an ARM processor
+    needs: [plan, older]
+    if: always() && contains(needs.plan.outputs.what, 'arm')
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: own
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          path: warble
+          persist-credentials: false
+      - working-directory: warble
+        run: |
+          cp -R ../own/.github/try .github/
+          .github/setup.sh
+          cargo build --release --locked -p warble --features demo --bins
+      - working-directory: warble
+        run: |
+          mkdir -p ../found
+          [ ! -x target/release/pace.exe ] || target/release/pace.exe | tee ../found/pace.txt
+          SCALE=2 target/release/pictures.exe ../found/screens
+      - if: always()
+        working-directory: warble
+        run: python .github/try/use.py target/release/warble.exe ../found powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/windows.ps1
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm
+          path: found
           retention-days: 7

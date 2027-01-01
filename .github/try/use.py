@@ -21,7 +21,7 @@ MAC = sys.platform == "darwin"
 
 class Hands:
     def __init__(self, command):
-        self.p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
 
     def __call__(self, do, **more):
         self.p.stdin.write(json.dumps({"do": do, **more}) + "\n")
