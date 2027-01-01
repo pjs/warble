@@ -670,7 +670,7 @@ mod tests {
         }
         assert!(most < 50.0, "it came {most} ms late");
         // No dip is left where something went.
-        let loud: Vec<f32> = heard[9600..].chunks(480).map(|c| power(c)).collect();
+        let loud: Vec<f32> = heard[9600..].chunks(480).map(power).collect();
         let usual = loud.iter().sum::<f32>() / loud.len() as f32;
         let least = loud.iter().copied().fold(f32::MAX, f32::min);
         assert!(least > usual * 0.2, "it is {} as loud at one place", least / usual);
