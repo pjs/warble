@@ -48,7 +48,7 @@ impl Hasher for Quick {
 
     fn write_u64(&mut self, v: u64) {
         // Both halves of the product, so that every bit of what goes in reaches all of what comes out.
-        let wide = u128::from(self.0 ^ v) * 0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835;
+        let wide = u128::from(self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
         self.0 = (wide as u64) ^ ((wide >> 64) as u64);
     }
 
