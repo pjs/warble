@@ -668,6 +668,8 @@ pub struct ChatView {
     pub came: bool,
     /// How many messages of this person nobody else has yet.
     pub waiting: u32,
+    /// What messages in the list answer, and the one in the message box, as far as it is from before the list.
+    pub quoted: Vec<MsgView>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

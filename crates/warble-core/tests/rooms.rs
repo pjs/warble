@@ -1911,3 +1911,50 @@ fn messages_from_before_a_removal_are_not_counted() {
     alice.see();
     assert!(alice.msg(room, "too late").is_none());
 }
+
+fn what_is_out_of_sight_stays_unread() {
+    let (alice, mut bob, room) = two(true);
+    bob.send(Cmd::Look(Some(room)));
+    alice.say(room, "one");
+    bob.reads(room, "one");
+    bob.until("he saw it", |p| p.chats[&room].unread == 0);
+    bob.send(Cmd::Up(true));
+    alice.say(room, "two");
+    alice.say(room, "@bob, three");
+    bob.reads(room, "@bob, three");
+    bob.until("they are out of sight", |p| p.chats[&room].unread == 2 && p.chats[&room].at == 1);
+    // They still are in another chat, and count as read only when he comes back.
+    bob.send(Cmd::Look(None));
+    alice.say(room, "four");
+    bob.until("there is one more", |p| p.chats[&room].unread == 3);
+    bob.send(Cmd::Look(Some(room)));
+    bob.until("he sees them", |p| p.chats[&room].unread == 0 && p.chats[&room].new.is_some_and(|n| n.1 == 3));
+    bob.send(Cmd::Up(true));
+    alice.say(room, "five");
+    bob.until("one is out of sight", |p| p.chats[&room].unread == 1);
+    bob.send(Cmd::Up(false));
+    bob.until("he is back at the end", |p| p.chats[&room].unread == 0);
+}
+
+/// An answer shows what it answers, however long ago that was.
+#[test]
+fn an_answer_to_an_old_message() {
+    let (alice, mut bob, room) = two(true);
+    alice.say(room, "the question");
+    let old = bob.reads(room, "the question").id;
+    for i in 1..=90 {
+        bob.say(room, &format!("message {i}"));
+    }
+    bob.reads(room, "message 90");
+    bob.send(Cmd::Newest(room));
+    bob.until("it is out of the list", |p| p.msg(room, "the question").is_none());
+    let say = Cmd::Say { chat: room, text: "the answer".into(), re: Some(old), files: vec![] };
+    bob.send(say);
+    let quoted = |p: &Pc| p.chats[&room].quoted.iter().map(|m| (m.who, m.text.clone())).collect::<Vec<_>>();
+    bob.until("it shows", |p| quoted(p).len() == 1);
+    assert_eq!(quoted(&bob), [(alice.id(), "the question".to_owned())]);
+    alice.send(Cmd::Edit { chat: room, msg: old, text: "changed".into() });
+    bob.until("the change shows there, too", |p| quoted(p).first().is_some_and(|q| q.1 == "changed"));
+    alice.send(Cmd::Delete { chat: room, msg: old });
+    bob.until("nothing is left of it", |p| quoted(p).is_empty());
+}

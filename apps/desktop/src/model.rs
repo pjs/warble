@@ -713,6 +713,8 @@ pub struct Chat {
     /// Messages that name you.
     pub at: u32,
     pub msgs: Vec<Msg>,
+    /// Older ones that are answered here. They are not in the list.
+    pub quoted: Vec<Msg>,
     /// Older ones are there, but not loaded.
     pub more: bool,
     /// Newer ones are there, but not loaded.
@@ -770,6 +772,11 @@ impl Chat {
 
     pub fn msg(&self, id: &str) -> Option<&Msg> {
         self.msgs.iter().find(|m| &*m.id == id)
+    }
+
+    /// The message that another one answers.
+    pub fn answered(&self, id: &str) -> Option<&Msg> {
+        self.msg(id).or_else(|| self.quoted.iter().find(|m| &*m.id == id))
     }
 
     pub fn msg_mut(&mut self, id: &str) -> Option<&mut Msg> {

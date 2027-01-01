@@ -586,6 +586,8 @@ impl Live {
                 self.message(a, id, m, mid, old, false)
             })
             .collect();
+        let quoted: Vec<Msg> =
+            v.quoted.iter().map(|m| self.message(a, id, m, m.id.hex().into(), None, false)).collect();
         let looked = self.said.look == self.ids.hash(id) && self.said.look.is_some();
         let far = a.far;
         // It also gets longer when more of what was there all along is loaded, and what is at the top may go meanwhile.
@@ -607,7 +609,7 @@ impl Live {
             a.far = 2;
         }
         let c = a.chat_mut(id);
-        c.msgs = msgs;
+        (c.msgs, c.quoted) = (msgs, quoted);
         (c.unread, c.at) = if looked { (0, 0) } else { (v.unread, v.at) };
         let new = v.new.map(|(h, n)| (h.hex().into(), n));
         if new.as_ref().map(|(m, _)| m) != c.new.as_ref() {

@@ -619,7 +619,7 @@ pub fn message(m: &Msg, called: &Called, first: bool, last: bool) -> Option<El<A
     let conv = a.chat(chat)?;
     let room = a.room(chat).is_some().then(|| chat.clone());
     let gone = a.is_closed(chat);
-    let re = m.re.as_ref().and_then(|r| conv.msg(r));
+    let re = m.re.as_ref().and_then(|r| conv.answered(r));
     let to_me = !me && (called.is_me(&m.text) || re.is_some_and(|r| &*r.who == ME));
     let (c, id, of) = (chat.clone(), m.id.clone(), m.id.clone());
     let outer = Element::new("article", "m")
@@ -1760,7 +1760,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
     let conv = a.chat(id).cloned().unwrap_or_default();
     let v = conv.draft.clone();
     let name = a.with(id).map_or_else(|| a.room(id).map(|r| r.name.clone()).unwrap_or_default(), |u| a.name(&u));
-    let re = conv.reply.as_ref().and_then(|r| conv.msg(r));
+    let re = conv.reply.as_ref().and_then(|r| conv.answered(r));
     let offer = offer(a, id);
     let drop = a.files_over;
     let quiet = matches!(offer, Offer::Nothing | Offer::None(_));

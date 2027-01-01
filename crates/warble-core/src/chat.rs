@@ -1108,6 +1108,7 @@ impl Node {
         for r in &rooms {
             v.waiting += self.unsent(r)?;
         }
+        v.quoted = self.quoted(&rooms, &v)?;
         v.old = self.too_old(room)?;
         v.moved = rooms.iter().any(|r| self.places[r].room.has_moved());
         Ok(Some(v))
@@ -1123,6 +1124,27 @@ impl Node {
             }
         }
         Ok(n)
+    }
+
+    /// The messages that are answered in a chat but aren't in its list.
+    fn quoted(&self, rooms: &[Hash], v: &ChatView) -> Res<Vec<MsgView>> {
+        let here: HashSet<Hash> = v.msgs.iter().map(|m| m.id).collect();
+        let mut out: Vec<MsgView> = vec![];
+        for h in v.msgs.iter().filter_map(|m| m.re).chain(v.reply).filter(|h| !here.contains(h)) {
+            if out.iter().any(|m| m.id == h) {
+                continue;
+            }
+            for r in rooms {
+                if let Some(op) = self.store.op(self.places[r].room.n, &h)?
+                    && op.shows <= self.now
+                    && !self.is_hidden(r, &op)
+                    && let Some(m) = self.msg_view(r, &op)?
+                {
+                    out.push(m);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Someone here runs a version that this one can't work with any more.
