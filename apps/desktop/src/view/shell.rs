@@ -832,6 +832,7 @@ fn rooms(a: &App) -> Vec<El<App>> {
             if let Some(w) = a.waits_for() {
                 list = list.kid(
                     button("nr mut")
+                        .label(t!("Waiting to join {name}", name = w.room))
                         .kid(super::art::room_art(&w.room, &w.art, 20.0))
                         .kid(span("nm").kid(w.room.clone()))
                         .kid(span("rt row").kid(span("spin").css("width:13px;height:13px")))

@@ -1156,6 +1156,19 @@ fn a_room_that_you_want_back_shows_once() {
     assert!(s.stage.find("Stop waiting").is_some());
 }
 
+/// The mark that turns beside a room you wait for is only for the eyes, so the line says it, whether the list is folded or not.
+#[test]
+fn the_line_of_a_room_says_that_you_wait() {
+    for folded in [false, true] {
+        let mut s = screen("waitadm", SIZE, false).unwrap();
+        s.app.dlg = None;
+        s.app.rail = folded;
+        s.show();
+        assert!(s.click("[aria-label=Waiting to join Thursday squad]"), "folded: {folded}");
+        assert!(s.stage.find("Stop waiting").is_some());
+    }
+}
+
 #[test]
 fn a_screen_reader_hears_all_of_it() {
     let s = screen("main", SIZE, false).unwrap();
