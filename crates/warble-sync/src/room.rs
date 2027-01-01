@@ -566,6 +566,8 @@ const FILLS: i64 = 3000;
 const NEWS: i64 = 60_000;
 /// Up to so many devices, a room is small enough that everyone tells everyone everything at once.
 const BIG: usize = 16;
+/// How many epochs a device remembers having been in, for its note.
+const STOOD: usize = 16;
 /// So many devices in a big room say soon that they have the newest keys, besides the owner and the admins.
 const NOTERS: usize = 32;
 /// When the others do, if the keys didn't change again before that and the room didn't split.
@@ -690,6 +692,8 @@ pub struct Room {
     /// When the current epoch began here.
     entered: i64,
     noted: bool,
+    /// The latest epochs that this device came into, and when, the newest last.
+    stood: VecDeque<(Hash, i64)>,
     notes: HashMap<Hash, Signed<Note>>,
     line: Vec<Hash>,
     chains: HashMap<Hash, Chain>,
@@ -996,6 +1000,7 @@ impl Room {
             unopened: VecDeque::new(),
             entered: cx.tick,
             noted: false,
+            stood: VecDeque::new(),
             notes: HashMap::new(),
             line: vec![],
             chains: HashMap::new(),
@@ -3303,6 +3308,12 @@ impl Room {
         theirs.is_some() && theirs == self.epoch()
     }
 
+    /// Whether the room has other devices, but none of them is linked.
+    fn is_alone(&self) -> bool {
+        let list = self.list();
+        list.devices().count() > 1 && !self.peers.keys().any(|d| list.device(d).is_some())
+    }
+
     /// Whether a device is on the list that has no keys and hasn't asked for them yet, although it is here or was let in just
     /// now. Whoever is at a door asks right away, but in a big room that may take longer to get here than the news of them.
     fn expects_someone(&self, cx: Cx) -> bool {
@@ -3437,6 +3448,8 @@ impl Room {
                         self.tell_package(cx, to, d);
                     }
                 }
+                // Nobody is here who could hear of it, and those who come may be further already. Then it would split the room.
+                Some((add, remove)) if add.is_empty() && remove.is_empty() && self.is_alone() => self.due = None,
                 Some((add, remove)) => {
                     let mut since = *self.due.get_or_insert(now + GATHER);
                     if add.is_empty() && remove.is_empty() && self.expects_someone(cx) {
@@ -3462,7 +3475,8 @@ impl Room {
                         // Whoever has just come online may still learn that the others are further.
                         // Two halves would cost everyone more than some seconds do.
                         // It may also be someone who never got as far as that, so no newcomer waits long for it.
-                        if self.crowded(cx) && self.missed_someone() {
+                        let idle = add.is_empty() && remove.is_empty();
+                        if (idle || self.crowded(cx)) && self.missed_someone() {
                             since = since.max(if new { self.settles() } else { self.online + MISSED });
                         }
                         let back = !add.is_empty() && !new;
@@ -3470,7 +3484,6 @@ impl Room {
                             since += ELSEWHERE;
                         }
                         // With only a few links so far, nobody waits for more, unless the change lets nobody in or out.
-                        let idle = add.is_empty() && remove.is_empty();
                         let few = self.peers.len() < FEW && !idle || !self.crowded(cx);
                         if !few || back || self.peers.values().any(|p| p.lacking.is_some()) {
                             since = since.max(self.settles());
@@ -3503,14 +3516,14 @@ impl Room {
                 }
             }
             // Whoever came in through a change that lost a race finds nobody else there, and shouldn't count as a half.
-            if !self.noted
-                && now - self.entered >= RACE
-                && now - self.entered
-                    >= if self.is_alone_elsewhere() { 6 * RACE } else { RACE }
-                        + self.turn_to_note(cx)
-                        + 3 * self.slowest(cx)
-            {
-                self.note(cx)?;
+            if !self.noted && self.stood.front().is_some_and(|(_, t)| now - t >= RACE) {
+                let turn = self.turn_to_note(cx);
+                let wait = if self.is_alone_elsewhere() { 6 * RACE } else { RACE } + turn + 3 * self.slowest(cx);
+                if now - self.entered >= wait {
+                    self.note(cx)?;
+                } else if turn == 0 {
+                    self.note_where_it_stood(cx, wait)?;
+                }
             }
         }
         for d in self.peers.keys().copied().collect::<Vec<_>>() {
@@ -3689,6 +3702,10 @@ impl Room {
         self.untidy += 1;
         self.apart = None;
         self.noted = false;
+        self.stood.push_back((epoch, self.entered));
+        if self.stood.len() > STOOD {
+            self.stood.pop_front();
+        }
         self.due = None;
         self.without = 0;
         self.stir(cx.tick);
@@ -3704,11 +3721,27 @@ impl Room {
         }
     }
 
+    /// While people come all the time, no epoch lasts long enough for a note. Then the part of a split room that has the
+    /// owner would count as one where nobody is, so this device says which epoch it came through.
+    fn note_where_it_stood(&mut self, cx: Cx, wait: i64) -> Result<()> {
+        let at = |e: &Hash| self.line.iter().position(|l| l == e);
+        let said = self.notes.get(&cx.me.device).and_then(|n| at(&n.what.epoch)).unwrap_or(usize::MAX);
+        let old = self.stood.iter().rev().filter(|(_, t)| cx.tick - t >= wait);
+        match old.filter_map(|(e, _)| at(e).map(|i| (i, *e))).find(|(i, _)| *i > 0) {
+            Some((i, e)) if i < said => self.note_at(cx, e),
+            _ => Ok(()),
+        }
+    }
+
     /// Says that this device is in this epoch. From now on another change for the epoch before is a split, not a race.
     fn note(&mut self, cx: Cx) -> Result<()> {
         let Some(epoch) = self.epoch() else { return Ok(()) };
         self.noted = true;
         self.before = None;
+        self.note_at(cx, epoch)
+    }
+
+    fn note_at(&mut self, cx: Cx, epoch: Hash) -> Result<()> {
         // Each one has to be newer than the one before, also after this clock was ahead.
         let last = self.notes.get(&cx.me.device).map(|n| n.what.time).filter(|t| *t <= cx.now + AHEAD);
         let what = Note { room: self.id, epoch, time: cx.now.max(last.unwrap_or(0) + 1), device: cx.me.device };

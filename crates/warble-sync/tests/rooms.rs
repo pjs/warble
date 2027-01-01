@@ -4341,6 +4341,49 @@ fn newcomers_cost_a_big_room_little() {
     assert!(many.0 < 30.0 && many.1 < 1_700_000 && many.2 < 8 * n, "{many:?} for {more} newcomers");
 }
 
+/// Someone heard that another one joined, but went offline before the keys changed for it. Once back, they don't change the
+/// keys by themselves while nobody is there who could say that the others went on long ago.
+#[test]
+fn whoever_comes_back_first_doesnt_split_the_room() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo"]);
+    w.pcs.push(Pc::new("Dan"));
+    let epoch = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().epoch();
+    let invite = w.invite(0, false);
+    w.groups(&[&[0, 1, 2]]);
+    w.run(2000);
+    let before = epoch(&w, 2);
+    w.join_with(3, 0, &invite);
+    while w.pcs[2].room.as_ref().unwrap().members().list().devices().count() < 4 {
+        w.run(20);
+    }
+    w.groups(&[&[0, 1, 3]]);
+    assert_eq!(epoch(&w, 2), before);
+    w.run(200_000);
+    assert_ne!(epoch(&w, 0), before);
+    assert_eq!(epoch(&w, 2), before, "Cleo changed the keys alone");
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(10_000);
+    w.agree(&[0, 1, 2, 3]);
+}
+
+/// The keys of the owner's half change so often that no epoch lasts long there. It still counts as the owner's.
+#[test]
+fn a_busy_half_still_has_its_owner() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan", "Eve"]);
+    w.groups(&[&[0, 1], &[2, 3, 4]]);
+    w.with(2, |r, cx| r.renew(cx)).unwrap();
+    for _ in 0..10 {
+        w.with(0, |r, cx| r.renew(cx)).unwrap();
+        w.run(6000);
+    }
+    w.groups(&[&[0, 1, 2, 3, 4]]);
+    for _ in 0..100 {
+        w.run(200);
+        assert!(w.pcs[0].room.as_ref().unwrap().is_in(), "the owner gave way");
+    }
+    w.agree(&[0, 1, 2, 3, 4]);
+}
+
 /// A room has split, and nothing happens in it. The two halves still find together soon after they meet.
 #[test]
 fn a_calm_room_that_has_split_doesnt_stay_like_that() {
