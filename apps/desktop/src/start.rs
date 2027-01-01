@@ -6,6 +6,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 
 use warble_core::api::Pick;
 use warble_core::program::cli;
@@ -239,6 +242,12 @@ impl Drop for Comes {
         if let Some(c) = &mut self.0 {
             // That tells it to take its text off the screen and to end.
             drop(c.stdin.take());
+            // The newer version must not wait for a window that hangs.
+            let end = Instant::now() + Duration::from_secs(2);
+            while matches!(c.try_wait(), Ok(None)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = c.kill();
             let _ = c.wait();
         }
     }
@@ -504,7 +513,7 @@ fn surely<T>(open: impl Fn() -> Result<T, Option<warble_core::Fail>>) -> Result<
             }
             r => return r,
         }
-        std::thread::sleep(std::time::Duration::from_millis(wait));
+        std::thread::sleep(Duration::from_millis(wait));
     }
     open()
 }

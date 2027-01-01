@@ -87,7 +87,7 @@ CREATE TABLE draft (room BLOB PRIMARY KEY, text TEXT NOT NULL, re BLOB);
 PRAGMA user_version = 3;
 ";
 /// The version of all this. It gets higher when an older Warble couldn't read what is written now.
-const VERSION: i64 = 3;
+const VERSION: i64 = LAYOUT as i64;
 
 /// Set when what another copy had was taken in, and what is cleared has to be looked at anew.
 pub(crate) const LOOK_AGAIN: &str = "look again";
