@@ -188,6 +188,17 @@ pub mod pretend {
         set(&CUT, a, b, yes);
     }
 
+    static SILENT: Mutex<BTreeSet<[Hash; 2]>> = Mutex::new(BTreeSet::new());
+
+    /// The link between them stays, but messages get lost, and both find that nothing comes back over it.
+    pub fn set_silent(a: Hash, b: Hash, yes: bool) {
+        set(&SILENT, a, b, yes);
+    }
+
+    pub(crate) fn is_silent(a: &Hash, b: &Hash) -> bool {
+        SILENT.lock().expect("nobody panics here").contains(&[*a, *b])
+    }
+
     static DHT: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
     /// A DHT on this computer, for as long as this exists.

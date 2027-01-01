@@ -380,10 +380,14 @@ impl Node {
             v.status = self.status().map(|(t, _)| t).unwrap_or_default();
         }
         for (d, _) in self.known.iter().filter(|(_, k)| k.person == *who) {
-            if let Some(l) = self.net.link(d) {
+            // A link where nothing comes back any more is still there for a while.
+            let link = self.net.link(d);
+            let silent = link.as_ref().is_some_and(warble_net::Link::is_silent);
+            if let Some(l) = link.filter(|_| !silent) {
                 v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
             } else if matches!(v.reach, Reach::Not | Reach::Lost) && v.online {
-                let lost = if self.heard.get(d).is_some_and(|h| h.lost.is_some()) { Reach::Lost } else { Reach::Not };
+                let broke = silent || self.heard.get(d).is_some_and(|h| h.lost.is_some());
+                let lost = if broke { Reach::Lost } else { Reach::Not };
                 v.reach = self.via(d).map_or(lost, |(who, ms)| Reach::Via(who, ms));
             }
             if self.is_near(d)

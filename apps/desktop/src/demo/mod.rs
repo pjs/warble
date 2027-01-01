@@ -5,6 +5,8 @@
 
 pub mod boards;
 #[cfg(test)]
+mod calls;
+#[cfg(test)]
 mod tests;
 pub mod tiles;
 
