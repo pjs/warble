@@ -171,6 +171,13 @@ fn it_finds_what_the_website_offers() {
     assert!(open("0.1.0", 5).try_ready(5).is_none());
     let b = open("0.1.1", 4);
     assert!(b.ready().is_none() && b.own().unwrap().contains("version 0.1.1"));
+    drop(b);
+    // Someone installs the older one again, and the newer one is offered as if it were the first time.
+    let mut again = open("0.1.0", 6);
+    again.set_ready(&f.list);
+    assert!(!again.has_failed() && again.try_ready(6).is_some());
+    drop(again);
+    let b = open("0.1.1", 4);
 
     // Old news doesn't come back, and neither does a list of something else.
     let mut b = b;

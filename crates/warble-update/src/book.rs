@@ -189,6 +189,10 @@ impl Book {
                 me.state.own = Some(t);
             }
         }
+        // It did work. If someone installs an older version later, the newer one hasn't failed there.
+        if Version::parse(&me.state.tried).is_ok_and(|v| v <= me.version) {
+            me.forget_tries();
+        }
         if me.own().is_none() {
             me.state.own = None;
         }
@@ -519,8 +523,12 @@ impl Book {
     /// What was ready can't be installed after all, so it is to be downloaded again.
     pub fn drop_ready(&mut self) {
         self.state.ready = None;
-        (self.state.tried, self.state.tries, self.state.tried_at) = (String::new(), 0, 0);
+        self.forget_tries();
         self.save();
+    }
+
+    fn forget_tries(&mut self) {
+        (self.state.tried, self.state.tries, self.state.tried_at) = (String::new(), 0, 0);
     }
 
     /// Whether nothing was looked for in a while, so that nobody knows if this is the newest version.
