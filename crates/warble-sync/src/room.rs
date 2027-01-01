@@ -2746,8 +2746,14 @@ impl Room {
             Ok(())
         })?;
         g.saved();
-        // Whoever is in there has the keys, too. An answer to what they asked before would only take them away again.
-        g.members().iter().for_each(|(_, d)| drop(self.packages.remove(d)));
+        // Whoever is in there has the keys, too. An answer to what they asked before would only take them away again. But
+        // someone whose last word is that they have none is in there only as they were before. They still wait, and may
+        // have asked no one else. If they have some by now, they say so soon.
+        for (_, d) in g.members() {
+            if !self.peers.get(&d).and_then(|p| p.hello.as_ref()).is_some_and(|h| h.line.is_empty()) {
+                self.packages.remove(&d);
+            }
+        }
         self.group = Some(g);
         self.before = None;
         self.lost = false;
