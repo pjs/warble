@@ -403,6 +403,12 @@ const EXPECTED: i64 = 5000;
 const REMIND: i64 = 3000;
 /// Where the names are kept that came along when this device came in.
 const NAMES: &str = "names";
+
+/// Stands for the name that someone has in general, or for the one that they have in a room only.
+fn name_key(who: &Hash, nick: bool) -> u64 {
+    let h = Hash::of("whose name", &[&who.0, &[u8::from(nick)]]);
+    u64::from_le_bytes(h.0[..8].try_into().expect("a hash is longer"))
+}
 /// Where it is kept when someone really came in.
 const FAR: &str = "far";
 /// So many of those are enough. Beyond that, only the date counts.
@@ -914,6 +920,53 @@ impl Room {
         self.profiles.values().filter(here).cloned().collect()
     }
 
+    /// Which names are known here that weren't said in the room, or `all` of them. See [`Self::known_among`].
+    pub fn known_names(&self, all: bool) -> Vec<(u64, Moment)> {
+        if all {
+            return self.known_among(&self.names());
+        }
+        let l = self.list();
+        let here = |w: &Hash| l.members.contains_key(w) || l.waiting.contains_key(w);
+        self.known_among(&self.unsaid().filter(|(w, _)| here(w)).map(|(_, p)| p.clone()).collect::<Vec<_>>())
+    }
+
+    /// Names in few bytes: whose each is, and from when.
+    pub fn known_among(&self, names: &[Signed<Named>]) -> Vec<(u64, Moment)> {
+        let of = |p: &Signed<Named>| Some((name_key(&self.person_of(&p.what.by)?, p.what.profile.nick), p.what.at));
+        let mut all: Vec<_> = names.iter().filter_map(of).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// The names of people in the room that someone else knows and this device doesn't, and how many of theirs belong to
+    /// nobody whom this device knows in the room.
+    pub fn lacks_names(&self, theirs: &[(u64, Moment)]) -> (Vec<u64>, usize) {
+        let l = self.list();
+        let mut mine = HashMap::new();
+        for who in l.members.keys().chain(l.waiting.keys()) {
+            for nick in [false, true] {
+                let at = self.profiles.get(&(*who, nick)).map(|p| p.what.at);
+                mine.insert(name_key(who, nick), at);
+            }
+        }
+        let news = |(k, at): &&(u64, Moment)| mine.get(k).is_some_and(|m| m.is_none_or(|m| m < *at));
+        let strange = theirs.iter().filter(|(k, _)| !mine.contains_key(k)).count();
+        (theirs.iter().filter(news).map(|(k, _)| *k).collect(), strange)
+    }
+
+    /// Whether anyone in the room has no name here.
+    pub fn lacks_a_name(&self) -> bool {
+        self.list().members.keys().any(|w| !self.profiles.contains_key(&(*w, false)))
+    }
+
+    /// Some of the names, for someone who has asked for them.
+    pub fn names_for(&self, keys: &HashSet<u64>) -> Vec<Signed<Named>> {
+        let asked = |p: &Signed<Named>| {
+            self.person_of(&p.what.by).is_some_and(|w| keys.contains(&name_key(&w, p.what.profile.nick)))
+        };
+        self.names().into_iter().filter(asked).collect()
+    }
+
     /// Takes in what [`Self::names`] gave, and returns those that are right and new here.
     pub fn take_names(&mut self, cx: Cx, list: Vec<Signed<Named>>) -> Result<Vec<(Hash, Signed<Named>)>> {
         self.awake(|r| r.keep_names(cx, list))
@@ -995,6 +1048,11 @@ impl Room {
     pub fn has_keys(&self, person: &Hash) -> bool {
         let members = self.group.iter().flat_map(|g| g.members());
         members.into_iter().any(|(_, d)| self.person_of(&d) == Some(*person))
+    }
+
+    /// The devices of this room that are linked.
+    pub fn linked(&self) -> impl Iterator<Item = &Hash> {
+        self.peers.keys().filter(|d| self.list().device(d).is_some())
     }
 
     pub fn is_linked(&self, device: &Hash) -> bool {

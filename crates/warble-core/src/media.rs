@@ -1527,7 +1527,7 @@ mod tests {
             let key = Key::from_seed(&Seed::new());
             let address = warble_net::address_of(&secret);
             let ties = Finder::new(&secret, b"").ties(&device, b"", None, false);
-            let peer = Peer { device, key: key.public().clone(), address, dial: true, ties };
+            let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, ties };
             let o = Options { address: secret, device, key, port: 0, outside: false };
             let (net, inc) = Net::start(o).await.unwrap();
             (net, inc, peer)

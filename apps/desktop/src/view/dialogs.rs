@@ -368,7 +368,10 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
             .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(&door.by))))
             .foot(span("spin"))
-            .foot(span("t2 f1").kid(t!("Looking for someone in the room")))
+            .foot(span("t2 f1").kid(match a.waiting.as_ref().and_then(|w| w.got) {
+                Some(n) => getting(n),
+                None => t!("Looking for someone in the room"),
+            }))
             .foot(btn("g", t!("Cancel")).click(|a, _| {
                 a.send(Cmd::StopJoining);
                 dlg!(a, Dlg::JoinAs { step, .. } => *step = 0);
@@ -381,6 +384,10 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
 /// It goes on looking all the same, because they may update while it does.
 fn other_version() -> String {
     t!("Someone is there, but their version of Warble doesn’t fit yours. Update Warble on both computers.")
+}
+
+fn getting(percent: u8) -> String {
+    t!("Getting the room, {n}%", n = percent)
 }
 
 /// Whether an invite has been tried for so long that something may be wrong with it.
@@ -402,7 +409,10 @@ fn no_answer(by: &str) -> String {
 fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
     let long = a.waiting.as_ref().and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
     let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
-    let title = if !admin {
+    let got = a.waiting.as_ref().and_then(|w| w.got);
+    let title = if let Some(n) = got {
+        getting(n)
+    } else if !admin {
         t!("Waiting for a member to let you in")
     } else if names.is_empty() {
         t!("Waiting for an admin to let you in")
@@ -410,7 +420,9 @@ fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
         t!("Waiting for {names} to let you in", names = either(names))
     };
     dialog(room, 420.0)
-        .sub(if admin {
+        .sub(if got.is_some() {
+            t!("You’re in. It’s a big room, so this takes a moment.")
+        } else if admin {
             t!("An admin has to let you in.")
         } else if strange {
             other_version()

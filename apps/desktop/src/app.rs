@@ -167,6 +167,8 @@ pub struct Waiting {
     pub strange: bool,
     /// When to say that nobody has answered, in seconds of the app's clock.
     pub late: f64,
+    /// You are let in, and so much of what there is to know about the room has come, in percent.
+    pub got: Option<u8>,
 }
 
 impl Waiting {
