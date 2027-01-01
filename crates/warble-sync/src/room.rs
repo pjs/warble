@@ -1622,10 +1622,12 @@ impl Room {
         !self.peers.is_empty()
     }
 
-    /// The devices this one has a link to that have a link to another one.
+    /// The devices in the room this one has a link to that have a link to another one. A link to someone who was removed can
+    /// stay because of another room.
     pub fn between(&self, device: &Hash) -> impl Iterator<Item = &Hash> {
         let has = move |p: &&Peer| p.hello.as_ref().is_some_and(|h| h.links.contains(device));
-        self.peers.iter().filter(move |(_, p)| has(p)).map(|(d, _)| d)
+        let list = self.list();
+        self.peers.iter().filter(move |(d, p)| has(p) && list.device(d).is_some()).map(|(d, _)| d)
     }
 
     /// Whether a device this one has a link to says that it has one to another.

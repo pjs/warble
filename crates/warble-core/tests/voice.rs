@@ -12,7 +12,7 @@ use warble_core::api::{Notice, Reach, Showing};
 use warble_core::media::{Frame, Kind, Sink};
 use warble_core::{Cmd, Event, Helping};
 use warble_crypto::Hash;
-use warble_net::pretend::{set_cut, set_delay, set_far, set_held, set_old, set_small};
+use warble_net::pretend::{set_cut, set_delay, set_far, set_held, set_old, set_silent, set_small};
 
 /// Remembers what was heard.
 #[derive(Default)]
@@ -1028,4 +1028,96 @@ fn removed_while_someone_passes_it_on() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     shows.join().unwrap();
     assert_eq!(seen(out), 0, "{} still sees it", all[out].name);
+}
+
+/// One of them passes the call on and is removed from the room, before they can hear of it themselves. The others share
+/// another room with them, so the links stay. They go on without them at once.
+#[test]
+fn whoever_passes_it_on_is_removed() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol", "Dan"].map(Pc::person_in_crowd);
+    let room = all[0].make_room("Hall");
+    let other = all[0].make_room("Yard");
+    for r in [room, other] {
+        let link = all[0].invite(r, false);
+        for p in &mut all[1..] {
+            p.join(&link);
+        }
+    }
+    let ids = all.each_ref().map(Pc::id);
+    let ears = all.each_ref().map(ear);
+    // The owner can't be removed, so one of the others has to be there first.
+    all[1..].iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[1..]));
+    all[0].until("one of them passes it on", |_| ears[1..].iter().all(|e| e.call.lock().unwrap().len() == 3));
+    all[0].send(Cmd::Voice { room, side: String::new() });
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    settled(&all, &ears);
+    // Now and then the owner takes over while they all come in. Once they are out for a moment, someone else does it.
+    let media = all.each_ref().map(|p| p.core.media().clone());
+    while media[0].is_host() {
+        all[0].send(Cmd::LeaveVoice);
+        all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[1..]));
+        all[0].until("someone else passes it on", |_| media[1..].iter().any(|m| m.is_host()));
+        all[0].send(Cmd::Voice { room, side: String::new() });
+        all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+        settled(&all, &ears);
+    }
+    let host = media.iter().position(|m| m.is_host()).unwrap();
+    let devices = all.each_ref().map(device);
+    let left: Vec<usize> = (0..4).filter(|i| *i != host).collect();
+    left.iter().for_each(|i| set_silent(devices[*i], devices[host], true));
+    all[0].send(Cmd::Remove { room, who: vec![ids[host]], since: None });
+    for i in &left {
+        all[*i].until("they are out", |p| p.rooms[&room].members.iter().all(|m| m.0 != ids[host]));
+        let (media, known) = (all[*i].core.media().clone(), Instant::now());
+        while media.speaks_to().contains(&devices[host]) {
+            assert!(known.elapsed() < Duration::from_millis(300), "voices still go to them");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    all[0].until("they have new keys", |_| left.iter().all(|i| ears[*i].call.lock().unwrap().len() == 3));
+    let heard = speak(&all[left[0]], Kind::Voice, &[&ears[left[1]], &ears[left[2]], &ears[host]]);
+    assert!(heard[..2].iter().all(|n| *n > 90) && heard[2] == 0, "{heard:?} of 100");
+}
+
+/// Two people in a call have no line to each other, so someone in the room passes their voices on. Once that one is removed,
+/// someone else does, even though the links to them stay because of another room.
+#[test]
+fn whoever_is_between_two_is_removed() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol", "Dan"].map(Pc::person);
+    let room = all[0].make_room("Hall");
+    let other = all[0].make_room("Yard");
+    for r in [room, other] {
+        let link = all[0].invite(r, false);
+        for p in &mut all[1..] {
+            p.join(&link);
+        }
+    }
+    let ids = all.each_ref().map(Pc::id);
+    let devices = all.each_ref().map(device);
+    let ears = all.each_ref().map(ear);
+    set_cut(devices[0], devices[1], true);
+    all[..2].iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[..2]));
+    let by = |p: &Pc| (2..4).find(|i| p.core.media().speaks_to().contains(&devices[*i]));
+    all[0].until("someone passes it on", |p| by(p).is_some());
+    all[0].until("they hear each other", |_| ears[..2].iter().all(|e| e.call.lock().unwrap().len() == 2));
+    let out = by(&all[0]).unwrap();
+    // Their app doesn't say that it has no links in this room any more.
+    (0..2).for_each(|i| set_silent(devices[i], devices[out], true));
+    all[0].send(Cmd::Remove { room, who: vec![ids[out]], since: None });
+    for p in &mut all[..2] {
+        p.until("they are out", |p| p.rooms[&room].members.iter().all(|m| m.0 != ids[out]));
+        let (media, known) = (p.core.media().clone(), Instant::now());
+        while media.speaks_to().contains(&devices[out]) {
+            assert!(known.elapsed() < Duration::from_millis(500), "voices still go to them");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let heard = speak(&all[0], Kind::Voice, &[&ears[1]]);
+    assert!(heard[0] > 90, "{heard:?} of 100");
+    set_cut(devices[0], devices[1], false);
 }

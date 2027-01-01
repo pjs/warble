@@ -1350,6 +1350,10 @@ impl Node {
     /// Whether someone is there to pass a call on. In a call, a sign of life also comes over others, so nobody else takes
     /// over only because one of them has lost their link to the host.
     fn can_host(&self, d: &Hash, room: &Hash) -> bool {
+        // Whoever was removed gets nothing more to pass on, and the others don't wait for them.
+        if self.places.get(room).is_none_or(|p| p.room.list().device(d).is_none()) {
+            return false;
+        }
         let there = self.places.get(room).and_then(|p| p.beats.get(d));
         let call = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.who().contains(d)).map(|m| &m.call);
         let call = call.filter(|c| !c.is_leaving(d));
