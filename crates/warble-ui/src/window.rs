@@ -1242,6 +1242,7 @@ fn key(code: &Code) -> Key {
             NamedKey::Space => Key::Char(" ".into()),
             NamedKey::Backspace => Key::Backspace,
             NamedKey::Delete => Key::Delete,
+            NamedKey::Insert => Key::Insert,
             NamedKey::ArrowUp => Key::Up,
             NamedKey::ArrowDown => Key::Down,
             NamedKey::ArrowLeft => Key::Left,

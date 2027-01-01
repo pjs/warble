@@ -689,6 +689,7 @@ on-this-pc = On this { $pc }
 on-your-other-device-open-settings-devices-link-a-device = On your other device, open Settings, Devices, Link a device.
 on-your-own-pc-open-settings-bots-new-bot-and-pick-another-c = On your own { $pc }, open Settings, Bots, New bot and pick Another computer.
 once-the-bots-code-works-youre-signed-out-here-and-your-iden = Once the bot’s code works, you’re signed out here, and your identity and messages are deleted from this { $pc }.
+one-message-can-have-most-characters-and-this-has-long = One message can have { $most } characters, and this has { $long }.
 online = Online
 online-now-in-text = online now
 online-while-this-pc-is-on = Online while this { $pc } is on

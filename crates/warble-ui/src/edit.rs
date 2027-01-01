@@ -24,6 +24,16 @@ pub enum Step {
     All,
 }
 
+/// What someone goes on doing. All of it is one step to undo.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Run {
+    #[default]
+    Nothing,
+    Typing,
+    /// Deleting, backwards or not, as a key that is held down does.
+    Deleting(bool),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Edit {
     pub text: String,
@@ -38,7 +48,7 @@ pub struct Edit {
     goal: Option<f32>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
-    typing: bool,
+    run: Run,
     /// The app hasn't seen the last change yet.
     fresh: bool,
 }
@@ -65,12 +75,12 @@ impl Edit {
         let typed = std::mem::take(&mut self.fresh);
         if self.text != text {
             if !typed && !secret {
-                self.save(false);
+                self.save(Run::Nothing);
             }
             text.clone_into(&mut self.text);
             self.caret = text.len();
             self.anchor = text.len();
-            self.typing = false;
+            self.run = Run::Nothing;
         }
     }
 
@@ -91,15 +101,15 @@ impl Edit {
         &self.text[self.range()]
     }
 
-    fn save(&mut self, typing: bool) {
-        if !(typing && self.typing) {
+    fn save(&mut self, run: Run) {
+        if run == Run::Nothing || run != self.run {
             self.undo.push((self.text.clone(), self.caret));
             if self.undo.len() > 200 {
                 self.undo.remove(0);
             }
         }
         self.redo.clear();
-        self.typing = typing;
+        self.run = run;
         self.goal = None;
     }
 
@@ -117,7 +127,7 @@ impl Edit {
         }
         let typing =
             clean.graphemes(true).count() == 1 && !clean.contains(char::is_whitespace) && self.caret == self.anchor;
-        self.save(typing);
+        self.save(if typing { Run::Typing } else { Run::Nothing });
         self.fresh = true;
         let r = self.range();
         self.text.replace_range(r.clone(), &clean);
@@ -127,13 +137,14 @@ impl Edit {
     }
 
     pub fn delete(&mut self, back: bool, step: Step) -> bool {
-        if self.caret == self.anchor {
+        let alone = self.caret == self.anchor;
+        if alone {
             self.anchor = if back { self.before(self.caret, step) } else { self.after(self.caret, step) };
             if self.anchor == self.caret {
                 return false;
             }
         }
-        self.save(false);
+        self.save(if alone { Run::Deleting(back) } else { Run::Nothing });
         self.fresh = true;
         let r = self.range();
         self.text.replace_range(r.clone(), "");
@@ -148,7 +159,7 @@ impl Edit {
         to.push((std::mem::replace(&mut self.text, text), self.caret));
         self.caret = caret.min(self.text.len());
         self.anchor = self.caret;
-        self.typing = false;
+        self.run = Run::Nothing;
         self.fresh = true;
         true
     }
@@ -200,7 +211,7 @@ impl Edit {
             self.anchor = self.caret;
         }
         self.goal = None;
-        self.typing = false;
+        self.run = Run::Nothing;
     }
 
     /// Moves the caret up or down a line. Returns `false` when there is no line that way.
@@ -213,7 +224,7 @@ impl Edit {
         if !keep {
             self.anchor = self.caret;
         }
-        self.typing = false;
+        self.run = Run::Nothing;
         true
     }
 
@@ -227,7 +238,7 @@ impl Edit {
             self.anchor = self.caret;
         }
         self.goal = None;
-        self.typing = false;
+        self.run = Run::Nothing;
     }
 
     /// Picks the word at a place, as a double click does.
@@ -263,6 +274,33 @@ mod tests {
         assert_eq!(e.text, "hello wow");
         assert!(e.delete(true, Step::Word));
         assert_eq!(e.text, "hello ");
+    }
+
+    #[test]
+    fn brings_back_all_that_a_held_key_deleted() {
+        let long = "word ".repeat(200);
+        for back in [true, false] {
+            let mut e = Edit::new(&long);
+            e.go(if back { long.len() } else { 0 }, false);
+            while e.delete(back, Step::Letter) {}
+            assert_eq!(e.text, "");
+            assert!(e.undo());
+            assert_eq!(e.text, long);
+            assert!(!e.undo());
+        }
+        // Moving the caret, typing, and deleting the other way each begin a new step.
+        let mut e = Edit::new("one two");
+        e.delete(true, Step::Letter);
+        e.insert("x", false, None);
+        e.delete(true, Step::Letter);
+        e.walk(true, Step::Word, false);
+        e.delete(true, Step::Letter);
+        e.delete(false, Step::Letter);
+        let mut was = vec![];
+        while e.undo() {
+            was.push(e.text.clone());
+        }
+        assert_eq!(was, ["onetw", "one tw", "one twx", "one tw", "one two"]);
     }
 
     #[test]

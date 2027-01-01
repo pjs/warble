@@ -1891,9 +1891,14 @@ impl<S> Ui<S> {
             return;
         }
         let main = p.mods.main();
+        let copies = match &p.key {
+            Key::Char(c) => main && c.eq_ignore_ascii_case("c"),
+            Key::Insert => p.mods.ctrl && !p.mods.shift && !cfg!(target_os = "macos"),
+            _ => false,
+        };
         match &p.key {
             Key::Tab if !main && !p.mods.alt => self.tab(p.mods.shift, state, now),
-            Key::Char(c) if main && c.eq_ignore_ascii_case("c") => {
+            _ if copies => {
                 if let Some(t) = self.picked() {
                     self.asks.push(Ask::Copy(t));
                 }
@@ -2070,7 +2075,16 @@ impl<S> Ui<S> {
         } else {
             Step::Letter
         };
-        let letter = p.plain.map(|c| c.to_ascii_lowercase());
+        // The keys that cut, copied and pasted before there were letters for it still do, except on a Mac.
+        let old = match (&p.key, p.mods.ctrl, p.mods.shift) {
+            _ if mac || p.mods.alt || p.mods.meta => None,
+            (Key::Delete, false, true) if self.picked().is_some_and(|t| !t.is_empty()) => Some('x'),
+            (Key::Insert, true, false) => Some('c'),
+            (Key::Insert, false, true) => Some('v'),
+            _ => None,
+        };
+        let main = main || old.is_some();
+        let letter = old.or(p.plain.map(|c| c.to_ascii_lowercase()));
         let changed = match &p.key {
             Key::Left => self.with_edit(now, |e, _| e.walk(true, step, keep)).map(|()| false),
             Key::Right => self.with_edit(now, |e, _| e.walk(false, step, keep)).map(|()| false),
@@ -2090,7 +2104,7 @@ impl<S> Ui<S> {
                 .map(|()| false)
             }
             Key::Backspace => self.with_edit(now, |e, _| e.delete(true, step)),
-            Key::Delete => self.with_edit(now, |e, _| e.delete(false, step)),
+            Key::Delete if old.is_none() => self.with_edit(now, |e, _| e.delete(false, step)),
             Key::Enter if multi => {
                 self.type_text("\n", state, now);
                 return true;

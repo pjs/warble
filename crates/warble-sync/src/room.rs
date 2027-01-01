@@ -26,7 +26,7 @@ use warble_crypto::{Hash, media, pack, seal, unpack_open};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
-use crate::members::{Act, FORMATS, HEADS, Kind, List, Members, PAST, Reach, Role, SignedChange, Since};
+use crate::members::{Act, Did, FORMATS, HEADS, Kind, List, Members, PAST, Reach, Role, SignedChange, Since};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
 
 /// This device.
@@ -407,6 +407,9 @@ const EXPECTED: i64 = 5000;
 const REMIND: i64 = 3000;
 /// Where the names are kept that came along when this device came in.
 const NAMES: &str = "names";
+/// Who became an admin, and which admins left, while what they deleted wasn't gone through yet.
+const SETTLE: &str = "settle deletes";
+type Settle = (Vec<Hash>, Vec<Hash>);
 
 /// Stands for the name that someone has in general, or for the one that they have in a room only.
 fn name_key(who: &Hash, nick: bool) -> u64 {
@@ -761,6 +764,8 @@ impl Room {
         }
         r.was_in = r.is_member(cx.me);
         r.let_go(cx)?;
+        cx.store.together(|| cx.store.bury_rest(n))?;
+        r.settle_deletes(cx)?;
         Ok(r)
     }
 
@@ -1190,6 +1195,12 @@ impl Room {
         self.tidy(cx)?;
         if !self.members.would_count(&cx.me.device, &act, cx.now) {
             return Err(RoomError::NotAllowed("the room would not accept this change"));
+        }
+        // Those who get the two at once see nobody's message come back in between.
+        match &act {
+            Act::Role { who, role } if *role < Role::Admin => self.stand_by(cx, &[*who])?,
+            Act::Remove { who, .. } => self.stand_by(cx, who)?,
+            _ => {}
         }
         let epoch = self.epoch().unwrap_or(Hash::ZERO);
         // What newcomers may see starts when they are let in. While someone's clock is ahead, everything here is dated
@@ -2073,13 +2084,15 @@ impl Room {
         }
         cx.store.together(|| -> Result<()> {
             new.iter().try_for_each(|c| cx.store.save_change(self.n, c))?;
-            note_far(cx, self.n, &new, &self.chains, &mut self.far)
+            note_far(cx, self.n, &new, &self.chains, &mut self.far)?;
+            self.note_deletes(cx, &was, self.members.list())
         })?;
         if self.unread > 0 {
             self.unread = cx.store.changes(self.n)?.1;
         }
         let now = self.list().clone();
         self.clear(cx, &was, &now)?;
+        self.settle_deletes(cx)?;
         self.let_go(cx)?;
         // Something else may count now.
         self.peers.values_mut().for_each(|p| p.vain.clear());
@@ -2150,8 +2163,7 @@ impl Room {
         for (who, from, to) in now.cleared.iter().filter(|c| !was.cleared.contains(c)) {
             for op in cx.store.said_by(self.n, &self.devices_ever(who), *from, i64::MAX)? {
                 if op.link.at.ms <= *to || is_before(now, &op.link, *to) {
-                    cx.store.bury(self.n, &op.hash)?;
-                    gone.push(op.hash);
+                    gone.extend(cx.store.bury(self.n, &op.hash)?);
                 }
             }
         }
@@ -2159,6 +2171,97 @@ impl Room {
             self.event(Event::Ops(gone));
         }
         Ok(())
+    }
+
+    /// What someone may delete depends on what they are now. So what an admin deleted is carried out once it is known that
+    /// they are one, and another admin stands by it when they left. Whoever demotes or removes them does that first.
+    fn settle_deletes(&mut self, cx: Cx) -> Result<()> {
+        let Some((new, left)) = cx.store.room_get::<Settle>(self.n, SETTLE)? else { return Ok(()) };
+        for op in self.deletes(cx)?.into_iter().filter(|(by, ..)| new.contains(by)) {
+            self.carry_out(cx, &op.1, &What::Delete { of: op.2 })?;
+        }
+        let alone = !self.list().members.keys().any(|p| *p != cx.me.id && runs(self.list(), p));
+        let left = if alone { self.stand_by_left(cx, &left).map(|()| vec![])? } else { left };
+        cx.store.room_set(self.n, SETTLE, &(Vec::<Hash>::new(), left))?;
+        Ok(())
+    }
+
+    /// Notes what [`Room::settle_deletes`] has to do after a change, so that it is done even if Warble ends before.
+    fn note_deletes(&self, cx: Cx, was: &List, now: &List) -> Result<()> {
+        let new: Vec<Hash> = now.members.keys().filter(|p| runs(now, p) && !runs(was, p)).copied().collect();
+        let left = |p: &&Hash| runs(was, p) && now.gone.get(p).is_some_and(|g| g.by == **p);
+        let left: Vec<Hash> = was.members.keys().filter(left).copied().collect();
+        if new.is_empty() && left.is_empty() {
+            return Ok(());
+        }
+        let (mut all, mut gone) = cx.store.room_get::<Settle>(self.n, SETTLE)?.unwrap_or_default();
+        all.extend(new);
+        gone.extend(left);
+        Ok(cx.store.room_set(self.n, SETTLE, &(all, gone))?)
+    }
+
+    /// Stands by what those who left had deleted, unless someone had taken the role from them. This device may hear of that
+    /// later than of what they did since, so it is only asked once another admin has the same changes.
+    fn stand_by_left(&mut self, cx: Cx, left: &[Hash]) -> Result<()> {
+        let list = self.list().clone();
+        let changes = self.members.missing(&[]);
+        let fine = |p: &&Hash| {
+            let made = list.events.iter().filter(|e| match &e.did {
+                Did::Role { who, role, .. } => who == *p && *role >= Role::Admin,
+                Did::Made { by: who } | Did::Owner { who } => who == *p,
+                _ => false,
+            });
+            let Some(since) = made.map(|e| e.time).max() else { return false };
+            let taken = |c: &SignedChange| match &c.change.act {
+                Act::Role { who, role } => who == *p && *role < Role::Admin,
+                Act::Remove { who, .. } => who.contains(p),
+                _ => false,
+            };
+            // It counts even if they left at the same moment, and so nothing came of it.
+            list.gone.get(p).is_some_and(|g| g.by == **p) && !changes.iter().any(|c| c.change.time >= since && taken(c))
+        };
+        let left: Vec<Hash> = left.iter().filter(fine).copied().collect();
+        self.stand_by(cx, &left)
+    }
+
+    /// Deletes once more, in this person's name, what some admins deleted of others. Whoever hears of it only after they
+    /// stopped being admins would keep it.
+    fn stand_by(&mut self, cx: Cx, old: &[Hash]) -> Result<()> {
+        let list = self.list().clone();
+        if old.is_empty() || !runs(&list, &cx.me.id) || !self.is_member(cx.me) || self.has_moved() {
+            return Ok(());
+        }
+        let (mut open, mut done) = (vec![], HashSet::new());
+        for (by, _, of) in self.deletes(cx)? {
+            for h in of.into_iter().take(10_000) {
+                if !old.contains(&by) && runs(&list, &by) {
+                    done.insert(h);
+                } else if old.contains(&by) && cx.store.is_dead(self.n, &h)? {
+                    let author = cx.store.op(self.n, &h)?.and_then(|o| self.person_of(&o.link.by));
+                    if author != Some(by) {
+                        open.push(h);
+                    }
+                }
+            }
+        }
+        open.retain(|h| done.insert(*h));
+        for of in open.chunks(1000) {
+            match self.say(cx, &What::Delete { of: of.to_vec() }) {
+                Err(RoomError::NotAllowed(e)) => tracing::warn!("what an admin deleted isn't deleted again: {e}"),
+                r => drop(r?),
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything that was ever deleted here, and by whom.
+    fn deletes(&self, cx: Cx) -> Result<Vec<(Hash, Link, Vec<Hash>)>> {
+        let all = cx.store.of_kind(self.n, OpKind::Other)?;
+        let delete = |o: Op| match o.what {
+            Some(What::Delete { of }) => Some((self.person_of(&o.link.by)?, o.link, of)),
+            _ => None,
+        };
+        Ok(all.into_iter().filter_map(delete).collect())
     }
 
     fn devices_ever(&self, who: &Hash) -> Vec<Hash> {
@@ -2172,6 +2275,13 @@ impl Room {
         let list = self.list().clone();
         if list.device(&peer).is_none() || !self.is_member(cx.me) {
             return Ok(());
+        }
+        if list.owner_of(&peer).is_some_and(|p| *p != cx.me.id && runs(&list, p))
+            && let Some((new, left)) = cx.store.room_get::<Settle>(self.n, SETTLE)?
+            && !left.is_empty()
+        {
+            self.stand_by_left(cx, &left)?;
+            cx.store.room_set(self.n, SETTLE, &(new, Vec::<Hash>::new()))?;
         }
         let Some(hello) = self.peers.get(&peer).and_then(|p| p.hello.clone()) else { return Ok(()) };
         if self.lost || !hello.was.is_empty() {
@@ -3290,9 +3400,12 @@ impl Room {
                 for (h, body) in list {
                     if let Some(op) = cx.store.op(self.n, &h)?.filter(|o| o.what.is_none())
                         && body_hash(&body) == op.link.body
-                        && !cx.store.is_dead(self.n, &h)?
                     {
                         let item = Item { link: op.link, body: Some(body) };
+                        if cx.store.is_gone(self.n, &item)? {
+                            cx.store.bury(self.n, &h)?;
+                            continue;
+                        }
                         self.keep(cx, &item, None, item.link.at.ms, false, true)?;
                         new.push(h);
                     }
@@ -3902,7 +4015,7 @@ impl Room {
             }
             let cleared = between || is_cleared(&list, who, l);
             let mut i = i.clone();
-            if cleared || (i.body.is_some() && cx.store.is_dead(self.n, &hash)?) {
+            if cleared || (i.body.is_some() && cx.store.is_gone(self.n, &i)?) {
                 i.body = None;
                 cx.store.bury(self.n, &hash)?;
             }
@@ -3973,14 +4086,14 @@ impl Room {
         match what {
             What::Profile(p) if p.what.by == l.by && self.is_signed(p) => self.heard_name(p),
             What::Delete { of } => {
-                let runs = self.list().role(&who).is_some_and(|r| r >= Role::Admin) && !self.list().is_direct();
+                let runs = runs(self.list(), &who);
                 let mut gone = vec![];
                 for h in of.iter().take(10_000) {
                     // What isn't here yet is remembered, and checked against its author when it comes.
                     let by = cx.store.op(self.n, h)?.and_then(|o| self.person_of(&o.link.by));
                     if runs || by == Some(who) {
-                        cx.store.bury(self.n, h)?;
                         gone.push(*h);
+                        gone.extend(cx.store.bury(self.n, h)?.into_iter().filter(|g| g != h));
                     } else if by.is_none() {
                         cx.store.room_set(self.n, &format!("dead {} {}", h.hex(), who.hex()), &())?;
                     }
@@ -4062,4 +4175,9 @@ impl Room {
     pub fn op(&self, cx: Cx, hash: &Hash) -> Result<Option<Op>> {
         Ok(cx.store.op(self.n, hash)?.filter(|o| o.shows <= cx.now))
     }
+}
+
+/// Whether someone may delete what others said.
+fn runs(list: &List, who: &Hash) -> bool {
+    !list.is_direct() && list.role(who).is_some_and(|r| r >= Role::Admin)
 }

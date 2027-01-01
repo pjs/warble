@@ -40,6 +40,7 @@ pub enum Key {
     Tab,
     Backspace,
     Delete,
+    Insert,
     Up,
     Down,
     Left,

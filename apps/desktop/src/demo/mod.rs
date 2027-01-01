@@ -9,6 +9,8 @@ pub mod smooth;
 #[cfg(test)]
 mod tests;
 pub mod tiles;
+#[cfg(test)]
+mod writing;
 
 use std::path::PathBuf;
 
