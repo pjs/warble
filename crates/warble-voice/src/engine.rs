@@ -4,7 +4,7 @@
 //! Keeps the microphone and the speakers running while they are needed, and carries on when one of them goes away.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,9 @@ enum Msg {
 struct Shared {
     mixer: Mixer,
     mute: AtomicBool,
+    /// When they were last unmuted, in microseconds after `began`. What was said before that isn't sent.
+    unmuted: AtomicU64,
+    began: Instant,
     deaf: AtomicBool,
     /// The talk key, and the one for talking to the room.
     key: AtomicBool,
@@ -137,6 +140,8 @@ impl Voice {
         let s = Arc::new(Shared {
             mixer: Mixer::default(),
             mute: AtomicBool::new(false),
+            unmuted: AtomicU64::new(0),
+            began: Instant::now(),
             deaf: AtomicBool::new(false),
             key: AtomicBool::new(false),
             room_key: AtomicBool::new(false),
@@ -179,7 +184,11 @@ impl Voice {
     }
 
     pub fn mute(&self, mic: bool, sound: bool) {
-        self.s.mute.store(mic || sound, Ordering::Relaxed);
+        let mute = mic || sound;
+        if !mute && self.s.mute.load(Ordering::Relaxed) {
+            self.s.unmuted.store(self.s.began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        self.s.mute.store(mute, Ordering::Release);
         self.s.deaf.store(sound, Ordering::Relaxed);
     }
 
@@ -681,7 +690,7 @@ impl Keeper {
         let (tx, rx) = rtrb::RingBuffer::new(UNIT * 50);
         *self.heard.lock().expect("nobody panics here") = Some(tx);
         let mut ear = Ear::new(self.s.clone(), rx);
-        card::listen(d, move |unit| ear.hear(unit), self.trouble(true))
+        card::listen(d, move |unit, age| ear.hear(unit, age), self.trouble(true))
     }
 
     fn open_speakers(&mut self) {
@@ -769,7 +778,8 @@ impl Ear {
         }
     }
 
-    fn hear(&mut self, unit: &mut [f32]) {
+    /// `age` is how long ago it may have been said.
+    fn hear(&mut self, unit: &mut [f32], age: Duration) {
         let set = *self.s.clean.lock().expect("nobody panics here");
         self.mic.set(set);
         let moves = self.s.moves.load(Ordering::Relaxed);
@@ -792,10 +802,13 @@ impl Ear {
         self.play_back(&pcm, ch);
 
         let line = self.s.line();
-        let muted = on(&self.s.mute);
+        let muted = self.s.mute.load(Ordering::Acquire);
         if let Some(yes) = self.wasted.hear(muted && line.is_some() && !set.push, self.mic.speech) {
             let _ = self.s.news.send(News::TalksMuted(yes));
         }
+        // A system that stood still hands over late what was said while they were muted.
+        let said = self.s.began.elapsed().saturating_sub(age).as_micros() as u64;
+        let muted = muted || said < self.s.unmuted.load(Ordering::Relaxed);
         let open = gate != Gate::Shut && !muted && line.is_some();
         self.s.open.store(open, Ordering::Relaxed);
         let Some(line) = line else { return };
@@ -997,7 +1010,7 @@ mod tests {
             if i == 60 {
                 v.mute(true, false);
             }
-            ear.hear(&mut c.to_vec());
+            ear.hear(&mut c.to_vec(), Duration::ZERO);
             let mut out = [0.0; UNIT * 2];
             wire.0.mix(None, crate::jitter::Turn::whole(UNIT), &mut out, |_, _, _| {});
             heard.extend(out);

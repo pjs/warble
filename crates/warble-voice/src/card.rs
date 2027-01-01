@@ -444,10 +444,46 @@ impl Listening {
     }
 }
 
-/// Calls `hear` with each unit of stereo sound, as soon as it is there.
+/// How long ago it may be that something was said which the microphone hands over now. All times are in milliseconds.
+#[derive(Default)]
+struct Age {
+    last: Option<f64>,
+    /// How much sound is still missing since the microphone last stood still.
+    late: f64,
+    /// When it was last looked at whether that comes, and how much was missing then.
+    looked: f64,
+    then: f64,
+}
+
+/// So much later than it was said the sound comes at least, as far as anyone knows.
+const USUAL: f64 = 50.0;
+/// Within this time, what is late begins to come. Otherwise it is lost.
+const COMES: f64 = 300.0;
+
+impl Age {
+    /// So much sound comes at `now`.
+    fn comes(&mut self, sound: f64, now: f64) -> Duration {
+        let since = now - self.last.replace(now).unwrap_or(now - sound);
+        let oldest = self.late + since.max(sound);
+        let late = (self.late + since - sound).max(0.0);
+        if late > self.late + 50.0 {
+            (self.looked, self.then) = (now, late);
+        }
+        self.late = late;
+        if now - self.looked > COMES {
+            if self.then - late < 50.0 {
+                self.late = 0.0;
+            }
+            (self.looked, self.then) = (now, self.late);
+        }
+        Duration::from_secs_f64((oldest + USUAL) / 1000.0)
+    }
+}
+
+/// Calls `hear` with each unit of stereo sound, as soon as it is there, and with how long ago it may have been said.
 pub fn listen(
     d: &cpal::Device,
-    mut hear: impl FnMut(&mut [f32]) + Send + 'static,
+    mut hear: impl FnMut(&mut [f32], Duration) + Send + 'static,
     trouble: Trouble,
 ) -> Result<Listening, cpal::Error> {
     let none = || cpal::Error::with_message(cpal::ErrorKind::UnsupportedConfig, "no format fits");
@@ -459,12 +495,14 @@ pub fn listen(
     let run = Run::start("warble-mic", move |stop| {
         let mut to = [Resampler::new(c.sample_rate, RATE), Resampler::new(c.sample_rate, RATE)];
         let mut held = [vec![], vec![]];
+        let (mut age, begin) = (Age::default(), Instant::now());
         while !stop.load(Ordering::Relaxed) {
             let n = rx.slots() / ch;
             if n == 0 {
                 std::thread::park_timeout(Duration::from_millis(20));
                 continue;
             }
+            let age = age.comes(n as f64 * 1000.0 / f64::from(c.sample_rate), begin.elapsed().as_secs_f64() * 1000.0);
             let mut raw = Vec::with_capacity(n * ch);
             raw.extend(std::iter::from_fn(|| rx.pop().ok()).take(n * ch));
             for (s, (r, out)) in to.iter_mut().zip(&mut held).enumerate() {
@@ -477,7 +515,7 @@ pub fn listen(
                     (u[0], u[1]) = (held[0][i], held[1][i]);
                 }
                 held.iter_mut().for_each(|h| drop(h.drain(..UNIT)));
-                hear(&mut unit);
+                hear(&mut unit, age);
                 count.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -523,6 +561,39 @@ mod tests {
     fn what_the_speakers_play_is_no_microphone() {
         assert!(echoes("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor") && echoes("Monitor of Built-in Audio"));
         assert!(!echoes("alsa_input.usb-Mic-00.mono") && !echoes("Studio Monitor Mic"));
+    }
+
+    #[test]
+    fn what_comes_late_is_old() {
+        // Pieces of any size say nothing about their age, as long as they come evenly.
+        for piece in [2.7, 10.0, 100.0] {
+            let mut a = Age::default();
+            for i in 0..500 {
+                let uneven = if i % 7 == 0 { 8.0 } else { 0.0 };
+                let old = a.comes(piece, f64::from(i) * piece + uneven).as_secs_f64() * 1000.0;
+                assert!(old < USUAL + piece + 20.0, "{old} ms with {piece}");
+            }
+        }
+        // It stands still for 3 s. Then all of it comes at once, or quickly in pieces.
+        for (piece, apart) in [(3000.0, 1.0), (10.0, 0.1), (10.0, 5.0), (20.0, 10.0)] {
+            let (mut a, mut said, mut now) = (Age::default(), 0.0, 0.0);
+            a.comes(10.0, now);
+            now += 3000.0;
+            while said < 3000.0 {
+                let old = a.comes(piece, now).as_secs_f64() * 1000.0;
+                assert!(now - old <= said, "{piece} ms said at {said} count as {old} ms old at {now}");
+                said += piece;
+                now += apart;
+            }
+            // After that, it is new again.
+            let old = (0..50).map(|i| a.comes(10.0, now + f64::from(i) * 10.0)).last();
+            assert!(old.unwrap() < Duration::from_millis(100), "{old:?}");
+        }
+        // What was said meanwhile is lost.
+        let mut a = Age::default();
+        a.comes(10.0, 0.0);
+        let old = (0..40).map(|i| a.comes(10.0, 3000.0 + f64::from(i) * 10.0)).last();
+        assert!(old.unwrap() < Duration::from_millis(100), "{old:?}");
     }
 
     #[test]

@@ -107,7 +107,7 @@ fn nothing_goes_out_while_it_must_not() {
                 }
                 v.mute(muted, muted && x % 3 == 0);
                 let loud = if i % 90 < 60 { 0.3 } else { 0.004 };
-                e.hear(&mut tone(i, loud, if muted { 3000.0 } else { 500.0 }));
+                e.hear(&mut tone(i, loud, if muted { 3000.0 } else { 500.0 }), Duration::ZERO);
                 let sent = line.take();
                 if muted {
                     assert!(sent.len() <= usize::from(!was), "{level:?}: something goes out at {i}");
@@ -131,14 +131,31 @@ fn nothing_from_before_unmuting_goes_out() {
         let mut e = ear(&v);
         v.mute(true, false);
         // Too soft for the microphone to open.
-        (0..100).for_each(|i| e.hear(&mut tone(i, 0.04, 3000.0)));
+        (0..100).for_each(|i| e.hear(&mut tone(i, 0.04, 3000.0), Duration::ZERO));
         v.mute(false, false);
-        (100..100 + quiet).for_each(|i| e.hear(&mut tone(i, 0.0, 500.0)));
-        (100 + quiet..150).for_each(|i| e.hear(&mut tone(i, 0.3, 500.0)));
+        (100..100 + quiet).for_each(|i| e.hear(&mut tone(i, 0.0, 500.0), Duration::ZERO));
+        (100 + quiet..150).for_each(|i| e.hear(&mut tone(i, 0.3, 500.0), Duration::ZERO));
         let sent = line.take();
         // The units are counted from one.
         assert!(sent.len() > 40 && sent[0].2 > 100, "after {quiet} units, it goes out from {} on", sent[0].2);
     }
+}
+
+/// The system stood still while they were muted, and hands it all over after they unmuted.
+#[test]
+fn nothing_that_comes_late_goes_out() {
+    let (v, line) = (voice(PLAIN), Tape::new(Level::Full));
+    *v.s.line.write().unwrap() = Some(line.clone());
+    let mut e = ear(&v);
+    (0..20).for_each(|i| e.hear(&mut tone(i, 0.3, 500.0), Duration::ZERO));
+    v.mute(true, false);
+    e.hear(&mut tone(20, 0.3, 500.0), Duration::ZERO);
+    v.mute(false, false);
+    line.take();
+    (21..200).for_each(|i| e.hear(&mut tone(i, 0.3, 3000.0), Duration::from_secs(1)));
+    assert!(line.take().is_empty());
+    (200..220).for_each(|i| e.hear(&mut tone(i, 0.3, 500.0), Duration::ZERO));
+    assert!(line.take().len() >= 19);
 }
 
 /// Some drivers send something that is no number now and then.
@@ -217,7 +234,7 @@ fn another_microphone_mid_sentence() {
                 if i % 20 == 0 {
                     said.push(at);
                 }
-                e.hear(&mut syllables(i));
+                e.hear(&mut syllables(i), Duration::ZERO);
                 // It takes 20 ms, and now and then up to 8 more.
                 sent.extend(line.take().into_iter().map(|p| (at + 30.0 + f64::from(i * 7 % 9), p.2, p.3)));
                 at += 10.0;
