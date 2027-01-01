@@ -931,6 +931,28 @@ fn someone_is_removed_while_they_come_in() {
     }
 }
 
+/// Whoever lets others into the call is removed from the room at that moment. Some have the answer already, and to others it
+/// never comes. They don't wait for it, but ask the others.
+#[test]
+fn whoever_lets_them_in_is_removed() {
+    let mut worst = 0;
+    for after in (0..400).step_by(20) {
+        let mut w = World::new(5);
+        w.slow[4] = 100;
+        w.start(0);
+        (1..5).for_each(|i| w.join(i, 0));
+        w.run(after);
+        let id = w.pcs[0].id;
+        w.list.members.remove(&id);
+        w.calls[0] = None;
+        w.cut.extend((1..5).map(|i| (0, i)));
+        let took = w.time_to_agree(&[1, 2, 3, 4]);
+        println!("{took} ms when it was {after} ms after they asked");
+        worst = worst.max(took);
+    }
+    assert!(worst < 3500, "{worst} ms");
+}
+
 /// Someone is removed from the room while they are in the call, and the keys change before the others hear of the removal.
 /// Whoever is taken out asks to come in again at once, and someone who doesn't know better may let them in.
 #[test]
@@ -1300,4 +1322,24 @@ fn a_goodbye_from_before_takes_nobody_out() {
         println!("took {took} ms");
         assert!(took < 4000, "it took {took} ms");
     }
+}
+
+/// Someone in the room makes up people who are about to let others in. Whoever waits doesn't ask anew for each of them.
+#[test]
+fn false_promises_keep_nobody_out() {
+    let mut w = World::new(4);
+    w.start(0);
+    (1..3).for_each(|i| w.join(i, 0));
+    w.run(8000);
+    w.slow[3] = 150;
+    w.join(3, 0);
+    let (to, from) = (w.pcs[3].device, w.pcs[1].device);
+    for n in 0..100u32 {
+        let mut c = w.calls[3].take().unwrap();
+        let by = Hash::of("nobody", &[&n.to_le_bytes()]);
+        c.receive(w.cx(3), &from, CallMsg::Soon { by, count: 5, adds: vec![to], takes: 0 }).unwrap();
+        w.calls[3] = Some(c);
+        w.run(20);
+    }
+    w.agree(&[0, 1, 2, 3]);
 }

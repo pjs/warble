@@ -233,7 +233,7 @@ pub struct Call {
     asks_since: Option<i64>,
     question: Option<CallMsg>,
     /// Someone said that they let this device in, and until when that should be here.
-    promised: Option<i64>,
+    promised: Option<(i64, Hash)>,
     /// When someone inside was last heard from while this device wasn't, and how long it takes them to answer at most.
     alive: Option<i64>,
     wait: Option<i64>,
@@ -243,8 +243,9 @@ pub struct Call {
     /// Those that a link began to since they were last heard from.
     fresh: HashSet<Hash>,
     asks: HashMap<Hash, Ask>,
-    /// When each one asked the question that they came in with, by their own clock, and when they should have the answer.
-    asked: HashMap<Hash, (i64, i64)>,
+    /// When each one asked the question that they came in with, by their own clock, when they should have the answer, and who
+    /// gave it.
+    asked: HashMap<Hash, (i64, i64, Option<Hash>)>,
     gone: HashSet<Hash>,
     /// Who said goodbye lately: when, by their own clock, and when that came. A question from before may still be on its
     /// way.
@@ -694,8 +695,8 @@ impl Call {
                     }
                 }
                 match &self.group {
-                    None if adds.contains(&cx.me.device) => {
-                        (self.promised, self.alive) = (Some(until), Some(cx.now));
+                    None if adds.contains(&cx.me.device) && cx.list.device(&by).is_some() => {
+                        (self.promised, self.alive) = (Some((until, by)), Some(cx.now));
                         self.with_me = adds;
                     }
                     _ => {}
@@ -1002,13 +1003,14 @@ impl Call {
         let mut new: Vec<Hash> = order.into_iter().filter(|d| inside.contains(d)).collect();
         new.dedup();
         new.extend(inside.iter().filter(|d| !new.contains(d)).copied().collect::<Vec<_>>());
+        let by = if on { self.before.back().map(|b| b.by) } else { self.by.map(|(by, _)| by) };
         for d in &new {
             // Someone who gave their keys up asks again, though they are still in here. A change that was on its way before
             // that is no answer.
             if adds.contains(d)
                 && let Some(a) = self.asks.remove(d)
             {
-                self.asked.insert(*d, (a.time, cx.now + takes));
+                self.asked.insert(*d, (a.time, cx.now + takes, by));
             }
             // While this device was outside, it didn't note who was still there. Nobody counts as silent for that.
             if !self.order.contains(d) || !self.heard.contains_key(d) {
@@ -1103,7 +1105,11 @@ impl Call {
                 None => self.asks_since.is_some_and(|t| cx.now - t > self.wait.unwrap_or(LEFT) + 2 * lag + turn),
                 Some(t) => cx.now - t > LEFT.max(self.wait.unwrap_or(0)) + 2 * lag + turn,
             };
-            let promised = self.promised.is_some_and(|t| cx.now < t);
+            if self.promised.take_if(|(_, by)| cx.list.device(by).is_none()).is_some() {
+                // Whoever was about to let this device in was removed from the room, so someone else has to.
+                return self.ask(cx, None, None);
+            }
+            let promised = self.promised.is_some_and(|(t, _)| cx.now < t);
             if !promised && (empty || self.asks_since.is_some_and(|t| cx.now - t > SILENT + patience + lag)) {
                 let who = if empty { "nobody is inside" } else { "nobody lets this device in" };
                 info!("call {}: {who}, so it is opened anew. {} more ask", self.id.short(), self.asks.len());
@@ -1141,7 +1147,11 @@ impl Call {
         // Whoever asks again right after they came in may just not have had the answer yet. As long as they ask for the same
         // reason, they can use it whenever it comes.
         let again = |d: &Hash, a: &Ask| {
-            let Some((time, came_in)) = self.asked.get(d).filter(|_| self.order.contains(d)) else { return false };
+            let Some((time, came_in, by)) = self.asked.get(d).filter(|_| self.order.contains(d)) else { return false };
+            // An answer from someone who was removed from the room since is worth nothing to those who don't have it yet.
+            if by.is_some_and(|by| cx.list.device(&by).is_none()) {
+                return false;
+            }
             let slow = if self.slow.contains(d) { SLOW } else { 0 };
             let late = 3 * self.late.get(d).copied().unwrap_or(0).min(LATEST);
             a.since <= *time && cx.now < came_in + ANSWER + late + slow
@@ -1239,7 +1249,7 @@ impl Call {
         self.asks = asks;
         for (d, Ask { package, time, .. }) in <HashMap<Hash, Ask> as IntoIterator>::into_iter(ready) {
             let Some(p) = package else { continue };
-            self.asked.insert(d, (time, cx.now));
+            self.asked.insert(d, (time, cx.now, Some(cx.me.device)));
             if matches!(package_device(&p, &keys), Ok(x) if x == d) {
                 // One who lost their keys comes in anew.
                 if self.order.contains(&d) && !remove.contains(&d) {
@@ -1277,7 +1287,7 @@ impl Call {
         let lead = cx.now + UNDO + self.patience() + 2 * takes;
         self.lead = if order.len() > 1 { self.lead.max(lead) } else { i64::MIN };
         for d in &adds {
-            if let Some((_, until)) = self.asked.get_mut(d) {
+            if let Some((_, until, _)) = self.asked.get_mut(d) {
                 *until += takes;
             }
         }
