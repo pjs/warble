@@ -33,6 +33,15 @@ const VAIN: Duration = Duration::from_secs(10);
 /// After this long with the least there is, it tries whether more makes things any later.
 const LONG: Duration = Duration::from_secs(20);
 
+/// When a line is dead, soon as much is on its way as may be, and then nothing more goes out, not even the word that
+/// something came. The library itself only tries after longer and longer breaks. So when nothing was confirmed or sent for
+/// this long, a single packet may go anyway. It is a little less than the time between two looks of a link.
+const KNOCK: Duration = Duration::from_millis(600);
+/// Once something is confirmed after such a break, next to nothing may be on its way at first. When both ends have a lot
+/// to send, each then waits for the other one's word, which may not go out either. So for a while it takes only this long.
+const SOON: Duration = Duration::from_millis(100);
+const AFTER: Duration = Duration::from_secs(2);
+
 /// Makes one for each way to another device. It holds whether this device is in a call.
 #[derive(Debug, Default)]
 pub struct Short(pub Arc<AtomicBool>);
@@ -84,6 +93,12 @@ struct Line {
     /// How many packets were sent and lost lately.
     sent: f32,
     lost: f32,
+    /// When the last packet went out, when the last one was confirmed, and how long that took.
+    went: Instant,
+    heard: Instant,
+    took: Duration,
+    /// When something was confirmed again after a break.
+    back: Option<Instant>,
 }
 
 impl Line {
@@ -111,7 +126,30 @@ impl Line {
             before: [(now, 0); 4],
             sent: 0.0,
             lost: 0.0,
+            went: now,
+            heard: now,
+            took: Duration::ZERO,
+            back: None,
         }
+    }
+
+    /// Whether a packet may go out although as much is on its way as may be.
+    fn knocks(&self, now: Instant) -> bool {
+        let best = self.short.iter().flatten().min().copied().unwrap_or(KNOCK);
+        let apart = match self.back {
+            Some(b) if now.saturating_duration_since(b) < AFTER => (best * 2).clamp(SOON, KNOCK),
+            _ => KNOCK.max(self.took * 2),
+        };
+        now.saturating_duration_since(self.went.max(self.heard)) >= apart
+    }
+
+    /// How many bytes may be on their way.
+    fn room(&self) -> u64 {
+        if let Some((c, _)) = &self.shared {
+            return c.window();
+        }
+        let usual = self.usual.window();
+        self.most.map_or(usual, |m| m.min(usual))
     }
 
     /// An answer came to something that was sent back then, while there was more to send than may be on its way, or not.
@@ -154,8 +192,7 @@ impl Line {
         let rate = self.rate();
         // Where packets take now longer and now shorter by themselves, that is no queue. What changes because more or less
         // is on its way now doesn't count.
-        let own =
-            rate.map_or(waits, |r| time(self.window(), if full { r.min(lately) } else { r }).saturating_sub(best));
+        let own = rate.map_or(waits, |r| time(self.room(), if full { r.min(lately) } else { r }).saturating_sub(best));
         let shakes = waits.abs_diff(self.waits).min(waits.abs_diff(own));
         (self.shakes, self.waits) = (self.shakes * 15 / 16 + shakes / 16, waits);
         let queue = QUEUE + (self.shakes * 4).min(QUEUE_MORE);
@@ -227,7 +264,7 @@ impl Line {
     /// have to get by with that for a while.
     fn begin_again(&mut self, now: Instant) {
         let mut c = Bbr3Config::default();
-        c.initial_window(self.window().max(10 * u64::from(self.mtu)));
+        c.initial_window(self.room().max(10 * u64::from(self.mtu)));
         self.usual = Arc::new(c).build(now, self.mtu);
         (self.most, self.gave) = (None, 0);
     }
@@ -279,6 +316,7 @@ impl Controller for Line {
 
     fn on_packet_sent(&mut self, now: Instant, bytes: u16, number: u64) {
         self.sent += 1.0;
+        self.went = now;
         self.each().for_each(|c| c.on_packet_sent(now, bytes, number));
     }
 
@@ -290,6 +328,10 @@ impl Controller for Line {
         self.each().for_each(|c| c.on_ack(now, sent, bytes, number, idle, rtt));
         self.arrived += bytes;
         self.answered(now, sent, !idle);
+        if now.saturating_duration_since(self.heard) >= KNOCK {
+            self.back = Some(now);
+        }
+        (self.heard, self.took) = (now, now.saturating_duration_since(sent).min(KNOCK));
     }
 
     fn on_end_acks(&mut self, now: Instant, on_their_way: u64, idle: bool, last: Option<u64>) {
@@ -322,11 +364,7 @@ impl Controller for Line {
     }
 
     fn window(&self) -> u64 {
-        if let Some((c, _)) = &self.shared {
-            return c.window();
-        }
-        let usual = self.usual.window();
-        self.most.map_or(usual, |m| m.min(usual))
+        if self.knocks(Instant::now()) { u64::MAX / 2 } else { self.room() }
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -334,7 +372,7 @@ impl Controller for Line {
             return c.metrics();
         }
         let mut m = self.usual.metrics();
-        m.congestion_window = self.window();
+        m.congestion_window = self.room();
         m
     }
 
@@ -354,7 +392,13 @@ impl Controller for Line {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use tokio::net::UdpSocket;
+
     use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
 
     /// Says what the line takes, as the test wants it.
     #[derive(Clone, Debug)]
@@ -405,7 +449,7 @@ mod tests {
 
         /// How long an answer takes while as much as allowed is on its way, but never more than the line holds.
         fn takes(&self) -> Duration {
-            let own = Duration::from_secs_f64(self.line.window() as f64 / self.rate as f64);
+            let own = Duration::from_secs_f64(self.line.room() as f64 / self.rate as f64);
             own.max(self.way).min(self.way + Duration::from_millis(300)) + self.others
         }
 
@@ -415,7 +459,7 @@ mod tests {
             while self.now < end {
                 let took = self.takes();
                 self.now += took / 4;
-                self.line.arrived += self.line.window().min(amount(self.rate, took)) / 4;
+                self.line.arrived += self.line.room().min(amount(self.rate, took)) / 4;
                 self.line.answered(self.now, self.now - took, true);
             }
             self.takes()
@@ -430,7 +474,7 @@ mod tests {
             let waits = p.go(9).saturating_sub(p.way);
             assert!(waits <= QUEUE + Duration::from_millis(5), "{waits:?} at {rate}");
             // It never leaves the line empty either.
-            assert!(p.line.window() >= amount(rate, p.way), "{} at {rate}", p.line.window());
+            assert!(p.line.room() >= amount(rate, p.way), "{} at {rate}", p.line.room());
         }
     }
 
@@ -448,7 +492,7 @@ mod tests {
         let mut p = begin(true);
         assert!(p.line.shared.is_none(), "a voice would be late");
         // It takes the longer way for what it is, and doesn't go down to nothing.
-        assert!(p.line.window() > amount(p.rate, p.way), "{}", p.line.window());
+        assert!(p.line.room() > amount(p.rate, p.way), "{}", p.line.room());
         // A call that begins later ends the sharing.
         p = begin(false);
         p.line.in_call.store(true, Ordering::Relaxed);
@@ -466,15 +510,15 @@ mod tests {
         let mut p = begin();
         p.others = Duration::from_secs(1);
         p.go(4);
-        assert!(p.line.window() < 4 * LEAST, "{}", p.line.window());
+        assert!(p.line.room() < 4 * LEAST, "{}", p.line.room());
         p.others = Duration::ZERO;
         p.go(60);
-        assert!(p.line.window() < 3 * LEAST, "it grows and grows: {}", p.line.window());
+        assert!(p.line.room() < 3 * LEAST, "it grows and grows: {}", p.line.room());
         // This queue doesn't get any shorter, whatever this device does.
         let mut p = begin();
         p.others = Duration::from_millis(300);
         p.go(9);
-        assert!(p.line.window() > 2 * LEAST, "{}", p.line.window());
+        assert!(p.line.room() > 2 * LEAST, "{}", p.line.room());
     }
 
     /// Whoever takes its own queue for someone else's makes it as long as the line lets it.
@@ -533,6 +577,121 @@ mod tests {
             at += way;
         }
         assert!(begun(&line));
-        assert!(line.window() >= 12_000);
+        assert!(line.room() >= 12_000);
+    }
+
+    /// Hands on packets to a port and back, but none while the line is dead. Gives its own port.
+    async fn line(to: u16, dead: Arc<AtomicBool>) -> u16 {
+        let (near, far) =
+            (UdpSocket::bind(("127.0.0.1", 0)).await.unwrap(), UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        far.connect(("127.0.0.1", to)).await.unwrap();
+        let port = near.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut a, mut b, mut who) = (vec![0; 65_535], vec![0; 65_535], None);
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = near.recv_from(&mut a) => {
+                        who = Some(from);
+                        if !dead.load(Ordering::Relaxed) {
+                            let _ = far.send(&a[..n]).await;
+                        }
+                    }
+                    Ok(n) = far.recv(&mut b) => {
+                        if let Some(w) = who && !dead.load(Ordering::Relaxed) {
+                            let _ = near.send_to(&b[..n], w).await;
+                        }
+                    }
+                }
+            }
+        });
+        port
+    }
+
+    /// Two ends of a link that share the line like this, with a dead line between them if it is told so.
+    async fn two(dead: Arc<AtomicBool>) -> ([noq::Endpoint; 2], [noq::Connection; 2]) {
+        let own = rcgen::generate_simple_self_signed(vec!["there".into()]).unwrap();
+        let (cert, key) = (own.cert.der().clone(), own.signing_key.serialize_der());
+        let mut transport = noq::TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(Short::default()));
+        // The library tries more often when a link ends this soon, as the ones here do.
+        transport.max_idle_timeout(Some(Duration::from_secs(12).try_into().unwrap()));
+        let transport = Arc::new(transport);
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], rustls::pki_types::PrivatePkcs8KeyDer::from(key).into())
+            .unwrap();
+        let mut server =
+            noq::ServerConfig::with_crypto(Arc::new(noq::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+        server.transport_config(transport.clone());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client =
+            noq::ClientConfig::new(Arc::new(noq::crypto::rustls::QuicClientConfig::try_from(tls).unwrap()));
+        client.transport_config(transport);
+        let here = || (std::net::Ipv4Addr::LOCALHOST, 0).into();
+        let (a, b) = (noq::Endpoint::client(here()).unwrap(), noq::Endpoint::server(server, here()).unwrap());
+        let port = line(b.local_addr().unwrap().port(), dead).await;
+        let call = a.connect_with(client, (std::net::Ipv4Addr::LOCALHOST, port).into(), "there").unwrap();
+        let (x, y) = tokio::join!(call, async { b.accept().await.unwrap().await.unwrap() });
+        ([a, b], [x.unwrap(), y])
+    }
+
+    /// Both ends have a lot to send when the line goes dead, so neither may send any more. Once it is back, everything goes
+    /// on soon, and not only when the library tries again after one of its long breaks. Until then hardly anything goes out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_line_goes_on_soon_after_it_is_back() {
+        let dead = Arc::new(AtomicBool::new(false));
+        let (_ends, both) = two(dead.clone()).await;
+        let came = [(); 2].map(|()| Arc::new(AtomicU64::new(0)));
+        for (i, c) in both.iter().enumerate() {
+            let (out, into, there) = (c.clone(), c.clone(), came[i].clone());
+            tokio::spawn(async move {
+                let mut s = out.open_uni().await.unwrap();
+                while s.write_all(&[7; 1000]).await.is_ok() {
+                    tokio::time::sleep(MS).await;
+                }
+            });
+            tokio::spawn(async move {
+                let (mut s, mut b) = (into.accept_uni().await.unwrap(), vec![0; 64 << 10]);
+                while let Ok(Some(n)) = s.read(&mut b).await {
+                    there.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            });
+            // Both talk.
+            let c = c.clone();
+            tokio::spawn(async move {
+                while c.send_datagram(bytes::Bytes::from_static(&[7; 100])).is_ok() {
+                    tokio::time::sleep(MS * 20).await;
+                }
+            });
+        }
+        let counts = || came.each_ref().map(|c| c.load(Ordering::Relaxed));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(counts().iter().all(|n| *n > 100_000), "{:?}", counts());
+
+        dead.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sent = || both.each_ref().map(|c| c.stats().udp_tx.datagrams);
+        let before = sent();
+        // By itself, the library would try shortly before this is over, and then only 3 seconds later.
+        tokio::time::sleep(MS * 5300).await;
+        let more = [sent()[0] - before[0], sent()[1] - before[1]];
+        let had = counts();
+        dead.store(false, Ordering::Relaxed);
+        let back = Instant::now();
+        while counts().iter().zip(had).any(|(n, h)| *n < h + 20_000) {
+            assert!(back.elapsed() < Duration::from_secs(2), "nothing goes on, {had:?} {:?}", counts());
+            tokio::time::sleep(MS * 10).await;
+        }
+        println!("went on after {:?}, {more:?} packets while it was dead", back.elapsed());
+        assert!(more.iter().all(|n| *n <= 12), "{more:?} packets on a dead line");
     }
 }
