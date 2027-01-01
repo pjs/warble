@@ -176,8 +176,11 @@ impl<S> Ui<S> {
         let close = self.tree.nodes.iter().filter(close).filter_map(|n| Some((n.id, n.handler(On::Soon)?)));
         self.parted.extend(close);
         self.tree.build(root);
-        self.parted
-            .retain(|(id, _)| self.tree.index(*id).is_none_or(|i| self.tree.nodes[i].handler(On::Soon).is_none()));
+        // One that went away and came back between two looks has forgotten that it was close, so it is told as well.
+        self.parted.retain(|(id, _)| {
+            let there = self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].handler(On::Soon).is_some());
+            !(there && self.tree.keep.get(id).is_some_and(|k| k.close))
+        });
         // Whatever opened a menu stays lit until the menu closes.
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
             self.tree.nodes[i].attrs.push(("data-open", crate::css::atom("data-open"), String::new()));

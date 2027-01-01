@@ -2151,3 +2151,26 @@ fn a_jump_leaves_no_pictures_behind() {
         assert!(s.app.near.len() < 15, "{n}: {}", s.app.near.len());
     }
 }
+
+/// The same for one that goes away and comes back far from the screen before anyone has looked.
+#[test]
+fn a_picture_that_comes_back_far_away_is_not_wanted() {
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    s.show();
+    let wanted = |s: &super::Screen| s.app.near.iter().any(|(_, m, _)| &**m == "o9");
+    assert!(wanted(&s));
+    let all = std::mem::take(&mut s.app.chat_mut("owls").msgs);
+    let gone = (s.view)(&s.app);
+    s.stage.ui.show(gone, 50.0);
+    let old = all[0].clone();
+    s.app.chat_mut("owls").msgs = all;
+    for n in 0..30 {
+        let mut m = old.clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    s.show();
+    assert!(!wanted(&s), "{:?}", s.app.near);
+}
