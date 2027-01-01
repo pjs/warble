@@ -495,22 +495,36 @@ impl Node {
         }
         let n = self.places[room].room.n;
         let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
-        for f in files {
-            let known = self.store.file(&f.id)?.is_some();
-            self.store.save_file(f, who, n, self.now)?;
-            // What this device sent itself is known here. Everything else is fetched, also from another one of this person.
-            if known {
-                continue;
+        let (bot, blocked) = (self.account.bot.is_some(), self.is_blocked(who));
+        let mut used = self.used_today(who);
+        let mut today = self.files.today.clone();
+        let want = Want { by: *who, room: *room, asked: false };
+        // Each write of its own waits for the disk, and with many files nothing else would go on for seconds.
+        let new = self.store.together(|| -> Res<Vec<FileId>> {
+            let mut new = vec![];
+            for f in files {
+                let known = self.store.file(&f.id)?.is_some();
+                self.store.save_file(f, who, n, self.now)?;
+                // What this device sent itself is known here. Everything else is fetched, also from another one of this
+                // person.
+                if !known && !blocked && f.size <= self.files.each && (bot || used + f.size <= self.files.daily) {
+                    used += f.size;
+                    self.store.set(&want_name(&f.id), &want)?;
+                    new.push(f.id);
+                }
             }
-            let bot = self.account.bot.is_some();
-            let used = self.used_today(who);
-            if f.size <= self.files.each && (bot || used + f.size <= self.files.daily) && !self.is_blocked(who) {
-                *self.files.today.1.entry(*who).or_default() += f.size;
-                self.store.set("today", &self.files.today)?;
-                self.want(f, who, room, false)?;
+            if !new.is_empty() {
+                today.1.insert(*who, used);
+                self.store.set("today", &today)?;
             }
+            self.store.set(&brought_name(n, message), &ids)?;
+            Ok(new)
+        })?;
+        if !new.is_empty() {
+            self.files.today = today;
+            self.files.wants.extend(new.into_iter().map(|id| (id, want.clone())));
+            self.look_for_files(None);
         }
-        self.store.set(&brought_name(n, message), &ids)?;
         Ok(())
     }
 
@@ -608,9 +622,18 @@ impl Node {
 
     /// Notes a file that this device made itself.
     pub fn own_file(&mut self, f: &FileRef) -> Res {
+        self.own_files(std::slice::from_ref(f))
+    }
+
+    fn own_files(&mut self, files: &[FileRef]) -> Res {
         let n = self.places.get(&self.account.own).map_or(0, |p| p.room.n);
-        self.store.save_file(f, &self.me.id, n, self.now)?;
-        self.store.set_file_here(&f.id, true, self.now)?;
+        self.store.together(|| -> Res {
+            for f in files {
+                self.store.save_file(f, &self.me.id, n, self.now)?;
+                self.store.set_file_here(&f.id, true, self.now)?;
+            }
+            Ok(())
+        })?;
         self.dirty.files = true;
         Ok(())
     }
@@ -1004,7 +1027,7 @@ impl Node {
             let done: Res<Vec<FileRef>> = if gone.len() > 1 { Err(Fail::Gone(gone)) } else { each(files, seal) };
             jobs.run(move |n| {
                 let list = done.and_then(|list| {
-                    list.iter().try_for_each(|f| n.own_file(f))?;
+                    n.own_files(&list)?;
                     Ok(list)
                 });
                 then(n, list);
@@ -1041,17 +1064,21 @@ impl Node {
         if files.is_empty() {
             return Ok(());
         }
-        for f in files {
-            self.store.drop_file(&f.id)?;
-            self.store.save_file(f, &self.me.id, n, self.now)?;
-            self.store.set_file_here(&f.id, true, self.now)?;
-            if f.size <= SMALL {
-                self.files.unsent.insert(f.id, self.now);
-                self.store.set(&unsent_name(&f.id), &self.now)?;
-            }
-        }
         let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
-        self.store.set(&brought_name(n, message), &ids)?;
+        // Each write of its own waits for the disk, and with many files nothing else would go on for seconds.
+        self.store.together(|| -> Res {
+            for f in files {
+                self.store.drop_file(&f.id)?;
+                self.store.save_file(f, &self.me.id, n, self.now)?;
+                self.store.set_file_here(&f.id, true, self.now)?;
+                if f.size <= SMALL {
+                    self.store.set(&unsent_name(&f.id), &self.now)?;
+                }
+            }
+            Ok(self.store.set(&brought_name(n, message), &ids)?)
+        })?;
+        let small = files.iter().filter(|f| f.size <= SMALL);
+        self.files.unsent.extend(small.map(|f| (f.id, self.now)));
         self.dirty.files = true;
         Ok(())
     }

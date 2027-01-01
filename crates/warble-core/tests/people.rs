@@ -267,6 +267,7 @@ fn a_second_device() {
     };
     write(&laptop, "never sent");
     let gone = laptop.me.as_ref().unwrap().device;
+    laptop.fresh = false;
     alice.send(Cmd::RemoveDevice(gone));
     laptop.hear("it is signed out", |e| matches!(e, Event::TakenOff).then_some(()));
     write(&laptop, "never sent either");
