@@ -448,7 +448,7 @@ impl Live {
         k.saved.clear();
         k.spots.retain(|w, _| !w.starts_with("pop "));
         k.rejoin = None;
-        k.dirty = true;
+        k.save_both(&self.dir);
         super::forget_all_pasted(&self.dir);
         self.system.unsay_all();
         *a = App {

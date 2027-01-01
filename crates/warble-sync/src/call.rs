@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 use warble_crypto::hybrid::Public;
 use warble_crypto::mls::{Group, State, Ticket, package_device};
-use warble_crypto::{Hash, Result, media, pack, random};
+use warble_crypto::{Hash, Result, media, pack, random, seal};
 
 use crate::members::List;
 use crate::room::Me;
@@ -488,6 +488,17 @@ impl Call {
     pub fn media(&self) -> Option<(u32, media::Base)> {
         let g = self.group.as_ref()?;
         Some((g.me(), g.media().ok()?))
+    }
+
+    /// Seals something that only those in the call can open. It is open to them as long as the keys stay the same.
+    pub fn seal(&self, about: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
+        let k = self.group.as_ref()?.secret("warble call note", b"").ok()?;
+        Some(seal::seal(&k, about, plain))
+    }
+
+    pub fn open(&self, about: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        let k = self.group.as_ref()?.secret("warble call note", b"").ok()?;
+        seal::open(&k, about, sealed).ok()
     }
 
     pub fn at(&self, place: u32) -> Option<Hash> {

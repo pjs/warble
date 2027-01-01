@@ -91,13 +91,6 @@ pub enum Wire {
     NamesWanted(Hash, Vec<u64>),
     /// Something in a room that is only for this device.
     Aside(Hash, Aside),
-    /// What leads to the place in the DHT where the members of a big room find each other, and what stands for everyone who
-    /// had been taken off the list when it was made.
-    Spot {
-        room: Hash,
-        mark: Hash,
-        secret: [u8; 32],
-    },
 }
 
 /// Something in a room that only one device is told.
@@ -111,6 +104,7 @@ pub enum Aside {
 
 /// To everyone in a room, unsaved.
 #[derive(Clone, Serialize, Deserialize)]
+#[expect(clippy::large_enum_variant, reason = "nearly all of them are beats")]
 pub enum Signal {
     Beat(Beat),
     /// The commands of a bot.
@@ -131,13 +125,14 @@ pub enum Signal {
     Decline {
         call: Hash,
     },
-    /// Someone types a value for a command, and the bot may suggest some.
+    /// Someone types a value for a command, and the bot may suggest some. Only earlier versions say this to everyone.
     Typing {
         bot: Hash,
         command: String,
         param: String,
         text: String,
     },
+    /// What a bot of an earlier version suggests.
     Suggest {
         to: Hash,
         command: String,
@@ -150,6 +145,16 @@ pub enum Signal {
     Far(Vec<Hash>),
     /// The way the pictures of a stream are packed. It comes right before every beat of whoever shares one.
     Packing(u8),
+    /// The title of what this device shows, sealed for those in its call. The others only pass it on.
+    Title {
+        call: Hash,
+        sealed: Vec<u8>,
+    },
+    /// An [`Aside`] for a device that this one has no link to, sealed for it.
+    Aside {
+        to: Hash,
+        sealed: Vec<u8>,
+    },
 }
 
 /// One short update from a device, every half minute and whenever something changes.
@@ -200,4 +205,14 @@ pub struct InVoice {
     /// Sending to everyone is too much for their line, so one member should do it for the whole call.
     pub weak: bool,
     pub since: i64,
+}
+
+impl InVoice {
+    /// The same for the whole room, without the title of what is shown.
+    pub fn for_all(mut self) -> Self {
+        if let Some(s) = &mut self.shows {
+            s.title = std::mem::take(&mut s.plain);
+        }
+        self
+    }
 }

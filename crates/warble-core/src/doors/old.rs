@@ -26,7 +26,6 @@ use crate::hold::{Copy, HeldBag};
 use crate::media::{self, About};
 use crate::papers::Paper;
 use crate::parts::{Helpers, Item, Part, Parts, Shows};
-use crate::spots::Met;
 use crate::wire::{Aside, Beat, InVoice, Signal};
 
 const KEPT: &str = include_str!("old.txt");
@@ -397,6 +396,9 @@ fn of_doors() -> Vec<(&'static str, Vec<u8>)> {
     let voice = InVoice { call: ID, size: 2, side: "Side".into(), mute: true, since: 5, ..InVoice::default() };
     let beat = Beat { time: 5, status: "Hi".into(), voice: Some(voice), host: Some(ID), ..Beat::default() };
     let text = What::Say { text: "Hi".into(), re: Some(ID), files: vec![], preview: None, ask: None };
+    let (command, param, text_) = ("echo".to_owned(), "Text".to_owned(), "x".to_owned());
+    let typing = Aside::Typing { command: command.clone(), param: param.clone(), text: text_.clone() };
+    let suggest = Aside::Suggest { command, param, text: text_, options: vec!["xa".into()] };
     let room_link = RoomLink {
         room: ID,
         name: "Lounge".into(),
@@ -450,6 +452,10 @@ fn of_doors() -> Vec<(&'static str, Vec<u8>)> {
         ("wire tag", pack(&Wire::Tag([12; 32]))),
         ("wire has tag", pack(&Wire::HasTag)),
         ("wire names", pack(&Wire::NamesKnown(ID, vec![(5, Moment { ms: 5, tick: 1 })]))),
+        ("wire aside", pack(&Wire::Aside(ID, typing))),
+        ("wire suggest", pack(&Wire::Aside(ID, suggest))),
+        ("signal title", pack(&Signal::Title { call: ID, sealed: vec![7; 9] })),
+        ("signal aside", pack(&Signal::Aside { to: ID, sealed: vec![7; 9] })),
         ("signal beat", pack(&Signal::Beat(beat))),
         ("signal far", pack(&Signal::Far(vec![ID]))),
         ("link to a room", pack(&room_link)),

@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use unicode_normalization::UnicodeNormalization;
-use warble_crypto::Hash;
 use warble_crypto::codes::safety_number;
+use warble_crypto::{Hash, pack, seal, unpack_open};
 use warble_net::Here;
 use warble_sync::log::{Moment, Profile};
 use warble_sync::members::{Act, Did, Icon, Kind, List, Role};
@@ -16,13 +16,14 @@ use warble_sync::room::{AHEAD, Room};
 use warble_sync::store::{Op, Store};
 
 use crate::Res;
+use crate::account;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
 use crate::chat::lines;
 use crate::media::PACKING;
 use crate::node::{Node, Place, clock, cx};
 use crate::own::{CODE_SAVED, ReadMark, STATUS, read_name};
 use crate::papers::{VERSION, Version};
-use crate::wire::{Beat, Signal};
+use crate::wire::{Aside, Beat, InVoice, Signal, Wire};
 
 /// In milliseconds.
 const DAY: i64 = 86_400_000;
@@ -107,12 +108,13 @@ impl Node {
     /// Tells one room. One that is signed says for certain who it is from, but it is a lot of work for everyone.
     pub fn beat_in(&mut self, room: &Hash, signed: bool) {
         self.calls.told = self.host_score();
+        self.tell_title(room);
         let beat = Beat {
             time: clock(),
             // A bot that is off stays linked, but it is there for nobody except its owner.
             bye: self.is_asleep(),
-            status: self.status_told.clone(),
-            voice: self.my_voice(room),
+            status: self.status().map(|(t, _)| t).unwrap_or_default(),
+            voice: self.my_voice(room).map(InVoice::for_all),
             open: self.ladder.open,
             relays: self.relay_specs(),
             host: self.hosting(room),
@@ -724,6 +726,32 @@ impl Node {
         Ok(())
     }
 
+    /// Tells one device something in a room. Where there is no link to it, others pass it on and can't read it.
+    pub fn aside(&mut self, room: &Hash, to: &Hash, a: Aside) {
+        if self.net.link(to).is_some() {
+            return self.send(to, &Wire::Aside(*room, a));
+        }
+        let Some(card) = self.places.get(room).and_then(|p| p.room.list().device(to).cloned()) else { return };
+        let about = [room.0.as_slice(), &self.me.device.0].concat();
+        if let Ok(sealed) = seal::seal_to(&card.inbox, &about, &pack(&a)) {
+            self.signal(room, &Signal::Aside { to: *to, sealed }, true);
+        }
+    }
+
+    pub fn on_aside(&mut self, room: &Hash, from: &Hash, a: Aside) {
+        match a {
+            Aside::Typing { command, param, text } => {
+                let bot = self.me.id;
+                self.on_typing(room, from, &bot, command, param, text);
+            }
+            Aside::Suggest { command, param, text, options } => {
+                if let Some(bot) = self.known.get(from).map(|k| k.person) {
+                    self.tell(Event::Bots(crate::bots::Tell::Suggest { bot, command, param, text, options }));
+                }
+            }
+        }
+    }
+
     pub fn on_signal(&mut self, room: &Hash, from: Hash, s: Signal, signed: bool) -> Res {
         let Some(who) = self.known.get(&from).map(|k| k.person) else { return Ok(()) };
         match s {
@@ -736,11 +764,23 @@ impl Node {
             Signal::RenameSide { side, name } if signed => self.on_renamed(room, &side, &name),
             Signal::Decline { call } if signed => self.on_declined(room, &call),
             Signal::Typing { bot, command, param, text } => {
-                self.on_typing(room, &who, &bot, command, param, text);
+                self.on_typing(room, &from, &bot, command, param, text);
                 Ok(())
             }
             Signal::Suggest { to, command, param, text, options } if signed && to == self.me.id => {
                 self.tell(Event::Bots(crate::bots::Tell::Suggest { bot: who, command, param, text, options }));
+                Ok(())
+            }
+            Signal::Title { call, sealed } => {
+                self.on_title(room, &from, &call, sealed);
+                Ok(())
+            }
+            Signal::Aside { to, sealed } if to == self.me.device => {
+                let about = [room.0.as_slice(), &from.0].concat();
+                let open = account::inbox(&self.account.device).open(&about, &sealed);
+                if let Some(a) = open.ok().and_then(|b| unpack_open::<Aside>(&b).ok()) {
+                    self.on_aside(room, &from, a);
+                }
                 Ok(())
             }
             Signal::Far(all) => {

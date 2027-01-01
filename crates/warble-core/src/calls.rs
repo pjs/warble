@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use warble_crypto::{Hash, pack};
+use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::Link;
 use warble_sync::call::{Call, CallCx, CallMsg, CallOut};
 use warble_sync::log::What;
@@ -74,6 +74,14 @@ const OVER: Duration = Duration::from_secs(600);
 /// What each device in the call that a host gets through to badly takes off its score. The rest of it is less than this.
 const REACH: u32 = 1000;
 
+/// The title of what someone in the call shows.
+struct Title {
+    call: Hash,
+    text: Option<String>,
+    /// What came last, as long as it can't be opened.
+    sealed: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 pub struct Calls {
     mine: Option<Mine>,
@@ -81,6 +89,8 @@ pub struct Calls {
     pub deaf: bool,
     hears: bool,
     shows: Option<Showing>,
+    /// What others in this device's call say that they show, and in which call they said so.
+    titles: HashMap<Hash, Title>,
     watches: BTreeMap<Hash, Want>,
     /// The rooms that still have to hear with a signature what changed, and from when on.
     news: HashMap<Hash, Instant>,
@@ -484,6 +494,45 @@ impl Node {
         })
     }
 
+    /// Tells those in the call the title of what this device shows. It goes the way of everything in the room, because not
+    /// all of them have a link to this device, but nobody outside the call can open it or see how long it is.
+    pub fn tell_title(&mut self, room: &Hash) {
+        let Some(m) = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.is_in()) else { return };
+        // One that is empty is told as well, because it takes the place of the one before.
+        let Some(s) = &self.calls.shows else { return };
+        let mut plain = pack(&clean(&s.title, 200));
+        plain.resize(plain.len().next_multiple_of(256), 0);
+        let call = m.call.id;
+        if let Some(sealed) = m.call.seal(&self.me.device.0, &plain) {
+            self.signal(room, &Signal::Title { call, sealed }, false);
+        }
+    }
+
+    pub fn on_title(&mut self, room: &Hash, from: &Hash, call: &Hash, sealed: Vec<u8>) {
+        if !self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call) {
+            return;
+        }
+        self.calls.titles.retain(|_, t| t.call == *call);
+        let t = self.calls.titles.entry(*from).or_insert_with(|| Title { call: *call, text: None, sealed: None });
+        t.sealed = Some(sealed);
+        self.open_titles();
+    }
+
+    /// Opens the titles that came. One may be sealed with keys that this device gets a moment later, and until then the
+    /// one before counts.
+    fn open_titles(&mut self) {
+        let Some(m) = &self.calls.mine else { return };
+        for (d, t) in self.calls.titles.iter_mut().filter(|(_, t)| t.call == m.call.id) {
+            let Some(b) = t.sealed.as_ref().and_then(|s| m.call.open(&d.0, s)) else { continue };
+            t.sealed = None;
+            let text = unpack_open::<String>(&b).ok().map(|s| clean(&s, 200));
+            if text.is_some() && t.text != text {
+                t.text = text;
+                self.dirty.rooms.insert(m.room);
+            }
+        }
+    }
+
     pub fn show(&mut self, s: Option<Showing>) {
         self.calls.shows = s;
         if let Some(room) = self.calls.room() {
@@ -841,6 +890,8 @@ impl Node {
                         self.hub.set_call(id, place, base, at, wait, removed);
                     }
                     self.set_routes();
+                    // Whoever came in with these keys can't open what was sealed with the ones before.
+                    self.tell_title(&room);
                 }
                 CallOut::Who => {
                     self.dirty.rooms.insert(room);
@@ -1025,7 +1076,15 @@ impl Node {
         all.extend(self.my_voice(room).map(|v| (self.me.device, v)));
         all.sort_by_key(|(d, v)| (v.since, *d));
         let mine = self.calls.mine.as_ref().filter(|m| m.room == *room);
-        for (d, v) in all {
+        for (d, mut v) in all {
+            // Those in the call know more about it than the room does.
+            if let Some(s) = &mut v.shows
+                && mine.is_some_and(|m| m.call.id == v.call)
+                && let Some(t) = self.calls.titles.get(&d).filter(|t| t.call == v.call).and_then(|t| t.text.as_ref())
+                && !t.is_empty()
+            {
+                s.title.clone_from(t);
+            }
             let who = if d == self.me.device { self.me.id } else { self.known.get(&d).map_or(d, |k| k.person) };
             let t = Talker {
                 who,
@@ -1549,6 +1608,9 @@ impl Node {
         for room in due {
             self.calls.news.remove(&room);
             self.beat_in(&room, true);
+        }
+        if self.calls.beats.is_multiple_of(5) {
+            self.open_titles();
         }
         // Once a second it is looked at anyway, because someone may have fallen silent.
         if std::mem::take(&mut self.calls.news_of_others) || self.is_second() {

@@ -269,6 +269,7 @@ from-another-device = From another device
 from-the-menu-bar-in-text = from the menu bar
 from-the-tray-menu-in-text = from the tray menu
 full-screen = Full screen
+game = Game
 game-hides-your-shortcuts = { $game } hides your shortcuts
 game-hides-your-talk-key = { $game } hides your talk key
 games = Games

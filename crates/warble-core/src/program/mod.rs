@@ -23,7 +23,7 @@ use crate::api::{Attach, Pick};
 use crate::files::{FileId, plain_name};
 use crate::node::{Dirty, Node};
 use crate::people::clean;
-use crate::wire::{Signal, Want};
+use crate::wire::{Aside, Want};
 use crate::{Fail, Res};
 
 pub mod cli;
@@ -513,7 +513,7 @@ impl Node {
             Action::Suggest(a) => {
                 let Some((to, room, [command, param, text])) = self.talks.typing.remove(&a.id) else { return Ok(()) };
                 let options = a.options.iter().take(20).map(|o| clean(o, 80)).collect();
-                self.signal(&room, &Signal::Suggest { to, command, param, text, options }, true);
+                self.aside(&room, &to, Aside::Suggest { command, param, text, options });
             }
             Action::JoinVoice(a) => {
                 let chat = hash(&a.room)?;
@@ -976,7 +976,8 @@ impl Node {
     }
 
     /// Someone types in a field that the bot has suggestions for.
-    pub fn on_typing(&mut self, room: &Hash, who: &Hash, bot: &Hash, command: String, param: String, text: String) {
+    pub fn on_typing(&mut self, room: &Hash, from: &Hash, bot: &Hash, command: String, param: String, text: String) {
+        let Some(who) = self.known.get(from).map(|k| k.person) else { return };
         if *bot != self.me.id || !self.bots.program.as_ref().is_some_and(Program::is_ready) {
             return;
         }
@@ -984,12 +985,12 @@ impl Node {
         t.typed += 1;
         let id = t.typed;
         // Only what someone types last matters.
-        t.typing.retain(|_, (w, ..)| w != who);
-        t.typing.insert(id, (*who, *room, [command.clone(), param.clone(), text.clone()]));
+        t.typing.retain(|_, (d, ..)| d != from);
+        t.typing.insert(id, (*from, *room, [command.clone(), param.clone(), text.clone()]));
         let e = m::TypingEvent {
             id,
             room: self.chat_of(room).hex(),
-            by: self.program_person(room, who),
+            by: self.program_person(room, &who),
             command,
             param,
             text: text.chars().take(200).collect(),

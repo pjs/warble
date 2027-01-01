@@ -1290,6 +1290,11 @@ impl Node {
             Wire::Spot { room, mark, secret } => self.on_spot(d, &room, mark, secret)?,
             Wire::Back { card, rooms } => self.on_back(d, &card, &rooms),
             Wire::Welcome(w) => self.on_welcome(d, *w)?,
+            Wire::Aside(room, a) => {
+                if self.relevant(&room, d) {
+                    self.on_aside(&room, d, a);
+                }
+            }
         }
         Ok(())
     }

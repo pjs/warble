@@ -84,6 +84,12 @@ impl Kept {
         Self { before: last.is_some(), ..last.unwrap_or_default() }
     }
 
+    /// Writes them twice, so that the ones before don't keep either what was just taken out.
+    pub fn save_both(&mut self, dir: &Path) {
+        self.save(dir);
+        self.save(dir);
+    }
+
     /// Writes a new file first, so that a crash never leaves half of one behind.
     pub fn save(&mut self, dir: &Path) {
         self.dirty = false;
@@ -160,6 +166,12 @@ mod tests {
         l.save(&dir);
         std::fs::write(dir.join(NAME), "").unwrap();
         assert_eq!(Kept::load(&dir).prefs, k.prefs);
+        // What is to be forgotten is in neither of them.
+        k.saved.clear();
+        k.save_both(&dir);
+        for f in [NAME, LAST] {
+            assert!(!std::fs::read_to_string(dir.join(f)).unwrap().contains("/tmp/x"), "{f}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

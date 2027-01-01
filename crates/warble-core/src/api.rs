@@ -399,6 +399,10 @@ pub enum Cmd {
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Showing {
     pub title: String,
+    /// What those in the room see instead of the title who aren't in the call, such as "Window". It goes out in the
+    /// place of the title, which only those in the call are told.
+    #[serde(skip)]
+    pub plain: String,
     pub game: bool,
     /// Such as `1080p60`.
     pub quality: String,

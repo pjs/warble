@@ -155,6 +155,7 @@ pub struct System {
     tray: Option<tray::Tray>,
     keys: keys::Keys,
     update: update::Updater,
+    looks: Option<bool>,
     notes: notes::Notes,
     /// What the notifications about messages say, by chat.
     noted: HashMap<String, Note>,
@@ -180,6 +181,7 @@ impl System {
             tray: tray::Tray::start(wake.clone()),
             keys: keys::Keys::start(wake.clone()),
             update: update::Updater::start(wake.clone(), dir),
+            looks: None,
             notes: notes::Notes::start(wake.clone()),
             noted: HashMap::new(),
             login: None,
@@ -194,7 +196,6 @@ impl System {
     /// Follows the preferences.
     pub fn settle(&mut self, p: &Prefs) {
         self.keys.set(p);
-        self.update.set(p.updates);
         if self.login != Some(p.login) && self.login.is_some() {
             login::set(p.login);
         }
@@ -358,6 +359,14 @@ impl System {
     }
 
     // ---- updates ----
+
+    /// Whether Warble looks for updates by itself.
+    pub fn look_for_updates(&mut self, on: bool) {
+        if self.looks != Some(on) {
+            self.looks = Some(on);
+            self.update.set(on);
+        }
+    }
 
     pub fn check_updates(&mut self) {
         self.update.check();

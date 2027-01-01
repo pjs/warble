@@ -12,6 +12,7 @@ use warble_core::api::{Attach, Have, Linking, MsgView, PersonView, Put};
 use warble_core::bots::{Do, MyBot, Tell};
 use warble_core::{Cmd, Event};
 use warble_crypto::Hash;
+use warble_net::pretend::set_cut;
 use warble_sync::log::{FileKind, Given};
 
 /// Writes a bot into someone's folder for bots.
@@ -101,6 +102,7 @@ fn a_bot_beside_its_owner() {
     assert_eq!(asked.command.unwrap().0, "echo");
     use_it(&bob, room, bot, "test who", vec![("Who", Put::Is(Given::Person(alice.id())))]);
     bob.reads(room, &format!("Alice {}", alice.id().hex()));
+    // Only the bot hears what isn't sent yet, and only whoever types it hears what it suggests.
     bob.send(Cmd::Bots(Do::Typing { chat: room, bot, command: "echo".into(), param: "Text".into(), text: "x".into() }));
     let options = bob.hear("suggestions", |e| match e {
         Event::Bots(Tell::Suggest { options, .. }) => Some(options.clone()),
@@ -423,6 +425,26 @@ fn a_bot_on_another_machine() {
     use_it(&alice, room, bot, "echo", vec![("Text", text("ho")), ("Times", text("1"))]);
     let m = alice.reads(room, "ho");
     assert_eq!(m.who, bot);
+    // Someone without a link to the bot gets its suggestions as well. The others pass on what they can't read.
+    let mut carol = Pc::person("Carol");
+    carol.join(&link);
+    carol.until("she sees the bot's commands", |p| {
+        p.people.get(&bot).is_some_and(|p| p.bot.as_ref().is_some_and(|b| b.commands.len() == 6))
+    });
+    let ends = [&carol, &tower].map(|p| p.me.as_ref().unwrap().device);
+    for (cut, typed) in [(false, "x"), (true, "y")] {
+        set_cut(ends[0], ends[1], cut);
+        let (command, param, text) = ("echo".into(), "Text".into(), typed.into());
+        carol.send(Cmd::Bots(Do::Typing { chat: room, bot, command, param, text }));
+        let options = carol.hear("suggestions", |e| match e {
+            Event::Bots(Tell::Suggest { text, options, .. }) if text == typed => Some(options.clone()),
+            _ => None,
+        });
+        assert_eq!(options, [format!("{typed}a"), format!("{typed}b")]);
+    }
+    set_cut(ends[0], ends[1], false);
+    drop(carol);
+
     let b = alice.hear("its log comes along", |e| list(e, |b| !b.log.is_empty()));
     assert_eq!((b.host.as_str(), b.rooms.as_slice()), ("Tower's PC", &[room][..]));
 

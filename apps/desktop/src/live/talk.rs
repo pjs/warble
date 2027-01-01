@@ -685,7 +685,12 @@ impl Live {
         let (title, game) = of.map_or((String::new(), false), |s| (s.title.clone(), s.kind == Source::Game));
         let Some(phone) = self.phone.clone() else { return };
         let no = self.coming.as_ref().map_or(self.shared, |c| c.no) + 1;
-        let showing = Showing { title, game, sound, ..Showing::default() };
+        let plain = match kind {
+            warble_screen::Kind::Game => t!("Game"),
+            warble_screen::Kind::Screen => t!("Screen"),
+            warble_screen::Kind::Window => t!("Window"),
+        };
+        let showing = Showing { title, plain, game, sound, ..Showing::default() };
         self.coming = Some(Coming { no, showing, news: vec![] });
         let on = Arc::new(AtomicBool::new(false));
         let out = Arc::new(Out { hub: self.core.media().clone(), on: on.clone() });
@@ -791,7 +796,7 @@ impl Live {
                     s.stream.title = t!("Window");
                 }
                 let Some(s) = &mut self.showing else { return };
-                s.title = t!("Window");
+                (s.title, s.plain) = (t!("Window"), t!("Window"));
                 let s = s.clone();
                 if !s.layers.is_empty() {
                     self.send(Do::Show(Some(s)));

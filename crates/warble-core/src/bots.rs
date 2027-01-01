@@ -29,7 +29,7 @@ use crate::node::{Node, OUT, clock, cx};
 use crate::own::Mine;
 use crate::people::clean;
 use crate::program::{Program, Toml, read_toml};
-use crate::wire::{Signal, Wire};
+use crate::wire::{Aside, Signal, Wire};
 use crate::{Config, Core, Fail, Res};
 
 /// Lines of a bot's log that are kept for its owner.
@@ -367,8 +367,13 @@ impl Node {
                 self.look_for_bots();
             }
             Do::Typing { chat, bot, command, param, text } => {
+                // What isn't sent yet is nobody else's business, so only the bot hears of it.
                 if let Some(room) = self.chat_room(&chat) {
-                    self.signal(&room, &Signal::Typing { bot, command, param, text }, false);
+                    let its = self.known.iter().filter(|(d, k)| k.person == bot && self.relevant(&room, d));
+                    for d in its.map(|(d, _)| *d).collect::<Vec<_>>() {
+                        let (command, param, text) = (command.clone(), param.clone(), text.clone());
+                        self.aside(&room, &d, Aside::Typing { command, param, text });
+                    }
                 }
             }
             Do::Quit => {

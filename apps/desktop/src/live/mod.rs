@@ -506,6 +506,7 @@ impl Live {
             }
             a.grant_wishes(c);
         }
+        self.system.look_for_updates(a.prefs.updates && !is_new(a));
         if a.view != View::Setup
             && let Some(l) = self.link.take()
         {
@@ -993,6 +994,13 @@ fn pasted_dir(dir: &Path) -> PathBuf {
 /// Where one of them goes. Each has a folder of its own.
 fn pasted_file(dir: &Path, name: &str) -> PathBuf {
     pasted_dir(dir).join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random()))).join(name)
+}
+
+/// Whether Warble is still being set up. Until then it contacts nobody, and nobody could have said that it shouldn't look
+/// for updates. One that can't open what is saved may need an update for that.
+fn is_new(a: &App) -> bool {
+    use crate::view::setup::Step;
+    a.view == View::Setup && !matches!(a.step, Step::Shut | Step::Running)
 }
 
 /// Whatever was pasted and never sent. The message boxes don't keep files either when Warble closes.

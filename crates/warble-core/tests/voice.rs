@@ -345,6 +345,85 @@ fn goes_out_while_everyone_talks(removed: bool) {
     all[0].until("they all have the new keys", |_| ears[..3].iter().all(|e| e.call.lock().unwrap().len() == 3));
 }
 
+/// Only those in the call are told the title of what is shown. The rest of the room sees what stands in its place.
+#[test]
+fn a_title_stays_in_the_call() {
+    common::log();
+    let mut all = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let [mut alice, mut bob, mut carol] = all;
+    let (a, b) = (alice.id(), bob.id());
+    [&alice, &bob].iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
+    for p in [&mut alice, &mut bob, &mut carol] {
+        in_voice(p, room, "", &[a, b]);
+    }
+    let layers = vec![(960, 540, 30, 1500)];
+    let (title, plain) = ("My secret plan".into(), "Window".into());
+    alice.send(Cmd::Show(Some(Showing { title, plain, layers, ..Showing::default() })));
+    bob.until("he sees the title", |p| titles(p, room) == ["My secret plan"]);
+    carol.until("she sees that something is shown", |p| !titles(p, room).is_empty());
+    assert_eq!(titles(&carol, room), ["Window"]);
+    // Once she comes in, she is told, too.
+    carol.send(Cmd::Watch { who: a, level: 0, plays: 0, on: true });
+    carol.until("she sees the title", |p| titles(p, room) == ["My secret plan"]);
+    // Outside again, she goes by what the room is told.
+    carol.send(Cmd::Watch { who: a, level: 0, plays: 0, on: false });
+    carol.until("she no longer sees it", |p| titles(p, room) == ["Window"]);
+}
+
+/// What is shown here, as someone sees it.
+fn titles(p: &Pc, room: Hash) -> Vec<String> {
+    let all = p.rooms[&room].voice.iter().flat_map(|(_, t)| t);
+    all.filter_map(|t| t.shows.as_ref()).map(|s| s.title.clone()).collect()
+}
+
+/// Two in a room of this size are in a call and never get a link to each other. The others pass on what they say.
+fn a_title_without_a_link(size: usize) {
+    common::log();
+    let mut all: Vec<Pc> = (0..size).map(|n| Pc::person(&format!("P{n}"))).collect();
+    let room = all[0].make_room("Lounge");
+    let link = all[0].invite(room, false);
+    for p in &mut all[1..] {
+        p.join(&link);
+    }
+    let (a, b) = (size - 2, size - 1);
+    set_cut(device(&all[a]), device(&all[b]), true);
+    let ids = [all[a].id(), all[b].id()];
+    for n in [a, b] {
+        all[n].send(Cmd::Voice { room, side: String::new() });
+    }
+    for p in &mut all {
+        in_voice(p, room, "", &ids);
+    }
+    let layers = vec![(960, 540, 30, 1500)];
+    // Something without a title comes last. Nothing may be left of the one before.
+    for (title, plain) in [("My secret plan", "Window"), ("Another plan", "Window"), ("", "Screen")] {
+        let (title, plain) = (title.to_owned(), plain.to_owned());
+        let s = Showing { title: title.clone(), plain: plain.clone(), layers: layers.clone(), ..Showing::default() };
+        all[a].send(Cmd::Show(Some(s)));
+        let seen = if title.is_empty() { &plain } else { &title }.clone();
+        all[b].until("they see the title", |p| titles(p, room) == [seen.as_str()]);
+        for p in &mut all[..a] {
+            p.until("they see that something is shown", |p| titles(p, room) == [plain.as_str()]);
+        }
+    }
+    set_cut(device(&all[a]), device(&all[b]), false);
+}
+
+#[test]
+fn a_title_that_others_pass_on() {
+    a_title_without_a_link(3);
+}
+
+#[test]
+fn a_title_in_a_big_room() {
+    a_title_without_a_link(14);
+}
+
 /// One member sends everything to everyone, and it is still only heard by those who are meant to.
 #[test]
 fn a_crowd() {
