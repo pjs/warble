@@ -64,6 +64,8 @@ struct Line {
     end: usize,
     /// Which marks have no second one in the rest of the line. Without this, a long line of first ones takes forever.
     alone: [bool; PAIRS.len()],
+    /// A backslash has made a mark a letter here.
+    letters: bool,
 }
 
 impl Line {
@@ -210,9 +212,12 @@ pub fn pieces(text: &str, names: &[String]) -> Vec<(Range<usize>, Piece)> {
                 }
             }),
             b'~' => line.between(text, at, "~~").map(|n| (n, Piece::Strike)),
-            // In the path of a folder, such as `C:\*.txt`, the backslash belongs there.
-            b'\\' if start && !matches!(before, Some(':' | '\\')) => {
-                s[1..].starts_with(['*', '~', '`']).then_some((2, Piece::Letter))
+            // In the path of a folder, such as `C:\*.txt` or `games\*.txt`, the backslash belongs there. At the end of a
+            // word it is meant as in `\*this\*`.
+            b'\\' if (start || line.letters) && !matches!(before, Some(':' | '\\')) => {
+                let is = s[1..].starts_with(['*', '~', '`']);
+                line.letters |= is;
+                is.then_some((2, Piece::Letter))
             }
             b'h' | b'w' if start => link(s).map(|n| (n, Piece::Link)),
             b'@' if start => names.iter().filter_map(|n| name(&s[1..], n)).max().map(|n| (n + 1, Piece::Name)),
@@ -404,6 +409,15 @@ mod tests {
         assert_eq!(first_link(&link), Some("https://a.b/"));
         let took = start.elapsed();
         assert!(took.as_secs() < 5, "{took:?}");
+    }
+
+    #[test]
+    fn a_backslash_on_both_sides_of_a_word() {
+        let shown =
+            |t: &str| pieces(t, &[]).into_iter().map(|(r, p)| &t[r.start + p.marks().0..r.end]).collect::<String>();
+        assert_eq!(shown("2 \\*so\\* 3"), "2 *so* 3");
+        assert_eq!(shown("\\~\\~no\\~\\~"), "~~no~~");
+        assert_eq!(shown("games\\*.txt and C:\\*.txt"), "games\\*.txt and C:\\*.txt");
     }
 
     #[test]
