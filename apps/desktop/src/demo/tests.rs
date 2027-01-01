@@ -2054,3 +2054,38 @@ fn a_tall_message_is_folded() {
     let now = at(&s, &last);
     assert!(now.h < 560.0 && now.y >= list.y && now.bottom() <= list.bottom(), "{now:?}");
 }
+
+/// Whoever goes through the sidebar with the keyboard can read every name, also those that were behind the card.
+#[test]
+fn names_come_out_from_behind_the_card() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("watch", (1200.0, 480.0), false).unwrap();
+    let rect = |s: &super::Screen, what: &str| {
+        let nodes = &s.stage.ui.tree.nodes;
+        let mut i = s.stage.find(what).unwrap();
+        // Words have no place of their own, only what they are in.
+        while !nodes[i].seen {
+            i = nodes[i].parent as usize;
+        }
+        nodes[i].rect
+    };
+    let card = rect(&s, ".vcard");
+    let list = rect(&s, ".sb-list");
+    assert!(list.bottom() > card.y, "the end of {list:?} is not behind {card:?}");
+    for name in ["Board game night", "Low Tide Raiders", "Grace"] {
+        let what = format!(".sb-list >> {name}");
+        assert!(rect(&s, &what).bottom() > card.y, "{name} is out of view at first");
+        let mut left = 99;
+        while rect(&s, &what).bottom() > card.y {
+            s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
+            left -= 1;
+            assert!(left > 0, "{name} never comes out");
+        }
+    }
+    // The reminder to save the recovery code is a card too.
+    let mut s = screen("idle", (1200.0, 480.0), false).unwrap();
+    (s.app.code_here, s.app.code_later) = (true, false);
+    s.show();
+    let (list, card) = (rect(&s, ".sb-list"), rect(&s, ".sb-bot >> .note"));
+    assert!(list.bottom() > card.y, "the end of {list:?} is not behind {card:?}");
+}
