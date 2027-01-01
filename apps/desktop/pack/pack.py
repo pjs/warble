@@ -134,6 +134,7 @@ def windows(work, out):
     starts(folder / "warble.com")
     built = cargo(target, "-p", "warble-keys", "--no-default-features", static=True)
     shutil.copy(built / "warble-keys.exe", folder)
+    run(sys.executable, HERE / "exe.py", *sorted(folder.glob("*.exe")), folder / "warble.com")
     icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
     # 22000 is the first Windows 11. The installer says so on an older one. Warble is made for 25H2 and later, but
     # nothing in it needs that, so it doesn't stop on 24H2.

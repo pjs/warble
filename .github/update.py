@@ -5,7 +5,8 @@
 """Tries whether one version of Warble updates itself to another: `update.py <old download> <folder> <site>`.
 
 The old one is what people download: an AppImage, an installer for Windows or a disk image for macOS. The folder has the
-signed files of the new version, and the site what the website will say about updates. Nothing of this is on the web yet,
+signed files of the new version, and the site what the website will say about updates. If the old one is of the new
+version already, this only tries whether it can be installed, starts, looks for updates and trusts its own signed list. Nothing of this is on the web yet,
 so the old version, which isn't changed in any way, reaches a web of this script's own. It takes OpenSSL, and on Linux a
 screen, or `xvfb-run`.
 
@@ -204,9 +205,9 @@ def main():
                 return ""
 
         before = says()
-        if not before or before.endswith(f" {version}"):
-            sys.exit(f"the old one says that it is {before or 'nothing'}")
-        print(f"{before} has to become {version}")
+        if not before:
+            sys.exit("the old one doesn't start")
+        print(f"{before} is installed")
         state, notebook = here.data / "updates.json", here.data / "warble.log"
 
         def knows(name):
@@ -218,20 +219,21 @@ def main():
         try:
             start = lambda: subprocess.Popen([here.app, "--quiet"], env=env, start_new_session=True)
             start()
-            wait_for("it has the new version", lambda: knows("ready"))
-            here.stop()
-            time.sleep(5)
-            start()
-            wait_for("it has installed it", lambda: says().endswith(f" {version}"))
+            if not before.endswith(f" {version}"):
+                wait_for("it has the new version", lambda: knows("ready"))
+                here.stop()
+                time.sleep(5)
+                start()
+                wait_for("it has installed it", lambda: says().endswith(f" {version}"))
             # It only has this once it has looked for updates by itself and trusts the list of its own version. So it can
             # also find the next one.
-            wait_for("the new version runs and looks for updates", lambda: knows("own"))
+            wait_for(f"{version} runs and looks for updates", lambda: knows("own"))
         except SystemExit:
             print(notebook.read_text(errors="replace") if notebook.exists() else "it wrote nothing down")
             raise
         finally:
             here.stop()
-    print(f"{before} has become {version}")
+    print(f"{before} was installed, and {version} runs")
 
 
 if __name__ == "__main__":

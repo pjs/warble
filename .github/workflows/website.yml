@@ -51,6 +51,13 @@ jobs:
         env:
           OFFERS: ${{ inputs.offers }}
           UPDATE_KEYS: ${{ inputs.offers && secrets.UPDATE_KEYS }}
+      - run: mkdir -p site/updates
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates
+          path: site/updates
+          # Before the first release, there are none.
+          if-no-files-found: ignore
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
@@ -69,3 +76,22 @@ jobs:
     steps:
       - id: pages
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  second:
+    name: Copy what it says about updates to the second address
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: updates
+          path: updates
+      # Before the first release, there are none.
+      - run: if [ -f updates/stable.txt ]; then python3 .github/second.py news updates; fi
+        env:
+          SECOND_TOKEN: ${{ secrets.SECOND_TOKEN }}
