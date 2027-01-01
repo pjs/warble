@@ -2474,28 +2474,36 @@ impl<S> Ui<S> {
         }
     }
 
-    /// Every stretch of picked text: the node, its paragraph, and the part of it.
+    /// Every stretch of picked text, from top to bottom: the node, its paragraph, and the part of it.
     pub fn picks(&self) -> Vec<(usize, usize, std::ops::Range<usize>)> {
         let Some((a, b)) = self.pick else { return Vec::new() };
-        let place = |s: &Spot| self.order().iter().position(|i| self.tree.nodes[*i].id == s.0).map(|i| (i, s.1, s.2));
-        let (Some(a), Some(b)) = (place(&a), place(&b)) else { return Vec::new() };
-        let (from, to) = if a <= b { (a, b) } else { (b, a) };
-        let mut out = Vec::new();
-        for (at, i) in self.order().into_iter().enumerate().skip(from.0).take(to.0 + 1 - from.0) {
-            let n = &self.tree.nodes[i];
-            if n.paras.is_empty() || !self.can_pick(i) {
-                continue;
+        let mut at = vec![0; self.tree.nodes.len()];
+        for (n, i) in self.order().into_iter().enumerate() {
+            at[i] = n + 1;
+        }
+        // What is left and right of a quote belongs to the same element, and the quote is between them.
+        let place = |i: usize, k: usize| {
+            let first = self.tree.nodes[i].paras[k].runs.iter().map(|r| at[r.node as usize]).find(|n| *n > at[i]);
+            (first.unwrap_or(at[i]), k)
+        };
+        let mut all = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if at[i] > 0 && !n.paras.is_empty() && self.can_pick(i) {
+                all.extend((0..n.paras.len()).map(|k| (place(i, k), i, k)));
             }
-            for (k, para) in n.paras.iter().enumerate() {
-                if (at, k) < (from.0, from.1) || (at, k) > (to.0, to.1) {
-                    continue;
-                }
-                let len = para.runs.iter().map(|r| if r.space.is_some() { 2 } else { r.text.len() }).sum();
-                let s = if (at, k) == (from.0, from.1) { from.2.min(len) } else { 0 };
-                let e = if (at, k) == (to.0, to.1) { to.2.min(len) } else { len };
-                if s < e {
-                    out.push((i, k, s..e));
-                }
+        }
+        all.sort_unstable();
+        let find = |s: &Spot| all.iter().position(|(_, i, k)| self.tree.nodes[*i].id == s.0 && *k == s.1);
+        let (Some(x), Some(y)) = (find(&a), find(&b)) else { return Vec::new() };
+        let (from, to) = if (x, a.2) <= (y, b.2) { ((x, a.2), (y, b.2)) } else { ((y, b.2), (x, a.2)) };
+        let mut out = Vec::new();
+        for (n, (_, i, k)) in all.iter().enumerate().take(to.0 + 1).skip(from.0) {
+            let runs = &self.tree.nodes[*i].paras[*k].runs;
+            let len = runs.iter().map(|r| if r.space.is_some() { 2 } else { r.text.len() }).sum();
+            let s = if n == from.0 { from.1.min(len) } else { 0 };
+            let e = if n == to.0 { to.1.min(len) } else { len };
+            if s < e {
+                out.push((*i, *k, s..e));
             }
         }
         out

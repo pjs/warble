@@ -253,3 +253,29 @@ fn a_new_line_shows_at_once() {
     assert!((s.stage.ui.caret().unwrap().y - two.y).abs() < 0.5, "and stays there");
     assert_eq!(draft(&s), "one\ntwo");
 }
+
+/// Text above and below a block of code belongs to the same element, and the code is between them.
+#[test]
+fn copies_a_message_from_top_to_bottom() {
+    let mut s = fresh();
+    let id = s.app.cur.clone();
+    let text = "before\n```\ncode line\n```\nmiddle **bold**\n> quote\nafter";
+    s.app.chat_mut(&id).msgs.last_mut().unwrap().text = text.into();
+    s.show();
+    let edge = |s: &Screen, t: &str, right: bool| {
+        let nodes = &s.stage.ui.tree.nodes;
+        let mut all = nodes.iter().flat_map(|n| &n.paras).filter(|p| p.runs.iter().any(|r| r.text.trim() == t));
+        let r = all.next_back().unwrap_or_else(|| panic!("no {t}")).rect;
+        Point::new(if right { r.right() - 1.0 } else { r.x + 1.0 }, r.y + r.h / 2.0)
+    };
+    let pick = |s: &mut Screen, from: &str, to: &str| {
+        let (a, b) = (edge(s, from, false), edge(s, to, true));
+        for e in [Event::Move(a), Event::Down(Button::Left, 1), Event::Move(b), Event::Up(Button::Left)] {
+            s.stage.event(&mut s.app, e);
+        }
+        s.stage.ui.picked().unwrap()
+    };
+    assert_eq!(pick(&mut s, "before", "after"), "before\ncode line\nmiddle bold\nquote\nafter");
+    assert_eq!(pick(&mut s, "before", "code line"), "before\ncode line");
+    assert_eq!(pick(&mut s, "quote", "after"), "quote\nafter");
+}
