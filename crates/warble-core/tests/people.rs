@@ -624,6 +624,7 @@ fn a_reset_changes_the_key_of_the_copies() {
     let mut bob = Pc::person("Bob");
     bob.make_room("Lounge");
     wait();
+    bob.until("his devices have a key", |p| ring(&p.dir).is_some());
     let (name, dir) = bob.off();
     let before = ring(&dir).expect("there is one");
     let mut bob = Pc::at(&name, dir);
@@ -1173,7 +1174,8 @@ fn friends_keep_the_copy_they_have() {
         pause();
         p
     };
-    let alice = start(alice);
+    let mut alice = start(alice);
+    alice.within(60, "he holds a copy", |_| number_held(&bob.dir, &id) > 0);
     let (first, bob) = held(bob);
     bob.say(room, "something to read");
     let mut alice = start(alice);
@@ -1189,6 +1191,11 @@ fn friends_keep_the_copy_they_have() {
     pause();
     let _alice = start(alice);
     assert!(held(bob).0 > second, "she blocked someone");
+}
+
+/// The number that a copy of someone's lists gets at this moment, which is its date.
+fn now() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64
 }
 
 /// The number of the newest copy of someone's lists that a friend holds.
@@ -1210,16 +1217,17 @@ fn a_newer_copy_comes_after_an_old_one() {
     }
     let (words, id) = (words(&mut alice), alice.id());
     let (friend, blocked) = (bob.id(), dave.id());
+    let before = now();
     let laptop = link(&mut alice, "Laptop");
     let device = laptop.me.as_ref().unwrap().device;
     drop(laptop.off());
     let mut alice = alice.again();
     alice.until("he is there", |p| p.people.get(&friend).is_some_and(|b| b.online));
     std::thread::sleep(std::time::Duration::from_secs(5));
+    alice.within(60, "he holds a copy", |_| number_held(&bob.dir, &id) > before);
     let bob = bob.off();
 
-    // A copy has its date as a number. This one may have to wait for half a minute after the one before.
-    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    // This one may have to wait for half a minute after the one before.
     let removed = now();
     alice.send(Cmd::RemoveDevice(device));
     alice.until("only one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
@@ -1260,6 +1268,7 @@ fn a_removed_device_writes_no_lists_for_the_recovery_code() {
     alice.send(Cmd::RemoveDevice(device));
     alice.until("only one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
     let (id, blocked, friend) = (alice.id(), carol.id(), bob.id());
+    let before = now();
     alice.send(Cmd::Block { who: blocked, yes: true });
     alice.until("she is blocked", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
     let words = words(&mut alice);
@@ -1267,6 +1276,7 @@ fn a_removed_device_writes_no_lists_for_the_recovery_code() {
     let mut alice = alice.again();
     alice.until("he is there", |p| p.people.get(&friend).is_some_and(|b| b.online));
     std::thread::sleep(std::time::Duration::from_secs(5));
+    alice.within(60, "he holds a copy that says so", |_| number_held(&bob.dir, &id) > before);
     drop(alice.off());
 
     let (name, dir) = bob.off();
@@ -1316,12 +1326,14 @@ fn the_old_key_of_a_removed_device_writes_no_lists_for_the_recovery_code() {
     }
     let laptop = link(&mut alice, "Laptop");
     let (id, blocked, friend) = (alice.id(), carol.id(), bob.id());
+    let before = now();
     alice.send(Cmd::Block { who: blocked, yes: true });
     alice.until("she is blocked", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
     let words = words(&mut alice);
     let mut alice = alice.again();
     alice.until("he is there", |p| p.people.get(&friend).is_some_and(|b| b.online));
     std::thread::sleep(std::time::Duration::from_secs(5));
+    alice.within(60, "he holds a copy that says so", |_| number_held(&bob.dir, &id) > before);
     let account = |p: Pc| -> Account { open(&p.off().1).get("account").unwrap().unwrap() };
     let (old, pc) = (account(laptop), account(alice));
     let (name, dir) = bob.off();

@@ -83,6 +83,11 @@ fn read_all(p: &mut Pc, room: Hash) {
     p.send(Cmd::Look(Some(room)));
     p.until("it is read", |p| p.chats[&room].unread == 0);
     p.send(Cmd::Look(None));
+    // What comes while they still look counts as read, so they have to be through with that first.
+    let found = |p: &Pc| p.rest.iter().filter(|e| matches!(e, Event::Found { .. })).count();
+    let before = found(p);
+    p.send(Cmd::Search { text: "nothing".into(), chat: Some(room) });
+    p.until("they look away", |p| found(p) > before);
 }
 
 /// What a device called its person to.
@@ -167,7 +172,10 @@ fn a_late_message_stays_new_on_every_device() {
     let mut laptop = open(laptop);
     laptop.reads(room, "@Ann from Eve");
     laptop.reads(room, "from Ben");
-    pause(5000);
+    for p in [&mut ann, &mut laptop] {
+        p.until("it tells of it", |p| told(p).contains(&"@Ann from Eve".to_owned()));
+    }
+    pause(1000);
     for p in [&mut ann, &mut laptop] {
         p.see();
         assert_eq!(p.chats[&room].unread, 1, "{}", p.name);
@@ -599,7 +607,9 @@ fn back_after_a_long_time() {
     laptop.reads(room, "@Ann the last one");
     laptop.until("only one is new", |p| p.chats[&room].unread == 1);
     laptop.until("all is the same", |p| p.rooms[&room].members.len() == 4 && p.me.as_ref().unwrap().devices.len() == 3);
-    pause(5000);
+    // Its other devices might have read it, so it waits for a few seconds before it tells of it.
+    laptop.until("it tells of it", |p| !told(p).is_empty());
+    pause(1000);
     laptop.see();
     assert_eq!(told(&laptop), ["@Ann the last one"]);
     laptop.say(room, "I'm back");
@@ -996,7 +1006,8 @@ fn a_mark_that_waited_says_only_what_was_read() {
     let mut laptop = open(off);
     laptop.reads(room, "@Ann not seen");
     laptop.until("one of them is new", |p| p.chats[&room].unread == 1);
-    pause(5000);
+    laptop.until("it tells of it", |p| !told(p).is_empty());
+    pause(1000);
     for p in [&mut ann, &mut laptop] {
         p.see();
         assert_eq!(p.chats[&room].unread, 1, "{}", p.name);
