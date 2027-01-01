@@ -13,8 +13,9 @@ use warble_crypto::identity::{Master, Person};
 use warble_crypto::{Hash, pack, seal};
 use warble_net::Here;
 use warble_net::pretend::set_cut;
-use warble_sync::cards::{DeviceCard, Signed};
+use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{FileKind, Moment, What};
+use warble_sync::members::{Act, Members};
 use warble_sync::store::{Op, OpKind, Store};
 
 fn open(dir: &std::path::Path) -> Store {
@@ -1282,6 +1283,69 @@ fn a_removed_device_writes_no_lists_for_the_recovery_code() {
     bob.until("the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     let mut new = come_back(&words, id, room, &mut bob);
     new.until("she has her name", |p| p.me.as_ref().unwrap().name == "Alice");
+    new.until("she still blocks the same", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    new.see();
+    assert_eq!(new.me.as_ref().unwrap().name, "Alice");
+    assert!(!new.people[&friend].blocked);
+}
+
+/// Whoever has a stolen device can let it go on with a new key, and date that as they like. Once the new one is removed, the
+/// old key writes no copies either.
+#[test]
+fn the_old_key_of_a_removed_device_writes_no_lists_for_the_recovery_code() {
+    common::log();
+    let [mut alice, mut bob, mut carol] = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let room = alice.make_room("Lounge");
+    for p in [&mut bob, &mut carol] {
+        p.join(&alice.invite(room, true));
+    }
+    let laptop = link(&mut alice, "Laptop");
+    let (id, blocked, friend) = (alice.id(), carol.id(), bob.id());
+    alice.send(Cmd::Block { who: blocked, yes: true });
+    alice.until("she is blocked", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
+    let words = words(&mut alice);
+    let mut alice = alice.again();
+    alice.until("he is there", |p| p.people.get(&friend).is_some_and(|b| b.online));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let account = |p: Pc| -> Account { open(&p.off().1).get("account").unwrap().unwrap() };
+    let (old, pc) = (account(laptop), account(alice));
+    let (name, dir) = bob.off();
+
+    // What the others hear of it: the laptop goes on with a new key next year, and then that one is removed today.
+    let identity = Key::from_seed(&Master::from_words(&words).unwrap().identity());
+    let mut card = old.4.what.clone();
+    card.key = Key::from_seed(&Seed([9; 32])).public().clone();
+    let s = open(&dir);
+    let (n, _) = s.rooms().unwrap().into_iter().find(|(_, r)| *r == room).unwrap();
+    let mut list = Members::default();
+    list.add_all(s.changes(n).unwrap().0);
+    let real: Copy = s.get(&format!("copy {} new", id.hex())).unwrap().expect("he holds one");
+    let now = real.1 as i64 + 1000;
+    let later = now + 365 * 86_400_000;
+    let gone = |card: &DeviceCard, made| Signed::new(&identity, Use::Gone, DeviceGone::of(card, made));
+    let mut act = |by: &Account, at, act| {
+        let c = list.change(&Key::from_seed(&by.1), by.4.what.id(), Hash::ZERO, at, act);
+        list.add_all(vec![c.clone()]);
+        s.save_change(n, &c).unwrap();
+    };
+    act(&old, now, Act::Device(Box::new(Signed::new(&identity, Use::Device, card.clone()))));
+    act(&old, later, Act::DeviceGone { card: gone(&old.4.what, -later), last: None });
+    act(&pc, now, Act::DeviceGone { card: gone(&card, now), last: None });
+    let off = |c: &DeviceCard| list.list().off.get(&c.id()).map(|o| o.moved);
+    assert_eq!((off(&old.4.what), off(&card)), (Some(true), Some(false)));
+    let at = Moment { ms: now + 60_000, tick: 0 };
+    let keeps = vec![
+        ("me".to_owned(), at, Some(pack(&("Another", warble_sync::members::Icon::Letter)))),
+        (format!("block/{}", friend.hex()), at, Some(pack(&true))),
+    ];
+    s.set(&format!("copy {} m0", id.hex()), &real).unwrap();
+    s.set(&format!("copy {} new", id.hex()), &forged(&old, now as u64 + 1000, keeps)).unwrap();
+    drop(s);
+
+    let mut bob = Pc::at(&name, dir);
+    bob.until("the room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    let mut new = come_back(&words, id, room, &mut bob);
     new.until("she still blocks the same", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
     std::thread::sleep(std::time::Duration::from_secs(3));
     new.see();

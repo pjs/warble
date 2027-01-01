@@ -568,15 +568,17 @@ impl Node {
         })
     }
 
-    /// The dates at which devices of someone went, or those of `device` alone: that went on with a new key if `moved`, and
-    /// that were taken away if not.
+    /// When devices of someone went, or `device` alone: those that went on with a new key if `moved`, and those that were taken
+    /// away if not. That is by the clock of whoever took them away, because the dates in a list can be pulled ahead.
     fn went<'a>(&'a self, who: &'a Hash, device: Option<&'a Hash>, moved: bool) -> impl Iterator<Item = i64> + 'a {
         self.places.values().flat_map(move |p| {
             let l = p.room.list();
             let all = l.off.iter().filter(move |(d, o)| o.moved == moved && device.is_none_or(|x| x == *d));
-            let theirs =
-                all.filter(|(_, o)| p.room.members().gone_card(&o.change).is_some_and(|c| c.what.person == *who));
-            theirs.filter_map(|(d, _)| l.last.get(d).map(|(_, at)| *at))
+            all.filter_map(move |(d, o)| {
+                let card = &p.room.members().gone_card(&o.change).filter(|c| c.what.person == *who)?.what;
+                let (_, at) = l.last.get(d)?;
+                Some(if moved { *at } else { card.made.min(*at) })
+            })
         })
     }
 
@@ -607,9 +609,13 @@ impl Node {
         self.places.values().any(|p| p.room.list().resets.contains_key(who))
     }
 
-    /// Whether a device no longer spoke for its person when it wrote something, by what it says about the time.
+    /// Whether a device no longer spoke for its person when it wrote something, by what it says about the time. The old key of
+    /// one that went on with a new key gave the date of that itself, so what it wrote after any device was taken away
+    /// doesn't count either.
     pub fn wrote_too_late(&self, who: &Hash, device: &Hash, at: i64) -> bool {
-        self.is_taken_off(who, device) || self.is_given_up(who) || self.moved_at(who, device).is_some_and(|t| at > t)
+        let moved = self.moved_at(who, device);
+        let late = moved.is_some_and(|t| at > t || self.went(who, None, false).any(|r| at > r));
+        late || self.is_taken_off(who, device) || self.is_given_up(who)
     }
 
     /// Like `is_out`, for a device that this one may have a link to. For a while it still gets one, to hear what happened.
