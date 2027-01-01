@@ -55,7 +55,7 @@ const TURN: Duration = Duration::from_secs(20);
 
 /// Something that the newcomer has to get.
 #[derive(Clone, Copy, Serialize, Deserialize)]
-enum Item {
+pub enum Item {
     /// A change of the member list by its id, and the hash of it with its signature.
     Change(Hash, Hash),
     /// What someone is called. This is the hash of all of it.
@@ -78,28 +78,28 @@ fn print(packed: &[u8]) -> Hash {
 #[derive(Serialize, Deserialize)]
 pub struct Parts {
     /// Everything that isn't in here yet. The changes come in this order, and before those that are.
-    items: Vec<Item>,
-    newest: Welcome,
+    pub items: Vec<Item>,
+    pub newest: Welcome,
 }
 
 /// What someone shows at the other doors who has been let in at one.
 #[derive(Serialize, Deserialize)]
 pub struct Shows {
-    invite: Hash,
-    device: Hash,
+    pub invite: Hash,
+    pub device: Hash,
     /// The changes that let them in, because those may not have come here yet.
-    joined: Vec<SignedChange>,
+    pub joined: Vec<SignedChange>,
     /// By their device, over this very connection.
-    proof: Signature,
+    pub proof: Signature,
 }
 
 /// What was asked for, as far as it is here and fits.
 #[derive(Default, Serialize, Deserialize)]
-struct Part {
-    changes: Vec<SignedChange>,
-    names: Vec<Signed<Named>>,
+pub struct Part {
+    pub changes: Vec<SignedChange>,
+    pub names: Vec<Signed<Named>>,
     /// What isn't here.
-    lacks: Vec<Hash>,
+    pub lacks: Vec<Hash>,
 }
 
 // ---- at the door ----

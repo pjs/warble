@@ -23,7 +23,7 @@ async fn dev() -> Dev {
     let device = Hash(random());
     let address = *iroh::SecretKey::from_bytes(&secret).public().as_bytes();
     let ties = warble_net::Finder::new(&secret, b"").ties(&device, b"", None, false);
-    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, ties };
+    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, seen: 0, ties };
     let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
     Dev { net, inc, peer }
 }

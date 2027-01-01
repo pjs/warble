@@ -146,7 +146,9 @@ impl<S> Ui<S> {
         if s.clips() && !passes {
             p.frame.clip = cut(&outer, &r, round);
             if s.fade != Fade::default() {
-                p.frame.clip.fade = s.fade;
+                // An end that is in view has nothing to run on to, so it stays clear.
+                let (top, bottom) = self.beyond(n);
+                p.frame.clip.fade = Fade { top: s.fade.top.min(top), bottom: s.fade.bottom.min(bottom) };
                 p.frame.clip.edge = (r.y, r.bottom());
             }
         }

@@ -8,7 +8,7 @@
 //! whoever made an invite: it says where it is, and calls back whoever can't get in (see [`crate::meet`]), so that nobody
 //! depends on a relay.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,8 +16,8 @@ use std::time::Duration;
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{
-    ConnectError, ConnectingError, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
-    TransportErrorCode, presets,
+    BindOpts, Builder, ConnectError, ConnectingError, Connection, ConnectionError, QuicTransportConfig, RecvStream,
+    SendStream, TransportErrorCode, presets,
 };
 use iroh::{
     Endpoint, EndpointAddr, NetReportConfig, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
@@ -25,7 +25,7 @@ use iroh::{
 };
 use noq::congestion::CubicConfig;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use warble_crypto::pair::Side;
 
@@ -39,6 +39,8 @@ use crate::{
 
 /// How long the local network still has to answer once the internet had nothing to say.
 const NEARBY: Duration = Duration::from_secs(3);
+/// How many addresses there are called at most. Anyone on that network can answer to the name of a door.
+const CALLED: usize = 16;
 
 /// How long someone who knocks waits for the DHT before they try without it.
 const DHT: Duration = Duration::from_secs(3);
@@ -50,7 +52,7 @@ const SLOWEST: usize = 4096;
 const SLACK: Duration = Duration::from_secs(10);
 
 /// What a connection closes with when one side doesn't understand the other.
-const STRANGE: u32 = 3;
+pub(crate) const STRANGE: u32 = 3;
 
 /// What leads to a door.
 #[derive(Clone, Copy)]
@@ -106,7 +108,7 @@ impl Talk {
         self.said += b.len();
         #[cfg(feature = "pretend")]
         if crate::pretend::is_strange() && matches!(self.side, Side::Caller) {
-            return write_frame(&mut self.send, &[b, b"more"].concat()).await;
+            return write_frame(&mut self.send, &[&[0xff][..], b].concat()).await;
         }
         write_frame(&mut self.send, b).await
     }
@@ -177,6 +179,14 @@ fn transport() -> QuicTransportConfig {
     QuicTransportConfig::builder().congestion_controller_factory(Arc::new(c)).build()
 }
 
+/// Takes the same port for IPv4 and IPv6, because on the local network there is room for only one next to the addresses.
+/// Where there is no IPv6, it does without.
+pub(crate) fn bind(b: Builder, port: u16) -> Result<Builder> {
+    let b = b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port))).map_err(failed)?;
+    let six = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port));
+    b.bind_addr_with_opts(six, BindOpts::default().set_is_required(false)).map_err(failed)
+}
+
 /// The endpoint, and what lets it into the DHT with the names it uses there. n0's directory names it only if it is
 /// `shown`, which nobody who knocks needs.
 async fn endpoint(
@@ -209,14 +219,13 @@ async fn endpoint(
     if let Some(q) = &quiet {
         b = b.dns_resolver(DnsResolver::custom(q.clone())).net_report_config(once());
     }
-    b = if direct {
-        b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port.unwrap_or(0)))).map_err(failed)?
-    } else {
-        b.clear_ip_transports()
-    };
+    b = b.clear_ip_transports();
+    if direct {
+        b = bind(b, port.unwrap_or_else(crate::free_port))?;
+    }
     let ep = match b.bind().await {
         // Someone else took the port in the meantime.
-        Err(_) if port.is_some() => return Box::pin(endpoint(key, w, direct, shown, names, None)).await,
+        Err(_) if port != Some(0) => return Box::pin(endpoint(key, w, direct, shown, names, Some(0))).await,
         r => r.map_err(failed)?,
     };
     if let Some(q) = quiet {
@@ -513,14 +522,25 @@ async fn begin(
     let r = timeout(wait, async {
         let lan = direct && w.dht.is_some();
         let near = async {
-            if let Some(at) = lan::find(&door).await {
-                match ep.connect(EndpointAddr::from_parts(id, at.into_iter().map(TransportAddr::Ip)), DOOR).await {
-                    Ok(c) => return Ok(c),
-                    Err(e) if is_other_version(&e) => return Err(Error::Version),
-                    Err(_) => {}
+            let Some(mut search) = lan::Search::new(&door) else { return std::future::pending().await };
+            let (mut tries, mut tried) = (JoinSet::new(), HashSet::new());
+            loop {
+                tokio::select! {
+                    Some(at) = search.next() => {
+                        let new: Vec<_> = at.into_iter().filter(|a| tried.len() < CALLED && tried.insert(*a)).map(TransportAddr::Ip).collect();
+                        if !new.is_empty() {
+                            let ep = ep.clone();
+                            tries.spawn(async move { ep.connect(EndpointAddr::from_parts(id, new), DOOR).await });
+                        }
+                    }
+                    Some(Ok(r)) = tries.join_next() => match r {
+                        Ok(c) => return Ok(c),
+                        Err(e) if is_other_version(&e) => return Err(Error::Version),
+                        Err(_) => {}
+                    },
+                    else => return std::future::pending().await,
                 }
             }
-            std::future::pending().await
         };
         tokio::pin!(near);
         let conn = tokio::select! {
@@ -554,6 +574,18 @@ mod tests {
 
     use super::*;
     use crate::MemberRelay;
+
+    #[tokio::test]
+    async fn a_door_has_one_port() {
+        let w = Ways { relays: vec![], pins: Pins::default(), dht: None, dns: false };
+        for _ in 0..10 {
+            let names = Names::door(random(), random(), false);
+            let (ep, _) = endpoint(random(), &w, true, false, names, None).await.unwrap();
+            let port = meet::port(&ep);
+            assert_ne!(port, 0);
+            assert!(ep.bound_sockets().iter().all(|a| a.port() == port), "{:?}", ep.bound_sockets());
+        }
+    }
 
     /// Whoever knocks takes a call from the door, but only one that comes straight. Someone who learns under which key they
     /// came could otherwise call them through a relay, and would be told their IP addresses.

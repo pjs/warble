@@ -15,7 +15,7 @@ use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use warble_crypto::file::{PIECE, Pieces, SEALED_PIECE, new_key, open, seal, sealed_size};
-use warble_crypto::{Hash, pack, unpack};
+use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::Request;
 use warble_sync::log::{FileKind, FileRef, Given, What};
 use warble_sync::members::{Icon, Kind};
@@ -815,7 +815,7 @@ impl Node {
     // ---- giving them ----
 
     pub fn on_asked(&mut self, d: &Hash, what: &[u8], r: Request) {
-        let (id, from) = match unpack::<Wanted>(what) {
+        let (id, from) = match unpack_open::<Wanted>(what) {
             Ok(Wanted::File { id, from }) => (id, from),
             Ok(Wanted::Paper(p)) => return self.give_paper(p, r),
             Err(_) => return,

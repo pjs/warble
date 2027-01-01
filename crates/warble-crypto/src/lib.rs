@@ -184,7 +184,27 @@ pub fn pack<T: Serialize>(v: &T) -> Vec<u8> {
     postcard::to_stdvec(v).expect("plain data can always be written")
 }
 
-/// Reads it back. Anything left over at the end is a mistake.
+/// Reads something that another device wrote, which can have a newer version. Whatever comes after what this version knows
+/// is left alone.
+///
+/// The format has no names for its fields, so a field that is added to something makes it unreadable for every other
+/// version. What a newer version has to add to a message goes behind the whole message instead: it is packed on its own and
+/// read with [`unpack_start`]. A new kind of message goes at the end of its enum. Both together have to stay below the
+/// size that is taken for that message.
+///
+/// A signature that is a field of the message says nothing about what is behind it. There only the connection, or whatever
+/// the whole message is sealed or hashed with, covers it. And a device that packs something anew before it passes it on
+/// leaves out what it doesn't know.
+pub fn unpack_open<T: for<'a> Deserialize<'a>>(b: &[u8]) -> Result<T> {
+    unpack_start(b).map(|(v, _)| v)
+}
+
+/// The same, together with what comes after it. In a message from an older version there is nothing.
+pub fn unpack_start<T: for<'a> Deserialize<'a>>(b: &[u8]) -> Result<(T, &[u8])> {
+    postcard::take_from_bytes(b).map_err(|_| Error::Damaged)
+}
+
+/// Reads back what this device wrote, or what was signed as it is. Anything left over at the end is a mistake.
 pub fn unpack<T: for<'a> Deserialize<'a>>(b: &[u8]) -> Result<T> {
     match postcard::take_from_bytes(b) {
         Ok((v, [])) => Ok(v),
