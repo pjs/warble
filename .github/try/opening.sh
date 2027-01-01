@@ -53,9 +53,17 @@ screencapture -x "$out/2-settings.png"
 press "System Settings" "Open Anyway"
 sleep 4
 screencapture -x "$out/2-really.png"
+words() {
+    for who in CoreServicesUIAgent SecurityAgent LocalAuthenticationRemoteService coreauthd; do
+        for p in $(pgrep -x "$who"); do echo "$who: $(hands tree "{\"pid\": $p}" "$hands" | grep -o '"AX[BSW][utihe][^"]*"' | grep -v Menu | tr '\n' ' ')"; done
+    done
+}
+words
 press CoreServicesUIAgent "Open Anyway"
 sleep 4
 screencapture -x "$out/2-password.png"
+words
+pgrep -fl "$(basename "$new")/Contents/MacOS"
 pkill -x "System Settings"
 echo "== allowed by hand, so without the mark"
 xattr -dr com.apple.quarantine "$new"
