@@ -38,6 +38,8 @@ enum Want {
     Bot(Vec<String>),
     Version,
     Help,
+    /// A command that there isn't.
+    Unknown(String),
 }
 
 const HELP: &str = "\
@@ -54,6 +56,15 @@ Warble, peer-to-peer voice and text chat for groups
 fn read(args: &[String]) -> Want {
     let mut quiet = false;
     let mut link = String::new();
+    // Only a plain word in the first place was meant as a command. The updater and some desktops add arguments of their own.
+    if let Some(a) = args.first().filter(|a| a.chars().all(|c| c.is_ascii_alphabetic()) && !a.is_empty()) {
+        match a.as_str() {
+            "help" => return Want::Help,
+            "talk" | "quit" | "bot" => {}
+            _ if Path::new(a).exists() => {}
+            _ => return Want::Unknown(a.clone()),
+        }
+    }
     let mut args = args.iter().map(String::as_str);
     while let Some(a) = args.next() {
         match a {
@@ -62,7 +73,8 @@ fn read(args: &[String]) -> Want {
                     Some("on") => Want::Talk("on"),
                     Some("off") => Want::Talk("off"),
                     Some("toggle") => Want::Talk("toggle"),
-                    _ => Want::Help,
+                    Some(other) => Want::Unknown(format!("talk {other}")),
+                    None => Want::Unknown("talk".into()),
                 };
             }
             "quit" => return Want::Quit,
@@ -79,7 +91,6 @@ fn read(args: &[String]) -> Want {
             f if f.ends_with(crate::links::NOTICE) => {
                 link = std::path::absolute(f).unwrap_or_else(|_| f.into()).to_string_lossy().into_owned();
             }
-            // The updater and some desktops add arguments of their own.
             _ => {}
         }
     }
@@ -358,6 +369,10 @@ pub fn run(args: &[String]) -> i32 {
             println!("{HELP}");
             return 0;
         }
+        Want::Unknown(what) => {
+            eprintln!("There is no command “{what}”.\n\n{HELP}");
+            return 2;
+        }
         Want::Talk(what) => return tell_first(&dir, &format!("talk {what}")),
         Want::Quit => return tell_first(&dir, "quit"),
         #[cfg(not(windows))]
@@ -579,7 +594,11 @@ mod tests {
         assert_eq!(want(""), Want::Open { quiet: false, link: String::new() });
         assert_eq!(want("--quiet"), Want::Open { quiet: true, link: String::new() });
         assert_eq!(want("talk toggle"), Want::Talk("toggle"));
-        assert_eq!(want("talk"), Want::Help);
+        assert_eq!(want("talk"), Want::Unknown("talk".into()));
+        assert_eq!(want("talk loud"), Want::Unknown("talk loud".into()));
+        assert_eq!(want("nonsense"), Want::Unknown("nonsense".into()));
+        assert_eq!(want("help"), Want::Help);
+        assert_eq!(want("--updated 1.2.3"), Want::Open { quiet: false, link: String::new() });
         assert_eq!(want("quit"), Want::Quit);
         let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
         assert_eq!(want(&format!("--unknown {link}")), Want::Open { quiet: false, link: link.into() });
