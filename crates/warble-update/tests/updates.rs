@@ -128,7 +128,7 @@ fn it_finds_what_the_website_offers() {
     let open = |v: &str, now| Book::with(&d, Channel::Stable, v, now, (&keys.0, &keys.1), place()).unwrap();
     let web = Pretend::default();
     let mut b = open("0.1.0", 0);
-    assert!(b.check(&web, 1).is_err());
+    assert!(b.check(&web, 1).is_err() && !b.is_sure(1));
 
     // One is paused, so everyone gets the one before it.
     web.put("https://a/news/stable.txt", news(4, "offer 0.1.0 100\noffer 0.1.1 100\noffer 0.1.2 0\n"));
@@ -170,6 +170,7 @@ fn it_finds_what_the_website_offers() {
     b.tries(&f.list, 4);
     assert!(open("0.1.0", 5).try_ready(5).is_none());
     let b = open("0.1.1", 4);
+    assert!(b.is_sure(4) && !b.is_sure(DAY));
     assert!(b.ready().is_none() && b.own().unwrap().contains("version 0.1.1"));
     drop(b);
     // Someone installs the older one again, and the newer one is offered as if it were the first time.
@@ -187,6 +188,35 @@ fn it_finds_what_the_website_offers() {
     web.put_list("0.1.9", "0.1.1");
     assert!(b.check(&web, 5).is_err());
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn nothing_keeps_newer_versions_out_for_good() {
+    let d = dir("insists");
+    let keys = (root().pem(), stable().pem());
+    let open = |v: &str, now| Book::with(&d, Channel::Stable, v, now, (&keys.0, &keys.1), place()).unwrap();
+    let mut b = open("0.1.0", 0);
+    assert!(!b.insists(9 * DAY), "nothing was kept out");
+    b.kept_out(DAY);
+    // It doesn't matter how often, or which version it is now.
+    b.kept_out(3 * DAY);
+    let mut b = open("0.1.0", 3 * DAY);
+    assert!(!b.insists(4 * DAY - 1) && b.insists(4 * DAY));
+    // The clock was ahead.
+    b.kept_out(0);
+    assert!(!b.insists(DAY) && b.insists(3 * DAY));
+    // The version that was kept out is withdrawn. So the next one isn't let in at once if it is broken, too.
+    let web = Pretend::default();
+    web.put_list("0.1.0", "0.1.0");
+    web.put_list("0.1.1", "0.1.1");
+    web.put("https://a/news/stable.txt", news(4, "offer 0.1.0 100\noffer 0.1.1 100\n"));
+    assert!(b.check(&web, 5 * DAY).unwrap().is_some() && b.insists(5 * DAY));
+    web.put("https://a/news/stable.txt", news(5, "offer 0.1.0 100\n"));
+    assert!(b.check(&web, 5 * DAY).unwrap().is_none() && !b.insists(5 * DAY));
+    b.kept_out(6 * DAY);
+    assert!(!b.insists(7 * DAY) && b.insists(9 * DAY));
+    // Another version runs, and what is wrong there is another matter.
+    assert!(!open("0.1.1", 9 * DAY).insists(9 * DAY));
 }
 
 #[test]

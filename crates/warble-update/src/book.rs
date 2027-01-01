@@ -32,6 +32,8 @@ const DEAF: i64 = 30 * DAY;
 /// How long a version that couldn't be put in place waits at least, and after how many tries that gets a day.
 const PAUSE: i64 = 10 * 60_000;
 const TRIES: u32 = 3;
+/// How long a check of this version's own may keep newer ones out.
+const ENOUGH: i64 = 3 * DAY;
 /// How long after the last check a version may have been withdrawn without this copy knowing.
 const LONG: i64 = DAY;
 
@@ -114,6 +116,8 @@ pub struct State {
     tried: String,
     tries: u32,
     tried_at: i64,
+    /// The version in which something keeps newer ones out, whichever they are, and since when.
+    kept_out: Option<(String, i64)>,
     /// The version that wasn't installed at a start, so that a check could come first.
     waited: String,
 }
@@ -341,7 +345,12 @@ impl Book {
             self.state.own = Some(f.list.signed.whole);
             self.save();
         }
-        self.best(web, &offered)
+        let found = self.best(web, &offered)?;
+        if found.is_none() && self.state.kept_out.take().is_some() {
+            // The one that was kept out isn't offered any more, so the next one is another matter.
+            self.save();
+        }
+        Ok(found)
     }
 
     /// The newest version that runs here and opens what is here. After a long break that may be an older one than the
@@ -479,6 +488,9 @@ impl Book {
     pub fn try_ready(&mut self, now: i64) -> Option<List> {
         let l = self.ready()?;
         // What was in the way may be gone one day, so it gets a try now and then.
+        if self.has_failed() {
+            self.kept_out(now);
+        }
         let pause = if self.state.tries >= TRIES { DAY } else { PAUSE };
         if self.has_failed() && (0..pause).contains(&(now - self.state.tried_at)) {
             return None;
@@ -529,6 +541,37 @@ impl Book {
 
     fn forget_tries(&mut self) {
         (self.state.tried, self.state.tries, self.state.tried_at) = (String::new(), 0, 0);
+    }
+
+    /// A check of this version's own wants to keep a newer one out. Returns whether it may not any more.
+    pub fn passes(&mut self, now: i64) -> bool {
+        self.kept_out(now);
+        self.insists(now)
+    }
+
+    /// A check of this version's own has kept a newer one out.
+    pub fn kept_out(&mut self, now: i64) {
+        if self.kept_since().is_none_or(|t| t > now) {
+            self.state.kept_out = Some((self.version.to_string(), now));
+            self.save();
+        }
+    }
+
+    fn kept_since(&self) -> Option<i64> {
+        self.state.kept_out.as_ref().filter(|(v, _)| *v == self.version.to_string()).map(|(_, t)| *t)
+    }
+
+    /// Whether that has gone on for long enough. Then the mistake may be in the check, so it doesn't count any more.
+    /// Otherwise one mistake could keep people on an old version for good. It is over once another version runs, or none is
+    /// offered any more.
+    pub fn insists(&self, now: i64) -> bool {
+        self.kept_since().is_some_and(|t| now - t >= ENOUGH)
+    }
+
+    /// Whether a check worked out just before, maybe in the version that was replaced by this one. A new copy has no list of
+    /// its own version yet.
+    pub fn is_sure(&self, now: i64) -> bool {
+        self.state.own.is_some() && (0..3 * 60 * 60_000).contains(&(now - self.state.checked))
     }
 
     /// Whether nothing was looked for in a while, so that nobody knows if this is the newest version.
