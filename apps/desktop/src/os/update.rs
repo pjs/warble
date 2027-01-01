@@ -126,9 +126,10 @@ pub fn hooks(dir: &Path) {
         // A package that is there may not have been checked, so nothing is installed without asking the book.
         let app = VelopackApp::build().set_auto_apply_on_startup(false);
         #[cfg(windows)]
-        let app = app
-            .set_app_user_model_id(super::APP_ID)
-            .on_before_uninstall_fast_callback(|_| super::login::before_uninstall(dir));
+        let app = app.set_app_user_model_id(super::APP_ID).on_before_uninstall_fast_callback(|_| {
+            super::rescue::forget();
+            super::login::before_uninstall(dir);
+        });
         #[cfg(target_os = "linux")]
         let app = match place(dir) {
             Ok((Some(p), _)) => app.set_locator(p),
@@ -233,7 +234,9 @@ impl Work {
         }
         tidy(&self.dir, self.book.ready().as_ref(), true);
         #[cfg(target_os = "linux")]
-        if let Ok(to) = image() {
+        if let Ok(to) = image()
+            && let Ok(_mine) = alone(&to)
+        {
             let _ = std::fs::remove_file(beside(&to));
         }
         self.tell_friends();
@@ -736,10 +739,22 @@ fn beside(to: &Path) -> PathBuf {
     to.with_file_name(format!(".{}.new", to.file_name().unwrap_or_default().to_string_lossy()))
 }
 
+/// Keeps other copies that run from the same `AppImage` from replacing it at the same time. Some disks know no locks, and
+/// there it goes on without one.
+#[cfg(target_os = "linux")]
+fn alone(to: &Path) -> Res<std::fs::File> {
+    let f = std::fs::File::open(to)?;
+    match f.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Err("another copy is replacing it right now".into()),
+        _ => Ok(f),
+    }
+}
+
 /// Puts the `AppImage` of this package in the place of the one that is there. It is written beside that one and only takes
 /// its name once all of it is on the disk, so there is a whole one at every moment.
 #[cfg(target_os = "linux")]
 fn swap(package: &Path, files: &[File], to: &Path) -> Res {
+    let _mine = alone(to)?;
     let new = beside(to);
     let _ = std::fs::remove_file(&new);
     let write = || -> Res {
@@ -897,9 +912,14 @@ mod tests {
         assert!(std::fs::read(&to).unwrap() == old);
         only_two();
 
-        // Something is left of a try that was cut off.
+        // Another copy is at it, and what that one has written so far stays.
         std::fs::write(&package, &all).unwrap();
         std::fs::write(beside(&to), "half").unwrap();
+        let other = alone(&to).unwrap();
+        assert!(swap(&package, &signed, &to).is_err() && beside(&to).exists());
+        drop(other);
+
+        // It was cut off, and something is left.
         let over = AtomicBool::new(false);
         std::thread::scope(|s| {
             let watch = s.spawn(|| {

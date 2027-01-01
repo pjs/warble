@@ -107,10 +107,11 @@ mod sys {
         }
     }
 
-    /// A version has started, so it isn't needed any more.
+    /// A version has started, or is being uninstalled, so it isn't needed any more.
     pub fn forget() {
-        let Some(to) = root().map(|r| second(&r)).filter(|p| p.exists()) else { return };
+        // The entry may be there without the file.
         drop_value(ONCE, &name());
+        let Some(to) = root().map(|r| second(&r)).filter(|p| p.exists()) else { return };
         let _ = std::fs::remove_file(to).inspect_err(|e| log::info!("what would have brought Warble back stays: {e}"));
     }
 
