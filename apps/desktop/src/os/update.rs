@@ -921,7 +921,7 @@ fn fetch(dir: &Path, f: &Found, web: Net, book: &Book) -> Result<bool, Stop> {
         // The package stays, so that the next try doesn't download it again.
         #[cfg(windows)]
         Ok(None) => match whole(dir, &f.list).map(|(.., p)| super::trial::of(&p, &f.list.version, &hurry)) {
-            Ok(Some(Trial::Fails { loads })) if !(loads && book.insists(when::now())) => {
+            Ok(Some(Trial::Fails { answers })) if !(answers && book.insists(when::now())) => {
                 stop(Stop::Unfit, &"it doesn't run on this computer")
             }
             Ok(None) => stop(Stop::Other, &"a restart comes first"),
@@ -1072,10 +1072,11 @@ fn alone(to: &Path) -> Res<std::fs::File> {
 #[derive(Debug, PartialEq)]
 pub enum Trial {
     Runs(Version),
-    /// It ended by itself, and not as it should. If the system couldn't even load it, or doesn't let it run, nobody could
-    /// start it.
+    /// It ended by itself, and not as it should. If it only answers in another way than expected, this version may be wrong
+    /// about that. If it crashed, or the system couldn't load it or doesn't let it run, it would leave nobody a Warble that
+    /// starts.
     Fails {
-        loads: bool,
+        answers: bool,
     },
     /// It was too slow, or something else was in the way. That says nothing about it.
     Unclear,
@@ -1098,7 +1099,7 @@ fn try_out(image: &Path) -> Trial {
             log::info!("{} can't be tried: {e}", image.display());
             // It is for another kind of computer.
             let never = e.raw_os_error() == Some(rustix::io::Errno::NOEXEC.raw_os_error());
-            return if never { Trial::Fails { loads: false } } else { Trial::Unclear };
+            return if never { Trial::Fails { answers: false } } else { Trial::Unclear };
         }
     };
     let until = Instant::now() + TRIAL;
@@ -1126,11 +1127,8 @@ fn try_out(image: &Path) -> Trial {
     }
     match said.split_whitespace().find_map(|w| Version::parse(w).ok()) {
         Some(v) if ended.success() => Trial::Runs(v),
-        // A library is missing, or the processor is too old. `AppRun` says it in the same way.
-        _ => Trial::Fails {
-            loads: !matches!(ended.code(), Some(126 | 127))
-                && ended.signal() != Some(rustix::process::Signal::ILL.as_raw()),
-        },
+        // A signal has no code. From 126 on, a library is missing or a shell tells of a signal, and 101 is a panic.
+        _ => Trial::Fails { answers: ended.code().is_some_and(|c| c < 126 && c != 101) },
     }
 }
 
@@ -1162,7 +1160,9 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, passes: bo
         if matches!(here, Trial::Runs(_)) {
             match try_out(&new) {
                 Trial::Runs(v) if v != *version && !passes => return Err(format!("it says that it is {v}").into()),
-                Trial::Fails { loads } if !(loads && passes) => return Err("it doesn't run on this computer".into()),
+                Trial::Fails { answers } if !(answers && passes) => {
+                    return Err("it doesn't run on this computer".into());
+                }
                 _ => {}
             }
         }
@@ -1392,16 +1392,24 @@ mod tests {
             assert!(!beside(&to).exists());
         }
         // It was kept out for days, so only one that can't start at all stays out.
-        for (new, goes) in [("exit 1", true), ("echo Warble 1.3.0", true), ("exit 127", false)] {
+        for (new, goes) in
+            [("exit 1", true), ("echo Warble 1.3.0", true), ("exit 127", false), ("kill -SEGV $$", false)]
+        {
             let (old, new) = (says("1.0.0"), format!("#!/bin/sh\n{new}\n").into_bytes());
             std::fs::write(&to, &old).unwrap();
             pack(&package, &new);
             let _ = swap(&package, &signed(&new), &Version::new(1, 1, 0), &to, true);
             assert!(std::fs::read(&to).unwrap() == if goes { new } else { old });
         }
-        for (ends, loads) in [("exit 1", true), ("exit 127", false), ("kill -ILL $$", false), ("kill -SEGV $$", true)] {
+        for (ends, answers) in [
+            ("exit 1", true),
+            ("exit 101", false),
+            ("exit 127", false),
+            ("kill -ILL $$", false),
+            ("kill -SEGV $$", false),
+        ] {
             std::fs::write(&to, format!("#!/bin/sh\n{ends}\n")).unwrap();
-            assert_eq!(try_out(&to), Trial::Fails { loads }, "{ends}");
+            assert_eq!(try_out(&to), Trial::Fails { answers }, "{ends}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -43,7 +43,7 @@ fn copied(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Each file is on the disk when this ends.
-fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir(to)?;
     for f in std::fs::read_dir(from)? {
         let f = f?;

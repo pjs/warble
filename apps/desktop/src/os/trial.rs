@@ -8,7 +8,7 @@
 
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,15 +25,17 @@ use super::update::Trial;
 const NO_WINDOW: u32 = 0x0800_0000;
 /// A bad program, one for another kind of computer, one that Windows takes for a virus, and one that a rule forbids.
 const NEVER: [i32; 5] = [193, 216, 225, 1260, 4551];
-/// What a program ends with if Windows can't load it, because a file or a part of one is missing or is for another kind of
-/// computer, or if it was made for a newer processor.
-const LACKS: [u32; 4] = [0xC000_0135, 0xC000_0139, 0xC000_007B, 0xC000_001D];
+/// What a program ends with by itself is small. This and what is larger comes from Windows, because the program crashed or
+/// couldn't be loaded.
+const CRASH: u32 = 0xC000_0000;
+/// What a program of this kind ends with after a mistake that it noticed itself.
+const PANIC: u32 = 101;
 
 /// How long a new version may take to say which one it is. A virus scanner looks at it first, which can take a while.
 const LONG: Duration = Duration::from_secs(60);
 
-/// Tries the version in this package, which has been checked already. It only fails if this version can be tried the same
-/// way. With `stop`, someone wants to restart now, and nothing is known.
+/// Tries the version in this package, which has been checked already. It only fails if this version doesn't fail the
+/// same way. With `stop`, someone wants to restart now, and nothing is known.
 pub fn of(package: &Path, v: &Version, stop: &AtomicBool) -> Option<Trial> {
     let t = unpacked(package, stop);
     if stop.load(Ordering::Relaxed) {
@@ -41,36 +43,56 @@ pub fn of(package: &Path, v: &Version, stop: &AtomicBool) -> Option<Trial> {
     }
     let t = match t {
         // It says that it is another one.
-        Trial::Runs(r) if r != *v => Trial::Fails { loads: true },
+        Trial::Runs(r) if r != *v => Trial::Fails { answers: true },
         Trial::Fails { .. } => t,
         _ => return Some(t),
     };
-    let this = std::env::current_exe().map_or(Trial::Unclear, |e| try_out(&e, LONG, stop));
+    // In the same kind of folder, because a rule or a virus scanner may only allow programs where this one is.
+    let this = in_folder(
+        "own",
+        |dir| {
+            let exe = std::env::current_exe()?;
+            std::fs::remove_dir(dir)?;
+            super::rescue::copy_all(exe.parent().ok_or("this program has no folder")?, dir)?;
+            Ok(dir.join(exe.file_name().ok_or("this program has no name")?))
+        },
+        package,
+        stop,
+    );
     if stop.load(Ordering::Relaxed) {
         return None;
     }
     log::warn!("version {v} was tried: {t:?}, and this one: {this:?}");
-    Some(if matches!(this, Trial::Runs(_)) { t } else { Trial::Unclear })
+    // If this one fails there as well, that says nothing about the new one.
+    Some(if matches!(this, Trial::Fails { .. }) { Trial::Unclear } else { t })
 }
 
 fn unpacked(package: &Path, stop: &AtomicBool) -> Trial {
+    let unpack = |dir: &Path| {
+        let name = std::env::current_exe()?.file_name().ok_or("this program has no name")?.to_owned();
+        // All of it, because a later version may need files that lie beside the program.
+        load_bundle_from_file(package)?.extract_lib_contents_to_path(dir, |_| {})?;
+        Ok(dir.join(&name))
+    };
+    in_folder("trial", unpack, package, stop)
+}
+
+/// Tries the program that `fill` puts into a new folder and names, and takes the folder away again.
+fn in_folder(what: &str, fill: impl FnOnce(&Path) -> Res<PathBuf>, package: &Path, stop: &AtomicBool) -> Trial {
     // If Warble is ended in between, what is in this folder goes after a day. Another copy may be trying one, too. With
     // this ending, `rescue` never takes it for a whole version.
     let dir =
-        package.with_file_name("VelopackTemp").join(format!("trial-{}.{}", std::process::id(), super::rescue::HALF));
-    let unpack = || -> Res<_> {
+        package.with_file_name("VelopackTemp").join(format!("{what}-{}.{}", std::process::id(), super::rescue::HALF));
+    let ready = || -> Res<_> {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let name = std::env::current_exe()?.file_name().ok_or("this program has no name")?.to_owned();
-        // All of it, because a later version may need files that lie beside the program.
-        load_bundle_from_file(package)?.extract_lib_contents_to_path(&dir, |_| {})?;
-        let to = dir.join(&name);
+        let to = fill(&dir)?;
         if to.is_file() { Ok(to) } else { Err("the program has another name there".into()) }
     };
-    let r = match unpack() {
+    let r = match ready() {
         Ok(to) => try_out(&to, LONG, stop),
         Err(e) => {
-            log::info!("the new version can't be tried: {e}");
+            log::info!("a version can't be tried: {e}");
             Trial::Unclear
         }
     };
@@ -98,7 +120,7 @@ fn try_out(exe: &Path, most: Duration, stop: &AtomicBool) -> Trial {
         Err(e) => {
             log::info!("{} can't be tried: {e}", exe.display());
             let never = e.raw_os_error().is_some_and(|n| NEVER.contains(&n));
-            return if never { Trial::Fails { loads: false } } else { Trial::Unclear };
+            return if never { Trial::Fails { answers: false } } else { Trial::Unclear };
         }
     };
     let until = Instant::now() + most;
@@ -124,7 +146,9 @@ fn try_out(exe: &Path, most: Duration, stop: &AtomicBool) -> Trial {
         Some(v) if end.success() => Trial::Runs(v),
         _ => {
             log::info!("{} ended with {end}", exe.display());
-            Trial::Fails { loads: !end.code().is_some_and(|c| LACKS.contains(&c.cast_unsigned())) }
+            Trial::Fails {
+                answers: end.code().is_some_and(|c| c.cast_unsigned() < CRASH && c.cast_unsigned() != PANIC),
+            }
         }
     }
 }
@@ -138,7 +162,7 @@ mod tests {
         let other = Path::new(r"C:\Windows\System32\hostname.exe");
         let (long, go) = (Duration::from_secs(20), AtomicBool::new(false));
         // This one never names a version.
-        assert_eq!(try_out(other, long, &go), Trial::Fails { loads: true });
+        assert_eq!(try_out(other, long, &go), Trial::Fails { answers: true });
         assert_eq!(try_out(other, Duration::ZERO, &go), Trial::Unclear);
         // Someone wants to restart now, so this isn't waited for.
         assert_eq!(of(other, &Version::new(1, 0, 0), &AtomicBool::new(true)), None);
@@ -147,8 +171,20 @@ mod tests {
         let bad = dir.join("bad.exe");
         assert_eq!(try_out(&bad, long, &go), Trial::Unclear);
         std::fs::write(&bad, "nothing that runs").unwrap();
-        assert_eq!(try_out(&bad, long, &go), Trial::Fails { loads: false });
+        assert_eq!(try_out(&bad, long, &go), Trial::Fails { answers: false });
         assert_eq!(unpacked(&bad, &go), Trial::Unclear);
+        let ends = |with: &str| {
+            let fill = |to: &Path| {
+                let to = to.join("end.cmd");
+                std::fs::write(&to, format!("@exit {with}\r\n"))?;
+                Ok(to)
+            };
+            in_folder("trial", fill, &bad, &go)
+        };
+        // An access violation, a panic, and an answer that isn't the expected one.
+        assert_eq!(ends("-1073741819"), Trial::Fails { answers: false });
+        assert_eq!(ends("101"), Trial::Fails { answers: false });
+        assert_eq!(ends("2"), Trial::Fails { answers: true });
         assert_eq!(std::fs::read_dir(dir.join("VelopackTemp")).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }

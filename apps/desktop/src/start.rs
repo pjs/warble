@@ -239,6 +239,7 @@ impl Drop for Comes {
 }
 
 /// Looks for a newer version first if the last starts came to nothing. Returns whether one is being installed.
+/// Only this can replace a version that always breaks, so as little as possible may come before it in `run`.
 fn mend(dir: &Path, args: &[String]) -> bool {
     let n = unsettled(dir);
     if n < 2 || !os::update::can() {
