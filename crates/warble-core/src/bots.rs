@@ -569,6 +569,7 @@ impl Node {
             beside: true,
             program: folder,
             first: None,
+            build: self.build.clone(),
         };
         let (core, mut events) = Core::start(c)?;
         self.bots.beside.insert(r.device.what.id());

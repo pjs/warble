@@ -83,6 +83,7 @@ pub fn config(dir: PathBuf, name: &str) -> Config {
         beside: false,
         program: None,
         first: None,
+        build: "test".into(),
     }
 }
 

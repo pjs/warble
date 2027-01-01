@@ -207,6 +207,9 @@ pub struct Config {
     pub program: Option<PathBuf>,
     /// The room or person whose chat shows first. [`Event::Loaded`] comes as soon as that one was told.
     pub first: Option<warble_crypto::Hash>,
+    /// Names this very build. What it has found to be signed well isn't checked again at the next start, but another build
+    /// checks all of it once more. Without a name, nothing is remembered.
+    pub build: String,
 }
 
 /// Up to this many people, everyone in a call sends to everyone else.

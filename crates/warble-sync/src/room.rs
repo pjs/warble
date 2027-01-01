@@ -23,15 +23,24 @@ use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Signature, Use};
 use warble_crypto::identity::Person;
 use warble_crypto::mls::{self, Group, MemberKey, State, Ticket};
-use warble_crypto::{Hash, media, pack, seal, unpack_open};
+use warble_crypto::{Hash, media, pack, seal, unpack, unpack_open};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
 use crate::members::{
     Act, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since, side_by_side,
 };
-use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
+use crate::store::{CHECKED, Chain, Epoch, Op, OpKind, Store, StoreError};
 use crate::tree::{self, Loads, Node, Pool, Tree};
+
+/// So many of the first stored changes of a room had good signatures, each of them. The hash covers them as they are stored,
+/// this device, the room and the build that checked them, so anything else is checked again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Checked {
+    room: i64,
+    rows: usize,
+    hash: Hash,
+}
 
 /// This device.
 pub struct Me {
@@ -927,32 +936,82 @@ impl Room {
 
     /// Opens a room from the database.
     pub fn open(cx: Cx, n: i64, id: Hash) -> Result<Self> {
-        Self::open_all(cx, vec![(n, id)]).remove(0).1
+        Self::open_all(cx, vec![(n, id)], "").0.remove(0).1
     }
 
     /// Opens several at once. What takes long and needs only one of them is done side by side.
-    pub fn open_all(cx: Cx, rooms: Vec<(i64, Hash)>) -> Vec<(Hash, Result<Self>)> {
-        let read = |n| Ok::<_, StoreError>((cx.store.changes(n)?, cx.store.group(n)?));
+    ///
+    /// Signatures that the same `build` has checked before, by what [`CHECKED`] says, aren't checked again. An empty one
+    /// trusts nothing. What comes with the rooms belongs there from now on, if it differs from what is there.
+    pub fn open_all(cx: Cx, rooms: Vec<(i64, Hash)>, build: &str) -> (Vec<(Hash, Result<Self>)>, Option<Vec<Checked>>) {
+        let read = |n| Ok::<_, StoreError>((cx.store.change_rows(n)?, cx.store.group(n)?));
+        // What can't be read is as good as nothing.
+        let was: Vec<Checked> =
+            if build.is_empty() { None } else { cx.store.get(CHECKED).ok().flatten() }.unwrap_or_default();
         let (mut all, mut lists, mut states) = (vec![], vec![], vec![]);
         for (n, id) in rooms {
-            let (list, state, unread) = match read(n) {
-                Ok(((list, unread), state)) => (list, state, Ok(unread)),
-                Err(e) => (vec![], State::default(), Err(e)),
+            let (rows, state, failed) = match read(n) {
+                Ok((rows, state)) => (rows, state, None),
+                Err(e) => (vec![], State::default(), Some(e)),
             };
-            all.push((n, id, unread));
-            lists.push(list);
+            all.push((n, id, failed));
+            lists.push((rows, was.iter().find(|c| c.room == n)));
             states.push((id, state));
         }
-        let members = Members::of_all(lists);
+        let of = |id: &Hash, rows: &[Vec<u8>]| {
+            let first = [build.as_bytes(), &cx.me.device.0, &id.0];
+            let parts: Vec<&[u8]> = first.into_iter().chain(rows.iter().map(Vec::as_slice)).collect();
+            Hash::of("warble checked changes", &parts)
+        };
+        let ids: Vec<Hash> = all.iter().map(|(_, id, _)| *id).collect();
+        let lists = side_by_side(ids.into_iter().zip(lists).collect(), |(id, (rows, was))| {
+            // Only the very bytes that were checked count, and they are the ones that are read here.
+            let same = was.filter(|c| rows.get(..c.rows).is_some_and(|r| of(&id, r) == c.hash));
+            let first = same.map_or(0, |c| c.rows);
+            let (mut list, mut known, mut unread) = (vec![], HashSet::new(), 0);
+            for (i, r) in rows.iter().enumerate() {
+                let Ok(c) = unpack::<SignedChange>(r) else {
+                    unread += 1;
+                    continue;
+                };
+                // The same change with another signature isn't the one that was checked.
+                if i < first {
+                    known.insert(c.id());
+                } else {
+                    known.remove(&c.id());
+                }
+                list.push(c);
+            }
+            let hash = match same {
+                Some(c) if c.rows == rows.len() => c.hash,
+                _ if build.is_empty() => Hash::ZERO,
+                _ => of(&id, &rows),
+            };
+            ((list, known), unread, rows.len(), hash)
+        });
+        let (mut lists, mut about) = (lists, vec![]);
+        let lists = lists.drain(..).map(|(list, unread, rows, hash)| {
+            about.push((unread, rows, hash));
+            list
+        });
+        let members = Members::of_all(lists.collect());
+        let mut now = vec![];
+        for (((n, _, failed), (_, good)), (unread, rows, hash)) in all.iter().zip(&members).zip(&about) {
+            if *good && *unread == 0 && failed.is_none() && *rows > 0 {
+                now.push(Checked { room: *n, rows: *rows, hash: *hash });
+            }
+        }
+        let now = (!build.is_empty() && now != was).then_some(now);
+        let all =
+            all.into_iter().zip(about).map(|((n, id, failed), (unread, ..))| (n, id, failed.map_or(Ok(unread), Err)));
         // A group that can't be read isn't lost: any member can welcome this device again.
         let load = |(id, state): (Hash, State)| if state.is_empty() { None } else { Group::load(&id.0, state).ok() };
         let groups = side_by_side(states, load);
-        let parts = all.into_iter().zip(members).zip(groups);
-        parts
-            .map(|(((n, id, unread), m), g)| {
-                (id, unread.map_err(Into::into).and_then(|u| Self::made(cx, n, id, m, g, u)))
-            })
-            .collect()
+        let parts = all.zip(members).zip(groups);
+        let rooms = parts.map(|(((n, id, unread), (m, _)), g)| {
+            (id, unread.map_err(Into::into).and_then(|u| Self::made(cx, n, id, m, g, u)))
+        });
+        (rooms.collect(), now)
     }
 
     fn made(cx: Cx, n: i64, id: Hash, members: Members, group: Option<Group>, unread: usize) -> Result<Self> {

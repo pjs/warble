@@ -1281,8 +1281,8 @@ impl Reset {
 /// A signature that is to be checked. It says whether it is good.
 type Ask = Box<dyn Fn() -> bool + Send + Sync>;
 
-/// Checks a signature at once.
-fn at_once(a: Ask) -> bool {
+/// Checks a signature of a change at once.
+fn at_once(_: &Hash, a: Ask) -> bool {
     a()
 }
 
@@ -1330,15 +1330,21 @@ pub fn side_by_side<T: Send, R: Send>(all: Vec<T>, f: impl Fn(T) -> R + Sync) ->
 impl Members {
     /// The members of several rooms, from all the changes of each. It comes to the same as [`Members::add_all`] for one
     /// after the other, but the signatures, which take nearly all of the time, are checked side by side.
-    pub fn of_all(rooms: Vec<Vec<SignedChange>>) -> Vec<Self> {
+    ///
+    /// With each room comes which of its changes are known to have good signatures, and everything else about those is still
+    /// worked out. What comes back says whether every single change was taken in and all of its signatures are good.
+    pub fn of_all(rooms: Vec<(Vec<SignedChange>, HashSet<Hash>)>) -> Vec<(Self, bool)> {
         // As if all signatures were good, while noting which ones that takes.
         let (mut asks, mut all) = (vec![], vec![]);
-        for (n, list) in rooms.iter().enumerate() {
+        for (n, (list, known)) in rooms.iter().enumerate() {
             let mut m = Self::default();
-            let (new, early, refused) = m.take_in(list.clone(), &mut |a| {
-                asks.push((n, a));
+            let (mut new, early, refused) = m.take_in(list.clone(), &mut |id, a| {
+                if !known.contains(id) {
+                    asks.push((n, a));
+                }
                 true
             });
+            m.trim(&mut new);
             if !new.is_empty() && !m.settled {
                 m.settle();
             }
@@ -1349,13 +1355,14 @@ impl Members {
             all[n].1 = false;
         }
         // Where anything is out of the ordinary, the order in which it is looked at may matter.
-        let usual = |((m, fine), list): ((Self, bool), Vec<SignedChange>)| {
+        let usual = |((m, fine), (list, _)): ((Self, bool), (Vec<SignedChange>, HashSet<Hash>))| {
             if fine {
-                return m;
+                let all = m.len() == list.len();
+                return (m, all);
             }
             let mut m = Self::default();
             m.add_all(list);
-            m
+            (m, false)
         };
         all.into_iter().zip(rooms).map(usual).collect()
     }
@@ -1511,7 +1518,12 @@ impl Members {
 
     /// With `even_idle`, it also takes one that nobody was allowed to make. That one does nothing, and is only there for
     /// what comes after it.
-    fn take(&mut self, signed: SignedChange, even_idle: bool, ask: &mut dyn FnMut(Ask) -> bool) -> Result<bool, Bad> {
+    fn take(
+        &mut self,
+        signed: SignedChange,
+        even_idle: bool,
+        ask: &mut dyn FnMut(&Hash, Ask) -> bool,
+    ) -> Result<bool, Bad> {
         let id = signed.id();
         if self.has(&id) {
             return Ok(false);
@@ -1522,7 +1534,7 @@ impl Members {
                 if self.room.is_some() || !c.after.is_empty() || !c.past.is_empty() || c.room != Hash::ZERO {
                     return Err(Bad::OtherRoom);
                 }
-                if !ask(of_device(by, device)) || device.what.id() != c.by {
+                if !ask(&id, of_device(by, device)) || device.what.id() != c.by {
                     return Err(Bad::Forged);
                 }
                 0
@@ -1565,7 +1577,16 @@ impl Members {
             if same && !self.settled {
                 self.settle();
             }
-            let mut then = if same { (*self.list).clone() } else { self.list_after(&c.after) };
+            let mut then = if same {
+                // There is about one event for each change, and they only ever become more. Copying them each time would make
+                // an old room slow to open, so they move along.
+                let all = std::mem::take(&mut Arc::make_mut(&mut self.list).events);
+                let mut then = (*self.list).clone();
+                then.events = all;
+                then
+            } else {
+                self.list_after(&c.after)
+            };
             let known = self.remember(&c.act);
             let events = then.events.len();
             idle = !self.count(&mut then, &id, &c, &Lost::default()) || self.idle_below(&c.after).len() > IDLE;
@@ -1573,11 +1594,7 @@ impl Members {
                 out.clone_from(who);
             }
             waited = matches!(then.events.get(events).map(|e| &e.did), Some(Did::Waits { .. }));
-            if idle && !even_idle {
-                self.work += IN_VAIN;
-                self.forget(known);
-                return Err(Bad::NotAllowed);
-            }
+            let refused = idle && !even_idle;
             if !idle {
                 came = let_in(&c.act, &then);
             }
@@ -1585,7 +1602,17 @@ impl Members {
             // Only where others crossed can it have a say in that, and whether a removal of a device counts can depend on
             // them, too.
             let has_a_say = self.crossed && takes_something(&c.act) || matches!(c.act, Act::DeviceGone { .. });
-            next = (same && !idle && !has_a_say).then_some(then);
+            if same && !refused && !idle && !has_a_say {
+                next = Some(then);
+            } else if same {
+                then.events.truncate(events);
+                Arc::make_mut(&mut self.list).events = then.events;
+            }
+            if refused {
+                self.work += IN_VAIN;
+                self.forget(known);
+                return Err(Bad::NotAllowed);
+            }
         } else {
             self.remember(&c.act);
         }
@@ -1678,7 +1705,7 @@ impl Members {
     fn take_in(
         &mut self,
         mut list: Vec<SignedChange>,
-        ask: &mut dyn FnMut(Ask) -> bool,
+        ask: &mut dyn FnMut(&Hash, Ask) -> bool,
     ) -> (Vec<SignedChange>, Vec<SignedChange>, Vec<SignedChange>) {
         let (mut new, mut refused) = (vec![], vec![]);
         loop {
@@ -1754,9 +1781,10 @@ impl Members {
     }
 
     /// The signatures, which don't depend on who may do what.
-    fn check(&self, id: &Hash, signed: &SignedChange, ask: &mut dyn FnMut(Ask) -> bool) -> Result<(), Bad> {
+    fn check(&self, id: &Hash, signed: &SignedChange, ask: &mut dyn FnMut(&Hash, Ask) -> bool) -> Result<(), Bad> {
         let c = &signed.change;
         let good = |b: bool| if b { Ok(()) } else { Err(Bad::Forged) };
+        let mut ask = |a| ask(id, a);
         // A new device may bring its own first change.
         let mut fresh: Option<&Public> = None;
         match &c.act {
@@ -3235,9 +3263,13 @@ pub(crate) mod tests {
         more.push(c.make(&m, 60, Act::Set(Setting::Name("Mine".into()))));
         more.push(b.make(&m, 60, Act::Set(Setting::Name("Mine".into()))));
         lists.push(more);
-        for (list, got) in lists.clone().into_iter().zip(Members::of_all(lists)) {
+        let unknown = lists.iter().map(|l| (l.clone(), HashSet::new())).collect();
+        for (list, (got, good)) in lists.into_iter().zip(Members::of_all(unknown)) {
             let mut one = Members::default();
+            let all = list.len();
             one.add_all(list);
+            // Which of them are worth remembering. A list in which anything was refused or is missing isn't.
+            assert_eq!(good, one.len() == all);
             assert_eq!((got.len(), got.heads(), got.settled), (one.len(), one.heads(), one.settled));
             assert_eq!(format!("{:?}", got.list), format!("{:?}", one.list));
             assert_eq!(
@@ -3245,6 +3277,34 @@ pub(crate) mod tests {
                 (one.room, one.people.len(), one.devices.len())
             );
         }
+    }
+
+    /// Nobody checks the signatures of changes again that are known to be good, but all others, and who may do what.
+    #[test]
+    fn known_signatures_are_not_checked_again() {
+        let (o, a, b) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &o, &b, 20);
+        let not_allowed = b.make(&m, 30, Act::Role { who: b.id(), role: Role::Admin });
+        let mut list = m.missing(&[]);
+        let (len, last) = (list.len(), list.len() - 1);
+        list[last].sig = o.key.sign(Use::Operation, b"something else");
+        let id = list[last].id();
+        let of = |list: &[SignedChange], known: &[Hash]| {
+            Members::of_all(vec![(list.to_vec(), known.iter().copied().collect())]).remove(0)
+        };
+        let (got, good) = of(&list, &[]);
+        assert!(!good && !got.has(&id));
+        let (got, good) = of(&list, &[list[0].id()]);
+        assert!(!good && !got.has(&id), "another one is known");
+        let (got, good) = of(&list, &[id]);
+        assert!(good && got.has(&id) && got.len() == len);
+        let bad = not_allowed.id();
+        let list = [m.missing(&[]), vec![not_allowed]].concat();
+        let (got, good) = of(&list, &[bad]);
+        assert!(!good);
+        assert_eq!(got.list().members[&b.id()].role, Role::Member, "a good signature allows nothing");
     }
 
     #[test]

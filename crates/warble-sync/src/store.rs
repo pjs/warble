@@ -248,6 +248,9 @@ fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool,
 
 /// A picture of what the next start shows first. It belongs to this copy alone.
 pub const STILL: &str = "still";
+/// Which changes of the rooms were found to have good signatures, so that the next start doesn't check them again. Another
+/// device does that for itself.
+pub const CHECKED: &str = "checked";
 /// From when to when the clock was set back.
 const SET_BACK: &str = "set back";
 /// So much memory another database may take while everything is copied into it, in KB.
@@ -408,7 +411,7 @@ impl Store {
         // The indexes get their rows in no order, so with the usual 2 MB in memory the same pages are written again and again.
         let usual: i64 = other.db.pragma_query_value(None, "cache_size", |r| r.get(0))?;
         other.db.pragma_update(None, "cache_size", -COPYING)?;
-        let kv = format!("WHERE name NOT IN ('{STILL}')");
+        let kv = format!("WHERE name NOT IN ('{STILL}', '{CHECKED}')");
         let done = other.together(|| {
             for t in tables {
                 let some = match *t {
@@ -664,16 +667,15 @@ impl Store {
     /// The changes of a room, and how many more there are that this version can't read. One of those doesn't take the room
     /// away: the others still have it, and it stays here for a version that can.
     pub fn changes(&self, room: i64) -> Result<(Vec<SignedChange>, usize)> {
+        let (all, other): (Vec<_>, Vec<_>) =
+            self.change_rows(room)?.iter().map(|r| unpack(r)).partition(std::result::Result::is_ok);
+        Ok((all.into_iter().flatten().collect(), other.len()))
+    }
+
+    /// The same as they are stored, the oldest first.
+    pub fn change_rows(&self, room: i64) -> Result<Vec<Vec<u8>>> {
         let mut q = self.db.prepare_cached("SELECT data FROM change WHERE room = ? ORDER BY rowid")?;
-        let rows = q.query_map([room], |r| r.get::<_, Vec<u8>>(0))?;
-        let (mut all, mut other) = (vec![], 0);
-        for r in rows {
-            match unpack(&r?) {
-                Ok(c) => all.push(c),
-                Err(_) => other += 1,
-            }
-        }
-        Ok((all, other))
+        Ok(q.query_map([room], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn save_group(&self, room: i64, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
@@ -1755,9 +1757,11 @@ mod tests {
         for history in [true, false] {
             let (a, b) = (Store::in_memory().unwrap(), Store::in_memory().unwrap());
             a.set(STILL, &vec![1u8, 2, 3]).unwrap();
+            a.set(CHECKED, &7u8).unwrap();
             a.set("other", &7u8).unwrap();
             a.copy_to(&b, history).unwrap();
             assert_eq!(b.get::<Vec<u8>>(STILL).unwrap(), None);
+            assert_eq!(b.get::<u8>(CHECKED).unwrap(), None);
             assert_eq!(b.get::<u8>("other").unwrap(), Some(7));
         }
     }

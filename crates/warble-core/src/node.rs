@@ -18,8 +18,8 @@ use warble_net::{Here, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
-use warble_sync::room::{self, Me, Msg, Out, Room, To};
-use warble_sync::store::{Store, StoreError};
+use warble_sync::room::{self, Checked, Me, Msg, Out, Room, To};
+use warble_sync::store::{CHECKED, CLEARED, Store, StoreError};
 
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, Linking, PersonView, RoomView, Talker, Tell};
@@ -242,6 +242,10 @@ pub struct Leaves {
 pub struct Node {
     pub dir: PathBuf,
     pub bots_dir: PathBuf,
+    /// See [`Config::build`].
+    pub build: String,
+    /// What the next start doesn't have to check again, until it is stored.
+    checked: Option<Vec<Checked>>,
     /// The program behind this bot, if this is one that has one.
     pub program_dir: Option<PathBuf>,
     pub talks: crate::program::Talks,
@@ -629,7 +633,8 @@ impl Node {
         store.set(CLOCK, &now)?;
         let (mut places, mut closed) = (BTreeMap::new(), 0);
         let cx = room::Cx { store: &store, me: &me, now, tick: ticks() };
-        for (id, r) in Room::open_all(cx, store.rooms()?) {
+        let (rooms, checked) = Room::open_all(cx, store.rooms()?, &c.build);
+        for (id, r) in rooms {
             match r {
                 Ok(r) => {
                     if r.unread() > 0 {
@@ -661,6 +666,8 @@ impl Node {
         let mut n = Self {
             dir: c.dir.clone(),
             bots_dir: c.bots.clone(),
+            build: c.build.clone(),
+            checked,
             machine: c.machine.clone(),
             outside: c.outside,
             crowd: c.crowd,
@@ -813,6 +820,11 @@ impl Node {
         self.brief = false;
         // From here on something may change, so the picture of how it was doesn't hold any more.
         self.forget_still();
+        if let Some(c) = self.checked.take()
+            && let Err(e) = self.store.set(CHECKED, &c)
+        {
+            warn!("the next start checks all signatures again: {e}");
+        }
         self.dirty.rooms.extend(self.places.keys());
         self.dirty.chats.extend(others.into_iter().flatten().filter(|r| Some(*r) != first));
         self.flush();

@@ -17,7 +17,7 @@ use warble_sync::members::{
     Act, Change, Icon, InviteCard, Joining, Kind, Last, Role, Setting, SignedChange, joining, resetting,
 };
 use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Package, Room, RoomError, To};
-use warble_sync::store::Store;
+use warble_sync::store::{CHECKED, Store};
 use warble_sync::tree::{self, Tree};
 
 const START: i64 = 1_800_000_000_000;
@@ -1235,6 +1235,61 @@ fn a_restart_loses_nothing() {
     w.say(1, "three");
     w.run(500);
     w.agree_on(&[0, 1], &["one", "two", "three"]);
+}
+
+/// What was checked at one start isn't checked at the next one, but only if it is still the same, byte for byte.
+#[test]
+fn a_changed_signature_is_noticed_at_the_start() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.run(12_000);
+    let p = &w.pcs[1];
+    let id = p.room.as_ref().unwrap().id;
+    // The rooms of a database, and what to remember.
+    let open = |s: &Store, build: &str| {
+        let cx = Cx { store: s, me: &p.me, now: w.now, tick: w.now };
+        let (mut all, checked) = Room::open_all(cx, s.rooms().unwrap(), build);
+        (all.remove(0).1, checked)
+    };
+    let rows = |s: &Store| s.change_rows(s.rooms().unwrap()[0].0).unwrap();
+    // The same database, with other changes in it.
+    let with = |rows: &[Vec<u8>], old: &Store| {
+        let s = Store::in_memory().unwrap();
+        let n = s.add_room(&id).unwrap();
+        rows.iter().for_each(|r| s.save_change(n, &unpack(r).unwrap()).unwrap());
+        if let Some(c) = old.get::<Vec<room::Checked>>(CHECKED).unwrap() {
+            s.set(CHECKED, &c).unwrap();
+        }
+        s
+    };
+    let (all, none) = (rows(&p.store), Store::in_memory().unwrap());
+    let s = with(&all, &none);
+    let (room, checked) = open(&s, "one");
+    assert_eq!(room.unwrap().members().len(), all.len());
+    let checked = checked.unwrap();
+    assert_eq!(checked.len(), 1);
+    s.set(CHECKED, &checked).unwrap();
+    assert_eq!(open(&s, "one").1, None, "nothing new");
+    assert_eq!(open(&s, "").1, None, "nothing is remembered without a name");
+    assert!(open(&s, "two").1.is_some_and(|c| c != checked), "another build checks it again");
+    // The signature is the last thing in each of them.
+    let flip = |i: usize| {
+        let mut all = all.clone();
+        *all[i].last_mut().unwrap() ^= 1;
+        all
+    };
+    for i in 1..all.len() {
+        let (room, checked) = open(&with(&flip(i), &s), "one");
+        assert!(room.unwrap().members().len() < all.len(), "change {i}");
+        assert_eq!(checked, Some(vec![]));
+    }
+    // With only the first ones checked, the others are checked now, and then all are remembered.
+    let few = with(&all[..2], &none);
+    few.set(CHECKED, &open(&few, "one").1.unwrap()).unwrap();
+    assert_eq!(open(&with(&all, &few), "one").1, Some(checked));
+    let last = all.len() - 1;
+    let (room, now) = open(&with(&flip(last), &few), "one");
+    assert!(room.unwrap().members().len() < all.len());
+    assert_eq!(now, Some(vec![]));
 }
 
 #[test]

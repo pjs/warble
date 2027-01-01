@@ -396,6 +396,13 @@ fn put_aside(dir: &Path, to: &Path) -> std::io::Result<()> {
     moved
 }
 
+/// Names this very program file, also among those that someone builds again and again from the same version.
+fn build() -> Option<String> {
+    let file = std::env::current_exe().and_then(std::fs::metadata).ok()?;
+    let since = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}{} {} {}", crate::app::VERSION, crate::app::commit(), file.len(), since.as_nanos()))
+}
+
 /// Starts the core. What an older test version left can't be opened, so it is put aside if the person agrees.
 fn core(dir: &Path, config: impl Fn() -> Config) -> Result<(Core, Events), Option<warble_core::Fail>> {
     match Core::start(config()) {
@@ -605,6 +612,7 @@ pub fn run(args: &[String]) -> i32 {
         beside: false,
         program: None,
         first: warble_crypto::Hash::from_hex(kept.last.trim_start_matches('@')),
+        build: build().unwrap_or_default(),
     };
     #[cfg(target_os = "macos")]
     let mut handed = os::secret::handed(&dir);

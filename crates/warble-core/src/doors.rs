@@ -3376,6 +3376,7 @@ mod tests {
             beside: false,
             program: None,
             first: None,
+            build: String::new(),
         })
         .unwrap();
         (dir, core, events)
