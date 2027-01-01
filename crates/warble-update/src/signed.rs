@@ -176,7 +176,12 @@ impl List {
 
     /// The system that it takes, if this one is older than that.
     pub fn lacks(&self, here: &System) -> Option<&str> {
-        let numbers = |t: &str| t.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+        // `14.0` and `14.0.0` are the same.
+        let numbers = |t: &str| {
+            let mut all: Vec<u32> = t.split('.').map(|n| n.parse().unwrap_or(0)).collect();
+            all.resize(all.len().max(4), 0);
+            all
+        };
         // Something that isn't known doesn't keep anyone from an update.
         let oldest = self.needs.get(here.name).filter(|_| !here.version.is_empty())?;
         (numbers(&here.version) < numbers(oldest)).then_some(oldest)
@@ -247,6 +252,8 @@ pub struct Notice {
     /// Where the news is, and where the files of a release are.
     pub news: Option<String>,
     pub files: Option<String>,
+    /// Addresses that belong to someone else by now, so that nobody asks there any more.
+    pub gone: Vec<String>,
 }
 
 impl Notice {
@@ -269,6 +276,8 @@ impl Notice {
         if [&news, &files].into_iter().flatten().any(|a| !a.starts_with("https://")) {
             return Err("an address in it isn't safe".into());
         }
-        Ok(Self { number: signed.number()?, key, dev: dev.transpose()?, news, files, signed })
+        let gone =
+            signed.lines().filter(|(k, _)| *k == "gone").map(|(_, v)| v.trim_end_matches('/').to_owned()).collect();
+        Ok(Self { number: signed.number()?, key, dev: dev.transpose()?, news, files, gone, signed })
     }
 }

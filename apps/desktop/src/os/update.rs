@@ -192,7 +192,7 @@ pub fn finish(_: bool) -> bool {
 
 fn open(dir: &Path) -> Res<Book> {
     let mut book = Book::open(dir, if DEV { Channel::Dev } else { Channel::Stable }, VERSION, when::now())?;
-    book.is_on(super::system(), LAYOUT);
+    book.is_on(super::system(), LAYOUT, &format!("releases.{}.json", kind()));
     Ok(book)
 }
 

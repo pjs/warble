@@ -66,10 +66,11 @@ fn stable() -> &'static Signer {
 }
 
 #[derive(Default)]
-struct Pretend(RefCell<HashMap<String, Vec<u8>>>);
+struct Pretend(RefCell<HashMap<String, Vec<u8>>>, RefCell<Vec<String>>);
 
 impl Web for Pretend {
     fn get(&self, address: &str, _: u64) -> Res<Vec<u8>> {
+        self.1.borrow_mut().push(address.into());
         self.0.borrow().get(address).cloned().ok_or_else(|| format!("there is nothing at {address}").into())
     }
 }
@@ -432,7 +433,10 @@ fn a_lost_address_cuts_nobody_off() {
     // Nobody takes care of the first any more.
     web.put("https://a/news/stable.txt", news(number, ""));
     web.put("https://b/news/stable.txt", news(number + 1, "offer 0.1.1 100\n"));
-    assert!(b.check(&web, now).unwrap().is_none(), "the second isn't bothered as long as the first is alive");
+    web.1.borrow_mut().clear();
+    web.put_list("0.1.0", "0.1.0");
+    assert!(b.check(&web, now).unwrap().is_none());
+    assert!(!web.1.borrow().iter().any(|a| a.starts_with("https://b")), "it learns of nobody while the first is alive");
     assert!(b.check(&web, day(120).0).unwrap().is_some());
 
     // A notice with a wrong address can be put right at the address that is built in.
@@ -445,6 +449,21 @@ fn a_lost_address_cuts_nobody_off() {
     web.put_whole("https://c", "0.1.2", &list("0.1.2"));
     let _ = b.check(&web, now);
     assert_eq!(b.check(&web, day(121).0).unwrap().unwrap().folders[0], "https://c/v0.1.2");
+
+    // The second belongs to someone else by now, so nobody asks there, also when the first is gone.
+    let gone = |n: u32, more: &str| root().sign(&format!("{}\nnumber {n}\n{more}", Notice::WHAT));
+    let b_is = "gone https://b/news\ngone https://b/files/\n";
+    assert!(b.notice(&gone(3, b_is)).unwrap());
+    let mut b = open();
+    web.1.borrow_mut().clear();
+    web.0.borrow_mut().retain(|a, _| !a.starts_with("https://a"));
+    assert!(b.check(&web, day(121).0).is_err());
+    assert!(!web.1.borrow().iter().any(|a| a.starts_with("https://b")));
+    web.put("https://b/news/stable.txt", news(day(122).1, "offer 0.1.1 100\n"));
+    // Something is always left, and a later notice brings it back.
+    assert!(b.notice(&gone(4, &format!("{b_is}gone https://a/news\n"))).unwrap());
+    web.put_list("0.1.1", "0.1.1");
+    assert!(b.check(&web, day(121).0).unwrap().is_some());
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -453,7 +472,7 @@ fn it_takes_the_version_that_fits() {
     let d = dir("fits");
     let keys = (root().pem(), stable().pem());
     let mut b = Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
-    b.is_on(System { name: "macos", version: "26.1".into() }, 3);
+    b.is_on(System { name: "macos", version: "26.1".into() }, 3, "a file.txt");
     let web = Pretend::default();
     web.put("https://a/news/stable.txt", news(1, "offer 0.2.0 100\noffer 0.3.0 100\noffer 0.4.0 100\n"));
     let put = |v: &str, more: &str| web.put_whole("https://a/files", v, &list_with(v, more));
@@ -481,13 +500,18 @@ fn it_takes_the_version_that_fits() {
 
     // This Mac is too old for the newest.
     put("0.4.0", "# opens 1\n# needs macos 27.0\n");
-    put("0.3.0", "# opens 1\n# needs macos 26.1\n");
+    put("0.3.0", "# opens 1\n# needs macos 26.1.0\n");
     assert_eq!(get(&mut b).as_deref(), Some("0.3.0"));
     assert_eq!(b.above().map(|a| (a.version.as_str(), a.needs.as_str())), Some(("0.4.0", "27.0")));
     put("0.3.0", "# needs macos 26.10\n");
     put("0.2.0", "# needs macos 27\n");
     assert_eq!(get(&mut b), None);
     assert!(b.above().is_some());
+    // One that was made without a file for this kind of computer is no use.
+    put("0.3.0", "");
+    let empty = format!("{}\n# channel stable\n# version 0.4.0\n", List::WHAT);
+    web.put_whole("https://a/files", "0.4.0", &stable().sign(&empty));
+    assert_eq!(get(&mut b).as_deref(), Some("0.3.0"));
     // The list of the newest can't be had, so it is the next one.
     put("0.3.0", "");
     web.0.borrow_mut().remove(&format!("https://a/files/v0.4.0/{}", List::FILE));

@@ -20,6 +20,10 @@ const ROOT: &str = include_str!("../keys/root.pem");
 const STABLE: &str = include_str!("../keys/stable.pem");
 const DEV: &str = include_str!("../keys/dev.pem");
 
+/// The second address for everything, on another service than the first. `.github/second.py` fills it. It is the package
+/// registry of a project, by its number, because someone else could get its name one day. Empty means that there is none.
+const SECOND: &str = "";
+
 const DAY: i64 = 86_400_000;
 /// How long the website may not mention a version that a friend has.
 const LATE: i64 = DAY;
@@ -61,9 +65,13 @@ pub struct Place {
 
 impl Default for Place {
     fn default() -> Self {
+        let with_second = |first: &str, second: &str| {
+            let second = (!SECOND.is_empty()).then(|| format!("{SECOND}/{second}"));
+            [first.to_owned()].into_iter().chain(second).collect()
+        };
         Self {
-            news: vec!["https://pjs.github.io/warble/updates".into()],
-            files: vec!["https://github.com/pjs/warble/releases/download".into()],
+            news: with_second("https://pjs.github.io/warble/updates", "updates/1"),
+            files: with_second("https://github.com/pjs/warble/releases/download", "warble"),
             releases: "https://api.github.com/repos/pjs/warble/releases?per_page=30".into(),
         }
     }
@@ -120,9 +128,11 @@ pub struct Book {
     version: Version,
     root: Option<ReleaseKey>,
     key: Option<ReleaseKey>,
+    /// Where to look, and what of it was built in.
     place: Place,
-    /// The system here, and the layout of the data.
-    here: (System, u32),
+    built: Place,
+    /// The system here, the layout of the data, and a file that a release for this kind of computer has.
+    here: (System, u32, String),
     above: Option<Above>,
 }
 
@@ -147,7 +157,8 @@ impl Book {
         let read = |t: &str| ReleaseKey::from_pem(t).ok();
         let (here, above) = Default::default();
         let (root, key) = (read(root), read(key));
-        let mut me = Self { path, notice, state, channel, version, root, key, place, here, above };
+        let mut me =
+            Self { path, notice, state, channel, version, root, key, built: place.clone(), place, here, above };
         if me.state.number.is_none() {
             me.state.number = Some((u16::from_le_bytes(warble_crypto::random()) % 100) as u8);
             me.state.checked = now;
@@ -203,8 +214,8 @@ impl Book {
     }
 
     /// Says what this copy runs on and which layout its data has, so that it finds the version that fits.
-    pub fn is_on(&mut self, system: System, layout: u32) {
-        self.here = (system, layout);
+    pub fn is_on(&mut self, system: System, layout: u32, file: &str) {
+        self.here = (system, layout, file.to_owned());
     }
 
     /// The newest version, if this system is too old for it.
@@ -231,12 +242,17 @@ impl Book {
         if let Some(k) = key {
             self.key = Some(k);
         }
-        for (to, a) in [(&mut self.place.news, n.news), (&mut self.place.files, n.files)] {
-            if let Some(a) = a {
-                to.retain(|x| *x != a);
-                to.insert(0, a);
+        // Only the newest notice counts, so a later one can bring an address back.
+        let of = |named: Option<String>, built: &[String]| {
+            let rest = built.iter().filter(|a| Some(*a) != named.as_ref()).cloned();
+            let mut all: Vec<String> = named.clone().into_iter().chain(rest).collect();
+            if all.iter().any(|a| !n.gone.contains(a)) {
+                all.retain(|a| !n.gone.contains(a));
             }
-        }
+            all
+        };
+        self.place.news = of(n.news, &self.built.news);
+        self.place.files = of(n.files, &self.built.files);
     }
 
     /// A notice from the website, a friend or a file. Returns whether it was news.
@@ -293,20 +309,14 @@ impl Book {
 
     /// Looks for a newer version. This waits for the web.
     pub fn check(&mut self, web: &dyn Web, now: i64) -> Res<Option<Found>> {
-        // There is hardly ever one. Each address is asked, because the first may be one that a wrong notice named.
-        for a in self.place.news.clone() {
-            if let Ok(t) = web.text(&format!("{a}/notice.txt"), LONGEST)
-                && let Err(e) = self.notice(&t)
-            {
-                log::warn!("the notice on the website isn't right: {e}");
-            }
-        }
-        if self.key.is_none() {
-            return Err("this copy knows no update key".into());
-        }
         let offered = match self.channel {
             Channel::Stable => self.read_news(web, now)?,
-            Channel::Dev => self.read_releases(web)?,
+            Channel::Dev => {
+                for a in self.place.news.clone() {
+                    self.read_notice(web, &a);
+                }
+                self.read_releases(web)?
+            }
         };
         self.state.checked = now;
         self.save();
@@ -342,6 +352,8 @@ impl Book {
             if let Some(needs) = f.list.lacks(&self.here.0) {
                 log::info!("version {v} needs a newer system: {} {needs}", self.here.0.name);
                 above.get_or_insert(Above { version: v.to_string(), needs: needs.to_owned() });
+            } else if !self.here.2.is_empty() && f.list.file(&self.here.2).is_err() {
+                log::info!("version {v} has nothing for this kind of computer");
             } else if f.list.keeps(self.here.1) == Some(false) {
                 fresh.get_or_insert(f);
             } else {
@@ -363,16 +375,31 @@ impl Book {
         self.ready().is_none_or(|r| (keeps(&f.list), &f.list.version) > (keeps(&r), &r.version))
     }
 
-    /// The versions that this copy may get, and the newest comes last.
+    /// There is hardly ever one.
+    fn read_notice(&mut self, web: &dyn Web, address: &str) {
+        if let Ok(t) = web.text(&format!("{address}/notice.txt"), LONGEST)
+            && let Err(e) = self.notice(&t)
+        {
+            log::warn!("the notice on the website isn't right: {e}");
+        }
+    }
+
+    /// The versions that this copy may get, and the newest comes last. Whoever holds an address sees who asks there, so the
+    /// next one is only asked if the one before it doesn't answer, or has been quiet for long. What a notice named may be
+    /// wrong, so there what is built in is asked as well.
     fn read_news(&mut self, web: &dyn Web, now: i64) -> Res<Vec<Version>> {
-        let key = self.key.as_ref().ok_or("this copy knows no update key")?;
         let (mut best, mut last): (Option<News>, _) = (None, None);
-        for a in &self.place.news {
-            // The numbers are the time at which the news was written, in seconds.
-            let is_quiet = |n: &News| now / 1000 - i64::try_from(n.number).unwrap_or(0) > QUIET / 1000;
-            if best.as_ref().is_some_and(|n| !is_quiet(n)) {
-                break;
+        let mut asked = vec![];
+        while let Some(a) = self.place.news.iter().find(|a| !asked.contains(*a)).cloned() {
+            let is_built_in = self.built.news.contains(&a);
+            asked.push(a.clone());
+            let before = self.key.clone();
+            self.read_notice(web, &a);
+            if self.key != before {
+                // What the old key signed doesn't count any more.
+                best = None;
             }
+            let Some(key) = &self.key else { return Err("this copy knows no update key".into()) };
             let r = web.text(&format!("{a}/{}.txt", self.channel), LONGEST);
             match r.and_then(|t| News::open(&t, self.channel, key)) {
                 Ok(n) if n.number < self.state.news => {
@@ -381,6 +408,11 @@ impl Book {
                 Ok(n) if best.as_ref().is_none_or(|b| b.number < n.number) => best = Some(n),
                 Ok(_) => {}
                 Err(e) => last = Some(e),
+            }
+            // The numbers are the time at which the news was written, in seconds.
+            let is_quiet = |n: &News| now / 1000 - i64::try_from(n.number).unwrap_or(0) > QUIET / 1000;
+            if is_built_in && best.as_ref().is_some_and(|n| !is_quiet(n)) {
+                break;
             }
         }
         let n = best.ok_or_else(|| last.unwrap_or_else(|| "there is no address for news".into()))?;

@@ -8,7 +8,7 @@
     release.py check <folder> <channel> <version>                 compares the files with it
     release.py sign <folder> <channel>                            writes SHA256SUMS.txt.sigs next to it
     release.py news <file> <version=share>...                     writes and signs what the website offers
-    release.py notice <file> <update keys> [dev=<dev keys>] [news=<address>] [files=<address>]
+    release.py notice <file> <update keys> [dev=<dev keys>] [news=<address>] [files=<address>] [gone=<address>]
                                                                   replaces the update keys, after they were lost or taken.
                                                                   Only the newest notice counts, so it has to name all of
                                                                   them. Without `dev` it names the one in this repository
@@ -166,8 +166,8 @@ def write_notice(file, keys, more):
     pairs = ["".join(pem.splitlines()[1:-1]) for pem in public_keys(dev)]
     lines = [NOTICE, f"number {int(time.time())}", " ".join(["dev", *pairs])]
     for line in addresses:
-        if not re.fullmatch(r"(news|files)=https://\S+", line):
-            sys.exit(f"{line} isn't an address for news or files")
+        if not re.fullmatch(r"(news|files|gone)=https://\S+", line):
+            sys.exit(f"{line} isn't an address for news or files, or one that is gone")
         lines.append(line.replace("=", " ", 1))
     write_signed(file, "\n".join(lines) + "\n" + "".join(public_keys(keys)).strip(), "root")
 
