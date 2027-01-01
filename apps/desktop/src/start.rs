@@ -352,6 +352,7 @@ pub fn run(args: &[String]) -> i32 {
         bots: os::bots_folder(&kept),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
         crowd: warble_core::CROWD,
+        spare: warble_core::SPARE,
         port: 0,
         beside: false,
         program: None,

@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 pub use account::Machine;
 pub use api::{Cmd, Event};
 pub use chat::is_blank;
-pub use files::{PASTED, Reader, open_file, open_file_to};
+pub use files::{PASTED, Reader, SPARE, open_file, open_file_to};
 pub use hold::asks_for_passphrase;
 pub use people::{by_name, plain};
 use tokio::sync::mpsc;
@@ -157,6 +157,8 @@ pub struct Config {
     pub outside: bool,
     /// With more people than this in a call, one member sends everything to everyone. See [`CROWD`].
     pub crowd: usize,
+    /// How many bytes of the disk files leave alone. See [`SPARE`].
+    pub spare: u64,
     /// The port to use, or 0 for the same as the last time.
     pub port: u16,
     /// A bot that runs beside its owner, in the same app.
@@ -187,6 +189,7 @@ impl Core {
         // that one is needed, that is over.
         let _ = std::thread::Builder::new().name("random".into()).spawn(|| _ = warble_crypto::random::<1>());
         std::fs::create_dir_all(files::folder(&c.dir))?;
+        files::clear_halves(&c.dir);
         let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
         if let Err(e) = store.give_back() {
             tracing::warn!("the database stays larger than it has to be: {e}");

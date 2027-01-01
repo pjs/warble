@@ -65,6 +65,7 @@ pub fn config(dir: PathBuf, name: &str) -> Config {
         machine: Machine { name: format!("{name}'s PC"), system: "Linux".into() },
         outside: false,
         crowd: warble_core::CROWD,
+        spare: warble_core::SPARE,
         port: 0,
         beside: false,
         program: None,
@@ -81,7 +82,7 @@ impl Pc {
         Self::with(name, config(dir, name))
     }
 
-    fn with(name: &str, c: Config) -> Self {
+    pub fn with(name: &str, c: Config) -> Self {
         let dir = c.dir.clone();
         let (core, events) = Core::start(c).expect("it starts");
         Self {

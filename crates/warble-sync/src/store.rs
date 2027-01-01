@@ -226,6 +226,8 @@ fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool,
 
 /// From when to when the clock was set back.
 const SET_BACK: &str = "set back";
+/// Everything of someone was deleted here, but their files may still be on the disk.
+pub const CLEARED: &str = "cleared";
 const OP: &str = "SELECT hash, link, body, shows, seen, reached FROM op";
 
 /// SQLCipher gets itself ready with the first database. Another one that is opened meanwhile would find it half ready
@@ -465,7 +467,7 @@ impl Store {
             for t in ["room", "room_kv", "change", "mls", "epoch", "note", "chain", "op", "file", "dead", "draft"] {
                 self.db.execute(&format!("DELETE FROM {t}"), [])?;
             }
-            Ok(())
+            self.set(CLEARED, &true)
         })
     }
 

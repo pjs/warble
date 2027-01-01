@@ -4,7 +4,7 @@
 //! The one thread that everything goes through. Slow work runs elsewhere and hands its result back as a job.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
 use warble_sync::room::{self, Me, Msg, Out, Room, To};
-use warble_sync::store::Store;
+use warble_sync::store::{CLEARED, Store};
 
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, Linking, PersonView, RoomView, Talker, Tell};
@@ -238,6 +238,7 @@ pub struct Node {
     pub machine: Machine,
     pub outside: bool,
     pub crowd: usize,
+    pub spare: u64,
     /// The port that was set by hand, or 0.
     pub port: u16,
     pub store: Store,
@@ -292,6 +293,8 @@ pub struct Node {
     read: Option<Instant>,
     /// Nothing can be saved here at the moment, and this is when to try again whether that is over.
     pub cant_save: Option<Instant>,
+    /// Which file the database is.
+    db: Option<FileMark>,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     /// What was to show by then has been shown.
@@ -352,7 +355,12 @@ async fn serve(
         match Account::load(&store) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                crate::files::clear(&c.dir);
+                // Without that, the database itself got lost, and the files may still be of use with a copy of it.
+                if let Ok(Some(true)) = store.get(CLEARED)
+                    && crate::files::clear(&c.dir)
+                {
+                    let _ = store.unset(CLEARED);
+                }
                 match crate::bots::turn(&store) {
                     Ok(true) => {
                         if signed_in {
@@ -509,6 +517,7 @@ impl Node {
             machine: c.machine.clone(),
             outside: c.outside,
             crowd: c.crowd,
+            spare: c.spare,
             port: c.port,
             files: Files::new(&store)?,
             store,
@@ -564,6 +573,7 @@ impl Node {
             stale: None,
             read: None,
             cant_save: None,
+            db: mark_of(&c.dir),
             next_show: None,
             shown: now,
             apart: (false, BTreeSet::new()),
@@ -591,6 +601,7 @@ impl Node {
         n.hold.due = true;
         n.load_doors()?;
         n.sweep_files()?;
+        n.miss_files()?;
         n.bring_to_life();
         for id in n.places.keys().copied().collect::<Vec<_>>() {
             n.note_names(&id)?;
@@ -725,6 +736,12 @@ impl Node {
         }
     }
 
+    /// Whether the database is still where it was opened. Linux and macOS let someone delete or replace it meanwhile, and
+    /// then everything is written to a file that is gone once this ends.
+    pub fn is_in_place(&self) -> bool {
+        self.db.is_none() || mark_of(&self.dir) == self.db
+    }
+
     /// Looks whether things can be saved again.
     fn saves_tick(&mut self) {
         if self.cant_save.is_none_or(|t| t > Instant::now()) {
@@ -734,7 +751,7 @@ impl Node {
         const TRY: &str = "try to save";
         let some = vec![0_u8; 64 * 1024];
         let file = crate::files::folder(&self.dir).join("try.part");
-        let there = self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
+        let there = self.is_in_place() && self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
         let _ = (self.store.unset(TRY), std::fs::remove_file(&file));
         if there {
             self.cant_save = None;

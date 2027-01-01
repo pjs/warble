@@ -4,6 +4,7 @@
 //! Days and times the way people write them.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
@@ -14,7 +15,19 @@ struct Here {
     zone: TimeZone,
     /// Counts hours to twelve, twice a day.
     twelve: bool,
+    /// When the system was asked for it, unless it was set here.
+    asked: Option<Instant>,
 }
+
+impl Here {
+    fn of_system() -> Self {
+        let twelve = twelve(&sys_locale::get_locale().unwrap_or_default());
+        Self { zone: TimeZone::system(), twelve, asked: Some(Instant::now()) }
+    }
+}
+
+/// How often to ask the system again. Whoever travels doesn't start Warble anew for that.
+const AGAIN: Duration = Duration::from_secs(60);
 
 thread_local! {
     static HERE: RefCell<Option<Here>> = const { RefCell::new(None) };
@@ -32,15 +45,15 @@ fn twelve(locale: &str) -> bool {
 /// Uses this time zone and this way to write the time instead of the system's.
 #[cfg(any(test, feature = "demo"))]
 pub fn set(zone: TimeZone, twelve: bool) {
-    HERE.set(Some(Here { zone, twelve }));
+    HERE.set(Some(Here { zone, twelve, asked: None }));
 }
 
 fn here<R>(f: impl FnOnce(&Here) -> R) -> R {
     HERE.with_borrow_mut(|h| {
-        f(h.get_or_insert_with(|| Here {
-            zone: TimeZone::system(),
-            twelve: twelve(&sys_locale::get_locale().unwrap_or_default()),
-        }))
+        if h.as_ref().is_none_or(|h| h.asked.is_some_and(|t| t.elapsed() >= AGAIN)) {
+            *h = Some(Here::of_system());
+        }
+        f(h.as_ref().expect("it was set just now"))
     })
 }
 
@@ -99,9 +112,21 @@ pub fn day(ms: i64, now: i64) -> String {
         ..=0 => t!("Today"),
         1 => t!("Yesterday"),
         2..=6 => weekday(&z),
-        _ if z.year() == at(now).year() => t!("{month} {day}", month = month(&z), day = z.day()),
-        _ => t!("{month} {day}, {year}", month = month(&z), day = z.day(), year = z.year()),
+        _ => full_day(&z, now),
     }
+}
+
+fn full_day(z: &ZonedDateTime, now: i64) -> String {
+    if z.year() == at(now).year() {
+        t!("{month} {day}", month = month(z), day = z.day())
+    } else {
+        t!("{month} {day}, {year}", month = month(z), day = z.day(), year = z.year())
+    }
+}
+
+/// A day and a time in the middle of a sentence, such as `December 3, 8:12 PM`.
+pub fn date(ms: i64, now: i64) -> String {
+    format!("{}, {}", full_day(&at(ms), now), clock(ms))
 }
 
 /// A moment that may still come, such as `Tomorrow, 8:00 PM`. [`read`] understands it.
@@ -115,8 +140,7 @@ pub fn day_ahead(ms: i64, now: i64) -> String {
     match -days(ms, now) {
         1 => t!("Tomorrow"),
         2..=6 => weekday(&z),
-        7.. if z.year() == at(now).year() => t!("{month} {day}", month = month(&z), day = z.day()),
-        7.. => t!("{month} {day}, {year}", month = month(&z), day = z.day(), year = z.year()),
+        7.. => full_day(&z, now),
         _ => day(ms, now),
     }
 }
@@ -163,20 +187,44 @@ pub fn read(text: &str, now: i64) -> Option<i64> {
         return on(d);
     }
     let mut d = today;
-    for n in 0..366 {
+    for n in 0..=7 {
         let z = d.to_zoned_datetime(TimeZone::UTC).ok()?;
-        let month = month(&z).to_lowercase();
-        let short: String = month.chars().take(3).collect();
-        let date = |m: &str| t!("{month} {day}", month = m, day = z.day()).to_lowercase();
-        let all = [date(&month), date(&short), format!("{} {}", date(&month), z.year())];
         let near = match n {
             0 => vec![t!("Today")],
             1 => vec![t!("Tomorrow"), weekday(&z)],
-            2..=7 => vec![weekday(&z)],
-            _ => vec![],
+            _ => vec![weekday(&z)],
         };
-        if all.contains(&day) || near.iter().any(|n| n.to_lowercase() == day) {
+        if near.iter().any(|n| n.to_lowercase() == day) {
             return on(d);
+        }
+        d = d.tomorrow().ok()?;
+    }
+    let (day, year) = match days.split_last() {
+        Some((y, rest)) if y.len() == 4 && !rest.is_empty() => match y.parse::<i16>() {
+            Ok(y) => (rest.join(" "), Some(y)),
+            Err(_) => (day, None),
+        },
+        _ => (day, None),
+    };
+    let (m, n) = month_and_day(&day)?;
+    if let Some(y) = year {
+        return on(jiff::civil::Date::new(y, m, n).ok()?);
+    }
+    // Around the turn of most centuries, it takes eight years until there is a February 29 again.
+    let next = (today.year()..=today.year().saturating_add(8)).filter_map(|y| jiff::civil::Date::new(y, m, n).ok());
+    next.filter(|d| *d >= today).find_map(on)
+}
+
+/// Finds `december 31` or `dec 31` among all the days that a year can have.
+fn month_and_day(text: &str) -> Option<(i8, i8)> {
+    // A year with a leap day has them all.
+    let mut d = jiff::civil::date(2000, 1, 1);
+    while d.year() == 2000 {
+        let month = month(&d.to_zoned_datetime(TimeZone::UTC).ok()?).to_lowercase();
+        let short: String = month.chars().take(3).collect();
+        let is = |m: &str| t!("{month} {day}", month = m, day = d.day()).to_lowercase() == text;
+        if is(&month) || is(&short) {
+            return Some((d.month(), d.day()));
         }
         d = d.tomorrow().ok()?;
     }
@@ -324,6 +372,8 @@ mod tests {
         assert_eq!(day(ms("2026-11-28T12:00:00Z"), now), "Saturday");
         assert_eq!(day(ms("2026-11-26T12:00:00Z"), now), "November 26");
         assert_eq!(day(ms("2025-11-26T12:00:00Z"), now), "November 26, 2025");
+        assert_eq!(date(ms("2026-12-03T00:12:00Z"), now), "December 3, 12:12 AM");
+        assert_eq!(date(ms("2025-11-26T20:12:00Z"), now), "November 26, 2025, 8:12 PM");
     }
 
     #[test]
@@ -342,5 +392,64 @@ mod tests {
         assert_eq!(length(3700.0), "1:01:40");
         assert_eq!(lasted(42.0 * 60.0), "42 min");
         assert_eq!(lasted(20.0), "under a minute");
+    }
+
+    #[test]
+    fn a_new_time_zone_counts_without_a_new_start() {
+        let Some(before) = Instant::now().checked_sub(AGAIN) else { return };
+        let far = TimeZone::fixed(jiff::tz::offset(-11));
+        HERE.set(Some(Here { zone: far.clone(), twelve: true, asked: Some(Instant::now()) }));
+        assert_eq!(at(0).time_zone(), &far);
+        HERE.set(Some(Here { zone: far.clone(), twelve: true, asked: Some(before) }));
+        assert_ne!(at(0).time_zone(), &far);
+        // What was set by hand stays.
+        set(far.clone(), true);
+        assert_eq!(at(0).time_zone(), &far);
+    }
+
+    #[test]
+    fn leap_days_are_days_like_any_other() {
+        set(TimeZone::UTC, false);
+        for (year, leap) in [(2000, true), (2026, false), (2027, false), (2028, true), (2100, false), (2400, true)] {
+            let on = |d: &str| ms(&format!("{year}-{d}T12:00:00Z"));
+            let (feb, mar) = (on("02-28"), on("03-01"));
+            assert_eq!(days(feb, mar), if leap { 2 } else { 1 }, "{year}");
+            assert_eq!(day(feb, mar) == "Yesterday", !leap, "{year}");
+            assert_eq!(day_ahead(mar, feb) == "Tomorrow", !leap, "{year}");
+            let next = if leap { format!("{year}-02-29T20:00:00Z") } else { format!("{year}-03-01T20:00:00Z") };
+            assert_eq!(read("tomorrow 20:00", feb), Some(ms(&next)));
+            assert_eq!(read(&format!("{year}-02-29 20:00"), feb).is_some(), leap);
+            assert_eq!(read(&format!("February 29, {year}, 20:00"), feb).is_some(), leap);
+            if leap {
+                let between = on("02-29");
+                assert_eq!((day(between, mar), day(feb, between)), ("Yesterday".into(), "Yesterday".into()));
+                assert_eq!(day(between, on("03-20")), "February 29");
+                assert_eq!(file_day(between), format!("{year}-02-29"));
+            }
+            let new_year = ms(&format!("{}-01-01T00:00:00Z", year + 1));
+            assert_eq!(days(on("01-01"), new_year), if leap { 366 } else { 365 });
+            assert_eq!(day(new_year - 1, new_year), "Yesterday");
+        }
+    }
+
+    #[test]
+    fn reads_days_that_are_years_away() {
+        set(TimeZone::UTC, true);
+        let now = ms("2027-01-01T18:00:00Z");
+        for (s, now, t) in [
+            ("February 29, 8 pm", "2027-02-28T12:00:00Z", "2028-02-29T20:00:00Z"),
+            ("feb 29 8 pm", "2027-01-01T12:00:00Z", "2028-02-29T20:00:00Z"),
+            ("feb 29 8 pm", "2096-03-01T12:00:00Z", "2104-02-29T20:00:00Z"),
+            ("February 29, 2028, 8:00 PM", "2027-01-01T12:00:00Z", "2028-02-29T20:00:00Z"),
+            ("January 1, 8 pm", "2028-01-02T12:00:00Z", "2029-01-01T20:00:00Z"),
+        ] {
+            assert_eq!(read(s, ms(now)), Some(ms(t)), "{s}");
+        }
+        assert_eq!(read("February 29, 2027, 8 pm", now), None);
+        // What Warble writes itself can be read again.
+        for days in [364, 365, 366, 424, 800, 5000] {
+            let t = now + days * 86_400_000;
+            assert_eq!(read(&moment(t, now), now), Some(t), "{}", moment(t, now));
+        }
     }
 }

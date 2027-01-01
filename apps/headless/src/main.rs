@@ -99,6 +99,7 @@ fn start() -> i32 {
         bots: s.bots.clone(),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
         crowd: warble_core::CROWD,
+        spare: warble_core::SPARE,
         port: s.port,
         beside: false,
         program: s.bot.as_ref().map(|b| s.bots.join(b)),
