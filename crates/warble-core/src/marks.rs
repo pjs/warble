@@ -125,12 +125,16 @@ fn link(s: &str) -> Option<usize> {
     let head = HEADS.into_iter().find(|h| s.starts_with(h))?;
     let ends = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"') || ends_link(c);
     let mut end = s.find(ends).unwrap_or(s.len());
+    // Counted once, so a long run of brackets stays cheap.
+    let (opens, mut closes) = (s[..end].matches('(').count(), s[..end].matches(')').count());
     // What ends a sentence isn't part of the link.
     while let Some(c) = s[..end].chars().next_back() {
-        let open = c == ')' && s[..end].matches('(').count() >= s[..end].matches(')').count();
+        // A closing bracket is kept when an opening one inside the link still waits to be matched.
+        let open = c == ')' && opens >= closes;
         if !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '\'' | '”' | '’' | '*' | '~' | '`') || open {
             break;
         }
+        closes -= usize::from(c == ')');
         end -= c.len_utf8();
     }
     (end > head.len()).then_some(end)
@@ -332,6 +336,17 @@ mod tests {
     fn cut(text: &str) -> Vec<(&str, Piece)> {
         let names = ["Carol", "Carol Ann", "太郎"].map(String::from);
         pieces(text, &names).into_iter().map(|(r, p)| (&text[r], p)).collect()
+    }
+
+    #[test]
+    fn brackets_at_the_end_of_a_link() {
+        assert_eq!(link("https://a.b/((x))"), Some("https://a.b/((x))".len()));
+        assert_eq!(link("https://a.b/(x))"), Some("https://a.b/(x)".len()));
+        // A long run of them doesn't take time that grows with its square.
+        let many = format!("https://a.b/{}", ")".repeat(200_000));
+        let start = std::time::Instant::now();
+        assert_eq!(link(&many), Some("https://a.b/".len()));
+        assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
     }
 
     #[test]
