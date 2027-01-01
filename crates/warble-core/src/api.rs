@@ -605,6 +605,10 @@ pub enum Notice {
     TwoWays {
         who: Hash,
     },
+    /// They sent something that this version can't read. After an update it is there.
+    Newer {
+        who: Hash,
+    },
     Call {
         who: Hash,
         ms: Option<u32>,

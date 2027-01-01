@@ -52,6 +52,12 @@ pub enum FileKind {
         ms: u32,
         still: Vec<u8>,
     },
+    /// Whatever a later version adds. This is the last kind: with any other, nobody with an older version could read the
+    /// message that the file is in. They show it as any other file.
+    Later {
+        kind: u16,
+        what: Vec<u8>,
+    },
 }
 
 /// What a link leads to. The sender's app looked it up, so nobody else has to touch the site.
@@ -221,6 +227,12 @@ pub enum What {
     Spares(Vec<Contact>),
     /// Someone called, and hung up before the other one answered.
     HungUp,
+    /// Whatever a later version says without anyone having to see it. Versions that don't know it keep it and show nothing.
+    /// For any other kind that they don't know, they say that something came that they can't show.
+    Later {
+        kind: u16,
+        what: Vec<u8>,
+    },
 }
 
 /// A one-off address made for an invite, and the device behind it.
@@ -230,6 +242,11 @@ pub struct Contact {
     #[serde(with = "bytes")]
     pub address: [u8; 32],
 }
+
+/// How many kinds of [`What`] and of what is in it this version knows: [`What`], [`FileKind`], [`FieldKind`], [`Given`]
+/// and [`Icon`](crate::members::Icon). One that it doesn't know makes all of it unreadable, so after an update that brings
+/// a new one, what couldn't be read is looked at again.
+pub const KINDS: u32 = 16 + 5 + 7 + 4 + 4;
 
 impl What {
     pub fn text(text: impl Into<String>) -> Self {
@@ -396,13 +413,15 @@ mod tests {
         let clip = FileKind::Clip { w: 1, h: 2, ms: 3, still: vec![4] };
         let file = |kind| FileRef { id: [1; 32], key: [2; 32], size: 3, name: one(), kind };
         let field = |kind| Field { kind, options: vec![one()], optional: true, suggests: true, ..Field::default() };
-        let kinds = [FieldKind::Text, FieldKind::Number { min: 1, max: 2 }, FieldKind::Pick, FieldKind::Switch];
+        let (number, last) = (FieldKind::Number { min: 1, max: 2 }, FieldKind::When);
+        let kinds =
+            [FieldKind::Text, number, FieldKind::Pick, FieldKind::Switch, FieldKind::Person, FieldKind::File, last];
         let ask = Ask {
             title: one(),
             text: one(),
             picture: Some(file(clip.clone())),
             choices: vec![one()],
-            fields: kinds.into_iter().chain([FieldKind::Person, FieldKind::File, FieldKind::When]).map(field).collect(),
+            fields: kinds.map(field).to_vec(),
             only: vec![h],
             open: true,
             closed: Some(one()),
@@ -441,6 +460,45 @@ mod tests {
             let profile = Profile { name: one(), face, nick: true };
             Named { room: h, by: h, at: Moment { ms: 1, tick: 2 }, profile }
         });
+        let later = (
+            What::Later { kind: 500, what: vec![1] },
+            FileKind::Later { kind: 500, what: vec![1] },
+            Icon::Later { kind: 500, what: vec![1] },
+        );
+        assert_eq!(pack(&later), [15, 244, 3, 1, 1, 4, 244, 3, 1, 1, 3, 244, 3, 1, 1]);
+        // What is stored is read again after an update only if `KINDS` counts all of them. Without the new ones, this doesn't
+        // compile.
+        let whats = match &all[0] {
+            What::Say { .. }
+            | What::Edit { .. }
+            | What::EditAsk { .. }
+            | What::Preview { .. }
+            | What::Delete { .. } => 16,
+            What::React { .. } | What::Profile(_) | What::Call { .. } | What::Answer { .. } | What::Command { .. } => {
+                15
+            }
+            What::Sealed { .. }
+            | What::Keep { .. }
+            | What::InviteKeys { .. }
+            | What::Spares(_)
+            | What::HungUp
+            | What::Later { .. } => 16,
+        };
+        let files = match files[0].kind {
+            FileKind::Other | FileKind::Picture { .. } | FileKind::Sound { .. } | FileKind::Clip { .. } => 5,
+            FileKind::Later { .. } => 5,
+        };
+        let fields = match FieldKind::Text {
+            FieldKind::Text | FieldKind::Number { .. } | FieldKind::Pick | FieldKind::Switch => 7,
+            FieldKind::Person | FieldKind::File | FieldKind::When => 7,
+        };
+        let given = match &given[0] {
+            Given::Text(_) | Given::Person(_) | Given::File(_) | Given::Time(_) => 4,
+        };
+        let icons = match &named[0].profile.face {
+            Icon::Letter | Icon::Preset(_) | Icon::File(_) | Icon::Later { .. } => 4,
+        };
+        assert_eq!(whats + files + fields + given + icons, KINDS);
         let link =
             Link { room: h, by: h, place: 1, prev: h, epoch: h, at: Moment { ms: 1, tick: 2 }, ahead: 3, body: h };
         assert_eq!(Hash::of("form", &[&pack(&all), &pack(&named), &pack(&link)]).short(), "d21edecf");

@@ -150,7 +150,7 @@ fn of_rooms() -> Vec<(&'static str, Vec<u8>)> {
     let run =
         |sig| Stretch { device: ID, items: vec![op(), Op { link: link(), body: None }], sig, floor: true, top: 4 };
     vec![
-        ("msg changes", pack(&Msg::Changes(changes()))),
+        ("msg changes", pack(&Msg::Changes(changes().into()))),
         ("msg commits", pack(&Msg::Commits(vec![commit]))),
         ("msg notes", pack(&Msg::Notes(vec![signed(note)]))),
         ("msg package", pack(&Msg::Package(Box::new(signed(package))))),
@@ -447,7 +447,7 @@ fn of_doors() -> Vec<(&'static str, Vec<u8>)> {
         ("wire hello", pack(&Wire::Room { room: ID, msg: Msg::Hello(hello) })),
         ("wire here", pack(&Wire::Here { here: here(), open: true })),
         ("wire found", pack(&Wire::Found { device: ID, here: here() })),
-        ("wire start", pack(&Wire::Start(changes()))),
+        ("wire start", pack(&Wire::Start(changes().into()))),
         ("wire spot", pack(&Wire::Spot { room: ID, mark: ID, secret: [13; 32] })),
         ("wire tag", pack(&Wire::Tag([12; 32]))),
         ("wire has tag", pack(&Wire::HasTag)),
@@ -522,6 +522,10 @@ fn messages_of_other_versions() {
         assert!(read(name, &b).as_ref() == Some(&b), "an older version's {name:?} can't be read any more");
         let more = [&b[..], b"something new"].concat();
         assert!(read(name, &more).as_ref() == Some(&b), "a newer version's {name:?} can't be read");
-        assert!(b.len() < 3 || read(name, &b[..b.len() - 1]).is_none(), "half of {name:?} counts");
+        // Of changes, those count that come before whatever can't be read.
+        assert!(
+            name == "wire start" || b.len() < 3 || read(name, &b[..b.len() - 1]).is_none(),
+            "half of {name:?} counts"
+        );
     }
 }

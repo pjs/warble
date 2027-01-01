@@ -664,6 +664,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 Notice::Owner { who: ME.into() },
                 Notice::Overruled { who: ids(&["heidi", "victor"]), by: who("dave"), role: false },
                 Notice::TwoWays { who: who("walter") },
+                Notice::Newer { who: who("walter") },
             ];
             l.extend(all.into_iter().enumerate().map(|(i, n)| notice(&format!("s{i}"), at(0, 18, 1 + i as i64), n)));
             l.extend(end);

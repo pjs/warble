@@ -963,7 +963,7 @@ impl Live {
                 FileKind::Picture { .. } => "picture",
                 FileKind::Clip { .. } => "video",
                 FileKind::Sound { .. } => "audio",
-                FileKind::Other => "other",
+                FileKind::Other | FileKind::Later { .. } => "other",
             }
             .into(),
         }

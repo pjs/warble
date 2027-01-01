@@ -1174,6 +1174,15 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             let text = t!("A device of {who} sent two different messages as one. Both are here, and it starts over.");
             ("triangle-alert", bold(&text, &[("who", name(who))]), None)
         }
+        Notice::Newer { who } => {
+            let words = if &**who == ME {
+                vec![Kid::Text(t!("You sent something this version can’t show. Update to see it.").into())]
+            } else {
+                let text = t!("{who} sent something this version can’t show. Update to see it.");
+                bold(&text, &[("who", name(who))])
+            };
+            ("download", words, None)
+        }
         Notice::Call { who, length } => (
             "phone",
             vec![Kid::Text(t!("Call with {name}, {time}", name = a.name(who), time = when::lasted(*length)).into())],

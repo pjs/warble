@@ -380,7 +380,9 @@ impl Node {
         for h in new {
             let Some(op) = self.store.op(n, h)? else { continue };
             let Some(what) = &op.what else {
-                gone.push(*h);
+                if !op.newer {
+                    gone.push(*h);
+                }
                 continue;
             };
             let Some(who) = self.places[room].room.person_of(&op.link.by) else { continue };
@@ -1087,6 +1089,13 @@ impl Node {
         v.came = p.came && !v.newest;
         // What came in the same millisecond is in order already, and stays that way.
         v.msgs.sort_by_key(|m| m.at);
+        // One line is enough for several things in a row that can't be shown.
+        let newer = |m: &MsgView| matches!(m.notice, Some(Notice::Newer { .. })).then_some(m.who);
+        for i in (1..v.msgs.len()).rev() {
+            if newer(&v.msgs[i]).is_some() && newer(&v.msgs[i]) == newer(&v.msgs[i - 1]) {
+                v.msgs.remove(i - 1);
+            }
+        }
         (v.unread, v.at) = self.count_new(&rooms)?;
         // Several waiting messages in a row share one line, under the last of them.
         for i in 1..v.msgs.len() {
@@ -1107,7 +1116,7 @@ impl Node {
         }
         v.quoted = self.quoted(&rooms, &v)?;
         v.old = self.too_old(room)?;
-        v.moved = rooms.iter().any(|r| self.places[r].room.has_moved());
+        v.moved = rooms.iter().any(|r| self.places[r].room.needs_update());
         Ok(Some(v))
     }
 
@@ -1421,6 +1430,7 @@ impl Node {
             }
             Some(What::Call { ms }) => m.notice = Some(Notice::Call { who, ms }),
             Some(What::HungUp) => m.notice = Some(Notice::HungUp { who }),
+            None if op.newer => m.notice = Some(Notice::Newer { who }),
             _ => return Ok(None),
         }
         let mut answers: Vec<(Hash, Option<u32>, Vec<Given>)> = vec![];

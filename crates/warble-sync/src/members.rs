@@ -19,7 +19,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use warble_crypto::hybrid::{Key, Public, Signature, Use, check_single};
 use warble_crypto::identity::{Person, RecoveryPublic, RecoverySignature};
 use warble_crypto::{Hash, bytes, pack, random};
@@ -56,6 +57,12 @@ pub enum Icon {
     Letter,
     Preset(String),
     File(FileRef),
+    /// Whatever a later version adds. This is the last kind: with any other, nobody with an older version could read the
+    /// name that goes with it, nor any list of names that it is in. They show the letter.
+    Later {
+        kind: u16,
+        what: Vec<u8>,
+    },
 }
 
 /// The settings of a room.
@@ -261,7 +268,26 @@ pub enum Act {
         /// The bot's own signature under whose it is. Otherwise, anyone could be brought in as someone's bot.
         yes: Box<Signature>,
     },
+    /// Whatever a later version adds. This one is the last kind there will ever be, because nobody can read one that they
+    /// don't know, nor follow what builds on it. A version that doesn't know the `kind` of a later one still checks who made
+    /// it, keeps it, passes it on, and follows what comes after it.
+    ///
+    /// What a later version has to say in addition about one of the kinds above goes into one of these, too. The same device
+    /// makes it right before that change, which names it in `after`. So nobody has the change without it, and older
+    /// versions take the change as they know it. Nothing that is refused here is ever allowed later, such as a longer name.
+    ///
+    /// Every member may make one, and it always counts as a change that was allowed, also for versions that know it and
+    /// find that it does nothing. Otherwise, they would keep other changes than those that don't know it. One that has a
+    /// say in who is in the room, or in what anyone may do, needs a new room format, see [`FORMATS`]. Until the room has
+    /// moved there, it does nothing.
+    Later {
+        kind: u16,
+        what: Vec<u8>,
+    },
 }
+
+/// The most that a [later](Act::Later) change may say.
+const LATER: usize = 64 << 10;
 
 impl Act {
     /// Whether someone or one of their devices may not hear what is said after this.
@@ -296,6 +322,53 @@ pub struct Change {
 pub struct SignedChange {
     pub change: Arc<Change>,
     pub sig: Signature,
+}
+
+/// Changes as they are sent. They are read up to the first one that this version can't read. There is none as long as every
+/// later version only adds to [`Act::Later`], so this is for the case that one did something else after all. It only goes at
+/// the end of a message, as nobody can tell where the rest of it goes on.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    pub list: Vec<SignedChange>,
+    /// Some more came that this version can't read.
+    pub cut: bool,
+}
+
+impl From<Vec<SignedChange>> for Changes {
+    fn from(list: Vec<SignedChange>) -> Self {
+        Self { list, cut: false }
+    }
+}
+
+impl Serialize for Changes {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.list.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Changes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Known;
+        impl<'de> Visitor<'de> for Known {
+            type Value = Changes;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of changes")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> std::result::Result<Changes, A::Error> {
+                let mut out = Changes::default();
+                loop {
+                    match all.next_element() {
+                        Ok(Some(c)) => out.list.push(c),
+                        Ok(None) => return Ok(out),
+                        Err(_) => return Ok(Changes { cut: true, ..out }),
+                    }
+                }
+            }
+        }
+        d.deserialize_seq(Known)
+    }
 }
 
 impl Change {
@@ -1546,8 +1619,9 @@ impl Members {
                 if self.room != Some(c.room) {
                     return Err(Bad::OtherRoom);
                 }
-                let lets_in = matches!(c.act, Act::Join(_) | Act::LetIn { .. } | Act::Bot { .. } | Act::Reset { .. });
-                let past = c.past.len() <= if lets_in { PAST } else { 0 } && c.past.iter().all(|l| l.place <= LAST);
+                // Here, it only says something for some kinds. A later version may know more of them, and then the others
+                // still have to follow.
+                let past = c.past.len() <= PAST && c.past.iter().all(|l| l.place <= LAST);
                 if c.after.is_empty() || c.after.len() > HEADS || !past {
                     return Err(Bad::Nonsense);
                 }
@@ -1845,6 +1919,7 @@ impl Members {
             Act::Set(Setting::Relay(r)) if r.len() > 500 => return Err(Bad::Nonsense),
             Act::Emoji { name, .. } if name.is_empty() || name.len() > 64 => return Err(Bad::Nonsense),
             Act::Formats(f) if f.is_empty() || f.len() > 16 => return Err(Bad::Nonsense),
+            Act::Later { what, .. } if what.len() > LATER => return Err(Bad::Nonsense),
             _ => {}
         }
         let key = self.devices.get(&c.by).map(|d| &d.what.key).or(fresh).ok_or(Bad::Forged)?;
@@ -3093,10 +3168,23 @@ impl Members {
                 // The owner and the admins may leave someone behind, and so may people among their own devices or in a
                 // direct message, where nobody has a say over the others. Anyone else waits until everyone is ready.
                 let shared = matches!(l.kind, Some(Kind::Room));
-                may(runs || (!shared && !bot) || l.devices().all(|(d, _)| l.speaks(d, *to)))?;
+                let all = l.devices().all(|(d, _)| l.speaks(d, *to));
+                may(runs || (!shared && !bot) || all)?;
+                // There is no way back, and whoever can't speak the new one can do nothing here any more. So nobody moves
+                // the owner out of their own room, or the other one out of a direct message.
+                let can = |m: &Member| !m.devices.is_empty() && m.devices.keys().all(|d| l.speaks(d, *to));
+                let ready = match l.owner.and_then(|o| l.members.get(&o)) {
+                    Some(owner) => can(owner),
+                    None if l.is_direct() => l.members.values().all(can),
+                    None => all,
+                };
+                if !ready {
+                    return Err("whoever has a say here can't speak that format yet");
+                }
                 l.format = *to;
                 Ok(None)
             }
+            Act::Later { .. } => Ok(None),
             Act::Make { .. } | Act::Join(_) | Act::Device(_) | Act::DeviceGone { .. } | Act::Reset { .. } => {
                 unreachable!("these were dealt with above")
             }
@@ -3140,8 +3228,11 @@ pub(crate) mod tests {
     use warble_crypto::hybrid::{Seed, Single};
     use warble_crypto::identity::Master;
 
+    use warble_crypto::unpack_open;
+
     use super::*;
     use crate::log::FileKind;
+    use crate::room::Msg;
 
     /// Someone with one device, for tests.
     pub(crate) struct Pal {
@@ -4370,12 +4461,14 @@ pub(crate) mod tests {
             Act::TakeBack { who: h, device: h, made: 5, sig: key.sign(Use::Join, b"x") },
             Act::Reset { reset, device: device.clone(), yes: Box::new(key.sign(Use::Reset, b"x")) },
             Act::Bot { person, card: bot, device, yes: Box::new(key.sign(Use::Machine, b"x")) },
+            Act::Later { kind: 500, what: vec![1] },
         ];
         let form: Vec<usize> = all.iter().map(|a| pack(a).len()).collect();
         let want =
-            [18467, 22422, 51, 7568, 4926, 153, 1, 51, 34571, 51, 73, 70, 50, 51, 73, 3, 3, 2, 4826, 52313, 22568];
+            [18467, 22422, 51, 7568, 4926, 153, 1, 51, 34571, 51, 73, 70, 50, 51, 73, 3, 3, 2, 4826, 52313, 22568, 5];
         assert_eq!(form, want);
-        assert!(all.iter().enumerate().all(|(i, a)| usize::from(pack(a)[0]) == i), "new kinds go to the end");
+        assert!(all.iter().enumerate().all(|(i, a)| usize::from(pack(a)[0]) == i), "a kind has moved");
+        assert!(matches!(all.last(), Some(Act::Later { .. })), "older versions only know this way to add anything");
         let change = Change {
             room: h,
             by: h,
@@ -4400,6 +4493,8 @@ pub(crate) mod tests {
         assert!(act(&mut m, &o, 30, Act::Formats(vec![1, 2])));
         assert!(act(&mut m, &a, 31, Act::Formats(vec![1, 2])));
         assert!(!act(&mut m, &a, 32, Act::Format(2)), "B would be left behind");
+        assert!(act(&mut m, &o, 32, give(&b, Role::Admin)));
+        assert!(!act(&mut m, &b, 32, Act::Format(60_000)), "the owner couldn't do anything here any more");
         assert!(!act(&mut m, &o, 33, Act::Format(1)), "it has that one already");
         let (mut n, mut k) = (m.clone(), m.clone());
         assert!(act(&mut k, &b, 40, Act::Formats(vec![1, 2, 3])));
@@ -4415,6 +4510,72 @@ pub(crate) mod tests {
         assert!(!m.list().has_moved());
     }
 
+    /// Whoever wants to hide something from older versions puts a change before it that those don't know.
+    #[test]
+    fn what_a_later_version_adds_hides_nothing_from_this_one() {
+        let (o, a, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &o, &x, 20);
+        let mut old = m.clone();
+        let later = |size| Act::Later { kind: 500, what: vec![7; size] };
+        assert!(!act(&mut m, &x, 30, later(LATER + 1)), "it may not be of any size");
+        assert!(act(&mut m, &x, 30, later(LATER)));
+        assert!(act(&mut m, &x, 31, Act::Formats(vec![1])));
+        assert!(act(&mut m, &o, 40, put_out(&x)));
+        let sent = pack(&Msg::Changes(m.missing(&old.heads()).into()));
+        let Ok(Msg::Changes(got)) = unpack_open::<Msg>(&sent) else { panic!("it can't be read") };
+        assert!(!got.cut);
+        old.add_all(got.list);
+        assert_eq!(old.heads(), m.heads());
+        assert!(old.list().role(&x.id()).is_none(), "they still see who was removed");
+        assert!(!act(&mut m, &x, 50, later(1)), "someone who is out fills the list");
+    }
+
+    /// A known kind never gets a new field. What is new about it goes right before it.
+    #[test]
+    fn what_a_later_version_says_about_a_change_goes_before_it() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        assert!(act(&mut m, &o, 20, give(&a, Role::Admin)));
+        let mut old = m.clone();
+        let heads = m.heads();
+        let more = claim(&m, &o, &heads, 30, Act::Later { kind: 501, what: b"why".to_vec() });
+        // It may also use a field that says nothing for this kind so far.
+        let past = vec![Last { device: a.dev(), place: 5, hash: Hash([7; 48]) }];
+        let c = Change { past, ..(*claim(&m, &o, &[more.id()], 31, give(&a, Role::Member)).change).clone() };
+        let down = SignedChange::new(&o.key, c);
+        assert!(old.add_all(vec![down.clone()]).is_empty(), "nobody has it without the other one");
+        assert_eq!(old.add_all(vec![down.clone(), more]).len(), 2);
+        assert_eq!((old.list().role(&a.id()), old.heads()), (Some(Role::Member), vec![down.id()]));
+        let c = Change {
+            past: vec![Last { device: a.dev(), place: 5, hash: Hash::ZERO }],
+            ..(*claim(&old, &o, &old.heads(), 40, Act::Set(Setting::Rate(64))).change).clone()
+        };
+        assert_eq!(old.add_all(vec![SignedChange::new(&o.key, c)]).len(), 1);
+        assert_eq!(old.list().settings.rate, 64);
+    }
+
+    /// No version should ever do this, but if one does, this one has to notice.
+    #[test]
+    fn what_can_not_be_read_is_left_out_and_noticed() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let heads = m.heads();
+        assert!(act(&mut m, &o, 20, Act::Set(Setting::Name("a".into()))));
+        assert!(act(&mut m, &o, 30, Act::Leave));
+        let sent = m.missing(&heads);
+        // The last one turns into something that no version knows.
+        let mut b = pack(&Msg::Changes(sent.clone().into()));
+        let end = pack(&Msg::Changes(sent[..1].to_vec().into())).len() + pack(&sent[1].change).len();
+        assert_eq!(b[end - 1], 6, "where it says that someone leaves");
+        b[end - 1] = 99;
+        let Ok(Msg::Changes(got)) = unpack_open::<Msg>(&b) else { panic!("nothing of it can be read") };
+        assert!(got.cut && got.list.len() == 1);
+    }
+
     #[test]
     fn either_side_moves_a_direct_message() {
         let (a, b, x) = (Pal::new(), Pal::new(), Pal::new());
@@ -4423,7 +4584,11 @@ pub(crate) mod tests {
         m.add_all(vec![Members::start(&a.key, kind, a.person.clone(), a.card.clone(), 0)]);
         assert!(act(&mut m, &b, 10, Act::Device(Box::new(b.card.clone()))));
         assert!(!act(&mut m, &x, 15, Act::Format(2)));
-        assert!(act(&mut m, &b, 20, Act::Format(2)));
+        assert!(!act(&mut m, &b, 20, Act::Format(2)), "A couldn't write any more");
+        assert!(act(&mut m, &b, 21, Act::Formats(vec![1, 2])));
+        assert!(!act(&mut m, &b, 22, Act::Format(2)), "A couldn't write any more");
+        assert!(act(&mut m, &a, 23, Act::Formats(vec![1, 2])));
+        assert!(act(&mut m, &b, 24, Act::Format(2)));
         assert!(m.list().has_moved());
     }
 

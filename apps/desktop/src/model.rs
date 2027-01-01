@@ -625,6 +625,10 @@ pub enum Notice {
     TwoWays {
         who: Id,
     },
+    /// They sent something that only a newer version can show.
+    Newer {
+        who: Id,
+    },
     /// A call that ended, and how long it was in seconds.
     Call {
         who: Id,

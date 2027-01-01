@@ -2,6 +2,34 @@
 // Copyright (C) The Warble Contributors
 
 //! What two linked devices say to each other, and what a room's members say without saving it.
+//!
+//! # Getting along with other versions
+//!
+//! Friends never update at the same moment, and nobody can change a version that is out. So this holds for everything that
+//! goes to someone else or is stored, here and in `doors.rs`, `call.rs`, `cards.rs`, `log.rs`, `members.rs` and `room.rs`:
+//!
+//! 1. A kind of message is known by its place in its enum. A new one goes to the end, and its place is taken for good once
+//!    it is in `dev`. None is ever moved, removed or changed, and no field is added to one. What a message has to say in
+//!    addition goes behind it, see [`warble_crypto::unpack_open`].
+//! 2. Whoever gets a kind that they don't know leaves it alone and goes on. So nothing may depend on an answer to a new
+//!    kind: whoever sends it does the same as before for those who don't answer, or first hears from the other device that
+//!    it knows the new kind. What they haven't said, they don't know. The number of a version isn't enough to tell,
+//!    because it says nothing about builds in between.
+//! 3. Everyone has to follow all changes to the member list. So [`Act`](warble_sync::members::Act) and everything in it
+//!    never get a new kind or a new field. Whatever is new there is an
+//!    [`Act::Later`](warble_sync::members::Act::Later), which older versions keep and pass on. What is new about a known
+//!    kind goes into one right before it. If it has a say in who is in the room or in what anyone may do, it only counts
+//!    once the room has moved to a new format. Older versions then say that they need an update.
+//! 4. Something new that is said for good, a [`What`](warble_sync::log::What), is kept by versions that don't know it. They
+//!    say that something came that they can't show, and after their update it is there, if
+//!    [`KINDS`](warble_sync::log::KINDS) goes up with it. What nobody has to see is a
+//!    [`What::Later`](warble_sync::log::What::Later) instead, and older versions don't mention it.
+//! 5. A new kind of file or of picture for a person is a [`FileKind::Later`](warble_sync::log::FileKind::Later) or an
+//!    [`Icon::Later`](warble_sync::members::Icon::Later). Any other makes everything around it unreadable: the whole
+//!    message, a list with the names of others, or what a person's devices keep in common.
+//!
+//! `doors/old.rs` keeps a sample of each message, and `.github/versions.py` puts this version into one room with those that
+//! came before it.
 
 use std::collections::BTreeMap;
 
@@ -10,7 +38,7 @@ use warble_crypto::Hash;
 use warble_net::{Here, RelaySpec};
 use warble_sync::call::CallMsg;
 use warble_sync::cards::{DeviceCard, Signed};
-use warble_sync::members::SignedChange;
+use warble_sync::members::Changes;
 use warble_sync::room::Msg;
 
 use crate::api::{Command, Showing};
@@ -40,7 +68,7 @@ pub enum Wire {
     /// This device doesn't know that room.
     Unknown(Hash),
     /// The changes of a room that the other device belongs to.
-    Start(Vec<SignedChange>),
+    Start(Changes),
     Call {
         room: Hash,
         call: Hash,

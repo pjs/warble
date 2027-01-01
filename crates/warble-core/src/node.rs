@@ -1406,12 +1406,12 @@ impl Node {
                 // Someone who isn't in it any more has nothing to begin with here.
                 if self.relevant(&room, d) && self.places[&room].room.members().reach(d) == Reach::All {
                     let all = self.places[&room].room.members().missing(&[]);
-                    self.send(d, &Wire::Start(all));
+                    self.send(d, &Wire::Start(all.into()));
                     // It can't read what was said before it came, and people say their names only once.
                     self.send(d, &Wire::Names(room, self.places[&room].room.names()));
                 }
             }
-            Wire::Start(changes) => self.on_start(d, changes)?,
+            Wire::Start(changes) => self.on_start(d, changes.list)?,
             Wire::Names(room, names) => {
                 // They are signed, so it doesn't matter who hands them on.
                 if self.relevant(&room, d) {

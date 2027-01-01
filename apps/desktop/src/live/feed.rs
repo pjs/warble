@@ -137,7 +137,7 @@ fn portrait(face: &Icon, art: &Art) -> Portrait {
 impl Live {
     pub fn icon(&mut self, i: &Icon) -> Art {
         match i {
-            Icon::Letter => Art::Letter,
+            Icon::Letter | Icon::Later { .. } => Art::Letter,
             Icon::Preset(n) => {
                 preset_picture(n).map(Art::Picture).or_else(|| icon_named(n).map(Art::Icon)).unwrap_or_default()
             }
@@ -808,7 +808,7 @@ impl Live {
                 x.length = Some(f64::from(*ms) / 1000.0);
                 Att::File(x)
             }
-            FileKind::Other => Att::File(x),
+            FileKind::Other | FileKind::Later { .. } => Att::File(x),
         }
     }
 
@@ -972,6 +972,7 @@ fn notice(ids: &Ids, n: &api::Notice, with: Option<Id>) -> Notice {
         api::Notice::Owner { who } => Notice::Owner { who: p(who) },
         api::Notice::Overruled { who, by, role } => Notice::Overruled { who: ids.people(who), by: p(by), role: *role },
         api::Notice::TwoWays { who } => Notice::TwoWays { who: p(who) },
+        api::Notice::Newer { who } => Notice::Newer { who: p(who) },
         api::Notice::Call { who, ms: Some(ms) } => Notice::Call { who: other(who), length: f64::from(*ms) / 1000.0 },
         api::Notice::Call { who, ms: None } => Notice::Missed { who: other(who), out: Some(who) == ids.me.as_ref() },
         api::Notice::HungUp { who } if Some(who) == ids.me.as_ref() => Notice::Called { who: other(who) },

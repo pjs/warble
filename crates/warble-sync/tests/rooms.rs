@@ -91,7 +91,11 @@ struct World {
     old: Vec<usize>,
     /// They keep for themselves what they were to hand on.
     lazy: Vec<usize>,
+    /// This one can't read changes that say [`NEW`], as if they were of a kind that it doesn't know.
+    cuts: Option<usize>,
 }
+
+const NEW: u16 = 999;
 
 #[derive(Clone, Copy)]
 enum Welcomes {
@@ -120,6 +124,7 @@ impl World {
             hung: None,
             old: vec![],
             lazy: vec![],
+            cuts: None,
         };
         let p = &mut w.pcs[0];
         p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START, tick: START }, Kind::Room).unwrap());
@@ -147,8 +152,9 @@ impl World {
         for o in out {
             match o {
                 Out::Event(e) => self.pcs[i].events.push(e),
-                Out::Ahead(to, m) => {
+                Out::Ahead(to, mut m) => {
                     let Some(j) = (0..self.pcs.len()).find(|j| self.pcs[*j].me.device == to) else { continue };
+                    self.cut_new(j, &mut m);
                     if self.linked(i, j) {
                         let takes = (warble_crypto::pack(&m).len() * 1000).checked_div(self.rate).unwrap_or(0);
                         let at = self.now + 20 + takes as i64;
@@ -167,13 +173,14 @@ impl World {
                         }
                         self.sent += 1;
                         if let Msg::Changes(c) = &m {
-                            self.changes += c.len();
+                            self.changes += c.list.len();
                         }
                         // Everything crosses the wire as bytes, as it would for real.
                         let b = warble_crypto::pack(&m);
                         let load = self.loads.entry((i, self.now / 1000)).or_default();
                         *load = [load[0] + 1, load[1] + b.len()];
                         let mut m = warble_crypto::unpack(&b).unwrap();
+                        self.cut_new(j, &mut m);
                         if let (Msg::Welcome { line, .. }, Some((_, how))) =
                             (&mut m, self.welcomes.filter(|w| w.0 == j))
                         {
@@ -216,6 +223,16 @@ impl World {
                     }
                 }
             }
+        }
+    }
+
+    fn cut_new(&self, to: usize, m: &mut Msg) {
+        if self.cuts == Some(to)
+            && let Msg::Changes(c) = m
+            && let Some(i) = c.list.iter().position(|c| matches!(c.change.act, Act::Later { kind: NEW, .. }))
+        {
+            c.list.truncate(i);
+            c.cut = true;
         }
     }
 
@@ -421,6 +438,7 @@ fn a_room_that_moved_on_stands_still() {
     let mut w = World::room(&["Ana", "Ben"]);
     w.say(0, "before");
     w.run(3000);
+    w.act(0, Act::Formats(vec![1, u16::MAX]));
     w.act(0, Act::Format(u16::MAX));
     w.run(3000);
     let epoch = w.with(1, |r, _| r.epoch());
@@ -435,6 +453,39 @@ fn a_room_that_moved_on_stands_still() {
     w.act(1, Act::Leave);
     w.run(3000);
     assert_eq!(w.role(0, 1), None);
+}
+
+/// A later version should never send anything that an earlier one can't read, but one that does has to be noticed.
+#[test]
+fn changes_that_can_not_be_read_ask_for_an_update() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan"]);
+    w.cuts = Some(1);
+    let needs = |w: &mut World| w.with(1, |r, _| r.needs_update());
+    // Only one person sends such a thing, and that could be anything.
+    w.groups(&[&[0, 1, 2], &[1, 3]]);
+    w.act(3, Act::Later { kind: NEW, what: vec![] });
+    w.run(5000);
+    assert!(!needs(&mut w), "one person is enough to stop everyone");
+    // Nobody else is here who could tell.
+    w.groups(&[&[1, 3]]);
+    w.run(5000);
+    assert!(needs(&mut w));
+    w.groups(&[&[0, 1, 2]]);
+    w.run(5000);
+    assert!(!needs(&mut w));
+    // By now, everyone else has it.
+    w.groups(&[&[0, 2, 3]]);
+    w.run(5000);
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(5000);
+    assert!(needs(&mut w));
+    // After the update, it goes on.
+    w.groups(&[&[0, 2, 3]]);
+    w.cuts = None;
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(10_000);
+    assert!(!needs(&mut w));
+    w.agree(&[0, 1, 2, 3]);
 }
 
 #[test]
@@ -813,7 +864,7 @@ fn nobody_who_is_out_opens_later_changes() {
     after.dedup();
     let fay = make(&w, 4, after, joins(&w, 6, id, &key));
     let d = w.pcs[5].me.device;
-    w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![fay.clone()]))).unwrap();
+    w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![fay.clone()].into()))).unwrap();
     assert!(w.pcs[1].room.as_ref().unwrap().members().has(&fay.id()));
     w.run(4000);
     assert!(!knows(&w, 5), "Dave is none of her business");
@@ -2547,7 +2598,7 @@ fn nobody_who_was_removed_stops_a_room() {
     // Also while they are still in the room, only a few stay of those that start from the same point.
     for part in junk(&w, 150).chunks(50) {
         let part = part.to_vec();
-        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(part))).unwrap();
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(part.into()))).unwrap();
     }
     w.run(5000);
     assert_eq!(size(&w, 0), size(&w, 1));
@@ -2557,7 +2608,7 @@ fn nobody_who_was_removed_stops_a_room() {
     assert!(w.role(0, 2).is_none());
     let before = size(&w, 0);
     for one in junk(&w, 100) {
-        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(vec![one]))).unwrap();
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(vec![one].into()))).unwrap();
     }
     w.run(3000);
     assert!(size(&w, 0) - before < 70, "{} more", size(&w, 0) - before);
@@ -2600,7 +2651,7 @@ fn nobody_keeps_the_others_busy_with_changes() {
     let start = work(&w);
     let mut most = 0;
     for (i, one) in junk.into_iter().enumerate() {
-        w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one]))).unwrap();
+        w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one].into()))).unwrap();
         if i == 30 {
             // Someone who isn't on the list can't have much kept for them meanwhile, and only what a newcomer sends.
             let out = Pc::new("Out").me;
@@ -2664,7 +2715,7 @@ fn false_signatures_count_as_work() {
     let work = |w: &World| w.pcs[1].room.as_ref().unwrap().members().work();
     let before = work(&w);
     for _ in 0..40 {
-        w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one.clone(); 400]))).unwrap();
+        w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one.clone(); 400].into()))).unwrap();
         w.run(50);
     }
     // Each is as much as 25 that are gone through, and there were 16,000.
@@ -2739,7 +2790,7 @@ fn a_thief_who_goes_round_wins_nobody() {
         let theirs = w.pcs[1].room.as_ref().unwrap().members().missing(&heads);
         let d = w.pcs[1].me.device;
         for a in 2 + informed..2 + informed + away {
-            let theirs = Msg::Changes(theirs.clone());
+            let theirs = Msg::Changes(theirs.clone().into());
             w.with(a, |r, cx| {
                 r.link_up(cx, d);
                 r.receive(cx, d, theirs)
@@ -2941,7 +2992,7 @@ fn nobody_takes_the_device_of_another() {
                 act: Act::Device(Box::new(card)),
             };
             let (c, d) = (SignedChange::new(&m.me.key, c), m.me.device);
-            let _ = w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![c])));
+            let _ = w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![c].into())));
         }
         w.run(5000);
         for i in [0, 1] {
@@ -3284,12 +3335,12 @@ fn nobody_can_hide_what_someone_says_next() {
         };
         SignedChange::new(&w.pcs[1].me.key, c)
     };
-    // Only a change that lets someone in says that at all.
+    // It says nothing in a change that lets nobody in.
     let (other, join) = (change(5000, Act::Formats(vec![1])), change(5000, Act::Join(Box::new(j.clone()))));
     let endless = change(u64::MAX, Act::Join(Box::new(j)));
     for (to, from) in [(0, mallory), (1, alice)] {
-        for (c, counts) in [(&other, false), (&endless, false), (&join, true)] {
-            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()]))).unwrap();
+        for (c, counts) in [(&other, true), (&endless, false), (&join, true)] {
+            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()].into()))).unwrap();
             assert_eq!(w.pcs[to].room.as_ref().unwrap().members().has(&c.id()), counts);
         }
     }
@@ -3350,7 +3401,7 @@ fn small_changes_dont_get_anyone_more_keys() {
         let what = room::Package { room: w.pcs[0].room.as_ref().unwrap().id, device: d, time: w.now, package };
         let package = Signed::new(&me.key, Use::Package, what);
         for i in [0, 1] {
-            w.with(i, |r, cx| r.receive(cx, d, Msg::Changes(new.clone()))).unwrap();
+            w.with(i, |r, cx| r.receive(cx, d, Msg::Changes(new.clone().into()))).unwrap();
             w.with(i, |r, cx| r.receive(cx, d, Msg::Package(Box::new(package.clone())))).unwrap();
         }
         w.run(5000);
@@ -3456,7 +3507,7 @@ fn a_date_far_ahead_keeps_nothing_from_a_newcomer() {
         };
         let c = SignedChange::new(&w.pcs[1].me.key, c);
         for (to, from) in [(0, mallory), (1, alice)] {
-            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()]))).unwrap();
+            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()].into()))).unwrap();
         }
         w.learn(3, 0);
         (0..3).for_each(|i| w.connect(3, i));
@@ -3872,7 +3923,7 @@ fn nothing_is_handed_on_in_circles() {
     w.run(10_000);
     let to: Vec<Hash> = w.pcs.iter().map(|p| p.me.device).collect();
     let one = Msg::Pass { to: to.clone(), msg: Box::new(Msg::Echo(false)) };
-    let two = Msg::Pass { to: to.clone(), msg: Box::new(Msg::Pass { to, msg: Box::new(Msg::Changes(vec![])) }) };
+    let two = Msg::Pass { to: to.clone(), msg: Box::new(Msg::Pass { to, msg: Box::new(Msg::Changes(vec![].into())) }) };
     let from = w.pcs[1].me.device;
     for m in [one, two] {
         let sent = w.sent;

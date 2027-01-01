@@ -28,7 +28,7 @@ use warble_crypto::{Hash, media, pack, random, seal, unpack, unpack_open};
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
 use crate::members::{
-    Act, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since, side_by_side,
+    Act, Changes, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since, side_by_side,
 };
 use crate::store::{CHECKED, Chain, Epoch, LOOK_AGAIN, Op, OpKind, Store, StoreError};
 use crate::tree::{self, Loads, Node, Pool, Tree};
@@ -154,7 +154,7 @@ pub struct Hello {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Msg {
     Hello(Hello),
-    Changes(Vec<SignedChange>),
+    Changes(Changes),
     Commits(Vec<Commit>),
     Notes(Vec<Signed<Note>>),
     Package(Box<Signed<Package>>),
@@ -343,6 +343,8 @@ struct Peer {
     compared: i64,
     /// They have others, but none that this device wants: a hash of theirs, and one of those that are here.
     fine: Option<(Hash, Hash)>,
+    /// They sent changes that this version can't read.
+    newer: bool,
     /// The next one has to say everything, and that nothing they sent before is known here.
     anew: bool,
     /// They didn't have this room yet, so nothing that they were told about it got there.
@@ -859,6 +861,8 @@ pub struct Room {
     worked: (u32, i64),
     /// So many of the stored changes come from another version.
     unread: usize,
+    /// Others have changes that this version can't read.
+    behind: bool,
     /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
     /// message could be missing for good, or the others could think that this device has it.
     rests: bool,
@@ -1217,6 +1221,7 @@ impl Room {
             look_at_resets: 0,
             worked: (0, 0),
             unread: 0,
+            behind: false,
             rests: false,
             out: vec![],
         }
@@ -1231,6 +1236,32 @@ impl Room {
     /// nothing is sent then either.
     pub fn has_moved(&self) -> bool {
         self.unread > 0 || self.list().has_moved()
+    }
+
+    /// Whether this version has to be updated to go on here. Besides a room that has [moved](Self::has_moved), that is when
+    /// others send changes that it can't read. Anyone can send such a thing, so one person isn't enough for that as long as
+    /// this device agrees with someone else, and it only asks for an update. Everything that still works goes on.
+    pub fn needs_update(&self) -> bool {
+        self.has_moved() || self.behind
+    }
+
+    fn look_behind(&mut self) {
+        if !self.behind && !self.peers.values().any(|p| p.newer) {
+            return;
+        }
+        let (mut newer, mut same) = (HashSet::new(), HashSet::new());
+        for (d, p) in &self.peers {
+            let (Some(who), Some(h)) = (self.list().owner_of(d), &p.hello) else { continue };
+            if h.heads.iter().all(|x| self.members.has(x)) {
+                same.insert(*who);
+            } else if p.newer {
+                newer.insert(*who);
+            }
+        }
+        let behind = newer.len() > 1 || !newer.is_empty() && same.is_empty();
+        if std::mem::replace(&mut self.behind, behind) != behind {
+            self.event(Event::List);
+        }
     }
 
     /// Where this copy stands, in one line, for tests and logs. It names nobody.
@@ -2154,6 +2185,7 @@ impl Room {
         self.last_link = cx.tick;
         let p = Peer {
             former: false,
+            newer: false,
             hello: None,
             clock: None,
             lacking: None,
@@ -2226,6 +2258,7 @@ impl Room {
             // Whoever was asked for the keys may not answer any more.
             self.asks_in_vain(device);
             self.hello_due.get_or_insert(cx.tick + 1000);
+            self.look_behind();
         }
     }
 
@@ -2355,11 +2388,11 @@ impl Room {
                 size += s;
                 size <= AHEAD_OF_ALL
             }) {
-                self.out.push(Out::Ahead(to, Msg::Changes(self.members.in_order(&on_its_way))));
+                self.out.push(Out::Ahead(to, Msg::Changes(self.members.in_order(&on_its_way).into())));
             }
         }
         if !list.is_empty() {
-            self.send(to, Msg::Changes(list));
+            self.send(to, Msg::Changes(list.into()));
             self.ask_echo(cx.tick, to);
         }
     }
@@ -2697,7 +2730,15 @@ impl Room {
 
     fn on_msg(&mut self, cx: Cx, from: Hash, m: Msg) -> Result<()> {
         if let Msg::Hello(h) = m {
-            return self.on_hello(cx, from, h);
+            self.on_hello(cx, from, h)?;
+            self.look_behind();
+            return Ok(());
+        }
+        if matches!(&m, Msg::Changes(c) if c.cut)
+            && let Some(p) = self.peers.get_mut(&from)
+        {
+            p.newer = true;
+            self.look_behind();
         }
         // A newcomer says so before the change that let them in is here.
         if let Msg::Tree(Tree::Can) = m {
@@ -2717,12 +2758,12 @@ impl Room {
     }
 
     fn go_through(&mut self, cx: Cx, from: Hash, m: Msg) -> Result<()> {
-        if let Msg::Changes(mut c) = m {
+        if let Msg::Changes(Changes { list: mut c, .. }) = m {
             // Nobody else sends that many at once. Any of them may be in vain, and that only shows afterwards.
             let more = c.split_off(c.len().min(TOGETHER));
             self.bring(cx, c, Some(from))?;
             if !more.is_empty() {
-                self.keep_waiting(cx, from, Msg::Changes(more));
+                self.keep_waiting(cx, from, Msg::Changes(more.into()));
             }
             return Ok(());
         }
@@ -3026,8 +3067,8 @@ impl Room {
         let theirs = self.waiting.iter().filter(|(d, _)| *d == from);
         let full = match &m {
             Msg::Changes(c) => {
-                let many = |m: &Msg| if let Msg::Changes(c) = m { c.len() } else { 0 };
-                theirs.map(|(_, m)| many(m)).sum::<usize>() + c.len() > WAITING
+                let many = |m: &Msg| if let Msg::Changes(c) = m { c.list.len() } else { 0 };
+                theirs.map(|(_, m)| many(m)).sum::<usize>() + c.list.len() > WAITING
             }
             Msg::Package(_) => false,
             // Nothing else of someone who isn't on the list counts.
@@ -3048,13 +3089,13 @@ impl Room {
         let (mut all, mut from, mut others) = (vec![], HashMap::new(), vec![]);
         for (d, m) in std::mem::take(&mut self.waiting) {
             match m {
-                Msg::Changes(mut c) if self.list().device(&d).is_some() => {
+                Msg::Changes(Changes { list: mut c, .. }) if self.list().device(&d).is_some() => {
                     let taken = from.entry(d).or_insert(0);
                     let later = c.split_off(c.len().min(IN_TURN - *taken));
                     *taken += c.len();
                     all.extend(c);
                     if !later.is_empty() {
-                        self.waiting.push((d, Msg::Changes(later)));
+                        self.waiting.push((d, Msg::Changes(later.into())));
                     }
                 }
                 m => others.push((d, m)),
@@ -3181,7 +3222,7 @@ impl Room {
                     p.changes.entry(c.id()).or_default().went(p.echoes.0 + 1, cx.tick);
                 }
             }
-            self.spread(cx.tick, &Msg::Changes(new), &all);
+            self.spread(cx.tick, &Msg::Changes(new.into()), &all);
         }
         self.hello_soon(cx);
         if now.fingerprint() != was.fingerprint() {

@@ -15,7 +15,7 @@ use warble_crypto::hybrid::Signature;
 use warble_crypto::mls::State;
 use warble_crypto::{Hash, pack, unpack};
 
-use crate::log::{Item, Link, Moment, What, read_body};
+use crate::log::{Item, KINDS, Link, Moment, What, read_body};
 use crate::members::{Last, SignedChange};
 use crate::pieces;
 use crate::plain::plain;
@@ -107,6 +107,8 @@ pub enum OpKind {
     Other = 6,
     /// Only some devices can open it.
     Sealed = 7,
+    /// This version can't read it. It is from a newer one.
+    Newer = 8,
 }
 
 impl OpKind {
@@ -207,6 +209,8 @@ pub struct Op {
     pub hash: Hash,
     pub link: Link,
     pub what: Option<What>,
+    /// It says something that this version can't read.
+    pub newer: bool,
     pub shows: i64,
     pub seen: bool,
     pub reached: bool,
@@ -363,6 +367,8 @@ impl Store {
             readers: Arc::default(),
         };
         s.make_plain()?;
+        // On a full disk, that has time until the next start.
+        let _ = s.read_newer();
         Ok(s)
     }
 
@@ -412,6 +418,27 @@ impl Store {
         all.commit()?;
         self.unset("plain words")?;
         self.set("plainer words", &true)
+    }
+
+    /// What came before an update and could only be kept unread may be something that this version knows.
+    fn read_newer(&self) -> Result<()> {
+        if self.get("kinds")? == Some(KINDS) {
+            return Ok(());
+        }
+        let all = self.db.unchecked_transaction()?;
+        {
+            let mut q = all.prepare("SELECT n, body FROM op WHERE kind IN (6, 8) AND body IS NOT NULL")?;
+            let mut to = all.prepare("UPDATE op SET kind = ?, target = ?, words = ? WHERE n = ?")?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let what = read_body(r.get_ref(1)?.as_blob().unwrap_or_default());
+                let kind = what.as_ref().map_or(OpKind::Newer, OpKind::of);
+                let target = what.as_ref().and_then(target).map(|t| t.0.to_vec());
+                to.execute(params![kind as i64, target, what.as_ref().and_then(words), r.get::<_, i64>(0)?])?;
+            }
+        }
+        all.commit()?;
+        self.set("kinds", &KINDS)
     }
 
     /// The same database once more, as it is at this moment, whatever is written to it from now on. Another thread can
@@ -941,8 +968,8 @@ impl Store {
         let (l, h) = (&item.link, item.link.hash());
         let what = item.body.as_ref().and_then(|b| read_body(b));
         let kind = what.as_ref().map_or(OpKind::Empty, OpKind::of);
-        // A body that can't be read is from a newer version. It is kept as it is.
-        let kind = if what.is_none() && item.body.is_some() { OpKind::Other } else { kind };
+        // It is kept as it is.
+        let kind = if what.is_none() && item.body.is_some() { OpKind::Newer } else { kind };
         let mut q = self.db.prepare_cached(
             "INSERT INTO op (room, hash, device, place, ms, tick, link, body, kind, target, shows, seen, reached, words)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -974,7 +1001,9 @@ impl Store {
 
     fn read_op(&self, raw: (Hash, Vec<u8>, Option<Vec<u8>>, i64, bool, bool)) -> Result<Op> {
         let (hash, link, body, shows, seen, reached) = raw;
-        Ok(Op { hash, link: unpack(&link)?, what: body.and_then(|b| read_body(&b)), shows, seen, reached })
+        let here = body.is_some();
+        let what = body.and_then(|b| read_body(&b));
+        Ok(Op { hash, link: unpack(&link)?, newer: here && what.is_none(), what, shows, seen, reached })
     }
 
     fn ops(&self, rest: &str, p: impl rusqlite::Params) -> Result<Vec<Op>> {
@@ -1005,7 +1034,7 @@ impl Store {
     /// Messages, calls and what is only for some, before a moment, newest first.
     pub fn before(&self, room: i64, at: (Moment, Hash), now: i64, most: usize) -> Result<Vec<Op>> {
         self.ops(
-            "WHERE room = ? AND kind IN (1, 4, 7) AND shows <= ? AND (ms, tick, hash) < (?, ?, ?)
+            "WHERE room = ? AND kind IN (1, 4, 7, 8) AND shows <= ? AND (ms, tick, hash) < (?, ?, ?)
              ORDER BY ms DESC, tick DESC, hash DESC LIMIT ?",
             params![room, now, at.0.ms, at.0.tick, &at.1.0[..], most],
         )
@@ -1014,7 +1043,7 @@ impl Store {
     /// The same from a moment on, oldest first.
     pub fn after(&self, room: i64, at: (Moment, Hash), now: i64, most: usize) -> Result<Vec<Op>> {
         self.ops(
-            "WHERE room = ? AND kind IN (1, 4, 7) AND shows <= ? AND (ms, tick, hash) >= (?, ?, ?)
+            "WHERE room = ? AND kind IN (1, 4, 7, 8) AND shows <= ? AND (ms, tick, hash) >= (?, ?, ?)
              ORDER BY ms, tick, hash LIMIT ?",
             params![room, now, at.0.ms, at.0.tick, &at.1.0[..], most],
         )
@@ -1428,7 +1457,7 @@ impl Store {
     pub fn ends_after(&self, room: i64, ms: i64, most: usize) -> Result<Vec<Last>> {
         // With each kind named, this only looks at what is that new.
         let mut q = self.db.prepare_cached(
-            "SELECT device, max(place), hash FROM op WHERE room = ? AND kind IN (0, 1, 2, 3, 4, 5, 6, 7) AND ms >= ?
+            "SELECT device, max(place), hash FROM op WHERE room = ? AND kind IN (0, 1, 2, 3, 4, 5, 6, 7, 8) AND ms >= ?
              GROUP BY device LIMIT ?",
         )?;
         let rows = q.query_map(params![room, ms, most], |r| {
@@ -1709,6 +1738,34 @@ mod tests {
         }
         assert!(healed > fine, "{healed} of {}", now.len() / PAGE - 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An older version can't say what these are. It keeps them, and after an update they are there.
+    #[test]
+    fn what_came_before_an_update_shows_after_it() {
+        let path = std::env::temp_dir().join(format!("warble-kinds-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        let (said, of) = (item(0, 5, &What::text("Hello")), Hash([3; 48]));
+        let edit = item(1, 6, &What::Edit { of, text: "b".into() });
+        s.save_op(1, &said, 0, false, true).unwrap();
+        s.save_op(1, &edit, 0, false, true).unwrap();
+        s.db.execute("UPDATE op SET kind = 6, target = NULL, words = NULL", []).unwrap();
+        s.set("kinds", &(KINDS - 1)).unwrap();
+        let mut odd = item(2, 7, &What::text(""));
+        odd.body = Some(Arc::new([vec![0; 16], vec![99, 1]].concat()));
+        s.save_op(1, &odd, 0, false, true).unwrap();
+        let end = (Moment { ms: 9, tick: 0 }, Hash::ZERO);
+        let newer = |s: &Store| s.before(1, end, 9, 9).unwrap().iter().map(|o| o.newer).collect::<Vec<_>>();
+        assert_eq!(newer(&s), [true], "there is something that can't be shown");
+        drop(s);
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        assert_eq!(newer(&s), [true, false]);
+        assert_eq!(s.unseen(1, 9).unwrap().len(), 1);
+        assert_eq!(s.search("hello", None, 9, 9).unwrap().len(), 1);
+        assert_eq!(s.of_kind(1, OpKind::About).unwrap().len(), 1);
+        drop(s);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

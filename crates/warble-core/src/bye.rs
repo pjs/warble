@@ -125,7 +125,7 @@ impl Node {
         let mut m = Members::default();
         m.add_all(self.store.get::<Vec<SignedChange>>(&list(room))?.unwrap_or_default());
         for part in m.pieces(&h.heads, 50) {
-            self.send(d, &Wire::Room { room: *room, msg: Msg::Changes(part) });
+            self.send(d, &Wire::Room { room: *room, msg: Msg::Changes(part.into()) });
         }
         Ok(true)
     }

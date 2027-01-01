@@ -293,8 +293,9 @@ fn a_second_device() {
     assert!(opens(&common::key(&laptop.dir)).is_ok());
     let (name, dir) = laptop.off();
     let store = Store::open(&dir.join("warble.db"), &common::key(&dir)).unwrap();
-    // The first one says how the search works, and is written whenever a database is opened.
-    assert_eq!(store.names().unwrap(), ["plainer words", "port"]);
+    // The first two say which kinds of messages are known and how the search works, and are written whenever a
+    // database is opened.
+    assert_eq!(store.names().unwrap(), ["kinds", "plainer words", "port"]);
     assert!(store.drafts().unwrap().is_empty() && store.rooms().unwrap().is_empty());
     drop(store);
     let mut laptop = Pc::at(&name, dir);

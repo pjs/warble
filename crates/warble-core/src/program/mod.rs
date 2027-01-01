@@ -120,7 +120,7 @@ fn file(f: &FileRef) -> m::File {
         FileKind::Picture { .. } => "picture",
         FileKind::Clip { .. } => "video",
         FileKind::Sound { .. } => "sound",
-        FileKind::Other => "other",
+        FileKind::Other | FileKind::Later { .. } => "other",
     };
     m::File { id: HEXLOWER.encode(&f.id), name: plain_name(&f.name), size: f.size as i64, kind: kind.into() }
 }
