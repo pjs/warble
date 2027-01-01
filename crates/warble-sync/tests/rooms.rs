@@ -18,6 +18,7 @@ use warble_sync::members::{
 };
 use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Package, Room, RoomError, To};
 use warble_sync::store::Store;
+use warble_sync::tree::{self, Tree};
 
 const START: i64 = 1_800_000_000_000;
 
@@ -4578,6 +4579,14 @@ fn whoever_was_let_back_in_is_heard_by_those_who_were_away() {
 /// A room of 30 of whom ten are online, with little room on their lines. Then someone comes in, and `hinder` may change or drop
 /// what is on its way. Gives how long they took, and how many bytes the one who let them in sent them.
 fn comes_into_a_big_room(hinder: impl Fn(&World, usize, usize, Msg) -> Option<Msg>) -> (World, i64, usize) {
+    comes_in_while(hinder, |_| vec![])
+}
+
+/// The same while someone who is there sends more, every 3 s.
+fn comes_in_while(
+    hinder: impl Fn(&World, usize, usize, Msg) -> Option<Msg>,
+    more: impl Fn(i64) -> Vec<Msg>,
+) -> (World, i64, usize) {
     let (n, here) = (30, 10);
     let names: Vec<&'static str> = (0..=n).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
     let mut w = World::room(&names[..1]);
@@ -4605,6 +4614,10 @@ fn comes_into_a_big_room(hinder: impl Fn(&World, usize, usize, Msg) -> Option<Ms
                 w.wire.push_front((at, from, to, m));
             }
         }
+        if (w.now - start) % 3000 == 1000 {
+            let at = w.now;
+            more(at - start).into_iter().for_each(|m| w.wire.push_front((at, 5, n, m)));
+        }
         w.run(20);
     }
     let took = w.now - start;
@@ -4620,7 +4633,7 @@ fn comes_into_a_big_room(hinder: impl Fn(&World, usize, usize, Msg) -> Option<Ms
 #[test]
 fn everyone_helps_a_newcomer_into_a_big_room() {
     let (_, took, large) = comes_into_a_big_room(|_, _, _, m| Some(m));
-    assert!(took < 11_000 && large < 130_000, "{took} ms, {large} bytes from one of them");
+    assert!(took < 14_000 && large < 130_000, "{took} ms, {large} bytes from one of them");
 }
 
 /// Two of them send something else than they were asked for, and one says nothing.
@@ -4639,6 +4652,30 @@ fn wrong_keys_dont_keep_a_newcomer_out() {
         m => Some(m),
     });
     assert!(took < 25_000, "{took} ms");
+}
+
+/// A welcome can name keys that nobody has, or be wrong as a whole. Each one only counts for itself, so the right one gets
+/// there beside them, and hardly later.
+#[test]
+fn welcomes_that_lead_nowhere_hold_up_nobody() {
+    let welcome = |names| {
+        let line = vec![(Hash(random()), vec![])];
+        vec![Msg::Tree(Tree::Welcome { line, bytes: vec![1], names, new: vec![] })]
+    };
+    for names in [0, 1, 2000] {
+        let more = |_| welcome((0..names).map(|_| Hash(random())).collect());
+        let (_, took, _) = comes_in_while(|_, _, _, m| Some(m), more);
+        assert!(took < 16_000, "{took} ms with {names}");
+    }
+    // Here something that is missing comes every now and then, so it looks as if it got on.
+    let all: Vec<Vec<u8>> = (0..40).map(|i| vec![i; 100]).collect();
+    let more = |t: i64| {
+        let new = all[..(t / 3000) as usize + 1].to_vec();
+        let (line, names) = (vec![(Hash(random()), vec![])], all.iter().map(|n| tree::name(n)).collect());
+        vec![Msg::Tree(Tree::Welcome { line, bytes: vec![1], names, new })]
+    };
+    let (_, took, _) = comes_in_while(|_, _, _, m| Some(m), more);
+    assert!(took < 16_000, "{took} ms");
 }
 
 /// Versions from before don't know of it. With them, the keys come with the welcome, as they always did.

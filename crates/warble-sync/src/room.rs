@@ -29,7 +29,7 @@ use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
 use crate::members::{Act, Did, FORMATS, HEADS, Kind, Last, List, Members, PAST, Reach, Role, SignedChange, Since};
 use crate::store::{Chain, Epoch, Op, OpKind, Store, StoreError};
-use crate::tree::{self, Loading, Node, Pool, Tree};
+use crate::tree::{self, Loads, Node, Pool, Tree};
 
 /// This device.
 pub struct Me {
@@ -763,8 +763,8 @@ pub struct Room {
     /// How much was handed on for each device lately, and when that was.
     passed_on: HashMap<Hash, (i64, usize)>,
     early_welcome: Option<(Line, Vec<u8>, Option<Vec<Node>>)>,
-    /// A welcome whose tree is on its way.
-    loading: Option<Loading>,
+    /// The welcomes whose trees are on their way.
+    loads: Loads,
     /// What newcomers may ask for.
     pool: Pool,
     /// Requests from someone who isn't on the list here yet, with who sent them and when they came. In a big room, the news
@@ -1034,7 +1034,7 @@ impl Room {
             passed_on: HashMap::new(),
             early_welcome: None,
             early_packages: vec![],
-            loading: None,
+            loads: Loads::default(),
             pool: Pool::default(),
             due: None,
             passed: None,
@@ -2008,9 +2008,7 @@ impl Room {
     }
 
     pub fn link_down(&mut self, cx: Cx, device: &Hash) {
-        if let Some(l) = &mut self.loading {
-            l.gone(device);
-        }
+        self.loads.gone(device);
         if let Some(p) = self.peers.remove(device) {
             // They may not have handed this on any more. Whoever has it already notices.
             for (_, to, m) in p.hands {
@@ -3995,7 +3993,7 @@ impl Room {
         let far = |n: usize| n * self.commit_size() > self.handed();
         let in_vain = big && self.wishes.last().is_some_and(|w| far(after(&w.of)));
         self.wishes.retain(|w| cx.tick - w.asked < WISH_LASTS);
-        if self.loading.is_some() {
+        if self.loads.is_near(cx.tick) {
             return Ok(());
         }
         if let Some(w) = self.wishes.last() {
@@ -4097,25 +4095,22 @@ impl Room {
                     return Ok(());
                 }
                 // Whoever was here before has most of it.
-                let mut here: HashMap<Hash, Node> = HashMap::new();
                 let old = self.group.as_ref().and_then(|g| g.tree().ok()).unwrap_or_default();
-                here.extend(old.into_iter().chain(new).map(|n| (tree::name(&n), n.into())));
-                here.extend(self.loading.iter().flat_map(Loading::here));
-                self.loading = Loading::new(from, line, bytes, names, here, cx.tick);
+                // Each device has two places, and the ones of those who left can still be there.
+                let most = (16 * self.list().devices().count()).max(tree::PLACES);
+                self.loads.add(from, (line, bytes, names), old.into_iter().chain(new), most, cx.tick);
                 self.load(cx)?;
             }
-            Tree::Ask(names) => {
+            Tree::Ask { number, names } => {
                 if self.epoch().is_some_and(|e| self.pool.epoch != e) {
                     self.keep_tree(cx)?;
                 }
-                let answer = self.pool.give(&names);
-                self.send(from, Msg::Tree(answer));
+                let nodes = self.pool.give(from, &names, cx.tick);
+                self.send(from, Msg::Tree(Tree::Nodes { number, nodes }));
             }
-            Tree::Nodes(nodes) => {
-                if let Some(l) = &mut self.loading {
-                    l.take(from, nodes, cx.tick);
-                    self.load(cx)?;
-                }
+            Tree::Nodes { number, nodes } => {
+                self.loads.take(from, number, nodes, cx.tick);
+                self.load(cx)?;
             }
         }
         Ok(())
@@ -4123,27 +4118,21 @@ impl Room {
 
     /// Goes on with a welcome whose tree is on its way.
     fn load(&mut self, cx: Cx) -> Result<()> {
-        let Some(l) = &mut self.loading else { return Ok(()) };
-        if let Some(tree) = l.whole() {
-            if let Some(l) = self.loading.take() {
-                self.on_welcome(cx, l.line, l.bytes, Some(tree))?;
+        while let Some((from, line, bytes, tree)) = self.loads.whole() {
+            let epoch = line.first().map(|(e, _)| *e);
+            self.on_welcome(cx, line, bytes, Some(tree))?;
+            if epoch.is_some() && self.epoch() == epoch && self.is_in() {
+                self.loads.clear();
+            } else if self.early_welcome.is_none() {
+                self.loads.fail(from);
             }
-            return Ok(());
-        }
-        if l.is_over(cx.tick) {
-            self.loading = None;
-            return Ok(());
         }
         let has = |d: &Hash, p: &Peer| p.trees.0 && self.members.list().device(d).is_some();
         let can = self.peers.iter().filter(|(d, p)| has(d, p)).map(|(d, p)| (*d, p.lag(cx.tick)));
         let mut can: Vec<(Hash, i64)> = can.collect();
-        // Whoever made the change is busy sending it to the others.
-        if can.len() > 2 && !l.is_slow(cx.tick) {
-            can.retain(|(d, _)| *d != l.from);
-        }
         can.sort_unstable_by_key(|(d, lag)| (*lag, *d));
-        for (d, names) in l.ask(&can, cx.tick) {
-            self.send(d, Msg::Tree(Tree::Ask(names)));
+        for (d, number, names) in self.loads.ask(&can, cx.tick) {
+            self.send(d, Msg::Tree(Tree::Ask { number, names }));
         }
         Ok(())
     }
