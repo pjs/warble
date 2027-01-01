@@ -165,6 +165,8 @@ pub struct Live {
     last: Option<Cmd>,
     used: Vec<api::FileUse>,
     share: Option<warble_screen::Share>,
+    /// Keeps secrets out of every stream, also of one that is only about to begin.
+    curtain: warble_screen::Curtain,
     showing: Option<api::Showing>,
     /// Which stream `share` is.
     shared: u64,
@@ -291,6 +293,7 @@ impl App {
             last: None,
             used: vec![],
             share: None,
+            curtain: Default::default(),
             showing: None,
             shared: 0,
             coming: None,
@@ -721,8 +724,8 @@ impl Program for App {
                 self.maximized = s.maximized;
                 self.fit(s.size);
                 // Before it is drawn, so that nobody sees it even for a moment.
-                if let Some(s) = self.live.as_ref().and_then(|l| l.share.as_ref()) {
-                    s.hold(self.shows_secret());
+                if let Some(l) = &self.live {
+                    l.curtain.hold(self.shows_secret());
                 }
                 // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read. In
                 // full screen there is only black behind it.
