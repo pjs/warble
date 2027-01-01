@@ -24,7 +24,7 @@ pub struct Settings {
     pub speakers: String,
     pub clean: Cleanup,
     pub volume: f32,
-    /// Whether the app makes sounds of its own.
+    /// Whether the app makes sounds of its own. Calls and messages are heard anyway.
     pub sounds: bool,
     /// How much of their loudness other apps lose while someone talks, from 0 to 1.
     pub duck: Option<f32>,
@@ -262,6 +262,13 @@ impl Voice {
     }
 }
 
+impl Settings {
+    /// Calls and messages are heard even without the app's other sounds: whether those ring is decided elsewhere.
+    fn plays(&self, s: Sound) -> bool {
+        self.sounds || matches!(s, Sound::Ring | Sound::Calling | Sound::Message)
+    }
+}
+
 struct Keeper {
     s: Arc<Shared>,
     set: Settings,
@@ -485,7 +492,7 @@ impl Keeper {
             }
             Msg::Test => self.retry = None,
             Msg::Play(s) => {
-                if self.set.sounds {
+                if self.set.plays(s) {
                     self.s.mixer.play(s.pcm(), 1.0);
                     if s.again().is_some() {
                         self.rings.retain(|(r, _)| *r != s);
@@ -1058,6 +1065,18 @@ mod tests {
         assert_eq!(u.note(true, "", &both[..1], "Headset"), back("Headset"));
         let mut u = Used::default();
         assert_eq!((u.note(true, "", &[], ""), u.note(true, "", &[], "")), (None, gone("", "")));
+    }
+
+    #[test]
+    fn calls_and_messages_sound_without_the_other_sounds() {
+        let quiet = Settings { sounds: false, ..Settings::default() };
+        for s in [Sound::Ring, Sound::Calling, Sound::Message] {
+            assert!(quiet.plays(s), "{s:?}");
+        }
+        for s in [Sound::Join, Sound::Leave, Sound::Mute, Sound::Deafen, Sound::Muted] {
+            assert!(!quiet.plays(s), "{s:?}");
+            assert!(Settings::default().plays(s), "{s:?}");
+        }
     }
 
     #[test]
