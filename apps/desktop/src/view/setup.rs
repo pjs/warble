@@ -137,7 +137,7 @@ pub fn setup(a: &App) -> El<App> {
                     (a.again, a.quit) = (true, true);
                 })),
         ),
-        Step::Start => div("setup").kid(
+        Step::Start => div("setup").attr("data-first", "").kid(
             welcome()
                 .kid(title(t!("Talk with your friends")))
                 .kid(
