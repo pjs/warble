@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use unicode_segmentation::UnicodeSegmentation;
 use warble_crypto::file::{PIECE, Pieces, SEALED_PIECE, new_key, open, seal, sealed_size};
 use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::Request;
@@ -323,7 +324,9 @@ pub fn open_file_to(dir: &Path, f: &FileRef, to: &Path) -> Res<PathBuf> {
 /// A name that is safe on any system. Whoever sent a file picked its name, so it may try to be a path, or to look like
 /// another kind of file.
 pub fn plain_name(name: &str) -> String {
-    const NEVER: [&str; 6] = ["con", "prn", "aux", "nul", "com", "lpt"];
+    const NEVER: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
+    /// Linux takes 255 bytes, which is only 85 characters in Chinese. What is added later, such as " (2)", has to fit, too.
+    const MOST: usize = 235;
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let last: String = crate::people::clean(last, 1000)
         .chars()
@@ -332,10 +335,19 @@ pub fn plain_name(name: &str) -> String {
     let last = last.trim_end_matches(['.', ' ']);
     let (stem, end) = last.rsplit_once('.').map_or((last, String::new()), |(s, e)| (s, format!(".{e}")));
     let (stem, end) = if end.chars().count() > 20 { (last, String::new()) } else { (stem, end) };
-    let first = last.split('.').next().unwrap_or_default().to_lowercase();
+    let first = last.split('.').next().unwrap_or_default().trim_end().to_lowercase();
+    // Windows takes the small digits for the usual ones here.
+    let port = first.strip_prefix("com").or(first.strip_prefix("lpt"));
     let device = NEVER.contains(&&*first)
-        || first.len() == 4 && first.ends_with(|c: char| c.is_ascii_digit()) && NEVER.contains(&&first[..3]);
-    let stem: String = stem.chars().take(120).collect();
+        || port.is_some_and(|n| n.chars().count() == 1 && n.ends_with(|c| matches!(c, '0'..='9' | '¹' | '²' | '³')));
+    let mut room = MOST - end.len();
+    let fits = stem.graphemes(true).take(120).take_while(|g| {
+        let fits = g.len() <= room;
+        room = room.saturating_sub(g.len());
+        fits
+    });
+    let stem: String = fits.collect();
+    let stem = if end.is_empty() { stem.trim_end_matches(['.', ' ']) } else { &*stem };
     match (stem.is_empty() && end.is_empty(), device) {
         (true, _) => "file".into(),
         (_, true) => format!("_{stem}{end}"),
@@ -1171,13 +1183,28 @@ mod tests {
             ("a:b?.txt", "a_b_.txt"),
             ("nul.txt", "_nul.txt"),
             ("COM1", "_COM1"),
+            ("COM¹.txt", "_COM¹.txt"),
+            ("lpt³", "_lpt³"),
+            ("con .txt", "_con .txt"),
+            ("CONIN$", "_CONIN$"),
+            ("com.txt", "com.txt"),
+            ("com12.txt", "com12.txt"),
             ("company.txt", "company.txt"),
             ("photo\u{202e}gpj.exe", "photogpj.exe"),
             ("end. . ", "end"),
         ] {
             assert_eq!(plain_name(from), to);
         }
-        assert_eq!(plain_name(&format!("{}.png", "é".repeat(500))).chars().count(), 124);
+        assert_eq!(plain_name(&format!("{}.png", "é".repeat(500))).chars().count(), 119);
+        assert_eq!(plain_name(&format!("{}.png", "e".repeat(500))).len(), 124);
+        // None of it is cut in half, and there is room for a number.
+        for part in ["漢", "👩‍👩‍👧"] {
+            let name = plain_name(&format!("{}.png", part.repeat(120)));
+            assert!(name.len() <= 239 && name.len() > 200, "{}", name.len());
+            assert!(name.strip_suffix(".png").unwrap().replace(part, "").is_empty(), "{name}");
+        }
+        // A cut may leave a space at the end, which Windows doesn't keep.
+        assert_eq!(plain_name(&format!("{} {}", "e".repeat(119), "e".repeat(50))), "e".repeat(119));
     }
 
     #[test]
@@ -1190,6 +1217,10 @@ mod tests {
         let to = dir.join("a.txt");
         assert_eq!(open_file_to(&dir, &f, &to).unwrap(), to);
         assert_eq!(open_file_to(&dir, &f, &to).unwrap(), dir.join("a (2).txt"));
+        let long = dir.join(plain_name(&format!("{}.txt", "漢".repeat(200))));
+        for _ in 0..2 {
+            open_file_to(&dir, &f, &long).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
