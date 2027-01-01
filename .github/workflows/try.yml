@@ -335,6 +335,7 @@ jobs:
       - working-directory: warble
         run: |
           cp -R ../own/.github/try .github/
+          [ $QUICK = true ] || git apply .github/try/fix.patch
           [ $QUICK = true ] || .github/setup.sh
       # What it sets is there from the next step on.
       - working-directory: warble
@@ -360,6 +361,10 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/welcome.ps1
           python .github/try/use.py target/release/warble.exe ../found powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/windows.ps1
+      - if: always()
+        working-directory: warble
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/screens.ps1 "$(cygpath -w "$PWD/target/release/warble.exe")" "$(cygpath -w "$PWD/../found")"
       - if: always()
         working-directory: warble
         run: |

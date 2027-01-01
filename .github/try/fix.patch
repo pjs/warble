@@ -1,0 +1,109 @@
+From 25b19eccddc5cfc189b92f589f37ffdcd210bd67 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 18:21:35 +0000
+Subject: [PATCH] Open the first window whole on small screens, and say once
+ that a device is missing
+
+Windows puts a new window where the last one was, a bit further down and to the
+right. One that just fits a small screen then reaches out of it, with the message
+box or the close button. Now it opens in the middle.
+
+Whoever left voice without speakers and joined again had the same note twice.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013eXYszNnu4ooEi826TLxEd
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ apps/desktop/src/acts/rooms.rs |  2 ++
+ apps/desktop/src/demo/tests.rs | 11 +++++++++++
+ crates/warble-ui/src/window.rs | 25 +++++++++++++++++++++++++
+ 3 files changed, 38 insertions(+)
+
+diff --git a/apps/desktop/src/acts/rooms.rs b/apps/desktop/src/acts/rooms.rs
+index 6daca7f..a4bb69f 100644
+--- a/apps/desktop/src/acts/rooms.rs
++++ b/apps/desktop/src/acts/rooms.rs
+@@ -669,6 +669,8 @@ impl App {
+     }
+ 
+     fn silence(&mut self, (title, more): (String, String)) {
++        // Whoever joins again hears of it again, but it is there only once.
++        self.toasts.retain(|t| t.icon != Some("headphone-off") || t.text != title);
+         let t = self.toast(title);
+         t.more = more;
+         t.icon = Some("headphone-off");
+diff --git a/apps/desktop/src/demo/tests.rs b/apps/desktop/src/demo/tests.rs
+index d954dba..ec30e01 100644
+--- a/apps/desktop/src/demo/tests.rs
++++ b/apps/desktop/src/demo/tests.rs
+@@ -2977,6 +2977,17 @@ fn toasts_about_a_room_use_its_names() {
+     assert!(s.stage.find("Caz from work wasn’t let in").is_some());
+ }
+ 
++/// Whoever leaves voice without speakers and joins again reads that they have none, but only once.
++#[test]
++fn a_missing_device_is_said_once() {
++    let mut s = screen("main", SIZE, false).unwrap();
++    for mic in [false, true, false] {
++        s.app.no_device(mic);
++    }
++    let all: Vec<_> = s.app.toasts.iter().map(|t| &*t.text).collect();
++    assert_eq!(all, ["No microphone", "No speakers"]);
++}
++
+ /// The card of someone in a room calls them by one name only.
+ #[test]
+ fn a_card_in_a_room_uses_its_names() {
+diff --git a/crates/warble-ui/src/window.rs b/crates/warble-ui/src/window.rs
+index bc06b2b..f2787f2 100644
+--- a/crates/warble-ui/src/window.rs
++++ b/crates/warble-ui/src/window.rs
+@@ -470,6 +470,11 @@ fn in_line(n: usize, (w, h): (f32, f32), screen: (f32, f32)) -> (f32, f32) {
+     (screen.0 - SIDE - (n / rows + 1) as f32 * w - step, TOP + (n % rows) as f32 * h + step)
+ }
+ 
++/// Where a window of this size is in the middle of a screen, above the taskbar.
++fn middle((w, h): (f32, f32), screen: &Rect) -> (f32, f32) {
++    (screen.x + ((screen.w - w) / 2.0).max(0.0), screen.y + ((screen.h - BAR - h) / 2.0).max(0.0))
++}
++
+ /// How much of the screen two boxes share.
+ fn shared(a: &Rect, b: &Rect) -> f32 {
+     let both = a.cross(b);
+@@ -1591,6 +1596,15 @@ impl<P: Program> Runner<P> {
+             a = a.with_fullscreen(Some(Fullscreen::Borderless(None)));
+         }
+         match spec.place {
++            // Windows puts each new window a bit further down and to the right, also where it then reaches out of the screen.
++            Place::Any if cfg!(windows) => {
++                if let Some(m) = events.primary_monitor() {
++                    let (k, p, s) = (m.scale_factor() as f32, m.position(), m.size());
++                    let screen = Rect::new(p.x as f32 / k, p.y as f32 / k, s.width as f32 / k, s.height as f32 / k);
++                    let (x, y) = middle(size, &screen);
++                    a = a.with_position(LogicalPosition::new(x, y));
++                }
++            }
+             Place::Any => {}
+             Place::At(x, y) => {
+                 let (x, y) = if spec.floats { self.beside_others(x, y, size, events) } else { (x, y) };
+@@ -3475,6 +3489,17 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_first_window_is_all_on_the_screen() {
++        for (x, y, w, h) in [(0.0, 0.0, 1024.0, 768.0), (0.0, 0.0, 1366.0, 768.0), (-1280.0, 200.0, 1280.0, 720.0)] {
++            let size = (1200.0_f32.min(w), 800.0_f32.min(h - BAR));
++            let at = middle(size, &Rect::new(x, y, w, h));
++            assert!(at.0 >= x && at.0 + size.0 <= x + w, "{at:?} on {w} x {h}");
++            assert!(at.1 >= y && at.1 + size.1 <= y + h - BAR, "{at:?} on {w} x {h}");
++        }
++        assert_eq!(middle((1200.0, 800.0), &Rect::new(0.0, 0.0, 1920.0, 1080.0)), (360.0, 116.0));
++    }
++
+     #[test]
+     fn a_window_goes_beside_the_one_that_is_there() {
+         let screen = Rect::new(0.0, 0.0, 1920.0, 1040.0);
+-- 
+2.43.0
+
