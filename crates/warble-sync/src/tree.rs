@@ -188,7 +188,7 @@ impl Loading {
     }
 }
 
-type Line = Vec<(Hash, Vec<Hash>)>;
+pub type Line = Vec<(Hash, Vec<Hash>)>;
 
 /// The welcomes whose trees are on their way, one from each device. Any of them may be wrong, and that is only known once
 /// all of it is here. So none keeps another from getting on.
@@ -255,8 +255,11 @@ impl Loads {
         }
     }
 
-    pub fn clear(&mut self) {
-        *self = Self { number: self.number, ..Self::default() };
+    /// This device is in the group now, so only some welcomes can still be of use.
+    pub fn keep(&mut self, of_use: impl Fn(&Line) -> bool) {
+        self.all.retain(|l| of_use(&l.line));
+        self.failed.clear();
+        self.tidy();
     }
 
     /// Whether one is getting on well enough that there is no need to ask for another.
@@ -397,5 +400,27 @@ impl Loads {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Someone asked twice, and two changes let them in, one after the other. The first welcome is complete, and they wait
+    /// for the second.
+    #[test]
+    fn a_later_welcome_stays() {
+        let (a, b, c) = (Hash([1; 48]), Hash([2; 48]), Hash([3; 48]));
+        let mut l = Loads::default();
+        let node = || vec![7; 100];
+        l.add(a, (vec![(c, vec![]), (b, vec![])], vec![2], vec![name(&[8])]), [].into_iter(), PLACES, 0);
+        l.add(c, (vec![(b, vec![])], vec![1], vec![name(&node())]), [node()].into_iter(), PLACES, 0);
+        assert_eq!(l.whole().unwrap().2, [1]);
+        l.keep(|line| line.iter().skip(1).any(|(e, _)| *e == b));
+        assert!(l.whole().is_none());
+        let ask = l.ask(&[(a, 0)], 0);
+        l.take(a, ask[0].1, vec![vec![8]], 10);
+        assert_eq!(l.whole().unwrap().2, [2]);
     }
 }

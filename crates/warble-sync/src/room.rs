@@ -499,6 +499,8 @@ const REST: i64 = 40;
 const ARRIVES: i64 = 4000;
 /// Links may take longer than that. As long as more and more come up, it waits for them, but not longer than this.
 const ARRIVE_ALL: i64 = 12_000;
+/// In a big room, the links come one after the other, and this is how much longer that can take for each device.
+const ARRIVE_EACH: i64 = 250;
 /// As long as someone asks for the keys this soon after someone else, a big room waits for the next one, but not longer than
 /// the other in all.
 const ASKING: i64 = 1000;
@@ -1697,6 +1699,13 @@ impl Room {
             (Msg::Commits(c), Some(h)) => c.last().map(|c| c.to).filter(|to| h.line.contains(to) && self.crowded(cx)),
             _ => None,
         };
+        // Whoever was one or two behind a moment ago is probably just taking in the changes before this one.
+        let stood = |e: &Hash| self.stood.iter().position(|(s, _)| s == e);
+        let last = epoch.as_ref().and_then(stood).filter(|_| matches!(m, Msg::Commits(_)));
+        let follows = |h: &Hello, p: &Peer| {
+            let at = h.line.first().and_then(stood).filter(|i| last.is_some_and(|l| *i < l));
+            at.is_some_and(|i| now - self.stood[i + 1].1 < 2000 + 3 * p.lag(now))
+        };
         let list = self.list();
         let mut to: Vec<Hash> = self
             .peers
@@ -1706,7 +1715,7 @@ impl Room {
                 **d != by
                     && Some(**d) != from
                     && list.device(d).is_some()
-                    && (p.hello.as_ref().is_some_and(|h| h.line.first() == epoch.as_ref()) || comes(d))
+                    && (p.hello.as_ref().is_some_and(|h| h.line.first() == epoch.as_ref() || follows(h, p)) || comes(d))
                     && !from.is_some_and(|f| reached(&f) || reached(&by))
             })
             .map(|(d, _)| *d)
@@ -1811,7 +1820,12 @@ impl Room {
 
     /// Hands something on for whoever sent it, and takes it in.
     fn pass(&mut self, cx: Cx, from: Hash, mut to: Vec<Hash>, m: Msg) -> Result<()> {
-        if !matches!(m, Msg::Live { .. } | Msg::Commits(_) | Msg::Notes(_) | Msg::Changes(_) | Msg::Welcome { .. }) {
+        let may = match &m {
+            Msg::Live { .. } | Msg::Commits(_) | Msg::Notes(_) | Msg::Changes(_) | Msg::Welcome { .. } => true,
+            Msg::Tree(t) => matches!(t, Tree::Welcome { .. }),
+            _ => false,
+        };
+        if !may {
             return Ok(());
         }
         to.sort_unstable();
@@ -2169,7 +2183,7 @@ impl Room {
         let heads = self.members.heads();
         // A newcomer has more urgent things to send, and hears too late who else is telling the others about them.
         if !self.is_in() && !asks && self.crowded(cx) && self.arrives(cx) {
-            let then = self.settles();
+            let then = self.has_met();
             if let Some(p) = self.peers.get_mut(&to) {
                 p.retry = Some(then);
             }
@@ -2254,8 +2268,14 @@ impl Room {
     }
 
     /// When this device has met most of those who are online, if it goes on as it did.
+    fn has_met(&self) -> i64 {
+        let all = ARRIVE_ALL + ARRIVE_EACH * self.list().devices().count() as i64;
+        (self.online + ARRIVES).max((self.last_link + ARRIVES / 2).min(self.online + all))
+    }
+
+    /// The same, but those who want to be let in don't wait for all of them.
     fn settles(&self) -> i64 {
-        (self.online + ARRIVES).max((self.last_link + ARRIVES / 2).min(self.online + ARRIVE_ALL))
+        self.has_met().min(self.online + ARRIVE_ALL)
     }
 
     /// Whether others let someone in without this device, so that it probably isn't in the newest epoch.
@@ -2266,7 +2286,7 @@ impl Room {
 
     /// Whether this device has just come online, so that many of the others may still follow.
     fn arrives(&self, cx: Cx) -> bool {
-        cx.tick < self.settles()
+        cx.tick < self.has_met()
     }
 
     /// How long things take with the slowest of the devices in this room that are linked.
@@ -3173,7 +3193,9 @@ impl Room {
             // This device is behind. If no commits come, it asks to be welcomed. After a night in a big room they would be
             // too much for anyone to hand over, so it doesn't wait for them.
             let far = hello.line.iter().position(|e| *e == mine).unwrap_or(0);
-            if self.crowded(cx) && (self.without >= FEW || far * self.commit_size() > self.worth(cx)) {
+            // Whoever was let in themselves has nothing from before that, but someone who came here step by step has.
+            let most = if far <= FEW { 4 * FEW } else { FEW };
+            if self.crowded(cx) && (self.without >= most || far * self.commit_size() > self.worth(cx)) {
                 return self.ask_welcome(cx, peer);
             }
             let few = !self.crowded(cx);
@@ -3650,10 +3672,9 @@ impl Room {
         if let Some(bytes) = made.welcome.as_ref().filter(|_| apart) {
             // This is small, and the change of the keys isn't.
             let (names, new) = self.keep_tree(cx)?;
-            for d in &add {
-                let (line, bytes, names, new) = (line.clone(), bytes.clone(), names.clone(), new.clone());
-                self.send(*d, Msg::Tree(Tree::Welcome { line, bytes, names, new }));
-            }
+            // If many are let in at once, all their keys are new, and then it isn't small any more.
+            let welcome = Tree::Welcome { line: line.clone(), bytes: bytes.clone(), names, new };
+            self.spread(cx.tick, &Msg::Tree(welcome), &add);
         }
         self.flood(cx, &Msg::Commits(vec![c]), None, cx.me.device);
         self.entered(cx, to);
@@ -4122,7 +4143,8 @@ impl Room {
             let epoch = line.first().map(|(e, _)| *e);
             self.on_welcome(cx, line, bytes, Some(tree))?;
             if epoch.is_some() && self.epoch() == epoch && self.is_in() {
-                self.loads.clear();
+                // Another change may have let this device in once more since then, and only that welcome leads there.
+                self.loads.keep(|line| line.iter().skip(1).any(|(e, _)| Some(*e) == epoch));
             } else if self.early_welcome.is_none() {
                 self.loads.fail(from);
             }

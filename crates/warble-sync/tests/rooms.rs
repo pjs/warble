@@ -4367,6 +4367,29 @@ fn whoever_comes_back_first_doesnt_split_the_room() {
     w.agree(&[0, 1, 2, 3]);
 }
 
+/// Each of them joined while only the owner was online, so most of them lack a lot. Then all of them start at once.
+#[test]
+fn a_room_that_never_met_comes_online_at_once() {
+    let n = 24;
+    let names: Vec<&'static str> = (0..n).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    let invite = w.invite(0, false);
+    for i in 1..n {
+        w.join_with(i, 0, &invite);
+        w.run(1000);
+        w.cut(i, 0);
+    }
+    w.run(20_000);
+    (w.slow, w.rate) = (1, 2_500_000);
+    for i in 0..n {
+        (0..i).for_each(|j| w.connect(i, j));
+        w.run(100);
+    }
+    w.run(25_000);
+    w.agree(&(0..n).collect::<Vec<_>>());
+}
+
 /// The keys of the owner's half change so often that no epoch lasts long there. It still counts as the owner's.
 #[test]
 fn a_busy_half_still_has_its_owner() {
