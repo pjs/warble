@@ -156,7 +156,7 @@ jobs:
         with:
           persist-credentials: false
       # A nightly is signed and packed as a release is, so this needs no build of its own.
-      - run: gh release download v0.1.0-dev.3 --repo "$GITHUB_REPOSITORY" --pattern '*.dmg' --dir download
+      - run: gh release download v0.1.0-dev.4 --repo "$GITHUB_REPOSITORY" --pattern '*.dmg' --dir download
         env:
           GH_TOKEN: ${{ github.token }}
       - run: |
