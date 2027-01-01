@@ -339,7 +339,8 @@ pub fn link(old: &mut Pc, name: &str) -> Pc {
     let its = format!("{name}'s PC");
     old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(n)) if *n == its).then_some(()));
     let id = old.id();
-    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == 2));
+    let all = |p: &Pc| p.me.as_ref().map_or(0, |m| m.devices.iter().filter(|d| !d.name.is_empty()).count());
+    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id) && all(p) > 1);
     // Only a person's own devices know what each of them is called.
     for p in [&mut new, old] {
         p.until("each has its name", |p| {

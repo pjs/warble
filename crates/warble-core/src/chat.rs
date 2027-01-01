@@ -4,7 +4,7 @@
 //! Writing messages, taking them in, and putting a chat together from what the database holds.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use warble_crypto::file::new_key;
 use warble_crypto::{Hash, pack, seal, unpack_open};
@@ -24,6 +24,10 @@ use crate::{Res, account, files};
 const SOON: i64 = 2000;
 /// Someone hears of a message that has to wait if it isn't for longer than this, and of so many at most.
 const SLOWED: (i64, usize) = (600_000, 500);
+/// What came while this device was off is told after this long, because the other devices of this person may have read it.
+/// What is newer than `JUST_NOW`, in milliseconds, is told at once.
+const CATCH_UP: Duration = Duration::from_secs(4);
+const JUST_NOW: i64 = 2000;
 /// How long a message waits for this device to be let into its room.
 const LET_IN: Duration = Duration::from_secs(30);
 
@@ -374,8 +378,9 @@ impl Node {
                     .get(room)
                     .and_then(|p| Some((&p.room, &p.room.list().members.get(&self.me.id)?.joined)));
                 // What another device of yours has read before this one was linked isn't new here either.
-                let read =
-                    || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
+                // An older version only notes the date, and what is dated before that may still have come after it.
+                let linked = op.link.said() < self.me.card.what.made;
+                let read = self.keeps.mark(room).is_some_and(|m| m.has(&op.link) && (linked || m.ends.is_some()));
                 let before = joined.is_some_and(|(r, j)| r.is_before(&self.store, j, &op.link));
                 let had = joined.is_some_and(|(r, j)| r.had(&self.store, j, &op.link));
                 // Of what was said before a direct message was here, only the message request has been read, which let it begin.
@@ -384,11 +389,11 @@ impl Node {
                 } else {
                     before && (had || !new)
                 };
-                if old || op.link.said() < self.me.card.what.made && read() {
+                if old || read {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                     // Only this device knows what the request said.
                     if old && self.places[room].is_direct() {
-                        self.read_until(room, op.link.at)?;
+                        self.read_one(room, &op.link)?;
                     }
                 } else if op.shows <= self.now {
                     self.on_shown(room, who, op, what, false)?;
@@ -467,8 +472,12 @@ impl Node {
             ("", _, Some(f)) => plain_name(&f.name),
             _ => text.clone(),
         };
-        if at_you || !late {
-            self.tell_of(room, who, &op.hash, &what, at_you);
+        if late || !self.may_be_read(op) {
+            if at_you || !late {
+                self.tell_of(room, who, &op.hash, &what, at_you);
+            }
+        } else {
+            self.caught_up.push((Instant::now() + CATCH_UP, *room, *who, op.hash, what, at_you));
         }
         if self.looking == Some(*room) {
             self.store.set_seen(self.places[room].room.n, &[op.hash])?;
@@ -498,6 +507,27 @@ impl Node {
         Ok(())
     }
 
+    /// Whether another device of this person may have read this while this one was off or had no connection. What is only
+    /// just written is told at once.
+    fn may_be_read(&self, op: &Op) -> bool {
+        let age = self.age(op);
+        let off = age > JUST_NOW || age > self.began.elapsed().as_millis().try_into().unwrap_or(i64::MAX);
+        off && self.caught_up.len() < SLOWED.1 && self.own_devices() > 1
+    }
+
+    /// Tells about what came while this device was off, unless another one says by now that it was read there.
+    pub fn tell_caught_up(&mut self) -> Res {
+        let now = Instant::now();
+        let due: Vec<_> = self.caught_up.extract_if(.., |c| c.0 <= now).collect();
+        for (_, room, who, msg, text, at_you) in due {
+            let Some(p) = self.places.get(&room) else { continue };
+            if self.store.op(p.room.n, &msg)?.is_some_and(|o| !o.seen && o.what.is_some()) && !self.is_blocked(&who) {
+                self.tell_of(&room, &who, &msg, &text, at_you);
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this was in the message request that a direct message began with.
     fn was_asked(&self, room: &Hash, text: &str) -> Res<bool> {
         for r in self.directs_beside(room) {
@@ -518,7 +548,7 @@ impl Node {
     }
 
     fn is_quiet(&self, bot: &Hash) -> bool {
-        self.store.get(&format!("quiet {}", bot.hex())).ok().flatten().unwrap_or(false)
+        self.chosen("quiet", bot)
     }
 
     pub fn is_at_me(&self, room: &Hash, text: &str, re: Option<&Hash>, asked: bool) -> Res<bool> {
@@ -579,7 +609,7 @@ impl Node {
         let new = self.store.unseen(n, self.now)?;
         let new: Vec<Op> = new.into_iter().filter(|o| !self.is_hidden(&room, o)).collect();
         if let Some(first) = new.first() {
-            let mark: Option<Moment> = self.keeps.get(&format!("read/{}", room.hex()));
+            let mark = self.keeps.mark(&room).map(|m| m.at);
             let late: Vec<&Op> = new.iter().filter(|o| mark.is_some_and(|m| o.link.at <= m)).collect();
             let mut from: Vec<Hash> = vec![];
             for o in &late {

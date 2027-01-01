@@ -1107,6 +1107,11 @@ impl Room {
         self.newest
     }
 
+    /// How far the chain of each device goes here.
+    pub fn ends(&self) -> impl Iterator<Item = (&Hash, u64)> {
+        self.chains.iter().filter_map(|(d, c)| Some((d, c.end()?)))
+    }
+
     // ---- doing things ----
 
     /// Changes the member list or the settings.

@@ -214,6 +214,10 @@ impl Live {
                 self.system.unsay(&gone);
                 a.on_gone(&gone);
             }
+            Event::ReadElsewhere(l) => {
+                let read: Vec<_> = l.iter().map(Hash::hex).collect();
+                self.system.unsay(&read);
+            }
             Event::Retold { msg, text } => {
                 if a.prefs.show_text {
                     self.system.say_anew(&msg.hex(), crate::format::plain(&text));

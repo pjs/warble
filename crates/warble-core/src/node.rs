@@ -299,6 +299,12 @@ pub struct Node {
     pub sent_chat: Option<Box<crate::api::ChatView>>,
     /// Messages that came faster than anyone types, and when each of them shows.
     pub slowed: Vec<(i64, Hash, Hash)>,
+    /// What came while this device was off: when to tell of it, the room, who wrote it, which message, what it says, and
+    /// whether it is for this person.
+    pub caught_up: Vec<(Instant, Hash, Hash, Hash, String, bool)>,
+    pub began: Instant,
+    /// What the others were told last that this person says about themselves.
+    pub status_told: String,
     pub end: Option<End>,
     /// The rooms that still have to begin again, because there was no space on the disk for it.
     pub again: HashSet<Hash>,
@@ -554,6 +560,9 @@ impl Node {
             apart: (false, BTreeSet::new()),
             sent_chat: None,
             slowed: vec![],
+            caught_up: vec![],
+            began: Instant::now(),
+            status_told: String::new(),
             end: None,
             again: HashSet::new(),
             moved_on: false,
@@ -568,6 +577,10 @@ impl Node {
             n.tell(Event::CantOpen(closed));
         }
         n.load_keeps()?;
+        n.status_told = n.status().map(|s| s.0).unwrap_or_default();
+        for who in n.keeps.all("hush/").filter_map(|(w, _)| crate::own::hash(w)) {
+            n.hub.hush(&who, true);
+        }
         n.turn_after_all()?;
         for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
             n.hub.hush(&who, true);
@@ -1338,6 +1351,7 @@ impl Node {
 
     /// Messages from the future show up once their time comes.
     fn check_shows(&mut self) -> Res {
+        self.tell_caught_up()?;
         if self.next_show.is_none_or(|t| t <= self.now) {
             if self.store.next_show(self.shown)?.is_some_and(|t| t <= self.now) {
                 self.dirty.chats.extend(self.places.keys());

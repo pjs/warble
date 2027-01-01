@@ -201,13 +201,10 @@ impl Node {
                 self.dirty.people.insert(who);
             }
             Cmd::Hush { who, yes } => {
-                self.store.set(&format!("hush {}", who.hex()), &yes)?;
-                self.hub.hush(&who, yes || self.is_blocked(&who));
-                self.dirty.people.insert(who);
+                self.choose("hush", &who, yes)?;
             }
             Cmd::QuietBot { who, yes } => {
-                self.store.set(&format!("quiet {}", who.hex()), &yes)?;
-                self.dirty.people.insert(who);
+                self.choose("quiet", &who, yes)?;
             }
             Cmd::HoldMessages(bot) => self.keep("holds", bot.as_ref())?,
 
@@ -330,7 +327,7 @@ impl Node {
     }
 
     pub fn is_hushed(&self, who: &Hash) -> bool {
-        self.store.get(&format!("hush {}", who.hex())).ok().flatten().unwrap_or(false)
+        self.chosen("hush", who)
     }
 
     fn set_icon(&mut self, room: &Hash, p: Pick) -> Res {

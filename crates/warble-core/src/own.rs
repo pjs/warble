@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::{Key, Seed, Use};
-use warble_crypto::{Hash, pack, unpack_open};
+use warble_crypto::{Hash, pack, unpack_open, unpack_start};
 use warble_net::Former;
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
-use warble_sync::log::{Moment, Named, Profile, What};
+use warble_sync::log::{Link, Moment, Named, Profile, What};
 use warble_sync::members::{Act, Icon, Kind};
 use warble_sync::room::Room;
 use warble_sync::store::{OpKind, StoreError};
@@ -62,7 +62,23 @@ impl Keeps {
             .filter_map(|(k, v)| Some((k, v.as_deref()?)))
     }
 
+    /// What this person has read in a room, on any device.
+    pub fn mark(&self, room: &Hash) -> Option<ReadMark> {
+        ReadMark::read(self.0.get(&read_name(room))?.1.as_ref()?)
+    }
+
     fn put(&mut self, name: &str, at: Moment, value: Option<Vec<u8>>) -> bool {
+        // What was read on one device and what was read on another both count, whichever was noted later.
+        if name.starts_with("read/")
+            && let Some((t, Some(old))) = self.0.get(name)
+            && let Some(old_mark) = ReadMark::read(old)
+            && let Some(mark) = value.as_ref().and_then(|v| ReadMark::read(v))
+        {
+            let both = old_mark.with(&mark).pack();
+            let (at, new) = (at.max(*t), both != *old);
+            self.0.insert(name.to_owned(), (at, Some(both)));
+            return new;
+        }
         if self.0.get(name).is_some_and(|(t, _)| *t >= at) {
             return false;
         }
@@ -77,6 +93,57 @@ impl Keeps {
 
 /// The note that someone has written their recovery code down.
 pub const CODE_SAVED: &str = "code saved";
+
+/// Under which name what someone says about themselves is kept.
+pub const STATUS: &str = "status";
+
+pub fn read_name(room: &Hash) -> String {
+    format!("read/{}", room.hex())
+}
+
+/// How far someone has read in a room.
+///
+/// A date alone doesn't tell: what was written by someone without a connection gets here later than what was read already.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReadMark {
+    pub at: Moment,
+    /// How many places of each device's chain were there. Versions from before this don't say.
+    pub ends: Option<BTreeMap<[u8; 8], u64>>,
+}
+
+impl ReadMark {
+    /// So much of a device's name is enough to tell it from the others in a room.
+    pub fn short(device: &Hash) -> [u8; 8] {
+        device.0[..8].try_into().expect("a hash is longer")
+    }
+
+    /// Older versions read the moment, and leave alone what comes after it.
+    pub fn pack(&self) -> Vec<u8> {
+        let mut out = pack(&self.at);
+        out.extend(self.ends.as_ref().map(pack).unwrap_or_default());
+        out
+    }
+
+    pub fn read(b: &[u8]) -> Option<Self> {
+        let (at, rest) = unpack_start(b).ok()?;
+        Some(Self { at, ends: unpack_open(rest).ok() })
+    }
+
+    /// Whether this was read.
+    pub fn has(&self, l: &Link) -> bool {
+        let there = |e: &BTreeMap<_, u64>| e.get(&Self::short(&l.by)).is_some_and(|n| l.place < *n);
+        l.at <= self.at && self.ends.as_ref().is_none_or(there)
+    }
+
+    pub fn with(mut self, other: &Self) -> Self {
+        self.at = self.at.max(other.at);
+        for (d, n) in other.ends.iter().flatten() {
+            let old = self.ends.get_or_insert_default().entry(*d).or_default();
+            *old = (*old).max(*n);
+        }
+        self
+    }
+}
 
 /// Where one's own devices note what they are called and what they run on. Nobody else hears of it.
 fn machine_name(d: &Hash) -> String {
@@ -114,7 +181,10 @@ impl Node {
 
     /// Notes something for all devices of this person.
     pub fn keep<T: Serialize>(&mut self, name: &str, value: Option<&T>) -> Res {
-        let value = value.map(pack);
+        self.keep_packed(name, value.map(pack))
+    }
+
+    pub fn keep_packed(&mut self, name: &str, value: Option<Vec<u8>>) -> Res {
         if self.keeps.0.get(name).is_some_and(|(_, v)| *v == value) || (value.is_none() && !self.keeps.has(name)) {
             return Ok(());
         }
@@ -129,7 +199,10 @@ impl Node {
     /// Tells this person's other devices what this one is called.
     pub fn note_machine(&mut self) {
         let ready = |p: &crate::node::Place| p.room.is_in() && p.rests.is_none_or(|t| t <= std::time::Instant::now());
-        if self.places.get(&self.account.own).is_some_and(ready) && self.account.bot.is_none() {
+        if !self.places.get(&self.account.own).is_some_and(ready) {
+            return;
+        }
+        if self.account.bot.is_none() {
             let m = (self.machine.name.clone(), self.machine.system.clone());
             if let Err(e) = self.keep(&machine_name(&self.me.device), Some(&m)) {
                 tracing::debug!("the other devices don't hear what this one is called: {e}");
@@ -144,6 +217,7 @@ impl Node {
 
     /// Another device of this person noted something.
     pub fn take_keep(&mut self, name: &str, at: Moment, value: Option<Vec<u8>>) -> Res {
+        self.read_elsewhere(name, value.as_deref())?;
         if self.keeps.put(name, at, value) {
             self.dirty.record = true;
             self.after_keep(name)?;
@@ -151,9 +225,25 @@ impl Node {
         Ok(())
     }
 
+    /// Another device of this person has read this much, if that is what the note is about.
+    fn read_elsewhere(&mut self, name: &str, value: Option<&[u8]>) -> Res {
+        let Some(room) = name.strip_prefix("read/").and_then(hash) else { return Ok(()) };
+        let Some(mark) = value.and_then(ReadMark::read) else { return Ok(()) };
+        let Some(n) = self.places.get(&room).map(|p| p.room.n) else { return Ok(()) };
+        let all: Vec<Hash> =
+            self.store.all_unseen(n)?.into_iter().filter(|o| mark.has(&o.link)).map(|o| o.hash).collect();
+        if !all.is_empty() {
+            self.store.set_seen(n, &all)?;
+            self.dirty.chats.insert(room);
+            self.tell(Event::ReadElsewhere(all));
+        }
+        Ok(())
+    }
+
     /// Takes in what a friend's copy says.
     pub fn take_copied(&mut self, list: Vec<(String, Moment, Option<Vec<u8>>)>) -> Res {
         for (name, at, value) in list {
+            self.read_elsewhere(&name, value.as_deref())?;
             if self.keeps.put(&name, at, value.clone()) {
                 self.store.set(&format!("copied {name}"), &(at, value))?;
                 self.after_keep(&name)?;
@@ -162,7 +252,7 @@ impl Node {
         Ok(())
     }
 
-    fn after_keep(&mut self, name: &str) -> Res {
+    pub fn after_keep(&mut self, name: &str) -> Res {
         let (kind, rest) = name.split_once('/').unwrap_or((name, ""));
         match kind {
             CODE_SAVED | "device" => self.dirty.me = true,
@@ -171,14 +261,7 @@ impl Node {
                 self.dirty.everyone = true;
                 self.spread_profile(None)?;
             }
-            "read" => {
-                if let (Some(room), Some(at)) = (hash(rest), self.keeps.get::<Moment>(name))
-                    && let Some(p) = self.places.get(&room)
-                    && self.store.set_seen_until(p.room.n, at)? > 0
-                {
-                    self.dirty.chats.insert(room);
-                }
-            }
+            STATUS => self.show_status(),
             "declined" => hash(rest).map_or(Ok(()), |room| self.turn_down(&room))?,
             "block" => {
                 self.dirty.peers = true;
@@ -189,6 +272,13 @@ impl Node {
                     self.hub.hush(&who, self.is_blocked(&who) || self.is_hushed(&who));
                 }
             }
+            "hush" => {
+                if let Some(who) = hash(rest) {
+                    self.hub.hush(&who, self.is_blocked(&who) || self.is_hushed(&who));
+                    self.dirty.people.insert(who);
+                }
+            }
+            "quiet" => self.dirty.people.extend(hash(rest)),
             "verified" | "name" => self.dirty.everyone = true,
             "tell" => self.dirty.rooms.extend(hash(rest)),
             "link" => self.dirty.doors = true,
@@ -543,5 +633,57 @@ impl Node {
             p.room.begin_again(cx)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(by: u8, place: u64, ms: i64, tick: u32) -> Link {
+        let at = Moment { ms, tick };
+        let [room, prev, epoch, body] = [Hash::ZERO; 4];
+        Link { room, by: Hash([by; 48]), place, prev, epoch, at, ahead: 0, body }
+    }
+
+    fn mark(ms: i64, ends: &[(u8, u64)]) -> ReadMark {
+        let ends = ends.iter().map(|(d, n)| ([*d; 8], *n)).collect();
+        ReadMark { at: Moment { ms, tick: 1 }, ends: Some(ends) }
+    }
+
+    #[test]
+    fn a_read_mark_knows_what_came_later() {
+        let m = mark(10, &[(1, 3)]);
+        assert!(m.has(&link(1, 2, 10, 1)));
+        assert!(!m.has(&link(1, 2, 10, 2)), "it is newer");
+        assert!(!m.has(&link(1, 3, 9, 0)), "it has an earlier date, but it wasn't there yet");
+        assert!(!m.has(&link(2, 0, 9, 0)), "nothing of this device was there");
+    }
+
+    #[test]
+    fn versions_read_the_marks_of_each_other() {
+        let m = mark(10, &[(1, 3), (2, 7)]);
+        assert_eq!(ReadMark::read(&m.pack()), Some(m.clone()));
+        assert_eq!(unpack_open::<Moment>(&m.pack()).unwrap(), m.at);
+        let old = ReadMark::read(&pack(&m.at)).unwrap();
+        assert_eq!(old, ReadMark { at: m.at, ends: None });
+        assert!(old.has(&link(9, 99, 10, 1)) && !old.has(&link(9, 99, 10, 2)));
+    }
+
+    /// Two devices that were apart have each read something else. Whichever says so last, both count.
+    #[test]
+    fn read_marks_add_up() {
+        let (a, b) = (mark(10, &[(1, 3), (2, 1)]), mark(20, &[(1, 2), (3, 4)]));
+        let both = mark(20, &[(1, 3), (2, 1), (3, 4)]);
+        let room = Hash([5; 48]);
+        for (first, last) in [(&a, &b), (&b, &a)] {
+            for times in [[1, 2], [2, 1]] {
+                let mut k = Keeps::default();
+                for (m, ms) in [first, last].into_iter().zip(times) {
+                    k.put(&read_name(&room), Moment { ms, tick: 0 }, Some(m.pack()));
+                }
+                assert_eq!(k.mark(&room), Some(both.clone()));
+            }
+        }
     }
 }

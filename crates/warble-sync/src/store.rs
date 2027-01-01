@@ -852,12 +852,18 @@ impl Store {
         Ok(())
     }
 
-    /// Marks everything up to a moment as seen.
-    pub fn set_seen_until(&self, room: i64, at: Moment) -> Result<usize> {
+    /// The messages nobody has seen here, also those that don't show yet.
+    pub fn all_unseen(&self, room: i64) -> Result<Vec<Op>> {
+        self.ops("WHERE room = ? AND kind = 1 AND seen = 0", params![room])
+    }
+
+    /// For each device whose messages have to wait until they show, the place of the first one.
+    pub fn first_waiting(&self, room: i64, now: i64) -> Result<HashMap<Hash, u64>> {
         let mut q = self.db.prepare_cached(
-            "UPDATE op SET seen = 1 WHERE room = ?1 AND kind = 1 AND seen = 0 AND ms <= ?2 AND (ms < ?2 OR tick <= ?3)",
+            "SELECT device, min(place) FROM op WHERE room = ? AND kind = 1 AND seen = 0 AND shows > ? GROUP BY device",
         )?;
-        Ok(q.execute(params![room, at.ms, at.tick])?)
+        let rows = q.query_map(params![room, now], |r| Ok((hash(r, 0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The first place in a chain that nobody else has yet.
@@ -1134,22 +1140,6 @@ mod tests {
         assert_eq!(s.unseen(r, 5).unwrap().len(), 2);
         s.drop_room(r).unwrap();
         assert!(s.rooms().unwrap().is_empty());
-    }
-
-    #[test]
-    fn what_was_read_ends_within_a_millisecond() {
-        let s = Store::in_memory().unwrap();
-        let r = s.add_room(&Hash([1; 48])).unwrap();
-        for tick in 0..3 {
-            let mut i = item(tick.into(), 10, &What::text("one"));
-            i.link.at.tick = tick;
-            assert!(s.save_op(r, &i, 0, false, false).unwrap());
-        }
-        let left = |ms: i64, tick: u32| {
-            s.set_seen_until(r, Moment { ms, tick }).unwrap();
-            s.unseen(r, 10).unwrap().len()
-        };
-        assert_eq!([left(9, 9), left(10, 0), left(10, 1), left(11, 0)], [3, 2, 1, 0]);
     }
 
     #[test]
