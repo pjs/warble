@@ -27,15 +27,14 @@ cp -R "$app" /Applications/
 new="/Applications/$(basename "$app")"
 xattr -r -w com.apple.quarantine "$mark" "$new"
 spctl --assess -vv "$new"
-open "$new"
-echo "open ended with $?"
+open "$new" & # It only ends once someone has answered.
 sleep 12
 screencapture -x "$out/2-app.png"
 pgrep -fl "$(basename "$new")/Contents/MacOS"
 echo "== the way that the download page describes"
 hands() { python3 - "$3" "$1" "$2" <<'END'
 import json, subprocess, sys
-print(subprocess.run([sys.argv[1]], input=json.dumps({"do": sys.argv[2], **json.loads(sys.argv[3])}), capture_output=True, text=True).stdout.strip())
+print(subprocess.run([sys.argv[1]], input=json.dumps({"do": sys.argv[2], **json.loads(sys.argv[3])}), capture_output=True, text=True, timeout=40).stdout.strip())
 END
 }
 press() {
@@ -60,12 +59,11 @@ screencapture -x "$out/2-password.png"
 pkill -x "System Settings"
 echo "== allowed by hand, so without the mark"
 xattr -dr com.apple.quarantine "$new"
-open "$new"
-echo "open ended with $?"
+open "$new" & # It only ends once someone has answered.
 sleep 12
 screencapture -x "$out/3-allowed.png"
 pgrep -fl "$(basename "$new")/Contents/MacOS"
 pkill -f "$(basename "$new")/Contents/MacOS"
-"$new/Contents/MacOS/Warble" --version
+perl -e 'alarm 20; exec @ARGV' "$new/Contents/MacOS/Warble" --version
 echo "the program itself ended with $?"
 exit 0
