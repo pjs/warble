@@ -3718,3 +3718,53 @@ fn a_time_stays_in_one_line() {
         }
     }
 }
+
+/// Files show in the order in which they were added, whichever of them could be opened first.
+#[test]
+fn files_keep_their_order() {
+    use crate::model::Pending;
+    let mut a = screen("main", SIZE, false).unwrap().app;
+    let id = a.cur.clone();
+    let file = |n: &str, opening| Pending { name: n.into(), path: n.into(), opening, ..Pending::default() };
+    let all = ["c.png", "a.zip", "b.mp4", "d.png"];
+    a.chat_mut(&id).files.clear();
+    a.attach(&id, all[..3].iter().map(|n| file(n, true)).collect());
+    a.attach(&id, vec![file(all[3], true)]);
+    for n in ["d.png", "a.zip", "c.png", "b.mp4"] {
+        a.chat_mut(&id).opened(&file(n, false));
+    }
+    let files = &a.chat(&id).unwrap().files;
+    assert!(files.iter().all(|f| !f.opening));
+    assert_eq!(files.iter().map(|f| &*f.name).collect::<Vec<_>>(), all);
+}
+
+/// A hit opens its chat at the message. One that isn't loaded here is asked for first.
+#[test]
+fn search_goes_to_the_message() {
+    use warble_ui::{Key, Mods, Press};
+    let enter = || Press { key: Key::Enter, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("findroom", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let room = s.app.cur.clone();
+    assert!(s.click("[id=first]"));
+    s.key(enter());
+    let hit = s.app.hit.as_ref().expect("nothing is lit up").0.clone();
+    assert!(s.app.chat(&room).unwrap().msg(&hit).unwrap().text.to_lowercase().contains("soup"));
+    assert!(!sent.borrow().iter().any(|c| matches!(c, crate::cmd::Cmd::Around { .. })));
+
+    let mut s = screen("findroom", SIZE, false).unwrap();
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let old = s.app.chat_mut(&room).msgs.iter().position(|m| m.id == hit).unwrap();
+    let old = s.app.chat_mut(&room).msgs.remove(old);
+    s.app.found = vec![(room.clone(), old)];
+    assert!(s.click("[id=first]"));
+    s.key(enter());
+    let asked = sent
+        .borrow()
+        .iter()
+        .any(|c| matches!(c, crate::cmd::Cmd::Around { chat, msg } if (chat, msg) == (&room, &hit)));
+    assert!(asked && s.app.seek.is_some(), "it isn't asked for");
+}
