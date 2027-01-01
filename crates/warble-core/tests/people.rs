@@ -4,9 +4,10 @@
 mod common;
 
 use common::{Pc, link};
-use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing};
-use warble_core::{Cmd, Event};
+use warble_core::api::{Attach, Linking, Notice, Opens, Pick, Safe, Showing};
+use warble_core::{Cmd, Event, Fail};
 use warble_crypto::Hash;
+use warble_net::pretend::set_cut;
 use warble_sync::log::{FileKind, Moment, What};
 use warble_sync::store::{Op, OpKind, Store};
 
@@ -266,6 +267,7 @@ fn a_second_device() {
     };
     write(&laptop, "never sent");
     let gone = laptop.me.as_ref().unwrap().device;
+    laptop.fresh = false;
     alice.send(Cmd::RemoveDevice(gone));
     laptop.hear("it is signed out", |e| matches!(e, Event::TakenOff).then_some(()));
     write(&laptop, "never sent either");
@@ -273,13 +275,24 @@ fn a_second_device() {
     alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
     alice.say(room, "without the laptop");
     bob.reads(room, "without the laptop");
-    let (_, dir) = laptop.off();
-    let store = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    // What may be left of its data somewhere can't be opened any more, and it goes on with a new key.
+    let opens = |k: &[u8; 32]| warble_core::look::changes(&laptop.dir, k);
+    assert!(matches!(opens(&[7; 32]), Err(Fail::Key)));
+    assert!(opens(&common::key(&laptop.dir)).is_ok());
+    let (name, dir) = laptop.off();
+    let store = Store::open(&dir.join("warble.db"), &common::key(&dir)).unwrap();
     // The first one says how the search works, and is written whenever a database is opened.
     assert_eq!(store.names().unwrap(), ["plain words", "port"]);
     assert!(store.drafts().unwrap().is_empty() && store.rooms().unwrap().is_empty());
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
+    let mut laptop = Pc::at(&name, dir);
+    laptop.until("nobody is here", |p| p.fresh);
+    laptop.send(Cmd::Finish { name: "Dora".into(), face: Pick::Letter });
+    laptop.until("there is someone new", |p| p.me.as_ref().is_some_and(|m| m.name == "Dora"));
+    let dora = laptop.id();
+    let mut laptop = laptop.again();
+    laptop.until("she is still there", |p| p.me.is_some());
+    assert_eq!(laptop.id(), dora);
 }
 
 /// Whoever can't read what was said before they came gets the names from the one who let them in. A second device gets
@@ -850,6 +863,58 @@ fn back_past_someone_who_is_out() {
     cy.say(yard, "from him");
     assert_eq!(cy.reads(yard, "from her").who, id);
     new.reads(yard, "from him");
+}
+
+/// Two devices that don't reach each other, and each removes the other one. Whichever was removed first has to go, and
+/// the other one stays with all that it has, also for those who heard the later removal first.
+#[test]
+fn two_devices_remove_each_other() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    bob.join(&alice.invite(room, true));
+    let (mut laptop, mut tower) = (link(&mut alice, "Laptop"), link(&mut alice, "Tower"));
+    for p in [&mut laptop, &mut tower] {
+        p.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+        p.until("it knows the others", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 3));
+    }
+    laptop.say(room, "one");
+    for p in [&mut alice, &mut bob, &mut tower] {
+        p.reads(room, "one");
+    }
+    let device = |p: &Pc| p.me.as_ref().unwrap().device;
+    let (here, gone, others) = (device(&alice), device(&laptop), [device(&laptop), device(&tower), device(&bob)]);
+    others.iter().for_each(|d| set_cut(here, *d, true));
+    alice.until("nobody is there", |p| {
+        !p.people[&bob.id()].online && p.me.iter().flat_map(|m| &m.devices).all(|d| d.here || !d.online)
+    });
+    alice.send(Cmd::RemoveDevice(gone));
+    alice.until("the laptop is out", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 2));
+    laptop.send(Cmd::RemoveDevice(here));
+    for p in [&mut laptop, &mut tower] {
+        p.until("the PC is out", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 2));
+    }
+    laptop.say(room, "two");
+    bob.reads(room, "two");
+    (alice.fresh, laptop.fresh, tower.fresh) = (false, false, false);
+    others.iter().for_each(|d| set_cut(here, *d, false));
+    laptop.until("it is signed out", |p| p.fresh);
+    for p in [&mut alice, &mut tower] {
+        p.until("two are left", |p| {
+            let names: Vec<_> = p.me.iter().flat_map(|m| &m.devices).map(|d| d.name.as_str()).collect();
+            names.len() == 2 && !names.contains(&"Laptop")
+        });
+    }
+    for (p, text) in [(&alice, "three"), (&tower, "four"), (&bob, "five")] {
+        p.say(room, text);
+    }
+    for p in [&mut alice, &mut tower, &mut bob] {
+        for t in ["three", "four", "five"] {
+            p.reads(room, t);
+        }
+    }
+    assert!(!alice.fresh && !tower.fresh);
 }
 
 /// A lost PC comes back after its person went on with the recovery code on a new one and took it off the list. The new

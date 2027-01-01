@@ -4,7 +4,8 @@
 //! The one thread that everything goes through. Slow work runs elsewhere and hands its result back as a job.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,14 +19,14 @@ use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
 use warble_sync::room::{self, Me, Msg, Out, Room, To};
-use warble_sync::store::Store;
+use warble_sync::store::{Store, StoreError};
 
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, Linking, PersonView, RoomView, Talker, Tell};
 use crate::bots::TURNS;
 use crate::calls::{Calls, Offer};
 use crate::chat::Flood;
-use crate::doors::Doors;
+use crate::doors::{Doors, Found};
 use crate::files::Files;
 use crate::ladder::Ladder;
 use crate::own::Keeps;
@@ -289,6 +290,8 @@ pub struct Node {
     read: Option<Instant>,
     /// Nothing can be saved here at the moment, and this is when to try again whether that is over.
     pub cant_save: Option<Instant>,
+    /// The file of the database is damaged.
+    broken: bool,
     /// When something may have to appear that waits for its time.
     pub next_show: Option<i64>,
     /// What was to show by then has been shown.
@@ -340,7 +343,7 @@ async fn serve(
     if let Ok(Some(link)) = store.get("invited") {
         let _ = out.send(Event::Invited(link));
     }
-    let mut signed_in = false;
+    let (mut signed_in, mut key) = (false, zeroize::Zeroizing::new(c.key));
     loop {
         match Account::load(&store) {
             Ok(Some(_)) => {}
@@ -367,7 +370,7 @@ async fn serve(
             }
             Err(e) => {
                 warn!("the account can't be read: {e}");
-                let _ = out.send(Event::CantStart);
+                cant_start(&c.dir, &e, out);
                 break;
             }
         }
@@ -391,6 +394,16 @@ async fn serve(
                     if let Err(e) = store.clear(stays) {
                         warn!("something may be left of who was signed in here: {e}");
                     }
+                    if let Some(new) = &c.new_key {
+                        store = match anew(&c.dir, store, &mut key, new).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                warn!("the database can't begin anew: {e}");
+                                let _ = out.send(Event::CantStart);
+                                break;
+                            }
+                        };
+                    }
                 }
                 if over {
                     break;
@@ -398,11 +411,79 @@ async fn serve(
             }
             Err(e) => {
                 warn!("the core couldn't start: {e}");
-                let _ = out.send(Event::CantStart);
+                cant_start(&c.dir, &e, out);
                 break;
             }
         }
     }
+}
+
+/// Begins a new database with a new key for a device that was signed out. Something of the old one may still be on the
+/// disk or in a backup, and with this nothing opens that any more.
+async fn anew(dir: &Path, old: Store, key: &mut [u8; 32], new: &crate::NewKey) -> Res<Store> {
+    let (port, turns) = (old.get::<u16>("port")?, old.get::<Found>(TURNS).ok().flatten());
+    drop(old);
+    // Another name first: if that doesn't work, nothing was touched, and the old one goes on.
+    match std::fs::rename(dir.join("warble.db"), dir.join(GOING)) {
+        // Until the new key is stored, the old one still fits, so nothing is lost if it all ends here.
+        Ok(()) => {
+            clear_old(dir);
+            let new = new.clone();
+            if let Ok(Some(k)) = tokio::task::spawn_blocking(move || new()).await {
+                *key = k;
+            }
+        }
+        Err(e) => warn!("the old database stays, but there is nothing in it: {e}"),
+    }
+    let store = Store::open(&dir.join("warble.db"), key)?;
+    if let Some(p) = port {
+        store.set("port", &p)?;
+    }
+    if let Some(f) = turns {
+        store.set(TURNS, &f)?;
+    }
+    Ok(store)
+}
+
+/// The database of a device that was signed out, until it is deleted.
+const GOING: &str = "warble.db.old";
+
+/// Deletes what is left of the old database, also if that broke off the last time.
+pub fn clear_old(dir: &Path) {
+    if !dir.join(GOING).exists() {
+        return;
+    }
+    // The first two belong to it as long as there is no new one. They would count for that.
+    let new = dir.join("warble.db").exists();
+    for f in ["warble.db-wal", "warble.db-shm", GOING].iter().skip(if new { 2 } else { 0 }) {
+        match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => warn!("{f} of the old database stays: {e}"),
+            _ => {}
+        }
+    }
+    crate::settle(dir);
+}
+
+/// What is stored to see whether that works.
+const TRY: &str = "try to save";
+
+/// This file is there while the database may be damaged.
+pub const BROKEN: &str = "damaged";
+
+/// The next start looks at all of the database before anything else.
+fn note_broken(dir: &Path) {
+    tracing::error!("the file of the database is damaged");
+    if let Err(e) = std::fs::write(dir.join(BROKEN), "") {
+        warn!("the next start doesn't know of it: {e}");
+    }
+}
+
+fn cant_start(dir: &Path, why: &Fail, out: &mpsc::UnboundedSender<Event>) {
+    if matches!(why, Fail::Broken) {
+        note_broken(dir);
+        let _ = out.send(Event::Broken);
+    }
+    let _ = out.send(Event::CantStart);
 }
 
 /// How often to try whether things can be saved again.
@@ -472,6 +553,8 @@ impl Node {
                     }
                     places.insert(id, Place::new(r));
                 }
+                // Without it, everything would look as if that room had never been there.
+                Err(e @ room::RoomError::Store(StoreError::Broken)) => return Err(e.into()),
                 Err(e) => {
                     closed += 1;
                     warn!("a room can't be opened: {e}");
@@ -549,6 +632,7 @@ impl Node {
             stale: None,
             read: None,
             cant_save: None,
+            broken: false,
             next_show: None,
             shown: now,
             apart: (false, BTreeSet::new()),
@@ -650,7 +734,8 @@ impl Node {
             Err(e) if over => debug!("left undone: {e}"),
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
             Err(Fail::Version) => tracing::warn!("they use another version"),
-            Err(e @ (Fail::Old | Fail::Unread(..) | Fail::Said(_))) => {
+            Err(Fail::Broken) => self.is_broken(),
+            Err(e @ (Fail::Old | Fail::Key | Fail::Unread(..) | Fail::Gone(_) | Fail::Said(_))) => {
                 debug!("refused: {e}");
                 self.refused.push_back(e.to_string());
             }
@@ -698,7 +783,19 @@ impl Node {
     /// until it works again.
     pub fn not_saved(&mut self) {
         if self.cant_save.replace(Instant::now() + SAVES).is_none() {
-            self.tell(Event::CantSave(true));
+            if matches!(self.store.set(TRY, &()), Err(StoreError::Broken)) {
+                self.is_broken();
+            } else if !self.broken {
+                self.tell(Event::CantSave(true));
+            }
+        }
+    }
+
+    /// The file of the database is damaged, which only shows when that part of it is read.
+    fn is_broken(&mut self) {
+        if !std::mem::replace(&mut self.broken, true) {
+            note_broken(&self.dir);
+            self.tell(Event::Broken);
         }
     }
 
@@ -708,7 +805,6 @@ impl Node {
             return;
         }
         // About as much as a few messages need, both in the database and next to it, where the files are.
-        const TRY: &str = "try to save";
         let some = vec![0_u8; 64 * 1024];
         let file = crate::files::folder(&self.dir).join("try.part");
         let there = self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
@@ -1320,7 +1416,10 @@ impl Node {
             self.store.forget(Duration::from_secs(10)).unwrap_or_else(|e| warn!("used keys stay for now: {e}"));
         }
         if self.ticks.is_multiple_of(1200) {
-            self.store.set(CLOCK, &self.now).unwrap_or_else(|e| warn!("the time isn't noted: {e}"));
+            match self.store.set(CLOCK, &self.now) {
+                Err(StoreError::Broken) => self.is_broken(),
+                r => r.unwrap_or_else(|e| warn!("the time isn't noted: {e}")),
+            }
         }
         Ok(())
     }
@@ -1488,5 +1587,35 @@ impl Node {
     /// The room behind the name of a chat, which for a direct message is the other person.
     pub fn chat_room(&self, chat: &Hash) -> Option<Hash> {
         if self.places.contains_key(chat) { Some(*chat) } else { self.directs(chat).first().copied() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_database_goes_even_if_that_broke_off() {
+        let dir = std::env::temp_dir().join(format!("warble-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |all: &[&str]| all.iter().for_each(|f| std::fs::write(dir.join(f), "x").unwrap());
+        let left = || {
+            let mut all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name()).collect();
+            all.sort();
+            all
+        };
+        // One that is in use stays.
+        put(&["warble.db", "warble.db-wal", "warble.db-shm"]);
+        clear_old(&dir);
+        assert_eq!(left().len(), 3);
+        // The new one has begun already, so the other two are its own.
+        put(&[GOING]);
+        clear_old(&dir);
+        assert_eq!(left(), ["warble.db", "warble.db-shm", "warble.db-wal"]);
+        std::fs::rename(dir.join("warble.db"), dir.join(GOING)).unwrap();
+        clear_old(&dir);
+        assert!(left().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

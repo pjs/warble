@@ -27,7 +27,7 @@ Expect a few rough edges. If something breaks, please [report it](https://github
 | Ubuntu and Debian, on an Intel or AMD processor | [warble_{version}_amd64.deb](https://github.com/pjs/warble/releases/download/v{version}/warble_{version}_amd64.deb) |
 
 - **Windows and macOS** warn you the first time, because these files aren’t signed by Microsoft or Apple. [Here is what to do.](https://github.com/pjs/warble#faq)
-- **On a Mac,** drag Warble into Applications before you open it. It can’t update itself anywhere else.
+- **On a Mac,** drag Warble into Applications before you open it. It can’t update itself anywhere else. If you replace an older version this way, macOS asks once for your Mac’s password, so that Warble can open its data. Choose **Always Allow**.
 - **On Linux,** an AppImage only opens once it is allowed to run: right-click it, choose **Properties** and turn on **Executable as Program**.
 
 The other files are for Warble itself, which updates with them, and for [bots](https://pjs.github.io/warble/bots/) on a computer without a screen.

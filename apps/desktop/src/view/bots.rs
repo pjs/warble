@@ -531,7 +531,7 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
         }
         2 => dialog(t!("Type this on the other computer"), 460.0)
             .sub(t!(
-                "In Warble there, choose “I already use Warble”, then “Run my bot”. For Docker or Unraid, paste it into the container’s settings."
+                "In Warble there, choose “I already use Warble”, then “Run my bot”. If you’re signed in there, open Settings, Bots instead. For Docker or Unraid, paste it into the container’s settings."
             ))
             .kid(
                 div("box row")

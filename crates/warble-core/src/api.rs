@@ -868,6 +868,9 @@ pub enum Event {
         number: String,
     },
     Bots(crate::bots::Tell),
+    /// The file with everything that is stored here is damaged. The next start says so before it opens it. Where nothing
+    /// can run because of that, `CantStart` comes right after this.
+    Broken,
     /// What is stored here can't be opened at all, so nothing runs. Why is in the log.
     CantStart,
     /// Something was refused, and why. These words are for the log.
@@ -877,6 +880,8 @@ pub enum Event {
         name: String,
         why: String,
     },
+    /// Nothing was sent, because these files aren't there any more.
+    Gone(Vec<String>),
     /// Whether the words were the right ones to offer a room to someone else.
     Offered(bool),
     Stopped,

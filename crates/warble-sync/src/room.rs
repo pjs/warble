@@ -77,7 +77,7 @@ pub fn has_failed() -> bool {
 
 impl From<StoreError> for RoomError {
     fn from(e: StoreError) -> Self {
-        if matches!(e, StoreError::Db(_)) {
+        if matches!(e, StoreError::Db(_) | StoreError::Broken) {
             FAILED.set(true);
         }
         Self::Store(e)

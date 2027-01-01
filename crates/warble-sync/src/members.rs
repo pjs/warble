@@ -11,6 +11,7 @@
 //! 2. Each change counts only if its author was allowed to make it at that point.
 //! 3. A removal stands. What the removed person did without knowing of it is dropped, and whoever they let in meanwhile
 //!    waits for the owner or an admin.
+//! 4. Where two devices of a person took each other off without knowing of it, only the earlier removal counts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -664,6 +665,12 @@ struct Entry {
     idle: bool,
 }
 
+/// Whether a change takes a device off in the moment in which the card for that was signed. Other devices of the person
+/// pass the card on later.
+fn is_first(c: &Change, card: &DeviceGone) -> bool {
+    c.said() == card.made.saturating_abs() && c.by != card.device()
+}
+
 /// A change and everything that comes after it, directly or not.
 fn onwards(next: &HashMap<Hash, Vec<Hash>>, id: &Hash) -> HashSet<Hash> {
     let (mut seen, mut todo) = (HashSet::new(), vec![*id]);
@@ -873,7 +880,9 @@ impl Members {
                 return Err(Bad::NotAllowed);
             }
             // It comes after everything that is here, so it can only add to the list and never change what counted before.
-            next = (same && !idle).then_some(then);
+            // Only whether a removal of a device counts can depend on others that came before it.
+            let alone = !matches!(c.act, Act::DeviceGone { .. });
+            next = (same && !idle && alone).then_some(then);
         } else {
             self.remember(&c.act);
         }
@@ -1321,7 +1330,7 @@ impl Members {
     fn at(&self, only: Option<&HashSet<Hash>>) -> List {
         // A removal drops what the removed person did without knowing of it, which can in turn change what counted. Each
         // round drops more, so this ends.
-        let mut dropped = HashSet::new();
+        let mut dropped = self.too_late(only);
         loop {
             let (list, removals) = self.run(only, &dropped);
             let more = self.unaware(only, &removals);
@@ -1330,6 +1339,52 @@ impl Members {
             }
             dropped.extend(more);
         }
+    }
+
+    /// The changes that take a device off.
+    fn all_gone(&self) -> impl Iterator<Item = (Hash, &Change, &DeviceGone)> {
+        self.changes.iter().filter_map(|(h, e)| match &e.signed.change.act {
+            Act::DeviceGone { card, .. } => Some((*h, &*e.signed.change, &card.what)),
+            _ => None,
+        })
+    }
+
+    /// The devices that brought a card here that takes a device off, and whether that one signed the card itself. Others
+    /// pass it on.
+    pub fn brought(&self, card: &DeviceGone) -> Vec<(Hash, bool)> {
+        let own = |c: &Change| self.person_of(&c.by) == Some(card.person);
+        self.all_gone().filter(|(.., g)| *g == card).map(|(_, c, _)| (c.by, own(c) && is_first(c, card))).collect()
+    }
+
+    /// Devices of a person can take each other off while they don't reach each other. If both removals counted, the person
+    /// would be left without any. So only the earlier one does, as if the other device had heard of it in time. These are
+    /// the changes that don't count because of that. The date in the card decides, because it is the same in every room.
+    fn too_late(&self, only: Option<&HashSet<Hash>>) -> HashSet<Hash> {
+        // A card with a negative date is for a device that goes on with a new key.
+        let mut cards: BTreeMap<(i64, Hash), Vec<(Hash, &Change, &DeviceGone)>> = BTreeMap::new();
+        for (h, c, g) in self.all_gone().filter(|(h, _, g)| g.made >= 0 && only.is_none_or(|o| o.contains(h))) {
+            cards.entry((g.made, g.device())).or_default().push((h, c, g));
+        }
+        let mut out = HashSet::new();
+        let mut off: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        for ((_, d), all) in &cards {
+            // Anyone may pass a card on and date that as they like, so only the person's own devices count, and the one that
+            // was there first. That is the same one for everybody.
+            let own = all.iter().filter(|(_, c, g)| is_first(c, g) && self.person_of(&c.by) == Some(g.person));
+            let first = own.min_by_key(|(h, ..)| (self.changes[h].depth, *h));
+            let by = first.and_then(|(h, c, _)| off.get(&c.by).map(|by| (h, by)));
+            // A removal that the other one knew of was there before it, whatever the dates say.
+            if by.is_some_and(|(h, by)| by.iter().any(|b| !self.before(&[*b]).contains(h))) {
+                out.extend(all.iter().map(|(h, ..)| *h));
+                continue;
+            }
+            let here = off.entry(*d).or_default();
+            match first {
+                Some((h, ..)) => here.push(*h),
+                None => here.extend(all.iter().map(|(h, ..)| *h)),
+            }
+        }
+        out
     }
 
     /// The changes by removed people that neither knew of the removal nor were known to it.
@@ -2544,6 +2599,113 @@ pub(crate) mod tests {
             assert_eq!(l.members[&a.id()].devices.len(), 1);
             assert!(l.off.contains_key(&old.dev()) && l.off.contains_key(&a.dev()));
         }
+    }
+
+    #[test]
+    fn two_devices_take_each_other_off() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let (phone, old) = (Pal::device(&a.master, &a.person), Pal::device(&a.master, &a.person));
+        for d in [&phone, &old] {
+            assert!(act(&mut m, d, 20, Act::Device(Box::new(d.card.clone()))));
+        }
+        let off = |d: &Pal, made| {
+            let gone = DeviceGone::of(&d.card.what, made);
+            Act::DeviceGone { card: Signed::new(&Key::from_seed(&a.master.identity()), Use::Gone, gone), last: None }
+        };
+        let here = |m: &Members, d: &Pal| m.list().device(&d.dev()).is_some();
+
+        // The later one doesn't count, whoever passes it on, and whichever is heard of first.
+        let (mut pc, mut other) = (m.clone(), m.clone());
+        let first = a.make(&pc, 30, off(&phone, 30));
+        let second = phone.make(&other, 40, off(&a, 40));
+        pc.add_all(vec![first.clone()]);
+        other.add_all(vec![second.clone()]);
+        assert!(here(&pc, &a) && !here(&pc, &phone) && !here(&other, &a) && here(&other, &phone));
+        let passed = old.make(&m, 45, off(&a, 40));
+        assert!(m.clone().add(passed.clone()).unwrap());
+        let orders = [[&first, &second, &passed], [&second, &passed, &first], [&second, &first, &passed]];
+        for l in orders {
+            let mut n = m.clone();
+            n.add_all(l.into_iter().cloned().collect());
+            assert!(here(&n, &a) && !here(&n, &phone) && here(&n, &old));
+            assert!(!act(&mut n, &phone, 50, Act::Leave) && act(&mut n, &a, 50, Act::Leave));
+        }
+
+        // Where only the one that passed it on is known, nobody can tell.
+        let mut n = m.clone();
+        let passed = old.make(&n, 45, off(&a, 40));
+        n.add_all(vec![first.clone(), passed]);
+        let Act::DeviceGone { card, .. } = off(&a, 40) else { unreachable!() };
+        assert!(!here(&n, &a) && n.brought(&card.what) == [(old.dev(), false)]);
+        n.add_all(vec![second]);
+        assert!(here(&n, &a) && n.brought(&card.what).contains(&(phone.dev(), true)));
+        assert!(m.brought(&card.what).is_empty());
+
+        // Each takes the next one off. The first and the last of these count.
+        let mut n = m.clone();
+        let all = [a.make(&m, 30, off(&phone, 30)), phone.make(&m, 40, off(&old, 40)), old.make(&m, 50, off(&a, 50))];
+        n.add_all(all.to_vec());
+        assert!(!here(&n, &a) && !here(&n, &phone) && here(&n, &old));
+
+        // Whoever knew of a removal when they made theirs leaves it as it is, also with a clock that is behind.
+        let mut n = m.clone();
+        assert!(act(&mut n, &phone, 40, off(&old, 40)));
+        let late = a.make(&n, 30, off(&phone, 30));
+        n.add_all(vec![late]);
+        assert!(here(&n, &a) && !here(&n, &phone) && !here(&n, &old));
+    }
+
+    #[test]
+    fn nobody_else_decides_which_device_stays() {
+        let (o, a, x) = (Pal::new(), Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        bring(&mut m, &o, &x, 11);
+        let phone = Pal::device(&a.master, &a.person);
+        assert!(act(&mut m, &a, 20, Act::Device(Box::new(phone.card.clone()))));
+        let off = |d: &Pal, made| {
+            let gone = DeviceGone::of(&d.card.what, made);
+            Act::DeviceGone { card: Signed::new(&Key::from_seed(&a.master.identity()), Use::Gone, gone), last: None }
+        };
+        let here = |m: &Members, d: &Pal| m.list().device(&d.dev()).is_some();
+        let first = a.make(&m, 30, off(&phone, 30));
+        let second = phone.make(&m, 40, off(&a, 40));
+        // Someone else knows the second one only, and passes the first card on, dated like the card.
+        let mut theirs = m.clone();
+        theirs.add(second.clone()).unwrap();
+        let passed = x.make(&theirs, 30, off(&phone, 30));
+        for i in 0..30 {
+            let mut n = Members::default();
+            n.add_all(m.changes.values().map(|e| e.signed.clone()).collect());
+            let mut l = vec![first.clone(), second.clone(), passed.clone()];
+            l.rotate_left(i % 3);
+            n.add_all(l);
+            assert!(here(&n, &a) && !here(&n, &phone));
+        }
+    }
+
+    /// The removal that came too late is passed on by someone who knows of both. That is the last change, and nothing comes
+    /// beside it.
+    #[test]
+    fn a_removal_that_came_too_late_is_passed_on() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let phone = Pal::device(&a.master, &a.person);
+        assert!(act(&mut m, &a, 20, Act::Device(Box::new(phone.card.clone()))));
+        let off = |d: &Pal, made| {
+            let gone = DeviceGone::of(&d.card.what, made);
+            Act::DeviceGone { card: Signed::new(&Key::from_seed(&a.master.identity()), Use::Gone, gone), last: None }
+        };
+        let (first, second) = (a.make(&m, 30, off(&phone, 30)), phone.make(&m, 40, off(&a, 40)));
+        m.add_all(vec![first, second]);
+        let passed = o.make(&m, 50, off(&a, 40));
+        m.add_all(vec![passed]);
+        let here = |l: &List, d: &Pal| l.device(&d.dev()).is_some();
+        assert!(here(m.list(), &a) && !here(m.list(), &phone));
+        assert_eq!(m.list().fingerprint(), m.list_at(&m.heads()).fingerprint());
     }
 
     /// What is written here can be in anyone's database, and has to stay readable forever. If this test fails, a room of

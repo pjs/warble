@@ -817,10 +817,14 @@ fn leaving_and_coming_back() {
     bob.hear("it isn't said", unsaid);
     let link = alice.invite(room, true);
     bob.join(&link);
-    let gone = Attach { path: bob.dir.join("nothing here"), name: "it.txt".into(), kind: FileKind::Other };
-    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: vec![gone] });
+    let gone = |n: &str| Attach { path: bob.dir.join(format!("no {n}")), name: n.into(), kind: FileKind::Other };
+    let (one, two) = (vec![gone("it.txt")], vec![gone("a"), gone("b")]);
+    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: one });
     bob.hear("nor is a file that isn't there", unsaid);
     bob.hear("which one it was", |e| matches!(e, Event::Unread { name, .. } if name == "it.txt").then_some(()));
+    bob.send(Cmd::Say { chat: room, text: "look".into(), re: None, files: two });
+    bob.hear("nor are two", unsaid);
+    bob.hear("which ones", |e| matches!(e, Event::Gone(names) if *names == ["a", "b"]).then_some(()));
     bob.say(room, "three");
     alice.reads(room, "three");
     alice.say(room, "four");

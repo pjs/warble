@@ -63,6 +63,13 @@ fn trouble(why: &str) -> String {
     }
 }
 
+/// Why none of several files was sent.
+fn gone(names: &[String]) -> String {
+    let more = if names.len() > 3 { ", …" } else { "" };
+    let names = names[..names.len().min(3)].join(", ");
+    t!("Nothing was sent, because these files aren’t there any more: {names}", names = format!("{names}{more}"))
+}
+
 /// Why a file wasn't sent.
 fn unread(name: &str, why: &str) -> String {
     let has = |l: &[&str]| l.iter().any(|w| why.contains(w));
@@ -89,7 +96,10 @@ fn unread(name: &str, why: &str) -> String {
 impl Live {
     pub fn heard(&mut self, a: &mut App, e: Event) {
         match e {
-            Event::Fresh => self.fresh(a),
+            Event::Fresh => {
+                self.signed(false);
+                self.fresh(a);
+            }
             Event::TakenOff => self.said.taken_off = true,
             Event::CantOpen(_) => {
                 let until = Some(a.now + 20.0);
@@ -122,6 +132,7 @@ impl Live {
                 }
             }
             Event::Me(v) => {
+                self.signed(true);
                 self.on_me(a, &v);
                 self.system.look_nearby();
                 self.said.note = (a.me.note.clone(), a.me.clear.clone());
@@ -136,7 +147,7 @@ impl Live {
                 if !yes && a.net != Net::Off && (a.voice.is_some() || a.call.is_some()) {
                     self.play(Sound::Lost);
                 }
-                a.net = if yes { Net::Ok } else { Net::Off };
+                super::feed::online(a, yes);
             }
             Event::Chat(v) => self.on_chat(a, *v),
             Event::Requests(l) => self.on_requests(a, l),
@@ -332,10 +343,23 @@ impl Live {
             }
             Event::Bots(t) => self.on_bots(a, t),
             Event::Offered(yes) => a.offered(yes),
+            Event::Broken => {
+                a.filled.broken = true;
+                if let Some(id) = self.said.cant_save.take() {
+                    a.untoast(id);
+                }
+                let note = a.toast(t!("Warble’s saved data is damaged"));
+                note.more = t!("Some of it can’t be read or saved any more. Restart Warble to see what you can do.");
+                (note.icon, note.bad, note.until) = (Some("circle-alert"), true, None);
+                note.button = Some((t!("Restart"), act(|a, _| (a.again, a.quit) = (true, true))));
+            }
             Event::CantStart => {
                 (a.view, a.step) = (View::Setup, Step::Shut);
                 (a.dlg, a.menu) = (None, None);
-                a.filled.wrong = Some(if os::is_full(&self.dir) {
+                a.toasts.clear();
+                a.filled.wrong = Some(if a.filled.broken {
+                    t!("It’s damaged. Nothing was deleted, and after a restart Warble shows what you can do.")
+                } else if os::is_full(&self.dir) {
                     t!("Nothing was deleted, but this disk is full. Free some space, then try again.")
                 } else {
                     let folder = os::nice(&self.dir);
@@ -356,8 +380,14 @@ impl Live {
                 log::warn!("a file can't be sent: {why}");
                 a.didnt_work(unread(&name, &why));
             }
+            Event::Gone(names) => a.didnt_work(gone(&names)),
             Event::Stopped => {}
         }
+    }
+
+    /// Notes whether there is a database that would be missed.
+    fn signed(&mut self, yes: bool) {
+        self.kept.dirty |= std::mem::replace(&mut self.kept.signed, yes) != yes;
     }
 
     fn forget_other_call(&mut self, a: &mut App) {
@@ -368,7 +398,7 @@ impl Live {
 
     /// Nobody is signed in here, or nobody any more.
     fn fresh(&mut self, a: &mut App) {
-        let left = std::mem::take(&mut self.kept.linked) || a.view == View::App;
+        let step = first_step(a.view, a.step, std::mem::take(&mut self.kept.linked));
         self.ids = super::Ids::default();
         self.views = super::Views::default();
         self.said.voice = None;
@@ -390,7 +420,6 @@ impl Live {
         k.dirty = true;
         super::forget_all_pasted(&self.dir);
         self.system.unsay_all();
-        let step = a.step;
         *a = App {
             os: a.os,
             size: a.size,
@@ -412,17 +441,10 @@ impl Live {
             update: a.update.clone(),
             view: View::Setup,
             filled: crate::view::setup::Filled { signed: false, ..a.filled.clone() },
-            step: match step {
-                Step::Running => Step::Back,
-                Step::Opening => Step::Start,
-                _ => step,
-            },
+            step,
             hidden: a.hidden,
             ..App::default()
         };
-        if left {
-            a.step = Step::Start;
-        }
         if std::mem::take(&mut self.said.taken_off) {
             let t = a.toast(t!("This {pc} was signed out", pc = a.os.pc()));
             (t.icon, t.until) = (Some("log-out"), None);
@@ -534,7 +556,12 @@ impl Live {
             }
             Linking::Failed | Linking::Unlike if setup => {
                 a.filled.asking = false;
-                a.filled.wrong = Some(if matches!(l, Linking::Unlike) {
+                let found = std::mem::take(&mut a.filled.found);
+                a.filled.wrong = Some(if a.step == Step::Bot && found {
+                    t!("Your other device didn’t allow it, or it went away. Get a new code and try again.")
+                } else if a.step == Step::Bot {
+                    t!("Your other device can’t be found. Check the code, or get a new one there.")
+                } else if matches!(l, Linking::Unlike) {
                     t!("Those digits don’t match. Get a new code and try again.")
                 } else if a.step == Step::Words {
                     t!(
@@ -1197,16 +1224,39 @@ impl Live {
     }
 }
 
+/// The page of the setup for when nobody is signed in any more. Whoever was past the setup starts at its beginning.
+fn first_step(view: View, step: Step, linked: bool) -> Step {
+    match step {
+        _ if linked || view != View::Setup => Step::Start,
+        Step::Running => Step::Back,
+        Step::Opening => Step::Start,
+        _ => step,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn signed_out_starts_at_the_beginning() {
+        for view in [View::App, View::Settings, View::Room] {
+            assert_eq!(first_step(view, Step::Reach, false), Step::Start);
+        }
+        assert_eq!(first_step(View::Setup, Step::Reach, true), Step::Start);
+        assert_eq!(first_step(View::Setup, Step::Words, false), Step::Words);
+        assert_eq!(first_step(View::Setup, Step::Running, false), Step::Back);
+    }
+
+    #[test]
     fn it_says_which_file_and_why() {
-        let gone = std::fs::File::open("/nothing here/at all").unwrap_err().to_string();
-        assert_eq!(unread("a.txt", &gone), "Nothing was sent, because a.txt isn’t there any more");
+        let missing = std::fs::File::open("/nothing here/at all").unwrap_err().to_string();
+        assert_eq!(unread("a.txt", &missing), "Nothing was sent, because a.txt isn’t there any more");
         let changed = "the file changed while it was read";
         assert_eq!(unread("a.txt", changed), "Nothing was sent, because a.txt changed while Warble was reading it");
         assert_eq!(unread("a.txt", "something else"), "Nothing was sent, because a.txt can’t be read");
+        let all = ["a", "b", "c", "d"].map(String::from);
+        assert_eq!(gone(&all[..2]), "Nothing was sent, because these files aren’t there any more: a, b");
+        assert_eq!(gone(&all), "Nothing was sent, because these files aren’t there any more: a, b, c, …");
     }
 }

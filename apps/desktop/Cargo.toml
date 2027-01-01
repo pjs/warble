@@ -107,6 +107,10 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
+security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 
 [build-dependencies]
 winresource = "0.1"

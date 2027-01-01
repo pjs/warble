@@ -91,6 +91,8 @@ struct Views {
 #[derive(Default)]
 struct Said {
     look: Option<Hash>,
+    /// The chat that is open, looked at or not.
+    open: Id,
     drafts: HashMap<Id, (String, Option<Id>)>,
     /// What was sent in each chat, until it really is: the text, and what was in the message box.
     posts: HashMap<Id, Vec<(String, Unsent)>>,

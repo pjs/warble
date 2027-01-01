@@ -162,8 +162,7 @@ impl<W: Write> Write for Hashing<W> {
 pub fn put(half: &Path, to: &Path) -> io::Result<()> {
     settle(&std::fs::File::options().write(true).open(half)?)?;
     std::fs::rename(half, to)?;
-    settle_name(to);
-    Ok(())
+    settle_named(to)
 }
 
 /// Waits until a file is on the disk.
@@ -186,16 +185,21 @@ fn settle(f: &std::fs::File) -> io::Result<()> {
     }
 }
 
-/// The same for the name that a file has now. It is there in any case, so nobody has to know if this doesn't work.
-fn settle_name(of: &Path) {
-    let there = if cfg!(windows) {
-        std::fs::File::options().write(true).open(of)
-    } else {
-        std::fs::File::open(of.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
-    };
-    if let Err(e) = there.and_then(|f| settle(&f)) {
-        tracing::debug!("a file may lose its name if the power goes now: {e}");
+/// The same for a file that has just got its name. On a FAT stick, the size of a file and where it starts are beside its
+/// name, and Linux writes them to the new name only with the file itself.
+fn settle_named(to: &Path) -> io::Result<()> {
+    settle(&std::fs::File::options().write(true).open(to)?)?;
+    #[cfg(unix)]
+    {
+        let dir = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        match std::fs::File::open(dir) {
+            Ok(f) => settle(&f)?,
+            // Someone may write into a folder without being allowed to look into it.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => tracing::debug!("a folder can't be opened: {e}"),
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
 /// Does the same with each of them, several at a time, and gives what came out in their order. Most of it is waiting for the
@@ -247,9 +251,7 @@ fn seal_from(dir: &Path, from: impl Read, size: u64, name: &str, kind: FileKind,
     }
     if !waits {
         std::thread::spawn(move || {
-            let done = std::fs::File::options().write(true).open(&to).and_then(|f| settle(&f));
-            done.unwrap_or_else(|e| tracing::debug!("a file may be gone if the power goes now: {e}"));
-            settle_name(&to);
+            settle_named(&to).unwrap_or_else(|e| tracing::debug!("a file may be gone if the power goes now: {e}"));
         });
     }
     Ok(FileRef { id, key, size, name: name.to_owned(), kind })
@@ -469,22 +471,36 @@ impl Node {
         }
         let n = self.places[room].room.n;
         let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
-        for f in files {
-            let known = self.store.file(&f.id)?.is_some();
-            self.store.save_file(f, who, n, self.now)?;
-            // What this device sent itself is known here. Everything else is fetched, also from another one of this person.
-            if known {
-                continue;
+        let (bot, blocked) = (self.account.bot.is_some(), self.is_blocked(who));
+        let mut used = self.used_today(who);
+        let mut today = self.files.today.clone();
+        let want = Want { by: *who, room: *room, asked: false };
+        // Each write of its own waits for the disk, and with many files nothing else would go on for seconds.
+        let new = self.store.together(|| -> Res<Vec<FileId>> {
+            let mut new = vec![];
+            for f in files {
+                let known = self.store.file(&f.id)?.is_some();
+                self.store.save_file(f, who, n, self.now)?;
+                // What this device sent itself is known here. Everything else is fetched, also from another one of this
+                // person.
+                if !known && !blocked && f.size <= self.files.each && (bot || used + f.size <= self.files.daily) {
+                    used += f.size;
+                    self.store.set(&want_name(&f.id), &want)?;
+                    new.push(f.id);
+                }
             }
-            let bot = self.account.bot.is_some();
-            let used = self.used_today(who);
-            if f.size <= self.files.each && (bot || used + f.size <= self.files.daily) && !self.is_blocked(who) {
-                *self.files.today.1.entry(*who).or_default() += f.size;
-                self.store.set("today", &self.files.today)?;
-                self.want(f, who, room, false)?;
+            if !new.is_empty() {
+                today.1.insert(*who, used);
+                self.store.set("today", &today)?;
             }
+            self.store.set(&brought_name(n, message), &ids)?;
+            Ok(new)
+        })?;
+        if !new.is_empty() {
+            self.files.today = today;
+            self.files.wants.extend(new.into_iter().map(|id| (id, want.clone())));
+            self.look_for_files(None);
         }
-        self.store.set(&brought_name(n, message), &ids)?;
         Ok(())
     }
 
@@ -570,9 +586,18 @@ impl Node {
 
     /// Notes a file that this device made itself.
     pub fn own_file(&mut self, f: &FileRef) -> Res {
+        self.own_files(std::slice::from_ref(f))
+    }
+
+    fn own_files(&mut self, files: &[FileRef]) -> Res {
         let n = self.places.get(&self.account.own).map_or(0, |p| p.room.n);
-        self.store.save_file(f, &self.me.id, n, self.now)?;
-        self.store.set_file_here(&f.id, true, self.now)?;
+        self.store.together(|| -> Res {
+            for f in files {
+                self.store.save_file(f, &self.me.id, n, self.now)?;
+                self.store.set_file_here(&f.id, true, self.now)?;
+            }
+            Ok(())
+        })?;
         self.dirty.files = true;
         Ok(())
     }
@@ -905,6 +930,7 @@ impl Node {
     pub fn refuse(&self, e: Fail) {
         self.tell(match e {
             Fail::Unread(name, why) => Event::Unread { name, why },
+            Fail::Gone(names) => Event::Gone(names),
             e => Event::Refused(e.to_string()),
         });
     }
@@ -917,10 +943,12 @@ impl Node {
                 let name = a.name.clone();
                 attach(&dir, a).map_err(|e| Fail::Unread(name, e.to_string()))
             };
-            let done: Res<Vec<FileRef>> = each(files, seal);
+            let is_gone = |a: &&Attach| a.path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            let gone: Vec<String> = files.iter().filter(is_gone).map(|a| a.name.clone()).collect();
+            let done: Res<Vec<FileRef>> = if gone.len() > 1 { Err(Fail::Gone(gone)) } else { each(files, seal) };
             jobs.run(move |n| {
                 let list = done.and_then(|list| {
-                    list.iter().try_for_each(|f| n.own_file(f))?;
+                    n.own_files(&list)?;
                     Ok(list)
                 });
                 then(n, list);
@@ -957,17 +985,21 @@ impl Node {
         if files.is_empty() {
             return Ok(());
         }
-        for f in files {
-            self.store.drop_file(&f.id)?;
-            self.store.save_file(f, &self.me.id, n, self.now)?;
-            self.store.set_file_here(&f.id, true, self.now)?;
-            if f.size <= SMALL {
-                self.files.unsent.insert(f.id, self.now);
-                self.store.set(&unsent_name(&f.id), &self.now)?;
-            }
-        }
         let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
-        self.store.set(&brought_name(n, message), &ids)?;
+        // Each write of its own waits for the disk, and with many files nothing else would go on for seconds.
+        self.store.together(|| -> Res {
+            for f in files {
+                self.store.drop_file(&f.id)?;
+                self.store.save_file(f, &self.me.id, n, self.now)?;
+                self.store.set_file_here(&f.id, true, self.now)?;
+                if f.size <= SMALL {
+                    self.store.set(&unsent_name(&f.id), &self.now)?;
+                }
+            }
+            Ok(self.store.set(&brought_name(n, message), &ids)?)
+        })?;
+        let small = files.iter().filter(|f| f.size <= SMALL);
+        self.files.unsent.extend(small.map(|f| (f.id, self.now)));
         self.dirty.files = true;
         Ok(())
     }

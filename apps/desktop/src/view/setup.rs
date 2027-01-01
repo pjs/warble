@@ -55,6 +55,8 @@ pub struct Filled {
     pub backup: Option<(std::path::PathBuf, u64, String)>,
     /// Why it did not work.
     pub wrong: Option<String>,
+    /// What is saved here is damaged, so only a restart helps.
+    pub broken: bool,
     /// The bot that runs here: its id, and how many rooms it is in.
     pub running: Option<(crate::model::Id, usize)>,
     /// This device was linked to your others. All that is left is whether it starts with the computer.
@@ -133,9 +135,11 @@ pub fn setup(a: &App) -> El<App> {
                         .role("alert")
                         .kid(f.wrong.clone()),
                 )
-                .kid(btn("p lg", t!("Try again")).css("width:260px").click(|a, _| {
-                    (a.again, a.quit) = (true, true);
-                })),
+                .kid(btn("p lg", if f.broken { t!("Restart") } else { t!("Try again") }).css("width:260px").click(
+                    |a, _| {
+                        (a.again, a.quit) = (true, true);
+                    },
+                )),
         ),
         Step::Start => div("setup").kid(
             welcome()

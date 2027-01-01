@@ -199,17 +199,22 @@ fn fresh(why: &str) -> bool {
     yes == rfd::MessageDialogResult::Yes
 }
 
-/// A folder for what an older test version left, which is kept as it is.
-fn old_place(dir: &Path) -> PathBuf {
+/// Where the data of an older test version goes, and what no key opens any more.
+const OLDER: &str = "older version";
+const LOST: &str = "lost key";
+const DAMAGED: &str = "damaged data";
+
+/// A new folder for data that can't be opened any more, which is kept as it is.
+fn old_place(dir: &Path, name: &str) -> PathBuf {
     let free = |p: &PathBuf| !p.exists();
-    let more = (2..).map(|n| dir.join(format!("older version {n}")));
-    std::iter::once(dir.join("older version")).chain(more).find(free).expect("one of them is free")
+    let more = (2..).map(|n| dir.join(format!("{name} {n}")));
+    std::iter::once(dir.join(name)).chain(more).find(free).expect("one of them is free")
 }
 
 /// Puts everything there that belongs to the old database. The new one has the same key, so where a file keeps that, the
 /// old one gets a copy and can still be opened on its own.
 fn put_aside(dir: &Path, to: &Path) -> std::io::Result<()> {
-    const ALL: [&str; 5] = ["warble.db", "warble.db-wal", "warble.db-shm", "files", "bots"];
+    const ALL: [&str; 6] = ["warble.db", "warble.db-wal", "warble.db-shm", "files", "bots", "damaged"];
     std::fs::create_dir(to)?;
     let moved = ALL.iter().try_for_each(|f| match std::fs::rename(dir.join(f), to.join(f)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -234,7 +239,7 @@ fn core(dir: &Path, config: impl Fn() -> Config) -> Result<(Core, Events), Optio
     match Core::start(config()) {
         Err(warble_core::Fail::Old) => {
             log::error!("the data here is from an older test version");
-            let to = old_place(dir);
+            let to = old_place(dir, OLDER);
             let why = t!(
                 "Warble’s data on this computer is from an older test version, and this version can’t open it. Start fresh? The old data stays in {folder}.",
                 folder = to.display()
@@ -256,24 +261,71 @@ fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         Ok(k) => Some(k),
         Err(Fail::Shut(e)) => {
             log::error!("the password store doesn't open: {e}");
-            say(&t!(
-                "Warble can’t get its key from your system’s password store. Unlock the store, then open Warble again."
-            ));
+            say(&if cfg!(target_os = "macos") {
+                t!(
+                    "Warble needs its key from the Keychain to open your messages. Open Warble again, enter your Mac’s password and choose Always Allow. Nothing is lost."
+                )
+            } else {
+                t!(
+                    "Warble can’t get its key from your system’s password store. Unlock the store, then open Warble again."
+                )
+            });
             None
         }
         Err(Fail::Lost) => {
             log::error!("the key of the database is gone");
-            if !fresh(&t!(
+            let why = t!(
                 "The key to Warble’s data on this computer is gone, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
-            )) {
-                return None;
-            }
-            for f in ["warble.db", "warble.db-wal", "warble.db-shm"] {
-                let _ = std::fs::rename(dir.join(f), dir.join(format!("{f}.lost")));
-            }
-            os::secret::key(dir).ok()
+            );
+            if lost(dir, &old_place(dir, LOST), &why) { os::secret::key(dir).ok() } else { None }
         }
     }
+}
+
+/// Puts everything aside that nothing can open any more, if the person agrees. Nothing is deleted.
+fn lost(dir: &Path, to: &Path, why: &str) -> bool {
+    if !fresh(why) {
+        return false;
+    }
+    let done = put_aside(dir, to);
+    match &done {
+        Ok(()) => log::info!("what nothing can open is in {}", to.display()),
+        Err(e) => {
+            log::error!("the old data can't be put aside: {e}");
+            say(&t!(
+                "Warble couldn’t move the old data to {folder}: {error}. Nothing was changed. Restart this computer, then open Warble again.",
+                folder = to.display(),
+                error = e
+            ));
+        }
+    }
+    done.is_ok()
+}
+
+/// A single read from the disk that fails looks just like damage, so nothing counts as damaged before it was opened anew a
+/// few times.
+fn surely<T>(open: impl Fn() -> Result<T, Option<warble_core::Fail>>) -> Result<T, Option<warble_core::Fail>> {
+    for wait in [200, 1000] {
+        match open() {
+            Err(Some(e @ (warble_core::Fail::Key | warble_core::Fail::Broken))) => {
+                log::warn!("{e}, so it is tried again")
+            }
+            r => return r,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+    }
+    open()
+}
+
+/// The same for a database that was damaged, or that is gone from under a person who was signed in.
+fn damaged(dir: &Path) -> bool {
+    log::error!("the database is damaged");
+    let to = old_place(dir, DAMAGED);
+    let why = t!(
+        "What Warble has saved on this computer is damaged, so it can’t be opened. Start fresh? You can get back in with your recovery code, a backup or another device. The old data stays in {folder}.",
+        folder = to.display()
+    );
+    lost(dir, &to, &why)
 }
 
 /// Tells the Warble that runs, and says in the terminal if that didn't work out.
@@ -340,13 +392,10 @@ pub fn run(args: &[String]) -> i32 {
     let (tries, crashed) = Tries::begin(&dir);
     os::forget_opened();
     let kept = Kept::load(&dir);
-    let Some(key) = key(&dir) else {
-        tries.done();
-        return 1;
-    };
-    let config = || Config {
+    let config = |key: &[u8; 32]| Config {
         dir: dir.clone(),
         key: *key,
+        new_key: Some(os::secret::new_key(&dir)),
         machine: os::machine(),
         bots: os::bots_folder(&kept),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
@@ -355,7 +404,53 @@ pub fn run(args: &[String]) -> i32 {
         beside: false,
         program: None,
     };
-    let (core, events) = match core(&dir, config) {
+    #[cfg(target_os = "macos")]
+    let mut handed = os::secret::handed(&dir);
+    #[cfg(not(target_os = "macos"))]
+    let mut handed = None;
+    // An empty file would only become a new database, and nobody would hear that there was more.
+    let is_empty = std::fs::metadata(dir.join("warble.db")).map_or(true, |m| m.len() == 0);
+    if kept.signed && is_empty && !damaged(&dir) {
+        tries.done();
+        return 1;
+    }
+    let done = loop {
+        let was_handed = handed.is_some();
+        let Some(key) = handed.take().or_else(|| key(&dir)) else {
+            tries.done();
+            return 1;
+        };
+        match surely(|| core(&dir, || config(&key))) {
+            Err(Some(warble_core::Fail::Key)) if was_handed => {
+                log::warn!("the last version left a key that doesn't fit")
+            }
+            // It would be the same at every start.
+            Err(Some(warble_core::Fail::Key)) => {
+                log::error!("the key doesn't open the database");
+                let why = t!(
+                    "The key to Warble’s data on this computer doesn’t fit, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
+                );
+                if !lost(&dir, &old_place(&dir, LOST), &why) {
+                    tries.done();
+                    return 1;
+                }
+            }
+            Err(Some(warble_core::Fail::Broken)) => {
+                if !damaged(&dir) {
+                    tries.done();
+                    return 1;
+                }
+            }
+            r => {
+                #[cfg(target_os = "macos")]
+                if r.is_ok() {
+                    os::secret::keep(&dir, &key);
+                }
+                break r;
+            }
+        }
+    };
+    let (core, events) = match done {
         Ok(c) => c,
         Err(None) => {
             tries.done();
@@ -427,6 +522,23 @@ mod tests {
     }
 
     #[test]
+    fn a_read_that_fails_once_is_no_damage() {
+        use warble_core::Fail;
+        let fails = |times: u32, e: fn() -> Fail| {
+            let n = std::cell::Cell::new(0);
+            let r = surely(|| {
+                n.set(n.get() + 1);
+                if n.get() <= times { Err(Some(e())) } else { Ok(()) }
+            });
+            (r.is_ok(), n.get())
+        };
+        assert_eq!(fails(2, || Fail::Broken), (true, 3));
+        assert_eq!(fails(1, || Fail::Key), (true, 2));
+        assert_eq!(fails(9, || Fail::Broken), (false, 3));
+        assert_eq!(fails(9, || Fail::Old), (false, 1));
+    }
+
+    #[test]
     fn old_data_is_put_aside_as_a_whole() {
         let dir = std::env::temp_dir().join(format!("warble-aside-{}", std::process::id()));
         let fill = || {
@@ -435,9 +547,9 @@ mod tests {
                 std::fs::write(dir.join(f), f).unwrap();
             }
         };
-        for name in ["older version", "older version 2"] {
+        for name in [OLDER, "older version 2", LOST, "lost key 2"] {
             fill();
-            let to = old_place(&dir);
+            let to = old_place(&dir, name.trim_end_matches(" 2"));
             assert_eq!(to, dir.join(name));
             put_aside(&dir, &to).unwrap();
             assert!(!dir.join("warble.db").exists() && !dir.join("files").exists());

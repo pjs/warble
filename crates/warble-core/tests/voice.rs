@@ -564,10 +564,23 @@ fn a_cut() {
     let ears = all.each_ref().map(ear);
     let [a, b, c] = all.each_ref().map(device);
     [a, b].iter().for_each(|d| set_cut(*d, c, true));
+    // For Carol, it is her own line. The others don't seem to have left, also once the links are given up.
+    let lost = |p: &Pc| {
+        let here = p.rooms[&room].voice.iter().flat_map(|(_, l)| l);
+        here.filter(|t| t.quiet).count() == 2
+            && ids[..2].iter().all(|w| matches!(p.people[w].reach, Reach::Lost | Reach::Not))
+    };
+    all[2].until("she reaches nobody", lost);
     all[..2].iter_mut().for_each(|p| in_voice(p, room, "", &ids[..2]));
-    in_voice(&mut all[2], room, "", &ids[2..]);
+    // What others said before counts for 65 seconds otherwise.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(70) {
+        std::thread::sleep(Duration::from_millis(100));
+        all[2].until("they are still there", lost);
+    }
     [a, b].iter().for_each(|d| set_cut(*d, c, false));
     all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    all[2].until("she hears them again", |p| p.rooms[&room].voice.iter().flat_map(|(_, l)| l).all(|t| !t.quiet));
     std::thread::sleep(Duration::from_secs(1));
     let heard = speak(&all[2], Kind::Voice, &[&ears[0], &ears[1]]);
     assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");
@@ -858,6 +871,12 @@ fn removed_while_someone_passes_it_on() {
             std::thread::sleep(Duration::from_millis(33));
         }
     });
+    // They all joined at the same moment. Until their calls are one, not everyone has the keys that the pictures come with.
+    let until = Instant::now() + Duration::from_secs(20);
+    while ears.iter().enumerate().any(|(i, e)| i != 1 && e.frames.lock().unwrap().is_empty()) {
+        assert!(Instant::now() < until, "someone sees nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let until = Instant::now() + Duration::from_secs(20);
     let out = loop {
         let helped: Vec<Hash> = all.iter().flat_map(|p| p.core.media().helped()).collect();
@@ -874,14 +893,16 @@ fn removed_while_someone_passes_it_on() {
     // What was on its way counts for a second.
     std::thread::sleep(Duration::from_millis(1200));
     ears.iter().for_each(|e| e.frames.lock().unwrap().clear());
-    for _ in 0..20 {
+    // The pictures soon come with new keys. Whoever gets those later than the others sees nothing until then.
+    let (start, seen) = (Instant::now(), |i: usize| ears[i].frames.lock().unwrap().len());
+    while start.elapsed() < Duration::from_secs(1) || (0..7).any(|i| i != 1 && i != out && seen(i) <= 15) {
         assert!(!all.iter().any(|p| p.core.media().helped().contains(&devices[out])), "someone still passes it on");
+        assert_eq!(seen(out), 0, "{} still sees it", all[out].name);
+        let all: Vec<usize> = (0..7).map(seen).collect();
+        assert!(start.elapsed() < Duration::from_secs(15), "it doesn't go on for everyone: {all:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     shows.join().unwrap();
-    for (i, e) in ears.iter().enumerate().filter(|(i, _)| *i != 1) {
-        let n = e.frames.lock().unwrap().len();
-        assert!(if i == out { n == 0 } else { n > 15 }, "{n} pictures for {}", all[i].name);
-    }
+    assert_eq!(seen(out), 0, "{} still sees it", all[out].name);
 }

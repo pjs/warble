@@ -542,6 +542,8 @@ impl Node {
         let c = Config {
             dir,
             key,
+            // Its whole folder goes when it does.
+            new_key: None,
             machine: self.machine.clone(),
             bots: self.bots_dir.clone(),
             outside: self.outside,
