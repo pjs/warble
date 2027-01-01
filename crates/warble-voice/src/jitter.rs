@@ -17,6 +17,8 @@ const END: u8 = 1;
 const SAMPLES: usize = 400;
 /// Nobody waits longer than this for a late packet, in milliseconds.
 const MOST: f64 = 250.0;
+/// After so many packets that came even later, the line is slower from now on.
+const SLOWER: usize = 5;
 /// How long everyone waits at least, in milliseconds.
 const LEAST: f64 = 2.0;
 /// What was heard right before the first word goes out together with it. This many units at the most are late for no other
@@ -76,6 +78,8 @@ pub struct Incoming {
     transit: VecDeque<f64>,
     base: f64,
     wait: f64,
+    /// How many in a row came later than anybody waits.
+    behind: usize,
     /// How late nearly all of them were at the most, and the slowest, compared with the quickest.
     slow: f64,
     slowest: f64,
@@ -130,6 +134,7 @@ impl Incoming {
             pcm: VecDeque::new(),
             transit: VecDeque::new(),
             base: 0.0,
+            behind: 0,
             wait: 0.0,
             slow: 0.0,
             slowest: 0.0,
@@ -191,6 +196,13 @@ impl Incoming {
         }
         self.newest = self.newest.max(seq + units as u32);
         self.transit.push_back(late);
+        // No wait is long enough for these, so it's no use to compare them with how quick the line was before. Everything
+        // would count as late, and would be squeezed until nothing is left to bridge the smallest delay.
+        self.behind = if late - self.base > MOST && self.transit.len() > 1 { self.behind + 1 } else { 0 };
+        if self.behind == SLOWER {
+            self.transit.drain(..self.transit.len() - SLOWER);
+            self.behind = 0;
+        }
         if self.transit.len() > SAMPLES {
             self.transit.pop_front();
         }
@@ -783,6 +795,50 @@ mod tests {
         let usual = loud.iter().sum::<f32>() / loud.len() as f32;
         let least = loud.iter().copied().fold(f32::MAX, f32::min);
         assert!(least > usual * 0.2, "it is {} as loud at one place", least / usual);
+    }
+
+    /// The microphone stood still, or the way to here got longer, so from then on everything comes that much later.
+    #[test]
+    fn what_comes_later_from_now_on_is_whole() {
+        let pcm = hum(100, 1);
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let pack = |c: &[f32]| {
+            let mut p = vec![wrap(Level::Full, false)];
+            e.encode(c, &mut p).unwrap();
+            p
+        };
+        let packets: Vec<_> = pcm.chunks(UNIT).map(pack).collect();
+        for later in [5, 20, 40, 100, 300, 490] {
+            for (shaky, phase) in [0.0, 3.0].into_iter().flat_map(|s| (0..8).map(move |p| (s, f64::from(p) * 1.3))) {
+                let (mut b, mut dice, mut way) = (Incoming::new().unwrap(), Dice(3), VecDeque::new());
+                let (mut made_up, mut late) = (0, 0.0);
+                for i in 0..1200 + later {
+                    let now = f64::from(i) * 10.0;
+                    if !(500..500 + later).contains(&i) {
+                        let n = if i < 500 { i } else { i - later };
+                        way.push_back((now + dice.roll() * shaky, n));
+                    }
+                    for bit in 0..4 {
+                        // The speakers take a whole unit at once.
+                        let now = now + phase;
+                        let turn = Turn { takes: 480.0, done: f64::from(bit) * 120.0, late: 0.0 };
+                        while let Some((at, n)) = way.pop_front_if(|w| w.0 <= now) {
+                            b.put(n, &packets[n as usize % 100], at);
+                        }
+                        let was = b.empty;
+                        b.take_in(turn, &mut [0.0; 240], now);
+                        if i >= 500 + later {
+                            made_up += u32::from(b.empty > was);
+                            late = now - f64::from(b.next.unwrap_or(0) + later) * 10.0 + b.pcm.len() as f64 / 96.0;
+                        }
+                    }
+                }
+                assert!(
+                    made_up <= 5 && late < 25.0,
+                    "{made_up} made up, {late} ms late, after {later} with {shaky}, {phase}"
+                );
+            }
+        }
     }
 
     /// How the speakers take sound.
