@@ -80,14 +80,25 @@ public static class Screen {
         GetMonitorInfo(MonitorFromPoint(0, 1), ref i);
         return new[] { i.Work.L, i.Work.T, i.Work.R, i.Work.B, i.All.R, i.All.B };
     }
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint what, uint n, ref Box b, uint how);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint how);
+    /// As a taskbar at another side would do it.
+    public static bool Room(int l, int t, int r, int b) {
+        var x = new Box { L = l, T = t, R = r, B = b };
+        return SystemParametersInfo(0x2F, 0, ref x, 2);
+    }
+    static IntPtr last;
+    public static bool Move(int x, int y, int w, int h) { return SetWindowPos(last, IntPtr.Zero, x, y, w, h, 0x14); }
     public static int[] Window(uint pid) {
         int[] found = null;
         EnumWindows((w, _) => {
             uint p; GetWindowThreadProcessId(w, out p);
             var s = new StringBuilder(200); GetWindowText(w, s, 200);
             Box b;
-            if (p == pid && IsWindowVisible(w) && s.Length > 0 && DwmGetWindowAttribute(w, 9, out b, 16) == 0)
+            if (p == pid && IsWindowVisible(w) && s.Length > 0 && DwmGetWindowAttribute(w, 9, out b, 16) == 0) {
                 found = new[] { b.L, b.T, b.R, b.B, (int)GetDpiForWindow(w) };
+                last = w;
+            }
             return true;
         }, IntPtr.Zero);
         return found;
@@ -127,5 +138,49 @@ foreach ($try in '1024x768 100', '1366x768 100', '1366x768 125', '1920x1080 100'
     $g.Dispose(); $image.Dispose()
     Stop-Process $p -Force
     Start-Sleep 1
+}
+
+function Start-It {
+    $p = Start-Process $program -PassThru
+    foreach ($n in 1..150) { Start-Sleep -Milliseconds 200; if ([Screen]::Window($p.Id)) { break } }
+    Start-Sleep 3
+    return $p
+}
+function Stop-It($p) {
+    Start-Process $program quit -Wait
+    if (-not $p.WaitForExit(15000)) { Write-Host 'it did not end'; Stop-Process $p -Force }
+}
+
+# The place from the last time, on a screen as many laptops have it. The taskbar is at the bottom, the top and the left.
+[void][Screen]::Scale(100); [void][Screen]::Size(1920, 1080); Start-Sleep 2; [void][Screen]::Scale(150); Start-Sleep 3
+$rooms = @{ bottom = @(0, 0, 1920, 1008); top = @(0, 72, 1920, 1080); left = @(96, 0, 1920, 1080) }
+foreach ($side in 'bottom', 'top', 'left') {
+    $r = $rooms[$side]
+    [void][Screen]::Room($r[0], $r[1], $r[2], $r[3])
+    $env:WARBLE_DIR = Join-Path ([IO.Path]::GetTempPath()) "warble-$([Guid]::NewGuid())"
+    $p = Start-It
+    $at = [Screen]::Window($p.Id); $k = [Screen]::Work()
+    $fits = $at[0] -ge $k[0] -and $at[1] -ge $k[1] -and $at[2] -le $k[2] -and $at[3] -le $k[3]
+    if (-not $fits) { $bad++ }
+    Write-Host "$(if ($fits) { 'ok  ' } else { 'MISS' }) taskbar ${side}: the first window is at $($at[0..3] -join ', '), the room is $($k[0..3] -join ', ')"
+    # Where, how large, and whether it has to stay there.
+    $places = @(@('as an earlier version left it', 76, 76, 1800, 1008, $false), @('far down', 300, 500, 1400, 900, $false),
+        @('far to the right', 900, 100, 1400, 800, $false), @('within', 200, 150, 1400, 800, $true),
+        @('a little too far down', 200, ($r[3] - 790), 1400, 800, $true))
+    foreach ($q in $places) {
+        [void][Screen]::Window($p.Id)
+        [void][Screen]::Move($q[1], $q[2], $q[3], $q[4])
+        Start-Sleep 2
+        $was = [Screen]::Window($p.Id)
+        Stop-It $p
+        $p = Start-It
+        $at = [Screen]::Window($p.Id); $k = [Screen]::Work()
+        $fits = $at[0] -ge $k[0] -and $at[1] -ge $k[1] -and $at[2] -le $k[2] -and $at[3] -le $k[3]
+        $same = -not (0..3 | Where-Object { [Math]::Abs($at[$_] - $was[$_]) -gt 2 })
+        $good = if ($q[5]) { $same } else { $fits }
+        if (-not $good) { $bad++ }
+        Write-Host "$(if ($good) { 'ok  ' } else { 'MISS' }) taskbar ${side}, $($q[0]): from $($was[0..3] -join ', ') to $($at[0..3] -join ', '), the room is $($k[0..3] -join ', ')"
+    }
+    Stop-It $p
 }
 exit [int]($bad -gt 0)

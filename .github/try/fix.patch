@@ -107,3 +107,167 @@ index bc06b2b..f2787f2 100644
 -- 
 2.43.0
 
+From 5adc579eedcb585e4744f85f5ba65396801420de Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 20:00:47 +0000
+Subject: [PATCH] Bring a window back that an earlier version left partly
+ outside of the screen
+
+Windows put the first window too far down and to the right on many laptops, and
+it was there again at each start. Now it comes back just far enough to be whole.
+One that lies across two screens, or that reaches out only a little, stays where
+it was left. A taskbar at the top or at the side counts too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013eXYszNnu4ooEi826TLxEd
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/warble-ui/src/window.rs | 99 +++++++++++++++++++++++++++++-----
+ 1 file changed, 86 insertions(+), 13 deletions(-)
+
+diff --git a/crates/warble-ui/src/window.rs b/crates/warble-ui/src/window.rs
+index f2787f2..280b309 100644
+--- a/crates/warble-ui/src/window.rs
++++ b/crates/warble-ui/src/window.rs
+@@ -470,9 +470,31 @@ fn in_line(n: usize, (w, h): (f32, f32), screen: (f32, f32)) -> (f32, f32) {
+     (screen.0 - SIDE - (n / rows + 1) as f32 * w - step, TOP + (n % rows) as f32 * h + step)
+ }
+ 
+-/// Where a window of this size is in the middle of a screen, above the taskbar.
+-fn middle((w, h): (f32, f32), screen: &Rect) -> (f32, f32) {
+-    (screen.x + ((screen.w - w) / 2.0).max(0.0), screen.y + ((screen.h - BAR - h) / 2.0).max(0.0))
++/// Where a window of this size is in the middle of the room on a screen.
++fn middle((w, h): (f32, f32), room: &Rect) -> (f32, f32) {
++    (room.x + ((room.w - w) / 2.0).max(0.0), room.y + ((room.h - h) / 2.0).max(0.0))
++}
++
++/// Where a window opens that was at this place the last time. One that reaches out of the screen, or under the taskbar,
++/// comes back just far enough, because its message box or its buttons may be there. It only gets smaller if it has to.
++/// Nothing changes for one that lies across two screens, or that reaches out just a little.
++fn pulled_in(own: Rect, rooms: &[Rect]) -> Rect {
++    const LITTLE: f32 = 12.0;
++    let along = |at: f32, size: f32, from: f32, room: f32| {
++        if at >= from - LITTLE && at + size <= from + room + LITTLE {
++            return (at, size);
++        }
++        let size = size.min(room);
++        (at.min(from + room - size).max(from), size)
++    };
++    let on = |r: &&Rect| {
++        let both = own.cross(r);
++        both.w > LITTLE && both.h > LITTLE
++    };
++    let mut all = rooms.iter().filter(on);
++    let (Some(room), None) = (all.next(), all.next()) else { return own };
++    let ((x, w), (y, h)) = (along(own.x, own.w, room.x, room.w), along(own.y, own.h, room.y, room.h));
++    Rect::new(x, y, w, h)
+ }
+ 
+ /// How much of the screen two boxes share.
+@@ -736,6 +758,25 @@ fn least(min: (f32, f32), screen: Option<LogicalSize<f32>>) -> (f32, f32) {
+     screen.filter(|s| s.width > 0.0 && s.height > BAR).map_or(min, |s| (min.0.min(s.width), min.1.min(s.height - BAR)))
+ }
+ 
++/// The part of a screen that the taskbar leaves.
++fn room(m: &winit::monitor::MonitorHandle) -> Rect {
++    let k = m.scale_factor() as f32;
++    #[cfg(windows)]
++    {
++        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
++        use winit::platform::windows::MonitorHandleExtWindows;
++        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
++        // SAFETY: the structure says how large it is, and a screen that is gone is only an error.
++        if unsafe { GetMonitorInfoW(HMONITOR(m.hmonitor() as *mut std::ffi::c_void), &raw mut i) }.as_bool() {
++            let r = i.rcWork;
++            let [x, y, right, bottom] = [r.left, r.top, r.right, r.bottom].map(|v| v as f32 / k);
++            return Rect::new(x, y, right - x, bottom - y);
++        }
++    }
++    let (p, s) = (m.position(), m.size());
++    Rect::new(p.x as f32 / k, p.y as f32 / k, s.width as f32 / k, s.height as f32 / k - BAR)
++}
++
+ /// How large the screen is that a window is on.
+ fn screen_of(w: &Window) -> Option<LogicalSize<f32>> {
+     w.current_monitor().map(|m| m.size().to_logical(m.scale_factor()))
+@@ -1576,7 +1617,19 @@ impl<P: Program> Runner<P> {
+         if let Some(m) = events.available_monitors().find(on).or_else(|| events.primary_monitor()) {
+             let s: LogicalSize<f32> = m.size().to_logical(m.scale_factor());
+             min = least(min, Some(s));
+-            size = (size.0.min(s.width).max(min.0), size.1.min(s.height - BAR).max(min.1));
++            let room = room(&m);
++            size = (size.0.min(room.w).max(min.0), size.1.min(room.h).max(min.1));
++        }
++        let mut place = spec.place.clone();
++        // Earlier versions opened it partly outside of smaller screens, and it was there again each time.
++        if let Place::At(x, y) = place
++            && cfg!(windows)
++            && !spec.floats
++        {
++            let rooms: Vec<_> = events.available_monitors().map(|m| room(&m)).collect();
++            // The size from the last time counts here, or one that lay across two screens would seem to be on one.
++            let r = pulled_in(Rect::new(x, y, spec.size.0, spec.size.1), &rooms);
++            (place, size) = (Place::At(r.x, r.y), (r.w.min(size.0).max(min.0), r.h.min(size.1).max(min.1)));
+         }
+         let mut a = Window::default_attributes()
+             .with_title(&spec.title)
+@@ -1595,13 +1648,11 @@ impl<P: Program> Runner<P> {
+         if spec.full {
+             a = a.with_fullscreen(Some(Fullscreen::Borderless(None)));
+         }
+-        match spec.place {
++        match place {
+             // Windows puts each new window a bit further down and to the right, also where it then reaches out of the screen.
+             Place::Any if cfg!(windows) => {
+                 if let Some(m) = events.primary_monitor() {
+-                    let (k, p, s) = (m.scale_factor() as f32, m.position(), m.size());
+-                    let screen = Rect::new(p.x as f32 / k, p.y as f32 / k, s.width as f32 / k, s.height as f32 / k);
+-                    let (x, y) = middle(size, &screen);
++                    let (x, y) = middle(size, &room(&m));
+                     a = a.with_position(LogicalPosition::new(x, y));
+                 }
+             }
+@@ -3491,13 +3542,35 @@ mod tests {
+ 
+     #[test]
+     fn a_first_window_is_all_on_the_screen() {
+-        for (x, y, w, h) in [(0.0, 0.0, 1024.0, 768.0), (0.0, 0.0, 1366.0, 768.0), (-1280.0, 200.0, 1280.0, 720.0)] {
+-            let size = (1200.0_f32.min(w), 800.0_f32.min(h - BAR));
++        for (x, y, w, h) in [(0.0, 0.0, 1024.0, 720.0), (60.0, 0.0, 1306.0, 768.0), (-1280.0, 248.0, 1280.0, 672.0)] {
++            let size = (1200.0_f32.min(w), 800.0_f32.min(h));
+             let at = middle(size, &Rect::new(x, y, w, h));
+-            assert!(at.0 >= x && at.0 + size.0 <= x + w, "{at:?} on {w} x {h}");
+-            assert!(at.1 >= y && at.1 + size.1 <= y + h - BAR, "{at:?} on {w} x {h}");
++            assert!(at.0 >= x && at.0 + size.0 <= x + w, "{at:?} in {w} x {h}");
++            assert!(at.1 >= y && at.1 + size.1 <= y + h, "{at:?} in {w} x {h}");
+         }
+-        assert_eq!(middle((1200.0, 800.0), &Rect::new(0.0, 0.0, 1920.0, 1080.0)), (360.0, 116.0));
++        assert_eq!(middle((1200.0, 800.0), &Rect::new(0.0, 0.0, 1920.0, 1032.0)), (360.0, 116.0));
++    }
++
++    #[test]
++    fn a_window_that_was_left_outside_comes_back() {
++        let r = Rect::new;
++        let one = [r(0.0, 0.0, 1280.0, 672.0)];
++        // Where earlier versions put it on 1920 x 1080 at 150 %.
++        assert_eq!(pulled_in(r(50.7, 50.7, 1200.0, 672.0), &one), r(50.7, 0.0, 1200.0, 672.0));
++        assert_eq!(pulled_in(r(300.0, 20.0, 1000.0, 600.0), &one), r(280.0, 20.0, 1000.0, 600.0));
++        assert_eq!(pulled_in(r(100.0, 100.0, 1400.0, 800.0), &one), r(0.0, 0.0, 1280.0, 672.0), "it is too large");
++        // Under a taskbar at the left, and under one at the top.
++        assert_eq!(pulled_in(r(0.0, 10.0, 900.0, 600.0), &[r(60.0, 0.0, 1220.0, 720.0)]).x, 60.0);
++        assert_eq!(pulled_in(r(10.0, 0.0, 900.0, 600.0), &[r(0.0, 48.0, 1280.0, 672.0)]).y, 48.0);
++        for stays in [r(40.0, 30.0, 900.0, 600.0), r(390.0, 82.0, 900.0, 600.0), r(-8.0, 0.0, 900.0, 600.0)] {
++            assert_eq!(pulled_in(stays, &one), stays);
++        }
++        // Across two screens, also if they are of different heights, and on one that is gone.
++        let two = [one[0], r(1280.0, -200.0, 1920.0, 1032.0)];
++        for stays in [r(900.0, 50.0, 1200.0, 700.0), r(5000.0, 50.0, 1200.0, 700.0)] {
++            assert_eq!(pulled_in(stays, &two), stays);
++        }
++        assert_eq!(pulled_in(r(2400.0, 300.0, 1200.0, 800.0), &two), r(2000.0, 32.0, 1200.0, 800.0), "on the second");
+     }
+ 
+     #[test]
+-- 
+2.43.0
+
