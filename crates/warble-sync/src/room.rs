@@ -5562,7 +5562,8 @@ impl Room {
     fn note_profile(&mut self, p: Signed<Named>) -> bool {
         let Some(who) = self.person_of(&p.what.by) else { return false };
         let key = (who, p.what.profile.nick);
-        let new = self.profiles.get(&key).is_none_or(|o| o.what.at < p.what.at);
+        // Two devices of one person may say it at the same moment, and everyone has to settle on the same one.
+        let new = self.profiles.get(&key).is_none_or(|o| (o.what.at, o.what.by) < (p.what.at, p.what.by));
         if new {
             self.profiles.insert(key, p);
             self.event(Event::List);

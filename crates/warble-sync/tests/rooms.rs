@@ -12,9 +12,9 @@ use warble_crypto::identity::{Master, Person};
 use warble_crypto::mls::MemberKey;
 use warble_crypto::{Hash, pack, random, unpack};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
-use warble_sync::log::{Moment, What};
+use warble_sync::log::{Moment, Profile, What};
 use warble_sync::members::{
-    Act, Change, InviteCard, Joining, Kind, Last, Role, Setting, SignedChange, joining, resetting,
+    Act, Change, Icon, InviteCard, Joining, Kind, Last, Role, Setting, SignedChange, joining, resetting,
 };
 use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Package, Room, RoomError, To};
 use warble_sync::store::Store;
@@ -964,6 +964,31 @@ fn a_second_device_and_its_removal() {
     w.run(500);
     w.agree_on(&[0, 2], &["from the PC", "from the laptop", "bye PC"]);
     assert_eq!(w.texts(1).len(), 2);
+}
+
+/// Two devices of one person name them anew in the same millisecond. Everyone ends up with the same name, whichever they
+/// heard first.
+#[test]
+fn two_names_at_the_same_moment() {
+    let mut w = World::room(&["Alice", "Bob"]);
+    let laptop = w.pcs[1].other("Bob's laptop");
+    w.pcs.push(laptop);
+    let card = Box::new(w.pcs[2].me.card.clone());
+    w.act(1, Act::Device(card));
+    w.learn(2, 1);
+    w.connect(2, 1);
+    w.connect(2, 0);
+    w.run(2000);
+    for round in 0..4 {
+        for (i, name) in [(1, format!("PC {round}")), (2, format!("laptop {round}"))] {
+            let p = Profile { name, face: Icon::Letter, nick: true };
+            w.with(i, |r, cx| r.introduce(cx, p).unwrap());
+        }
+        w.run(2000);
+        let bob = w.id(1);
+        let names = [0, 1, 2].map(|i| w.pcs[i].room.as_ref().unwrap().nick(&bob).unwrap().name.clone());
+        assert!(names[0].ends_with(&round.to_string()) && names.iter().all(|n| *n == names[0]), "{names:?}");
+    }
 }
 
 /// Whoever deletes a room keeps the links, but what still comes for it leads nowhere, also the questions. Right after,
