@@ -13,11 +13,15 @@ pub const QUIET: &str = "--quiet";
 /// as Warble starts, because the system gives another name for a program that was replaced since, as by an update.
 pub fn exe() -> Option<PathBuf> {
     static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let ask = || {
-        let image = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(Into::into);
-        image.or_else(|| std::env::current_exe().ok())
-    };
-    EXE.get_or_init(ask).clone()
+    EXE.get_or_init(|| image().or_else(|| std::env::current_exe().ok())).clone()
+}
+
+/// The `AppImage` that this copy runs from, if it does. What another `AppImage` has started knows the name of that one, so
+/// this program has to be inside of it.
+pub fn image() -> Option<PathBuf> {
+    let var = |n| std::env::var_os(n).filter(|v| cfg!(target_os = "linux") && !v.is_empty()).map(PathBuf::from);
+    let (image, inside) = (var("APPIMAGE")?, var("APPDIR")?.canonicalize().ok()?);
+    std::env::current_exe().ok()?.starts_with(inside).then_some(image)
 }
 
 /// Whether macOS runs a copy of the app from a temporary place, because it was opened where it was downloaded. That place is
@@ -222,9 +226,9 @@ mod sys {
 #[cfg(all(unix, not(target_os = "macos")))]
 mod sys {
     use std::io::ErrorKind;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use super::{QUIET, exe};
+    use super::{QUIET, exe, image};
     use crate::os::{APP_ID, NAME, SCHEME, home};
 
     fn config() -> PathBuf {
@@ -236,14 +240,39 @@ mod sys {
         config().join("autostart").join(format!("{APP_ID}.desktop"))
     }
 
-    /// Writes a path the way desktop files want it.
-    fn quoted(p: &std::path::Path) -> String {
+    /// The command that starts this program, written the way desktop files want it: once for the quotes, and once more for
+    /// the file.
+    pub fn command(p: &Path) -> String {
         let s = p.display().to_string();
-        format!("\"{}\"", s.replace('\\', r"\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+        let mut out = String::new();
+        for c in s.chars() {
+            match c {
+                '\\' => out += r"\\\\",
+                '"' | '$' | '`' => out.extend([r"\\", c.encode_utf8(&mut [0; 4])]),
+                '%' => out += "%%",
+                c => out.push(c),
+            }
+        }
+        // GNOME and systemd look for the program before they make one of two, so that one can't be the first word.
+        format!("{}\"{out}\"", if s.contains('%') { "env " } else { "" })
     }
 
-    fn entry(exec: &str, more: &str) -> String {
-        format!("[Desktop Entry]\nType=Application\nName={NAME}\nExec={exec}\nIcon={SCHEME}\nTerminal=false\n{more}")
+    /// Desktops leave out what is gone, such as after someone has deleted an `AppImage`.
+    fn entry(program: &Path, args: &str, more: &str) -> String {
+        format!(
+            "[Desktop Entry]\nType=Application\nName={NAME}\nExec={} {args}\n{TRY}{}\nIcon={SCHEME}\nTerminal=false\n{more}",
+            command(program),
+            program.display().to_string().replace('\\', r"\\"),
+        )
+    }
+
+    /// Names the program that has to be there.
+    const TRY: &str = "TryExec=";
+
+    /// The program that such a file is for, if that is gone.
+    pub fn gone(entry: &str) -> Option<PathBuf> {
+        let p = PathBuf::from(entry.lines().find_map(|l| l.strip_prefix(TRY))?.replace(r"\\", r"\"));
+        (p.is_absolute() && !p.exists()).then_some(p)
     }
 
     /// Some desktops leave the file there and only write into it that it is off.
@@ -261,7 +290,7 @@ mod sys {
     /// The desktop may have added something of its own, so only what it starts counts.
     pub fn is_right() -> bool {
         let Some(e) = exe() else { return true };
-        let line = format!("Exec={} {QUIET}", quoted(&e));
+        let line = format!("Exec={} {QUIET}", command(&e));
         std::fs::read_to_string(file()).is_ok_and(|t| t.lines().any(|l| l == line))
     }
 
@@ -269,7 +298,7 @@ mod sys {
         let r = if on {
             let Some(e) = exe() else { return };
             std::fs::create_dir_all(config().join("autostart"))
-                .and_then(|()| std::fs::write(file(), entry(&format!("{} {QUIET}", quoted(&e)), "")))
+                .and_then(|()| std::fs::write(file(), entry(&e, QUIET, "")))
         } else {
             std::fs::remove_file(file())
         };
@@ -281,30 +310,36 @@ mod sys {
 
     /// A package brings its own desktop file. An `AppImage` has none, so it makes one that opens Warble's links.
     pub fn links() {
-        if std::env::var_os("APPIMAGE").is_none() {
-            return;
-        }
-        let Some(e) = exe() else { return };
         let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute());
         let data = data.unwrap_or_else(|| home().join(".local/share"));
         let more = format!(
             "Comment=Voice and text chat for groups\nCategories=Network;InstantMessaging;AudioVideo;\n\
              MimeType=x-scheme-handler/{SCHEME};\nStartupNotify=true\nStartupWMClass={SCHEME}\n"
         );
-        let text = entry(&format!("{} %u", quoted(&e)), &more);
         let (apps, icons) = (data.join("applications"), data.join("icons/hicolor/256x256/apps"));
-        let to = apps.join(format!("{APP_ID}.desktop"));
+        let (to, icon) = (apps.join(format!("{APP_ID}.desktop")), icons.join(format!("{SCHEME}.png")));
+        let refresh = || {
+            let _ = std::process::Command::new("update-desktop-database").arg(&apps).status();
+        };
+        let Some(e) = image() else {
+            // One that an `AppImage` has left would hide the one of the package.
+            if std::fs::read_to_string(&to).is_ok_and(|t| gone(&t).is_some()) {
+                let _ = std::fs::remove_file(&to);
+                let _ = std::fs::remove_file(&icon);
+                refresh();
+            }
+            return;
+        };
+        let text = entry(&e, "%u", &more);
         if std::fs::read_to_string(&to).is_ok_and(|t| t == text) {
             return;
         }
         let r = std::fs::create_dir_all(&apps)
             .and_then(|()| std::fs::create_dir_all(&icons))
-            .and_then(|()| std::fs::write(icons.join(format!("{SCHEME}.png")), crate::os::ICON))
+            .and_then(|()| std::fs::write(&icon, crate::os::ICON))
             .and_then(|()| std::fs::write(&to, text));
         match r {
-            Ok(()) => {
-                let _ = std::process::Command::new("update-desktop-database").arg(&apps).status();
-            }
+            Ok(()) => refresh(),
             Err(e) => log::warn!("Warble's links can't be opened from other programs: {e}"),
         }
     }
@@ -360,5 +395,32 @@ mod tests {
         assert!(!is_off(on));
         assert!(is_off(&on.replace("false", "true")));
         assert!(is_off(&format!("{on}X-GNOME-Autostart-enabled = False\n")));
+    }
+
+    /// What GNOME makes of these was tried with `gio launch`, and of the others with `desktop-file-validate`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn folders_with_odd_names() {
+        use super::sys::command;
+        for (path, is) in [
+            ("/home/pat/Warble.AppImage", r#""/home/pat/Warble.AppImage""#),
+            ("/home/pat/My Äpps/W.AppImage", r#""/home/pat/My Äpps/W.AppImage""#),
+            ("/a$b`c\"d", r#""/a\\$b\\`c\\"d""#),
+            ("/a\\b", r#""/a\\\\b""#),
+            ("/My%20Apps/W", r#"env "/My%%20Apps/W""#),
+        ] {
+            assert_eq!(command(path.as_ref()), is);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn what_a_deleted_one_left() {
+        use super::sys::gone;
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(gone(&format!("[Desktop Entry]\nTryExec={}\n", me.display())), None);
+        assert_eq!(gone("Exec=\"/nowhere\\\\b\"\nTryExec=/nowhere\\\\b\n"), Some("/nowhere\\b".into()));
+        assert_eq!(gone("Exec=warble %u\nTryExec=warble\n"), None, "somewhere in the search path");
+        assert_eq!(gone("Exec=warble %u\n"), None, "someone wrote it by hand");
     }
 }
