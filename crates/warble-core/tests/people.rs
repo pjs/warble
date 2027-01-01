@@ -1077,7 +1077,7 @@ fn a_lost_device_that_is_still_online() {
     let (_, device) = (words(&mut lost), lost.me.as_ref().unwrap().device);
     let file = std::env::temp_dir().join(format!("warble-backup-{:x}", common::rand()));
     lost.send(Cmd::Export { path: file.clone(), history: true, pass: Some(common::secret("a long enough one")) });
-    lost.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
+    lost.hear("it is written", |e| matches!(e, Event::Exported(Ok(()))).then_some(()));
 
     let old = bob.me.as_ref().unwrap().device;
     let mut moved = link(&mut bob, "His new PC");

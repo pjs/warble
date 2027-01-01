@@ -219,7 +219,8 @@ impl Core {
         // that one is needed, that is over.
         let _ = std::thread::Builder::new().name("random".into()).spawn(|| _ = warble_crypto::random::<1>());
         std::fs::create_dir_all(files::folder(&c.dir))?;
-        node::clear_old(&c.dir);
+        files::clear_halves(&c.dir);
+        hold::sweep(&c.dir);
         let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
         store.check()?;
         let noted = c.dir.join(node::BROKEN);

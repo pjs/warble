@@ -602,7 +602,7 @@ impl Node {
             if let Err(e) = &r {
                 tracing::warn!("the backup couldn't be written: {e}");
             }
-            let _ = out.send(Event::Exported(r.is_ok()));
+            let _ = out.send(Event::Exported(r.map_err(|e| e.to_string())));
         });
         Ok(())
     }
@@ -720,6 +720,17 @@ pub fn asks_for_passphrase(path: &Path) -> Option<bool> {
 
 /// Writes a backup. When this is done, it is on the disk or the stick for good, and an older one of the same name was
 /// there until then.
+/// Removes the copies that a backup was made of or read from, if Warble was closed in the middle of it.
+pub fn sweep(dir: &Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name();
+        let name = name.to_string_lossy();
+        if ["backup-", "restore-"].iter().any(|s| name.starts_with(s)) && name.contains(".tmp") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
 fn write_backup(path: &Path, db: &Path, key: &[u8; 32], lock: &Lock) -> Res {
     let half = path.with_extension("part");
     let write = || -> Res {

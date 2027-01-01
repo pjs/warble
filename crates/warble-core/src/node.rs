@@ -301,8 +301,8 @@ pub struct Node {
     pub files: Files,
     pub calls: Calls,
     pub doors: Doors,
-    /// The picture that was deleted last from a room, by its name, in case it should come back.
-    pub emoji_gone: Option<(Hash, String, warble_sync::log::FileRef)>,
+    /// The pictures that were deleted last from rooms, by their names, in case one should come back.
+    pub emoji_gone: VecDeque<(Hash, String, warble_sync::log::FileRef)>,
     pub ladder: Ladder,
     pub bots: crate::bots::Bots,
     pub hold: crate::hold::Hold,
@@ -677,7 +677,7 @@ impl Node {
             sent_near: BTreeSet::new(),
             calls: Calls::default(),
             doors: Doors::default(),
-            emoji_gone: None,
+            emoji_gone: VecDeque::new(),
             ladder: Ladder::default(),
             bots: crate::bots::Bots::new(c.beside),
             program_dir: c.program.clone(),

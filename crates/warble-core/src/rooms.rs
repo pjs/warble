@@ -171,10 +171,15 @@ impl Node {
             Cmd::DeleteEmoji { room, name } => {
                 let was = self.list(&room).and_then(|l| Some(l.emoji.get(&name)?.0.clone()));
                 self.act(&room, Act::NoEmoji(name.clone()))?;
-                self.emoji_gone = was.map(|f| (room, name, f));
+                self.emoji_gone.extend(was.map(|f| (room, name, f)));
+                // No more than that can be offered on the screen at once.
+                while self.emoji_gone.len() > 3 {
+                    self.emoji_gone.pop_front();
+                }
             }
             Cmd::RestoreEmoji { room, name } => {
-                if let Some((_, _, file)) = self.emoji_gone.take_if(|(r, n, _)| *r == room && *n == name) {
+                let at = self.emoji_gone.iter().rposition(|(r, n, _)| *r == room && *n == name);
+                if let Some((_, _, file)) = at.and_then(|i| self.emoji_gone.remove(i)) {
                     self.act(&room, Act::Emoji { name, file })?;
                 }
             }

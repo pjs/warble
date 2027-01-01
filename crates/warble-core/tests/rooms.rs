@@ -70,6 +70,39 @@ fn a_deleted_emoji_comes_back() {
     alice.until("for her too", |p| has(p));
 }
 
+/// Closed in the middle of a backup, Warble had left a copy of all it knows, which no one could open any more.
+#[test]
+fn nothing_stays_of_an_interrupted_backup() {
+    common::log();
+    let alice = Pc::person("Alice");
+    let left = ["backup-0123456789abcdef.tmp", "backup-0123456789abcdef.tmp-wal", "restore-0123456789abcdef.tmp"];
+    for name in left {
+        std::fs::write(alice.dir.join(name), "half").unwrap();
+    }
+    std::fs::write(alice.dir.join("backup-of-mine"), "whole").unwrap();
+    let mut alice = alice.again();
+    alice.until("she is back", |p| p.me.is_some());
+    assert!(left.iter().all(|n| !alice.dir.join(n).exists()));
+    assert!(alice.dir.join("backup-of-mine").exists());
+}
+
+/// Two are deleted in a row, and the first one should come back.
+#[test]
+fn each_deleted_emoji_can_come_back() {
+    let (mut alice, mut bob, room) = two(true);
+    let has = |p: &Pc, name: &str| p.rooms.get(&room).is_some_and(|r| r.emoji.iter().any(|(n, ..)| n == name));
+    for name in ["owl", "fox"] {
+        alice.send(Cmd::AddEmoji { room, name: name.into(), png: name.as_bytes().to_vec() });
+        alice.until("it is there", |p| has(p, name));
+    }
+    for name in ["owl", "fox"] {
+        alice.send(Cmd::DeleteEmoji { room, name: name.into() });
+    }
+    bob.until("both are gone", |p| !has(p, "owl") && !has(p, "fox"));
+    alice.send(Cmd::RestoreEmoji { room, name: "owl".into() });
+    bob.until("the owl is back", |p| has(p, "owl") && !has(p, "fox"));
+}
+
 #[test]
 fn what_nobody_gets_waits_for_nobody() {
     common::log();
@@ -859,7 +892,7 @@ fn a_backup_file() {
     alice.hear("it is open", |e| matches!(e, Event::Unlocked(true)).then_some(()));
     alice.send(Cmd::Export { path: file.clone(), history: true, pass: None });
     assert!(alice.hear("it is written", |e| match e {
-        Event::Exported(ok) => Some(*ok),
+        Event::Exported(r) => Some(r.is_ok()),
         _ => None,
     }));
     let id = alice.id();
@@ -905,8 +938,16 @@ fn a_backup_file_while_signed_in() {
     assert!(!alice.me.as_ref().unwrap().code_saved);
     alice.send(Cmd::WordsSaved(None));
     alice.until("they are saved", |p| p.me.as_ref().unwrap().code_saved);
+    // A backup that can't be written says why, and leaves nothing behind.
+    let nowhere = std::env::temp_dir().join(format!("warble-nowhere-{:x}", common::rand())).join("backup");
+    alice.send(Cmd::Export { path: nowhere, history: true, pass: Some(common::secret("a long enough one")) });
+    let why = alice.hear("it can't be written", |e| match e {
+        Event::Exported(Err(why)) => Some(why.clone()),
+        _ => None,
+    });
+    assert!(why.contains("os error"), "{why}");
     alice.send(export());
-    alice.hear("it is written", |e| matches!(e, Event::Exported(true)).then_some(()));
+    alice.hear("it is written", |e| matches!(e, Event::Exported(Ok(()))).then_some(()));
     let open = |s: &str| Cmd::Restore { path: file.clone(), secret: common::secret(s) };
 
     // Where nothing is missing, nothing changes.

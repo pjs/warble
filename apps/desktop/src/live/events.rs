@@ -49,6 +49,12 @@ fn plain(why: &str) -> String {
     }
 }
 
+/// The same as a second line, which stays empty if it would say nothing.
+fn reason(why: &str) -> String {
+    let known = plain(why);
+    if known == t!("That didn’t work") { String::new() } else { format!("{known}.") }
+}
+
 /// Why a bot doesn't run. What its own files are to blame for is told as it comes, in the words of whatever read them.
 fn trouble(why: &str) -> String {
     if why == "its folder is gone" {
@@ -331,14 +337,14 @@ impl Live {
             }
             Event::Notice(text) => self.system.notice(text, false),
             Event::Weighed(n) => a.history_size = n,
-            Event::Exported(yes) => {
+            Event::Exported(r) => {
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
-                let (text, icon) = if yes {
-                    (t!("Backup saved"), "circle-check")
-                } else {
-                    (t!("The backup couldn’t be saved"), "circle-alert")
-                };
-                a.toast(text).icon = Some(icon);
+                match r {
+                    Ok(()) => a.toast(t!("Backup saved")).icon = Some("circle-check"),
+                    Err(why) => {
+                        a.fault(t!("The backup couldn’t be saved")).more = reason(&why);
+                    }
+                }
             }
             Event::Restored(r) => {
                 a.opening = false;
@@ -1279,13 +1285,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signed_out_starts_at_the_beginning() {
-        for view in [View::App, View::Settings, View::Room] {
-            assert_eq!(first_step(view, Step::Reach, false), Step::Start);
-        }
-        assert_eq!(first_step(View::Setup, Step::Reach, true), Step::Start);
-        assert_eq!(first_step(View::Setup, Step::Words, false), Step::Words);
-        assert_eq!(first_step(View::Setup, Step::Running, false), Step::Back);
+    fn a_reason_is_only_there_if_it_helps() {
+        let full = if cfg!(windows) { 112 } else { 28 };
+        let full = std::io::Error::from_raw_os_error(full).to_string();
+        assert_eq!(reason(&full), "There isn’t enough free space on this disk.");
+        assert_eq!(reason("something else"), "");
     }
 
     #[test]

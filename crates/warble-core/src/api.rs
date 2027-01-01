@@ -196,7 +196,7 @@ pub enum Cmd {
         name: String,
         png: Vec<u8>,
     },
-    /// Brings back the one that was deleted last.
+    /// Brings back one that was deleted just now.
     RestoreEmoji {
         room: Hash,
         name: String,
@@ -887,7 +887,8 @@ pub enum Event {
         sure: bool,
     },
     Weighed(u64),
-    Exported(bool),
+    /// A backup is written, or what went wrong.
+    Exported(Result<(), String>),
     /// Whether the recovery code or a backup file worked, and otherwise what is wrong: the "words", the "secret" of the
     /// file, the "person" it belongs to, that it is too "old" or from a "newer" version, or that it is "damaged".
     Restored(Result<(), &'static str>),
