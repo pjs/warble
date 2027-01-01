@@ -3053,6 +3053,28 @@ fn nobody_can_hide_what_someone_says_next() {
     assert_eq!(w.texts(2), ["live", "while Bob was away"]);
 }
 
+/// Someone kept a package that Bob's PC signed and never got an answer to. Nothing but its date tells that it is old, as the
+/// dates inside it aren't looked at.
+#[test]
+fn an_old_package_adds_nobody() {
+    const MINUTE: i64 = 60_000;
+    let mut w = World::room(&["Alice", "Bob"]);
+    w.hung = Some(1);
+    w.run(12 * MINUTE);
+    for (age, adds) in [(11 * MINUTE, false), (9 * MINUTE, true)] {
+        let r = w.pcs[0].room.as_ref().unwrap();
+        let (id, before) = (r.id, r.epoch());
+        let me = &w.pcs[1].me;
+        let package = warble_crypto::mls::Ticket::new(&me.member).unwrap().package().to_vec();
+        let what = room::Package { room: id, device: me.device, time: w.now - age, package };
+        let (d, package) = (me.device, Signed::new(&me.key, Use::Package, what));
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Package(Box::new(package)))).unwrap();
+        w.run(15_000);
+        let after = w.pcs[0].room.as_ref().unwrap().epoch();
+        assert_eq!(after != before, adds, "{} minutes old", age / MINUTE);
+    }
+}
+
 /// Mallory asks for the keys again and again, says each time that they came, and changes something small in between.
 #[test]
 fn small_changes_dont_get_anyone_more_keys() {

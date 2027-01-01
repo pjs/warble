@@ -19,8 +19,8 @@ use openmls::prelude::{
     Extensions, GroupContext, GroupId, KeyPackage, LeafNodeIndex, LeafNodeLifetimePolicy, LeafNodeParameters, Lifetime,
     Member, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn,
     PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, Proposal, ProposalOrRefType, ProtocolMessage,
-    ProtocolVersion, RatchetTreeIn, RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedCommit,
-    StagedWelcome, UnknownExtension, WireFormatPolicy,
+    ProtocolVersion, RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedCommit, StagedWelcome,
+    UnknownExtension, WireFormatPolicy,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
@@ -158,10 +158,16 @@ fn capabilities() -> Capabilities {
     )
 }
 
-/// Three months, and an hour before now for clocks that run fast.
+/// Three months, and an hour before now. MLS wants one in every package, but [`ANY_TIME`] says why nobody checks it.
 fn lifetime() -> Lifetime {
     Lifetime::new(60 * 60 * 24 * 84)
 }
+
+/// Nobody's clock decides who gets the keys. Someone whose clock is a few hours ahead of the one who lets them in could never
+/// read anything otherwise. A room has a check of its own: it only takes a package that the device signed a few minutes ago, by
+/// what is known of that device's clock. A call doesn't look at the age. An old package there gives nobody a key, because the
+/// private half of it is gone.
+const ANY_TIME: LeafNodeLifetimePolicy = LeafNodeLifetimePolicy::Skip;
 
 /// Every device in a room has to understand the fingerprint.
 fn required() -> RequiredCapabilitiesExtension {
@@ -188,10 +194,14 @@ pub struct Ticket {
 
 impl Ticket {
     pub fn new(me: &MemberKey) -> Result<Self> {
+        Self::lasting(me, lifetime())
+    }
+
+    fn lasting(me: &MemberKey, lifetime: Lifetime) -> Result<Self> {
         let p = Provider::new(State::new());
         let bundle = KeyPackage::builder()
             .leaf_node_capabilities(capabilities())
-            .key_package_lifetime(lifetime())
+            .key_package_lifetime(lifetime)
             .build(SUITE, &p, &me.pair.signer(&p.crypto), me.credential())
             .map_err(failed)?;
         let package = openmls::prelude::MlsMessageOut::from(bundle.key_package().clone());
@@ -227,7 +237,7 @@ fn read_package(package: &[u8]) -> Result<KeyPackage> {
     let m = MlsMessageIn::tls_deserialize_exact(package).map_err(|_| Error::Damaged)?;
     let MlsMessageBodyIn::KeyPackage(p) = m.extract() else { return Err(Error::Damaged) };
     let crypto = CryptoProvider::new().map_err(failed)?;
-    let p = KeyPackageIn::validate(p, &crypto, ProtocolVersion::Mls10).map_err(failed)?;
+    let p = p.validate_with_lifetime_policy(&crypto, ProtocolVersion::Mls10, ANY_TIME).map_err(failed)?;
     if p.ciphersuite() != SUITE {
         return Err(Error::Refused("another cipher suite"));
     }
@@ -350,13 +360,9 @@ impl Group {
         let MlsMessageBodyIn::Welcome(w) = m.extract() else { return Err(Error::Damaged) };
         let mut b = StagedWelcome::build_from_welcome(&provider, &config, w)
             .map_err(failed)?
-            .leaf_node_lifetime_policy(ANY_TIME);
-        if let Some(t) = tree {
-            let all = t.iter().flat_map(|n| if n.is_empty() { &[0][..] } else { n }).copied().collect::<Vec<u8>>();
-            let all = VLBytes::new(all).tls_serialize_detached().map_err(failed)?;
-            b = b.with_ratchet_tree(RatchetTreeIn::tls_deserialize_exact(all).map_err(|_| Error::Damaged)?);
-        }
-        let staged = b.build().map_err(failed)?;
+            .leaf_node_lifetime_policy(ANY_TIME)
+            .build()
+            .map_err(failed)?;
         if staged.group_context().ciphersuite() != SUITE {
             return Err(Error::Refused("another cipher suite"));
         }
@@ -558,6 +564,7 @@ impl Group {
             .commit_builder()
             .consume_proposal_store(false)
             .force_self_update(renew)
+            .leaf_node_lifetime_policy(ANY_TIME)
             .leaf_node_parameters(own.build())
             .propose_adds(adds)
             .propose_removals(removes);
@@ -611,8 +618,7 @@ impl Group {
     pub fn read_commit(&mut self, commit: &[u8], devices: &dyn Devices) -> Result<Staged> {
         self.sure()?;
         let m = self.protocol(commit)?;
-        let skip = LeafNodeLifetimePolicy::Skip;
-        let m = self.group.process_message_with_lifetime_policy(&self.provider, m, skip).map_err(failed)?;
+        let m = self.group.process_message_with_lifetime_policy(&self.provider, m, ANY_TIME).map_err(failed)?;
         let Sender::Member(by) = *m.sender() else {
             return Err(Error::Refused("a change from outside the group"));
         };
@@ -863,6 +869,26 @@ mod tests {
         let m = groups[3].seal(&all[3].key, b"", b"secret").unwrap();
         for (i, g) in groups.iter_mut().enumerate().filter(|(n, _)| *n != 3) {
             assert_eq!(g.open(&m).is_ok(), i != 7, "{i}");
+        }
+    }
+
+    #[test]
+    fn the_clock_does_not_keep_anyone_out() {
+        let ([a, b, c, d], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        let now = lifetime().not_before() + 60 * 60;
+        let year = 60 * 60 * 24 * 365;
+        // Three hours ahead, two years ahead and two years behind.
+        for (n, (who, from)) in
+            [(&b, now + 60 * 60 * 3), (&c, now + 2 * year), (&d, now - 2 * year)].into_iter().enumerate()
+        {
+            let print = list(n as u8 + 2);
+            let t = Ticket::lasting(&who.key, Lifetime::init(from, from + 60 * 60 * 24 * 84)).unwrap();
+            assert_eq!(package_device(t.package(), &devices).unwrap(), who.id);
+            let made = ga.change(&a.key, &[t.package().to_vec()], &[], Some(&print)).unwrap();
+            ga.keep().unwrap();
+            let g = Group::join(b"room", t, &made.welcome.unwrap(), &devices, |_, _| Ok(())).unwrap();
+            assert_eq!(g.epoch(), ga.epoch());
         }
     }
 
