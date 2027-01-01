@@ -240,6 +240,17 @@ def shortcuts(a, step):
     step("the shortcut leaves voice", a.has("Join voice"))
 
 
+def sharing(a, step):
+    step("Ada joins voice again", a.press("Join voice") and a.has("Leave voice"))
+    a.front()
+    step("the window for sharing opens", a.press("Share screen") and a.has("Share your screen"))
+    time.sleep(3)
+    a.shot("sharing")
+    (a.out / "sharing.txt").write_text("\n".join(a.do("tree").get("tree", [])), encoding="utf-8")
+    a.do("key", keys="escape")
+    step("Ada leaves voice", a.press("Leave voice") and a.has("Join voice"))
+
+
 def again(a, step):
     step("the quit command is taken", a.tell("quit"))
     step("the app ends", a.ends())
@@ -268,6 +279,7 @@ def main():
         files(a, b, step)
         settings(a, step)
         shortcuts(a, step)
+        sharing(a, step)
         again(a, step)
         for p in (a, b):
             step(f"{p.name} quits", p.tell("quit") and p.ends())

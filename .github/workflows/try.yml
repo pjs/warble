@@ -201,3 +201,64 @@ jobs:
           name: use
           path: ${{ runner.temp }}/found
           retention-days: 7
+
+  # Would it also run on older Macs and on those with an Intel processor? GitHub has none left with macOS 14.
+  older:
+    name: Using it on ${{ matrix.os }}
+    needs: [plan, use]
+    if: always() && contains(needs.plan.outputs.what, 'older')
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: -C link-arg=-Wl,-weak_framework,CoreAudio
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: own
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          path: warble
+          persist-credentials: false
+      - run: |
+          cp -R own/.github/try warble/.github/
+          warble/.github/setup.sh
+          swiftc -O -o "$RUNNER_TEMP/hands" warble/.github/try/mac.swift
+      - name: What this Mac has
+        run: |
+          sw_vers
+          uname -m
+          cat >"$RUNNER_TEMP/q.swift" <<'END'
+          import Foundation
+          import Metal
+          let d = MTLCreateSystemDefaultDevice()
+          print("class", NSClassFromString("MTLCommandQueueDescriptor") as Any, "device", d?.name as Any,
+                "answers", d?.responds(to: NSSelectorFromString("newCommandQueueWithDescriptor:")) as Any)
+          END
+          xcrun swift "$RUNNER_TEMP/q.swift"
+          # What is played comes back as if someone had said it.
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask blackhole-2ch && sudo killall coreaudiod || true
+          sleep 5
+          system_profiler SPAudioDataType
+      - working-directory: warble
+        run: |
+          python3 .github/try/older.py 14.2
+          cargo build --release --locked -p warble --features demo --bins
+          vtool -show-build target/release/warble
+      - working-directory: warble
+        run: target/release/pictures "$RUNNER_TEMP/found/screens"
+      - if: always()
+        working-directory: warble
+        run: python3 .github/try/use.py target/release/warble "$RUNNER_TEMP/found" "$RUNNER_TEMP/hands"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: older-${{ matrix.os }}
+          path: ${{ runner.temp }}/found
+          retention-days: 7

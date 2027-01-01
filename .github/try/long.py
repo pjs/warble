@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,33 +42,40 @@ def tests(minutes, part, parts):
     mine = sorted(every, key=lambda t: (t[0].name.rsplit("-", 1)[0], t[2]))[part::parts]
     print(f"{len(mine)} of {len(every)} tests", flush=True)
     end, runs, bad, slowest = time.time() + minutes * 60, 0, Counter(), {}
+
+    def one(test):
+        program, folder, name = test
+        # Those that try random things try more of them.
+        left, runs = end - time.time(), str(random.choice([3, 10, 30]))
+        if left < 1:
+            return None
+        short, began = f"{program.name.rsplit('-', 1)[0]} {name}", time.time()
+        try:
+            r = subprocess.run([program, "--exact", name], cwd=folder, env={**os.environ, "WARBLE_RUNS": runs},
+                               capture_output=True, timeout=min(600, left + 60))
+            ok = r.returncode == 0
+        except subprocess.TimeoutExpired:
+            # Only one that had its whole time counts, and not one that the end of all of it cut short.
+            ok = left + 60 < 600
+        if not ok:
+            print(f"FAILED {short} with WARBLE_RUNS={runs}", flush=True)
+        return short, ok, time.time() - began
+
     while time.time() < end:
         random.shuffle(mine)
-        for program, folder, name in mine:
-            left = end - time.time()
-            if left < 1:
-                break
-            # Those that try random things try more of them.
-            env = {**os.environ, "WARBLE_RUNS": str(random.choice([3, 10, 30]))}
-            short = f"{program.name.rsplit('-', 1)[0]} {name}"
-            began = time.time()
-            try:
-                r = subprocess.run([program, "--exact", name], cwd=folder, env=env, capture_output=True, timeout=min(600, left + 60))
-                ok = r.returncode == 0
-            except subprocess.TimeoutExpired:
-                # Only one that had its whole time counts, and not one that the end of all of it cut short.
-                ok = left + 60 < 600
-            runs += 1
-            slowest[short] = max(slowest.get(short, 0), time.time() - began)
-            if not ok:
-                bad[short] += 1
-                print(f"FAILED {short} with WARBLE_RUNS={env['WARBLE_RUNS']}", flush=True)
+        # Most of the time of many tests is waiting, so two at once take nothing from each other.
+        with ThreadPoolExecutor(2) as pool:
+            for done in filter(None, pool.map(one, mine)):
+                short, ok, secs = done
+                runs += 1
+                bad[short] += not ok
+                slowest[short] = max(slowest.get(short, 0), secs)
     print(f"{runs} runs, {sum(bad.values())} failed")
-    for name, n in bad.most_common():
+    for name, n in (+bad).most_common():
         print(f"  {n} times: {name}")
     for name, secs in sorted(slowest.items(), key=lambda s: -s[1])[:5]:
         print(f"  slowest: {name}, {secs:.1f} s")
-    return bool(bad)
+    return bool(+bad)
 
 
 def junk(minutes, target):
