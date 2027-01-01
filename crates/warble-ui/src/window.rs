@@ -146,6 +146,8 @@ pub struct State {
     pub full: bool,
     /// The system is set to dark.
     pub dark: bool,
+    /// How many pixels wide one point is.
+    pub scale: f32,
 }
 
 /// Something that was pasted and isn't text.
@@ -369,7 +371,12 @@ impl<P> Pane<P> {
         self.spec.visible && !self.covered && !self.flat
     }
 
+    /// What nobody can see is drawn when it is back in sight. The first picture is an exception, because a window only
+    /// comes into sight with it.
     fn draw_soon(&mut self) {
+        if !self.spec.visible || self.shown && !self.in_sight() {
+            return;
+        }
         self.waits.get_or_insert_with(Instant::now);
         self.window.request_redraw();
     }
@@ -1628,6 +1635,7 @@ impl<P: Program> Runner<P> {
         let keyboard = self.panes.iter().find(|(_, p)| p.focused).map(|(n, _)| n.clone());
         // The window that should be in front once all of them are what they should be.
         let mut front = None;
+        let mut hid = false;
         // The one that has just stopped to fill the screen.
         let mut filled = None;
         for (name, spec) in want {
@@ -1699,8 +1707,16 @@ impl<P: Program> Runner<P> {
                         w.focus_window();
                     }
                     p.ui.stale = true;
+                    p.draw_soon();
+                } else {
+                    p.ui.drop_pictures();
+                    p.scene = Scene::new(1.0);
+                    hid = true;
                 }
             }
+        }
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| hid && !self.panes.values().any(|p| p.spec.visible)) {
+            gpu.drop_pictures();
         }
         let Some(name) = front else { return };
         // Nobody can put a window in front on Wayland, but one that opens is there. The other one filled the same screen, so
@@ -1809,9 +1825,7 @@ impl<P: Program> Runner<P> {
     fn refresh(&mut self) {
         for p in self.panes.values_mut() {
             p.ui.stale = true;
-            if p.spec.visible {
-                p.draw_soon();
-            }
+            p.draw_soon();
         }
     }
 
@@ -1839,6 +1853,7 @@ impl<P: Program> Runner<P> {
                 focused: p.focused,
                 full: is_full(&p.window),
                 dark: p.window.theme() == Some(Theme::Dark),
+                scale,
             };
             let root = self.program.view(name, state);
             p.ui.show(root, now);

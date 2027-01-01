@@ -561,7 +561,6 @@ impl App {
     pub fn copy_picture(&mut self, chat: &Id, msg: &Id, at: usize) {
         if self.file_of(chat, msg, at).and_then(|f| f.picture.as_ref()).is_some() {
             self.send(Cmd::CopyPicture { chat: chat.clone(), msg: msg.clone(), at });
-            self.toast(t!("Copied")).icon = Some("check");
         }
     }
 

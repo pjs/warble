@@ -160,7 +160,7 @@ pub fn file_icon(name: &str) -> &'static str {
 }
 
 /// How large a picture shows in the chat.
-fn shown((w, h): (u32, u32)) -> (f32, f32) {
+pub fn shown((w, h): (u32, u32)) -> (f32, f32) {
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
     let k = (432.0 / w).min(324.0 / h).min(1.0);
     let wide = (w * k).round().max(48.0);
@@ -215,13 +215,15 @@ fn play_button(label: String, on: impl Fn(&mut App, &mut Cx) + 'static) -> El<Ap
 fn attachment(a: &App, m: &Msg, chat: &Id, n: usize) -> El<App> {
     // What keeps its shape needs a box around it, or it stays as tall as it would be with enough room.
     let whole = |e: El<App>| div("").css("width:100%").kid(e);
-    match &m.files[n] {
+    let at = (chat.clone(), m.id.clone(), n);
+    let e = match &m.files[n] {
         Att::Picture(f) => whole(picture(a, m, chat, n, f)),
         Att::Clip(f) => whole(clip(a, m, chat, n, f)),
         Att::Link(l) => link(a, m, chat, n, l),
         Att::Ask(q) => bots::question(a, m, chat, n, q),
-        Att::File(f) => file(a, m, chat, n, f),
-    }
+        Att::File(f) => return file(a, m, chat, n, f),
+    };
+    e.on(On::Soon, move |a, c| a.close_by(at.clone(), c.value > 0.0))
 }
 
 /// How far a download is, for everyone who can't see it turn.
@@ -259,8 +261,7 @@ fn picture(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     let (w, ratio) = shown(f.shape.unwrap_or((360, 203)));
     let (c1, m1, c2, m2) = (chat.clone(), m.id.clone(), chat.clone(), m.id.clone());
     let e = button("img").css(format!("width:{w}px;max-width:100%;aspect-ratio:{ratio}"));
-    let here = f.picture.is_some() || f.shut.is_none() && matches!(f.have, Have::Here | Have::Saved);
-    if !here {
+    if !f.can_show() {
         let coming = matches!(f.have, Have::Coming(..));
         let broken = f.shut == Some(Shut::Broken);
         let on = move |a: &mut App, _: &mut Cx| {
@@ -350,12 +351,19 @@ fn link(a: &App, m: &Msg, chat: &Id, n: usize, l: &Link) -> El<App> {
         move |a: &mut App, c: &mut Cx| a.browse(c, &url)
     };
     if !l.plays {
-        return div("lkc").css("width:400px").kid(l.still.as_ref().map(|s| still(s, "").css("aspect-ratio:16/9"))).kid(
-            div("cap")
-                .kid(div("xs t3").kid(l.site.clone()))
-                .kid(button("b6").css("text-align:left").kid(l.title.clone()).click(web))
-                .kid((!l.text.is_empty()).then(|| div("t2 sm").css("margin-top:2px").kid(l.text.clone()))),
-        );
+        return div("lkc")
+            .css("width:400px")
+            .kid(match &l.still {
+                Some(s) => Some(still(s, "").css("aspect-ratio:16/9")),
+                // It keeps its place while it isn't open, or everything would move.
+                None => l.pictured.then(|| div("").css("aspect-ratio:16/9")),
+            })
+            .kid(
+                div("cap")
+                    .kid(div("xs t3").kid(l.site.clone()))
+                    .kid(button("b6").css("text-align:left").kid(l.title.clone()).click(web))
+                    .kid((!l.text.is_empty()).then(|| div("t2 sm").css("margin-top:2px").kid(l.text.clone()))),
+            );
     }
     let key = (m.id.clone(), n);
     let tube = a.tube.as_ref().filter(|t| t.key == key);

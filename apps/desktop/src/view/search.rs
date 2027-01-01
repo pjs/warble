@@ -7,7 +7,6 @@ use warble_sync::plain::{letters, plain};
 use warble_ui::{Ask, Cx, El, IntoKid, Key, Kid, On};
 
 use super::art::{Look, face_with, ic, room_face};
-use super::chat::file_icon;
 use super::dialogs::thumb;
 use super::parts::{btn, ib};
 use super::people::bot_tag;
@@ -214,15 +213,18 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
     let mut files = Vec::new();
     let mut links = Vec::new();
     for (id, m) in &said {
-        for f in &m.files {
+        for (n, f) in m.files.iter().enumerate() {
             let (Att::File(f) | Att::Picture(f) | Att::Clip(f)) = f else { continue };
             if f.name.is_empty() || !has(&f.name, &want) || files.len() >= 50 {
                 continue;
             }
-            let show = match f.picture {
-                Some(_) => thumb(f),
-                None => span("kth").kid(ic(file_icon(&f.name), 16.0)),
-            };
+            let at = (Id::clone(id), m.id.clone(), n);
+            let show = thumb(f).on(On::Soon, move |a: &mut App, c| {
+                // Its message may be on the screen too, so it doesn't go away from there.
+                if c.value > 0.0 {
+                    a.close_by(at.clone(), true);
+                }
+            });
             files.push(Hit {
                 key: format!("f{id} {} {}", m.id, f.name),
                 face: show,

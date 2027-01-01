@@ -169,7 +169,7 @@ pub struct Known {
 }
 
 /// What has to be shown anew.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct Dirty {
     pub me: bool,
     pub everyone: bool,
@@ -388,6 +388,10 @@ async fn serve(
     }
 }
 
+/// One step of the clock, and how many it takes at once while there is no call.
+const STEP: Duration = Duration::from_millis(50);
+const CALM: u32 = 4;
+
 /// How often to try whether things can be saved again.
 const SAVES: Duration = Duration::from_secs(10);
 
@@ -595,8 +599,7 @@ impl Node {
                 hub.clone().stream(net.clone(), from, about, r);
             }
         });
-        let mut clock = tokio::time::interval(Duration::from_millis(50));
-        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last = Instant::now();
         self.step(|_| Ok(()));
         // The other chats follow right after the one that shows, and so do the codes of the rooms.
         let first = self.first.take().and_then(|c| self.chat_room(&c)).filter(|r| self.dirty.chats.contains(r));
@@ -622,7 +625,8 @@ impl Node {
                     Some(Cmd::Stop) | None => self.end = Some(End::Stop),
                     Some(c) => self.step(|n| n.command(c)),
                 },
-                _ = clock.tick() => {
+                () = tokio::time::sleep_until((last + STEP * self.steps()).into()) => {
+                    last = Instant::now();
                     self.step(Self::tick);
                     self.flush();
                 }
@@ -1231,12 +1235,24 @@ impl Node {
         }
     }
 
+    /// How many steps the clock takes at a time. Each one wakes the processor, so while there is no call and nothing new to
+    /// show, it takes a few at once.
+    fn steps(&self) -> u32 {
+        let busy = self.calls.room().is_some() || self.leaves.is_some() || self.dirty != Dirty::default();
+        if busy { 1 } else { CALM - (self.ticks % u64::from(CALM)) as u32 }
+    }
+
+    /// Whether this is the one step in each second that looks at what takes longer.
+    pub fn is_second(&self) -> bool {
+        self.ticks.is_multiple_of(20)
+    }
+
     fn tick(&mut self) -> Res {
-        self.ticks += 1;
+        self.ticks += u64::from(self.steps());
         self.leaves_tick();
         self.saves_tick();
         self.calls_tick()?;
-        if !self.ticks.is_multiple_of(4) {
+        if !self.ticks.is_multiple_of(CALM.into()) {
             return Ok(());
         }
         self.say_unsent();
@@ -1259,7 +1275,7 @@ impl Node {
         }
         self.ask_about_unknown();
         self.ladder_tick();
-        if self.ticks.is_multiple_of(20) {
+        if self.is_second() {
             self.check_shows()?;
             self.check_network();
             self.waiting_soon()?;

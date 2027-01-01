@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::css::Sheet;
 use crate::cx::{Ask, Cx, Key, Mods, Press};
 use crate::edit::{Edit, Step};
-use crate::el::{Anchor, Body, El, On};
+use crate::el::{Anchor, Body, El, Handler, On};
 use crate::geom::{Point, Rect};
 use crate::layout::{Boxes, shift};
 use crate::style::{Cursor, Len, Move, Overflow, Position};
@@ -82,6 +82,8 @@ pub struct Ui<S> {
     /// What took the last click.
     clicked: Option<u64>,
     pub asks: Vec<Ask>,
+    /// What was close to the screen and isn't there at all any more, until it is told.
+    parted: Vec<(u64, Handler<S>)>,
     pub cursor: Cursor,
     /// The state changed, so the screen has to be described again.
     pub stale: bool,
@@ -137,6 +139,7 @@ impl<S> Ui<S> {
             pressed: None,
             clicked: None,
             asks: Vec::new(),
+            parted: Vec::new(),
             cursor: Cursor::Default,
             stale: true,
             dirty: true,
@@ -169,7 +172,15 @@ impl<S> Ui<S> {
         let opener = root.attrs.iter().find(|(n, _)| *n == "data-opener").and_then(|(_, v)| v.parse().ok());
         let root = self.with_tip(root);
         let trail = self.focus.and_then(|f| self.tree.index(f)).map(|i| self.trail_of(i));
+        let close = |n: &&Node<S>| self.tree.keep.get(&n.id).is_some_and(|k| k.close);
+        let close = self.tree.nodes.iter().filter(close).filter_map(|n| Some((n.id, n.handler(On::Soon)?)));
+        self.parted.extend(close);
         self.tree.build(root);
+        // One that went away and came back between two looks has forgotten that it was close, so it is told as well.
+        self.parted.retain(|(id, _)| {
+            let there = self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].handler(On::Soon).is_some());
+            !(there && self.tree.keep.get(id).is_some_and(|k| k.close))
+        });
         // Whatever opened a menu stays lit until the menu closes.
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
             self.tree.nodes[i].attrs.push(("data-open", crate::css::atom("data-open"), String::new()));
@@ -328,6 +339,16 @@ impl<S> Ui<S> {
         self.dirty = false;
     }
 
+    /// Lets go of the pictures on a screen that nobody sees. It has to be shown anew before it is drawn again.
+    pub fn drop_pictures(&mut self) {
+        for n in &mut self.tree.nodes {
+            if matches!(n.body, Body::Picture { .. }) {
+                n.body = Body::None;
+            }
+        }
+        self.stale = true;
+    }
+
     /// Brings the screen up to the present. Call before drawing.
     pub fn frame(&mut self, now: f64) {
         let gliding = self.glide();
@@ -384,6 +405,23 @@ impl<S> Ui<S> {
         for (i, above) in &gone {
             self.tell(*i, On::Above, Cx { value: f32::from(u8::from(*above)), ..self.cx(now) }, state);
         }
+        // Before the others, as the same thing may be somewhere else now.
+        for (_, tell) in std::mem::take(&mut self.parted) {
+            tell(state, &mut Cx { value: 0.0, ..self.cx(now) });
+        }
+        let mut close = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.handler(On::Soon).is_some()) {
+            let near = n.seen
+                && self
+                    .list_of(n)
+                    .is_none_or(|l| n.rect.bottom() > l.rect.y - l.rect.h && n.rect.y < l.rect.bottom() + l.rect.h);
+            if std::mem::replace(&mut self.tree.keep.entry(n.id).or_default().close, near) != near {
+                close.push((i, near));
+            }
+        }
+        for (i, near) in &close {
+            self.tell(*i, On::Soon, Cx { value: f32::from(u8::from(*near)), ..self.cx(now) }, state);
+        }
         !(changed.is_empty() && moved.is_empty() && gone.is_empty())
     }
 
@@ -416,16 +454,28 @@ impl<S> Ui<S> {
         let edit = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref());
         let caret = edit.filter(|_| self.awake).and_then(|e| e.blinks(now).1);
         // What turns for as long as it takes may turn for hours, and every frame of it is work.
-        let turn = self.tree.turning.then_some(self.turned + if self.weak { 0.1 } else { 0.03 });
+        let turn = self.turns_in_sight().then_some(self.turned + if self.weak { 0.1 } else { 0.03 });
         let on = turn.into_iter().chain([self.next.get()]).filter(|_| !self.still);
         let next = tip.into_iter().chain(caret).chain(on).fold(f64::INFINITY, f64::min);
         next.is_finite().then_some(next)
     }
 
+    /// Whether anything that moves on and on can be seen. What is scrolled out of sight needs no new frames.
+    fn turns_in_sight(&self) -> bool {
+        let window = Rect::new(0.0, 0.0, self.size.0, self.size.1);
+        self.tree.turning
+            && self.tree.turners.iter().filter_map(|(i, ..)| self.tree.nodes.get(*i)).any(|n| {
+                // It may be drawn larger or beside its place while it moves.
+                let r = n.rect.grow(n.rect.w.max(n.rect.h));
+                let list = self.list_of(n).map_or(window, |l| l.rect);
+                !r.cross(&window).cross(&list).is_empty()
+            })
+    }
+
     /// Whether something in it moves on and on.
     #[cfg(windows)]
     pub fn goes_on(&self) -> bool {
-        self.tree.turning || self.next.get().is_finite()
+        self.turns_in_sight() || self.next.get().is_finite()
     }
 
     fn flags(&mut self) {

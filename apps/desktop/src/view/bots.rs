@@ -292,7 +292,11 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     b = b.role("group").label(heard);
     b = b.kid(div("row t3 bqf").css("gap:7px").kid(ic(icon, 14.0)).kid(span("f1").kid(about)).kid(voice).kid(stream));
     div("bq")
-        .kid(q.picture.as_ref().map(|p| div("").css("position:relative;height:132px").kid(still(p, "scene"))))
+        .kid(
+            (q.pictured || q.picture.is_some()).then(|| {
+                div("").css("position:relative;height:132px").kid(q.picture.as_ref().map(|p| still(p, "scene")))
+            }),
+        )
         .kid(b)
 }
 

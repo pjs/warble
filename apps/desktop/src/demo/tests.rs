@@ -2054,3 +2054,123 @@ fn a_tall_message_is_folded() {
     let now = at(&s, &last);
     assert!(now.h < 560.0 && now.y >= list.y && now.bottom() <= list.bottom(), "{now:?}");
 }
+
+/// Only the pictures close to what is on the screen are opened, also after coming back from another chat.
+#[test]
+fn only_close_pictures_are_wanted() {
+    use warble_ui::{Event, Point};
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    for n in 0..30 {
+        let mut m = s.app.chat("owls").unwrap().msgs[0].clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    let wanted = |s: &super::Screen, id: &str| s.app.near.iter().any(|(_, m, _)| &**m == id);
+    s.app.near.clear();
+    s.show();
+    s.app.asks.push(warble_ui::Ask::ScrollEnd("messages".into()));
+    s.show();
+    s.show();
+    assert!(wanted(&s, "more29") && !wanted(&s, "o9") && s.app.near.len() < 15, "{:?}", s.app.near);
+
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    // Older messages come as it nears the top.
+    for _ in 0..4 {
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -50_000.0), true));
+        s.show();
+    }
+    assert!(wanted(&s, "o9") && !wanted(&s, "more29") && s.app.near.len() < 15, "{:?}", s.app.near);
+
+    let (here, other) = (s.app.cur.clone(), s.app.dms[0].clone());
+    s.app.dm(&other);
+    s.show();
+    assert!(!s.app.near.iter().any(|(c, ..)| *c == here));
+    s.app.go(&here);
+    s.show();
+    s.show();
+    assert!(s.app.near.iter().any(|(c, ..)| *c == here));
+}
+
+/// The picture that is open by itself is asked for in its full size, and so are those next to it.
+#[test]
+fn an_open_picture_is_wanted_large() {
+    use crate::dialog::Dlg;
+    use crate::view::dialogs::looked_at;
+    let mut s = screen("image", SIZE, false).unwrap();
+    let Some(Dlg::Image { chat, msg, at }) = &s.app.dlg else { panic!("no picture is open") };
+    let open = (chat.clone(), msg.clone(), *at);
+    let all = looked_at(&s.app);
+    assert_eq!(all[0], open);
+    assert!(all.len() <= 3);
+    s.app.dlg = None;
+    s.show();
+    assert!(looked_at(&s.app).is_empty());
+}
+
+/// Pictures that are gone from the screen altogether aren't wanted any more either.
+#[test]
+fn pictures_that_are_gone_are_not_wanted() {
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.show();
+    let here = s.app.cur.clone();
+    assert!(s.app.near.iter().any(|(c, ..)| *c == here));
+    let all = std::mem::take(&mut s.app.chat_mut(&here).msgs);
+    s.show();
+    assert!(s.app.near.is_empty(), "{:?}", s.app.near);
+    s.app.chat_mut(&here).msgs = all;
+    s.show();
+    assert!(!s.app.near.is_empty());
+}
+
+/// Whoever jumps through a long chat leaves no pictures behind.
+#[test]
+fn a_jump_leaves_no_pictures_behind() {
+    use warble_ui::{Event, Point};
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    for n in 0..200 {
+        let mut m = s.app.chat("owls").unwrap().msgs[0].clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    s.app.shown = 400;
+    s.show();
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    for n in 0..40 {
+        let by = [-3000.0, -9000.0, 5000.0, -20_000.0, 30_000.0][n % 5];
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, by), true));
+        // As in a window: first everything is where it was scrolled to, and only then it is described again.
+        let now = 1000.0 + n as f64;
+        s.stage.ui.frame(now);
+        s.stage.ui.sized(&mut s.app, now);
+        s.show();
+        assert!(s.app.near.len() < 15, "{n}: {}", s.app.near.len());
+    }
+}
+
+/// The same for one that goes away and comes back far from the screen before anyone has looked.
+#[test]
+fn a_picture_that_comes_back_far_away_is_not_wanted() {
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    s.show();
+    let wanted = |s: &super::Screen| s.app.near.iter().any(|(_, m, _)| &**m == "o9");
+    assert!(wanted(&s));
+    let all = std::mem::take(&mut s.app.chat_mut("owls").msgs);
+    let gone = (s.view)(&s.app);
+    s.stage.ui.show(gone, 50.0);
+    let old = all[0].clone();
+    s.app.chat_mut("owls").msgs = all;
+    for n in 0..30 {
+        let mut m = old.clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    s.show();
+    assert!(!wanted(&s), "{:?}", s.app.near);
+}
