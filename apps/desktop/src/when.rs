@@ -21,8 +21,7 @@ struct Here {
 
 impl Here {
     fn of_system() -> Self {
-        let twelve = twelve(&sys_locale::get_locale().unwrap_or_default());
-        Self { zone: TimeZone::system(), twelve, asked: Some(Instant::now()) }
+        Self { zone: TimeZone::system(), twelve: twelve_here(), asked: Some(Instant::now()) }
     }
 }
 
@@ -40,6 +39,51 @@ fn twelve(locale: &str) -> bool {
         place,
         "US" | "CA" | "AU" | "NZ" | "IN" | "PH" | "PK" | "EG" | "SA" | "CO" | "MX" | "MY" | "C" | "POSIX" | ""
     )
+}
+
+/// Whether the pattern that a system has for the time, such as `h:mm tt` or `HH:mm`, counts to twelve.
+#[cfg(any(test, windows, target_os = "macos"))]
+fn twelve_in(pattern: &str) -> bool {
+    // What stands between quotes is a word, as in `H 'h' mm`.
+    pattern.split('\'').step_by(2).any(|p| p.contains(['h', 'K']))
+}
+
+/// The languages of the programs and the way to write a time are two settings, and many people who read English don't
+/// count to twelve.
+#[cfg(windows)]
+fn twelve_here() -> bool {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SSHORTTIME};
+    let mut b = [0; 80];
+    // SAFETY: It gets the whole buffer, and no name means the settings of whoever is signed in.
+    let n = unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), LOCALE_SSHORTTIME, Some(&mut b)) };
+    let n = usize::try_from(n).unwrap_or(0);
+    if n == 0 {
+        twelve(&sys_locale::get_locale().unwrap_or_default())
+    } else {
+        twelve_in(&String::from_utf16_lossy(&b[..n]))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn twelve_here() -> bool {
+    use objc2_foundation::{NSDateFormatter, NSLocale, ns_string};
+    // `j` stands for the hours the way someone has set them.
+    let now = NSLocale::currentLocale();
+    match NSDateFormatter::dateFormatFromTemplate_options_locale(ns_string!("j"), 0, Some(&now)) {
+        Some(p) => twelve_in(&p.to_string()),
+        None => twelve(&sys_locale::get_locale().unwrap_or_default()),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn twelve_here() -> bool {
+    twelve(&for_times(|k| std::env::var(k).ok()))
+}
+
+/// The locale for days and times.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn for_times(get: impl Fn(&str) -> Option<String>) -> String {
+    ["LC_ALL", "LC_TIME", "LANG"].into_iter().filter_map(get).find(|l| !l.is_empty()).unwrap_or_default()
 }
 
 /// Uses this time zone and this way to write the time instead of the system's.
@@ -477,6 +521,26 @@ mod tests {
     fn knows_who_counts_to_twelve() {
         assert!(twelve("en_US.UTF-8") && twelve("en-US") && twelve(""));
         assert!(!twelve("de_DE.UTF-8") && !twelve("en-GB"));
+    }
+
+    #[test]
+    fn the_language_does_not_tell_the_hours() {
+        let set = |all: &'static [(&str, &str)]| {
+            twelve(&for_times(|k| all.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())))
+        };
+        assert!(set(&[("LANG", "en_US.UTF-8")]));
+        assert!(!set(&[("LANG", "en_US.UTF-8"), ("LC_TIME", "de_DE.UTF-8"), ("LANGUAGE", "en_US")]));
+        assert!(set(&[("LANG", "de_DE.UTF-8"), ("LC_TIME", "en_US.UTF-8"), ("LC_ALL", "")]));
+        for (pattern, yes) in [
+            ("h:mm tt", true),
+            ("HH:mm", false),
+            ("H:mm", false),
+            ("h a", true),
+            ("a K:mm", true),
+            ("HH 'h' mm", false),
+        ] {
+            assert_eq!(twelve_in(pattern), yes, "{pattern}");
+        }
     }
 
     #[test]
