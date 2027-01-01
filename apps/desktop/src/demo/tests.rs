@@ -139,6 +139,61 @@ fn a_message_box_grows_with_its_text() {
     assert_eq!(top(&s), at_first);
 }
 
+/// Names are found without their accents, and with any kind of large letters.
+#[test]
+fn names_of_any_language_are_found() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    for (name, typed) in [
+        ("İlker", "ilker"),
+        ("Zoë", "zoe"),
+        ("Łukasz", "lukasz"),
+        ("ЮЛИЯ", "юлия"),
+        ("Ελένη", "ελενη"),
+        ("ガブ", "カ\u{3099}フ\u{3099}"),
+    ] {
+        s.app.edit("bob").name = name.into();
+        s.app.find_member = typed.into();
+        s.app.room_settings("people", &"owls".into());
+        s.show();
+        assert!(s.stage.find(&format!(".grp >> {name}")).is_some(), "{typed} finds {name}");
+    }
+}
+
+/// Enter asks for the same as the button, which is off while there is a side room with that name.
+#[test]
+fn two_side_rooms_never_differ_by_capitals_alone() {
+    use crate::dialog::Dlg;
+
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (room, before) = {
+        let (id, r) = s.app.rooms.iter_mut().map(|(id, r)| (id, r)).find(|(_, r)| r.sides().next().is_some()).unwrap();
+        r.voice.iter_mut().find(|(n, _)| !n.is_empty()).unwrap().0 = "küche".into();
+        (id.clone(), r.sides().count())
+    };
+    s.app.dlg = Some(Dlg::Side { room: room.clone(), side: None, name: "KÜCHE".into() });
+    s.app.save_side();
+    assert!(s.app.dlg.is_some());
+    assert_eq!(s.app.room(&room).unwrap().sides().count(), before);
+}
+
+/// A name that starts with more than one sign for a letter keeps all of them, and nothing turns into two letters.
+#[test]
+fn names_of_any_language_have_a_first_letter() {
+    for (name, first) in [
+        ("alice", "A"),
+        ("élodie", "É"),
+        ("e\u{301}lodie", "E\u{301}"),
+        ("किरण", "कि"),
+        ("👩\u{200d}🚀 Judy", "👩\u{200d}🚀"),
+        ("🇩🇪 Max", "🇩🇪"),
+        ("ßen", "ß"),
+        ("יעל", "י"),
+        ("", "?"),
+    ] {
+        assert_eq!(crate::view::art::initial(name), first);
+    }
+}
+
 /// However many files wait there, the message box and its button stay on the screen.
 #[test]
 fn many_files_scroll() {

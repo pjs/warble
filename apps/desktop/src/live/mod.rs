@@ -113,6 +113,9 @@ struct Said {
     mute: (bool, bool),
     watch: HashMap<Hash, (u8, u8)>,
     note: (String, String),
+    /// Until when that stays, and the devices of this person. Both are shown with a day, which changes at midnight.
+    until: Option<i64>,
+    devices: Vec<api::DeviceView>,
     line: Option<(Option<u32>, bool)>,
     sound: Option<warble_voice::Settings>,
     under: Option<(HashSet<Hash>, u32)>,

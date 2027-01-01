@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 use warble_crypto::file::{PIECE, Pieces, SEALED_PIECE, new_key, open, seal, sealed_size};
 use warble_crypto::{Hash, pack, unpack_open};
@@ -425,8 +426,10 @@ pub fn plain_name(name: &str) -> String {
     /// Linux takes 255 bytes, which is only 85 characters in Chinese. What is added later, such as " (2)", has to fit, too.
     const MOST: usize = 235;
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    // Macs write a letter and its accent, or the parts of a Korean syllable, one by one, and other systems show them like
+    // that.
     let last: String = crate::people::clean(last, 1000)
-        .chars()
+        .nfc()
         .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     let last = last.trim_end_matches(['.', ' ']);
@@ -1605,6 +1608,27 @@ mod tests {
         }
         // A cut may leave a space at the end, which Windows doesn't keep.
         assert_eq!(plain_name(&format!("{} {}", "e".repeat(119), "e".repeat(50))), "e".repeat(119));
+    }
+
+    #[test]
+    fn names_from_anywhere_can_be_saved() {
+        let dir = std::env::temp_dir().join(format!("warble-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["写", "ไ", "म", "📷", "é", "a"].map(|n| format!("{}.jpeg", n.repeat(200))) {
+            let name = plain_name(&name);
+            assert!(name.ends_with(".jpeg"), "{name}");
+            for _ in 0..2 {
+                let (_, path) = create_new(&dir.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(path.exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_from_a_mac_are_put_together() {
+        assert_eq!(plain_name("\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt"), "한글.txt");
+        assert_eq!(plain_name("Mu\u{308}ller カ\u{3099}.pdf"), "Müller ガ.pdf");
     }
 
     #[test]

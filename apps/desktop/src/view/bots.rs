@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use warble_core::is_blank;
+use warble_sync::plain::plain;
 use warble_ui::{El, Key, On};
 
 use super::art::{face, ic, ic_w, room_face, still};
@@ -322,8 +322,8 @@ pub fn suggestions(f: &Form) -> Vec<String> {
         // The bot has looked at what is typed already.
         return p.options.iter().filter(|x| *x != v).cloned().collect();
     }
-    let want = v.trim().to_lowercase();
-    p.options.iter().filter(|x| *x != v && x.to_lowercase().contains(&want)).cloned().collect()
+    let want = plain(v.trim());
+    p.options.iter().filter(|x| *x != v && plain(x).contains(&want)).cloned().collect()
 }
 
 fn run(a: &mut App, c: &mut warble_ui::Cx) {

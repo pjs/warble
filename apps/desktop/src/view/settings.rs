@@ -4,6 +4,7 @@
 //! The settings of the app and of a room.
 
 use warble_keys::Help;
+use warble_sync::plain::plain;
 use warble_ui::{Ask, Cx, El, IntoKid, Key, On};
 
 use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
@@ -1632,10 +1633,9 @@ fn large(text: &str) -> String {
 
 fn members(a: &App, id: &Id) -> El<App> {
     let Some(r) = a.room(id) else { return div("") };
-    let want = a.find_member.trim().to_lowercase();
+    let want = plain(a.find_member.trim());
     let own = r.role(ME) == Some(Role::Owner);
-    let mut us: Vec<&(Id, Role)> =
-        r.members.iter().filter(|(u, _)| a.name_in(u, id).to_lowercase().contains(&want)).collect();
+    let mut us: Vec<&(Id, Role)> = r.members.iter().filter(|(u, _)| plain(&a.name_in(u, id)).contains(&want)).collect();
     us.sort_by_key(|(u, _)| a.is_bot(u));
     let alone = own && us.len() > 1 && !r.members.iter().any(|(_, x)| *x == Role::Admin);
     let knocks = if a.admin(id) { r.knocks.as_slice() } else { &[] };

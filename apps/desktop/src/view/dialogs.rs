@@ -6,6 +6,7 @@
 use std::rc::Rc;
 
 use warble_core::is_blank;
+use warble_sync::plain::plain;
 use warble_ui::{Cx, El, Key, Kid, On};
 
 use super::art::{Look, face, face_with, ic, ic_w, qr, room_art, still};
@@ -1226,11 +1227,11 @@ fn mic_blocked(a: &App) -> El<App> {
 
 fn new_dm(a: &App, text: &str) -> El<App> {
     let link = links::find(text);
-    let want = text.trim().to_lowercase();
+    let want = plain(text.trim());
     let mut us: Vec<&Id> = a
         .people
         .iter()
-        .filter(|(u, p)| &***u != ME && !p.blocked && p.name.to_lowercase().contains(&want) && a.met(u))
+        .filter(|(u, p)| &***u != ME && !p.blocked && plain(&p.name).contains(&want) && a.met(u))
         // Whoever only asks to write with you isn't someone you know.
         .filter(|(u, _)| !a.requests.contains(u))
         .map(|(u, _)| u)

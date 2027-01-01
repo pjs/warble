@@ -1274,6 +1274,8 @@ impl Live {
 
     /// Things that are worth a look now and then.
     pub fn each_minute(&mut self, a: &mut App) {
+        when::look_again();
+        super::feed::say_days_again(a, &mut self.said);
         for (h, p) in &self.people {
             let u = self.ids.person(h);
             if let Some(x) = a.people.get_mut(&u).filter(|_| p.seen > 0) {

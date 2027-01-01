@@ -11,7 +11,7 @@ use warble_sync::plain::plain;
 use warble_ui::el::Ink;
 use warble_ui::{Ask, Cx, El, Key, Kid, On, Picture};
 
-use super::art::{Look, face, face_in, face_with, ic, ic_w, room_face, still};
+use super::art::{Look, face, face_in, face_with, ic, ic_w, initial, room_face, still};
 use super::bots;
 use super::parts::{btn, btn_i, ib, ib_s, slide, who, with_key};
 use super::people::{bot_tag, new_tag, note, open_person};
@@ -1274,12 +1274,10 @@ fn log(a: &App, id: &Id) -> Vec<El<App>> {
     let mut out = Vec::new();
     let from = chat.msgs.len().saturating_sub(a.shown);
     let mut before: Option<&Msg> = None;
-    let mut day = None;
     let called = Called::new(a, id);
+    let mut days = when::Headings::default();
     for (i, m) in chat.msgs.iter().enumerate().skip(from) {
-        let d = when::days(m.at, a.clock);
-        if day != Some(d) {
-            day = Some(d);
+        if let Some(d) = days.next(m.at, a.clock) {
             before = None;
             out.push(div("day").key(format!("day{d}")).kid(when::day(m.at, a.clock)));
         }
@@ -1946,11 +1944,10 @@ pub fn home(a: &App) -> El<App> {
 fn stranger(a: &App, u: &Id, size: f32) -> El<App> {
     let p = a.person(u);
     let font = (size * 0.44).round();
-    span("av").css(format!("width:{size}px;height:{size}px;border-radius:50%")).attr("aria-hidden", "true").kid(
-        Element::new("i", "")
-            .css(format!("--c:{};font-size:{font}px", p.color))
-            .kid(p.name.chars().next().map_or_else(|| "?".into(), |c| c.to_uppercase().to_string())),
-    )
+    span("av")
+        .css(format!("width:{size}px;height:{size}px;border-radius:50%"))
+        .attr("aria-hidden", "true")
+        .kid(Element::new("i", "").css(format!("--c:{};font-size:{font}px", p.color)).kid(initial(&p.name)))
 }
 
 /// Says so if a stranger goes by the name of someone you know.

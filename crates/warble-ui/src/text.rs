@@ -321,6 +321,26 @@ impl Fallback for Others {
     }
 }
 
+/// Whose shapes the characters get that Chinese, Japanese and Korean share, going by the languages that someone has set,
+/// the favourite first. These are the names that the lists of fonts know.
+fn reads(languages: impl IntoIterator<Item = String>) -> &'static str {
+    let of = |l: String| {
+        let l = l.to_lowercase().replace('_', "-");
+        let mut parts = l.split(['-', '.', '@']);
+        let first = parts.next()?;
+        let has = |p: &[&str]| parts.clone().any(|x| p.contains(&x));
+        match first {
+            "ja" => Some("ja"),
+            "ko" => Some("ko"),
+            "zh" if has(&["hk", "mo"]) => Some("zh-HK"),
+            "zh" if has(&["tw", "hant"]) => Some("zh-TW"),
+            "zh" => Some("zh-CN"),
+            _ => None,
+        }
+    };
+    languages.into_iter().find_map(of).unwrap_or("en-US")
+}
+
 /// Lets the letters of one of our fonts be fitted to whole rows of pixels. That only happens for fonts without
 /// instructions of their own. Ours have a few in `prep`, but they do nothing except stop it, so the table is emptied.
 fn fitted(font: &[u8]) -> Vec<u8> {
@@ -366,9 +386,8 @@ impl Fonts {
         if system {
             db.load_system_fonts();
         }
-        let locale = std::env::var("LANG").ok().and_then(|l| Some(l.split('.').next()?.replace('_', "-")));
-        let locale = locale.filter(|l| l.len() > 1).unwrap_or_else(|| "en-US".into());
-        Self(FontSystem::new_with_locale_and_db_and_fallback(locale, db, Others::default()))
+        let locale = reads(sys_locale::get_locales());
+        Self(FontSystem::new_with_locale_and_db_and_fallback(locale.into(), db, Others::default()))
     }
 }
 
@@ -797,6 +816,23 @@ mod tests {
                 assert!((pair[0].left + pair[0].width - pair[1].left).abs() < 0.01, "{text}");
             }
         }
+    }
+
+    #[test]
+    fn shared_characters_look_like_at_home() {
+        let fonts = |l: &[&str]| {
+            let of = reads(l.iter().map(|l| (*l).to_owned()));
+            PlatformFallback.script_fallback(unicode_script::Script::Han, of)
+        };
+        let all = [&["zh-CN"], &["ja-JP"], &["ko-KR"], &["zh-TW"], &["zh-HK"]].map(|l| fonts(l));
+        for (i, f) in all.iter().enumerate() {
+            assert!(!f.is_empty() && !all[..i].contains(f), "{f:?}");
+        }
+        assert_eq!(fonts(&["en-US", "ja-JP"]), all[1], "the second language tells, if the first doesn't use them");
+        assert_eq!(fonts(&["zh-Hant-TW"]), all[3]);
+        assert_eq!(fonts(&["zh-Hant-HK"]), all[4]);
+        assert_eq!(fonts(&["zh_Hans_SG.UTF-8"]), all[0]);
+        assert_eq!(fonts(&["tr-TR"]), fonts(&[]));
     }
 
     #[test]

@@ -903,13 +903,9 @@ impl Node {
                 };
                 let other = Store::open(&temp.0, &key)?;
                 other.is_for_now()?;
-                store.copy_without_keys(&other, history)?;
+                copy_for_backup(&store, &other, history)?;
                 other.set("backup", &b)?;
                 other.set(&at, &here)?;
-                // Nor the secret of another device's address, and who lacks this one.
-                for k in ["kept", crate::doors::BEFORE, crate::doors::STRANGE, crate::doors::TRACED] {
-                    other.unset(k)?;
-                }
                 Ok(lock)
             };
             let r = copy();
@@ -1041,12 +1037,6 @@ fn copy_for_backup(store: &Store, other: &Store, history: bool) -> Res {
     store.copy_without_keys(other, history)?;
     for k in ["kept", crate::doors::BEFORE, crate::doors::STRANGE, crate::doors::TRACED] {
         other.unset(k)?;
-    }
-    if !history {
-        // The messages come back in other rows.
-        for (name, _) in other.all::<(i64, i64)>(crate::chat::READING)? {
-            other.unset(&name)?;
-        }
     }
     Ok(())
 }
@@ -1215,7 +1205,7 @@ mod tests {
         let here = Store::in_memory().unwrap();
         let n = here.add_room(&Hash([1; 48])).unwrap();
         here.save_group(n, &[(b"a name".to_vec(), Some(b"a key".to_vec()))]).unwrap();
-        let secret = ["kept", "linked by", "strange to", "gave trace", "put away 01"];
+        let secret = ["kept", "linked by", "strange to", "gave trace"];
         secret.iter().for_each(|k| here.set(k, &7u8).unwrap());
         here.set("theme", &7u8).unwrap();
         for history in [true, false] {

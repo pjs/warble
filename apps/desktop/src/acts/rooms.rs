@@ -478,7 +478,7 @@ impl App {
         let Some(r) = self.room(&room) else { return };
         // Its own name may also change by nothing but large and small letters.
         let others = r.sides().filter(|s| Some(*s) != side.as_ref());
-        if name.is_empty() || others.into_iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+        if name.is_empty() || others.into_iter().any(|s| s.to_lowercase() == name.to_lowercase()) {
             return;
         }
         self.shut();

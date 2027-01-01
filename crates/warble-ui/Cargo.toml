@@ -21,6 +21,7 @@ pollster = "1"
 resvg = { version = "0.51", default-features = false }
 taffy = "0.17"
 unicode-script = "0.5"
+sys-locale = "0.3"
 unicode-segmentation = "1"
 wgpu = "31"
 winit = "0.30"

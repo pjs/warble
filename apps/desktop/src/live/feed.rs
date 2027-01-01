@@ -14,7 +14,7 @@ use warble_sync::members::{Icon, Role as CoreRole};
 
 use super::ids::{Ids, hex};
 use super::pictures::{Size, number};
-use super::{GOING, Live};
+use super::{GOING, Live, Said};
 use crate::app::{App, Call, FileAt, Net, Place, View};
 use crate::dialog::Dlg;
 use crate::model::{
@@ -222,16 +222,9 @@ impl Live {
         (me.art, me.on) = (art, true);
         color(&v.id).clone_into(&mut me.color);
         a.me.note.clone_from(&v.status);
-        a.me.clear = match v.until {
-            _ if v.status.is_empty() => String::new(),
-            // It never takes longer than a day.
-            Some(t) => {
-                let time = when::clock(t);
-                let time = if when::days(t, a.clock) < 0 { t!("tomorrow, {time}", time = time) } else { time };
-                t!("Until {time}", time = time)
-            }
-            None => t!("Never"),
-        };
+        a.me.clear = if v.status.is_empty() { String::new() } else { until(v.until, a.clock) };
+        self.said.until = v.until.filter(|_| !v.status.is_empty());
+        self.said.devices.clone_from(&v.devices);
         a.code_saved = v.code_saved;
         a.code_here = v.safe == api::Safe::Unsaved;
         a.locked = v.safe == api::Safe::Passphrase;
@@ -887,17 +880,29 @@ fn named(name: &str, me: bool) -> String {
 /// How long a device can be out of sight before Warble asks whether to remove it. It still has the keys to every room.
 const OLD: i64 = 90 * 86_400_000;
 
-/// Two that go by the same name also say since when they are there, or nobody could tell which one to remove.
-fn devices(all: &[api::DeviceView], now: i64) -> Vec<Device> {
-    let name = |d: &api::DeviceView| d.name.to_lowercase();
-    let one = |d: &api::DeviceView| {
-        let mut out = device(d, now);
-        if all.iter().filter(|x| name(x) == name(d)).count() > 1 {
-            out.seen += &format!(". {}", t!("Added {when}", when = when::moment(d.made, now)));
+/// Until when a status stays.
+fn until(t: Option<i64>, now: i64) -> String {
+    // It never takes longer than a day.
+    let Some(t) = t else { return t!("Never") };
+    let time = when::clock(t);
+    let time = if when::days(t, now) < 0 { t!("tomorrow, {time}", time = time) } else { time };
+    t!("Until {time}", time = time)
+}
+
+/// Says the days again that were written down earlier, because it may be another day by now, or another time zone.
+pub(super) fn say_days_again(a: &mut App, said: &mut Said) {
+    if let Some(t) = said.until
+        && a.me.clear == said.note.1
+    {
+        a.me.clear = until(Some(t), a.clock);
+        said.note.1.clone_from(&a.me.clear);
+    }
+    for d in &said.devices {
+        let id = d.id.hex();
+        if let Some(x) = a.devices.iter_mut().find(|x| *x.id == *id) {
+            x.seen = device(d, a.clock).seen;
         }
-        out
-    };
-    all.iter().map(one).collect()
+    }
 }
 
 fn device(d: &api::DeviceView, now: i64) -> Device {
@@ -1022,24 +1027,35 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_comes_back_while_nobody_talks() {
-        let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
-        let a = &mut s.app;
-        let owls = a.voice.clone().unwrap().room;
-        let all: Vec<Id> = a.room(&owls).unwrap().channel("").iter().filter(|u| &***u != ME).cloned().collect();
-        a.room_mut(&owls).unwrap().voice[0].1.retain(|u| &**u == ME || *u == all[0]);
-        a.edit(&all[0]).lost = true;
-        a.net = Net::Ok;
-        look_at_net(a);
-        assert_eq!(a.missing.as_ref(), Some(&all[0]));
-        // They can be reached again a moment before the computer counts as online, and then nothing changes any more.
-        online(a, false);
-        a.edit(&all[0]).lost = false;
-        look_at_net(a);
-        assert!(a.net == Net::Off);
-        online(a, true);
-        assert!(a.net == Net::Ok);
-        assert_eq!(a.missing, None);
+    fn days_change_at_midnight() {
+        let mut a = crate::demo::app();
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        a.clock = ms("2026-12-03T23:50:00Z");
+        let laptop = api::DeviceView {
+            id: Hash([7; 48]),
+            name: "Laptop".into(),
+            system: String::new(),
+            online: false,
+            seen: ms("2026-12-03T20:00:00Z"),
+            here: false,
+        };
+        a.devices = vec![device(&laptop, a.clock)];
+        a.me.clear = until(Some(ms("2026-12-04T00:20:00Z")), a.clock);
+        let mut said = Said {
+            until: Some(ms("2026-12-04T00:20:00Z")),
+            note: ("Getting food".into(), a.me.clear.clone()),
+            devices: vec![laptop],
+            ..Said::default()
+        };
+        assert_eq!((&*a.me.clear, &*a.devices[0].seen), ("Until tomorrow, 12:20 AM", "last seen earlier today"));
+        a.clock = ms("2026-12-04T00:01:00Z");
+        say_days_again(&mut a, &mut said);
+        assert_eq!((&*a.me.clear, &*a.devices[0].seen), ("Until 12:20 AM", "last seen yesterday"));
+        assert_eq!(said.note.1, a.me.clear, "nothing new is sent to friends");
+        // Someone is picking another time right now.
+        a.me.clear = "30 min".into();
+        say_days_again(&mut a, &mut said);
+        assert_eq!(a.me.clear, "30 min");
     }
 
     #[test]

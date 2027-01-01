@@ -9886,6 +9886,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "pollster",
  "resvg",
+ "sys-locale",
  "taffy",
  "unicode-script",
  "unicode-segmentation",

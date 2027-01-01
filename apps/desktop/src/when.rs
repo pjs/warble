@@ -57,6 +57,19 @@ fn here<R>(f: impl FnOnce(&Here) -> R) -> R {
     })
 }
 
+/// Looks again which time zone this is. Someone may have travelled, or set the computer to another one.
+pub fn look_again() {
+    look(TimeZone::system);
+}
+
+fn look(zone: impl FnOnce() -> TimeZone) {
+    HERE.with_borrow_mut(|h| {
+        if let Some(h) = h.as_mut().filter(|h| h.asked.is_some()) {
+            h.zone = zone();
+        }
+    });
+}
+
 pub fn now() -> i64 {
     Timestamp::now().as_millisecond()
 }
@@ -127,6 +140,29 @@ fn full_day(z: &ZonedDateTime, now: i64) -> String {
 /// A day and a time in the middle of a sentence, such as `December 3, 8:12 PM`.
 pub fn date(ms: i64, now: i64) -> String {
     format!("{}, {}", full_day(&at(ms), now), clock(ms))
+}
+
+/// The days for the headings in a chat, from one message to the next.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Headings(Option<(i64, i64)>);
+
+impl Headings {
+    /// The day of the next message, if it needs a new heading. What comes next in a chat was said later. So if it is dated
+    /// some hours before, on the evening of the day before, the clock of whoever wrote it is only a little behind.
+    pub fn next(&mut self, ms: i64, now: i64) -> Option<i64> {
+        const BEHIND: i64 = 12 * 3_600_000;
+        let d = days(ms, now).max(0);
+        match &mut self.0 {
+            Some((day, last)) if *day == d || (d > *day && *last - ms < BEHIND) => {
+                *last = ms.max(*last);
+                None
+            }
+            h => {
+                *h = Some((d, ms));
+                Some(d)
+            }
+        }
+    }
 }
 
 /// A moment that may still come, such as `Tomorrow, 8:00 PM`. [`read`] understands it.
@@ -374,6 +410,67 @@ mod tests {
         assert_eq!(day(ms("2025-11-26T12:00:00Z"), now), "November 26, 2025");
         assert_eq!(date(ms("2026-12-03T00:12:00Z"), now), "December 3, 12:12 AM");
         assert_eq!(date(ms("2025-11-26T20:12:00Z"), now), "November 26, 2025, 8:12 PM");
+    }
+
+    #[test]
+    fn a_traveller_gets_the_time_of_the_place() {
+        HERE.set(None);
+        look(|| TimeZone::UTC);
+        let noon = ms("2026-12-03T12:00:00Z");
+        here(|_| ());
+        for (name, hour, day) in [
+            ("Etc/GMT+12", 0, 3),
+            ("America/St_Johns", 8, 3),
+            ("Asia/Kathmandu", 17, 3),
+            ("Pacific/Chatham", 1, 4),
+            ("Pacific/Kiritimati", 2, 4),
+        ] {
+            look(|| TimeZone::get(name).unwrap());
+            assert_eq!((at(noon).hour(), at(noon).day()), (hour, day), "{name}");
+        }
+        set(TimeZone::UTC, true);
+        look(|| TimeZone::get("Asia/Tokyo").unwrap());
+        assert_eq!(hour(noon), 12, "a test keeps the one it chose");
+    }
+
+    #[test]
+    fn days_are_right_when_the_clocks_change() {
+        // On March 29 the day has 23 hours in Berlin, and on October 25 it has 25.
+        set(TimeZone::get("Europe/Berlin").unwrap(), false);
+        for (then, now, n) in [
+            ("2026-03-28T22:59:00Z", "2026-03-29T21:59:00Z", 1),
+            ("2026-03-28T23:00:00Z", "2026-03-29T21:59:00Z", 0),
+            ("2026-10-24T21:59:00Z", "2026-10-25T22:59:00Z", 1),
+            ("2026-10-24T22:00:00Z", "2026-10-25T22:59:00Z", 0),
+        ] {
+            assert_eq!(days(ms(then), ms(now)), n, "{then} {now}");
+        }
+        assert_eq!(read("tomorrow 20:00", ms("2026-03-28T12:00:00Z")), Some(ms("2026-03-29T18:00:00Z")));
+        // Samoa went from Thursday straight to Saturday, which was two days later by the calendar.
+        set(TimeZone::get("Pacific/Apia").unwrap(), false);
+        assert_eq!(day(ms("2011-12-30T09:59:00Z"), ms("2011-12-30T10:01:00Z")), "Thursday");
+    }
+
+    #[test]
+    fn a_clock_that_is_behind_opens_no_day_again() {
+        set(TimeZone::UTC, true);
+        let now = ms("2026-12-03T09:00:00Z");
+        let mut all = Headings::default();
+        for (t, heading) in [
+            ("2026-12-01T20:00:00Z", Some(2)),
+            ("2026-12-02T23:58:00Z", Some(1)),
+            ("2026-12-03T00:01:00Z", Some(0)),
+            ("2026-12-02T20:40:00Z", None),
+            ("2026-12-02T20:41:00Z", None),
+            ("2026-12-03T00:02:00Z", None),
+            // By a clock that is ahead.
+            ("2026-12-04T00:30:00Z", None),
+            // By one that is years behind.
+            ("2024-12-02T00:00:00Z", Some(731)),
+            ("2026-12-03T08:00:00Z", Some(0)),
+        ] {
+            assert_eq!(all.next(ms(t), now), heading, "{t}");
+        }
     }
 
     #[test]
