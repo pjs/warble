@@ -4,8 +4,10 @@
 //! Lets files take the whole line, without being in anyone's way: little of them waits in this program, and while a stream
 //! goes out, they only get what it leaves.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use warble_crypto::Hash;
 use warble_net::{Link, Net};
 
 use crate::media::Hub;
@@ -23,24 +25,43 @@ const LOOK: Duration = Duration::from_millis(100);
 /// After this long without files, nobody knows any more how much a stream leaves.
 const OLD: Duration = Duration::from_secs(2);
 
-/// How much of a file waits in this program until the line takes it. It is never more than the line takes within moments,
-/// so that a file takes little memory, and stops soon when something else needs the line.
+/// How much later the voices of a call may get for most others before files wait.
+const VOICES_LATE: Duration = Duration::from_millis(60);
+/// Files don't wait longer than this for it each time, because the line may just have become a longer one.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// How much of a file waits in this program until the line takes it. For all files together it is never more than the line
+/// takes within moments. So they take little memory, leave room for messages, and stop soon when something else needs the
+/// line.
 pub struct Ahead {
     link: Link,
     waits: Waits,
 }
 
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.link.files().fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Ahead {
     pub fn new(link: Link) -> Self {
+        link.files().fetch_add(1, Ordering::Relaxed);
         let waits = Waits { bytes: 0, sent: link.sent(), rate: 0.0, looked: Instant::now() };
         Self { link, waits }
     }
 
     /// Waits until so many more bytes may be given to the line.
     pub async fn room(&mut self, more: usize) {
-        while !self.waits.take(more as u64, self.link.sent(), Instant::now()) {
+        while !self.waits.take(more as u64, self.link.sent(), self.files(), Instant::now()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+}
+
+impl Ahead {
+    fn files(&self) -> u64 {
+        self.link.files().load(Ordering::Relaxed).max(1) as u64
     }
 }
 
@@ -54,16 +75,16 @@ struct Waits {
 }
 
 impl Waits {
-    /// Whether there is room for more, which then counts as waiting.
-    fn take(&mut self, more: u64, sent: u64, now: Instant) -> bool {
+    /// Whether there is room for more, which then counts as waiting. All `files` get the same part of the line.
+    fn take(&mut self, more: u64, sent: u64, files: u64, now: Instant) -> bool {
         let time = now.duration_since(self.looked);
         if time > Duration::from_millis(1) {
             let new = sent.saturating_sub(self.sent);
-            self.bytes = self.bytes.saturating_sub(new);
+            self.bytes = self.bytes.saturating_sub(new / files);
             self.rate += (new as f64 / time.as_secs_f64() - self.rate) * (time.as_secs_f64() * 10.0).min(1.0);
             (self.sent, self.looked) = (sent, now);
         }
-        let room = self.bytes < LITTLE.max((self.rate * AHEAD) as u64);
+        let room = self.bytes < LITTLE.max((self.rate * AHEAD) as u64) / files;
         if room {
             self.bytes += more;
         }
@@ -115,6 +136,25 @@ impl Default for Spare {
 }
 
 impl Hub {
+    /// Waits while most others in the call hear this device late, because that is this device's own line. A file to `to`
+    /// shows itself what it does to the way there, unless they pretend that it always took that long.
+    pub async fn beside_voices(&self, net: &Net, to: &Hash) {
+        let end = Instant::now() + PATIENCE;
+        while self.is_busy() && Instant::now() < end {
+            let late: Vec<bool> = self
+                .speaks_to()
+                .iter()
+                .filter(|d| *d != to)
+                .filter_map(|d| net.link(d))
+                .map(|l| l.delay() > VOICES_LATE)
+                .collect();
+            if late.iter().filter(|l| **l).count() * 2 <= late.len() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Waits until so many bytes of a file may go out next to the streams. Without one, that is now.
     pub async fn beside_streams(&self, net: &Net, bytes: usize) {
         let to = self.streams_to();
@@ -163,13 +203,18 @@ mod tests {
     fn little_of_a_file_waits_here() {
         let now = Instant::now();
         let mut w = Waits { bytes: 0, sent: 0, rate: 0.0, looked: now };
-        let fill = |w: &mut Waits, sent, now| (0..1000).take_while(|_| w.take(65536, sent, now)).count() as u64 * 65536;
-        assert_eq!(fill(&mut w, 0, now), LITTLE);
+        let fill = |w: &mut Waits, sent, files, now| {
+            (0..1000).take_while(|_| w.take(65536, sent, files, now)).count() as u64 * 65536
+        };
+        assert_eq!(fill(&mut w, 0, 1, now), LITTLE);
+        // Sixteen files together don't get more.
+        let mut one = Waits { bytes: 0, sent: 0, rate: 0.0, looked: now };
+        assert_eq!(fill(&mut one, 0, 16, now), LITTLE / 16);
         // A line that takes 50 MB each second gets 5 MB ahead.
         let mut sent = 0;
         for n in 1..200 {
             sent += 500_000;
-            fill(&mut w, sent, now + Duration::from_millis(10 * n));
+            fill(&mut w, sent, 1, now + Duration::from_millis(10 * n));
         }
         assert!((4_500_000..5_500_000).contains(&w.bytes), "{}", w.bytes);
     }

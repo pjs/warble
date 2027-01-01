@@ -579,6 +579,11 @@ impl Hub {
         s.lanes.iter().filter(|(_, l)| l.is_used(now)).map(|((_, d), _)| *d).collect()
     }
 
+    /// The devices that this one sends its voice to, for them or for passing it on.
+    pub fn speaks_to(&self) -> HashSet<Hash> {
+        self.state().call.iter().flat_map(|c| &c.routes).map(|r| *r.next()).collect()
+    }
+
     /// Who gets a stream from this device right now, its own or one that it passes on.
     pub fn streams_to(&self) -> Vec<Hash> {
         let (s, now) = (self.state(), Instant::now());

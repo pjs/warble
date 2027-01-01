@@ -79,12 +79,19 @@ struct Line {
     /// The most that the line took since answers began to take too long, in bytes each second, and how many looks ago that
     /// was.
     held: (u64, u32),
-    /// Since when holding back hasn't made answers any faster, and how long they took then.
+    /// What the line took right after that.
+    takes: u64,
+    /// The longest wait since then.
+    worst: Duration,
+    /// Since when answers have taken about the same time although it holds back, and how long that was.
     vain: (Instant, Duration),
     /// The rate when it last took a long queue on a slow line for someone else's.
     gave: u64,
     /// When there was last more to send than the line took.
     busy: Instant,
+    /// How many bytes have arrived so far, now and at the last few looks.
+    arrived: u64,
+    before: [(Instant, u64); 4],
     /// How many packets were sent and lost lately.
     sent: f32,
     lost: f32,
@@ -106,9 +113,13 @@ impl Line {
             waits: Duration::ZERO,
             shakes: Duration::ZERO,
             held: (0, 0),
+            takes: 0,
+            worst: Duration::ZERO,
             vain: (now, Duration::ZERO),
             gave: 0,
             busy: now,
+            arrived: 0,
+            before: [(now, 0); 4],
             sent: 0.0,
             lost: 0.0,
         }
@@ -140,6 +151,12 @@ impl Line {
     fn look(&mut self, now: Instant, least: Duration, full: bool) {
         // Half of it is forgotten after four looks.
         (self.sent, self.lost) = (self.sent * 0.84, self.lost * 0.84);
+        // That is about the last round trip.
+        let (then, had) = self.before[0];
+        let lately =
+            ((self.arrived - had) as f64 / now.saturating_duration_since(then).as_secs_f64().max(0.001)) as u64;
+        self.before.rotate_left(1);
+        self.before[3] = (now, self.arrived);
         if now.saturating_duration_since(self.busy) > REST && !self.begins() {
             self.begin_again(now);
         }
@@ -148,7 +165,8 @@ impl Line {
         let rate = self.rate();
         // Where packets take now longer and now shorter by themselves, that is no queue. What changes because more or less
         // is on its way now doesn't count.
-        let own = rate.map_or(waits, |r| time(self.window(), r).saturating_sub(best));
+        let own =
+            rate.map_or(waits, |r| time(self.window(), if full { r.min(lately) } else { r }).saturating_sub(best));
         let shakes = waits.abs_diff(self.waits).min(waits.abs_diff(own));
         (self.shakes, self.waits) = (self.shakes * 15 / 16 + shakes / 16, waits);
         let queue = QUEUE + (self.shakes * 4).min(QUEUE_MORE);
@@ -156,29 +174,41 @@ impl Line {
             return;
         }
         self.shared = None;
+        // What it remembers can be far too much, when the line was fast for a moment or has just become slow. While there
+        // is enough to send, what arrives says it better, with a little more in case there is room.
+        let rate = rate.map(|r| if full { r.min(lately.saturating_mul(5) / 4) } else { r });
         if waits <= queue {
             self.held = (0, 0);
-            let keeps = self.most.is_some() && full && !self.begins();
+            let keeps = self.most.is_some() && full;
             self.most = rate.filter(|_| keeps).map(|r| fills(r, best + queue).max(floor(least)));
             return;
         }
         let Some(rate) = rate else { return };
         let (at_first, looks) = (self.held.0.max(rate), self.held.1);
+        // Once it holds back, less arrives because less is sent. So only the first round trip says what the line takes.
+        if looks <= ROUNDS {
+            self.takes = rate;
+        }
+        let rate = self.takes;
         self.held = (at_first, looks + 1);
-        if looks == 0 || least < self.vain.1 * 9 / 10 {
+        self.worst = if looks == 0 { waits } else { self.worst.max(waits) };
+        if looks == 0 || least < self.vain.1 * 9 / 10 || least > self.vain.1 * 3 / 2 {
             self.vain = (now, least);
         }
         if let Some(had) = self.most.filter(|_| looks >= ROUNDS && full) {
             // What this has on its way itself doesn't take that long, so the rest of the queue isn't its own.
             let (own, slow) = (time(had, at_first).max(best), at_first <= SLOW);
-            if !slow && least > own * 2 + queue && !self.in_call() {
+            let still = now.saturating_duration_since(self.vain.0);
+            // A queue of its own, on a line that has just become slow, gets a lot shorter meanwhile.
+            let others = !slow && still > least * 2 && waits * 2 > self.worst;
+            if others && least > own * 2 + queue && !self.in_call() {
                 self.share(now, (amount(at_first, least) / 2).max(had));
                 return;
             }
             // On a slow line that only shows after a while. If this got no more of it the last time, then that is all the
             // line takes, and the queue is its own.
-            let vain = now.saturating_duration_since(self.vain.0) > REST + least * 4 && rate > self.gave * 3 / 2;
-            if slow && vain || !slow && least > own + queue {
+            let vain = still > REST + least * 4 && rate > self.gave * 3 / 2;
+            if slow && vain || others && least > own + queue {
                 if slow {
                     self.gave = rate;
                 }
@@ -268,6 +298,7 @@ impl Controller for Line {
 
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, number: u64, idle: bool, rtt: &RttEstimator) {
         self.each().for_each(|c| c.on_ack(now, sent, bytes, number, idle, rtt));
+        self.arrived += bytes;
         self.answered(now, sent, !idle);
     }
 
@@ -392,11 +423,10 @@ mod tests {
         fn go(&mut self, secs: u64) -> Duration {
             let end = self.now + Duration::from_secs(secs);
             while self.now < end {
-                let (sent, took) = (self.now, self.takes());
-                self.now += took;
-                for _ in 0..4 {
-                    self.line.answered(self.now, sent, true);
-                }
+                let took = self.takes();
+                self.now += took / 4;
+                self.line.arrived += self.line.window().min(amount(self.rate, took)) / 4;
+                self.line.answered(self.now, self.now - took, true);
             }
             self.takes()
         }
@@ -455,6 +485,23 @@ mod tests {
         p.others = Duration::from_millis(300);
         p.go(9);
         assert!(p.line.window() > 2 * LEAST, "{}", p.line.window());
+    }
+
+    /// Whoever takes its own queue for someone else's makes it as long as the line lets it.
+    #[test]
+    fn a_line_that_gets_slow_is_still_its_own() {
+        for (before, then) in [(10_000_000, 1_000_000), (10_000_000, 500_000), (1_250_000, 125_000)] {
+            let mut p = Pretend::new(before, 20, false);
+            p.line.answered(p.now + p.way, p.now, true);
+            p.go(1);
+            // It still remembers what the line took before.
+            p.rate = then;
+            p.go(3);
+            assert!(p.line.shared.is_none(), "at {then}");
+            let waits = p.takes() - p.way;
+            let few = time(2 * FEW, then);
+            assert!(waits < QUEUE + QUEUE_MORE + few, "{waits:?} at {then}");
+        }
     }
 
     #[test]

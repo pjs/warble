@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -149,6 +149,7 @@ struct Inner {
     /// The same for the big ones, on a stream of their own.
     big: mpsc::UnboundedSender<Vec<u8>>,
     pace: Arc<Pace>,
+    files: Arc<AtomicUsize>,
     began: Instant,
     lately: Mutex<Lately>,
 }
@@ -371,6 +372,11 @@ impl Link {
     /// How many bytes this device has sent over it.
     pub fn sent(&self) -> u64 {
         self.0.conn.stats().udp_tx.bytes
+    }
+
+    /// How many files go over it right now. Whoever sends one counts it here.
+    pub fn files(&self) -> &Arc<AtomicUsize> {
+        &self.0.files
     }
 
     /// The relay that it goes over, if there is one.
@@ -1572,6 +1578,7 @@ impl Net {
             out,
             big,
             pace: self.0.pace.clone(),
+            files: Arc::default(),
             began: Instant::now(),
             lately: Mutex::new(Lately::new()),
         }));

@@ -62,6 +62,9 @@ struct Want {
     room: Hash,
     /// Someone tapped it.
     asked: bool,
+    /// It is one of the small ones that come more at a time.
+    #[serde(skip)]
+    tiny: bool,
 }
 
 struct Coming {
@@ -393,10 +396,13 @@ impl Files {
         let unsent = store.all::<i64>("unsent ")?;
         let id = |n: &str| n.split_once(' ').and_then(|(_, h)| id_of(h));
         let mut missing = HashMap::new();
-        for (name, w) in wants {
+        for (name, mut w) in wants {
             let file = id(&name).map(|i| store.file(&i)).transpose()?.flatten();
             match file.filter(|f| !f.here) {
-                Some(f) => _ = missing.insert(f.file.id, w),
+                Some(f) => {
+                    w.tiny = f.file.size <= TINY;
+                    missing.insert(f.file.id, w);
+                }
                 None => store.unset(&name)?,
             }
         }
@@ -600,7 +606,7 @@ impl Node {
     }
 
     fn want(&mut self, f: &FileRef, by: &Hash, room: &Hash, asked: bool) -> Res {
-        let w = Want { by: *by, room: *room, asked };
+        let w = Want { by: *by, room: *room, asked, tiny: f.size <= TINY };
         self.store.set(&want_name(&f.id), &w)?;
         self.files.wants.insert(f.id, w);
         self.look_for_files(None);
@@ -693,9 +699,7 @@ impl Node {
             if self.files.coming.contains_key(&id) {
                 continue;
             }
-            let Ok(Some(s)) = self.store.file(&id) else { continue };
-            let tiny = s.file.size <= TINY;
-            if !tiny && self.files.coming.values().filter(|c| !c.tiny).count() >= AT_ONCE {
+            if !w.tiny && self.files.coming.values().filter(|c| !c.tiny).count() >= AT_ONCE {
                 continue;
             }
             let from = self.holders(&id, &w.room);
@@ -706,6 +710,7 @@ impl Node {
                 (!sender, l.as_ref().is_some_and(warble_net::Link::is_relayed), l.map(|l| l.rtt()))
             });
             let Some(d) = best else { continue };
+            let Ok(Some(s)) = self.store.file(&id) else { continue };
             let big = s.file.size > SMALL;
             let Some(l) = self.net.link(&d) else { continue };
             if big && l.is_relayed() && !self.may_carry(&d) {
@@ -730,7 +735,7 @@ impl Node {
                     }
                 });
             });
-            self.files.coming.insert(id, Coming { from: d, got: 0, tiny, task: task.abort_handle(), over });
+            self.files.coming.insert(id, Coming { from: d, got: 0, tiny: w.tiny, task: task.abort_handle(), over });
             self.show_file(&id);
         }
     }
@@ -835,6 +840,7 @@ impl Node {
         let here = self.store.file(&id).ok().flatten().is_some_and(|s| s.here);
         let path = here.then(|| place(&self.dir, &id));
         let own = self.known.get(d).is_none_or(|k| k.person == self.me.id) || self.is_beside(d);
+        let to = *d;
         let (net, hub, jobs, link) = (self.net.clone(), self.hub.clone(), self.jobs.clone(), self.net.link(d));
         tokio::spawn(async move {
             let Request { mut send, .. } = r;
@@ -861,6 +867,7 @@ impl Node {
                     if let Some(a) = &mut ahead {
                         a.room(n).await;
                     }
+                    hub.beside_voices(&net, &to).await;
                     for piece in b[..n].chunks(4096) {
                         hub.beside_streams(&net, piece.len()).await;
                         if let Some(l) = &link {
