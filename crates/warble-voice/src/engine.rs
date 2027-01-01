@@ -310,7 +310,12 @@ struct Used {
     gone: Option<(String, String)>,
     /// How often in a row there was none at all.
     none: u8,
+    /// The one that the system just moved on from although it was still listed.
+    left: Option<(String, Instant)>,
 }
+
+/// So long after the system moved on from a device, it may still be listed though it is gone.
+const LISTED: Duration = Duration::from_secs(5);
 
 impl Used {
     /// Notes which device is in use, and tells if it isn't the right one. That is the one that was picked, or without a
@@ -329,6 +334,9 @@ impl Used {
             (want != now).then(|| want.to_owned())
         };
         let was = was.or_else(|| now.is_empty().then(String::new));
+        if was.is_none() && want.is_empty() && !self.now.is_empty() && self.now != now {
+            self.left = Some((self.now.clone(), Instant::now()));
+        }
         if !now.is_empty() {
             now.clone_into(&mut self.now);
         }
@@ -341,6 +349,20 @@ impl Used {
             Some((was, now)) => News::Unplugged { mic, was, now },
             None => News::Back { mic, now: now.to_owned() },
         })
+    }
+
+    /// The system moved on by itself, and only now it turns out that it had to.
+    fn look_back(&mut self, mic: bool, all: &[String]) -> Option<News> {
+        let (was, since) = self.left.take()?;
+        if since.elapsed() > LISTED || was == self.now || self.gone.is_some() {
+            return None;
+        }
+        if all.contains(&was) {
+            self.left = Some((was, since));
+            return None;
+        }
+        self.gone = Some((was.clone(), self.now.clone()));
+        Some(News::Unplugged { mic, was, now: self.now.clone() })
     }
 }
 
@@ -517,7 +539,15 @@ impl Keeper {
             self.needed = Instant::now();
         }
         let often = active || self.in_call || self.set.seen;
-        if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(if often { 3 } else { 30 })) {
+        let left = self.used.iter().any(|u| u.left.is_some());
+        let every = Duration::from_millis(if left {
+            500
+        } else if often {
+            3000
+        } else {
+            30_000
+        });
+        if self.looked.is_none_or(|t| t.elapsed() > every) {
             self.look();
         }
         self.s.mixer.set(self.set.volume, self.s.deaf.load(Ordering::Relaxed));
@@ -630,12 +660,20 @@ impl Keeper {
                 let name = if card::is_nothing(&d) { String::new() } else { card::name(&d) };
                 self.note(mic, &name);
             }
+            let all = if mic { &self.names.0 } else { &self.names.1 };
+            let news = self.used[i].look_back(mic, all);
+            self.report(mic, news);
         }
     }
 
     fn note(&mut self, mic: bool, now: &str) {
         let (want, all) = if mic { (&self.set.mic, &self.names.0) } else { (&self.set.speakers, &self.names.1) };
-        if let Some(n) = self.used[usize::from(!mic)].note(mic, want, all, now) {
+        let news = self.used[usize::from(!mic)].note(mic, want, all, now);
+        self.report(mic, news);
+    }
+
+    fn report(&self, mic: bool, news: Option<News>) {
+        if let Some(n) = news {
             let what = if mic { "microphone" } else { "speakers" };
             match &n {
                 News::Unplugged { now, .. } if now.is_empty() => tracing::info!("there is no {what} left"),
@@ -1003,6 +1041,14 @@ mod tests {
         assert_eq!(u.note(true, "", &both, "Laptop"), None);
         assert_eq!(u.note(true, "", &both, "Headset"), None, "the system's settings were changed");
         assert_eq!(u.note(true, "", &both[1..], "Laptop"), gone("Headset", "Laptop"));
+        assert_eq!(u.note(true, "", &both, "Headset"), back("Headset"));
+
+        // It is still listed for a moment after the system has moved on.
+        let mut u = Used::default();
+        assert_eq!(u.note(true, "", &both, "Headset"), None);
+        assert_eq!((u.note(true, "", &both, "Laptop"), u.look_back(true, &both)), (None, None));
+        assert_eq!(u.look_back(true, &both[1..]), gone("Headset", "Laptop"));
+        assert_eq!(u.look_back(true, &both[1..]), None);
         assert_eq!(u.note(true, "", &both, "Headset"), back("Headset"));
 
         // There is no other one.
