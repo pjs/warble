@@ -234,11 +234,14 @@ pub fn watch(id: &str, cursor: bool, slot: Arc<Slot>) -> Res<(Running, Option<u3
     let small = Arc::new(AtomicBool::new(false));
     let is_small = small.clone();
     slot.tell_small(move || is_small.load(Relaxed));
+    let pointer = Arc::new(AtomicBool::new(cursor));
+    let set = pointer.clone();
+    slot.has_pointer(cursor, Some(Box::new(move |yes| set.store(yes, Relaxed))));
     let thread = std::thread::Builder::new()
         .name("screen".into())
         .spawn(move || {
             let mut mem = None;
-            if let Err(e) = work(&x, &what, cursor, &slot, (&end, &small), &mut mem) {
+            if let Err(e) = work(&x, &what, &pointer, &slot, (&end, &small), &mut mem) {
                 slot.end(e);
             }
             if let Some(m) = mem {
@@ -257,7 +260,7 @@ enum What {
 fn work(
     x: &X,
     what: &What,
-    cursor: bool,
+    cursor: &AtomicBool,
     slot: &Slot,
     (stop, small): (&AtomicBool, &AtomicBool),
     mem: &mut Option<Shared>,
@@ -318,7 +321,7 @@ fn work(
                     .map_or((0, 0), |t| (t.dst_x, t.dst_y))
             }
         };
-        let hand = cursor.then(|| x.c.xfixes_get_cursor_image().ok()?.reply().ok()).flatten();
+        let hand = cursor.load(Relaxed).then(|| x.c.xfixes_get_cursor_image().ok()?.reply().ok()).flatten();
         let at = hand.as_ref().map_or((0, 0, 0), |c| (c.x - origin.0, c.y - origin.1, c.cursor_serial));
         let bytes = &m.bytes()[..len];
         if bytes == before && at == pointer {

@@ -218,9 +218,14 @@ impl Live {
             }
         }
         warble_screen::code::use_card(a.prefs.hardware);
+        let was = (a.card_fails, a.pointer_waits);
+        a.card_fails = warble_screen::code::card_fails();
+        a.pointer_waits = false;
         if let Some(s) = &self.share {
             s.hold(a.shows_secret());
+            a.pointer_waits = !s.show_pointer(a.prefs.stream_cursor);
         }
+        changed |= was != (a.card_fails, a.pointer_waits);
         changed |= self.compare_watched(a);
         self.compare_line(a);
         self.compare_beside(a);

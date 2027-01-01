@@ -68,8 +68,11 @@ impl Phone {
         if let Some(p) = l.get(who) {
             return Some(Arc::new(Screen(p.look())));
         }
-        let wake = self.wake.clone();
-        let p = Player::with(move || wake.paint()).map_err(|e| log::warn!("a stream can't be shown: {e}")).ok()?;
+        let (wake, first) = (self.wake.clone(), AtomicBool::new(true));
+        // With the first picture, what stood in its place goes as well.
+        let new =
+            move || if first.swap(false, Relaxed) { wake.wake(Wake::Do(Box::new(|_, _| ()))) } else { wake.paint() };
+        let p = Player::with(new).map_err(|e| log::warn!("a stream can't be shown: {e}")).ok()?;
         let look = p.look();
         l.insert(*who, p);
         Some(Arc::new(Screen(look)))

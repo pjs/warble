@@ -42,6 +42,8 @@ pub fn list() -> Res<Vec<Found>> {
 pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
     if what.id == PICK || system_picks() {
         let p = pick(what.cursor, slot.clone())?;
+        // The desktop has to know before it asks what to share.
+        slot.has_pointer(what.cursor, None);
         let video = pipes::watch(p.remote, p.node, slot)?;
         // The desktop doesn't say whose window it is, so all sound but Warble's goes along.
         let sound = pipes::listen(From::All, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();

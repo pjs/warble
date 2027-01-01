@@ -210,12 +210,9 @@ impl Share {
             changed: Instant::now(),
             levels: vec![],
             made_for: None,
-            not_fast: false,
             told: vec![],
             by: Resizer::new(),
-            slow: 0,
-            busy: 0.0,
-            calm: Instant::now(),
+            pace: Pace::new(Instant::now()),
             next_look: Instant::now(),
             small: (false, Instant::now()),
             window: false,
@@ -252,6 +249,12 @@ impl Share {
             (false, Hold::Yes) => s.hold = Hold::Was(Instant::now()),
             _ => {}
         }
+    }
+
+    /// Whether the mouse pointer is in the picture. Returns whether that is so now, because some desktops only let it be
+    /// chosen before a stream starts.
+    pub fn show_pointer(&self, yes: bool) -> bool {
+        self.slot.show_pointer(yes)
     }
 
     /// What it shows, for the one who shares.
@@ -366,14 +369,9 @@ struct Work {
     changed: Instant,
     levels: Vec<Size>,
     made_for: Option<(Quality, (u32, u32), bool)>,
-    /// This computer has no time for 120 pictures a second.
-    not_fast: bool,
     told: Vec<(u32, u32, u32, u32)>,
     by: Resizer,
-    /// How many times the pictures became fewer, because this computer can't keep up.
-    slow: u32,
-    busy: f64,
-    calm: Instant,
+    pace: Pace,
     next_look: Instant,
     /// Whether the window is minimized, and when that is looked at again.
     small: (bool, Instant),
@@ -424,11 +422,14 @@ impl Work {
             }
             self.plan(from);
             let began = Instant::now();
-            if let Err(e) = self.round(shots) {
-                tracing::warn!("the stream: {e}");
-                std::thread::sleep(Duration::from_millis(200));
+            match self.round(shots) {
+                Ok(true) => self.pace(began.elapsed()),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!("the stream: {e}");
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
-            self.pace(began.elapsed());
         }
         None
     }
@@ -461,7 +462,7 @@ impl Work {
         let quality = self.set.lock().unwrap_or_else(PoisonError::into_inner).quality;
         // Only a graphics card makes this many, and only games have them.
         let fast = self.game
-            && !self.not_fast
+            && !self.pace.not_fast
             && matches!(quality, Quality::Smooth | Quality::Source)
             && has_card()
             && self.slot.is_fast();
@@ -492,7 +493,7 @@ impl Work {
     fn tell(&mut self) {
         let one = |l: &Size| {
             let (p, codec) = (&l.plan, l.enc.as_ref().map_or(H264, |e| e.codec()));
-            (p.size.0, p.size.1, slower(p.fps, self.slow), rate(codec, p.kbps))
+            (p.size.0, p.size.1, slower(p.fps, self.pace.slow), rate(codec, p.kbps))
         };
         let now: Vec<_> = self.levels.iter().map(one).collect();
         if self.told != now {
@@ -501,8 +502,10 @@ impl Work {
         }
     }
 
-    fn round(&mut self, shots: u64) -> Res<()> {
+    /// Sends the picture in each size that is due. Returns whether there was one.
+    fn round(&mut self, shots: u64) -> Res<bool> {
         let now = Instant::now();
+        let mut any = false;
         let asked = self.line.watched();
         let mut watched = asked;
         // A picture that has fewer sizes sends its smallest to those who want a smaller one.
@@ -549,7 +552,7 @@ impl Work {
                 }
                 continue;
             }
-            let step = Duration::from_secs(1) / slower(l.plan.fps, self.slow);
+            let step = Duration::from_secs(1) / slower(l.plan.fps, self.pace.slow);
             l.due = if now > l.due + step { now + step } else { l.due + step };
             l.seen = shots;
             if self.fresh {
@@ -610,6 +613,7 @@ impl Work {
                     continue;
                 }
             };
+            any = true;
             // One that stands by itself is on its way then, or it says that there is none.
             l.key &= !l.by_itself;
             let Some(made) = made else { continue };
@@ -624,7 +628,7 @@ impl Work {
                 self.whole.read(self.shot.as_ref().ok_or("no picture")?)?;
                 self.fresh = false;
             } else if self.look.serial() > 0 && now - self.changed > SETTLE {
-                return Ok(());
+                return Ok(any);
             }
             let l = &self.levels[0];
             let mut p = Picture::default();
@@ -637,27 +641,76 @@ impl Work {
             // The one who shares sees the real thing already.
             self.next_look = now + Duration::from_millis(33);
         }
-        Ok(())
+        Ok(any)
     }
 
-    /// Sends fewer pictures when this computer has no time for them, so that a game keeps its own.
     fn pace(&mut self, took: Duration) {
         let Some(l) = self.levels.iter().find(|l| l.enc.is_some()) else { return };
-        let step = 1.0 / f64::from(slower(l.plan.fps, self.slow));
-        if took > Duration::from_millis(1) {
-            self.busy += (took.as_secs_f64() / step - self.busy) * 0.05;
+        let step = 1.0 / f64::from(slower(l.plan.fps, self.pace.slow));
+        let fast = self.made_for.is_some_and(|(.., fast)| fast);
+        if self.pace.round(took.as_secs_f64() / step, fast, Instant::now()) {
+            self.tell();
         }
-        if self.busy > 0.85 && self.made_for.is_some_and(|(.., fast)| fast) {
-            (self.not_fast, self.busy, self.calm) = (true, 0.5, Instant::now());
+    }
+}
+
+/// How long there has to be time to spare before more pictures are sent again.
+const CALM: Duration = Duration::from_secs(20);
+/// The longest wait before 120 pictures a second are tried again.
+const LONGEST: Duration = Duration::from_secs(10 * 60);
+/// Whoever kept 120 for this long can do it, and what comes after is something new.
+const KEPT: Duration = Duration::from_secs(2 * 60);
+
+/// Sends fewer pictures when this computer has no time for them, so that a game keeps its own.
+struct Pace {
+    /// There was no time for 120 pictures a second.
+    not_fast: bool,
+    /// How long it takes until those are tried again. It doubles with every time, so that it doesn't go back and forth.
+    wait: Duration,
+    /// When they were tried last, and when that ended.
+    tried: Instant,
+    fell: Instant,
+    /// How many times the pictures became fewer.
+    slow: u32,
+    /// Which part of the time for a picture it takes to make one.
+    busy: f64,
+    /// Since when there has been time to spare, and since when enough for twice as many pictures.
+    calm: Instant,
+    idle: Instant,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Self {
+        Self { not_fast: false, wait: CALM, tried: now, fell: now, slow: 0, busy: 0.0, calm: now, idle: now }
+    }
+
+    /// Takes in which part of the time for a picture it took to make one. `fast` says that there are 120 a second.
+    /// Returns whether they became slower or faster, apart from going from or to 120.
+    fn round(&mut self, part: f64, fast: bool, now: Instant) -> bool {
+        // Making an encoder takes long, but only once.
+        self.busy += (part.min(2.0) - self.busy) * 0.05;
+        if self.busy > 0.3 {
+            self.idle = now;
+        }
+        if self.busy > 0.4 {
+            self.calm = now;
+        }
+        if self.busy > 0.85 && fast {
+            if now - self.tried > KEPT {
+                self.wait = CALM;
+            }
+            (self.not_fast, self.fell, self.busy) = (true, now, 0.5);
         } else if self.busy > 0.85 && self.slow < 3 {
-            (self.slow, self.busy, self.calm) = (self.slow + 1, 0.5, Instant::now());
-            self.tell();
-        } else if self.busy > 0.4 {
-            self.calm = Instant::now();
-        } else if self.slow > 0 && self.calm.elapsed() > Duration::from_secs(20) {
-            (self.slow, self.calm) = (self.slow - 1, Instant::now());
-            self.tell();
+            (self.slow, self.busy) = (self.slow + 1, 0.5);
+            return true;
+        } else if self.slow > 0 && now - self.calm > CALM {
+            (self.slow, self.calm, self.idle) = (self.slow - 1, now, now);
+            return true;
+        } else if self.not_fast && self.slow == 0 && now - self.idle > CALM && now - self.fell > self.wait {
+            (self.not_fast, self.tried, self.busy) = (false, now, 0.5);
+            self.wait = (self.wait * 2).min(LONGEST);
         }
+        false
     }
 }
 
@@ -784,6 +837,78 @@ mod tests {
         fn send(&self, p: Packet) {
             self.sent.lock().unwrap().push(p);
         }
+    }
+
+    /// Goes on for some seconds, in which a picture takes this many milliseconds. Returns how long there were 120 a second.
+    fn goes_on(p: &mut Pace, now: &mut Instant, secs: f64, ms: f64) -> f64 {
+        let (end, mut fast) = (*now + Duration::from_secs_f64(secs), 0.0);
+        while *now < end {
+            let step = if p.not_fast { 1.0 / f64::from(slower(60, p.slow)) } else { 1.0 / 120.0 };
+            fast += if p.not_fast { 0.0 } else { step };
+            p.round(ms / 1000.0 / step, !p.not_fast, *now);
+            *now += Duration::from_secs_f64(step);
+        }
+        fast
+    }
+
+    #[test]
+    fn it_gets_back_to_120() {
+        let mut now = Instant::now();
+        let mut p = Pace::new(now);
+        // Encoders take a while to start, which is no reason.
+        p.round(20.0, true, now);
+        assert!(goes_on(&mut p, &mut now, 10.0, 2.0) > 9.9);
+        // A game loads.
+        assert!(goes_on(&mut p, &mut now, 2.0, 12.0) < 1.0);
+        assert!(p.not_fast);
+        assert_eq!(goes_on(&mut p, &mut now, 15.0, 2.0), 0.0);
+        assert!(goes_on(&mut p, &mut now, 60.0, 2.0) > 50.0);
+        assert_eq!(p.slow, 0);
+        // Something else needs a second in every minute. The tries get fewer, but they don't end.
+        for hour in 0..3 {
+            let fast = (0..60).fold(0.0, |all, _| {
+                goes_on(&mut p, &mut now, 1.0, 12.0);
+                all + goes_on(&mut p, &mut now, 59.0, 2.0)
+            });
+            assert!((120.0..1200.0).contains(&fast), "{fast} seconds of hour {hour}");
+        }
+        // The faster a computer is, the sooner it has to get back.
+        let mut p = Pace::new(now);
+        goes_on(&mut p, &mut now, 2.0, 12.0);
+        assert!(goes_on(&mut p, &mut now, 60.0, 0.3) > 35.0);
+    }
+
+    #[test]
+    fn it_does_not_go_back_and_forth() {
+        // It would have the time at 60, but 120 pictures take longer each, as with a second stream.
+        let mut now = Instant::now();
+        let mut p = Pace::new(now);
+        let (mut times, mut was) = (0, false);
+        for _ in 0..60 * 60 * 10 {
+            let ms = if p.not_fast { 3.0 } else { 9.0 };
+            goes_on(&mut p, &mut now, 0.1, ms);
+            times += u32::from(was && !p.not_fast);
+            was = p.not_fast;
+        }
+        assert!((4..=10).contains(&times), "{times} times in an hour");
+        // What takes more than a third of the time isn't tried at all.
+        let mut p = Pace::new(now);
+        goes_on(&mut p, &mut now, 5.0, 9.0);
+        assert_eq!(goes_on(&mut p, &mut now, 600.0, 7.0), 0.0);
+        assert_eq!(p.slow, 0);
+    }
+
+    #[test]
+    fn it_slows_down_and_gets_back() {
+        let mut now = Instant::now();
+        let mut p = Pace::new(now);
+        p.not_fast = true;
+        goes_on(&mut p, &mut now, 5.0, 18.0);
+        assert!(p.slow > 0);
+        goes_on(&mut p, &mut now, 15.0, 2.0);
+        assert!(p.slow > 0);
+        goes_on(&mut p, &mut now, 60.0, 2.0);
+        assert_eq!(p.slow, 0);
     }
 
     #[test]

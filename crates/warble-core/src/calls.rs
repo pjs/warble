@@ -13,7 +13,7 @@ use warble_sync::log::What;
 
 use crate::Res;
 use crate::api::{Event, Showing, Talker};
-use crate::media::{Fan, Kind, Path, Route, mostly, tag};
+use crate::media::{Fan, Kind, PACKING, Path, Route, mostly, tag};
 use crate::node::{Node, clock};
 use crate::people::{BEAT, clean};
 use crate::spread::Seat;
@@ -882,6 +882,7 @@ impl Node {
                 deaf: v.deaf,
                 quiet: mine.is_some_and(|m| m.call.is_quiet(&d, clock())),
                 far: v.shows.is_some() && d != self.me.device && self.is_far(room, &d),
+                unfit: v.shows.is_some() && d != self.me.device && !self.fits(room, &d),
                 shows: v.shows,
                 watches: v.watches.into_keys().collect(),
                 watching: v.watching,
@@ -914,6 +915,7 @@ impl Node {
                         quiet: false,
                         shows: None,
                         far: false,
+                        unfit: false,
                         watches: vec![],
                         watching: true,
                     });
@@ -1247,6 +1249,11 @@ impl Node {
     /// Whether every way to a device needs a public relay.
     fn is_far(&self, room: &Hash, d: &Hash) -> bool {
         self.path(room, None, d).is_some_and(|(_, far)| far)
+    }
+
+    /// Whether this version can show the streams of a device.
+    fn fits(&self, room: &Hash, d: &Hash) -> bool {
+        self.places.get(room).and_then(|p| p.packing.get(d)).is_some_and(|(n, _)| *n == PACKING)
     }
 
     /// Those in voice in a room that this device only reaches through a public relay.
