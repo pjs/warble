@@ -135,7 +135,8 @@ pub enum Cmd {
     /// Looks for someone at the doors of an invite to a room that this person is in already, if nobody there can be
     /// reached. It says nothing about it.
     LookIn(String),
-    StopJoining,
+    /// Gives up on the invite to a room.
+    StopJoining(Hash),
     LeaveRoom {
         room: Hash,
         delete: bool,
@@ -759,7 +760,6 @@ pub struct DmInfo {
 pub enum Joining {
     /// The doors to a room are being tried.
     Looking {
-        room: Hash,
         name: String,
         /// They have asked to come in before, and nobody has decided yet as far as they know.
         asked: bool,
@@ -849,7 +849,8 @@ pub enum Event {
     /// An invite was kept that nobody came in with yet.
     Invited(String),
     DmInfo(Result<DmInfo, &'static str>),
-    Joining(Joining),
+    /// How far joining this room has come. Several can be going on beside each other.
+    Joining(Hash, Joining),
     /// A new invite link, and whether it shows this PC's address.
     InviteLink {
         room: Hash,

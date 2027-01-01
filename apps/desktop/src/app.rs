@@ -427,9 +427,6 @@ pub struct Typed {
     pub saved: Option<f64>,
 }
 
-/// The sign of what is said about a room that you couldn't join.
-const NOT_IN: &str = "link";
-
 /// A short message in the corner.
 #[derive(Clone)]
 pub struct Toast {
@@ -441,6 +438,8 @@ pub struct Toast {
     pub bad: bool,
     pub until: Option<f64>,
     pub button: Option<(String, Act)>,
+    /// It says why you aren't in this room.
+    pub not_in: Option<Id>,
 }
 
 /// The shortcuts that a desktop gives out itself, as on Wayland.
@@ -785,7 +784,8 @@ pub struct App {
     pub quit: bool,
     /// It starts anew once it has ended.
     pub again: bool,
-    pub waiting: Option<Waiting>,
+    /// In the order in which the invites were used.
+    pub waiting: Vec<Waiting>,
     pub mics: Vec<String>,
     pub speakers: Vec<String>,
     /// How loud the mic is.
@@ -1004,7 +1004,7 @@ impl Default for App {
             history_size: 0,
             quit: false,
             again: false,
-            waiting: None,
+            waiting: vec![],
             mics: Vec::new(),
             speakers: Vec::new(),
             mic_level: 0.0,
@@ -1208,12 +1208,12 @@ impl App {
 
     /// Whether you were in this room before and wait to be let in again.
     pub fn comes_back(&self, room: &str) -> bool {
-        self.waiting.as_ref().is_some_and(|w| *w.id == *room) && self.room(room).is_some_and(|r| r.out.is_some())
+        self.waits_for(room).is_some() && self.room(room).is_some_and(|r| r.out.is_some())
     }
 
-    /// The room you wait for, unless it has a line of its own already.
-    pub fn waits_for(&self) -> Option<&Waiting> {
-        self.waiting.as_ref().filter(|w| !self.comes_back(&w.id))
+    /// The rooms you wait for, apart from those that have a line of their own already.
+    pub fn waits_in_line(&self) -> impl Iterator<Item = &Waiting> {
+        self.waiting.iter().filter(|w| !self.comes_back(&w.id))
     }
 
     pub fn anyone_talking(&self) -> bool {
@@ -1344,6 +1344,7 @@ impl App {
             bad: false,
             until,
             button: None,
+            not_in: None,
         };
         self.toasts.push(t);
         let last = self.toasts.len() - 1;
@@ -1359,14 +1360,14 @@ impl App {
     }
 
     /// Says why you aren't in a room. It stays, because you may have waited for long and be somewhere else by now.
-    pub fn didnt_join(&mut self, why: String) {
+    pub fn didnt_join(&mut self, room: &Id, why: String) {
         let t = self.toast(why);
-        (t.icon, t.until) = (Some(NOT_IN), None);
+        (t.icon, t.until, t.not_in) = (Some("link"), None, Some(room.clone()));
     }
 
-    /// Once the next try begins or you are in, what was wrong before says nothing any more.
-    pub fn joins_anew(&mut self) {
-        self.toasts.retain(|t| t.icon != Some(NOT_IN) || t.until.is_some());
+    /// Once the next try begins or you are in, what was wrong with this room before says nothing any more.
+    pub fn joins_anew(&mut self, room: &Id) {
+        self.toasts.retain(|t| t.not_in.as_ref() != Some(room));
     }
 
     /// Says why something didn't work. When the same is in the way of one thing after the other, that is said once.

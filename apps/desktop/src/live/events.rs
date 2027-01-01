@@ -207,7 +207,7 @@ impl Live {
             }
             Event::Invited(l) => self.link = self.link.take().or(Some(l)),
             Event::DmInfo(r) => self.on_dm_info(a, r),
-            Event::Joining(j) => self.on_joining(a, j),
+            Event::Joining(room, j) => self.on_joining(a, room, j),
             Event::OtherVersion(room) => {
                 let room = a.room(&self.ids.chat(&room)).map(|r| r.name.clone()).unwrap_or_default();
                 let t = a.toast(t!(
@@ -440,7 +440,8 @@ impl Live {
         self.used.clear();
         self.going.clear();
         self.reading.clear();
-        (self.join, self.opened, self.goto) = (None, None, None);
+        self.joins.clear();
+        (self.opened, self.goto) = (None, None);
         (self.picking, self.framing) = (None, None);
         (self.last, self.refused, self.rejoin) = (None, None, None);
         (self.making, self.renewing) = (false, false);
@@ -704,65 +705,88 @@ impl Live {
         a.asks.push(Ask::Focus("composer".into(), false));
     }
 
-    fn on_joining(&mut self, a: &mut App, j: Joining) {
-        let info = self.join.as_ref().and_then(|j| j.info.clone());
+    fn on_joining(&mut self, a: &mut App, to: Hash, j: Joining) {
+        let id = self.ids.chat(&to);
         // After a restart, only the core still knows what the room is called.
-        let name = info.as_ref().map(|i| &i.name).or(a.waiting.as_ref().map(|w| &w.room)).cloned().unwrap_or_default();
-        let here = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. } | Dlg::Waiting { .. }));
+        let name =
+            self.joins.get(&to).map(|j| &j.name).or(a.waits_for(&id).map(|w| &w.room)).cloned().unwrap_or_default();
+        let here = a.shows_invite_to(&id);
+        // Each room has one entry, which stays where it is.
+        let show = |a: &mut App, w: Waiting| match a.waits_for_mut(&w.id) {
+            Some(was) => *was = w,
+            None => a.waiting.push(w),
+        };
+        // Nothing of it is left in the sidebar once it has ended.
+        let ends = matches!(
+            j,
+            Joining::In(_)
+                | Joining::Left
+                | Joining::Off
+                | Joining::Refused
+                | Joining::Expired
+                | Joining::Full
+                | Joining::Fake
+        );
+        // After a no, the room may still turn out to have let them in, and then the name and the picture count.
+        let was = if ends && j != Joining::Refused { self.joins.remove(&to) } else { None };
+        if ends {
+            a.waiting.retain(|w| w.id != id);
+        }
         let failed = |a: &mut App, why: String| {
-            a.waiting = None;
             if here {
                 a.shut();
             }
-            a.didnt_join(why);
+            a.didnt_join(&id, why);
         };
         match j {
-            Joining::Looking { room, name: called, asked } => {
-                a.joins_anew();
-                a.waiting = Some(Waiting {
-                    room: if name.is_empty() { called } else { name },
-                    id: self.ids.chat(&room),
-                    art: Art::Letter,
-                    names: vec![],
-                    admin: false,
-                    since: None,
-                    strange: false,
-                    late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
-                    got: None,
-                });
+            Joining::Looking { name: called, asked } => {
+                a.joins_anew(&id);
+                show(
+                    a,
+                    Waiting {
+                        id,
+                        room: if name.is_empty() { called } else { name },
+                        art: Art::Letter,
+                        names: vec![],
+                        admin: false,
+                        since: None,
+                        strange: false,
+                        late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
+                        got: None,
+                    },
+                );
             }
             Joining::Getting(percent) => {
-                if let Some(w) = &mut a.waiting {
+                if let Some(w) = a.waits_for_mut(&id) {
                     (w.got, w.late, w.strange) = (Some(percent), f64::INFINITY, false);
                 }
             }
             Joining::Strange => {
-                if let Some(w) = &mut a.waiting {
+                if let Some(w) = a.waits_for_mut(&id) {
                     w.strange = true;
                 }
             }
             Joining::Waiting { names, since } => {
-                let known = info.as_ref().map(|i| self.ids.chat(&i.room));
-                let id = known.or(a.waiting.as_ref().map(|w| w.id.clone())).unwrap_or_default();
-                a.waiting = Some(Waiting {
-                    room: name.clone(),
-                    id,
-                    art: Art::Letter,
-                    names,
-                    admin: true,
-                    since: Some(since),
-                    strange: false,
-                    late: f64::INFINITY,
-                    got: None,
-                });
+                show(
+                    a,
+                    Waiting {
+                        id: id.clone(),
+                        room: name.clone(),
+                        art: Art::Letter,
+                        names,
+                        admin: true,
+                        since: Some(since),
+                        strange: false,
+                        late: f64::INFINITY,
+                        got: None,
+                    },
+                );
                 if here {
-                    a.wishes.push(act(App::ask_waiting));
+                    a.wishes.push(act(move |a, c| a.ask_waiting(c, &id)));
                 }
             }
             Joining::In(room) => {
-                a.waiting = None;
-                a.joins_anew();
-                let id = self.ids.chat(&room);
+                a.joins_anew(&id);
                 // After a restart only the room itself knows what it is called.
                 let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
                 if here {
@@ -775,7 +799,7 @@ impl Live {
                     t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
                 }
                 // The name for this room alone is set already.
-                let nick = self.join.take().and_then(|j| j.nick).filter(|(_, f)| !matches!(f, Picked::Same));
+                let nick = was.and_then(|j| j.nick).filter(|(_, f)| !matches!(f, Picked::Same));
                 if let Some((name, face)) = nick {
                     self.away(
                         {
@@ -792,15 +816,12 @@ impl Live {
                 }
             }
             Joining::Left => {
-                self.join = None;
-                a.waiting = None;
                 if here {
                     a.shut();
                 }
             }
             Joining::Off => {
-                a.waiting = None;
-                if let Some(Dlg::JoinAs { step: step @ 1, .. }) = &mut a.dlg {
+                if here && let Some(Dlg::JoinAs { step, .. }) = &mut a.dlg {
                     *step = 2;
                 } else {
                     failed(a, t!("The invite to {room} was turned off", room = name));

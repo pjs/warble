@@ -81,13 +81,13 @@ impl Node {
                 }
                 self.keep(&format!("room/{}", id.hex()), Some(&true))?;
                 self.greet(&id)?;
-                self.tell(Event::Joining(crate::api::Joining::In(id)));
+                self.tell(Event::Joining(id, crate::api::Joining::In(id)));
             }
             Cmd::ReadInvite(text) => self.read_invite(&text),
             Cmd::HoldInvite(link) => crate::doors::hold_invite(&self.store, link)?,
             Cmd::Join { link, name } => self.join(&link, name)?,
             Cmd::LookIn(link) => self.look_in(crate::links::RoomLink::read(&link).ok_or("that is not an invite link")?),
-            Cmd::StopJoining => self.stop_joining(),
+            Cmd::StopJoining(room) => self.stop_joining(&room),
             Cmd::LeaveRoom { room, delete } => self.leave_room(&room, delete)?,
             Cmd::DeleteRoom(room) => {
                 let id = self.chat_room(&room).ok_or("there is no such room")?;

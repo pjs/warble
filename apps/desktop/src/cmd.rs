@@ -93,7 +93,7 @@ pub enum Cmd {
     },
     /// Uses an invite to a room that is here already to find someone there, if nobody is connected.
     LookIn(String),
-    StopJoining,
+    StopJoining(Id),
     LeaveRoom {
         room: Id,
         delete: bool,

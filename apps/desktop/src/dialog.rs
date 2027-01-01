@@ -79,7 +79,9 @@ pub enum Dlg {
         face: Portrait,
         step: u8,
     },
+    /// It keeps what it shows, because it stays until the room can be opened.
     Waiting {
+        id: Id,
         room: String,
         names: Vec<String>,
         admin: bool,

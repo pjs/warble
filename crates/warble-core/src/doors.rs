@@ -409,6 +409,25 @@ struct Code {
 /// show where this device is.
 type Rules = (String, bool, bool);
 
+/// An invite that this person has used, until they are in the room or it turns out to be of no use.
+struct Join {
+    link: RoomLink,
+    wish: Wish,
+    task: AbortHandle,
+}
+
+/// What is kept of it, so that it goes on after a restart.
+#[derive(Clone, Serialize, Deserialize)]
+struct Wish {
+    link: String,
+    /// When the invite was used.
+    since: i64,
+    /// The name to have in that room, if it is a different one.
+    name: Option<String>,
+    /// The room has the request and hasn't answered yet.
+    waits: bool,
+}
+
 #[derive(Default)]
 pub struct Doors {
     /// Devices of people who were just let in, until a room says that they belong.
@@ -425,9 +444,8 @@ pub struct Doors {
     open: HashMap<[u8; 32], (For, Door, Rules)>,
     opening: HashSet<[u8; 32]>,
     code: Option<Code>,
-    joining: Option<(RoomLink, AbortHandle)>,
-    /// The room has the request and hasn't answered yet.
-    waits: bool,
+    /// The rooms that this person wants to get into, in the order in which they used the invites. Each is there once.
+    joining: Vec<Join>,
     /// The rooms that still have to hear that someone doesn't wait any more.
     taking_back: HashMap<Hash, AbortHandle>,
     /// The rooms where the first answer was a no, while this device goes on asking whether that is what the room agreed on.
@@ -497,10 +515,56 @@ impl Node {
         for d in self.doubts() {
             self.doubt(d);
         }
-        if let Some(l) = self.store.get::<String>("joining")?.and_then(|t| RoomLink::read(&t)) {
-            self.go_in(l);
+        self.join_on()
+    }
+
+    /// Goes on with the invites that were in use when Warble was closed.
+    fn join_on(&mut self) -> Res {
+        let mut all = self.store.get::<Vec<Wish>>("joins")?.unwrap_or_default();
+        // Older versions had room for one.
+        if let Some(link) = self.store.get::<String>("joining")? {
+            let since = self.store.get("joining since")?.unwrap_or_else(clock);
+            let name = self.store.get::<Option<String>>("joining as")?.flatten();
+            let waits = self.store.get("joining waits")?.unwrap_or_default();
+            all.push(Wish { link, since, name, waits });
+            self.store.set("joins", &all)?;
+            for key in ["joining", "joining since", "joining waits", "joining as"] {
+                self.store.unset(key)?;
+            }
+        }
+        for w in all {
+            if let Some(l) = RoomLink::read(&w.link).filter(|l| !self.joins(&l.room)) {
+                self.go_in(l, w);
+            }
         }
         Ok(())
+    }
+
+    fn keep_joins(&self) -> Res {
+        Ok(self.store.set("joins", &self.doors.joining.iter().map(|j| &j.wish).collect::<Vec<_>>())?)
+    }
+
+    /// The invite to a room that is in use.
+    fn join_to(&mut self, room: &Hash) -> Option<&mut Join> {
+        self.doors.joining.iter_mut().find(|j| j.link.room == *room)
+    }
+
+    /// Stops trying the invite to a room.
+    fn end_join(&mut self, room: &Hash) -> Option<Join> {
+        let i = self.doors.joining.iter().position(|j| j.link.room == *room)?;
+        let j = self.doors.joining.remove(i);
+        j.task.abort();
+        if let Err(e) = self.keep_joins() {
+            warn!("an invite that isn't in use any more couldn't be forgotten: {e}");
+        }
+        Some(j)
+    }
+
+    /// Notes whether a room has the request and hasn't answered yet.
+    fn note_waits(&mut self, room: &Hash, waits: bool) {
+        let Some(j) = self.join_to(room).filter(|j| j.wish.waits != waits) else { return };
+        j.wish.waits = waits;
+        let _ = self.keep_joins();
     }
 
     fn name_letter(&mut self, l: &Letter) {
@@ -700,9 +764,7 @@ impl Node {
 
     pub async fn close_doors(&mut self) {
         self.doors.talks.abort_all();
-        if let Some((_, t)) = self.doors.joining.take() {
-            t.abort();
-        }
+        self.doors.joining.drain(..).for_each(|j| j.task.abort());
         self.doors.writing.drain().for_each(|(_, t)| t.abort());
         let mut all = JoinSet::new();
         for (_, (_, d, _)) in self.doors.open.drain() {
@@ -995,7 +1057,7 @@ impl Node {
     pub fn join(&mut self, text: &str, name: Option<String>) -> Res {
         let link = RoomLink::read(text).ok_or("that is not an invite link")?;
         if self.places.get(&link.room).is_some_and(|p| p.room.is_member(&self.me)) {
-            self.tell(Event::Joining(Joining::In(link.room)));
+            self.tell(Event::Joining(link.room, Joining::In(link.room)));
             self.look_in(link);
             return Ok(());
         }
@@ -1004,24 +1066,18 @@ impl Node {
 
     /// Goes to the doors of an invite from now on. `waits` says that the room has the request already.
     fn come_anew(&mut self, link: RoomLink, name: Option<String>, waits: bool) -> Res {
-        self.stop_joining();
+        self.stop_joining(&link.room);
         hold_invite(&self.store, None)?;
-        self.store.set("joining", &link.write())?;
-        self.store.set("joining since", &clock())?;
-        self.store.set("joining as", &name)?;
-        self.store.set("joining waits", &waits)?;
-        self.go_in(link);
-        Ok(())
+        let wish = Wish { link: link.write(), since: clock(), name, waits };
+        self.go_in(link, wish);
+        self.keep_joins()
     }
 
-    pub fn stop_joining(&mut self) {
-        let _ = self.store.unset("joining");
-        let _ = self.store.unset("joining waits");
-        if let Some((link, t)) = self.doors.joining.take() {
-            t.abort();
-            if std::mem::take(&mut self.doors.waits) {
-                self.say_no_more(link);
-            }
+    pub fn stop_joining(&mut self, room: &Hash) {
+        if let Some(j) = self.end_join(room)
+            && j.wish.waits
+        {
+            self.say_no_more(j.link, j.wish.since);
         }
     }
 
@@ -1037,8 +1093,7 @@ impl Node {
         if yes {
             all.push((id, link.until));
             // They don't wait for anyone any more.
-            self.doors.waits = false;
-            let _ = self.store.unset("joining waits");
+            self.note_waits(&link.room, false);
         }
         if all != was {
             let _ = self.store.set("joining let in", &all);
@@ -1048,13 +1103,8 @@ impl Node {
     /// This person leaves a room that they may still be on their way into: someone else can have brought it here before the
     /// door has answered.
     pub fn give_up_on(&mut self, room: &Hash) {
-        if let Some((_, t)) = self.doors.joining.take_if(|(l, _)| l.room == *room) {
-            t.abort();
-            self.doors.waits = false;
-            for key in ["joining", "joining since", "joining waits", "joining as"] {
-                let _ = self.store.unset(key);
-            }
-            self.tell(Event::Joining(Joining::Left));
+        if self.end_join(room).is_some() {
+            self.tell(Event::Joining(*room, Joining::Left));
         }
         if let Some(t) = self.doors.taking_back.remove(room) {
             t.abort();
@@ -1112,7 +1162,7 @@ impl Node {
                     n.doubt_no_more(&room);
                     if end.is_some() {
                         n.call_me(&room, d.name);
-                        n.tell(Event::Joining(Joining::In(room)));
+                        n.tell(Event::Joining(room, Joining::In(room)));
                     }
                 });
                 return;
@@ -1131,16 +1181,17 @@ impl Node {
     }
 
     /// Tells the room that this person doesn't wait any more, or someone would let them in after all.
-    fn say_no_more(&mut self, link: RoomLink) {
+    /// They had used the invite at `since`.
+    fn say_no_more(&mut self, link: RoomLink, since: i64) {
         let (net, jobs, room) = (self.net.clone(), self.jobs.clone(), link.room);
         let public = self.outside;
         let task = tokio::spawn(async move {
             let mut wait = 3.0f32;
             while link.until > clock() {
-                match go_in(&net, &jobs, &link, public, true, Why::Not, &parts::Kept::default()).await {
+                match go_in(&net, &jobs, &link, public, true, Why::Not(since), &parts::Kept::default()).await {
                     Ok(Some(Joining::In(room))) => {
                         // Someone was faster.
-                        jobs.run(move |n| n.tell(Event::Joining(Joining::In(room))));
+                        jobs.run(move |n| n.tell(Event::Joining(room, Joining::In(room))));
                         return;
                     }
                     Ok(Some(_)) => return,
@@ -1154,17 +1205,15 @@ impl Node {
         self.doors.taking_back.insert(room, task.abort_handle());
     }
 
-    fn go_in(&mut self, link: RoomLink) {
-        let (net, jobs, l) = (self.net.clone(), self.jobs.clone(), link.clone());
+    fn go_in(&mut self, link: RoomLink, wish: Wish) {
+        let (net, jobs, l, room) = (self.net.clone(), self.jobs.clone(), link.clone(), link.room);
         let public = self.outside;
-        self.doors.waits = self.store.get("joining waits").ok().flatten().unwrap_or_default();
         if let Some(t) = self.doors.taking_back.remove(&link.room) {
             t.abort();
         }
         // This is a request of its own.
-        self.doubt_no_more(&link.room);
-        let looking = Joining::Looking { room: link.room, name: link.name.clone(), asked: self.doors.waits };
-        self.tell(Event::Joining(looking));
+        self.doubt_no_more(&room);
+        self.tell(Event::Joining(room, Joining::Looking { name: link.name.clone(), asked: wish.waits }));
         let task = tokio::spawn(async move {
             let me = tokio::task::id();
             let mut wait = 3.0f32;
@@ -1174,19 +1223,19 @@ impl Node {
             let kept = parts::Kept::default();
             loop {
                 if l.until < clock() {
-                    jobs.run(move |n| n.joined(me, Joining::Expired));
+                    jobs.run(move |n| n.joined(room, me, Joining::Expired));
                     return;
                 }
                 match go_in(&net, &jobs, &l, public, std::mem::replace(&mut again, true), Why::In, &kept).await {
                     Ok(Some(end)) => {
-                        jobs.run(move |n| n.joined(me, end));
+                        jobs.run(move |n| n.joined(room, me, end));
                         return;
                     }
                     Ok(None) => wait = 3.0,
                     Err(e) => {
                         debug!("nobody let us in yet: {e}");
                         if matches!(e, Fail::Version) {
-                            jobs.run(|n| n.tell(Event::Joining(Joining::Strange)));
+                            jobs.run(move |n| n.tell(Event::Joining(room, Joining::Strange)));
                         }
                     }
                 }
@@ -1194,7 +1243,7 @@ impl Node {
                 wait = (wait * 1.5).min(most);
             }
         });
-        self.doors.joining = Some((link, task.abort_handle()));
+        self.doors.joining.push(Join { link, wish, task: task.abort_handle() });
     }
 
     /// Knocks at the doors of a room that this person is in already, if nobody there can be reached. Both sides may have
@@ -1241,46 +1290,32 @@ impl Node {
 
     /// Whether this device is at the doors of a room right now.
     pub fn joins(&self, room: &Hash) -> bool {
-        self.doors.joining.as_ref().is_some_and(|(l, _)| l.room == *room)
+        self.doors.joining.iter().any(|j| j.link.room == *room)
     }
 
-    fn asked_as(&self, room: &Hash, late: bool) -> Option<String> {
-        if late { self.doubts().into_iter().find(|d| d.room == *room)?.name } else { self.joining_as() }
-    }
-
-    /// The name that whoever joins right now wants to have in that room.
-    fn joining_as(&self) -> Option<String> {
-        self.store.get::<Option<String>>("joining as").ok().flatten().flatten()
-    }
-
-    fn joined(&mut self, by: tokio::task::Id, end: Joining) {
-        if self.doors.joining.as_ref().is_none_or(|(_, t)| t.id() != by) {
+    fn joined(&mut self, room: Hash, by: tokio::task::Id, end: Joining) {
+        if self.join_to(&room).is_none_or(|j| j.task.id() != by) {
             // It was given up while this was on its way. If they are in the room all the same, they hear of it.
             if matches!(&end, Joining::In(r) if self.places.get(r).is_some_and(|p| p.room.is_member(&self.me))) {
-                self.tell(Event::Joining(end));
+                self.tell(Event::Joining(room, end));
             }
             return;
         }
-        let name = self.joining_as();
-        if let Joining::In(room) = &end {
-            self.call_me(room, name.clone());
-        }
-        if let Some((link, _)) = self.doors.joining.take() {
-            self.note_let_in(&link, false);
-            let made = self.store.get::<i64>("joining since").ok().flatten();
-            if let (Joining::Refused, Some(made)) = (&end, made) {
-                let d = Doubt { room: link.room, link: link.write(), made, name, until: clock() + DOUBTS };
+        if let Some(j) = self.end_join(&room) {
+            if let Joining::In(room) = &end {
+                self.call_me(room, j.wish.name.clone());
+            }
+            self.note_let_in(&j.link, false);
+            if end == Joining::Refused {
+                let Wish { link, since, name, .. } = j.wish;
+                let d = Doubt { room, link, made: since, name, until: clock() + DOUBTS };
                 let mut all = self.doubts();
                 all.push(d.clone());
                 let _ = self.store.set(DOUBTED, &all);
                 self.doubt(d);
             }
         }
-        let _ = self.store.unset("joining");
-        let _ = self.store.unset("joining since");
-        let _ = self.store.unset("joining waits");
-        let _ = self.store.unset("joining as");
-        self.tell(Event::Joining(end));
+        self.tell(Event::Joining(room, end));
     }
 
     /// Notes what people in a room are called, and tells those who have no link to the device it came from.
@@ -2663,8 +2698,8 @@ fn others(began: tokio::time::Instant) -> tokio::time::Instant {
 enum Why {
     /// To come in.
     In,
-    /// To say that they don't want to come in any more.
-    Not,
+    /// To say that they don't want to come in any more, and when they had asked to.
+    Not(i64),
     /// To find the others of a room that they are in already.
     Back,
     /// They asked at this time and heard a no, and the room may have decided otherwise.
@@ -2692,17 +2727,16 @@ async fn go_in(
     why: Why,
     kept: &parts::Kept,
 ) -> Res<Option<Joining>> {
-    let id = RoomLink::id(&l.secret);
+    let (id, room) = (RoomLink::id(&l.secret), l.room);
     let public = public && !l.no_public;
     let (waits, own) = jobs
         .ask(move |n| {
             let own: Vec<_> = n.doors.open.keys().copied().collect();
-            (n.doors.waits || n.let_in_by().iter().any(|(i, _)| *i == id), own)
+            (n.join_to(&room).is_some_and(|j| j.wish.waits) || n.let_in_by().iter().any(|(i, _)| *i == id), own)
         })
         .await?;
     // The room knows them already, so it doesn't matter any more whether the invite still counts.
-    let (not, late) = (why == Why::Not, if let Why::Late(made) = why { Some(made) } else { None });
-    let room = l.room;
+    let (not, late) = (matches!(why, Why::Not(_)), if let Why::Late(made) = why { Some(made) } else { None });
     // They can have come in some other way, or have left again since.
     let over = move |n: &mut Node| late.is_some_and(|made| n.is_inside(&room) || n.left_at(&room) >= made);
     if jobs.ask(over).await? {
@@ -2816,7 +2850,15 @@ async fn go_in(
         }
         // It is the same request as before a restart, so that nobody has to say no to it twice. Whoever left takes no
         // request for a new one that is older than that, also if the clock was put right since.
-        let since = late.or_else(|| n.store.get::<i64>("joining since").ok().flatten()).unwrap_or_else(clock);
+        let wish = match late {
+            Some(_) => n.doubts().into_iter().find(|d| d.room == room).map(|d| d.name),
+            None => n.join_to(&room).map(|j| j.wish.name.clone()),
+        };
+        let name = wish.flatten();
+        let since = match why {
+            Why::Not(at) | Why::Late(at) => at,
+            _ => n.join_to(&room).map_or_else(clock, |j| j.wish.since),
+        };
         let left = n.left_at(&room);
         let made = asked_at(since, left, not.then(clock));
         let what = joining(&room, &id, &n.me.id, &n.me.device, made);
@@ -2832,7 +2874,7 @@ async fn go_in(
             here: n.here(),
             not: not.then(|| (made, n.me.key.sign(Use::Join, &taking_back(&room, &n.me.id, made)))),
             name: n.profile(&n.me.id, None).map(|mut profile| {
-                if let Some(name) = n.asked_as(&room, late.is_some()) {
+                if let Some(name) = name {
                     (profile.name, profile.nick) = (name, true);
                 }
                 let at = Moment { ms: made, tick: 0 };
@@ -2914,10 +2956,10 @@ async fn go_in(
                         }
                         return;
                     }
-                    n.doors.waits = true;
-                    let _ = n.store.set("joining waits", &true);
-                    let since = n.store.get::<i64>("joining since").ok().flatten().unwrap_or_else(clock);
-                    n.tell(Event::Joining(Joining::Waiting { names, since }));
+                    n.note_waits(&room, true);
+                    if let Some(since) = n.join_to(&room).map(|j| j.wish.since) {
+                        n.tell(Event::Joining(room, Joining::Waiting { names, since }));
+                    }
                 });
                 if why == Why::Back {
                     return Ok(None);

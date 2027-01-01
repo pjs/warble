@@ -6,7 +6,7 @@
 use warble_core::is_blank;
 use warble_ui::Cx;
 
-use crate::app::{App, Place, act, dm};
+use crate::app::{App, Place, Waiting, act, dm};
 use crate::cmd::{Cmd, Picked, RoomSet};
 use crate::dialog::{Dlg, Door, since};
 use crate::links::{self, Kind};
@@ -123,9 +123,32 @@ impl App {
     }
 
     /// Shows who has to let you into the room you wait for.
-    pub fn ask_waiting(&mut self, c: &mut Cx) {
-        let Some(w) = self.waiting.clone() else { return };
-        self.ask(c, Dlg::Waiting { room: w.room, names: w.names, admin: w.admin });
+    pub fn ask_waiting(&mut self, c: &mut Cx, room: &Id) {
+        let Some(w) = self.waits_for(room).cloned() else { return };
+        self.ask(c, Dlg::Waiting { id: w.id, room: w.room, names: w.names, admin: w.admin });
+    }
+
+    /// A room that you have used an invite to and are not in yet.
+    pub fn waits_for(&self, room: &str) -> Option<&Waiting> {
+        self.waiting.iter().find(|w| *w.id == *room)
+    }
+
+    pub fn waits_for_mut(&mut self, room: &str) -> Option<&mut Waiting> {
+        self.waiting.iter_mut().find(|w| *w.id == *room)
+    }
+
+    /// Whether the dialog in front is about the invite to this room.
+    pub fn shows_invite_to(&self, room: &str) -> bool {
+        match &self.dlg {
+            Some(Dlg::JoinAs { step: 1, door, .. }) => *door.id == *room,
+            Some(Dlg::Waiting { id, .. }) => **id == *room,
+            _ => false,
+        }
+    }
+
+    pub fn stop_waiting(&mut self, room: &Id) {
+        self.waiting.retain(|w| w.id != *room);
+        self.send(Cmd::StopJoining(room.clone()));
     }
 
     // ---- invites ----

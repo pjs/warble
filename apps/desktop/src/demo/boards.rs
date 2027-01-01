@@ -776,12 +776,12 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             show(a, d);
         }
         "joinas" | "joinlate" | "joinbig" | "turnedoff" => {
-            let door = Door { link: INVITE.into(), room: "Thursday squad".into(), by: "Bob".into(), ..Door::default() };
+            let door = Door { link: INVITE.into(), room: "Thursday squad".into(), by: "Bob".into(), id: "thu".into() };
             let looks = ["joinlate", "joinbig"].contains(&name);
             let step = if name == "turnedoff" { 2 } else { u8::from(looks) };
-            a.waiting = looks.then(|| Waiting {
+            a.waiting.extend(looks.then(|| Waiting {
+                id: "thu".into(),
                 room: "Thursday squad".into(),
-                id: "squad".into(),
                 art: Art::Letter,
                 names: Vec::new(),
                 admin: false,
@@ -789,14 +789,14 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 strange: false,
                 late: if name == "joinbig" { f64::INFINITY } else { 0.0 },
                 got: (name == "joinbig").then_some(40),
-            });
+            }));
             show(a, Dlg::JoinAs { door, name: "Carol".into(), face: a.my_face.clone(), step });
         }
         "waitadm" | "waitmem" | "waitlong" => {
             let names = if name == "waitadm" { vec!["Bob".to_owned()] } else { Vec::new() };
-            a.waiting = Some(Waiting {
+            a.waiting.push(Waiting {
+                id: "thu".into(),
                 room: "Thursday squad".into(),
-                id: "squad".into(),
                 art: Art::Letter,
                 names,
                 admin: name == "waitadm",
@@ -805,7 +805,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 late: f64::INFINITY,
                 got: None,
             });
-            a.ask_waiting(c);
+            a.ask_waiting(c, &"thu".into());
         }
         "invite" => show(a, Dlg::Invite { room: owls, history: false, all: false, fresh: false }),
         "inviteip" => {
@@ -906,7 +906,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             if let Some(r) = a.room_mut("build") {
                 r.out = Some("judy".into());
             }
-            a.waiting = Some(Waiting {
+            a.waiting.push(Waiting {
                 room: "Sunday Builders".into(),
                 id: "build".into(),
                 art: Art::Letter,

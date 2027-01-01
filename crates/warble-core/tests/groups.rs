@@ -908,7 +908,7 @@ fn weeks_away() {
                 let mut p = Pc::person("Eva");
                 p.send(Cmd::Join { link: old.clone(), name: None });
                 let e = p.hear("the invite", |e| match e {
-                    Event::Joining(j @ (Joining::In(_) | Joining::Expired | Joining::Off)) => Some(j.clone()),
+                    Event::Joining(_, j @ (Joining::In(_) | Joining::Expired | Joining::Off)) => Some(j.clone()),
                     _ => None,
                 });
                 if !matches!(e, Joining::In(_)) {

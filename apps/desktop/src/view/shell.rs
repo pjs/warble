@@ -748,14 +748,15 @@ fn rail(a: &App) -> Vec<El<App>> {
                 .kid(mine.then(|| rail_people(a, id)).flatten()),
         );
     }
-    if let Some(w) = a.waits_for() {
-        let name = w.room.clone();
+    for w in a.waits_in_line() {
+        let (id, name) = (w.id.clone(), w.room.clone());
         list = list.kid(
             button("ri")
+                .key(format!("wait {id}"))
                 .label(t!("Waiting to join {name}", name = name))
                 .tip(t!("Waiting to join {name}", name = name))
                 .kid(span("").css("opacity:.55").kid(super::art::room_art(&name, &w.art, 26.0)))
-                .click(|a, c| a.ask_waiting(c)),
+                .click(move |a, c| a.ask_waiting(c, &id)),
         );
     }
     list = list.kid(div("rsep"));
@@ -828,15 +829,19 @@ fn rooms(a: &App) -> Vec<El<App>> {
             let mut list = div("sb-list sc")
                 .kid(heading(t!("Rooms"), t!("New room"), |a, c| a.ask(c, Dlg::new_room())))
                 .kids(a.rooms.iter().map(|(id, _)| room(a, id)))
-                .kid((a.rooms.is_empty() && a.waiting.is_none()).then(|| hint(t!("Rooms you make or join show here"))));
-            if let Some(w) = a.waits_for() {
+                .kid(
+                    (a.rooms.is_empty() && a.waiting.is_empty()).then(|| hint(t!("Rooms you make or join show here"))),
+                );
+            for w in a.waits_in_line() {
+                let id = w.id.clone();
                 list = list.kid(
                     button("nr mut")
+                        .key(format!("wait {id}"))
                         .label(t!("Waiting to join {name}", name = w.room))
                         .kid(super::art::room_art(&w.room, &w.art, 20.0))
                         .kid(span("nm").kid(w.room.clone()))
                         .kid(span("rt row").kid(span("spin").css("width:13px;height:13px")))
-                        .click(|a, c| a.ask_waiting(c)),
+                        .click(move |a, c| a.ask_waiting(c, &id)),
                 );
             }
             list = list.kid(heading(t!("Direct messages"), t!("New message"), |a, c| a.ask(c, Dlg::new_dm())));

@@ -13,7 +13,7 @@ use warble_net::pretend::{only_dht, set_apart, set_public, set_shut, set_slow};
 
 /// How much of the room has come, each time that was said.
 fn steps(p: &Pc) -> Vec<u8> {
-    let percent = |e: &Event| if let Event::Joining(Joining::Getting(n)) = e { Some(*n) } else { None };
+    let percent = |e: &Event| if let Event::Joining(_, Joining::Getting(n)) = e { Some(*n) } else { None };
     p.rest.iter().filter_map(percent).collect()
 }
 
@@ -76,7 +76,7 @@ fn a_big_room_comes_from_several_people() {
     let mut grace = Pc::person_outside("Grace");
     grace.send(Cmd::Join { link: link.clone(), name: None });
     grace.within(60, "it begins", |p| !steps(p).is_empty());
-    grace.send(Cmd::StopJoining);
+    grace.send(Cmd::StopJoining(room));
     std::thread::sleep(Duration::from_secs(3));
     grace.see();
     assert!(!grace.rooms.contains_key(&room), "she stopped it");

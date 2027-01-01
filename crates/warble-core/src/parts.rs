@@ -339,6 +339,7 @@ struct State {
 }
 
 struct Getting {
+    room: Hash,
     state: Mutex<State>,
     kept: Kept,
     /// Something came, or has to be asked for again.
@@ -523,7 +524,8 @@ impl Getting {
             r?;
             let now = self.percent();
             if now > was {
-                self.jobs.run(move |n| n.tell(Event::Joining(Joining::Getting(now))));
+                let room = self.room;
+                self.jobs.run(move |n| n.tell(Event::Joining(room, Joining::Getting(now))));
             }
         }
     }
@@ -573,6 +575,7 @@ pub async fn get(
     };
     let (to, come) = oneshot::channel();
     let g = Arc::new(Getting {
+        room: l.room,
         state: Mutex::new(state),
         kept: kept.clone(),
         news: Notify::new(),
@@ -745,7 +748,14 @@ mod tests {
             alone: false,
         };
         let jobs = Jobs::nowhere();
-        Getting { state: Mutex::new(state), kept: Kept::default(), news: Notify::new(), jobs, keys: Mutex::default() }
+        Getting {
+            room: Hash([0; 48]),
+            state: Mutex::new(state),
+            kept: Kept::default(),
+            news: Notify::new(),
+            jobs,
+            keys: Mutex::default(),
+        }
     }
 
     fn asks(g: &Getting, door: usize) -> Option<Vec<usize>> {

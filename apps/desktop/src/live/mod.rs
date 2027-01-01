@@ -165,9 +165,9 @@ impl Posts {
 
 /// An invite that is being used.
 struct Join {
+    name: String,
     /// The name and picture to have there, if they are different ones.
     nick: Option<(String, crate::cmd::Picked)>,
-    info: Option<api::InviteInfo>,
 }
 
 pub struct Live {
@@ -204,8 +204,9 @@ pub struct Live {
     strangers: HashMap<Id, String>,
     /// The rooms and kinds that invites were asked for, and when.
     invites: HashMap<(Id, bool), Instant>,
-    join: Option<Join>,
-    /// The invite that was opened last, which nobody has pressed "Join" for yet. Another one may still be looked for.
+    /// The invites that are in use, by the room they lead to.
+    joins: HashMap<Hash, Join>,
+    /// The invite that was opened last, which nobody has pressed "Join" for yet. Others may still be looked for.
     opened: Option<(String, api::InviteInfo)>,
     /// A link that Warble was opened with. It waits until there is someone to open it for.
     link: Option<String>,
@@ -357,7 +358,7 @@ impl App {
             viewed: vec![],
             strangers: HashMap::new(),
             invites: HashMap::new(),
-            join: None,
+            joins: HashMap::new(),
             opened: None,
             link: None,
             reading: String::new(),
@@ -522,8 +523,7 @@ impl Live {
     // ---- after everything that happens ----
 
     fn tick(&mut self, a: &mut App, c: &mut Cx) -> Due {
-        let late = a.waiting.as_ref().map_or(f64::INFINITY, |w| w.late);
-        let mut changed = (self.now..a.now).contains(&late);
+        let mut changed = a.waiting.iter().any(|w| (self.now..a.now).contains(&w.late));
         // While the first window opens, a lot piles up. It belongs into the first picture, and not one by one after it.
         while !a.told
             && let Some(e) = self.next_heard()
@@ -652,7 +652,7 @@ impl Live {
             a.now + (60_000 - a.clock.rem_euclid(60_000)) as f64 / 1000.0 + 0.05,
             if self.kept.dirty { self.keep_at } else { f64::INFINITY },
             self.next_beat(a),
-            a.waiting.as_ref().map(|w| w.late).filter(|t| *t > a.now).unwrap_or(f64::INFINITY),
+            a.waiting.iter().map(|w| w.late).filter(|t| *t > a.now).fold(f64::INFINITY, f64::min),
             self.sources_at,
         ];
         Due { next: soon.into_iter().reduce(f64::min), changed }

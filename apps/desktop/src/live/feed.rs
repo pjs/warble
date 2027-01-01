@@ -286,10 +286,10 @@ impl Live {
         let new = self.ids.rooms.insert(v.id);
         self.count_rooms(a);
         // The room itself takes the place of the line that waits for it.
-        if v.out.is_none() && self.join.as_ref().and_then(|j| j.info.as_ref()).is_some_and(|i| i.room == v.id) {
-            a.waiting = None;
-        }
         let id = self.ids.chat(&v.id);
+        if v.out.is_none() {
+            a.waiting.retain(|w| w.id != id);
+        }
         let s = &v.settings;
         let art = self.icon(&s.icon);
         let mut nicks = vec![];

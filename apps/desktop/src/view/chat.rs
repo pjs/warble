@@ -1527,11 +1527,12 @@ fn dock(a: &App, id: &Id) -> El<App> {
         );
     }
     if a.comes_back(id) {
+        let room = id.clone();
         return e.kid(
             div("cmp row gone")
                 .key("gone")
                 .kid(span("f1 t2").kid(t!("You asked to come back to this room.")))
-                .kid(btn("", t!("Show request")).click(|a, c| a.ask_waiting(c))),
+                .kid(btn("", t!("Show request")).click(move |a, c| a.ask_waiting(c, &room))),
         );
     }
     if let Some(by) = room.and_then(|r| r.out.as_ref()) {

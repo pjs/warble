@@ -15,7 +15,7 @@ use super::chat::{file_icon, own_emoji};
 use super::parts::{Dialog, btn, btn_i, ck, ib, pick, pick_left, seg, sw, who as list_names};
 use super::people::{bot_tag, new_tag};
 use super::tags::{Body, Element, button, div, input, label, p as para, span};
-use crate::app::{App, Net, Os, Place, act};
+use crate::app::{App, Net, Os, Place, Waiting, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door, Scan, since};
 use crate::model::{Art, Att, Id, ME, Portrait, Role, Secret, SecretWords, Shut, Source};
@@ -28,7 +28,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Search(s) => super::search::search(a, s),
         Dlg::New { join, name, icon, link } => new(a, *join, name, icon, link),
         Dlg::JoinAs { door, name, face, step } => join_as(a, door, name, face, *step),
-        Dlg::Waiting { room, names, admin } => waiting(a, room, names, *admin),
+        Dlg::Waiting { id, room, names, admin } => waiting(a, id, room, names, *admin),
         Dlg::Invite { room, history, all, fresh } => invite(a, room, *history, *all, *fresh),
         Dlg::Side { room, side: of, name } => side(a, room, of.as_ref(), name),
         Dlg::Switch(to) => switch(a, Some(to), None),
@@ -366,19 +366,21 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         )
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
     if step == 1 {
-        let strange = a.waiting.as_ref().is_some_and(|w| w.strange);
+        let w = a.waits_for(&door.id);
+        let strange = w.is_some_and(|w| w.strange);
+        let id: Id = door.id.as_str().into();
         // The room behind this is another one. Nobody should end up in its voice because they clicked too early.
         return d
             .stays()
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
-            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(a))))
+            .kid(w.is_some_and(|w| is_late(a, w)).then(|| div("hint").css("margin-top:14px").kid(no_answer(a))))
             .foot(span("spin"))
-            .foot(span("t2 f1").kid(match a.waiting.as_ref().and_then(|w| w.got) {
+            .foot(span("t2 f1").kid(match w.and_then(|w| w.got) {
                 Some(n) => getting(n),
                 None => t!("Looking for someone in the room"),
             }))
-            .foot(btn("g", t!("Cancel")).click(|a, _| {
-                a.send(Cmd::StopJoining);
+            .foot(btn("g", t!("Cancel")).click(move |a, _| {
+                a.stop_waiting(&id);
                 dlg!(a, Dlg::JoinAs { step, .. } => *step = 0);
             }))
             .show();
@@ -396,8 +398,8 @@ fn getting(percent: u8) -> String {
 }
 
 /// Whether an invite has been tried for so long that something may be wrong with it.
-fn is_late(a: &App) -> bool {
-    a.waiting.as_ref().is_some_and(|w| !w.strange && w.got.is_none() && w.late <= a.now)
+fn is_late(a: &App, w: &Waiting) -> bool {
+    !w.strange && w.got.is_none() && w.late <= a.now
 }
 
 /// Nobody can tell whether the others are away or the invite is of no use any more.
@@ -408,11 +410,12 @@ fn no_answer(a: &App) -> String {
     t!("Nobody has answered yet. You can close this and get in once someone is online, or ask for a new link.")
 }
 
-fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
-    let long = a.waiting.as_ref().and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
-    let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
-    let late = !admin && is_late(a);
-    let got = a.waiting.as_ref().and_then(|w| w.got);
+fn waiting(a: &App, id: &Id, room: &str, names: &[String], admin: bool) -> El<App> {
+    let (id, w) = (id.clone(), a.waits_for(id));
+    let long = w.and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
+    let strange = !admin && w.is_some_and(|w| w.strange);
+    let late = !admin && w.is_some_and(|w| is_late(a, w));
+    let got = w.and_then(|w| w.got);
     let title = if let Some(n) = got {
         getting(n)
     } else if !admin {
@@ -444,10 +447,9 @@ fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
                 .kid(t!("It’s been a day. The invite may have been turned off, so ask your friend for a new one."))
         }))
         .foot(span("f1"))
-        .foot(btn("g dt", t!("Stop waiting")).click(|a, _| {
-            a.waiting = None;
+        .foot(btn("g dt", t!("Stop waiting")).click(move |a, _| {
             a.shut();
-            a.send(Cmd::StopJoining);
+            a.stop_waiting(&id);
             a.toast(t!("Stopped waiting"));
         }))
         .foot(btn("p", t!("Close")).click(|a, _| a.shut()))

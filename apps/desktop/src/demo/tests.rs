@@ -333,13 +333,13 @@ fn an_invite_without_an_answer_says_so() {
         s.stage.find(hint).is_some()
     };
     let now = s.app.now;
-    s.app.waiting.as_mut().unwrap().late = now + Waiting::PATIENCE;
+    s.app.waiting[0].late = now + Waiting::PATIENCE;
     s.show();
     assert!(!told(&s), "it was only just asked");
     for (at, got, strange, says) in
         [(1.0, None, false, false), (0.0, None, false, true), (0.0, Some(40), false, false), (0.0, None, true, false)]
     {
-        let w = s.app.waiting.as_mut().unwrap();
+        let w = &mut s.app.waiting[0];
         (w.late, w.got, w.strange) = (s.app.now + at, got, strange);
         s.show();
         assert_eq!(told(&s), says, "{at} s left, got {got:?}, strange {strange}");
@@ -532,10 +532,12 @@ fn a_status_hides_no_warning() {
 fn a_new_try_forgets_the_old_one() {
     let mut s = screen("main", SIZE, false).unwrap();
     s.app.toasts.clear();
-    s.app.didnt_join("You weren’t let in".into());
+    s.app.didnt_join(&"thu".into(), "You weren’t let in".into());
+    s.app.didnt_join(&"den".into(), "The Den is full".into());
     s.app.toast("Invite copied").icon = Some("link");
-    s.app.joins_anew();
-    assert_eq!(s.app.toasts.iter().map(|t| &*t.text).collect::<Vec<_>>(), ["Invite copied"]);
+    s.app.joins_anew(&"thu".into());
+    let left: Vec<_> = s.app.toasts.iter().map(|t| &*t.text).collect();
+    assert_eq!(left, ["The Den is full", "Invite copied"], "what another room said still counts");
 }
 
 /// Changing a message goes by the same setting as writing one.
@@ -1242,7 +1244,7 @@ fn a_room_that_you_want_back_shows_once() {
             .count()
     };
     let with = spins(&s);
-    s.app.waiting = None;
+    s.app.waiting.clear();
     s.show();
     assert_eq!(with, spins(&s));
     let mut s = screen("askedback", SIZE, false).unwrap();
@@ -2214,6 +2216,19 @@ fn pictures_in_a_row() {
     }
     assert_eq!(press(&mut s, Key::Left), all[0]);
     assert_eq!(press(&mut s, Key::Right), all[1], "the keys go on");
+}
+
+/// Each invite has its own entry and its own dialog, and giving up on one leaves the others alone.
+#[test]
+fn several_rooms_wait_beside_each_other() {
+    let mut s = screen("waitadm", SIZE, false).unwrap();
+    let den = crate::app::Waiting { id: "den".into(), room: "Den".into(), admin: false, ..s.app.waiting[0].clone() };
+    s.app.waiting.push(den);
+    s.show();
+    assert!(s.app.shows_invite_to("thu") && !s.app.shows_invite_to("den"));
+    assert!(s.click("Stop waiting"), "stop waiting");
+    assert_eq!(s.app.waiting.iter().map(|w| &*w.id).collect::<Vec<_>>(), ["den"]);
+    assert!(s.app.dlg.is_none());
 }
 
 /// What turns while something loads gets every picture of the screen at first. If it goes on for long, or nobody is at the

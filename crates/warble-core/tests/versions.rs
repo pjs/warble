@@ -20,7 +20,7 @@ fn versions_that_do_not_fit() {
     set_strange(true);
     bob.send(Cmd::Join { link, name: None });
     for _ in 0..2 {
-        bob.hear("it says why he can't come in", |e| matches!(e, Event::Joining(Joining::Strange)).then_some(()));
+        bob.hear("it says why he can't come in", |e| matches!(e, Event::Joining(_, Joining::Strange)).then_some(()));
     }
     // She may be the one who has to update, and hears of it once.
     let hears = |e: &Event| matches!(e, Event::OtherVersion(r) if *r == room);

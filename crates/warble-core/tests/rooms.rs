@@ -641,9 +641,9 @@ fn asking_to_come_in() {
         p.until("he has a name", |p| p.rooms[&room].nicks.iter().any(|n| n.0 == b && n.1 == "Bobby Lounge"));
     }
     bob.hear("he waits", |e| {
-        matches!(e, Event::Joining(Joining::Waiting { names, .. }) if names == &["Alice"]).then_some(())
+        matches!(e, Event::Joining(_, Joining::Waiting { names, .. }) if names == &["Alice"]).then_some(())
     });
-    bob.send(Cmd::StopJoining);
+    bob.send(Cmd::StopJoining(room));
     alice.until("he changed his mind", |p| !asks(p));
     bob.send(Cmd::Join { link, name: None });
     alice.until("he asks again", asks);
@@ -772,21 +772,22 @@ fn whoever_waits_gets_in_with_an_invite_that_is_off() {
     let link = alice.invite(room, true);
     let b = bob.id();
     let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
-    let waits = |p: &mut Pc| p.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting { .. })).then_some(()));
+    let waits =
+        |p: &mut Pc| p.hear("he waits", |e| matches!(e, Event::Joining(_, Joining::Waiting { .. })).then_some(()));
     bob.send(Cmd::Join { link: link.clone(), name: None });
     alice.until("he asks", asks);
     let mut bob = bob.again();
     bob.hear("he knows that he asked", |e| {
-        matches!(e, Event::Joining(Joining::Looking { asked: true, .. })).then_some(())
+        matches!(e, Event::Joining(_, Joining::Looking { asked: true, .. })).then_some(())
     });
     waits(&mut bob);
-    bob.send(Cmd::StopJoining);
+    bob.send(Cmd::StopJoining(room));
     alice.until("he changed his mind", |p| !asks(p));
 
     // Now that he doesn't wait any more, the invite is off for him, too. He asks with a new one, and is let in while he
     // is away.
     bob.send(Cmd::Join { link: link.clone(), name: None });
-    bob.hear("it is off", |e| matches!(e, Event::Joining(Joining::Off)).then_some(()));
+    bob.hear("it is off", |e| matches!(e, Event::Joining(_, Joining::Off)).then_some(()));
     let link = alice.invite(room, true);
     bob.send(Cmd::Join { link, name: None });
     alice.until("he asks again", asks);
@@ -794,6 +795,80 @@ fn whoever_waits_gets_in_with_an_invite_that_is_off() {
     alice.send(Cmd::LetIn { room, who: alice.rooms[&room].waiting[0].0, yes: true });
     let mut bob = Pc::at(&b.0, b.1);
     bob.until("he is in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+}
+
+/// Every invite goes on by itself, also after a restart, whatever becomes of the others.
+#[test]
+fn several_invites_at_once() {
+    common::log();
+    let [mut alice, mut carol, mut erin, bob] = ["Alice", "Carol", "Erin", "Bob"].map(Pc::person);
+    let (lounge, den, attic) = (alice.make_room("Lounge"), carol.make_room("Den"), erin.make_room("Attic"));
+    alice.send(Cmd::Room { room: lounge, what: RoomSet::Approve(true) });
+    alice.until("it is set", |p| p.rooms[&lounge].settings.approve);
+    let links = [alice.invite(lounge, false), carol.invite(den, false), erin.invite(attic, false)];
+    let (carol, erin) = (carol.off(), erin.off());
+    let b = bob.id();
+    let asks = |p: &Pc| p.rooms[&lounge].waiting.iter().any(|w| w.0 == b);
+
+    // Alice has to let him in, and nobody is there in the other two.
+    bob.send(Cmd::Join { link: links[0].clone(), name: None });
+    alice.until("he asks", asks);
+    bob.send(Cmd::Join { link: links[1].clone(), name: Some("Bobby Den".into()) });
+    bob.send(Cmd::Join { link: links[2].clone(), name: None });
+    let mut bob = bob.again();
+    for (room, called, before) in [(lounge, "Lounge", true), (den, "Den", false), (attic, "Attic", false)] {
+        bob.hear("it goes on", |e| match e {
+            Event::Joining(r, Joining::Looking { name, asked }) if *r == room => {
+                assert_eq!((name.as_str(), *asked), (called, before));
+                Some(())
+            }
+            _ => None,
+        });
+    }
+    assert!(asks(&alice), "she still has his request");
+
+    // He gives up on one of them. The others don't notice.
+    bob.send(Cmd::StopJoining(attic));
+    let mut carol = Pc::at(&carol.0, carol.1);
+    bob.until("he is in the den", |p| p.rooms.get(&den).is_some_and(|r| r.ready));
+    carol.until("he has the name he chose", |p| p.rooms[&den].nicks.iter().any(|n| n.0 == b && n.1 == "Bobby Den"));
+    alice.see();
+    assert!(asks(&alice), "she still has his request");
+    alice.send(Cmd::LetIn { room: lounge, who: b, yes: true });
+    bob.until("he is in the lounge", |p| p.rooms.get(&lounge).is_some_and(|r| r.ready));
+    assert!(!alice.rooms[&lounge].nicks.iter().any(|n| n.0 == b), "that name was for the den");
+
+    let mut erin = Pc::at(&erin.0, erin.1);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < end {
+        bob.see();
+        erin.see();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!bob.rooms.contains_key(&attic), "he didn't want that one any more");
+}
+
+/// Versions before this one kept a single invite, in a place of its own.
+#[test]
+fn an_invite_from_an_older_version_goes_on() {
+    common::log();
+    let (mut alice, bob) = (Pc::person("Alice"), Pc::person("Bob"));
+    let den = alice.make_room("Den");
+    let link = alice.invite(den, false);
+    let b = bob.id();
+    let (name, dir) = bob.off();
+    {
+        let s = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+        s.set("joining", &link).unwrap();
+        s.set("joining since", &1i64).unwrap();
+        s.set("joining as", &Some("Bobby")).unwrap();
+    }
+    let mut bob = Pc::at(&name, dir);
+    bob.until("he is in", |p| p.rooms.get(&den).is_some_and(|r| r.ready));
+    alice.until("he has the name he chose", |p| p.rooms[&den].nicks.iter().any(|n| n.0 == b && n.1 == "Bobby"));
+    let (_, dir) = bob.off();
+    let s = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    assert!(!s.names().unwrap().iter().any(|n| n.starts_with("joining") && n != "joining let in"));
 }
 
 /// Each open door costs a connection, so only the last few invites that were used up still say so. One that still works is
@@ -809,7 +884,7 @@ fn doors_of_spent_invites() {
     let mut dora = Pc::person("Dora");
     dora.send(Cmd::Join { link: alice.invite(room, true), name: None });
     alice.until("she asks", |p| !p.rooms[&room].waiting.is_empty());
-    dora.hear("she waits", |e| matches!(e, Event::Joining(Joining::Waiting { .. })).then_some(()));
+    dora.hear("she waits", |e| matches!(e, Event::Joining(_, Joining::Waiting { .. })).then_some(()));
     let dora = dora.off();
     alice.send(Cmd::LetIn { room, who: alice.rooms[&room].waiting[0].0, yes: false });
     alice.send(Cmd::Room { room, what: RoomSet::Approve(false) });
@@ -830,7 +905,7 @@ fn doors_of_spent_invites() {
     alice.until("she is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
     let mut bob = Pc::person("Bob");
     bob.send(Cmd::Join { link: spent[4].clone(), name: None });
-    bob.hear("it is off", |e| matches!(e, Event::Joining(Joining::Off)).then_some(()));
+    bob.hear("it is off", |e| matches!(e, Event::Joining(_, Joining::Off)).then_some(()));
     bob.rest.clear();
     bob.send(Cmd::Join { link: spent[0].clone(), name: None });
     let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
@@ -838,11 +913,11 @@ fn doors_of_spent_invites() {
         bob.see();
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(!bob.rest.iter().any(|e| matches!(e, Event::Joining(Joining::Off))), "its door is shut");
-    bob.send(Cmd::StopJoining);
+    assert!(!bob.rest.iter().any(|e| matches!(e, Event::Joining(_, Joining::Off))), "its door is shut");
+    bob.send(Cmd::StopJoining(room));
     bob.join(&good);
     let mut dora = Pc::at(&dora.0, dora.1);
-    dora.hear("she was turned away", |e| matches!(e, Event::Joining(Joining::Refused)).then_some(()));
+    dora.hear("she was turned away", |e| matches!(e, Event::Joining(_, Joining::Refused)).then_some(()));
 }
 
 /// Whoever is turned away while they are gone hears it when they are back, and doesn't ask once more by themselves.
@@ -856,10 +931,10 @@ fn turned_away_while_gone() {
     let link = alice.invite(room, false);
     let b = bob.id();
     let asks = |p: &Pc| p.rooms[&room].waiting.iter().any(|w| w.0 == b);
-    let refused = |p: &mut Pc| p.hear("no", |e| matches!(e, Event::Joining(Joining::Refused)).then_some(()));
+    let refused = |p: &mut Pc| p.hear("no", |e| matches!(e, Event::Joining(_, Joining::Refused)).then_some(()));
     bob.send(Cmd::Join { link: link.clone(), name: None });
     alice.until("he asks", asks);
-    bob.hear("he waits", |e| matches!(e, Event::Joining(Joining::Waiting { .. })).then_some(()));
+    bob.hear("he waits", |e| matches!(e, Event::Joining(_, Joining::Waiting { .. })).then_some(()));
     let away = bob.off();
     alice.send(Cmd::LetIn { room, who: b, yes: false });
     alice.until("he doesn't wait any more", |p| !asks(p));
@@ -1512,7 +1587,8 @@ fn leaving_before_the_door_answers() {
     }
     // Whichever was faster, the window hears each time that nothing is going on any more.
     bob.until("every way in has ended", |p| {
-        let count = |f: fn(&Joining) -> bool| p.rest.iter().filter(|e| matches!(e, Event::Joining(j) if f(j))).count();
+        let count =
+            |f: fn(&Joining) -> bool| p.rest.iter().filter(|e| matches!(e, Event::Joining(_, j) if f(j))).count();
         count(|j| matches!(j, Joining::Looking { .. })) == count(|j| matches!(j, Joining::In(_) | Joining::Left))
     });
 }
@@ -1535,7 +1611,7 @@ fn coming_back_before_anyone_knows() {
         bob.rest.clear();
         bob.send(Cmd::Join { link: link.clone(), name: None });
         ana = Pc::at(&name, dir);
-        bob.hear("he is in", |e| matches!(e, Event::Joining(Joining::In(_))).then_some(()));
+        bob.hear("he is in", |e| matches!(e, Event::Joining(_, Joining::In(_))).then_some(()));
         bob.until("he is really in", |p| p.rooms[&den].out.is_none());
         ana.until("she sees him", |p| p.rooms.get(&den).is_some_and(|r| r.members.iter().any(|m| m.0 == him)));
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1807,7 +1883,7 @@ fn one_says_yes_and_one_says_no(no_first: bool, away: bool) {
         pause();
         knows(&mut cleo, false);
     }
-    dov.hear("an answer", |e| matches!(e, Event::Joining(Joining::In(_) | Joining::Refused)).then_some(()));
+    dov.hear("an answer", |e| matches!(e, Event::Joining(_, Joining::In(_) | Joining::Refused)).then_some(()));
     let inside = |p: &Pc| p.rooms.get(&room).is_some_and(|r| r.ready && r.members.iter().any(|m| m.0 == who));
     let meet = || others.iter().for_each(|o| set_cut(b, *o, false));
     let agree = |p: &mut Pc| p.within(30, "the earlier one counts", |p| inside(p) != no_first);

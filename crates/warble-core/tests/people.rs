@@ -1726,7 +1726,7 @@ fn both_have_a_new_address() {
         tess.until("she has the room", |p| p.rooms.contains_key(&room));
         let link = tess.invite(room, true);
         tom.send(Cmd::Join { link, name: None });
-        tom.hear("he is in", |e| matches!(e, Event::Joining(warble_core::api::Joining::In(_))).then_some(()));
+        tom.hear("he is in", |e| matches!(e, Event::Joining(_, warble_core::api::Joining::In(_))).then_some(()));
         tom.until("he sees her", |p| {
             p.rooms.get(&room).is_some_and(|r| r.out.is_none()) && p.people.get(&hers).is_some_and(|a| a.online)
         });
@@ -1822,11 +1822,11 @@ fn whoever_was_removed_hears_it_at_the_door() {
     let mut tess = Pc::at(&tess_is, her_dir);
     tess.until("she has the room", |p| p.rooms.contains_key(&room));
     tom.send(Cmd::LookIn(tess.invite(room, true)));
-    tom.hear("he waits", |e| matches!(e, Event::Joining(warble_core::api::Joining::Waiting { .. })).then_some(()));
+    tom.hear("he waits", |e| matches!(e, Event::Joining(_, warble_core::api::Joining::Waiting { .. })).then_some(()));
     tom.until("he knows that he was removed", |p| p.rooms[&room].out == Some(hers));
     tess.until("she hears that he wants to come back", |p| p.rooms[&room].waiting.iter().any(|w| w.0 == his));
     tess.send(Cmd::LetIn { room, who: his, yes: true });
-    tom.hear("he is in", |e| matches!(e, Event::Joining(warble_core::api::Joining::In(_))).then_some(()));
+    tom.hear("he is in", |e| matches!(e, Event::Joining(_, warble_core::api::Joining::In(_))).then_some(()));
     tess.say(room, "welcome back");
     tom.reads(room, "welcome back");
 }

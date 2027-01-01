@@ -260,7 +260,7 @@ impl Pc {
         eprintln!("---- {}", self.name);
         for e in &self.rest {
             match e {
-                Event::Joining(j) => eprintln!("joining: {j:?}"),
+                Event::Joining(_, j) => eprintln!("joining: {j:?}"),
                 Event::Bots(Tell::Log(l)) => eprintln!("log: {l}"),
                 _ => {}
             }
@@ -308,7 +308,7 @@ impl Pc {
     pub fn join(&mut self, link: &str) -> Hash {
         self.send(Cmd::Join { link: link.into(), name: None });
         let id = self.hear("they are in", |e| match e {
-            Event::Joining(Joining::In(id)) => Some(*id),
+            Event::Joining(_, Joining::In(id)) => Some(*id),
             _ => None,
         });
         self.until("the room has keys", |p| p.rooms.get(&id).is_some_and(|r| r.ready));

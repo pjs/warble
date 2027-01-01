@@ -259,21 +259,22 @@ impl Live {
             Cmd::HoldInvite(l) => self.send(Do::HoldInvite(l)),
             Cmd::Join { link, name, face } => {
                 let other = name != a.name(crate::model::ME);
-                let info = self.opened.take().filter(|(l, _)| *l == link).map(|(_, i)| i);
                 let there = other.then(|| name.clone());
                 let nick = (other || !matches!(face, Picked::Same) && a.my_face.picked() != face)
                     .then(|| (if other { name } else { String::new() }, face));
-                self.join = Some(Join { nick, info });
+                if let Some((_, i)) = self.opened.take().filter(|(l, _)| *l == link) {
+                    self.joins.insert(i.room, Join { name: i.name, nick });
+                }
                 self.send(Do::Join { link, name: there });
             }
             Cmd::LookIn(link) => {
                 self.opened = None;
                 self.send(Do::LookIn(link));
             }
-            Cmd::StopJoining => {
-                self.join = None;
-                a.waiting = None;
-                self.send(Do::StopJoining);
+            Cmd::StopJoining(room) => {
+                let Some(room) = h(&room) else { return };
+                self.joins.remove(&room);
+                self.send(Do::StopJoining(room));
             }
             Cmd::LeaveRoom { room, delete } => {
                 self.going.extend(h(&room).filter(|_| delete).map(|r| (r, Instant::now())));
