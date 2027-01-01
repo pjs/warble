@@ -18,7 +18,7 @@ use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
 use warble_sync::room::{self, Me, Msg, Out, Room, To};
-use warble_sync::store::Store;
+use warble_sync::store::{CLEARED, Store};
 
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, Linking, PersonView, RoomView, Talker, Tell};
@@ -233,6 +233,7 @@ pub struct Node {
     pub machine: Machine,
     pub outside: bool,
     pub crowd: usize,
+    pub spare: u64,
     /// The port that was set by hand, or 0.
     pub port: u16,
     pub store: Store,
@@ -343,7 +344,12 @@ async fn serve(
         match Account::load(&store) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                crate::files::clear(&c.dir);
+                // Without that, the database itself got lost, and the files may still be of use with a copy of it.
+                if let Ok(Some(true)) = store.get(CLEARED)
+                    && crate::files::clear(&c.dir)
+                {
+                    let _ = store.unset(CLEARED);
+                }
                 match crate::bots::turn(&store) {
                     Ok(true) => {
                         if signed_in {
@@ -494,6 +500,7 @@ impl Node {
             machine: c.machine.clone(),
             outside: c.outside,
             crowd: c.crowd,
+            spare: c.spare,
             port: c.port,
             files: Files::new(&store)?,
             store,
@@ -574,6 +581,7 @@ impl Node {
         n.hold.due = true;
         n.load_doors()?;
         n.sweep_files()?;
+        n.miss_files()?;
         n.bring_to_life();
         for id in n.places.keys().copied().collect::<Vec<_>>() {
             n.note_names(&id)?;

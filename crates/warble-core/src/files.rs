@@ -34,7 +34,7 @@ const ICON: u64 = 2 * 1024 * 1024;
 /// How much from one person loads by itself in a day, unless this device says otherwise.
 pub const DAILY: u64 = 1 << 30;
 /// This much of the disk is left alone.
-const SPARE: u64 = 200 * 1024 * 1024;
+pub const SPARE: u64 = 200 * 1024 * 1024;
 const AT_ONCE: usize = 4;
 /// Files go last of everything.
 const PRIORITY: i32 = -10;
@@ -116,8 +116,10 @@ fn want_name(id: &FileId) -> String {
 /// Pictures that were pasted wait here, each in a folder of its own, until they are sent.
 pub const PASTED: &str = "pasted";
 
-/// Deletes all files, once nobody is signed in any more. Without their keys they are of no use to anyone.
-pub fn clear(dir: &Path) {
+/// Deletes all files, once nobody is signed in any more. Without their keys they are of no use to anyone. Gives back
+/// whether none is left.
+pub fn clear(dir: &Path) -> bool {
+    let mut done = true;
     for f in std::fs::read_dir(folder(dir)).into_iter().flatten().flatten() {
         let name = f.file_name();
         let of = name.to_str().and_then(|n| n.split('.').next());
@@ -125,7 +127,29 @@ pub fn clear(dir: &Path) {
             && let Err(e) = std::fs::remove_file(f.path())
         {
             tracing::warn!("a file of who was signed in here stays: {e}");
+            done = false;
         }
+    }
+    done
+}
+
+/// Deletes what was being encrypted when Warble ended in the middle of it. Nothing may be using the folder yet.
+pub fn clear_halves(dir: &Path) {
+    for f in std::fs::read_dir(folder(dir)).into_iter().flatten().flatten() {
+        if f.path().extension().is_some_and(|e| e == "new")
+            && let Err(e) = std::fs::remove_file(f.path())
+        {
+            tracing::warn!("a file that isn't whole stays: {e}");
+        }
+    }
+}
+
+/// Whether a file here isn't what it was when it came.
+fn is_damaged(dir: &Path, id: &FileId) -> bool {
+    let mut h = blake3::Hasher::new();
+    match std::fs::File::open(place(dir, id)).and_then(|mut f| io::copy(&mut f, &mut h)) {
+        Ok(_) => h.finalize().as_bytes() != id,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
     }
 }
 
@@ -504,6 +528,18 @@ impl Node {
         Ok(())
     }
 
+    /// Notes which files are gone from the disk, for example because a program for cleaning up took them.
+    pub fn miss_files(&mut self) -> Res {
+        let Ok(all) = std::fs::read_dir(folder(&self.dir)) else { return Ok(()) };
+        let there: HashSet<FileId> = all.flatten().filter_map(|f| id_of(f.file_name().to_str()?)).collect();
+        for f in self.store.files()? {
+            if f.here && !there.contains(&f.file.id) {
+                self.lost_file(&f.file.id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Forgets files, each with who brought it along. Another message may have the same one, and nobody gets rid of what
     /// someone else sent by sending it too and deleting that.
     fn forget_unused(&mut self, ids: Vec<(FileId, Option<Hash>)>) -> Res {
@@ -608,12 +644,15 @@ impl Node {
     pub fn get_file(&mut self, chat: &Hash, id: &FileId) -> Res {
         let room = self.chat_room(chat).ok_or("there is no such chat")?;
         let s = self.store.file(id)?.ok_or("there is no such file")?;
-        if s.here {
+        if s.here && place(&self.dir, id).exists() {
             self.store.set_file_here(id, true, self.now)?;
             self.tell(Event::File { id: *id, saved: None });
             return Ok(());
         }
-        if fs4::available_space(&self.dir).unwrap_or(u64::MAX) < sealed_size(s.file.size) + SPARE {
+        if s.here {
+            self.lost_file(id)?;
+        }
+        if self.free() < sealed_size(s.file.size).saturating_add(self.spare) {
             return Err("There isn't enough free space on this disk for the file.".into());
         }
         self.files.without.retain(|(f, _), _| f != id);
@@ -633,23 +672,56 @@ impl Node {
 
     pub fn save_file(&mut self, chat: &Hash, id: &FileId, to: PathBuf) -> Res {
         let s = self.store.file(id)?.ok_or("there is no such file")?;
-        if !s.here {
+        if !s.here || !place(&self.dir, id).exists() {
             self.files.saves.entry(*id).or_default().push(to);
             return self.get_file(chat, id);
         }
         self.store.set_file_here(id, true, self.now)?;
-        self.save_to(s.file, to);
+        self.save_to(Some(*chat), s.file, to);
         Ok(())
     }
 
-    fn save_to(&self, f: FileRef, to: PathBuf) {
-        let (dir, out) = (self.dir.clone(), self.out.clone());
+    /// With a chat, a file that turns out to be damaged is asked for there once more.
+    fn save_to(&self, chat: Option<Hash>, f: FileRef, to: PathBuf) {
+        let (dir, out, jobs) = (self.dir.clone(), self.out.clone(), self.jobs.clone());
         tokio::task::spawn_blocking(move || {
-            let _ = out.send(match open_file_to(&dir, &f, &to) {
-                Ok(p) => Event::File { id: f.id, saved: Some(p) },
-                Err(e) => Event::Refused(e.to_string()),
-            });
+            let done = match (open_file_to(&dir, &f, &to), chat) {
+                (Ok(p), _) => Event::File { id: f.id, saved: Some(p) },
+                // It was damaged on this disk, so it is loaded again from someone who has it.
+                (Err(_), Some(chat)) if is_damaged(&dir, &f.id) => {
+                    return jobs.run(move |n| {
+                        if let Err(e) = n.lost_file(&f.id).and_then(|()| n.save_file(&chat, &f.id, to)) {
+                            n.tell(Event::Refused(e.to_string()));
+                        }
+                    });
+                }
+                (Err(e), _) => Event::Refused(e.to_string()),
+            };
+            let _ = out.send(done);
         });
+    }
+
+    /// A file that should be here is gone from the disk or damaged there, so it has to come again.
+    fn lost_file(&mut self, id: &FileId) -> Res {
+        tracing::warn!("a file isn't on this disk any more, or it is damaged");
+        self.clear_file(id)
+    }
+
+    fn free(&self) -> u64 {
+        fs4::available_space(&self.dir).unwrap_or(u64::MAX)
+    }
+
+    /// Whether there is space for a file beside those that are coming. The messages need some of it, too, so a file that
+    /// doesn't fit waits. Small ones, such as the pictures of people, may come for longer.
+    fn fits(&self, f: &FileRef) -> bool {
+        let rest = |id: &FileId, got: u64| {
+            let size = self.store.file(id).ok().flatten().map_or(0, |s| sealed_size(s.file.size));
+            size.saturating_sub(got)
+        };
+        let others: u64 = self.files.coming.iter().map(|(id, c)| rest(id, c.got)).sum();
+        let here = std::fs::metadata(half(&self.dir, &f.id)).map_or(0, |m| m.len());
+        let spare = if f.size > ICON { self.spare } else { self.spare / 10 };
+        self.free() >= rest(&f.id, here).saturating_add(others).saturating_add(spare)
     }
 
     /// Devices in a room that may have a file and haven't said that they don't.
@@ -688,6 +760,9 @@ impl Node {
                 continue;
             }
             let Ok(Some(s)) = self.store.file(&id) else { continue };
+            if !self.fits(&s.file) {
+                continue;
+            }
             let (dir, jobs, over) = (self.dir.clone(), self.jobs.clone(), Arc::new(AtomicBool::new(false)));
             let ends = over.clone();
             let task = tokio::spawn(async move {
@@ -748,7 +823,7 @@ impl Node {
                     want.as_ref().is_some_and(|w| self.places.get(&w.room).is_none_or(|p| p.kind == Kind::Own));
                 for to in self.files.saves.remove(id).unwrap_or_default() {
                     if let Some(s) = self.store.file(id)? {
-                        self.save_to(s.file, to);
+                        self.save_to(None, s.file, to);
                     }
                 }
                 self.tell(Event::File { id: *id, saved: None });
@@ -760,6 +835,10 @@ impl Node {
             }
             Ok(Came::NotSaved(e)) => {
                 tracing::warn!("a file can't be saved: {e}");
+                // Something else filled the disk meanwhile. What came so far would keep the messages from coming, too.
+                if self.free() < self.spare / 10 {
+                    let _ = std::fs::remove_file(half(&self.dir, id));
+                }
                 self.not_saved();
                 self.show_file(id);
             }

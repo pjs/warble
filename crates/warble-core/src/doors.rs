@@ -2565,6 +2565,7 @@ mod tests {
             machine: crate::Machine { name: "PC".into(), system: "Linux".into() },
             outside: false,
             crowd: crate::CROWD,
+            spare: crate::SPARE,
             port: 0,
             beside: false,
             program: None,
