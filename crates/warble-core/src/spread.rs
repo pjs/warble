@@ -1050,6 +1050,19 @@ impl Passing {
         true
     }
 
+    /// What someone gets from here right now, for `set_back`.
+    pub fn now(&self, what: (Tag, Hash)) -> Option<(u32, Instant, u64)> {
+        self.all.get(&what).copied()
+    }
+
+    /// Goes back to how it was before something that came from the wrong hands was refused.
+    pub fn set_back(&mut self, what: (Tag, Hash), was: Option<(u32, Instant, u64)>) {
+        match was {
+            Some(x) => _ = self.all.insert(what, x),
+            None => _ = self.all.remove(&what),
+        }
+    }
+
     /// Whether it is time to say again that there is no room for someone.
     pub fn may_tell(&mut self, what: (Tag, Tag), now: Instant) -> bool {
         self.told.retain(|_, t| now.duration_since(*t) < COMING);

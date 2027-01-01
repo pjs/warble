@@ -17,7 +17,7 @@ use iroh::endpoint::RecvStream;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Handle;
-use warble_crypto::media::{Base, Receiver, Sender, between};
+use warble_crypto::media::{Base, Opened, Receiver, Sender, between};
 use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::{Link, Net};
 use zeroize::Zeroizing;
@@ -313,6 +313,8 @@ struct Going {
     news: Option<How>,
     /// When it was last said that a picture that stands by itself has yet to come.
     told: Option<Instant>,
+    /// Who has handed over pictures to be passed on there, and when the last time was.
+    hands: Vec<(Hash, Instant)>,
 }
 
 /// How bad it is.
@@ -380,6 +382,13 @@ impl Going {
         self.began.insert(self.count, now);
         self.last = Some(now);
         Some(self.count)
+    }
+
+    /// Notes who handed over a picture, and says whether nobody else does so.
+    fn comes_from(&mut self, from: &Hash, now: Instant) -> bool {
+        self.hands.retain(|(h, t)| h != from && now - *t < HANDS);
+        self.hands.push((*from, now));
+        self.hands.len() == 1
     }
 
     fn usual(&self) -> Duration {
@@ -1029,8 +1038,8 @@ impl Hub {
         }
         match b.first() {
             Some(&FOR_YOU) => {
-                if let Some((by, b)) = self.open(&b[1..]) {
-                    _ = self.sound(net, from, by, &b);
+                if let Some(o) = self.open(&b[1..]) {
+                    _ = self.sound(net, from, o.from, &o.frame, Some(&o));
                 }
             }
             Some(&BETWEEN) if b.len() > 9 => {
@@ -1041,7 +1050,7 @@ impl Hub {
                 let Some(b) = c.open_from(me, from, &link, &b[9..]) else { return };
                 drop(s);
                 if matches!(b.first(), Some(&k) if k == Kind::Voice as u8 || k == Kind::Room as u8) {
-                    self.sound(net, from, from, &b);
+                    self.sound(net, from, from, &b, None);
                 }
             }
             Some(&how @ (PASS_ON | PASS_STREAM)) if b.len() > 9 => {
@@ -1069,8 +1078,8 @@ impl Hub {
                 let ([level, kind, too], rest) = ([b[9], b[10], b[11]], &b[12..]);
                 let Some(k) = Kind::of(kind).filter(|_| usize::from(level) < LEVELS) else { return };
                 let to = self.state().listeners(call, &from, kind, level);
-                if let Some((by, b)) = (too == 1).then(|| self.open(rest)).flatten() {
-                    self.sound(net, from, by, &b);
+                if let Some(o) = (too == 1).then(|| self.open(rest)).flatten() {
+                    self.sound(net, from, o.from, &o.frame, Some(&o));
                 }
                 let p: Bytes = [&[FOR_YOU][..], rest].concat().into();
                 for l in to.iter().filter_map(|d| net.link(d)).filter(|l| may_carry(l, k)) {
@@ -1133,7 +1142,8 @@ impl Hub {
                     on.chunks_exact(9).map(|c| (c[..8].try_into().expect("it is eight long"), c[8])).collect();
                 let sealed = &b[10 + n * 9..];
                 // Only what is really theirs goes on.
-                let whose = self.open(sealed).and_then(|(d, b)| self.sound(net, from, d, &b));
+                let Some(o) = self.open(sealed) else { return };
+                let whose = self.sound(net, from, o.from, &o.frame, Some(&o));
                 if whose.is_none_or(|d| tag(&d) != by) {
                     return;
                 }
@@ -1145,8 +1155,13 @@ impl Hub {
                 for (t, on) in next_hands(&on) {
                     let Some(d) = all.iter().find(|d| tag(d) == t && **d != from && had.insert(**d)) else { continue };
                     let Some(l) = net.link(d).filter(|l| may_carry(l, Kind::Sound)) else { continue };
+                    // A repeat doesn't go on.
+                    if self.went_to(&o, d) {
+                        continue;
+                    }
                     let p = spread_packet(&by, on, sealed);
                     if passing.takes_sound((by, *d), p.len(), most, now) {
+                        self.goes_to(&o, d);
                         l.sound(p);
                     }
                 }
@@ -1167,22 +1182,53 @@ impl Hub {
         self.state().voices.get_or_insert_with(|| Voices::new(now)).add(bytes, now);
     }
 
-    fn open(&self, sealed: &[u8]) -> Option<(Hash, Vec<u8>)> {
-        let o = self.keys.lock().expect("nobody panics here").open(sealed, Instant::now()).ok()?;
-        Some((o.from, o.frame))
+    fn open(&self, sealed: &[u8]) -> Option<Opened> {
+        self.keys.lock().expect("nobody panics here").open(sealed, Instant::now()).ok()
     }
 
-    /// Plays someone's sound, which another device may have handed over, if it is meant for this one. Returns whose stream it
-    /// belongs to, if it does to one.
-    fn sound(&self, net: &Net, by: Hash, from: Hash, b: &[u8]) -> Option<Hash> {
+    /// Whether a frame that just opened may play, or has played before. Opening a frame never asks this, so a host can
+    /// open the same piece as often as it needs to route it; only the device that plays a frame calls this, once.
+    fn fresh(&self, o: &Opened) -> bool {
+        self.keys.lock().expect("nobody panics here").fresh(o.key_id, o.count)
+    }
+
+    /// Whether this piece was passed on to them before. Each of those who watch gets it once, however often it comes.
+    fn went_to(&self, o: &Opened, to: &Hash) -> bool {
+        self.keys.lock().expect("nobody panics here").was_passed(o.key_id, o.count, who64(to))
+    }
+
+    /// Notes that this piece is passed on to them. That is only done once it is clear that there is room for it, or else
+    /// someone could have it refused and the real one would be taken for a repeat.
+    fn goes_to(&self, o: &Opened, to: &Hash) {
+        self.keys.lock().expect("nobody panics here").passed(o.key_id, o.count, who64(to));
+    }
+
+    /// Whether a picture that just opened may be shown here. It has to be a picture, or else someone in the call could
+    /// send a friend's voice this way to use up its number, and the real one would be refused. Only the first byte says
+    /// that: what follows it is laid out in another way than in a sound.
+    fn may_show(&self, o: &Opened) -> bool {
+        is_picture(o) && self.fresh(o)
+    }
+
+    /// Whether a piece of this kind from them is meant to reach this device. Until the first beat came from them, it
+    /// isn't known where they are, so it is let through.
+    fn meant(&self, from: &Hash, kind: Kind) -> bool {
+        self.state().call.as_ref().is_some_and(|c| {
+            let r = c.routes.iter().find(|r| r.to == *from);
+            r.is_none_or(|r| r.hears.get(kind as usize) == Some(&true)) && !c.out.contains(from)
+        })
+    }
+
+    /// Plays someone's sound, which another device may have handed over, if it is meant for this one. What was sealed with the
+    /// keys of the call plays only once. Returns whose stream it belongs to, if it does to one.
+    fn sound(&self, net: &Net, by: Hash, from: Hash, b: &[u8], sealed: Option<&Opened>) -> Option<Hash> {
         let (kind, level, seq, data) = read_head(b)?;
         let stream = (kind == Kind::Sound).then_some(from);
-        let meant = self.state().call.as_ref().is_some_and(|c| {
-            let r = c.routes.iter().find(|r| r.to == from);
-            // Until the first beat came from them, it isn't known where they are.
-            r.is_none_or(|r| r.hears.get(kind as usize) == Some(&true)) && !c.out.contains(&from)
-        });
-        if kind == Kind::Video || !meant {
+        if kind == Kind::Video || !self.meant(&from, kind) {
+            return stream;
+        }
+        // Whose stream it is was settled above, so a repeat still goes on to others and only the playing is skipped.
+        if sealed.is_some_and(|o| !self.fresh(o)) {
             return stream;
         }
         if kind == Kind::Voice {
@@ -1254,12 +1300,17 @@ impl Hub {
             let b = Bytes::from(b);
             match &a.to {
                 To::You(on) => {
-                    let Some((by, f)) = self.open(&b) else { return };
-                    // Only what is really theirs goes on.
+                    let Some(o) = self.open(&b) else { return };
+                    let by = o.from;
+                    // Only what is really theirs goes on. Passing it to other viewers doesn't depend on whether this
+                    // device shows it, so a picture opened again to route it still reaches them.
                     if tag(&by) == a.by {
-                        self.pass_picture(&net, &from, &a, on, &b);
+                        self.pass_picture(&net, &from, &a, on, &b, &o);
                     }
-                    self.picture(&net, by, &f);
+                    // Show it, unless this device has already shown this very picture.
+                    if self.may_show(&o) {
+                        self.picture(&net, by, &o.frame);
+                    }
                 }
                 To::Device(t) => {
                     let next = net.links().into_iter().find(|l| tag(&l.device()) == *t && l.device() != from);
@@ -1273,10 +1324,12 @@ impl Hub {
     }
 
     /// Passes a picture on to others who watch the same stream, as whoever shares it wants to have it.
-    fn pass_picture(&self, net: &Net, from: &Hash, a: &About, on: &[(Tag, u8)], b: &Bytes) {
+    fn pass_picture(&self, net: &Net, from: &Hash, a: &About, on: &[(Tag, u8)], b: &Bytes, o: &Opened) {
         if on.is_empty() {
             return;
         }
+        // What the picture itself says is from whoever shares it, and the rest only from whoever handed it over.
+        let Some(f) = Frame::read(&o.frame) else { return };
         let mut s = self.state();
         let s = &mut *s;
         let (none, most) = (HashSet::new(), s.left(Instant::now()));
@@ -1303,16 +1356,29 @@ impl Hub {
                 continue;
             };
             let lane = s.lanes.entry((a.by, *d)).or_default();
+            // What comes along with a picture is from whoever handed it over. If someone else does that as well and it
+            // doesn't fit, it may be made up, so it changes nothing for the real one.
+            let alone = lane.going().comes_from(from, now);
+            // A repeat doesn't go on, and takes no room either.
+            if self.went_to(o, d) {
+                continue;
+            }
+            let before = (!alone).then(|| passing.now((a.by, *d)));
             if !passing.takes((a.by, *d), (a.rate, b.len()), own, most, now) {
+                if let Some(x) = before {
+                    passing.set_back((a.by, *d), x);
+                    continue;
+                }
                 lane.going().lost = true;
                 if passing.may_tell((a.by, t), now) {
                     news.push((a.by, t, How::Full as u8));
                 }
                 continue;
             }
+            self.goes_to(o, d);
             let to = To::You(on.to_vec());
-            let about = About { call: a.call, by: a.by, level: a.level, key: a.key, rate: a.rate, to };
-            lane.send(rt, l, pack(&about), b.clone(), a.key);
+            let about = About { call: a.call, by: a.by, level: f.level, key: f.key, rate: a.rate, to };
+            lane.send(rt, l, pack(&about), b.clone(), f.key);
             let news = lane.news();
             if let Some(how) = news {
                 log_lane(net, d, lane, how, None);
@@ -1395,6 +1461,9 @@ const LONG: Duration = Duration::from_millis(200);
 /// With pictures on their way that are this much older, it makes no sense to send more of them.
 const BEHIND: Duration = Duration::from_millis(250);
 
+/// Whoever handed over a picture to be passed on this short a time ago still does so.
+const HANDS: Duration = Duration::from_millis(1000);
+
 /// When nothing comes for this long, whoever watches says so. Often there is just nothing new to see.
 const QUIET: Duration = Duration::from_millis(1800);
 
@@ -1432,6 +1501,16 @@ impl Route {
             Kind::Sound | Kind::Video => false,
         }
     }
+}
+
+/// What tells those apart who get something from here.
+fn who64(h: &Hash) -> u64 {
+    u64::from_le_bytes(tag(h))
+}
+
+/// Whether what just opened says that it is a picture.
+fn is_picture(o: &Opened) -> bool {
+    o.frame.first() == Some(&(Kind::Video as u8))
 }
 
 /// The sound of a stream for someone who passes it on to these.
@@ -1739,9 +1818,8 @@ mod tests {
         assert!(s.listeners([8; 8], &a, 0, 0).is_empty());
     }
 
-    /// The one who shares may not know yet who hosts the call.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn reports_go_straight() {
+    /// Two devices with a link between them: each with its network, what comes in there, and its name.
+    async fn two() -> [(Net, warble_net::Incoming, Hash); 2] {
         let dev = async || {
             let (secret, device) = (random::<32>(), Hash(random()));
             let key = Key::from_seed(&Seed::new());
@@ -1761,27 +1839,35 @@ mod tests {
             let (net, inc) = Net::start(o).await.unwrap();
             (net, inc, peer)
         };
-        let ((a, mut to_a, pa), (b, _to_b, pb)) = (dev().await, dev().await);
+        let ((a, mut to_a, pa), (b, to_b, pb)) = (dev().await, dev().await);
         a.set_peers(vec![pb.clone()]);
         b.set_peers(vec![pa.clone()]);
         let here = Here { direct: vec![([127, 0, 0, 1], b.port()).into()], relays: vec![] };
         a.hint(&pb.device, here);
-        let wait = Duration::from_secs(20);
-        while tokio::time::timeout(wait, to_a.events.recv()).await.unwrap().is_some_and(|e| !matches!(e, Event::Up(_)))
+        while tokio::time::timeout(WAIT, to_a.events.recv()).await.unwrap().is_some_and(|e| !matches!(e, Event::Up(_)))
         {
         }
         let start = Instant::now();
         while b.link(&pa.device).is_none() {
-            assert!(start.elapsed() < wait);
+            assert!(start.elapsed() < WAIT);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        [(a, to_a, pa.device), (b, to_b, pb.device)]
+    }
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// The one who shares may not know yet who hosts the call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_go_straight() {
+        let [(_a, mut to_a, da), (b, _to_b, db)] = two().await;
         let hub = Hub::default();
-        hub.start(pb.device, b);
+        hub.start(db, b);
         let base = Base { epoch: 1, key: random::<32>().into() };
-        hub.set_call(Hash([9; 48]), 0, base, HashMap::from([(0, pb.device), (1, pa.device)]), false, false);
+        hub.set_call(Hash([9; 48]), 0, base, HashMap::from([(0, db), (1, da)]), false, false);
         hub.set_routes(
             vec![Route {
-                to: pa.device,
+                to: da,
                 path: Path::Host(Hash([7; 48])),
                 between: vec![],
                 voice: true,
@@ -1794,14 +1880,117 @@ mod tests {
             HashSet::new(),
         );
         // It can get lost, so it is said again and again, as in a call.
+        let start = Instant::now();
         let (from, b) = loop {
-            hub.broken(&pa.device);
+            hub.broken(&da);
             if let Ok(p) = tokio::time::timeout(Duration::from_millis(500), to_a.packets.recv()).await {
                 break p.unwrap();
             }
-            assert!(start.elapsed() < 2 * wait);
+            assert!(start.elapsed() < 2 * WAIT);
         };
-        assert_eq!((from, &b[..9]), (pb.device, &[&[KEY][..], &tag(&pb.device)].concat()[..]));
+        assert_eq!((from, &b[..9]), (db, &[&[KEY][..], &tag(&db)].concat()[..]));
+    }
+
+    /// Someone who watches, too, hands a picture to whoever passes the stream on, and says things about it that aren't so.
+    /// The real one still gets to those behind them, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_from_the_wrong_hands() {
+        let [(_a, mut to_a, viewer), (b, _to_b, me)] = two().await;
+        let (sharer, other) = (Hash([3; 48]), Hash([4; 48]));
+        let hub = Hub::default();
+        hub.start(me, b.clone());
+        let base = Base { epoch: 1, key: random::<32>().into() };
+        let at = HashMap::from([(0, me), (1, sharer), (2, viewer), (3, other)]);
+        hub.set_call(Hash([9; 48]), 0, base.clone(), at, false, false);
+        let route = |to| Route {
+            to,
+            path: Path::Direct,
+            between: vec![],
+            voice: true,
+            room: false,
+            hears: [true; 3],
+            shown: to == sharer,
+            apart: None,
+        };
+        hub.set_routes([sharer, viewer, other].map(route).into(), vec![], HashSet::new());
+        hub.set_passes(HashMap::from([(tag(&sharer), [viewer, other].into())]), None, 50_000);
+        let mut s = Sender::new(base, 1).unwrap();
+        for seq in 0..20u32 {
+            let key = seq == 0 || seq == 10;
+            let f = Frame { seq, key, codec: H264, size: (320, 180), data: vec![seq as u8; 900], ..Frame::default() };
+            let b1 = Bytes::from(s.seal(&f.write()).unwrap());
+            let o = hub.open(&b1).unwrap();
+            let on = vec![(tag(&viewer), 0)];
+            let about = |rate, key| About {
+                call: tag(&Hash([9; 48])),
+                by: tag(&sharer),
+                level: 0,
+                key,
+                rate,
+                to: To::You(on.clone()),
+            };
+            if seq > 0 {
+                hub.pass_picture(&b, &other, &about(u32::MAX, key), &on, &b1, &o);
+            }
+            if seq == 10 {
+                hub.pass_picture(&b, &other, &about(1000, false), &on, &b1, &o);
+            }
+            for _ in 0..3 {
+                hub.pass_picture(&b, &sharer, &about(1000, key), &on, &b1, &o);
+            }
+            let (from, about, mut r) = tokio::time::timeout(WAIT, to_a.streams.recv())
+                .await
+                .unwrap_or_else(|_| panic!("number {seq} doesn't come"))
+                .unwrap();
+            let a = unpack_open::<About>(&about).unwrap();
+            assert_eq!((from, a.by, a.key, a.rate), (me, tag(&sharer), key, 1000), "number {seq}");
+            assert_eq!(r.read_to_end(10_000).await.unwrap(), b1, "number {seq}");
+        }
+        let more = tokio::time::timeout(Duration::from_millis(300), to_a.streams.recv()).await;
+        assert!(more.is_err(), "each of them comes once");
+    }
+
+    /// A voice piece sent through the stream path must not take its number: the kind is checked before `fresh`, so the
+    /// real voice still plays. A genuine picture does take its number, once.
+    #[test]
+    fn a_voice_piece_on_the_stream_path_keeps_its_number() {
+        let hub = Hub::default();
+        let base = Base { epoch: 1, key: random::<32>().into() };
+        let (me, friend) = (Hash([10; 48]), Hash([11; 48]));
+        hub.set_call(Hash([9; 48]), 0, base.clone(), HashMap::from([(0, me), (1, friend)]), false, false);
+        // The friend is place 1 in the call and shares the base key, as every member does.
+        let mut friends = Sender::new(base, 1).unwrap();
+
+        // Their voice piece, aimed at this device as if it were a picture.
+        let voice = friends.seal(&head(Kind::Voice, 0, 42, b"hello", 0)).unwrap();
+        let o = hub.open(&voice).unwrap();
+        assert_eq!(read_head(&o.frame).map(|h| h.0), Some(Kind::Voice));
+        assert!(!hub.may_show(&o), "a voice piece is not shown as a picture");
+        // Because it was turned away for its kind, its number is untouched: the real voice still plays, once.
+        assert!(hub.fresh(&o), "the friend's real voice piece is not refused");
+        assert!(!hub.fresh(&o), "and only the real play takes the number");
+
+        // A genuine picture from them is shown and takes its own number, once.
+        let f = Frame { level: 0, seq: 7, key: true, codec: H264, size: (0, 0), at: 0, data: vec![1, 2, 3] };
+        let picture = friends.seal(&f.write()).unwrap();
+        let o = hub.open(&picture).unwrap();
+        assert!(hub.may_show(&o), "a real picture is shown");
+        assert!(!hub.may_show(&o), "but not a second time");
+    }
+
+    /// Where little changes, pictures are tiny, and their numbers get large after a while.
+    #[test]
+    fn small_pictures_are_shown_after_a_while() {
+        let hub = Hub::default();
+        let base = Base { epoch: 1, key: random::<32>().into() };
+        let (me, friend) = (Hash([10; 48]), Hash([11; 48]));
+        hub.set_call(Hash([9; 48]), 0, base.clone(), HashMap::from([(0, me), (1, friend)]), false, false);
+        let mut friends = Sender::new(base, 1).unwrap();
+        for (seq, len) in [(0, 20), (59, 30), (5000, 40), (40_000, 900), (65_535, 60), (u32::MAX, 1)] {
+            let f = Frame { seq, codec: H264, data: vec![7; len], ..Frame::default() };
+            let o = hub.open(&friends.seal(&f.write()).unwrap()).unwrap();
+            assert!(hub.may_show(&o), "number {seq} with {len} bytes");
+        }
     }
 
     #[test]
