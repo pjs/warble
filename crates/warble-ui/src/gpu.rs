@@ -15,7 +15,10 @@ use crate::paint::{Scene, Shape, Source, Sprite, kind};
 use crate::svg::Svgs;
 use crate::text::Text;
 
-const ATLAS: u32 = 2048;
+/// How wide the textures for letters and icons and for what has colors are at first, and how wide they may get.
+const LETTERS: u32 = 1024;
+const COLORS: u32 = 512;
+const MOST: u32 = 2048;
 /// What isn't drawn any more goes after so many frames, or after a while if there are hardly any.
 const UNUSED: u32 = 240;
 const STALE: Duration = Duration::from_secs(20);
@@ -26,33 +29,79 @@ struct Atlas {
     x: u32,
     y: u32,
     row: u32,
+    /// How much of the upper left corner was the whole texture before it grew. The rows begin beside that, then below it.
+    old: u32,
     bytes: u32,
 }
 
 impl Atlas {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, bytes: u32) -> Self {
-        let texture = texture(device, ATLAS, ATLAS, format);
-        Self { texture, x: 1, y: 1, row: 0, bytes }
+    fn new(device: &wgpu::Device, side: u32, format: wgpu::TextureFormat, bytes: u32) -> Self {
+        let usage = wgpu::TextureUsages::COPY_SRC;
+        Self { texture: texture_for(device, side, side, format, usage), x: 1, y: 1, row: 0, old: 0, bytes }
     }
 
-    fn put(&mut self, queue: &wgpu::Queue, w: u32, h: u32, data: &[u8]) -> Option<(u32, u32)> {
-        if self.x + w + 1 > ATLAS {
-            self.x = 1;
+    fn side(&self) -> u32 {
+        self.texture.width()
+    }
+
+    /// Finds room for a drawing of this size.
+    fn room(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let side = self.side();
+        if self.x + w + 1 > side {
+            self.x = self.old + 1;
             self.y += self.row + 1;
             self.row = 0;
         }
-        if self.y + h + 1 > ATLAS || w + 2 > ATLAS {
+        if self.old > 0 && (self.y + h + 1 > self.old || self.x + w + 1 > side) {
+            (self.x, self.y, self.row) = (1, self.old + 1, 0);
+            self.old = 0;
+        }
+        if self.y + h + 1 > side || self.x + w + 1 > side {
             return None;
         }
         let at = (self.x, self.y);
-        write(queue, &self.texture, at, (w, h), data, w * self.bytes);
         self.x += w + 1;
         self.row = self.row.max(h);
         Some(at)
     }
+
+    fn put(&mut self, queue: &wgpu::Queue, w: u32, h: u32, data: &[u8]) -> Option<(u32, u32)> {
+        let at = self.room(w, h)?;
+        write(queue, &self.texture, at, (w, h), data, w * self.bytes);
+        Some(at)
+    }
+
+    /// Gets twice as wide and high, and everything stays where it is. Says no if it is as large as it may be.
+    fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let old = self.side();
+        if old >= MOST {
+            return false;
+        }
+        let was = std::mem::replace(self, Self::new(device, old * 2, self.texture.format(), self.bytes)).texture;
+        self.old = old;
+        self.x = old + 1;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(was.as_image_copy(), self.texture.as_image_copy(), was.size());
+        queue.submit([encoder.finish()]);
+        true
+    }
+
+    fn clear(&mut self) {
+        (self.x, self.y, self.row, self.old) = (1, 1, 0, 0);
+    }
 }
 
 fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    texture_for(device, w, h, format, wgpu::TextureUsages::empty())
+}
+
+fn texture_for(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+    more: wgpu::TextureUsages,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
@@ -60,7 +109,7 @@ fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat) -
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | more,
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
@@ -88,6 +137,11 @@ struct Slot {
     h: f32,
     left: f32,
     top: f32,
+    color: bool,
+}
+
+/// There is no room in one of the atlases.
+struct Full {
     color: bool,
 }
 
@@ -248,8 +302,8 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let masks = Atlas::new(&device, wgpu::TextureFormat::R8Unorm, 1);
-        let colors = Atlas::new(&device, wgpu::TextureFormat::Rgba8Unorm, 4);
+        let masks = Atlas::new(&device, LETTERS, wgpu::TextureFormat::R8Unorm, 1);
+        let colors = Atlas::new(&device, COLORS, wgpu::TextureFormat::Rgba8Unorm, 4);
         let none = texture(&device, 1, 1, wgpu::TextureFormat::R8Unorm);
         let blank = group(&device, &planes_layout, &[&none, &none, &none]);
         Ok(Self {
@@ -343,7 +397,7 @@ impl Gpu {
         })
     }
 
-    fn slot(&mut self, sprite: &Sprite, text: &mut Text) -> Result<Option<Slot>, ()> {
+    fn slot(&mut self, sprite: &Sprite, text: &mut Text) -> Result<Option<Slot>, Full> {
         if let Some(s) = self.slots.get(sprite) {
             return Ok(*s);
         }
@@ -368,25 +422,32 @@ impl Gpu {
                 }
             }
         }
-        let Some((x, y)) = atlas.put(&self.queue, w, h, &data) else { return Err(()) };
+        let Some((x, y)) = atlas.put(&self.queue, w, h, &data) else { return Err(Full { color }) };
         let slot = Slot { x: x as f32, y: y as f32, w: w as f32, h: h as f32, left, top, color };
         self.slots.insert(sprite.clone(), Some(slot));
         Ok(Some(slot))
     }
 
-    /// Finds or draws every letter and icon a scene uses. Starts the atlas over when it is full.
+    /// Finds or draws every letter and icon a scene uses. An atlas that is full grows, and starts over once it can't.
     fn sprites(&mut self, scene: &mut Scene, text: &mut Text) {
-        'again: for tries in 0..2 {
+        let mut over = false;
+        'again: loop {
             for (at, sprite) in &scene.sprites {
-                let Ok(slot) = self.slot(sprite, text) else {
-                    if tries == 0 {
-                        self.slots.clear();
-                        for a in [&mut self.masks, &mut self.colors] {
-                            (a.x, a.y, a.row) = (1, 1, 0);
+                let slot = match self.slot(sprite, text) {
+                    Ok(s) => s,
+                    Err(Full { color }) => {
+                        let atlas = if color { &mut self.colors } else { &mut self.masks };
+                        if !atlas.grow(&self.device, &self.queue) {
+                            if std::mem::replace(&mut over, true) {
+                                continue;
+                            }
+                            self.slots.clear();
+                            self.masks.clear();
+                            self.colors.clear();
                         }
+                        // Where in the texture the others are has changed with its size.
                         continue 'again;
                     }
-                    continue;
                 };
                 let s = &mut scene.shapes[*at as usize];
                 let Some(slot) = slot else {
@@ -396,7 +457,7 @@ impl Gpu {
                 if matches!(sprite, Sprite::Glyph(_)) && s.rect[2] == 0.0 {
                     s.rect = [s.rect[0] + slot.left, s.rect[1] + slot.top, slot.w, slot.h];
                 }
-                let k = ATLAS as f32;
+                let k = if slot.color { self.colors.side() } else { self.masks.side() } as f32;
                 s.uv = [slot.x / k, slot.y / k, slot.w / k, slot.h / k];
                 s.kind = if slot.color { kind::COLOR } else { kind::MASK };
             }
@@ -652,6 +713,63 @@ mod tests {
         let mut new = crate::stage::gpu().unwrap();
         assert!(!new.is_lost());
         new.snapshot(&mut other, &mut text, 8, 8, Color::CLEAR);
+    }
+
+    /// Whatever was drawn before an atlas grew looks the same after it, and so does what comes in then.
+    #[test]
+    fn an_atlas_grows() {
+        let Ok(mut gpu) = crate::stage::gpu() else { return };
+        let mut text = Text::new(false);
+        let face = crate::text::Face {
+            family: crate::style::Family::Sans,
+            size: 14.0,
+            weight: 400,
+            italic: false,
+            line: 20.0,
+            spacing: 0.0,
+            tabular: false,
+            color: Color::BLACK,
+            underline: false,
+            strike: false,
+        };
+        let words = "Bring soup for the winter map";
+        let run = crate::text::Run { text: words.into(), face, node: 0, space: None };
+        let line = text.layout(&[run], crate::text::Fit::default());
+        let mut draw = |gpu: &mut Gpu, scale: f32| {
+            let mut scene = Scene::new(scale);
+            let all = crate::geom::Rect::new(0.0, 0.0, 1000.0, 100.0);
+            let clip = crate::paint::Clip { rect: all, radii: [0.0; 4], fade: Default::default(), edge: (0.0, 0.0) };
+            let mut p = crate::paint::Painter {
+                scene: &mut scene,
+                text: &mut text,
+                frame: crate::paint::Frame { clip, opacity: 1.0, turn: None },
+                rect: all,
+                color: Color::BLACK,
+                now: 0.0,
+                holes: vec![],
+            };
+            for g in &line.lines[0].glyphs {
+                p.glyph(g, 0.0, 20.0, Color::BLACK);
+            }
+            gpu.snapshot(&mut scene, &mut text, 200, 30, Color::WHITE)
+        };
+        let before = draw(&mut gpu, 1.0);
+        assert!(before.pixels().any(|p| p.0[0] < 100), "there is something to see");
+        assert_eq!(gpu.masks.side(), LETTERS);
+        let mut size = 4.0;
+        while gpu.masks.side() < MOST {
+            size += 1.0;
+            draw(&mut gpu, size);
+        }
+        let known = gpu.slots.len();
+        assert!(draw(&mut gpu, 1.0) == before);
+        assert_eq!(gpu.slots.len(), known, "nothing was drawn anew");
+        // It is full in the end, and starts over.
+        while gpu.slots.len() >= known {
+            size += 1.0;
+            draw(&mut gpu, size);
+        }
+        assert!(draw(&mut gpu, 1.0) == before);
     }
 
     /// Says where the mistake is, which the graphics layer doesn't.

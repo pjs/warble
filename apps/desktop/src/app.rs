@@ -40,6 +40,9 @@ pub fn commit() -> String {
 
 pub type Act = Handler<App>;
 
+/// A chat, a message in it, and which of its files.
+pub type FileAt = (Id, Id, usize);
+
 pub fn act(f: impl Fn(&mut App, &mut Cx) + 'static) -> Act {
     Rc::new(f)
 }
@@ -679,6 +682,12 @@ pub struct App {
     pub below: u32,
     /// The first new message is out of sight over the top.
     pub above: bool,
+    /// The files in messages that are close to what is on the screen. Only their pictures are opened.
+    pub near: HashSet<FileAt>,
+    /// More of them came close.
+    pub nearer: bool,
+    /// How many pixels wide one point is.
+    pub fine: f32,
     pub files_over: bool,
     /// Text in the message box is selected.
     pub sel: bool,
@@ -910,6 +919,9 @@ impl Default for App {
             far: 0,
             below: 0,
             above: false,
+            near: HashSet::new(),
+            nearer: false,
+            fine: 1.0,
             files_over: false,
             sel: false,
             tools: false,
@@ -1325,6 +1337,7 @@ impl App {
             self.panel = !self.one && self.panel && self.watch.iter().any(|u| !self.popped(u));
         }
         if *id != self.cur {
+            self.near.clear();
             (self.shown, self.seek) = (SHOWN, None);
             (self.far, self.below, self.above) = (0, 0, false);
             // Whoever comes back to the chat that is left here wants to see its end, not where a jump had led.
@@ -1349,6 +1362,15 @@ impl App {
             self.asks.push(Ask::Focus("composer".into(), false));
         }
         self.left_menu();
+    }
+
+    /// A file of a message comes close to what is on the screen, or goes away from there.
+    pub fn close_by(&mut self, at: FileAt, close: bool) {
+        if close {
+            self.nearer |= self.near.insert(at);
+        } else {
+            self.near.remove(&at);
+        }
     }
 
     /// In a narrow window the sidebar opens over the chat, and closes once something is picked.

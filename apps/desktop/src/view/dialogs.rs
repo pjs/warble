@@ -893,11 +893,19 @@ fn delete_message(a: &App, chat: &Id, msg: &Id) -> El<App> {
 fn beside(a: &App, back: bool) -> Option<(Id, usize)> {
     let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return None };
     let all = a.chat(chat)?.msgs.iter().flat_map(|m| m.files.iter().enumerate().map(move |(i, f)| (&m.id, i, f)));
-    let shown = all.filter(|(.., f)| matches!(f, Att::Picture(f) if f.picture.is_some()));
+    let shown = all.filter(|(.., f)| matches!(f, Att::Picture(f) if f.can_show()));
     let all: Vec<(&Id, usize)> = shown.map(|(m, i, _)| (m, i)).collect();
     let now = all.iter().position(|(m, i)| *m == msg && i == at)?;
     let to = if back { now.checked_sub(1)? } else { now + 1 };
     all.get(to).map(|(m, i)| ((*m).clone(), *i))
+}
+
+/// The picture that is open by itself, and those that the arrows lead to.
+pub fn looked_at(a: &App) -> Vec<crate::app::FileAt> {
+    let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return Vec::new() };
+    let beside = [false, true].into_iter().filter_map(|back| beside(a, back));
+    let all = std::iter::once((msg.clone(), *at)).chain(beside);
+    all.map(|(m, i)| (chat.clone(), m, i)).collect()
 }
 
 fn turn_image(a: &mut App, back: bool) {

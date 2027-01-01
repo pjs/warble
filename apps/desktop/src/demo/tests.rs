@@ -2054,3 +2054,41 @@ fn a_tall_message_is_folded() {
     let now = at(&s, &last);
     assert!(now.h < 560.0 && now.y >= list.y && now.bottom() <= list.bottom(), "{now:?}");
 }
+
+/// Only the pictures close to what is on the screen are opened, also after coming back from another chat.
+#[test]
+fn only_close_pictures_are_wanted() {
+    use warble_ui::{Event, Point};
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    for n in 0..30 {
+        let mut m = s.app.chat("owls").unwrap().msgs[0].clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    let wanted = |s: &super::Screen, id: &str| s.app.near.iter().any(|(_, m, _)| &**m == id);
+    s.app.near.clear();
+    s.show();
+    s.app.asks.push(warble_ui::Ask::ScrollEnd("messages".into()));
+    s.show();
+    s.show();
+    assert!(wanted(&s, "more29") && !wanted(&s, "o9") && s.app.near.len() < 15, "{:?}", s.app.near);
+
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    // Older messages come as it nears the top.
+    for _ in 0..4 {
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -50_000.0), true));
+        s.show();
+    }
+    assert!(wanted(&s, "o9") && !wanted(&s, "more29") && s.app.near.len() < 15, "{:?}", s.app.near);
+
+    let (here, other) = (s.app.cur.clone(), s.app.dms[0].clone());
+    s.app.dm(&other);
+    s.show();
+    assert!(!s.app.near.iter().any(|(c, ..)| *c == here));
+    s.app.go(&here);
+    s.show();
+    s.show();
+    assert!(s.app.near.iter().any(|(c, ..)| *c == here));
+}

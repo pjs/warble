@@ -146,6 +146,8 @@ pub struct State {
     pub full: bool,
     /// The system is set to dark.
     pub dark: bool,
+    /// How many pixels wide one point is.
+    pub scale: f32,
 }
 
 /// Something that was pasted and isn't text.
@@ -369,7 +371,12 @@ impl<P> Pane<P> {
         self.spec.visible && !self.covered && !self.flat
     }
 
+    /// What nobody can see is drawn when it is back in sight. The first picture is an exception, because a window only
+    /// comes into sight with it.
     fn draw_soon(&mut self) {
+        if !self.spec.visible || self.shown && !self.in_sight() {
+            return;
+        }
         self.waits.get_or_insert_with(Instant::now);
         self.window.request_redraw();
     }
@@ -1699,6 +1706,10 @@ impl<P: Program> Runner<P> {
                         w.focus_window();
                     }
                     p.ui.stale = true;
+                    p.draw_soon();
+                } else {
+                    p.ui.drop_pictures();
+                    p.scene = Scene::new(1.0);
                 }
             }
         }
@@ -1809,9 +1820,7 @@ impl<P: Program> Runner<P> {
     fn refresh(&mut self) {
         for p in self.panes.values_mut() {
             p.ui.stale = true;
-            if p.spec.visible {
-                p.draw_soon();
-            }
+            p.draw_soon();
         }
     }
 
@@ -1839,6 +1848,7 @@ impl<P: Program> Runner<P> {
                 focused: p.focused,
                 full: is_full(&p.window),
                 dark: p.window.theme() == Some(Theme::Dark),
+                scale,
             };
             let root = self.program.view(name, state);
             p.ui.show(root, now);

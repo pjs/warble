@@ -41,7 +41,7 @@ use self::ids::Ids;
 use self::pictures::{Key, Pictures};
 use self::prefs::{Kept, Spot};
 use self::sound::Phone;
-use crate::app::{App, Net, Os, Place, Update, View, act};
+use crate::app::{App, FileAt, Net, Os, Place, Update, View, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door};
 use crate::model::{Id, Notify, Portrait, Unsent};
@@ -150,8 +150,8 @@ pub struct Live {
     bots: HashMap<Id, String>,
     people: HashMap<Hash, PersonView>,
     saved: HashMap<[u8; 32], PathBuf>,
-    /// The picture that is open over everything.
-    full: Option<[u8; 32]>,
+    /// The picture that is open over everything, and those before and after it.
+    viewed: Vec<FileAt>,
     /// The links of people who have no way to you yet.
     strangers: HashMap<Id, String>,
     /// The rooms and kinds that invites were asked for, and when.
@@ -287,7 +287,7 @@ impl App {
             bots: HashMap::new(),
             people: HashMap::new(),
             saved,
-            full: None,
+            viewed: vec![],
             strangers: HashMap::new(),
             invites: HashMap::new(),
             join: None,
@@ -454,7 +454,7 @@ impl Live {
             changed = true;
             for x in todo {
                 self.last = Some(x.clone());
-                self.act(a, c, x);
+                self.act(a, x);
             }
             for x in std::mem::take(&mut a.choose) {
                 self.choose(a, x);
@@ -475,6 +475,12 @@ impl Live {
         {
             a.join(&room, &side);
             changed = true;
+        }
+        let viewed = view::dialogs::looked_at(a);
+        let sharper = self.pictures.sharpen(a.fine);
+        if std::mem::take(&mut a.nearer) || sharper || viewed != self.viewed {
+            self.viewed = viewed;
+            changed |= self.open_pictures(a);
         }
         self.end_tube(a);
         c.asks.append(&mut a.asks);
@@ -518,6 +524,7 @@ impl Live {
             }
             self.minute = minute;
             self.pictures.sweep();
+            self.drop_pictures(a);
             self.each_minute(a);
             changed = true;
         }
@@ -558,6 +565,9 @@ impl Live {
                 if self.pictures.done(k.clone(), r) {
                     self.fresh_picture(a, &k);
                 }
+                if self.pictures.let_go() {
+                    self.drop_pictures(a);
+                }
             }
             Wake::Sound(n) => self.on_sound(a, n),
             Wake::Share(no, n) => self.on_share(a, no, n),
@@ -594,8 +604,7 @@ impl Live {
                 self.on_room(a, &r);
             }
         } else {
-            let id = a.cur.clone();
-            self.show_chat(a, &id);
+            self.open_pictures(a);
         }
     }
 
@@ -736,6 +745,7 @@ impl Program for App {
         match window.split_once(' ') {
             None if window == "main" => {
                 self.maximized = s.maximized;
+                self.fine = s.scale;
                 self.fit(s.size);
                 // Before it is drawn, so that nobody sees it even for a moment.
                 if let Some(s) = self.live.as_ref().and_then(|l| l.share.as_ref()) {

@@ -117,6 +117,8 @@ pub struct Keep {
     pub near: Option<bool>,
     /// Whether its handler knows it as out of sight over the top.
     pub above: Option<bool>,
+    /// Whether its handler knows it as close to what is in sight.
+    pub close: bool,
     pub edit: Option<Edit>,
     /// Where a window that opened in the middle has its top edge.
     pub held: Option<(f32, f32)>,
@@ -139,7 +141,7 @@ pub struct Tree<S> {
     /// Something is moving that changes where things go, or how something else looks.
     shifting: bool,
     /// What goes on moving forever, with the style of what it is in.
-    turners: Vec<(usize, u64, Rc<Style>)>,
+    pub turners: Vec<(usize, u64, Rc<Style>)>,
 }
 
 impl<S> Tree<S> {
