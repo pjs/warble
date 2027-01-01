@@ -16,6 +16,7 @@ pub mod mls;
 pub mod pair;
 pub mod release;
 pub mod seal;
+mod storage;
 pub mod vault;
 
 use std::fmt;

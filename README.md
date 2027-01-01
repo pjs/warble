@@ -132,6 +132,24 @@ Each [release](https://github.com/pjs/warble/releases/latest) shows how to check
 </details>
 
 <details>
+<summary><b>Can I use Warble on two computers?</b></summary>
+
+Yes. Choose **Link a device** in Settings, under **Devices**, and **I already use Warble** on the other computer. Your rooms
+and messages come along.
+
+Please don’t put Warble’s folder into Dropbox or another synced folder instead. When both computers have it open, each
+replaces what the other has saved, and messages get lost.
+
+</details>
+
+<details>
+<summary><b>What if Warble doesn’t start after an update?</b></summary>
+
+Your PC may have been switched off right in the middle of it. Run the installer again. Your rooms and messages stay.
+
+</details>
+
+<details>
 <summary><b>What happens when nobody else is online?</b></summary>
 
 Your message waits on your PC and says so. It arrives when a friend comes online, or sooner through anyone in the room

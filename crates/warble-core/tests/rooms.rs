@@ -10,6 +10,7 @@ use warble_core::api::{Attach, Have, Joining, MsgView, Notice, Opens, Pick, Room
 use warble_core::links::RoomLink;
 use warble_core::{Cmd, Config, Core, Event};
 use warble_crypto::Hash;
+use warble_net::pretend::set_delay;
 use warble_sync::log::{FileKind, What};
 use warble_sync::members::Role;
 use warble_sync::store::{OpKind, Store};
@@ -615,8 +616,15 @@ fn the_owner_goes() {
     bob.until("she took it back", |p| p.rooms[&room].offer.is_none());
     alice.send(Cmd::HandOver { room, who: bob.id(), words: common::secret(&words) });
     bob.until("it is offered again", |p| p.rooms[&room].offer.is_some());
-    bob.send(Cmd::TakeOver { room, yes: true });
+    // While nobody else is there, he may have accepted long ago, so it can't be taken back.
     let b = bob.id();
+    let (name, dir) = bob.off();
+    alice.until("he is away", |p| !p.people[&b].online);
+    alice.send(Cmd::TakeOver { room, yes: false });
+    alice.hear("she can't know", |e| matches!(e, Event::Refused(..)).then_some(()));
+    let mut bob = Pc::at(&name, dir);
+    bob.until("it is still offered", |p| p.rooms.get(&room).is_some_and(|r| r.offer.is_some()));
+    bob.send(Cmd::TakeOver { room, yes: true });
     alice.until("it is his", |p| p.rooms[&room].members.contains(&(b, Role::Owner)));
     alice.send(Cmd::LeaveRoom { room, delete: true });
     alice.until("she is out", |p| !p.rooms.contains_key(&room));
@@ -835,9 +843,16 @@ fn a_room_where_nothing_happens_rests() {
     for p in [&mut alice, &mut bob] {
         p.see();
     }
-    std::thread::sleep(std::time::Duration::from_secs(12));
+    std::thread::sleep(std::time::Duration::from_secs(9));
+    // Only the time it takes to the other one changes by itself.
+    let device = |p: &Pc| p.me.as_ref().unwrap().device;
+    set_delay(device(&alice), device(&bob), std::time::Duration::from_millis(80));
+    std::thread::sleep(std::time::Duration::from_secs(3));
     for p in [&mut alice, &mut bob] {
-        assert_eq!(p.see(), [""; 0], "what {} shows anew", p.name);
+        let mut all = p.see();
+        assert!(all.contains(&common::DELAY));
+        all.retain(|e| *e != common::DELAY);
+        assert_eq!(all, [""; 0], "what {} shows anew", p.name);
     }
     bob.say(room, "still here");
     alice.reads(room, "still here");

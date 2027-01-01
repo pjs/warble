@@ -148,11 +148,7 @@ impl Live {
                 let place = a.voice.as_ref().map(|v| (v.room.to_string(), v.side.to_string(), a.clock));
                 let args = if a.hidden { vec!["--quiet".into()] } else { vec![] };
                 if let Err(why) = self.system.install(args) {
-                    let t = a.toast(match why {
-                        Stop::Full => t!("There isn’t enough free space to install the update"),
-                        Stop::Shut => t!("Warble isn’t allowed to replace itself in its folder"),
-                        Stop::Other => t!("The update couldn’t be installed"),
-                    });
+                    let t = a.toast(crate::view::settings::no_update(why, t!("The update couldn’t be installed")));
                     (t.icon, t.bad) = (Some("circle-alert"), true);
                     if why == Stop::Shut {
                         t.button = Some((t!("Download it"), act(|a, c| a.browse(c, LATEST))));
