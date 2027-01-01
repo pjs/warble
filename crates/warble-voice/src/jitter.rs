@@ -187,6 +187,7 @@ impl Incoming {
             Some((first, last, then)) if seq == then && seq <= first + OPENING && now - last < TOGETHER => {
                 // The one before had to wait for the first word, which says nothing about the line.
                 self.transit.pop_back();
+                self.behind = self.behind.saturating_sub(1);
                 self.opening = Some((first, now, seq + units as u32));
             }
             _ => self.opening = (self.over && seq >= self.newest).then_some((seq, now, seq + units as u32)),
@@ -200,7 +201,7 @@ impl Incoming {
         // would count as late, and would be squeezed until nothing is left to bridge the smallest delay.
         self.behind = if late - self.base > MOST && self.transit.len() > 1 { self.behind + 1 } else { 0 };
         if self.behind == SLOWER {
-            self.transit.drain(..self.transit.len() - SLOWER);
+            self.transit.drain(..self.transit.len().saturating_sub(SLOWER));
             self.behind = 0;
         }
         if self.transit.len() > SAMPLES {
@@ -755,6 +756,47 @@ mod tests {
                 assert!(i < end || i - n.min(i) <= most, "{} units late at {i} after {held}", i - n);
             }
             assert!(if held <= 100 { skipped == 0 } else { skipped < held }, "{skipped} skipped after {held}");
+        }
+    }
+
+    #[test]
+    fn nothing_that_is_sent_breaks_it() {
+        let packets: Vec<_> = crate::codec::LEVELS
+            .iter()
+            .flat_map(|l| [false, true].map(|end| (l, end)))
+            .map(|(level, end)| {
+                let mut p = vec![wrap(*level, end)];
+                let mut e = Encoder::new(*level, Sort::Speech, 1, 128).unwrap();
+                e.encode(&hum(level.units(), 1), &mut p).unwrap();
+                p
+            })
+            .collect();
+        // Two openings right after one another, while the line got slower.
+        let mut b = Incoming::new().unwrap();
+        b.put(0, &packets[1], 0.0);
+        for (i, end) in [false, false, false, true, false, false, false, true, false].into_iter().enumerate() {
+            b.put(1 + i as u32, &packets[usize::from(end)], 400.0 + i as f64 * 2.0);
+        }
+        let mut dice = Dice(5);
+        for run in 0..400 {
+            let (mut b, mut now, mut seq) = (Incoming::new().unwrap(), 0.0, 0u32);
+            for _ in 0..60 {
+                let roll = (dice.roll() * 20.0) as u32;
+                now += [0.0, 0.3, 2.0, 2.0, 10.0, 10.0, 40.0, 400.0][(dice.roll() * 8.0) as usize];
+                seq = match roll {
+                    0 => (dice.roll() * f64::from(u32::MAX)) as u32,
+                    1 => 0,
+                    2 => seq.saturating_sub((dice.roll() * 50.0) as u32),
+                    3 => seq.saturating_add((dice.roll() * 400.0) as u32),
+                    4 => seq,
+                    _ => seq.saturating_add(1),
+                };
+                b.put(seq, &packets[(dice.roll() * packets.len() as f64) as usize], now);
+                if run % 2 == 0 && roll % 3 > 0 {
+                    b.take(&mut [0.0; 240], now);
+                }
+                assert!((0.0..=MOST).contains(&b.wait()));
+            }
         }
     }
 
