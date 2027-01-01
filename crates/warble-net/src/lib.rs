@@ -205,15 +205,20 @@ pub mod pretend {
         SMALL.lock().expect("nobody panics here").contains(&[*a, *b])
     }
 
-    static HELD: AtomicBool = AtomicBool::new(false);
+    static HELD: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
 
-    /// Big messages don't get on their way until this is over, and what is behind them waits as well.
-    pub fn set_held(yes: bool) {
-        HELD.store(yes, Ordering::Relaxed);
+    /// Big messages from a device don't get on their way until this is over, and what is behind them waits as well.
+    pub fn set_held(a: Hash, yes: bool) {
+        let mut all = HELD.lock().expect("nobody panics here");
+        if yes {
+            all.insert(a)
+        } else {
+            all.remove(&a)
+        };
     }
 
-    pub(crate) async fn hold(bytes: usize) {
-        while bytes > 10_000 && HELD.load(Ordering::Relaxed) {
+    pub(crate) async fn hold(a: Option<&Hash>, bytes: usize) {
+        while bytes > 10_000 && a.is_some_and(|a| HELD.lock().expect("nobody panics here").contains(a)) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

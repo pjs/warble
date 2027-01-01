@@ -15,17 +15,17 @@ use warble_net::pretend::{only_dht, set_public, set_slow};
 
 const ALL: usize = 5;
 
-/// When something was heard from each one, and how long after they said it.
+/// When something was heard from each one, how long after they said it, and its number.
 struct Ear {
     begun: Instant,
-    heard: Mutex<[Vec<(Instant, Duration)>; ALL]>,
+    heard: Mutex<[Vec<(Instant, Duration, u32)>; ALL]>,
 }
 
 impl Ear {
     /// What is wrong with what came from someone since then, when no silence may be longer than `gap`.
     fn check(&self, from: usize, then: Instant, gap: Duration) -> (String, bool) {
         let heard = self.heard.lock().unwrap();
-        let all: Vec<_> = heard[from].iter().filter(|(at, _)| *at > then).collect();
+        let all: Vec<_> = heard[from].iter().filter(|a| a.0 > then).collect();
         let times: Vec<Instant> = [then].into_iter().chain(all.iter().map(|a| a.0)).chain([Instant::now()]).collect();
         let silent = times.windows(2).map(|w| w[1] - w[0]).max().unwrap();
         let late = all.iter().map(|a| a.1).max().unwrap_or_default();
@@ -36,24 +36,22 @@ impl Ear {
 
     /// How long it took after that until someone was heard.
     fn first(&self, from: usize, then: Instant) -> Option<Duration> {
-        self.heard.lock().unwrap()[from].iter().find(|(at, _)| *at > then).map(|(at, _)| *at - then)
+        self.heard.lock().unwrap()[from].iter().find(|a| a.0 > then).map(|a| a.0 - then)
     }
 
     /// How often something came twice.
     fn twice(&self, from: usize) -> usize {
         let heard = self.heard.lock().unwrap();
-        // When it was said, to the hundredth of a second, as that is how it was sent.
-        let said = |(at, late): &(Instant, Duration)| ((*at - self.begun - *late).as_millis() + 1) / 10;
-        let all: std::collections::HashSet<u128> = heard[from].iter().map(said).collect();
+        let all: std::collections::HashSet<u32> = heard[from].iter().map(|a| a.2).collect();
         heard[from].len() - all.len()
     }
 }
 
 impl Sink for Ear {
-    fn sound(&self, _: &Hash, _: Kind, _: u8, _: u32, data: &[u8]) {
+    fn sound(&self, _: &Hash, _: Kind, _: u8, seq: u32, data: &[u8]) {
         if let (Some(at), Some(from)) = (data.get(1..9), data.get(9)) {
             let said = self.begun + Duration::from_millis(u64::from_le_bytes(at.try_into().unwrap()));
-            self.heard.lock().unwrap()[usize::from(*from)].push((Instant::now(), said.elapsed()));
+            self.heard.lock().unwrap()[usize::from(*from)].push((Instant::now(), said.elapsed(), seq));
         }
     }
 
@@ -65,6 +63,7 @@ impl Sink for Ear {
 /// Talks for a while, with packets as big as those of a real voice.
 fn talk(who: &[Pc], begun: Instant, long: Duration) {
     let start = Instant::now();
+    let first = (begun.elapsed().as_millis() / 10) as u32;
     for unit in 0u32.. {
         std::thread::sleep((start + Duration::from_millis(10) * unit).saturating_duration_since(Instant::now()));
         if start.elapsed() > long {
@@ -78,7 +77,7 @@ fn talk(who: &[Pc], begun: Instant, long: Duration) {
                     let mut data = vec![0; size];
                     data[1..9].copy_from_slice(&now.to_le_bytes());
                     data[9] = i as u8;
-                    p.core.media().send_sound(Kind::Voice, level as u8, (now / 10) as u32, &data);
+                    p.core.media().send_sound(Kind::Voice, level as u8, first + unit, &data);
                 }
             }
         }

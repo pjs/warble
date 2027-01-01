@@ -47,17 +47,20 @@ fn device(p: &Pc) -> Hash {
     p.me.as_ref().unwrap().device
 }
 
-/// Speaks for two seconds, and returns how much of it each of the others heard.
+/// Speaks for two seconds, and returns how much of it each of the others heard. A busy computer may sleep for much longer
+/// than it is told to, so what is late then goes out at once.
 fn speak(from: &Pc, kind: Kind, to: &[&Arc<Ear>]) -> Vec<usize> {
     let d = device(from);
     to.iter().for_each(|e| e.sounds.lock().unwrap().clear());
+    let start = Instant::now();
     for seq in 0..100u32 {
         for (level, on) in from.core.media().wanted(kind).into_iter().enumerate() {
             if on {
                 from.core.media().send_sound(kind, level as u8, seq, format!("sound {seq}").as_bytes());
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let next = start + Duration::from_millis(20) * (seq + 1);
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
     std::thread::sleep(Duration::from_millis(200));
     let good = |e: &&Arc<Ear>| {
@@ -76,15 +79,16 @@ fn in_voice(p: &mut Pc, room: Hash, side: &str, who: &[Hash]) {
     });
 }
 
-/// Waits until everyone is in the same call and one of them hosts it, and until that has been so for a while. Each of
-/// them starts a call of their own when they all come at once, and it takes a moment until those are one.
+/// Waits until everyone with ears is in the same call and someone hosts it, who may also be a member outside of it, and
+/// until that has been so for a while. Each of them starts a call of their own when they all come at once, and it takes a
+/// moment until those are one.
 #[track_caller]
 fn settled(all: &[Pc], ears: &[Arc<Ear>]) {
     let (start, mut since) = (Instant::now(), Instant::now());
     while since.elapsed() < Duration::from_secs(3) {
         let hosts = all.iter().filter(|p| p.core.media().is_host()).count();
         let sizes: Vec<usize> = ears.iter().map(|e| e.call.lock().unwrap().len()).collect();
-        if hosts != 1 || sizes.iter().any(|n| *n != all.len()) {
+        if hosts != 1 || sizes.iter().any(|n| *n != ears.len()) {
             assert!(start.elapsed() < Duration::from_secs(20), "{hosts} host, and {sizes:?} are in their calls");
             since = Instant::now();
         }
@@ -107,6 +111,8 @@ fn someone_with_the_version_before() {
     all.iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
     let ids = all.each_ref().map(Pc::id);
     all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    // Without the keys of the call, Carol is heard by nobody.
+    all[0].until("they all have the keys", |_| ears.iter().all(|e| e.call.lock().unwrap().len() == 3));
     std::thread::sleep(Duration::from_secs(2));
     for from in 0..3 {
         let others: Vec<&Arc<Ear>> = (0..3).filter(|i| *i != from).map(|i| &ears[i]).collect();
@@ -295,7 +301,10 @@ fn goes_out_while_everyone_talks(removed: bool) {
     all[0].until("they all have the keys", |_| four());
     std::thread::sleep(Duration::from_secs(4));
 
-    set_held(true);
+    let devices = all.each_ref().map(device);
+    let hold = |yes| devices.iter().for_each(|d| set_held(*d, yes));
+    hold(true);
+    let held = Instant::now();
     if removed {
         all[0].send(Cmd::Remove { room, who: vec![ids[3]], since: None });
         for p in &mut all[..3] {
@@ -323,10 +332,13 @@ fn goes_out_while_everyone_talks(removed: bool) {
         let good = all[..3].iter().all(|h| h[..2].iter().all(|n| *n > 90) && h[2] == 0) && all[3] == [0, 0, 0];
         assert!(good, "{when}: {all:?} of 100");
     };
+    // After a minute without the keys, they would go on in another way.
     for n in 0..7 {
-        well(&speaks(), &format!("without the keys, {n}"));
+        if n == 0 || held.elapsed() < Duration::from_secs(45) {
+            well(&speaks(), &format!("without the keys, {n}"));
+        }
     }
-    set_held(false);
+    hold(false);
     for n in 0..3 {
         well(&speaks(), &format!("when the keys come, {n}"));
     }
@@ -404,7 +416,7 @@ fn into_a_crowd() {
     let ears = all.each_ref().map(ear);
     all[..4].iter().for_each(|p| p.send(Cmd::Voice { room, side: String::new() }));
     all.iter_mut().for_each(|p| in_voice(p, room, "", &ids[..4]));
-    settled(&all[..4], &ears[..4]);
+    settled(&all, &ears[..4]);
     let host = all.iter().position(|p| p.core.media().is_host()).unwrap();
     let from = (host + 1) % 4;
     let speaker = &all[from];

@@ -210,6 +210,9 @@ struct Pace {
     on: AtomicBool,
     line: Mutex<Line>,
     sounds: Mutex<Sounds>,
+    /// Whose it is.
+    #[cfg(feature = "pretend")]
+    own: std::sync::OnceLock<Hash>,
 }
 
 #[derive(Default)]
@@ -920,7 +923,9 @@ impl State {
     /// order is another one on each device.
     fn in_turn(&self) -> Vec<&Peer> {
         let mut all: Vec<_> = self.peers.values().filter(|p| p.dial).collect();
-        let mix = |p: &Peer| -> [u8; 32] { std::array::from_fn(|i| p.address[i] ^ self.me[i]) };
+        // Every bit of both addresses' beginnings counts, or devices whose own begins alike would have the same order.
+        let begin = |a: &[u8; 32]| a.first_chunk().map_or(0, |b| u64::from_be_bytes(*b));
+        let mix = |p: &Peer| ((begin(&p.address) ^ begin(&self.me)).wrapping_mul(0x9E37_79B9_7F4A_7C15), p.address);
         all.sort_by_cached_key(|p| (!p.close, Reverse(p.seen / SAME), mix(p)));
         all
     }
@@ -1851,6 +1856,8 @@ impl Net {
             let _ = self.0.events.send(Event::Down(peer.device, false)).await;
         }
         let _ = self.0.events.send(Event::Up(link.clone())).await;
+        #[cfg(feature = "pretend")]
+        self.0.pace.own.get_or_init(|| link.0.own);
         tokio::spawn(write(send, queue, link.0.conn.clone(), self.0.pace.clone()));
         for (queue, priority, rank) in
             [(first_queue, FIRST, None), (keys_queue, KEYS, Some(Rank::Keys)), (big_queue, BIG, Some(Rank::Big))]
@@ -2067,7 +2074,7 @@ async fn write_beside(
     let mut next = Some(b);
     while let Some(b) = next {
         #[cfg(feature = "pretend")]
-        crate::pretend::hold(b.len()).await;
+        crate::pretend::hold(pace.own.get(), b.len()).await;
         if write_paced(&mut s, &b, rank, &conn, &pace).await.is_err() {
             return;
         }
@@ -2078,7 +2085,7 @@ async fn write_beside(
 async fn write(mut s: SendStream, mut queue: mpsc::UnboundedReceiver<Vec<u8>>, conn: Connection, pace: Arc<Pace>) {
     while let Some(b) = queue.recv().await {
         #[cfg(feature = "pretend")]
-        crate::pretend::hold(b.len()).await;
+        crate::pretend::hold(pace.own.get(), b.len()).await;
         // What a call needs at once goes on another stream, and the voices of it come before anything here.
         let rank = (b.len() > AT_ONCE).then_some(Rank::Usual);
         if write_paced(&mut s, &b, rank, &conn, &pace).await.is_err() {
