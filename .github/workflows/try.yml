@@ -82,6 +82,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Can a nightly ask GitHub from here?
+        run: |
+          # Machines here share addresses, and an address may ask only 60 times an hour without signing in.
+          curl -sS https://api.github.com/rate_limit | python3 -c "
+          import json, sys
+          left = json.load(sys.stdin)['resources']['core']['remaining']
+          print(left, 'left')
+          sys.exit(left < 5)"
       - run: |
           for v in 0.1.0-dev.3 0.1.0-dev.4; do
             gh release download "v$v" --repo "$GITHUB_REPOSITORY" --pattern '*.dmg' --dir "builds/$v"
