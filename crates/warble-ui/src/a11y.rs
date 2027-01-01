@@ -143,6 +143,7 @@ impl<S> Ui<S> {
 
     /// Everything on the screen, the way a screen reader wants it.
     pub fn told(&self, name: &str, scale: f64) -> TreeUpdate {
+        self.read.set(true);
         let mut out = Out { scale, nodes: vec![] };
         let mut root = Told::new(Role::Window);
         root.set_label(name);

@@ -25,6 +25,11 @@ path = "src/bin/look.rs"
 required-features = ["demo"]
 
 [[bin]]
+name = "pace"
+path = "src/bin/pace.rs"
+required-features = ["demo"]
+
+[[bin]]
 name = "warble-console"
 path = "src/bin/console.rs"
 

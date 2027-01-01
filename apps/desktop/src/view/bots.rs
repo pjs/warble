@@ -8,6 +8,7 @@ use std::rc::Rc;
 use warble_ui::{El, Key, On};
 
 use super::art::{face, ic, ic_w, room_face, still};
+use super::chat::{Called, text};
 use super::dialogs::{Foot, copy, dialog, enter};
 use super::parts::{btn, btn_i, ib, pick_named, seg, with_key};
 use super::setup::Step;
@@ -184,7 +185,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     let shut = q.closed.is_some() || gone;
     let at = (chat.clone(), m.id.clone());
     let mut b = div("bqb").kid(div("").kid(div("b6").kid(q.title.clone())).kid(
-        (!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(super::chat::text(a, &q.text, false, chat))),
+        (!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(text(&q.text, false, &Called::new(a, chat)))),
     ));
     if !q.choices.is_empty() {
         b = b.kid(div("col").css("gap:6px").kids(q.choices.iter().enumerate().map(|(i, o)| {

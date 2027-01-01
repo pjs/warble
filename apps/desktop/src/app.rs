@@ -757,6 +757,8 @@ pub struct App {
     pub mic_since: f64,
     /// The sidebar was folded or unfolded by hand, so what is in it slides in.
     pub slid: bool,
+    /// The messages that are too far away to be seen, with how tall they are. Only their place is kept.
+    pub away: HashMap<Id, f32>,
     /// How wide the chat is.
     pub chat_width: f32,
     pub pops: Vec<(Id, Pop)>,
@@ -956,6 +958,7 @@ impl Default for App {
             mic_heard: false,
             mic_since: 0.0,
             slid: false,
+            away: HashMap::new(),
             chat_width: 0.0,
             pops: Vec::new(),
             full: None,

@@ -3,11 +3,13 @@
 
 //! What an element looks like once every rule that applies to it has had its say.
 
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::color::Color;
 use crate::css::{Tok, Unit, Vars};
+use crate::quick::Quick;
 
 /// A length that may depend on the space around it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -132,7 +134,7 @@ impl Paint {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub enum Display {
     None,
     #[default]
@@ -154,7 +156,7 @@ impl Display {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub enum Position {
     #[default]
     Static,
@@ -176,7 +178,7 @@ pub enum LineHeight {
     Times(f32),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub enum Align {
     #[default]
     Auto,
@@ -199,7 +201,7 @@ pub enum Lift {
     Bottom,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub enum TextAlign {
     #[default]
     Left,
@@ -207,7 +209,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub enum WhiteSpace {
     #[default]
     Normal,
@@ -226,7 +228,7 @@ impl WhiteSpace {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub enum Overflow {
     #[default]
     Visible,
@@ -370,6 +372,48 @@ pub const MOVING: [Prop; 12] = [
 pub struct Fade {
     pub top: f32,
     pub bottom: f32,
+}
+
+/// Puts together what [`Style::shape`] gives back.
+struct Shape {
+    to: Quick,
+    leans: bool,
+}
+
+impl Shape {
+    fn all(&mut self, v: &[f32]) {
+        for v in v {
+            v.to_bits().hash(&mut self.to);
+        }
+    }
+
+    fn len(&mut self, l: &Len) {
+        std::mem::discriminant(l).hash(&mut self.to);
+        match l {
+            Len::Auto | Len::MaxContent => {}
+            Len::Px(v) | Len::Pct(v) => self.all(&[*v]),
+            Len::Calc(c) => self.calc(c),
+        }
+    }
+
+    fn calc(&mut self, c: &Calc) {
+        std::mem::discriminant(c).hash(&mut self.to);
+        match c {
+            Calc::Px(v) | Calc::Pct(v) | Calc::Num(v) => self.all(&[*v]),
+            Calc::Cq(w, h) | Calc::View(w, h) => {
+                self.leans = true;
+                self.all(&[*w, *h]);
+            }
+            Calc::Add(v) | Calc::Min(v) | Calc::Max(v) => {
+                v.len().hash(&mut self.to);
+                v.iter().for_each(|c| self.calc(c));
+            }
+            Calc::Mul(c, k) | Calc::Round(c, k) => {
+                self.all(&[*k]);
+                self.calc(c);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -555,6 +599,108 @@ impl Style {
             LineHeight::Px(v) => v,
             LineHeight::Times(k) => self.size * k,
         }
+    }
+
+    /// A number that is the same for all styles that put everything in the same place, and whether some of it depends on
+    /// the size of the window or of a container.
+    pub fn shape(&self) -> (u64, bool) {
+        // Everything is named, so that nothing new can be left out by accident.
+        let Self {
+            color,
+            family,
+            size,
+            weight,
+            italic,
+            line: _,
+            spacing,
+            text_align,
+            white,
+            break_any,
+            even,
+            tabular,
+            visible: _,
+            cursor: _,
+            pointer: _,
+            select: _,
+            vars: _,
+            display,
+            position,
+            inset,
+            width,
+            height,
+            min,
+            max,
+            margin,
+            pad,
+            border,
+            border_color: _,
+            radius: _,
+            overflow,
+            column,
+            wrap,
+            grow,
+            shrink,
+            basis,
+            align_items,
+            align_self,
+            align_content,
+            justify,
+            justify_items,
+            justify_self,
+            gap,
+            cols,
+            rows,
+            stacked,
+            z: _,
+            background,
+            gradients: _,
+            shadows: _,
+            opacity: _,
+            transform: _,
+            origin: _,
+            fill: _,
+            stroke: _,
+            ellipsis,
+            clamp,
+            underline,
+            strike,
+            lift,
+            aspect,
+            transitions: _,
+            animation: _,
+            fade: _,
+            content: _,
+            container,
+            scrollbar: _,
+            outline: _,
+        } = self;
+        let mut h = Shape { to: Quick::default(), leans: false };
+        // A paragraph holds the colour of its words.
+        h.all(&[color.r, color.g, color.b, color.a, *size, self.line_px(), *spacing, *grow, *shrink]);
+        h.all(border);
+        h.all(gap);
+        (family, weight, italic, text_align, white, break_any, even, tabular).hash(&mut h.to);
+        (display, position, overflow, column, wrap, stacked, ellipsis, clamp, underline, strike).hash(&mut h.to);
+        (align_items, align_self, align_content, justify, justify_items, justify_self).hash(&mut h.to);
+        (background.is_clear(), container.is_some(), aspect.map(f32::to_bits)).hash(&mut h.to);
+        for l in inset.iter().chain(margin).chain(pad).chain(min).chain(max).chain([width, height, basis]) {
+            h.len(l);
+        }
+        for tracks in [cols, rows] {
+            tracks.len().hash(&mut h.to);
+            for t in tracks.iter() {
+                std::mem::discriminant(t).hash(&mut h.to);
+                h.all(&match t {
+                    Track::Px(v) | Track::Fr(v) | Track::FlexFr(v) => [*v],
+                    Track::Auto => [0.0],
+                });
+            }
+        }
+        std::mem::discriminant(lift).hash(&mut h.to);
+        if let Lift::By(v) = lift {
+            h.all(&[*v]);
+        }
+        (h.to.finish(), h.leans)
     }
 
     pub fn scrolls(&self) -> bool {
