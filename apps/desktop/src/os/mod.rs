@@ -4,7 +4,7 @@
 //! Everything that is different on every system: the tray, notifications, shortcuts that work in games, the lock in
 //! front of the identity, and files.
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 pub mod ask;
 mod camera;
 #[cfg(windows)]
