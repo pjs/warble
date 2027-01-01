@@ -187,7 +187,7 @@ const TALKS: Duration = Duration::from_secs(10);
 /// else would have to queue behind it, voices as well.
 #[derive(Default)]
 struct Pace {
-    on: Arc<AtomicBool>,
+    line: crate::line::Common,
     next: Mutex<Option<Instant>>,
     /// When a sound last went out, to anyone.
     sound: Mutex<Option<Instant>>,
@@ -203,7 +203,7 @@ impl Pace {
     /// When this many bytes may begin to go out. What came first goes first, whoever it is for, so that nothing arrives
     /// late because all of it is on its way at once.
     fn slot(&self, conn: &Connection, bytes: usize) -> Option<Instant> {
-        if !self.on.load(Ordering::Relaxed) || !goes_public(conn) {
+        if !self.line.call.load(Ordering::Relaxed) || !goes_public(conn) {
             return None;
         }
         let mut next = self.next.lock().expect("nobody panics here");
@@ -774,8 +774,8 @@ pub struct Net(Arc<Shared>);
 /// How much may be on its way on one stream before the other side has read it.
 const AHEAD: u32 = 8 << 20;
 
-/// The settings of a link, made with whether this device is in a call.
-pub(crate) fn transport(call: Arc<AtomicBool>) -> QuicTransportConfig {
+/// The settings of a link.
+pub(crate) fn transport(line: crate::line::Common) -> QuicTransportConfig {
     QuicTransportConfig::builder()
         // Someone whose connection dies shows as reconnecting, and drops off after about 10 seconds.
         .max_idle_timeout(Some(Duration::from_secs(12).try_into().expect("this is a valid time")))
@@ -788,7 +788,7 @@ pub(crate) fn transport(call: Arc<AtomicBool>) -> QuicTransportConfig {
         .receive_window((4 * AHEAD).into())
         .send_window(2 * u64::from(AHEAD))
         .max_concurrent_uni_streams(1024u32.into())
-        .congestion_controller_factory(std::sync::Arc::new(crate::line::Short(call)))
+        .congestion_controller_factory(std::sync::Arc::new(crate::line::Short(line)))
         .build()
 }
 
@@ -816,7 +816,7 @@ impl Net {
                 .crypto_provider(crate::provider())
                 .secret_key(secret.clone())
                 .alpns(vec![LINK.to_vec(), DOOR.to_vec()])
-                .transport_config(transport(pace.on.clone()))
+                .transport_config(transport(pace.line.clone()))
                 .ca_tls_config(pins.trust())
                 .relay_mode(RelayMode::Custom(RelayMap::empty()));
             if port != 0 {
@@ -908,6 +908,11 @@ impl Net {
 
     pub fn link(&self, device: &Hash) -> Option<Link> {
         self.state().links.get(device).cloned()
+    }
+
+    /// Whether a line can't take more right now, so that whatever is given to it waits in this program.
+    pub fn holds(&self) -> bool {
+        self.0.pace.line.holds()
     }
 
     pub fn links(&self) -> Vec<Link> {
@@ -1742,7 +1747,7 @@ impl Net {
     /// In a call, a link that breaks has to be noticed within seconds. At other times that isn't worth the traffic.
     pub fn watch_closely(&self, yes: bool) {
         self.0.watchful.store(yes, Ordering::Relaxed);
-        self.0.pace.on.store(yes, Ordering::Relaxed);
+        self.0.pace.line.call.store(yes, Ordering::Relaxed);
     }
 
     /// Whether the router is asked to let others in. The port closes by itself some time after nobody asks any more.

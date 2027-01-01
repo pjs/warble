@@ -18,10 +18,16 @@ const LITTLE: u64 = 1 << 20;
 const AHEAD: f64 = 0.1;
 /// How much longer packets may take than usual while a stream goes out. After that, files take less.
 const LATE: Duration = Duration::from_millis(15);
+/// On some lines packets take longer now and then without any files. That much counts as usual at most, and is measured anew
+/// after a while.
+const SHAKES: Duration = Duration::from_millis(100);
+const SHAKES_FOR: Duration = Duration::from_secs(20);
 /// What files get next to a stream at first, in bytes each second.
 const FIRST: f64 = 60_000.0;
-/// How often that is looked at, at most and at least. In between it is a few round trips, after which it shows.
-const LOOK: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(100)];
+/// So much later than the way back takes, it shows that something gets late.
+const SHOWS: Duration = Duration::from_millis(30);
+/// So much more may wait on the line, at the most, before it shows that files take too much.
+const OVER: Duration = Duration::from_millis(20);
 /// After this long without files, nobody knows any more how much a stream leaves.
 const OLD: Duration = Duration::from_secs(2);
 
@@ -93,7 +99,8 @@ impl Waits {
 }
 
 /// What all files together get of the line while a stream goes out as well. It begins with little, and takes more as long
-/// as nothing gets later by it.
+/// as nothing gets later by it. How much more depends on how soon it would show: on a short way it is up to speed within
+/// moments, and on a long one it has to feel its way, or voices would wait behind what is already out.
 pub struct Spare {
     /// Bytes each second.
     rate: f64,
@@ -104,40 +111,84 @@ pub struct Spare {
     went: f64,
     /// The rate at which something last got late.
     full: f64,
+    /// Whether something was late at the last look.
+    late: bool,
+    /// When something last went out, and when it last took less.
+    gave: Instant,
+    cut: Instant,
+    /// How late packets are without files, and when that was measured.
+    usual: Duration,
+    measured: Instant,
+    /// The least that they were late since the files wait.
+    least: Duration,
 }
 
 impl Spare {
-    /// When so many bytes may go out.
-    fn slot(&mut self, bytes: usize, late: bool, rtt: Duration, now: Instant) -> Instant {
+    /// When so many bytes may go out, as packets are this late now. Nobody knows yet while that is too much.
+    fn slot(&mut self, bytes: usize, delay: Duration, rtt: Duration, now: Instant) -> Option<Instant> {
+        if now.duration_since(self.measured) > SHAKES_FOR {
+            self.usual = Duration::ZERO;
+        }
+        let late = delay > self.usual + LATE;
         let time = now.duration_since(self.looked);
-        let look = (rtt * 4).clamp(LOOK[0], LOOK[1]);
+        let look = rtt + SHOWS;
+        let more = 1.0 + OVER.as_secs_f64() / look.as_secs_f64();
         if time > OLD {
-            (self.rate, self.looked, self.went, self.full) = (FIRST, now, 0.0, 0.0);
+            (self.rate, self.looked, self.went, self.full, self.late) = (FIRST, now, 0.0, 0.0, false);
+        } else if late {
+            // Voices come first, so files wait until nothing is late any more. Only a little goes out now and then, because
+            // the line may just have become a longer one.
+            if !self.late && now.duration_since(self.cut) > look {
+                self.cut = now;
+                // Late at less than the last time means that the line got slower, and nobody knows by how much.
+                let slower = self.rate < self.full * 0.95;
+                let less = if slower { 0.4 } else { 1.0 / (more * more) };
+                self.full = self.rate;
+                self.rate = (self.rate * less).max(FIRST / 4.0);
+            }
+            self.least = if self.late { self.least.min(delay) } else { delay };
+            (self.looked, self.went, self.late) = (now, 0.0, true);
+            if now.duration_since(self.gave) < PATIENCE {
+                return None;
+            }
+            // Nothing came of waiting, so it isn't because of the files.
+            (self.usual, self.measured) = (self.least.min(SHAKES), now);
         } else if time > look {
             let all_used = self.went > self.rate * time.as_secs_f64() / 2.0;
             (self.looked, self.went) = (now, 0.0);
-            if late {
-                self.full = self.rate;
-                self.rate = (self.rate * 0.6).max(FIRST / 4.0);
-                self.next = self.next.max(now + look / 2);
-            } else if all_used {
-                // Far from where it got late, there is no need to feel the way.
-                let near = self.full * 0.5..self.full * 1.5;
-                self.rate *= if near.contains(&self.rate) { 1.15 } else { 2.0 };
+            if all_used {
+                // Around where it got late the last time, it goes slowly.
+                let near = self.full * 0.8..self.full * 1.5;
+                self.rate *= if near.contains(&self.rate) { 1.0 + (more - 1.0) / 4.0 } else { more };
             }
         }
+        // Whoever comes a little late may catch up on it, but not on a wait that let the voices through.
+        let behind = if self.late { Duration::ZERO } else { Duration::from_millis(20) };
+        self.late = late;
         self.went += bytes as f64;
-        // Whoever comes a little late may catch up on it.
-        let at = self.next.max(now - Duration::from_millis(20));
+        let at = self.next.max(now - behind);
         self.next = at + Duration::from_secs_f64(bytes as f64 / self.rate);
-        at
+        self.gave = at.max(now);
+        Some(at)
     }
 }
 
 impl Default for Spare {
     fn default() -> Self {
         let now = Instant::now();
-        Self { rate: FIRST, next: now, looked: now, went: 0.0, full: 0.0 }
+        Self {
+            rate: FIRST,
+            next: now,
+            looked: now,
+            went: 0.0,
+            full: 0.0,
+            late: false,
+            gave: now,
+            cut: now,
+            usual: Duration::ZERO,
+            measured: now,
+            least: Duration::MAX,
+        }
     }
 }
 
@@ -168,9 +219,21 @@ impl Hub {
             return;
         }
         let links: Vec<Link> = to.iter().filter_map(|d| net.link(d)).collect();
-        let late = links.iter().any(|l| l.delay() > LATE);
-        let rtt = links.iter().map(Link::rtt).max().unwrap_or_default();
-        let at = self.spare.lock().expect("nobody panics here").slot(bytes, late, rtt, Instant::now());
+        let since = Instant::now();
+        let at = loop {
+            // What is given to a line while it holds back would go out all at once afterwards, in front of the voices.
+            if net.holds() && since.elapsed() < PATIENCE {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            let delay = links.iter().map(Link::delay).max().unwrap_or_default();
+            let rtt = links.iter().map(Link::rtt).max().unwrap_or_default();
+            let at = self.spare.lock().expect("nobody panics here").slot(bytes, delay, rtt, Instant::now());
+            if let Some(at) = at {
+                break at;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         tokio::time::sleep_until(at.into()).await;
     }
 }
@@ -184,9 +247,11 @@ mod tests {
         let (end, begun) = (*from + Duration::from_secs(secs), *from);
         let mut bytes = 0.0;
         while *from < end {
-            let late = s.rate > room;
-            *from = s.slot(4096, late, Duration::from_millis(30), *from).max(*from);
-            bytes += 4096.0;
+            let late = if s.rate > room && !s.late { LATE * 2 } else { Duration::ZERO };
+            match s.slot(4096, late, Duration::from_millis(30), *from) {
+                Some(at) => (*from, bytes) = (at.max(*from), bytes + 4096.0),
+                None => *from += Duration::from_millis(10),
+            }
         }
         bytes / from.duration_since(begun).as_secs_f64()
     }
@@ -203,12 +268,12 @@ mod tests {
         assert!((0.4e5..1.2e5).contains(&less), "{less}");
         // After a pause it begins with little again.
         now += Duration::from_secs(10);
-        s.slot(4096, false, Duration::ZERO, now);
+        s.slot(4096, Duration::ZERO, Duration::ZERO, now);
         assert_eq!(s.rate, FIRST);
         // On a fast line a file is up to speed within moments.
         let end = now + Duration::from_millis(600);
         while now < end {
-            now = s.slot(4096, false, Duration::from_millis(1), now).max(now);
+            now = s.slot(4096, Duration::ZERO, Duration::from_millis(1), now).unwrap().max(now);
         }
         assert!(s.rate > 1e8, "{}", s.rate);
     }
@@ -231,5 +296,67 @@ mod tests {
             fill(&mut w, sent, 1, now + Duration::from_millis(10 * n));
         }
         assert!((4_500_000..5_500_000).contains(&w.bytes), "{}", w.bytes);
+    }
+
+    /// What a file beside a stream does to the voices within half a minute. The line takes this many bytes each second, or
+    /// half of it after ten seconds, and the way there and back takes `way` seconds, and up to `shakes` more. Gives back
+    /// how long something waited on the line at most, for how long that was more than 50 ms, and which part the file got of
+    /// what the stream leaves.
+    fn beside(line: f64, slows: bool, stream: f64, way: f64, shakes: f64) -> (f64, f64, f64) {
+        const STEP: f64 = 0.001;
+        let begun = Instant::now();
+        let after = |t| begun + Duration::from_secs_f64(t);
+        let mut s = Spare { looked: begun, next: begun, gave: begun, cut: begun, ..Spare::default() };
+        // What waits on the line in bytes, how long the last answers say that it waits, and when the next piece goes out.
+        let (mut queue, mut smooth, mut next) = (0.0_f64, 0.0_f64, 0.0);
+        let mut answers = std::collections::VecDeque::from(vec![0.0; (way / STEP) as usize + 1]);
+        let (mut most, mut late, mut file, mut free) = (0.0_f64, 0.0, 0.0, 0.0);
+        for n in 0..30_000 {
+            let t = f64::from(n) * STEP;
+            let line = if slows && t > 10.0 { line / 2.0 } else { line };
+            while next <= t {
+                let rtt = Duration::from_secs_f64(way + smooth);
+                let at = s.slot(4096, Duration::from_secs_f64(smooth), rtt, after(t));
+                let Some(at) = at else {
+                    next = t + 0.01;
+                    break;
+                };
+                next = at.saturating_duration_since(begun).as_secs_f64();
+                queue += 4096.0;
+                file += 4096.0;
+            }
+            queue = (queue + (stream - line) * STEP).max(0.0);
+            free += (line - stream) * STEP;
+            answers.push_back(queue / line);
+            // An eighth of each answer counts, and one comes every 4 ms.
+            let shake = f64::from(n * 7919 % 1000) / 1000.0 * shakes;
+            smooth += (answers.pop_front().unwrap() + shake - smooth) / 32.0;
+            most = most.max(queue / line);
+            late += if queue / line > 0.05 { STEP } else { 0.0 };
+        }
+        (most, late, file / free)
+    }
+
+    #[test]
+    fn a_file_beside_a_stream_makes_no_voice_late() {
+        for way in [0.001, 0.005, 0.03, 0.1, 0.2] {
+            for (line, stream) in
+                [(2.5e5, 1e5), (1.25e6, 6e5), (1.25e6, 1e6), (1.25e6, 1.2e6), (2.5e6, 1e6), (5e6, 1e6), (1.25e8, 1e6)]
+            {
+                let (most, late, part) = beside(line, false, stream, way, 0.0);
+                assert_eq!(late, 0.0, "{most} s at {line}, {stream}, {way}");
+                // Feeling its way to a fast line that is a long one takes most of that time.
+                assert!(part > if line > 1e8 && way > 0.1 { 0.25 } else { 0.5 }, "{part} at {line}, {stream}, {way}");
+            }
+            // Nobody can know at once that a line got slower.
+            let (most, late, part) = beside(5e6, true, 1e6, way, 0.0);
+            assert!(late < 0.3 && part > 0.4, "{most} s, {late} s, {part} at {way}");
+            // Some lines shake without any files.
+            for shakes in [0.02, 0.05, 0.08, 0.15] {
+                let (most, late, part) = beside(2.5e6, false, 1e6, way, shakes);
+                assert_eq!(late, 0.0, "{most} s at {way}, {shakes}");
+                assert!(part > 0.35, "{part} at {way}, {shakes}");
+            }
+        }
     }
 }
