@@ -9620,6 +9620,7 @@ dependencies = [
  "rqrr",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sys-locale",
  "tokio",
  "tray-icon",
@@ -9645,6 +9646,7 @@ dependencies = [
  "x11rb 0.14.0",
  "zbus 5.19.2",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

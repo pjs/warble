@@ -130,6 +130,8 @@ pub struct List {
     pub signed: Signed,
     pub version: Version,
     pub files: BTreeMap<String, File>,
+    /// The oldest layout of someone's data that it opens. The first lists don't say.
+    pub opens: Option<u32>,
 }
 
 impl List {
@@ -145,16 +147,23 @@ impl List {
 
     pub(crate) fn of(signed: Signed, channel: Channel) -> Res<Self> {
         signed.channel(channel)?;
-        let (mut version, mut files) = (None, BTreeMap::new());
+        let (mut version, mut files, mut opens) = (None, BTreeMap::new(), None);
         for (k, v) in signed.lines() {
             if k == "version" {
                 version = Some(Version::parse(v)?);
+            } else if k == "opens" {
+                opens = Some(v.parse()?);
             } else if k.len() == 64 {
                 let name = v.strip_prefix([' ', '*']).ok_or("a line of the list is damaged")?;
                 files.insert(name.to_owned(), File { sha256: k.to_owned() });
             }
         }
-        Ok(Self { version: version.ok_or("the list has no version")?, files, signed })
+        Ok(Self { version: version.ok_or("the list has no version")?, files, opens, signed })
+    }
+
+    /// Whether data of this layout stays after an update to it, if that is known.
+    pub fn keeps(&self, layout: u32) -> Option<bool> {
+        self.opens.map(|o| o <= layout)
     }
 
     /// The version that a list says it is of, whether that is true or not.
@@ -196,7 +205,12 @@ impl News {
 
     /// The newest version that someone with this number, from 0 to 99, gets.
     pub fn best(&self, number: u8) -> Option<&Version> {
-        self.offers.iter().rev().find(|(_, share)| number < **share).map(|(v, _)| v)
+        self.all(number).next_back()
+    }
+
+    /// Every version that they may have.
+    pub fn all(&self, number: u8) -> impl DoubleEndedIterator<Item = &Version> {
+        self.offers.iter().filter(move |(_, share)| number < **share).map(|(v, _)| v)
     }
 }
 
@@ -207,6 +221,8 @@ pub struct Notice {
     pub number: u64,
     /// The key that counts from now on. The one before it doesn't any more.
     pub key: Option<ReleaseKey>,
+    /// The same for Warble Dev.
+    pub dev: Option<ReleaseKey>,
     /// Where the news is, and where the files of a release are.
     pub news: Option<String>,
     pub files: Option<String>,
@@ -223,10 +239,15 @@ impl Notice {
         let find = |k: &str| signed.lines().find(|(x, _)| *x == k).map(|(_, v)| v.to_owned());
         // The key takes the rest of the text, as the file that `openssl` writes.
         let key = signed.text.find("-----BEGIN").map(|i| ReleaseKey::from_pem(&signed.text[i..])).transpose()?;
+        // This one is in a line of its own, because the first versions only understand one key at the end.
+        let dev = find("dev").map(|v| {
+            let pem = |k| format!("-----BEGIN PUBLIC KEY-----\n{k}\n-----END PUBLIC KEY-----\n");
+            ReleaseKey::from_pem(&v.split(' ').map(pem).collect::<String>())
+        });
         let (news, files) = (find("news"), find("files"));
         if [&news, &files].into_iter().flatten().any(|a| !a.starts_with("https://")) {
             return Err("an address in it isn't safe".into());
         }
-        Ok(Self { number: signed.number()?, key, news, files, signed })
+        Ok(Self { number: signed.number()?, key, dev: dev.transpose()?, news, files, signed })
     }
 }

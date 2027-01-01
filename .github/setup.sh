@@ -22,7 +22,7 @@ macOS)
 Windows)
     # It is only for x86 code.
     if [ "$RUNNER_ARCH" = X64 ]; then
-        choco install nasm --yes --no-progress
+        choco install nasm --version 3.2.0 --yes --no-progress
         echo 'C:\Program Files\NASM' >>"$GITHUB_PATH"
     fi
     # The Perl that comes with Git lacks what OpenSSL needs to be built.

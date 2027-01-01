@@ -400,6 +400,7 @@ pub fn run(args: &[String]) -> i32 {
         Ok(mut app) => {
             let again = app.again;
             app.stop();
+            os::update::finish(false);
             if again && let Some(exe) = os::login::exe() {
                 // It waits until this one is gone.
                 os::one::ending();

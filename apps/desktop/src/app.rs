@@ -256,6 +256,8 @@ pub struct Update {
     pub again: bool,
     /// There is a newer version that isn't here yet.
     pub newer: Option<String>,
+    /// Whether the newer one opens what this one saved, if that is known.
+    pub keeps: Option<bool>,
     /// It is on its way.
     pub coming: bool,
     /// Why it can't be. If there is nothing here either, this copy doesn't put new versions in place by itself.

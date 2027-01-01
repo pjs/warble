@@ -358,6 +358,7 @@ invites = Invites
 is-it-still-yours-question = Is it still yours?
 it-also-stops-holding-your-direct-messages = It also stops holding your direct messages.
 it-can-read-everything-in-the-rooms-you-pick-and-so-can-whoe = It can read everything in the rooms you pick, and so can whoever runs that computer.
+it-cant-open-the-rooms-and-messages-you-have-here-so-youd-st = It can’t open the rooms and messages you have here, so you’d start fresh. The old data stays on this computer.
 it-changes-when-someone-joins-leaves-or-adds-a-device-so-com = It changes when someone joins, leaves or adds a device, so compare it at the same moment.
 it-couldnt-be-downloaded-warble-tries-again-later = It couldn’t be downloaded. Warble tries again later
 it-crashed-and-is-starting-again-its-log-says-why = It crashed and is starting again. Its log says why.
