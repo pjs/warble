@@ -27,6 +27,7 @@ mod parts;
 mod people;
 pub mod program;
 mod rooms;
+mod spare;
 mod spread;
 mod tags;
 mod wire;

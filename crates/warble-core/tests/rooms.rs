@@ -268,6 +268,37 @@ fn a_download_that_is_stopped() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Warble was closed right after all of a file had come. It doesn't come once more, unless it is broken, and then soon.
+#[test]
+fn a_file_that_came_before() {
+    for broken in [false, true] {
+        let (alice, mut bob, room) = two(true);
+        let dir = common::folder("sent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("film.bin");
+        std::fs::File::create(&path).unwrap().set_len(30_000_000).unwrap();
+        let a = Attach { path, name: "film.bin".into(), kind: FileKind::Other };
+        alice.send(Cmd::Say { chat: room, text: "big".into(), re: None, files: vec![a] });
+        let have = |p: &Pc| p.msg(room, "big").map(|m| m.files[0].1);
+        bob.until("she has it", |p| have(p) == Some(Have::There));
+        let file = bob.msg(room, "big").unwrap().files[0].0.id;
+        let sealed = std::fs::read_dir(alice.dir.join("files")).unwrap().flatten().map(|f| f.path());
+        let sealed = sealed.max_by_key(|f| f.metadata().unwrap().len()).unwrap();
+        let mut bytes = std::fs::read(&sealed).unwrap();
+        if broken {
+            bytes[5_000_000] ^= 1;
+        } else {
+            // She couldn't send it any more.
+            std::fs::remove_file(&sealed).unwrap();
+        }
+        let part = sealed.file_name().unwrap().to_str().unwrap().to_owned() + ".part";
+        std::fs::write(bob.dir.join("files").join(part), bytes).unwrap();
+        bob.send(Cmd::GetFile { chat: room, file });
+        bob.within(20, "it is here", |p| have(p) == Some(Have::Here));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn deleted_files_leave_the_disk() {
     let (alice, mut bob, room) = two(true);
