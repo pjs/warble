@@ -112,6 +112,8 @@ pub struct State {
     seen: BTreeMap<String, i64>,
     /// The signed list of the version that is ready to be installed.
     ready: Option<String>,
+    /// The version that was started once, and runs here.
+    runs: String,
     /// The version that was last put in place, how often that was tried, and when. One that fails isn't tried forever.
     tried: String,
     tries: u32,
@@ -476,6 +478,16 @@ impl Book {
     pub fn set_ready(&mut self, list: &List) {
         self.state.ready = Some(list.signed.whole.clone());
         self.save();
+    }
+
+    /// This version was started once, and it runs here.
+    pub fn set_runs(&mut self, v: &Version) {
+        self.state.runs = v.to_string();
+        self.save();
+    }
+
+    pub fn runs(&self, v: &Version) -> bool {
+        self.state.runs == v.to_string()
     }
 
     /// The version that is ready. It was signed by a key that still counts, and is newer than this one.

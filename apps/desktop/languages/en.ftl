@@ -1301,6 +1301,7 @@ who-made-this-room = { $who } made this room.
 who-removed-a-device = { $who } removed a device.
 who-reset-their-identity-check-its-really-them = { $who } reset their identity. Check it’s really them.
 who-wants-to-hand-you-this-room-youd-be-the-owner = { $who } wants to hand you this room. You’d be the owner.
+why-you-can-also-look-at-address = { $why }. You can also look at { $address }.
 window = Window
 windows = Windows
 windows-blocks-shortcuts-there-a-small-helper-fixes-that = Windows blocks shortcuts there. A small helper fixes that.

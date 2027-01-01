@@ -74,7 +74,7 @@ pub enum Stop {
     /// Another program has one of Warble's files open. That one can't be replaced on Windows.
     Held,
     /// The new version doesn't start on this computer. It may be tried again, in case that was something else.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     Unfit,
     Other,
 }
@@ -215,16 +215,25 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
     book.try_ready(when::now()).is_some_and(|l| install(dir, &mut book, &l, args).is_ok()) && finish(true)
 }
 
+/// What comes of looking for a version that can replace a broken one.
+#[derive(Debug, PartialEq)]
+pub enum Mend {
+    /// It is being installed, and this program has to end.
+    Comes,
+    Nothing,
+    /// There is one, but it can't be installed now.
+    Fails(Stop),
+}
+
 /// Looks for a newer version at once, and installs it. This is for when this one doesn't get far enough to do that in the
 /// background, so that a broken version can always be replaced. `any` also takes one that can't open data of this version.
-/// `comes` runs when there is one, until it is here. Returns whether one is being installed, and then this program has to
-/// end. It is an error if nobody could be asked.
-pub fn mend<T>(dir: &Path, args: &[String], any: bool, comes: impl FnOnce() -> T) -> Res<bool> {
+/// `comes` runs when there is one, until it is here. It is an error if nobody could be asked.
+pub fn mend<T>(dir: &Path, args: &[String], any: bool, comes: impl FnOnce() -> T) -> Res<Mend> {
     if !can() {
-        return Ok(false);
+        return Ok(Mend::Nothing);
     }
     log::info!("Warble looks for a newer version before anything else");
-    let look = || -> Res<bool> {
+    let look = || -> Res<Mend> {
         let mut book = open(dir)?;
         if any {
             // A newer one has written the data, so the newest is what opens it.
@@ -232,34 +241,44 @@ pub fn mend<T>(dir: &Path, args: &[String], any: bool, comes: impl FnOnce() -> T
         }
         let fits = |l: &List| any || l.keeps(LAYOUT) != Some(false);
         let found = book.check(&Net::new(HURRY, true, Arc::default())?, when::now())?;
+        let mut none = Mend::Nothing;
         if let Some(f) = found.filter(|f| fits(&f.list))
             && book.is_better(&f)
         {
             let _shown = comes();
             // Warble opens as usual after about a minute in which nothing comes.
             let web = Net::new(SILENT / 3, true, Arc::default())?;
-            match fetch(dir, &f, web, &book) {
+            match fetch(dir, &f, web, &mut book) {
                 Ok(true) => book.set_ready(&f.list),
-                Err(Stop::Full | Stop::Unfit) => book.kept_out(when::now()),
-                _ => {}
+                Ok(false) => {}
+                Err(why) => {
+                    if matches!(why, Stop::Full | Stop::Unfit) {
+                        book.kept_out(when::now());
+                    }
+                    none = Mend::Fails(why);
+                }
             }
         }
         if !book.ready().is_some_and(|l| fits(&l)) {
-            return Ok(false);
+            return Ok(none);
         }
-        Ok(book.try_ready(when::now()).is_some_and(|l| install(dir, &mut book, &l, args).is_ok()))
+        // It may have been tried a moment ago.
+        let Some(l) = book.try_ready(when::now()) else { return Ok(Mend::Fails(Stop::Other)) };
+        Ok(install(dir, &mut book, &l, args).map_or_else(Mend::Fails, |()| Mend::Comes))
     };
-    Ok(look().inspect_err(|e| log::info!("no newer version was found: {e}"))? && finish(true))
+    let r = look().inspect_err(|e| log::info!("no newer version was found: {e}"))?;
+    Ok(if r == Mend::Comes && !finish(true) { Mend::Fails(Stop::Other) } else { r })
 }
 
 /// Puts the new version in the place of this one and starts it. This comes last, when nothing of this one is needed any
 /// more. If that doesn't work, this one starts again, unless it is only just starting. Returns whether another one starts.
 #[cfg(target_os = "linux")]
 pub fn finish(at_start: bool) -> bool {
-    let Some(Swap { package, files, version, passes, to, args }) = NEXT.lock().ok().and_then(|mut n| n.take()) else {
+    let Some(Swap { package, files, version, runs, passes, to, args }) = NEXT.lock().ok().and_then(|mut n| n.take())
+    else {
         return false;
     };
-    let done = swap(&package, &files, &version, &to, passes)
+    let done = swap(&package, &files, &version, &to, runs, passes)
         .inspect_err(|e| log::warn!("the update can't be put in place: {e}"))
         .is_ok();
     if at_start && !done {
@@ -447,7 +466,7 @@ impl Work {
                 (self.now.newer, self.now.coming) = (Some(f.list.version.to_string()), true);
                 self.now.keeps = f.list.keeps(LAYOUT);
                 self.show(true);
-                match fetch(&self.dir, &f, web, &self.book) {
+                match fetch(&self.dir, &f, web, &mut self.book) {
                     Ok(true) => self.book.set_ready(&f.list),
                     // It was installed some other way, which is how it has to be updated too.
                     Ok(false) => {}
@@ -950,8 +969,8 @@ fn is_held(_: &Path) -> bool {
 
 /// Downloads a release and checks what comes out of it. Returns false if this copy doesn't replace itself, as when it was
 /// installed as a `.deb`.
-fn fetch(dir: &Path, f: &Found, web: Net, book: &Book) -> Result<bool, Stop> {
-    #[cfg(windows)]
+fn fetch(dir: &Path, f: &Found, web: Net, book: &mut Book) -> Result<bool, Stop> {
+    #[cfg(any(windows, target_os = "linux"))]
     let hurry = web.stop.clone();
     let from = Source { of: f.clone(), web };
     let (m, packages) = match place(dir).and_then(|(p, to)| Ok((manager(Some(from), p)?, to))) {
@@ -970,15 +989,19 @@ fn fetch(dir: &Path, f: &Found, web: Net, book: &Book) -> Result<bool, Stop> {
     }
     match download(&m, &packages, dir, f, book) {
         // The package stays, so that the next try doesn't download it again.
-        #[cfg(windows)]
-        Ok(None) => match whole(dir, &f.list).map(|(.., p)| super::trial::of(&p, &f.list.version, &hurry)) {
+        #[cfg(any(windows, target_os = "linux"))]
+        Ok(None) => match whole(dir, &f.list).map(|(.., p)| tried(&p, &f.list, &hurry)) {
             Ok(Some(Trial::Fails { answers })) if !(answers && book.insists(when::now())) => {
                 stop(Stop::Unfit, &"it doesn't run on this computer")
             }
             Ok(None) => stop(Stop::Other, &"a restart comes first"),
+            Ok(Some(Trial::Runs(v))) => {
+                book.set_runs(&v);
+                Ok(true)
+            }
             _ => Ok(true),
         },
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         Ok(None) => Ok(true),
         Ok(Some(need)) => stop(Stop::Full, &format!("it takes {need} bytes")),
         // Something else may have filled the disk meanwhile.
@@ -1026,7 +1049,7 @@ fn download(m: &UpdateManager, packages: &Path, dir: &Path, f: &Found, book: &Bo
 fn install(dir: &Path, book: &mut Book, l: &List, args: &[String]) -> Result<(), Stop> {
     let warn = |e: &dyn std::fmt::Display| log::warn!("the update can't be installed: {e}");
     let found = package(dir, l).inspect_err(|e| warn(e));
-    let passes = book.insists(when::now());
+    let (runs, passes) = (book.runs(&l.version), book.insists(when::now()));
     let r = match &found {
         Err(_) => Err(Stop::Other),
         Ok(_) if !may_replace() => Err(Stop::Shut),
@@ -1035,7 +1058,9 @@ fn install(dir: &Path, book: &mut Book, l: &List, args: &[String]) -> Result<(),
             log::info!("another program has one of Warble's files open");
             Err(Stop::Held)
         }
-        Ok((name, path)) => apply(dir, l, (name, path), args, passes).inspect_err(|e| warn(e)).map_err(|_| Stop::Other),
+        Ok((name, path)) => {
+            apply(dir, l, (name, path), args, (runs, passes)).inspect_err(|e| warn(e)).map_err(|_| Stop::Other)
+        }
     };
     if found.is_err() || r == Err(Stop::Shut) {
         book.drop_ready();
@@ -1074,6 +1099,8 @@ struct Swap {
     /// The signed files of the release.
     files: Vec<File>,
     version: Version,
+    /// It was started once already, so that nobody has to wait for that now.
+    runs: bool,
     /// It was kept out for long enough, so a trial that fails doesn't stop it any more.
     passes: bool,
     to: PathBuf,
@@ -1084,10 +1111,10 @@ struct Swap {
 static NEXT: std::sync::Mutex<Option<Swap>> = std::sync::Mutex::new(None);
 
 #[cfg(target_os = "linux")]
-fn apply(_: &Path, l: &List, (_, package): (&str, &Path), args: &[String], passes: bool) -> Res {
-    let files = l.files.iter().filter(|(n, _)| n.ends_with(IMAGE)).map(|(_, f)| f.clone()).collect();
+fn apply(_: &Path, l: &List, (_, package): (&str, &Path), args: &[String], (runs, passes): (bool, bool)) -> Res {
+    let files = images(l);
     let (package, version) = (package.to_owned(), l.version.clone());
-    let next = Swap { package, files, version, passes, to: image()?, args: args.to_vec() };
+    let next = Swap { package, files, version, runs, passes, to: image()?, args: args.to_vec() };
     *NEXT.lock().map_err(|_| "it is being installed already")? = Some(next);
     Ok(())
 }
@@ -1133,8 +1160,61 @@ pub enum Trial {
     Unclear,
 }
 
+/// The signed files of a release that can be its `AppImage`.
 #[cfg(target_os = "linux")]
-fn try_out(image: &Path) -> Trial {
+fn images(l: &List) -> Vec<File> {
+    l.files.iter().filter(|(n, _)| n.ends_with(IMAGE)).map(|(_, f)| f.clone()).collect()
+}
+
+#[cfg(windows)]
+fn tried(package: &Path, l: &List, stop: &AtomicBool) -> Option<Trial> {
+    super::trial::of(package, &l.version, stop)
+}
+
+#[cfg(target_os = "linux")]
+fn tried(package: &Path, l: &List, stop: &AtomicBool) -> Option<Trial> {
+    tried_from(package, &images(l), &l.version, &image().ok()?, stop)
+}
+
+/// Tries the `AppImage` in this package while nobody waits for it. It only fails if this one, `own`, runs here. With
+/// `stop`, someone wants to restart now, and nothing is known.
+#[cfg(target_os = "linux")]
+fn tried_from(package: &Path, files: &[File], v: &Version, own: &Path, stop: &AtomicBool) -> Option<Trial> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // If Warble is ended in between, this goes like a download that was cut off.
+    let new = package.with_file_name(format!("trial-{}.partial", std::process::id()));
+    let unpack = || -> Res {
+        let _ = std::fs::remove_file(&new);
+        velopack::bundle::load_bundle_from_file(package)?
+            .extract_zip_predicate_to_path(|n| n.ends_with(IMAGE), &new)?;
+        if !files.iter().any(|f| f.is(&new).is_ok()) {
+            return Err("it isn't what was signed".into());
+        }
+        Ok(std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700))?)
+    };
+    let t = unpack().map_or_else(
+        |e| {
+            log::info!("version {v} can't be tried: {e}");
+            Trial::Unclear
+        },
+        |()| try_out(&new, TRIAL, stop),
+    );
+    let _ = std::fs::remove_file(&new);
+    let t = match t {
+        // It says that it is another one.
+        Trial::Runs(r) if r != *v => Trial::Fails { answers: true },
+        t => t,
+    };
+    let fair = !matches!(t, Trial::Fails { .. }) || matches!(try_out(own, TRIAL, stop), Trial::Runs(_));
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(if fair { t } else { Trial::Unclear })
+}
+
+#[cfg(target_os = "linux")]
+fn try_out(image: &Path, most: Duration, stop: &AtomicBool) -> Trial {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, Stdio};
 
@@ -1144,7 +1224,17 @@ fn try_out(image: &Path) -> Trial {
     for v in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] {
         c.env_remove(v);
     }
-    let mut child = match c.spawn() {
+    let until = Instant::now() + most;
+    let started = loop {
+        match c.spawn() {
+            // Another program that this one just started still has the file open for a moment.
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => break r,
+        }
+    };
+    let mut child = match started {
         Ok(c) => c,
         Err(e) => {
             log::info!("{} can't be tried: {e}", image.display());
@@ -1153,17 +1243,18 @@ fn try_out(image: &Path) -> Trial {
             return if never { Trial::Fails { answers: false } } else { Trial::Unclear };
         }
     };
-    let until = Instant::now() + TRIAL;
     let ended = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < until && !stop.load(Ordering::Relaxed) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             _ => {
                 if let Some(all) = i32::try_from(child.id()).ok().and_then(rustix::process::Pid::from_raw) {
                     let _ = rustix::process::kill_process_group(all, rustix::process::Signal::KILL);
                 }
                 let _ = child.wait();
-                log::info!("{} takes too long to say its version", image.display());
+                log::info!("{} took too long to say its version", image.display());
                 return Trial::Unclear;
             }
         }
@@ -1186,13 +1277,18 @@ fn try_out(image: &Path) -> Trial {
 /// How long a new version may take to say which one it is.
 #[cfg(target_os = "linux")]
 const TRIAL: Duration = Duration::from_secs(30);
+/// The same for the version that was there before, while nothing is on the screen.
+#[cfg(target_os = "linux")]
+const GLANCE: Duration = Duration::from_secs(5);
 
 /// Puts the `AppImage` of this package in the place of the one that is there. It is written beside that one and only takes
-/// its name once all of it is on the disk and it has run once, so there is a whole one at every moment.
+/// its name once all of it is on the disk and it has run once, so there is a whole one at every moment. With `runs`, it did
+/// that right after the download.
 #[cfg(target_os = "linux")]
-fn swap(package: &Path, files: &[File], version: &Version, to: &Path, passes: bool) -> Res {
+fn swap(package: &Path, files: &[File], version: &Version, to: &Path, runs: bool, passes: bool) -> Res {
     let _mine = alone(to)?;
-    let here = try_out(to);
+    let go = AtomicBool::new(false);
+    let here = try_out(to, if runs { GLANCE } else { TRIAL }, &go);
     if matches!(&here, Trial::Runs(h) if h >= version) {
         // Another copy that runs from the same file was faster.
         return Ok(());
@@ -1208,8 +1304,8 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, passes: bo
         std::fs::set_permissions(&new, std::fs::metadata(to)?.permissions())?;
         std::fs::File::open(&new)?.sync_all()?;
         // Only a clear failure counts. If the old one can't be tried either, that isn't the new one's fault.
-        if matches!(here, Trial::Runs(_)) {
-            match try_out(&new) {
+        if !runs && matches!(here, Trial::Runs(_)) {
+            match try_out(&new, TRIAL, &go) {
                 Trial::Runs(v) if v != *version && !passes => return Err(format!("it says that it is {v}").into()),
                 Trial::Fails { answers } if !(answers && passes) => {
                     return Err("it doesn't run on this computer".into());
@@ -1230,7 +1326,7 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, passes: bo
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply(dir: &Path, l: &List, (name, _): (&str, &Path), args: &[String], _: bool) -> Res {
+fn apply(dir: &Path, l: &List, (name, _): (&str, &Path), args: &[String], _: (bool, bool)) -> Res {
     let asset = VelopackAsset {
         PackageId: super::APP_ID.into(),
         Version: l.version.to_string(),
@@ -1456,7 +1552,7 @@ mod tests {
             std::fs::write(&to, &old).unwrap();
             std::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
             pack(&package, &new);
-            let _ = swap(&package, &signed(&new), &Version::new(1, 1, 0), &to, false);
+            let _ = swap(&package, &signed(&new), &Version::new(1, 1, 0), &to, false, false);
             assert!(std::fs::read(&to).unwrap() == if goes { new } else { old });
             assert!(!beside(&to).exists());
         }
@@ -1467,9 +1563,32 @@ mod tests {
             let (old, new) = (says("1.0.0"), format!("#!/bin/sh\n{new}\n").into_bytes());
             std::fs::write(&to, &old).unwrap();
             pack(&package, &new);
-            let _ = swap(&package, &signed(&new), &Version::new(1, 1, 0), &to, true);
+            let _ = swap(&package, &signed(&new), &Version::new(1, 1, 0), &to, false, true);
             assert!(std::fs::read(&to).unwrap() == if goes { new } else { old });
         }
+        // The same right after the download, where nothing changes yet and nothing stays behind.
+        let (v, go) = (Version::new(1, 1, 0), AtomicBool::new(false));
+        for (old, new, is) in [
+            (says("1.0.0"), says("1.1.0"), Trial::Runs(v.clone())),
+            (says("1.0.0"), says("1.3.0"), Trial::Fails { answers: true }),
+            (says("1.0.0"), b"junk".to_vec(), Trial::Fails { answers: false }),
+            // Nothing can be tried here.
+            (b"junk".to_vec(), b"junk".to_vec(), Trial::Unclear),
+        ] {
+            std::fs::write(&to, &old).unwrap();
+            pack(&package, &new);
+            assert_eq!(tried_from(&package, &signed(&new), &v, &to, &go), Some(is));
+            assert_eq!(tried_from(&package, &[], &v, &to, &go), Some(Trial::Unclear), "it isn't what was signed");
+            assert_eq!(tried_from(&package, &signed(&new), &v, &to, &AtomicBool::new(true)), None);
+            assert!(std::fs::read(&to).unwrap() == old);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        }
+        // What ran then goes in without another trial. Here it wouldn't pass one.
+        let new = b"#!/bin/sh\nexit 1\n".to_vec();
+        std::fs::write(&to, says("1.0.0")).unwrap();
+        pack(&package, &new);
+        swap(&package, &signed(&new), &v, &to, true, false).unwrap();
+        assert!(std::fs::read(&to).unwrap() == new);
         for (ends, answers) in [
             ("exit 1", true),
             ("exit 101", false),
@@ -1478,7 +1597,7 @@ mod tests {
             ("kill -SEGV $$", false),
         ] {
             std::fs::write(&to, format!("#!/bin/sh\n{ends}\n")).unwrap();
-            assert_eq!(try_out(&to), Trial::Fails { answers }, "{ends}");
+            assert_eq!(try_out(&to, TRIAL, &go), Trial::Fails { answers }, "{ends}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1513,12 +1632,12 @@ mod tests {
 
         // It isn't what was signed, or only half of it is there.
         pack(&package, &old);
-        assert!(swap(&package, &signed, &next, &to, false).is_err());
+        assert!(swap(&package, &signed, &next, &to, false, false).is_err());
         pack(&package, &new);
-        assert!(swap(&package, &[], &next, &to, false).is_err());
+        assert!(swap(&package, &[], &next, &to, false, false).is_err());
         let all = std::fs::read(&package).unwrap();
         std::fs::write(&package, &all[..all.len() / 2]).unwrap();
-        assert!(swap(&package, &signed, &next, &to, false).is_err());
+        assert!(swap(&package, &signed, &next, &to, false, false).is_err());
         assert!(std::fs::read(&to).unwrap() == old);
         only_two();
 
@@ -1526,7 +1645,7 @@ mod tests {
         std::fs::write(&package, &all).unwrap();
         std::fs::write(beside(&to), "half").unwrap();
         let other = alone(&to).unwrap();
-        assert!(swap(&package, &signed, &next, &to, false).is_err() && beside(&to).exists());
+        assert!(swap(&package, &signed, &next, &to, false, false).is_err() && beside(&to).exists());
         drop(other);
 
         // It was cut off, and something is left.
@@ -1538,7 +1657,7 @@ mod tests {
                     assert!(now == old || now == new, "and it is whole");
                 }
             });
-            let r = swap(&package, &signed, &next, &to, false);
+            let r = swap(&package, &signed, &next, &to, false, false);
             over.store(true, Ordering::Relaxed);
             watch.join().unwrap();
             r.unwrap();

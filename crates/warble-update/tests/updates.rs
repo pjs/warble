@@ -196,6 +196,10 @@ fn nothing_keeps_newer_versions_out_for_good() {
     let keys = (root().pem(), stable().pem());
     let open = |v: &str, now| Book::with(&d, Channel::Stable, v, now, (&keys.0, &keys.1), place()).unwrap();
     let mut b = open("0.1.0", 0);
+    let v = |s: &str| s.parse().unwrap();
+    assert!(!b.runs(&v("0.1.1")));
+    b.set_runs(&v("0.1.1"));
+    assert!(open("0.1.0", 0).runs(&v("0.1.1")) && !b.runs(&v("0.1.2")));
     assert!(!b.insists(9 * DAY), "nothing was kept out");
     b.kept_out(DAY);
     // It doesn't matter how often, or which version it is now.

@@ -14,6 +14,7 @@ use crate::app::App;
 use crate::live::Start;
 use crate::live::prefs::Kept;
 use crate::os::secret::Fail;
+use crate::os::update::Mend;
 use crate::os::{self, System};
 use crate::t;
 
@@ -255,7 +256,7 @@ fn mend(dir: &Path, args: &[String]) -> bool {
     {
         return false;
     }
-    os::update::mend(dir, args, false, Comes::show).unwrap_or(false)
+    os::update::mend(dir, args, false, Comes::show).is_ok_and(|m| m == Mend::Comes)
 }
 
 /// Shows a text with a button for what can be done about it, and returns whether that was pressed.
@@ -281,11 +282,17 @@ fn stuck(dir: &Path, args: &[String], text: &str, any: bool) -> bool {
     }
     let address = crate::view::settings::LATEST.trim_start_matches("https://");
     match os::update::mend(dir, args, any, Comes::show) {
-        Ok(true) => {
+        Ok(Mend::Comes) => {
             started_anew(dir);
             return true;
         }
-        Ok(false) => say(&t!("There is no newer version yet. You can also look at {address}.", address = address)),
+        Ok(Mend::Fails(why)) => {
+            let why = crate::view::settings::no_update(why, t!("The update couldn’t be installed"));
+            say(&t!("{why}. You can also look at {address}.", why = why, address = address));
+        }
+        Ok(Mend::Nothing) => {
+            say(&t!("There is no newer version yet. You can also look at {address}.", address = address))
+        }
         Err(_) => say(&t!("Warble couldn’t check for updates. You can also look at {address}.", address = address)),
     }
     false
