@@ -328,7 +328,7 @@ impl Node {
             Some(l) => l.is_silent(),
             // What it says may still come over others, but not for long if none of them has a link to it either.
             None => self.heard.get(d).is_some_and(|h| {
-                let nobody = || !self.places.values().any(|p| p.room.between(d).next().is_some());
+                let nobody = || !self.is_with_others(d);
                 h.bye
                     || h.lost.is_some_and(|t| h.last.is_none_or(|l| l < t))
                     || h.last.is_none_or(|l| l.elapsed() > MOMENT) && nobody()

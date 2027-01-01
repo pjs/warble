@@ -57,14 +57,6 @@ impl Node {
         }
     }
 
-    /// Whether two devices may know where the other one is: they have a room or a chat in common.
-    fn belong(&self, a: &Hash, b: &Hash) -> bool {
-        self.places.values().any(|p| {
-            let l = p.room.list();
-            l.device(a).is_some() && l.device(b).is_some()
-        })
-    }
-
     /// Tells a new link where everyone else is, and everyone else where it is.
     pub fn introduce(&mut self, d: &Hash) {
         if let Some(l) = self.net.link(d)
@@ -137,14 +129,13 @@ impl Node {
 
     /// Whoever has a link to someone else is there, so this device goes on trying to reach them.
     pub fn say_who_is_about(&self) {
-        let is_with_others =
-            |d: &&Hash| self.net.link(d).is_none() && self.places.values().any(|p| p.room.between(d).next().is_some());
-        self.net.set_about(self.known.keys().filter(is_with_others).copied().collect());
+        let is_about = |d: &&Hash| self.net.link(d).is_none() && self.is_with_others(d);
+        self.net.set_about(self.known.keys().filter(is_about).copied().collect());
     }
 
-    /// Tries the places where devices were last time.
-    pub fn old_places(&self) {
-        for d in self.known.keys() {
+    /// Tries the places where some devices were last time.
+    pub fn old_places(&self, which: impl Fn(&Hash) -> bool) {
+        for d in self.known.keys().filter(|d| which(d)) {
             if self.net.link(d).is_none()
                 && let Ok(Some(h)) = self.store.get::<Here>(&format!("at {}", d.hex()))
             {
@@ -155,7 +146,8 @@ impl Node {
 
     /// Who passes things on to a device that this one has no link to, and how long it takes to reach them.
     pub fn via(&self, d: &Hash) -> Option<(Hash, u32)> {
-        let mut all: Vec<Hash> = self.places.values().flat_map(|p| p.room.between(d).copied()).collect();
+        let who = self.who();
+        let mut all: Vec<Hash> = who.device(d).iter().flat_map(|r| self.places[r].room.between(d).copied()).collect();
         all.retain(|f| self.net.link(f).is_some());
         // Asked once for each, because a link can change in the middle of it, and then there is no right order.
         all.sort_by_cached_key(|f| (self.net.link(f).map(|l| (l.is_relayed(), l.rtt())), *f));

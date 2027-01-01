@@ -3,6 +3,7 @@
 
 //! The one thread that everything goes through. Slow work runs elsewhere and hands its result back as a job.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 use warble_crypto::hybrid::Key;
 use warble_crypto::{Hash, pack, unpack_open};
-use warble_net::{Here, Net, Options, Peer};
+use warble_net::{Here, Link, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
@@ -32,6 +33,7 @@ use crate::own::Keeps;
 use crate::papers::Papers;
 use crate::people::Heard;
 use crate::tags::Tags;
+use crate::who::Who;
 use crate::wire::{Beat, Signal, Wire};
 use crate::{Config, Fail, Helping, Machine, Res, media};
 
@@ -198,6 +200,8 @@ pub struct Dirty {
     pub rooms: BTreeSet<Hash>,
     /// Rooms, and people who haven't answered a message request yet.
     pub chats: BTreeSet<Hash>,
+    /// The rooms whose member lists have changed since the links were last looked at.
+    pub lists: BTreeSet<Hash>,
     /// The chat that is open may look different by now, although nothing happened.
     pub open: bool,
     pub requests: bool,
@@ -250,6 +254,8 @@ pub struct Node {
     pub shift: i64,
     pub places: BTreeMap<Hash, Place>,
     pub known: HashMap<Hash, Known>,
+    /// Which of them belong to each person.
+    pub owns: HashMap<Hash, Vec<Hash>>,
     pub heard: HashMap<Hash, Heard>,
     pub keeps: Keeps,
     /// What this person is told about in rooms for which they haven't chosen anything.
@@ -306,8 +312,10 @@ pub struct Node {
     /// until then it still goes by the old one, but nothing it hears counts any more.
     pub moved_on: bool,
     pub leaves: Option<Leaves>,
-    /// It has just started, so the rooms go out without what takes long to work out. That follows right after.
-    pub brief: bool,
+    /// Who is in which room, as worked out last.
+    pub who: RefCell<Who>,
+    /// The rooms whose codes aren't worked out yet, and whether some are being worked out.
+    codes: (BTreeSet<Hash>, bool),
     /// The chat to tell of before all others.
     first: Option<Hash>,
     /// Asks another computer for a bot to run here.
@@ -520,6 +528,7 @@ impl Node {
             shift: 0,
             places,
             known: HashMap::new(),
+            owns: HashMap::new(),
             heard: HashMap::new(),
             keeps: Keeps::default(),
             usual: Tell::default(),
@@ -546,7 +555,8 @@ impl Node {
             ladder: Ladder::default(),
             bots: crate::bots::Bots::new(c.beside),
             program_dir: c.program.clone(),
-            brief: true,
+            who: RefCell::default(),
+            codes: Default::default(),
             first: c.first,
             talks: crate::program::Talks::default(),
             hold: crate::hold::Hold::default(),
@@ -622,13 +632,11 @@ impl Node {
         });
         let mut last = Instant::now();
         self.step(|_| Ok(()));
-        // The other chats follow right after the one that shows, and so do the codes of the rooms.
+        // The other chats follow right after the one that shows.
         let first = self.first.take().and_then(|c| self.chat_room(&c)).filter(|r| self.dirty.chats.contains(r));
         let others = first.map(|r| std::mem::replace(&mut self.dirty.chats, [r].into()));
         self.flush();
         self.tell(Event::Loaded);
-        self.brief = false;
-        self.dirty.rooms.extend(self.places.keys());
         self.dirty.chats.extend(others.into_iter().flatten().filter(|r| Some(*r) != first));
         self.flush();
         while self.end.is_none() {
@@ -749,6 +757,7 @@ impl Node {
         self.dirty.chats.insert(*id);
         self.dirty.rooms.insert(*id);
         self.dirty.peers = true;
+        self.dirty.lists.insert(*id);
         p.room.read_again(cx)?;
         p.events = p.events.min(p.room.list().events.len());
         if self.again.contains(id) {
@@ -876,6 +885,7 @@ impl Node {
         let id = r.id;
         self.places.insert(id, Place { events: 0, ..Place::new(r) });
         self.dirty.peers = true;
+        self.dirty.lists.insert(id);
         self.dirty.rooms.insert(id);
         self.dirty.chats.insert(id);
         self.dirty.everyone = true;
@@ -888,7 +898,8 @@ impl Node {
     pub fn pump(&mut self) {
         loop {
             let mut any = false;
-            for id in self.places.keys().copied().collect::<Vec<_>>() {
+            let out: Vec<Hash> = self.places.iter().filter(|(_, p)| p.room.has_out()).map(|(id, _)| *id).collect();
+            for id in out {
                 let Some(p) = self.places.get_mut(&id) else { continue };
                 for o in p.room.take() {
                     any = true;
@@ -925,6 +936,7 @@ impl Node {
                 self.dirty.rooms.insert(*id);
                 self.dirty.chats.insert(*id);
                 self.dirty.peers = true;
+                self.dirty.lists.insert(*id);
                 self.dirty.everyone = true;
                 self.on_list(id)?;
             }
@@ -1197,11 +1209,23 @@ impl Node {
             ties: self.ties(d, &k.card),
         });
         self.net.set_peers(peers.collect());
-        self.known = all;
+        let mut owns: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        for (d, k) in &all {
+            owns.entry(k.person).or_default().push(*d);
+        }
+        self.owns = owns;
+        let was = std::mem::replace(&mut self.known, all);
         self.net.set_former(&self.former());
-        self.old_places();
-        for l in self.net.links() {
-            self.attach(&l.device());
+        self.old_places(|d| !was.contains_key(d));
+        // Where neither the room nor the device is another than before, nothing is to be done.
+        let changed = std::mem::take(&mut self.dirty.lists);
+        for d in self.net.links().iter().map(Link::device) {
+            let is_new = was.get(&d).map(|k| k.person) != self.known.get(&d).map(|k| k.person);
+            if is_new || self.heard.get(&d).is_some_and(|h| h.again) {
+                self.attach(&d);
+            } else {
+                changed.iter().for_each(|r| self.attach_to(r, &d));
+            }
         }
         self.calls_after_list();
     }
@@ -1406,6 +1430,7 @@ impl Node {
             self.hold.due = true;
         }
         (self.dirty.peers, self.dirty.doors) = (d.peers, false);
+        self.dirty.lists = std::mem::take(&mut d.lists);
         if d.me {
             self.sent_near = self.own_near();
             let v = self.me_view();
@@ -1442,6 +1467,9 @@ impl Node {
                 continue;
             }
             let _ = self.want_room(&id);
+            if self.places[&id].room.is_in() && self.places[&id].room.code().is_none() {
+                self.codes.0.insert(id);
+            }
             if let Some(v) = self.room_view(&id)
                 && self.sent_rooms.get(&id) != Some(&v)
             {
@@ -1449,6 +1477,7 @@ impl Node {
                 self.tell(Event::Room(Box::new(v)));
             }
         }
+        self.work_out_codes();
         if d.requests {
             let v = self.request_views();
             self.tell(Event::Requests(v));
@@ -1477,6 +1506,36 @@ impl Node {
         }
     }
 
+    /// Works out the codes of a few rooms. Each takes some milliseconds, so this happens beside everything else.
+    fn work_out_codes(&mut self) {
+        const SOME: usize = 32;
+        if self.codes.1 || self.codes.0.is_empty() {
+            return;
+        }
+        let mut some: Vec<Hash> = self.looking.into_iter().filter(|r| self.codes.0.remove(r)).collect();
+        some.extend(std::iter::from_fn(|| self.codes.0.pop_first()).take(SOME));
+        let from = |r: &Hash| Some((*r, self.places.get(r)?.room.code_from()?));
+        let from: Vec<_> = some.iter().filter_map(from).collect();
+        if from.is_empty() {
+            return;
+        }
+        self.codes.1 = true;
+        let jobs = self.jobs.clone();
+        tokio::task::spawn_blocking(move || {
+            let code = |(r, from): (Hash, Vec<u8>)| (r, warble_crypto::codes::room_code(&from), from);
+            let all: Vec<_> = from.into_iter().map(code).collect();
+            jobs.run(move |n| {
+                n.codes.1 = false;
+                for (r, code, from) in all {
+                    if let Some(p) = n.places.get_mut(&r) {
+                        p.room.set_code(&from, code);
+                        n.dirty.rooms.insert(r);
+                    }
+                }
+            });
+        });
+    }
+
     /// Where this device can be found, for others.
     pub fn here(&self) -> Here {
         let mut h = self.net.here();
@@ -1492,7 +1551,7 @@ impl Node {
 
     /// Direct messages with someone, the one that counts first.
     pub fn directs(&self, who: &Hash) -> Vec<Hash> {
-        self.places.iter().filter(|(_, p)| p.with(&self.me.id) == Some(*who)).map(|(id, _)| *id).collect()
+        self.who().directs(who).to_vec()
     }
 
     /// The room behind the name of a chat, which for a direct message is the other person.

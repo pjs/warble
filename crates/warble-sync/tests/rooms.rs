@@ -333,7 +333,7 @@ impl World {
             assert!(r.is_in(), "{name} is not in");
             assert_eq!(r.list().fingerprint(), first.list().fingerprint(), "{name} has another list");
             assert_eq!(r.epoch(), first.epoch(), "{name} is in another epoch");
-            assert_eq!(r.code(), first.code());
+            assert_eq!(r.code_from(), first.code_from());
         }
         let group: BTreeSet<Hash> = (0..64).filter_map(|n| first.at(n)).collect();
         let list: BTreeSet<Hash> = first.list().devices().map(|(d, _)| *d).collect();

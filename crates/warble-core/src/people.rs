@@ -206,7 +206,7 @@ impl Node {
     }
 
     pub fn is_online(&self, who: &Hash) -> bool {
-        *who == self.me.id || self.known.iter().any(|(d, k)| k.person == *who && self.is_near(d))
+        *who == self.me.id || self.owns.get(who).is_some_and(|l| l.iter().any(|d| self.is_near(d)))
     }
 
     // ---- the clock ----
@@ -308,7 +308,10 @@ impl Node {
             let m = self.mine();
             return Some(Profile { name: m.name, face: m.face, nick: false });
         }
-        let known = self.places.values().find_map(|p| p.room.own_profile(who));
+        // Hardly ever does a name come from a room that they aren't in any more.
+        let rooms = self.who();
+        let known = rooms.rooms(who).iter().find_map(|r| self.places[r].room.own_profile(who));
+        let known = known.or_else(|| self.places.values().find_map(|p| p.room.own_profile(who)));
         let known = known.cloned().or_else(|| self.doors.names.get(who).cloned()).or_else(|| self.bot_profile(who));
         // Someone who just reset their identity is called what they were called before, until they say otherwise.
         known.or_else(|| {
@@ -336,7 +339,7 @@ impl Node {
     }
 
     pub fn is_blocked(&self, who: &Hash) -> bool {
-        let owner = self.places.values().find_map(|p| p.room.list().members.get(who)?.bot.as_ref().map(|b| b.owner));
+        let owner = self.who().owner(who);
         let has = |w: &Hash| self.keeps.get::<bool>(&format!("block/{}", w.hex())) == Some(true);
         has(who) || owner.is_some_and(|o| has(&o))
     }
@@ -379,7 +382,7 @@ impl Node {
         if *who == self.me.id {
             v.status = self.status().map(|(t, _)| t).unwrap_or_default();
         }
-        for (d, _) in self.known.iter().filter(|(_, k)| k.person == *who) {
+        for d in self.owns.get(who).into_iter().flatten() {
             if let Some(l) = self.net.link(d) {
                 v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
             } else if matches!(v.reach, Reach::Not | Reach::Lost) && v.online {
@@ -393,12 +396,9 @@ impl Node {
                 v.status = clean(&h.status, 60);
             }
         }
-        for p in self.places.values() {
-            let l = p.room.list();
-            let Some(m) = l.members.get(who) else { continue };
-            if let Some(b) = &m.bot {
-                v.bot = Some(self.bot_view(who, b.owner));
-            }
+        let rooms = self.who();
+        v.bot = rooms.owner(who).map(|o| self.bot_view(who, o));
+        for p in rooms.rooms(who).iter().map(|r| &self.places[r]) {
             // The mark for someone whose name looks like another's stays until they are verified.
             v.fresh |= !v.verified && p.is_room() && self.looks_like(&p.room, who).is_some();
         }
@@ -407,6 +407,7 @@ impl Node {
         }
         // What a bot wrote stays, also when it has left.
         if v.bot.is_none()
+            && rooms.rooms(who).is_empty()
             && let Some(owner) = self.places.values().find_map(|p| p.room.members().bot_of(who))
         {
             v.bot = Some(self.bot_view(who, *owner));

@@ -120,7 +120,7 @@ impl Pc {
         Self::with(name, Config { outside: true, port, ..config(dir, name) })
     }
 
-    fn set_up(mut self) -> Self {
+    pub fn set_up(mut self) -> Self {
         self.until("nobody is here", |p| p.fresh);
         self.send(Cmd::Finish { name: self.name.clone(), face: Pick::Letter });
         self.until("there is someone", |p| p.me.as_ref().is_some_and(|m| m.name == p.name));

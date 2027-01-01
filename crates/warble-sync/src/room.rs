@@ -67,6 +67,16 @@ pub type Result<T> = std::result::Result<T, RoomError>;
 
 thread_local! {
     static FAILED: Cell<bool> = const { Cell::new(false) };
+    static CHANGES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How often the member list of any room on this thread may have changed. As long as this stays the same, so do they.
+pub fn changes() -> u64 {
+    CHANGES.get()
+}
+
+fn code_id(from: &[u8]) -> Hash {
+    Hash::of("warble room code from", &[from])
 }
 
 /// Whether the database failed a room on this thread since this was asked last. What the room has in memory may be ahead
@@ -581,7 +591,7 @@ pub struct Room {
     /// Which changes were made by someone who had which other ones. That never changes, and finding out takes a while.
     knew: RefCell<HashMap<(Hash, Hash), bool>>,
     /// The code that was worked out last, and what it stands for.
-    code: RefCell<Option<(Hash, String)>>,
+    code: Option<(Hash, String)>,
     /// So many of the stored changes come from another version.
     unread: usize,
     /// Something couldn't be stored, so what is here may be ahead of what is on the disk. If the room went on from it, a
@@ -728,6 +738,7 @@ impl Room {
     }
 
     fn with(cx: Cx, n: i64, members: Members, group: Option<Group>) -> Self {
+        CHANGES.set(CHANGES.get() + 1);
         let past = cx.store.get::<(Hash, u64, Hash)>(&past(&members.room())).ok().flatten();
         Self {
             past: past.filter(|(d, ..)| *d == cx.me.device).map(|(_, place, top)| (place, top)),
@@ -777,7 +788,7 @@ impl Room {
             set: cx.now - cx.tick,
             far: HashMap::new(),
             knew: RefCell::default(),
-            code: RefCell::default(),
+            code: None,
             unread: 0,
             rests: false,
             out: vec![],
@@ -822,6 +833,11 @@ impl Room {
     /// What to send and what happened since the last call.
     pub fn take(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.out)
+    }
+
+    /// Whether there is anything to [take](Self::take).
+    pub fn has_out(&self) -> bool {
+        !self.out.is_empty()
     }
 
     /// Whether the room does nothing until it is [read again](Self::read_again).
@@ -890,16 +906,21 @@ impl Room {
         self.group.as_ref().map_or(0, Group::count)
     }
 
-    /// The 30 digits everyone in the room sees alike. They take a while to work out, so they are kept until the keys
-    /// change.
+    /// The 30 digits everyone in the room sees alike, if they were worked out since the keys changed. That takes a while,
+    /// so it is done [elsewhere](Self::code_from).
     pub fn code(&self) -> Option<String> {
-        let from = self.group.as_ref()?.authenticator();
-        let id = Hash::of("warble room code from", &[&from]);
-        let mut kept = self.code.borrow_mut();
-        if kept.as_ref().is_none_or(|(of, _)| *of != id) {
-            *kept = Some((id, warble_crypto::codes::room_code(&from)));
-        }
-        kept.as_ref().map(|(_, code)| code.clone())
+        let id = code_id(&self.group.as_ref()?.authenticator());
+        self.code.as_ref().filter(|(of, _)| *of == id).map(|(_, code)| code.clone())
+    }
+
+    /// What the digits are to be worked out from, with [`warble_crypto::codes::room_code`].
+    pub fn code_from(&self) -> Option<Vec<u8>> {
+        self.group.as_ref().map(Group::authenticator)
+    }
+
+    /// The digits were worked out. If the keys have changed meanwhile, they count for nothing.
+    pub fn set_code(&mut self, from: &[u8], code: String) {
+        self.code = Some((code_id(from), code));
     }
 
     /// The key for a call in a direct message.
@@ -1954,6 +1975,7 @@ impl Room {
     /// Takes changes in, passes on the new ones, and goes on with whatever had to wait for them.
     fn take_changes(&mut self, cx: Cx, list: Vec<SignedChange>, from: Option<Hash>) -> Result<bool> {
         let was = self.list().clone();
+        CHANGES.set(CHANGES.get() + 1);
         let new = self.members.add_all(list);
         if new.is_empty() {
             return Ok(false);
