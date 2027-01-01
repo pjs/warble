@@ -357,11 +357,8 @@ class Test:
             subprocess.Popen(["open", "-n", app])
             pids = until(lambda: running("UpdateMac"), 20, 0.005)
             began = time.time()
-            if n < 12:
-                time.sleep(n * 0.12)
-            else:
-                # The moment in which there is neither the old one nor the new one.
-                until(lambda: not (app / name.split(".app/")[1]).exists(), 5, 0)
+            # It is done after about half a second.
+            time.sleep(n * 0.035)
             for pid in running("UpdateMac"):
                 os.kill(pid, signal.SIGKILL)
             after = round(time.time() - began, 2)

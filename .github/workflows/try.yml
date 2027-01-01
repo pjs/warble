@@ -113,7 +113,9 @@ jobs:
       DOTNET_ROLL_FORWARD: Major
       WARBLE_FROM: github
       # Only what matters most, for when others need the Macs too.
-      SHORT: ${{ contains(needs.plan.outputs.what, 'short') }}
+      SHORT: ${{ contains(needs.plan.outputs.what, 'short') || contains(needs.plan.outputs.what, 'every') }}
+      # Every case, but only without a certificate.
+      EVERY: ${{ contains(needs.plan.outputs.what, 'every') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,7 +166,9 @@ jobs:
           export UPDATE_KEYS
           bad=0
           if [ $SHORT = true ]; then
-            python3 .github/try/updates.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/found" keychain_and_permissions cut_off quarantined || bad=1
+            cases="keychain_and_permissions cut_off quarantined"
+            [ $EVERY = false ] || cases=""
+            python3 .github/try/updates.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/found" $cases || bad=1
             .github/try/show.sh "$RUNNER_TEMP/found"
             exit $bad
           fi
