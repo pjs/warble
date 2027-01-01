@@ -1831,6 +1831,80 @@ fn staggered_schedules_end_up_the_same_4() {
     schedules(3);
 }
 
+impl World {
+    /// Whoever `who` has among those with the keys.
+    fn holders(&self, who: usize) -> BTreeSet<Hash> {
+        let r = self.pcs[who].room.as_ref().unwrap();
+        (0..64).filter_map(|n| r.at(n)).collect()
+    }
+}
+
+/// Someone gave way to another part of a split room before they had heard of every note, but their own part goes on. The
+/// others count them as one of those with the keys, so they have to go on with them by themselves.
+#[test]
+fn whoever_gave_way_too_early_goes_on() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.groups(&[&[0, 1, 2]]);
+    w.with(3, |r, _| r.give_way());
+    w.say(0, "meanwhile");
+    w.with(1, |r, cx| r.renew(cx)).unwrap();
+    w.run(3000);
+    assert!(!w.pcs[3].room.as_ref().unwrap().is_in());
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(5000);
+    w.agree_on(&[0, 1, 2, 3], &["meanwhile"]);
+}
+
+/// The same, but someone was removed meanwhile. They get nothing from whoever goes on with the keys from before that.
+#[test]
+fn whoever_goes_on_does_not_bring_back_someone_removed() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.groups(&[&[0, 1], &[2, 3]]);
+    w.with(3, |r, _| r.give_way());
+    w.remove(0, 2);
+    w.run(12_000);
+    let (old, cleo) = (w.pcs[3].room.as_ref().unwrap().epoch(), w.pcs[2].me.device);
+    assert!(!w.holders(0).contains(&cleo));
+    // Dave still has a link to Cleo when he hears of it.
+    w.groups(&[&[0, 1, 3]]);
+    w.connect(2, 3);
+    let mut said = 0;
+    for _ in 0..500 {
+        w.run(20);
+        let knows = w.role(3, 2).is_none();
+        if knows && said < 3 {
+            w.say(3, &format!("secret {said}"));
+            said += 1;
+        }
+        assert!(!w.holders(0).contains(&cleo) && !w.holders(1).contains(&cleo), "Cleo came back");
+    }
+    assert_eq!(said, 3);
+    w.agree(&[0, 1, 3]);
+    assert_ne!(w.pcs[3].room.as_ref().unwrap().epoch(), old);
+    assert_eq!(w.texts(0).len(), 3);
+    assert!(w.texts(2).is_empty(), "Cleo got {:?}", w.texts(2));
+}
+
+/// Someone was removed and let in again after they gave way. Their keys from before the removal never count again.
+#[test]
+fn keys_from_before_a_removal_stay_given_up() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.groups(&[&[0, 1, 2]]);
+    let old = w.pcs[3].room.as_ref().unwrap().epoch();
+    w.remove(0, 3);
+    w.run(12_000);
+    w.with(3, |r, _| r.give_way());
+    w.join(3, 0);
+    w.act(0, Act::LetIn { who: w.id(3), yes: true });
+    w.groups(&[&[0, 1, 2, 3]]);
+    for _ in 0..1000 {
+        let r = w.pcs[3].room.as_ref().unwrap();
+        assert!(!r.is_in() || r.epoch() != old, "Dave went on with keys from before");
+        w.run(20);
+    }
+    w.agree(&[0, 1, 2, 3]);
+}
+
 /// What comes while the disk is full isn't stored, and has to be asked for again once there is room.
 #[test]
 fn what_came_while_the_disk_was_full_comes_back() {

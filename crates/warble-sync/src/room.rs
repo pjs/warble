@@ -4142,9 +4142,33 @@ impl Room {
         Some(Score { owner, admins: admins.len(), people: people.len(), name })
     }
 
+    /// Whether this device gave way to another part of the room, and that one is gone. It may have done so before it had
+    /// heard of every note. Then those who have the keys go on from here, and it only has to catch up with them. They count
+    /// it as one of them, so nobody would think of letting it in.
+    fn goes_on_after_all(&self, cx: Cx) -> Result<bool> {
+        let (true, Some(mine)) = (self.lost, self.epoch()) else { return Ok(false) };
+        let list = self.list();
+        let here = self.peers.iter().filter(|(d, _)| list.device(d).is_some()).filter_map(|(_, p)| p.hello.as_ref());
+        let mut theirs = here.filter(|h| !h.line.is_empty()).peekable();
+        // They may know of a removal that this device hasn't heard of yet.
+        let all = theirs.peek().is_some()
+            && theirs.all(|h| h.line.contains(&mine) && h.heads.iter().all(|c| self.members.has(c)));
+        Ok(all && self.is_member(cx.me) && !self.is_left_behind(cx)?)
+    }
+
+    /// Takes its part of a room that split for the one that lost. Tests use this.
+    pub fn give_way(&mut self) {
+        self.lost = true;
+    }
+
     /// If each part gave way to another before they had all met, nobody is left who could welcome anyone. Then the best
     /// of the parts that are here goes on after all.
     fn unstick(&mut self, cx: Cx) -> Result<()> {
+        if self.goes_on_after_all(cx)? {
+            self.lost = false;
+            self.wishes.clear();
+            self.hello(cx, None);
+        }
         let alive = self.peers.values().any(|p| p.hello.as_ref().is_some_and(|h| !h.line.is_empty()));
         // Someone who isn't linked may have the keys that count.
         let all = self.list().devices().all(|(d, _)| *d == cx.me.device || self.peers.contains_key(d));
