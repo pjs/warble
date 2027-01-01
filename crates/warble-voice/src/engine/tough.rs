@@ -481,3 +481,52 @@ fn echo_across_two_clocks() {
         }
     });
 }
+
+/// Someone tries out the settings while they talk. None of that may cost a word, or make a bang.
+#[test]
+fn settings_change_while_someone_talks() {
+    let all: [(&str, fn(&mut Cleanup)); 8] = [
+        ("nothing", |_| {}),
+        ("noise", |c| c.noise ^= true),
+        ("echo", |c| c.echo ^= true),
+        ("gain", |c| c.gain ^= true),
+        ("stereo", |c| c.stereo ^= true),
+        ("louder", |c| c.volume = 1.5),
+        ("softer", |c| c.volume = 0.7),
+        ("push to talk", |c| c.push ^= true),
+    ];
+    let said = crate::codec::tests::hum(200, 1);
+    let mut usual = vec![];
+    for (name, change) in all {
+        let (v, line) = (voice(PLAIN), Tape::new(Level::Full));
+        *v.s.line.write().unwrap() = Some(line.clone());
+        let mut e = ear(&v);
+        v.talk(true);
+        for i in 0..1000 {
+            if i >= 300 && i % 100 == 0 {
+                change(&mut v.s.clean.lock().unwrap());
+            }
+            let unit = &said[i % 200 * UNIT..][..UNIT];
+            let mut both: Vec<f32> = unit.iter().flat_map(|s| [s * 0.5, s * 0.5]).collect();
+            e.hear(&mut both, Duration::ZERO);
+        }
+        let sent = line.take();
+        let gaps = sent.windows(2).filter(|w| w[1].2 != w[0].2 + 1).count();
+        assert!(gaps == 0 && sent.len() >= 995, "{name}: {gaps} gaps, {} sent", sent.len());
+        let out = decoded(&sent);
+        let loud: Vec<f32> = out.chunks(960).skip(100).map(power).collect();
+        if usual.is_empty() {
+            usual.clone_from(&loud);
+        }
+        // The voice has quiet moments of its own, and cleaning it up makes it a little later.
+        let near = |i: usize| &usual[i.saturating_sub(5)..(i + 6).min(usual.len())];
+        let lost = |i: usize| loud[i] < near(i).iter().copied().fold(f32::MAX, f32::min) * 0.1;
+        let bang = |i: usize| loud[i] > near(i).iter().copied().fold(0.0, f32::max) * 12.0;
+        let all = 0..loud.len().min(usual.len());
+        let lost: Vec<_> = all.clone().filter(|i| lost(*i)).collect();
+        // Cleaning up begins with an empty store, which takes 20 ms at most.
+        let long = lost.windows(2).filter(|w| w[1] == w[0] + 1).count();
+        assert!(long == 0 && lost.len() <= 7, "{name}: silent at {lost:?}");
+        assert_eq!(all.filter(|i| bang(*i)).count(), 0, "{name}: a bang");
+    }
+}
