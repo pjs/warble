@@ -54,8 +54,23 @@ def oldest():
     return found[1]
 
 
+def needs():
+    """The oldest systems that this version runs on. Warble skips a version that its computer is too old for."""
+    places = {
+        # The build of Windows.
+        "windows": ("apps/desktop/pack/pack.py", r'f"win10\.0\.(\d+)-'),
+        "macos": (".cargo/config.toml", r'^MACOSX_DEPLOYMENT_TARGET = "([\d.]+)"'),
+        "glibc": ("apps/desktop/pack/AppRun", r'\[ "\$glibc" -lt (\d+) \]'),
+    }
+    for system, (file, where) in places.items():
+        found = re.search(where, (ROOT / file).read_text(encoding="utf-8"), re.M)
+        if not found:
+            sys.exit(f"{file} doesn't say which {system} is the oldest that this runs on")
+        yield f"# needs {system} {'2.' if system == 'glibc' else ''}{found[1]}"
+
+
 def write_list(folder, channel, version, image=None):
-    lines = [RELEASE, f"# channel {channel}", f"# version {version}", f"# opens {oldest()}"]
+    lines = [RELEASE, f"# channel {channel}", f"# version {version}", f"# opens {oldest()}", *needs()]
     if image:
         lines.append(f"# image {IMAGE}@{image}")
     files = [f for f in sorted(folder.iterdir()) if f.name not in [LIST, SIGNATURES]]

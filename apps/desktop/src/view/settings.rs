@@ -540,6 +540,20 @@ pub fn starts_fresh() -> String {
     t!("It can’t open the rooms and messages you have here, so you’d start fresh. The old data stays on this computer.")
 }
 
+/// Why the newest version isn't for this computer.
+fn needs(above: &warble_update::Above) -> String {
+    let version = above.version.clone();
+    if cfg!(target_os = "macos") {
+        // Every version of macOS has a name of its own number, and the rest says little.
+        let system = format!("macOS {}", above.needs.trim_end_matches(".0"));
+        t!("Warble {version} needs {system} or later.", version = version, system = system)
+    } else if cfg!(windows) {
+        t!("Warble {version} needs a newer Windows. Install what Windows Update offers.", version = version)
+    } else {
+        t!("Warble {version} needs a newer Linux than this one.", version = version)
+    }
+}
+
 /// What to say after an update that couldn't be put in place.
 fn held() -> String {
     t!("The last try didn’t work. Another program may be using Warble’s files.")
@@ -632,6 +646,8 @@ fn general(a: &App) -> El<App> {
                 t!("Last checked today.")
             } else if a.update.unsure {
                 t!("Warble hasn’t checked for updates yet.")
+            } else if let Some(above) = &a.update.above {
+                needs(above)
             } else {
                 format!("{}.", t!("You have the latest version"))
             },

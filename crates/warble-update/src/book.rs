@@ -11,7 +11,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use warble_crypto::release::ReleaseKey;
 
-use crate::signed::{Channel, List, News, Notice, Signed};
+use crate::signed::{Channel, List, News, Notice, Signed, System};
 use crate::{LONGEST, Res};
 
 /// The public halves of the root key and the update keys, which the maintainer keeps. Without them a copy trusts no update
@@ -41,13 +41,20 @@ pub trait Web {
     }
 }
 
-/// Where updates come from.
+/// How many lists a check reads at most, from the newest version down.
+const LOOKS: usize = 8;
+/// How old news may be before the other addresses are asked, too. An address that nobody takes care of any more goes on
+/// answering.
+const QUIET: i64 = 14 * DAY;
+
+/// Where updates come from. There can be several of each address, which is safe because of the signatures. What is built in
+/// stays when a notice names another one, so that neither a wrong notice nor a lost address cuts this copy off.
 #[derive(Clone, Debug)]
 pub struct Place {
-    /// The folder of the news on the website.
-    pub news: String,
-    /// The folder with a folder for each release.
-    pub files: String,
+    /// The folders of the news. Later ones are only asked if those before them don't answer, or have been quiet for long.
+    pub news: Vec<String>,
+    /// The folders with a folder for each release.
+    pub files: Vec<String>,
     /// GitHub's list of releases, which is where Warble Dev finds its newest build.
     pub releases: String,
 }
@@ -55,18 +62,26 @@ pub struct Place {
 impl Default for Place {
     fn default() -> Self {
         Self {
-            news: "https://pjs.github.io/warble/updates".into(),
-            files: "https://github.com/pjs/warble/releases/download".into(),
+            news: vec!["https://pjs.github.io/warble/updates".into()],
+            files: vec!["https://github.com/pjs/warble/releases/download".into()],
             releases: "https://api.github.com/repos/pjs/warble/releases?per_page=30".into(),
         }
     }
 }
 
-/// A newer version, and where its files are.
+/// A newer version, and where its files are. All of the folders hold the same.
 #[derive(Clone, Debug)]
 pub struct Found {
     pub list: List,
-    pub folder: String,
+    pub folders: Vec<String>,
+}
+
+/// A newer version that this computer's system is too old for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Above {
+    pub version: String,
+    /// The oldest system that it runs on.
+    pub needs: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -106,6 +121,9 @@ pub struct Book {
     root: Option<ReleaseKey>,
     key: Option<ReleaseKey>,
     place: Place,
+    /// The system here, and the layout of the data.
+    here: (System, u32),
+    above: Option<Above>,
 }
 
 impl Book {
@@ -127,7 +145,9 @@ impl Book {
         let state: State = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let version = Version::parse(version)?;
         let read = |t: &str| ReleaseKey::from_pem(t).ok();
-        let mut me = Self { path, notice, state, channel, version, root: read(root), key: read(key), place };
+        let (here, above) = Default::default();
+        let (root, key) = (read(root), read(key));
+        let mut me = Self { path, notice, state, channel, version, root, key, place, here, above };
         if me.state.number.is_none() {
             me.state.number = Some((u16::from_le_bytes(warble_crypto::random()) % 100) as u8);
             me.state.checked = now;
@@ -182,6 +202,16 @@ impl Book {
         }
     }
 
+    /// Says what this copy runs on and which layout its data has, so that it finds the version that fits.
+    pub fn is_on(&mut self, system: System, layout: u32) {
+        self.here = (system, layout);
+    }
+
+    /// The newest version, if this system is too old for it.
+    pub fn above(&self) -> Option<&Above> {
+        self.above.as_ref()
+    }
+
     /// Whether this copy has a key to check updates with.
     pub fn trusts(&self) -> bool {
         self.key.is_some()
@@ -201,11 +231,11 @@ impl Book {
         if let Some(k) = key {
             self.key = Some(k);
         }
-        if let Some(a) = n.news {
-            self.place.news = a;
-        }
-        if let Some(a) = n.files {
-            self.place.files = a;
+        for (to, a) in [(&mut self.place.news, n.news), (&mut self.place.files, n.files)] {
+            if let Some(a) = a {
+                to.retain(|x| *x != a);
+                to.insert(0, a);
+            }
         }
     }
 
@@ -263,17 +293,19 @@ impl Book {
 
     /// Looks for a newer version. This waits for the web.
     pub fn check(&mut self, web: &dyn Web, now: i64) -> Res<Option<Found>> {
-        // There is hardly ever one.
-        if let Ok(t) = web.text(&format!("{}/notice.txt", self.place.news), LONGEST)
-            && let Err(e) = self.notice(&t)
-        {
-            log::warn!("the notice on the website isn't right: {e}");
+        // There is hardly ever one. Each address is asked, because the first may be one that a wrong notice named.
+        for a in self.place.news.clone() {
+            if let Ok(t) = web.text(&format!("{a}/notice.txt"), LONGEST)
+                && let Err(e) = self.notice(&t)
+            {
+                log::warn!("the notice on the website isn't right: {e}");
+            }
         }
         if self.key.is_none() {
             return Err("this copy knows no update key".into());
         }
         let offered = match self.channel {
-            Channel::Stable => self.read_news(web)?,
+            Channel::Stable => self.read_news(web, now)?,
             Channel::Dev => self.read_releases(web)?,
         };
         self.state.checked = now;
@@ -290,17 +322,68 @@ impl Book {
             self.state.own = Some(f.list.signed.whole);
             self.save();
         }
-        offered.last().filter(|v| **v > self.version).map(|v| self.get(web, v)).transpose()
+        self.best(web, &offered)
+    }
+
+    /// The newest version that runs here and opens what is here. After a long break that may be an older one than the
+    /// newest, which then makes the way free for the next. If none of them opens it, it is the newest that runs here.
+    fn best(&mut self, web: &dyn Web, offered: &[Version]) -> Res<Option<Found>> {
+        let (mut fresh, mut last, mut above) = (None, None, None);
+        let mut found = None;
+        for v in offered.iter().rev().filter(|v| **v > self.version).take(LOOKS) {
+            let f = match self.get(web, v) {
+                Ok(f) => f,
+                Err(e) => {
+                    log::info!("version {v} is offered, but it can't be had: {e}");
+                    last.get_or_insert(e);
+                    continue;
+                }
+            };
+            if let Some(needs) = f.list.lacks(&self.here.0) {
+                log::info!("version {v} needs a newer system: {} {needs}", self.here.0.name);
+                above.get_or_insert(Above { version: v.to_string(), needs: needs.to_owned() });
+            } else if f.list.keeps(self.here.1) == Some(false) {
+                fresh.get_or_insert(f);
+            } else {
+                found = Some(f);
+                break;
+            }
+        }
+        let found = found.or(fresh);
+        self.above = above;
+        match (found, last) {
+            (None, Some(e)) => Err(e),
+            (f, _) => Ok(f),
+        }
+    }
+
+    /// Whether this one is to take the place of what is ready.
+    pub fn is_better(&self, f: &Found) -> bool {
+        let keeps = |l: &List| l.keeps(self.here.1) != Some(false);
+        self.ready().is_none_or(|r| (keeps(&f.list), &f.list.version) > (keeps(&r), &r.version))
     }
 
     /// The versions that this copy may get, and the newest comes last.
-    fn read_news(&mut self, web: &dyn Web) -> Res<Vec<Version>> {
+    fn read_news(&mut self, web: &dyn Web, now: i64) -> Res<Vec<Version>> {
         let key = self.key.as_ref().ok_or("this copy knows no update key")?;
-        let t = web.text(&format!("{}/{}.txt", self.place.news, self.channel), LONGEST)?;
-        let n = News::open(&t, self.channel, key)?;
-        if n.number < self.state.news {
-            return Err("the website has older news than before".into());
+        let (mut best, mut last): (Option<News>, _) = (None, None);
+        for a in &self.place.news {
+            // The numbers are the time at which the news was written, in seconds.
+            let is_quiet = |n: &News| now / 1000 - i64::try_from(n.number).unwrap_or(0) > QUIET / 1000;
+            if best.as_ref().is_some_and(|n| !is_quiet(n)) {
+                break;
+            }
+            let r = web.text(&format!("{a}/{}.txt", self.channel), LONGEST);
+            match r.and_then(|t| News::open(&t, self.channel, key)) {
+                Ok(n) if n.number < self.state.news => {
+                    last = Some("the website has older news than before".into());
+                }
+                Ok(n) if best.as_ref().is_none_or(|b| b.number < n.number) => best = Some(n),
+                Ok(_) => {}
+                Err(e) => last = Some(e),
+            }
         }
+        let n = best.ok_or_else(|| last.unwrap_or_else(|| "there is no address for news".into()))?;
         self.state.news = n.number;
         self.state.offered = n.offers.keys().map(Version::to_string).collect();
         Ok(n.all(self.state.number.unwrap_or(99)).cloned().collect())
@@ -320,14 +403,21 @@ impl Book {
     }
 
     fn get(&self, web: &dyn Web, v: &Version) -> Res<Found> {
-        let folder = format!("{}/v{v}", self.place.files);
-        let text = web.text(&format!("{folder}/{}", List::FILE), LONGEST)?;
-        let signatures = web.get(&format!("{folder}/{}", List::SIGNATURES), LONGEST)?;
-        let list = self.list(&Signed::join(&text, &signatures))?;
-        if list.version != *v {
-            return Err("the list is of another version".into());
+        let mut last = "there is no address for files".into();
+        let folders: Vec<String> = self.place.files.iter().map(|a| format!("{a}/v{v}")).collect();
+        for folder in &folders {
+            let read = || -> Res<List> {
+                let text = web.text(&format!("{folder}/{}", List::FILE), LONGEST)?;
+                let signatures = web.get(&format!("{folder}/{}", List::SIGNATURES), LONGEST)?;
+                self.list(&Signed::join(&text, &signatures))
+            };
+            match read() {
+                Ok(list) if list.version == *v => return Ok(Found { list, folders }),
+                Ok(_) => last = "the list is of another version".into(),
+                Err(e) => last = e,
+            }
         }
-        Ok(Found { list, folder })
+        Err(last)
     }
 
     // ---- installing ----

@@ -271,6 +271,8 @@ pub struct Update {
     pub failed: bool,
     /// It hasn't found out yet whether there is a newer one.
     pub unsure: bool,
+    /// The newest one, if this system is too old for it.
+    pub above: Option<warble_update::Above>,
     /// A friend who already has a newer one, and which.
     pub seen: Option<(String, String)>,
 }

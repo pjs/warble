@@ -124,6 +124,14 @@ impl File {
     }
 }
 
+/// What this copy runs on, as the lists call it: `windows` and its build, `macos` and its version, or `glibc` and its
+/// version on Linux.
+#[derive(Clone, Debug, Default)]
+pub struct System {
+    pub name: &'static str,
+    pub version: String,
+}
+
 /// What a release is made of.
 #[derive(Clone, Debug)]
 pub struct List {
@@ -132,6 +140,8 @@ pub struct List {
     pub files: BTreeMap<String, File>,
     /// The oldest layout of someone's data that it opens. The first lists don't say.
     pub opens: Option<u32>,
+    /// The oldest systems that it runs on, such as `windows` and `26100`. Each is about one kind of computer only.
+    pub needs: BTreeMap<String, String>,
 }
 
 impl List {
@@ -147,18 +157,29 @@ impl List {
 
     pub(crate) fn of(signed: Signed, channel: Channel) -> Res<Self> {
         signed.channel(channel)?;
-        let (mut version, mut files, mut opens) = (None, BTreeMap::new(), None);
+        let (mut version, mut files, mut opens, mut needs) = (None, BTreeMap::new(), None, BTreeMap::new());
         for (k, v) in signed.lines() {
             if k == "version" {
                 version = Some(Version::parse(v)?);
             } else if k == "opens" {
                 opens = Some(v.parse()?);
+            } else if k == "needs" {
+                let (system, oldest) = v.split_once(' ').ok_or("a line of the list is damaged")?;
+                needs.insert(system.to_owned(), oldest.trim().to_owned());
             } else if k.len() == 64 {
                 let name = v.strip_prefix([' ', '*']).ok_or("a line of the list is damaged")?;
                 files.insert(name.to_owned(), File { sha256: k.to_owned() });
             }
         }
-        Ok(Self { version: version.ok_or("the list has no version")?, files, opens, signed })
+        Ok(Self { version: version.ok_or("the list has no version")?, files, opens, needs, signed })
+    }
+
+    /// The system that it takes, if this one is older than that.
+    pub fn lacks(&self, here: &System) -> Option<&str> {
+        let numbers = |t: &str| t.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+        // Something that isn't known doesn't keep anyone from an update.
+        let oldest = self.needs.get(here.name).filter(|_| !here.version.is_empty())?;
+        (numbers(&here.version) < numbers(oldest)).then_some(oldest)
     }
 
     /// Whether data of this layout stays after an update to it, if that is known.

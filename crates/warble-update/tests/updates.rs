@@ -12,7 +12,7 @@ use data_encoding::BASE64;
 use libcrux_ml_dsa::ml_dsa_87 as mldsa;
 use slh_dsa::{Sha2_256s, SigningKey};
 use warble_crypto::release::ReleaseKey;
-use warble_update::{Book, Channel, List, News, Notice, Place, Res, Signed, Web};
+use warble_update::{Book, Channel, List, News, Notice, Place, Res, Signed, System, Web};
 
 const DAY: i64 = 86_400_000;
 
@@ -81,16 +81,23 @@ impl Pretend {
 
     /// A release is on the web as two files.
     fn put_list(&self, version: &str, of: &str) {
-        let whole = list(of);
+        self.put_whole("https://a/files", version, &list(of));
+    }
+
+    fn put_whole(&self, files: &str, version: &str, whole: &str) {
         let (text, signatures) = whole.split_once("signature\n").unwrap();
-        self.put(&format!("https://a/files/v{version}/{}", List::FILE), text.into());
+        self.put(&format!("{files}/v{version}/{}", List::FILE), text.into());
         let signatures = BASE64.decode(signatures.trim().as_bytes()).unwrap();
-        self.0.borrow_mut().insert(format!("https://a/files/v{version}/{}", List::SIGNATURES), signatures);
+        self.0.borrow_mut().insert(format!("{files}/v{version}/{}", List::SIGNATURES), signatures);
     }
 }
 
 fn place() -> Place {
-    Place { news: "https://a/news".into(), files: "https://a/files".into(), releases: "https://a/list".into() }
+    Place {
+        news: vec!["https://a/news".into()],
+        files: vec!["https://a/files".into()],
+        releases: "https://a/list".into(),
+    }
 }
 
 fn dir(name: &str) -> PathBuf {
@@ -101,8 +108,12 @@ fn dir(name: &str) -> PathBuf {
 }
 
 fn list(version: &str) -> String {
+    list_with(version, "")
+}
+
+fn list_with(version: &str, more: &str) -> String {
     let hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    stable().sign(&format!("{}\n# channel stable\n# version {version}\n{hash}  a file.txt\n", List::WHAT))
+    stable().sign(&format!("{}\n# channel stable\n# version {version}\n{more}{hash}  a file.txt\n", List::WHAT))
 }
 
 fn news(number: u32, offers: &str) -> String {
@@ -123,7 +134,7 @@ fn it_finds_what_the_website_offers() {
     web.put_list("0.1.0", "0.1.0");
     web.put_list("0.1.1", "0.1.1");
     let f = b.check(&web, 2).unwrap().unwrap();
-    assert_eq!((f.list.version.to_string().as_str(), f.folder.as_str()), ("0.1.1", "https://a/files/v0.1.1"));
+    assert_eq!((f.list.version.to_string().as_str(), f.folders[0].as_str()), ("0.1.1", "https://a/files/v0.1.1"));
     assert!(b.own().is_some());
     let file = d.join("a file.txt");
     std::fs::write(&file, "test").unwrap();
@@ -395,4 +406,91 @@ fn the_keys_that_ship_are_whole() {
         // A key in two places would let one of them do what only the other may.
         assert!(!all[..i].contains(text));
     }
+}
+
+#[test]
+fn a_lost_address_cuts_nobody_off() {
+    let d = dir("addresses");
+    let keys = (root().pem(), stable().pem());
+    let two = Place { news: vec!["https://a/news".into(), "https://b/news".into()], ..place() };
+    let two = Place { files: vec!["https://a/files".into(), "https://b/files".into()], ..two };
+    let open = || Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), two.clone()).unwrap();
+    let day = |n: u32| (i64::from(n) * DAY, n * 86_400);
+    let (now, number) = day(100);
+    let web = Pretend::default();
+    let mut b = open();
+
+    // The first one is gone, both for the news and for the files.
+    web.put("https://b/news/stable.txt", news(number, "offer 0.1.1 100\n"));
+    web.put_whole("https://b/files", "0.1.1", &list("0.1.1"));
+    assert_eq!(b.check(&web, now).unwrap().unwrap().list.version.to_string(), "0.1.1");
+    // It answers again, but with something old or something else. That one doesn't win.
+    for old in [news(day(90).1, ""), "a page about a Wi-Fi".into()] {
+        web.put("https://a/news/stable.txt", old);
+        assert!(b.check(&web, now).unwrap().is_some());
+    }
+    // Nobody takes care of the first any more.
+    web.put("https://a/news/stable.txt", news(number, ""));
+    web.put("https://b/news/stable.txt", news(number + 1, "offer 0.1.1 100\n"));
+    assert!(b.check(&web, now).unwrap().is_none(), "the second isn't bothered as long as the first is alive");
+    assert!(b.check(&web, day(120).0).unwrap().is_some());
+
+    // A notice with a wrong address can be put right at the address that is built in.
+    let notice = |n: u32, at: &str| root().sign(&format!("{}\nnumber {n}\nnews {at}\nfiles {at}\n", Notice::WHAT));
+    assert!(b.notice(&notice(1, "https://wrong")).unwrap());
+    let mut b = open();
+    assert!(b.check(&web, now).unwrap().is_some());
+    web.put("https://a/news/notice.txt", notice(2, "https://c"));
+    web.put("https://c/stable.txt", news(day(121).1, "offer 0.1.2 100\n"));
+    web.put_whole("https://c", "0.1.2", &list("0.1.2"));
+    let _ = b.check(&web, now);
+    assert_eq!(b.check(&web, day(121).0).unwrap().unwrap().folders[0], "https://c/v0.1.2");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn it_takes_the_version_that_fits() {
+    let d = dir("fits");
+    let keys = (root().pem(), stable().pem());
+    let mut b = Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
+    b.is_on(System { name: "macos", version: "26.1".into() }, 3);
+    let web = Pretend::default();
+    web.put("https://a/news/stable.txt", news(1, "offer 0.2.0 100\noffer 0.3.0 100\noffer 0.4.0 100\n"));
+    let put = |v: &str, more: &str| web.put_whole("https://a/files", v, &list_with(v, more));
+    let get = |b: &mut Book| b.check(&web, 1).unwrap().map(|f| f.list.version.to_string());
+
+    // The newest opens older data than this, and the one before it is the way there.
+    put("0.2.0", "# opens 1\n# needs windows 99999\n# needs macos 26.1\n");
+    put("0.3.0", "# opens 3\n# needs macos 26.0\n");
+    put("0.4.0", "# opens 4\n");
+    assert_eq!(get(&mut b).as_deref(), Some("0.3.0"));
+    assert!(b.above().is_none());
+    // What was ready before makes room for it.
+    let newest =
+        List::open(&list_with("0.4.0", "# opens 4\n"), Channel::Stable, &ReleaseKey::from_pem(&keys.1).unwrap());
+    b.set_ready(&newest.unwrap());
+    let f = b.check(&web, 1).unwrap().unwrap();
+    assert!(b.is_better(&f));
+    b.set_ready(&f.list);
+    assert!(!b.is_better(&f));
+    b.drop_ready();
+    // If none of them opens it, the newest comes, and says so.
+    put("0.3.0", "# opens 4\n");
+    put("0.2.0", "# opens 4\n");
+    assert_eq!(get(&mut b).as_deref(), Some("0.4.0"));
+
+    // This Mac is too old for the newest.
+    put("0.4.0", "# opens 1\n# needs macos 27.0\n");
+    put("0.3.0", "# opens 1\n# needs macos 26.1\n");
+    assert_eq!(get(&mut b).as_deref(), Some("0.3.0"));
+    assert_eq!(b.above().map(|a| (a.version.as_str(), a.needs.as_str())), Some(("0.4.0", "27.0")));
+    put("0.3.0", "# needs macos 26.10\n");
+    put("0.2.0", "# needs macos 27\n");
+    assert_eq!(get(&mut b), None);
+    assert!(b.above().is_some());
+    // The list of the newest can't be had, so it is the next one.
+    put("0.3.0", "");
+    web.0.borrow_mut().remove(&format!("https://a/files/v0.4.0/{}", List::FILE));
+    assert_eq!(get(&mut b).as_deref(), Some("0.3.0"));
+    std::fs::remove_dir_all(&d).unwrap();
 }

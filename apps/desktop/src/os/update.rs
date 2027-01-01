@@ -191,7 +191,9 @@ pub fn finish(_: bool) -> bool {
 }
 
 fn open(dir: &Path) -> Res<Book> {
-    Book::open(dir, if DEV { Channel::Dev } else { Channel::Stable }, VERSION, when::now())
+    let mut book = Book::open(dir, if DEV { Channel::Dev } else { Channel::Stable }, VERSION, when::now())?;
+    book.is_on(super::system(), LAYOUT);
+    Ok(book)
 }
 
 /// How the files for this kind of computer are named. Every Mac that it runs on has the same kind.
@@ -322,7 +324,7 @@ impl Work {
         self.now.failed = r.is_err();
         self.unsure &= r.is_err();
         match r {
-            Ok(Some(f)) if self.book.ready().is_none_or(|r| r.version < f.list.version) => {
+            Ok(Some(f)) if self.book.is_better(&f) => {
                 (self.now.newer, self.now.coming) = (Some(f.list.version.to_string()), true);
                 self.now.keeps = f.list.keeps(LAYOUT);
                 self.show(true);
@@ -357,6 +359,7 @@ impl Work {
             failed: self.now.failed,
             unsure: self.unsure,
             seen: self.friends.last().cloned(),
+            above: self.book.above().cloned(),
             own: false,
         };
         if u != self.told {
@@ -425,6 +428,20 @@ struct Source {
     web: Net,
 }
 
+impl Source {
+    /// Each folder has the same files, so the next one is asked if something is wrong with the one before.
+    fn try_folders<T>(&self, get: impl Fn(&str) -> Res<T>) -> Result<T, velopack::Error> {
+        let mut last = failed("there is no address for files");
+        for folder in &self.of.folders {
+            match get(folder) {
+                Ok(t) => return Ok(t),
+                Err(e) => last = failed(e),
+            }
+        }
+        Err(last)
+    }
+}
+
 fn failed(e: impl std::fmt::Display) -> velopack::Error {
     velopack::Error::Other(e.to_string())
 }
@@ -438,11 +455,13 @@ impl UpdateSource for Source {
     ) -> Result<VelopackAssetFeed, velopack::Error> {
         let name = format!("releases.{channel}.json");
         let file = self.of.list.file(&name).map_err(failed)?;
-        let text = self.web.text(&format!("{}/{name}", self.of.folder), LONGEST).map_err(failed)?;
-        if !file.is_bytes(text.as_bytes()) {
-            return Err(failed("the feed isn't what was signed"));
-        }
-        serde_json::from_str(&text).map_err(failed)
+        self.try_folders(|folder| {
+            let text = self.web.text(&format!("{folder}/{name}"), LONGEST)?;
+            if !file.is_bytes(text.as_bytes()) {
+                return Err("the feed isn't what was signed".into());
+            }
+            Ok(serde_json::from_str(&text)?)
+        })
     }
 
     fn download_release_entry(
@@ -452,11 +471,12 @@ impl UpdateSource for Source {
         _: Option<Sender<i16>>,
     ) -> Result<(), velopack::Error> {
         let file = self.of.list.file(&asset.FileName).map_err(failed)?;
-        let done = self.web.save(&format!("{}/{}", self.of.folder, asset.FileName), asset.Size, to);
-        done.and_then(|()| file.is(to)).map_err(|e| {
-            // Half of it is of no use, and may be what fills the disk.
-            let _ = std::fs::remove_file(to);
-            failed(e)
+        self.try_folders(|folder| {
+            let done = self.web.save(&format!("{folder}/{}", asset.FileName), asset.Size, to);
+            done.and_then(|()| file.is(to)).inspect_err(|_| {
+                // Half of it is of no use, and may be what fills the disk.
+                let _ = std::fs::remove_file(to);
+            })
         })
     }
 }
@@ -802,6 +822,12 @@ fn apply(dir: &Path, l: &List, (name, _): (&str, &Path), args: &[String]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_system_has_a_version() {
+        let s = super::super::system();
+        assert!(!s.name.is_empty() && s.version.starts_with(|c: char| c.is_ascii_digit()), "{s:?}");
+    }
 
     #[test]
     fn what_is_left_of_updates() {
