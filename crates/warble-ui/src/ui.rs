@@ -395,7 +395,7 @@ impl<S> Ui<S> {
             self.tell(*i, On::Above, Cx { value: f32::from(u8::from(*above)), ..self.cx(now) }, state);
         }
         let mut close = Vec::new();
-        for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.handler(On::Near).is_some()) {
+        for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.handler(On::Soon).is_some()) {
             let near = n.seen
                 && self
                     .list_of(n)
@@ -405,7 +405,7 @@ impl<S> Ui<S> {
             }
         }
         for (i, near) in &close {
-            self.tell(*i, On::Near, Cx { value: f32::from(u8::from(*near)), ..self.cx(now) }, state);
+            self.tell(*i, On::Soon, Cx { value: f32::from(u8::from(*near)), ..self.cx(now) }, state);
         }
         !(changed.is_empty() && moved.is_empty() && gone.is_empty())
     }

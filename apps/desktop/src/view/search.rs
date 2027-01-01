@@ -219,7 +219,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
                 continue;
             }
             let at = (Id::clone(id), m.id.clone(), n);
-            let show = thumb(f).on(On::Near, move |a: &mut App, c| {
+            let show = thumb(f).on(On::Soon, move |a: &mut App, c| {
                 // Its message may be on the screen too, so it doesn't go away from there.
                 if c.value > 0.0 {
                     a.close_by(at.clone(), true);

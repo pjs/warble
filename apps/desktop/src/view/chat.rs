@@ -223,7 +223,7 @@ fn attachment(a: &App, m: &Msg, chat: &Id, n: usize) -> El<App> {
         Att::Ask(q) => bots::question(a, m, chat, n, q),
         Att::File(f) => return file(a, m, chat, n, f),
     };
-    e.on(On::Near, move |a, c| a.close_by(at.clone(), c.value > 0.0))
+    e.on(On::Soon, move |a, c| a.close_by(at.clone(), c.value > 0.0))
 }
 
 /// How far a download is, for everyone who can't see it turn.
