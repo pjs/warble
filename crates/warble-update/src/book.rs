@@ -29,7 +29,7 @@ const DAY: i64 = 86_400_000;
 const LATE: i64 = DAY;
 /// How long no check may work out before Warble says so.
 const DEAF: i64 = 30 * DAY;
-/// How long a version that couldn't be put in place waits at least, and how often a start tries it.
+/// How long a version that couldn't be put in place waits at least, and after how many tries that gets a day.
 const PAUSE: i64 = 10 * 60_000;
 const TRIES: u32 = 3;
 /// How long after the last check a version may have been withdrawn without this copy knowing.
@@ -192,6 +192,11 @@ impl Book {
         if me.own().is_none() {
             me.state.own = None;
         }
+        // The clock was ahead once. Until that time came, no warning would show, so what it says now counts.
+        if me.state.checked > now + PAUSE {
+            me.state.checked = now - LONG - 1;
+        }
+        me.state.seen.values_mut().for_each(|t| *t = now.min(*t));
         let version = me.version.clone();
         me.state.seen.retain(|v, _| Version::parse(v).is_ok_and(|v| v > version));
         me.save();
@@ -465,12 +470,13 @@ impl Book {
         self.list(self.state.ready.as_ref()?).ok().filter(|l| l.version > self.version)
     }
 
-    /// The same for putting it in place at a start. If that failed before, it is tried again only after a while, and not for
-    /// ever.
+    /// The same for putting it in place at a start. If that failed before, it is tried again only after a while, and from
+    /// the third time on only once a day.
     pub fn try_ready(&mut self, now: i64) -> Option<List> {
         let l = self.ready()?;
-        let soon = (0..PAUSE).contains(&(now - self.state.tried_at));
-        if self.has_failed() && (soon || self.state.tries >= TRIES) {
+        // What was in the way may be gone one day, so it gets a try now and then.
+        let pause = if self.state.tries >= TRIES { DAY } else { PAUSE };
+        if self.has_failed() && (0..pause).contains(&(now - self.state.tried_at)) {
             return None;
         }
         self.tries(&l, now);
@@ -515,6 +521,11 @@ impl Book {
         self.state.ready = None;
         (self.state.tried, self.state.tries, self.state.tried_at) = (String::new(), 0, 0);
         self.save();
+    }
+
+    /// Whether nothing was looked for in a while, so that nobody knows if this is the newest version.
+    pub fn is_old(&self, now: i64) -> bool {
+        now - self.state.checked > 2 * DAY
     }
 
     /// Whether this copy may be missing updates: a friend has a version that the website keeps quiet about, or no check

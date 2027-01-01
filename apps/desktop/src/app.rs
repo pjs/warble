@@ -269,6 +269,10 @@ pub struct Update {
     pub checking: bool,
     /// The last check didn't work out, for example because there is no internet.
     pub failed: bool,
+    /// That was because of this computer's clock.
+    pub clock: bool,
+    /// The last check that worked was days ago.
+    pub old: bool,
     /// It hasn't found out yet whether there is a newer one.
     pub unsure: bool,
     /// The newest one, if this system is too old for it.

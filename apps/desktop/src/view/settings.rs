@@ -640,14 +640,18 @@ fn general(a: &App) -> El<App> {
             here,
             if a.update.checking {
                 t!("Looking for a newer version.")
+            } else if a.update.failed && a.update.clock {
+                t!("Warble couldn’t check for updates. Look at the date and time of this computer.")
             } else if a.update.failed {
                 format!("{}.", t!("Warble couldn’t check for updates"))
-            } else if a.update.stale {
-                t!("Last checked today.")
             } else if a.update.unsure {
                 t!("Warble hasn’t checked for updates yet.")
             } else if let Some(above) = &a.update.above {
                 needs(above)
+            } else if a.update.old {
+                t!("Warble hasn’t checked for updates in the last days.")
+            } else if a.update.stale {
+                t!("Last checked today.")
             } else {
                 format!("{}.", t!("You have the latest version"))
             },

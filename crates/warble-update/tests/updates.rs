@@ -159,6 +159,7 @@ fn it_finds_what_the_website_offers() {
     assert!(!b.has_failed() && b.ready().is_none());
     b.set_ready(&f.list);
     assert!(b.has_failed() && b.try_ready(later(4)).is_none());
+    assert!(b.try_ready(later(4) + DAY).is_some() && b.try_ready(later(5) + DAY).is_none(), "once a day");
     // If what was downloaded is damaged, it comes once more, and gets another try.
     b.drop_ready();
     assert!(open("0.1.0", 3).ready().is_none());
@@ -316,6 +317,50 @@ fn what_is_withdrawn_is_not_installed() {
     b.set_ready(&f.list);
     assert!(!b.wants_check(DAY));
     assert!(b.wants_check(2 * DAY) && !b.wants_check(2 * DAY + 1));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_clock_that_was_ahead_hides_nothing() {
+    let d = dir("clock");
+    let keys = (root().pem(), stable().pem());
+    let open = |now| Book::with(&d, Channel::Stable, "0.1.0", now, (&keys.0, &keys.1), place()).unwrap();
+    let web = Pretend::default();
+    web.put("https://a/news/stable.txt", news(1, "offer 0.1.0 100\n"));
+    let years = 4000 * DAY;
+    let mut b = open(years);
+    b.check(&web, years).unwrap();
+    assert!(b.heard(&list("0.1.1"), years).unwrap());
+    // The clock is right again.
+    let b = open(10 * DAY);
+    assert!(!b.behind(10 * DAY + 1) && b.behind(11 * DAY + 1), "a friend's version counts from now on");
+    std::fs::remove_dir_all(&d).unwrap();
+
+    let d = dir("clock2");
+    let open = |now| Book::with(&d, Channel::Stable, "0.1.0", now, (&keys.0, &keys.1), place()).unwrap();
+    open(years).check(&web, years).unwrap();
+    let b = open(10 * DAY);
+    assert!(!b.is_old(10 * DAY) && !b.behind(10 * DAY) && b.is_old(12 * DAY) && b.behind(41 * DAY));
+    // A few seconds are nothing.
+    open(50 * DAY).check(&web, 50 * DAY + 5_000).unwrap();
+    assert!(!open(50 * DAY).wants_check(50 * DAY));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_version_that_was_pulled_doesnt_keep_out_the_one_before() {
+    let d = dir("pulled");
+    let keys = (root().pem(), stable().pem());
+    let mut b = Book::with(&d, Channel::Stable, "0.1.0", 0, (&keys.0, &keys.1), place()).unwrap();
+    let web = Pretend::default();
+    web.put("https://a/news/stable.txt", news(1, "offer 0.1.1 100\noffer 0.1.2 100\noffer 0.1.3 100\n"));
+    assert!(b.check(&web, 1).is_err(), "none of them can be had");
+    web.put_list("0.1.2", "0.1.2");
+    // The list of this one is another one's.
+    web.put_list("0.1.3", "0.1.1");
+    assert_eq!(b.check(&web, 2).unwrap().unwrap().list.version.to_string(), "0.1.2");
+    web.put_list("0.1.3", "0.1.3");
+    assert_eq!(b.check(&web, 3).unwrap().unwrap().list.version.to_string(), "0.1.3");
     std::fs::remove_dir_all(&d).unwrap();
 }
 

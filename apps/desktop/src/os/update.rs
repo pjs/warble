@@ -11,7 +11,10 @@
 //! All of this happens on a thread of its own, because it waits for the web.
 
 use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,8 +39,13 @@ const EVERY: Duration = Duration::from_secs(3 * 60 * 60);
 const FIRST: Duration = Duration::from_secs(15);
 /// How soon to try again when that didn't work, which is four times as long after each time.
 const AGAIN: Duration = Duration::from_secs(60);
-/// How long nothing may come.
+/// How often to see whether it is time. A clock that only counts while the computer is awake may be days behind.
+const TICK: Duration = Duration::from_secs(10 * 60);
+/// How long nothing may come, and how long a small file may take.
 const SILENT: Duration = Duration::from_secs(60);
+/// How often a download goes on without getting anywhere, and the pause before that.
+const STUCK: u32 = 3;
+const BREATH: Duration = Duration::from_secs(2);
 
 /// Whether this copy can come from GitHub's releases, which is where updates are, and is where it can be replaced.
 pub fn can() -> bool {
@@ -51,7 +59,7 @@ enum Do {
     /// The signed list of the release that a friend runs.
     Heard(String, String),
     Notice(String, bool),
-    Install(Vec<String>, SyncSender<Result<(), Stop>>),
+    Install(Vec<String>, Arc<AtomicBool>, SyncSender<Result<(), Stop>>),
 }
 
 /// Why an update can't be downloaded or put in place.
@@ -68,23 +76,29 @@ pub enum Stop {
 
 pub struct Updater {
     to: Option<Sender<Do>>,
+    /// Someone wants to restart, so a download makes room for that.
+    hurry: Arc<AtomicBool>,
 }
 
 impl Updater {
     pub fn start(wake: Waker<Wake>, dir: &Path) -> Self {
         if !can() {
-            return Self { to: None };
+            return Self { to: None, hurry: Arc::default() };
         }
         let (to, from) = channel();
         let dir = dir.to_owned();
+        let hurry = Arc::<AtomicBool>::default();
+        let hurried = hurry.clone();
         let r = std::thread::Builder::new().name("updates".into()).spawn(move || match open(&dir) {
             Ok(book) => {
                 let (now, told) = Default::default();
-                Work { wake, dir, book, on: false, asked: false, unsure: true, friends: vec![], now, told }.run(&from)
+                let friends = vec![];
+                Work { wake, dir, book, hurry: hurried, on: false, asked: false, unsure: true, friends, now, told }
+                    .run(&from)
             }
             Err(e) => log::error!("updates don't work: {e}"),
         });
-        Self { to: r.is_ok().then_some(to) }
+        Self { to: r.is_ok().then_some(to), hurry }
     }
 
     fn say(&self, what: Do) {
@@ -114,8 +128,15 @@ impl Updater {
     /// Hands over to the installer, which waits for this program to end and starts the new one with these arguments.
     pub fn install(&mut self, args: Vec<String>) -> Result<(), Stop> {
         let (to, from) = sync_channel(1);
-        self.say(Do::Install(args, to));
-        from.recv_timeout(Duration::from_secs(5)).unwrap_or(Err(Stop::Other))
+        let taken = Arc::new(AtomicBool::new(false));
+        self.hurry.store(true, Ordering::Relaxed);
+        self.say(Do::Install(args, taken.clone(), to));
+        let r = from.recv_timeout(Duration::from_secs(5)).or_else(|e| {
+            // Whoever takes it first decides. Otherwise it would be carried out after someone was told that it failed.
+            if taken.swap(true, Ordering::AcqRel) { from.recv_timeout(Duration::from_secs(30)) } else { Err(e) }
+        });
+        self.hurry.store(false, Ordering::Relaxed);
+        r.unwrap_or(Err(Stop::Other))
     }
 }
 
@@ -171,8 +192,12 @@ pub fn at_start(dir: &Path, args: &[String]) -> bool {
 /// more. If that doesn't work, this one starts again, unless it is only just starting. Returns whether another one starts.
 #[cfg(target_os = "linux")]
 pub fn finish(at_start: bool) -> bool {
-    let Some(Swap { package, files, to, args }) = NEXT.lock().ok().and_then(|mut n| n.take()) else { return false };
-    let done = swap(&package, &files, &to).inspect_err(|e| log::warn!("the update can't be put in place: {e}")).is_ok();
+    let Some(Swap { package, files, to, args }) = NEXT.lock().ok().and_then(|mut n| n.take()) else {
+        return false;
+    };
+    let done = swap(&package, &files, &to)
+        .inspect_err(|e| log::warn!("the update can't be put in place: {e}"))
+        .is_ok();
     if at_start && !done {
         return false;
     }
@@ -215,6 +240,7 @@ struct Work {
     /// Where everything of this person is.
     dir: PathBuf,
     book: Book,
+    hurry: Arc<AtomicBool>,
     on: bool,
     /// Someone pressed the button.
     asked: bool,
@@ -245,8 +271,9 @@ impl Work {
         self.show(false);
         let mut next = Instant::now() + FIRST;
         let mut wait = AGAIN;
+        let mut looked = SystemTime::now();
         loop {
-            match from.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            match from.recv_timeout(next.saturating_duration_since(Instant::now()).min(TICK)) {
                 Ok(Do::On(on)) => {
                     if on && !self.on {
                         next = Instant::now() + FIRST;
@@ -277,7 +304,11 @@ impl Work {
                     }
                     self.tell_friends();
                 }
-                Ok(Do::Install(args, to)) => {
+                Ok(Do::Install(args, taken, to)) => {
+                    if taken.swap(true, Ordering::AcqRel) {
+                        // Nobody waits for it any more.
+                        continue;
+                    }
                     let Some(l) = self.book.ready() else {
                         let _ = to.send(Err(Stop::Other));
                         continue;
@@ -295,23 +326,39 @@ impl Work {
                     }
                     continue;
                 }
+                // The computer may have slept meanwhile.
+                Err(RecvTimeoutError::Timeout)
+                    if next > Instant::now() && looked.elapsed().is_ok_and(|t| t < EVERY) =>
+                {
+                    self.show(false);
+                    continue;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             if self.on || self.asked {
                 self.look();
             }
+            looked = SystemTime::now();
             let broke = self.now.failed || self.now.stop == Some(Stop::Other);
             next = Instant::now() + if broke { wait } else { EVERY };
             wait = if broke { (wait * 4).min(EVERY) } else { AGAIN };
         }
     }
 
+    /// Whatever goes wrong in here, Warble looks again later.
     fn look(&mut self) {
+        if catch_unwind(AssertUnwindSafe(|| self.look_now())).is_err() {
+            (self.now.failed, self.now.coming, self.asked) = (true, false, false);
+            self.show(false);
+        }
+    }
+
+    fn look_now(&mut self) {
         // Whatever was in the way the last time may be gone.
         self.now.stop = None;
         self.show(true);
-        let web = match Net::new(SILENT, true) {
+        let web = match Net::new(SILENT, true, self.hurry.clone()) {
             Ok(w) => w,
             Err(e) => {
                 log::warn!("updates can't be looked for: {e}");
@@ -322,6 +369,7 @@ impl Work {
         };
         let r = self.book.check(&web, when::now());
         self.now.failed = r.is_err();
+        self.now.clock = r.as_ref().is_err_and(|e| is_about_time(&**e));
         self.unsure &= r.is_err();
         match r {
             Ok(Some(f)) if self.book.is_better(&f) => {
@@ -357,7 +405,9 @@ impl Work {
             stale: self.on && self.book.behind(when::now()),
             checking: checking && self.asked,
             failed: self.now.failed,
+            clock: self.now.clock,
             unsure: self.unsure,
+            old: self.book.is_old(when::now()),
             seen: self.friends.last().cloned(),
             above: self.book.above().cloned(),
             own: false,
@@ -380,42 +430,170 @@ impl Work {
 // ---- the web ----
 
 #[derive(Clone)]
-struct Net(reqwest::blocking::Client);
+struct Net {
+    web: reqwest::blocking::Client,
+    /// How long a small file may take.
+    small: Duration,
+    /// Ends a download.
+    stop: Arc<AtomicBool>,
+}
 
 impl Net {
     /// Slow connections get as long as they need, but not one that has been silent for this long.
-    fn new(silent: Duration, https: bool) -> Res<Self> {
-        let c = reqwest::blocking::Client::builder()
+    fn new(silent: Duration, https: bool, stop: Arc<AtomicBool>) -> Res<Self> {
+        let web = reqwest::blocking::Client::builder()
             .https_only(https)
-            .connect_timeout(Duration::from_secs(20))
+            .connect_timeout(silent.min(Duration::from_secs(20)))
             // This is about each piece that comes, and not about all of it.
             .timeout(silent)
             .user_agent("Warble")
             .build()?;
-        Ok(Self(c))
+        Ok(Self { web, small: silent, stop })
     }
 
-    /// Gets a file of at most this size.
+    /// Gets a file of at most this size. What is there of it already stays, also if the line is cut again, and only the
+    /// rest is asked for. So it comes in the end, however often that happens.
     fn save(&self, address: &str, most: u64, to: &Path) -> Res {
-        let mut from = self.0.get(address).send()?.error_for_status()?.take(most);
-        let mut out = std::fs::File::create(to)?;
-        let mut b = vec![0; 1 << 16];
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(to)?;
+        let mut stuck = 0;
         loop {
-            match from.read(&mut b)? {
-                0 => break,
-                n => out.write_all(&b[..n])?,
+            let had = out.metadata()?.len();
+            let Some(why) = self.more(address, most, &mut out)? else { return Ok(out.sync_all()?) };
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(why);
+            }
+            // A hundredth of it is enough to go on with.
+            stuck = if out.metadata()?.len() > had + most / 100 { 0 } else { stuck + 1 };
+            if stuck >= STUCK {
+                return Err(why);
+            }
+            log::info!("the download was cut off and goes on: {why}");
+            std::thread::sleep(BREATH);
+        }
+    }
+
+    /// Asks for what is missing. Returns why the line was cut, if it was. It is an error if asking again wouldn't help.
+    fn more(&self, address: &str, most: u64, out: &mut std::fs::File) -> Res<Option<Box<Why>>> {
+        use reqwest::{StatusCode, header};
+
+        let mut have = out.metadata()?.len();
+        if have >= most {
+            // Whether it is the right one comes out later.
+            return Ok(out.set_len(most).map(|()| None)?);
+        }
+        let mut ask = self.web.get(address);
+        if have > 0 {
+            ask = ask.header(header::RANGE, format!("bytes={have}-"));
+        }
+        let from = ask_for(ask);
+        while have < most {
+            match self.next(&from) {
+                Piece::Refused(e) if e.status() == Some(StatusCode::RANGE_NOT_SATISFIABLE) => {
+                    out.set_len(0)?;
+                    return Ok(Some("there is less of it than before".into()));
+                }
+                Piece::Refused(e) => return Err(e.into()),
+                Piece::Comes(range) => {
+                    if !range.is_some_and(|r| r.starts_with(&format!("bytes {have}-"))) {
+                        out.set_len(0)?;
+                        have = 0;
+                    }
+                }
+                Piece::Bytes(b) => {
+                    let n = b.len().min(usize::try_from(most - have).unwrap_or(b.len()));
+                    out.write_all(&b[..n])?;
+                    have += n as u64;
+                }
+                Piece::End => break,
+                Piece::Cut(e) => return Ok(Some(e)),
             }
         }
-        Ok(out.sync_all()?)
+        Ok(None)
     }
+
+    /// Waits for what comes next, but not if something else comes first.
+    fn next(&self, from: &Receiver<Piece>) -> Piece {
+        while !self.stop.load(Ordering::Relaxed) {
+            match from.recv_timeout(Duration::from_millis(100)) {
+                Ok(p) => return p,
+                Err(RecvTimeoutError::Disconnected) => return Piece::Cut("the line was cut".into()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        Piece::Cut("something else comes first".into())
+    }
+}
+
+/// What comes from the web, one after the other.
+enum Piece {
+    /// The server has it, and sends this part of it if it isn't all.
+    Comes(Option<String>),
+    /// The server says no.
+    Refused(reqwest::Error),
+    Bytes(Vec<u8>),
+    End,
+    Cut(Box<Why>),
+}
+
+/// Asks on a thread of its own, which ends by itself once nobody listens or nothing comes.
+fn ask_for(ask: reqwest::blocking::RequestBuilder) -> Receiver<Piece> {
+    use reqwest::{StatusCode, header};
+
+    let (to, pieces) = sync_channel(4);
+    let run = move || {
+        let mut from = match ask.send().map(reqwest::blocking::Response::error_for_status) {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return to.send(Piece::Refused(e)),
+            Err(e) => return to.send(Piece::Cut(e.into())),
+        };
+        let range = from.headers().get(header::CONTENT_RANGE).filter(|_| from.status() == StatusCode::PARTIAL_CONTENT);
+        to.send(Piece::Comes(range.and_then(|r| r.to_str().ok()).map(str::to_owned)))?;
+        loop {
+            let mut b = vec![0; 1 << 16];
+            match from.read(&mut b) {
+                Ok(0) => return to.send(Piece::End),
+                Ok(n) => b.truncate(n),
+                Err(e) => return to.send(Piece::Cut(e.into())),
+            }
+            to.send(Piece::Bytes(b))?;
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("update".into()).spawn(run) {
+        log::warn!("nothing can be asked for: {e}");
+    }
+    pieces
+}
+
+type Why = dyn std::error::Error + Send + Sync;
+
+/// Whether a website was refused because of the time that this computer says it is.
+fn is_about_time(e: &Why) -> bool {
+    let mut next: Option<&dyn std::error::Error> = Some(e);
+    while let Some(e) = next {
+        let t = e.to_string();
+        if t.contains("certificate expired") || t.contains("certificate not valid yet") {
+            return true;
+        }
+        next = e.source();
+    }
+    false
 }
 
 impl Web for Net {
     fn get(&self, address: &str, most: u64) -> Res<Vec<u8>> {
-        let r = self.0.get(address).timeout(Duration::from_secs(60)).send()?.error_for_status()?;
-        let mut b = vec![];
-        r.take(most).read_to_end(&mut b)?;
-        Ok(b)
+        let from = ask_for(self.web.get(address).timeout(self.small));
+        let mut all = vec![];
+        while (all.len() as u64) < most {
+            match self.next(&from) {
+                Piece::Comes(_) => {}
+                Piece::Bytes(b) => all.extend(b),
+                Piece::End => break,
+                Piece::Refused(e) => return Err(e.into()),
+                Piece::Cut(e) => return Err(e),
+            }
+        }
+        all.truncate(usize::try_from(most)?);
+        Ok(all)
     }
 }
 
@@ -472,12 +650,13 @@ impl UpdateSource for Source {
     ) -> Result<(), velopack::Error> {
         let file = self.of.list.file(&asset.FileName).map_err(failed)?;
         self.try_folders(|folder| {
-            let done = self.web.save(&format!("{folder}/{}", asset.FileName), asset.Size, to);
-            done.and_then(|()| file.is(to)).inspect_err(|_| {
-                // Half of it is of no use, and may be what fills the disk.
+            // What came before the line was cut stays, and the next try goes on from there.
+            self.web.save(&format!("{folder}/{}", asset.FileName), asset.Size, to)?;
+            file.is(to).inspect_err(|_| {
                 let _ = std::fs::remove_file(to);
             })
         })
+        .map_err(failed)
     }
 }
 
@@ -580,16 +759,23 @@ fn tidy(dir: &Path, ready: Option<&List>, with_own: bool) {
 
 /// How long something that another copy may be waiting for stays.
 const OTHERS: Duration = Duration::from_hours(30 * 24);
+/// The same for a download that was cut off.
+const HALF: Duration = Duration::from_hours(7 * 24);
 
 fn is_left(name: &str, age: Duration, own: Option<&Version>, with_own: bool, next: Option<&Version>) -> bool {
+    let half = name.strip_suffix(".partial");
     // A download that goes on was written to a moment ago.
-    if name.ends_with(".partial") {
-        return age > SILENT * 2;
+    if half.is_some() && age <= SILENT * 2 {
+        return false;
     }
-    let Some(name) = name.strip_suffix(".nupkg") else { return false };
+    let Some(name) = half.or_else(|| name.strip_suffix(".nupkg")) else { return false };
     let version = name.strip_prefix(super::APP_ID).and_then(|n| n.strip_prefix('-'));
     let version = version.and_then(|n| n.strip_suffix("-full")?.strip_suffix(&kind())?.strip_suffix('-'));
     let Some(version) = version.and_then(|v| Version::parse(v).ok()) else { return true };
+    if half.is_some() {
+        // The next try goes on with it, unless the space is needed.
+        return !with_own || Some(&version) <= next.max(own) || age > HALF;
+    }
     if next == Some(&version) {
         return false;
     }
@@ -651,7 +837,15 @@ fn fetch(dir: &Path, f: &Found, web: Net, ready: Option<&List>) -> Result<bool, 
         Ok(None) => Ok(true),
         Ok(Some(need)) => stop(Stop::Full, &format!("it takes {need} bytes")),
         // Something else may have filled the disk meanwhile.
-        Err(e) if lacks(&packages, 1 << 20) => stop(Stop::Full, &e),
+        Err(e) if lacks(&packages, 1 << 20) => {
+            // Half of it may be what fills the disk.
+            for f in std::fs::read_dir(&packages).into_iter().flatten().flatten().map(|f| f.path()) {
+                if f.extension().is_some_and(|e| e == "partial") {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+            stop(Stop::Full, &e)
+        }
         Err(e) => stop(Stop::Other, &e),
     }
 }
@@ -852,7 +1046,10 @@ mod tests {
         assert!(is_left(&name("1.1.0"), OTHERS * 2, Some(&own), true, None), "nobody waits for that long");
         let partial = name("1.1.0").replace(".nupkg", ".partial");
         assert!(!is_left(&partial, Duration::from_secs(20), Some(&own), true, None));
-        assert!(is_left(&partial, Duration::from_hours(1), Some(&own), true, None));
+        assert!(!is_left(&partial, Duration::from_hours(1), Some(&own), true, None), "the next try goes on with it");
+        assert!(is_left(&partial, Duration::from_hours(1), Some(&own), false, None), "unless the space is needed");
+        assert!(is_left(&partial, Duration::from_hours(1), Some(&own), true, Some(&next)), "a whole one is here");
+        assert!(is_left(&partial, HALF * 2, Some(&own), true, None));
     }
 
     #[cfg(windows)]
@@ -873,7 +1070,7 @@ mod tests {
     fn a_slow_download_goes_on_and_a_silent_one_ends() {
         let dir = std::env::temp_dir().join(format!("warble-slow-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let web = Net::new(Duration::from_millis(600), false).unwrap();
+        let web = Net::new(Duration::from_millis(600), false, Arc::default()).unwrap();
         // How many bytes come, one every tenth of a second, out of twelve.
         let get = |come: usize| {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -896,7 +1093,84 @@ mod tests {
         assert_eq!(get(12).unwrap(), b"xxxxxxxxxxxx");
         let began = Instant::now();
         assert!(get(5).is_err());
-        assert!(began.elapsed() < Duration::from_secs(5));
+        // It asks a few more times.
+        assert!(began.elapsed() < Duration::from_secs(20));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server for one file. Each answer ends after `cut` bytes of it. It also says what was asked for.
+    fn cuts(file: Vec<u8>, cut: usize, ranges: bool) -> (String, Receiver<usize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = format!("http://{}/file", l.local_addr().unwrap());
+        let (tell, asked) = channel();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut b = [0; 4096];
+                let n = s.read(&mut b).unwrap_or(0);
+                let ask = String::from_utf8_lossy(&b[..n]).to_lowercase();
+                let at = ask.split_once("range: bytes=").and_then(|(_, r)| r.split_once('-')?.0.parse().ok());
+                let at: usize = at.unwrap_or(0);
+                if tell.send(at).is_err() {
+                    return;
+                }
+                let (at, all) = (if ranges { at } else { 0 }, file.len());
+                let head = match at {
+                    0 => format!("HTTP/1.1 200 OK\r\nContent-Length: {all}\r\n\r\n"),
+                    _ => format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {at}-{}/{all}\r\nContent-Length: {}\r\n\r\n",
+                        all - 1,
+                        all - at
+                    ),
+                };
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&file[at..(at + cut).min(all)]);
+            }
+        });
+        (to, asked)
+    }
+
+    #[test]
+    fn a_download_goes_on_where_it_was_cut_off() {
+        let dir = std::env::temp_dir().join(format!("warble-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (to, file) = (dir.join("a.partial"), (0..100_000_u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let most = file.len() as u64;
+        let web = Net::new(Duration::from_secs(5), false, Arc::default()).unwrap();
+        let (from, asked) = cuts(file.clone(), 60_000, true);
+        web.save(&from, most, &to).unwrap();
+        assert!(std::fs::read(&to).unwrap() == file);
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0, 60_000]);
+
+        // So does one from an earlier start, and one from a server that always begins anew is whole, too.
+        std::fs::write(&to, &file[..30_000]).unwrap();
+        web.save(&from, most, &to).unwrap();
+        assert!(std::fs::read(&to).unwrap() == file);
+        std::fs::write(&to, &file[..30_000]).unwrap();
+        web.save(&cuts(file.clone(), 100_000, false).0, most, &to).unwrap();
+        assert!(std::fs::read(&to).unwrap() == file);
+        // What is longer than it should be is cut, and what it is comes out later.
+        std::fs::write(&to, vec![1; 200_000]).unwrap();
+        web.save(&from, most, &to).unwrap();
+        assert_eq!(std::fs::metadata(&to).unwrap().len(), most);
+
+        // It gives up if nothing comes, and what is there stays.
+        std::fs::write(&to, &file[..30_000]).unwrap();
+        let (from, asked) = cuts(file, 10, true);
+        assert!(web.save(&from, most, &to).is_err());
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [30_000, 30_010, 30_020]);
+        // Someone wants to restart, and that doesn't wait for a server that says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (to_silent, stop) = (format!("http://{}/file", silent.local_addr().unwrap()), web.stop.clone());
+        let began = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(web.save(&to_silent, most, &to).is_err() && began.elapsed() < Duration::from_secs(2));
+        assert!(web.get(&to_silent, most).is_err() && began.elapsed() < Duration::from_secs(2));
+        web.stop.store(true, Ordering::Relaxed);
+        assert!(web.save(&from, most, &to).is_err());
+        assert_eq!(std::fs::metadata(&to).unwrap().len(), 30_030);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
